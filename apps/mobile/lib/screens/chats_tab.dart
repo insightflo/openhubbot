@@ -656,9 +656,7 @@ class _ChatsTabState extends State<ChatsTab> {
   ) {
     final approvalRooms = <String>{};
     for (final a in pendingApprovals) {
-      final rid = a.sourceRoomId.trim().isNotEmpty
-          ? a.sourceRoomId.trim()
-          : 'direct:${a.requesterId}';
+      final rid = _approvalAttentionRoomId(a);
       if (rid.isNotEmpty && rid != 'history') {
         approvalRooms.add(rid);
       }
@@ -666,9 +664,9 @@ class _ChatsTabState extends State<ChatsTab> {
     final candidates = <String>{...approvalRooms};
     for (final id in baseRoomIds) {
       if (id == 'history') continue;
-      if (controller.unreadCountForRoom(id) > 0 ||
-          controller.pendingApprovalCountForRoom(id) > 0) {
-        candidates.add(id);
+      if (_unreadCountForAttentionRoom(id) > 0 ||
+          _pendingApprovalAttentionCountForRoom(id) > 0) {
+        candidates.add(_canonicalAttentionRoomId(id));
       }
     }
     if (candidates.isEmpty) return null;
@@ -676,20 +674,20 @@ class _ChatsTabState extends State<ChatsTab> {
       ..sort((a, b) {
         final appA =
             (approvalRooms.contains(a) ||
-                controller.pendingApprovalCountForRoom(a) > 0)
+                _pendingApprovalAttentionCountForRoom(a) > 0)
             ? 1
             : 0;
         final appB =
             (approvalRooms.contains(b) ||
-                controller.pendingApprovalCountForRoom(b) > 0)
+                _pendingApprovalAttentionCountForRoom(b) > 0)
             ? 1
             : 0;
         if (appA != appB) return appB.compareTo(appA);
         final pa = _needsYouPriority(a);
         final pb = _needsYouPriority(b);
         if (pa != pb) return pb.compareTo(pa);
-        final ua = controller.unreadCountForRoom(a);
-        final ub = controller.unreadCountForRoom(b);
+        final ua = _unreadCountForAttentionRoom(a);
+        final ub = _unreadCountForAttentionRoom(b);
         if (ua != ub) return ub.compareTo(ua);
         final ma = controller.latestMessageForRoom(a)?.id ?? 0;
         final mb = controller.latestMessageForRoom(b)?.id ?? 0;
@@ -767,26 +765,101 @@ class _ChatsTabState extends State<ChatsTab> {
       );
   }
 
+  String get _hubBotCanonicalRoomId {
+    final configured = controller.hubbot?.roomId.trim() ?? '';
+    return HubController.normalizeRoomId(
+      configured.isNotEmpty ? configured : 'direct:hubbot',
+    );
+  }
+
+  Set<String> get _hubBotRoomAliases {
+    final configured = controller.hubbot?.roomId.trim() ?? '';
+    return <String>{
+      'direct:hubbot',
+      if (configured.isNotEmpty) HubController.normalizeRoomId(configured),
+    };
+  }
+
+  bool _isHubBotRoomId(String roomId) =>
+      _hubBotRoomAliases.contains(HubController.normalizeRoomId(roomId));
+
+  String _canonicalAttentionRoomId(String roomId) {
+    final normalized = HubController.normalizeRoomId(roomId);
+    return _isHubBotRoomId(normalized) ? _hubBotCanonicalRoomId : normalized;
+  }
+
+  int _unreadCountForAttentionRoom(String roomId) {
+    if (!_isHubBotRoomId(roomId)) return controller.unreadCountForRoom(roomId);
+    var count = 0;
+    for (final alias in _hubBotRoomAliases) {
+      count += controller.unreadCountForRoom(alias);
+    }
+    return count;
+  }
+
+  String _approvalAttentionRoomId(HumanApproval approval) {
+    final sourceRoom = approval.sourceRoomId.trim();
+    return _canonicalAttentionRoomId(
+      sourceRoom.isNotEmpty ? sourceRoom : 'direct:${approval.requesterId}',
+    );
+  }
+
+  int _pendingApprovalAttentionCountForRoom(String roomId) {
+    final target = _canonicalAttentionRoomId(roomId);
+    var count = 0;
+    for (final approval in controller.pendingApprovals) {
+      if (_approvalAttentionRoomId(approval) == target) count++;
+    }
+    return count;
+  }
+
+  String _reviewTaskAttentionRoomId(TaskItem task) {
+    final explicitRoom = task.roomId?.trim() ?? '';
+    return _canonicalAttentionRoomId(
+      explicitRoom.isNotEmpty ? explicitRoom : _hubBotCanonicalRoomId,
+    );
+  }
+
+  int _reviewAttentionCountForRoom(String roomId) {
+    final target = _canonicalAttentionRoomId(roomId);
+    var count = 0;
+    for (final task in controller.tasks) {
+      if (task.status.trim().toLowerCase() != 'review') continue;
+      if (_reviewTaskAttentionRoomId(task) == target) count++;
+    }
+    return count;
+  }
+
+  int get _hubBotAttentionCount {
+    final hubbot = controller.hubbot;
+    if (hubbot == null) return 0;
+    final pendingCount = _pendingApprovalAttentionCountForRoom(
+      _hubBotCanonicalRoomId,
+    );
+    final reviewCount = _reviewAttentionCountForRoom(_hubBotCanonicalRoomId);
+    final baseCount = hubbot.needsYouCount > pendingCount
+        ? hubbot.needsYouCount
+        : pendingCount;
+    return baseCount + reviewCount;
+  }
+
   int _needsYouPriority(String roomId) {
     if (roomId == 'all' || roomId == 'history') return 0;
-    if (controller.pendingApprovalCountForRoom(roomId) > 0) return 3;
+    if (_pendingApprovalAttentionCountForRoom(roomId) > 0) return 4;
     // `review` means the bot finished and the user must explicitly confirm
     // (`완료 확인`) before the room can be hidden.
-    if (roomId.startsWith('task:') &&
-        (controller.taskForRoom(roomId)?.status.trim().toLowerCase() ?? '') ==
-            'review') {
-      return 2;
-    }
-    final peer = roomId.startsWith('direct:')
-        ? controller.peerById(roomId.substring(7))
+    if (_reviewAttentionCountForRoom(roomId) > 0) return 3;
+    final normalized = HubController.normalizeRoomId(roomId);
+    final peer = normalized.startsWith('direct:')
+        ? controller.peerById(normalized.substring(7))
         : null;
-    final typing = controller.typingPeersForRoom(roomId);
+    final typing = controller.typingPeersForRoom(normalized);
     if (peer?.isWaiting == true ||
         typing.any((t) => t.phase == 'waiting') ||
-        controller.botAwaitingCountForRoom(roomId) > 0) {
+        controller.botAwaitingCountForRoom(normalized) > 0) {
       return 2;
     }
-    if (controller.unreadCountForRoom(roomId) > 0) return 1;
+    if (_unreadCountForAttentionRoom(normalized) > 0) return 1;
     return 0;
   }
 
@@ -796,7 +869,9 @@ class _ChatsTabState extends State<ChatsTab> {
     return switch (filter) {
       'needs_you' => _needsYouPriority(roomId) > 0,
       'online' =>
-        roomId.startsWith('direct:')
+        _isHubBotRoomId(roomId)
+            ? controller.hubbot?.online == true
+            : roomId.startsWith('direct:')
             ? (controller.peerById(roomId.substring(7))?.isOnline == true)
             : controller.roomMembers(roomId).any((m) => m.isOnline),
       'groups' => !roomId.startsWith('direct:') && !roomId.startsWith('task:'),
@@ -1147,6 +1222,18 @@ class _ChatsTabState extends State<ChatsTab> {
     // Completed task rooms are hidden from the main feed; a single compact
     // manage button (plus the long-press action sheet) surfaces them on demand.
     baseRoomIds.removeWhere(controller.isTaskRoomHidden);
+    if (controller.hasHubBot) {
+      final hubBotRoomId = _hubBotCanonicalRoomId;
+      baseRoomIds.removeWhere(
+        (id) =>
+            _isHubBotRoomId(id) &&
+            HubController.normalizeRoomId(id) != hubBotRoomId,
+      );
+      if (!baseRoomIds.contains(hubBotRoomId)) {
+        final insertAt = baseRoomIds.length > 1 ? 2 : baseRoomIds.length;
+        baseRoomIds.insert(insertAt, hubBotRoomId);
+      }
+    }
     final showCompletedManage =
         visibleCompletedCount > 0 ||
         hiddenCompletedRooms.isNotEmpty ||
@@ -1172,6 +1259,10 @@ class _ChatsTabState extends State<ChatsTab> {
         _selectedFolder != null && folders.contains(_selectedFolder)
         ? _selectedFolder
         : null;
+    final showHubBotCard =
+        controller.hasHubBot &&
+        activeFolder == null &&
+        (_filter == 'all' || _filter == 'needs_you' || _filter == 'online');
 
     final filteredRoomIds = baseRoomIds
         .where(
@@ -1180,13 +1271,16 @@ class _ChatsTabState extends State<ChatsTab> {
               (activeFolder == null || _roomFolders[id] == activeFolder),
         )
         .toList();
+    final displayRoomIds = showHubBotCard
+        ? filteredRoomIds.where((id) => !_isHubBotRoomId(id)).toList()
+        : filteredRoomIds;
 
     final pinnedRooms = <String>[];
     final userPinnedRooms = <String>[];
     final needsYouRooms = <String>[];
     final unreadRooms = <String>[];
     final quietRooms = <String>[];
-    for (final id in filteredRoomIds) {
+    for (final id in displayRoomIds) {
       if (id == 'all' || id == 'history') {
         pinnedRooms.add(id);
       } else if (_userPinnedRooms.contains(id)) {
@@ -1245,7 +1339,7 @@ class _ChatsTabState extends State<ChatsTab> {
 
     final pendingApprovals = controller.pendingApprovals;
     final unreadRoomIds = baseRoomIds
-        .where((id) => id != 'history' && controller.unreadCountForRoom(id) > 0)
+        .where((id) => id != 'history' && _unreadCountForAttentionRoom(id) > 0)
         .toList();
     final nextUnreadRoomId = _resolveNextUnreadRoomId(
       baseRoomIds,
@@ -1255,10 +1349,8 @@ class _ChatsTabState extends State<ChatsTab> {
         nextUnreadRoomId != null &&
         (unreadRoomIds.isNotEmpty || pendingApprovals.isNotEmpty);
 
-    // Hybrid bot-first chrome flags: the live bots presence rail and the
-    // compact `확인 필요` 1-tap card live as scrollable header entries above
-    // the chat list so the pinned column chrome can never overflow at 360px
-    // even with 1.3x text scale plus approvals, folders, and unread strip.
+    // Skeleton/error chrome must stay compact enough for 360px layouts with
+    // 1.3x text scale plus approvals, folders, and the unread action strip.
     final hasActiveFilter = _filter != 'all' || activeFolder != null;
     final hasNoHubRooms =
         controller.rooms.isEmpty &&
@@ -1274,18 +1366,11 @@ class _ChatsTabState extends State<ChatsTab> {
         !hasActiveFilter &&
         controller.error != null &&
         controller.connectionState != HubConnectionState.connecting;
-    final quickAttentionCount =
-        pendingApprovals.length +
-        (controller.hubbot?.needsYouCount ?? 0) +
-        controller.reviewTaskCount;
-    final quickApprovalTargetRoom = _resolveQuickApprovalTargetRoom();
-    final showQuickApprovalCard =
-        !showSkeleton &&
-        !showErrorCard &&
-        quickAttentionCount > 0 &&
-        quickApprovalTargetRoom != null;
-    final attentionTotal =
-        controller.totalUnreadCount + pendingApprovals.length;
+    final totalUnreadCount = baseRoomIds.fold<int>(
+      0,
+      (total, id) => total + _unreadCountForAttentionRoom(id),
+    );
+    final attentionTotal = totalUnreadCount + pendingApprovals.length;
     final showPendingApprovalBanner =
         pendingApprovals.isNotEmpty &&
         (_filter == 'all' || _filter == 'needs_you');
@@ -1297,10 +1382,7 @@ class _ChatsTabState extends State<ChatsTab> {
     final entries = <_ChatListEntry>[
       if (controller.outboxItems.isNotEmpty) const _OutboxBannerEntry(),
       if (showPendingApprovalBanner) const _ApprovalBannerEntry(),
-      if (controller.hasHubBot &&
-          activeFolder == null &&
-          (_filter == 'all' || _filter == 'needs_you' || _filter == 'online'))
-        const _HubBotEntry(),
+      if (showHubBotCard) const _HubBotEntry(),
       if (pinnedRooms.isNotEmpty) _RoomGroupEntry(roomRows(pinnedRooms)),
       if (userPinnedRooms.isNotEmpty) ...[
         _SectionHeaderEntry(
@@ -1339,7 +1421,11 @@ class _ChatsTabState extends State<ChatsTab> {
 
     final outboxItems = controller.outboxItems;
     final filterOptions = [
-      ('all', s.t('전체 (${baseRoomIds.length})', 'All (${baseRoomIds.length})'), 0),
+      (
+        'all',
+        s.t('전체 (${baseRoomIds.length})', 'All (${baseRoomIds.length})'),
+        0,
+      ),
       (
         'needs_you',
         s.t('확인 필요 ($needsYouTotal)', 'Needs You ($needsYouTotal)'),
@@ -1352,20 +1438,8 @@ class _ChatsTabState extends State<ChatsTab> {
 
     return Scaffold(
       backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
-      body: LayoutBuilder(
-        builder: (context, constraints) {
-          // The compact `확인 필요` quick approval card is
-          // pinned above the list on phone-width single-column layouts; on
-          // wider surfaces it is hidden so the visible room list stays as
-          // tall as the classic layout, and it also collapses when the
-          // surface is vertically squeezed (e.g. the CEO inbox sheet owns
-          // most of the screen) so the pinned column can never overflow at
-          // 360px.
-          const kHybridBotChromeMaxWidth = 600.0;
-          final compactWidth = constraints.maxWidth < kHybridBotChromeMaxWidth;
-          final spacious = constraints.maxHeight >= 360;
-          final showPinnedQuickCard =
-              showQuickApprovalCard && compactWidth && spacious;
+      body: Builder(
+        builder: (context) {
           return Column(
             children: [
               Padding(
@@ -1464,15 +1538,6 @@ class _ChatsTabState extends State<ChatsTab> {
                       ],
                     ),
                   ),
-                ),
-              if (showPinnedQuickCard)
-                _buildQuickApprovalCard(
-                  context,
-                  s,
-                  isDark,
-                  amberFg,
-                  mutedAlpha,
-                  quickApprovalTargetRoom,
                 ),
               if (showUnreadActionStrip)
                 Padding(
@@ -1676,9 +1741,9 @@ class _ChatsTabState extends State<ChatsTab> {
                                 return Padding(
                                   padding: const EdgeInsets.fromLTRB(
                                     12,
-                                    8,
+                                    6,
                                     12,
-                                    7,
+                                    4,
                                   ),
                                   child: Semantics(
                                     button: true,
@@ -1711,7 +1776,7 @@ class _ChatsTabState extends State<ChatsTab> {
                                         child: Container(
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 13,
-                                            vertical: 11,
+                                            vertical: 8,
                                           ),
                                           decoration: BoxDecoration(
                                             color: AppColors.amber.withValues(
@@ -1742,6 +1807,9 @@ class _ChatsTabState extends State<ChatsTab> {
                                                   Expanded(
                                                     child: Text(
                                                       bannerText,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
                                                       style: const TextStyle(
                                                         fontSize: 12.8,
                                                         fontWeight:
@@ -2005,224 +2073,6 @@ class _ChatsTabState extends State<ChatsTab> {
         onPressed: () => _showCreateGroupDialog(context),
         icon: const Icon(Icons.group_add_outlined, size: 20),
         label: Text(s.t('새 그룹방', 'New Group')),
-      ),
-    );
-  }
-
-  /// Opens [roomId] in a full [ChatRoomScreen] route (shared by the live bots
-  /// rail and the quick approval card so every 1-tap jump behaves alike).
-  void _openRoom(BuildContext context, String roomId) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => ChatRoomScreen(controller: controller, roomId: roomId),
-      ),
-    );
-  }
-
-  /// Resolves the single room the `확인 필요` card should deep-link into:
-  /// the first pending approval's source room, then HubBot's room for its
-  /// `needsYou` queue, then the first review task (topic room when it exists,
-  /// else the task's own room). Returns `null` only when no actionable room
-  /// exists at all, in which case the card hides.
-  String? _resolveQuickApprovalTargetRoom() {
-    final approvals = controller.pendingApprovals;
-    if (approvals.isNotEmpty) {
-      final approval = approvals.first;
-      final sourceRoom = approval.sourceRoomId.trim();
-      if (sourceRoom.isNotEmpty) return sourceRoom;
-      return 'direct:${approval.requesterId}';
-    }
-    final hubbot = controller.hubbot;
-    if (hubbot != null && hubbot.needsYouCount > 0) {
-      final roomId = hubbot.roomId.trim();
-      return roomId.isNotEmpty ? roomId : 'direct:hubbot';
-    }
-    if (controller.reviewTaskCount > 0) {
-      final reviewTasks =
-          controller.tasks
-              .where((task) => task.status.trim().toLowerCase() == 'review')
-              .toList()
-            ..sort((a, b) => a.id.compareTo(b.id));
-      for (final task in reviewTasks) {
-        final topicRoomId = 'task:${task.id}';
-        if (controller.allRoomIds.contains(topicRoomId)) return topicRoomId;
-        final taskRoom = task.roomId?.trim() ?? '';
-        if (taskRoom.isNotEmpty) return taskRoom;
-      }
-    }
-    if (hubbot != null) {
-      final roomId = hubbot.roomId.trim();
-      if (roomId.isNotEmpty) return roomId;
-    }
-    return null;
-  }
-
-  /// Compact `확인 필요` 1-tap attention card (hybrid bot-first Concept 2):
-  /// one soft amber-tinted rounded card above the chat list aggregating
-  /// pending approvals, review tasks, and HubBot needs-you counts, with a
-  /// bot avatar, 1-line title, and a `>= 48dp` quick action button that opens
-  /// the top attention room directly. Hidden cleanly when the count is 0.
-  Widget _buildQuickApprovalCard(
-    BuildContext context,
-    AppStrings s,
-    bool isDark,
-    Color amberFg,
-    double mutedAlpha,
-    String targetRoomId,
-  ) {
-    final cs = Theme.of(context).colorScheme;
-    final approvals = controller.pendingApprovals;
-    final count =
-        approvals.length +
-        (controller.hubbot?.needsYouCount ?? 0) +
-        controller.reviewTaskCount;
-
-    String subtitle;
-    if (approvals.isNotEmpty) {
-      final approval = approvals.first;
-      final alias = approval.requesterAlias.trim().isNotEmpty
-          ? approval.requesterAlias.trim()
-          : approval.requesterId;
-      subtitle = '$alias: ${approval.title}';
-    } else {
-      final reviewTasks =
-          controller.tasks
-              .where((task) => task.status.trim().toLowerCase() == 'review')
-              .toList()
-            ..sort((a, b) => a.id.compareTo(b.id));
-      final hubbotSummary = controller.hubbot?.summary.trim() ?? '';
-      subtitle = reviewTasks.isNotEmpty
-          ? reviewTasks.first.title
-          : (hubbotSummary.isNotEmpty
-                ? hubbotSummary
-                : s.t('확인하면 바로 진행됩니다', 'Ready when you are'));
-    }
-
-    Widget leading = Container(
-      key: const ValueKey('chats-quick-approval-icon'),
-      width: 36,
-      height: 36,
-      decoration: BoxDecoration(
-        color: AppColors.amber.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        border: Border.all(
-          color: AppColors.amber.withValues(alpha: 0.35),
-          width: 0.8,
-        ),
-      ),
-      alignment: Alignment.center,
-      child: Icon(Icons.shield_outlined, size: 19, color: amberFg),
-    );
-    if (approvals.isNotEmpty) {
-      final requester = controller.peerById(approvals.first.requesterId);
-      if (requester != null && !requester.isHuman) {
-        leading = BotAvatarWidget(
-          key: const ValueKey('chats-quick-approval-avatar'),
-          peer: requester,
-          size: 36,
-          slimeState: resolveBotSlimeState(
-            status: requester.status,
-            activity: requester.activity,
-            isBusy: requester.isWorking,
-          ),
-        );
-      }
-    } else if ((controller.hubbot?.needsYouCount ?? 0) > 0) {
-      final hubbot = controller.hubbot!;
-      leading = BotAvatarWidget(
-        key: const ValueKey('chats-quick-approval-avatar'),
-        peerId: 'hubbot',
-        characterOverride: hubbotCharacterOverride(hubbot.avatarId),
-        colorOverride: hubbotColorOverride(hubbot.avatarColor),
-        size: 36,
-        isOffline: !hubbot.online,
-        slimeState: resolveBotSlimeState(
-          status: hubbot.online ? hubbot.status : 'offline',
-          activity: hubbot.activity,
-          isBusy: hubbot.isWorking,
-        ),
-        animate: false,
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
-      child: Material(
-        key: const ValueKey('chats-quick-approval-card'),
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(AppRadius.card),
-          onTap: () => _openRoom(context, targetRoomId),
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(10, 7, 6, 7),
-            decoration: BoxDecoration(
-              color: AppColors.amber.withValues(alpha: isDark ? 0.14 : 0.12),
-              borderRadius: BorderRadius.circular(AppRadius.card),
-              border: Border.all(
-                color: AppColors.amber.withValues(alpha: 0.42),
-              ),
-            ),
-            child: Row(
-              children: [
-                leading,
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        s.t('확인 필요 $count건', 'Needs You ($count)'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.2,
-                          color: amberFg,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: cs.onSurface.withValues(alpha: mutedAlpha),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.tonalIcon(
-                  key: const ValueKey('chats-quick-approval-action-btn'),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
-                    backgroundColor: isDark
-                        ? AppColors.darkCard
-                        : AppColors.lightCard,
-                    foregroundColor: amberFg,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                  ),
-                  onPressed: () => _openRoom(context, targetRoomId),
-                  icon: const Icon(Icons.arrow_forward_rounded, size: 16),
-                  label: Text(
-                    s.t('바로 확인', 'Open'),
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -2572,6 +2422,10 @@ class _ChatsTabState extends State<ChatsTab> {
     if (hubbot == null) return const SizedBox.shrink();
     final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final isWorking = hubbot.isWorking;
+    final hubBotUnreadCount = _unreadCountForAttentionRoom(
+      _hubBotCanonicalRoomId,
+    );
+    final hubBotAttentionCount = _hubBotAttentionCount;
     final workingColor = isDark ? AppColors.cyan : AppColors.cyanLightText;
     final activityDetail = hubbot.activityDetail.trim();
     final badgeLabel = hubbot.isAutonomous
@@ -2588,6 +2442,26 @@ class _ChatsTabState extends State<ChatsTab> {
     final preview = isWorking
         ? '${s.t('입력 중…', 'Typing…')}${activityDetail.isNotEmpty ? ' · $activityDetail' : ''}'
         : rawPreview;
+    final attentionPill = hubBotAttentionCount == 0
+        ? null
+        : Container(
+            key: const ValueKey('chats-hubbot-needs-you-pill'),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: AppColors.amber.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(AppRadius.pill),
+            ),
+            child: Text(
+              s.t('확인 $hubBotAttentionCount', 'Check $hubBotAttentionCount'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: isDark ? AppColors.amber : const Color(0xFF8A5A00),
+              ),
+            ),
+          );
     return Semantics(
       button: true,
       label: s.t('허브봇, $badgeLabel, $preview', 'HubBot, $badgeLabel, $preview'),
@@ -2608,7 +2482,7 @@ class _ChatsTabState extends State<ChatsTab> {
         child: Container(
           key: const ValueKey('chats-hubbot-card'),
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
           decoration:
               _warmSoftCardDecoration(
                 isDark,
@@ -2757,35 +2631,6 @@ class _ChatsTabState extends State<ChatsTab> {
                               ),
                             ),
                           ),
-                        if (hubbot.needsYouCount > 0)
-                          Container(
-                            key: const ValueKey('chats-hubbot-needs-you-pill'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: AppColors.amber.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(
-                                AppRadius.pill,
-                              ),
-                            ),
-                            child: Text(
-                              s.t(
-                                '확인 ${hubbot.needsYouCount}',
-                                'Check ${hubbot.needsYouCount}',
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                                color: isDark
-                                    ? AppColors.amber
-                                    : const Color(0xFF8A5A00),
-                              ),
-                            ),
-                          ),
                       ],
                     ),
                     const SizedBox(height: 3),
@@ -2793,6 +2638,10 @@ class _ChatsTabState extends State<ChatsTab> {
                       Row(
                         key: const ValueKey('chats-hubbot-typing-preview'),
                         children: [
+                          if (attentionPill != null) ...[
+                            attentionPill,
+                            const SizedBox(width: 6),
+                          ],
                           TypingDots(color: workingColor, size: 4),
                           const SizedBox(width: 6),
                           Expanded(
@@ -2811,20 +2660,56 @@ class _ChatsTabState extends State<ChatsTab> {
                         ],
                       )
                     else
-                      Text(
-                        preview,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          height: 1.3,
-                          color: cs.onSurface.withValues(alpha: mutedAlpha),
-                        ),
+                      Row(
+                        children: [
+                          if (attentionPill != null) ...[
+                            attentionPill,
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: Text(
+                              preview,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.3,
+                                color: cs.onSurface.withValues(
+                                  alpha: mutedAlpha,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                   ],
                 ),
               ),
               const SizedBox(width: 8),
+              if (hubBotUnreadCount > 0)
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Container(
+                    key: const ValueKey('chats-hubbot-unread-badge'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: accent,
+                      borderRadius: BorderRadius.circular(AppRadius.pill),
+                    ),
+                    child: Text(
+                      hubBotUnreadCount > 99 ? '99+' : '$hubBotUnreadCount',
+                      style: TextStyle(
+                        color: isDark ? AppColors.darkOnTeal : Colors.white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
               Icon(
                 Icons.chevron_right_rounded,
                 size: 20,
@@ -3172,12 +3057,15 @@ class _ChatsTabState extends State<ChatsTab> {
     final awaitingBotCount = (isAll || isHistory)
         ? 0
         : controller.botAwaitingCountForRoom(roomId);
+    final needsYouAttention =
+        !(isAll || isHistory) && _needsYouPriority(roomId) >= 2;
     final semanticsParts = <String>[
       title,
       if (isUserPinned) s.t('고정됨', 'Pinned'),
       if (assignedFolder != null)
         s.t('폴더 $assignedFolder', 'Folder $assignedFolder'),
       ?badgeLabel,
+      if (needsYouAttention) s.t('확인 필요', 'Needs you'),
       if (awaitingBotCount > 0)
         s.t('봇 답장 대기 $awaitingBotCount건', 'Awaiting bot $awaitingBotCount'),
       if (unread > 0) s.t('읽지 않은 메시지 $unread건', '$unread unread'),
@@ -3211,7 +3099,7 @@ class _ChatsTabState extends State<ChatsTab> {
                 )
               : null,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: Row(
               children: [
                 Opacity(
@@ -3508,7 +3396,7 @@ class _ChatsTabState extends State<ChatsTab> {
                                 typingPreview ??
                                 Text(
                                   preview,
-                                  maxLines: 2,
+                                  maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 12.8,
@@ -3519,12 +3407,57 @@ class _ChatsTabState extends State<ChatsTab> {
                                   ),
                                 ),
                           ),
-                          if (unread > 0 || awaitingBotCount > 0) ...[
+                          if (unread > 0 ||
+                              awaitingBotCount > 0 ||
+                              needsYouAttention) ...[
                             const SizedBox(width: 8),
                             Column(
                               mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
+                                if (needsYouAttention)
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 112,
+                                    ),
+                                    child: Container(
+                                      key: ValueKey(
+                                        'chat-needs-you-badge-$roomId',
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: isDark
+                                            ? const Color(0xFF2B2110)
+                                            : const Color(0xFFFFFBEB),
+                                        borderRadius: BorderRadius.circular(
+                                          AppRadius.pill,
+                                        ),
+                                        border: Border.all(
+                                          color: isDark
+                                              ? const Color(0xFF785116)
+                                              : const Color(0xFFFDE68A),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        s.t('확인 필요', 'Needs You'),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: isDark
+                                              ? const Color(0xFFFDE68A)
+                                              : const Color(0xFF92400E),
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                if (needsYouAttention &&
+                                    (unread > 0 || awaitingBotCount > 0))
+                                  const SizedBox(height: 4),
                                 if (unread > 0)
                                   Container(
                                     key: ValueKey('chat-unread-badge-$roomId'),
