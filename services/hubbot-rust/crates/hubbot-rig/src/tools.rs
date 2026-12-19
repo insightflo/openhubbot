@@ -6415,11 +6415,20 @@ pub async fn execute_broker_action_with_jobs(
             status,
             limit,
         } => {
+            // The LLM may pass the assignee as a display name ("헌터"), alias,
+            // or former alias; resolve it against context peers to the
+            // canonical peer id before the broker query so the ledger filter
+            // never silently matches 0 rows (issue #207).
+            let assignee = bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|target| resolve_peer_id(target, &peers));
             match broker
                 .list_tasks(
                     Some(clamp_limit(*limit, 200, 500)),
                     status.as_deref(),
-                    bot_id.as_deref(),
+                    assignee.as_deref(),
                 )
                 .await
             {
@@ -6447,10 +6456,11 @@ pub async fn execute_broker_action_with_jobs(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                let resolved = resolve_peer(target, &peers)
-                    .map(|peer| peer.id.clone())
-                    .unwrap_or_else(|| target.to_owned());
-                query.push(("bot_id".to_owned(), resolved));
+                // Display names, aliases, and alias_history all resolve to the
+                // canonical peer id before the query reaches the broker
+                // (issue #207); defense-in-depth with the broker-side filter
+                // resolver.
+                query.push(("bot_id".to_owned(), resolve_peer_id(target, &peers)));
             }
             for (key, value) in [
                 ("status", status.as_ref()),
@@ -6504,6 +6514,9 @@ pub async fn execute_broker_action_with_jobs(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
+                // Same canonicalization contract as list_bot_schedules /
+                // list_tasks: display names, aliases, and alias_history
+                // resolve to the canonical peer id before the query (issue #207).
                 query.push(("bot_id".to_owned(), resolve_peer_id(target, &peers)));
             }
             for (key, value) in [
