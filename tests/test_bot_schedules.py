@@ -1862,22 +1862,32 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
             (sched_online["id"], sched_offline["id"]),
         )
 
+        # The parent guard now AUTO-CLOSES stale pending slots instead of skipping
+        # them pending forever, and still fires before the offline/busy checks.
         sweep = self._sweep(sweep_at)
         self.assertEqual(sweep["woken"], [])
         by_id = {entry["schedule_id"]: entry["reason"] for entry in sweep["skipped"]}
-        self.assertEqual(by_id[sched_online["id"]], "parent_done")
-        self.assertEqual(by_id[sched_offline["id"]], "parent_done")
-        self.assertEqual(by_id[sched_busy["id"]], "parent_done")
+        self.assertEqual(by_id[sched_online["id"]], "parent_done_auto_closed")
+        self.assertEqual(by_id[sched_offline["id"]], "parent_done_auto_closed")
+        self.assertEqual(by_id[sched_busy["id"]], "parent_done_auto_closed")
         for sched in (sched_online, sched_offline, sched_busy):
             row = self._schedule_row(sched["id"])
-            self.assertEqual(row["last_wakeup_skip_reason"], "parent_done")
-            self.assertEqual(row["last_wakeup_skip_at"], sweep_at)
+            self.assertEqual(row["status"], "done")
+            self.assertEqual(row["last_wakeup_skip_reason"], "parent_done_auto_closed")
+            self.assertGreaterEqual(row["version"], 2)
 
+        # A re-opened stale row still wakes under force (guard bypass), and an
+        # idempotent re-PATCH of the already-done task closes it again.
+        self.sqlite_exec("UPDATE bot_schedules SET status = 'pending' WHERE id = ?", (sched_online["id"],))
         forced = self._sweep(sweep_at, force=True, bot_id=online_bot)
         self.assertEqual([w["schedule_id"] for w in forced["woken"]], [sched_online["id"]])
         row = self._schedule_row(sched_online["id"])
         self.assertEqual(row["wakeup_count"], 1)
         self.assertIsNone(row["last_wakeup_skip_reason"])
+
+        status, repatched = self.request("PATCH", f"/api/tasks/{done_task}", {"status": "done"})
+        self.assertEqual(status, 200, repatched)
+        self.assertEqual(self._schedule_row(sched_online["id"])["status"], "done")
 
     def test_skip_persistence_force_vs_normal_and_send_failed_after_success(self) -> None:
         base_dt = datetime(2027, 4, 4, 6, 0, 0, tzinfo=timezone.utc)
