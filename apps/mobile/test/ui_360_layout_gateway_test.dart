@@ -745,7 +745,21 @@ Future<void> _runBoardGateway(
     await tester.pumpAndSettle();
     _expectClean(tester, trap, 'board multi-facet sheet');
     await _closeSheetByKey(tester, 'board-multifacet-sheet');
-    expect(find.byKey(ValueKey<String>('task-age-chip-$taskId')), findsWidgets);
+    final ageChipFinder = find.byKey(ValueKey<String>('task-age-chip-$taskId'));
+    if (ageChipFinder.evaluate().isEmpty) {
+      final verticalScrollable = find.byWidgetPredicate(
+        (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+      );
+      if (verticalScrollable.evaluate().isNotEmpty) {
+        await tester.scrollUntilVisible(
+          ageChipFinder,
+          160,
+          scrollable: verticalScrollable.first,
+        );
+        await tester.pumpAndSettle();
+      }
+    }
+    expect(ageChipFinder, findsWidgets);
     _expectClean(tester, trap, 'board timeline age chip state');
 
     // Cycle back to board view via Filter & Display sheet.

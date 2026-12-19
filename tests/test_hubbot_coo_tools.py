@@ -321,6 +321,11 @@ class HubBotCooToolsTestCase(HubBotOpsTestCase):
                 # precision, no seconds.
                 parsed = datetime.strptime(text, "%Y-%m-%d %H:%M KST")
                 return parsed.replace(tzinfo=timezone(timedelta(hours=9))), True
+            if text.endswith("UTC"):
+                # On UTC runners (e.g. GitHub Actions ubuntu-latest) without a
+                # user_timezone override, the Rust engine renders "YYYY-MM-DD HH:MM UTC".
+                parsed = datetime.strptime(text, "%Y-%m-%d %H:%M UTC")
+                return parsed.replace(tzinfo=timezone.utc), True
             return datetime.fromisoformat(text.replace("Z", "+00:00")), False
 
         actual_at, actual_minute_precision = parse(actual)

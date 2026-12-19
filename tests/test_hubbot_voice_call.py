@@ -89,18 +89,12 @@ class HubBotRustSidecarMixin:
         self.rust_port = hub_broker._free_port()
         self.rust_base = f"http://127.0.0.1:{self.rust_port}"
         self.rust_process: subprocess.Popen | None = None
-        # The broker resolves HUBBOT_RUST_URL from its process env at spawn
-        # time, so the sidecar URL must ride env_overrides into super().setUp().
-        self.env_overrides = {
-            **self.env_overrides,
-            "HUBBOT_RUST_URL": self.rust_base,
-            "HUBBOT_RUST_TIMEOUT_MS": "15000",
-        }
+        # If the parent HubBotBrokerTestCase already manages the Rust sidecar,
+        # avoid spawning a duplicate process on the same port.
         super().setUp()
-        # tearDown() is skipped when setUp() fails mid-way while doCleanups()
-        # always runs, so the broker is reaped through addCleanup as well.
         self.addCleanup(self._stop_broker)
-        self._start_rust_sidecar()
+        if self.rust_process is None or self.rust_process.poll() is not None:
+            self._start_rust_sidecar()
 
     def tearDown(self) -> None:
         self._stop_rust_sidecar()
