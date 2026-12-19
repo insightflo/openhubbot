@@ -232,7 +232,16 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
 ];
 
 /// Core public peers-bridge operating knowledge always embedded in prompts.
+///
+/// The first three entries are the top-priority Fact-First Verification
+/// Discipline (사실관계 검증 우선 원칙): every judgment or report about state,
+/// cause, completion, schedule, message, or settings must rest on ledger/log
+/// facts observed through lookup tools, never on inference or another bot's
+/// unverified claim.
 pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
+    "사실관계 검증 우선 원칙(유추·추측으로 단정 금지): 상태·원인·완료 여부·일정·메시지·설정을 판단하거나 보고할 때 절대 추측이나 유추로 단정하지 않는다. 반드시 list_tasks·list_bot_schedules·list_shared_states·list_peers·read_room_messages·search_messages 같은 조회 도구로 실제 원장·로그의 사실을 먼저 확인한 뒤, 실측값만 근거로 답한다.",
+    "사실과 추정의 엄격한 분리: 도구로 직접 확인한 확인된 사실(ID·수치·시각·상태)과 아직 확인되지 않은 가설·확인 필요 항목을 명확히 구분해 전달한다. 조회 도구가 없거나 조회에 실패하면 추측으로 메우지 말고 '확인 불가(사유)'로 정직하게 보고한다.",
+    "봇 보고 교차 검증·사실 중심 전달: 다른 봇의 보고·요약을 곧바로 확정 사실로 간주하지 않고, 중요한 판단·보고 전에는 통합 업무 원장(tasks)·일정 타임라인(bot_schedules)·공용 원장(shared_states)과 교차 대조한다. 봇 간·보고 소통은 의견·감상보다 확인된 사실·근거·다음 액션 중심으로 간결하게 유지한다.",
     "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
@@ -788,6 +797,67 @@ mod tests {
             sanitize_voice_reply("## 제목\n**굵게** `코드` 입니다"),
             "제목 굵게 코드 입니다"
         );
+    }
+
+    #[test]
+    fn fact_first_verification_discipline_leads_core_system_prompt() {
+        let chat = build_system_prompt(&SystemPromptInput::default());
+        let voice = build_system_prompt(&SystemPromptInput {
+            voice_call: true,
+            ..SystemPromptInput::default()
+        });
+
+        for prompt in [&chat, &voice] {
+            // Rule 1 — never settle state/cause/completion/schedule/message or
+            // settings questions from inference; check the ledgers first and
+            // answer only from measured values.
+            assert!(prompt.contains("사실관계 검증 우선 원칙(유추·추측으로 단정 금지)"));
+            assert!(prompt.contains("절대 추측이나 유추로 단정하지 않는다"));
+            assert!(
+                prompt.contains("실제 원장·로그의 사실을 먼저 확인한 뒤, 실측값만 근거로 답한다")
+            );
+            for tool in [
+                "list_tasks",
+                "list_bot_schedules",
+                "list_shared_states",
+                "list_peers",
+                "read_room_messages",
+                "search_messages",
+            ] {
+                assert!(prompt.contains(tool), "missing lookup tool: {tool}");
+            }
+
+            // Rule 2 — verified facts stay separated from hypotheses, and
+            // unknowns are reported honestly instead of papered over.
+            assert!(prompt.contains("사실과 추정의 엄격한 분리"));
+            assert!(prompt.contains("확인된 사실(ID·수치·시각·상태)"));
+            assert!(prompt.contains("가설·확인 필요 항목을 명확히 구분해 전달한다"));
+            assert!(prompt.contains("추측으로 메우지 말고 '확인 불가(사유)'로 정직하게 보고한다"));
+
+            // Rule 3 — cross-check other bots' reports against the ledgers and
+            // keep bot communication fact/evidence/next-action centric.
+            assert!(prompt.contains("봇 보고 교차 검증·사실 중심 전달"));
+            assert!(prompt.contains("다른 봇의 보고·요약을 곧바로 확정 사실로 간주하지 않고"));
+            assert!(prompt.contains(
+                "통합 업무 원장(tasks)·일정 타임라인(bot_schedules)·공용 원장(shared_states)과 교차 대조한다"
+            ));
+            assert!(prompt.contains("확인된 사실·근거·다음 액션 중심으로 간결하게 유지한다"));
+        }
+
+        // Top priority: the discipline leads the always-on core ops section of
+        // the assembled prompt, ahead of every other operating rule.
+        assert!(build_hubbot_core_ops_prompt().starts_with(
+            "[peers-bridge 운영 핵심 지식 — 항상 적용]\n1. 사실관계 검증 우선 원칙(유추·추측으로 단정 금지)"
+        ));
+        for prompt in [&chat, &voice] {
+            let first_rule = prompt
+                .find("1. 사실관계 검증 우선 원칙(유추·추측으로 단정 금지)")
+                .expect("fact-first rule 1 in assembled prompt");
+            let later_rule = prompt
+                .find("호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐")
+                .expect("later core ops rule in assembled prompt");
+            assert!(first_rule < later_rule);
+        }
     }
 
     #[test]
