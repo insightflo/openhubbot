@@ -309,6 +309,9 @@ void main() {
       await tester.tap(step2);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('get-started-checklist-section')), findsOneWidget);
+      // The 1-line quick bot draft builder card was removed from Get Started.
+      expect(find.byKey(const ValueKey('get-started-draft-section')), findsNothing);
+      expect(find.text('1-Line Quick Bot Draft Builder'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('get-started-close-btn')));
       await tester.pumpAndSettle();
 
