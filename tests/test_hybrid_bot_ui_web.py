@@ -2072,10 +2072,11 @@ const pinCfg = { id: 'direct:bot-a', type: 'direct' };
         )
         self.assertIn(rule, self.css)
         self.assertNotIn(reveal, self.css)
-        self.assertTrue(
-            self.css.rstrip().endswith(rule),
-            "kt-pin-done rule must stay terminal once the reaction reveal is removed",
-        )
+        # The reaction-reveal block was permanently removed, so the kt-pin-done rule no
+        # longer needs to sit at the file tail: later features (e.g. stalled-time pills in
+        # 1b99760) may append rules after it. The contract is that the reveal never comes
+        # back anywhere in the sheet while the pin-done rule itself stays verbatim.
+        self.assertIn(".kt-react-row{display:none!important}", self.css)
         self.assertIn(rule, self.html)
 
     def test_pin_click_locks_in_flight_then_done_state_and_reclick_opens_task(self) -> None:
