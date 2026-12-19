@@ -4253,6 +4253,22 @@ db.run(`
 if (!hasColumn("chat_rooms", "bot_relay")) {
   db.run("ALTER TABLE chat_rooms ADD COLUMN bot_relay INTEGER NOT NULL DEFAULT 0");
 }
+// Completion-ownership columns (CEO policy): a user-created room may only be
+// completed through explicit human confirmation, while the assigned bot may
+// finish rooms the broker auto-provisioned. Idempotent ALTERs keep existing
+// databases compatible (rows default to user-created & active).
+if (!hasColumn("chat_rooms", "created_by")) {
+  db.run("ALTER TABLE chat_rooms ADD COLUMN created_by TEXT");
+}
+if (!hasColumn("chat_rooms", "auto_created")) {
+  db.run("ALTER TABLE chat_rooms ADD COLUMN auto_created INTEGER NOT NULL DEFAULT 0");
+}
+if (!hasColumn("chat_rooms", "status")) {
+  db.run("ALTER TABLE chat_rooms ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+}
+if (!hasColumn("chat_rooms", "completed_at")) {
+  db.run("ALTER TABLE chat_rooms ADD COLUMN completed_at TEXT");
+}
 mkdirSync(ATTACHMENT_DIR, { recursive: true });
 const migrateAliases = db.transaction(() => {
   db.run(`
@@ -4301,6 +4317,15 @@ interface ChatRoomRow {
   created_at: string;
   updated_at: string;
   task_status?: string | null;
+  // Completion-ownership columns; optional for result sets that omit them.
+  created_by?: string | null;
+  auto_created?: number | null;
+  status?: string | null;
+  completed_at?: string | null;
+  // task:<id> SSOT join fields: tasks.auto_created / tasks.completed_at win
+  // over the room row on mismatch.
+  task_auto_created?: number | null;
+  task_completed_at?: string | null;
 }
 
 interface GoalSummary {
@@ -4319,6 +4344,12 @@ interface ChatRoomPublic {
   created_at: string;
   updated_at: string;
   task_status?: string;
+  // Completion ownership (CEO policy): who created the room, whether the
+  // broker auto-provisioned it, and its active/completed lifecycle.
+  created_by?: string | null;
+  auto_created?: boolean;
+  status?: string;
+  completed_at?: string | null;
   child_task_ids?: number[];
   goal_summary?: GoalSummary;
   // Direct-room discovery only (issue #208): false when the room's peer never
@@ -4362,9 +4393,20 @@ function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
     bot_relay: Boolean(row.bot_relay),
     created_at: row.created_at,
     updated_at: row.updated_at,
+    created_by: row.created_by ?? null,
+    auto_created: row.auto_created === 1,
+    status: row.status === "completed" ? "completed" : "active",
+    completed_at: row.completed_at ?? null,
   };
   if (room.id.startsWith("task:") && typeof row.task_status === "string" && row.task_status.trim()) {
     room.task_status = row.task_status;
+    // SSOT: for task:<id> rooms the tasks row owns status / auto_created /
+    // completed_at, so a legacy room-row desync never surfaces stale state.
+    room.status = row.task_status.trim().toLowerCase() === "done" ? "completed" : "active";
+    if (row.task_auto_created !== undefined && row.task_auto_created !== null) {
+      room.auto_created = row.task_auto_created === 1;
+    }
+    room.completed_at = room.status === "completed" ? (row.task_completed_at ?? row.completed_at ?? null) : null;
   }
   return room;
 }
@@ -4393,7 +4435,8 @@ function summarizeGoalChildren(rows: GoalChildTaskRow[]): GoalSummary {
 function listChatRooms(): ChatRoomPublic[] {
   const rows = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
-            t.status AS task_status
+            r.created_by, r.auto_created, r.status, r.completed_at,
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
        FROM chat_rooms r
        LEFT JOIN tasks t ON r.id = 'task:' || t.id
       WHERE r.deleted = 0
@@ -5126,33 +5169,126 @@ function normalizeChatRoomMembers(raw: unknown): string[] {
   return out;
 }
 
+/** Room lifecycle status (CEO completion policy). */
+type ChatRoomStatus = "active" | "completed";
+
+function parseChatRoomStatusPatch(value: unknown): ChatRoomStatus {
+  if (typeof value !== "string") throw new RequestValidationError("status must be 'active' or 'completed'");
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "completed" || normalized === "done") return "completed";
+  if (normalized === "active" || normalized === "open" || normalized === "reopened") return "active";
+  throw new RequestValidationError("status must be 'active' or 'completed'");
+}
+
+// CEO completion-ownership guard: a bot peer may not complete user-created
+// rooms/tasks without explicit human confirmation, and only the assigned bot
+// (or hubbot / a human) may finish auto-created work. Maps to HTTP 403 with a
+// machine-readable `error` code.
+class CompletionOwnershipError extends Error {
+  constructor(
+    public code: "ceo_confirmation_required" | "not_assigned_bot",
+    message: string,
+    public extra: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+/** Extract the caller identity hint from `X-Peers-Id` / `X-Peer-Id`. */
+function peerActorIdFromRequest(req: Request): string | null {
+  const raw = (req.headers.get("X-Peers-Id") ?? req.headers.get("X-Peer-Id") ?? "").trim();
+  return raw || null;
+}
+
+/**
+ * CEO completion policy — resolve the bot actors behind a completion request.
+ *
+ * Only EXPLICIT actor identity counts: body `actor` / `updated_by`, or the
+ * request's `X-Peers-Id` / `X-Peer-Id` header. The legacy `by` / `from_id`
+ * logging fields are deliberately ignored so pre-existing dashboard and test
+ * callers (which omit the new fields) keep human/CEO authority and no existing
+ * behavior changes.
+ *
+ * A bot is: the reserved `hubbot` coordinator, or a registered peer whose role
+ * is anything other than `human`. `dashboard`, humans and unknown IDs resolve
+ * to nothing here and are treated as human/CEO.
+ */
+function botActorIdsForCompletionGuard(body: Record<string, unknown>, headerActorId?: string | null): string[] {
+  const candidates: string[] = [];
+  for (const key of ["actor", "updated_by"]) {
+    const raw = body[key];
+    if (typeof raw === "string" && raw.trim()) candidates.push(raw.trim());
+  }
+  const headerRaw = typeof headerActorId === "string" ? headerActorId.trim() : "";
+  if (headerRaw) candidates.push(headerRaw);
+  const resolved: string[] = [];
+  for (const candidate of candidates) {
+    if (candidate === "hubbot") {
+      resolved.push("hubbot");
+      continue;
+    }
+    if (candidate === "dashboard") continue;
+    const peer = resolvePeer(candidate);
+    if (peer && (peer.role ?? "").toLowerCase() !== "human") resolved.push(peer.id);
+  }
+  return resolved;
+}
+
+function completionGuardActorRole(body: Record<string, unknown>): string | null {
+  const raw = body.actor_role;
+  return typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : null;
+}
+
+/**
+ * `true` ONLY for an explicit bot actor (bot peer id, `hubbot`, or
+ * `actor_role === "bot""). Missing/empty actor, `dashboard`, human peers and
+ * unknown IDs stay human/CEO — 100% backward compatible with existing callers.
+ */
+function isBotActor(actorIds: string[], actorRole: string | null): boolean {
+  if (actorRole === "bot") return true;
+  return actorIds.length > 0;
+}
+
+function normalizeChatRoomCreator(body: Record<string, unknown>): string {
+  for (const key of ["created_by", "actor", "by", "from_id", "updated_by"]) {
+    const raw = body[key];
+    if (typeof raw === "string" && raw.trim()) return raw.trim().slice(0, 64);
+  }
+  return "dashboard";
+}
+
 function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
   const id = normalizeChatRoomId(body.id, true);
   const name = normalizeChatRoomName(body.name);
   const members = normalizeChatRoomMembers(body.members);
   const botRelay = body.bot_relay === true || body.bot_relay === 1 ? 1 : 0;
   const now = new Date().toISOString();
+  // Manual creation is always user-owned (auto_created = 0): the dashboard, a
+  // human, or an explicit API caller — never the broker's auto-provisioning.
+  const createdBy = normalizeChatRoomCreator(body);
   const existing = db.query("SELECT id, created_at FROM chat_rooms WHERE id = ?").get(id) as { id: string; created_at: string } | null;
   if (existing) {
+    // Upsert refreshes name/members only: origin (created_by / auto_created)
+    // and lifecycle (status / completed_at) are historical facts, never reset.
     db.run(
       "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, deleted = 0, updated_at = ? WHERE id = ?",
       [name, JSON.stringify(members), botRelay, now, id],
     );
   } else {
     db.run(
-      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
-      [id, name, JSON.stringify(members), botRelay, now, now],
+      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, 'active', NULL)",
+      [id, name, JSON.stringify(members), botRelay, now, now, createdBy],
     );
   }
   broadcastSnapshot();
-  const row = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
+  const row = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
   return toChatRoomPublic(row);
 }
 
-function patchChatRoom(rawId: string, body: Record<string, unknown>): ChatRoomPublic {
+function patchChatRoom(rawId: string, body: Record<string, unknown>, opts?: { actorId?: string | null }): ChatRoomPublic {
   const id = normalizeChatRoomId(rawId, false);
   const existing = db.query(
-    "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ? AND deleted = 0",
+    "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at FROM chat_rooms WHERE id = ? AND deleted = 0",
   ).get(id) as ChatRoomRow | null;
   if (!existing) throw new PeerNotFoundError(`Chat room ${id} not found`);
   const nextName = "name" in body ? normalizeChatRoomName(body.name) : existing.name;
@@ -5163,12 +5299,39 @@ function patchChatRoom(rawId: string, body: Record<string, unknown>): ChatRoomPu
     ? (body.bot_relay === true || body.bot_relay === 1 ? 1 : 0)
     : (existing.bot_relay ? 1 : 0);
   const now = new Date().toISOString();
+  let nextStatus: ChatRoomStatus = existing.status === "completed" ? "completed" : "active";
+  let nextCompletedAt = existing.completed_at ?? null;
+  if (hasOwnKey(body, "status")) {
+    const statusPatch = parseChatRoomStatusPatch(body.status);
+    if (statusPatch === "completed") {
+      // CEO completion policy: a bot may only finish rooms that were
+      // auto-provisioned. User-created rooms need explicit human
+      // confirmation (missing/`dashboard`/human actor = human/CEO, so every
+      // pre-existing dashboard & test caller keeps working).
+      // task:<id> rooms: the tasks row is the SSOT for origin, so the guard
+      // reads task.auto_created even when the room row itself disagrees.
+      const taskId = parseTaskRoomId(id);
+      const taskRow = taskId !== null ? getTaskById(taskId) : null;
+      const effectiveAutoCreated = taskRow
+        ? taskRow.auto_created
+        : (existing.auto_created === 1 ? 1 : 0);
+      const actorIds = botActorIdsForCompletionGuard(body, opts?.actorId);
+      if (effectiveAutoCreated === 0 && isBotActor(actorIds, completionGuardActorRole(body))) {
+        throw new CompletionOwnershipError(
+          "ceo_confirmation_required",
+          "사용자가 직접 생성한 주제방은 사용자 확인으로만 완료할 수 있습니다.",
+        );
+      }
+    }
+    nextStatus = statusPatch;
+    nextCompletedAt = statusPatch === "completed" ? now : null;
+  }
   db.run(
-    "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, updated_at = ? WHERE id = ?",
-    [nextName, JSON.stringify(nextMembers), nextBotRelay, now, id],
+    "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+    [nextName, JSON.stringify(nextMembers), nextBotRelay, nextStatus, nextCompletedAt, now, id],
   );
   broadcastSnapshot();
-  const updated = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
+  const updated = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
   return toChatRoomPublic(updated);
 }
 
@@ -5220,8 +5383,11 @@ function ensureGroupRoomOnMessage(roomId: string, participantIds: string[], sent
   }
   // Never create a memberless group room: nobody could ever read it.
   if (!members.length) return;
+  // Auto-provisioned room: origin is bot-side (auto_created = 1) so the
+  // assigned bots may complete it without extra human confirmation. INSERT OR
+  // IGNORE never overwrites the origin of an already user-created room.
   db.run(
-    "INSERT OR IGNORE INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)",
+    "INSERT OR IGNORE INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status) VALUES (?, ?, ?, 0, 0, ?, ?, 'hubbot', 1, 'active')",
     [roomId, roomId.slice("grp:".length).slice(0, 64), JSON.stringify(members), sentAt, sentAt],
   );
   broadcastSnapshot();
@@ -5255,8 +5421,10 @@ function recoverLegacyGroupRooms() {
     if (!members.length) continue;
     const createdAt = grp.first_at || new Date().toISOString();
     const updatedAt = grp.last_at || createdAt;
+    // Rooms recovered from bot message traffic are auto-provisioned (origin
+    // `hubbot`, auto_created = 1), mirroring ensureGroupRoomOnMessage.
     db.run(
-      "INSERT INTO chat_rooms (id, name, members_json, deleted, created_at, updated_at) VALUES (?, '', ?, 0, ?, ?)",
+      "INSERT INTO chat_rooms (id, name, members_json, deleted, created_at, updated_at, created_by, auto_created, status) VALUES (?, '', ?, 0, ?, ?, 'hubbot', 1, 'active')",
       [grp.room_id, JSON.stringify(members), createdAt, updatedAt],
     );
   }
@@ -8064,21 +8232,31 @@ function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
   const linkedRoomId = typeof task.room_id === "string" ? task.room_id.trim() : "";
   if (linkedRoomId && linkedRoomId !== roomId && (linkedRoomId.startsWith("grp:") || linkedRoomId.startsWith("task:"))) {
     const linkedRow = db.query(
-      "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ? AND deleted = 0",
+      `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+              r.created_by, r.auto_created, r.status, r.completed_at,
+              t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+         FROM chat_rooms r
+         LEFT JOIN tasks t ON r.id = 'task:' || t.id
+        WHERE r.id = ? AND r.deleted = 0`,
     ).get(linkedRoomId) as ChatRoomRow | null;
     if (linkedRow) return toChatRoomPublic(linkedRow);
   }
   const name = formatTaskTopicRoomName(task.id, task.title);
   const now = new Date().toISOString();
-  const existing = db.query("SELECT id FROM chat_rooms WHERE id = ?").get(roomId) as { id: string } | null;
+  const existing = db.query("SELECT id, auto_created FROM chat_rooms WHERE id = ?").get(roomId) as { id: string; auto_created: number | null } | null;
   if (existing) {
+    // Identity fields refresh only: origin (created_by / auto_created) and
+    // lifecycle (status / completed_at) are historical facts — a room the user
+    // created (auto_created = 0) or completed keeps its history intact.
     db.run(
       "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = 0, deleted = 0, updated_at = ? WHERE id = ?",
       [name, JSON.stringify(workerAssignees), now, roomId],
     );
   } else {
+    // Broker-provisioned topic room: auto_created = 1 so the assigned bot may
+    // complete it (the linked tasks row stays SSOT for what read APIs show).
     db.run(
-      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)",
+      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status) VALUES (?, ?, ?, 0, 0, ?, ?, 'hubbot', 1, 'active')",
       [roomId, name, JSON.stringify(workerAssignees), now, now],
     );
   }
@@ -8086,7 +8264,12 @@ function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
     db.run("UPDATE tasks SET room_id = ?, updated_at = ?, version = version + 1 WHERE id = ?", [roomId, now, task.id]);
   }
   const row = db.query(
-    "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ?",
+    `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+            r.created_by, r.auto_created, r.status, r.completed_at,
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+       FROM chat_rooms r
+       LEFT JOIN tasks t ON r.id = 'task:' || t.id
+      WHERE r.id = ?`,
   ).get(roomId) as ChatRoomRow;
   return toChatRoomPublic(row);
 }
@@ -8243,7 +8426,7 @@ ${rawDesc}` : (rawDesc || title);
   };
 }
 
-function handlePatchTask(rawId: string | number, body: Record<string, unknown>): TaskPublic {
+function handlePatchTask(rawId: string | number, body: Record<string, unknown>, opts?: { actorId?: string | null }): TaskPublic {
   normalizeMutationId(body);
   const id = typeof rawId === "number" ? rawId : Number(rawId);
   if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("Invalid task id");
@@ -8266,6 +8449,35 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
   const dueAt = dueAtPatch === undefined ? (existing.due_at ?? null) : dueAtPatch;
   const now = new Date().toISOString();
   const completedAt = status === "done" ? (existing.completed_at ?? now) : null;
+  // CEO completion-ownership guard: only an explicit bot actor (body
+  // actor/updated_by/actor_role or the X-Peer-Id header) can be gated — the
+  // legacy `by`/`from_id` logging fields stay ignored so every pre-existing
+  // dashboard & test caller keeps human/CEO authority.
+  if (status === "done" && body.ceo_confirmed !== true) {
+    const actorIds = botActorIdsForCompletionGuard(body, opts?.actorId);
+    const actorRole = completionGuardActorRole(body);
+    if (isBotActor(actorIds, actorRole)) {
+      if (existing.auto_created === 0) {
+        // User-created work: the human (CEO) confirms completion, a bot can
+        // only move it to review and ask for confirmation.
+        throw new CompletionOwnershipError(
+          "ceo_confirmation_required",
+          "사용자가 직접 생성한 업무는 사용자 확인으로만 완료할 수 있습니다.",
+          { suggested_status: "review" },
+        );
+      }
+      // Auto-created work: the assigned bot (or hubbot) may finish it; an
+      // unrelated bot cannot. Human/CEO callers never reach this branch.
+      const assigned = new Set(parseRoomMembersJson(existing.assignees_json));
+      const allowed = actorIds.some((botId) => botId === "hubbot" || assigned.has(botId));
+      if (!allowed) {
+        throw new CompletionOwnershipError(
+          "not_assigned_bot",
+          "자동 생성된 업무는 담당 봇만 완료할 수 있습니다.",
+        );
+      }
+    }
+  }
   const actor = typeof body.by === "string" && body.by.trim()
     ? body.by.trim()
     : (typeof body.from_id === "string" && body.from_id.trim() ? body.from_id.trim() : "dashboard");
@@ -8322,6 +8534,21 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
       db.run(
         "UPDATE bot_schedules SET status = 'done', updated_at = ? WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
         [now, id],
+      );
+    }
+    // Linked task:<id> topic-room sync (same transaction): tasks.status /
+    // tasks.completed_at are the SSOT — the room row mirrors them so readers
+    // of chat_rooms never observe a stale completion state. Reopening a done
+    // task clears the room back to active.
+    if (status === "done") {
+      db.run(
+        "UPDATE chat_rooms SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+        [completedAt, now, `task:${id}`],
+      );
+    } else if (existing.status === "done") {
+      db.run(
+        "UPDATE chat_rooms SET status = 'active', completed_at = NULL, updated_at = ? WHERE id = ? AND deleted = 0",
+        [now, `task:${id}`],
       );
     }
     if (existing.status !== "done" && status === "done") {
@@ -20709,7 +20936,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(patchPeer(decodeURIComponent(peerRoute[1]), body));
       }
       if (method === "PATCH" && roomRoute) {
-        return Response.json(patchChatRoom(decodeURIComponent(roomRoute[1]), body));
+        return Response.json(patchChatRoom(decodeURIComponent(roomRoute[1]), body, { actorId: peerActorIdFromRequest(req) }));
       }
       const scheduleSeriesMutationRoute = /^\/api\/schedule-series\/(\d+)$/.exec(path);
       const scheduleSeriesExceptionsRoute = /^\/api\/schedule-series\/(\d+)\/exceptions$/.exec(path);
@@ -20730,7 +20957,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(result, { status: 201 });
       }
       if (method === "PATCH" && taskRoute) {
-        return Response.json(handlePatchTask(Number(taskRoute[1]), body));
+        return Response.json(handlePatchTask(Number(taskRoute[1]), body, { actorId: peerActorIdFromRequest(req) }));
       }
       if (method === "PATCH" && scheduleRoute) {
         const result = handlePatchBotSchedule(Number(scheduleRoute[1]), body);
@@ -21302,7 +21529,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!Number.isInteger(body.id) || Number(body.id) <= 0) {
             throw new RequestValidationError("id must be a positive integer");
           }
-          return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body) });
+          return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body, { actorId: peerActorIdFromRequest(req) }) });
         case "/record-shared-state": {
           const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
           return Response.json({ ok: true, ...recordSharedState({ ...body, bot_id: rawBot }) }, { status: 201 });
@@ -21330,7 +21557,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/update-room": {
           const rawRoomId = typeof body.id === "string" ? body.id.trim() : "";
           if (!rawRoomId) throw new RequestValidationError("id is required");
-          return Response.json(patchChatRoom(rawRoomId, body));
+          return Response.json(patchChatRoom(rawRoomId, body, { actorId: peerActorIdFromRequest(req) }));
         }
         case "/unregister":
           handleUnregister(body);
@@ -21379,6 +21606,11 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (e instanceof PeerRoomAccessError) {
       return Response.json({ ok: false, error: "sender_not_in_peer_room", message: e.message }, { status: 400 });
+    }
+    if (e instanceof CompletionOwnershipError) {
+      // CEO completion policy: bots cannot finish user-created work (or, for
+      // auto-created work, non-assigned bots cannot finish it at all).
+      return Response.json({ ok: false, error: e.code, message: e.message, ...e.extra }, { status: 403 });
     }
     if (e instanceof PeerNotFoundError) {
       return Response.json(
