@@ -4321,6 +4321,10 @@ interface ChatRoomPublic {
   task_status?: string;
   child_task_ids?: number[];
   goal_summary?: GoalSummary;
+  // Direct-room discovery only (issue #208): false when the room's peer never
+  // registered (external system notice thread). `unregistered` is the negation.
+  peer_registered?: boolean;
+  unregistered?: boolean;
 }
 
 type GoalChildTaskRow = {
@@ -4802,6 +4806,11 @@ function listDirectRooms(q?: string, limit = 100): ChatRoomPublic[] {
       && !roomId.toLowerCase().includes(needle)
       && !peerId.toLowerCase().includes(needle)
       && !name.toLowerCase().includes(needle)) continue;
+    // Issue #208: ghost `direct:<id>` rooms whose peer never registered (external
+    // system notice threads, e.g. a proactive `teamd-hub` sender) stay listed for
+    // history but are explicitly flagged so clients never present them as normal
+    // registered 1:1 DM rooms.
+    const peerRegistered = peerId === HUBBOT_ID || peerId === "dashboard" || getPeer(peerId) != null;
     rooms.push({
       id: roomId,
       name,
@@ -4809,6 +4818,8 @@ function listDirectRooms(q?: string, limit = 100): ChatRoomPublic[] {
       bot_relay: false,
       created_at: row.created_at ?? row.updated_at ?? fallback,
       updated_at: row.updated_at ?? row.created_at ?? fallback,
+      peer_registered: peerRegistered,
+      unregistered: !peerRegistered,
     });
     if (rooms.length >= boundedLimit) break;
   }
@@ -6920,6 +6931,18 @@ function ceoInboxPeerAlias(peerId: string): string {
   return (row?.alias ?? "").trim() || (row?.summary ?? "").trim() || peerId;
 }
 
+// Issue #208: external proactive senders (e.g. `teamd-hub`) never register a
+// peers row, yet their unanswered notices still surface in the respond lane.
+// Flag sender registration so clients can render those lanes as read-only
+// notice threads instead of replyable DM rooms. The virtual `hubbot` and
+// `dashboard` identities always count as registered.
+function ceoInboxPeerRegistered(peerId: string): boolean {
+  const id = (peerId ?? "").trim();
+  if (!id) return false;
+  if (id === HUBBOT_ID || id === "dashboard") return true;
+  return getPeer(id) != null;
+}
+
 function ceoInboxAgeMs(createdAt: string): number {
   const createdMs = Date.parse(createdAt);
   return Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : 0;
@@ -7047,6 +7070,9 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
     oldest_message_id: number;
     oldest_sent_at: string;
     preview: string;
+    // Issue #208: false when the sender never registered a peer row (external
+    // system notice thread); clients must not offer a direct reply there.
+    peer_registered: boolean;
   }> = [];
   if (humanIds.length) {
     const humanPlaceholders = humanIds.map(() => "?").join(", ");
@@ -7069,6 +7095,7 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
       oldest_message_id: number;
       oldest_sent_at: string;
       preview: string;
+      peer_registered: boolean;
     }>();
     for (const row of messageRows) {
       if (pendingMessageIds.has(row.id)) continue;
@@ -7085,6 +7112,7 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
           oldest_message_id: row.id,
           oldest_sent_at: row.sent_at,
           preview: row.text.slice(0, 240),
+          peer_registered: ceoInboxPeerRegistered(row.from_id),
         };
         groups.set(key, group);
       }
@@ -12766,7 +12794,15 @@ class AliasConflictError extends Error {
 }
 
 class AliasValidationError extends Error {}
-class PeerNotFoundError extends Error {}
+// `reason` rides along on the shared HTTP 404 mapping (see the fetch error
+// handler) so API callers can tell an ambiguous identity apart from an
+// unregistered proactive sender (issue #208) without parsing the human-readable
+// message text.
+class PeerNotFoundError extends Error {
+  constructor(message: string, public reason: string | null = null) {
+    super(message);
+  }
+}
 class AttachmentNotFoundError extends Error {
   constructor(public id: string) {
     super(`Attachment ${id} not found`);
@@ -13349,6 +13385,56 @@ function resolvePeerIdForQueryFilter(raw: string): string {
 function uniqueQueryFilterId(ids: string[]): string | null {
   const distinct = new Set(ids.map((id) => id.trim().toLowerCase()).filter(Boolean));
   return distinct.size === 1 ? [...distinct][0]! : null;
+}
+
+// Issue #208: map a proactive sender identity onto a registered canonical peer
+// row. `/api/proactive` accepts an optional `reply_to_peer_id` / `peer_id`
+// hint alongside `from_id`; either value may be an exact id, alias, host or
+// agent name, display name, or a former alias after a rename. Resolution order
+// follows the shared identity helpers: `resolveRecipient` first, then
+// `resolvePeerIdForQueryFilter` (whose raw fallback is accepted only when it
+// maps to an actual `peers` row). Identities that stay unresolved return null
+// so the notification is still persisted as `from_kind = "system"` instead of
+// being dropped.
+function resolveProactiveSenderIdentity(rawFrom: string, replyHint: string): PeerWithAlias | null {
+  const candidates = replyHint ? [rawFrom, replyHint] : [rawFrom];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    let resolved: PeerWithAlias | null = null;
+    try {
+      resolved = resolveRecipient(candidate) ?? resolvePeer(candidate);
+    } catch {
+      // Ambiguous or hostless identities stay unresolved; never drop the notice.
+    }
+    if (resolved) return resolved;
+    const canonical = resolvePeerIdForQueryFilter(candidate);
+    if (canonical && canonical !== candidate) {
+      const peer = getPeer(canonical);
+      if (peer) return peer;
+    }
+  }
+  return null;
+}
+
+// Issue #208: resolve a `POST /api/messages` recipient to a registered peer.
+// `resolveRecipient` covers exact ids, aliases, host representatives and human
+// aliases; `resolvePeerIdForQueryFilter` additionally covers display names and
+// former aliases (accepted only when the canonical id maps to an actual `peers`
+// row). A target that stays unresolved is an unregistered proactive sender
+// (e.g. `teamd-hub`): fail with the structured `unregistered_sender` 404 so
+// clients can explain why a direct reply can never be delivered.
+function resolveMessageReplyTarget(rawTarget: string): PeerWithAlias {
+  const direct = resolveRecipient(rawTarget);
+  if (direct) return direct;
+  const canonical = resolvePeerIdForQueryFilter(rawTarget);
+  if (canonical && canonical !== rawTarget) {
+    const peer = getPeer(canonical);
+    if (peer) return peer;
+  }
+  throw new PeerNotFoundError(
+    `등록되지 않은 발신자(${rawTarget.trim()})라 직접 답장할 수 없습니다.`,
+    "unregistered_sender",
+  );
 }
 
 // When a caller replies (`reply_to_id`) without specifying an explicit peer
@@ -15770,10 +15856,22 @@ function buildRoomMessagesFilter(rawRoom: string): RoomMessageFilter {
  * `POST /list-room-messages` and HubBot's `read_room_messages` tool, so every
  * surface returns byte-identical paging metadata.
  */
+// Issue #208: when a `direct:<id>` room is queried directly, report whether the
+// room's peer is a registered hub identity so clients can render read-only
+// external notice threads (e.g. `direct:teamd-hub`) instead of replyable DMs.
+// The virtual `hubbot` and `dashboard` identities always count as registered.
+function directRoomIdentityMeta(rawRoom: string): Record<string, unknown> {
+  if (!rawRoom.startsWith("direct:")) return {};
+  const peerId = rawRoom.slice("direct:".length).trim();
+  if (!peerId) return {};
+  const registered = peerId === HUBBOT_ID || peerId === "dashboard" || getPeer(peerId) != null;
+  return { peer_registered: registered, unregistered: !registered };
+}
+
 function queryRoomMessagesResponse(rawRoom: string, limit: number, beforeId: number | null): Response {
   const filter = buildRoomMessagesFilter(rawRoom);
   if (filter.empty) {
-    return Response.json({ messages: [], has_more: false, next_before_id: null });
+    return Response.json({ messages: [], has_more: false, next_before_id: null, ...directRoomIdentityMeta(rawRoom) });
   }
   const beforeClause = beforeId !== null ? " AND m.id < ?" : "";
   const params = [...filter.params, ...(beforeId !== null ? [beforeId] : []), limit + 1];
@@ -15786,7 +15884,7 @@ function queryRoomMessagesResponse(rawRoom: string, limit: number, beforeId: num
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
   const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
-  return Response.json({ messages, has_more: hasMore, next_before_id: nextBeforeId });
+  return Response.json({ messages, has_more: hasMore, next_before_id: nextBeforeId, ...directRoomIdentityMeta(rawRoom) });
 }
 
 function queryRoomMessagesForwardResponse(rawRoom: string, limit: number, sinceId: number): Response {
@@ -15794,7 +15892,7 @@ function queryRoomMessagesForwardResponse(rawRoom: string, limit: number, sinceI
   const latest = db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null;
   const latestId = Number(latest?.latest_id ?? 0) || 0;
   if (filter.empty) {
-    return Response.json({ messages: [], has_more: false, next_since_id: sinceId, latest_id: latestId });
+    return Response.json({ messages: [], has_more: false, next_since_id: sinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
   }
   const params = [...filter.params, sinceId, limit + 1];
   const rows = db.query(
@@ -15806,7 +15904,7 @@ function queryRoomMessagesForwardResponse(rawRoom: string, limit: number, sinceI
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
   const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
-  return Response.json({ messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId });
+  return Response.json({ messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
 }
 
 /** Newest-N messages scanned by the HubBot message search (bounded for SQLite). */
@@ -20844,8 +20942,10 @@ async function route(req: Request, url: URL): Promise<Response> {
                 };
                 continue;
               }
-              const target = resolveRecipient(rawTarget);
-              if (!target) throw new PeerNotFoundError(`Peer ${rawTarget} not found`);
+              // Issue #208: unknown targets (unregistered proactive senders)
+              // fail with the structured `unregistered_sender` 404 below; extra
+              // identity forms (display names, former aliases) still resolve.
+              const target = resolveMessageReplyTarget(rawTarget);
               if (target.id === fromId || seen.has(target.id)) continue;
               if (isPeerMuted(target.id)) {
                 skippedMuted += 1;
@@ -21015,8 +21115,11 @@ async function route(req: Request, url: URL): Promise<Response> {
               ...(hubBotResult.accepted_as ? { accepted_as: hubBotResult.accepted_as } : {}),
             }, { status: 201 });
           }
-          const target = resolveRecipient(effectiveToId);
-          if (!target) throw new PeerNotFoundError("Peer not found");
+          // Issue #208: a reply aimed at an unregistered proactive sender (e.g.
+          // `direct:teamd-hub` opened from the CEO inbox) must fail with a
+          // structured, human-readable 404 instead of the opaque "Peer not
+          // found"; display names and former aliases still resolve first.
+          const target = resolveMessageReplyTarget(effectiveToId);
           if (usedReplyFallback && target.id === fromId) {
             throw new RequestValidationError("Cannot auto-route reply to sender");
           }
@@ -21144,7 +21247,17 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!rawFrom || !rawText.trim()) {
             throw new RequestValidationError("Both `from_id` and non-empty `text` are required.");
           }
-          const resolvedFrom = resolveRecipient(rawFrom) ?? resolvePeer(rawFrom);
+          // Issue #208: external systems (e.g. `teamd-hub`) post proactive
+          // notices with an unregistered `from_id`. Accept an optional
+          // `reply_to_peer_id` / `peer_id` hint alongside `from_id` and map either
+          // onto a registered canonical peer id via the shared identity
+          // resolvers (exact id, alias, host/agent name, display name, former
+          // alias). A sender that stays unregistered is still accepted and
+          // persisted as a `from_kind = "system"` notification, never dropped.
+          const rawReplyHint = typeof body.reply_to_peer_id === "string" && body.reply_to_peer_id.trim()
+            ? body.reply_to_peer_id.trim()
+            : (typeof body.peer_id === "string" && body.peer_id.trim() ? body.peer_id.trim() : "");
+          const resolvedFrom = resolveProactiveSenderIdentity(rawFrom, rawReplyHint);
           const fromId = resolvedFrom ? resolvedFrom.id : rawFrom;
           const toId = typeof body.to_id === "string" && body.to_id.trim() ? body.to_id.trim() : "human";
           return Response.json(
@@ -21259,7 +21372,10 @@ async function route(req: Request, url: URL): Promise<Response> {
       return Response.json({ ok: false, error: "sender_not_in_peer_room", message: e.message }, { status: 400 });
     }
     if (e instanceof PeerNotFoundError) {
-      return Response.json({ error: "peer_not_found", message: e.message }, { status: 404 });
+      return Response.json(
+        { error: "peer_not_found", ...(e.reason ? { reason: e.reason } : {}), message: e.message },
+        { status: 404 },
+      );
     }
     // Do not include request URLs, query strings, headers, bodies or raw error
     // messages in logs or error responses. Sanitized metadata only.

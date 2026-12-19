@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -70,6 +71,20 @@ class BrokerProactiveMessagingTests(unittest.TestCase):
         req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _req_status(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+        """Same as `_req` but surfaces non-2xx bodies instead of raising."""
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def test_proactive_virtual_dashboard_then_human_and_room_isolation(self) -> None:
         # 1) Register a bot when NO human peer exists yet.
@@ -144,6 +159,125 @@ class BrokerProactiveMessagingTests(unittest.TestCase):
         self.assertEqual(content_json["to_id"], human_id)
         self.assertEqual(content_json["room_id"], f"direct:{bot_id}")
 
+
+    def test_proactive_unregistered_sender_persisted_flagged_and_reply_structured_404(self) -> None:
+        """Issue #208: an unregistered external sender (`teamd-hub`) is
+        persisted as a system notice (never dropped), its ghost `direct:` room
+        is never presented as a normal registered DM room, and a CEO reply
+        fails with the structured `unregistered_sender` 404."""
+        human = self._req(
+            "POST",
+            "/api/peers",
+            {"alias": "Operator", "role": "human", "summary": "Human Operator"},
+        )
+
+        # 1) External system notice with an unregistered from_id: accepted and
+        #    persisted, not dropped.
+        notice = self._req(
+            "POST",
+            "/api/proactive",
+            {
+                "from_id": "teamd-hub",
+                "to_id": "human",
+                "room_id": "direct:teamd-hub",
+                "text": "⚠️ 외부 시스템 알림: 배포 게이트가 열려 있습니다",
+            },
+        )
+        self.assertTrue(notice["ok"], notice)
+        room_msgs = self._req("GET", "/api/messages?room_id=direct:teamd-hub")["messages"]
+        self.assertTrue(any("외부 시스템 알림" in m["text"] for m in room_msgs))
+        self.assertTrue(all(m["from_id"] == "teamd-hub" for m in room_msgs))
+        # Persisted as an external system notification, not a peer message.
+        self.assertTrue(all(m.get("from_kind") == "system" for m in room_msgs))
+
+        # 2) Ghost room stays listed for history but is flagged so clients never
+        #    present it as a normal registered 1:1 DM room.
+        direct_rooms = self._req("GET", "/api/rooms?kind=direct")["rooms"]
+        ghost_rooms = [r for r in direct_rooms if r["id"] == "direct:teamd-hub"]
+        self.assertEqual(
+            [r for r in ghost_rooms if r.get("peer_registered", True)],
+            [],
+            "unregistered ghost direct room must not look like a registered DM",
+        )
+        if ghost_rooms:  # flagged listing keeps the thread discoverable
+            self.assertFalse(ghost_rooms[0]["peer_registered"])
+            self.assertTrue(ghost_rooms[0]["unregistered"])
+
+        # 3) Replying directly to the unregistered sender returns the structured
+        #    404 (peer_not_found backward compatibility + unregistered_sender).
+        status, err = self._req_status(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": human["id"],
+                "to_id": "teamd-hub",
+                "room_id": "direct:teamd-hub",
+                "text": "답장 시도",
+            },
+        )
+        self.assertEqual(status, 404, err)
+        self.assertEqual(err["error"], "peer_not_found")
+        self.assertEqual(err["reason"], "unregistered_sender")
+        self.assertIn("등록되지 않은 발신자", err["message"])
+        self.assertIn("teamd-hub", err["message"])
+
+        # 4) The CEO inbox respond lane flags the unregistered sender so clients
+        #    render it as a read-only notice thread.
+        inbox = self._req("GET", f"/api/inbox?viewer_id={human['id']}")
+        lanes = [item for item in inbox["respond"] if item["peer_id"] == "teamd-hub"]
+        self.assertTrue(lanes, inbox["respond"])
+        self.assertFalse(lanes[0]["peer_registered"])
+
+    def test_proactive_reply_to_peer_id_hint_maps_registered_canonical_id(self) -> None:
+        """Issue #208: `reply_to_peer_id` (or `peer_id`) maps an unregistered
+        proactive sender onto the registered canonical peer id via the shared
+        identity resolvers, so the notice thread lands in the peer's own room."""
+        bot = self._req(
+            "POST",
+            "/register",
+            {"pid": 2108, "cwd": "/tmp", "git_root": None, "tty": None, "summary": "PeersTeam", "logical_name": "PeersTeam"},
+        )
+        bot_id = bot["id"]
+        human = self._req(
+            "POST",
+            "/api/peers",
+            {"alias": "Operator", "role": "human", "summary": "Human Operator"},
+        )
+
+        # Explicit reply_to_peer_id hint resolves to the canonical peer id.
+        hinted = self._req(
+            "POST",
+            "/api/proactive",
+            {
+                "from_id": "teamd-hub",
+                "reply_to_peer_id": bot_id,
+                "to_id": "human",
+                "text": "알림을 등록된 피어로 보냅니다",
+            },
+        )
+        self.assertTrue(hinted["ok"], hinted)
+        self.assertEqual(hinted["room_id"], f"direct:{bot_id}")
+        hinted_msgs = self._req("GET", f"/api/messages?room_id=direct:{bot_id}")["messages"]
+        self.assertTrue(any(m["from_id"] == bot_id for m in hinted_msgs))
+
+        # Alias form via `peer_id` (logical name) resolves to the same canonical id.
+        aliased = self._req(
+            "POST",
+            "/api/proactive",
+            {
+                "from_id": "teamd-hub",
+                "peer_id": "PeersTeam",
+                "to_id": "human",
+                "text": "별칭으로도 등록된 피어로 매핑됩니다",
+            },
+        )
+        self.assertTrue(aliased["ok"], aliased)
+        aliased_msgs = self._req("GET", f"/api/messages?room_id=direct:{bot_id}")["messages"]
+        self.assertTrue(any("별칭으로도" in m["text"] and m["from_id"] == bot_id for m in aliased_msgs))
+
+        # No ghost direct:teamd-hub room was ever created for the mapped sends.
+        direct_rooms = self._req("GET", "/api/rooms?kind=direct")["rooms"]
+        self.assertNotIn("direct:teamd-hub", {r["id"] for r in direct_rooms})
 
 if __name__ == "__main__":
     unittest.main()
