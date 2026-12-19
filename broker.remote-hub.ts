@@ -7911,11 +7911,17 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
       if (!currentRow) throw new PeerNotFoundError(`Task ${id} not found`);
       throw new VersionConflictError(committedRowVersion(currentRow), toTaskPublic(currentRow));
     }
-    if (existing.status !== "done" && status === "done") {
+    // SSOT cascade: close linked bot_schedules on EVERY done PATCH, not just the
+    // first transition. A stale pending/hold/deferred row that re-appeared
+    // (re-opened schedule, legacy desync, idempotent re-PATCH) must never
+    // survive an explicit task-done confirmation.
+    if (status === "done") {
       db.run(
         "UPDATE bot_schedules SET status = 'done', updated_at = ? WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
         [now, id],
       );
+    }
+    if (existing.status !== "done" && status === "done") {
       db.run(
         "UPDATE bot_schedule_series SET active = 0, updated_at = ? WHERE task_id = ? AND active = 1",
         [now, id],
@@ -9950,6 +9956,86 @@ function claimBotScheduleWakeupReply(
   );
 }
 
+function emitBotScheduleDeltaForRows(scheduleIds: number[]): void {
+  for (const scheduleId of scheduleIds) {
+    const fresh = getBotScheduleRow(scheduleId);
+    if (fresh) emitDelta("schedule", { schedule: botScheduleToPublic(fresh), created: false });
+  }
+}
+
+/**
+ * Startup healing for the `tasks` <-> `bot_schedules` SSOT: any stale
+ * pending/hold/deferred schedule still linked to a task whose status is
+ * already `done` (legacy rows that desynced before the done-cascade existed,
+ * or rows mutated behind the broker's back) is closed to `done` once during
+ * broker initialization. Idempotent: a second call is a no-op.
+ */
+function reconcileDoneTaskSchedules(): number[] {
+  const nowIso = new Date().toISOString();
+  const staleIds = db.query(
+    `SELECT id FROM bot_schedules
+     WHERE status IN ('pending', 'hold', 'deferred')
+       AND task_id IS NOT NULL
+       AND task_id IN (SELECT id FROM tasks WHERE status = 'done')
+     ORDER BY id ASC`,
+  ).all() as Array<{ id: number }>;
+  if (!staleIds.length) return [];
+  db.run(
+    `UPDATE bot_schedules
+     SET status = 'done', last_wakeup_skip_reason = 'parent_done_auto_closed', last_wakeup_skip_at = ?, updated_at = ?, version = version + 1
+     WHERE status IN ('pending', 'hold', 'deferred')
+       AND task_id IN (SELECT id FROM tasks WHERE status = 'done')`,
+    [nowIso, nowIso],
+  );
+  const healed: number[] = [];
+  for (const row of staleIds) {
+    const fresh = getBotScheduleRow(row.id);
+    if (fresh && fresh.status === "done") healed.push(row.id);
+  }
+  if (healed.length) {
+    emitBotScheduleDeltaForRows(healed);
+    broadcastSnapshot();
+  }
+  return healed;
+}
+
+/**
+ * Re-arm auto-held offline schedules when a bot transitions back online:
+ * `status='hold' AND last_wakeup_skip_reason='bot_offline_auto_hold'` rows
+ * return to `pending` so the wakeup sweep can drive them again.
+ *
+ * Guards (both required by contract):
+ * - Explicitly muted/paused bots (`isPeerMuted`) never re-arm.
+ * - Manual holds (`last_wakeup_skip_reason !== 'bot_offline_auto_hold'`) and
+ *   holds linked to an already-`done` task stay untouched.
+ */
+function rearmOfflineHeldSchedulesForBot(botId: string): number {
+  const trimmed = typeof botId === "string" ? botId.trim() : "";
+  if (!trimmed) return 0;
+  if (isPeerMuted(trimmed)) return 0;
+  const nowIso = new Date().toISOString();
+  const heldIds = db.query(
+    `SELECT id FROM bot_schedules
+     WHERE bot_id = ? AND status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold'
+       AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status = 'done'))
+     ORDER BY id ASC`,
+  ).all(trimmed) as Array<{ id: number }>;
+  if (!heldIds.length) return 0;
+  const rearmed = db.run(
+    `UPDATE bot_schedules
+     SET status = 'pending', last_wakeup_skip_reason = NULL, last_wakeup_skip_at = NULL, updated_at = ?, version = version + 1
+     WHERE bot_id = ? AND status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold'
+       AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status = 'done'))`,
+    [nowIso, trimmed],
+  );
+  const count = Number(rearmed.changes) || 0;
+  if (count > 0) {
+    emitBotScheduleDeltaForRows(heldIds.map((row) => row.id));
+    broadcastSnapshot();
+  }
+  return count;
+}
+
 function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): BotScheduleAutoWakeupResult {
   const nowIso = opts?.now !== undefined && opts?.now !== null && opts?.now !== ""
     ? normalizeBotScheduleTimestamp(opts.now, "now")
@@ -10069,6 +10155,44 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     }
     skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason });
   };
+  const autoClosedScheduleIds: number[] = [];
+  const autoHeldScheduleIds: number[] = [];
+  // Defect fix: a due pending slot whose parent task is already done/cancelled
+  // must be CLOSED (done), not skipped as pending forever.
+  const autoCloseScheduleForDoneParent = (row: BotScheduleRow): void => {
+    const closed = db.run(
+      "UPDATE bot_schedules SET status = 'done', last_wakeup_skip_reason = 'parent_done_auto_closed', last_wakeup_skip_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?",
+      [nowIso, nowIso, row.id, normalizedBotScheduleRevision(row), row.bot_id],
+    );
+    if (Number(closed.changes) === 1) {
+      autoClosedScheduleIds.push(row.id);
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "parent_done_auto_closed" });
+      return;
+    }
+    skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "stale_revision" });
+  };
+  // Defect fix: an offline bot's pending slot must not loop `bot_offline`
+  // forever. 2nd+ consecutive offline skip (or >=3 prior wake attempts)
+  // auto-holds the slot so `bot_offline_auto_hold` rows wait for the bot's
+  // online revive to re-arm them.
+  const skipBotOffline = (row: BotScheduleRow): void => {
+    const priorReason = String(row.last_wakeup_skip_reason ?? "").trim();
+    const priorWakeupCount = Number(row.wakeup_count ?? 0) || 0;
+    if (!force && (priorReason === "bot_offline" || priorWakeupCount >= 3)) {
+      const held = db.run(
+        "UPDATE bot_schedules SET status = 'hold', last_wakeup_skip_reason = 'bot_offline_auto_hold', last_wakeup_skip_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?",
+        [nowIso, nowIso, row.id, normalizedBotScheduleRevision(row), row.bot_id],
+      );
+      if (Number(held.changes) === 1) {
+        autoHeldScheduleIds.push(row.id);
+        skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_offline_auto_hold" });
+        return;
+      }
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "stale_revision" });
+      return;
+    }
+    recordSkip(row, "bot_offline");
+  };
 
   for (const row of rows) {
     if (!freshPendingBotScheduleFence(row)) {
@@ -10084,14 +10208,14 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       const parentTask = db.query("SELECT status FROM tasks WHERE id = ?").get(row.task_id) as { status: string | null } | null;
       const parentStatus = String(parentTask?.status ?? "").trim().toLowerCase();
       if (parentStatus === "done" || parentStatus === "cancelled") {
-        recordSkip(row, "parent_done");
+        autoCloseScheduleForDoneParent(row);
         continue;
       }
     }
 
     const peer = getPeer(row.bot_id);
     if (!peer) {
-      recordSkip(row, "bot_offline");
+      skipBotOffline(row);
       continue;
     }
 
@@ -10110,7 +10234,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     }
 
     if (peer.status === "offline") {
-      recordSkip(row, "bot_offline");
+      skipBotOffline(row);
       continue;
     }
 
@@ -10237,6 +10361,13 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       theme: row.theme,
       title: row.title,
     });
+  }
+
+  // Auto-closed / auto-held transitions are real schedule mutations: publish
+  // schedule deltas plus one coalesced snapshot so dashboards stay in sync.
+  if (autoClosedScheduleIds.length || autoHeldScheduleIds.length) {
+    emitBotScheduleDeltaForRows([...autoClosedScheduleIds, ...autoHeldScheduleIds]);
+    broadcastSnapshot();
   }
 
   return {
@@ -13366,6 +13497,12 @@ function setHostChildrenStatus(hostId: string, status: "online" | "offline") {
   } else {
     db.run("UPDATE peers SET status = ?, pid = 0 WHERE host_id = ? AND kind = 'openbot' AND status <> ?",
       [status, hostId, status]);
+    if (status === "online") {
+      // Host children revived with it: their offline auto-held schedules
+      // re-arm too (muted children stay held via the isPeerMuted guard).
+      const children = db.query("SELECT id FROM peers WHERE host_id = ? AND kind = 'openbot'").all(hostId) as Array<{ id: string }>;
+      for (const child of children) rearmOfflineHeldSchedulesForBot(child.id);
+    }
   }
 }
 
@@ -13823,6 +13960,8 @@ function handleHeartbeat(body: HeartbeatRequest & {
       applyActivityPayload(existing, body as unknown as Record<string, unknown>);
       applyBackendHealth(existing.id, backendStatus, body.backend_error);
       broadcastSnapshot();
+      // Revived by heartbeat: offline auto-held schedules become pending again.
+      rearmOfflineHeldSchedulesForBot(existing.id);
       const fresh = getPeer(existing.id) ?? existing;
       return heartbeatResponseForPeer(fresh, body as unknown as Record<string, unknown>);
     }
@@ -14529,6 +14668,8 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
     if (peer.status !== "online") {
       db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [now, peer.id]);
       if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "online");
+      // Polling again means the bot is back: re-arm offline auto-held slots.
+      rearmOfflineHeldSchedulesForBot(peer.id);
       statusChanged = true;
     } else {
       db.run("UPDATE peers SET last_seen = ? WHERE id = ?", [now, peer.id]);
@@ -16435,6 +16576,8 @@ function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boo
   if (revive && peer.status !== "online") {
     db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [now, peer.id]);
     if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "online");
+    // SSE presence revival is an online transition too.
+    rearmOfflineHeldSchedulesForBot(peer.id);
     changed = true;
   } else if (peer.status === "online") {
     db.run("UPDATE peers SET last_seen = ? WHERE id = ?", [now, peer.id]);
@@ -20496,6 +20639,9 @@ async function route(req: Request, url: URL): Promise<Response> {
           return voice.recordVoiceWorkerHeartbeat(body);
         case "/register": {
           const registered = handleRegister(body);
+          // A successful registration means the peer is online now: revive any
+          // schedules the offline auto-hold parked for it.
+          rearmOfflineHeldSchedulesForBot(registered.id);
           const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
           return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } });
         }
@@ -20638,6 +20784,14 @@ restoreRecentCloudPeers();
 restorePendingWakeTimers();
 voice.syncVoiceEnvFile(voice.getVoiceSttConfig());
 cleanStalePeers();
+// Startup SSOT healing: close stale pending/hold/deferred bot_schedules that
+// are still linked to an already-done task (pre-cascade legacy rows). This is
+// idempotent and must never block broker startup.
+try {
+  reconcileDoneTaskSchedules();
+} catch {
+  /* Task/schedule desync healing must never block broker startup. */
+}
 // Built-in `peers-bridge` ops bot: ship the public default operating guidelines
 // on first boot (idempotent, public-only, never resurrects deleted rules).
 ensureDefaultHubBotGuidelinesSeededOnce();
