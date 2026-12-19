@@ -13,6 +13,8 @@ import 'package:peers_bridge_mobile/services/background_alert_service.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 http.StreamedResponse _jsonStreamResp(Object data, [int status = 200]) {
   final bytes = utf8.encode(jsonEncode(data));
   return http.StreamedResponse(
@@ -331,6 +333,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await revealHubsWorkspaceKey(
+      tester,
+      const ValueKey('hubs-notifications-section-card'),
+    );
 
     final notificationTile = find.text('봇 답장 · 업무 알림');
     final backgroundTile = find.text('백그라운드 푸시 유지 (Android)');
@@ -409,6 +415,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await revealHubsWorkspaceKey(
+      tester,
+      const ValueKey('hubs-open-notif-settings-btn'),
+    );
 
     await tester.tap(find.byKey(const ValueKey('hubs-open-notif-settings-btn')));
     await tester.tap(find.byKey(const ValueKey('hubs-open-battery-settings-btn')));

@@ -18,6 +18,8 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 /// Gate 2 — Hybrid Bot-First UI: the face-only live bots presence rail was
 /// removed per CEO feedback (the name-labeled chat list is enough); the
 /// compact `확인 필요` 1-tap approval card and the cute/clean menu polish on
@@ -354,17 +356,15 @@ void main() {
                 'HomeShell hubs ${korean ? 'ko' : 'en'} ${themeMode.name}',
               );
 
-              // More sheet: soft rounded tiles keep >=48dp targets.
-              await tester.tap(
-                find.byKey(const ValueKey('home-more-menu-btn')),
-              );
-              await tester.pumpAndSettle();
+              // Hubs workspace: soft rounded sheet-action tiles keep >=48dp targets.
+              await openManageHubsTab(tester);
               for (final tileKey in const <Key>[
                 Key('home-more-ceo-inbox-btn'),
                 ValueKey('home-today-brief-btn'),
                 ValueKey('home-command-sheet-btn'),
                 Key('home-activity-btn'),
               ]) {
+                await revealHubsWorkspaceKey(tester, tileKey);
                 final tile = find.byKey(tileKey);
                 expect(tile, findsOneWidget);
                 final size = tester.getSize(tile);
@@ -380,16 +380,9 @@ void main() {
                 );
               }
               trap.expectClean(
-                'HomeShell more sheet ${korean ? 'ko' : 'en'} ${themeMode.name}',
+                'HomeShell workspace actions ${korean ? 'ko' : 'en'} ${themeMode.name}',
               );
 
-              await tester.tap(
-                find.byKey(const ValueKey('home-more-close-btn')),
-              );
-              await tester.pumpAndSettle();
-              trap.expectClean(
-                'HomeShell more closed ${korean ? 'ko' : 'en'} ${themeMode.name}',
-              );
               expect(tester.takeException(), isNull);
             }
           }

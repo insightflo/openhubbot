@@ -17,6 +17,8 @@ import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 import 'package:peers_bridge_mobile/widgets/pure_qr_painter.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 class _R8FakeHub {
   _R8FakeHub({
     this.includeOperator = true,
@@ -641,6 +643,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await revealHubsWorkspaceKey(
+        tester,
+        const ValueKey('hubs-reauth-tile'),
+      );
 
       // #187: hubs-reauth-tile shows last check/auth timestamp & concise lastError
       expect(find.byKey(const ValueKey('hubs-reauth-tile')), findsOneWidget);
@@ -656,6 +662,10 @@ void main() {
       await tester.pumpAndSettle();
 
       // #186: Delete opens confirmation dialog naming 'Staging Hub'; Cancel keeps it
+      await revealHubsWorkspaceKey(
+        tester,
+        ValueKey('hub-delete-btn-$hubId'),
+      );
       final deleteBtn = find.byKey(ValueKey('hub-delete-btn-$hubId'));
       expect(deleteBtn, findsOneWidget);
       await tester.tap(deleteBtn);
@@ -679,6 +689,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('hub-delete-confirm-btn')));
       await tester.pumpAndSettle();
       expect(controller.hubs, isEmpty);
+      await revealHubsWorkspaceKey(
+        tester,
+        const ValueKey('hubs-empty-state-card'),
+      );
       expect(find.byKey(const ValueKey('hubs-empty-state-card')), findsOneWidget);
     });
   });

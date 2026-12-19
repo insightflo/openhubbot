@@ -20,6 +20,8 @@ import 'package:peers_bridge_mobile/widgets/app_sheet.dart';
 import 'package:peers_bridge_mobile/widgets/kubai_icon.dart';
 import 'package:peers_bridge_mobile/widgets/kubai_menu.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 class _KubaiTestHarness {
   _KubaiTestHarness() {
     final now = DateTime.now().toUtc();
@@ -436,22 +438,22 @@ void main() {
           findsWidgets,
         );
 
-        // Today Brief sheet (opened via More menu) uses KubaiSheetHeader + KubaiMenuCard
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('home-today-brief-btn')));
-        await tester.pumpAndSettle();
+        // Today Brief sheet (opened via Hubs workspace) uses KubaiSheetHeader + KubaiMenuCard
+        await tapHubsWorkspaceKey(
+          tester,
+          const ValueKey('home-today-brief-btn'),
+        );
         expect(find.byKey(const ValueKey('today-brief-sheet')), findsOneWidget);
         expect(find.byType(KubaiSheetHeader), findsOneWidget);
         expect(find.byType(KubaiMenuCard), findsWidgets);
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
-        // Command Palette sheet (opened via More menu) uses KubaiSheetHeader + KubaiMenuCard
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('home-command-sheet-btn')));
-        await tester.pumpAndSettle();
+        // Command Palette sheet (opened via Hubs workspace) uses KubaiSheetHeader + KubaiMenuCard
+        await tapHubsWorkspaceKey(
+          tester,
+          const ValueKey('home-command-sheet-btn'),
+        );
         expect(
           find.byKey(const ValueKey('command-palette-sheet')),
           findsOneWidget,
@@ -573,7 +575,22 @@ void main() {
         // ChatsTab
         await tester.pumpWidget(wrap(ChatsTab(controller: controller)));
         await tester.pumpAndSettle();
-        expect(find.byType(KubaiTabStrip<String>), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chats-filter-pill-strip')),
+          findsOneWidget,
+        );
+        for (final filterKey in [
+          'chats-filter-all',
+          'chats-filter-needs_you',
+          'chats-filter-online',
+          'chats-filter-groups',
+          'chats-filter-tasks',
+        ]) {
+          final filter = find.byKey(ValueKey(filterKey));
+          expect(filter, findsOneWidget);
+          expect(tester.getSize(filter).width, greaterThanOrEqualTo(48));
+          expect(tester.getSize(filter).height, greaterThanOrEqualTo(48));
+        }
         expect(find.byType(KubaiDuoIcon), findsWidgets);
         expect(tester.takeException(), isNull);
 

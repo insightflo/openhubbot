@@ -18,6 +18,35 @@ import 'chat_room_screen.dart';
 
 const String _kPinnedRoomsPrefKey = 'peers_bridge.pinnedRooms';
 const String _kRoomFoldersPrefKey = 'peers_bridge.roomFolders';
+const double _kWarmSoftCardRadius = 22;
+
+BoxDecoration _warmSoftCardDecoration(
+  bool isDark, {
+  Color? color,
+  Gradient? gradient,
+  double radius = _kWarmSoftCardRadius,
+}) {
+  return BoxDecoration(
+    color: gradient == null
+        ? (color ?? (isDark ? AppColors.darkCard : AppColors.lightCard))
+        : null,
+    gradient: gradient,
+    borderRadius: BorderRadius.circular(radius),
+    border: Border.all(
+      color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+      width: 0.8,
+    ),
+    boxShadow: [
+      BoxShadow(
+        color: isDark
+            ? Colors.black.withValues(alpha: 0.22)
+            : const Color(0xFF3B342C).withValues(alpha: 0.055),
+        blurRadius: isDark ? 12 : 14,
+        offset: const Offset(0, 5),
+      ),
+    ],
+  );
+}
 
 class ChatsTab extends StatefulWidget {
   const ChatsTab({super.key, required this.controller});
@@ -75,6 +104,14 @@ class _BotPairEntry extends _ChatListEntry {
   final BotPairRoom pair;
 }
 
+/// A cohesive run of consecutive room/bot-pair rows rendered inside a single
+/// warm-soft rounded container (white/#1B1B1F, 22px radius, gentle shadow)
+/// with indented hairline dividers between rows.
+class _RoomGroupEntry extends _ChatListEntry {
+  const _RoomGroupEntry(this.rows);
+  final List<_ChatListEntry> rows;
+}
+
 class _ChatsTabState extends State<ChatsTab> {
   String _filter = 'all';
   Set<String> _userPinnedRooms = <String>{};
@@ -86,8 +123,28 @@ class _ChatsTabState extends State<ChatsTab> {
   @override
   void initState() {
     super.initState();
+    controller.addListener(_onControllerChanged);
     _loadPinnedRooms();
     _loadRoomFolders();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatsTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    controller.removeListener(_onControllerChanged);
+    super.dispose();
+  }
+
+  void _onControllerChanged() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _loadPinnedRooms() async {
@@ -796,7 +853,7 @@ class _ChatsTabState extends State<ChatsTab> {
               Color.lerp(fallbackAccent, Colors.black, 0.16)!,
             ],
           ),
-          borderRadius: BorderRadius.circular(AppRadius.avatar(50)),
+          borderRadius: BorderRadius.circular(16),
           boxShadow: [
             BoxShadow(
               color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.10),
@@ -863,7 +920,7 @@ class _ChatsTabState extends State<ChatsTab> {
       width: 50,
       height: 50,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(AppRadius.avatar(50)),
+        borderRadius: BorderRadius.circular(16),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.10),
@@ -873,7 +930,7 @@ class _ChatsTabState extends State<ChatsTab> {
         ],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(AppRadius.avatar(50)),
+        borderRadius: BorderRadius.circular(16),
         child: Row(
           children: [
             Expanded(
@@ -949,6 +1006,106 @@ class _ChatsTabState extends State<ChatsTab> {
     }
   }
 
+  /// Minimal horizontal filter pills for the warm-soft messenger mockup.
+  /// The visual pill is centered inside a `>= 48dp` transparent touch target;
+  /// selected state uses the exact soft mint-teal pairing from the mockup.
+  Widget _buildFilterPillStrip(
+    BuildContext context,
+    AppStrings s,
+    bool isDark,
+    List<(String, String, int)> options,
+  ) {
+    final activeFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final inactiveFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+    final activeBg = isDark
+        ? AppColors.teal.withValues(alpha: 0.16)
+        : const Color(0xFFE2F5F2);
+    final inactiveBg = isDark
+        ? Colors.white.withValues(alpha: 0.035)
+        : Colors.black.withValues(alpha: 0.025);
+
+    return SingleChildScrollView(
+      key: const ValueKey('chats-filter-pill-strip'),
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: Row(
+        children: [
+          for (var i = 0; i < options.length; i++) ...[
+            if (i > 0) const SizedBox(width: 6),
+            () {
+              final (value, label, count) = options[i];
+              final selected = _filter == value;
+              final displayLabel = value == 'unread' && count > 0
+                  ? '$label $count'
+                  : label;
+              return Semantics(
+                button: true,
+                selected: selected,
+                label: displayLabel,
+                child: Material(
+                  key: ValueKey('chats-filter-$value'),
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(AppRadius.pill),
+                    onTap: () => setState(() => _filter = value),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      child: Center(
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 140),
+                          curve: Curves.easeOutCubic,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: selected ? activeBg : inactiveBg,
+                            borderRadius: BorderRadius.circular(AppRadius.pill),
+                            border: Border.all(
+                              color: selected
+                                  ? activeFg.withValues(
+                                      alpha: isDark ? 0.30 : 0.18,
+                                    )
+                                  : (isDark
+                                        ? AppColors.darkBorderSubtle
+                                        : AppColors.lightBorder),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Text(
+                            displayLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              height: 1.1,
+                              fontWeight: selected
+                                  ? FontWeight.w800
+                                  : FontWeight.w600,
+                              letterSpacing: -0.1,
+                              color: selected ? activeFg : inactiveFg,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }(),
+          ],
+        ],
+      ),
+    );
+  }
+
   String _avatarMonogram(String title) {
     final clean = title.trim();
     if (clean.isEmpty) return '?';
@@ -995,7 +1152,8 @@ class _ChatsTabState extends State<ChatsTab> {
         hiddenCompletedRooms.isNotEmpty ||
         controller.autoHideCompletedTaskRooms;
 
-    // Filter chip counts computed on full room list (excluding search so counts stay informative).
+    // Filter pill counts computed on the full room list (excluding folder
+    // selection so counts stay informative).
     final needsYouTotal = baseRoomIds
         .where((id) => _matchesFilter(id, 'needs_you'))
         .length;
@@ -1132,6 +1290,10 @@ class _ChatsTabState extends State<ChatsTab> {
         pendingApprovals.isNotEmpty &&
         (_filter == 'all' || _filter == 'needs_you');
 
+    List<_ChatListEntry> roomRows(List<String> roomIds) => [
+      for (final id in roomIds) _RoomEntry(id),
+    ];
+
     final entries = <_ChatListEntry>[
       if (controller.outboxItems.isNotEmpty) const _OutboxBannerEntry(),
       if (showPendingApprovalBanner) const _ApprovalBannerEntry(),
@@ -1139,7 +1301,7 @@ class _ChatsTabState extends State<ChatsTab> {
           activeFolder == null &&
           (_filter == 'all' || _filter == 'needs_you' || _filter == 'online'))
         const _HubBotEntry(),
-      for (final id in pinnedRooms) _RoomEntry(id),
+      if (pinnedRooms.isNotEmpty) _RoomGroupEntry(roomRows(pinnedRooms)),
       if (userPinnedRooms.isNotEmpty) ...[
         _SectionHeaderEntry(
           headerKey: const ValueKey('chats-pinned-header'),
@@ -1147,7 +1309,7 @@ class _ChatsTabState extends State<ChatsTab> {
           count: userPinnedRooms.length,
           isAttention: false,
         ),
-        for (final id in userPinnedRooms) _RoomEntry(id),
+        _RoomGroupEntry(roomRows(userPinnedRooms)),
       ],
       if (needsYouRooms.isNotEmpty) ...[
         _SectionHeaderEntry(
@@ -1156,7 +1318,7 @@ class _ChatsTabState extends State<ChatsTab> {
           count: needsYouRooms.length,
           isAttention: true,
         ),
-        for (final id in needsYouRooms) _RoomEntry(id),
+        _RoomGroupEntry(roomRows(needsYouRooms)),
       ],
       if (unreadRooms.isNotEmpty) ...[
         _SectionHeaderEntry(
@@ -1166,31 +1328,30 @@ class _ChatsTabState extends State<ChatsTab> {
           isAttention: false,
           isUnread: true,
         ),
-        for (final id in unreadRooms) _RoomEntry(id),
+        _RoomGroupEntry(roomRows(unreadRooms)),
       ],
-      if (quietRooms.isNotEmpty) ...[
-        for (final id in quietRooms) _RoomEntry(id),
-      ],
+      if (quietRooms.isNotEmpty) _RoomGroupEntry(roomRows(quietRooms)),
       if (botPairRooms.isNotEmpty) ...[
         _BotPairHeaderEntry(botPairRooms.length),
-        for (final pair in botPairRooms) _BotPairEntry(pair),
+        _RoomGroupEntry([for (final pair in botPairRooms) _BotPairEntry(pair)]),
       ],
     ];
 
     final outboxItems = controller.outboxItems;
     final filterOptions = [
-      ('all', s.t('전체 (${baseRoomIds.length})', 'All (${baseRoomIds.length})')),
+      ('all', s.t('전체 (${baseRoomIds.length})', 'All (${baseRoomIds.length})'), 0),
       (
         'needs_you',
         s.t('확인 필요 ($needsYouTotal)', 'Needs You ($needsYouTotal)'),
+        0,
       ),
-      ('online', s.t('온라인 ($onlineTotal)', 'Online ($onlineTotal)')),
-      ('groups', s.t('그룹 ($groupsTotal)', 'Groups ($groupsTotal)')),
-      ('tasks', s.t('업무 ($tasksTotal)', 'Tasks ($tasksTotal)')),
+      ('online', s.t('온라인 ($onlineTotal)', 'Online ($onlineTotal)'), 0),
+      ('groups', s.t('그룹 ($groupsTotal)', 'Groups ($groupsTotal)'), 0),
+      ('tasks', s.t('업무 ($tasksTotal)', 'Tasks ($tasksTotal)'), 0),
     ];
 
     return Scaffold(
-      backgroundColor: isDark ? AppColors.darkChrome : Colors.white,
+      backgroundColor: isDark ? AppColors.darkBg : AppColors.lightBg,
       body: LayoutBuilder(
         builder: (context, constraints) {
           // The compact `확인 필요` quick approval card is
@@ -1201,38 +1362,22 @@ class _ChatsTabState extends State<ChatsTab> {
           // most of the screen) so the pinned column can never overflow at
           // 360px.
           const kHybridBotChromeMaxWidth = 600.0;
-          final compactWidth =
-              constraints.maxWidth < kHybridBotChromeMaxWidth;
+          final compactWidth = constraints.maxWidth < kHybridBotChromeMaxWidth;
           final spacious = constraints.maxHeight >= 360;
           final showPinnedQuickCard =
               showQuickApprovalCard && compactWidth && spacious;
           return Column(
             children: [
               Padding(
-                padding: const EdgeInsets.only(top: 6, bottom: 2),
+                padding: const EdgeInsets.only(top: 8, bottom: 3),
                 child: Row(
                   children: [
                     Expanded(
-                      child: KubaiTabStrip<String>(
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        minHeight: 40,
-                        selectedValue: _filter,
-                        onChanged: (value) => setState(() => _filter = value),
-                        items: [
-                          for (final f in filterOptions)
-                            KubaiTabItem<String>(
-                              itemKey: ValueKey('chats-filter-${f.$1}'),
-                              value: f.$1,
-                              label: f.$2,
-                              icon: switch (f.$1) {
-                                'needs_you' => KubaiIconName.bell,
-                                'online' => KubaiIconName.bot,
-                                'groups' => KubaiIconName.people,
-                                'tasks' => KubaiIconName.board,
-                                _ => KubaiIconName.chat,
-                              },
-                            ),
-                        ],
+                      child: _buildFilterPillStrip(
+                        context,
+                        s,
+                        isDark,
+                        filterOptions,
                       ),
                     ),
                     if (showCompletedManage)
@@ -1505,35 +1650,7 @@ class _ChatsTabState extends State<ChatsTab> {
                       : ListView.separated(
                           padding: const EdgeInsets.fromLTRB(0, 4, 0, 88),
                           itemCount: entries.length,
-                          separatorBuilder: (_, idx) {
-                            final cur = entries[idx];
-                            final next = idx + 1 < entries.length
-                                ? entries[idx + 1]
-                                : null;
-                            final hairline = Divider(
-                              height: 0.6,
-                              thickness: 0.6,
-                              indent: 79,
-                              endIndent: 16,
-                              color: isDark
-                                  ? AppColors.darkBorderSubtle
-                                  : const Color(0xFFE9EEF3),
-                            );
-                            if (cur is _RoomEntry && next is _RoomEntry) {
-                              return hairline;
-                            }
-                            if (cur is _OutboxBannerEntry ||
-                                cur is _ApprovalBannerEntry ||
-                                cur is _HubBotEntry ||
-                                cur is _SectionHeaderEntry ||
-                                cur is _BotPairHeaderEntry ||
-                                next is _HubBotEntry ||
-                                next is _SectionHeaderEntry ||
-                                next is _BotPairHeaderEntry) {
-                              return const SizedBox.shrink();
-                            }
-                            return hairline;
-                          },
+                          separatorBuilder: (_, _) => const SizedBox(height: 3),
                           itemBuilder: (context, index) {
                             final entry = entries[index];
                             switch (entry) {
@@ -1845,6 +1962,16 @@ class _ChatsTabState extends State<ChatsTab> {
                                   isDark,
                                   mutedAlpha,
                                 );
+                              case _RoomGroupEntry(:final rows):
+                                return _buildRoomGroup(
+                                  context,
+                                  cs,
+                                  s,
+                                  isDark,
+                                  amberFg,
+                                  mutedAlpha,
+                                  rows,
+                                );
                               case _BotPairEntry(:final pair):
                                 return _buildBotPairRow(
                                   context,
@@ -2119,7 +2246,7 @@ class _ChatsTabState extends State<ChatsTab> {
             height: 50,
             decoration: BoxDecoration(
               color: baseColor,
-              borderRadius: BorderRadius.circular(AppRadius.avatar(50)),
+              borderRadius: BorderRadius.circular(16),
             ),
           ),
           const SizedBox(width: 13),
@@ -2367,6 +2494,73 @@ class _ChatsTabState extends State<ChatsTab> {
     );
   }
 
+  /// Renders one cohesive run of chat rows as a warm-soft grouped card.
+  /// Rows stay borderless inside; only hairline dividers (indented past the
+  /// avatar column) separate them, matching the approved mobile mockup.
+  Widget _buildRoomGroup(
+    BuildContext context,
+    ColorScheme cs,
+    AppStrings s,
+    bool isDark,
+    Color amberFg,
+    double mutedAlpha,
+    List<_ChatListEntry> rows,
+  ) {
+    final children = <Widget>[];
+    for (var i = 0; i < rows.length; i++) {
+      if (i > 0) {
+        children.add(
+          Divider(
+            height: 0.6,
+            thickness: 0.6,
+            indent: 79,
+            endIndent: 16,
+            color: isDark
+                ? AppColors.darkBorderSubtle
+                : const Color(0xFFE9EEF3),
+          ),
+        );
+      }
+      final row = rows[i];
+      children.add(switch (row) {
+        _RoomEntry(:final roomId) => _buildRoomRow(
+          context,
+          cs,
+          s,
+          isDark,
+          amberFg,
+          mutedAlpha,
+          roomId,
+        ),
+        _BotPairEntry(:final pair) => _buildBotPairRow(
+          context,
+          cs,
+          s,
+          isDark,
+          mutedAlpha,
+          pair,
+        ),
+        _ => const SizedBox.shrink(),
+      });
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+      child: Container(
+        decoration: _warmSoftCardDecoration(isDark),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHubBotRow(
     BuildContext context,
     ColorScheme cs,
@@ -2413,46 +2607,66 @@ class _ChatsTabState extends State<ChatsTab> {
         },
         child: Container(
           key: const ValueKey('chats-hubbot-card'),
-          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-          decoration: BoxDecoration(
-            // Featured card: crisp white/#152038 surface with a subtle
-            // teal-mint tint border and a soft ambient shadow.
-            color: isDark ? AppColors.darkCard : Colors.white,
-            borderRadius: BorderRadius.circular(AppRadius.card),
-            border: Border.all(
-              color: accent.withValues(alpha: isDark ? 0.55 : 0.45),
-              width: 1,
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(
-                  alpha: isDark ? 0.22 : 0.05,
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          decoration:
+              _warmSoftCardDecoration(
+                isDark,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: isDark
+                      ? const [Color(0xFF1B1B1F), Color(0xFF16302D)]
+                      : const [Color(0xFFFFFFFF), Color(0xFFEFF9F5)],
                 ),
-                blurRadius: 8,
-                offset: const Offset(0, 2),
+              ).copyWith(
+                border: Border.all(
+                  color: accent.withValues(alpha: isDark ? 0.24 : 0.16),
+                  width: 0.8,
+                ),
               ),
-            ],
-          ),
           child: Row(
             children: [
               Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  BotAvatarWidget(
-                    key: const ValueKey('chats-hubbot-avatar'),
-                    peerId: 'hubbot',
-                    characterOverride: hubbotCharacterOverride(hubbot.avatarId),
-                    colorOverride: hubbotColorOverride(hubbot.avatarColor),
-                    size: 50,
-                    isOffline: !hubbot.online,
-                    slimeState: resolveBotSlimeState(
-                      status: hubbot.online ? hubbot.status : 'offline',
-                      activity: hubbot.activity,
-                      isBusy: hubbot.isWorking,
+                  Container(
+                    width: 50,
+                    height: 50,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: isDark
+                            ? const [Color(0xFF173B37), Color(0xFF102623)]
+                            : const [Color(0xFFE2F5F2), Color(0xFFFFFFFF)],
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: accent.withValues(alpha: isDark ? 0.22 : 0.14),
+                        width: 0.8,
+                      ),
                     ),
-                    semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
-                    animate: false,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(16),
+                      child: BotAvatarWidget(
+                        key: const ValueKey('chats-hubbot-avatar'),
+                        peerId: 'hubbot',
+                        characterOverride: hubbotCharacterOverride(
+                          hubbot.avatarId,
+                        ),
+                        colorOverride: hubbotColorOverride(hubbot.avatarColor),
+                        size: 50,
+                        isOffline: !hubbot.online,
+                        slimeState: resolveBotSlimeState(
+                          status: hubbot.online ? hubbot.status : 'offline',
+                          activity: hubbot.activity,
+                          isBusy: hubbot.isWorking,
+                        ),
+                        semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
+                        animate: false,
+                      ),
+                    ),
                   ),
                   Positioned(
                     right: -2,
@@ -2989,19 +3203,11 @@ class _ChatsTabState extends State<ChatsTab> {
             ? null
             : () => _showRoomQuickActionsSheet(context, roomId),
         child: Ink(
-          // Borderless high-density messenger row. Unread rows keep the
-          // teal-mint tint and start accent stripe without card chrome.
+          // Borderless high-density messenger row. Unread rows keep only a
+          // subtle teal-mint tint; the crisp unread pill carries the count.
           decoration: unread > 0
               ? BoxDecoration(
-                  color: unreadAccent.withValues(
-                    alpha: isDark ? 0.09 : 0.055,
-                  ),
-                  border: BorderDirectional(
-                    start: BorderSide(
-                      color: unreadAccent.withValues(alpha: 0.72),
-                      width: 3,
-                    ),
-                  ),
+                  color: unreadAccent.withValues(alpha: isDark ? 0.09 : 0.055),
                 )
               : null,
           child: Padding(
@@ -3038,9 +3244,7 @@ class _ChatsTabState extends State<ChatsTab> {
                               end: Alignment.bottomRight,
                               colors: avatarGrad,
                             ),
-                            borderRadius: BorderRadius.circular(
-                              AppRadius.avatar(50),
-                            ),
+                            borderRadius: BorderRadius.circular(16),
                             boxShadow: isOfflinePeer
                                 ? const []
                                 : [
@@ -3330,19 +3534,21 @@ class _ChatsTabState extends State<ChatsTab> {
                                     ),
                                     decoration: BoxDecoration(
                                       color: isDark
-                                          ? AppColors.unreadBadgeDarkBg
-                                          : AppColors.roseLightText,
+                                          ? AppColors.teal
+                                          : AppColors.chatUnreadLight,
                                       borderRadius: BorderRadius.circular(
                                         AppRadius.pill,
                                       ),
                                     ),
                                     child: Text(
                                       unread > 99 ? '99+' : '$unread',
-                                      style: const TextStyle(
-                                        color: AppColors.unreadBadgeDarkFg,
+                                      style: TextStyle(
+                                        color: isDark
+                                            ? AppColors.darkOnTeal
+                                            : Colors.white,
                                         fontSize: 10.5,
                                         fontWeight: FontWeight.w700,
-                                        fontFeatures: [
+                                        fontFeatures: const [
                                           FontFeature.tabularFigures(),
                                         ],
                                       ),

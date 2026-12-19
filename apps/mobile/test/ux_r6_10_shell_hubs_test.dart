@@ -18,6 +18,8 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 double _linearChannel(double channel) {
   return channel <= 0.03928
       ? channel / 12.92
@@ -759,7 +761,7 @@ void main() {
             final rounded = shape! as RoundedRectangleBorder;
             expect(
               rounded.borderRadius,
-              BorderRadius.circular(AppRadius.card),
+              BorderRadius.circular(22),
             );
           }
 
@@ -802,27 +804,6 @@ void main() {
             ),
             findsOneWidget,
           );
-
-          final backupCard = find.byKey(
-            const ValueKey('hubs-prefs-backup-card'),
-          );
-          await reveal(backupCard);
-          expect(backupCard, findsOneWidget);
-          expectRoundedCard(backupCard);
-          expectInternalDivider(backupCard);
-          expect(
-            find.descendant(
-              of: backupCard,
-              matching: find.byKey(const ValueKey('hubs-prefs-export-btn')),
-            ),
-            findsOneWidget,
-          );
-          final privacyTile = find.descendant(
-            of: backupCard,
-            matching: find.byKey(const ValueKey('hubs-privacy-policy-tile')),
-          );
-          expect(privacyTile, findsOneWidget);
-          expect(tester.getSize(privacyTile).height, greaterThanOrEqualTo(48));
 
           final appearanceCard = find.byKey(
             const ValueKey('hubs-appearance-language-card'),
@@ -872,6 +853,28 @@ void main() {
                 .height,
             greaterThanOrEqualTo(48),
           );
+
+          final backupCard = find.byKey(
+            const ValueKey('hubs-prefs-backup-card'),
+          );
+          await reveal(backupCard);
+          expect(backupCard, findsOneWidget);
+          expectRoundedCard(backupCard);
+          expectInternalDivider(backupCard);
+          expect(
+            find.descendant(
+              of: backupCard,
+              matching: find.byKey(const ValueKey('hubs-prefs-export-btn')),
+            ),
+            findsOneWidget,
+          );
+          final privacyTile = find.descendant(
+            of: backupCard,
+            matching: find.byKey(const ValueKey('hubs-privacy-policy-tile')),
+          );
+          expect(privacyTile, findsOneWidget);
+          expect(tester.getSize(privacyTile).height, greaterThanOrEqualTo(48));
+
           expect(tester.takeException(), isNull, reason: 'HubsTab grouped cards $mode');
         }
       },
@@ -900,7 +903,10 @@ void main() {
       expect(find.byKey(const ValueKey('chats-folder-chips-row')), findsNothing);
 
       // Long-press room-ops -> Assign Folder -> save "VIP".
-      await tester.longPress(find.byKey(const ValueKey('chat-room-row-room-ops')));
+      final roomRow = find.byKey(const ValueKey('chat-room-row-room-ops'));
+      await tester.ensureVisible(roomRow);
+      await tester.pumpAndSettle();
+      await tester.longPress(roomRow);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('room-action-folder-room-ops')));
       await tester.pumpAndSettle();
@@ -1079,14 +1085,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final moreBtn = find.byKey(const ValueKey('home-more-menu-btn'));
-      expect(moreBtn, findsOneWidget);
-      expect(tester.getSize(moreBtn).width, greaterThanOrEqualTo(48));
-      expect(tester.getSize(moreBtn).height, greaterThanOrEqualTo(48));
-      await tester.tap(moreBtn);
-      await tester.pumpAndSettle();
-
+      await openManageHubsTab(tester);
       final briefBtn = find.byKey(const ValueKey('home-today-brief-btn'));
+      await revealHubsWorkspaceKey(
+        tester,
+        const ValueKey('home-today-brief-btn'),
+      );
       expect(briefBtn, findsOneWidget);
       expect(tester.getSize(briefBtn).width, greaterThanOrEqualTo(48));
       expect(tester.getSize(briefBtn).height, greaterThanOrEqualTo(48));
@@ -1128,14 +1132,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final moreBtn = find.byKey(const ValueKey('home-more-menu-btn'));
-      expect(moreBtn, findsOneWidget);
-      expect(tester.getSize(moreBtn).width, greaterThanOrEqualTo(48));
-      expect(tester.getSize(moreBtn).height, greaterThanOrEqualTo(48));
-      await tester.tap(moreBtn);
-      await tester.pumpAndSettle();
-
+      await openManageHubsTab(tester);
       final cmdBtn = find.byKey(const ValueKey('home-command-sheet-btn'));
+      await revealHubsWorkspaceKey(
+        tester,
+        const ValueKey('home-command-sheet-btn'),
+      );
       expect(cmdBtn, findsOneWidget);
       expect(tester.getSize(cmdBtn).width, greaterThanOrEqualTo(48));
       expect(tester.getSize(cmdBtn).height, greaterThanOrEqualTo(48));
@@ -1158,10 +1160,10 @@ void main() {
       expect(prefs.getStringList('peers_bridge.cmdRecent'), ['cmd:toggle_theme']);
 
       // Re-open command sheet -> Recent section appears at top.
-      await tester.tap(moreBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(cmdBtn);
-      await tester.pumpAndSettle();
+      await tapHubsWorkspaceKey(
+        tester,
+        const ValueKey('home-command-sheet-btn'),
+      );
       expect(find.byKey(const ValueKey('command-recent-section')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('command-recent-cmd:toggle_theme')),
@@ -1219,29 +1221,27 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('hub-switcher-close-btn')));
         await tester.pumpAndSettle();
 
-        // Today Brief sheet (via More menu)
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('home-today-brief-btn')));
-        await tester.pumpAndSettle();
+        // Today Brief sheet (via Hubs workspace)
+        await tapHubsWorkspaceKey(
+          tester,
+          const ValueKey('home-today-brief-btn'),
+        );
         expect(find.byKey(const ValueKey('today-brief-sheet')), findsOneWidget);
         expect(tester.takeException(), isNull, reason: 'Today Brief in $mode');
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
-        // Command Palette sheet (via More menu)
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('home-command-sheet-btn')));
-        await tester.pumpAndSettle();
+        // Command Palette sheet (via Hubs workspace)
+        await tapHubsWorkspaceKey(
+          tester,
+          const ValueKey('home-command-sheet-btn'),
+        );
         expect(find.byKey(const ValueKey('command-palette-sheet')), findsOneWidget);
         expect(tester.takeException(), isNull, reason: 'Command Palette in $mode');
         await tester.tap(find.byKey(const ValueKey('command-palette-close-btn')));
         await tester.pumpAndSettle();
 
         // ManageTab -> HubsTab: pairing, onboarding, workspace prefs + quiet hours + backup card
-        await tester.tap(find.byIcon(Icons.smart_toy_outlined));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
         await tester.pumpAndSettle();
         final hubsScroll = find.descendant(
@@ -1300,22 +1300,17 @@ void main() {
         expect(find.byType(NavigationBar), findsNothing);
         expect(tester.takeException(), isNull, reason: 'Tablet HomeShell in $mode');
 
-        // Open Today Brief on tablet (4-col KPI layout) via More menu.
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('home-today-brief-btn')));
-        await tester.pumpAndSettle();
+        // Open Today Brief on tablet (4-col KPI layout) via Hubs workspace.
+        await tapHubsWorkspaceKey(
+          tester,
+          const ValueKey('home-today-brief-btn'),
+        );
         expect(find.byKey(const ValueKey('today-brief-sheet')), findsOneWidget);
         expect(tester.takeException(), isNull, reason: 'Tablet Today Brief in $mode');
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
         // Switch to ManageTab -> HubsTab via NavigationRail.
-        await tester.tap(find.descendant(
-          of: find.byType(NavigationRail),
-          matching: find.byIcon(Icons.smart_toy_outlined),
-        ));
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull, reason: 'Tablet HubsTab in $mode');

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,11 +14,13 @@ import '../services/notification_service.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
+import '../widgets/bot_avatar.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/pure_qr_painter.dart';
 import '../widgets/telephony_settings_sheet.dart';
 import '../widgets/voice_settings_sheet.dart';
+import 'home_shell.dart';
 import 'hubbot_settings_sheet.dart';
 import 'onboarding_screen.dart';
 
@@ -50,12 +54,40 @@ const Set<String> kBackupAllowlistedPrefKeys = <String>{
   'peers_bridge.cmdRecent',
 };
 
+const double _kWarmSoftCardRadius = 22;
+
+BoxDecoration _hubsWarmCardDecoration(bool isDark) {
+  return BoxDecoration(
+    color: isDark ? AppColors.darkCard : AppColors.lightCard,
+    borderRadius: BorderRadius.circular(_kWarmSoftCardRadius),
+    border: Border.all(
+      color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+      width: 0.8,
+    ),
+    boxShadow: [
+      BoxShadow(
+        color: isDark
+            ? Colors.black.withValues(alpha: 0.22)
+            : const Color(0xFF3B342C).withValues(alpha: 0.055),
+        blurRadius: isDark ? 12 : 14,
+        offset: const Offset(0, 5),
+      ),
+    ],
+  );
+}
+
+RoundedRectangleBorder _hubsWarmCardShape(bool isDark) {
+  return RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(_kWarmSoftCardRadius),
+    side: BorderSide(
+      color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+      width: 0.8,
+    ),
+  );
+}
+
 class HubPairingPayload {
-  const HubPairingPayload({
-    required this.url,
-    this.name = '',
-    this.token = '',
-  });
+  const HubPairingPayload({required this.url, this.name = '', this.token = ''});
 
   final String url;
   final String name;
@@ -596,16 +628,379 @@ class _HubsTabState extends State<HubsTab> {
     );
   }
 
+  Widget _buildConnectedAvatar({
+    required bool isDark,
+    required String label,
+    required bool online,
+    PeerInfo? peer,
+    bool isHubBot = false,
+  }) {
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final hubbot = controller.hubbot;
+    final working = peer?.isWorking ?? hubbot?.isWorking ?? false;
+    final dotColor = !online
+        ? (isDark ? AppColors.darkMuted : const Color(0xFFB8B2A8))
+        : working
+        ? AppColors.cyan
+        : AppColors.emerald;
+
+    final avatar = isHubBot
+        ? BotAvatarWidget(
+            peerId: 'hubbot',
+            characterOverride: hubbotCharacterOverride(hubbot?.avatarId ?? ''),
+            colorOverride: hubbotColorOverride(hubbot?.avatarColor ?? ''),
+            size: 40,
+            isOffline: !online,
+            slimeState: resolveBotSlimeState(
+              status: online ? (hubbot?.status ?? 'online') : 'offline',
+              activity: hubbot?.activity ?? 'idle',
+              isBusy: working,
+            ),
+            animate: false,
+          )
+        : BotAvatarWidget(
+            peer: peer,
+            size: 40,
+            isOffline: !online,
+            slimeState: resolveBotSlimeState(
+              status: online ? peer!.status : 'offline',
+              activity: peer?.activity ?? 'idle',
+              isBusy: working,
+            ),
+            animate: false,
+          );
+
+    return Tooltip(
+      message: label,
+      child: Semantics(
+        image: true,
+        label: label,
+        child: SizedBox(
+          width: 48,
+          height: 52,
+          child: Center(
+            child: SizedBox(
+              width: 44,
+              height: 44,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: isDark
+                          ? AppColors.darkBg
+                          : const Color(0xFFF4F1EC),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: accent.withValues(alpha: isDark ? 0.16 : 0.10),
+                        width: 0.8,
+                      ),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Center(child: avatar),
+                    ),
+                  ),
+                  Positioned(
+                    right: -1,
+                    bottom: -1,
+                    child: Container(
+                      width: 11,
+                      height: 11,
+                      decoration: BoxDecoration(
+                        color: dotColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: isDark
+                              ? AppColors.darkCard
+                              : AppColors.lightCard,
+                          width: 2,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Compact warm-soft services strip at the top of Hubs: a horizontally
+  /// scrolling row of squircle bot avatars plus the dashed add circle.
+  Widget _buildConnectedServicesCard(
+    BuildContext context,
+    AppStrings s,
+    bool isDark,
+  ) {
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final hubbot = controller.hubbot;
+    final bots =
+        controller.botPeers.where((peer) => peer.id != 'hubbot').toList()
+          ..sort((a, b) {
+            final onlineDelta = (b.isOnline ? 1 : 0) - (a.isOnline ? 1 : 0);
+            if (onlineDelta != 0) return onlineDelta;
+            return controller
+                .peerLabelById(a.id)
+                .compareTo(controller.peerLabelById(b.id));
+          });
+    final hubbotCount = hubbot == null ? 0 : 1;
+    final botTotal = bots.length + hubbotCount;
+    final onlineTotal =
+        bots.where((peer) => peer.isOnline).length +
+        ((hubbot?.online ?? false) ? 1 : 0);
+
+    final avatarWidgets = <Widget>[
+      if (hubbot != null)
+        _buildConnectedAvatar(
+          isDark: isDark,
+          label: s.t('허브봇', 'HubBot'),
+          online: hubbot.online,
+          isHubBot: true,
+        ),
+      for (final peer in bots)
+        _buildConnectedAvatar(
+          isDark: isDark,
+          label: controller.peerLabelById(peer.id),
+          online: peer.isOnline,
+          peer: peer,
+        ),
+    ];
+
+    return Container(
+      key: const ValueKey('hubs-connected-services-card'),
+      padding: const EdgeInsets.fromLTRB(14, 13, 14, 12),
+      decoration: _hubsWarmCardDecoration(isDark),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              _PastelIconBadge(
+                accent: accent,
+                size: 30,
+                child: KubaiDuoIcon(
+                  KubaiIconName.bot,
+                  size: 17,
+                  color: accent,
+                  active: true,
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  s.t('연결된 봇 · 서비스', 'Connected Bots · Services'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: isDark ? 0.16 : 0.10),
+                  borderRadius: BorderRadius.circular(AppRadius.pill),
+                ),
+                child: Text(
+                  s.t(
+                    '온라인 $onlineTotal/$botTotal',
+                    'Online $onlineTotal/$botTotal',
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    color: accent,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 54,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              child: Row(
+                children: [
+                  if (avatarWidgets.isEmpty)
+                    Padding(
+                      key: const ValueKey('hubs-connected-empty-label'),
+                      padding: const EdgeInsets.only(right: 10, top: 14),
+                      child: Text(
+                        s.t('연결된 봇이 없습니다', 'No bots connected'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: isDark
+                              ? AppColors.darkMuted
+                              : AppColors.lightMuted,
+                        ),
+                      ),
+                    )
+                  else
+                    for (var i = 0; i < avatarWidgets.length; i++)
+                      Padding(
+                        padding: EdgeInsets.only(right: i == 0 ? 6 : 6),
+                        child: avatarWidgets[i],
+                      ),
+                  Semantics(
+                    button: true,
+                    label: s.t('봇 · 서비스 연결 추가', 'Add bot or service'),
+                    child: Material(
+                      key: const ValueKey('hubs-connected-add-btn'),
+                      type: MaterialType.transparency,
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: () => unawaited(_openPairingImportDialog(s)),
+                        child: SizedBox(
+                          width: 48,
+                          height: 52,
+                          child: Center(
+                            child: CustomPaint(
+                              size: const Size(44, 44),
+                              painter: _DashedCirclePainter(
+                                color: accent.withValues(
+                                  alpha: isDark ? 0.72 : 0.58,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.add_rounded,
+                                size: 20,
+                                color: accent,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// One warm-soft settings row for opening a shell sheet. The key stays on
+  /// the full-width `>= 48dp` ink target so existing accessibility tests can
+  /// measure the actual tap surface.
+  Widget _buildQuickSheetTile({
+    required Key tileKey,
+    required KubaiIconName icon,
+    required String title,
+    required String subtitle,
+    required String semanticLabel,
+    required VoidCallback onTap,
+    required bool isDark,
+    int? badgeCount,
+  }) {
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    Widget leading = _PastelIconBadge(
+      accent: accent,
+      size: 32,
+      child: KubaiDuoIcon(icon, size: 18, color: accent, active: true),
+    );
+    if (badgeCount != null) {
+      leading = Badge(
+        isLabelVisible: badgeCount > 0,
+        backgroundColor: accent,
+        textColor: isDark ? AppColors.darkOnTeal : Colors.white,
+        label: Text('$badgeCount'),
+        child: leading,
+      );
+    }
+
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          key: tileKey,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+              child: Row(
+                children: [
+                  leading,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.1,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.25,
+                            color: muted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(Icons.chevron_right_rounded, size: 19, color: muted),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final s = AppStrings.of(context, controller);
     final active = controller.activeHub;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final activityCount =
+        controller.pendingApprovals.length +
+        controller.totalUnreadCount +
+        controller.reviewTaskCount;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
       children: [
+        _buildConnectedServicesCard(context, s, isDark),
+        const SizedBox(height: 14),
         Wrap(
           spacing: 8,
           runSpacing: 6,
@@ -727,6 +1122,14 @@ class _HubsTabState extends State<HubsTab> {
           ],
         ),
         const SizedBox(height: 10),
+        if (controller.hubs.isNotEmpty) ...[
+          _buildPairingCard(context, s, active),
+          if (_onboardingLoaded && !_onboardingDismissed) ...[
+            const SizedBox(height: 6),
+            _buildOnboardingChecklistCard(context, s),
+          ],
+          const SizedBox(height: 6),
+        ],
         if (controller.hubs.isEmpty) ...[
           Card(
             key: const ValueKey('hubs-empty-state-card'),
@@ -819,6 +1222,11 @@ class _HubsTabState extends State<HubsTab> {
               ),
             ),
           ),
+          if (_onboardingLoaded && !_onboardingDismissed) ...[
+            _buildOnboardingChecklistCard(context, s),
+            const SizedBox(height: 6),
+          ],
+          _buildPairingCard(context, s, active),
         ],
         for (final hub in controller.hubs)
           Card(
@@ -1014,22 +1422,21 @@ class _HubsTabState extends State<HubsTab> {
             ),
           ),
         ],
-        if (controller.hubs.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          _buildPairingCard(context, s, active),
-          if (_onboardingLoaded && !_onboardingDismissed) ...[
-            const SizedBox(height: 6),
-            _buildOnboardingChecklistCard(context, s),
-          ],
-        ],
         const SizedBox(height: 14),
         _buildSettingsSectionHeader(
-          s.t('알림 · 기기', 'Notifications & Devices'),
+          s.t('일반', 'General'),
           headerKey: _notificationsSectionKey,
         ),
         const SizedBox(height: 7),
         Card(
           key: const ValueKey('hubs-notifications-section-card'),
+          shape: _hubsWarmCardShape(isDark),
+          elevation: isDark ? 1.0 : 1.6,
+          shadowColor: isDark
+              ? Colors.black.withValues(alpha: 0.30)
+              : const Color(0xFF3B342C).withValues(alpha: 0.08),
+          surfaceTintColor: Colors.transparent,
+          color: isDark ? AppColors.darkCard : AppColors.lightCard,
           margin: EdgeInsets.zero,
           clipBehavior: Clip.antiAlias,
           child: Column(
@@ -1244,26 +1651,82 @@ class _HubsTabState extends State<HubsTab> {
             ],
           ),
         ),
-        if (controller.hubs.isEmpty) ...[
-          if (_onboardingLoaded && !_onboardingDismissed) ...[
-            const SizedBox(height: 10),
-            _buildOnboardingChecklistCard(context, s),
-          ],
-          const SizedBox(height: 10),
-          _buildPairingCard(context, s, active),
-        ],
-        const SizedBox(height: 18),
-        _buildSettingsSectionHeader(
-          s.t('워크스페이스 · 일반', 'Workspace & General'),
-        ),
-        const SizedBox(height: 7),
+        const SizedBox(height: 10),
         Card(
           key: const ValueKey('hubs-workspace-prefs-card'),
+          shape: _hubsWarmCardShape(isDark),
+          elevation: isDark ? 1.0 : 1.6,
+          shadowColor: isDark
+              ? Colors.black.withValues(alpha: 0.30)
+              : const Color(0xFF3B342C).withValues(alpha: 0.08),
+          surfaceTintColor: Colors.transparent,
+          color: isDark ? AppColors.darkCard : AppColors.lightCard,
           margin: EdgeInsets.zero,
           clipBehavior: Clip.antiAlias,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              _buildQuickSheetTile(
+                tileKey: const Key('home-more-ceo-inbox-btn'),
+                icon: KubaiIconName.list,
+                title: s.t('확인할 일', 'Decision Inbox'),
+                subtitle: s.t(
+                  '승인 · 응답 · 차단 항목 처리',
+                  'Resolve approvals, replies, and blockers',
+                ),
+                semanticLabel: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
+                isDark: isDark,
+                badgeCount: controller.inboxActionCount,
+                onTap: () =>
+                    unawaited(openHomeCeoInboxSheet(context, controller)),
+              ),
+              const Divider(height: 1, indent: 58),
+              _buildQuickSheetTile(
+                tileKey: const ValueKey('home-today-brief-btn'),
+                icon: KubaiIconName.today,
+                title: s.t('오늘의 브리핑', 'Today Brief'),
+                subtitle: s.t(
+                  '핵심 KPI와 바로가기를 확인',
+                  'Review live KPIs and quick jumps',
+                ),
+                semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
+                isDark: isDark,
+                onTap: () =>
+                    unawaited(openHomeTodayBriefSheet(context, controller)),
+              ),
+              const Divider(height: 1, indent: 58),
+              _buildQuickSheetTile(
+                tileKey: const ValueKey('home-command-sheet-btn'),
+                icon: KubaiIconName.bolt,
+                title: s.t('빠른 명령', 'Quick Commands'),
+                subtitle: s.t(
+                  '검색 · 이동 · 테마 전환',
+                  'Search, jump, and toggle theme',
+                ),
+                semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
+                isDark: isDark,
+                onTap: () =>
+                    unawaited(openHomeCommandPaletteSheet(context, controller)),
+              ),
+              const Divider(height: 1, indent: 58),
+              _buildQuickSheetTile(
+                tileKey: const Key('home-activity-btn'),
+                icon: KubaiIconName.bell,
+                title: s.t('활동 센터', 'Activity Center'),
+                subtitle: s.t(
+                  '승인 · 업무 · 대화방 알림',
+                  'Approvals, tasks, and room alerts',
+                ),
+                semanticLabel: s.t(
+                  '활동 및 알림 센터',
+                  'Activity and notifications center',
+                ),
+                isDark: isDark,
+                badgeCount: activityCount,
+                onTap: () =>
+                    unawaited(openHomeActivityCenterSheet(context, controller)),
+              ),
+              const Divider(height: 1),
               Padding(
                 padding: const EdgeInsets.all(14),
                 child: Column(
@@ -1714,126 +2177,16 @@ class _HubsTabState extends State<HubsTab> {
             ],
           ),
         ),
-        const SizedBox(height: 18),
-        _buildSettingsSectionHeader(
-          s.t('백업 · 개인정보', 'Backup & Privacy'),
-        ),
-        const SizedBox(height: 7),
-        Card(
-          key: const ValueKey('hubs-prefs-backup-card'),
-          margin: EdgeInsets.zero,
-          clipBehavior: Clip.antiAlias,
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    KubaiDuoIcon(
-                      KubaiIconName.history,
-                      size: 18,
-                      color: Theme.of(context).brightness == Brightness.dark
-                          ? AppColors.teal
-                          : AppColors.chatUnreadLight,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        s.t('로컬 UI 설정 백업 · 복원', 'Local UI Prefs Backup & Restore'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  s.t(
-                    '허용된 peers_bridge.* UI 설정만 JSON으로 내보내거나 복원합니다 (인증 토큰 제외).',
-                    'Export or restore strictly allowlisted peers_bridge.* UI prefs as JSON (excludes auth tokens).',
-                  ),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Theme.of(context).brightness == Brightness.dark
-                        ? AppColors.darkSoft
-                        : AppColors.slateLightText,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    Semantics(
-                      button: true,
-                      label: s.t('UI 설정 JSON 내보내기', 'Export UI preferences JSON'),
-                      child: Tooltip(
-                        message: s.t('JSON 복사', 'Copy JSON'),
-                        child: FilledButton.tonalIcon(
-                          key: const ValueKey('hubs-prefs-export-btn'),
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: () => _exportUiPrefs(s),
-                          icon: const KubaiDuoIcon(KubaiIconName.export, size: 17),
-                          label: Text(s.t('JSON 내보내기', 'Export JSON')),
-                        ),
-                      ),
-                    ),
-                    Semantics(
-                      button: true,
-                      label: s.t('UI 설정 JSON 복원', 'Import UI preferences JSON'),
-                      child: Tooltip(
-                        message: s.t('JSON 붙여넣기 복원', 'Paste JSON to restore'),
-                        child: OutlinedButton.icon(
-                          key: const ValueKey('hubs-prefs-import-btn'),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: () => _openImportUiPrefsDialog(s),
-                          icon: const KubaiDuoIcon(KubaiIconName.download, size: 17),
-                          label: Text(s.t('JSON 복원', 'Import JSON')),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                const Divider(height: 1, indent: 32),
-                ListTile(
-                  key: const ValueKey('hubs-privacy-policy-tile'),
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.privacy_tip_outlined, size: 20),
-                  title: Text(
-                    s.t('개인정보처리방침', 'Privacy Policy'),
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                  trailing: const Icon(Icons.open_in_new, size: 18),
-                  onTap: () => _launch(Uri.parse(kPrivacyPolicyUrl)),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 18),
-        _buildSettingsSectionHeader(
-          s.t('화면 · 언어', 'Appearance & Language'),
-        ),
-        const SizedBox(height: 7),
+        const SizedBox(height: 10),
         Card(
           key: const ValueKey('hubs-appearance-language-card'),
+          shape: _hubsWarmCardShape(isDark),
+          elevation: isDark ? 1.0 : 1.6,
+          shadowColor: isDark
+              ? Colors.black.withValues(alpha: 0.30)
+              : const Color(0xFF3B342C).withValues(alpha: 0.08),
+          surfaceTintColor: Colors.transparent,
+          color: isDark ? AppColors.darkCard : AppColors.lightCard,
           margin: EdgeInsets.zero,
           clipBehavior: Clip.antiAlias,
           child: Column(
@@ -2011,12 +2364,17 @@ class _HubsTabState extends State<HubsTab> {
           ),
         ),
         const SizedBox(height: 18),
-        _buildSettingsSectionHeader(
-          s.t('음성 · 허브봇', 'Voice & HubBot'),
-        ),
+        _buildSettingsSectionHeader(s.t('허브봇 · 음성', 'HubBot · Voice')),
         const SizedBox(height: 7),
         Card(
           key: const ValueKey('hubs-voice-hubbot-card'),
+          shape: _hubsWarmCardShape(isDark),
+          elevation: isDark ? 1.0 : 1.6,
+          shadowColor: isDark
+              ? Colors.black.withValues(alpha: 0.30)
+              : const Color(0xFF3B342C).withValues(alpha: 0.08),
+          surfaceTintColor: Colors.transparent,
+          color: isDark ? AppColors.darkCard : AppColors.lightCard,
           margin: EdgeInsets.zero,
           clipBehavior: Clip.antiAlias,
           child: Column(
@@ -2140,6 +2498,138 @@ class _HubsTabState extends State<HubsTab> {
                 ),
               ),
             ],
+          ),
+        ),
+        const SizedBox(height: 18),
+        _buildSettingsSectionHeader(
+          s.t('기기 · 커넥터 · 데이터', 'Devices · Connectors · Data'),
+        ),
+        const SizedBox(height: 7),
+        Card(
+          key: const ValueKey('hubs-prefs-backup-card'),
+          shape: _hubsWarmCardShape(isDark),
+          elevation: isDark ? 1.0 : 1.6,
+          shadowColor: isDark
+              ? Colors.black.withValues(alpha: 0.30)
+              : const Color(0xFF3B342C).withValues(alpha: 0.08),
+          surfaceTintColor: Colors.transparent,
+          color: isDark ? AppColors.darkCard : AppColors.lightCard,
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    KubaiDuoIcon(
+                      KubaiIconName.history,
+                      size: 18,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? AppColors.teal
+                          : AppColors.chatUnreadLight,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '로컬 UI 설정 백업 · 복원',
+                          'Local UI Prefs Backup & Restore',
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  s.t(
+                    '허용된 peers_bridge.* UI 설정만 JSON으로 내보내거나 복원합니다 (인증 토큰 제외).',
+                    'Back up or restore strictly allowlisted peers_bridge.* UI prefs as JSON (excludes auth tokens).',
+                  ),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? AppColors.darkSoft
+                        : AppColors.slateLightText,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Semantics(
+                      button: true,
+                      label: s.t(
+                        'UI 설정 JSON 내보내기',
+                        'Back up UI preferences JSON',
+                      ),
+                      child: Tooltip(
+                        message: s.t('JSON 복사', 'Copy JSON'),
+                        child: FilledButton.tonalIcon(
+                          key: const ValueKey('hubs-prefs-export-btn'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            visualDensity: VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.padded,
+                          ),
+                          onPressed: () => _exportUiPrefs(s),
+                          icon: const KubaiDuoIcon(
+                            KubaiIconName.export,
+                            size: 17,
+                          ),
+                          label: Text(s.t('JSON 내보내기', 'Back up JSON')),
+                        ),
+                      ),
+                    ),
+                    Semantics(
+                      button: true,
+                      label: s.t('UI 설정 JSON 복원', 'Import UI preferences JSON'),
+                      child: Tooltip(
+                        message: s.t('JSON 붙여넣기 복원', 'Paste JSON to restore'),
+                        child: OutlinedButton.icon(
+                          key: const ValueKey('hubs-prefs-import-btn'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            visualDensity: VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.padded,
+                          ),
+                          onPressed: () => _openImportUiPrefsDialog(s),
+                          icon: const KubaiDuoIcon(
+                            KubaiIconName.download,
+                            size: 17,
+                          ),
+                          label: Text(s.t('JSON 복원', 'Import JSON')),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                const Divider(height: 1, indent: 32),
+                ListTile(
+                  key: const ValueKey('hubs-privacy-policy-tile'),
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.privacy_tip_outlined, size: 20),
+                  title: Text(
+                    s.t('개인정보처리방침', 'Privacy Policy'),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  trailing: const Icon(Icons.open_in_new, size: 18),
+                  onTap: () => _launch(Uri.parse(kPrivacyPolicyUrl)),
+                ),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 20),
@@ -2571,6 +3061,37 @@ class _HubsTabState extends State<HubsTab> {
       ),
     );
   }
+}
+
+class _DashedCirclePainter extends CustomPainter {
+  const _DashedCirclePainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round;
+    final radius = (math.min(size.width, size.height) / 2) - 1.5;
+    final rect = Rect.fromCircle(
+      center: size.center(Offset.zero),
+      radius: radius,
+    );
+    const dashCount = 12;
+    const gapFraction = 0.38;
+    final sweep = (math.pi * 2 / dashCount) * (1 - gapFraction);
+    final step = math.pi * 2 / dashCount;
+    for (var i = 0; i < dashCount; i++) {
+      canvas.drawArc(rect, -math.pi / 2 + step * i, sweep, false, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedCirclePainter oldDelegate) =>
+      oldDelegate.color != color;
 }
 
 class _PairingImportDialog extends StatefulWidget {
@@ -4291,731 +4812,705 @@ class _GetStartedOnboardingSheetState
           child: ConstrainedBox(
             constraints: BoxConstraints(maxHeight: maxSheetHeight),
             child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.rocket_launch_rounded,
-                        size: 20,
-                        color: accentFg,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Semantics(
-                          header: true,
-                          child: Text(
-                            s.t('시작 가이드', 'Get Started'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w700,
-                            ),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.rocket_launch_rounded,
+                      size: 20,
+                      color: accentFg,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          s.t('시작 가이드', 'Get Started'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
-                      Semantics(
-                        button: true,
-                        label: s.t('시작 가이드 닫기', 'Close Get Started'),
-                        child: IconButton(
-                          key: const ValueKey('get-started-close-btn'),
-                          style: IconButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          tooltip: s.t('닫기', 'Close'),
-                          icon: const Icon(Icons.close_rounded),
-                          onPressed: () => Navigator.of(context).pop(),
+                    ),
+                    Semantics(
+                      button: true,
+                      label: s.t('시작 가이드 닫기', 'Close Get Started'),
+                      child: IconButton(
+                        key: const ValueKey('get-started-close-btn'),
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          visualDensity: VisualDensity.standard,
+                          tapTargetSize: MaterialTapTargetSize.padded,
                         ),
+                        tooltip: s.t('닫기', 'Close'),
+                        icon: const Icon(Icons.close_rounded),
+                        onPressed: () => Navigator.of(context).pop(),
                       ),
-                    ],
-                  ),
-                  const Divider(height: 1),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      key: const ValueKey('get-started-sheet-scroll'),
-                      padding: const EdgeInsets.only(top: 12, bottom: 12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          // ── Section 1: 5-Step Live Checklist ──
-                          Container(
-                            key: const ValueKey('get-started-checklist-section'),
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: panelBg,
-                              borderRadius: BorderRadius.circular(AppRadius.md),
-                              border: Border.all(color: borderCol),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  alignment: WrapAlignment.spaceBetween,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      s.t(
-                                        '워크스페이스 설정 ($doneCount / 5)',
-                                        'Set up your workspace ($doneCount of 5)',
+                    ),
+                  ],
+                ),
+                const Divider(height: 1),
+                Flexible(
+                  child: SingleChildScrollView(
+                    key: const ValueKey('get-started-sheet-scroll'),
+                    padding: const EdgeInsets.only(top: 12, bottom: 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // ── Section 1: 5-Step Live Checklist ──
+                        Container(
+                          key: const ValueKey('get-started-checklist-section'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: panelBg,
+                            borderRadius: BorderRadius.circular(AppRadius.md),
+                            border: Border.all(color: borderCol),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    s.t(
+                                      '워크스페이스 설정 ($doneCount / 5)',
+                                      'Set up your workspace ($doneCount of 5)',
+                                    ),
+                                    key: const ValueKey(
+                                      'get-started-progress-title',
+                                    ),
+                                    style: const TextStyle(
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                  Semantics(
+                                    button: true,
+                                    label: s.t('설정 건너뛰기', 'Skip setup'),
+                                    child: Tooltip(
+                                      message: s.t(
+                                        '온보딩 건너뛰기',
+                                        'Skip onboarding setup',
                                       ),
-                                      key: const ValueKey(
-                                        'get-started-progress-title',
+                                      child: TextButton(
+                                        key: const ValueKey(
+                                          'get-started-skip-btn',
+                                        ),
+                                        style: TextButton.styleFrom(
+                                          minimumSize: const Size(48, 48),
+                                          visualDensity: VisualDensity.standard,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.padded,
+                                        ),
+                                        onPressed: _skipSetup,
+                                        child: Text(
+                                          s.t('설정 건너뛰기', 'Skip setup'),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(999),
+                                child: LinearProgressIndicator(
+                                  key: const ValueKey(
+                                    'get-started-progress-bar',
+                                  ),
+                                  minHeight: 7,
+                                  value: doneCount / 5.0,
+                                  backgroundColor: borderCol.withValues(
+                                    alpha: 0.65,
+                                  ),
+                                  valueColor: AlwaysStoppedAnimation<Color>(
+                                    emeraldFg,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              for (var i = 0; i < checklist.length; i++) ...[
+                                () {
+                                  final item = checklist[i];
+                                  final isActive = i == activeStepIndex;
+                                  return Container(
+                                    key: ValueKey('get-started-step-$i'),
+                                    margin: EdgeInsets.only(
+                                      bottom: i == checklist.length - 1 ? 0 : 8,
+                                    ),
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(
+                                      color: isActive
+                                          ? accentFg.withValues(
+                                              alpha: isDark ? 0.14 : 0.08,
+                                            )
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color: isActive
+                                            ? accentFg.withValues(alpha: 0.65)
+                                            : borderCol.withValues(alpha: 0.6),
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                top: 1,
+                                              ),
+                                              child: Icon(
+                                                item.done
+                                                    ? Icons.check_circle_rounded
+                                                    : (isActive
+                                                          ? Icons
+                                                                .play_circle_filled_rounded
+                                                          : Icons
+                                                                .radio_button_unchecked_rounded),
+                                                size: 18,
+                                                color: item.done
+                                                    ? emeraldFg
+                                                    : (isActive
+                                                          ? accentFg
+                                                          : mutedFg),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    item.title,
+                                                    style: TextStyle(
+                                                      fontSize: 13.5,
+                                                      fontWeight:
+                                                          item.done || isActive
+                                                          ? FontWeight.w700
+                                                          : FontWeight.w500,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 2),
+                                                  Text(
+                                                    item.subtitle,
+                                                    key: ValueKey(
+                                                      'get-started-step-sub-$i',
+                                                    ),
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      height: 1.35,
+                                                      color: mutedFg,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        if (isActive) ...[
+                                          const SizedBox(height: 8),
+                                          Semantics(
+                                            button: true,
+                                            label: item.ctaLabel,
+                                            child: FilledButton.tonalIcon(
+                                              key: ValueKey(
+                                                'get-started-step-cta-$i',
+                                              ),
+                                              style: FilledButton.styleFrom(
+                                                minimumSize: const Size(48, 48),
+                                                visualDensity:
+                                                    VisualDensity.standard,
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .padded,
+                                              ),
+                                              onPressed: item.onCta,
+                                              icon: const Icon(
+                                                Icons.arrow_forward_rounded,
+                                                size: 17,
+                                              ),
+                                              label: Text(item.ctaLabel),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  );
+                                }(),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+
+                        // ── Section 2: 1-Line Quick Bot Draft Builder ──
+                        Container(
+                          key: const ValueKey('get-started-draft-section'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: panelBg,
+                            borderRadius: BorderRadius.circular(AppRadius.md),
+                            border: Border.all(color: borderCol),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.auto_awesome_rounded,
+                                    size: 18,
+                                    color: accentFg,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      s.t(
+                                        '1줄 빠른 봇 초안 빌더',
+                                        '1-Line Quick Bot Draft Builder',
                                       ),
                                       style: const TextStyle(
                                         fontSize: 14.5,
                                         fontWeight: FontWeight.w700,
-                                        fontFeatures: [
-                                          FontFeature.tabularFigures(),
-                                        ],
                                       ),
-                                    ),
-                                    Semantics(
-                                      button: true,
-                                      label: s.t('설정 건너뛰기', 'Skip setup'),
-                                      child: Tooltip(
-                                        message: s.t(
-                                          '온보딩 건너뛰기',
-                                          'Skip onboarding setup',
-                                        ),
-                                        child: TextButton(
-                                          key: const ValueKey(
-                                            'get-started-skip-btn',
-                                          ),
-                                          style: TextButton.styleFrom(
-                                            minimumSize: const Size(48, 48),
-                                            visualDensity:
-                                                VisualDensity.standard,
-                                            tapTargetSize:
-                                                MaterialTapTargetSize.padded,
-                                          ),
-                                          onPressed: _skipSetup,
-                                          child: Text(
-                                            s.t('설정 건너뛰기', 'Skip setup'),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(999),
-                                  child: LinearProgressIndicator(
-                                    key: const ValueKey(
-                                      'get-started-progress-bar',
-                                    ),
-                                    minHeight: 7,
-                                    value: doneCount / 5.0,
-                                    backgroundColor: borderCol.withValues(
-                                      alpha: 0.65,
-                                    ),
-                                    valueColor: AlwaysStoppedAnimation<Color>(
-                                      emeraldFg,
                                     ),
                                   ),
-                                ),
-                                const SizedBox(height: 12),
-                                for (var i = 0; i < checklist.length; i++) ...[
-                                  () {
-                                    final item = checklist[i];
-                                    final isActive = i == activeStepIndex;
-                                    return Container(
-                                      key: ValueKey('get-started-step-$i'),
-                                      margin: EdgeInsets.only(
-                                        bottom: i == checklist.length - 1
-                                            ? 0
-                                            : 8,
-                                      ),
-                                      padding: const EdgeInsets.all(10),
-                                      decoration: BoxDecoration(
-                                        color: isActive
-                                            ? accentFg.withValues(
-                                                alpha: isDark ? 0.14 : 0.08,
-                                              )
-                                            : Colors.transparent,
-                                        borderRadius: BorderRadius.circular(10),
-                                        border: Border.all(
-                                          color: isActive
-                                              ? accentFg.withValues(alpha: 0.65)
-                                              : borderCol.withValues(
-                                                  alpha: 0.6,
-                                                ),
-                                        ),
-                                      ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Row(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Padding(
-                                                padding: const EdgeInsets.only(
-                                                  top: 1,
-                                                ),
-                                                child: Icon(
-                                                  item.done
-                                                      ? Icons
-                                                            .check_circle_rounded
-                                                      : (isActive
-                                                            ? Icons
-                                                                  .play_circle_filled_rounded
-                                                            : Icons
-                                                                  .radio_button_unchecked_rounded),
-                                                  size: 18,
-                                                  color: item.done
-                                                      ? emeraldFg
-                                                      : (isActive
-                                                            ? accentFg
-                                                            : mutedFg),
-                                                ),
-                                              ),
-                                              const SizedBox(width: 8),
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Text(
-                                                      item.title,
-                                                      style: TextStyle(
-                                                        fontSize: 13.5,
-                                                        fontWeight:
-                                                            item.done ||
-                                                                isActive
-                                                            ? FontWeight.w700
-                                                            : FontWeight.w500,
-                                                      ),
-                                                    ),
-                                                    const SizedBox(height: 2),
-                                                    Text(
-                                                      item.subtitle,
-                                                      key: ValueKey(
-                                                        'get-started-step-sub-$i',
-                                                      ),
-                                                      style: TextStyle(
-                                                        fontSize: 12,
-                                                        height: 1.35,
-                                                        color: mutedFg,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          if (isActive) ...[
-                                            const SizedBox(height: 8),
-                                            Semantics(
-                                              button: true,
-                                              label: item.ctaLabel,
-                                              child: FilledButton.tonalIcon(
-                                                key: ValueKey(
-                                                  'get-started-step-cta-$i',
-                                                ),
-                                                style: FilledButton.styleFrom(
-                                                  minimumSize: const Size(
-                                                    48,
-                                                    48,
-                                                  ),
-                                                  visualDensity:
-                                                      VisualDensity.standard,
-                                                  tapTargetSize:
-                                                      MaterialTapTargetSize
-                                                          .padded,
-                                                ),
-                                                onPressed: item.onCta,
-                                                icon: const Icon(
-                                                  Icons.arrow_forward_rounded,
-                                                  size: 17,
-                                                ),
-                                                label: Text(item.ctaLabel),
-                                              ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    );
-                                  }(),
                                 ],
-                              ],
-                            ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                s.t(
+                                  '원하는 봇을 한 줄로 적으면 유형·전송·승인·폴링 설정을 자동으로 분석합니다.',
+                                  'Describe your bot in one line to live-parse type, transport, approval, and polling.',
+                                ),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.35,
+                                  color: mutedFg,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              TextField(
+                                key: const ValueKey('get-started-draft-input'),
+                                controller: _draftCtrl,
+                                focusNode: _draftFocus,
+                                onChanged: (_) => setState(() {}),
+                                decoration: InputDecoration(
+                                  labelText: s.t(
+                                    '봇 역할 한 줄 설명',
+                                    'Describe your bot in 1 line',
+                                  ),
+                                  hintText: s.t(
+                                    '예: 매일 브리핑하는 피클 앱봇 (외부 발송 승인 필요)',
+                                    'e.g. Pickle app bot for daily briefs with approval',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: [
+                                  _draftMetaChip(
+                                    key: const ValueKey('draft-chip-bot-type'),
+                                    label:
+                                        '${s.t('유형', 'Type')}: ${draftSpec.botTypeLabel}',
+                                    fg: cs.onSurface,
+                                    bg: cs.surfaceContainerHighest.withValues(
+                                      alpha: isDark ? 0.55 : 0.75,
+                                    ),
+                                    border: borderCol,
+                                  ),
+                                  _draftMetaChip(
+                                    key: const ValueKey('draft-chip-transport'),
+                                    label:
+                                        '${s.t('전송', 'Transport')}: ${draftSpec.transportLabel}',
+                                    fg: accentFg,
+                                    bg: accentFg.withValues(
+                                      alpha: isDark ? 0.14 : 0.10,
+                                    ),
+                                    border: accentFg.withValues(alpha: 0.45),
+                                  ),
+                                  _draftMetaChip(
+                                    key: const ValueKey('draft-chip-approval'),
+                                    label: draftSpec.approvalLabel,
+                                    fg: amberFg,
+                                    bg: amberBg,
+                                    border: amberBorder,
+                                    icon: Icons.verified_user_outlined,
+                                  ),
+                                  _draftMetaChip(
+                                    key: const ValueKey('draft-chip-polling'),
+                                    label:
+                                        '${s.t('폴링', 'Polling')}: ${draftSpec.pollingLabel}',
+                                    fg: cs.onSurface,
+                                    bg: cs.surfaceContainerHighest.withValues(
+                                      alpha: isDark ? 0.55 : 0.75,
+                                    ),
+                                    border: borderCol,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: [
+                                  Semantics(
+                                    button: true,
+                                    label: s.t(
+                                      '초안 프롬프트 복사',
+                                      'Copy draft prompt',
+                                    ),
+                                    child: Tooltip(
+                                      message: s.t(
+                                        '맞춤 연결 프롬프트 복사',
+                                        'Copy tailored connection prompt',
+                                      ),
+                                      child: FilledButton.tonalIcon(
+                                        key: const ValueKey(
+                                          'draft-copy-prompt-btn',
+                                        ),
+                                        style: FilledButton.styleFrom(
+                                          minimumSize: const Size(48, 48),
+                                          visualDensity: VisualDensity.standard,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.padded,
+                                        ),
+                                        onPressed: () =>
+                                            _copyDraftPrompt(s, draftSpec),
+                                        icon: const Icon(
+                                          Icons.copy_rounded,
+                                          size: 17,
+                                        ),
+                                        label: Text(
+                                          s.t('프롬프트 복사', 'Copy Prompt'),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Semantics(
+                                    button: true,
+                                    label: s.t(
+                                      '봇 등록 창 열기',
+                                      'Open bot registration',
+                                    ),
+                                    child: Tooltip(
+                                      message: s.t(
+                                        '초안 값으로 봇 등록 열기',
+                                        'Open register dialog prefilled from draft',
+                                      ),
+                                      child: FilledButton.icon(
+                                        key: const ValueKey(
+                                          'draft-open-register-btn',
+                                        ),
+                                        style: FilledButton.styleFrom(
+                                          minimumSize: const Size(48, 48),
+                                          visualDensity: VisualDensity.standard,
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.padded,
+                                        ),
+                                        onPressed: () =>
+                                            _openQuickRegister(s, draftSpec),
+                                        icon: const Icon(
+                                          Icons.add_circle_outline_rounded,
+                                          size: 17,
+                                        ),
+                                        label: Text(
+                                          s.t('등록 열기', 'Open Register'),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 14),
+                        ),
+                        const SizedBox(height: 14),
 
-                          // ── Section 2: 1-Line Quick Bot Draft Builder ──
-                          Container(
-                            key: const ValueKey('get-started-draft-section'),
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: panelBg,
-                              borderRadius: BorderRadius.circular(AppRadius.md),
-                              border: Border.all(color: borderCol),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      Icons.auto_awesome_rounded,
-                                      size: 18,
-                                      color: accentFg,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        s.t(
-                                          '1줄 빠른 봇 초안 빌더',
-                                          '1-Line Quick Bot Draft Builder',
-                                        ),
-                                        style: const TextStyle(
-                                          fontSize: 14.5,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  s.t(
-                                    '원하는 봇을 한 줄로 적으면 유형·전송·승인·폴링 설정을 자동으로 분석합니다.',
-                                    'Describe your bot in one line to live-parse type, transport, approval, and polling.',
-                                  ),
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    height: 1.35,
-                                    color: mutedFg,
-                                  ),
-                                ),
-                                const SizedBox(height: 10),
-                                TextField(
-                                  key: const ValueKey(
-                                    'get-started-draft-input',
-                                  ),
-                                  controller: _draftCtrl,
-                                  focusNode: _draftFocus,
-                                  onChanged: (_) => setState(() {}),
-                                  decoration: InputDecoration(
-                                    labelText: s.t(
-                                      '봇 역할 한 줄 설명',
-                                      'Describe your bot in 1 line',
-                                    ),
-                                    hintText: s.t(
-                                      '예: 매일 브리핑하는 피클 앱봇 (외부 발송 승인 필요)',
-                                      'e.g. Pickle app bot for daily briefs with approval',
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 10),
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 6,
-                                  children: [
-                                    _draftMetaChip(
-                                      key: const ValueKey(
-                                        'draft-chip-bot-type',
-                                      ),
-                                      label:
-                                          '${s.t('유형', 'Type')}: ${draftSpec.botTypeLabel}',
-                                      fg: cs.onSurface,
-                                      bg: cs.surfaceContainerHighest.withValues(
-                                        alpha: isDark ? 0.55 : 0.75,
-                                      ),
-                                      border: borderCol,
-                                    ),
-                                    _draftMetaChip(
-                                      key: const ValueKey(
-                                        'draft-chip-transport',
-                                      ),
-                                      label:
-                                          '${s.t('전송', 'Transport')}: ${draftSpec.transportLabel}',
-                                      fg: accentFg,
-                                      bg: accentFg.withValues(
-                                        alpha: isDark ? 0.14 : 0.10,
-                                      ),
-                                      border: accentFg.withValues(alpha: 0.45),
-                                    ),
-                                    _draftMetaChip(
-                                      key: const ValueKey(
-                                        'draft-chip-approval',
-                                      ),
-                                      label: draftSpec.approvalLabel,
-                                      fg: amberFg,
-                                      bg: amberBg,
-                                      border: amberBorder,
-                                      icon: Icons.verified_user_outlined,
-                                    ),
-                                    _draftMetaChip(
-                                      key: const ValueKey('draft-chip-polling'),
-                                      label:
-                                          '${s.t('폴링', 'Polling')}: ${draftSpec.pollingLabel}',
-                                      fg: cs.onSurface,
-                                      bg: cs.surfaceContainerHighest.withValues(
-                                        alpha: isDark ? 0.55 : 0.75,
-                                      ),
-                                      border: borderCol,
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    Semantics(
-                                      button: true,
-                                      label: s.t(
-                                        '초안 프롬프트 복사',
-                                        'Copy draft prompt',
-                                      ),
-                                      child: Tooltip(
-                                        message: s.t(
-                                          '맞춤 연결 프롬프트 복사',
-                                          'Copy tailored connection prompt',
-                                        ),
-                                        child: FilledButton.tonalIcon(
-                                          key: const ValueKey(
-                                            'draft-copy-prompt-btn',
-                                          ),
-                                          style: FilledButton.styleFrom(
-                                            minimumSize: const Size(48, 48),
-                                            visualDensity:
-                                                VisualDensity.standard,
-                                            tapTargetSize:
-                                                MaterialTapTargetSize.padded,
-                                          ),
-                                          onPressed: () =>
-                                              _copyDraftPrompt(s, draftSpec),
-                                          icon: const Icon(
-                                            Icons.copy_rounded,
-                                            size: 17,
-                                          ),
-                                          label: Text(
-                                            s.t('프롬프트 복사', 'Copy Prompt'),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Semantics(
-                                      button: true,
-                                      label: s.t(
-                                        '봇 등록 창 열기',
-                                        'Open bot registration',
-                                      ),
-                                      child: Tooltip(
-                                        message: s.t(
-                                          '초안 값으로 봇 등록 열기',
-                                          'Open register dialog prefilled from draft',
-                                        ),
-                                        child: FilledButton.icon(
-                                          key: const ValueKey(
-                                            'draft-open-register-btn',
-                                          ),
-                                          style: FilledButton.styleFrom(
-                                            minimumSize: const Size(48, 48),
-                                            visualDensity:
-                                                VisualDensity.standard,
-                                            tapTargetSize:
-                                                MaterialTapTargetSize.padded,
-                                          ),
-                                          onPressed: () =>
-                                              _openQuickRegister(s, draftSpec),
-                                          icon: const Icon(
-                                            Icons.add_circle_outline_rounded,
-                                            size: 17,
-                                          ),
-                                          label: Text(
-                                            s.t('등록 열기', 'Open Register'),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
+                        // ── Section 3: Start from a Template ──
+                        Container(
+                          key: const ValueKey('get-started-templates-section'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: panelBg,
+                            borderRadius: BorderRadius.circular(AppRadius.md),
+                            border: Border.all(color: borderCol),
                           ),
-                          const SizedBox(height: 14),
-
-                          // ── Section 3: Start from a Template ──
-                          Container(
-                            key: const ValueKey(
-                              'get-started-templates-section',
-                            ),
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: panelBg,
-                              borderRadius: BorderRadius.circular(AppRadius.md),
-                              border: Border.all(color: borderCol),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Icon(
-                                      Icons.grid_view_rounded,
-                                      size: 18,
-                                      color: accentFg,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        s.t(
-                                          '템플릿으로 시작하기',
-                                          'Start from a Template',
-                                        ),
-                                        style: const TextStyle(
-                                          fontSize: 14.5,
-                                          fontWeight: FontWeight.w700,
-                                        ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.grid_view_rounded,
+                                    size: 18,
+                                    color: accentFg,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      s.t(
+                                        '템플릿으로 시작하기',
+                                        'Start from a Template',
+                                      ),
+                                      style: const TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w700,
                                       ),
                                     ),
-                                  ],
-                                ),
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children: [
-                                    for (final cat in [
-                                      ('all', s.t('전체', 'All')),
-                                      ('pc', s.t('PC·CLI', 'PC & CLI')),
-                                      ('cloud', s.t('클라우드', 'Cloud')),
-                                      ('appbot', s.t('앱봇', 'App Bot')),
-                                    ])
-                                      ChoiceChip(
-                                        key: ValueKey('template-cat-${cat.$1}'),
-                                        visualDensity: VisualDensity.standard,
-                                        materialTapTargetSize:
-                                            MaterialTapTargetSize.padded,
-                                        showCheckmark: false,
-                                        shape: const StadiumBorder(),
-                                        label: Text(cat.$2),
-                                        selected: _selectedCategory == cat.$1,
-                                        onSelected: (_) => setState(
-                                          () => _selectedCategory = cat.$1,
-                                        ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  for (final cat in [
+                                    ('all', s.t('전체', 'All')),
+                                    ('pc', s.t('PC·CLI', 'PC & CLI')),
+                                    ('cloud', s.t('클라우드', 'Cloud')),
+                                    ('appbot', s.t('앱봇', 'App Bot')),
+                                  ])
+                                    ChoiceChip(
+                                      key: ValueKey('template-cat-${cat.$1}'),
+                                      visualDensity: VisualDensity.standard,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.padded,
+                                      showCheckmark: false,
+                                      shape: const StadiumBorder(),
+                                      label: Text(cat.$2),
+                                      selected: _selectedCategory == cat.$1,
+                                      onSelected: (_) => setState(
+                                        () => _selectedCategory = cat.$1,
                                       ),
-                                  ],
-                                ),
-                                const SizedBox(height: 10),
-                                LayoutBuilder(
-                                  builder: (context, constraints) {
-                                    final twoCols = constraints.maxWidth >= 520;
-                                    const gap = 10.0;
-                                    final cardWidth = twoCols
-                                        ? (constraints.maxWidth - gap) / 2
-                                        : constraints.maxWidth;
-                                    return Wrap(
-                                      spacing: gap,
-                                      runSpacing: gap,
-                                      children: [
-                                        for (final tpl in visibleTemplates)
-                                          () {
-                                            final isOnline = c.botPeers.any(
-                                              (p) =>
-                                                  p.isOnline &&
-                                                  tpl.matchesPeer(p),
-                                            );
-                                            final isPicked =
-                                                _selectedTemplateId == tpl.id;
-                                            final title = s.isEnglish
-                                                ? tpl.titleEn
-                                                : tpl.titleKo;
-                                            final desc = s.isEnglish
-                                                ? tpl.descEn
-                                                : tpl.descKo;
-                                            final transport = s.isEnglish
-                                                ? tpl.transportEn
-                                                : tpl.transportKo;
-                                            return SizedBox(
-                                              width: cardWidth,
-                                              child: Semantics(
-                                                button: true,
-                                                label:
-                                                    '$title${isOnline ? ', online' : ''}',
-                                                child: Material(
-                                                  color: isDark
-                                                      ? AppColors.darkPanel
-                                                      : AppColors.lightCard,
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final twoCols = constraints.maxWidth >= 520;
+                                  const gap = 10.0;
+                                  final cardWidth = twoCols
+                                      ? (constraints.maxWidth - gap) / 2
+                                      : constraints.maxWidth;
+                                  return Wrap(
+                                    spacing: gap,
+                                    runSpacing: gap,
+                                    children: [
+                                      for (final tpl in visibleTemplates)
+                                        () {
+                                          final isOnline = c.botPeers.any(
+                                            (p) =>
+                                                p.isOnline &&
+                                                tpl.matchesPeer(p),
+                                          );
+                                          final isPicked =
+                                              _selectedTemplateId == tpl.id;
+                                          final title = s.isEnglish
+                                              ? tpl.titleEn
+                                              : tpl.titleKo;
+                                          final desc = s.isEnglish
+                                              ? tpl.descEn
+                                              : tpl.descKo;
+                                          final transport = s.isEnglish
+                                              ? tpl.transportEn
+                                              : tpl.transportKo;
+                                          return SizedBox(
+                                            width: cardWidth,
+                                            child: Semantics(
+                                              button: true,
+                                              label:
+                                                  '$title${isOnline ? ', online' : ''}',
+                                              child: Material(
+                                                color: isDark
+                                                    ? AppColors.darkPanel
+                                                    : AppColors.lightCard,
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
+                                                child: InkWell(
+                                                  key: ValueKey(
+                                                    'template-card-${tpl.id}',
+                                                  ),
                                                   borderRadius:
                                                       BorderRadius.circular(12),
-                                                  child: InkWell(
-                                                    key: ValueKey(
-                                                      'template-card-${tpl.id}',
-                                                    ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          12,
+                                                  onTap: () =>
+                                                      _applyTemplate(s, tpl),
+                                                  child: ConstrainedBox(
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                          minHeight: 48,
                                                         ),
-                                                    onTap: () =>
-                                                        _applyTemplate(s, tpl),
-                                                    child: ConstrainedBox(
-                                                      constraints:
-                                                          const BoxConstraints(
-                                                            minHeight: 48,
+                                                    child: Container(
+                                                      padding:
+                                                          const EdgeInsets.all(
+                                                            12,
                                                           ),
-                                                      child: Container(
-                                                        padding:
-                                                            const EdgeInsets.all(
+                                                      decoration: BoxDecoration(
+                                                        borderRadius:
+                                                            BorderRadius.circular(
                                                               12,
                                                             ),
-                                                        decoration: BoxDecoration(
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                12,
-                                                              ),
-                                                          border: Border.all(
-                                                            color: isPicked
-                                                                ? accentFg
-                                                                : borderCol,
-                                                            width: isPicked
-                                                                ? 1.5
-                                                                : 1.0,
-                                                          ),
+                                                        border: Border.all(
+                                                          color: isPicked
+                                                              ? accentFg
+                                                              : borderCol,
+                                                          width: isPicked
+                                                              ? 1.5
+                                                              : 1.0,
                                                         ),
-                                                        child: Column(
-                                                          crossAxisAlignment:
-                                                              CrossAxisAlignment
-                                                                  .start,
-                                                          children: [
-                                                            Row(
-                                                              children: [
-                                                                Icon(
-                                                                  tpl.icon,
-                                                                  size: 18,
-                                                                  color:
-                                                                      accentFg,
+                                                      ),
+                                                      child: Column(
+                                                        crossAxisAlignment:
+                                                            CrossAxisAlignment
+                                                                .start,
+                                                        children: [
+                                                          Row(
+                                                            children: [
+                                                              Icon(
+                                                                tpl.icon,
+                                                                size: 18,
+                                                                color: accentFg,
+                                                              ),
+                                                              const SizedBox(
+                                                                width: 6,
+                                                              ),
+                                                              Expanded(
+                                                                child: Text(
+                                                                  title,
+                                                                  maxLines: 1,
+                                                                  overflow:
+                                                                      TextOverflow
+                                                                          .ellipsis,
+                                                                  style: const TextStyle(
+                                                                    fontSize:
+                                                                        13.5,
+                                                                    fontWeight:
+                                                                        FontWeight
+                                                                            .w700,
+                                                                  ),
                                                                 ),
-                                                                const SizedBox(
-                                                                  width: 6,
-                                                                ),
-                                                                Expanded(
+                                                              ),
+                                                              if (isOnline)
+                                                                Container(
+                                                                  key: ValueKey(
+                                                                    'template-online-badge-${tpl.id}',
+                                                                  ),
+                                                                  padding:
+                                                                      const EdgeInsets.symmetric(
+                                                                        horizontal:
+                                                                            7,
+                                                                        vertical:
+                                                                            2,
+                                                                      ),
+                                                                  decoration: BoxDecoration(
+                                                                    color:
+                                                                        onlineBg,
+                                                                    borderRadius:
+                                                                        BorderRadius.circular(
+                                                                          999,
+                                                                        ),
+                                                                    border: Border.all(
+                                                                      color: onlineFg.withValues(
+                                                                        alpha:
+                                                                            0.45,
+                                                                      ),
+                                                                    ),
+                                                                  ),
                                                                   child: Text(
-                                                                    title,
-                                                                    maxLines: 1,
-                                                                    overflow:
-                                                                        TextOverflow
-                                                                            .ellipsis,
-                                                                    style: const TextStyle(
+                                                                    'online',
+                                                                    style: TextStyle(
                                                                       fontSize:
-                                                                          13.5,
+                                                                          10.5,
                                                                       fontWeight:
                                                                           FontWeight
                                                                               .w700,
+                                                                      color:
+                                                                          onlineFg,
                                                                     ),
                                                                   ),
                                                                 ),
-                                                                if (isOnline)
-                                                                  Container(
-                                                                    key: ValueKey(
-                                                                      'template-online-badge-${tpl.id}',
-                                                                    ),
-                                                                    padding:
-                                                                        const EdgeInsets.symmetric(
-                                                                          horizontal:
-                                                                              7,
-                                                                          vertical:
-                                                                              2,
-                                                                        ),
-                                                                    decoration: BoxDecoration(
-                                                                      color:
-                                                                          onlineBg,
-                                                                      borderRadius:
-                                                                          BorderRadius.circular(
-                                                                            999,
-                                                                          ),
-                                                                      border: Border.all(
-                                                                        color: onlineFg
-                                                                            .withValues(
-                                                                              alpha:
-                                                                                  0.45,
-                                                                            ),
-                                                                      ),
-                                                                    ),
-                                                                    child: Text(
-                                                                      'online',
-                                                                      style: TextStyle(
-                                                                        fontSize:
-                                                                            10.5,
-                                                                        fontWeight:
-                                                                            FontWeight
-                                                                                .w700,
-                                                                        color:
-                                                                            onlineFg,
-                                                                      ),
-                                                                    ),
-                                                                  ),
-                                                              ],
+                                                            ],
+                                                          ),
+                                                          const SizedBox(
+                                                            height: 5,
+                                                          ),
+                                                          Text(
+                                                            desc,
+                                                            maxLines: 2,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: TextStyle(
+                                                              fontSize: 12,
+                                                              height: 1.35,
+                                                              color: mutedFg,
                                                             ),
-                                                            const SizedBox(
-                                                              height: 5,
+                                                          ),
+                                                          const SizedBox(
+                                                            height: 6,
+                                                          ),
+                                                          Text(
+                                                            transport,
+                                                            maxLines: 1,
+                                                            overflow:
+                                                                TextOverflow
+                                                                    .ellipsis,
+                                                            style: TextStyle(
+                                                              fontSize: 11,
+                                                              fontFamily:
+                                                                  'monospace',
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w600,
+                                                              color: accentFg,
                                                             ),
-                                                            Text(
-                                                              desc,
-                                                              maxLines: 2,
-                                                              overflow:
-                                                                  TextOverflow
-                                                                      .ellipsis,
-                                                              style: TextStyle(
-                                                                fontSize: 12,
-                                                                height: 1.35,
-                                                                color: mutedFg,
-                                                              ),
-                                                            ),
-                                                            const SizedBox(
-                                                              height: 6,
-                                                            ),
-                                                            Text(
-                                                              transport,
-                                                              maxLines: 1,
-                                                              overflow:
-                                                                  TextOverflow
-                                                                      .ellipsis,
-                                                              style: TextStyle(
-                                                                fontSize: 11,
-                                                                fontFamily:
-                                                                    'monospace',
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .w600,
-                                                                color: accentFg,
-                                                              ),
-                                                            ),
-                                                          ],
-                                                        ),
+                                                          ),
+                                                        ],
                                                       ),
                                                     ),
                                                   ),
                                                 ),
                                               ),
-                                            );
-                                          }(),
-                                      ],
-                                    );
-                                  },
-                                ),
-                              ],
-                            ),
+                                            ),
+                                          );
+                                        }(),
+                                    ],
+                                  );
+                                },
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
-                ],
-              ),
+                ),
+              ],
+            ),
           ),
         );
       },
