@@ -226,7 +226,7 @@ Future<void> _pushChatRoom(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('Issue #208 — unregistered proactive sender direct room', () {
+  group('Issue #208 - unregistered proactive sender direct room', () {
     testWidgets(
       'direct:teamd-hub without a peers row renders the unregistered-sender subtitle, never 온라인 0 / 0명',
       (tester) async {

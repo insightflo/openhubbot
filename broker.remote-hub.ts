@@ -4810,7 +4810,7 @@ function listDirectRooms(q?: string, limit = 100): ChatRoomPublic[] {
     // system notice threads, e.g. a proactive `teamd-hub` sender) stay listed for
     // history but are explicitly flagged so clients never present them as normal
     // registered 1:1 DM rooms.
-    const peerRegistered = getPeer(peerId) != null;
+    const peerRegistered = peerId === HUBBOT_ID || peerId === "dashboard" || getPeer(peerId) != null;
     rooms.push({
       id: roomId,
       name,
