@@ -354,9 +354,7 @@ void main() {
         final boxDecoration = decoration! as BoxDecoration;
         expect(boxDecoration.color, isNotNull);
         expect(boxDecoration.color!.a, greaterThan(0.0));
-        expect(boxDecoration.border, isA<BorderDirectional>());
-        final border = boxDecoration.border! as BorderDirectional;
-        expect(border.start.width, 3.0);
+        expect(boxDecoration.border, isNull);
 
         final title = tester.widget<Text>(
           find.descendant(of: rowFinder, matching: find.text('AnalystBot')),

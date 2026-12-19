@@ -9,6 +9,8 @@ import 'package:peers_bridge_mobile/services/demo_hub_client.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 class _AuthExpiringDemoClient extends DemoHubApiClient {
   bool expireSend = false;
 
@@ -68,6 +70,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await revealHubsWorkspaceKey(
+        tester,
+        const ValueKey('hubs-reauth-tile'),
+      );
 
       final reauthTile = find.byKey(const ValueKey('hubs-reauth-tile'));
       expect(reauthTile, findsOneWidget);

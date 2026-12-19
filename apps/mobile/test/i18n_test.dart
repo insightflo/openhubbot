@@ -11,10 +11,11 @@ import 'package:peers_bridge_mobile/l10n/app_strings.dart';
 import 'package:peers_bridge_mobile/main.dart';
 import 'package:peers_bridge_mobile/models/hub_models.dart';
 import 'package:peers_bridge_mobile/screens/home_shell.dart';
-import 'package:peers_bridge_mobile/screens/hubs_tab.dart';
 import 'package:peers_bridge_mobile/screens/peers_tab.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
+
+import 'home_shell_sheet_nav.dart';
 
 class _FakeI18nHub {
   final List<StreamController<List<int>>> _sse = [];
@@ -355,18 +356,10 @@ void main() {
       await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
       await tester.pumpAndSettle();
 
-      await tester.scrollUntilVisible(
-        find.byKey(const ValueKey('hubs-language-selector')),
-        200,
-        scrollable: find.descendant(
-          of: find.byType(HubsTab),
-          matching: find.byType(Scrollable),
-        ),
+      await revealHubsWorkspaceKey(
+        tester,
+        const ValueKey('hubs-language-selector'),
       );
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('hubs-language-selector')),
-      );
-      await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('hubs-language-selector')), findsOneWidget);
 
       // Switch to English

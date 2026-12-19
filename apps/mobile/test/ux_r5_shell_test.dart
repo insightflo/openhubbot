@@ -19,6 +19,8 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 double _linearChannel(double channel) {
   return channel <= 0.03928
       ? channel / 12.92
@@ -675,14 +677,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final moreBtn = find.byKey(const ValueKey('home-more-menu-btn'));
-        expect(moreBtn, findsOneWidget);
-        expect(tester.getSize(moreBtn).width, greaterThanOrEqualTo(48));
-        expect(tester.getSize(moreBtn).height, greaterThanOrEqualTo(48));
-        await tester.tap(moreBtn);
-        await tester.pumpAndSettle();
-
+        await openManageHubsTab(tester);
         final actBtn = find.byKey(const Key('home-activity-btn'));
+        await revealHubsWorkspaceKey(
+          tester,
+          const Key('home-activity-btn'),
+        );
         expect(actBtn, findsOneWidget);
         expect(tester.getSize(actBtn).width, greaterThanOrEqualTo(48));
         expect(tester.getSize(actBtn).height, greaterThanOrEqualTo(48));
@@ -731,10 +731,10 @@ void main() {
         await tester.pumpAndSettle();
 
         // Filter to Tasks -> tapping task #501 switches HomeShell to Board tab (index 1).
-        await tester.tap(moreBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(actBtn);
-        await tester.pumpAndSettle();
+        await tapHubsWorkspaceKey(
+          tester,
+          const Key('home-activity-btn'),
+        );
         await tester.tap(find.byKey(const ValueKey('activity-filter-tasks')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('activity-task-501')));
@@ -747,10 +747,10 @@ void main() {
         );
 
         // Filter to Rooms -> tapping room-ops opens ChatRoomScreen('room-ops').
-        await tester.tap(moreBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(actBtn);
-        await tester.pumpAndSettle();
+        await tapHubsWorkspaceKey(
+          tester,
+          const Key('home-activity-btn'),
+        );
         final roomsChip = find.byKey(const ValueKey('activity-filter-rooms'));
         await tester.ensureVisible(roomsChip);
         await tester.tap(roomsChip);
@@ -1059,11 +1059,11 @@ void main() {
             );
             await tester.pumpAndSettle();
 
-            // 2) HomeShell Activity Center sheet (via More menu) at 360x640 @ 1.3x.
-            await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-            await tester.pumpAndSettle();
-            await tester.tap(find.byKey(const Key('home-activity-btn')));
-            await tester.pumpAndSettle();
+            // 2) HomeShell Activity Center sheet (via Hubs workspace) at 360x640 @ 1.3x.
+            await tapHubsWorkspaceKey(
+              tester,
+              const Key('home-activity-btn'),
+            );
             expect(
               find.byKey(const Key('activity-center-sheet')),
               findsOneWidget,
@@ -1106,6 +1106,8 @@ void main() {
 
             // 4) PeersTab Diagnostics sheet at 360x640 @ 1.3x.
             await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+            await tester.pumpAndSettle();
+            await tester.tap(find.byKey(const Key('manage-segment-bots-btn')));
             await tester.pumpAndSettle();
             final botCard = find.byKey(const ValueKey('peer-card-bot1'));
             await tester.scrollUntilVisible(

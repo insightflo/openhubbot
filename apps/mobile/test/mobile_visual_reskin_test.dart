@@ -381,20 +381,21 @@ void main() {
       );
       expect(
         card.margin,
-        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       );
       final deco = card.decoration! as BoxDecoration;
-      expect(deco.color, Colors.white);
+      expect(deco.color, isNull);
+      expect(deco.gradient, isA<LinearGradient>());
       expect(
         (deco.borderRadius as BorderRadius).topLeft,
-        const Radius.circular(18),
+        const Radius.circular(22),
       );
       expect(deco.boxShadow, isNotEmpty);
       // Featured card: subtle teal-mint tint border.
       final border = deco.border as Border;
       expect(
         border.top.color,
-        AppColors.chatUnreadLight.withValues(alpha: 0.45),
+        AppColors.chatUnreadLight.withValues(alpha: 0.16),
       );
       expect(tester.takeException(), isNull);
     });
@@ -415,17 +416,18 @@ void main() {
       );
       expect(
         card.margin,
-        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       );
       final deco = card.decoration! as BoxDecoration;
-      expect(deco.color, AppColors.darkCard);
+      expect(deco.color, isNull);
+      expect(deco.gradient, isA<LinearGradient>());
       expect(
         (deco.borderRadius as BorderRadius).topLeft,
-        const Radius.circular(18),
+        const Radius.circular(22),
       );
       expect(deco.boxShadow, isNotEmpty);
       final border = deco.border as Border;
-      expect(border.top.color, AppColors.teal.withValues(alpha: 0.55));
+      expect(border.top.color, AppColors.teal.withValues(alpha: 0.24));
       expect(tester.takeException(), isNull);
     });
   });

@@ -16,6 +16,8 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 double _contrastRatio(Color fg, Color bg) {
   final l1 = fg.computeLuminance();
   final l2 = bg.computeLuminance();
@@ -515,7 +517,7 @@ void main() {
 
   group('Contextual Zero-State CEO Inbox & uiMode toggles', () {
     testWidgets(
-      'simple mode hides home-ceo-inbox-btn at inboxActionCount==0, keeps it 1-tap in More sheet, and reveals it when toggled to advanced',
+      'simple mode hides home-ceo-inbox-btn at inboxActionCount==0, keeps it 1-tap in Hubs workspace, and reveals it when toggled to advanced',
       (tester) async {
         final harness = _ProgressiveHarness(inboxTotalAction: 0);
         final controller = await harness.createController();
@@ -527,18 +529,21 @@ void main() {
         expect(controller.uiMode, HubUiMode.simple);
         expect(controller.inboxActionCount, 0);
 
-        // AppBar omits home-ceo-inbox-btn, leaving search + more.
+        // AppBar omits home-ceo-inbox-btn and the retired overflow menu, leaving search.
         expect(find.byKey(const Key('home-ceo-inbox-btn')), findsNothing);
         expect(find.byKey(const Key('home-global-search-btn')), findsOneWidget);
         expect(
           find.byKey(const ValueKey('home-more-menu-btn')),
-          findsOneWidget,
+          findsNothing,
         );
 
-        // Open More sheet -> Decision Inbox row opens CEO Inbox sheet directly.
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
+        // Hubs workspace -> Decision Inbox row opens CEO Inbox sheet directly.
+        await openManageHubsTab(tester);
         final moreInboxRow = find.byKey(const Key('home-more-ceo-inbox-btn'));
+        await revealHubsWorkspaceKey(
+          tester,
+          const Key('home-more-ceo-inbox-btn'),
+        );
         expect(moreInboxRow, findsOneWidget);
         expect(tester.getSize(moreInboxRow).height, greaterThanOrEqualTo(48));
 
@@ -548,40 +553,24 @@ void main() {
         await tester.tap(find.byKey(const Key('ceo-inbox-close-btn')));
         await tester.pumpAndSettle();
 
-        // Toggle Advanced Tools ON from More sheet -> home-ceo-inbox-btn appears in AppBar.
-        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-        await tester.pumpAndSettle();
-        final moreToggle = find.byKey(const Key('home-ui-mode-toggle'));
-        await tester.ensureVisible(moreToggle);
-        await tester.pumpAndSettle();
-        await tester.tap(moreToggle);
-        await tester.pumpAndSettle();
-        expect(controller.isAdvancedMode, isTrue);
-
-        await tester.tap(find.byKey(const ValueKey('home-more-close-btn')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const Key('home-ceo-inbox-btn')), findsOneWidget);
-
-        // Toggle Advanced Tools OFF from HubsTab -> home-ceo-inbox-btn hides again.
-        await tester.tap(find.byIcon(Icons.smart_toy_outlined));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
-        await tester.pumpAndSettle();
-
+        // Toggle Advanced Tools ON from Hubs workspace -> home-ceo-inbox-btn appears in AppBar.
         final hubsToggle = find.byKey(const Key('hubs-ui-mode-toggle'));
-        await tester.scrollUntilVisible(
-          hubsToggle,
-          200,
-          scrollable: find
-              .descendant(
-                of: find.byType(HubsTab),
-                matching: find.byType(Scrollable),
-              )
-              .first,
+        await revealHubsWorkspaceKey(
+          tester,
+          const Key('hubs-ui-mode-toggle'),
         );
-        await tester.pumpAndSettle();
         expect(hubsToggle, findsOneWidget);
         expect(tester.getSize(hubsToggle).height, greaterThanOrEqualTo(48));
+        await tester.tap(hubsToggle);
+        await tester.pumpAndSettle();
+        expect(controller.isAdvancedMode, isTrue);
+        expect(find.byKey(const Key('home-ceo-inbox-btn')), findsOneWidget);
+
+        // Toggle Advanced Tools OFF from the same Hubs workspace control.
+        await revealHubsWorkspaceKey(
+          tester,
+          const Key('hubs-ui-mode-toggle'),
+        );
         await tester.tap(hubsToggle);
         await tester.pumpAndSettle();
 
