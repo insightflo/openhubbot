@@ -2,7 +2,9 @@ part of '../chat_room_screen.dart';
 
 // ─────────────────────────────────────────────────────────────────────────
 // Muse-style Bot Inspector: bottom sheet (Tasks & Schedules / Approvals /
-// Ledger tabs), per-work step viewer, and the trace waterfall sheet.
+// Ledger tabs), per-work step viewer, full-record detail sheet (tap-to-view
+// on Approvals & Ledger cards, tolerant to both the live hub and legacy
+// demo shared-state schemas), and the trace waterfall sheet.
 //
 // Entry points: the ChatRoomScreen AppBar bot title block
 // (`chat-appbar-bot-inspector-trigger`), the wide-viewport icon button
@@ -281,6 +283,8 @@ String _workStatusLabel(String status, AppStrings s) => switch (status) {
   'done' => s.t('완료', 'Done'),
   'in_progress' => s.t('진행 중', 'In progress'),
   'review' => s.t('확인 필요', 'Review'),
+  'blocked' => s.t('막힘', 'Blocked'),
+  'needs_decision' => s.t('결정 필요', 'Needs decision'),
   'queued' => s.t('대기 중', 'Queued'),
   'hold' => s.t('보류', 'Hold'),
   'deferred' => s.t('연기됨', 'Deferred'),
@@ -292,12 +296,61 @@ Color _workStatusColor(String status, bool isDark) => switch (status) {
   'done' => isDark ? AppColors.emerald : AppColors.emeraldLightText,
   'in_progress' => isDark ? AppColors.cyan : AppColors.cyanLightText,
   'review' => isDark ? AppColors.amber : AppColors.amberLightText,
+  'blocked' => isDark ? AppColors.rose : AppColors.roseLightText,
+  'needs_decision' => isDark ? AppColors.amber : AppColors.amberLightText,
   'queued' => isDark ? AppColors.amber : AppColors.amberLightText,
   'hold' => isDark ? AppColors.violet : AppColors.violetLightText,
   'deferred' => isDark ? AppColors.violet : AppColors.violetLightText,
   'error' => isDark ? AppColors.rose : AppColors.roseLightText,
   _ => isDark ? AppColors.darkSoft : AppColors.slateLightText,
 };
+
+/// Humanizes approval statuses for the 승인 tab (raw broker values such as
+/// `pending`/`approved` never surface untranslated). Mirrors the chat
+/// approval bubble vocabulary (승인 대기/승인됨/거절됨/수정 요청됨/취소됨).
+String _inspectorApprovalStatusLabel(String status, AppStrings s) =>
+    switch (status) {
+      'pending' => s.t('승인 대기', 'Pending'),
+      'approved' || 'approve' => s.t('승인됨', 'Approved'),
+      'rejected' || 'reject' => s.t('거절됨', 'Rejected'),
+      'revision_requested' || 'revise' || 'revised' => s.t(
+        '수정 요청됨',
+        'Revision requested',
+      ),
+      'cancelled' || 'canceled' || 'deleted' => s.t('취소됨', 'Cancelled'),
+      _ => status,
+    };
+
+Color _inspectorApprovalStatusColor(String status, bool isDark) =>
+    switch (status) {
+      'pending' => isDark ? AppColors.amber : AppColors.amberLightText,
+      'approved' || 'approve' => isDark
+          ? AppColors.emerald
+          : AppColors.emeraldLightText,
+      'rejected' || 'reject' => isDark
+          ? AppColors.rose
+          : AppColors.roseLightText,
+      'cancelled' || 'canceled' || 'deleted' => isDark
+          ? AppColors.darkMuted
+          : AppColors.lightMuted,
+      _ => isDark ? AppColors.violet : AppColors.violetLightText,
+    };
+
+/// Tolerant multi-key text reader for inspector payloads so both the live
+/// hub schema (`topic`, `summary`, `next_action`, …) and the legacy demo
+/// schema (`key`, `value`, …) render fully populated cards.
+String _inspectorText(Map<String, dynamic> map, List<String> keys) {
+  for (final key in keys) {
+    final value = _traceText(map[key]);
+    if (value.isNotEmpty) return value;
+  }
+  return '';
+}
+
+/// Truthy reader for boolean-ish flags: `needs_ceo_decision` arrives as
+/// bool, 0/1 or "true" depending on the hub.
+bool _flagTruthy(dynamic value) =>
+    value == true || value == 1 || value == '1' || value == 'true';
 
 /// Converts a schedule map (`BotScheduleItem.toJson` shape) into the work
 /// item contract consumed by `_WorkStepSheet`.
@@ -1148,77 +1201,227 @@ class _BotInspectorSheetState extends State<_BotInspectorSheet> {
         ),
       ];
     }
-    final cardColor = isDark ? AppColors.darkCard : Colors.white;
-    final hairline = isDark ? AppColors.darkBorder : AppColors.lightBorder;
     return [
       for (final approval in approvals)
-        Container(
-          key: ValueKey('chat-inspector-approval-${approval['id']}'),
-          width: double.infinity,
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: cardColor,
-            borderRadius: BorderRadius.circular(AppRadius.md),
-            border: Border.all(color: hairline, width: 0.9),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Expanded(
-                    child: Text(
-                      (approval['title'] ?? '').toString(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.15,
-                      ),
+        _buildApprovalRow(s, isDark, approval),
+    ];
+  }
+
+  /// Approval card tolerant of the live hub shape (`title`, `summary`,
+  /// `decision_note`, `requester_alias`, `created_at`, `decided_at`) and the
+  /// cached/demo shape. Tapping opens the full untruncated detail sheet.
+  Widget _buildApprovalRow(
+    AppStrings s,
+    bool isDark,
+    Map<String, dynamic> approval,
+  ) {
+    final cardColor = isDark ? AppColors.darkCard : Colors.white;
+    final hairline = isDark ? AppColors.darkBorder : AppColors.lightBorder;
+    final title = _inspectorText(approval, const ['title']);
+    final displayTitle = title.isNotEmpty
+        ? title
+        : s.t('제목 없음', 'Untitled');
+    final status = _inspectorText(approval, const ['status'])
+        .toLowerCase();
+    final normalizedStatus = status.isEmpty ? 'pending' : status;
+    final summary = _inspectorText(
+      approval,
+      const ['summary', 'body', 'description', 'prompt'],
+    );
+    final requester = _inspectorText(
+      approval,
+      const ['requester_alias', 'requester_id', 'updated_by'],
+    );
+    final clock = _inspectorClockLabel(
+      _inspectorText(approval, const ['created_at', 'updated_at']),
+    );
+    final statusColor = _inspectorApprovalStatusColor(normalizedStatus, isDark);
+
+    return InkWell(
+      key: ValueKey('chat-inspector-approval-${approval['id']}'),
+      onTap: () => _openApprovalDetail(s, isDark, approval),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 10),
+        constraints: const BoxConstraints(minHeight: 48),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: cardColor,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          border: Border.all(color: hairline, width: 0.9),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Text(
+                    displayTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.15,
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppColors.amber.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      (approval['status'] ?? 'pending').toString(),
-                      style: TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w800,
-                        color: isDark ? AppColors.amber : AppColors.amberLightText,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if ((approval['summary'] ?? '').toString().trim().isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text(
-                  (approval['summary'] ?? '').toString(),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w500,
-                    height: 1.35,
-                    color: isDark ? AppColors.darkSoft : AppColors.slateLightText,
                   ),
                 ),
+                const SizedBox(width: 6),
+                Container(
+                  key: ValueKey(
+                    'chat-inspector-approval-status-${approval['id']}',
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _inspectorApprovalStatusLabel(normalizedStatus, s),
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w800,
+                      color: statusColor,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 16,
+                  color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                ),
               ],
+            ),
+            if (summary.isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Text(
+                summary,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                  color: isDark ? AppColors.darkSoft : AppColors.slateLightText,
+                ),
+              ),
             ],
-          ),
+            if (requester.isNotEmpty || clock.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Icon(
+                    Icons.smart_toy_rounded,
+                    size: 12,
+                    color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                  ),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: Text(
+                      requester,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                      ),
+                    ),
+                  ),
+                  if (clock.isNotEmpty) ...[
+                    const SizedBox(width: 6),
+                    Icon(
+                      Icons.history_rounded,
+                      size: 12,
+                      color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      s.t('요청: $clock', 'Asked: $clock'),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ],
         ),
+      ),
+    );
+  }
+
+  /// Opens the full-record detail sheet for an approval card.
+  Future<void> _openApprovalDetail(
+    AppStrings s,
+    bool isDark,
+    Map<String, dynamic> approval,
+  ) {
+    final title = _inspectorText(approval, const ['title']);
+    final displayTitle = title.isNotEmpty
+        ? title
+        : s.t('제목 없음', 'Untitled');
+    final status = _inspectorText(approval, const ['status']).toLowerCase();
+    final normalizedStatus = status.isEmpty ? 'pending' : status;
+    final requesterAlias = _inspectorText(
+      approval,
+      const ['requester_alias', 'updated_by'],
+    );
+    final requesterId = _inspectorText(approval, const ['requester_id']);
+    final requester = requesterAlias.isNotEmpty && requesterId.isNotEmpty
+        ? '$requesterAlias ($requesterId)'
+        : (requesterAlias.isNotEmpty ? requesterAlias : requesterId);
+    final targetHuman = _inspectorText(approval, const ['target_human_id']);
+    final summary = _inspectorText(
+      approval,
+      const ['summary', 'body', 'description', 'prompt'],
+    );
+    final decisionNote = _inspectorText(approval, const ['decision_note']);
+    final createdAt = _inspectorText(approval, const ['created_at']);
+    final decidedAt = _inspectorText(approval, const ['decided_at']);
+
+    final fields = <_InspectorDetailField>[
+      if (requester.isNotEmpty)
+        _InspectorDetailField(s.t('요청자', 'Requester'), requester),
+      if (targetHuman.isNotEmpty)
+        _InspectorDetailField(s.t('요청 대상', 'Target'), targetHuman),
+      if (summary.isNotEmpty)
+        _InspectorDetailField(s.t('내용', 'Details'), summary),
+      if (decisionNote.isNotEmpty)
+        _InspectorDetailField(s.t('결정 메모', 'Decision note'), decisionNote),
+      if (createdAt.isNotEmpty)
+        _InspectorDetailField(s.t('요청 시각', 'Requested at'), createdAt),
+      if (decidedAt.isNotEmpty)
+        _InspectorDetailField(s.t('처리 시각', 'Decided at'), decidedAt),
     ];
+
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _RecordDetailSheet(
+        title: displayTitle,
+        strings: s,
+        pills: <_InspectorDetailPill>[
+          _InspectorDetailPill(
+            _inspectorApprovalStatusLabel(normalizedStatus, s),
+            _inspectorApprovalStatusColor(normalizedStatus, isDark),
+          ),
+        ],
+        fields: fields,
+      ),
+    );
   }
 
   // ── Tab 3: 원장 (Ledger / shared states) ──────────────────────────────
@@ -1254,61 +1457,269 @@ class _BotInspectorSheetState extends State<_BotInspectorSheet> {
         ),
       ];
     }
-    final cardColor = isDark ? AppColors.darkCard : Colors.white;
-    final hairline = isDark ? AppColors.darkBorder : AppColors.lightBorder;
     return [
       for (var i = 0; i < states.length; i++)
-        Container(
-          key: ValueKey('chat-inspector-state-$i'),
-          width: double.infinity,
-          margin: const EdgeInsets.only(bottom: 8),
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-          decoration: BoxDecoration(
-            color: cardColor,
-            borderRadius: BorderRadius.circular(AppRadius.md),
-            border: Border.all(color: hairline, width: 0.9),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
+        _buildLedgerRow(s, isDark, states[i], i),
+    ];
+  }
+
+  /// Ledger card tolerant of BOTH schemas:
+  /// - live hub: `topic_key`, `topic`, `status`, `summary`, `next_action`,
+  ///   `needs_ceo_decision`, `bot_alias`, `schedule_id`, `task_id`,
+  ///   `created_at`, `updated_at`
+  /// - legacy/demo: `key`, `value`, `room_id`, `updated_by`, `updated_at`
+  /// Tapping opens the full untruncated detail sheet.
+  Widget _buildLedgerRow(
+    AppStrings s,
+    bool isDark,
+    Map<String, dynamic> state,
+    int index,
+  ) {
+    final cardColor = isDark ? AppColors.darkCard : Colors.white;
+    final hairline = isDark ? AppColors.darkBorder : AppColors.lightBorder;
+    final topic = _inspectorText(state, const ['topic']);
+    final topicKey = _inspectorText(
+      state,
+      const ['topic_key', 'key', 'id'],
+    );
+    final title = topic.isNotEmpty
+        ? topic
+        : topicKey.isNotEmpty
+        ? topicKey
+        : s.t('제목 없음', 'Untitled');
+    // topic_key becomes a subtle monospace-style chip only when a human
+    // topic title is also present (otherwise it is already the title).
+    final showKeyChip = topic.isNotEmpty &&
+        topicKey.isNotEmpty &&
+        topicKey != topic;
+    final status = _inspectorText(state, const ['status']);
+    final needsCeo = _flagTruthy(state['needs_ceo_decision']);
+    final summary = _inspectorText(state, const ['summary', 'value']);
+    final nextAction = _inspectorText(state, const ['next_action']);
+    final clock = _inspectorClockLabel(
+      _inspectorText(state, const ['updated_at', 'created_at']),
+    );
+    final statusColor = _workStatusColor(status, isDark);
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+
+    return InkWell(
+      key: ValueKey('chat-inspector-state-$index'),
+      onTap: () => _openLedgerDetail(s, isDark, state),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(bottom: 8),
+        constraints: const BoxConstraints(minHeight: 48),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        decoration: BoxDecoration(
+          color: cardColor,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          border: Border.all(color: hairline, width: 0.9),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.15,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                if (status.isNotEmpty) ...[
+                  Container(
+                    key: ValueKey('chat-inspector-state-status-$index'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: statusColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _workStatusLabel(status, s),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        color: statusColor,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                if (needsCeo)
+                  Container(
+                    key: ValueKey('chat-inspector-state-ceo-$index'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: (isDark
+                              ? AppColors.amber
+                              : AppColors.amberLightText)
+                          .withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      s.t('확인 필요', 'Needs CEO'),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w800,
+                        color: isDark
+                            ? AppColors.amber
+                            : AppColors.amberLightText,
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 16,
+                  color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                ),
+              ],
+            ),
+            if (showKeyChip) ...[
+              const SizedBox(height: 3),
               Text(
-                (states[i]['key'] ?? '').toString(),
+                topicKey,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 10.5,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w700,
                   letterSpacing: 0.2,
                   color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
                 ),
               ),
-              const SizedBox(height: 2),
-              Text(
-                (states[i]['value'] ?? '').toString(),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.15,
-                ),
-              ),
+            ],
+            if (summary.isNotEmpty) ...[
               const SizedBox(height: 3),
               Text(
-                s.t(
-                  '갱신: ${_inspectorClockLabel((states[i]['updated_at'] ?? '').toString())}',
-                  'Updated ${_inspectorClockLabel((states[i]['updated_at'] ?? '').toString())}',
+                summary,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                  color: isDark ? AppColors.darkSoft : AppColors.slateLightText,
                 ),
+              ),
+            ],
+            if (nextAction.isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Text(
+                s.t('다음: $nextAction', 'Next: $nextAction'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: accent,
+                ),
+              ),
+            ],
+            if (clock.isNotEmpty) ...[
+              const SizedBox(height: 3),
+              Text(
+                s.t('갱신: $clock', 'Updated $clock'),
                 style: TextStyle(
                   fontSize: 10.5,
                   fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                   color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
                 ),
               ),
             ],
-          ),
+          ],
         ),
+      ),
+    );
+  }
+
+  /// Opens the full-record detail sheet for a ledger card.
+  Future<void> _openLedgerDetail(
+    AppStrings s,
+    bool isDark,
+    Map<String, dynamic> state,
+  ) {
+    final topic = _inspectorText(state, const ['topic']);
+    final topicKey = _inspectorText(
+      state,
+      const ['topic_key', 'key', 'id'],
+    );
+    final title = topic.isNotEmpty
+        ? topic
+        : topicKey.isNotEmpty
+        ? topicKey
+        : s.t('제목 없음', 'Untitled');
+    final status = _inspectorText(state, const ['status']);
+    final needsCeo = _flagTruthy(state['needs_ceo_decision']);
+    final summary = _inspectorText(state, const ['summary', 'value']);
+    final nextAction = _inspectorText(state, const ['next_action']);
+    final botAlias = _inspectorText(state, const ['bot_alias']);
+    final updatedBy = _inspectorText(state, const ['updated_by']);
+    final scheduleId = _inspectorText(state, const ['schedule_id']);
+    final taskId = _inspectorText(state, const ['task_id']);
+    final createdAt = _inspectorText(state, const ['created_at']);
+    final updatedAt = _inspectorText(state, const ['updated_at']);
+
+    final fields = <_InspectorDetailField>[
+      // topic_key already renders as the header subtitle (and joins the copy
+      // digest), so it is not duplicated as a field row.
+      if (summary.isNotEmpty)
+        _InspectorDetailField(s.t('요약', 'Summary'), summary),
+      if (nextAction.isNotEmpty)
+        _InspectorDetailField(s.t('다음 조치', 'Next action'), nextAction),
+      if (botAlias.isNotEmpty)
+        _InspectorDetailField(s.t('담당 봇', 'Bot'), botAlias),
+      if (updatedBy.isNotEmpty)
+        _InspectorDetailField(s.t('마지막 갱신자', 'Updated by'), updatedBy),
+      if (scheduleId.isNotEmpty)
+        _InspectorDetailField(s.t('연결 예약', 'Linked schedule'), scheduleId),
+      if (taskId.isNotEmpty)
+        _InspectorDetailField(s.t('연결 업무', 'Linked task'), taskId),
+      if (createdAt.isNotEmpty)
+        _InspectorDetailField(s.t('생성 시각', 'Created at'), createdAt),
+      if (updatedAt.isNotEmpty)
+        _InspectorDetailField(s.t('갱신 시각', 'Updated at'), updatedAt),
     ];
+
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _RecordDetailSheet(
+        title: title,
+        subtitle: topicKey.isNotEmpty && topicKey != title ? topicKey : null,
+        strings: s,
+        pills: <_InspectorDetailPill>[
+          if (status.isNotEmpty)
+            _InspectorDetailPill(
+              _workStatusLabel(status, s),
+              _workStatusColor(status, isDark),
+            ),
+          if (needsCeo)
+            _InspectorDetailPill(
+              s.t('확인 필요', 'Needs CEO decision'),
+              isDark ? AppColors.amber : AppColors.amberLightText,
+            ),
+        ],
+        fields: fields,
+      ),
+    );
   }
 }
 
@@ -1707,6 +2118,314 @@ class _WorkStepSheetState extends State<_WorkStepSheet> {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// One label/value row inside the record detail sheet. Values render as
+/// fully wrapped `SelectableText` (never truncated).
+class _InspectorDetailField {
+  const _InspectorDetailField(this.label, this.value);
+
+  final String label;
+  final String value;
+}
+
+/// Small status pill spec (resolved label + color) for detail sheet headers.
+class _InspectorDetailPill {
+  const _InspectorDetailPill(this.label, this.color);
+
+  final String label;
+  final Color color;
+}
+
+/// Full-record detail sheet opened from 승인/원장 card taps: untruncated
+/// title, status pills, and every non-empty field as a SelectableText block
+/// plus a 전체 복사 copy button (mirrors the 작업·예약 detail sheet pattern).
+class _RecordDetailSheet extends StatefulWidget {
+  const _RecordDetailSheet({
+    required this.title,
+    required this.strings,
+    required this.pills,
+    required this.fields,
+    this.subtitle,
+  });
+
+  final String title;
+  final String? subtitle;
+  final AppStrings strings;
+  final List<_InspectorDetailPill> pills;
+  final List<_InspectorDetailField> fields;
+
+  @override
+  State<_RecordDetailSheet> createState() => _RecordDetailSheetState();
+}
+
+class _RecordDetailSheetState extends State<_RecordDetailSheet> {
+  bool _copied = false;
+  Timer? _copiedTimer;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  String get _copyText {
+    final lines = <String>[
+      widget.title,
+      if (widget.subtitle != null && widget.subtitle!.isNotEmpty)
+        widget.subtitle!,
+      for (final field in widget.fields) '${field.label}: ${field.value}',
+    ];
+    return lines.join('\n');
+  }
+
+  Future<void> _copyAll() async {
+    await Clipboard.setData(ClipboardData(text: _copyText));
+    if (!mounted) return;
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.strings;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final surface = isDark ? AppColors.darkPanel : AppColors.lightCard;
+    final cardColor = isDark ? AppColors.darkCard : Colors.white;
+    final hairline = isDark ? AppColors.darkBorder : AppColors.lightBorder;
+    final subtitle = (widget.subtitle ?? '').trim();
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        key: const ValueKey('chat-record-detail-sheet'),
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.78,
+        ),
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: surface,
+          borderRadius: const BorderRadius.vertical(
+            top: Radius.circular(AppRadius.sheet),
+          ),
+          border: Border(top: BorderSide(color: hairline, width: 0.9)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 8),
+            Container(
+              width: 38,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.onSurface.withValues(
+                  alpha: 0.2,
+                ),
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.title,
+                          key: const ValueKey('chat-record-detail-title'),
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -0.2,
+                            height: 1.3,
+                          ),
+                        ),
+                        if (subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.2,
+                              color: isDark
+                                  ? AppColors.darkMuted
+                                  : AppColors.lightMuted,
+                            ),
+                          ),
+                        ],
+                        if (widget.pills.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              for (var i = 0; i < widget.pills.length; i++)
+                                Container(
+                                  key: ValueKey('chat-record-detail-pill-$i'),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 9,
+                                    vertical: 2.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: widget.pills[i].color.withValues(
+                                      alpha: 0.14,
+                                    ),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    widget.pills[i].label,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      color: widget.pills[i].color,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('chat-record-detail-close-btn'),
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      visualDensity: VisualDensity.standard,
+                    ),
+                    tooltip: s.t('닫기', 'Close'),
+                    icon: const Icon(Icons.close_rounded),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                children: [
+                  if (widget.fields.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      child: Text(
+                        s.t(
+                          '추가 기록된 정보가 없습니다.',
+                          'No extra details recorded.',
+                        ),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: isDark
+                              ? AppColors.darkMuted
+                              : AppColors.lightMuted,
+                        ),
+                      ),
+                    )
+                  else
+                    for (var i = 0; i < widget.fields.length; i++)
+                      _buildField(
+                        s,
+                        isDark,
+                        widget.fields[i],
+                        i,
+                        cardColor,
+                        hairline,
+                      ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton.tonal(
+                  key: const ValueKey('chat-record-detail-copy-btn'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                  ),
+                  onPressed: _copyAll,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _copied
+                            ? Icons.check_rounded
+                            : Icons.content_copy_rounded,
+                        size: 17,
+                      ),
+                      const SizedBox(width: 7),
+                      Text(
+                        _copied
+                            ? s.t('복사됨', 'Copied')
+                            : s.t('전체 복사', 'Copy all'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildField(
+    AppStrings s,
+    bool isDark,
+    _InspectorDetailField field,
+    int index,
+    Color cardColor,
+    Color hairline,
+  ) {
+    return Container(
+      key: ValueKey('chat-record-detail-field-$index'),
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: cardColor,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(color: hairline, width: 0.9),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            field.label,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.1,
+              color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+            ),
+          ),
+          const SizedBox(height: 4),
+          SelectableText(
+            field.value,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              height: 1.45,
+              color: isDark ? AppColors.darkSoft : AppColors.slateLightText,
+            ),
+          ),
         ],
       ),
     );
