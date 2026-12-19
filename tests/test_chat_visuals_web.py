@@ -881,6 +881,50 @@ class ChatVisualMessageNodeTests(unittest.TestCase):
         self.assertIn("지난주 결과입니다.", clean)
         self.assertIn("정리해 드리겠습니다.", clean)
 
+    def test_large_multigroup_svg_and_unescaped_ampersand_render(self) -> None:
+        groups = "\n".join(
+            f'  <g transform="translate(20, {40 + i * 28})">'
+            f'<rect width="200" height="24" fill="#1e293b"/>'
+            f'<text x="8" y="16" fill="#e2e8f0" font-size="11">구독 & 혜택 R&D 항목 {i}</text></g>'
+            for i in range(36)
+        )
+        large_svg = (
+            '<svg viewBox="0 0 680 1200" xmlns="http://www.w3.org/2000/svg">\n'
+            '  <rect width="680" height="1200" fill="#0f172a"/>\n'
+            f"{groups}\n"
+            "</svg>"
+        )
+        self.assertGreater(len(large_svg), 3500)
+        msg = "📋 [작업 완료 · SVG 보고]\r\n```svg\r\n" + large_svg + "\r\n```\r\n완료."
+        tree = self._render(msg)["tree"]
+        nodes: list[dict] = []
+
+        def walk(node: dict) -> None:
+            nodes.append(node)
+            for child in node["children"]:
+                walk(child)
+
+        walk(tree)
+        self.assertEqual(sum(1 for n in nodes if n["tag"] == "SVG"), 1)
+        texts = [n["text"] for n in nodes if n["tag"] == "TEXT"]
+        self.assertEqual(len(texts), 36)
+        self.assertIn("구독 & 혜택 R&D 항목 0", texts)
+        self.assertIn("구독 & 혜택 R&D 항목 35", texts)
+
+        # CRLF visual fence detection and TTS stripping.
+        crlf_check = _run_bun_json(
+            _harness(
+                f"const msg = {json.dumps(msg)};\n"
+                "console.log(JSON.stringify({"
+                " has: messageHasVisualBlocks(msg),"
+                " stripped: stripChatVisualFencesForSpeech(msg)"
+                " }));"
+            )
+        )
+        self.assertTrue(crlf_check["has"])
+        self.assertNotIn("<svg", crlf_check["stripped"])
+        self.assertNotIn("```", crlf_check["stripped"])
+
 
 if __name__ == "__main__":
     unittest.main()

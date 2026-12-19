@@ -937,9 +937,9 @@ SvgDocument? parseSvgDocument(String source) {
           continue;
         }
         inText = true;
-        textX = double.tryParse(attrs['x'] ?? '') ?? 0;
-        textY = double.tryParse(attrs['y'] ?? '') ?? 0;
-        textFontSize = double.tryParse(attrs['font-size'] ?? '') ?? 14;
+        textX = _parseSvgLength(attrs['x']) ?? 0;
+        textY = _parseSvgLength(attrs['y']) ?? 0;
+        textFontSize = _parseSvgLength(attrs['font-size']) ?? 14;
         textFontWeight = _parseFontWeight(attrs['font-weight']);
         textAnchor = (attrs['text-anchor'] ?? 'start').toLowerCase();
         textFill = attrs['fill'] ?? 'currentColor';
@@ -949,20 +949,14 @@ SvgDocument? parseSvgDocument(String source) {
       }
       if (t.name == 'tspan') {
         if (inText && t.kind != 'close') {
-          final dx = _translateX(translateStack);
-          final dy = _translateY(translateStack);
-          final nx = double.tryParse(attrs['x'] ?? '') ?? textX;
-          final ny = double.tryParse(attrs['y'] ?? '') ?? textY;
-          final ddx = double.tryParse(attrs['dx'] ?? '') ?? 0;
-          final ddy = double.tryParse(attrs['dy'] ?? '') ?? 0;
+          final nx = _parseSvgLength(attrs['x']) ?? textX;
+          final ny = _parseSvgLength(attrs['y']) ?? textY;
+          final ddx = _parseSvgLength(attrs['dx']) ?? 0;
+          final ddy = _parseSvgLength(attrs['dy']) ?? 0;
           textX = nx + ddx;
           textY = ny + ddy;
-          // Next raw text token will use updated position + translate.
-          // (Position already includes translate below via textX/textY.)
-          textX -= dx;
-          textY -= dy;
           if (attrs.containsKey('font-size')) {
-            textFontSize = double.tryParse(attrs['font-size']!) ?? textFontSize;
+            textFontSize = _parseSvgLength(attrs['font-size']) ?? textFontSize;
           }
           if (attrs.containsKey('fill')) textFill = attrs['fill']!.toLowerCase();
         }
@@ -1003,6 +997,12 @@ SvgDocument? parseSvgDocument(String source) {
   } catch (_) {
     return null;
   }
+}
+
+double? _parseSvgLength(String? raw) {
+  if (raw == null) return null;
+  final cleaned = raw.trim().replaceFirst(RegExp(r'(?:px|pt)$', caseSensitive: false), '');
+  return double.tryParse(cleaned);
 }
 
 double _translateX(List<Offset> stack) => stack.isEmpty ? 0 : stack.last.dx;
@@ -2093,7 +2093,7 @@ class ChatSvgPainter extends CustomPainter {
     final usesFill = fillValue != 'none' || !attrs.containsKey('fill');
     final fill = parseSvgColor(attrs['fill'] ?? 'currentColor', fallback: defaultFill());
     final stroke = parseSvgColor(attrs['stroke'] ?? 'none', fallback: null);
-    final strokeWidth = double.tryParse(attrs['stroke-width'] ?? '') ?? 1.5;
+    final strokeWidth = _parseSvgLength(attrs['stroke-width']) ?? 1.5;
     final opacity = _shapeOpacity(attrs);
     final tx = shape.translateX;
     final ty = shape.translateY;

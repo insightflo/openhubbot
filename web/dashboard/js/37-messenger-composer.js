@@ -35,7 +35,7 @@ function renderMentionParagraph(rawText, bubbleEl = null) {
   // 1b) Raw inline <svg ...>...</svg> block without code fence
   if (/^\s*<svg[\s>]/i.test(line)) {
    let endIdx = -1;
-   for (let j = i; j < Math.min(lines.length, i + 400); j++) {
+   for (let j = i; j < Math.min(lines.length, i + 2000); j++) {
     if (/<\/svg>/i.test(lines[j])) { endIdx = j; break; }
    }
    if (endIdx !== -1) {

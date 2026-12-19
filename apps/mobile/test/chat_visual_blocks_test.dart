@@ -780,6 +780,61 @@ flowchart TD
       expect(find.byKey(const ValueKey('chat-visual-code-fallback')), findsOneWidget);
       expect(find.byKey(const ValueKey('chat-svg-canvas')), findsNothing);
     });
+
+    testWidgets('renders >3.5KB multi-group Korean SVG with &, px units, and job header', (tester) async {
+      final groups = List.generate(
+        36,
+        (i) =>
+            '  <g transform="translate(20, ${40 + i * 28})">'
+            '<rect width="200" height="24" fill="#1e293b"/>'
+            '<text x="8" y="16" fill="#e2e8f0" font-size="11px">구독 & 혜택 R&D 항목 $i</text>'
+            '</g>',
+      ).join('\n');
+      final largeSvg = '<svg viewBox="0 0 680 1200" xmlns="http://www.w3.org/2000/svg">\n'
+          '  <rect width="680" height="1200" fill="#0f172a" stroke="#334155" stroke-width="2px"/>\n'
+          '$groups\n'
+          '</svg>';
+      expect(largeSvg.length, greaterThan(3500));
+
+      final msg = '📋 [작업 완료 · SVG 보고]\n```svg\n$largeSvg\n```\n후속 안내.';
+      final doc = parseSvgDocument(largeSvg)!;
+      expect(doc.shapes.length, 37);
+      expect(doc.texts.length, 36);
+      expect(doc.texts.first.fontSize, 11);
+      expect(doc.texts.first.text, '구독 & 혜택 R&D 항목 0');
+      expect(doc.texts.last.text, '구독 & 혜택 R&D 항목 35');
+
+      await tester.pumpWidget(
+        _wrap(
+          SingleChildScrollView(
+            child: ChatVisualSegmentsView(
+              text: msg,
+              isDark: true,
+              proseBuilder: (prose) => Text(prose.trim()),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('chat-visual-card-svg')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-svg-canvas')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-visual-code-fallback')), findsNothing);
+      expect(find.text('구독 & 혜택 R&D 항목 35'), findsOneWidget);
+    });
+
+    test('tspan inside translated group does not double-subtract translate offset', () {
+      const svg = '<svg viewBox="0 0 200 100">'
+          '<g transform="translate(10, 20)">'
+          '<text x="5" y="10" font-size="12px">A<tspan dy="14">B</tspan></text>'
+          '</g></svg>';
+      final doc = parseSvgDocument(svg)!;
+      expect(doc.texts.length, 2);
+      expect(doc.texts[0].x, 15);
+      expect(doc.texts[0].y, 30);
+      expect(doc.texts[1].x, 15);
+      expect(doc.texts[1].y, 44);
+    });
   });
 
   group('segments view', () {
