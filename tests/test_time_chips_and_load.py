@@ -419,10 +419,10 @@ class StaticContractTests(unittest.TestCase):
 
         self.assertIn(chip_snippet, self.list_fn)
         self.assertIn("if (schedChip) tdTitle.append(schedChip);", self.list_fn)
-        self.assertIn("tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdUpdated);", self.list_fn)
+        self.assertIn("tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdSched, tdUpdated);", self.list_fn)
         append_args = re.search(r"tr\.append\((tdCb[^;]+)\);", self.list_fn)
         self.assertIsNotNone(append_args)
-        self.assertEqual(len([part.strip() for part in append_args.group(1).split(",")]), 6)
+        self.assertEqual(len([part.strip() for part in append_args.group(1).split(",")]), 7)
         self.assertIn(".task-sched-chip{", self.css)
         self.assertIn(".task-sched-chip--unscheduled", self.css)
         self.assertIn(".task-sched-chip.is-overdue", self.css)

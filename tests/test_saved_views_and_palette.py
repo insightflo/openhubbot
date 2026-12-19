@@ -823,7 +823,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(res["bootPersistence"], {"sort": {"key": "priority", "dir": "asc"}, "density": "compact"})
 
         header_sort = res["headerSortPersistence"]
-        self.assertEqual(header_sort["buttonCount"], 4)
+        self.assertEqual(header_sort["buttonCount"], 5)
         self.assertEqual(header_sort["afterTitleAsc"], {"sort": {"key": "title", "dir": "asc"}, "stored": {"key": "title", "dir": "asc"}})
         self.assertEqual(header_sort["afterTitleDesc"], {"sort": {"key": "title", "dir": "desc"}, "stored": {"key": "title", "dir": "desc"}})
         self.assertEqual(header_sort["afterStatus"], {"sort": {"key": "status", "dir": "desc"}, "stored": {"key": "status", "dir": "desc"}})

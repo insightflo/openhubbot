@@ -22,7 +22,7 @@ const String _kBoardSavedViewsPrefKey = 'peers_bridge.boardSavedViews';
 const String _kBoardAnalyticsOpenPrefKey = 'peers_bridge.boardAnalyticsOpen';
 const String _kTaskTemplatesPrefKey = 'peers_bridge.taskTemplates';
 
-enum _BoardSort { newest, priority, status }
+enum _BoardSort { scheduled, newest, priority, status }
 
 enum _BoardGroupBy { status, priority, assignee }
 
@@ -402,7 +402,7 @@ class _BoardTabState extends State<BoardTab> {
   int _scheduleRouteVersion = 0;
   _BoardGroupBy _groupBy = _BoardGroupBy.status;
   final Set<String> _collapsedLanes = <String>{};
-  _BoardSort _sortBy = _BoardSort.newest;
+  _BoardSort _sortBy = _BoardSort.scheduled;
   List<_SavedBoardPreset> _savedPresets = const [];
   String? _activePresetId;
   bool _analyticsOpen = false;
@@ -1270,6 +1270,22 @@ class _BoardTabState extends State<BoardTab> {
     );
   }
 
+  /// Chronological List-view sort key: bucket 0 = tasks with a scheduled
+  /// date/time (linked bot schedule start, else the task's own dueAt),
+  /// bucket 1 = fallback timestamp (updatedAt/createdAt) tasks, and null for
+  /// tasks without any parseable time (they stay last, in input order).
+  ({int bucket, DateTime time})? _taskChronoKey(TaskItem t) {
+    final scheduled =
+        _nextScheduleForTask(t.id)?.scheduledAtLocal ?? _taskDueAtLocal(t);
+    if (scheduled != null) return (bucket: 0, time: scheduled);
+    final raw = t.updatedAt.trim().isNotEmpty
+        ? t.updatedAt.trim()
+        : t.createdAt.trim();
+    final fallback = raw.isEmpty ? null : DateTime.tryParse(raw);
+    if (fallback != null) return (bucket: 1, time: fallback);
+    return null;
+  }
+
   List<TaskItem> _sortTasks(List<TaskItem> items) {
     final indexMap = <int, int>{
       for (var i = 0; i < items.length; i++) items[i].id: i,
@@ -1288,9 +1304,26 @@ class _BoardTabState extends State<BoardTab> {
       return (indexMap[a.id] ?? 0).compareTo(indexMap[b.id] ?? 0);
     }
 
+    // CEO contract: the default list order is chronological by scheduled
+    // date/time ascending (earliest/overdue first), with fallback-timestamp
+    // tasks after the scheduled ones and time-less tasks last.
+    int compareScheduled(TaskItem a, TaskItem b) {
+      final ka = _taskChronoKey(a);
+      final kb = _taskChronoKey(b);
+      final bucketA = ka?.bucket ?? 2;
+      final bucketB = kb?.bucket ?? 2;
+      if (bucketA != bucketB) return bucketA.compareTo(bucketB);
+      if (ka != null && kb != null) {
+        final cmp = ka.time.compareTo(kb.time);
+        if (cmp != 0) return cmp;
+      }
+      return (indexMap[a.id] ?? 0).compareTo(indexMap[b.id] ?? 0);
+    }
+
     final sorted = List<TaskItem>.from(items);
     sorted.sort((a, b) {
       return switch (_sortBy) {
+        _BoardSort.scheduled => compareScheduled(a, b),
         _BoardSort.newest => compareNewest(a, b),
         _BoardSort.priority => () {
           final p = _priorityRank(
@@ -1508,7 +1541,7 @@ class _BoardTabState extends State<BoardTab> {
       priority: _priorityFilter == 'all' ? null : _priorityFilter,
       assignee: _assigneeFilter,
       query: _queryFilter.trim().isEmpty ? null : _queryFilter.trim(),
-      sort: _sortBy == _BoardSort.newest ? null : _sortBy.name,
+      sort: _sortBy == _BoardSort.scheduled ? null : _sortBy.name,
       view: _viewMode == 'board' ? null : _viewMode,
     ).serialize();
   }
@@ -1835,7 +1868,7 @@ class _BoardTabState extends State<BoardTab> {
                                 activeMultiCount > 0 ||
                                 _viewMode != 'list' ||
                                 _groupBy != _BoardGroupBy.status ||
-                                _sortBy != _BoardSort.newest,
+                                _sortBy != _BoardSort.scheduled,
                           ),
                           if (activeMultiCount > 0)
                             Positioned(
@@ -5889,6 +5922,7 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
       (_BoardGroupBy.assignee, s.t('담당자별', 'Assignee')),
     ];
     final sortOptions = <(_BoardSort, String)>[
+      (_BoardSort.scheduled, s.t('일정시간순', 'Date & time')),
       (_BoardSort.newest, s.t('최신순', 'Newest')),
       (_BoardSort.priority, s.t('우선순위순', 'Priority')),
       (_BoardSort.status, s.t('상태순', 'Status')),

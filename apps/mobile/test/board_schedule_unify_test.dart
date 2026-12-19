@@ -420,6 +420,98 @@ void main() {
   );
 
   testWidgets(
+    'list view renders tasks in ascending scheduled date/time order',
+    (tester) async {
+      final harness = _BoardScheduleHarness(
+        tasks: <Map<String, dynamic>>[
+          // Linked schedule tomorrow 14:00 (recent updatedAt must not win).
+          _task(
+            id: 310,
+            title: 'Afternoon task',
+            status: 'in_progress',
+            updatedAt: _daysFromToday(0, hour: 9),
+          ),
+          // Linked schedule tomorrow 10:00.
+          _task(
+            id: 311,
+            title: 'Morning task',
+            status: 'queued',
+            updatedAt: _daysFromToday(0, hour: 8),
+          ),
+          // Linked schedule the day after tomorrow 09:00.
+          _task(
+            id: 312,
+            title: 'Next morning task',
+            status: 'queued',
+            updatedAt: _daysFromToday(0, hour: 7),
+          ),
+          // No schedule and no due_at: fallback timestamp bucket, stays last.
+          _task(
+            id: 313,
+            title: 'Unscheduled fallback task',
+            status: 'review',
+            updatedAt: _daysFromToday(-3),
+          ),
+          // Overdue due_at (yesterday) sorts before every upcoming item even
+          // though its updatedAt is the most recent one.
+          _task(
+            id: 314,
+            title: 'Overdue due task',
+            status: 'in_progress',
+            dueAt: _daysFromToday(-1),
+            updatedAt: _daysFromToday(0, hour: 10),
+          ),
+        ],
+        schedules: <Map<String, dynamic>>[
+          _schedule(
+            id: 830,
+            taskId: 310,
+            scheduledAt: _daysFromToday(1, hour: 14),
+          ),
+          _schedule(
+            id: 831,
+            taskId: 311,
+            scheduledAt: _daysFromToday(1, hour: 10),
+          ),
+          _schedule(
+            id: 832,
+            taskId: 312,
+            scheduledAt: _daysFromToday(2, hour: 9),
+          ),
+        ],
+      );
+      final controller = await harness.createController(
+        initialPrefs: {'peers_bridge.boardView': 'list'},
+      );
+      addTearDown(controller.dispose);
+
+      await _pumpBoard(tester, controller);
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
+
+      // Default (일정시간순) ordering: the overdue due_at task first, then the
+      // linked schedule starts ascending (10:00 before 14:00 before the
+      // next-day 09:00), and the timestamp-only fallback task stays last.
+      double rowTop(int id) =>
+          tester.getTopLeft(find.byKey(ValueKey('task-compact-row-$id'))).dy;
+      expect(rowTop(314), lessThan(rowTop(311)));
+      expect(rowTop(311), lessThan(rowTop(310)));
+      expect(rowTop(310), lessThan(rowTop(312)));
+      expect(rowTop(312), lessThan(rowTop(313)));
+
+      // The scheduled rows surface their schedule chips (오늘/내일 labels are
+      // date-shifted but every scheduled row keeps a time chip).
+      for (final id in [310, 311, 312, 314]) {
+        expect(
+          find.byKey(ValueKey('task-schedule-chip-$id')),
+          findsOneWidget,
+        );
+      }
+    },
+  );
+
+  testWidgets(
     'board filter bar renders no unassigned (미지정/미배정) facet chip',
     (tester) async {
       final harness = _BoardScheduleHarness(
