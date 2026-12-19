@@ -476,7 +476,8 @@ Summary line
           isTrue,
         );
 
-        // Switch to Assignee swimlanes -> shows AlphaBot, BetaBot, and Unassigned.
+        // Switch to Assignee swimlanes -> shows AlphaBot, BetaBot, and the
+        // default hubbot lane for the legacy no-assignee task.
         await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('board-groupby-option-assignee')));
