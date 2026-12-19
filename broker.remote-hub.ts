@@ -1916,7 +1916,9 @@ const HUBBOT_INTERNAL_CONTEXT_TASKS_MAX_BYTES = 14_000;
 const HUBBOT_INTERNAL_CONTEXT_RECENT_MESSAGES_MAX_BYTES = 7_000;
 const HUBBOT_INTERNAL_CONTEXT_MEMORIES_MAX_BYTES = 6_000;
 const HUBBOT_INTERNAL_CONTEXT_DOSSIERS_MAX_BYTES = 4_000;
-const HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES = 4_000;
+const HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES = 12_000;
+/** Context diet: alias history entries shipped per peer so renamed bots stay resolvable. */
+const HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX = 5;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINES_MAX_BYTES = 3_000;
 const HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_LIMIT = 20;
 const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
@@ -1954,8 +1956,33 @@ function capInternalContextArrayByBytes<T>(items: T[], maxBytes: number): T[] {
   return capped;
 }
 
+/**
+ * Normalizes a peer `alias_history` payload (JSON array, JSON-encoded TEXT
+ * string, or already-parsed array) into trimmed, de-duplicated previous
+ * aliases capped to the last entries.
+ */
+function internalContextPeerAliasHistory(raw: unknown): string[] {
+  const entries: unknown[] = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string" && raw.trim()
+      ? parseAliasHistory(raw)
+      : [];
+  const history: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || history.includes(trimmed)) continue;
+    history.push(trimmed);
+  }
+  return history.slice(-HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX);
+}
+
 function compactInternalContextPeerForBudget(peer: Record<string, unknown>): Record<string, unknown> {
   const compact = { ...peer };
+  // Identity fields (`id`, `alias`, `display_name`, `agent_name`, `name`,
+  // `alias_history`) are NEVER stripped: HubBot target resolution must keep
+  // resolving Korean display names and renamed-bot history even after budget
+  // compaction. Only verbose, non-identity metadata is dropped.
   for (const key of [
     "summary",
     "activity",
@@ -1966,8 +1993,7 @@ function compactInternalContextPeerForBudget(peer: Record<string, unknown>): Rec
     "host_name",
     "role",
     "peer_category",
-    "display_name",
-    "agent_name",
+    "client_version",
   ]) {
     delete compact[key];
   }
@@ -1975,11 +2001,23 @@ function compactInternalContextPeerForBudget(peer: Record<string, unknown>): Rec
 }
 
 function coreInternalContextPeer(peer: Record<string, unknown>): Record<string, unknown> {
+  // Last-resort core projection. Identity fields are sacred for HubBot target
+  // resolution: `alias`, `display_name`, `agent_name`, `name`, and
+  // `alias_history` all survive (deduplicated) so a Korean display name stays
+  // resolvable when the alias is an internal slug, and a renamed bot stays
+  // resolvable by its previous names.
   const core: Record<string, unknown> = { id: peer.id };
-  const alias = ["alias", "display_name", "agent_name", "name"]
-    .map((key) => peer[key])
-    .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
-  if (alias) core.alias = alias;
+  const seen = new Set<string>();
+  for (const key of ["alias", "display_name", "agent_name", "name"] as const) {
+    const value = peer[key];
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    core[key] = trimmed;
+  }
+  const aliasHistory = internalContextPeerAliasHistory(peer.alias_history);
+  if (aliasHistory.length) core.alias_history = aliasHistory;
   core.status = peer.status;
   if (typeof peer.backend_status === "string" && peer.backend_status.trim()) {
     core.backend_status = peer.backend_status;
@@ -2211,12 +2249,16 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
  * - Drops Rust-unused `managed` and `is_host_container`.
  * - Preserves numeric `active_tasks` / `unanswered_count` (never emits `null`
  *   for Rust `i64` fields).
+ * - Attaches `alias_history` (trimmed, capped to the last
+ *   HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX entries) so renamed bots
+ *   stay resolvable by their previous aliases.
  * - Omits `null`/`""` optional string fields and clips `summary <= 80` chars.
  */
 function slimInternalContextPeers(): Array<Record<string, unknown>> {
   const peers = listHubBotPeers() as Array<
     HubBotPeerView & { last_seen?: string | number | null; activity_updated_at?: string | number | null }
   >;
+  const aliasHistories = slimInternalContextPeerAliasHistories();
   const optStringKeys = [
     "alias",
     "display_name",
@@ -2259,8 +2301,28 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     ) {
       slim.activity_updated_at = peer.activity_updated_at;
     }
+    const aliasHistory = aliasHistories.get(String(peer.id ?? ""));
+    if (aliasHistory) slim.alias_history = aliasHistory;
     return slim;
   });
+}
+
+/**
+ * Reads peer `alias_history` rows (JSON TEXT in the peers table) and maps them
+ * to normalized previous-alias lists keyed by peer id for the internal context.
+ */
+function slimInternalContextPeerAliasHistories(): Map<string, string[]> {
+  const rows = db
+    .query("SELECT id, alias_history FROM peers WHERE alias_history IS NOT NULL AND alias_history <> '[]'")
+    .all() as Array<{ id?: unknown; alias_history?: unknown }>;
+  const byId = new Map<string, string[]>();
+  for (const row of rows) {
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    const history = internalContextPeerAliasHistory(row.alias_history);
+    if (history.length) byId.set(id, history);
+  }
+  return byId;
 }
 
 /**
