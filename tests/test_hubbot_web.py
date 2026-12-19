@@ -12,6 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
+DRAWER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "70-hubbot-drawer.js"
+STALLED_TIME_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css"
+STALLED_TIME_CSS_MARKER = "/* --- Stalled task rows: scheduled-time pill"
 
 HELPERS_START = "// --- HubBot UI helpers (start) ---"
 HELPERS_END = "// --- HubBot UI helpers (end) ---"
@@ -28,6 +31,21 @@ def _extract_between(text: str, start_marker: str, end_marker: str) -> str:
     start = text.index(start_marker)
     end = text.index(end_marker, start) + len(end_marker)
     return text[start:end]
+
+
+def _extract_top_level_function(source: str, name: str) -> str:
+    """Extract one column-0 `function name(...) { ... }` block from a JS source."""
+    lines = source.split("\n")
+    starts = [i for i, line in enumerate(lines) if line.startswith(f"function {name}(")]
+    if len(starts) != 1:
+        raise AssertionError(f"expected exactly one top-level definition of {name}, found {len(starts)}")
+    start = starts[0]
+    end = start + 1
+    while end < len(lines) and lines[end] != "}":
+        end += 1
+    if end >= len(lines):
+        raise AssertionError(f"could not locate top-level closing brace for {name}")
+    return "\n".join(lines[start : end + 1])
 
 
 def _run_node_json(js_body: str) -> dict:
@@ -1188,6 +1206,181 @@ console.log(JSON.stringify({
         self.assertEqual(result["tones"], ["info", "review"])
         self.assertEqual(result["callout"]["title"], "문제점")
         self.assertEqual(result["actions"], [["배정하기", True], ["넘어가기", False]])
+
+
+class HubBotStalledScheduleTimeTests(unittest.TestCase):
+    """Scheduled-time pill on chat stalled task rows.
+
+    Tasks and schedules are unified: every stalled row in the hubbot popover
+    renders a compact .hubbot-stalled-time chip when a scheduled time can be
+    resolved from scheduled_at / next_schedule.scheduled_at / due_at, or from
+    the matching task in state.tasks by id, and omits the chip cleanly when
+    no time exists. Sources are read from the modular file (not the built
+    dashboard.html) so this stays disjoint from parallel build branches.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.drawer_js = DRAWER_JS_PATH.read_text(encoding="utf-8")
+        cls.stalled_css = STALLED_TIME_CSS_PATH.read_text(encoding="utf-8")
+
+    def _run_stalled_js(self, body: str) -> dict:
+        functions = (
+            "hubBotPlainObject",
+            "hubBotCount",
+            "normalizeHubBotBriefing",
+            "hubBotStalledScheduleSource",
+            "hubBotStalledScheduleInfo",
+            "renderHubBotStalledPopover",
+        )
+        parts = [
+            "const t = (ko, en) => ko;",
+            "const text = value => value == null ? '' : String(value);",
+            "class StubEl {",
+            " constructor(tag) { this.tagName = tag; this.children = []; this.attrs = {}; this.listeners = {}; this.className = ''; this.textContent = ''; this.type = ''; this.hidden = false; this.title = ''; }",
+            " setAttribute(key, value) { this.attrs[key] = String(value); }",
+            " addEventListener(evt, handler) { (this.listeners[evt] = this.listeners[evt] || []).push(handler); }",
+            " appendChild(child) { this.children.push(child); return child; }",
+            " replaceChildren() { this.children = []; }",
+            "}",
+            "const doc = { createElement: tag => new StubEl(tag) };",
+        ]
+        for fn in functions:
+            parts.append(_extract_top_level_function(self.drawer_js, fn))
+        parts.append(body)
+        return _run_node_json("\n".join(parts) + "\n")
+
+    def test_stalled_popover_renders_schedule_time_chip_per_source(self) -> None:
+        result = self._run_stalled_js(
+            r"""
+const popover = new StubEl('div');
+popover.ownerDocument = doc;
+globalThis.state = { tasks: [{ id: 52, scheduled_at: '2030-07-01T13:30:00' }] };
+const briefing = normalizeHubBotBriefing({
+ needs_you_count: 2,
+ stalled_tasks: [
+  { id: 49, title: '결제 Webhook 복구', room_id: 'task:49', assignee_names: ['헌터'], idle_minutes: 42, scheduled_at: '2030-06-15T09:00:00' },
+  { id: 50, title: '리포트 대기', room_id: 'task:50', next_schedule: { scheduled_at: '2031-03-05T08:15:00' } },
+  { id: 51, title: '마감 업무', room_id: 'task:51', due_at: '2029-11-20T23:00:00' },
+  { id: 52, title: '상태 일정 매칭', room_id: 'task:52' },
+  { id: 53, title: '일정 없는 업무', room_id: 'task:53', assignee_names: ['지수'], idle_minutes: 5 },
+  { id: 54, title: '기한 지남 업무', room_id: 'task:54', due_at: '2001-01-02T09:00:00' },
+ ],
+});
+const rendered = renderHubBotStalledPopover(popover, briefing.stalled_task_items, {});
+const byClass = (el, cls) => {
+ const out = [];
+ const walk = node => {
+  for (const child of node.children) {
+   if (String(child.className || '').split(/\s+/).indexOf(cls) >= 0) out.push(child);
+   walk(child);
+  }
+ };
+ walk(el);
+ return out;
+};
+const rows = popover.children.map(row => {
+ const time = byClass(row, 'hubbot-stalled-time')[0] || null;
+ return {
+  taskId: row.attrs['data-task-id'] || '',
+  name: (byClass(row, 'hubbot-stalled-name')[0] || { textContent: '' }).textContent,
+  timeText: time ? time.textContent : '',
+  timeClass: time ? String(time.className) : '',
+  meta: (byClass(row, 'hubbot-stalled-meta')[0] || { textContent: '' }).textContent,
+  actions: byClass(row, 'hubbot-stalled-act').map(btn => btn.attrs['data-stalled-action'] || ''),
+ };
+});
+console.log(JSON.stringify({ rendered, rows }));
+"""
+        )
+        self.assertEqual(result["rendered"], 6)
+        self.assertEqual(len(result["rows"]), 6)
+        rows = {row["taskId"]: row for row in result["rows"]}
+        # scheduled_at / next_schedule.scheduled_at / due_at all render a chip.
+        self.assertEqual(rows["49"]["timeText"], "06/15 09:00")
+        self.assertEqual(rows["49"]["timeClass"], "hubbot-stalled-time")
+        self.assertEqual(rows["49"]["meta"], "헌터 · 42분 무응답")
+        self.assertEqual(rows["50"]["timeText"], "03/05 08:15")
+        self.assertEqual(rows["51"]["timeText"], "11/20 23:00")
+        # state.tasks match by id still resolves the time.
+        self.assertEqual(rows["52"]["timeText"], "07/01 13:30")
+        # A past time renders with the overdue modifier.
+        self.assertEqual(rows["54"]["timeText"], "01/02 09:00")
+        self.assertIn("is-overdue", rows["54"]["timeClass"].split())
+        # No schedule anywhere: the chip is omitted cleanly, the row stays intact.
+        self.assertEqual(rows["53"]["timeText"], "")
+        self.assertEqual(rows["53"]["timeClass"], "")
+        self.assertEqual(rows["53"]["name"], "일정 없는 업무")
+        self.assertEqual(rows["53"]["meta"], "지수 · 5분 무응답")
+        self.assertEqual(rows["53"]["actions"], ["inspect", "room"])
+
+    def test_stalled_schedule_label_day_offsets_and_source_priority(self) -> None:
+        result = self._run_stalled_js(
+            r"""
+const now = new Date(2025, 5, 15, 10, 0, 0, 0).getTime();
+const out = {
+ today: hubBotStalledScheduleInfo('2025-06-15T14:30:00', now),
+ todayPast: hubBotStalledScheduleInfo('2025-06-15T09:00:00', now),
+ tomorrow: hubBotStalledScheduleInfo('2025-06-16T09:05:00', now),
+ far: hubBotStalledScheduleInfo('2030-12-27T09:00:00', now),
+ past: hubBotStalledScheduleInfo('2001-01-02T09:00:00', now),
+ invalid: hubBotStalledScheduleInfo('not-a-date', now),
+ empty: hubBotStalledScheduleInfo('', now),
+ sourcePriority: [
+  hubBotStalledScheduleSource({ id: 1, scheduled_at: '2030-01-01T10:00:00', due_at: '2030-02-02T11:00:00' }),
+  hubBotStalledScheduleSource({ id: 2, next_schedule: { scheduled_at: '2030-03-03T12:00:00' }, due_at: '2030-04-04T13:00:00' }),
+  hubBotStalledScheduleSource({ id: 3, due_at: '2030-05-05T14:00:00' }),
+  hubBotStalledScheduleSource({ id: 4 }),
+ ],
+};
+console.log(JSON.stringify(out));
+"""
+        )
+        self.assertEqual(result["today"], {"label": "오늘 14:30", "overdue": False})
+        self.assertEqual(result["todayPast"], {"label": "오늘 09:00", "overdue": True})
+        self.assertEqual(result["tomorrow"], {"label": "내일 09:05", "overdue": False})
+        self.assertEqual(result["far"], {"label": "12/27 09:00", "overdue": False})
+        self.assertEqual(result["past"], {"label": "01/02 09:00", "overdue": True})
+        # Unparseable values pass through raw; empty resolves to nothing.
+        self.assertEqual(result["invalid"], {"label": "not-a-date", "overdue": False})
+        self.assertIsNone(result["empty"])
+        # scheduled_at wins over due_at; next_schedule wins over due_at.
+        self.assertEqual(
+            result["sourcePriority"],
+            ["2030-01-01T10:00:00", "2030-03-03T12:00:00", "2030-05-05T14:00:00", ""],
+        )
+
+    def test_stalled_time_css_pill_contract(self) -> None:
+        # The em-dash ban is scoped to the newly authored block: older comments
+        # in this file predate the gate and are out of blast radius here.
+        start = self.stalled_css.index(STALLED_TIME_CSS_MARKER)
+        block = self.stalled_css[start:]
+        for token in (
+            ".hubbot-stalled-row .hubbot-stalled-time",
+            ".hubbot-stalled-row .hubbot-stalled-time.is-overdue",
+            "color:var(--ktm-tab-accent-teal)",
+            "color:var(--ktm-tab-accent-amber)",
+            "font-variant-numeric:tabular-nums",
+            "border-radius:999px",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, block)
+        self.assertNotIn("\u2014", block)
+
+    def test_drawer_source_hygiene_and_size_cap(self) -> None:
+        for forbidden in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+            "state.peers",
+            "\u2014",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, self.drawer_js)
+        self.assertLess(self.drawer_js.count("\n"), 2500)
+        self.assertTrue(self.drawer_js.endswith("\n"))
 
 
 if __name__ == "__main__":
