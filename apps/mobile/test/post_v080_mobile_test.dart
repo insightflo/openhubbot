@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -484,52 +483,11 @@ void main() {
     });
   });
 
-  group('2. Hippo AI Get Started 3-Part Onboarding Sheet', () {
-    test('parseQuickBotDraft dynamically classifies bot type, transport, approval, and polling', () {
-      final muse = parseQuickBotDraft('Muse cloud agent with approval', isEnglish: true);
-      expect(muse.mode, 'cloud');
-      expect(muse.transportLabel, 'custom.peers-bridge');
-      expect(muse.pollingLabel, '30s inbox watcher + 15s hook');
-      expect(muse.requiresApproval, isTrue);
-
-      final museKo = parseQuickBotDraft('뮤즈 클라우드 비서 승인 필요', isEnglish: false);
-      expect(museKo.mode, 'cloud');
-      expect(museKo.pollingLabel, '30초 폴링 워처 + 15초 훅');
-
-      final grok = parseQuickBotDraft('GrokBot research bot', isEnglish: true);
-      expect(grok.mode, 'cloud');
-      expect(grok.pollingLabel, 'SSE listen + 15s hook');
-
-      final genericCloud = parseQuickBotDraft('클라우드 에이전트', isEnglish: false);
-      expect(genericCloud.mode, 'cloud');
-      expect(genericCloud.pollingLabel, '실시간 SSE + 15초 훅');
-
-      final bui = parseQuickBotDraft('부이 앱봇 뉴스 브리핑', isEnglish: false);
-      expect(bui.mode, 'appbot');
-      expect(bui.pollingLabel, contains('15분'));
-
-      final codex = parseQuickBotDraft('Codex auto_approve reviewer', isEnglish: true);
-      expect(codex.mode, 'pc');
-      expect(codex.requiresApproval, isFalse);
-    });
-
-    testWidgets('HubsTab opens Get Started 3-part sheet, live-parses draft, filters 6 templates with online badges, and skips setup', (tester) async {
+  group('2. Hippo AI Get Started Onboarding Sheet', () {
+    testWidgets('HubsTab opens Get Started sheet without the 1-line draft builder, filters 6 templates with online badges, and skips setup', (tester) async {
       final harness = _PostV080Harness();
       final controller = await harness.createController(lang: AppLanguage.en);
       addTearDown(controller.dispose);
-
-      String? copiedText;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          copiedText = (call.arguments as Map)['text']?.toString();
-        }
-        return null;
-      });
-      addTearDown(() {
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-            .setMockMethodCallHandler(SystemChannels.platform, null);
-      });
 
       await tester.pumpWidget(
         ListenableBuilder(
@@ -561,23 +519,17 @@ void main() {
       expect(titleText.data, contains(' of 5)'));
       expect(find.byKey(const ValueKey('get-started-step-cta-3')), findsOneWidget);
 
-      // Section 2: 1-line quick bot draft builder with live parsed chips
-      final draftInput = find.byKey(const ValueKey('get-started-draft-input'));
-      await tester.ensureVisible(draftInput);
-      await tester.enterText(draftInput, 'Muse daily digest with approval');
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('draft-chip-bot-type')), findsOneWidget);
-      expect(find.byKey(const ValueKey('draft-chip-transport')), findsOneWidget);
-      expect(find.byKey(const ValueKey('draft-chip-approval')), findsOneWidget);
-      expect(find.byKey(const ValueKey('draft-chip-polling')), findsOneWidget);
-      expect(find.textContaining('custom.peers-bridge'), findsWidgets);
-
-      final copyBtn = find.byKey(const ValueKey('draft-copy-prompt-btn'));
-      expect(tester.getSize(copyBtn).height, greaterThanOrEqualTo(48));
-      await tester.ensureVisible(copyBtn);
-      await tester.tap(copyBtn);
-      await tester.pumpAndSettle();
-      expect(copiedText, contains('peers_api.py'));
+      // Section 2 (old 1-line quick bot draft builder) is fully removed.
+      expect(find.byKey(const ValueKey('get-started-draft-section')), findsNothing);
+      expect(find.byKey(const ValueKey('get-started-draft-input')), findsNothing);
+      expect(find.byKey(const ValueKey('draft-chip-bot-type')), findsNothing);
+      expect(find.byKey(const ValueKey('draft-chip-transport')), findsNothing);
+      expect(find.byKey(const ValueKey('draft-chip-approval')), findsNothing);
+      expect(find.byKey(const ValueKey('draft-chip-polling')), findsNothing);
+      expect(find.byKey(const ValueKey('draft-copy-prompt-btn')), findsNothing);
+      expect(find.byKey(const ValueKey('draft-open-register-btn')), findsNothing);
+      expect(find.text('1-Line Quick Bot Draft Builder'), findsNothing);
+      expect(find.text('1줄 빠른 봇 초안 빌더'), findsNothing);
 
       // Section 3: 6 templates + category filter + live online badges (Muse & OpenBot are online)
       final templatesSection = find.byKey(const ValueKey('get-started-templates-section'));
@@ -591,6 +543,13 @@ void main() {
       expect(find.byKey(const ValueKey('template-card-appbot')), findsOneWidget);
       expect(find.byKey(const ValueKey('template-online-badge-muse')), findsOneWidget);
       expect(find.byKey(const ValueKey('template-online-badge-openbot')), findsOneWidget);
+
+      // Tapping a template selects it and shows a snackbar (no quick-draft fill anymore).
+      final museCard = find.byKey(const ValueKey('template-card-muse'));
+      await tester.ensureVisible(museCard);
+      await tester.tap(museCard);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Selected the Muse template.'), findsOneWidget);
 
       final cloudCat = find.byKey(const ValueKey('template-cat-cloud'));
       expect(tester.getSize(cloudCat).height, greaterThanOrEqualTo(48));
@@ -1164,6 +1123,7 @@ void main() {
           await tester.tap(find.byKey(const ValueKey('get-started-open-btn')));
           await tester.pumpAndSettle();
           expect(find.byKey(const ValueKey('get-started-checklist-section')), findsOneWidget);
+          expect(find.text('1줄 빠른 봇 초안 빌더'), findsNothing);
           await tester.tap(find.byKey(const ValueKey('get-started-close-btn')));
           await tester.pumpAndSettle();
 
