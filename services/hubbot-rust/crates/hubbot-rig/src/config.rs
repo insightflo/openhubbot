@@ -32,9 +32,10 @@ pub const DEFAULT_VOICE_SOFT_DETACH_MS: u64 = 12_000;
 
 /// Default soft progress-detach threshold for text turns. A text turn still
 /// running after this long returns interim guidance and keeps running in the
-/// background instead of being aborted (35s; long enough for ordinary tool
-/// rounds while still preventing the chat session from blocking indefinitely).
-pub const DEFAULT_TEXT_SOFT_DETACH_MS: u64 = 35_000;
+/// background instead of being aborted (8s; fast enough that the user gets an
+/// immediate natural acknowledgement instead of silent waiting, while quick
+/// single-turn answers still complete fully in the foreground).
+pub const DEFAULT_TEXT_SOFT_DETACH_MS: u64 = 8_000;
 
 /// Lower bound for any configured soft-detach threshold (keeps tests able to
 /// use e.g. 100ms while blocking zero/absurdly small production values).
@@ -663,7 +664,7 @@ mod tests {
 
     #[test]
     fn soft_detach_defaults_are_tight_and_clamped() {
-        assert_eq!(DEFAULT_TEXT_SOFT_DETACH_MS, 35_000);
+        assert_eq!(DEFAULT_TEXT_SOFT_DETACH_MS, 8_000);
         assert_eq!(DEFAULT_VOICE_SOFT_DETACH_MS, 12_000);
         const {
             assert!(DEFAULT_TEXT_SOFT_DETACH_MS <= MAX_SOFT_DETACH_MS);
