@@ -1364,6 +1364,8 @@ console.log(JSON.stringify({
             "hubBotCount",
             "normalizeHubBotBriefing",
             "hubBotBriefingSummaryText",
+            "hubBotStalledScheduleSource",
+            "hubBotStalledScheduleInfo",
             "closeHubBotStalledPopover",
             "renderHubBotStalledPopover",
             "hubBotStalledPopoverCallbacks",

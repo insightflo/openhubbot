@@ -13,7 +13,8 @@ function unscheduledTimeblockTasks() {
   return scheduleRowsForTask(task.id).length === 0;
  });
 }
-let schedUnscheduledTrayOpenOverride = null;
+// schedUnscheduledTrayOpenOverride is hoisted (var) in 40-board-routing.js so
+// the 78-hubbot-jobs #schedule boot restore cannot hit a temporal dead zone.
 function schedUnscheduledTrayMobileViewport() {
  return typeof window !== 'undefined' && window.innerWidth <= 760;
 }

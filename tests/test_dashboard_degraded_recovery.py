@@ -299,9 +299,16 @@ class DashboardDegradedRecoveryStaticTests(unittest.TestCase):
         mm_start = self.html.index("function renderMessengerMain(")
         mm_end = self.html.index("const msgSig = [", mm_start)
         mm_block = self.html[mm_start:mm_end]
-        self.assertIn("ktm-degraded-chip", mm_block)
+        self.assertIn("renderKtmMemberChips(chips, cfg)", mm_block)
         self.assertIn("ktmDegradedBanner", mm_block)
         self.assertIn("peerReconnectInFlight.has(targetId)", mm_block)
+
+        # Header member chips derive the degraded dot/status/title from peerDegraded
+        mi_start = self.html.index("function ktmMemberInfo(")
+        mi_end = self.html.index("function renderKtmMemberChips(", mi_start)
+        mi_block = self.html[mi_start:mi_end]
+        self.assertIn("peerDegraded(peer)", mi_block)
+        self.assertIn("'API 끊김', 'API Degraded'", mi_block)
 
         # Single DELIVERY_FAIL_PREFIXES constant + auto-clear on snapshot accept
         self.assertIn("const DELIVERY_FAIL_PREFIXES = [", self.html)

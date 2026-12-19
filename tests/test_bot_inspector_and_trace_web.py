@@ -515,7 +515,8 @@ class BotInspectorStaticTests(unittest.TestCase):
         self.assertIn("'kt-trace-bar-dur'", self.trace_js)
         self.assertIn("Math.max(1.5, Math.min(100 - startPct", self.trace_js)
         css = self.trace_css
-        self.assertIn(".ktm-trace-dialog{width:min(880px,calc(100vw - 24px));height:min(76dvh,640px);max-height:min(82dvh,680px)", css)
+        self.assertIn(".ktm-trace-dialog[open]{width:min(880px,calc(100vw - 24px));height:min(76dvh,640px);max-height:min(82dvh,680px)", css)
+        self.assertIn(".ktm-trace-dialog:not([open]){display:none}", css)
         self.assertIn(".ktm-trace-waterfall{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain", css)
         self.assertIn(".ktm-trace-kpis{display:flex;flex-wrap:wrap;gap:6px 12px", css)
         self.assertIn(".kt-trace-gantt{display:flex;flex-direction:column;min-width:max(100%,500px)}", css)
@@ -605,7 +606,8 @@ class BotInspectorStaticTests(unittest.TestCase):
         self.assertNotIn("minmax(280px,330px)", css)
         self.assertIn("#ktmBotPanel{position:absolute;top:0;right:0;bottom:0;width:min(380px,92%);z-index:31", css)
         self.assertIn("#ktmBotPanel{width:100%", css)
-        self.assertIn(".ktm-step-dialog{width:min(880px,calc(100vw - 28px));height:min(76dvh,640px)", css)
+        self.assertIn(".ktm-step-dialog[open]{width:min(880px,calc(100vw - 28px));height:min(76dvh,640px);max-height:min(86dvh,780px)", css)
+        self.assertIn(".ktm-step-dialog:not([open]){display:none}", css)
         # Zero non-none transitions in the new stylesheet (budget: <= 180ms).
         self.assertEqual(0, len(re.findall(r"transition\s*:\s*(?!none\b)", css)), "new bot panel CSS must declare zero non-none transitions")
         self.assertIn("@media (prefers-reduced-motion:reduce){", css)

@@ -28135,6 +28135,8 @@ const boardSavedViewsStore = createSavedViewsStore(typeof localStorage !== 'unde
 // --- A11 Workspace Route Owner: one strict parser, one canonical writer, one dispatcher ---
 var workspaceRouteState = { navGen: 0, applying: false, autoOpenTimers: [] };
 var _scheduleStateStore = null;
+// Tray override must exist before 78-hubbot-jobs boots #schedule (78 runs before 88).
+var schedUnscheduledTrayOpenOverride = null;
 function workspaceRouteEncode(value) {
  return encodeURIComponent(String(value)).replace(/[!'()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
 }
@@ -45171,7 +45173,8 @@ function unscheduledTimeblockTasks() {
   return scheduleRowsForTask(task.id).length === 0;
  });
 }
-let schedUnscheduledTrayOpenOverride = null;
+// schedUnscheduledTrayOpenOverride is hoisted (var) in 40-board-routing.js so
+// the 78-hubbot-jobs #schedule boot restore cannot hit a temporal dead zone.
 function schedUnscheduledTrayMobileViewport() {
  return typeof window !== 'undefined' && window.innerWidth <= 760;
 }
