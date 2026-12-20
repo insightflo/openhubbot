@@ -16,6 +16,8 @@ import 'package:peers_bridge_mobile/screens/hubs_tab.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 http.Response _json(Object data, [int status = 200]) => http.Response(
   jsonEncode(data),
   status,
@@ -185,7 +187,10 @@ HubController _controller(_FakeHub hub, {String appVersion = '0.1.9'}) {
 /// Scrolls HubsTab's lazily-built ListView until the version-sync card is
 /// built. The card sits under 앱 설정 (per spec), below the default 800×600
 /// test viewport, so finders miss it until it is scrolled into the cache.
+/// Since v0.8.57 the card also lives inside the collapsed 1-depth advanced
+/// section, so expand that section before scrolling deeper.
 Future<void> _revealSyncCard(WidgetTester tester) async {
+  await expandHubsAdvancedSettings(tester);
   final scrollable = find
       .descendant(of: find.byType(HubsTab), matching: find.byType(Scrollable))
       .first;
