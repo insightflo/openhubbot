@@ -36,6 +36,16 @@ export interface HubBotProviderSpec {
   supports_paste_code?: boolean;
   allow_hosts?: string[];
   allow_private_http?: boolean;
+  /** Optional model catalog advertised to Web & Mobile (SSOT stays the hub). */
+  models?: string[];
+  /** Account signup / key issuance page (display + link only). */
+  signup_url?: string;
+  /** Login page used when the user links an existing account. */
+  auth_url?: string;
+  /** Free tier: the default endpoint answers without credentials. */
+  free_tier?: boolean;
+  /** Free models accept a missing API key; a linked account key stays optional. */
+  api_key_optional_for_free?: boolean;
 }
 
 export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
@@ -167,6 +177,20 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
     requires_api_key: true,
   },
   {
+    id: "opencode",
+    label: "OpenCode Zen (Free)",
+    auth_type: "api_key",
+    api_style: "openai",
+    default_base_url: "https://opencode.ai/zen/v1",
+    default_model: "deepseek-v4.1-flash-free",
+    requires_api_key: false,
+    models: ["deepseek-v4.1-flash-free", "big-pickle", "mimo-v2.6-flash-free", "nemotron-3.5-lightning-free"],
+    signup_url: "https://opencode.ai/auth",
+    auth_url: "https://opencode.ai/auth",
+    free_tier: true,
+    api_key_optional_for_free: true,
+  },
+  {
     id: "ollama",
     label: "Ollama / Custom OpenAI 호환",
     auth_type: "api_key",
@@ -281,6 +305,8 @@ export const HUBBOT_PROVIDER_ALIASES: Readonly<Record<string, string>> = Object.
   dashscope: "qwen-cloud",
   ocx: "ocx-proxy",
   opencodex: "ocx-proxy",
+  "opencode-zen": "opencode",
+  "opencode.ai": "opencode",
 });
 
 export function normalizeHubBotProviderId(id: string): string {
@@ -971,8 +997,64 @@ export function publicHubBotProviders(): Array<Record<string, unknown>> {
     supports_paste_code: Boolean(p.supports_paste_code),
     allow_hosts: p.allow_hosts ?? [],
     allow_private_http: Boolean(p.allow_private_http),
+    // Free-tier metadata (OpenCode Zen): emitted only when the catalog entry
+    // defines it, so every pre-existing provider serializes byte-identically.
+    ...(p.models ? { models: [...p.models] } : {}),
+    ...(p.signup_url ? { signup_url: p.signup_url } : {}),
+    ...(p.auth_url ? { auth_url: p.auth_url } : {}),
+    ...(p.free_tier ? { free_tier: true } : {}),
+    ...(p.api_key_optional_for_free ? { api_key_optional_for_free: true } : {}),
   }));
 }
+
+/**
+ * Hub-serialized decision provider catalog (`decision_providers` in the
+ * `GET /api/hubbot/config` envelope). Field names match what the Web drawer
+ * and the mobile model parsers already read; `requires_api_key` mirrors
+ * `needs_key` for clients that spell it that way.
+ */
+export function publicHubBotDecisionProviders(): Array<Record<string, unknown>> {
+  return HUBBOT_DECISION_PROVIDERS.map((p) => ({
+    id: p.id,
+    label: p.label,
+    api_style: p.api_style,
+    default_base_url: p.default_base_url,
+    default_model: p.default_model,
+    needs_key: p.needs_key,
+    requires_api_key: p.needs_key,
+    allow_private_http: p.allow_private_http,
+    // Display-only capability flag derived from the catalog description
+    // convention ("출력 토큰 0" = native zero-output-token decision).
+    zero_output_tokens: p.description.startsWith("출력 토큰 0"),
+    description: p.description,
+    description_en: p.description_en,
+    ...(p.models ? { models: [...p.models] } : {}),
+    ...(p.signup_url ? { signup_url: p.signup_url } : {}),
+    ...(p.free_tier ? { free_tier: true } : {}),
+  }));
+}
+
+/**
+ * OpenCode Zen free-fallback defaults advertised by `GET /api/hubbot/config`
+ * (`opencode_defaults`). Web & Mobile use this as the one-click free-tier
+ * preset for both the LLM brain and the 2-tier decision router; the hub stays
+ * the SSOT so clients never hardcode model ids.
+ */
+export const HUBBOT_OPENCODE_DEFAULTS: Readonly<{
+  llm_provider: string;
+  llm_model: string;
+  decision_provider: string;
+  decision_model: string;
+  base_url: string;
+  auth_url: string;
+}> = Object.freeze({
+  llm_provider: "opencode",
+  llm_model: "deepseek-v4.1-flash-free",
+  decision_provider: "opencode",
+  decision_model: "jev-1.13-free",
+  base_url: "https://opencode.ai/zen/v1",
+  auth_url: "https://opencode.ai/auth",
+});
 
 // ---------------------------------------------------------------------------
 // SSRF-safe URL validation
@@ -1934,6 +2016,13 @@ export async function testHubBotConnection(
   };
   const spec = getHubBotProvider(config.provider);
   if (spec) config.auth_type = spec.auth_type;
+  // Free-tier providers (OpenCode Zen) advertise a credential-less default
+  // endpoint, so a pre-save connectivity probe targets the catalog default
+  // instead of degrading to builtin stage 1. Keyed providers are untouched:
+  // without credentials they still report stage 1 without any network call.
+  if (spec && !config.base_url && (spec.free_tier || spec.api_key_optional_for_free)) {
+    config.base_url = spec.default_base_url;
+  }
   const mode = deriveHubBotMode(config);
   const started = Date.now();
   if (mode === "builtin_stage1") {
@@ -1986,6 +2075,12 @@ export interface HubBotDecisionProviderSpec {
   allow_private_http: boolean;
   description: string;
   description_en: string;
+  /** Optional model catalog advertised to Web & Mobile (SSOT stays the hub). */
+  models?: string[];
+  /** Account signup / key issuance page (display + link only). */
+  signup_url?: string;
+  /** Free tier: the default endpoint answers without credentials. */
+  free_tier?: boolean;
 }
 
 /**
@@ -2092,6 +2187,20 @@ export const HUBBOT_DECISION_PROVIDERS: readonly HubBotDecisionProviderSpec[] = 
     allow_private_http: false,
     description: "초경량 분류",
     description_en: "Ultra-light classifier",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode Zen (jev-1.13-free)",
+    api_style: "openai",
+    default_base_url: "https://opencode.ai/zen/v1",
+    default_model: "jev-1.13-free",
+    needs_key: false,
+    allow_private_http: false,
+    models: ["jev-1.13-free", "jev-1.13"],
+    signup_url: "https://opencode.ai/auth",
+    free_tier: true,
+    description: "무료 디시전 폴백 (jev-1.13-free)",
+    description_en: "Free decision fallback (jev-1.13-free)",
   },
   {
     id: "ocx-proxy",

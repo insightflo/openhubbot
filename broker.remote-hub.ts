@@ -43,11 +43,13 @@ import {
   deriveHubBotMode,
   getHubBotDecisionProvider,
   getHubBotProvider,
+  HUBBOT_OPENCODE_DEFAULTS,
   loadHubBotConfig,
   normalizeHubBotBaseUrl,
   normalizeHubBotProviderId,
   normalizeOptionalIanaTimeZone,
   publicHubBotConfig,
+  publicHubBotDecisionProviders,
   publicHubBotProviders,
   redactSecrets,
   resolveHubBotUserTimeZone,
@@ -2939,6 +2941,11 @@ async function hubBotConfigResponse(forceRefresh = false): Promise<Record<string
     ok: true,
     config,
     providers: publicHubBotProviders(),
+    // Hub-SSOT decision provider catalog: Web & Mobile render this instead of
+    // shipping their own copy, so new hub-side providers appear everywhere.
+    decision_providers: publicHubBotDecisionProviders(),
+    // One-click OpenCode Zen free-fallback preset (LLM + decision defaults).
+    opencode_defaults: HUBBOT_OPENCODE_DEFAULTS,
     subscription_clis: status.subscription_clis,
     active_auth_flow: status.flow,
     default_guidelines: defaultGuidelines,
