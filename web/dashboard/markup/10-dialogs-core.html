@@ -661,6 +661,18 @@
      <option value="UTC"></option>
    </datalist>
    <button type="button" id="hubbotDetectTimezoneBtn" class="ghost sm">내 시간대 감지</button>
+   <section id="hubbotReasoningSection" class="hubbot-decision" role="group" aria-labelledby="hubbotReasoningTitle">
+    <div class="hubbot-card-head"><strong id="hubbotReasoningTitle" class="hubbot-card-title">추론 수준 (Reasoning Effort)</strong><span id="hubbotReasoningState" class="hubbot-decision-badge">자동</span></div>
+    <p class="hubbot-card-note" id="hubbotReasoningIntro">모델이 답을 생각하는 깊이를 조절합니다. 현재 선택한 모델이 지원하는 수준만 표시됩니다.</p>
+    <div id="hubbotReasoningEffortGroup" class="hubbot-decision-fields" role="group" aria-label="추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
+     <button type="button" data-effort="auto" aria-pressed="true">자동</button>
+     <button type="button" data-effort="off" aria-pressed="false">끄기</button>
+     <button type="button" data-effort="low" aria-pressed="false">낮음</button>
+     <button type="button" data-effort="medium" aria-pressed="false">보통</button>
+     <button type="button" data-effort="high" aria-pressed="false">높음</button>
+    </div>
+    <span id="hubbotReasoningNote" class="hubbot-key-hint" role="note" hidden></span>
+   </section>
    <section id="hubbotDecisionSection" class="hubbot-decision" role="group" aria-labelledby="hubbotDecisionTitle">
     <div class="hubbot-decision-head"><strong id="hubbotDecisionTitle" class="hubbot-card-title">빠른 판단(디시전) 모델 (선택)</strong><span id="hubbotDecisionProviderBadge" class="hubbot-decision-badge">출력 토큰 0 · 네이티브 디시전</span></div>
     <p class="hubbot-card-note" id="hubbotDecisionIntro">짧은 분류만 빠른 모델이 먼저 처리해 응답을 빠르게 만듭니다. 관찰 모드는 실제 응답을 바꾸지 않고 속도·절감만 측정합니다.</p>
