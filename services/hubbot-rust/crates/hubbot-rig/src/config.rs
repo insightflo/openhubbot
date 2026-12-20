@@ -662,7 +662,7 @@ impl HubBotConfig {
     /// Whether the OpenCode free-tier decision fallback applies: the decision
     /// mode is enabled (`on`/`shadow`, including the legacy
     /// `decision_enabled = true` spelling) and the decision provider AND
-    /// model are both blank — a decision section that was never configured.
+    /// model are both blank, a decision section that was never configured.
     /// Explicit `decision_mode = "off"` and partially configured sections
     /// never fall back.
     fn decision_opencode_fallback_active(&self) -> bool {
@@ -717,7 +717,7 @@ impl HubBotConfig {
 
     /// Effective decision API key: `decision_api_key` when set; otherwise the
     /// main `api_key` when it is an OpenCode key (both the decision provider
-    /// — explicit or fallback — and the main provider are OpenCode). The
+    /// (explicit or fallback) and the main provider are OpenCode). The
     /// OpenCode free tier runs without any key, so blank stays blank.
     pub fn effective_decision_api_key(&self) -> String {
         if !self.decision_api_key.trim().is_empty() {
