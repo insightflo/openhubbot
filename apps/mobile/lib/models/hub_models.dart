@@ -6369,3 +6369,227 @@ class BotSchedulesResponse {
     );
   }
 }
+
+// ---------------------------------------------------------------------------
+// HubBot report documents (`/api/hubbot/reports`).
+// ---------------------------------------------------------------------------
+
+/// Canonical `hubbot_reports.category` values from the broker schema.
+const List<String> kHubBotReportCategories = <String>[
+  'briefing',
+  'analysis',
+  'incident',
+  'progress',
+  'decision',
+  'general',
+];
+
+/// Normalizes a raw report category into the canonical set (default
+/// `general`), tolerating sloppy encoders and unknown values.
+String normalizeHubBotReportCategory(
+  dynamic raw, {
+  String fallback = 'general',
+}) {
+  final v = (raw?.toString() ?? '').trim().toLowerCase();
+  if (kHubBotReportCategories.contains(v)) return v;
+  return fallback;
+}
+
+/// Normalizes a raw report status into `published` / `archived`.
+String normalizeHubBotReportStatus(
+  dynamic raw, {
+  String fallback = 'published',
+}) {
+  final v = (raw?.toString() ?? '').trim().toLowerCase();
+  if (v == 'published' || v == 'archived') return v;
+  return fallback;
+}
+
+/// Inline report link marker `[[report:<id>|<title>]]` embedded in chat text
+/// by the broker whenever a new report document is announced in a room.
+final RegExp _kReportMarkerRe = RegExp(r'\[\[report:(\d+)\|([^\[\]|]*)\]\]');
+
+/// Parses every `[[report:<id>|<title>]]` marker in [text], deduped by id.
+///
+/// Titles that would break the marker syntax (containing `|`, `[` or `]`)
+/// never match, matching the broker's `safeTitle` escaping on creation.
+List<({int id, String title})> parseReportMarkers(String text) {
+  if (!text.contains('[[report:')) {
+    return const <({int id, String title})>[];
+  }
+  final out = <({int id, String title})>[];
+  final seen = <int>{};
+  for (final match in _kReportMarkerRe.allMatches(text)) {
+    final id = int.tryParse(match.group(1) ?? '');
+    if (id == null || !seen.add(id)) continue;
+    out.add((id: id, title: (match.group(2) ?? '').trim()));
+  }
+  return out;
+}
+
+/// Removes `[[report:<id>|<title>]]` markers from chat bubble text.
+///
+/// Marker-only lines disappear entirely so an announcement bubble reduces to
+/// its prose, and inline markers collapse to a single clean space instead of
+/// leaving doubled spaces or stray blank lines behind.
+String stripReportMarkers(String text) {
+  if (!text.contains('[[report:')) return text;
+  final kept = <String>[];
+  for (final line in text.split('\n')) {
+    if (!_kReportMarkerRe.hasMatch(line)) {
+      kept.add(line);
+      continue;
+    }
+    final stripped = line
+        .replaceAll(_kReportMarkerRe, ' ')
+        .replaceAll(RegExp(r' {2,}'), ' ')
+        .trim();
+    if (stripped.isEmpty) continue;
+    kept.add(stripped);
+  }
+  return kept.join('\n');
+}
+
+/// One durable HubBot report document from `GET /api/hubbot/reports`.
+///
+/// Compact list payloads omit `body_md` (only `body_len` is guaranteed), so
+/// screens that need the full document fetch it by [id] via
+/// `HubApiClient.fetchHubBotReport`.
+class HubBotReport {
+  const HubBotReport({
+    required this.id,
+    this.title = '',
+    this.summary = '',
+    this.category = 'general',
+    this.bodyMd = '',
+    this.status = 'published',
+    this.roomId = '',
+    this.taskId,
+    this.botId = 'hubbot',
+    this.createdBy = 'hubbot',
+    this.createdAt = 0,
+    this.updatedAt = 0,
+    this.bodyLen = 0,
+  });
+
+  final int id;
+
+  /// Headline (max 240 chars on creation). Always rendered with full wrap in
+  /// the viewer, never ellipsized.
+  final String title;
+
+  /// Optional executive summary rendered as a callout above the body.
+  final String summary;
+
+  /// One of [kHubBotReportCategories].
+  final String category;
+
+  /// Full Markdown document body (empty in compact list rows).
+  final String bodyMd;
+
+  /// `published` or `archived`.
+  final String status;
+
+  /// Origin room (empty when the report is hub-wide).
+  final String roomId;
+
+  /// Optional linked task id.
+  final int? taskId;
+
+  final String botId;
+  final String createdBy;
+
+  /// Epoch millis (accepts ISO-8601 and epoch on decode).
+  final int createdAt;
+  final int updatedAt;
+
+  /// Server-reported `body_md` length, present even in compact list rows.
+  final int bodyLen;
+
+  String get normalizedCategory => category.trim().toLowerCase();
+
+  String get normalizedStatus => status.trim().toLowerCase();
+
+  bool get isArchived => normalizedStatus == 'archived';
+
+  bool get hasBody => bodyMd.trim().isNotEmpty;
+
+  String categoryLabel({bool en = false}) => switch (normalizedCategory) {
+    'briefing' => en ? 'Briefing' : '브리핑',
+    'analysis' => en ? 'Analysis' : '분석',
+    'incident' => en ? 'Incident' : '장애',
+    'progress' => en ? 'Progress' : '진행',
+    'decision' => en ? 'Decision' : '결정',
+    'general' => en ? 'General' : '일반',
+    _ => en ? 'Report' : '보고서',
+  };
+
+  HubBotReport copyWith({
+    String? title,
+    String? summary,
+    String? category,
+    String? bodyMd,
+    String? status,
+    String? roomId,
+    int? taskId,
+    String? botId,
+    String? createdBy,
+    int? createdAt,
+    int? updatedAt,
+    int? bodyLen,
+  }) {
+    return HubBotReport(
+      id: id,
+      title: title ?? this.title,
+      summary: summary ?? this.summary,
+      category: category ?? this.category,
+      bodyMd: bodyMd ?? this.bodyMd,
+      status: status ?? this.status,
+      roomId: roomId ?? this.roomId,
+      taskId: taskId ?? this.taskId,
+      botId: botId ?? this.botId,
+      createdBy: createdBy ?? this.createdBy,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      bodyLen: bodyLen ?? this.bodyLen,
+    );
+  }
+
+  factory HubBotReport.fromJson(Map<String, dynamic> json) {
+    final body = _stringOrNull(json['body_md'] ?? json['bodyMd']) ?? '';
+    final taskIdRaw = (json['task_id'] ?? json['taskId'])?.toString().trim();
+    final taskId = (taskIdRaw == null || taskIdRaw.isEmpty)
+        ? null
+        : int.tryParse(taskIdRaw);
+    return HubBotReport(
+      id: _intOr(json['id'], 0),
+      title: _stringOrNull(json['title']) ?? '',
+      summary: _stringOrNull(json['summary']) ?? '',
+      category: normalizeHubBotReportCategory(json['category']),
+      bodyMd: body,
+      status: normalizeHubBotReportStatus(json['status']),
+      roomId: _stringOrNull(json['room_id'] ?? json['roomId']) ?? '',
+      taskId: taskId,
+      botId: _stringOrNull(json['bot_id'] ?? json['botId']) ?? 'hubbot',
+      createdBy: _stringOrNull(json['created_by'] ?? json['createdBy']) ??
+          'hubbot',
+      createdAt: _epochOrNull(json['created_at'] ?? json['createdAt']) ?? 0,
+      updatedAt: _epochOrNull(json['updated_at'] ?? json['updatedAt']) ?? 0,
+      bodyLen: _intOr(json['body_len'] ?? json['bodyLen'], body.length),
+    );
+  }
+
+  /// Parses the `reports` array of a list response (or a bare array).
+  static List<HubBotReport> parseAll(dynamic raw) {
+    final source = raw is List ? raw : (raw is Map ? raw['reports'] : null);
+    final out = <HubBotReport>[];
+    if (source is List) {
+      for (final item in source) {
+        if (item is Map) {
+          out.add(HubBotReport.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    return List<HubBotReport>.unmodifiable(out);
+  }
+}

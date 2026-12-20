@@ -139,13 +139,25 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     }
 
     final approval = _approvalForMessage(m);
+    // Inline report links (`[[report:<id>|<title>]]`) are stripped from the
+    // bubble body first, then re-surfaced as tappable link cards below the
+    // text, so raw marker tags never leak into the chat bubble.
+    final reportLinks = parseReportMarkers(m.text);
+    final markerStrippedText = reportLinks.isEmpty
+        ? m.text
+        : stripReportMarkers(m.text);
     final parsedChoices = !isMine
-        ? extractMessageChoices(m.text)
-        : ParsedMessageChoices(bodyText: m.text, choices: const []);
+        ? extractMessageChoices(markerStrippedText)
+        : ParsedMessageChoices(
+            bodyText: markerStrippedText,
+            choices: const [],
+          );
     final displayText = parsedChoices.choices.isNotEmpty
         ? parsedChoices.bodyText
-        : m.text;
-    final reportParse = !isMine ? parseHubBotReportCard(m.text) : null;
+        : markerStrippedText;
+    final reportParse = !isMine
+        ? parseHubBotReportCard(markerStrippedText)
+        : null;
     final hasReportCard = reportParse != null && !reportParse.card.isEmpty;
     final splitTopicMatch = _kSplitTopicNoticeRegex.firstMatch(m.text);
     final splitTopicTaskId = splitTopicMatch != null
@@ -1493,6 +1505,25 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                                   language: lang,
                                                 ),
                                           ),
+                                      ],
+                                      // Report link cards replace the stripped
+                                      // `[[report:<id>|<title>]]` markers in
+                                      // every branch (card, prose or marker-only).
+                                      for (final link in reportLinks) ...[
+                                        if (displayText.trim().isNotEmpty)
+                                          const SizedBox(height: 8),
+                                        HubBotReportLinkCard(
+                                          key: ValueKey(
+                                            'msg-report-link-${m.id}-${link.id}',
+                                          ),
+                                          reportId: link.id,
+                                          title: link.title,
+                                          isDark: isDark,
+                                          onOpen: () => _openHubBotReportViewer(
+                                            link.id,
+                                            link.title,
+                                          ),
+                                        ),
                                       ],
                                       if (splitTopicTaskId != null &&
                                           widget.roomId !=
@@ -2877,6 +2908,38 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       text,
       maxLines: _kPreviewLineLimit,
       maxChars: _kPreviewCharLimit,
+    );
+  }
+
+  /// Pushes the full-screen report viewer for a chat-embedded
+  /// `[[report:<id>|<title>]]` link card.
+  void _openHubBotReportViewer(int reportId, String title) {
+    final s = AppStrings.of(context, widget.controller);
+    final client = widget.controller.client;
+    if (client == null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 2),
+            content: Text(
+              s.t(
+                '허브에 연결되어 있지 않아 보고서를 열 수 없습니다.',
+                'Cannot open the report without a connected hub.',
+              ),
+            ),
+          ),
+        );
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HubBotReportViewerScreen(
+          controller: widget.controller,
+          reportId: reportId,
+          initialTitle: title,
+        ),
+      ),
     );
   }
 
