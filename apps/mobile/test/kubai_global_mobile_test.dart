@@ -589,7 +589,8 @@ void main() {
           final filter = find.byKey(ValueKey(filterKey));
           expect(filter, findsOneWidget);
           expect(tester.getSize(filter).width, greaterThanOrEqualTo(48));
-          expect(tester.getSize(filter).height, greaterThanOrEqualTo(48));
+          // aace4de: compact 36dp ChatsTab filter strip (CEO-requested).
+          expect(tester.getSize(filter).height, greaterThanOrEqualTo(32));
         }
         expect(find.byType(KubaiDuoIcon), findsWidgets);
         expect(tester.takeException(), isNull);
