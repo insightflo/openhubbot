@@ -1941,6 +1941,22 @@ const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS = 100;
 const HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS = 100;
 const HUBBOT_INTERNAL_CONTEXT_DONE_LATEST_UPDATE_MAX_CHARS = 120;
 const HUBBOT_INTERNAL_CONTEXT_PEER_SUMMARY_MAX_CHARS = 80;
+// Bounded peer capability_hint for HubBot orchestration (Track O1): a single
+// secret-free string per peer entry that tells HubBot what the peer is and
+// where it works, without dumping raw environment data into the prompt.
+const HUBBOT_INTERNAL_CONTEXT_PEER_CAPABILITY_HINT_MAX_CHARS = 160;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_ROLE_MAX_CHARS = 30;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_HOST_MAX_CHARS = 24;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_WORKSPACE_MAX_CHARS = 30;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_SUMMARY_MAX_CHARS = 50;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_MAX_CHARS = 24;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_MAX_COUNT = 3;
+// Byte-pressure compaction shrinks the hint to its leading role clue only;
+// the full hint stays available whenever the peer list is under budget.
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS = 24;
+// Bounded scan window for shared_states ownership matching; enough recent
+// history for every peer without an unbounded table read.
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_SCAN_LIMIT = 300;
 const HUBBOT_INTERNAL_CONTEXT_MEMORY_RULE_MAX_CHARS = 200;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINE_PROMPT_MAX_CHARS = 300;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINE_SUMMARY_MAX_CHARS = 180;
@@ -1988,7 +2004,19 @@ function compactInternalContextPeerForBudget(peer: Record<string, unknown>): Rec
   // Identity fields (`id`, `alias`, `display_name`, `agent_name`, `name`,
   // `alias_history`) are NEVER stripped: HubBot target resolution must keep
   // resolving Korean display names and renamed-bot history even after budget
-  // compaction. Only verbose, non-identity metadata is dropped.
+  // compaction. The bounded `capability_hint` survives alongside identity so
+  // role/host/workspace ownership clues stay available after compaction.
+  // Under byte pressure the hint is clipped to its compact role clue instead
+  // of being dropped, so peer directories stay informative and bounded.
+  if (typeof compact.capability_hint === "string" && compact.capability_hint.trim()) {
+    compact.capability_hint = clipTaskSnippet(
+      compact.capability_hint.trim(),
+      HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS,
+    );
+  } else {
+    delete compact.capability_hint;
+  }
+  // Only verbose, non-identity metadata is dropped.
   for (const key of [
     "summary",
     "activity",
@@ -2024,6 +2052,9 @@ function coreInternalContextPeer(peer: Record<string, unknown>): Record<string, 
   }
   const aliasHistory = internalContextPeerAliasHistory(peer.alias_history);
   if (aliasHistory.length) core.alias_history = aliasHistory;
+  if (typeof peer.capability_hint === "string" && peer.capability_hint.trim()) {
+    core.capability_hint = peer.capability_hint.trim();
+  }
   core.status = peer.status;
   if (typeof peer.backend_status === "string" && peer.backend_status.trim()) {
     core.backend_status = peer.backend_status;
@@ -2251,6 +2282,113 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
 }
 
 /**
+ * Workspace basename from a peer `cwd`, never the full path: only the final
+ * path segment (e.g. `peers_bridge`) is exposed so home-directory secrets and
+ * absolute paths never reach HubBot's prompt.
+ */
+function hubbotInternalContextWorkspaceBasename(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const normalized = value.trim().replace(/\\/g, "/");
+  const base = normalized.split("/").filter(Boolean).pop() ?? "";
+  if (!base || base === "~") return "";
+  return base.slice(0, HUBBOT_INTERNAL_CONTEXT_PEER_HINT_WORKSPACE_MAX_CHARS);
+}
+
+/**
+ * Builds the bounded (<= 160 chars), secret-free `capability_hint` for one
+ * HubBot peer entry: explicit role (or client kind as fallback), summary,
+ * host/runtime clue, workspace basename, and up to 3 recent shared_states
+ * topic titles owned by that peer. Every component is individually clipped,
+ * so the combined string stays bounded even with adversarial input.
+ */
+function buildHubBotPeerCapabilityHint(
+  peer: { role?: string | null; kind?: string | null; summary?: string | null; host_name?: string | null },
+  workspace: string,
+  topics: string[],
+): string {
+  const segments: string[] = [];
+  const role = typeof peer.role === "string" && peer.role.trim()
+    ? clipTaskSnippet(peer.role.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_ROLE_MAX_CHARS)
+    : typeof peer.kind === "string" && peer.kind.trim()
+      ? clipTaskSnippet(peer.kind.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_ROLE_MAX_CHARS)
+      : "";
+  if (role) segments.push(role);
+  if (typeof peer.summary === "string" && peer.summary.trim()) {
+    segments.push(clipTaskSnippet(peer.summary.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_SUMMARY_MAX_CHARS));
+  }
+  if (typeof peer.host_name === "string" && peer.host_name.trim()) {
+    segments.push(clipTaskSnippet(peer.host_name.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_HOST_MAX_CHARS));
+  }
+  if (workspace) segments.push(workspace);
+  if (topics.length) segments.push(`topics: ${topics.join(",")}`);
+  return clipTaskSnippet(segments.join(" | "), HUBBOT_INTERNAL_CONTEXT_PEER_CAPABILITY_HINT_MAX_CHARS);
+}
+
+/**
+ * Reads peer `cwd` rows and maps them to workspace basenames keyed by peer
+ * id for the internal-context capability hints.
+ */
+function slimInternalContextPeerCwds(): Map<string, string> {
+  const rows = db
+    .query("SELECT id, cwd FROM peers WHERE cwd IS NOT NULL AND cwd <> ''")
+    .all() as Array<{ id?: unknown; cwd?: unknown }>;
+  const byId = new Map<string, string>();
+  for (const row of rows) {
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    const workspace = hubbotInternalContextWorkspaceBasename(row.cwd);
+    if (workspace) byId.set(id, workspace);
+  }
+  return byId;
+}
+
+/**
+ * Reads recent active (non-superseded) shared_states topics and maps the
+ * first few per owning bot (matched on lowercased `bot_id`, which may be a
+ * peer id or an alias) for the internal-context capability hints.
+ */
+function slimInternalContextPeerSharedStateTopics(): Map<string, string[]> {
+  const rows = db
+    .query(
+      `SELECT bot_id, topic FROM shared_states
+        WHERE superseded_by IS NULL AND topic <> ''
+        ORDER BY updated_at DESC, id DESC LIMIT ${HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_SCAN_LIMIT}`,
+    )
+    .all() as Array<{ bot_id?: unknown; topic?: unknown }>;
+  const byOwner = new Map<string, string[]>();
+  for (const row of rows) {
+    const owner = typeof row.bot_id === "string" ? row.bot_id.trim().toLowerCase() : "";
+    const topic = typeof row.topic === "string"
+      ? clipTaskSnippet(row.topic.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_MAX_CHARS)
+      : "";
+    if (!owner || !topic) continue;
+    const list = byOwner.get(owner) ?? [];
+    if (list.length >= HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_MAX_COUNT || list.includes(topic)) continue;
+    list.push(topic);
+    byOwner.set(owner, list);
+  }
+  return byOwner;
+}
+
+/**
+ * Resolves the shared_states topics owned by a peer: `bot_id` may reference
+ * the peer id or one of its aliases, so candidate ids are matched
+ * case-insensitively in order.
+ */
+function hubbotInternalContextOwnedTopics(
+  topicsByOwner: Map<string, string[]>,
+  candidateIds: Array<string | null | undefined>,
+): string[] {
+  for (const candidate of candidateIds) {
+    const key = typeof candidate === "string" ? candidate.trim().toLowerCase() : "";
+    if (!key) continue;
+    const topics = topicsByOwner.get(key);
+    if (topics?.length) return topics;
+  }
+  return [];
+}
+
+/**
  * Context diet for internal-context peers:
  * - Drops Rust-unused `managed` and `is_host_container`.
  * - Preserves numeric `active_tasks` / `unanswered_count` (never emits `null`
@@ -2258,6 +2396,9 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
  * - Attaches `alias_history` (trimmed, capped to the last
  *   HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX entries) so renamed bots
  *   stay resolvable by their previous aliases.
+ * - Attaches the bounded `capability_hint` (role/summary, host, workspace
+ *   basename, up to 3 owned shared_states topics, <= 160 chars) so HubBot
+ *   orchestration knows what each peer is and works on.
  * - Omits `null`/`""` optional string fields and clips `summary <= 80` chars.
  */
 function slimInternalContextPeers(): Array<Record<string, unknown>> {
@@ -2265,6 +2406,8 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     HubBotPeerView & { last_seen?: string | number | null; activity_updated_at?: string | number | null }
   >;
   const aliasHistories = slimInternalContextPeerAliasHistories();
+  const workspaces = slimInternalContextPeerCwds();
+  const sharedTopics = slimInternalContextPeerSharedStateTopics();
   const optStringKeys = [
     "alias",
     "display_name",
@@ -2309,6 +2452,12 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     }
     const aliasHistory = aliasHistories.get(String(peer.id ?? ""));
     if (aliasHistory) slim.alias_history = aliasHistory;
+    const capabilityHint = buildHubBotPeerCapabilityHint(
+      peer,
+      workspaces.get(String(peer.id ?? "")) ?? "",
+      hubbotInternalContextOwnedTopics(sharedTopics, [peer.id, peer.alias]),
+    );
+    if (capabilityHint) slim.capability_hint = capabilityHint;
     return slim;
   });
 }
