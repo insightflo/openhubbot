@@ -282,6 +282,7 @@ Future<void> _pumpChats(
   WidgetTester tester,
   HubController controller, {
   Size physical = const Size(360, 640),
+  TextScaler? textScaler,
 }) async {
   tester.view.physicalSize = physical;
   tester.view.devicePixelRatio = 1.0;
@@ -291,7 +292,12 @@ Future<void> _pumpChats(
       listenable: controller,
       builder: (_, _) => MaterialApp(
         theme: buildLightTheme(),
-        home: ChatsTab(controller: controller),
+        home: textScaler == null
+            ? ChatsTab(controller: controller)
+            : MediaQuery(
+                data: MediaQueryData(textScaler: textScaler),
+                child: ChatsTab(controller: controller),
+              ),
       ),
     ),
   );
@@ -535,7 +541,7 @@ void main() {
     );
   });
 
-  group('CEO polish 5 — compact top filter chip strip (screenshot #8630)', () {
+  group('CEO polish 5 - compact top filter chip strip (screenshot #8630)', () {
     testWidgets(
       'filter pills are compact ~30dp visuals in a slimmer strip without overflow or key regressions',
       (tester) async {
@@ -594,6 +600,45 @@ void main() {
           reason: 'strip height measured $stripHeight dp',
         );
 
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'compact strip stays overflow-free with 1.3x text scale on a 360x640 viewport',
+      (tester) async {
+        final hub = _FakePolishHub();
+        final controller = await _createController(hub);
+        await _pumpChats(
+          tester,
+          controller,
+          textScaler: TextScaler.linear(1.3),
+        );
+
+        expect(
+          find.byKey(const ValueKey('chats-filter-pill-strip')),
+          findsOneWidget,
+        );
+        // All five pill keys survive at 1.3x text scale.
+        for (final value in const [
+          'all',
+          'needs_you',
+          'online',
+          'groups',
+          'tasks',
+        ]) {
+          expect(
+            find.byKey(ValueKey('chats-filter-$value')),
+            findsOneWidget,
+            reason: '$value pill key must survive at 1.3x text scale',
+          );
+        }
+        expect(
+          find.byKey(const ValueKey('chats-completed-manage-btn')),
+          findsOneWidget,
+        );
+
+        // No layout overflow and no exceptions at 1.3x.
         expect(tester.takeException(), isNull);
       },
     );
