@@ -3365,7 +3365,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       throw error;
     }
   }
-  if (sub === "/briefing" || sub.startsWith("/watchdog/") || sub.startsWith("/memories") || sub.startsWith("/missions") || sub.startsWith("/routines")) {
+  if (sub === "/briefing" || sub.startsWith("/watchdog/") || sub.startsWith("/memories") || sub.startsWith("/missions") || sub.startsWith("/routines") || sub === "/reports" || /^\/reports\/\d+$/.test(sub)) {
     try {
       return await handleHubBotOpsRoute(req, url, sub, method);
     } catch (error) {
@@ -3416,6 +3416,217 @@ async function readOptionalJsonObject(req: Request): Promise<Record<string, unkn
   } catch {
     return {};
   }
+}
+
+// --- HubBot reports (T1) --------------------------------------------------
+//
+// CRUD surface for persistent Markdown reports. Validation mirrors the
+// memories/shared-states style (RequestValidationError -> HTTP 400) and
+// mutations run inside a single SQLite transaction, then announce themselves
+// over SSE via `hubbot_reports_updated` so Web and Mobile stay in sync.
+
+const HUBBOT_REPORT_CATEGORIES = new Set(["briefing", "analysis", "incident", "progress", "decision", "general"]);
+const HUBBOT_REPORT_STATUSES = new Set(["published", "archived"]);
+const HUBBOT_REPORT_TITLE_MAX = 240;
+const HUBBOT_REPORT_BODY_MAX = 200_000;
+
+type HubBotReportRow = {
+  id: number;
+  hub_id: string;
+  title: string;
+  summary: string;
+  category: string;
+  body_md: string;
+  sections_json: string;
+  status: string;
+  room_id: string;
+  source_message_id: number | null;
+  task_id: number | null;
+  bot_id: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+};
+
+function normalizeHubBotReportCategory(raw: unknown): string {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (HUBBOT_REPORT_CATEGORIES.has(value)) return value;
+  // Unknown or missing categories fall back to the schema default so the
+  // stored enum stays closed without rejecting caller typos.
+  return "briefing";
+}
+
+function parseHubBotReportSections(raw: string): unknown[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function hubBotReportRow(id: number): HubBotReportRow | null {
+  return (db.query("SELECT * FROM hubbot_reports WHERE id = ?").get(id) as HubBotReportRow | undefined) ?? null;
+}
+
+function hubBotReportToPublic(row: HubBotReportRow, opts?: { includeBody?: boolean }): Record<string, unknown> {
+  const sections = parseHubBotReportSections(row.sections_json);
+  const base: Record<string, unknown> = {
+    id: row.id,
+    hub_id: row.hub_id,
+    title: row.title,
+    summary: row.summary,
+    category: row.category,
+    status: row.status,
+    room_id: row.room_id,
+    source_message_id: row.source_message_id,
+    task_id: row.task_id,
+    bot_id: row.bot_id,
+    created_by: row.created_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    body_len: row.body_md.length,
+    sections_count: sections.length,
+  };
+  if (opts?.includeBody) {
+    base.body_md = row.body_md;
+    base.sections = sections;
+  }
+  return base;
+}
+
+function hubBotReportIdParam(raw: string): number {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("report id must be a positive integer");
+  return id;
+}
+
+function requiredHubBotReportTitle(raw: unknown): string {
+  if (typeof raw !== "string") throw new RequestValidationError("title must be a non-empty string");
+  const title = raw.trim();
+  if (!title) throw new RequestValidationError("title must be a non-empty string");
+  if (title.length > HUBBOT_REPORT_TITLE_MAX) {
+    throw new RequestValidationError(`title must be at most ${HUBBOT_REPORT_TITLE_MAX} characters`);
+  }
+  return title;
+}
+
+function optionalHubBotReportText(raw: unknown, field: string, max: number): string {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw !== "string") throw new RequestValidationError(`${field} must be a string`);
+  if (raw.length > max) throw new RequestValidationError(`${field} must be at most ${max} characters`);
+  return raw;
+}
+
+function normalizeHubBotReportActor(raw: unknown, fallback: string): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  return value || fallback;
+}
+
+function optionalHubBotReportId(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const value = Number(raw);
+  // Mirrors the memories ledger: non-numeric or non-integer ids degrade to
+  // null instead of poisoning the row.
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function optionalHubBotReportSections(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) throw new RequestValidationError("sections must be an array");
+  return JSON.stringify(raw);
+}
+
+function listHubBotReports(filters: Record<string, unknown>): { ok: boolean; reports: Array<Record<string, unknown>> } {
+  const clauses: string[] = [];
+  const params: (string | number)[] = [];
+  const q = typeof filters.q === "string" ? filters.q.trim().toLowerCase() : "";
+  if (q) {
+    clauses.push("(lower(title) LIKE ? OR lower(summary) LIKE ? OR lower(body_md) LIKE ?)");
+    for (let i = 0; i < 3; i++) params.push(`%${q}%`);
+  }
+  const category = typeof filters.category === "string" ? filters.category.trim().toLowerCase() : "";
+  if (category) {
+    if (!HUBBOT_REPORT_CATEGORIES.has(category)) throw new RequestValidationError("invalid report category");
+    clauses.push("category = ?");
+    params.push(category);
+  }
+  const roomId = typeof filters.room_id === "string" ? filters.room_id.trim() : "";
+  if (roomId) { clauses.push("room_id = ?"); params.push(roomId); }
+  const status = typeof filters.status === "string" && filters.status.trim() ? filters.status.trim().toLowerCase() : "published";
+  if (status !== "all") {
+    if (!HUBBOT_REPORT_STATUSES.has(status)) throw new RequestValidationError("invalid report status");
+    clauses.push("status = ?");
+    params.push(status);
+  }
+  const limitRaw = filters.limit;
+  const limitNumber = limitRaw === undefined || limitRaw === null || limitRaw === "" ? 30 : Number(limitRaw);
+  const limit = Number.isFinite(limitNumber) ? Math.min(100, Math.max(1, Math.trunc(limitNumber))) : 30;
+  const includeBody = filters.include_body === "1" || filters.include_body === "true" || filters.include_body === 1 || filters.include_body === true;
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db.query(`SELECT * FROM hubbot_reports ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
+    .all(...params, limit) as HubBotReportRow[];
+  return { ok: true, reports: rows.map((row) => hubBotReportToPublic(row, { includeBody })) };
+}
+
+function createHubBotReport(body: Record<string, unknown>): HubBotReportRow {
+  const title = requiredHubBotReportTitle(body.title);
+  const summary = optionalHubBotReportText(body.summary, "summary", 6_000);
+  const bodyMd = optionalHubBotReportText(body.body_md, "body_md", HUBBOT_REPORT_BODY_MAX);
+  const category = normalizeHubBotReportCategory(body.category);
+  const sectionsJson = optionalHubBotReportSections(body.sections) ?? "[]";
+  const roomId = typeof body.room_id === "string" ? body.room_id.trim() : "";
+  const sourceMessageId = optionalHubBotReportId(body.source_message_id);
+  const taskId = optionalHubBotReportId(body.task_id);
+  const botId = normalizeHubBotReportActor(body.bot_id, "hubbot");
+  const createdBy = normalizeHubBotReportActor(body.created_by, "hubbot");
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    const result = db.query(`INSERT INTO hubbot_reports
+      (hub_id, title, summary, category, body_md, sections_json, status, room_id, source_message_id, task_id, bot_id, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("default", title, summary, category, bodyMd, sectionsJson, "published", roomId, sourceMessageId, taskId, botId, createdBy, now, now);
+    return Number(result.lastInsertRowid);
+  });
+  const id = tx();
+  emitDelta("hubbot_reports_updated", { action: "created", id, room_id: roomId });
+  return hubBotReportRow(id)!;
+}
+
+function patchHubBotReport(id: number, body: Record<string, unknown>): HubBotReportRow | null {
+  const current = hubBotReportRow(id);
+  if (!current) return null;
+  const fields: string[] = [];
+  const values: (string | number)[] = [];
+  if ("title" in body) { fields.push("title = ?"); values.push(requiredHubBotReportTitle(body.title)); }
+  if ("summary" in body) { fields.push("summary = ?"); values.push(optionalHubBotReportText(body.summary, "summary", 6_000)); }
+  if ("category" in body) { fields.push("category = ?"); values.push(normalizeHubBotReportCategory(body.category)); }
+  if ("body_md" in body) { fields.push("body_md = ?"); values.push(optionalHubBotReportText(body.body_md, "body_md", HUBBOT_REPORT_BODY_MAX)); }
+  if ("sections" in body) {
+    const sectionsJson = optionalHubBotReportSections(body.sections);
+    if (sectionsJson !== null) { fields.push("sections_json = ?"); values.push(sectionsJson); }
+  }
+  if ("status" in body) {
+    const status = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
+    if (!HUBBOT_REPORT_STATUSES.has(status)) throw new RequestValidationError("invalid report status");
+    fields.push("status = ?"); values.push(status);
+  }
+  if (fields.length) {
+    fields.push("updated_at = ?");
+    values.push(new Date().toISOString(), id);
+    db.run(`UPDATE hubbot_reports SET ${fields.join(", ")} WHERE id = ?`, values);
+  }
+  const row = hubBotReportRow(id);
+  if (row) emitDelta("hubbot_reports_updated", { action: "updated", id, room_id: row.room_id });
+  return row;
+}
+
+function deleteHubBotReport(id: number): HubBotReportRow | null {
+  const current = hubBotReportRow(id);
+  if (!current) return null;
+  db.run("DELETE FROM hubbot_reports WHERE id = ?", [id]);
+  emitDelta("hubbot_reports_updated", { action: "deleted", id, room_id: current.room_id });
+  return current;
 }
 
 function hubBotMemoryResponse(memory: SharedMemoryCard): Record<string, unknown> {
@@ -3760,6 +3971,56 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       return Response.json({ ok: true, deleted: true, id });
     }
   }
+  // HubBot reports (T1): client-neutral JSON CRUD consumed identically by
+  // Web and Mobile. Unauthenticated calls never reach here; the shared hub
+  // Bearer-token gate in `route()` returns 401 first.
+  if (sub === "/reports") {
+    if (method === "GET") {
+      return Response.json(
+        listHubBotReports(Object.fromEntries(url.searchParams.entries())),
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (method === "POST") {
+      const body = await readJsonObject(req);
+      const report = createHubBotReport(body);
+      // `open_marker` lets chat surfaces deep-link the report; `|` and `]`
+      // are stripped so the marker never breaks wiki-link parsing.
+      const safeTitle = report.title.replace(/[|\]]/g, "");
+      return Response.json(
+        {
+          ok: true,
+          id: report.id,
+          report: hubBotReportToPublic(report, { includeBody: true }),
+          open_marker: `[[report:${report.id}|${safeTitle}]]`,
+        },
+        { status: 201 },
+      );
+    }
+  }
+  const reportRoute = /^\/reports\/(\d+)$/.exec(sub);
+  if (reportRoute) {
+    const id = hubBotReportIdParam(reportRoute[1]);
+    if (method === "GET") {
+      const report = hubBotReportRow(id);
+      if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
+      return Response.json(
+        { ok: true, report: hubBotReportToPublic(report, { includeBody: true }) },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (method === "PATCH") {
+      const body = await readJsonObject(req, { allowEmpty: true });
+      const report = patchHubBotReport(id, body);
+      if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
+      return Response.json({ ok: true, report: hubBotReportToPublic(report, { includeBody: true }) });
+    }
+    if (method === "DELETE") {
+      const report = deleteHubBotReport(id);
+      if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
+      return Response.json({ ok: true, deleted: report.id });
+    }
+  }
   if (sub === "/missions") {
     if (method === "GET") {
       return Response.json({ ok: true, missions: hubBotOps.listMissions() });
@@ -4033,6 +4294,32 @@ db.run(`
 `);
 db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_active ON shared_states(superseded_by, updated_at DESC, id DESC)");
 db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_topic_bot ON shared_states(bot_id, topic_key, superseded_by)");
+
+// HubBot reports (T1): persistent Markdown reports authored by HubBot or
+// operators. Rows store exactly what the caller submits (title/summary/body
+// and sections); the broker never synthesizes boilerplate report text.
+// `hub_id` keeps the table multi-tenant ready (architecture gate).
+db.run(`
+  CREATE TABLE IF NOT EXISTS hubbot_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hub_id TEXT NOT NULL DEFAULT 'default',
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'briefing',
+    body_md TEXT NOT NULL DEFAULT '',
+    sections_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'published',
+    room_id TEXT NOT NULL DEFAULT '',
+    source_message_id INTEGER,
+    task_id INTEGER,
+    bot_id TEXT NOT NULL DEFAULT 'hubbot',
+    created_by TEXT NOT NULL DEFAULT 'hubbot',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_reports_hub_created ON hubbot_reports(hub_id, created_at DESC)");
+db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_reports_room ON hubbot_reports(room_id)");
 
 db.run(`
   CREATE TABLE IF NOT EXISTS messages (
@@ -20200,6 +20487,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/hubbot/memories/seed-defaults") ||
     (method === "GET" && path === "/hubbot/memories/search") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/memories\/\d+$/.test(path)) ||
+    ((method === "GET" || method === "POST") && path === "/hubbot/reports") ||
+    ((method === "GET" || method === "PATCH" || method === "DELETE") && /^\/hubbot\/reports\/\d+$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/missions") ||
     (method === "POST" && /^\/hubbot\/missions\/\d+\/(?:launch|cancel|retry)$/.test(path)) ||
     (method === "GET" && /^\/hubbot\/missions\/\d+\/effects$/.test(path)) ||
