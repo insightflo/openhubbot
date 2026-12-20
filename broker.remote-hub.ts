@@ -8559,10 +8559,15 @@ function createTaskRecord(input: CreateTaskRecordInput): TaskPublic {
   return toTaskPublic(row);
 }
 
-function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
+function ensureTaskTopicRoom(task: TaskRow, opts?: { includeHubbot?: boolean }): ChatRoomPublic | null {
   const assignees = parseRoomMembersJson(task.assignees_json);
   const workerAssignees = workerAssigneesOf(assignees);
-  if (workerAssignees.length === 0) return null;
+  // Issue #216: when a split explicitly assigned HubBot, `hubbot` is a valid
+  // topic-room member (and a hubbot-only task still gets its own room).
+  // Other callers keep the legacy worker-only membership untouched.
+  const includeHubbot = opts?.includeHubbot === true && assignees.includes(DEFAULT_TASK_OWNER_ID);
+  const roomMembers = includeHubbot ? Array.from(new Set([...workerAssignees, DEFAULT_TASK_OWNER_ID])) : workerAssignees;
+  if (roomMembers.length === 0) return null;
   const roomId = `task:${task.id}`;
   const linkedRoomId = typeof task.room_id === "string" ? task.room_id.trim() : "";
   if (linkedRoomId && linkedRoomId !== roomId && (linkedRoomId.startsWith("grp:") || linkedRoomId.startsWith("task:"))) {
@@ -8585,14 +8590,14 @@ function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
     // created (auto_created = 0) or completed keeps its history intact.
     db.run(
       "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = 0, deleted = 0, updated_at = ? WHERE id = ?",
-      [name, JSON.stringify(workerAssignees), now, roomId],
+      [name, JSON.stringify(roomMembers), now, roomId],
     );
   } else {
     // Broker-provisioned topic room: auto_created = 1 so the assigned bot may
     // complete it (the linked tasks row stays SSOT for what read APIs show).
     db.run(
       "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status) VALUES (?, ?, ?, 0, 0, ?, ?, 'hubbot', 1, 'active')",
-      [roomId, name, JSON.stringify(workerAssignees), now, now],
+      [roomId, name, JSON.stringify(roomMembers), now, now],
     );
   }
   if (task.room_id !== roomId) {
@@ -11559,7 +11564,10 @@ function isNonBotAssigneeId(peerId: string): boolean {
 }
 
 function resolveSplitAssignees(rawAssignees: unknown, sourceRoomId: string): string[] {
-  const explicit = workerAssigneesOf(normalizeTaskAssignees(rawAssignees)).filter((id) => !isNonBotAssigneeId(id));
+  // Issue #216: `hubbot` (DEFAULT_TASK_OWNER_ID) is a valid explicit assignee
+  // for a split topic room, so it is preserved here instead of being stripped
+  // by workerAssigneesOf; only genuinely invalid ids are dropped.
+  const explicit = normalizeTaskAssignees(rawAssignees).filter((id) => id === DEFAULT_TASK_OWNER_ID || !isNonBotAssigneeId(id));
   if (explicit.length > 0) return explicit;
 
   if (sourceRoomId.startsWith("direct:")) {
@@ -11989,7 +11997,12 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
   }
   const assignees = resolveSplitAssignees(body.assignees, sourceRoomId);
   const workerAssignees = workerAssigneesOf(assignees);
-  if (workerAssignees.length === 0) {
+  // Issue #216: hubbot is a valid sole assignee (architecture gate: 미배정 없음
+  // · 기본 hubbot). HTTP 400 only when nothing valid (worker bot or hubbot)
+  // was resolved at all, so `direct:nonexistent99` / `grp:missing_group`
+  // still fail while `assignees: ["hubbot"]` succeeds.
+  const hubbotAssigned = assignees.includes(DEFAULT_TASK_OWNER_ID);
+  if (assignees.length === 0) {
     return splitErrorResponse("Assign at least one bot before splitting to a topic room", 400);
   }
 
@@ -12153,6 +12166,8 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
   const dispatched: number[] = [];
   const pendingNotify: { targetId: string; mid: number }[] = [];
   let briefingSettledOnly = false;
+  let hubbotBriefingId = 0;
+  let hubbotTurnText = "";
 
   db.transaction(() => {
     const created = createTaskRecord({
@@ -12171,7 +12186,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     createdTaskId = created.id;
 
     const taskRow = getTaskById(createdTaskId)!;
-    topicRoom = ensureTaskTopicRoom(taskRow);
+    topicRoom = ensureTaskTopicRoom(taskRow, { includeHubbot: hubbotAssigned });
     const topicRoomId = topicRoom ? topicRoom.id : `task:${createdTaskId}`;
 
     const briefingHeader = `[대화에서 분리된 업무 #${createdTaskId}] ${title}`;
@@ -12179,6 +12194,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
       ? `${briefingHeader}\n${metaLine}\n\n${contextLines.join("\n")}`
       : `${briefingHeader}\n${metaLine}`;
     const briefingText = truncateWithEllipsis(rawBriefing, 4000);
+    hubbotTurnText = briefingText;
 
     if (notifyBots) {
       for (const targetId of workerAssignees) {
@@ -12199,24 +12215,45 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
       }
       if (dispatched.length > 0) {
         briefingMessageId = dispatched[0];
-      } else {
-        // All assignees are muted or excluded by skip_requester_trigger:
-        // keep a settled reference briefing so topic history isn't empty without triggering a self-loop.
-        briefingMessageId = insertSettledMessageRow(
+      }
+      if (hubbotAssigned) {
+        // Issue #216: settled briefing row addressed to hubbot inside the new
+        // topic room. The HubBot turn itself fires once after the transaction
+        // (single trigger, no notifyMessage wake loop for the virtual identity).
+        hubbotBriefingId = insertSettledMessageRow(
           sender.fromId,
-          workerAssignees[0],
+          DEFAULT_TASK_OWNER_ID,
           briefingText,
           sender.fromAlias,
           sender.fromKind,
           topicRoomId,
           null,
         );
+        dispatched.push(hubbotBriefingId);
+      }
+      if (briefingMessageId === 0) {
+        if (hubbotBriefingId > 0) {
+          // HubBot-only split: the settled hubbot briefing is the reference row.
+          briefingMessageId = hubbotBriefingId;
+        } else {
+          // All assignees are muted or excluded by skip_requester_trigger:
+          // keep a settled reference briefing so topic history isn't empty without triggering a self-loop.
+          briefingMessageId = insertSettledMessageRow(
+            sender.fromId,
+            workerAssignees[0] ?? assignees[0],
+            briefingText,
+            sender.fromAlias,
+            sender.fromKind,
+            topicRoomId,
+            null,
+          );
+        }
         briefingSettledOnly = true;
       }
     } else {
       briefingMessageId = insertSettledMessageRow(
         sender.fromId,
-        workerAssignees[0],
+        workerAssignees[0] ?? assignees[0],
         briefingText,
         sender.fromAlias,
         sender.fromKind,
@@ -12237,9 +12274,9 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
       let noticeFromId = sender.fromId;
       let noticeFromAlias = sender.fromAlias;
       let noticeFromKind = "system";
-      let noticeToId = workerAssignees[0];
+      let noticeToId = workerAssignees[0] ?? assignees[0];
       if (sourceRoomId.startsWith("direct:")) {
-        noticeToId = sourceRoomId.slice(7).trim() || workerAssignees[0];
+        noticeToId = sourceRoomId.slice(7).trim() || (workerAssignees[0] ?? assignees[0]);
       } else if (sourceRoomId.startsWith("peer:")) {
         const parts = sourceRoomId.slice(5).split(":").map((s) => s.trim()).filter(Boolean);
         if (parts.length === 2) {
@@ -12263,6 +12300,19 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
 
   for (const item of pendingNotify) {
     notifyMessage(item.targetId, item.mid);
+  }
+  if (notifyBots && hubbotAssigned && hubbotBriefingId > 0) {
+    // Issue #216: when hubbot is assigned (sole or alongside workers), fire one
+    // HubBot turn scoped to the new topic room via the standard turn trigger.
+    // No duplicate loop: worker bots keep their notifyMessage wake above and
+    // the virtual hubbot identity is never woken through peer subscribers.
+    const hubbotTurnRoomId = topicRoom ? topicRoom.id : `task:${createdTaskId}`;
+    void processHubBotTurn({
+      senderId: sender.fromId,
+      text: hubbotTurnText,
+      userMessageId: hubbotBriefingId,
+      scopeRoomId: hubbotTurnRoomId,
+    });
   }
   if (briefingSettledOnly && briefingMessageId > 0) {
     broadcastDashboardMessage(briefingMessageId);

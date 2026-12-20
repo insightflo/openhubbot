@@ -4988,16 +4988,21 @@ class DemoHubApiClient extends HubApiClient {
         if (id.isEmpty || id == 'me' || id == 'human' || id == 'dashboard') {
           continue;
         }
+        // Issue #216: hubbot is a valid sole assignee for a split topic room
+        // (mirrors the broker rule), so it is never filtered out here.
+        final isHubBot = id == 'hubbot';
         final peer = _peerById(id);
-        if (peer != null && peer.isHuman) continue;
+        if (!isHubBot && peer != null && peer.isHuman) continue;
         if (!resolvedAssignees.contains(id)) resolvedAssignees.add(id);
       }
     }
     if (resolvedAssignees.isEmpty) {
       if (cleanSource.startsWith('direct:')) {
         final pid = cleanSource.substring(7).trim();
+        final isHubBot = pid == 'hubbot';
         final peer = _peerById(pid);
-        if (pid.isNotEmpty && (peer == null || !peer.isHuman)) {
+        if (pid.isNotEmpty &&
+            (isHubBot || peer == null || !peer.isHuman)) {
           resolvedAssignees.add(pid);
         }
       } else if (cleanSource.startsWith('grp:') ||
@@ -5182,18 +5187,23 @@ class DemoHubApiClient extends HubApiClient {
 
     if (notifyBots && activeAssignees.isNotEmpty) {
       for (final targetId in activeAssignees) {
+        final isHubBot = targetId == 'hubbot';
         final targetPeer = _peerById(targetId);
+        final targetOnline = isHubBot
+            ? _hubBotInfo.online
+            : (targetPeer?.isOnline ?? true);
         final msg = ChatMessage(
           id: _nextMessageId++,
           fromId: senderId,
           toId: targetId,
           fromAlias: senderPeer?.alias ?? authorLabel,
           fromDisplayName: senderPeer?.displayName ?? authorLabel,
-          toAlias: targetPeer?.alias ?? targetId,
+          toAlias: targetPeer?.alias ??
+              (isHubBot ? _hubBotInfo.label : targetId),
           text: briefingText,
           sentAt: now,
-          delivered: targetPeer?.isOnline ?? true,
-          deliveredAt: (targetPeer?.isOnline ?? true) ? now : null,
+          delivered: targetOnline,
+          deliveredAt: targetOnline ? now : null,
           roomId: topicRoomId,
         );
         _messages.add(msg);
