@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -29,6 +30,10 @@ Map<String, dynamic> buildReportFixture({
   String category = 'briefing',
   String status = 'published',
   String title = '주간 업무 브리핑',
+  String format = 'markdown',
+  bool hasHtml = false,
+  String bodyHtml = '',
+  String htmlViewUrl = '',
 }) => <String, dynamic>{
   'id': id,
   'hub_id': 'default',
@@ -46,6 +51,10 @@ Map<String, dynamic> buildReportFixture({
   'updated_at': '2026-12-22T10:00:00Z',
   'body_len': kReportBodyMd.length,
   'sections_count': 2,
+  'format': format,
+  'has_html': hasHtml,
+  'body_html': bodyHtml,
+  'html_view_url': htmlViewUrl,
 };
 
 Widget _harness({
@@ -89,6 +98,36 @@ List<String> captureOverflow(WidgetTester tester) {
   };
   addTearDown(() => FlutterError.onError = previous);
   return errors;
+}
+
+const _urlLauncherChannel = MethodChannel('plugins.flutter.io/url_launcher');
+
+/// In-app browser launches go through the url_launcher method channel, which
+/// has no default implementation in the test sandbox. Record the launch URL
+/// and answer with `true` so the viewer's happy path completes.
+List<String> mockUrlLauncherLaunch(WidgetTester tester) {
+  final launched = <String>[];
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    _urlLauncherChannel,
+    (call) async {
+      if (call.method == 'launch') {
+        final args = call.arguments;
+        if (args is Map) {
+          final url = args['url'];
+          if (url is String) launched.add(url);
+        }
+        return true;
+      }
+      return false;
+    },
+  );
+  addTearDown(() {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _urlLauncherChannel,
+      null,
+    );
+  });
+  return launched;
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +486,32 @@ void main() {
       expect(report.categoryLabel(en: true), 'Briefing');
     });
 
+    test('parses HTML report fields and derives the format', () {
+      final report = HubBotReport.fromJson(
+        buildReportFixture(
+          format: 'html',
+          hasHtml: true,
+          bodyHtml: '<!doctype html><html lang="ko"><body><h1>브리핑</h1></body></html>',
+          htmlViewUrl: '/hubbot/reports/1/html',
+        ),
+      );
+      expect(report.format, 'html');
+      expect(report.hasHtml, isTrue);
+      expect(report.bodyHtml, startsWith('<!doctype html>'));
+      expect(report.htmlViewUrl, '/hubbot/reports/1/html');
+      expect(report.normalizedFormat, 'html');
+    });
+
+    test('HTML fields default to markdown-only without has_html', () {
+      final report = HubBotReport.fromJson(
+        buildReportFixture()..remove('has_html')..remove('format'),
+      );
+      expect(report.format, 'markdown');
+      expect(report.hasHtml, isFalse);
+      expect(report.bodyHtml, isEmpty);
+      expect(report.htmlViewUrl, isEmpty);
+    });
+
     test('tolerates compact rows and sloppy encoders', () {
       final report = HubBotReport.fromJson(<String, dynamic>{
         'id': '5',
@@ -784,6 +849,93 @@ void main() {
       expect(overflow, isEmpty);
     });
 
+    testWidgets(
+      'shows the HTML CTA for HTML reports and opens the resolved hub URL',
+      (tester) async {
+        _usePhoneSurface(tester);
+        final overflow = captureOverflow(tester);
+        final launched = mockUrlLauncherLaunch(tester);
+        final fake = _FakeHub(
+          reports: <Map<String, dynamic>>[
+            buildReportFixture(
+              format: 'html',
+              hasHtml: true,
+              bodyHtml:
+                  '<!doctype html><html lang="ko"><body><h1>주간 업무 브리핑</h1></body></html>',
+              htmlViewUrl: '/hubbot/reports/1/html',
+            ),
+          ],
+        );
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+
+        await tester.pumpWidget(
+          _harness(
+            theme: buildDarkTheme(),
+            textScale: 1.3,
+            child: HubBotReportViewerScreen(
+              controller: controller,
+              reportId: 1,
+              initialTitle: '주간 업무 브리핑',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final btn = find.byKey(const ValueKey('report-viewer-open-html-btn'));
+        expect(btn, findsOneWidget);
+        expect(
+          find.descendant(of: btn, matching: find.text('HTML 보고서로 보기')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: btn,
+            matching: find.byIcon(Icons.open_in_new_rounded),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.tap(btn);
+        await tester.pump();
+
+        // The hub-relative view URL resolves against the active hub base URL.
+        expect(launched, <String>['https://hub.example.test/hubbot/reports/1/html']);
+        expect(overflow, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('markdown-only reports omit the HTML CTA', (tester) async {
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await tester.pumpWidget(
+        _harness(
+          theme: buildLightTheme(),
+          child: HubBotReportViewerScreen(
+            controller: controller,
+            reportId: 1,
+            initialTitle: '주간 업무 브리핑',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('report-viewer-open-html-btn')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('archive toggle PATCHes and flips to restore', (tester) async {
       final fake = _FakeHub();
       final controller = await _createController(fake);
@@ -871,7 +1023,15 @@ void main() {
         final fake = _FakeHub(
           reports: <Map<String, dynamic>>[
             buildReportFixture(id: 1, category: 'briefing'),
-            buildReportFixture(id: 2, category: 'analysis', title: '결제 분석'),
+            buildReportFixture(
+              id: 2,
+              category: 'analysis',
+              title: '결제 분석',
+              format: 'html',
+              hasHtml: true,
+              bodyHtml: '<!doctype html><html lang="ko"><body><h1>결제 분석</h1></body></html>',
+              htmlViewUrl: '/hubbot/reports/2/html',
+            ),
           ],
         );
         final controller = await _createController(fake);
@@ -921,6 +1081,22 @@ void main() {
         expect(find.byKey(const ValueKey('hubbot-report-row-1')), findsOneWidget);
         expect(find.byKey(const ValueKey('hubbot-report-row-2')), findsOneWidget);
 
+        // HTML reports carry the compact HTML pill in their row.
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('hubbot-report-row-2')),
+            matching: find.text('HTML'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('hubbot-report-row-1')),
+            matching: find.text('HTML'),
+          ),
+          findsNothing,
+        );
+
         // Category chip filters the rows (client-side query round-trip).
         await tester.tap(
           find.byKey(const ValueKey('hubbot-reports-filter-incident')),
@@ -938,6 +1114,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('hubbot-report-row-1')), findsOneWidget);
+
 
         // Tap-to-open pushes the viewer.
         await tester.tap(find.byKey(const ValueKey('hubbot-report-row-1')));

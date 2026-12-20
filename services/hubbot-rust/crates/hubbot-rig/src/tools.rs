@@ -492,6 +492,10 @@ pub enum HubBotAction {
         summary: String,
         body_md: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_html: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         category: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
@@ -1754,12 +1758,14 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_report",
-            "긴 분석, 다중 항목 현황·감사 요약, 장애 회고(postmortem), 또는 사용자가 '보고서'나 구조화된 요약을 요청할 때 서식 있는 보고서 문서로 만들어 등록합니다. title(제목), summary(1~2줄 요약), body_md(제목·표·불릿으로 구조화된 마크다운 본문)을 담아 호출하고, 응답에 반환된 open_marker([[report:<id>|<title>]] 형식)을 채팅 답변에 그대로 포함해 사용자가 한 번에 보고서 뷰어를 열 수 있게 하세요. 채팅에는 2~3줄 요약만 답합니다.",
+            "긴 분석, 다중 항목 현황·감사 요약, 장애 회고(postmortem), 또는 사용자가 '보고서'나 구조화된 요약을 요청할 때 서식 있는 보고서 문서로 만들어 등록합니다. title(제목), summary(1~2줄 요약), body_md(제목·표·불릿으로 구조화된 마크다운 본문)을 담아 호출하고, 사용자가 HTML·시각·경영진 보고서를 요청하면 인라인 CSS만 쓴 단일 페이지 body_html(스크립트 없음, KPI 요약 카드·표·콜아웃, 모바일 친화적 최대 폭, 밝은/어두운 배경에서 모두 읽을 수 있는 대비)과 format('html')을 함께 담습니다. 응답에 반환된 open_marker([[report:<id>|<title>]] 형식)을 채팅 답변에 그대로 포함해 사용자가 한 번에 보고서 뷰어를 열 수 있게 하세요. 채팅에는 2~3줄 요약만 답합니다.",
             schema_object(
                 json!({
                     "title": str_schema("보고서 제목"),
                     "summary": str_schema("1~2줄 요약(목록·카드에 표시)"),
                     "body_md": str_schema("마크다운 본문(제목·표·불릿 등으로 구조화)"),
+                    "body_html": opt_str_schema("HTML 보고서 원문(인라인 CSS만 포함된 단일 페이지 문서, 스크립트 없음)"),
+                    "format": opt_str_schema("보고서 형식(HTML 시 'html')"),
                     "category": opt_str_schema("보고서 분류(예: 현황, 감사, 분석, 회고)"),
                     "room_id": opt_str_schema("보고서를 올릴 방 ID(생략 시 현재 대화 방)"),
                     "task_id": int_schema("연결할 업무 ID(>0)"),
@@ -2552,6 +2558,8 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             summary: req_string(args, "summary", name)?,
             body_md: opt_string_any(args, &["body_md", "body", "markdown", "content", "text"])
                 .ok_or_else(|| format!("{name}: missing or empty `body_md`"))?,
+            body_html: opt_string(args, "body_html"),
+            format: opt_string(args, "format"),
             category: opt_string(args, "category"),
             room_id: opt_string(args, "room_id"),
             task_id: opt_i64(args, "task_id"),
@@ -7690,6 +7698,8 @@ pub async fn execute_broker_action_with_jobs(
             category,
             room_id,
             task_id,
+            body_html,
+            format,
         } => {
             // Room default contract: an explicit non-blank room wins, then
             // the progress-notification room (background job source room),
@@ -7712,6 +7722,8 @@ pub async fn execute_broker_action_with_jobs(
             payload.insert("summary".to_owned(), json!(summary));
             payload.insert("body_md".to_owned(), json!(body_md));
             put_opt_string(&mut payload, "category", category.as_ref());
+            put_opt_string(&mut payload, "body_html", body_html.as_ref());
+            put_opt_string(&mut payload, "format", format.as_ref());
             if let Some(room) = effective_room_id
                 .as_deref()
                 .map(str::trim)

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
@@ -116,6 +117,53 @@ class _HubBotReportViewerScreenState extends State<HubBotReportViewerScreen> {
   }
 
   AppStrings _strings() => AppStrings.of(context, widget.controller);
+
+  /// Resolves the report's HTML view URL against the active hub base URL.
+  /// Absolute URLs pass through untouched; hub-relative paths resolve
+  /// against `HubApiClient.baseUrl`.
+  Uri? _resolveHtmlUrl(HubBotReport report) {
+    final raw = report.htmlViewUrl.trim();
+    if (raw.isEmpty) return null;
+    final parsed = Uri.parse(raw);
+    if (parsed.hasScheme) return parsed;
+    final base = (_client?.baseUrl ?? '').trim();
+    if (base.isEmpty) return null;
+    return Uri.parse(base).resolve(raw.startsWith('/') ? raw : '/$raw');
+  }
+
+  Future<void> _openHtmlReport(HubBotReport report) async {
+    final uri = _resolveHtmlUrl(report);
+    if (uri == null) return;
+    final s = _strings();
+    try {
+      final ok = await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              duration: const Duration(seconds: 3),
+              content: Text(
+                s.t('HTML 보고서를 열 수 없습니다.', 'Could not open the HTML report.'),
+              ),
+            ),
+          );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              duration: const Duration(seconds: 3),
+              content: Text(
+                s.t('HTML 보고서를 열 수 없습니다.', 'Could not open the HTML report.'),
+              ),
+            ),
+          );
+      }
+    }
+  }
 
   void _copyMarkdown() {
     final body = _report?.bodyMd.trim() ?? '';
@@ -377,6 +425,10 @@ class _HubBotReportViewerScreenState extends State<HubBotReportViewerScreen> {
                 const SizedBox(height: 12),
                 _buildSummaryCallout(s, isDark, accent, fg),
               ],
+              if (report.hasHtml && report.htmlViewUrl.trim().isNotEmpty) ...[
+                const SizedBox(height: 14),
+                _buildOpenHtmlButton(s, isDark, accent, report),
+              ],
               const SizedBox(height: 16),
               Divider(
                 height: 1,
@@ -416,6 +468,31 @@ class _HubBotReportViewerScreenState extends State<HubBotReportViewerScreen> {
                 ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  /// Prominent single-accent CTA that opens the hub-rendered HTML report
+  /// view in the in-app browser. Full-width so it reads as the primary
+  /// action without competing accents (UI Gate: single teal accent).
+  Widget _buildOpenHtmlButton(
+    AppStrings s,
+    bool isDark,
+    Color accent,
+    HubBotReport report,
+  ) {
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton.icon(
+        key: const ValueKey('report-viewer-open-html-btn'),
+        onPressed: () => unawaited(_openHtmlReport(report)),
+        icon: const Icon(Icons.open_in_new_rounded, size: 17),
+        label: Text(s.t('HTML 보고서로 보기', 'View as HTML report')),
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(0, 46),
+          backgroundColor: accent,
+          foregroundColor: isDark ? AppColors.darkOnTeal : Colors.white,
         ),
       ),
     );
@@ -994,6 +1071,34 @@ class _HubBotReportsListSheetState extends State<HubBotReportsListSheet> {
                         ),
                       ),
                     ),
+                    if (report.hasHtml) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          border: Border.all(
+                            color: accent.withValues(alpha: 0.5),
+                            width: 1,
+                          ),
+                          borderRadius: BorderRadius.circular(AppRadius.pill),
+                        ),
+                        child: Text(
+                          'HTML',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.2,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: accent,
+                          ),
+                        ),
+                      ),
+                    ],
                     const Spacer(),
                     if (time.isNotEmpty)
                       Text(

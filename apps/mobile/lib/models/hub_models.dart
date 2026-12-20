@@ -6482,6 +6482,10 @@ class HubBotReport {
     this.createdAt = 0,
     this.updatedAt = 0,
     this.bodyLen = 0,
+    this.format = 'markdown',
+    this.hasHtml = false,
+    this.bodyHtml = '',
+    this.htmlViewUrl = '',
   });
 
   final int id;
@@ -6518,6 +6522,22 @@ class HubBotReport {
   /// Server-reported `body_md` length, present even in compact list rows.
   final int bodyLen;
 
+  /// Report body format: 'markdown' (default) or 'html'.
+  final String format;
+
+  /// Whether the hub stored a self-contained HTML body for this report.
+  final bool hasHtml;
+
+  /// Raw HTML body (empty when the report is markdown-only). Large by
+  /// design, so the viewer opens it via [htmlViewUrl] instead of rendering.
+  final String bodyHtml;
+
+  /// Hub path or absolute URL for the rendered HTML report view. May be
+  /// relative (resolved against the active hub base URL on open).
+  final String htmlViewUrl;
+
+  String get normalizedFormat => format.trim().toLowerCase();
+
   String get normalizedCategory => category.trim().toLowerCase();
 
   String get normalizedStatus => status.trim().toLowerCase();
@@ -6549,6 +6569,10 @@ class HubBotReport {
     int? createdAt,
     int? updatedAt,
     int? bodyLen,
+    String? format,
+    bool? hasHtml,
+    String? bodyHtml,
+    String? htmlViewUrl,
   }) {
     return HubBotReport(
       id: id,
@@ -6564,6 +6588,10 @@ class HubBotReport {
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       bodyLen: bodyLen ?? this.bodyLen,
+      format: format ?? this.format,
+      hasHtml: hasHtml ?? this.hasHtml,
+      bodyHtml: bodyHtml ?? this.bodyHtml,
+      htmlViewUrl: htmlViewUrl ?? this.htmlViewUrl,
     );
   }
 
@@ -6588,6 +6616,13 @@ class HubBotReport {
       createdAt: _epochOrNull(json['created_at'] ?? json['createdAt']) ?? 0,
       updatedAt: _epochOrNull(json['updated_at'] ?? json['updatedAt']) ?? 0,
       bodyLen: _intOr(json['body_len'] ?? json['bodyLen'], body.length),
+      format: _stringOrNull(json['format'])?.trim().isNotEmpty == true
+          ? _stringOrNull(json['format'])!.trim()
+          : 'markdown',
+      hasHtml: (json['has_html'] ?? json['hasHtml']) == true,
+      bodyHtml: _stringOrNull(json['body_html'] ?? json['bodyHtml']) ?? '',
+      htmlViewUrl:
+          _stringOrNull(json['html_view_url'] ?? json['htmlViewUrl']) ?? '',
     );
   }
 
