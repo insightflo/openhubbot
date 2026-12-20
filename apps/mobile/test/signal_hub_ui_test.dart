@@ -15,6 +15,7 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/services/notification_service.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
+import 'package:peers_bridge_mobile/widgets/bot_avatar.dart';
 
 void main() {
   test('HubSnapshot resolves Korean agent names from host agents[]', () {
@@ -1557,7 +1558,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(ChatRoomScreen), findsOneWidget);
-      expect(find.text('🤖 봇끼리 대화'), findsOneWidget);
+      expect(find.text('봇끼리 대화'), findsOneWidget);
+      // Bot pair subtitle leads with the HubBot character icon (no 🤖 emoji).
+      expect(
+        find.byKey(const ValueKey('chat-appbar-hubbot-inline-icon')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('🤖'), findsNothing);
       expect(find.text('두 봇에게 개입/메시지 보내기…'), findsOneWidget);
       expect(find.text('서버 디스크 용량 확인해줘'), findsOneWidget);
       expect(find.text('확인 완료, 여유 공간 72%입니다.'), findsOneWidget);
@@ -1734,15 +1741,131 @@ void main() {
       expect(timeline.length, 1);
       expect(timeline.first.recipients.length, 2);
 
-      // ChatRoomScreen shows the 🤖 봇 단톡 indicator in its subtitle.
+      // ChatRoomScreen shows the 봇 단톡 indicator in its subtitle, led by
+      // the HubBot character icon instead of the 🤖 emoji.
       expect(find.byType(ChatRoomScreen), findsOneWidget);
-      expect(find.textContaining('🤖 봇 단톡'), findsOneWidget);
+      expect(find.textContaining('봇 단톡'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('chat-appbar-hubbot-inline-icon')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('🤖'), findsNothing);
 
       // Pop back to ChatsTab and verify the '봇 단톡' badge renders on the room row.
       Navigator.of(tester.element(find.byType(ChatRoomScreen))).pop();
       await tester.pumpAndSettle();
       expect(find.text('봇 협업방'), findsOneWidget);
       expect(find.text('봇 단톡'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      controller.dispose();
+    },
+  );
+
+  testWidgets(
+    '봇끼리 단톡방 (자동 릴레이) switch renders the HubBot character icon without 🤖',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+
+      final mock = MockClient((req) async {
+        final path = req.url.path;
+        if (path.endsWith('/api/snapshot')) {
+          return http.Response(
+            jsonEncode({
+              'peers': [
+                {
+                  'id': 'me1',
+                  'alias': 'CEO',
+                  'role': 'human',
+                  'status': 'online',
+                },
+                {
+                  'id': 'p-mac',
+                  'alias': 'mac-bot',
+                  'display_name': '운영봇',
+                  'role': 'openbot',
+                  'status': 'online',
+                },
+              ],
+              'rooms': [],
+              'recent_messages': [],
+              'tasks': [],
+              'task_counts': {},
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path.endsWith('/api/messages')) {
+          return http.Response(
+            jsonEncode({'messages': [], 'has_more': false}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response(jsonEncode({'ok': true}), 200);
+      });
+
+      final controller = HubController(
+        enableNotifications: false,
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
+      );
+      await controller.init();
+      await controller.addAndActivateHub(
+        url: 'http://127.0.0.1:7899',
+        token: '',
+        name: 'Signal Hub',
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: AnimatedBuilder(
+            animation: controller,
+            builder: (_, _) => ChatsTab(controller: controller),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open the 새 그룹방 sheet and inspect the bot relay switch row.
+      await tester.tap(find.text('새 그룹방'));
+      await tester.pumpAndSettle();
+
+      final relaySwitch = find.byKey(
+        const ValueKey('create-room-bot-relay-switch'),
+      );
+      expect(relaySwitch, findsOneWidget);
+      expect(find.text('봇끼리 단톡방 (자동 릴레이)'), findsOneWidget);
+
+      // The switch title leads with the HubBot character icon, not 🤖.
+      final iconFinder = find.byKey(
+        const ValueKey('create-room-bot-relay-hubbot-icon'),
+      );
+      expect(iconFinder, findsOneWidget);
+      final icon = tester.widget<BotAvatarWidget>(iconFinder);
+      expect(icon.peerId, 'hubbot');
+      expect(icon.size, 18);
+
+      // The HubBot Concept A character image is the rendered visual.
+      final images = find
+          .descendant(of: iconFinder, matching: find.byType(Image))
+          .evaluate();
+      expect(images, isNotEmpty);
+      expect(
+        (images.first.widget as Image).image,
+        isA<AssetImage>(),
+      );
+      expect(
+        ((images.first.widget as Image).image as AssetImage).assetName,
+        'assets/images/hubbot_avatar_a.png',
+      );
+
+      // Zero 🤖 emoji anywhere on the sheet.
+      expect(find.textContaining('🤖'), findsNothing);
+      expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();

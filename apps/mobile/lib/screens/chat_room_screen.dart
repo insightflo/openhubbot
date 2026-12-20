@@ -2230,7 +2230,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       );
       subtitleColor = cs.onSurface.withValues(alpha: mutedTextAlpha);
     } else if (isBotPair) {
-      subtitleText = s.t('🤖 봇끼리 대화', '🤖 Bot-to-Bot Chat');
+      subtitleText = s.t('봇끼리 대화', 'Bot-to-Bot Chat');
       subtitleColor = isDark ? AppColors.violet : const Color(0xFF5B21B6);
     } else if (isTaskTopic) {
       final onlineMembers = members.where((p) => p.isOnline && !p.muted).length;
@@ -2321,7 +2321,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           .where((p) => p.isOnline && (p.isWorking || p.isWaiting))
           .length;
       final botRelayPrefix = isBotRelayGroup
-          ? s.t('🤖 봇 단톡 · ', '🤖 Bot Group · ')
+          ? s.t('봇 단톡 · ', 'Bot Group · ')
           : '';
       subtitleText = busyMembers > 0
           ? '$botRelayPrefix${s.t('온라인 $onlineMembers명 · 활동중 $busyMembers명', '$onlineMembers online · $busyMembers active')}'
@@ -2668,6 +2668,35 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             color: subtitleColor,
                             hubbot: hubbot!,
                           ),
+                      ],
+                    )
+                  else if (isBotPair || isBotRelayGroup)
+                    // Bot pair / bot relay rooms lead their subtitle with the
+                    // HubBot character icon (18dp) instead of the robot emoji.
+                    Row(
+                      key: const ValueKey('chat-appbar-room-subtitle-row'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const BotAvatarWidget(
+                          key: ValueKey('chat-appbar-hubbot-inline-icon'),
+                          peerId: 'hubbot',
+                          size: 18,
+                          animate: false,
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            subtitleText,
+                            key: const ValueKey('chat-appbar-room-subtitle'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: subtitleColor,
+                            ),
+                          ),
+                        ),
                       ],
                     )
                   else

@@ -870,13 +870,27 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
                     color: AppColors.violet.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(999),
                   ),
-                  child: Text(
-                    s.t('🤖 봇 대화방에서 전달됨', '🤖 Relayed from bot room'),
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.violet,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const BotAvatarWidget(
+                        key: ValueKey('approval-relayed-hubbot-icon'),
+                        peerId: 'hubbot',
+                        size: 18,
+                        animate: false,
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          s.t('봇 대화방에서 전달됨', 'Relayed from bot room'),
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.violet,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
             ],

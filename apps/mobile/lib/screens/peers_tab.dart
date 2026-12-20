@@ -5707,14 +5707,29 @@ class _EditPeerSheetState extends State<_EditPeerSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                widget.peer.isHost
-                    ? s.t('🖥️ 서버 호스트 수정', '🖥️ Edit Server Host')
-                    : s.t('🤖 봇 정보 수정', '🤖 Edit Bot'),
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!widget.peer.isHost)
+                    const BotAvatarWidget(
+                      key: ValueKey('edit-peer-hubbot-icon'),
+                      peerId: 'hubbot',
+                      size: 20,
+                      animate: false,
+                    ),
+                  if (!widget.peer.isHost) const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      widget.peer.isHost
+                          ? s.t('🖥️ 서버 호스트 수정', '🖥️ Edit Server Host')
+                          : s.t('봇 정보 수정', 'Edit Bot'),
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 12),
               TextField(
