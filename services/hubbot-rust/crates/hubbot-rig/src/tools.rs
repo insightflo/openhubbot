@@ -482,6 +482,8 @@ pub enum HubBotAction {
         supersedes_id: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<i64>,
     },
     ListRoutines,
     ListMemories,
@@ -586,6 +588,8 @@ pub enum HubBotAction {
         latest_update: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assignees: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<i64>,
     },
     ReassignTask {
         task_id: i64,
@@ -811,6 +815,34 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_option: Option<String>,
     },
+    CreateWatcher {
+        name: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        json_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_sec: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instruction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+    },
+    ListWatchers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    ToggleWatcher {
+        id: i64,
+        enabled: bool,
+    },
+    DeleteWatcher {
+        id: i64,
+    },
+    CheckWatcherNow {
+        id: i64,
+    },
 }
 
 impl HubBotAction {
@@ -876,6 +908,11 @@ impl HubBotAction {
             Self::ReadSpill { .. } => "read_spill",
             Self::NotifyUserProgress { .. } => "notify_user_progress",
             Self::DecideApproval { .. } => "decide_approval",
+            Self::CreateWatcher { .. } => "create_watcher",
+            Self::ListWatchers { .. } => "list_watchers",
+            Self::ToggleWatcher { .. } => "toggle_watcher",
+            Self::DeleteWatcher { .. } => "delete_watcher",
+            Self::CheckWatcherNow { .. } => "check_watcher_now",
         }
     }
 
@@ -915,7 +952,8 @@ impl HubBotAction {
             | Self::TodoWrite { .. }
             | Self::ReadSpill { .. }
             | Self::NotifyUserProgress { .. }
-            | Self::PlanMission { .. } => ACTION_READ,
+            | Self::PlanMission { .. }
+            | Self::ListWatchers { .. } => ACTION_READ,
             Self::AskBotStatus { .. }
             | Self::SendMessageToBot { .. }
             | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
@@ -939,7 +977,11 @@ impl HubBotAction {
             | Self::SaveSharedMemory { .. }
             | Self::UpdateRoom { .. }
             | Self::DeleteRoom { .. }
-            | Self::DeleteBotSchedule { .. } => ACTION_ROOM_OR_ROUTINE,
+            | Self::DeleteBotSchedule { .. }
+            | Self::CreateWatcher { .. }
+            | Self::ToggleWatcher { .. }
+            | Self::DeleteWatcher { .. }
+            | Self::CheckWatcherNow { .. } => ACTION_ROOM_OR_ROUTINE,
             Self::DecideApproval { .. } => ACTION_APPROVAL,
         }
     }
@@ -1002,8 +1044,8 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (32) are advertised by default on foreground chat and
-/// background turns. `Extended` tools (27) remain fully registered for
+/// `Core` tools (34) are advertised by default on foreground chat and
+/// background turns. `Extended` tools (30) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1135,7 +1177,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 59-tool HubBot surface, in the same order as
+/// The complete 64-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1351,6 +1393,31 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         false,
     ),
     mutation("decide_approval", ToolSurface::Core, ACTION_APPROVAL, false),
+    mutation(
+        "create_watcher",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    read_control("list_watchers", ToolSurface::Core, true, false, false),
+    mutation(
+        "toggle_watcher",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "delete_watcher",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "check_watcher_now",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
 ];
 
 /// Static metadata for one exact tool name.
@@ -1358,7 +1425,7 @@ pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_REGISTRY.iter().find(|spec| spec.name == name)
 }
 
-/// Routine base allowlist derived from the registry: the nineteen read and
+/// Routine base allowlist derived from the registry: the twenty read and
 /// draft/inspection tools available even when bot outreach is disabled.
 pub fn routine_base_tool_names() -> Vec<&'static str> {
     TOOL_REGISTRY
@@ -1393,7 +1460,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 28-tool Core surface, preserving
+/// LLM tool definitions for the default 34-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1403,7 +1470,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 32-tool Core surface when `extended_tools` is `false`, or all 59 tools
+/// the 34-tool Core surface when `extended_tools` is `false`, or all 64 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -1670,6 +1737,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "theme": opt_str_schema("연동 일정의 메인 주제(생략 시 topic 사용)"),
                     "supersedes_id": int_schema("명시적으로 대체할 기존 원장 항목 ID(>0)"),
                     "task_id": int_schema("연결할 업무 ID(>0)"),
+                    "expected_revision": int_schema("기대하는 원장 항목 revision(>0). 최신 조회 결과의 revision을 그대로 전달하고, 다른 작업이 이미 변경했으면 409 revision_conflict로 거절됩니다. 충돌 시 최신 상태를 다시 조회한 뒤 새 revision으로 재시도하세요"),
                 }),
                 &["topic", "summary"],
             ),
@@ -1844,6 +1912,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "due_at": opt_str_schema("새 마감 시각. 빈 문자열은 마감 해제"),
                     "latest_update": opt_str_schema("최신 진행 메모"),
                     "assignees": str_array_schema("새 담당 에이전트 봇 목록"),
+                    "expected_revision": int_schema("기대하는 업무 revision(>0). 최신 조회 결과의 revision을 그대로 전달하고, 다른 작업이 이미 변경했으면 409 revision_conflict로 거절됩니다. 충돌 시 최신 상태를 다시 조회한 뒤 새 revision으로 재시도하세요"),
                 }),
                 &["task_id"],
             ),
@@ -2170,6 +2239,56 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 &["room_id"],
             ),
         ),
+        tool_def(
+            "create_watcher",
+            "웹사이트·릴리스 페이지·RSS 피드·GitHub 저장소·JSON 엔드포인트를 주기적으로 감시하는 제로토큰 워처를 등록합니다. 브로커가 소리 없이 변경을 감시하다 실제 변화가 생겼을 때만 허브봇을 깨우므로, 조용한 시간에는 토큰이 0입니다. 주기적으로 무언가를 지켜봐 달라는 요청은 LLM이 반복 조회하는 루틴 대신 이 도구로 처리하세요.",
+            schema_object(
+                json!({
+                    "name": str_schema("워처 이름(1~120자)"),
+                    "url": str_schema("감시할 http/https URL"),
+                    "kind": opt_str_schema("감시 유형(예: release, rss, github, json). 생략 시 브로커가 URL에서 추론"),
+                    "json_path": opt_str_schema("JSON 응답에서 감시할 필드 경로(예: version)"),
+                    "interval_sec": int_schema("감시 간격(초, >0)"),
+                    "instruction": opt_str_schema("변경이 감지되었을 때 허브봇이 수행할 지시"),
+                    "room_id": opt_str_schema("변경 알림을 올릴 방 ID(생략 시 브로커 기본값)"),
+                }),
+                &["name", "url"],
+            ),
+        ),
+        tool_def(
+            "list_watchers",
+            "등록된 제로토큰 워처 목록과 상태를 조회합니다. enabled로 켜진 워처만 또는 꺼진 워처만 좁힐 수 있습니다.",
+            schema_object(
+                json!({
+                    "enabled": bool_schema("true면 활성 워처만, false면 비활성 워처만 조회"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "toggle_watcher",
+            "워처 하나를 켜거나 끕니다. 꺼진 워처는 감시도 알림도 멈춥니다.",
+            schema_object(
+                json!({
+                    "id": int_schema("워처 ID(>0)"),
+                    "enabled": bool_schema("켜기(true) 또는 끄기(false)"),
+                }),
+                &["id", "enabled"],
+            ),
+        ),
+        tool_def(
+            "delete_watcher",
+            "워처 하나를 삭제합니다. 일시 정지만 필요하면 delete 대신 toggle_watcher(false)를 먼저 고려하세요.",
+            schema_object(json!({"id": int_schema("삭제할 워처 ID(>0)")}), &["id"]),
+        ),
+        tool_def(
+            "check_watcher_now",
+            "워처 하나를 다음 감시 간격을 기다리지 않고 지금 즉시 검사합니다.",
+            schema_object(
+                json!({"id": int_schema("즉시 검사할 워처 ID(>0)")}),
+                &["id"],
+            ),
+        ),
     ]
 }
 
@@ -2424,6 +2543,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             theme: opt_string(args, "theme"),
             supersedes_id: opt_i64(args, "supersedes_id"),
             task_id: opt_i64(args, "task_id"),
+            expected_revision: opt_i64(args, "expected_revision"),
         }),
         "list_routines" => Ok(HubBotAction::ListRoutines),
         "list_memories" => Ok(HubBotAction::ListMemories),
@@ -2502,6 +2622,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             due_at: opt_string(args, "due_at"),
             latest_update: opt_string(args, "latest_update"),
             assignees: opt_string_list(args, "assignees"),
+            expected_revision: opt_i64(args, "expected_revision"),
         }),
         "reassign_task" => Ok(HubBotAction::ReassignTask {
             task_id: req_i64(args, "task_id", name)?,
@@ -2693,6 +2814,32 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             room_id: opt_string_any(args, &["room_id", "room"])
                 .ok_or_else(|| format!("{name}: missing or empty `room_id`"))?,
         }),
+        "create_watcher" => Ok(HubBotAction::CreateWatcher {
+            name: req_string(args, "name", name)?,
+            url: req_string(args, "url", name)?,
+            kind: opt_string(args, "kind"),
+            json_path: opt_string(args, "json_path"),
+            interval_sec: opt_i64(args, "interval_sec"),
+            instruction: opt_string(args, "instruction"),
+            room_id: opt_string(args, "room_id"),
+        }),
+        "list_watchers" => Ok(HubBotAction::ListWatchers {
+            enabled: opt_bool(args, "enabled"),
+        }),
+        "toggle_watcher" => {
+            let enabled = opt_bool(args, "enabled")
+                .ok_or_else(|| format!("{name}: missing or invalid `enabled`"))?;
+            Ok(HubBotAction::ToggleWatcher {
+                id: req_i64(args, "id", name)?,
+                enabled,
+            })
+        }
+        "delete_watcher" => Ok(HubBotAction::DeleteWatcher {
+            id: req_i64(args, "id", name)?,
+        }),
+        "check_watcher_now" => Ok(HubBotAction::CheckWatcherNow {
+            id: req_i64(args, "id", name)?,
+        }),
         _ => Err(format!("unknown HubBot tool: {name}")),
     }
 }
@@ -2757,6 +2904,15 @@ fn valid_due_at(value: Option<&String>) -> bool {
 
 fn positive_id(value: i64) -> bool {
     value > 0
+}
+
+/// Shape guard for watcher target URLs: an absolute http/https URL with no
+/// interior whitespace. The broker stays the schema owner for everything
+/// beyond the scheme, so this only rejects clearly unusable poll targets.
+fn valid_watcher_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !trimmed.chars().any(char::is_whitespace)
 }
 
 /// CLI kinds the broker accepts for host CLI-bot provisioning.
@@ -3104,6 +3260,21 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         }
         HubBotAction::DeleteRoom { room_id } => nonblank(room_id),
         HubBotAction::NotifyUserProgress { message } => nonblank(message),
+        HubBotAction::CreateWatcher {
+            name,
+            url,
+            interval_sec,
+            ..
+        } => {
+            let name_len = name.trim().chars().count();
+            (1..=120).contains(&name_len)
+                && valid_watcher_url(url)
+                && interval_sec.is_none_or(|seconds| seconds > 0)
+        }
+        HubBotAction::ListWatchers { .. } => true,
+        HubBotAction::ToggleWatcher { id, .. } => positive_id(*id),
+        HubBotAction::DeleteWatcher { id } => positive_id(*id),
+        HubBotAction::CheckWatcherNow { id } => positive_id(*id),
         _ => true,
     }
 }
@@ -3998,6 +4169,10 @@ pub(crate) fn action_trace_enrichment(
         HubBotAction::SaveSharedMemory { rule, .. } => {
             reason = action_trace_text(rule, 140);
         }
+        HubBotAction::CreateWatcher { name, url, .. } => {
+            subtask_title = action_trace_text(name, 140);
+            reason = action_trace_text(url, 140);
+        }
         HubBotAction::UpsertDossier { summary, .. } => {
             reason = action_trace_text(summary, 140);
         }
@@ -4331,6 +4506,31 @@ fn action_summary_plain(
             "그룹 대화방 '{}'을(를) 삭제(목록에서 숨김)합니다 (기존 메시지는 보존됩니다)",
             room_id.trim()
         ),
+        HubBotAction::CreateWatcher { name, url, .. } => {
+            format!(
+                "'{}' 워처를 등록해 {}을(를) 주기 감시합니다",
+                clip_chars(name, 40),
+                clip_chars(url, 60)
+            )
+        }
+        HubBotAction::ListWatchers { enabled } => match enabled {
+            Some(true) => "활성 워처 목록을 조회합니다".to_owned(),
+            Some(false) => "비활성 워처 목록을 조회합니다".to_owned(),
+            None => "워처 목록을 조회합니다".to_owned(),
+        },
+        HubBotAction::ToggleWatcher { id, enabled } => {
+            if *enabled {
+                format!("워처 #{id}을(를) 켭니다")
+            } else {
+                format!("워처 #{id}을(를) 끕니다")
+            }
+        }
+        HubBotAction::DeleteWatcher { id } => {
+            format!("워처 #{id}을(를) 삭제합니다")
+        }
+        HubBotAction::CheckWatcherNow { id } => {
+            format!("워처 #{id}을(를) 지금 즉시 검사합니다")
+        }
         HubBotAction::TodoWrite { goal, clear, .. } => {
             if *clear {
                 "현재 작업 범위의 작업 계획을 삭제합니다".to_owned()
@@ -4872,6 +5072,57 @@ fn action_preview_lines_plain(
             lines.push(format!("대상 방: {}", room_id.trim()));
             lines.push("삭제 후 기존 메시지는 보존됩니다".to_owned());
         }
+        HubBotAction::CreateWatcher {
+            name,
+            url,
+            kind,
+            json_path,
+            interval_sec,
+            instruction,
+            room_id,
+        } => {
+            lines.push(format!("이름: {}", clip_chars(name, 80)));
+            lines.push(format!("감시 URL: {}", clip_chars(url, 120)));
+            if let Some(kind) = kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                lines.push(format!("유형: {}", clip_chars(kind, 40)));
+            }
+            if let Some(json_path) = json_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                lines.push(format!("JSON 경로: {}", clip_chars(json_path, 80)));
+            }
+            if let Some(interval_sec) = interval_sec {
+                lines.push(format!("감시 간격: {interval_sec}초"));
+            }
+            if let Some(instruction) = instruction
+                .as_deref()
+                .map(str::trim)
+                .filter(|i| !i.is_empty())
+            {
+                lines.push(format!("변경 시 지시: {}", clip_chars(instruction, 120)));
+            }
+            if let Some(room_id) = room_id.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                lines.push(format!("알림 방: {}", clip_chars(room_id, 60)));
+            }
+            lines.push("변화가 생겼을 때만 허브봇이 깨어납니다 (조용한 시간 토큰 0)".to_owned());
+        }
+        HubBotAction::ListWatchers { .. } => {}
+        HubBotAction::ToggleWatcher { id, enabled } => {
+            if *enabled {
+                lines.push(format!("워처 #{id} 감시를 재개합니다"));
+            } else {
+                lines.push(format!("워처 #{id} 감시를 중지합니다"));
+            }
+        }
+        HubBotAction::DeleteWatcher { id } => {
+            lines.push(format!("워처 #{id}을(를) 삭제합니다"));
+            lines.push("삭제 후 되돌릴 수 없습니다".to_owned());
+        }
+        HubBotAction::CheckWatcherNow { id } => {
+            lines.push(format!("워처 #{id}을(를) 다음 간격 없이 즉시 검사합니다"));
+        }
         HubBotAction::DecideApproval { .. } => {}
         HubBotAction::ListBotSchedules {
             bot_id,
@@ -4966,6 +5217,7 @@ fn action_preview_lines_plain(
             theme,
             supersedes_id,
             task_id,
+            ..
         } => {
             lines.push(format!("주제: {}", clip_chars(topic, 80)));
             lines.push(format!("상태: {}", status.as_deref().unwrap_or("decided")));
@@ -5301,6 +5553,40 @@ fn broker_error(action: &str, error: BrokerError) -> ActionExecutionResult {
     ActionExecutionResult::failure_with_data(
         format!("{action} 실행 실패: {error}"),
         json!({"error": BROKER_ERROR_RESULT_MARKER}),
+    )
+}
+
+/// Machine-readable marker for an optimistic-concurrency 409 rejection,
+/// written into [`ActionExecutionResult::data`] by
+/// [`revision_conflict_failure`]. Deliberately distinct from
+/// [`BROKER_ERROR_RESULT_MARKER`]: a revision conflict is an expected
+/// model-retry outcome, not a broker defect, so internal telemetry never
+/// reports it as a runtime failure.
+pub const REVISION_CONFLICT_RESULT_MARKER: &str = "revision_conflict";
+
+/// Whether a broker error is an optimistic-concurrency rejection: HTTP 409
+/// with a `revision_conflict` marker in the body, meaning another writer
+/// changed the row after the caller last read it.
+fn is_revision_conflict(error: &BrokerError) -> bool {
+    match error {
+        BrokerError::Status { status: 409, body } => body.contains("revision_conflict"),
+        _ => false,
+    }
+}
+
+/// Surface one 409 revision conflict as a distinct, model-readable failure.
+///
+/// The message tells the model the row changed since it was read and it must
+/// re-read the latest state and retry with the fresh revision instead of
+/// blindly overwriting. The data marker is [`REVISION_CONFLICT_RESULT_MARKER`]
+/// so callers can distinguish this retryable outcome from hard broker
+/// failures.
+fn revision_conflict_failure(label: &str, error: &BrokerError) -> ActionExecutionResult {
+    ActionExecutionResult::failure_with_data(
+        format!(
+            "{label} 리비전 충돌: 마지막 조회 이후 원장이 변경되어 기대한 revision이 맞지 않습니다({error}). 최신 상태를 다시 조회한 뒤, 확인된 최신 revision을 expected_revision으로 전달해 재시도하세요. 임의 revision 값을 만들지 마세요."
+        ),
+        json!({"error": REVISION_CONFLICT_RESULT_MARKER}),
     )
 }
 
@@ -7152,6 +7438,7 @@ pub async fn execute_broker_action_with_jobs(
             theme,
             supersedes_id,
             task_id,
+            expected_revision,
         } => {
             let mut payload = Map::new();
             payload.insert("topic".to_owned(), json!(topic.trim()));
@@ -7204,6 +7491,9 @@ pub async fn execute_broker_action_with_jobs(
             if let Some(task_id) = task_id {
                 payload.insert("task_id".to_owned(), json!(task_id));
             }
+            if let Some(expected_revision) = expected_revision {
+                payload.insert("expected_revision".to_owned(), json!(expected_revision));
+            }
             match broker.record_shared_state(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!(
@@ -7212,6 +7502,9 @@ pub async fn execute_broker_action_with_jobs(
                     ),
                     value,
                 ),
+                Err(error) if is_revision_conflict(&error) => {
+                    revision_conflict_failure("공용 원장 기록", &error)
+                }
                 Err(error) => broker_error("공용 원장 기록", error),
             }
         }
@@ -7697,6 +7990,7 @@ pub async fn execute_broker_action_with_jobs(
             due_at,
             latest_update,
             assignees,
+            expected_revision,
         } => {
             let mut payload = Map::new();
             payload.insert("by".to_owned(), json!(HUBBOT_ID));
@@ -7712,11 +8006,17 @@ pub async fn execute_broker_action_with_jobs(
                     .collect::<Vec<_>>();
                 put_string_list(&mut payload, "assignees", &resolved);
             }
+            if let Some(expected_revision) = expected_revision {
+                payload.insert("expected_revision".to_owned(), json!(expected_revision));
+            }
             match broker.update_task(*task_id, &Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!("업무 #{task_id}을(를) 수정했습니다."),
                     value,
                 ),
+                Err(error) if is_revision_conflict(&error) => {
+                    revision_conflict_failure("업무 수정", &error)
+                }
                 Err(error) => broker_error("업무 수정", error),
             }
         }
@@ -8134,6 +8434,74 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("방 삭제", error),
             }
         }
+        HubBotAction::CreateWatcher {
+            name,
+            url,
+            kind,
+            json_path,
+            interval_sec,
+            instruction,
+            room_id,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("name".to_owned(), json!(name.trim()));
+            payload.insert("url".to_owned(), json!(url.trim()));
+            put_opt_string(&mut payload, "kind", kind.as_ref());
+            put_opt_string(&mut payload, "json_path", json_path.as_ref());
+            if let Some(interval_sec) = interval_sec {
+                payload.insert("interval_sec".to_owned(), json!(interval_sec));
+            }
+            put_opt_string(&mut payload, "instruction", instruction.as_ref());
+            put_opt_string(&mut payload, "room_id", room_id.as_ref());
+            match broker.create_watcher(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("워처 '{}'을(를) 등록했습니다.", clip_chars(name, 60)),
+                    value,
+                ),
+                Err(error) => broker_error("워처 등록", error),
+            }
+        }
+        HubBotAction::ListWatchers { enabled } => match broker.list_watchers(*enabled).await {
+            Ok(value) => {
+                let count = value
+                    .get("watchers")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .or_else(|| value.as_array().map(Vec::len))
+                    .unwrap_or(0);
+                ActionExecutionResult::success(format!("워처 {count}건을 확인했습니다."), value)
+            }
+            Err(error) => broker_error("워처 목록 조회", error),
+        },
+        HubBotAction::ToggleWatcher { id, enabled } => {
+            match broker
+                .update_watcher(*id, &json!({ "enabled": *enabled }))
+                .await
+            {
+                Ok(value) => ActionExecutionResult::success(
+                    if *enabled {
+                        format!("워처 #{id}을(를) 켰습니다.")
+                    } else {
+                        format!("워처 #{id}을(를) 껐습니다.")
+                    },
+                    value,
+                ),
+                Err(error) => broker_error("워처 켜기/끄기", error),
+            }
+        }
+        HubBotAction::DeleteWatcher { id } => match broker.delete_watcher(*id).await {
+            Ok(value) => {
+                ActionExecutionResult::success(format!("워처 #{id}을(를) 삭제했습니다."), value)
+            }
+            Err(error) => broker_error("워처 삭제", error),
+        },
+        HubBotAction::CheckWatcherNow { id } => match broker.check_watcher_now(*id).await {
+            Ok(value) => ActionExecutionResult::success(
+                format!("워처 #{id} 검사를 지금 실행했습니다."),
+                value,
+            ),
+            Err(error) => broker_error("워처 즉시 검사", error),
+        },
         HubBotAction::CreateRoutine {
             title,
             prompt,
@@ -8965,6 +9333,11 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "add_host_cli_bot" => json!({"host_id": "host-1", "alias": "a", "cli": "claude"}),
         "update_room" => json!({"room_id": "room-1"}),
         "delete_room" => json!({"room_id": "room-1"}),
+        "create_watcher" => json!({"name": "n", "url": "https://example.com/feed"}),
+        "list_watchers" => json!({}),
+        "toggle_watcher" => json!({"id": 1, "enabled": true}),
+        "delete_watcher" => json!({"id": 1}),
+        "check_watcher_now" => json!({"id": 1}),
         _ => json!({}),
     }
 }
