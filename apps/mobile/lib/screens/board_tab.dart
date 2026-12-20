@@ -3695,25 +3695,8 @@ class _BoardTabState extends State<BoardTab> {
 
   String _pad2(int value) => value.toString().padLeft(2, '0');
 
-  BotScheduleItem? _nextScheduleForTask(int taskId) {
-    final now = DateTime.now();
-    final upcoming = <BotScheduleItem>[];
-    for (final item in widget.controller.botSchedules) {
-      if (item.taskId != taskId || item.status == 'done') continue;
-      final start = item.scheduledAtLocal;
-      if (start == null) continue;
-      if (start.isBefore(now.subtract(const Duration(minutes: 1)))) continue;
-      upcoming.add(item);
-    }
-    upcoming.sort((a, b) {
-      final aStart =
-          a.scheduledAtLocal ?? DateTime.fromMillisecondsSinceEpoch(0);
-      final bStart =
-          b.scheduledAtLocal ?? DateTime.fromMillisecondsSinceEpoch(0);
-      return aStart.compareTo(bStart);
-    });
-    return upcoming.isEmpty ? null : upcoming.first;
-  }
+  BotScheduleItem? _nextScheduleForTask(int taskId) =>
+      _nextBotScheduleForTask(widget.controller.botSchedules, taskId);
 
   Widget _buildScheduleTimeChip(
     BuildContext context,
@@ -4404,6 +4387,59 @@ List<PeerInfo> _assignableBotsWithHubBot(HubController controller) {
   return [hubBot, ...bots];
 }
 
+/// Task = Schedule SSOT: the earliest upcoming (non-done) bot schedule
+/// linked to [taskId], or `null` when the task has no upcoming schedule
+/// slot. Shared by the board views and the task detail sheet so every
+/// surface agrees on the task's schedule time.
+BotScheduleItem? _nextBotScheduleForTask(
+  Iterable<BotScheduleItem> schedules,
+  int taskId,
+) {
+  final now = DateTime.now();
+  final upcoming = <BotScheduleItem>[];
+  for (final item in schedules) {
+    if (item.taskId != taskId || item.status == 'done') continue;
+    final start = item.scheduledAtLocal;
+    if (start == null) continue;
+    if (start.isBefore(now.subtract(const Duration(minutes: 1)))) continue;
+    upcoming.add(item);
+  }
+  upcoming.sort((a, b) {
+    final aStart =
+        a.scheduledAtLocal ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final bStart =
+        b.scheduledAtLocal ?? DateTime.fromMillisecondsSinceEpoch(0);
+    return aStart.compareTo(bStart);
+  });
+  return upcoming.isEmpty ? null : upcoming.first;
+}
+
+/// The linked bot schedule an inline task-detail edit should retarget: the
+/// earliest upcoming slot, or when every linked slot already ran in the
+/// past, the most recent one so editing reschedules it instead of stacking
+/// a duplicate slot on the same task.
+BotScheduleItem? _editableBotScheduleForTask(
+  Iterable<BotScheduleItem> schedules,
+  int taskId,
+) {
+  final next = _nextBotScheduleForTask(schedules, taskId);
+  if (next != null) return next;
+  BotScheduleItem? latest;
+  for (final item in schedules) {
+    if (item.taskId != taskId || item.status == 'done') continue;
+    if (latest == null) {
+      latest = item;
+      continue;
+    }
+    final latestStart =
+        latest.scheduledAtLocal ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final start =
+        item.scheduledAtLocal ?? DateTime.fromMillisecondsSinceEpoch(0);
+    if (start.isAfter(latestStart)) latest = item;
+  }
+  return latest;
+}
+
 class _TaskDetailSheet extends StatefulWidget {
   const _TaskDetailSheet({required this.controller, required this.initialTask});
 
@@ -4424,6 +4460,7 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
   late String _priority;
   late Set<String> _assignees;
   bool _saving = false;
+  bool _savingSchedule = false;
   bool _sendingFollowup = false;
   bool _updatingChecklist = false;
   String? _errorText;
@@ -4628,6 +4665,432 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
       );
   }
 
+  String _pad2(int value) => value.toString().padLeft(2, '0');
+
+  /// Parses the task's own due timestamp (local time) when present.
+  DateTime? _dueAtLocal(TaskItem task) {
+    final raw = task.dueAt?.trim() ?? '';
+    if (raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toLocal();
+  }
+
+  /// Formats a schedule slot as `MM/dd HH:mm` (local time) for the unified
+  /// schedule section; `null` when no time is set.
+  String? _formatScheduleSlot(DateTime? value) {
+    if (value == null) return null;
+    return '${_pad2(value.month)}/${_pad2(value.day)} '
+        '${_pad2(value.hour)}:${_pad2(value.minute)}';
+  }
+
+  /// Bot that should own a freshly created task schedule: an assigned
+  /// schedulable bot first, then the default hub bot, then any schedulable
+  /// bot. Returns `null` only when nothing can own a schedule.
+  String? _preferredScheduleBotId(TaskItem liveTask) {
+    final assignable = assignableScheduleBots(widget.controller);
+    final assignableIds = assignable.map((bot) => bot.id).toSet();
+    for (final id in liveTask.assignees) {
+      if (assignableIds.contains(id)) return id;
+    }
+    final hubBot = widget.controller.virtualHubBotPeer();
+    if (hubBot != null) return hubBot.id;
+    if (assignable.isEmpty) return null;
+    return assignable.first.id;
+  }
+
+  /// Unified inline date+time picker for the task's schedule slot: one tap
+  /// opens the date picker, then the time picker, and the combined value is
+  /// written through the Task = Schedule SSOT (update the linked bot
+  /// schedule, or create one linked to this task when none exists).
+  Future<void> _pickScheduleDateTime(TaskItem liveTask, AppStrings s) async {
+    if (_savingSchedule) return;
+    final schedule = _editableBotScheduleForTask(
+      widget.controller.botSchedules,
+      liveTask.id,
+    );
+    final now = DateTime.now();
+    final firstDate = DateTime(now.year - 1, now.month, now.day);
+    final lastDate = DateTime(now.year + 2);
+    var base =
+        schedule?.scheduledAtLocal ??
+        _dueAtLocal(liveTask) ??
+        DateTime(now.year, now.month, now.day, now.hour, now.minute).add(
+              const Duration(hours: 1),
+            );
+    if (base.isBefore(firstDate)) {
+      base = firstDate;
+    } else if (base.isAfter(lastDate)) {
+      base = lastDate;
+    }
+    final date = await showDatePicker(
+      context: context,
+      helpText: s.t('일정 날짜 선택', 'Select date'),
+      initialDate: base,
+      firstDate: firstDate,
+      lastDate: lastDate,
+    );
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      helpText: s.t('일정 시간 선택', 'Select time'),
+      initialTime: TimeOfDay(hour: base.hour, minute: base.minute),
+    );
+    if (time == null || !mounted) return;
+    final start = DateTime(
+      date.year,
+      date.month,
+      date.day,
+      time.hour,
+      time.minute,
+    );
+    await _applyScheduleDateTime(liveTask, start, schedule, s);
+  }
+
+  Future<void> _applyScheduleDateTime(
+    TaskItem liveTask,
+    DateTime start,
+    BotScheduleItem? schedule,
+    AppStrings s,
+  ) async {
+    if (_savingSchedule) return;
+    setState(() {
+      _savingSchedule = true;
+      _errorText = null;
+    });
+    try {
+      final scheduledIso = start.toUtc().toIso8601String();
+      if (schedule != null) {
+        await widget.controller.updateBotSchedule(
+          schedule.id,
+          scheduledAt: scheduledIso,
+        );
+      } else {
+        final botId = _preferredScheduleBotId(liveTask);
+        if (botId == null) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: Text(
+                  s.t(
+                    '일정을 예약할 수 있는 담당 봇이 없습니다.',
+                    'No assigned bot can be scheduled.',
+                  ),
+                ),
+              ),
+            );
+          return;
+        }
+        await widget.controller.createBotSchedule(
+          botId: botId,
+          theme: s.t('업무 #${liveTask.id}', 'Task #${liveTask.id}'),
+          title: liveTask.title,
+          why: liveTask.description.trim().isNotEmpty
+              ? liveTask.description.trim()
+              : s.t(
+                  '업무 #${liveTask.id} 처리 시간을 확보합니다.',
+                  'Reserve focus time for task #${liveTask.id}.',
+                ),
+          scheduledAt: scheduledIso,
+          durationMin: 60,
+          taskId: liveTask.id,
+          roomId: liveTask.roomId,
+        );
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 2),
+            content: Text(
+              s.t(
+                '업무 #${liveTask.id} 일정 시간을 저장했습니다.',
+                'Saved schedule time for task #${liveTask.id}.',
+              ),
+            ),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorText = '$e');
+    } finally {
+      if (mounted) setState(() => _savingSchedule = false);
+    }
+  }
+
+  /// Removes the bot schedule linked to this task so its schedule slot
+  /// clears back to the task's own due time (or `미지정`).
+  Future<void> _clearLinkedSchedule(
+    BotScheduleItem schedule,
+    AppStrings s,
+  ) async {
+    if (_savingSchedule) return;
+    setState(() {
+      _savingSchedule = true;
+      _errorText = null;
+    });
+    try {
+      await widget.controller.deleteBotSchedule(schedule.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 2),
+            content: Text(
+              s.t('연결된 일정을 삭제했습니다.', 'Linked schedule removed.'),
+            ),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorText = '$e');
+    } finally {
+      if (mounted) setState(() => _savingSchedule = false);
+    }
+  }
+
+  /// Unified `일정 · 시간` section: shows the task's schedule slot (linked
+  /// bot schedule first, then the task's own due time) and offers a 1-tap
+  /// inline date+time picker plus a clear trigger for the linked schedule.
+  Widget _buildScheduleSection(
+    AppStrings s,
+    TaskItem liveTask, {
+    required bool isDark,
+    required Color accentFg,
+    required Color mutedColor,
+  }) {
+    final schedules = widget.controller.botSchedules;
+    final next = _nextBotScheduleForTask(schedules, liveTask.id);
+    final linked = _editableBotScheduleForTask(schedules, liveTask.id);
+    final slot = next?.scheduledAtLocal ?? _dueAtLocal(liveTask);
+    final slotLabel = _formatScheduleSlot(slot) ?? s.t('미지정', 'Not set');
+
+    return Container(
+      key: const Key('task-detail-schedule-section'),
+      padding: const EdgeInsets.fromLTRB(10, 2, 4, 2),
+      decoration: BoxDecoration(
+        color: isDark
+            ? AppColors.darkCard
+            : AppColors.lightBg.withValues(alpha: 0.7),
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+        ),
+      ),
+      child: InkWell(
+        key: const Key('task-detail-schedule-edit-btn'),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        onTap: _savingSchedule
+            ? null
+            : () => unawaited(_pickScheduleDateTime(liveTask, s)),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(2, 8, 4, 8),
+          child: Row(
+            children: [
+              Icon(Icons.event_available_outlined, size: 17, color: accentFg),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  s.t('일정 · 시간', 'Schedule & Time'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                slotLabel,
+                key: const Key('task-detail-schedule-value'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: slot != null ? accentFg : mutedColor,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Icon(
+                _savingSchedule
+                    ? Icons.hourglass_top_rounded
+                    : Icons.edit_calendar_rounded,
+                size: 15,
+                color: accentFg,
+              ),
+              if (linked != null) ...[
+                const SizedBox(width: 2),
+                IconButton(
+                  key: const Key('task-detail-schedule-clear-btn'),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(40, 40),
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  tooltip: s.t('연결된 일정 삭제', 'Remove linked schedule'),
+                  icon: Icon(
+                    Icons.event_busy_outlined,
+                    size: 16,
+                    color: isDark ? AppColors.rose : AppColors.roseLightText,
+                  ),
+                  onPressed: _savingSchedule
+                      ? null
+                      : () => unawaited(_clearLinkedSchedule(linked, s)),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Vertical progress timeline: a 1.5px left rail with 14px hollow ring
+  /// nodes (brand teal for the latest entry, muted slate for the rest) and a
+  /// right column with timestamp/actor/kind header, hairline divider, and
+  /// body text. Renders in both themes without overflow at 360x640@1.3x.
+  Widget _buildVerticalTimeline(
+    TaskItem liveTask, {
+    required bool isDark,
+    required ColorScheme cs,
+    required Color accentFg,
+    required Color mutedColor,
+  }) {
+    final updates = liveTask.updates;
+    final railColor = cs.outline.withValues(alpha: isDark ? 0.32 : 0.4);
+    final hairline = cs.outline.withValues(alpha: isDark ? 0.3 : 0.38);
+
+    return Container(
+      key: const Key('task-detail-vertical-timeline'),
+      padding: const EdgeInsets.only(left: 2, top: 2, bottom: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var i = 0; i < updates.length; i++)
+            _buildTimelineEntry(
+              updates[i],
+              index: i,
+              isLatest: i == updates.length - 1,
+              railColor: railColor,
+              hairline: hairline,
+              accentFg: accentFg,
+              mutedColor: mutedColor,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTimelineEntry(
+    TaskUpdateEntry entry, {
+    required int index,
+    required bool isLatest,
+    required Color railColor,
+    required Color hairline,
+    required Color accentFg,
+    required Color mutedColor,
+  }) {
+    final nodeColor = isLatest ? accentFg : mutedColor;
+    final timestamp = _formatScheduleSlot(
+      DateTime.tryParse(entry.at)?.toLocal(),
+    );
+
+    return IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            width: 14,
+            child: Column(
+              children: [
+                Container(
+                  key: ValueKey('task-detail-timeline-node-$index'),
+                  width: 14,
+                  height: 14,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: isLatest ? accentFg.withValues(alpha: 0.14) : null,
+                    border: Border.all(
+                      color: nodeColor,
+                      width: isLatest ? 1.8 : 1.5,
+                    ),
+                  ),
+                ),
+                if (isLatest)
+                  const SizedBox(height: 2)
+                else
+                  Expanded(
+                    child: Center(
+                      child: Container(
+                        key: ValueKey('task-detail-timeline-rail-$index'),
+                        width: 1.5,
+                        color: railColor,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 1, bottom: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 2,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (timestamp != null)
+                        Text(
+                          timestamp,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: const [
+                              FontFeature.tabularFigures(),
+                            ],
+                            color: mutedColor,
+                          ),
+                        ),
+                      Text(
+                        entry.by.isNotEmpty ? entry.by : 'System',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        entry.kind,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: accentFg,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Container(height: 0.7, color: hairline),
+                  const SizedBox(height: 5),
+                  Text(
+                    entry.text,
+                    style: const TextStyle(fontSize: 12.8),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context, widget.controller);
@@ -4813,6 +5276,14 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                         ),
                     ],
                   ),
+                const SizedBox(height: 12),
+                _buildScheduleSection(
+                  s,
+                  liveTask,
+                  isDark: isDark,
+                  accentFg: accentFg,
+                  mutedColor: mutedColor,
+                ),
                 const SizedBox(height: 14),
                 Wrap(
                   spacing: 8,
@@ -4901,51 +5372,13 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                     style: TextStyle(fontSize: 12.5, color: mutedColor),
                   )
                 else
-                  for (final u in liveTask.updates)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: cs.surface.withValues(alpha: 0.7),
-                          borderRadius: BorderRadius.circular(AppRadius.sm),
-                          border: Border.all(
-                            color: cs.outline.withValues(alpha: 0.35),
-                          ),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Wrap(
-                              spacing: 6,
-                              runSpacing: 2,
-                              children: [
-                                Text(
-                                  u.by.isNotEmpty ? u.by : 'System',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                Text(
-                                  u.kind,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: accentFg,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              u.text,
-                              style: const TextStyle(fontSize: 12.8),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+                  _buildVerticalTimeline(
+                    liveTask,
+                    isDark: isDark,
+                    cs: cs,
+                    accentFg: accentFg,
+                    mutedColor: mutedColor,
+                  ),
                 const SizedBox(height: 12),
                 Text(
                   s.t('이어서 지시 보내기', 'Send Follow-up'),
