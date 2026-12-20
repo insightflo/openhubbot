@@ -27,8 +27,9 @@ const String kCommandRecentPrefKey = 'peers_bridge.cmdRecent';
 const double kTabletRailBreakpoint = 840.0;
 
 /// Compact icon-only bottom navigation height. Keeps every destination a
-/// >= 48dp touch target while trimming the bar's vertical footprint.
-const double kCompactBottomNavHeight = 52;
+/// >= 48dp touch target via Material's tap-target padding while trimming the
+/// bar's visual height to 40dp.
+const double kCompactBottomNavHeight = 40;
 
 class HomeShell extends StatefulWidget {
   const HomeShell({
