@@ -44,6 +44,17 @@ class _BoardScheduleHarness {
   final List<Map<String, dynamic>> tasks;
   final List<Map<String, dynamic>> schedules;
 
+  /// Bodies captured from POST /api/schedules (inline create flow).
+  final List<Map<String, dynamic>> createdScheduleBodies =
+      <Map<String, dynamic>>[];
+
+  /// Bodies captured from PATCH /api/schedules by id (inline update flow).
+  final List<Map<String, dynamic>> patchedScheduleBodies =
+      <Map<String, dynamic>>[];
+
+  /// Schedule ids captured from DELETE /api/schedules by id (clear flow).
+  final List<int> deletedScheduleIds = <int>[];
+
   Map<String, int> _counts() {
     final counts = <String, int>{
       'queued': 0,
@@ -59,6 +70,22 @@ class _BoardScheduleHarness {
     return counts;
   }
 
+  Map<String, dynamic> _scheduleRowDefaults() => <String, dynamic>{
+    'bot_id': 'bot1',
+    'bot_name': 'AlphaBot',
+    'bot_status': 'online',
+    'bot_activity': 'idle',
+    'theme': 'goal',
+    'title': 'Scheduled task work',
+    'why': 'Keep the unified task schedule moving',
+    'details': '',
+    'duration_min': 60,
+    'status': 'pending',
+    'source': 'hubbot',
+    'created_by': 'hubbot',
+    'updated_by': 'hubbot',
+  };
+
   Future<HubController> createController({
     Map<String, Object> initialPrefs = const <String, Object>{},
   }) async {
@@ -66,6 +93,13 @@ class _BoardScheduleHarness {
       'peers_bridge.language.v1': 'ko',
       ...initialPrefs,
     });
+    // Server-side schedule rows are mutable so the inline task-detail
+    // write flows (create/update/clear) round-trip through GET reloads.
+    final scheduleRows = <Map<String, dynamic>>[
+      for (final row in schedules) Map<String, dynamic>.from(row),
+    ];
+    var nextScheduleId = 9001;
+    final schedulePathPattern = RegExp(r'/api/schedules/(\d+)$');
     final mock = MockClient((req) async {
       final path = req.url.path;
       if (path.endsWith('/api/snapshot')) {
@@ -105,17 +139,71 @@ class _BoardScheduleHarness {
           jsonEncode(<String, dynamic>{
             'ok': true,
             'timezone': 'UTC',
-            'schedules': schedules,
+            'schedules': scheduleRows,
             'bots': <Map<String, dynamic>>[],
             'counts': <String, dynamic>{
-              'total': schedules.length,
-              'pending': schedules.length,
+              'total': scheduleRows.length,
+              'pending': scheduleRows.length,
               'done': 0,
               'hold': 0,
               'deferred': 0,
             },
             'themes': <String>[],
           }),
+          200,
+          headers: <String, String>{'content-type': 'application/json'},
+        );
+      }
+      if (req.method == 'POST' && path.endsWith('/api/schedules')) {
+        final body =
+            jsonDecode(req.body) as Map<String, dynamic>;
+        createdScheduleBodies.add(body);
+        final row = <String, dynamic>{
+          ..._scheduleRowDefaults(),
+          ...body,
+          'id': nextScheduleId++,
+        };
+        scheduleRows.add(row);
+        return http.Response(
+          jsonEncode(<String, dynamic>{'schedule': row}),
+          200,
+          headers: <String, String>{'content-type': 'application/json'},
+        );
+      }
+      final scheduleIdMatch = schedulePathPattern.firstMatch(path);
+      if (req.method == 'PATCH' && scheduleIdMatch != null) {
+        final id = int.parse(scheduleIdMatch.group(1)!);
+        final body =
+            jsonDecode(req.body) as Map<String, dynamic>;
+        patchedScheduleBodies.add(body);
+        var rowIndex = scheduleRows.indexWhere((r) => r['id'] == id);
+        if (rowIndex < 0) {
+          scheduleRows.add(<String, dynamic>{
+            ..._scheduleRowDefaults(),
+            ...body,
+            'id': id,
+          });
+          rowIndex = scheduleRows.length - 1;
+        } else {
+          scheduleRows[rowIndex] = <String, dynamic>{
+            ...scheduleRows[rowIndex],
+            ...body,
+          };
+        }
+        return http.Response(
+          jsonEncode(<String, dynamic>{
+            'schedule': scheduleRows[rowIndex],
+          }),
+          200,
+          headers: <String, String>{'content-type': 'application/json'},
+        );
+      }
+      if (req.method == 'DELETE' && scheduleIdMatch != null) {
+        final id = int.parse(scheduleIdMatch.group(1)!);
+        deletedScheduleIds.add(id);
+        scheduleRows.removeWhere((r) => r['id'] == id);
+        return http.Response(
+          jsonEncode(<String, dynamic>{'ok': true}),
           200,
           headers: <String, String>{'content-type': 'application/json'},
         );
@@ -656,6 +744,360 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'task detail sheet shows the unified schedule & time section and updates the linked schedule inline',
+    (tester) async {
+      final harness = _BoardScheduleHarness(
+        tasks: <Map<String, dynamic>>[
+          _task(
+            id: 280,
+            title: 'Detail schedule task',
+            status: 'in_progress',
+            updatedAt: _daysFromToday(-1),
+          ),
+        ],
+        schedules: <Map<String, dynamic>>[
+          _schedule(
+            id: 840,
+            taskId: 280,
+            scheduledAt: _daysFromToday(1, hour: 14),
+          ),
+        ],
+      );
+      final controller = await harness.createController(
+        initialPrefs: {'peers_bridge.boardView': 'list'},
+      );
+      addTearDown(controller.dispose);
+
+      await _pumpBoard(tester, controller);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('task-compact-tap-280')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('task-detail-sheet-280')),
+        findsOneWidget,
+      );
+
+      final sheetScrollable = find
+          .descendant(
+            of: find.byKey(const ValueKey('task-detail-sheet-280')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final section = find.byKey(const Key('task-detail-schedule-section'));
+      await tester.scrollUntilVisible(
+        section,
+        200,
+        scrollable: sheetScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(section, findsOneWidget);
+
+      final slot = _daysFromToday(1, hour: 14);
+      final expectedSlot =
+          '${slot.month.toString().padLeft(2, '0')}/${slot.day.toString().padLeft(2, '0')} 14:00';
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('task-detail-schedule-value')))
+            .data,
+        expectedSlot,
+      );
+
+      // UI Gate: the schedule slot text keeps WCAG AA contrast on the light
+      // section surface.
+      final sectionContainer = tester.widget<Container>(section);
+      final sectionBg = (sectionContainer.decoration! as BoxDecoration).color!;
+      final effectiveSectionBg = Color.alphaBlend(
+        sectionBg,
+        AppColors.lightCard,
+      );
+      final slotText = tester.widget<Text>(
+        find.byKey(const Key('task-detail-schedule-value')),
+      );
+      expect(
+        _contrastRatio(slotText.style!.color!, effectiveSectionBg),
+        greaterThanOrEqualTo(4.5),
+      );
+
+      // 1-tap inline date+time picker: confirming both pickers keeps their
+      // initial values, which writes the same slot through PATCH.
+      await tester.tap(find.byKey(const Key('task-detail-schedule-edit-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byType(DatePickerDialog), findsOneWidget);
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TimePickerDialog), findsOneWidget);
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+
+      expect(harness.patchedScheduleBodies, hasLength(1));
+      expect(
+        harness.patchedScheduleBodies.last['scheduled_at'],
+        _daysFromToday(1, hour: 14).toUtc().toIso8601String(),
+      );
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('task-detail-schedule-value')))
+            .data,
+        expectedSlot,
+      );
+    },
+  );
+
+  testWidgets(
+    'task detail inline picker creates and clears a linked schedule when none exists',
+    (tester) async {
+      final harness = _BoardScheduleHarness(
+        tasks: <Map<String, dynamic>>[
+          _task(
+            id: 281,
+            title: 'Unscheduled detail task',
+            status: 'queued',
+            updatedAt: _daysFromToday(0),
+          ),
+        ],
+      );
+      final controller = await harness.createController(
+        initialPrefs: {'peers_bridge.boardView': 'list'},
+      );
+      addTearDown(controller.dispose);
+
+      await _pumpBoard(tester, controller);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('task-compact-tap-281')));
+      await tester.pumpAndSettle();
+
+      final sheetScrollable = find
+          .descendant(
+            of: find.byKey(const ValueKey('task-detail-sheet-281')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final section = find.byKey(const Key('task-detail-schedule-section'));
+      await tester.scrollUntilVisible(
+        section,
+        200,
+        scrollable: sheetScrollable,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('미지정'), findsOneWidget);
+      expect(
+        find.byKey(const Key('task-detail-schedule-clear-btn')),
+        findsNothing,
+      );
+
+      // 1-tap inline pick: both pickers default to now+1h, so confirming
+      // them creates a task-linked schedule through POST.
+      await tester.tap(find.byKey(const Key('task-detail-schedule-edit-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+
+      expect(harness.createdScheduleBodies, hasLength(1));
+      final created = harness.createdScheduleBodies.last;
+      expect(created['task_id'], 281);
+      expect(created['bot_id'], 'bot1');
+      final scheduledAt = DateTime.parse(
+        created['scheduled_at'] as String,
+      ).toLocal();
+      final now = DateTime.now();
+      expect(
+        scheduledAt.difference(now).inMinutes,
+        inInclusiveRange(50, 70),
+      );
+
+      expect(
+        find.byKey(const Key('task-detail-schedule-clear-btn')),
+        findsOneWidget,
+      );
+      expect(find.text('미지정'), findsNothing);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('task-detail-schedule-value')))
+            .data,
+        matches(RegExp(r'^\d{2}/\d{2} \d{2}:\d{2}$')),
+      );
+
+      // Clear trigger removes the linked schedule and the slot resets.
+      await tester.tap(
+        find.byKey(const Key('task-detail-schedule-clear-btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(harness.deletedScheduleIds, hasLength(1));
+      expect(harness.deletedScheduleIds.single, 9001);
+      expect(find.text('미지정'), findsOneWidget);
+      expect(
+        find.byKey(const Key('task-detail-schedule-clear-btn')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'task detail renders the vertical progress timeline cleanly at 360x640@1.3x',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final harness = _BoardScheduleHarness(
+        tasks: <Map<String, dynamic>>[
+          _task(
+            id: 290,
+            title: 'Timeline detail task',
+            status: 'in_progress',
+            updatedAt: _daysFromToday(0),
+          )..['updates'] = <Map<String, dynamic>>[
+            <String, dynamic>{
+              'at': _daysFromToday(-2, hour: 9).toUtc().toIso8601String(),
+              'by': 'AlphaBot',
+              'kind': 'created',
+              'text': '요청을 받아 업무 계획을 세웠습니다.',
+            },
+            <String, dynamic>{
+              'at': _daysFromToday(-1, hour: 13).toUtc().toIso8601String(),
+              'by': 'AlphaBot',
+              'kind': 'progress',
+              'text': '초안 문서를 작성 중입니다. 검토 포인트 두 개가 남아 있습니다.',
+            },
+            <String, dynamic>{
+              'at': _daysFromToday(0, hour: 10).toUtc().toIso8601String(),
+              'by': 'CEO',
+              'kind': 'note',
+              'text': '완료되면 공유해 주세요.',
+            },
+          ],
+        ],
+      );
+      final controller = await harness.createController(
+        initialPrefs: {'peers_bridge.boardView': 'list'},
+      );
+      addTearDown(controller.dispose);
+
+      await _pumpBoard(tester, controller, textScale: 1.3);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('task-compact-tap-290')));
+      await tester.pumpAndSettle();
+
+      final sheetScrollable = find
+          .descendant(
+            of: find.byKey(const ValueKey('task-detail-sheet-290')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      final timeline = find.byKey(const Key('task-detail-vertical-timeline'));
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('task-detail-timeline-node-0')),
+        200,
+        scrollable: sheetScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(timeline, findsOneWidget);
+
+      // 14px hollow ring nodes with 1.5px rail segments between entries.
+      expect(
+        tester.getSize(find.byKey(const ValueKey('task-detail-timeline-node-0'))),
+        const Size(14, 14),
+      );
+      expect(
+        tester.getSize(find.byKey(const ValueKey('task-detail-timeline-rail-0'))).width,
+        1.5,
+      );
+      final early = _daysFromToday(-2, hour: 9);
+      final expectedStamp =
+          '${early.month.toString().padLeft(2, '0')}/${early.day.toString().padLeft(2, '0')} 09:00';
+      expect(
+        find.descendant(of: timeline, matching: find.text(expectedStamp)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: timeline, matching: find.text('created')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: timeline,
+          matching: find.textContaining('요청을 받아'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('task-detail-timeline-node-1')),
+        200,
+        scrollable: sheetScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.getSize(find.byKey(const ValueKey('task-detail-timeline-node-1'))),
+        const Size(14, 14),
+      );
+      expect(
+        tester.getSize(find.byKey(const ValueKey('task-detail-timeline-rail-1'))).width,
+        1.5,
+      );
+      expect(
+        find.descendant(of: timeline, matching: find.text('progress')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: timeline,
+          matching: find.textContaining('초안 문서'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('task-detail-timeline-node-2')),
+        200,
+        scrollable: sheetScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.getSize(find.byKey(const ValueKey('task-detail-timeline-node-2'))),
+        const Size(14, 14),
+      );
+      // Latest entry ring uses the brand teal accent; earlier ones muted.
+      final latestNode = tester.widget<Container>(
+        find.byKey(const ValueKey('task-detail-timeline-node-2')),
+      );
+      final latestBorder =
+          (latestNode.decoration! as BoxDecoration).border! as Border;
+      expect(latestBorder.top.color, AppColors.chatUnreadLight);
+      final olderNode = tester.widget<Container>(
+        find.byKey(const ValueKey('task-detail-timeline-node-0')),
+      );
+      final olderBorder =
+          (olderNode.decoration! as BoxDecoration).border! as Border;
+      expect(olderBorder.top.color, isNot(AppColors.chatUnreadLight));
+      expect(
+        find.descendant(of: timeline, matching: find.text('note')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: timeline, matching: find.text('CEO')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: timeline,
+          matching: find.text('완료되면 공유해 주세요.'),
+        ),
+        findsOneWidget,
+      );
+
+      // 360x640 @1.3x text scale: zero overflow.
       expect(tester.takeException(), isNull);
     },
   );

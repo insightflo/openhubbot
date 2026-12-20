@@ -710,6 +710,23 @@ void main() {
               .first,
         );
         expect(
+          find.byKey(const Key('task-detail-followup-disabled-hint')),
+          findsOneWidget,
+        );
+        // The send button sits below the hint in the lazily built sheet
+        // list, so bring it into the viewport before asserting its state.
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('task-detail-followup-btn')),
+          200,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('task-detail-sheet-13')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+
+        expect(
           tester
               .widget<FilledButton>(
                 find.byKey(const Key('task-detail-followup-btn')),
@@ -749,8 +766,15 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        await tester.ensureVisible(
+        await tester.scrollUntilVisible(
           find.byKey(const Key('task-detail-save-btn')),
+          200,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('task-detail-sheet-10')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
         );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('task-detail-save-btn')));
