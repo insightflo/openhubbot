@@ -32,6 +32,7 @@ import { RequestValidationError, assertPublicHttpUrl, fetchOgPreview, inspectLin
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInspectorModule, sanitizeTracePayload } from "./broker/inspector";
+import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { isIPv6 } from "node:net";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
@@ -2973,6 +2974,9 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   if (sub === "/jobs" || sub.startsWith("/jobs/")) {
     return await handleHubBotJobsRoute(req, url, sub, method);
   }
+  if (sub === "/watchers" || sub.startsWith("/watchers/")) {
+    return await watchers.handleWatchersRoute(req, url, sub, method);
+  }
   if (method === "GET" && sub === "/internal/context") {
     return Response.json(buildHubBotInternalContext(), { headers: { "Cache-Control": "no-store" } });
   }
@@ -4289,11 +4293,18 @@ db.run(`
     source_message_id INTEGER,
     superseded_by INTEGER,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
   )
 `);
 db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_active ON shared_states(superseded_by, updated_at DESC, id DESC)");
 db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_topic_bot ON shared_states(bot_id, topic_key, superseded_by)");
+// Epoch / revision fencing (T1): legacy hubs get the shared_states revision
+// counter added idempotently; fresh databases already include the column.
+// Existing rows start at revision 1 and only PATCH mutations increment it.
+if (!hasColumn("shared_states", "revision")) {
+  db.run("ALTER TABLE shared_states ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
 
 // HubBot reports (T1): persistent Markdown reports authored by HubBot or
 // operators. Rows store exactly what the caller submits (title/summary/body
@@ -4830,7 +4841,24 @@ type SharedState = {
   status: string; summary: string; next_action: string; needs_ceo_decision: number;
   schedule_id: number | null; task_id: number | null; source_message_id: number | null;
   superseded_by: number | null; created_at: string; updated_at: string;
+  revision: number;
 };
+
+/** Committed shared_states revision, defaulting to 1 for legacy rows. */
+function sharedStateRevision(row: { revision?: number }): number {
+  const raw = Number(row.revision);
+  return Number.isSafeInteger(raw) && raw >= 1 ? raw : 1;
+}
+
+/** `expected_revision` guard for PATCH /api/shared-states/:id (null = omitted). */
+function normalizeExpectedSharedStateRevision(patch: Record<string, unknown>): number | null {
+  if (!Object.prototype.hasOwnProperty.call(patch, "expected_revision")) return null;
+  const raw = patch.expected_revision;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+    throw new RequestValidationError("expected_revision must be a positive safe integer");
+  }
+  return raw;
+}
 
 function normalizeSharedStateTopicKey(topic: string): string {
   return topic.trim().replace(/\s+/g, " ").toLowerCase().slice(0, 80);
@@ -5016,6 +5044,13 @@ function listSharedStates(filters: Record<string, unknown> = {}): { states: Shar
 function patchSharedState(id: number, patch: Record<string, unknown>): SharedState {
   const current = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState | null;
   if (!current) throw new PeerNotFoundError("Shared state not found");
+  // Epoch / revision fencing: the guard and the UPDATE run synchronously with
+  // no await in between, so the read-compare-write sequence is atomic with
+  // respect to every other request on this single SQLite connection.
+  const expectedRevision = normalizeExpectedSharedStateRevision(patch);
+  if (expectedRevision !== null && sharedStateRevision(current) !== expectedRevision) {
+    throw new RevisionConflictError(sharedStateRevision(current), expectedRevision);
+  }
   const fields: string[] = []; const values: (string | number)[] = [];
   for (const key of ["status", "summary", "next_action", "topic"] as const) {
     if (!(key in patch)) continue;
@@ -5027,7 +5062,7 @@ function patchSharedState(id: number, patch: Record<string, unknown>): SharedSta
     fields.push(key === "topic" ? "topic = ?, topic_key = ?" : `${key} = ?`); values.push(val); if (key === "topic") values.push(normalizeSharedStateTopicKey(val));
   }
   if ("needs_ceo_decision" in patch) { if (![true, false, 0, 1].includes(patch.needs_ceo_decision as boolean | number)) throw new RequestValidationError("needs_ceo_decision must be boolean"); fields.push("needs_ceo_decision = ?"); values.push(patch.needs_ceo_decision === true || patch.needs_ceo_decision === 1 ? 1 : 0); }
-  if (fields.length) { fields.push("updated_at = ?"); values.push(new Date().toISOString(), id); db.run(`UPDATE shared_states SET ${fields.join(", ")} WHERE id = ?`, values); }
+  if (fields.length) { fields.push("revision = revision + 1"); fields.push("updated_at = ?"); values.push(new Date().toISOString(), id); db.run(`UPDATE shared_states SET ${fields.join(", ")} WHERE id = ?`, values); }
   const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
   broadcastSharedStatesUpdated({ state: row }); return row;
 }
@@ -6908,6 +6943,8 @@ interface TaskPublic {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  /** Fencing alias mirroring `version` (echo back as `expected_revision`). */
+  revision?: number;
   version?: number;
 }
 
@@ -7061,13 +7098,38 @@ class VersionConflictError extends Error {
   }
 }
 
-function normalizeExpectedVersion(body: Record<string, unknown>): number | null {
-  if (!Object.prototype.hasOwnProperty.call(body, "expected_version")) return null;
-  const raw = body.expected_version;
-  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
-    throw new RequestValidationError("expected_version must be a positive safe integer");
+// Epoch / revision fencing (T1) for shared_states: a caller that echoes an
+// `expected_revision` that no longer matches the committed row gets HTTP 409
+// instead of blindly overwriting a concurrent update.
+class RevisionConflictError extends Error {
+  currentRevision: number;
+  expectedRevision: number;
+  constructor(currentRevision: number, expectedRevision: number) {
+    super("revision conflict");
+    this.currentRevision = currentRevision;
+    this.expectedRevision = expectedRevision;
   }
-  return raw;
+}
+
+function normalizeExpectedVersion(body: Record<string, unknown>): number | null {
+  // `expected_revision` is an additive alias for `expected_version`: it is
+  // consulted only when `expected_version` is omitted, so callers using
+  // either name (or neither) keep 100% backward-compatible semantics.
+  if (Object.prototype.hasOwnProperty.call(body, "expected_version")) {
+    const raw = body.expected_version;
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+      throw new RequestValidationError("expected_version must be a positive safe integer");
+    }
+    return raw;
+  }
+  if (Object.prototype.hasOwnProperty.call(body, "expected_revision")) {
+    const raw = body.expected_revision;
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+      throw new RequestValidationError("expected_revision must be a positive safe integer");
+    }
+    return raw;
+  }
+  return null;
 }
 
 function normalizeMutationId(body: Record<string, unknown>): string | null {
@@ -7105,6 +7167,9 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     created_at: row.created_at,
     updated_at: row.updated_at,
     completed_at: row.completed_at,
+    // Fencing alias: `revision` mirrors the optimistic-concurrency `version`
+    // counter so callers can echo either field back as `expected_revision`.
+    revision: committedRowVersion(row),
     ...versionedPublicFields(row),
   };
 }
@@ -20355,6 +20420,107 @@ const telephony = createTelephonyModule({
   voiceOwnerScope: voice.voiceOwnerScope,
   utf8Bytes,
 });
+// HubBot URL watchers subsystem (broker/watchers.ts): zero-token periodic URL
+// change detection, created with this broker's runtime deps injected so the
+// module stays decoupled from broker.remote-hub.ts internals. A changed
+// fingerprint hands the factual delta to `wakeHubBotForWatcherDelta` below;
+// the broker itself never synthesizes user-facing watcher text (architecture
+// gate: HubBot stays LLM-native).
+function broadcastHubBotWatchersEvent(name: string, data: unknown): void {
+  emitDelta(name, data);
+  if (dashboardSubscribers.size) {
+    const frame = event(name, data);
+    for (const controller of dashboardSubscribers) push(controller, frame);
+  }
+}
+
+/** Fan-out wake for a watcher trigger: best-effort, never blocks the check. */
+function wakeHubBotForWatcherDelta(watcher: WatcherRow, prevPreview: string, nextPreview: string): void {
+  void runHubBotWatcherTurn(watcher, prevPreview, nextPreview).catch(() => {
+    /* Watcher wakeups are best-effort and never surface to HTTP callers. */
+  });
+}
+
+async function runHubBotWatcherTurn(
+  watcher: WatcherRow,
+  prevPreview: string,
+  nextPreview: string,
+): Promise<void> {
+  const config = loadHubBotConfig(hubBotSettingStore);
+  // Zero-LLM guarantee: without an autonomous provider the delta stays a
+  // recorded fingerprint change. No template message is ever synthesized.
+  if (deriveHubBotMode(config) !== "autonomous") return;
+  const roomId = hubBotTopicScopeRoomId(watcher.room_id) ?? HUBBOT_ROOM_ID;
+  const recipient = db.query(
+    "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
+  ).get() as { id: string } | null;
+  const recipientId = recipient?.id ?? "dashboard";
+  // Structured factual delta payload: HubBot's LLM authors any user-facing
+  // message from these facts plus the watcher's own instruction.
+  const delta = {
+    type: "watcher_delta",
+    watcher_id: watcher.id,
+    hub_id: watcher.hub_id,
+    name: watcher.name,
+    url: watcher.url,
+    kind: watcher.kind,
+    json_path: watcher.json_path ?? "",
+    instruction: watcher.instruction ?? "",
+    target_bot_id: watcher.target_bot_id || HUBBOT_ID,
+    room_id: roomId,
+    interval_sec: watcher.interval_sec,
+    trigger_count: watcher.trigger_count,
+    prev_preview: prevPreview,
+    next_preview: nextPreview,
+    fingerprint: watcher.last_fingerprint,
+    detected_at: new Date().toISOString(),
+  };
+  const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown }>("POST", "/internal/turn", {
+    sender_id: recipientId,
+    text: `[WATCHER_DELTA]\n${JSON.stringify(delta, null, 2)}`,
+    message_id: null,
+    voice_call: false,
+    config,
+    mode: deriveHubBotMode(config),
+    history: recentHubBotHistory(24, roomId),
+    scope_room_id: roomId,
+  }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+  if (rustResult.ok && rustResult.status >= 200 && rustResult.status < 300) {
+    const data = rustResult.data;
+    const reply = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
+    if (reply) {
+      const replyId = insertMessageRow(
+        HUBBOT_ID,
+        recipientId,
+        reply,
+        HUBBOT_NAME,
+        "peer",
+        [],
+        roomId,
+        null,
+        null,
+        null,
+        optionalTraceRecord(data?.trace),
+      );
+      broadcastDashboardMessage(replyId);
+      broadcastSnapshot();
+      return;
+    }
+  }
+  console.warn(
+    "[hubbot-rust] watcher wake unavailable (rust-only runtime, no ts fallback):",
+    redactHubBotRustError(rustResult.ok ? `http_${rustResult.status}` : rustResult.error),
+  );
+}
+const watchers = createWatchersModule({
+  db,
+  hubToken: HUB_TOKEN,
+  validToken,
+  verifyCloudflareAccess,
+  normalizeRoomId,
+  broadcast: broadcastHubBotWatchersEvent,
+  onWatcherTriggered: wakeHubBotForWatcherDelta,
+});
 // Bot Inspector subsystem (broker/inspector.ts): the read-only per-bot
 // inspector behind GET /api/peers/:id/inspector, created with this broker's
 // runtime deps injected, keeping the module decoupled from broker internals.
@@ -20651,7 +20817,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isHubBotOptionalBodyPost = method === "POST" &&
-    /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
+    /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel)|watchers\/\d+\/check)$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
@@ -22165,11 +22331,20 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (e instanceof InvalidApprovalOptionsError) {
       return Response.json({ error: "invalid_options", message: e.message }, { status: 400 });
     }
+    if (e instanceof RevisionConflictError) {
+      return Response.json({
+        ok: false,
+        error: "revision_conflict",
+        current_revision: e.currentRevision,
+        expected_revision: e.expectedRevision,
+      }, { status: 409 });
+    }
     if (e instanceof VersionConflictError) {
       return Response.json({
         ok: false,
         error: "version_conflict",
         current_version: e.currentVersion,
+        current_revision: e.currentVersion,
         current: e.current,
       }, { status: 409 });
     }
@@ -22402,6 +22577,11 @@ function runBotScheduleAutoWakeupTick(): void {
 const botScheduleWakeupTimer = PEERS_SCHEDULE_WAKEUP_INTERVAL_MS > 0 && isScheduleAutoWakeupEnabled()
   ? setInterval(runBotScheduleAutoWakeupTick, PEERS_SCHEDULE_WAKEUP_INTERVAL_MS)
   : null;
+
+// HubBot URL watchers background loop: `CLAUDE_PEERS_WATCHERS_TICK_MS=0`
+// disables the timer entirely (tests). Default is a lightweight 30s tick that
+// only checks due enabled watchers; unchanged fingerprints cost zero tokens.
+watchers.start();
 
 function requestUrl(req: Request): URL {
   try {
