@@ -136,6 +136,12 @@ List<String> captureOverflow(WidgetTester tester) {
 // ---------------------------------------------------------------------------
 
 class _FakeHub {
+  _FakeHub({this.initialMessages = const <Map<String, dynamic>>[]});
+
+  /// Messages seeded into the snapshot `recent_messages` and the
+  /// `/api/messages` history page (used by the `#214` regression tests).
+  final List<Map<String, dynamic>> initialMessages;
+
   final List<StreamController<List<int>>> _sse = [];
   int _nextMessageId = 100;
 
@@ -165,7 +171,6 @@ class _FakeHub {
           'peers': [
             {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
           ],
-          'recent_messages': const [],
           'rooms': const [],
           'tasks': const [],
           'task_counts': const {},
@@ -202,10 +207,11 @@ class _FakeHub {
               'created_at': '2026-12-08T01:00:00Z',
             },
           },
+          'recent_messages': initialMessages,
         });
       }
       if (p == '/api/messages' && req.method == 'GET') {
-        return _json({'messages': const [], 'has_more': false});
+        return _json({'messages': initialMessages, 'has_more': false});
       }
       if (p == '/api/messages' && req.method == 'POST') {
         return _json({'ok': true, 'id': _nextMessageId++});
@@ -297,17 +303,18 @@ Future<HubController> _pumpHubBotRoom(
   WidgetTester tester, {
   required ThemeData theme,
   double textScale = 1.0,
+  _FakeHub? fake,
 }) async {
   tester.view.physicalSize = const Size(360, 640);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
 
-  final fake = _FakeHub();
-  final controller = await _createController(fake);
+  final hub = fake ?? _FakeHub();
+  final controller = await _createController(hub);
   addTearDown(() async {
     controller.dispose();
-    await fake.dispose();
+    await hub.dispose();
   });
 
   await tester.pumpWidget(
@@ -389,6 +396,33 @@ const String kBrokenFenceMessage =
     '{"title": "해커톤 진행 여부", "items": [\n'
     '```\n'
     '확인 후 다시 알려드리겠습니다.';
+
+/// EXACT `#8628` CEO-reported HubBot reply (issue `#214`): a general `TL;DR:`
+/// briefing carrying ONE real `#N done` row plus a `#164 ... 처리할까요?`
+/// question. Path B used to hijack this into a truncated card whose only row
+/// carried a dead `● 완료` chip while the rest of the body disappeared.
+const String kTlDrQuestionBriefing =
+    'TL;DR: 네, 대표님 관련 업무방 미완료 건이 2건 있습니다...\n'
+    '- #165 채널 생성 작업 done\n'
+    '- #164 맥 호스트 점검 방을 확인 근거 기준으로 처리할까요?';
+
+/// Genuine 3-row report with extra prose body under the task list. The card
+/// keeps its rows while the prose survives in `rest` (zero body loss).
+const String kReportWithTrailingBody =
+    '📊 업무 배분 점검 결과\n'
+    '현재 업무\n'
+    '- #6 해커톤 진행 (in_progress)\n'
+    '- #31 결제 API 리팩터링 (review)\n'
+    '- #33 랜딩 페이지 QA (queued)\n'
+    '세부 내용: #33 랜딩 페이지 QA는 디자인 시스템 정리 작업이 선행되어야 해서 착수 순서를 뒤로 미뤘고, #6 해커톤은 오늘 밤 마무리 예정입니다.\n'
+    '이 내용은 카드 아래 본문으로 그대로 남아 있어야 합니다.';
+
+/// Long single-line headline of a genuine 2-row report (`#214` headline wrap).
+const String kLongHeadline =
+    '업무 배분 점검 결과: 헌터에게 몰린 빌드 파이프라인과 코드 리뷰 2건을 스카우트와 세이지에게 재배분하고, 진행 중인 빌드 파이프라인 작업은 오늘 저녁 스탠드업에서 다시 확인하기로 했습니다';
+const String kLongHeadlineReport = '$kLongHeadline\n'
+    '- #6 해커톤 진행 (in_progress)\n'
+    '- #31 결제 API 리팩터링 (review)';
 
 void main() {
   group('Explicit hubbot-card JSON (Path A)', () {
@@ -1068,6 +1102,180 @@ void main() {
         expect(dotRect.right, lessThanOrEqualTo(labelRect.left + 0.5));
         expect(dotRect.center.dy, closeTo(labelRect.center.dy, 4));
       }
+    });
+  });
+
+  group('Issue #214 - TL;DR hijack, dead chip, body loss, headline wrap', () {
+    test('the #8628 TL;DR briefing with one done row and a CEO question is '
+        'not hijacked into a report card', () {
+      // Full text stays a normal markdown reply: no truncated card, no dead
+      // `● 완료` pill, nothing dropped mid-sentence.
+      expect(parseHubBotReportCard(kTlDrQuestionBriefing), isNull);
+    });
+
+    test('a single stray #N mention never hijacks a prose briefing', () {
+      const unbulleted = 'TL;DR: 요약하면 관련 업무방 미완료 건이 1건 남았습니다.\n'
+          '#165 채널 생성 작업 done\n'
+          '나머지는 모두 정리했습니다.';
+      expect(parseHubBotReportCard(unbulleted), isNull);
+    });
+
+    test('question-ending lines never become task status rows', () {
+      for (final ending in const <String>[
+        '할까요?',
+        '어떨까요?',
+        '진행할까요?',
+        '처리할까요?',
+        '알려주세요?',
+        '처리할까요',
+      ]) {
+        final question = '- #164 맥 호스트 점검 (완료) 확인 근거 기준으로 $ending';
+        final raw = '📊 업무 현황 점검\n'
+            '- #6 해커톤 진행 (in_progress)\n'
+            '- #31 결제 API 리팩터링 (review)\n'
+            '$question';
+        final parse = parseHubBotReportCard(raw);
+        expect(parse, isNotNull, reason: 'ending "$ending"');
+        final card = parse!.card;
+        expect(
+          card.items,
+          hasLength(2),
+          reason: 'ending "$ending" must not add a 3rd task row',
+        );
+        expect(
+          card.items.map((i) => i.id),
+          isNot(contains('164')),
+          reason: 'ending "$ending" must not turn the question into a row',
+        );
+        // The CEO question is body prose: never a (truncated) subtitle, it
+        // survives verbatim below the card instead.
+        expect(card.subtitle, isNull, reason: 'ending "$ending"');
+        expect(
+          parse.rest,
+          contains(question.trim()),
+          reason: 'ending "$ending" must survive in rest',
+        );
+      }
+    });
+
+    test('unconsumed body lines survive in rest (zero body loss)', () {
+      final parse = parseHubBotReportCard(kReportWithTrailingBody)!;
+      expect(parse.card.title, '업무 배분 점검 결과');
+      expect(parse.card.subtitle, '현재 업무');
+      expect(parse.card.items, hasLength(3));
+      // The trailing prose paragraphs stay readable below the card.
+      expect(parse.hasRest, isTrue);
+      expect(parse.rest, contains('세부 내용: #33 랜딩 페이지 QA는'));
+      expect(
+        parse.rest,
+        contains('이 내용은 카드 아래 본문으로 그대로 남아 있어야 합니다.'),
+      );
+    });
+
+    testWidgets('genuine multi-item report renders with a fully wrapping '
+        'headline (no silent 3-line truncation)', (tester) async {
+      _usePhoneSurface(tester);
+      final overflow = captureOverflow(tester);
+      final parse = parseHubBotReportCard(kLongHeadlineReport)!;
+
+      await tester.pumpWidget(
+        _harness(
+          theme: buildLightTheme(),
+          textScale: 1.3,
+          child: HubBotReportCard(data: parse.card),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(overflow, isEmpty);
+      // No 3-line cap, no ellipsis: the whole headline lays out.
+      final titleWidget = tester.widget<Text>(find.text(kLongHeadline));
+      expect(titleWidget.maxLines, isNull);
+      expect(titleWidget.overflow, isNot(TextOverflow.ellipsis));
+      final paragraph = tester.renderObject<RenderParagraph>(
+        find.text(kLongHeadline),
+      );
+      expect(paragraph.didExceedMaxLines, isFalse);
+      // The long headline actually wraps across many lines (not a single
+      // clipped line) yet every line is laid out.
+      expect(paragraph.size.height, greaterThan(50));
+      // Task rows and pills still render cleanly.
+      expect(find.text('#6 해커톤 진행'), findsOneWidget);
+      expect(find.text('#31 결제 API 리팩터링'), findsOneWidget);
+      expect(find.text('진행 중'), findsOneWidget);
+      expect(find.text('리뷰 중'), findsOneWidget);
+    });
+
+    testWidgets('the #8628 briefing renders as full markdown with no report '
+        'card in the real hubbot chat room', (tester) async {
+      await _pumpHubBotRoom(
+        tester,
+        theme: buildLightTheme(),
+        fake: _FakeHub(
+          initialMessages: <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 8628,
+              'from_id': 'hubbot',
+              'to_id': 'me1',
+              'text': kTlDrQuestionBriefing,
+              'created_at': '2026-12-20T12:33:55Z',
+            },
+          ],
+        ),
+      );
+
+      // No hijacked card and no dead `● 완료` status pill anywhere.
+      expect(find.byKey(const ValueKey('hubbot-report-card')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('hubbot-report-card-status-dot')),
+        findsNothing,
+      );
+      // Full text survives as normal markdown (all three lines).
+      expect(
+        find.textContaining('TL;DR: 네, 대표님 관련 업무방 미완료'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('#165 채널 생성 작업'), findsOneWidget);
+      expect(find.textContaining('#164 맥 호스트 점검'), findsOneWidget);
+      expect(find.textContaining('처리할까요?'), findsOneWidget);
+    });
+
+    testWidgets('multiline composer stays a crisp rounded rectangle with a '
+        'fixed 18dp input corner radius (#8622)', (tester) async {
+      await _pumpHubBotRoom(tester, theme: buildLightTheme());
+
+      OutlineInputBorder borderOf(InputBorder? border) =>
+          border as OutlineInputBorder;
+
+      final composer = tester.widget<TextField>(
+        find.byType(TextField).last,
+      );
+      expect(composer.minLines, 1);
+      expect(composer.maxLines, 4);
+      // Fixed 18dp corner radius on every input border state: the box is a
+      // rounded rectangle, never a 999dp stadium capsule.
+      expect(
+        borderOf(composer.decoration?.border).borderRadius,
+        BorderRadius.circular(18),
+      );
+      expect(
+        borderOf(composer.decoration?.enabledBorder).borderRadius,
+        BorderRadius.circular(18),
+      );
+      expect(
+        borderOf(composer.decoration?.focusedBorder).borderRadius,
+        BorderRadius.circular(18),
+      );
+
+      // Typing a 4-line draft grows the box without any layout overflow.
+      final overflow = captureOverflow(tester);
+      await tester.enterText(
+        find.byType(TextField).last,
+        '1줄입니다\n2줄입니다\n3줄입니다\n4줄입니다',
+      );
+      await tester.pumpAndSettle();
+      expect(overflow, isEmpty);
+      expect(tester.takeException(), isNull);
     });
   });
 

@@ -52,9 +52,12 @@ typedef AttachmentLauncher = Future<bool> Function(Uri uri);
 const Radius _kBubbleRadius = Radius.circular(AppRadius.bubble);
 const Radius _kBubbleTailRadius = Radius.circular(AppRadius.bubbleTail);
 
-/// Composer field is a stadium: `AppRadius.pill` keeps the sent/received pill
-/// and the text input on the same geometry.
-const double _kComposerFieldRadius = AppRadius.pill;
+/// Composer field keeps a fixed 18dp rounded-rectangle corner radius. A
+/// stadium (`AppRadius.pill`, 999) inflated the whole input into a huge
+/// capsule once the draft grew to 3-5 lines (#214, CEO screenshot #8622);
+/// 18dp rounds only the corners so single-line and multiline inputs keep the
+/// same crisp geometry.
+const double _kComposerFieldRadius = 18;
 
 class ChatRoomScreen extends StatefulWidget {
   const ChatRoomScreen({
