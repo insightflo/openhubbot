@@ -51,6 +51,7 @@ from tests.test_hubbot_routines import (
 )
 from tests.test_hubbot_rust_proxy import MockRustHubBotServer
 from tests.test_alerts_stream import SSEClient
+from tests.test_hubbot_ops import HubBotOpsTestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
@@ -1579,6 +1580,70 @@ class DashboardContractStaticTests(unittest.TestCase):
                 self.assertIn("hubbot-usage-receipt", src)
                 self.assertIn("formatUsageReceiptBadge", src)
                 self.assertNotIn("innerHTML", src)
+
+
+class HubBotUnreadDividerTests(HubBotOpsTestCase):
+    """Issue #213: outbound hubbot -> human DM stays `delivered = 0` (unread)
+    until the human client acknowledges read via `POST /api/messages/read`, so
+    clients compute `unread > 0` and render the "여기까지 읽었습니다" divider in
+    `direct:hubbot`. Inbound human -> hubbot ingestion still transitions to
+    `delivered = 1` immediately (HubBot read the incoming message).
+    """
+
+    def setUp(self) -> None:
+        # Mock rust sidecar: turns return a deterministic reply without the
+        # real peers-hubbot binary.
+        self.rust = MockRustHubBotServer()
+        self.env_overrides = {
+            "HUBBOT_RUST_URL": self.rust.base_url,
+            "HUBBOT_RUST_TIMEOUT_MS": "3000",
+        }
+        super().setUp()
+        self.human = self.create_peer("대표님", role="human")
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        self.rust.close()
+
+    def _delivered(self, message_id: int) -> int:
+        row = self.sqlite_one("SELECT delivered FROM messages WHERE id = ?", (message_id,))
+        self.assertIsNotNone(row, f"message {message_id} not found")
+        return int(row[0])
+
+    def test_outbound_hubbot_reply_starts_delivered_zero(self) -> None:
+        user_id = self.send_to_hubbot(self.human, "안녕하세요")
+        reply = self.wait_hub_reply(user_id)
+        self.assertEqual(reply["from_id"], "hubbot")
+        self.assertEqual(reply["room_id"], "direct:hubbot")
+        self.assertEqual(self._delivered(int(reply["id"])), 0)
+
+    def test_read_ack_transitions_outbound_reply_to_delivered(self) -> None:
+        user_id = self.send_to_hubbot(self.human, "읽음 표시 테스트")
+        reply = self.wait_hub_reply(user_id)
+        reply_id = int(reply["id"])
+        self.assertEqual(self._delivered(reply_id), 0)
+        status, payload = self.request("POST", "/api/messages/read", {"ids": [reply_id]})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("marked"), 1, payload)
+        self.assertEqual(self._delivered(reply_id), 1)
+        # Re-acking an already-delivered row is a no-op.
+        status, payload = self.request("POST", "/api/messages/read", {"ids": [reply_id]})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("marked"), 0, payload)
+        self.assertEqual(self._delivered(reply_id), 1)
+
+    def test_inbound_human_message_is_delivered_immediately(self) -> None:
+        user_id = self.send_to_hubbot(self.human, "허브봇 인바운드 확인")
+        self.wait_hub_reply(user_id)
+        self.assertEqual(self._delivered(user_id), 1)
+
+    def test_welcome_seed_stays_unread_until_read_ack(self) -> None:
+        status, payload = self.request("POST", "/api/hubbot/welcome", {})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("seeded"), payload)
+        message = payload["message"]
+        self.assertEqual(message["from_id"], "hubbot")
+        self.assertEqual(self._delivered(int(message["id"])), 0)
 
 
 if __name__ == "__main__":

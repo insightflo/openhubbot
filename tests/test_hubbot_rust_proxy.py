@@ -544,8 +544,13 @@ class RustTurnProxyTests(HubBotRustProxyTestCase):
         self.assertEqual(reply["reply_to_id"], message_id)
         row = self.sqlite_one("SELECT room_id, delivered, from_alias FROM messages WHERE id = ?", (reply["id"],))
         self.assertEqual(row[0], "direct:hubbot")
-        self.assertEqual(row[1], 1)
+        self.assertEqual(row[1], 0)
         self.assertEqual(row[2], "허브봇")
+        # Issue #213: unread-until-read-ack; POST /api/messages/read flips to 1.
+        status, ack = self.request("POST", "/api/messages/read", {"ids": [reply["id"]]})
+        self.assertEqual(status, 200, ack)
+        self.assertEqual(ack.get("marked"), 1, ack)
+        self.assertEqual(self.sqlite_one("SELECT delivered FROM messages WHERE id = ?", (reply["id"],))[0], 1)
 
         turns = self.rust.received("POST", "/internal/turn")
         self.assertEqual(len(turns), 1, turns)
@@ -731,8 +736,16 @@ class RustInternalEndpointTests(HubBotRustProxyTestCase):
         self.assertEqual(row[1], human)
         self.assertEqual(row[2], "Rust job completion feedback")
         self.assertEqual(row[3], "direct:hubbot")
-        self.assertEqual(row[4], 1)
+        self.assertEqual(row[4], 0)
         self.assertEqual(row[5], "허브봇")
+        # Issue #213: unread-until-read-ack; POST /api/messages/read flips to 1.
+        status, ack = self.request("POST", "/api/messages/read", {"ids": [message_id]})
+        self.assertEqual(status, 200, ack)
+        self.assertEqual(ack.get("marked"), 1, ack)
+        self.assertEqual(
+            self.sqlite_one("SELECT delivered FROM messages WHERE id = ?", (message_id,))[0],
+            1,
+        )
 
         status, api_posted = self.request(
             "POST",
