@@ -22,7 +22,7 @@
 //!   `Authorization` header and never appears in logs, traces, or errors.
 
 use crate::broker_client::BrokerContext;
-use crate::config::HubBotConfig;
+use crate::config::{HubBotConfig, OPENCODE_DEFAULT_BASE_URL, is_opencode_provider};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::time::timeout as wall_timeout;
@@ -92,8 +92,13 @@ pub async fn classify_fact_prefetch(
     if text.is_empty() {
         return None;
     }
-    let model = config.decision_model.trim();
-    let url = resolve_decision_chat_url(&config.decision_provider, &config.decision_base_url)?;
+    // Effective resolution applies the OpenCode free-tier fallback
+    // (provider/model/base URL) for a blank decision section, so the
+    // classifier runs keylessly against the Zen gateway when enabled.
+    let model = config.effective_decision_model();
+    let provider = config.effective_decision_provider();
+    let base_url = config.effective_decision_base_url();
+    let url = resolve_decision_chat_url(&provider, &base_url)?;
     let started = Instant::now();
 
     let body = serde_json::json!({
@@ -110,7 +115,8 @@ pub async fn classify_fact_prefetch(
         .post(&url)
         .json(&body)
         .timeout(Duration::from_millis(DECISION_CLASSIFIER_TIMEOUT_MS));
-    let api_key = config.decision_api_key.trim();
+    let decision_api_key = config.effective_decision_api_key();
+    let api_key = decision_api_key.trim();
     if !api_key.is_empty() {
         request = request.bearer_auth(api_key);
     }
@@ -128,7 +134,7 @@ pub async fn classify_fact_prefetch(
             return None;
         }
         let payload: Value = response.json().await.ok()?;
-        extract_content(&payload).and_then(|content| parse_decision_plan_content(content, model))
+        extract_content(&payload).and_then(|content| parse_decision_plan_content(content, &model))
     };
     let plan = wall_timeout(Duration::from_millis(DECISION_CLASSIFIER_TIMEOUT_MS), call)
         .await
@@ -142,14 +148,15 @@ pub async fn classify_fact_prefetch(
 ///
 /// * A base URL already ending in `/chat/completions` is used as-is.
 /// * Empty Google-family providers default to the OpenAI-compatible Gemini
-///   endpoint.
+///   endpoint; empty OpenCode providers default to the Zen gateway.
 /// * Legacy native-Gemini Google URLs (e.g. `/v1beta/decisions` or the bare
 ///   host) are mapped onto the OpenAI-compatible endpoint.
-/// * Otherwise `/chat/completions` is appended, inserting `/v1` only for a
-///   bare localhost/ollama host without a path.
+/// * Otherwise `/chat/completions` is appended (including a custom OpenCode
+///   base URL), inserting `/v1` only for a bare localhost/ollama host
+///   without a path.
 ///
 /// Returns `None` when no endpoint can be derived (empty base URL for a
-/// non-Google provider) so the classifier fails open.
+/// non-Google, non-OpenCode provider) so the classifier fails open.
 pub fn resolve_decision_chat_url(provider: &str, base_url: &str) -> Option<String> {
     let base = base_url.trim().trim_end_matches('/');
     let provider_lower = provider.trim().to_ascii_lowercase();
@@ -161,7 +168,13 @@ pub fn resolve_decision_chat_url(provider: &str, base_url: &str) -> Option<Strin
         return Some(base.to_owned());
     }
     if base.is_empty() {
-        return google_family.then(|| GOOGLE_OPENAI_COMPAT_CHAT_URL.to_owned());
+        if google_family {
+            return Some(GOOGLE_OPENAI_COMPAT_CHAT_URL.to_owned());
+        }
+        if is_opencode_provider(&provider_lower) {
+            return Some(format!("{OPENCODE_DEFAULT_BASE_URL}/chat/completions"));
+        }
+        return None;
     }
     if base.contains("generativelanguage.googleapis.com") && !base.contains("/openai") {
         return Some(GOOGLE_OPENAI_COMPAT_CHAT_URL.to_owned());
@@ -715,6 +728,100 @@ mod tests {
         );
         // No resolvable endpoint fails open.
         assert_eq!(resolve_decision_chat_url("openai-nano", "   "), None);
+    }
+
+    #[test]
+    fn resolve_decision_chat_url_maps_opencode_to_zen_gateway() {
+        // Blank OpenCode base URL resolves to the default Zen gateway.
+        for provider in ["opencode", "opencode-zen", "opencode.ai", " OpenCode "] {
+            assert_eq!(
+                resolve_decision_chat_url(provider, "").as_deref(),
+                Some("https://opencode.ai/zen/v1/chat/completions"),
+                "provider={provider}"
+            );
+        }
+        // The explicit Zen base URL gains /chat/completions.
+        assert_eq!(
+            resolve_decision_chat_url("opencode", "https://opencode.ai/zen/v1").as_deref(),
+            Some("https://opencode.ai/zen/v1/chat/completions")
+        );
+        // A custom OpenCode base URL keeps its path.
+        assert_eq!(
+            resolve_decision_chat_url("opencode", "https://zen-mirror.example/zen/v1").as_deref(),
+            Some("https://zen-mirror.example/zen/v1/chat/completions")
+        );
+        // A full endpoint stays untouched.
+        assert_eq!(
+            resolve_decision_chat_url("opencode", "https://opencode.ai/zen/v1/chat/completions")
+                .as_deref(),
+            Some("https://opencode.ai/zen/v1/chat/completions")
+        );
+    }
+
+    #[tokio::test]
+    async fn classify_fact_prefetch_opencode_fallback_runs_keyless_with_jev_model() {
+        let content = "{\"needs_facts\": true, \"domains\": [\"tasks\"], \"focus\": \"현황\", \"confidence\": 0.9}";
+        let server = MockHttpServer::start(move |_| (200, openai_decision_content(content))).await;
+        // Blank decision provider/model with a custom base URL pointing at
+        // the mock: the fallback resolves provider/model while the custom
+        // base URL is preserved, and the keyless free model runs with no
+        // Authorization header at all.
+        let config = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_base_url: server.base_url.clone(),
+            ..HubBotConfig::default()
+        };
+        let plan = classify_fact_prefetch(
+            &reqwest::Client::new(),
+            &config,
+            "지금 업무 상황 알려줘",
+            None,
+        )
+        .await
+        .expect("fallback plan");
+        assert!(plan.needs_facts);
+        assert_eq!(plan.model, "jev-1.13-free");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert!(requests[0].path.ends_with("/chat/completions"));
+        assert!(
+            !requests[0].headers.contains_key("authorization"),
+            "keyless free model must not send an Authorization header: {:?}",
+            requests[0].headers
+        );
+        let body: Value = serde_json::from_str(&requests[0].body).expect("request body json");
+        assert_eq!(body["model"], "jev-1.13-free");
+    }
+
+    #[tokio::test]
+    async fn classify_fact_prefetch_opencode_fallback_reuses_main_opencode_key() {
+        let content =
+            "{\"needs_facts\": false, \"domains\": [], \"focus\": \"\", \"confidence\": 0.5}";
+        let server = MockHttpServer::start(move |_| (200, openai_decision_content(content))).await;
+        // The main provider is OpenCode with a key; the decision section is
+        // blank, so the fallback classifier reuses the main OpenCode key.
+        let config = HubBotConfig {
+            provider: "opencode".to_owned(),
+            api_key: "opencode-main-secret".to_owned(),
+            decision_mode: "shadow".to_owned(),
+            decision_base_url: server.base_url.clone(),
+            ..HubBotConfig::default()
+        };
+        let plan = classify_fact_prefetch(&reqwest::Client::new(), &config, "안녕", None)
+            .await
+            .expect("fallback plan");
+        assert!(!plan.needs_facts);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer opencode-main-secret")
+        );
+        let body: Value = serde_json::from_str(&requests[0].body).expect("request body json");
+        assert_eq!(body["model"], "jev-1.13-free");
     }
 
     #[tokio::test]

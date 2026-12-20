@@ -1,4 +1,7 @@
-use crate::config::{HubBotConfig, canonical_provider_id};
+use crate::config::{
+    HubBotConfig, OPENCODE_DEFAULT_BASE_URL, OPENCODE_DEFAULT_FREE_LLM_MODEL,
+    canonical_provider_id, is_opencode_free_model,
+};
 use crate::redact::SecretRedactor;
 use futures::StreamExt;
 use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason, ToolDefinition};
@@ -10,7 +13,7 @@ use rig_core::message::{
 use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
-use rig_core::providers::openai::wire::{OPENAI, OpenAIConfig, ZAI_CODING};
+use rig_core::providers::openai::wire::{Auth, OPENAI, OpenAIConfig, ZAI_CODING};
 use rig_core::streaming::CompletionStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -905,7 +908,7 @@ impl HubBotLlmClient {
     ) -> Result<Self, LlmError> {
         let provider = canonical_provider_id(provider.as_ref());
         let kind = match provider.as_str() {
-            "openai" | "zai" | "ocx-proxy" | "codex-oauth" | "oauth-bearer" => {
+            "openai" | "zai" | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode" => {
                 ProviderKind::OpenAiCompatible
             }
             "anthropic" | "anthropic-compat" => ProviderKind::Anthropic,
@@ -914,7 +917,10 @@ impl HubBotLlmClient {
             "" | "none" => return Err(LlmError::UnsupportedProvider("none".to_owned())),
             _ => return Err(LlmError::UnsupportedProvider(provider)),
         };
-        let model = model.into();
+        let mut model = model.into();
+        if model.trim().is_empty() && provider == "opencode" {
+            model = OPENCODE_DEFAULT_FREE_LLM_MODEL.to_owned();
+        }
         if model.trim().is_empty() {
             return Err(LlmError::InvalidConfig(
                 "model must not be empty".to_owned(),
@@ -927,12 +933,16 @@ impl HubBotLlmClient {
         if base_url.is_empty() && provider == "ollama" {
             base_url = OLLAMA_DEFAULT_BASE_URL.to_owned();
         }
+        if base_url.is_empty() && provider == "opencode" {
+            base_url = OPENCODE_DEFAULT_BASE_URL.to_owned();
+        }
         let credential = credential.into();
         let requires_credential = matches!(
             provider.as_str(),
             "openai" | "zai" | "anthropic" | "gemini" | "codex-oauth" | "oauth-bearer"
         ) || (provider == "anthropic-compat"
-            && !credential.trim().is_empty());
+            && !credential.trim().is_empty())
+            || (provider == "opencode" && !is_opencode_free_model(&model));
         if requires_credential && credential.trim().is_empty() {
             return Err(LlmError::InvalidConfig(format!(
                 "{provider} requires a nonempty API key or OAuth token"
@@ -1027,6 +1037,11 @@ impl HubBotLlmClient {
     /// The configured model identifier.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// The resolved endpoint base URL (after provider defaults).
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// Run one non-streaming completion turn. Dropping the provider future on
@@ -1141,6 +1156,12 @@ impl HubBotLlmClient {
                     &OPENAI
                 };
                 let mut config = OpenAIConfig::with_key(dialect, self.credential.clone());
+                if self.provider == "opencode" {
+                    // Free-tier OpenCode models run with an optional key: the
+                    // Bearer header is sent only when one is configured,
+                    // never as an empty header.
+                    config = config.with_auth(Auth::OptionalBearer);
+                }
                 if !self.base_url.is_empty() {
                     config = config.with_base_url(self.base_url.clone());
                 }
@@ -1250,6 +1271,12 @@ impl HubBotLlmClient {
                     &OPENAI
                 };
                 let mut config = OpenAIConfig::with_key(dialect, self.credential.clone());
+                if self.provider == "opencode" {
+                    // Free-tier OpenCode models run with an optional key: the
+                    // Bearer header is sent only when one is configured,
+                    // never as an empty header.
+                    config = config.with_auth(Auth::OptionalBearer);
+                }
                 if !self.base_url.is_empty() {
                     config = config.with_base_url(self.base_url.clone());
                 }
@@ -2427,6 +2454,11 @@ fn streaming_from_env_and_endpoint(provider: &str, base_url: &str) -> bool {
     if provider == "ollama" {
         return false;
     }
+    if provider == "opencode" && base_url.trim().trim_end_matches('/').is_empty() {
+        // A blank OpenCode base URL means the remote Zen gateway default,
+        // not a loopback mock, so streaming stays on.
+        return true;
+    }
     !is_loopback_endpoint(base_url)
 }
 
@@ -2863,6 +2895,125 @@ mod tests {
         let rendered = error.to_string();
         assert!(!rendered.contains(secret));
         assert!(rendered.contains("‹SECRET_1›"));
+    }
+
+    #[test]
+    fn opencode_client_defaults_base_url_model_and_runs_with_or_without_key() {
+        // Keyless free-tier client: defaults apply and construction succeeds.
+        let keyless = HubBotLlmClient::new("opencode", "", "", "", Duration::from_secs(5))
+            .expect("keyless opencode client");
+        assert_eq!(keyless.provider(), "opencode");
+        assert_eq!(keyless.model(), "deepseek-v4.1-flash-free");
+        assert_eq!(keyless.base_url(), "https://opencode.ai/zen/v1");
+
+        // A free-tier model with an API key also constructs.
+        let keyed = HubBotLlmClient::new(
+            "opencode",
+            "deepseek-v4.1-flash-free",
+            "",
+            "sk-opencode",
+            Duration::from_secs(5),
+        )
+        .expect("keyed opencode client");
+        assert_eq!(keyed.base_url(), "https://opencode.ai/zen/v1");
+
+        // Aliases canonicalize onto the opencode provider with defaults.
+        for alias in ["opencode-zen", "opencode.ai"] {
+            let client = HubBotLlmClient::new(alias, "", "", "", Duration::from_secs(5))
+                .expect("aliased opencode client");
+            assert_eq!(client.provider(), "opencode", "alias={alias}");
+            assert_eq!(client.model(), "deepseek-v4.1-flash-free");
+            assert_eq!(client.base_url(), "https://opencode.ai/zen/v1");
+        }
+
+        // An explicit model and base URL are preserved.
+        let explicit = HubBotLlmClient::new(
+            "opencode",
+            "big-pickle",
+            "https://zen-mirror.example/v1",
+            "",
+            Duration::from_secs(5),
+        )
+        .expect("explicit opencode client");
+        assert_eq!(explicit.model(), "big-pickle");
+        assert_eq!(explicit.base_url(), "https://zen-mirror.example/v1");
+
+        // Non-free OpenCode models still require a credential like every
+        // other remote provider.
+        let error =
+            match HubBotLlmClient::new("opencode", "glm-5.3", "", "", Duration::from_secs(5)) {
+                Ok(_) => panic!("non-free OpenCode model without a key must error"),
+                Err(error) => error,
+            };
+        assert!(matches!(error, LlmError::InvalidConfig(_)));
+    }
+
+    #[tokio::test]
+    async fn opencode_free_model_sends_bearer_only_when_keyed() {
+        let completion = json!({
+            "id":"chatcmpl-opencode",
+            "object":"chat.completion",
+            "created":0,
+            "model":"deepseek-v4.1-flash-free",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"무료 모델 응답"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}
+        });
+        let server = MockHttpServer::start(move |_| (200, completion.clone())).await;
+
+        // Keyless free-tier call: no Authorization header at all.
+        let keyless = HubBotLlmClient::new(
+            "opencode",
+            "deepseek-v4.1-flash-free",
+            server.url("/zen/v1"),
+            "",
+            Duration::from_secs(2),
+        )
+        .expect("keyless opencode client");
+        keyless
+            .complete(
+                &[LlmMessage::user("안녕")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("keyless opencode completion");
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].path, "/zen/v1/chat/completions");
+        assert!(
+            !recorded[0].headers.contains_key("authorization"),
+            "keyless free model must not send an Authorization header: {:?}",
+            recorded[0].headers
+        );
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(body["model"], "deepseek-v4.1-flash-free");
+
+        // Keyed call on the same server sends the Bearer header.
+        let keyed = HubBotLlmClient::new(
+            "opencode",
+            "deepseek-v4.1-flash-free",
+            server.url("/zen/v1"),
+            "sk-opencode",
+            Duration::from_secs(2),
+        )
+        .expect("keyed opencode client");
+        keyed
+            .complete(
+                &[LlmMessage::user("안녕")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("keyed opencode completion");
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[1].headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-opencode")
+        );
     }
 
     #[test]

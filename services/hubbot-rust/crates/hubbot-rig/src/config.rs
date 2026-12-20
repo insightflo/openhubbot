@@ -50,6 +50,33 @@ pub const MAX_SOFT_DETACH_MS: u64 = 60_000;
 /// snapshot.
 pub const DEFAULT_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.65;
 
+/// Canonical OpenCode Zen gateway base URL (OpenAI-compatible chat
+/// completions endpoint root).
+pub const OPENCODE_DEFAULT_BASE_URL: &str = "https://opencode.ai/zen/v1";
+
+/// Default free-tier chat model served by the OpenCode Zen gateway.
+pub const OPENCODE_DEFAULT_FREE_LLM_MODEL: &str = "deepseek-v4.1-flash-free";
+
+/// Default OpenCode free-tier decision classifier model used when the
+/// decision mode is enabled but no decision provider/model is configured.
+pub const OPENCODE_DEFAULT_DECISION_MODEL: &str = "jev-1.13-free";
+
+/// Whether `provider` is any accepted spelling of the OpenCode Zen gateway
+/// (`opencode`, `opencode-zen`, `opencode.ai`).
+pub fn is_opencode_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "opencode" | "opencode-zen" | "opencode.ai"
+    )
+}
+
+/// Whether an OpenCode Zen model id runs on the keyless free tier:
+/// `-free`-suffixed models and `big-pickle`.
+pub fn is_opencode_free_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model == "big-pickle" || model.ends_with("-free")
+}
+
 /// Default model context window used by token-budget compaction.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 /// Default response/workspace reserve subtracted from the context window.
@@ -602,28 +629,107 @@ impl HubBotConfig {
     }
 
     /// Whether the fail-open pre-turn decision classifier may run at all:
-    /// mode enabled, provider and model configured, and either an API key or
-    /// a local (loopback / ollama-style) decision endpoint. Remote providers
-    /// without a key stay off so the key is never required to be present in
-    /// redacted broker overlays.
+    /// mode enabled, provider and model configured (after the OpenCode
+    /// free-tier fallback for a blank decision section), and either an API
+    /// key, a keyless OpenCode free-tier model, or a local (loopback /
+    /// ollama-style) decision endpoint. Remote providers without a key stay
+    /// off so the key is never required to be present in redacted broker
+    /// overlays.
     pub fn decision_runtime_ready(&self) -> bool {
         if self.decision_mode_normalized() == "off" {
             return false;
         }
-        let provider = self.decision_provider.trim().to_ascii_lowercase();
+        let provider = self.effective_decision_provider();
         if provider.is_empty() || provider == "none" {
             return false;
         }
-        if self.decision_model.trim().is_empty() {
+        let model = self.effective_decision_model();
+        if model.is_empty() {
             return false;
         }
-        let base_url = self.decision_base_url.trim().to_ascii_lowercase();
+        let base_url = self.effective_decision_base_url().to_ascii_lowercase();
         let local_endpoint = provider.contains("ollama")
             || provider.starts_with("local")
             || base_url.contains("127.0.0.1")
             || base_url.contains("localhost")
             || base_url.contains("::1");
-        !self.decision_api_key.trim().is_empty() || local_endpoint
+        // OpenCode free-tier models (the default `jev-1.13-free` decision
+        // classifier) run keylessly, so they are runtime-ready without a key.
+        let opencode_keyless = is_opencode_provider(&provider) && is_opencode_free_model(&model);
+        !self.effective_decision_api_key().trim().is_empty() || opencode_keyless || local_endpoint
+    }
+
+    /// Whether the OpenCode free-tier decision fallback applies: the decision
+    /// mode is enabled (`on`/`shadow`, including the legacy
+    /// `decision_enabled = true` spelling) and the decision provider AND
+    /// model are both blank — a decision section that was never configured.
+    /// Explicit `decision_mode = "off"` and partially configured sections
+    /// never fall back.
+    fn decision_opencode_fallback_active(&self) -> bool {
+        self.decision_mode_normalized() != "off"
+            && self.decision_provider.trim().is_empty()
+            && self.decision_model.trim().is_empty()
+    }
+
+    /// Effective decision-model provider id after the OpenCode free-tier
+    /// fallback: an enabled mode with a fully blank decision section
+    /// resolves to `opencode`; an explicit provider (including the disabling
+    /// `"none"`) passes through trimmed and lowercased.
+    pub fn effective_decision_provider(&self) -> String {
+        let provider = self.decision_provider.trim().to_ascii_lowercase();
+        if provider.is_empty() && self.decision_opencode_fallback_active() {
+            return "opencode".to_owned();
+        }
+        provider
+    }
+
+    /// Effective decision model after the OpenCode free-tier default: an
+    /// OpenCode decision provider (explicit or resolved via fallback) with a
+    /// blank model and an enabled mode resolves to `jev-1.13-free`.
+    pub fn effective_decision_model(&self) -> String {
+        let model = self.decision_model.trim();
+        if model.is_empty()
+            && self.decision_mode_normalized() != "off"
+            && is_opencode_provider(&self.effective_decision_provider())
+        {
+            return OPENCODE_DEFAULT_DECISION_MODEL.to_owned();
+        }
+        model.to_owned()
+    }
+
+    /// Effective decision endpoint base URL after the OpenCode default: an
+    /// OpenCode decision provider with a blank base URL resolves to the
+    /// remote Zen gateway; a custom base URL is always preserved.
+    pub fn effective_decision_base_url(&self) -> String {
+        let base_url = self
+            .decision_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        if base_url.is_empty()
+            && self.decision_mode_normalized() != "off"
+            && is_opencode_provider(&self.effective_decision_provider())
+        {
+            return OPENCODE_DEFAULT_BASE_URL.to_owned();
+        }
+        base_url
+    }
+
+    /// Effective decision API key: `decision_api_key` when set; otherwise the
+    /// main `api_key` when it is an OpenCode key (both the decision provider
+    /// — explicit or fallback — and the main provider are OpenCode). The
+    /// OpenCode free tier runs without any key, so blank stays blank.
+    pub fn effective_decision_api_key(&self) -> String {
+        if !self.decision_api_key.trim().is_empty() {
+            return self.decision_api_key.clone();
+        }
+        if is_opencode_provider(&self.effective_decision_provider())
+            && self.canonical_provider() == "opencode"
+            && !self.api_key.trim().is_empty()
+        {
+            return self.api_key.clone();
+        }
+        String::new()
     }
 
     /// Copy non-empty decision-model fields from `source` onto blank fields
@@ -739,6 +845,7 @@ pub fn canonical_provider_id(id: &str) -> String {
         "kimi" => "kimi-coding",
         "qwen" | "dashscope" => "qwen-cloud",
         "ocx" | "opencodex" => "ocx-proxy",
+        "opencode" | "opencode-zen" | "opencode.ai" => "opencode",
         _ => lower.as_str(),
     };
     if aliased.is_empty() {
@@ -1101,6 +1208,166 @@ mod tests {
             serde_json::from_value(serde_json::json!({"decision_confidence_threshold": 0.5}))
                 .expect("parse");
         assert_eq!(config.decision_confidence_threshold_or_default(), 0.5);
+    }
+
+    #[test]
+    fn canonical_provider_id_maps_opencode_aliases() {
+        for alias in ["opencode", "opencode-zen", "opencode.ai", " OpenCode-Zen "] {
+            assert_eq!(canonical_provider_id(alias), "opencode", "alias={alias}");
+        }
+        // Unrelated aliases keep their existing mappings.
+        assert_eq!(canonical_provider_id("ocx"), "ocx-proxy");
+        assert_eq!(canonical_provider_id("z.ai"), "zai");
+        assert_eq!(canonical_provider_id("opencodex"), "ocx-proxy");
+    }
+
+    #[test]
+    fn opencode_free_model_detection_covers_free_suffix_and_big_pickle() {
+        for model in [
+            "jev-1.13-free",
+            "deepseek-v4.1-flash-free",
+            "big-pickle",
+            " Big-Pickle ",
+            "some-model-FREE",
+        ] {
+            assert!(is_opencode_free_model(model), "model={model}");
+        }
+        for model in ["", "free", "glm-5.3", "gpt-5", "freedom"] {
+            assert!(!is_opencode_free_model(model), "model={model}");
+        }
+    }
+
+    #[test]
+    fn blank_decision_section_falls_back_to_opencode_free_classifier() {
+        for mode in ["on", "shadow"] {
+            let config = HubBotConfig {
+                decision_mode: mode.to_owned(),
+                ..HubBotConfig::default()
+            };
+            assert_eq!(
+                config.effective_decision_provider(),
+                "opencode",
+                "mode={mode}"
+            );
+            assert_eq!(
+                config.effective_decision_model(),
+                "jev-1.13-free",
+                "mode={mode}"
+            );
+            assert_eq!(
+                config.effective_decision_base_url(),
+                "https://opencode.ai/zen/v1",
+                "mode={mode}"
+            );
+            assert!(
+                config.decision_runtime_ready(),
+                "mode={mode}: keyless OpenCode free model is runtime-ready"
+            );
+        }
+
+        // The legacy `decision_enabled = true` spelling with a blank mode
+        // resolves to "on" and fires the same fallback.
+        let legacy = HubBotConfig {
+            decision_enabled: Some(true),
+            ..HubBotConfig::default()
+        };
+        assert!(legacy.decision_runtime_ready());
+        assert_eq!(legacy.effective_decision_model(), "jev-1.13-free");
+
+        // A custom decision base URL is preserved; provider/model still fall
+        // back to the OpenCode defaults.
+        let custom = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_base_url: "https://zen-mirror.example/v1".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(custom.effective_decision_provider(), "opencode");
+        assert_eq!(custom.effective_decision_model(), "jev-1.13-free");
+        assert_eq!(
+            custom.effective_decision_base_url(),
+            "https://zen-mirror.example/v1"
+        );
+        assert!(custom.decision_runtime_ready());
+
+        // A configured decision key stays the effective key and ready.
+        let keyed = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_api_key: "opencode-decision-key".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(keyed.effective_decision_api_key(), "opencode-decision-key");
+        assert!(keyed.decision_runtime_ready());
+    }
+
+    #[test]
+    fn explicit_decision_off_and_partial_configs_never_fire_opencode_fallback() {
+        // An explicit `off` mode never fires, even alongside the legacy
+        // boolean (the explicit mode always wins).
+        let off = HubBotConfig {
+            decision_mode: "off".to_owned(),
+            decision_enabled: Some(true),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(off.decision_mode_normalized(), "off");
+        assert_eq!(off.effective_decision_provider(), "");
+        assert_eq!(off.effective_decision_model(), "");
+        assert_eq!(off.effective_decision_base_url(), "");
+        assert!(!off.decision_runtime_ready());
+
+        // A partially configured section (model set, provider blank) never
+        // falls back: the blank provider keeps the classifier off.
+        let partial = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_model: "tev1:0.8b".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(partial.effective_decision_provider(), "");
+        assert!(!partial.decision_runtime_ready());
+
+        // An explicit `none` provider stays a disable, not a fallback.
+        let none = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_provider: "none".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(none.effective_decision_provider(), "none");
+        assert!(!none.decision_runtime_ready());
+    }
+
+    #[test]
+    fn effective_decision_api_key_reuses_only_opencode_main_key() {
+        // Main OpenCode key is reused for the fallback decision classifier.
+        let opencode_main = HubBotConfig {
+            provider: "opencode".to_owned(),
+            api_key: "opencode-main-key".to_owned(),
+            decision_mode: "on".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(
+            opencode_main.effective_decision_api_key(),
+            "opencode-main-key"
+        );
+
+        // Main key of a different provider is never forwarded to OpenCode.
+        let zai_main = HubBotConfig {
+            provider: "zai".to_owned(),
+            api_key: "zai-main-key".to_owned(),
+            decision_mode: "on".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(zai_main.effective_decision_api_key(), "");
+        // The keyless free model is still runtime-ready without any key.
+        assert!(zai_main.decision_runtime_ready());
+
+        // An explicit decision key always wins over the main key.
+        let both = HubBotConfig {
+            provider: "opencode".to_owned(),
+            api_key: "opencode-main-key".to_owned(),
+            decision_mode: "on".to_owned(),
+            decision_api_key: "explicit-decision-key".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(both.effective_decision_api_key(), "explicit-decision-key");
     }
 
     #[test]
