@@ -5558,7 +5558,8 @@ class VoiceSttConfig {
     this.apiSecretSet = false,
     this.apiKeyHint = '',
     this.source = 'none',
-  });
+    bool? callEnabled,
+  }) : _callEnabled = callEnabled;
 
   final String
   provider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'livekit' | 'none'
@@ -5576,6 +5577,10 @@ class VoiceSttConfig {
   final String ttsModel;
   final String ttsVoice;
   final bool livekitEnabled;
+
+  /// Explicit `call_enabled` flag from the hub, or `null` when the hub did
+  /// not send it. Calling then simply follows LiveKit enablement.
+  final bool? _callEnabled;
   final bool workerOnline;
   final String url;
   final String model;
@@ -5587,6 +5592,11 @@ class VoiceSttConfig {
   final String source;
 
   bool get hasCloudStt => directSttEnabled || livekitEnabled;
+
+  /// Whether voice calling is enabled for this hub. Honors an explicit
+  /// `call_enabled` flag when the hub sends one and otherwise defaults to
+  /// [livekitEnabled], so unconfigured hubs report calling disabled.
+  bool get callEnabled => _callEnabled ?? livekitEnabled;
 
   String get shortLabel {
     final p = provider != 'none'
@@ -5632,6 +5642,7 @@ class VoiceSttConfig {
   factory VoiceSttConfig.fromJson(Map<String, dynamic> json) {
     final directEnabled = json['direct_stt_enabled'] == true;
     final lkEnabled = json['livekit_enabled'] == true;
+    final rawCallEnabled = json['call_enabled'];
     final directProv = _stringOrNull(json['direct_provider']) ?? 'deepgram';
     final rawProv = _stringOrNull(json['provider']);
     final resolvedProv =
@@ -5652,6 +5663,7 @@ class VoiceSttConfig {
       ttsModel: _stringOrNull(json['tts_model']) ?? '',
       ttsVoice: _stringOrNull(json['tts_voice']) ?? '',
       livekitEnabled: lkEnabled,
+      callEnabled: rawCallEnabled is bool ? rawCallEnabled : null,
       workerOnline: json['worker_online'] == true,
       url: _stringOrNull(json['url']) ?? '',
       model: _stringOrNull(json['model']) ?? 'deepgram/nova-3',

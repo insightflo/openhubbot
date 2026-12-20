@@ -2135,6 +2135,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     // (>= 600dp, incl. Flutter's default 800x600 test viewport) keep the full
     // AppBar with every action button untouched.
     final isNarrow = MediaQuery.sizeOf(context).width < 600;
+    // Voice-t2 LiveKit call gate: call actions stay disabled while the hub
+    // has no LiveKit call server configured (no silent turn fallback).
+    final voiceCallEnabled = widget.controller.isVoiceCallEnabled;
     final mutedTextAlpha = isDark ? 0.78 : 0.74;
     final rawMessages = widget.controller.messagesForRoom(widget.roomId);
     final fullTimeline = widget.controller.timelineForRoom(widget.roomId);
@@ -2639,6 +2642,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             s: s,
                             color: subtitleColor,
                             hubbot: hubbot!,
+                            enabled: voiceCallEnabled,
                           ),
                       ],
                     )
@@ -2668,6 +2672,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             s: s,
                             color: subtitleColor,
                             hubbot: hubbot!,
+                            enabled: voiceCallEnabled,
                           ),
                       ],
                     )
@@ -2943,20 +2948,33 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               visualDensity: isNarrow ? VisualDensity.compact : null,
               constraints: compactActionConstraints,
               padding: isNarrow ? const EdgeInsets.all(6) : null,
-              tooltip: s.t('음성 통화', 'Voice Call'),
-              icon: const KubaiDuoIcon(KubaiIconName.phone, size: 20),
-              onPressed: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => VoiceCallScreen(
-                      controller: widget.controller,
-                      peer: directPeer,
-                      roomId: widget.roomId,
-                      voiceService: widget.voiceService,
+              tooltip: voiceCallEnabled
+                  ? s.t('음성 통화', 'Voice Call')
+                  : s.t(
+                      'LiveKit 설정 필요 (통화 비활성화)',
+                      'LiveKit setup required (calls disabled)',
                     ),
-                  ),
-                );
-              },
+              icon: KubaiDuoIcon(
+                KubaiIconName.phone,
+                size: 20,
+                color: voiceCallEnabled
+                    ? null
+                    : cs.onSurface.withValues(alpha: 0.38),
+              ),
+              onPressed: voiceCallEnabled
+                  ? () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => VoiceCallScreen(
+                            controller: widget.controller,
+                            peer: directPeer,
+                            roomId: widget.roomId,
+                            voiceService: widget.voiceService,
+                          ),
+                        ),
+                      );
+                    }
+                  : null,
             ),
           if (!isHubBot && !isNarrow && !isHistory)
             IconButton(
@@ -3064,6 +3082,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                   case 'hubbot_ops':
                     unawaited(showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps));
                   case 'voice_call':
+                    if (!voiceCallEnabled) return;
                     final peer = hubbot?.toVirtualPeerInfo();
                     if (peer != null) {
                       unawaited(
@@ -3172,9 +3191,14 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       PopupMenuItem(
                         key: const ValueKey('chat-voice-call-btn'),
                         value: 'voice_call',
+                        enabled: voiceCallEnabled,
                         child: KubaiPopupMenuRow(
                           icon: KubaiIconName.phone,
-                          color: accentColor,
+                          color: voiceCallEnabled
+                              ? accentColor
+                              : (isDark
+                                    ? AppColors.darkMuted
+                                    : AppColors.slateLightText),
                           label: s.t(
                             '음성 통화 (AI 자율)',
                             'Voice call (AI autonomous)',
