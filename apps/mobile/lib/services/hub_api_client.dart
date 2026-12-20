@@ -2759,6 +2759,57 @@ class HubApiClient {
     return controller.stream;
   }
 
+  /// Lists HubBot report documents (`GET /api/hubbot/reports`).
+  ///
+  /// Mirrors the broker query contract: `q` (substring match), `category`,
+  /// `room_id`, `status` (default `published`, `all` returns both) and `limit`
+  /// (server clamps 1..100). Compact rows omit `body_md`.
+  Future<List<HubBotReport>> fetchHubBotReports({
+    String? query,
+    String? category,
+    String? roomId,
+    String status = 'published',
+    int limit = 30,
+  }) async {
+    final cleanQuery = query?.trim() ?? '';
+    final cleanCategory = category?.trim().toLowerCase() ?? '';
+    final cleanRoom = roomId?.trim() ?? '';
+    final cleanStatus = status.trim().toLowerCase();
+    final qs = <String, String>{
+      'limit': '${limit.clamp(1, 100)}',
+      if (cleanStatus.isNotEmpty) 'status': cleanStatus,
+      if (cleanQuery.isNotEmpty) 'q': cleanQuery,
+      if (cleanCategory.isNotEmpty) 'category': cleanCategory,
+      if (cleanRoom.isNotEmpty) 'room_id': cleanRoom,
+    };
+    final data = await _requestHubBot('GET', '/hubbot/reports', query: qs);
+    return HubBotReport.parseAll(data['reports']);
+  }
+
+  /// Fetches one full report document (`GET /api/hubbot/reports/:id`).
+  Future<HubBotReport> fetchHubBotReport(int id) async {
+    final data = await _requestHubBot('GET', '/hubbot/reports/$id');
+    return HubBotReport.fromJson(
+      _firstMapPayload(data, const ['report', 'item']),
+    );
+  }
+
+  /// Publishes / archives a report (`PATCH /api/hubbot/reports/:id`).
+  ///
+  /// Always sends a JSON object body so hubs behind `cloudflared` never
+  /// receive a bodyless/chunked PATCH that crashes `req.json()`.
+  Future<HubBotReport> updateHubBotReportStatus(int id, String status) async {
+    final clean = status.trim().toLowerCase();
+    final data = await _requestHubBot(
+      'PATCH',
+      '/hubbot/reports/$id',
+      body: <String, dynamic>{'status': clean},
+    );
+    return HubBotReport.fromJson(
+      _firstMapPayload(data, const ['report', 'item']),
+    );
+  }
+
   void close() {
     _client.close();
   }

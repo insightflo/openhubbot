@@ -33,6 +33,7 @@ import '../widgets/typing_dots.dart';
 import '../widgets/voice_settings_sheet.dart';
 import 'board_tab.dart';
 import 'hubbot_ops_sheet.dart';
+import 'hubbot_report_viewer_screen.dart';
 import 'hubbot_settings_sheet.dart';
 import 'voice_call_screen.dart';
 part 'chat_room/chat_room_helpers.dart';
@@ -2842,6 +2843,27 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                   ],
                 ),
                 onPressed: _toggleQuickTools,
+              ),
+            ),
+          // Dedicated HubBot reports browser (briefing / analysis / incident
+          // documents). Subtle icon-only action; matches the 🔍 / 🔔 tray
+          // density so the 360dp AppBar never overflows.
+          if (isHubBot)
+            Semantics(
+              button: true,
+              label: s.t('보고서', 'Reports'),
+              child: IconButton(
+                key: const Key('chat-hubbot-reports-btn'),
+                visualDensity: VisualDensity.compact,
+                constraints: compactActionConstraints,
+                padding: isNarrow ? const EdgeInsets.all(6) : null,
+                tooltip: s.t('보고서', 'Reports'),
+                icon: const Icon(Icons.article_outlined, size: 20),
+                onPressed: () {
+                  unawaited(
+                    showHubBotReportsListSheet(context, widget.controller),
+                  );
+                },
               ),
             ),
           // H2: phones (<600dp) hide the standalone Zen button from the AppBar

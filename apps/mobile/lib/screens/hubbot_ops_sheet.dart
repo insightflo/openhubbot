@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../l10n/app_strings.dart';
@@ -5,6 +7,7 @@ import '../models/hub_models.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
+import 'hubbot_report_viewer_screen.dart';
 
 /// Opens a HubBot-managed room (or pseudo-room) from an ops-sheet row.
 typedef HubBotOpenRoomCallback = void Function(String roomId, {int? approvalId});
@@ -504,6 +507,44 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                 ),
               ),
             ],
+          ),
+        ),
+        // Quick reports entry: opens the HubBot reports browser sheet on top
+        // of this one. Kept as a header button so the five existing pill tabs
+        // (needs-you / rules / routines / missions / jobs) stay untouched.
+        Padding(
+          padding: const EdgeInsets.only(right: 2),
+          child: Semantics(
+            button: true,
+            label: s.t('보고서', 'Reports'),
+            child: Tooltip(
+              message: s.t('허브봇 보고서', 'HubBot reports'),
+              child: TextButton.icon(
+                key: const ValueKey('hubbot-ops-reports-btn'),
+                onPressed: () {
+                  unawaited(
+                    showHubBotReportsListSheet(context, _controller),
+                  );
+                },
+                icon: const Icon(Icons.article_outlined, size: 16),
+                label: Text(
+                  s.t('보고서', 'Reports'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  foregroundColor: cs.primary,
+                ),
+              ),
+            ),
           ),
         ),
         IconButton(
