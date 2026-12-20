@@ -226,6 +226,21 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   late final TextEditingController _decisionModelCtrl;
   late final TextEditingController _decisionBaseUrlCtrl;
   late final TextEditingController _decisionApiKeyCtrl;
+  late final TextEditingController _telegramTokenCtrl;
+  late final TextEditingController _telegramChatIdsCtrl;
+
+  /// Telegram integration card state. `_telegramSupported` is false until
+  /// `GET /hubbot/telegram/config` answers (null on older hubs keeps the
+  /// options tab unchanged, matching the guidelines-card contract).
+  bool _telegramSupported = false;
+  bool _telegramEnabled = false;
+  bool _telegramSaving = false;
+  bool _telegramTesting = false;
+  String _telegramTokenHint = '';
+  String _telegramLastSeenChatId = '';
+  String _telegramBotUsername = '';
+  String? _telegramFeedback;
+  bool _telegramFeedbackIsError = false;
 
   String _apiProvider = 'openai';
   bool _confirmBeforeAction = true;
@@ -313,9 +328,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionModelCtrl = TextEditingController();
     _decisionBaseUrlCtrl = TextEditingController();
     _decisionApiKeyCtrl = TextEditingController();
+    _telegramTokenCtrl = TextEditingController();
+    _telegramChatIdsCtrl = TextEditingController();
     _applyConfig(_controller.hubBotConfig);
     _flow = _controller.hubBotAuthFlow;
     unawaited(_refreshConfig());
+    unawaited(_loadTelegramConfig());
     unawaited(_loadSkills());
     _scheduleLocalStatusLoad(_decisionProvider);
   }
@@ -337,6 +355,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionModelCtrl.dispose();
     _decisionBaseUrlCtrl.dispose();
     _decisionApiKeyCtrl.dispose();
+    _telegramTokenCtrl.dispose();
+    _telegramChatIdsCtrl.dispose();
     super.dispose();
   }
 
@@ -793,6 +813,138 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     } catch (_) {}
     if (!mounted) return;
     setState(() {});
+  }
+
+  /// Loads the Telegram bot connection config; hubs without the route keep
+  /// the options tab unchanged by leaving `_telegramSupported` false.
+  Future<void> _loadTelegramConfig() async {
+    final client = _controller.client;
+    if (client == null) return;
+    Map<String, dynamic>? data;
+    try {
+      data = await client.fetchHubBotTelegramConfig();
+    } catch (_) {
+      data = null;
+    }
+    if (!mounted) return;
+    setState(() {
+      _telegramSupported = data != null;
+      if (data != null) _applyTelegramConfig(data);
+    });
+  }
+
+  /// Mirrors a Telegram config response into the card fields. The raw token
+  /// is never echoed: only the masked `token_hint` placeholder survives.
+  void _applyTelegramConfig(Map<String, dynamic> data) {
+    _telegramEnabled = data['enabled'] == true;
+    _telegramTokenHint = '${data['token_hint'] ?? ''}'.trim();
+    _telegramBotUsername = '${data['bot_username'] ?? ''}'.trim();
+    _telegramLastSeenChatId = '${data['last_seen_chat_id'] ?? ''}'.trim();
+    final rawIds = data['allowed_chat_ids'];
+    _telegramChatIdsCtrl.text = rawIds is List
+        ? rawIds.map((item) => '$item'.trim()).where((item) => item.isNotEmpty).join(', ')
+        : '$rawIds'.trim();
+    _telegramTokenCtrl.clear();
+  }
+
+  /// Probes the (possibly unsaved) bot token and surfaces `@bot_username`.
+  Future<void> _testTelegram() async {
+    final client = _controller.client;
+    if (client == null || _telegramTesting) return;
+    final s = AppStrings.of(context, _controller);
+    setState(() {
+      _telegramTesting = true;
+      _telegramFeedback = null;
+    });
+    try {
+      final res = await client.testHubBotTelegramConnection(
+        botToken: _telegramTokenCtrl.text,
+      );
+      if (!mounted) return;
+      final username = '${res['bot_username'] ?? ''}'.trim();
+      final ok = res['ok'] == true || username.isNotEmpty;
+      setState(() {
+        if (ok && username.isNotEmpty) {
+          _telegramBotUsername =
+              username.startsWith('@') ? username : '@$username';
+          _telegramFeedback = s.t(
+            '연결 성공: $_telegramBotUsername',
+            'Connection OK: $_telegramBotUsername',
+          );
+          _telegramFeedbackIsError = false;
+        } else {
+          final message = '${res['message'] ?? ''}'.trim();
+          _telegramFeedback = message.isNotEmpty
+              ? message
+              : s.t('연결 테스트에 실패했습니다.', 'Connection test failed.');
+          _telegramFeedbackIsError = true;
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _telegramFeedback = e.toString();
+        _telegramFeedbackIsError = true;
+      });
+    } finally {
+      if (mounted) setState(() => _telegramTesting = false);
+    }
+  }
+
+  /// Saves `bot_token` (only when typed), `allowed_chat_ids` and `enabled`.
+  Future<void> _saveTelegram() async {
+    final client = _controller.client;
+    if (client == null || _telegramSaving) return;
+    final s = AppStrings.of(context, _controller);
+    setState(() {
+      _telegramSaving = true;
+      _telegramFeedback = null;
+    });
+    try {
+      final body = <String, dynamic>{
+        'enabled': _telegramEnabled,
+        'allowed_chat_ids': _telegramChatIdsCtrl.text.trim(),
+      };
+      final token = _telegramTokenCtrl.text.trim();
+      if (token.isNotEmpty) body['bot_token'] = token;
+      final res = await client.saveHubBotTelegramConfig(body);
+      if (!mounted) return;
+      if (res.isNotEmpty) {
+        _applyTelegramConfig(res);
+      } else {
+        await _loadTelegramConfig();
+        if (!mounted) return;
+      }
+      setState(() {
+        _telegramFeedback = s.t(
+          '텔레그램 설정을 저장했습니다.',
+          'Telegram settings saved.',
+        );
+        _telegramFeedbackIsError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _telegramFeedback = e.toString();
+        _telegramFeedbackIsError = true;
+      });
+    } finally {
+      if (mounted) setState(() => _telegramSaving = false);
+    }
+  }
+
+  /// Quick-add chip: appends the hub-reported `last_seen_chat_id` to the
+  /// allow list without duplicating an entry that is already present.
+  void _allowLastSeenTelegramChat() {
+    final lastSeen = _telegramLastSeenChatId;
+    if (lastSeen.isEmpty) return;
+    final parts = _telegramChatIdsCtrl.text
+        .split(',')
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .toList();
+    if (parts.contains(lastSeen)) return;
+    setState(() => _telegramChatIdsCtrl.text = '${parts.join(', ')}, $lastSeen');
   }
 
   Future<void> _toggleSkill(HubBotSkill skill, bool enabled) async {
@@ -2238,6 +2390,10 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           const Divider(height: 18),
         ],
         _buildDecisionCard(s, cs, context),
+        if (_telegramSupported) ...[
+          const SizedBox(height: 12),
+          _buildTelegramCard(s, cs, Theme.of(context).brightness == Brightness.dark),
+        ],
         const SizedBox(height: 12),
         SwitchListTile(
           key: const ValueKey('hubbot-confirm-before-action-switch'),
@@ -2394,6 +2550,231 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           ),
         ),
       ],
+    );
+  }
+
+  /// Compact "Telegram 봇 연동" card inside the 운영 옵션 pane.
+  ///
+  /// Status badge (연결됨 (@username) / 미설정), enable switch, a 3-step
+  /// @BotFather hint, password-obscured token field, allowed chat IDs field
+  /// with a quick-add chip when the hub reports `last_seen_chat_id`, plus
+  /// 연결 테스트 and 저장 buttons. Hidden on hubs without the
+  /// `/hubbot/telegram/*` routes so older hubs keep the tab unchanged.
+  /// Everything wraps or ellipsizes so the card never overflows at
+  /// 360x640 with 1.3x text scaling in both themes.
+  Widget _buildTelegramCard(AppStrings s, ColorScheme cs, bool isDark) {
+    final connected = _telegramEnabled &&
+        (_telegramTokenHint.isNotEmpty || _telegramBotUsername.isNotEmpty);
+    final badgeLabel = connected
+        ? (_telegramBotUsername.isNotEmpty
+              ? s.t('연결됨 ($_telegramBotUsername)', 'Connected ($_telegramBotUsername)')
+              : s.t('연결됨', 'Connected'))
+        : s.t('미설정', 'Not set');
+    final badgeColor = connected
+        ? (isDark ? AppColors.emerald : AppColors.emeraldLightText)
+        : AppColors.amberTextFor(isDark ? Brightness.dark : Brightness.light);
+    final busy = _telegramSaving || _telegramTesting;
+    return Container(
+      key: const ValueKey('hubbot-telegram-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.md, padding: 12),
+        ),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.10),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.t('Telegram 봇 연동', 'Telegram bot integration'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _statusChip(badgeLabel, badgeColor),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            s.t(
+              '허브봇 브리핑과 주의 알림을 텔레그램으로도 받습니다.',
+              'Receive HubBot briefings and alerts on Telegram too.',
+            ),
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.35,
+              color: cs.onSurface.withValues(alpha: 0.66),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            s.t(
+              '@BotFather 3단계: 1) /newbot 으로 봇 생성 후 토큰 복사 '
+              '2) 토큰 붙여넣고 저장 '
+              '3) 봇에게 메시지를 보낸 뒤 감지된 채팅 ID 허용',
+              '@BotFather 3 steps: 1) create a bot with /newbot and copy the '
+              'token 2) paste and save it 3) message the bot, then allow the '
+              'detected chat ID',
+            ),
+            key: const ValueKey('hubbot-telegram-guide'),
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.4,
+              color: cs.onSurface.withValues(alpha: 0.60),
+            ),
+          ),
+          SwitchListTile(
+            key: const ValueKey('hubbot-telegram-enable-switch'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            visualDensity: VisualDensity.compact,
+            title: Text(
+              s.t('텔레그램 알림 사용', 'Enable Telegram alerts'),
+              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              s.t(
+                '끄면 연결은 유지하고 알림 전송만 멈춥니다.',
+                'Keeps the connection but stops notifications.',
+              ),
+              style: const TextStyle(fontSize: 11.5),
+            ),
+            value: _telegramEnabled,
+            onChanged: busy
+                ? null
+                : (value) => setState(() => _telegramEnabled = value),
+          ),
+          TextField(
+            key: const ValueKey('hubbot-telegram-token-field'),
+            controller: _telegramTokenCtrl,
+            enabled: !busy,
+            obscureText: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            scrollPadding: const EdgeInsets.only(bottom: 72),
+            decoration: InputDecoration(
+              labelText: s.t('봇 토큰 (Bot Token)', 'Bot token'),
+              hintText: _telegramTokenHint.isNotEmpty
+                  ? s.t(
+                      '저장됨 ($_telegramTokenHint) · 새 토큰 입력 시 교체',
+                      'Saved ($_telegramTokenHint) · enter a new token to replace',
+                    )
+                  : '123456:ABC-DEF',
+              helperText: s.t(
+                '저장된 토큰은 다시 표시되지 않습니다.',
+                'The saved token is never shown again.',
+              ),
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('hubbot-telegram-chat-ids-field'),
+            controller: _telegramChatIdsCtrl,
+            enabled: !busy,
+            autocorrect: false,
+            enableSuggestions: false,
+            scrollPadding: const EdgeInsets.only(bottom: 72),
+            decoration: InputDecoration(
+              labelText: s.t('허용 채팅 ID', 'Allowed chat IDs'),
+              hintText: s.t('예: 123456789, 987654321', 'e.g. 123456789, 987654321'),
+              helperText: s.t(
+                '쉼표로 여러 채팅 ID를 구분합니다.',
+                'Separate multiple chat IDs with commas.',
+              ),
+              isDense: true,
+            ),
+          ),
+          if (_telegramLastSeenChatId.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                ActionChip(
+                  key: const ValueKey('hubbot-telegram-allow-last-chip'),
+                  label: Text(
+                    s.t(
+                      '최근 감지된 채팅 허용 ($_telegramLastSeenChatId)',
+                      'Allow last detected chat ($_telegramLastSeenChatId)',
+                    ),
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  onPressed: busy ? null : _allowLastSeenTelegramChat,
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('hubbot-telegram-test-btn'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: busy ? null : _testTelegram,
+                icon: _telegramTesting
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.send_rounded, size: 17),
+                label: Text(s.t('연결 테스트', 'Test connection')),
+              ),
+              FilledButton.icon(
+                key: const ValueKey('hubbot-telegram-save-btn'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: busy ? null : _saveTelegram,
+                icon: const Icon(Icons.save_rounded, size: 17),
+                label: Text(s.t('저장', 'Save')),
+              ),
+            ],
+          ),
+          if (_telegramFeedback != null &&
+              _telegramFeedback!.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              _telegramFeedback!,
+              key: const ValueKey('hubbot-telegram-feedback'),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: _telegramFeedbackIsError
+                    ? (isDark ? AppColors.rose : AppColors.roseLightText)
+                    : (isDark
+                          ? AppColors.primaryText
+                          : AppColors.emeraldLightText),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
