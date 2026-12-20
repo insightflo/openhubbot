@@ -16,6 +16,8 @@ import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 import 'package:peers_bridge_mobile/widgets/voice_settings_sheet.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 const _hubUpdateCmd = 'cd /opt/peers-bridge && git pull && ./restart.sh';
 
 class _UxFakeHub {
@@ -316,6 +318,10 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+
+      // Version sync card lives inside the collapsed 1-depth advanced
+      // section; expand it before scrolling to the manual toggle.
+      await expandHubsAdvancedSettings(tester);
 
       final scrollable = find
           .descendant(
