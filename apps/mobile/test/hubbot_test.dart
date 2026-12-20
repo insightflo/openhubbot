@@ -687,9 +687,9 @@ void main() {
       expect(cfg.decisionConfidenceThreshold, 0.70);
       expect(cfg.decisionStats.totalCalls, 0);
       expect(cfg.decisionStats.isEmpty, isTrue);
-      // Built-in 11-provider catalog keeps the dropdown complete and matches
-      // the backend verbatim (including both local System-1 runtimes).
-      expect(cfg.decisionProviders, hasLength(11));
+      // Built-in 12-provider catalog keeps the dropdown complete and matches
+      // the backend verbatim (cead383 added the opencode provider).
+      expect(cfg.decisionProviders, hasLength(12));
       expect(cfg.decisionProviders.map((p) => p.id), [
         'jev-typesafe',
         'jev-openrouter',
@@ -699,6 +699,7 @@ void main() {
         'openai-nano',
         'anthropic-haiku',
         'zai-flash',
+        'opencode',
         'ocx-proxy',
         'local-ollama',
         'custom-openai',
