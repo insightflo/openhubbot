@@ -6682,14 +6682,16 @@ fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
     );
     assert_eq!(request.reply_room_id(), "grp:topic-1");
 
-    // History filtering: only grp:topic-1 rows survive for the scoped turn;
-    // operations-room and blank-room rows are never inherited.
+    // History filtering: explicit grp:topic-1 rows survive for the scoped
+    // turn while operations-room and other-task rows are never inherited.
+    // Broker-format rows without a room_id are pre-scoped by
+    // recentHubBotHistory and ARE kept for the active scope room.
     let rows = vec![
         json!({"id": 1, "room_id": "grp:topic-1", "text": "토픽 질문", "from_id": "human"}),
         json!({"id": 2, "room_id": "grp:topic-1", "text": "토픽 답변", "from_id": crate::tools::HUBBOT_ID}),
         json!({"id": 3, "room_id": HUBBOT_ROOM_ID, "text": "운영방 누수", "from_id": "human"}),
         json!({"id": 4, "room_id": "task:9", "text": "다른 업무방 누수", "from_id": "human"}),
-        json!({"id": 5, "room_id": "", "text": "방 정보 없는 누수", "from_id": "human"}),
+        json!({"id": 5, "room_id": "", "text": "브로커 사전 필터 발언", "from_id": "human"}),
     ];
     let checkpoint = ScopeContextCheckpoint::new(
         request.turn_scope(),
@@ -6699,15 +6701,16 @@ fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
         vec![],
         String::new(),
     );
-    assert_eq!(checkpoint.history.len(), 2);
+    assert_eq!(checkpoint.history.len(), 3);
     assert_eq!(checkpoint.history[0].content, "토픽 질문");
     assert_eq!(checkpoint.history[1].content, "토픽 답변");
+    assert_eq!(checkpoint.history[2].content, "브로커 사전 필터 발언");
     assert!(
         checkpoint
             .history
             .iter()
             .all(|message| !message.content.contains("누수")),
-        "scoped history must never inherit other-room or blank-room rows"
+        "scoped history must never inherit explicitly other-room rows"
     );
 
     // 2. A missing scope keeps 100% of the legacy direct:hubbot behavior.
@@ -6727,7 +6730,7 @@ fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
     assert_eq!(blank_request.reply_room_id(), HUBBOT_ROOM_ID);
 
     // Legacy default-room history: rows without a room_id are accepted for
-    // the operations-room scope only.
+    // the operations-room scope too.
     let legacy_rows = vec![
         json!({"id": 1, "room_id": HUBBOT_ROOM_ID, "text": "운영방 발언", "from_id": "human"}),
         json!({"id": 2, "room_id": "", "text": "방 정보 없는 발언", "from_id": "human"}),
@@ -6741,6 +6744,64 @@ fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
         String::new(),
     );
     assert_eq!(legacy_checkpoint.history.len(), 2);
+}
+
+#[test]
+fn history_row_in_scope_keeps_broker_prescoped_rows_for_task_and_grp_scopes() {
+    // Broker recentHubBotHistory maps rows to {id, role, content, sent_at}
+    // without room_id. Those pre-scoped rows must be kept for any active
+    // scope room, including task:* and grp:* rooms.
+    let broker_rows = [
+        json!({"id": 1, "role": "user", "content": "업무방 질문"}),
+        json!({"id": 2, "role": "assistant", "content": "업무방 답변", "sent_at": 1700000000}),
+    ];
+    assert!(
+        broker_rows
+            .iter()
+            .all(|row| history_row_in_scope(row, "task:166")),
+        "broker-format room_id: None rows must be kept for task:166"
+    );
+    let grp_broker_rows = [
+        json!({"id": 3, "role": "user", "content": "그룹방 질문"}),
+        json!({"id": 4, "role": "assistant", "content": "그룹방 답변"}),
+    ];
+    assert!(
+        grp_broker_rows
+            .iter()
+            .all(|row| history_row_in_scope(row, "grp:ops")),
+        "broker-format room_id: None rows must be kept for grp:ops"
+    );
+}
+
+#[test]
+fn history_row_in_scope_rejects_explicit_cross_room_rows_for_task_scope() {
+    // Strict isolation: an explicit room_id that differs from the scope
+    // room, including direct:hubbot, must never leak into a task room.
+    let cross_room_rows = [
+        json!({"id": 1, "room_id": "direct:hubbot", "text": "운영방 발언"}),
+        json!({"id": 2, "room_id": "grp:ops", "text": "그룹방 발언"}),
+        json!({"id": 3, "room_id": "task:42", "text": "다른 업무방 발언"}),
+    ];
+    assert!(
+        cross_room_rows
+            .iter()
+            .all(|row| !history_row_in_scope(row, "task:166")),
+        "explicit non-matching room_id rows must be rejected for task:166"
+    );
+}
+
+#[test]
+fn history_row_in_scope_keeps_explicit_matching_room_rows_for_task_scope() {
+    let matching_rows = [
+        json!({"id": 1, "room_id": "task:166", "text": "업무방 발언"}),
+        json!({"id": 2, "room_id": "  task:166  ", "text": "공백 감싼 매칭 발언"}),
+    ];
+    assert!(
+        matching_rows
+            .iter()
+            .all(|row| history_row_in_scope(row, "task:166")),
+        "explicit matching room_id rows must be kept for task:166"
+    );
 }
 
 #[tokio::test]
@@ -8942,8 +9003,8 @@ fn scope_checkpoint_foreground_history_room_isolation() {
         "explicit room scope keeps exact room rows: {scoped_rendered}"
     );
     assert!(
-        !scoped_rendered.contains("blank-room-row"),
-        "non-default scope must reject blank-room rows: {scoped_rendered}"
+        scoped_rendered.contains("blank-room-row"),
+        "broker pre-scoped blank-room rows are kept for the active scope: {scoped_rendered}"
     );
     assert!(
         !scoped_rendered.contains("hubbot-room-row"),

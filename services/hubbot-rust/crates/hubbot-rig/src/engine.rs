@@ -11528,10 +11528,13 @@ fn offload_title(text: &str) -> String {
 
 fn history_row_in_scope(row: &Value, scope_room_id: &str) -> bool {
     match row.get("room_id").and_then(Value::as_str).map(str::trim) {
-        // Legacy broker rows often omit room_id. They are accepted only for
-        // the default HubBot room; an explicit non-default foreground scope
-        // must never inherit blank or mixed-room history.
-        None | Some("") => scope_room_id == HUBBOT_ROOM_ID,
+        // Broker recentHubBotHistory pre-filters rows for the request's scope
+        // room (task:*, grp:*, direct:hubbot) and maps them to
+        // {id, role, content, sent_at} without a room_id field. Those rows
+        // are already scoped, so they are accepted for the active scope.
+        None | Some("") => true,
+        // Explicit room_id rows keep strict cross-room isolation: only the
+        // matching scope room may inherit them.
         Some(room_id) => room_id == scope_room_id,
     }
 }

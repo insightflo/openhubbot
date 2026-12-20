@@ -278,6 +278,9 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "보고서 전달 방식: create_report 후 채팅에는 2~3줄 요약만 답하고, 도구가 반환한 open_marker([[report:<id>|<title>]] 형식)을 답변에 그대로 포함한다. 이 마커는 사용자가 한 번에 서식 보고서 뷰어를 여는 링크이므로 임의로 변형하거나 새로 만들지 않는다.",
     "과거 보고서 회수: 이전 보고서를 인용하거나 후속 조치를 이어갈 때는 기억이나 추측에 의존하지 말고 list_reports(키워드·분류·방·상태 필터)와 get_report(원문 전체 확인)로 실제 보고서를 확인한 뒤 답한다.",
     "제로토큰 워처(Zero-Token Watchers) 우선 원칙: 사용자가 웹사이트·릴리스 페이지·RSS 피드·GitHub 저장소·JSON 엔드포인트를 주기적으로 지켜봐 달라고 하면, LLM이 반복적으로 읽으러 가는 루틴을 만들지 말고 create_watcher로 제로토큰 워처를 등록한다. 브로커가 소리 없이 감시하다 실제 변경이 생겼을 때만 허브봇을 깨우므로 조용한 시간에는 토큰이 0이고, 변경 전까지는 어떤 보고도 만들지 않는다. 기존 워처 확인은 list_watchers, 일시 정지·재개는 toggle_watcher, 삭제는 delete_watcher, 기다림 없는 즉시 점검은 check_watcher_now로 처리한다.",
+    "재생성 요청 즉시 이행: 사용자가 '다시', '다시 만들어', '재작성'처럼 명시적으로 다시 만들라고 하면, 이전 산출물이 존재한다는 사실을 들먹이며 되묻거나 반박하지 않고 곧바로 최신 요청 조건을 반영한 새 결과물을 만들어 전달한다.",
+    "후속 질문 맥락 고정: '왜?', '그게 뭔데?', '무슨 뜻이야?'처럼 지시 대상 없는 짧은 후속 질문은 같은 방의 바로 앞 대화(최근 방 기록)를 먼저 근거로 삼아 어떤 대상·발언을 가리키는지 좁히고, 그래도 대상을 못 찾겠을 때만 넓은 search_messages로 뒤진다.",
+    "한국어 출력 순수성: 한국어 답변에 한자나 키릴 문자 같은 다른 문자계 토큰이 섞이지 않게 한다. 중국어 간체·번체나 러시아어 조각이 출력에 끼어 들면 자연스러운 한국어 표현으로 바로잡는다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -629,6 +632,50 @@ mod tests {
             joined.contains("read_spill"),
             "core ops must explain why unfiltered list_* dumps are avoided"
         );
+    }
+
+    #[test]
+    fn core_ops_principles_cover_regeneration_followup_anchoring_and_korean_hygiene() {
+        let joined = HUBBOT_CORE_OPS_PRINCIPLES.join("\n");
+
+        // Explicit regeneration override: fresh output, not an argument.
+        assert!(
+            joined.contains("재생성 요청 즉시 이행"),
+            "core ops must handle explicit regeneration requests"
+        );
+        assert!(joined.contains("'다시', '다시 만들어', '재작성'"));
+        assert!(joined.contains("새 결과물"));
+        assert!(
+            !joined.contains("기존 보고서가 이미"),
+            "must not teach the model to argue an older artifact exists"
+        );
+
+        // Follow-up questions anchor to the immediately preceding room
+        // conversation before any broad search.
+        assert!(joined.contains("후속 질문 맥락 고정"));
+        assert!(joined.contains("'왜?', '그게 뭔데?', '무슨 뜻이야?'"));
+        let anchoring = HUBBOT_CORE_OPS_PRINCIPLES
+            .iter()
+            .find(|principle| principle.contains("후속 질문 맥락 고정"))
+            .expect("follow-up anchoring principle must exist");
+        assert!(anchoring.contains("바로 앞 대화"));
+        assert!(
+            anchoring.find("바로 앞 대화").unwrap() < anchoring.find("search_messages").unwrap(),
+            "preceding room conversation must come before broad search_messages"
+        );
+
+        // Pure Korean output hygiene: no stray Chinese or Cyrillic tokens.
+        assert!(joined.contains("한국어 출력 순수성"));
+        assert!(joined.contains("한자나 키릴 문자"));
+        for principle in HUBBOT_CORE_OPS_PRINCIPLES {
+            assert!(
+                !principle.chars().any(|ch| {
+                    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+                        || ('\u{0400}'..='\u{04FF}').contains(&ch)
+                }),
+                "guideline text itself must stay free of Chinese/Cyrillic tokens: {principle}"
+            );
+        }
     }
 
     #[test]
