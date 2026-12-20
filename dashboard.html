@@ -4962,6 +4962,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   <div class="svc-box-title" style="margin-top:2px"><span id="voiceSttSectionTitle"><span class="kub-ico-slot" data-kub-ico="mic" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">1. 내 목소리 받아쓰기 (음성 입력)</span></span></div>
   <label><span id="voiceProviderLabel">음성 인식 서비스</span>
    <select id="voiceProviderSelect">
+    <option value="device">디바이스 내장 (기본 · 키 불필요)</option>
     <option value="deepgram">Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)</option>
     <option value="elevenlabs">ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)</option>
     <option value="groq">Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)</option>
@@ -4981,7 +4982,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   <div class="svc-box-title"><span id="voiceTtsSectionTitle"><span class="kub-ico-slot" data-kub-ico="speaker" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">2. 봇 목소리 (음성 읽기)</span></span></div>
   <label><span id="voiceTtsProviderLabel"><span class="kub-ico-slot" data-kub-ico="speaker" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">음성 읽기 (TTS) 방식</span></span>
    <select id="voiceTtsProviderSelect">
-    <option value="device">디바이스 기본 내장 TTS (무료)</option>
+    <option value="device">디바이스 내장 (기본 · 키 불필요)</option>
     <option value="elevenlabs">ElevenLabs (추천 · 봇별 고유 목소리 · 클론 보이스 지원)</option>
     <option value="openai">OpenAI TTS (gpt-4o-mini-tts · 한국어 자연스러움)</option>
     <option value="google">Google Cloud TTS (Neural2 · 한국어)</option>
@@ -4997,7 +4998,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   </div>
   <hr style="border:0;border-top:1px solid var(--border);margin:8px 0">
   <div class="svc-box-title"><span id="voiceCallSectionTitle"><span class="kub-ico-slot" data-kub-ico="phone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">3. 실시간 음성 통화</span></span><span class="badge" id="voiceLkCallBadge">선택</span></div>
-  <p class="form-note" id="voiceCallDesc" style="margin:2px 0 6px">실시간 통화 서버(LiveKit)가 연결되면 봇과 자연스럽게 양방향으로 대화할 수 있습니다. 미설정 시에도 기본 턴제 통화가 자동으로 동작합니다.</p>
+  <p class="form-note" id="voiceCallDesc" style="margin:2px 0 6px">실시간 통화 서버(LiveKit)를 연결하면 봇과 자연스럽게 양방향으로 대화할 수 있습니다. 미설정 시 통화 기능이 비활성화됩니다.</p>
   <div id="voiceLiveKitFields">
    <label>LiveKit URL<input id="voiceLkUrl" type="url" autocomplete="off" spellcheck="false" placeholder="wss://your-project.livekit.cloud"></label>
    <label>LiveKit API Key<input id="voiceLkKey" type="text" autocomplete="off" spellcheck="false" placeholder="APIxxxxxxxxxxxx"></label>
@@ -16995,10 +16996,11 @@ function applyStaticLang() {
  setTxt('#voiceTtsSectionTitle .kub-lbl', '2. 봇 목소리 (음성 읽기)', '2. Bot Voices (speech output)');
  setTxt('#voiceTtsProviderLabel .kub-lbl', '음성 읽기 (TTS) 방식', 'Speech output (TTS) provider');
  setTxt('#voiceCallSectionTitle .kub-lbl', '3. 실시간 음성 통화', '3. Live Voice Calls');
- setTxt('#voiceCallDesc', '실시간 통화 서버(LiveKit)가 연결되면 봇과 자연스럽게 양방향으로 대화할 수 있습니다. 미설정 시에도 기본 턴제 통화가 자동으로 동작합니다.', 'Connect a LiveKit call server for natural two-way voice calls with interruption support. Standard turn-based calls work automatically even without it.');
+ setTxt('#voiceCallDesc', '실시간 통화 서버(LiveKit)를 연결하면 봇과 자연스럽게 양방향으로 대화할 수 있습니다. 미설정 시 통화 기능이 비활성화됩니다.', 'Connect a LiveKit call server for natural two-way voice calls with interruption support. Calls stay disabled until LiveKit is connected.');
  const voiceProviderOpts = $('voiceProviderSelect') ? $('voiceProviderSelect').options : [];
  for (const opt of voiceProviderOpts) {
-  if (opt.value === 'deepgram') opt.textContent = t('Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)', 'Deepgram Nova-3 (recommended · one key · ready to use)');
+  if (opt.value === 'device') opt.textContent = t('디바이스 내장 (기본 · 키 불필요)', 'Built-in device speech (default · no key required)');
+  else if (opt.value === 'deepgram') opt.textContent = t('Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)', 'Deepgram Nova-3 (recommended · one key · ready to use)');
   else if (opt.value === 'elevenlabs') opt.textContent = t('ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)', 'ElevenLabs Scribe v2 (high Korean accuracy · can share TTS key)');
   else if (opt.value === 'groq') opt.textContent = t('Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)', 'Groq Whisper Large v3 (very fast/free · ready to use)');
   else if (opt.value === 'openai') opt.textContent = t('OpenAI Whisper (gpt-4o-mini · 바로 사용 가능)', 'OpenAI Whisper (gpt-4o-mini · ready to use)');
@@ -21748,12 +21750,25 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
    setKtmBtnLabel(ktmCallBtn, isCallingThis ? t('통화중', 'In Call') : t('통화', 'Call'));
    ktmCallBtn.classList.toggle('calling', isCallingThis);
    ktmCallBtn.setAttribute('aria-pressed', String(isCallingThis));
-   const callTitle = t(
-    peerLabel(directPeer) + ' 봇과 실시간 음성 통화' + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : ''),
-    'Start voice call with ' + peerLabel(directPeer) + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : '')
-   );
-   ktmCallBtn.setAttribute('aria-label', callTitle);
-   ktmCallBtn.title = callTitle;
+   const livekitReady = !!(voiceServerCfg && voiceServerCfg.livekit_enabled);
+   ktmCallBtn.disabled = !livekitReady;
+   if (livekitReady) {
+    ktmCallBtn.setAttribute('aria-disabled', 'false');
+    const callTitle = t(
+     peerLabel(directPeer) + ' 봇과 실시간 음성 통화' + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : ''),
+     'Start voice call with ' + peerLabel(directPeer) + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : '')
+    );
+    ktmCallBtn.setAttribute('aria-label', callTitle);
+    ktmCallBtn.title = callTitle;
+   } else {
+    const gateTitle = t(
+     'LiveKit 미설정 (음성 설정에서 LiveKit을 연결하면 통화가 활성화됩니다)',
+     'LiveKit not configured (connect LiveKit in Voice Settings to enable calls)'
+    );
+    ktmCallBtn.setAttribute('aria-disabled', 'true');
+    ktmCallBtn.setAttribute('aria-label', gateTitle);
+    ktmCallBtn.title = gateTitle;
+   }
   }
  }
  if (ktmMuteBtn) {
@@ -31596,7 +31611,7 @@ if ($('ktmAutoReadBtn')) {
  });
 }
 
-let voiceServerCfg = { provider: 'none', direct_stt_enabled: false, direct_provider: 'deepgram', direct_model: 'nova-3', livekit_enabled: false, model: 'deepgram/nova-3', language: 'ko', agent_name: 'peers-stt' };
+let voiceServerCfg = { provider: 'device', direct_stt_enabled: false, direct_provider: 'deepgram', direct_model: 'nova-3', livekit_enabled: false, tts_provider: 'device', call_enabled: false, model: 'deepgram/nova-3', language: 'ko', agent_name: 'peers-stt' };
 let voiceEnginePref = (() => { try { return localStorage.getItem('peers_bridge.voiceEngine') || 'auto'; } catch { return 'auto'; } })();
 let voiceActive = false;
 let voiceBaseText = '';
@@ -31625,6 +31640,7 @@ function voiceProviderShortLabel() {
 }
 function effectiveVoiceEngine() {
  if (voiceEnginePref === 'device') return 'device';
+ if (voiceServerCfg.provider === 'device') return 'device';
  if (voiceServerCfg.provider === 'livekit' && voiceServerCfg.livekit_enabled) return 'livekit';
  if (voiceServerCfg.direct_stt_enabled) return 'cloud';
  if (voiceServerCfg.livekit_enabled) return 'livekit';
@@ -31868,9 +31884,10 @@ function defaultDirectModelForProvider(p) {
  return 'nova-3';
 }
 function syncVoiceProviderFields(resetDefaultModel = false) {
- const p = ($('voiceProviderSelect')?.value || 'deepgram').trim();
+ const p = ($('voiceProviderSelect')?.value || 'device').trim();
  const isLk = p === 'livekit';
- if ($('voiceDirectFields')) $('voiceDirectFields').hidden = isLk;
+ const isDev = p === 'device';
+ if ($('voiceDirectFields')) $('voiceDirectFields').hidden = isLk || isDev;
  // LiveKit Call fields stay ALWAYS visible so users can pair Direct STT + ElevenLabs TTS + LiveKit Calls.
  const lkBadge = $('voiceLkCallBadge');
  if (lkBadge) {
@@ -31885,7 +31902,7 @@ function syncVoiceProviderFields(resetDefaultModel = false) {
    lkBadge.textContent = t('선택 · 미설정', 'Optional');
   }
  }
- if (!isLk) {
+ if (!isLk && !isDev) {
   const labelMap = {
    deepgram: 'Deepgram API Key',
    elevenlabs: t('ElevenLabs API Key (비우면 TTS 키 자동 공유)', 'ElevenLabs API Key (optional if shared with TTS)'),
@@ -31980,9 +31997,11 @@ function syncVoiceCallModeFields() {
 async function openVoiceSettingsDialog() {
  await loadVoiceConfig();
  const dlg = $('voiceSettingsDialog'); if (!dlg) return;
- const initialProvider = (voiceServerCfg.provider && voiceServerCfg.provider !== 'none')
-  ? voiceServerCfg.provider
-  : (voiceServerCfg.direct_provider || 'deepgram');
+ const cfgProvider = String(voiceServerCfg.provider || '');
+ const cloudConfigured = !!(voiceServerCfg.direct_stt_enabled || voiceServerCfg.livekit_enabled);
+ const initialProvider = (cfgProvider && cfgProvider !== 'none')
+  ? cfgProvider
+  : (cloudConfigured ? (voiceServerCfg.direct_provider || 'deepgram') : 'device');
  if ($('voiceProviderSelect')) $('voiceProviderSelect').value = initialProvider;
  if ($('voiceDirectKey')) $('voiceDirectKey').value = '';
  if ($('voiceDirectModel')) $('voiceDirectModel').value = voiceServerCfg.direct_model || defaultDirectModelForProvider(initialProvider);
@@ -32116,6 +32135,15 @@ function buildVoiceSettingsPayload() {
    ...ttsPart,
   };
  }
+ if (provider === 'device') {
+  return {
+   provider: 'device',
+   language: ($('voiceLkLang')?.value || 'ko').trim(),
+   ...lkPart,
+   ...callPart,
+   ...ttsPart,
+  };
+ }
  return {
   provider,
   direct_api_key: ($('voiceDirectKey')?.value || '').trim(),
@@ -32140,6 +32168,7 @@ if ($('voiceSettingsForm')) $('voiceSettingsForm').addEventListener('submit', as
   voiceCatalogPromise = null;
   void loadVoiceCatalog(true);
   updateVoiceUiState();
+  renderMessengerIfOpen();
   const enabled = !!(res.direct_stt_enabled || res.livekit_enabled);
   status('voiceSettingsStatus', enabled ? t('✅ 저장 완료! ' + voiceProviderShortLabel() + ' 음성 입력이 활성화되었습니다.', '✅ Saved! ' + voiceProviderShortLabel() + ' voice input is now enabled.') : t('✅ 저장되었습니다. API 키를 입력하면 클라우드 STT가 활성화됩니다.', '✅ Saved. Enter an API key to enable cloud STT.'), 'success');
   if ($('voiceDirectKey')) $('voiceDirectKey').value = '';
@@ -32214,6 +32243,7 @@ if ($('voiceSettingsClearBtn')) $('voiceSettingsClearBtn').addEventListener('cli
   voiceCatalogCache = null;
   voiceCatalogPromise = null;
   updateVoiceUiState();
+  renderMessengerIfOpen();
   if ($('voiceLkUrl')) $('voiceLkUrl').value = voiceServerCfg.url || '';
   if ($('voiceLkKey')) $('voiceLkKey').value = '';
   if ($('voiceLkSecret')) $('voiceLkSecret').value = '';
@@ -33360,6 +33390,13 @@ function checkVoiceCallSnapshotReplies() {
 }
 async function startVoiceCall(peer) {
  if (!peer || isHuman(peer)) return;
+ if (!voiceServerCfg || !voiceServerCfg.livekit_enabled) {
+  status('ktmStatus', t(
+   'LiveKit이 설정되지 않아 통화가 비활성화되어 있습니다. 음성 설정에서 LiveKit을 연결해 주세요.',
+   'Voice calls are disabled because LiveKit is not configured. Connect LiveKit in Voice Settings.'
+  ));
+  return;
+ }
  if (voiceCallState.active && voiceCallState.peerId === peer.id) {
   const dlg = $('voiceCallOverlay');
   if (dlg && !dlg.open) dlg.showModal();
@@ -33428,6 +33465,14 @@ async function startVoiceCall(peer) {
   });
   if (!voiceCallState.active) return;
   voiceCallState.connecting = false;
+  if (tok.call_enabled === false) {
+   await endVoiceCall({ silent: true });
+   status('ktmStatus', t(
+    'LiveKit이 설정되지 않아 통화가 비활성화되어 있습니다. 음성 설정에서 LiveKit을 연결해 주세요.',
+    'Voice calls are disabled because LiveKit is not configured. Connect LiveKit in Voice Settings.'
+   ));
+   return;
+  }
   if (tok.peer_label) {
    voiceCallState.peerLabel = text(tok.peer_label);
    if ($('vcBotName')) $('vcBotName').textContent = voiceCallState.peerLabel;

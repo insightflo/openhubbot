@@ -1134,6 +1134,13 @@ function checkVoiceCallSnapshotReplies() {
 }
 async function startVoiceCall(peer) {
  if (!peer || isHuman(peer)) return;
+ if (!voiceServerCfg || !voiceServerCfg.livekit_enabled) {
+  status('ktmStatus', t(
+   'LiveKit이 설정되지 않아 통화가 비활성화되어 있습니다. 음성 설정에서 LiveKit을 연결해 주세요.',
+   'Voice calls are disabled because LiveKit is not configured. Connect LiveKit in Voice Settings.'
+  ));
+  return;
+ }
  if (voiceCallState.active && voiceCallState.peerId === peer.id) {
   const dlg = $('voiceCallOverlay');
   if (dlg && !dlg.open) dlg.showModal();
@@ -1202,6 +1209,14 @@ async function startVoiceCall(peer) {
   });
   if (!voiceCallState.active) return;
   voiceCallState.connecting = false;
+  if (tok.call_enabled === false) {
+   await endVoiceCall({ silent: true });
+   status('ktmStatus', t(
+    'LiveKit이 설정되지 않아 통화가 비활성화되어 있습니다. 음성 설정에서 LiveKit을 연결해 주세요.',
+    'Voice calls are disabled because LiveKit is not configured. Connect LiveKit in Voice Settings.'
+   ));
+   return;
+  }
   if (tok.peer_label) {
    voiceCallState.peerLabel = text(tok.peer_label);
    if ($('vcBotName')) $('vcBotName').textContent = voiceCallState.peerLabel;

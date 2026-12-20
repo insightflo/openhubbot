@@ -98,7 +98,7 @@ export function createVoiceModule(deps: VoiceDeps) {
 // Voice STT configuration: Direct API (Deepgram Nova-3 / ElevenLabs Scribe / OpenAI / Groq, zero worker)
 // + optional LiveKit WebRTC real-time calls (persisted in hub_settings or env).
 type DirectSttProvider = "deepgram" | "elevenlabs" | "openai" | "groq";
-type VoiceSttProvider = DirectSttProvider | "livekit" | "none";
+type VoiceSttProvider = DirectSttProvider | "livekit" | "device" | "none";
 type CloudTtsProvider = "openai" | "elevenlabs" | "google" | "deepgram";
 type VoiceTtsProvider = CloudTtsProvider | "device";
 type VoiceCallMode = "pipeline" | "realtime";
@@ -379,8 +379,13 @@ function getVoiceSttConfig(): VoiceSttConfig {
 
   const storedProviderRaw = (stored.provider ?? "").trim().toLowerCase();
   const directSttEnabled = Boolean(directApiKey);
-  let provider: VoiceSttProvider = "none";
-  if (storedProviderRaw === "livekit" && livekitEnabled) {
+  // Device STT (Web Speech API on Web, platform speech on Mobile) is the keyless
+  // default: it wins whenever no cloud STT key or LiveKit setup exists, or the
+  // user explicitly picked "device" in the voice settings dialog.
+  let provider: VoiceSttProvider = "device";
+  if (storedProviderRaw === "device") {
+    provider = "device";
+  } else if (storedProviderRaw === "livekit" && livekitEnabled) {
     provider = "livekit";
   } else if (storedDirectProvider && directSttEnabled) {
     provider = storedDirectProvider;
@@ -465,7 +470,7 @@ function getVoiceSttConfig(): VoiceSttConfig {
   );
 
   const hasUiSecret = Boolean(uiDirectKey || (stored.tts_api_key ?? "").trim() || uiUrl || uiKey || uiSecret);
-  const source: "ui" | "env" | "none" = (provider === "none" && !ttsEnabled)
+  const source: "ui" | "env" | "none" = ((provider === "none" || provider === "device") && !ttsEnabled)
     ? "none"
     : hasUiSecret ? "ui" : "env";
 
@@ -507,6 +512,10 @@ function publicVoiceSttConfig() {
   const workerOnline = isVoiceWorkerOnline(cfg.agentName);
   return {
     provider: cfg.provider,
+    stt_default_engine: cfg.provider === "none" ? "device" : cfg.provider,
+    tts_default_provider: cfg.ttsProvider,
+    livekit_enabled: cfg.livekitEnabled,
+    call_enabled: cfg.livekitEnabled,
     direct_stt_enabled: cfg.directSttEnabled,
     direct_provider: cfg.directProvider,
     direct_api_key_set: Boolean(cfg.directApiKey),
@@ -592,8 +601,8 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
 
   if (typeof body.provider === "string") {
     const p = body.provider.trim().toLowerCase();
-    if (p && p !== "deepgram" && p !== "elevenlabs" && p !== "openai" && p !== "groq" && p !== "livekit") {
-      throw new RequestValidationError("지원하지 않는 음성 STT 제공자입니다 (deepgram, elevenlabs, openai, groq, livekit).");
+    if (p && p !== "device" && p !== "deepgram" && p !== "elevenlabs" && p !== "openai" && p !== "groq" && p !== "livekit") {
+      throw new RequestValidationError("지원하지 않는 음성 STT 제공자입니다 (device, deepgram, elevenlabs, openai, groq, livekit).");
     }
     if (p) next.provider = p;
   }
@@ -947,9 +956,13 @@ function mintLiveKitCallToken(body: Record<string, unknown>) {
   const workerOnline = isVoiceWorkerOnline(cfg.agentName);
 
   if (!cfg.livekitEnabled) {
+    // LiveKit is not configured: the call is disabled. Existing voice tests pin
+    // mode "turn" here, so callers gate on call_enabled/livekit_enabled instead
+    // of silently starting a broken WebRTC call.
     return Response.json({
       ok: true,
       mode: "turn",
+      call_enabled: false,
       livekit_enabled: false,
       worker_online: false,
       tts_enabled: cfg.ttsEnabled,
@@ -1022,6 +1035,7 @@ function mintLiveKitCallToken(body: Record<string, unknown>) {
   return Response.json({
     ok: true,
     mode: "livekit",
+    call_enabled: true,
     livekit_enabled: true,
     worker_online: workerOnline,
     tts_enabled: cfg.ttsEnabled,
@@ -2449,6 +2463,19 @@ async function testLiveKitSttConfig(body: Record<string, unknown>) {
   const saved = getVoiceSttConfig();
   const requestedDirect = normalizeDirectProvider(body.provider);
   const rawProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+  if (rawProvider === "device") {
+    // Device STT needs no credentials: report readiness without probing anything.
+    return Response.json({
+      ok: true,
+      server_auth_ok: true,
+      worker_online: true,
+      provider: "device",
+      latency_ms: 0,
+      agent_name: "device",
+      model: "",
+      detail: "디바이스 내장 STT는 API 키 없이 바로 사용할 수 있습니다.",
+    });
+  }
   const hasDirectKeyInput = typeof body.direct_api_key === "string" && body.direct_api_key.trim().length > 0;
   const shouldTestDirect =
     requestedDirect !== null

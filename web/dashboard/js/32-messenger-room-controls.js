@@ -982,12 +982,25 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
    setKtmBtnLabel(ktmCallBtn, isCallingThis ? t('통화중', 'In Call') : t('통화', 'Call'));
    ktmCallBtn.classList.toggle('calling', isCallingThis);
    ktmCallBtn.setAttribute('aria-pressed', String(isCallingThis));
-   const callTitle = t(
-    peerLabel(directPeer) + ' 봇과 실시간 음성 통화' + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : ''),
-    'Start voice call with ' + peerLabel(directPeer) + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : '')
-   );
-   ktmCallBtn.setAttribute('aria-label', callTitle);
-   ktmCallBtn.title = callTitle;
+   const livekitReady = !!(voiceServerCfg && voiceServerCfg.livekit_enabled);
+   ktmCallBtn.disabled = !livekitReady;
+   if (livekitReady) {
+    ktmCallBtn.setAttribute('aria-disabled', 'false');
+    const callTitle = t(
+     peerLabel(directPeer) + ' 봇과 실시간 음성 통화' + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : ''),
+     'Start voice call with ' + peerLabel(directPeer) + (directPeer.effective_voice_label ? ' · ' + directPeer.effective_voice_label : '')
+    );
+    ktmCallBtn.setAttribute('aria-label', callTitle);
+    ktmCallBtn.title = callTitle;
+   } else {
+    const gateTitle = t(
+     'LiveKit 미설정 (음성 설정에서 LiveKit을 연결하면 통화가 활성화됩니다)',
+     'LiveKit not configured (connect LiveKit in Voice Settings to enable calls)'
+    );
+    ktmCallBtn.setAttribute('aria-disabled', 'true');
+    ktmCallBtn.setAttribute('aria-label', gateTitle);
+    ktmCallBtn.title = gateTitle;
+   }
   }
  }
  if (ktmMuteBtn) {
