@@ -6886,6 +6886,31 @@ pub async fn action_live_preflight_error(
 
 const NOTIFY_USER_PROGRESS_MAX_CHARS: usize = 500;
 const NOTIFY_USER_PROGRESS_COOLDOWN: Duration = Duration::from_secs(5);
+const NOTIFY_USER_PROGRESS_PREFIX_CHARS: usize = 60;
+
+/// Detect intermediate assistant text that is actually final-answer
+/// material: a full-paragraph TL;DR reply or a multi-line structured
+/// report/bullet list. Posting these mid-turn would leak the complete
+/// answer twice, so the final reply delivers them exactly once instead.
+pub(crate) fn looks_like_final_answer_intermediate(trimmed: &str) -> bool {
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("**tl;dr") || lowered.starts_with("tl;dr:") {
+        return true;
+    }
+    trimmed.contains("\n- ") || trimmed.contains("\n1. ")
+}
+
+/// Collapse all whitespace runs into single spaces and keep the first
+/// `NOTIFY_USER_PROGRESS_PREFIX_CHARS` chars. Two intermediate posts whose
+/// normalized prefixes match are near-identical progress lines, so the
+/// second one is redundant even when the exact strings differ.
+pub(crate) fn normalized_progress_prefix(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .chars()
+        .take(NOTIFY_USER_PROGRESS_PREFIX_CHARS)
+        .collect()
+}
 
 #[derive(Debug, Default)]
 struct ProgressNotificationDedup {
@@ -6960,8 +6985,11 @@ impl ProgressNotificationContext {
     /// share one dedup window, so the identical sentence is never posted
     /// twice no matter which channel emitted it first. The clip budget also
     /// matches `notify_user_progress`, keeping both progress channels on one
-    /// bounded length contract. Returns `true` when the text reached the
-    /// room, `false` when it was empty, a duplicate, or rejected.
+    /// bounded length contract. Full-paragraph TL;DR replies and multi-line
+    /// structured reports are suppressed (the final reply delivers them
+    /// once), and near-identical sentences within the shared cooldown
+    /// window are skipped as redundant. Returns `true` when the text reached
+    /// the room, `false` when it was empty, a duplicate, or rejected.
     pub async fn post_intermediate_assistant_text(
         &self,
         message: &str,
@@ -6971,12 +6999,35 @@ impl ProgressNotificationContext {
         if trimmed.is_empty() {
             return false;
         }
+        // Full-paragraph TL;DR replies and multi-line structured reports
+        // are final-answer material: posting them mid-turn would leak the
+        // complete answer twice. The final reply delivers them once.
+        if looks_like_final_answer_intermediate(trimmed) {
+            return false;
+        }
         let message = truncate_chars_exact(trimmed, NOTIFY_USER_PROGRESS_MAX_CHARS);
         let job_id = self.job_id();
         let mut dedup = self.dedup.lock().await;
         if dedup.last_message.as_deref() == Some(message.as_str()) {
             // The LLM (or the engine moments earlier) already shared this
             // exact sentence: never double-post it.
+            return false;
+        }
+        if dedup
+            .last_posted_at
+            .is_some_and(|posted_at| posted_at.elapsed() < NOTIFY_USER_PROGRESS_COOLDOWN)
+        {
+            // A different sentence posted moments ago already told the room
+            // progress is happening: skip the redundant follow-up until the
+            // cooldown window passes (same window as notify_user_progress).
+            return false;
+        }
+        if dedup.last_message.as_deref().is_some_and(|last| {
+            normalized_progress_prefix(last) == normalized_progress_prefix(&message)
+        }) {
+            // Near-identical progress line (same normalized prefix): the
+            // exact-string dedup misses whitespace or tail-only drift, so
+            // the prefix comparison catches the redundant repeat.
             return false;
         }
         if let (Some(pool), Some(job_id)) = (self.pool.as_ref(), job_id)
