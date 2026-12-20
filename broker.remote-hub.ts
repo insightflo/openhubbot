@@ -1074,12 +1074,11 @@ const hubBotOpsHost: HubBotOpsHost = {
     ).get() as { id: string } | null;
     const toId = target?.id ?? "dashboard";
     const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-    const deliveredRow = db.query("SELECT id, room_id, to_id FROM messages WHERE id = ? AND delivered = 0").get(id) as
-      | { id: number; room_id: string | null; to_id: string }
-      | null;
-    if (deliveredRow) db.run("UPDATE messages SET delivered = 1 WHERE id = ? AND delivered = 0", [id]);
+    // Issue #213: outbound hubbot -> human chat stays `delivered = 0` until the
+    // human client acknowledges read via POST /api/messages/read, so the unread
+    // divider ("여기까지 읽었습니다") renders in `direct:hubbot`. Only the message
+    // and snapshot are broadcast here — no delivered transition.
     const flushNotifications = () => {
-      if (deliveredRow) broadcastDashboardMessagesDelivered([deliveredRow]);
       broadcastDashboardMessage(id);
       broadcastSnapshot();
     };
@@ -2590,7 +2589,10 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
     toId = directTarget && directTarget !== HUBBOT_ID ? directTarget : resolvePrimaryHumanRecipient().id;
   }
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
-  markMessageDelivered(id);
+  // Issue #213: only outbound hubbot -> human messages stay unread until
+  // POST /api/messages/read. A non-human (bot) target has no read-ack client,
+  // so it keeps the legacy immediate-delivered behavior.
+  if (!isHumanPeerId(toId)) markMessageDelivered(id);
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   return { ok: true, message_id: id };
@@ -2788,7 +2790,8 @@ async function processHubBotBotReport(input: {
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
     const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-    markMessageDelivered(id);
+    // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
+    // until POST /api/messages/read.
     broadcastDashboardMessage(id);
     broadcastSnapshot();
   } catch { /* a relay failure must never break the bot's message path */ }
@@ -2850,7 +2853,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             null,
             replyTrace,
           );
-          markMessageDelivered(replyId);
+          // Issue #213: hubbot -> human replies stay `delivered = 0` until the
+          // human read-ack (POST /api/messages/read) so the unread divider
+          // renders in `direct:hubbot`.
           broadcastDashboardMessage(replyId);
           return;
         }
@@ -2886,7 +2891,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         roomId,
         input.userMessageId,
       );
-      markMessageDelivered(replyId);
+      // Issue #213: error fallback replies also stay unread until read-ack.
       broadcastDashboardMessage(replyId);
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
@@ -2906,7 +2911,9 @@ function seedHubBotWelcome(): { ok: true; seeded: boolean; message: { id: number
   const target = human?.id ?? "dashboard";
   const text = buildHubBotWelcomeMessage(listHubBotPeers());
   const id = insertMessageRow(HUBBOT_ID, target, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-  markMessageDelivered(id);
+  // Issue #213: the welcome seed is an outbound hubbot -> human message, so it
+  // follows the same unread-until-read-ack semantics (no test depends on it
+  // being pre-delivered).
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const row = db.query("SELECT id, from_id, text, sent_at FROM messages WHERE id = ?").get(id) as {
@@ -3587,7 +3594,7 @@ async function runManualHubBotInspection(
       const reply = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
       if (reply) {
         const replyId = insertMessageRow(HUBBOT_ID, senderId, reply, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null, null, null, optionalTraceRecord(data?.trace));
-        markMessageDelivered(replyId);
+        // Issue #213: rust fallback replies stay unread until read-ack.
         broadcastDashboardMessage(replyId);
         broadcastSnapshot();
         return;
