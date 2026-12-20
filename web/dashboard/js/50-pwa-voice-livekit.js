@@ -832,7 +832,7 @@ if ($('ktmAutoReadBtn')) {
  });
 }
 
-let voiceServerCfg = { provider: 'none', direct_stt_enabled: false, direct_provider: 'deepgram', direct_model: 'nova-3', livekit_enabled: false, model: 'deepgram/nova-3', language: 'ko', agent_name: 'peers-stt' };
+let voiceServerCfg = { provider: 'device', direct_stt_enabled: false, direct_provider: 'deepgram', direct_model: 'nova-3', livekit_enabled: false, tts_provider: 'device', call_enabled: false, model: 'deepgram/nova-3', language: 'ko', agent_name: 'peers-stt' };
 let voiceEnginePref = (() => { try { return localStorage.getItem('peers_bridge.voiceEngine') || 'auto'; } catch { return 'auto'; } })();
 let voiceActive = false;
 let voiceBaseText = '';
@@ -861,6 +861,7 @@ function voiceProviderShortLabel() {
 }
 function effectiveVoiceEngine() {
  if (voiceEnginePref === 'device') return 'device';
+ if (voiceServerCfg.provider === 'device') return 'device';
  if (voiceServerCfg.provider === 'livekit' && voiceServerCfg.livekit_enabled) return 'livekit';
  if (voiceServerCfg.direct_stt_enabled) return 'cloud';
  if (voiceServerCfg.livekit_enabled) return 'livekit';
@@ -1104,9 +1105,10 @@ function defaultDirectModelForProvider(p) {
  return 'nova-3';
 }
 function syncVoiceProviderFields(resetDefaultModel = false) {
- const p = ($('voiceProviderSelect')?.value || 'deepgram').trim();
+ const p = ($('voiceProviderSelect')?.value || 'device').trim();
  const isLk = p === 'livekit';
- if ($('voiceDirectFields')) $('voiceDirectFields').hidden = isLk;
+ const isDev = p === 'device';
+ if ($('voiceDirectFields')) $('voiceDirectFields').hidden = isLk || isDev;
  // LiveKit Call fields stay ALWAYS visible so users can pair Direct STT + ElevenLabs TTS + LiveKit Calls.
  const lkBadge = $('voiceLkCallBadge');
  if (lkBadge) {
@@ -1121,7 +1123,7 @@ function syncVoiceProviderFields(resetDefaultModel = false) {
    lkBadge.textContent = t('선택 · 미설정', 'Optional');
   }
  }
- if (!isLk) {
+ if (!isLk && !isDev) {
   const labelMap = {
    deepgram: 'Deepgram API Key',
    elevenlabs: t('ElevenLabs API Key (비우면 TTS 키 자동 공유)', 'ElevenLabs API Key (optional if shared with TTS)'),
@@ -1216,9 +1218,11 @@ function syncVoiceCallModeFields() {
 async function openVoiceSettingsDialog() {
  await loadVoiceConfig();
  const dlg = $('voiceSettingsDialog'); if (!dlg) return;
- const initialProvider = (voiceServerCfg.provider && voiceServerCfg.provider !== 'none')
-  ? voiceServerCfg.provider
-  : (voiceServerCfg.direct_provider || 'deepgram');
+ const cfgProvider = String(voiceServerCfg.provider || '');
+ const cloudConfigured = !!(voiceServerCfg.direct_stt_enabled || voiceServerCfg.livekit_enabled);
+ const initialProvider = (cfgProvider && cfgProvider !== 'none')
+  ? cfgProvider
+  : (cloudConfigured ? (voiceServerCfg.direct_provider || 'deepgram') : 'device');
  if ($('voiceProviderSelect')) $('voiceProviderSelect').value = initialProvider;
  if ($('voiceDirectKey')) $('voiceDirectKey').value = '';
  if ($('voiceDirectModel')) $('voiceDirectModel').value = voiceServerCfg.direct_model || defaultDirectModelForProvider(initialProvider);
@@ -1352,6 +1356,15 @@ function buildVoiceSettingsPayload() {
    ...ttsPart,
   };
  }
+ if (provider === 'device') {
+  return {
+   provider: 'device',
+   language: ($('voiceLkLang')?.value || 'ko').trim(),
+   ...lkPart,
+   ...callPart,
+   ...ttsPart,
+  };
+ }
  return {
   provider,
   direct_api_key: ($('voiceDirectKey')?.value || '').trim(),
@@ -1376,6 +1389,7 @@ if ($('voiceSettingsForm')) $('voiceSettingsForm').addEventListener('submit', as
   voiceCatalogPromise = null;
   void loadVoiceCatalog(true);
   updateVoiceUiState();
+  renderMessengerIfOpen();
   const enabled = !!(res.direct_stt_enabled || res.livekit_enabled);
   status('voiceSettingsStatus', enabled ? t('✅ 저장 완료! ' + voiceProviderShortLabel() + ' 음성 입력이 활성화되었습니다.', '✅ Saved! ' + voiceProviderShortLabel() + ' voice input is now enabled.') : t('✅ 저장되었습니다. API 키를 입력하면 클라우드 STT가 활성화됩니다.', '✅ Saved. Enter an API key to enable cloud STT.'), 'success');
   if ($('voiceDirectKey')) $('voiceDirectKey').value = '';
@@ -1450,6 +1464,7 @@ if ($('voiceSettingsClearBtn')) $('voiceSettingsClearBtn').addEventListener('cli
   voiceCatalogCache = null;
   voiceCatalogPromise = null;
   updateVoiceUiState();
+  renderMessengerIfOpen();
   if ($('voiceLkUrl')) $('voiceLkUrl').value = voiceServerCfg.url || '';
   if ($('voiceLkKey')) $('voiceLkKey').value = '';
   if ($('voiceLkSecret')) $('voiceLkSecret').value = '';

@@ -1403,10 +1403,11 @@ function applyStaticLang() {
  setTxt('#voiceTtsSectionTitle .kub-lbl', '2. 봇 목소리 (음성 읽기)', '2. Bot Voices (speech output)');
  setTxt('#voiceTtsProviderLabel .kub-lbl', '음성 읽기 (TTS) 방식', 'Speech output (TTS) provider');
  setTxt('#voiceCallSectionTitle .kub-lbl', '3. 실시간 음성 통화', '3. Live Voice Calls');
- setTxt('#voiceCallDesc', '실시간 통화 서버(LiveKit)가 연결되면 봇과 자연스럽게 양방향으로 대화할 수 있습니다. 미설정 시에도 기본 턴제 통화가 자동으로 동작합니다.', 'Connect a LiveKit call server for natural two-way voice calls with interruption support. Standard turn-based calls work automatically even without it.');
+ setTxt('#voiceCallDesc', '실시간 통화 서버(LiveKit)를 연결하면 봇과 자연스럽게 양방향으로 대화할 수 있습니다. 미설정 시 통화 기능이 비활성화됩니다.', 'Connect a LiveKit call server for natural two-way voice calls with interruption support. Calls stay disabled until LiveKit is connected.');
  const voiceProviderOpts = $('voiceProviderSelect') ? $('voiceProviderSelect').options : [];
  for (const opt of voiceProviderOpts) {
-  if (opt.value === 'deepgram') opt.textContent = t('Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)', 'Deepgram Nova-3 (recommended · one key · ready to use)');
+  if (opt.value === 'device') opt.textContent = t('디바이스 내장 (기본 · 키 불필요)', 'Built-in device speech (default · no key required)');
+  else if (opt.value === 'deepgram') opt.textContent = t('Deepgram Nova-3 (추천 · 키 1개 · 바로 사용 가능)', 'Deepgram Nova-3 (recommended · one key · ready to use)');
   else if (opt.value === 'elevenlabs') opt.textContent = t('ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)', 'ElevenLabs Scribe v2 (high Korean accuracy · can share TTS key)');
   else if (opt.value === 'groq') opt.textContent = t('Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)', 'Groq Whisper Large v3 (very fast/free · ready to use)');
   else if (opt.value === 'openai') opt.textContent = t('OpenAI Whisper (gpt-4o-mini · 바로 사용 가능)', 'OpenAI Whisper (gpt-4o-mini · ready to use)');
