@@ -2865,10 +2865,10 @@ class HubBotTestResult {
 /// Built-in decision-model catalog used when an older hub does not advertise
 /// `decision_providers`.
 ///
-/// Mirrors the broker's canonical 11-provider order (native zero-output-token
+/// Mirrors the broker's canonical 12-provider order (native zero-output-token
 /// decision models first, then the local System-1 runtimes, the fast light
-/// cloud classifiers, the local OpenCodex gateway and finally the generic
-/// OpenAI-compatible options).
+/// cloud classifiers including the OpenCode Zen free default, the local
+/// OpenCodex gateway and finally the generic OpenAI-compatible options).
 const List<HubBotDecisionProviderInfo> kFallbackHubBotDecisionProviders =
     <HubBotDecisionProviderInfo>[
       HubBotDecisionProviderInfo(
@@ -2956,6 +2956,15 @@ const List<HubBotDecisionProviderInfo> kFallbackHubBotDecisionProviders =
         defaultModel: 'glm-5.3-flash',
         requiresApiKey: true,
         description: '초경량 분류',
+      ),
+      HubBotDecisionProviderInfo(
+        id: 'opencode',
+        label: 'OpenCode Zen (무료)',
+        category: 'fast_llm',
+        apiStyle: 'openai_json',
+        defaultBaseUrl: 'https://opencode.ai/zen/v1',
+        defaultModel: 'jev-1.13-free',
+        description: '무료 기본 디시전 · 키 없이 시작',
       ),
       HubBotDecisionProviderInfo(
         id: 'ocx-proxy',
