@@ -1048,35 +1048,50 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
     required AppStrings s,
     required Color color,
     required HubBotInfo hubbot,
+    required bool enabled,
   }) {
+    // Voice-t2 LiveKit call gate: with LiveKit unconfigured the pill stays
+    // visible but inert (muted color, disabled semantics, no navigation).
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final effectiveColor = enabled
+        ? color
+        : (isDark ? AppColors.darkMuted : AppColors.slateLightText);
     return Padding(
       padding: const EdgeInsets.only(left: 6),
       child: Semantics(
         button: true,
+        enabled: enabled,
         label: s.t('허브봇 음성 통화', 'HubBot voice call'),
         child: Tooltip(
-          message: s.t(
-            '허브봇 음성 통화 (AI 자율)',
-            'HubBot voice call (AI autonomous)',
-          ),
+          message: enabled
+              ? s.t(
+                  '허브봇 음성 통화 (AI 자율)',
+                  'HubBot voice call (AI autonomous)',
+                )
+              : s.t(
+                  'LiveKit 설정 필요 (통화 비활성화)',
+                  'LiveKit setup required (calls disabled)',
+                ),
           child: Material(
             color: Colors.transparent,
             child: InkWell(
               key: const ValueKey('hubbot-voice-call-btn'),
               borderRadius: BorderRadius.circular(999),
-              onTap: () {
-                final peer = hubbot.toVirtualPeerInfo();
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => VoiceCallScreen(
-                      controller: widget.controller,
-                      peer: peer,
-                      roomId: widget.roomId,
-                      voiceService: widget.voiceService,
-                    ),
-                  ),
-                );
-              },
+              onTap: enabled
+                  ? () {
+                      final peer = hubbot.toVirtualPeerInfo();
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => VoiceCallScreen(
+                            controller: widget.controller,
+                            peer: peer,
+                            roomId: widget.roomId,
+                            voiceService: widget.voiceService,
+                          ),
+                        ),
+                      );
+                    }
+                  : null,
               child: Container(
                 constraints: const BoxConstraints(minHeight: 22),
                 padding: const EdgeInsets.symmetric(
@@ -1086,14 +1101,14 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
                   border: Border.all(
-                    color: color.withValues(alpha: 0.45),
+                    color: effectiveColor.withValues(alpha: 0.45),
                     width: 0.9,
                   ),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.call_rounded, size: 11, color: color),
+                    Icon(Icons.call_rounded, size: 11, color: effectiveColor),
                     const SizedBox(width: 3),
                     Text(
                       s.t('통화', 'Call'),
@@ -1101,7 +1116,7 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
                         fontSize: 10,
                         fontWeight: FontWeight.w700,
                         height: 1.1,
-                        color: color,
+                        color: effectiveColor,
                       ),
                     ),
                   ],
@@ -1270,13 +1285,25 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
   }
 
   Widget _quickToolTile(
-    ({IconData icon, String label, VoidCallback onTap}) tool, {
+    ({
+      IconData icon,
+      String label,
+      VoidCallback? onTap,
+      String? disabledTooltip,
+    }) tool, {
     required bool isDark,
     required Color ink,
     required Color accent,
   }) {
-    return Semantics(
+    final enabled = tool.onTap != null;
+    final disabledFg = isDark
+        ? AppColors.darkMuted
+        : AppColors.slateLightText;
+    final iconColor = enabled ? accent : disabledFg;
+    final labelColor = enabled ? ink : disabledFg;
+    Widget tile = Semantics(
       button: true,
+      enabled: enabled,
       label: tool.label,
       child: Material(
         color: Colors.transparent,
@@ -1298,7 +1325,7 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
                         : const Color(0xFFF1F5FA),
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  child: Icon(tool.icon, size: 16, color: accent),
+                  child: Icon(tool.icon, size: 16, color: iconColor),
                 ),
                 const SizedBox(height: 4),
                 // `FittedBox(scaleDown)` keeps every label on one unclipped
@@ -1315,7 +1342,7 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
                       fontSize: 10.5,
                       height: 1.15,
                       fontWeight: FontWeight.w600,
-                      color: ink,
+                      color: labelColor,
                     ),
                   ),
                 ),
@@ -1325,6 +1352,10 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
         ),
       ),
     );
+    if (!enabled && tool.disabledTooltip != null) {
+      tile = Tooltip(message: tool.disabledTooltip!, child: tile);
+    }
+    return tile;
   }
 
   Widget _buildQuickToolsPopover(
@@ -1352,13 +1383,22 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
       action();
     }
 
-    final tools = <({IconData icon, String label, VoidCallback onTap})>[
+    final callEnabled = widget.controller.isVoiceCallEnabled;
+
+    final tools =
+        <({
+          IconData icon,
+          String label,
+          VoidCallback? onTap,
+          String? disabledTooltip,
+        })>[
       (
         icon: Icons.dashboard_customize_outlined,
         label: s.t('앱·모듈', 'Apps'),
         onTap: () => run(
           () => unawaited(showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps)),
         ),
+        disabledTooltip: null,
       ),
       (
         icon: Icons.tune_rounded,
@@ -1366,6 +1406,7 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
         onTap: () => run(
           () => unawaited(showHubBotSettingsSheet(context, widget.controller)),
         ),
+        disabledTooltip: null,
       ),
       (
         icon: Icons.search_rounded,
@@ -1374,30 +1415,42 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
           if (_zenMode) unawaited(_setZenMode(false));
           _toggleSearch();
         }),
+        disabledTooltip: null,
       ),
       (
         icon: Icons.groups_2_outlined,
         label: s.t('담당자', 'Assignees'),
         onTap: () => run(() => unawaited(_showEditMembersSheet(s))),
+        disabledTooltip: null,
       ),
       (
         icon: Icons.call_rounded,
         label: s.t('음성 통화', 'Voice call'),
-        onTap: () => run(() {
-          if (voicePeer == null) return;
-          unawaited(
-            Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => VoiceCallScreen(
-                  controller: widget.controller,
-                  peer: voicePeer,
-                  roomId: widget.roomId,
-                  voiceService: widget.voiceService,
-                ),
+        // Voice-t2 LiveKit call gate: the quick-tools call tile stays visible
+        // but inert (muted + tooltip) while LiveKit is unconfigured.
+        onTap: callEnabled
+            ? () => run(() {
+                if (voicePeer == null) return;
+                unawaited(
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => VoiceCallScreen(
+                        controller: widget.controller,
+                        peer: voicePeer,
+                        roomId: widget.roomId,
+                        voiceService: widget.voiceService,
+                      ),
+                    ),
+                  ),
+                );
+              })
+            : null,
+        disabledTooltip: callEnabled
+            ? null
+            : s.t(
+                'LiveKit 설정 필요 (통화 비활성화)',
+                'LiveKit setup required (calls disabled)',
               ),
-            ),
-          );
-        }),
       ),
       (
         icon: widget.controller.autoReadTts
@@ -1405,6 +1458,7 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
             : Icons.volume_up_outlined,
         label: s.t('소리·스피커', 'Speaker'),
         onTap: () => run(() => _toggleAutoReadTts(s)),
+        disabledTooltip: null,
       ),
       (
         icon: Icons.refresh_rounded,
@@ -1412,11 +1466,13 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
         onTap: () => run(
           () => unawaited(widget.controller.loadRoomInitial(widget.roomId)),
         ),
+        disabledTooltip: null,
       ),
       (
         icon: Icons.more_horiz_rounded,
         label: s.t('더보기', 'More'),
         onTap: () => run(() => _roomMenuKey.currentState?.showButtonMenu()),
+        disabledTooltip: null,
       ),
     ];
 

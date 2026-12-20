@@ -366,6 +366,17 @@ class HubController extends ChangeNotifier {
   VoiceSttConfig _voiceConfig = const VoiceSttConfig();
   VoiceSttConfig get voiceConfig => _voiceConfig;
 
+  /// Current voice STT/TTS capability configuration (alias of [voiceConfig]).
+  /// Starts at the built-in `VoiceSttConfig` default: device STT/TTS with
+  /// LiveKit calling off, so both engines work without any API key until a
+  /// hub explicitly configures cloud providers.
+  VoiceSttConfig get voiceSttConfig => _voiceConfig;
+
+  /// Whether LiveKit voice calling is enabled on the active hub. False while
+  /// LiveKit is unconfigured or the capability config has not enabled it;
+  /// call buttons stay disabled and the call screen refuses turn fallback.
+  bool get isVoiceCallEnabled => voiceSttConfig.livekitEnabled == true;
+
   TelephonyConfig _telephonyConfig = const TelephonyConfig.empty();
   TelephonyConfig get telephonyConfig => _telephonyConfig;
 

@@ -518,7 +518,7 @@ void main() {
 
   group('VoiceCallScreen', () {
     testWidgets(
-      'renders cleanly in turn fallback mode with bot name, voice label, captions, and controls without overflow',
+      'renders cleanly in worker-offline turn fallback mode with bot name, voice label, captions, and controls without overflow',
       (tester) async {
         SharedPreferences.setMockInitialValues({});
         tester.view.physicalSize = const Size(360, 640);
@@ -643,10 +643,16 @@ void main() {
               voiceService: voiceService,
               callTokenLoader: (peerId, {roomId, language}) async =>
                   const VoiceCallToken(
-                    mode: 'turn',
-                    livekitEnabled: false,
+                    // LiveKit is configured but the worker is offline, so the
+                    // call downgrades to turn mode instead of the disabled
+                    // LiveKit-unconfigured guidance state.
+                    mode: 'livekit',
+                    livekitEnabled: true,
                     workerOnline: false,
                     ttsEnabled: false,
+                    url: 'wss://demo.livekit.cloud',
+                    token: 'jwt.tok',
+                    room: 'call-b1-1',
                     peerId: 'b1',
                     peerLabel: '운영봇',
                     voiceId: '21m00Tcm4TlvDq8ikWAM',

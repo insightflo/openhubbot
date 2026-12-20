@@ -12,6 +12,7 @@ import '../models/hub_models.dart';
 import '../services/voice_service.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
+import '../widgets/voice_settings_sheet.dart';
 
 /// SharedPreferences key for quick-switch voice language (`'auto'`, `'ko'`, `'en'`).
 const String kVoiceLangPrefKey = 'peers_bridge.voiceLang';
@@ -233,6 +234,11 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   bool _speakerOn = true;
   bool _hangingUp = false;
 
+  /// Voice-t2 LiveKit call gate: true while the hub has no LiveKit call
+  /// server configured. The screen then shows a guidance card (open voice
+  /// settings or close) instead of silently falling back to turn mode.
+  bool _callDisabled = false;
+
   String _voiceLabel = '';
   String _voiceId = '';
   String _userCaption = '';
@@ -400,6 +406,11 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       );
     } catch (e) {
       if (!mounted || _hangingUp) return;
+      if (!widget.controller.isVoiceCallEnabled) {
+        // LiveKit unconfigured on this hub: no silent turn fallback.
+        _enterCallDisabledState();
+        return;
+      }
       _enterTurnMode(
         notice: s.t(
           '허브 통화 토큰을 받지 못해 턴제 통화로 전환했습니다.',
@@ -420,17 +431,19 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
       }
     });
 
-    if (!token.isLiveKit || !token.workerOnline) {
-      final notice = token.livekitEnabled && !token.workerOnline
-          ? s.t(
-              '음성 워커가 오프라인이라 턴제 통화로 연결되었습니다.',
-              'Voice worker offline — connected in turn-based mode.',
-            )
-          : s.t(
-              '턴제 음성 통화 모드입니다. 아래 마이크를 눌러 말씀하세요.',
-              'Turn-based voice mode. Tap Speak below to talk.',
-            );
-      _enterTurnMode(notice: notice);
+    if (!token.isLiveKit) {
+      // Voice-t2 LiveKit call gate: with LiveKit unconfigured the call never
+      // silently downgrades to turn mode; show the disabled guidance state.
+      _enterCallDisabledState();
+      return;
+    }
+    if (!token.workerOnline) {
+      _enterTurnMode(
+        notice: s.t(
+          '음성 워커가 오프라인이라 턴제 통화로 연결되었습니다.',
+          'Voice worker offline · connected in turn-based mode.',
+        ),
+      );
       return;
     }
 
@@ -541,6 +554,21 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     if (errorDetail != null && errorDetail.trim().isNotEmpty) {
       debugPrint('VoiceCallScreen fallback detail: $errorDetail');
     }
+  }
+
+  /// Voice-t2 LiveKit call gate state: LiveKit is unconfigured, so calling is
+  /// disabled. Renders the guidance card (open Voice Settings / close) and
+  /// suppresses every call control until the hub enables LiveKit.
+  void _enterCallDisabledState() {
+    if (!mounted || _hangingUp) return;
+    setState(() {
+      _callDisabled = true;
+      _isTurnMode = false;
+      _liveKitConnected = false;
+      _phase = _CallPhase.idle;
+      _noticeText = '';
+      _errorText = null;
+    });
   }
 
   void _onLiveKitData(lk.DataReceivedEvent event) {
@@ -833,7 +861,17 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
   }
 
   void _onHubChanged() {
-    if (!mounted || _hangingUp || !_isTurnMode) return;
+    if (!mounted || _hangingUp) return;
+    if (_callDisabled) {
+      // The guidance card may have just configured LiveKit via the voice
+      // settings sheet; retry the call as soon as the hub enables it.
+      if (widget.controller.isVoiceCallEnabled) {
+        setState(() => _callDisabled = false);
+        unawaited(_startCall());
+      }
+      return;
+    }
+    if (!_isTurnMode) return;
     final msgs = widget.controller.messagesForRoom(_effectiveRoomId);
     ChatMessage? latestBot;
     for (final m in msgs) {
@@ -1189,7 +1227,9 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     _CallPhase.error => AppColors.rose,
   };
 
-  String _phaseLabel(AppStrings s) => switch (_phase) {
+  String _phaseLabel(AppStrings s) {
+    if (_callDisabled) return s.t('통화 비활성화', 'Calls disabled');
+    return switch (_phase) {
     _CallPhase.connecting => s.t('연결 중…', 'Connecting…'),
     _CallPhase.idle =>
       _muted
@@ -1206,7 +1246,8 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     _CallPhase.thinking => s.t('생각 중…', 'Thinking…'),
     _CallPhase.speaking => s.t('말하는 중…', 'Speaking…'),
     _CallPhase.error => s.t('연결 오류', 'Connection error'),
-  };
+    };
+  }
 
   String _formatElapsed(Duration d) {
     final mins = d.inMinutes.toString().padLeft(2, '0');
@@ -1230,7 +1271,9 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
     final s = AppStrings.of(context, widget.controller);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final ringColor = _ringColorForPhase();
+    final ringColor = _callDisabled
+        ? (isDark ? AppColors.darkMuted : AppColors.slateLightText)
+        : _ringColorForPhase();
     final avatarAccent = AppColors.avatarColorFor(widget.peer.id);
     final bargeInEnabled = _phase == _CallPhase.speaking;
 
@@ -1238,10 +1281,12 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
         ? const [Color(0xFF0A0E15), Color(0xFF0E1726), Color(0xFF0A111C)]
         : const [Color(0xFFF3F7F6), Color(0xFFE6F2EF), Color(0xFFF1F5F9)];
 
-    final transportLabel = _isTurnMode
-        ? s.t('턴제 통화', 'Turn-based Call')
-        : 'LiveKit WebRTC';
-    final transportColor = _isTurnMode ? AppColors.cyan : AppColors.emerald;
+    final transportLabel = _callDisabled
+        ? s.t('LiveKit 미설정 (통화 비활성화)', 'LiveKit unset (calls disabled)')
+        : (_isTurnMode ? s.t('턴제 통화', 'Turn-based Call') : 'LiveKit WebRTC');
+    final transportColor = _callDisabled
+        ? (isDark ? AppColors.darkMuted : AppColors.slateLightText)
+        : (_isTurnMode ? AppColors.cyan : AppColors.emerald);
 
     return PopScope(
       canPop: false,
@@ -1691,6 +1736,135 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                           ),
                         ],
 
+                        // Voice-t2 LiveKit call gate guidance card: LiveKit is
+                        // unconfigured, so calling is disabled with pointers
+                        // to the voice settings sheet instead of a silent
+                        // turn-mode fallback.
+                        if (_callDisabled) ...[
+                          const SizedBox(height: 14),
+                          Semantics(
+                            container: true,
+                            liveRegion: true,
+                            child: Container(
+                              key: const ValueKey('voice-call-disabled-card'),
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: (isDark
+                                    ? AppColors.darkCard
+                                    : Colors.white).withValues(
+                                  alpha: isDark ? 0.86 : 0.94,
+                                ),
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: isDark
+                                      ? AppColors.darkBorder
+                                      : AppColors.lightBorder,
+                                  width: 0.9,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      ExcludeSemantics(
+                                        child: Icon(
+                                          Icons.phone_disabled_rounded,
+                                          size: 18,
+                                          color: isDark
+                                              ? AppColors.darkMuted
+                                              : AppColors.slateLightText,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          key: const ValueKey(
+                                            'voice-call-disabled-message',
+                                          ),
+                                          s.t(
+                                            'LiveKit가 설정되지 않아 통화가 비활성화되어 있습니다',
+                                            'LiveKit is not configured, so calling is disabled.',
+                                          ),
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w700,
+                                            height: 1.35,
+                                            color: cs.onSurface,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    s.t(
+                                      '허브에 실시간 통화 서버(LiveKit)를 연결하면 봇과 양방향 음성 통화를 사용할 수 있습니다.',
+                                      'Connect a LiveKit call server on the hub to enable two-way voice calls.',
+                                    ),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      height: 1.4,
+                                      color: cs.onSurface.withValues(
+                                        alpha: 0.72,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      FilledButton.icon(
+                                        key: const ValueKey(
+                                          'voice-call-disabled-settings-btn',
+                                        ),
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: isDark
+                                              ? AppColors.teal
+                                              : AppColors.chatUnreadLight,
+                                          foregroundColor: isDark
+                                              ? AppColors.darkBg
+                                              : Colors.white,
+                                          iconColor: isDark
+                                              ? AppColors.darkBg
+                                              : Colors.white,
+                                        ),
+                                        onPressed: () => unawaited(
+                                          showVoiceSettingsSheet(
+                                            context,
+                                            widget.controller,
+                                          ),
+                                        ),
+                                        icon: const Icon(
+                                          Icons.tune_rounded,
+                                          size: 16,
+                                        ),
+                                        label: Text(
+                                          s.t('음성 설정 열기', 'Open Voice Settings'),
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        key: const ValueKey(
+                                          'voice-call-disabled-close-btn',
+                                        ),
+                                        onPressed: () => unawaited(_hangUp()),
+                                        icon: const Icon(
+                                          Icons.close_rounded,
+                                          size: 16,
+                                        ),
+                                        label: Text(s.t('닫기', 'Close')),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+
                         if (_noticeText.isNotEmpty) ...[
                           const SizedBox(height: 10),
                           Text(
@@ -1735,11 +1909,12 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                           ),
                         ],
 
-                        const SizedBox(height: 18),
-
-                        // Live caption panel
-                        Container(
-                          key: const ValueKey('voice-call-caption-panel'),
+                        // Live caption panel stays hidden while the call gate
+                        // is disabled; the guidance card replaces it.
+                        if (!_callDisabled) ...[
+                          const SizedBox(height: 18),
+                          Container(
+                            key: const ValueKey('voice-call-caption-panel'),
                           width: double.infinity,
                           padding: const EdgeInsets.all(14),
                           decoration: BoxDecoration(
@@ -1858,8 +2033,9 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                               ],
                             ],
                           ),
-                        ),
-                        if (_recentTranscripts.isNotEmpty) ...[
+                          ),
+                        ],
+                        if (!_callDisabled && _recentTranscripts.isNotEmpty) ...[
                           const SizedBox(height: 12),
                           Container(
                             key: const ValueKey('voice-call-recent-card'),
@@ -2056,39 +2232,44 @@ class _VoiceCallScreenState extends State<VoiceCallScreen>
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
-                      _CallActionButton(
-                        key: const ValueKey('voice-call-mute-btn'),
-                        icon: _muted
-                            ? Icons.mic_off_rounded
-                            : Icons.mic_rounded,
-                        label: _muted
-                            ? s.t('음소거 해제', 'Unmute')
-                            : s.t('음소거', 'Mute'),
-                        active: _muted,
-                        activeColor: AppColors.amber,
-                        onTap: _toggleMute,
-                      ),
-                      _CallActionButton(
-                        key: const ValueKey('voice-call-speaker-btn'),
-                        icon: _speakerOn
-                            ? Icons.volume_up_rounded
-                            : Icons.hearing_rounded,
-                        label: s.t('스피커폰', 'Speaker'),
-                        active: _speakerOn,
-                        activeColor: isDark
-                            ? AppColors.teal
-                            : AppColors.lightTeal,
-                        onTap: _toggleSpeaker,
-                      ),
-                      _CallActionButton(
-                        key: const ValueKey('voice-call-bargein-btn'),
-                        icon: Icons.front_hand_rounded,
-                        label: s.t('말 끊기', 'Interrupt'),
-                        active: bargeInEnabled,
-                        activeColor: AppColors.violet,
-                        enabled: bargeInEnabled,
-                        onTap: bargeInEnabled ? _handleBargeIn : null,
-                      ),
+                      // Call controls stay hidden while the LiveKit call gate
+                      // is disabled; only the hang-up (close) button remains.
+                      if (!_callDisabled)
+                        _CallActionButton(
+                          key: const ValueKey('voice-call-mute-btn'),
+                          icon: _muted
+                              ? Icons.mic_off_rounded
+                              : Icons.mic_rounded,
+                          label: _muted
+                              ? s.t('음소거 해제', 'Unmute')
+                              : s.t('음소거', 'Mute'),
+                          active: _muted,
+                          activeColor: AppColors.amber,
+                          onTap: _toggleMute,
+                        ),
+                      if (!_callDisabled)
+                        _CallActionButton(
+                          key: const ValueKey('voice-call-speaker-btn'),
+                          icon: _speakerOn
+                              ? Icons.volume_up_rounded
+                              : Icons.hearing_rounded,
+                          label: s.t('스피커폰', 'Speaker'),
+                          active: _speakerOn,
+                          activeColor: isDark
+                              ? AppColors.teal
+                              : AppColors.lightTeal,
+                          onTap: _toggleSpeaker,
+                        ),
+                      if (!_callDisabled)
+                        _CallActionButton(
+                          key: const ValueKey('voice-call-bargein-btn'),
+                          icon: Icons.front_hand_rounded,
+                          label: s.t('말 끊기', 'Interrupt'),
+                          active: bargeInEnabled,
+                          activeColor: AppColors.violet,
+                          enabled: bargeInEnabled,
+                          onTap: bargeInEnabled ? _handleBargeIn : null,
+                        ),
                       _CallActionButton(
                         key: const ValueKey('voice-call-hangup-btn'),
                         icon: Icons.call_end_rounded,

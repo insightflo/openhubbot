@@ -96,6 +96,10 @@ class _FakeHub {
   _FakeHub({this.mode = 'autonomous'});
 
   final String mode;
+
+  /// Mirrors hub-side LiveKit enablement so tests can exercise the voice-t2
+  /// call gate (disabled pill while unconfigured, launch once configured).
+  bool livekitEnabled = false;
   final Completer<void>? messageGate = null;
   bool failMessages = false;
 
@@ -130,17 +134,19 @@ class _FakeHub {
       }
       if (path.endsWith('/api/voice/call/token')) {
         return _json(<String, dynamic>{
-          'mode': 'turn',
-          'livekit_enabled': false,
+          'mode': livekitEnabled ? 'livekit' : 'turn',
+          'livekit_enabled': livekitEnabled,
           'worker_online': false,
           'tts_enabled': false,
           'peer_id': 'hubbot',
           'peer_label': '허브봇',
           'chat_room_id': 'direct:hubbot',
+          if (livekitEnabled) 'url': 'wss://demo.livekit.cloud',
+          if (livekitEnabled) 'token': 'jwt.tok',
         });
       }
       if (path.endsWith('/api/voice/config')) {
-        return _json(<String, dynamic>{'livekit_enabled': false});
+        return _json(<String, dynamic>{'livekit_enabled': livekitEnabled});
       }
       if (path.endsWith('/api/telephony/config')) {
         return _json(<String, dynamic>{'enabled': false});
@@ -375,7 +381,7 @@ void main() {
 
   group('ChatRoomScreen HubBot AI-mode voice call', () {
     testWidgets('hides the button in builtin_stage1 and shows it in autonomous, '
-        'then launches VoiceCallScreen', (tester) async {
+        'then launches VoiceCallScreen once LiveKit is configured', (tester) async {
       final stage1 = _FakeHub(mode: 'builtin_stage1');
       final stage1Controller = await _createController(stage1.buildClient);
       addTearDown(stage1Controller.dispose);
@@ -418,6 +424,29 @@ void main() {
         const ValueKey('hubbot-voice-call-btn'),
       );
       expect(voiceBtn, findsOneWidget);
+
+      // Voice-t2 call gate: while LiveKit is unconfigured the pill renders
+      // disabled (no navigation) instead of implying turn-mode calling.
+      expect(autoController.isVoiceCallEnabled, isFalse);
+      expect(
+        tester.widget<InkWell>(voiceBtn).onTap,
+        isNull,
+      );
+      await tester.tap(voiceBtn, warnIfMissed: false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.byType(VoiceCallScreen), findsNothing);
+
+      // Enabling LiveKit on the hub re-enables the same pill and the tap
+      // launches the call screen again.
+      autonomous.livekitEnabled = true;
+      await autoController.refreshVoiceConfig();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(
+        tester.widget<InkWell>(voiceBtn).onTap,
+        isNotNull,
+      );
 
       await tester.tap(voiceBtn);
       await tester.pump();

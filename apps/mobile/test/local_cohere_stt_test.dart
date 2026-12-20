@@ -14,6 +14,7 @@ import 'package:peers_bridge_mobile/screens/voice_call_screen.dart';
 import 'package:peers_bridge_mobile/services/demo_hub_client.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/services/voice_service.dart';
+import 'package:peers_bridge_mobile/models/hub_models.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 import 'package:peers_bridge_mobile/widgets/voice_settings_sheet.dart';
@@ -983,8 +984,20 @@ void main() {
               controller: controller,
               peer: peer,
               voiceService: voiceService,
+              // LiveKit is configured but the voice worker is offline, so the
+              // call legitimately enters turn mode (the LiveKit-unconfigured
+              // gate keeps the disabled guidance state instead).
               callTokenLoader: (_, {roomId, language}) async =>
-                  throw Exception('turn-mode-only'),
+                  const VoiceCallToken(
+                mode: 'livekit',
+                livekitEnabled: true,
+                workerOnline: false,
+                url: 'wss://demo.livekit.cloud',
+                token: 'jwt.tok',
+                room: 'call-b1-1',
+                peerId: 'b1',
+                peerLabel: '\uc6b4\uc601\ubd07',
+              ),
             ),
           ),
         );

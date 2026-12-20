@@ -568,6 +568,8 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
       ),
       child: Text(
         label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(
           fontSize: 10.5,
           fontWeight: FontWeight.w700,
@@ -590,7 +592,8 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
             ),
           ),
         ),
-        if (badge != null && badgeColor != null) _statusChip(badge, badgeColor),
+        if (badge != null && badgeColor != null)
+          Flexible(child: _statusChip(badge, badgeColor)),
       ],
     );
   }
@@ -1064,6 +1067,139 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
     );
   }
 
+  /// Voice-t2 default: the on-device STT engine (`VoiceService` native
+  /// SpeechRecognizer) presented as the zero-key default choice. Mirrors the
+  /// local Cohere card layout so device STT is selectable in one tap without
+  /// any cloud provider or API key.
+  Widget _buildDeviceSttCard({required AppStrings s, required bool isDark}) {
+    final cardBg = isDark ? AppColors.darkCard : const Color(0xFFF8FAFC);
+    final cardBorder = isDark ? AppColors.darkBorder : AppColors.lightBorder;
+    final titleColor = isDark ? AppColors.darkText : AppColors.lightText;
+    final subtitleColor = isDark ? AppColors.darkSoft : const Color(0xFF475569);
+    final accentColor = isDark ? AppColors.teal : AppColors.lightTeal;
+
+    final activeBg = isDark ? AppColors.primaryBg : const Color(0xFFD8F3EE);
+    final activeBorder = isDark
+        ? AppColors.primaryBorder
+        : AppColors.lightTeal.withValues(alpha: 0.45);
+    final activeFg = isDark ? AppColors.primaryText : const Color(0xFF0A4F48);
+
+    final bool deviceActive =
+        widget.controller.effectiveVoiceEngine == 'device';
+    final primaryBtnStyle = FilledButton.styleFrom(
+      backgroundColor: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+      foregroundColor: isDark ? AppColors.darkBg : Colors.white,
+      iconColor: isDark ? AppColors.darkBg : Colors.white,
+    );
+
+    return Container(
+      key: const Key('voice-stt-device-default-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: cardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ExcludeSemantics(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Icon(
+                    Icons.smartphone_rounded,
+                    size: 18,
+                    color: accentColor,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '디바이스 내장 (기본 · 키 불필요)',
+                    'Built-in Device (Default · No key)',
+                  ),
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    height: 1.3,
+                    color: titleColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Text(
+            s.t(
+              '기기 내장 SpeechRecognizer로 API 키 없이 바로 음성 입력을 사용할 수 있습니다.',
+              'Instant STT via the built-in SpeechRecognizer, no API key needed.',
+            ),
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.4,
+              color: subtitleColor,
+            ),
+          ),
+          const SizedBox(height: 10),
+          if (deviceActive)
+            Container(
+              key: const Key('voice-stt-device-active-indicator'),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 10,
+                vertical: 7,
+              ),
+              decoration: BoxDecoration(
+                color: activeBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: activeBorder),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ExcludeSemantics(
+                    child: Icon(
+                      Icons.verified_rounded,
+                      size: 15,
+                      color: activeFg,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      s.t('기본 엔진 사용 중', 'Active Default Engine'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: activeFg,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            FilledButton.icon(
+              key: const Key('voice-stt-device-use-default-btn'),
+              style: primaryBtnStyle,
+              onPressed: () async {
+                await widget.controller.setVoiceEnginePref('device');
+                if (!mounted) return;
+                setState(() => _enginePref = 'device');
+              },
+              icon: const Icon(Icons.bolt_rounded, size: 16),
+              label: Text(s.t('기본 엔진으로 사용', 'Use as Default Engine')),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context, widget.controller);
@@ -1181,12 +1317,12 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                     cur.ttsEnabled ? AppColors.emerald : AppColors.darkMuted,
                   ),
                   _statusChip(
-                    '${s.t('통화', 'Call')}: ${cur.livekitEnabled ? (cur.workerOnline ? s.t('LiveKit 온라인', 'LiveKit Ready') : s.t('통화 서버 대기 중', 'Call server offline')) : s.t('턴제', 'Turn')}',
+                    '${s.t('통화', 'Call')}: ${cur.livekitEnabled ? (cur.workerOnline ? s.t('LiveKit 온라인', 'LiveKit Ready') : s.t('통화 서버 대기 중', 'Call server offline')) : s.t('미설정 (통화 비활성화)', 'Unset (calls disabled)')}',
                     cur.livekitEnabled
                         ? (cur.workerOnline
                               ? AppColors.emerald
                               : AppColors.amber)
-                        : AppColors.darkMuted,
+                        : mutedReadable,
                   ),
                 ],
               ),
@@ -1466,6 +1602,8 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                   ),
                 ),
               ),
+              const SizedBox(height: 10),
+              _buildDeviceSttCard(s: s, isDark: isDark),
               if (_showLocalDownloadHint ||
                   (_enginePref == 'local' && !localStatus.installed)) ...[
                 const SizedBox(height: 8),
@@ -1567,7 +1705,10 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                   DropdownMenuItem(
                     value: 'device',
                     child: Text(
-                      s.t('디바이스 기본 내장 TTS (무료)', 'Built-in Device TTS (Free)'),
+                      s.t(
+                        '디바이스 내장 (기본 · 키 불필요)',
+                        'Built-in Device (Default · No key)',
+                      ),
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
@@ -1824,21 +1965,26 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                     ? (cur.workerOnline
                           ? s.t('통화 준비됨', 'Ready')
                           : s.t('통화 서버 대기 중', 'Call server offline'))
-                    : s.t('선택 · 미설정', 'Optional'),
+                    : s.t(
+                        'LiveKit 미설정 (통화 비활성화)',
+                        'LiveKit unset (calls disabled)',
+                      ),
                 badgeColor: cur.livekitEnabled
                     ? (cur.workerOnline ? AppColors.emerald : AppColors.amber)
-                    : AppColors.darkMuted,
+                    : mutedReadable,
               ),
               const SizedBox(height: 6),
               Text(
-                s.t(
-                  '실시간 통화 서버(LiveKit)가 연결되면 봇과 자연스럽게 양방향 통화를 할 수 있습니다. 미설정 시에도 기본 턴제 통화가 자동으로 동작합니다.',
-                  'Connect a LiveKit call server for natural two-way voice calls with interruption support. Standard turn-based calls work automatically even without it.',
-                ),
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  color: AppColors.darkMuted,
-                ),
+                cur.livekitEnabled
+                    ? s.t(
+                        '실시간 통화 서버(LiveKit)가 연결되면 봇과 자연스럽게 양방향 통화를 할 수 있습니다. 미설정 시에도 기본 턴제 통화가 자동으로 동작합니다.',
+                        'Connect a LiveKit call server for natural two-way voice calls with interruption support. Standard turn-based calls work automatically even without it.',
+                      )
+                    : s.t(
+                        '실시간 통화 서버(LiveKit)를 연결하면 봇과 양방향 음성 통화를 사용할 수 있습니다. LiveKit 미설정 시 통화 버튼은 비활성화됩니다.',
+                        'Connect a LiveKit call server for two-way voice calls. Without LiveKit configured, call buttons stay disabled.',
+                      ),
+                style: TextStyle(fontSize: 11.5, color: mutedReadable),
               ),
               const SizedBox(height: 10),
               TextField(
