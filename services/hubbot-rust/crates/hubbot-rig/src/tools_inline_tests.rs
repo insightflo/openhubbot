@@ -1747,6 +1747,352 @@ async fn executes_update_hub_settings_with_partial_payload() {
     assert!(body.get("hide_completed_rooms").is_none());
 }
 
+#[test]
+fn report_tools_parse_round_trip_and_definitions_are_exposed() {
+    // Tool definitions and registry specs must both advertise the surface.
+    let definitions = hubbot_tool_definitions();
+    let names = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect::<Vec<_>>();
+    for expected in ["create_report", "list_reports", "get_report"] {
+        assert!(names.contains(&expected), "missing tool: {expected}");
+    }
+    let create = definitions
+        .iter()
+        .find(|definition| definition.name == "create_report")
+        .expect("create_report definition");
+    assert_eq!(
+        create.parameters["required"],
+        json!(["title", "summary", "body_md"])
+    );
+    for field in [
+        "title", "summary", "body_md", "category", "room_id", "task_id",
+    ] {
+        assert!(
+            create.parameters["properties"].get(field).is_some(),
+            "create_report schema missing {field}"
+        );
+    }
+    assert!(
+        create.description.contains("open_marker")
+            && create.description.contains("[[report:<id>|<title>]]"),
+        "create_report description must teach the open_marker contract: {}",
+        create.description
+    );
+    let list = definitions
+        .iter()
+        .find(|definition| definition.name == "list_reports")
+        .expect("list_reports definition");
+    for field in ["q", "category", "room_id", "status", "limit"] {
+        assert!(
+            list.parameters["properties"].get(field).is_some(),
+            "list_reports schema missing {field}"
+        );
+    }
+    let get = definitions
+        .iter()
+        .find(|definition| definition.name == "get_report")
+        .expect("get_report definition");
+    assert_eq!(get.parameters["required"], json!(["id"]));
+    for spec_name in ["list_reports", "get_report"] {
+        let spec = tool_spec(spec_name).expect("registry spec");
+        assert_eq!(spec.surface, ToolSurface::Core);
+        assert_eq!(spec.action_kind, ACTION_READ);
+        assert!(routine_tool_allowed(spec_name, false));
+    }
+    // Report reads stay routine-allowed, but drafting reports does not.
+    assert!(!routine_tool_allowed("create_report", false));
+    let create_spec = tool_spec("create_report").expect("create_report spec");
+    assert_eq!(create_spec.surface, ToolSurface::Core);
+    assert_eq!(create_spec.action_kind, ACTION_READ);
+    assert!(!create_spec.is_read_only_inspection);
+
+    // JSON argument parsing round-trips through parse_tool_call.
+    let create_args = json!({
+        "title": "주간 인프라 감사",
+        "summary": "구버전 1대",
+        "body_md": "# 주간 인프라 감사\n- 구버전 1대",
+        "category": "감사",
+        "room_id": "grp:ops",
+        "task_id": 46
+    });
+    let parsed = parse_tool_call("create_report", &create_args).expect("create_report parses");
+    assert_eq!(
+        parsed,
+        HubBotAction::CreateReport {
+            title: "주간 인프라 감사".to_owned(),
+            summary: "구버전 1대".to_owned(),
+            body_md: "# 주간 인프라 감사\n- 구버전 1대".to_owned(),
+            category: Some("감사".to_owned()),
+            room_id: Some("grp:ops".to_owned()),
+            task_id: Some(46),
+        }
+    );
+    assert_eq!(parsed.tool_name(), "create_report");
+    let serialized = serde_json::to_value(&parsed).expect("action serializes");
+    let decoded: HubBotAction = serde_json::from_value(serialized).expect("action deserializes");
+    assert_eq!(decoded, parsed);
+
+    // body_md aliases stay accepted, mirroring upsert_dossier's summary.
+    let alias = parse_tool_call(
+        "create_report",
+        &json!({"title": "t", "summary": "s", "body": "본문"}),
+    )
+    .expect("alias body_md parses");
+    match alias {
+        HubBotAction::CreateReport { body_md, .. } => assert_eq!(body_md, "본문"),
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let list_args = json!({"q": "감사", "category": "ops", "room_id": "grp:ops", "status": "archived", "limit": 500});
+    let parsed = parse_tool_call("list_reports", &list_args).expect("list_reports parses");
+    assert_eq!(
+        parsed,
+        HubBotAction::ListReports {
+            q: Some("감사".to_owned()),
+            category: Some("ops".to_owned()),
+            room_id: Some("grp:ops".to_owned()),
+            status: Some("archived".to_owned()),
+            // Out-of-range limits are clamped into 1..=100 at parse time.
+            limit: Some(100),
+        }
+    );
+    assert_eq!(parsed.tool_name(), "list_reports");
+    let no_filter =
+        parse_tool_call("list_reports", &json!({})).expect("list_reports parses with no filters");
+    assert_eq!(
+        no_filter,
+        HubBotAction::ListReports {
+            q: None,
+            category: None,
+            room_id: None,
+            status: None,
+            limit: None,
+        }
+    );
+
+    let parsed = parse_tool_call("get_report", &json!({"id": 7})).expect("get_report parses");
+    assert_eq!(parsed, HubBotAction::GetReport { id: 7 });
+    assert_eq!(parsed.tool_name(), "get_report");
+    let string_id =
+        parse_tool_call("get_report", &json!({"id": "7"})).expect("numeric string id parses");
+    assert_eq!(string_id, HubBotAction::GetReport { id: 7 });
+}
+
+#[test]
+fn report_tools_parse_rejects_missing_fields_and_invalid_shapes() {
+    let missing_body = parse_tool_call("create_report", &json!({"title": "t", "summary": "s"}))
+        .expect_err("missing body_md must fail");
+    assert!(missing_body.contains("missing or empty `body_md`"));
+    let missing_title = parse_tool_call("create_report", &json!({"summary": "s", "body_md": "b"}))
+        .expect_err("missing title must fail");
+    assert!(missing_title.contains("missing or empty `title`"));
+    let missing_id = parse_tool_call("get_report", &json!({})).expect_err("missing id must fail");
+    assert!(missing_id.contains("missing or invalid `id`"));
+
+    // Non-positive ids parse but policy validation denies the empty shape,
+    // mirroring update_task's zero-id handling.
+    let peers = peers();
+    let zero_id = parse_tool_call("get_report", &json!({"id": 0})).expect("zero id parses");
+    assert_eq!(
+        DECISION_DENY,
+        evaluate_interactive(&zero_id, &peers, false, false)
+    );
+    let blank_title = parse_tool_call(
+        "create_report",
+        &json!({"title": "   ", "summary": "s", "body_md": "b"}),
+    )
+    .expect_err("blank title must fail parsing");
+    assert!(blank_title.contains("missing or empty `title`"));
+}
+
+#[tokio::test]
+async fn executes_create_report_defaults_room_to_context_and_returns_marker() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/reports");
+        (
+            201,
+            json!({
+                "id": 9,
+                "title": "배포 장애 회고",
+                "open_marker": "[[report:9|배포 장애 회고]]"
+            }),
+        )
+    })
+    .await;
+    let mut ctx = context();
+    ctx.recent_messages = vec![json!({
+        "id": 3928,
+        "room_id": "grp:ops",
+        "from_id": "human",
+        "text": "장애 회고 보고서로 정리해줘",
+        "sent_at": "2026-12-16T00:00:00Z"
+    })];
+    let action = HubBotAction::CreateReport {
+        title: "배포 장애 회고".to_owned(),
+        summary: "원인과 재발 방지책 정리".to_owned(),
+        body_md: "# 배포 장애 회고\n## 원인\n- 설정 누락".to_owned(),
+        category: Some("회고".to_owned()),
+        room_id: None,
+        task_id: Some(46),
+    };
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["id"], 9);
+    assert_eq!(result.data["open_marker"], "[[report:9|배포 장애 회고]]");
+    assert!(result.message.contains("[[report:9|배포 장애 회고]]"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("report body");
+    assert_eq!(body["title"], "배포 장애 회고");
+    assert_eq!(body["summary"], "원인과 재발 방지책 정리");
+    assert_eq!(body["body_md"], "# 배포 장애 회고\n## 원인\n- 설정 누락");
+    assert_eq!(body["category"], "회고");
+    // Omitted room defaults to the current room from context.
+    assert_eq!(body["room_id"], "grp:ops");
+    assert_eq!(body["task_id"], 46);
+}
+
+#[tokio::test]
+async fn executes_create_report_prefers_explicit_room_and_synthesizes_marker() {
+    let (client, server) = client_and_server(|_| (201, json!({"id": 11}))).await;
+    let mut ctx = context();
+    ctx.recent_messages = vec![json!({
+        "id": 1,
+        "room_id": "grp:ops",
+        "from_id": "human",
+        "text": "채팅으로",
+        "sent_at": "2026-12-16T00:00:00Z"
+    })];
+    let action = HubBotAction::CreateReport {
+        title: "정기 감사".to_owned(),
+        summary: "이상 없음".to_owned(),
+        body_md: "# 정기 감사".to_owned(),
+        category: None,
+        room_id: Some("task:46".to_owned()),
+        task_id: None,
+    };
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    // The broker omitted both title and open_marker, so the executor
+    // synthesizes them from the returned id and the action title.
+    assert_eq!(result.data["title"], "정기 감사");
+    assert_eq!(result.data["open_marker"], "[[report:11|정기 감사]]");
+    assert!(result.message.contains("[[report:11|정기 감사]]"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("report body");
+    assert_eq!(body["room_id"], "task:46");
+    assert!(body.get("category").is_none());
+    assert!(body.get("task_id").is_none());
+}
+
+#[tokio::test]
+async fn executes_create_report_without_any_room_omits_the_field() {
+    let (client, server) = client_and_server(|_| {
+        (
+            201,
+            json!({"id": 12, "title": "분석", "open_marker": "[[report:12|분석]]"}),
+        )
+    })
+    .await;
+    let action = HubBotAction::CreateReport {
+        title: "분석".to_owned(),
+        summary: "요약".to_owned(),
+        body_md: "# 분석".to_owned(),
+        category: None,
+        room_id: None,
+        task_id: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("report body");
+    // No room signal at all: let the broker apply its own current-room default.
+    assert!(body.get("room_id").is_none());
+}
+
+#[tokio::test]
+async fn executes_list_reports_with_default_limit_and_passes_filters() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "GET");
+        assert!(request.path.starts_with("/api/hubbot/reports"));
+        (
+            200,
+            json!({
+                "reports": [
+                    {"id": 7, "title": "주간 인프라 감사"},
+                    {"id": 9, "title": "배포 장애 회고"}
+                ],
+                "count": 2
+            }),
+        )
+    })
+    .await;
+    let action = HubBotAction::ListReports {
+        q: Some("감사".to_owned()),
+        category: None,
+        room_id: Some("grp:ops".to_owned()),
+        status: None,
+        limit: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("2건"));
+    assert_eq!(result.data["count"], 2);
+    assert_eq!(result.data["reports"][1]["id"], 9);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.contains("q="));
+    assert!(requests[0].path.contains("room_id=grp%3Aops"));
+    // Omitted limit defaults to 20.
+    assert!(requests[0].path.contains("limit=20"));
+}
+
+#[tokio::test]
+async fn executes_get_report_and_surfaces_broker_error() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/hubbot/reports/9");
+        (
+            200,
+            json!({"id": 9, "title": "배포 장애 회고", "body_md": "# 배포 장애 회고"}),
+        )
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::GetReport { id: 9 },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["id"], 9);
+    assert_eq!(result.data["body_md"], "# 배포 장애 회고");
+    assert_eq!(server.requests().len(), 1);
+
+    // Broker failures surface as broker_error results, never as silent ok.
+    let (client, server) = client_and_server(|_| (404, json!({"error": "report not found"}))).await;
+    let result = execute_broker_action(
+        &HubBotAction::GetReport { id: 999 },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(!result.ok, "missing report must fail");
+    assert!(result.message.contains("보고서 조회"));
+    assert_eq!(result.data["error"], "broker_error");
+    assert_eq!(server.requests().len(), 1);
+}
+
 fn schedule_upsert_action(bot_id: &str) -> HubBotAction {
     HubBotAction::UpsertBotSchedule {
         id: None,
@@ -4950,11 +5296,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_56_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_59_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        56,
-        "TOOL_REGISTRY must cover exactly 56 tools"
+        59,
+        "TOOL_REGISTRY must cover exactly 59 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -4968,8 +5314,8 @@ fn tool_registry_covers_exactly_56_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        56,
-        "tool definitions must expose 56 tools"
+        59,
+        "tool definitions must expose 59 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -4980,7 +5326,7 @@ fn tool_registry_covers_exactly_56_unique_tools_matching_definitions() {
 }
 
 #[test]
-fn tool_registry_action_kind_matches_parsed_action_for_all_51_tools() {
+fn tool_registry_action_kind_matches_parsed_action_for_all_tools() {
     for spec in TOOL_REGISTRY {
         let args = minimal_valid_tool_args(spec.name);
         let action = parse_tool_call(spec.name, &args)
@@ -5008,7 +5354,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 31, "ACTION_READ must cover exactly 31");
+    assert_eq!(count(ACTION_READ), 34, "ACTION_READ must cover exactly 34");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -5042,6 +5388,8 @@ fn tool_registry_routine_allowlists_are_exact() {
         "record_shared_state",
         "list_routines",
         "list_memories",
+        "list_reports",
+        "get_report",
         "list_pending_approvals",
         "ops_self_audit",
         "list_missions",
@@ -5052,7 +5400,7 @@ fn tool_registry_routine_allowlists_are_exact() {
     .collect();
     assert_eq!(
         base, expected_base,
-        "routine base allowlist must be exact 17"
+        "routine base allowlist must be exact 19"
     );
     assert!(!base.contains("list_background_jobs"));
     assert!(!base.contains("list_host_capabilities"));
@@ -5470,12 +5818,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_29_core_and_56_extended_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_32_core_and_59_extended_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        29,
-        "hubbot_core_tool_definitions must expose exactly 29 Core tools"
+        32,
+        "hubbot_core_tool_definitions must expose exactly 32 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -5490,7 +5838,7 @@ fn core_and_chat_tool_definitions_expose_exact_29_core_and_56_extended_surfaces(
 
     let core_set: StdHashSet<&str> = core_names.iter().copied().collect();
     let expected_core_set: StdHashSet<&str> = [
-        // Inspection/Read & Local Brain (16)
+        // Inspection/Read & Local Brain (19)
         "list_peers",
         "list_rooms",
         "read_room_messages",
@@ -5502,6 +5850,9 @@ fn core_and_chat_tool_definitions_expose_exact_29_core_and_56_extended_surfaces(
         "list_pending_approvals",
         "list_routines",
         "list_memories",
+        "list_reports",
+        "get_report",
+        "create_report",
         "fleet_health_audit",
         "ops_self_audit",
         "diagnose_stuck_task",
@@ -5529,7 +5880,7 @@ fn core_and_chat_tool_definitions_expose_exact_29_core_and_56_extended_surfaces(
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 29);
+    assert_eq!(chat_default.len(), 32);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -5546,7 +5897,7 @@ fn core_and_chat_tool_definitions_expose_exact_29_core_and_56_extended_surfaces(
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 56);
+    assert_eq!(chat_extended.len(), 59);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [

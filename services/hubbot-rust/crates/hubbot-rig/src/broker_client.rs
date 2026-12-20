@@ -1062,6 +1062,59 @@ impl BrokerClient {
         Ok(envelope.memories)
     }
 
+    /// Create one formatted report document (`POST /api/hubbot/reports`).
+    ///
+    /// The broker owns the report schema and returns the created row,
+    /// including the `open_marker` chat link the model echoes back to the
+    /// user. `room_id` may be omitted by the caller when the broker should
+    /// apply its own room default.
+    pub async fn create_report(&self, payload: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/reports", payload).await
+    }
+
+    /// List formatted reports (`GET /api/hubbot/reports`) with optional
+    /// keyword (`q`), `category`, `room_id`, `status`, and `limit` filters.
+    ///
+    /// Empty filter strings are dropped so the broker stays the schema
+    /// owner for every reported envelope shape.
+    pub async fn list_reports(
+        &self,
+        q: Option<&str>,
+        category: Option<&str>,
+        room_id: Option<&str>,
+        status: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value, BrokerError> {
+        let mut params: Vec<(&str, String)> = Vec::with_capacity(5);
+        if let Some(keyword) = q.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("q", keyword.to_owned()));
+        }
+        for (key, value) in [
+            ("category", category),
+            ("room_id", room_id),
+            ("status", status),
+        ] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                params.push((key, value.to_owned()));
+            }
+        }
+        if let Some(limit) = limit {
+            params.push(("limit", limit.to_string()));
+        }
+        self.send_json(
+            self.request(Method::GET, "/api/hubbot/reports")
+                .query(&params),
+        )
+        .await
+    }
+
+    /// Fetch one formatted report by numeric id
+    /// (`GET /api/hubbot/reports/{id}`).
+    pub async fn get_report(&self, id: i64) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, &format!("/api/hubbot/reports/{id}")))
+            .await
+    }
+
     async fn post_empty(&self, path: &str) -> Result<Value, BrokerError> {
         self.send_json(
             self.request(Method::POST, path)
@@ -2536,6 +2589,107 @@ mod tests {
             !error.contains(TOKEN),
             "error must not leak the bearer token"
         );
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_report_posts_payload_to_reports_route() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/reports");
+            (
+                201,
+                json!({
+                    "id": 7,
+                    "title": "주간 인프라 감사",
+                    "open_marker": "[[report:7|주간 인프라 감사]]"
+                }),
+            )
+        })
+        .await;
+
+        let payload = json!({
+            "title": "주간 인프라 감사",
+            "summary": "구버전 1대, 오프라인 0대",
+            "body_md": "# 주간 인프라 감사\n- 구버전 1대",
+            "category": "감사",
+            "room_id": "direct:hubbot",
+            "task_id": 46
+        });
+        let response = client
+            .create_report(&payload)
+            .await
+            .expect("report created");
+
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["open_marker"], "[[report:7|주간 인프라 감사]]");
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("report body");
+        assert_eq!(body, payload);
+    }
+
+    #[tokio::test]
+    async fn list_reports_sends_only_non_empty_filters() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert!(request.path.starts_with("/api/hubbot/reports"));
+            (200, json!({"reports": [], "count": 0}))
+        })
+        .await;
+
+        let response = client
+            .list_reports(
+                Some("audit"),
+                Some("   "),
+                Some("direct:hubbot"),
+                None,
+                Some(20),
+            )
+            .await
+            .expect("report list");
+        assert_eq!(response["count"], 0);
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].path.starts_with("/api/hubbot/reports?"));
+        assert!(recorded[0].path.contains("q=audit"));
+        assert!(recorded[0].path.contains("room_id=direct%3Ahubbot"));
+        assert!(recorded[0].path.contains("limit=20"));
+        // Blank and absent filters must never reach the wire.
+        assert!(!recorded[0].path.contains("category="));
+        assert!(!recorded[0].path.contains("status="));
+    }
+
+    #[tokio::test]
+    async fn get_report_hits_id_route_and_surfaces_http_failure() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/api/hubbot/reports/9");
+            (
+                200,
+                json!({"id": 9, "title": "장애 회고", "body_md": "# 장애 회고"}),
+            )
+        })
+        .await;
+
+        let response = client.get_report(9).await.expect("report fetch");
+        assert_eq!(response["id"], 9);
+        assert_eq!(response["title"], "장애 회고");
+        assert_eq!(server.requests().len(), 1);
+
+        let (client, server) =
+            client_and_server(|_| (404, json!({"error": "report not found"}))).await;
+        let error = client
+            .get_report(999)
+            .await
+            .expect_err("missing report must error")
+            .to_string();
+        assert!(error.contains("404"), "unexpected error text: {error}");
         assert_eq!(server.requests().len(), 1);
     }
 }

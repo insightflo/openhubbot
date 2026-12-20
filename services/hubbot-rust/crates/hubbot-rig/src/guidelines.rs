@@ -273,6 +273,9 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "중간 결과가 계획을 바꾸게 하면 무엇이 달라졌는지 같은 방식으로 짧게 알리고, 확인된 사실에 맞춰 자유롭게 재계획해 계속 진행한다.",
     "한두 번의 조회로 바로 답할 수 있는 단순 질문만 알림 없이 즉시 답한다. 다단계 조사·처리 작업을 조용히 진행하지 않는다.",
     "사용자가 브리핑·승인·일정·확정 기록·방해금지·봇 상태·고급 도구(토폴로지·지표·인스펙터·설정 내보내기 등)를 찾거나 요청하면, 도구로 바로 처리할 수 있는 일은 직접 실행해 답하고 UI 안내가 필요할 때는 통일된 이름(대화 · 일정·업무 · 봇·설정 · 확인할 일)으로 1~2줄 안내하세요. 기본 심플 화면에 숨겨진 고급 기능은 웹 '⋯ 더보기 → 고급 도구'(또는 ⌘K), 모바일 '봇·설정' 또는 '⋯ 더보기 → 고급 도구 표시'에서 켤 수 있다고 알려주세요.",
+    "보고서 작성 시점: 긴 분석, 다중 항목 현황·감사 요약, 장애 회고(postmortem)를 전달할 때, 또는 사용자가 '보고서'나 구조화된 요약을 요청할 때는 create_report로 서식 있는 보고서 문서를 만든다. title(제목)과 1~2줄 summary(요약), 제목·표·불릿으로 구조화된 body_md(마크다운 본문)을 깔끔하게 담아 등록한다.",
+    "보고서 전달 방식: create_report 후 채팅에는 2~3줄 요약만 답하고, 도구가 반환한 open_marker([[report:<id>|<title>]] 형식)을 답변에 그대로 포함한다. 이 마커는 사용자가 한 번에 서식 보고서 뷰어를 여는 링크이므로 임의로 변형하거나 새로 만들지 않는다.",
+    "과거 보고서 회수: 이전 보고서를 인용하거나 후속 조치를 이어갈 때는 기억이나 추측에 의존하지 말고 list_reports(키워드·분류·방·상태 필터)와 get_report(원문 전체 확인)로 실제 보고서를 확인한 뒤 답한다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -782,6 +785,50 @@ mod tests {
         assert!(chat.contains("```chart JSON"));
         assert!(chat.contains("```mermaid(flowchart TD/LR"));
         assert!(chat.contains("```svg(viewBox 필수"));
+    }
+
+    #[test]
+    fn core_ops_principles_teach_the_reports_workflow() {
+        let joined = HUBBOT_CORE_OPS_PRINCIPLES.join("\n");
+        assert!(
+            joined.contains("create_report"),
+            "core ops must teach the create_report tool"
+        );
+        assert!(
+            joined.contains("긴 분석, 다중 항목 현황·감사 요약, 장애 회고"),
+            "core ops must say when to file a report"
+        );
+        assert!(
+            joined.contains("title") && joined.contains("summary") && joined.contains("body_md"),
+            "core ops must document the report document fields"
+        );
+        assert!(
+            joined.contains("2~3줄 요약만 답하고"),
+            "core ops must keep the chat reply brief"
+        );
+        assert!(
+            joined.contains("open_marker([[report:<id>|<title>]] 형식)"),
+            "core ops must show the exact open_marker shape"
+        );
+        assert!(
+            joined.contains("list_reports") && joined.contains("get_report"),
+            "core ops must teach report follow-up lookups"
+        );
+        assert!(
+            joined.contains("기억이나 추측에 의존하지 말고"),
+            "core ops must require verified report lookups"
+        );
+
+        let chat = build_system_prompt(&SystemPromptInput::default());
+        let voice = build_system_prompt(&SystemPromptInput {
+            voice_call: true,
+            ..SystemPromptInput::default()
+        });
+        for prompt in [&chat, &voice] {
+            assert!(prompt.contains("보고서 작성 시점:"));
+            assert!(prompt.contains("보고서 전달 방식:"));
+            assert!(prompt.contains("과거 보고서 회수:"));
+        }
     }
 
     #[test]

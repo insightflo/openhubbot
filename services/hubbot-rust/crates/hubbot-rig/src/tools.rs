@@ -485,6 +485,32 @@ pub enum HubBotAction {
     },
     ListRoutines,
     ListMemories,
+    CreateReport {
+        title: String,
+        summary: String,
+        body_md: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
+    },
+    ListReports {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    GetReport {
+        id: i64,
+    },
     ListPendingApprovals,
     ListBackgroundJobs {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -806,6 +832,9 @@ impl HubBotAction {
             Self::RecordSharedState { .. } => "record_shared_state",
             Self::ListRoutines => "list_routines",
             Self::ListMemories => "list_memories",
+            Self::CreateReport { .. } => "create_report",
+            Self::ListReports { .. } => "list_reports",
+            Self::GetReport { .. } => "get_report",
             Self::ListPendingApprovals => "list_pending_approvals",
             Self::ListBackgroundJobs { .. } => "list_background_jobs",
             Self::StartBackgroundJob { .. } => "start_background_job",
@@ -867,6 +896,9 @@ impl HubBotAction {
             | Self::RecordSharedState { .. }
             | Self::ListRoutines
             | Self::ListMemories
+            | Self::CreateReport { .. }
+            | Self::ListReports { .. }
+            | Self::GetReport { .. }
             | Self::ListPendingApprovals
             | Self::ListBackgroundJobs { .. }
             | Self::StartBackgroundJob { .. }
@@ -970,7 +1002,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (29) are advertised by default on foreground chat and
+/// `Core` tools (32) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (27) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1103,7 +1135,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 56-tool HubBot surface, in the same order as
+/// The complete 59-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1137,6 +1169,9 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_control("record_shared_state", ToolSurface::Core, true, false, false),
     inspection("list_routines", ToolSurface::Core, true),
     inspection("list_memories", ToolSurface::Core, true),
+    read_control("create_report", ToolSurface::Core, false, false, false),
+    read_control("list_reports", ToolSurface::Core, true, false, false),
+    read_control("get_report", ToolSurface::Core, true, false, false),
     inspection("list_pending_approvals", ToolSurface::Core, true),
     inspection("list_background_jobs", ToolSurface::Extended, false),
     read_control(
@@ -1323,7 +1358,7 @@ pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_REGISTRY.iter().find(|spec| spec.name == name)
 }
 
-/// Routine base allowlist derived from the registry: the sixteen read and
+/// Routine base allowlist derived from the registry: the nineteen read and
 /// draft/inspection tools available even when bot outreach is disabled.
 pub fn routine_base_tool_names() -> Vec<&'static str> {
     TOOL_REGISTRY
@@ -1368,7 +1403,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 29-tool Core surface when `extended_tools` is `false`, or all 56 tools
+/// the 32-tool Core surface when `extended_tools` is `false`, or all 59 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -1648,6 +1683,40 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             "list_memories",
             "공유 운영 메모리 목록을 조회합니다.",
             schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "create_report",
+            "긴 분석, 다중 항목 현황·감사 요약, 장애 회고(postmortem), 또는 사용자가 '보고서'나 구조화된 요약을 요청할 때 서식 있는 보고서 문서로 만들어 등록합니다. title(제목), summary(1~2줄 요약), body_md(제목·표·불릿으로 구조화된 마크다운 본문)을 담아 호출하고, 응답에 반환된 open_marker([[report:<id>|<title>]] 형식)을 채팅 답변에 그대로 포함해 사용자가 한 번에 보고서 뷰어를 열 수 있게 하세요. 채팅에는 2~3줄 요약만 답합니다.",
+            schema_object(
+                json!({
+                    "title": str_schema("보고서 제목"),
+                    "summary": str_schema("1~2줄 요약(목록·카드에 표시)"),
+                    "body_md": str_schema("마크다운 본문(제목·표·불릿 등으로 구조화)"),
+                    "category": opt_str_schema("보고서 분류(예: 현황, 감사, 분석, 회고)"),
+                    "room_id": opt_str_schema("보고서를 올릴 방 ID(생략 시 현재 대화 방)"),
+                    "task_id": int_schema("연결할 업무 ID(>0)"),
+                }),
+                &["title", "summary", "body_md"],
+            ),
+        ),
+        tool_def(
+            "list_reports",
+            "등록된 보고서 목록을 조회합니다. 과거 보고서를 인용하거나 후속 조치를 확인할 때는 추측하지 말고 이 도구로 실제 보고서를 찾으세요. 키워드(q), 분류(category), 방(room_id), 상태(status)로 좁힐 수 있습니다.",
+            schema_object(
+                json!({
+                    "q": opt_str_schema("제목·요약 검색어"),
+                    "category": opt_str_schema("분류 필터"),
+                    "room_id": opt_str_schema("특정 방의 보고서로 제한"),
+                    "status": opt_str_schema("상태 필터"),
+                    "limit": int_schema("최대 결과 수(1-100, 기본 20)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "get_report",
+            "보고서 하나를 ID로 조회해 전체 본문(body_md)과 상태를 확인합니다. 후속 보고나 이전 결정 회수 시 원문을 그대로 확인하세요.",
+            schema_object(json!({"id": int_schema("조회할 보고서 ID(>0)")}), &["id"]),
         ),
         tool_def(
             "list_pending_approvals",
@@ -2358,6 +2427,25 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         }),
         "list_routines" => Ok(HubBotAction::ListRoutines),
         "list_memories" => Ok(HubBotAction::ListMemories),
+        "create_report" => Ok(HubBotAction::CreateReport {
+            title: req_string(args, "title", name)?,
+            summary: req_string(args, "summary", name)?,
+            body_md: opt_string_any(args, &["body_md", "body", "markdown", "content", "text"])
+                .ok_or_else(|| format!("{name}: missing or empty `body_md`"))?,
+            category: opt_string(args, "category"),
+            room_id: opt_string(args, "room_id"),
+            task_id: opt_i64(args, "task_id"),
+        }),
+        "list_reports" => Ok(HubBotAction::ListReports {
+            q: opt_string_any(args, &["q", "query"]),
+            category: opt_string(args, "category"),
+            room_id: opt_string(args, "room_id"),
+            status: opt_string(args, "status"),
+            limit: opt_usize(args, "limit").map(|value| value.clamp(1, 100)),
+        }),
+        "get_report" => Ok(HubBotAction::GetReport {
+            id: req_i64(args, "id", name)?,
+        }),
         "list_pending_approvals" => Ok(HubBotAction::ListPendingApprovals),
         "list_background_jobs" => Ok(HubBotAction::ListBackgroundJobs {
             status: opt_string(args, "status"),
@@ -2824,6 +2912,22 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::DiagnoseStuckTask { task_id, .. } => task_id.is_none_or(positive_id),
         HubBotAction::PlanMission { goal, .. } => nonblank(goal),
         HubBotAction::SaveSharedMemory { title, rule, .. } => nonblank(title) && nonblank(rule),
+        HubBotAction::CreateReport {
+            title,
+            summary,
+            body_md,
+            task_id,
+            ..
+        } => {
+            nonblank(title)
+                && nonblank(summary)
+                && nonblank(body_md)
+                && task_id.is_none_or(positive_id)
+        }
+        HubBotAction::ListReports { limit, .. } => {
+            limit.is_none_or(|value| (1..=100).contains(&value))
+        }
+        HubBotAction::GetReport { id } => positive_id(*id),
         HubBotAction::UpsertDossier {
             scope,
             title,
@@ -3996,6 +4100,11 @@ fn action_summary_plain(
         }
         HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
         HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
+        HubBotAction::CreateReport { title, .. } => {
+            format!("보고서 '{}'을(를) 작성합니다", clip_chars(title, 60))
+        }
+        HubBotAction::ListReports { .. } => "보고서 목록을 조회합니다".to_owned(),
+        HubBotAction::GetReport { id } => format!("보고서 #{id}을(를) 조회합니다"),
         HubBotAction::ListPendingApprovals => "대기 중인 승인 카드 목록을 조회합니다".to_owned(),
         HubBotAction::ListBackgroundJobs { .. } => "백그라운드 작업 목록을 조회합니다".to_owned(),
         HubBotAction::StartBackgroundJob { title, .. } => {
@@ -4474,6 +4583,71 @@ fn action_preview_lines_plain(
     user_tz: Option<&str>,
 ) -> Vec<String> {
     match action {
+        HubBotAction::CreateReport {
+            title,
+            category,
+            room_id,
+            task_id,
+            ..
+        } => {
+            lines.push(format!("제목: {}", clip_chars(title, 80)));
+            if let Some(category) = category
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("분류: {}", clip_chars(category, 40)));
+            }
+            if let Some(room_id) = room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("대상 방: {room_id}"));
+            }
+            if let Some(task_id) = task_id {
+                lines.push(format!("연결 업무: #{task_id}"));
+            }
+        }
+        HubBotAction::ListReports {
+            q,
+            category,
+            room_id,
+            status,
+            limit,
+        } => {
+            if let Some(q) = q
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("검색어: {}", clip_chars(q, 80)));
+            }
+            if let Some(category) = category
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("분류: {}", clip_chars(category, 40)));
+            }
+            if let Some(room_id) = room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("방: {room_id}"));
+            }
+            if let Some(status) = status
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                lines.push(format!("상태: {status}"));
+            }
+            if let Some(limit) = limit {
+                lines.push(format!("최대 건수: {limit}"));
+            }
+        }
         HubBotAction::AskBotStatus {
             bot_id,
             topic,
@@ -5144,6 +5318,76 @@ fn put_opt_string(map: &mut Map<String, Value>, key: &str, value: Option<&String
     if let Some(value) = value {
         map.insert(key.to_owned(), Value::String(value.clone()));
     }
+}
+
+/// Best-effort current room for report placement: the room of the most
+/// recent broker context message, which is the conversation the turn is
+/// answering. `None` when the context carries no room at all, so callers can
+/// fall back to the broker's own room default.
+fn current_context_room_id(ctx: &BrokerContext) -> Option<String> {
+    ctx.recent_messages
+        .iter()
+        .rev()
+        .filter_map(|message| message.get("room_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|room| !room.is_empty())
+        .map(str::to_owned)
+        .next()
+}
+
+/// Guarantee the `create_report` chat contract: the returned JSON always
+/// carries `title` and an `open_marker` link (`[[report:<id>|<title>]]`) the
+/// model echoes back so the user can open the formatted report viewer in one
+/// tap. Brokers that already return both fields are passed through untouched;
+/// `id` itself always comes from the broker response.
+fn ensure_report_chat_contract(response: &mut Value, fallback_title: &str) {
+    let Some(map) = response.as_object_mut() else {
+        return;
+    };
+    let report_id = map.get("id").and_then(Value::as_i64);
+    let title = map
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| fallback_title.trim().to_owned());
+    let has_title = map
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_title && !title.is_empty() {
+        map.insert("title".to_owned(), Value::String(title.clone()));
+    }
+    let already_marked = map
+        .get("open_marker")
+        .and_then(Value::as_str)
+        .is_some_and(|marker| !marker.trim().is_empty());
+    if !already_marked
+        && let Some(report_id) = report_id
+        && !title.is_empty()
+    {
+        let marker = format!("[[report:{report_id}|{}]]", clip_chars(&title, 60));
+        map.insert("open_marker".to_owned(), Value::String(marker));
+    }
+}
+
+/// Count rows in a `GET /api/hubbot/reports` response without assuming one
+/// fixed envelope: the broker may answer with a `reports` array, a `count`
+/// field, or a bare array, and stays the schema owner.
+fn report_list_count(value: &Value) -> usize {
+    value
+        .get("count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+        .or_else(|| {
+            value
+                .get("reports")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .or_else(|| value.as_array().map(Vec::len))
+        })
+        .unwrap_or(0)
 }
 
 fn put_opt_u32(map: &mut Map<String, Value>, key: &str, value: Option<u32>) {
@@ -7095,6 +7339,97 @@ pub async fn execute_broker_action_with_jobs(
             ),
             Err(error) => broker_error("메모리 조회", error),
         },
+        HubBotAction::CreateReport {
+            title,
+            summary,
+            body_md,
+            category,
+            room_id,
+            task_id,
+        } => {
+            // Room default contract: an explicit non-blank room wins, then
+            // the progress-notification room (background job source room),
+            // then the room of the most recent context message. When none of
+            // those is known the field is omitted so the broker applies its
+            // own current-room default.
+            let effective_room_id = room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    progress_context
+                        .as_ref()
+                        .map(|context| context.room_id().to_owned())
+                })
+                .or_else(|| current_context_room_id(ctx));
+            let mut payload = Map::new();
+            payload.insert("title".to_owned(), json!(title));
+            payload.insert("summary".to_owned(), json!(summary));
+            payload.insert("body_md".to_owned(), json!(body_md));
+            put_opt_string(&mut payload, "category", category.as_ref());
+            if let Some(room) = effective_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                payload.insert("room_id".to_owned(), json!(room));
+            }
+            if let Some(task_id) = task_id.filter(|value| *value > 0) {
+                payload.insert("task_id".to_owned(), json!(task_id));
+            }
+            match broker.create_report(&Value::Object(payload)).await {
+                Ok(mut value) => {
+                    ensure_report_chat_contract(&mut value, title);
+                    let marker = value
+                        .get("open_marker")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let message = if marker.trim().is_empty() {
+                        format!("보고서 '{}'을(를) 등록했습니다.", clip_chars(title, 60))
+                    } else {
+                        format!(
+                            "보고서 '{}'을(를) 등록했습니다. 채팅 답변에 열기 마커 {marker}를 그대로 포함하세요.",
+                            clip_chars(title, 60)
+                        )
+                    };
+                    ActionExecutionResult::success(message, value)
+                }
+                Err(error) => broker_error("보고서 생성", error),
+            }
+        }
+        HubBotAction::ListReports {
+            q,
+            category,
+            room_id,
+            status,
+            limit,
+        } => {
+            let effective_limit = limit.unwrap_or(20).clamp(1, 100);
+            match broker
+                .list_reports(
+                    q.as_deref(),
+                    category.as_deref(),
+                    room_id.as_deref(),
+                    status.as_deref(),
+                    Some(effective_limit),
+                )
+                .await
+            {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("보고서 {}건을 확인했습니다.", report_list_count(&value)),
+                    value,
+                ),
+                Err(error) => broker_error("보고서 목록 조회", error),
+            }
+        }
+        HubBotAction::GetReport { id } => match broker.get_report(*id).await {
+            Ok(value) => {
+                ActionExecutionResult::success(format!("보고서 #{id}을(를) 조회했습니다."), value)
+            }
+            Err(error) => broker_error("보고서 조회", error),
+        },
         HubBotAction::ListPendingApprovals => {
             let approvals = pending_approval_entries(Some(ctx))
                 .iter()
@@ -8611,6 +8946,8 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "plan_mission" => json!({"goal": "g"}),
         "launch_mission" => json!({"mission_id": 1}),
         "save_shared_memory" => json!({"title": "t", "rule": "r"}),
+        "create_report" => json!({"title": "t", "summary": "s", "body_md": "b"}),
+        "get_report" => json!({"id": 1}),
         "upsert_dossier" => json!({"scope": "s", "title": "t", "summary": "x"}),
         "suppress_false_positive" => json!({"scope": "s", "title": "t", "reason": "x"}),
         "upsert_bot_schedule" => json!({
