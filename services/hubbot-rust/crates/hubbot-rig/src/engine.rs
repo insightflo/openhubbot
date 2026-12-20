@@ -6,6 +6,7 @@
 //! broker/tool execution in this crate's existing modules. This file only
 //! orchestrates those primitives into the foreground/background lifecycle.
 
+use crate::activation_gate;
 use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
 use crate::compaction::{
     TokenCompactionConfig, TokenCompactionOutcome, apply_token_compaction,
@@ -581,6 +582,12 @@ const MAX_READ_ONLY_FOREGROUND_ROUNDS: usize = 6;
 const TRUNCATED_FRAGMENT_MIN_CHARS: usize = 24;
 const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 잘렸습니다. 긴 추론 없이 핵심 답변만 한국어로 완전한 문장으로 바로 작성해 주세요.";
 const ENGLISH_NARRATION_RETRY_PROMPT: &str = "영문 실행 예고 혼잣말(예: Let me check...)을 최종 답변으로 출력하지 말고, 필요한 도구를 지금 바로 호출하거나 이미 확인한 사실만으로 한국어 최종 보고를 작성하세요.";
+/// Bounded 1-retry LLM-native self-correction nudge for the turn-exit
+/// activation gate: a foreground turn that would end with no reply and no
+/// handoff while an unanswered-input ledger entry is still open gets exactly
+/// one chance to produce a real reply or an explicit handoff. This rides the
+/// LLM prompt only; the runtime never substitutes a canned user-facing text.
+const ACTIVATION_GATE_RETRY_PROMPT: &str = "지금까지 어떤 실제 답변 텍스트도 작성하지 않은 채 턴이 끝나려 합니다. 사용자의 원래 요청에 바로 답하는 실제 답변 텍스트를 이번 라운드에서 작성하세요. 사용자 확인이 꼭 필요하면 물어볼 점을 명확한 질문으로 작성하고, 답변 대신 작업을 넘겨야 한다면 해당 작업을 실제로 실행하는 도구 호출 또는 배경 작업 위임으로 명시적으로 인계하세요. 빈 응답은 허용되지 않습니다.";
 const KOREAN_PROMISE_RETRY_PROMPT: &str = "방금 응답은 실제 도구를 호출하지 않고 '만들겠습니다', '확인하겠습니다' 같은 앞으로 하겠다는 의지만으로 턴을 끝냈습니다. 의지 선언을 반복하지 말고 지금 즉시 필요한 실행 도구(create_report, list_tasks, get_task, list_reports, send_message_to_bot 등)를 호출해 실제로 실행하세요. 사용자 확인이 꼭 필요하면 물어볼 점을 명확한 질문으로만 작성하세요.";
 const ENGLISH_NARRATION_FOREGROUND_FALLBACK: &str = "죄송합니다. 필요한 확인을 끝까지 완료하지 못했습니다. 실제 확인이 끝나지 않은 상태라 결과를 확정해 보고드릴 수 없습니다.";
 const ENGLISH_NARRATION_BACKGROUND_ERROR: &str =
@@ -4982,6 +4989,11 @@ pub struct HubBotEngine {
     /// Every runtime (foreground, confirmation, routine, background) reports
     /// through the same in-memory dedup window.
     defect_sink: DefectReportSink,
+    /// Unanswered-input ledger (`hubbot_activation_sources`) for foreground
+    /// human turns. An additive SQLite table sharing the engine's database
+    /// file when opened through [`HubBotEngine::open`]; in-memory otherwise.
+    /// Fail-open: a ledger error never breaks or delays the user turn.
+    activation_store: Arc<Mutex<rusqlite::Connection>>,
 }
 
 impl HubBotEngine {
@@ -4994,7 +5006,8 @@ impl HubBotEngine {
         max_concurrent_jobs: usize,
     ) -> Result<Self, EngineError> {
         let report_broker = Arc::clone(&broker);
-        let pool = WorkSessionPool::new(db_path, max_concurrent_jobs, move |report| {
+        let db_path = db_path.as_ref().to_path_buf();
+        let pool = WorkSessionPool::new(&db_path, max_concurrent_jobs, move |report| {
             if report.jobs.iter().all(is_silent_digest_result) {
                 tracing::debug!(
                     job_ids = ?report.jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
@@ -5049,7 +5062,12 @@ impl HubBotEngine {
                 }
             });
         })?;
-        let engine = Self::new(broker, pool);
+        let mut engine = Self::new(broker, pool);
+        // The unanswered-input ledger shares the engine database file when the
+        // engine is durable; a ledger open failure falls back to the bounded
+        // in-memory ledger instead of blocking engine startup.
+        engine.activation_store = Self::activation_store_at_path(db_path.as_ref());
+        engine.activation_prune_stale_sources();
         // Rehydrate the durable pending-outreach wakeups so a restart never
         // silently abandons an unanswered outreach (Issue #209).
         engine.rehydrate_pending_outreach_followups();
@@ -5087,6 +5105,7 @@ impl HubBotEngine {
                 dedup: Arc::new(Mutex::new(HashMap::new())),
                 emitted: Arc::new(AtomicU64::new(0)),
             },
+            activation_store: Self::activation_gate_in_memory_store(),
         }
     }
 
@@ -5108,6 +5127,84 @@ impl HubBotEngine {
     /// produced from it.
     fn emit_hubbot_defect_async(&self, source: &str, tool_name: &str, summary: &str, detail: &str) {
         self.defect_sink.emit(source, tool_name, summary, detail);
+    }
+
+    /// Open one ledger entry for a foreground human turn (intake). Routines,
+    /// bot reports, outreach, and system blocks never reach the foreground
+    /// turn path, so this is exactly the unanswered human input ledger.
+    /// Strictly fail-open: a ledger error never breaks or delays the turn.
+    fn activation_open_source_for_turn(&self, request: &HubBotTurnRequest) {
+        let input = activation_gate::ActivationSourceInput {
+            room_id: request.reply_room_id().to_owned(),
+            message_id: request.message_id,
+            sender_id: request.sender_id.clone(),
+            prompt: request.text.clone(),
+            now_ms: activation_gate::now_ms(),
+        };
+        let store = lock_mutex(&self.activation_store);
+        if let Err(error) = activation_gate::open_activation_source(&store, &input) {
+            tracing::debug!(error = %error, "activation ledger open failed; gate stays fail-open");
+        }
+    }
+
+    /// Whether the room still has an open ledger entry (turn-exit gate).
+    /// Fail-open: a ledger read error never blocks or nudges a turn.
+    fn activation_room_has_open_source(&self, room_id: &str) -> bool {
+        let store = lock_mutex(&self.activation_store);
+        activation_gate::list_open_activation_sources(&store, Some(room_id))
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Close every open ledger entry for the room at turn exit. Strictly
+    /// fail-quiet: a ledger write error never breaks the user turn.
+    fn activation_close_room_sources(&self, room_id: &str, reason: &str) {
+        let store = lock_mutex(&self.activation_store);
+        if let Err(error) =
+            activation_gate::close_activation_sources_for_room(&store, room_id, reason)
+        {
+            tracing::debug!(error = %error, "activation ledger close failed; entries stay open");
+        }
+    }
+
+    /// Delete ledger rows older than the 24h cap. Called once on engine open.
+    fn activation_prune_stale_sources(&self) {
+        let store = lock_mutex(&self.activation_store);
+        if let Err(error) = activation_gate::prune_stale_activation_sources(
+            &store,
+            activation_gate::ACTIVATION_SOURCE_MAX_AGE_MS,
+        ) {
+            tracing::debug!(error = %error, "activation ledger stale prune failed");
+        }
+    }
+
+    /// Ledger connection bound to the engine database file. Fail-open: any
+    /// open/schema error degrades to the bounded in-memory ledger.
+    fn activation_store_at_path(path: &Path) -> Arc<Mutex<rusqlite::Connection>> {
+        let opened = rusqlite::Connection::open(path).and_then(|conn| {
+            activation_gate::ensure_activation_sources_table(&conn)?;
+            Ok(conn)
+        });
+        match opened {
+            Ok(conn) => Arc::new(Mutex::new(conn)),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "activation ledger database unavailable; using in-memory ledger"
+                );
+                Self::activation_gate_in_memory_store()
+            }
+        }
+    }
+
+    /// Bounded in-memory fallback ledger used when the database file cannot
+    /// be opened (fail-open).
+    fn activation_gate_in_memory_store() -> Arc<Mutex<rusqlite::Connection>> {
+        let conn =
+            rusqlite::Connection::open_in_memory().expect("open in-memory activation ledger");
+        activation_gate::ensure_activation_sources_table(&conn)
+            .expect("create activation_sources schema");
+        Arc::new(Mutex::new(conn))
     }
 
     /// Override the bounded outreach follow-up auto-wakeup wait in
@@ -6802,6 +6899,12 @@ impl HubBotEngine {
 
         self.detach_or_cancel_previous(&request);
 
+        // Foreground human turn intake: open the unanswered-input ledger entry
+        // for this prompt. Chat-work-split offloads, builtin stages, and empty
+        // prompts already returned above, so only real foreground turns reach
+        // this line and the turn-exit gate can rely on an open entry existing.
+        self.activation_open_source_for_turn(&request);
+
         let turn_id = self.turn_counter.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
         let entered_work_phase = Arc::new(AtomicBool::new(false));
@@ -7108,7 +7211,8 @@ impl HubBotEngine {
         // turn itself is never aborted on a timer. Voice sanitization stays
         // here (not in the caller) so a detached turn's completion report is
         // always voice-sanitized before it is posted.
-        self.execute_turn_inner(
+        let outcome = self
+            .execute_turn_inner(
             request.clone(),
             cancellation,
             entered_work_phase,
@@ -7134,7 +7238,22 @@ impl HubBotEngine {
                 }
             }
             output
-        })
+        });
+        // Turn-exit activation gate accounting: a successful non-empty reply
+        // or a spawned task/outreach handoff closes the room's open ledger
+        // entries (`answered` / `handed_off`). Any error or silent drop keeps
+        // them open so the unanswered input stays observable and recoverable.
+        if let Ok(output) = &outcome
+            && (!output.text.trim().is_empty() || output.job_id.is_some())
+        {
+            let reason = if output.job_id.is_some() {
+                activation_gate::ACTIVATION_CLOSE_HANDED_OFF
+            } else {
+                activation_gate::ACTIVATION_CLOSE_ANSWERED
+            };
+            self.activation_close_room_sources(request.reply_room_id(), reason);
+        }
+        outcome
     }
 
     async fn execute_turn_inner(
@@ -7424,6 +7543,11 @@ impl HubBotEngine {
             .saturating_add(usize::try_from(max_auto_handoff_depth).unwrap_or(0));
         let mut segment_round = 0_usize;
         let mut runtime_meter_line: Option<String> = None;
+        // Turn-exit activation gate state: the runaway guard and the bounded
+        // 1-retry self-correction budget for silent empty replies.
+        let mut runaway = activation_gate::RunawayTracker::new();
+        let mut activation_gate_retry_used = false;
+        let activation_room_id = request.reply_room_id().to_owned();
 
         for _total_round in 0..max_total_rounds {
             if segment_round >= FOREGROUND_MAX_TOOL_ROUNDS {
@@ -7666,6 +7790,44 @@ impl HubBotEngine {
             let response = round_completion.response;
             let stripped_text = strip_trailing_choice_blocks(&response.text);
             if response.tool_calls.is_empty() {
+                // Turn-exit activation gate: this round produced no tool call
+                // and no reply text, so the unanswered human input would be
+                // silently dropped. While an activation source is still open
+                // and no task/outreach handoff has happened, grant exactly one
+                // LLM-native self-correction retry demanding a real reply or
+                // an explicit handoff; the runaway guard stops any further
+                // silent-drop loop before the full round budget burns out.
+                if stripped_text.trim().is_empty()
+                    && pending_confirmation.is_empty()
+                    && !entered_work_phase.load(Ordering::SeqCst)
+                    && last_job_id.is_none()
+                    && self.activation_room_has_open_source(&activation_room_id)
+                {
+                    match runaway.record_unsettled_empty_round() {
+                        activation_gate::RunawayVerdict::Stop { reason } => {
+                            tracing::warn!(
+                                round = round + 1,
+                                reason,
+                                "runaway guard stopped consecutive silent empty rounds"
+                            );
+                            break;
+                        }
+                        activation_gate::RunawayVerdict::Continue
+                            if !activation_gate_retry_used && round + 1 < max_total_rounds =>
+                        {
+                            activation_gate_retry_used = true;
+                            tracing::warn!(
+                                round = round + 1,
+                                "silent empty reply on an open activation source; retrying once with self-correction nudge"
+                            );
+                            messages.push(LlmMessage::assistant(response.text.clone()));
+                            messages
+                                .push(LlmMessage::user(ACTIVATION_GATE_RETRY_PROMPT.to_owned()));
+                            continue;
+                        }
+                        activation_gate::RunawayVerdict::Continue => {}
+                    }
+                }
                 let truncated_fragment =
                     is_suspicious_truncated_fragment(&stripped_text, response.truncated);
                 if !truncated_fragment
@@ -8525,6 +8687,22 @@ impl HubBotEngine {
             }
             let tool_results = results_by_index.into_iter().flatten().collect::<Vec<_>>();
             if tool_results.is_empty() {
+                break;
+            }
+            // Runaway guard: rounds that repeat the exact same calls and
+            // receive the same outcomes mean the loop stopped making
+            // progress; terminate cleanly and let the synthesis path answer
+            // from the collected evidence instead of burning the full round
+            // budget on the same round over and over.
+            let fingerprint = activation_gate::tool_round_fingerprint(&round_calls, &tool_results);
+            if let activation_gate::RunawayVerdict::Stop { reason } =
+                runaway.record_tool_round(&fingerprint)
+            {
+                tracing::warn!(
+                    round = round + 1,
+                    reason,
+                    "runaway guard stopped identical tool-result loop; answering from collected evidence"
+                );
                 break;
             }
             messages.push(LlmMessage::assistant_tool_calls(
@@ -12079,3 +12257,204 @@ fn build_routine_user_message(
 #[cfg(test)]
 #[path = "engine_inline_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod activation_gate_turn_exit_tests {
+    use super::*;
+    use crate::activation_gate::{
+        ACTIVATION_CLOSE_ANSWERED, ACTIVATION_STATE_CLOSED, ACTIVATION_STATE_OPEN, ActivationSource,
+    };
+    use crate::test_support::MockHttpServer;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::time::{Duration, timeout};
+
+    const AG_NUDGE_MARKER: &str = "사용자의 원래 요청에 바로 답하는 실제 답변 텍스트";
+
+    struct AgTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl AgTempDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            let unique = format!(
+                "hubbot-rig-activation-gate-test-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).expect("create test tempdir");
+            Self { path }
+        }
+    }
+
+    impl Drop for AgTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn ag_test_config(llm_url: &str) -> HubBotConfig {
+        HubBotConfig {
+            provider: "openai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "test-model".to_owned(),
+            base_url: llm_url.to_owned(),
+            api_key: "activation-gate-test-secret".to_owned(),
+            ..HubBotConfig::default()
+        }
+    }
+
+    fn ag_turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
+        HubBotTurnRequest {
+            sender_id: "human".to_owned(),
+            text: text.to_owned(),
+            message_id: Some(1),
+            voice_call: false,
+            config,
+            mode: "chat".to_owned(),
+            history: Vec::new(),
+            scope_room_id: None,
+        }
+    }
+
+    fn ag_openai_response_text(text: &str) -> Value {
+        json!({
+            "id":"chatcmpl-test",
+            "object":"chat.completion",
+            "created":0,
+            "model":"test-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        })
+    }
+
+    async fn ag_broker(llm_url: &str) -> MockHttpServer {
+        let llm_url = llm_url.to_owned();
+        MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await
+    }
+
+    async fn ag_engine(broker_url: String) -> (HubBotEngine, AgTempDir) {
+        let dir = AgTempDir::new();
+        let broker = Arc::new(BrokerClient::new(broker_url, "hub-token").expect("broker"));
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 2, |_| {}).expect("pool");
+        (HubBotEngine::new(broker, pool), dir)
+    }
+
+    fn ag_room_sources(engine: &HubBotEngine) -> Vec<ActivationSource> {
+        let conn = lock_mutex(&engine.activation_store);
+        activation_gate::list_activation_sources_for_room(&conn, HUBBOT_ROOM_ID)
+            .expect("list room sources")
+    }
+
+    fn ag_open_sources(engine: &HubBotEngine) -> Vec<ActivationSource> {
+        let conn = lock_mutex(&engine.activation_store);
+        activation_gate::list_open_activation_sources(&conn, Some(HUBBOT_ROOM_ID))
+            .expect("list open sources")
+    }
+
+    #[tokio::test]
+    async fn turn_exit_gate_closes_open_source_on_real_reply() {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                ag_openai_response_text("업무 현황을 확인했습니다. 현재 등록된 업무는 없습니다."),
+            )
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker = ag_broker(&llm_url).await;
+        let (engine, _dir) = ag_engine(broker.base_url.clone()).await;
+
+        let response = timeout(
+            Duration::from_secs(5),
+            engine.handle_turn(ag_turn_request(
+                "업무 현황 확인해줘",
+                ag_test_config(&llm_url),
+            )),
+        )
+        .await
+        .expect("foreground turn completes");
+        assert!(response.ok, "turn failed: {}", response.text);
+        assert!(response.text.contains("업무 현황"));
+
+        let rows = ag_room_sources(&engine);
+        assert_eq!(rows.len(), 1, "intake must open exactly one ledger row");
+        assert_eq!(rows[0].state, ACTIVATION_STATE_CLOSED);
+        assert_eq!(
+            rows[0].closed_reason.as_deref(),
+            Some(ACTIVATION_CLOSE_ANSWERED),
+            "a real reply closes the source as answered"
+        );
+        assert!(rows[0].closed_at_ms.is_some());
+        assert!(ag_open_sources(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_exit_gate_nudges_once_on_silent_drop_and_keeps_source_open() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let _ = llm_calls.fetch_add(1, Ordering::SeqCst);
+                (200, ag_openai_response_text("   "))
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker = ag_broker(&llm_url).await;
+        let (engine, _dir) = ag_engine(broker.base_url.clone()).await;
+
+        let _ = timeout(
+            Duration::from_secs(5),
+            engine.handle_turn(ag_turn_request("상황 확인해줘", ag_test_config(&llm_url))),
+        )
+        .await
+        .expect("foreground turn completes");
+
+        let requests = llm.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "exactly one bounded self-correction retry, never the full round budget"
+        );
+        assert!(
+            requests[1].body.contains(AG_NUDGE_MARKER),
+            "the retry round must carry the LLM-native self-correction nudge"
+        );
+        let rows = ag_room_sources(&engine);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].state, ACTIVATION_STATE_OPEN,
+            "a silent drop must leave the source open (unanswered ledger)"
+        );
+        assert_eq!(rows[0].closed_reason, None);
+    }
+}
