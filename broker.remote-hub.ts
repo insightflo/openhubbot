@@ -33,6 +33,7 @@ import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephon
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInspectorModule, sanitizeTracePayload } from "./broker/inspector";
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
+import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
 import { isIPv6 } from "node:net";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
@@ -46,6 +47,7 @@ import {
   getHubBotProvider,
   HUBBOT_OPENCODE_DEFAULTS,
   loadHubBotConfig,
+  maskSecret,
   normalizeHubBotBaseUrl,
   normalizeHubBotProviderId,
   normalizeOptionalIanaTimeZone,
@@ -2860,6 +2862,14 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           // human read-ack (POST /api/messages/read) so the unread divider
           // renders in `direct:hubbot`.
           broadcastDashboardMessage(replyId);
+          // Telegram outbound mirror: fire-and-forget, never blocks the HubBot
+          // turn. Only direct:hubbot replies are mirrored (topic/group rooms
+          // stay dashboard-scoped).
+          if (roomId === HUBBOT_ROOM_ID) {
+            void telegramModule.mirrorHubBotOutbound(replyText).catch(() => {
+              /* Mirror failures never surface inside the HubBot turn. */
+            });
+          }
           return;
         }
         const acceptedWithoutImmediateText = Boolean(data && data.ok === true && (
@@ -2883,11 +2893,12 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
     // Never post a stale reply OR a stale timeout fallback for a dead turn.
     if (turn.superseded()) return;
     const message = redactSecrets(error instanceof Error ? error.message : String(error));
+    const fallbackText = `⚠️ 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.\n(${message.slice(0, 160)})`;
     try {
       const replyId = insertMessageRow(
         HUBBOT_ID,
         input.senderId,
-        `⚠️ 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.\n(${message.slice(0, 160)})`,
+        fallbackText,
         HUBBOT_NAME,
         "peer",
         [],
@@ -2896,6 +2907,11 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
       );
       // Issue #213: error fallback replies also stay unread until read-ack.
       broadcastDashboardMessage(replyId);
+      if (roomId === HUBBOT_ROOM_ID) {
+        void telegramModule.mirrorHubBotOutbound(fallbackText).catch(() => {
+          /* Mirror failures never surface inside the HubBot turn. */
+        });
+      }
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
     turn.release();
@@ -2968,6 +2984,32 @@ async function handleHubBotRoute(req: Request, url: URL, path: string, method: s
 
 async function handleHubBotRouteInner(req: Request, url: URL, path: string, method: string): Promise<Response> {
   const sub = path.slice("/api/hubbot".length);
+  // Telegram Bot API bridge routes (broker/telegram.ts). All four share the
+  // standard hub auth (401 earlier in route()) and never echo bot_token back.
+  if (sub === "/telegram/config") {
+    if (method === "GET") {
+      return Response.json(telegramModule.handleGetConfig(), { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "PUT") {
+      const body = await readJsonObject(req, { allowEmpty: true });
+      const result = telegramModule.handlePutConfig(body);
+      if (!result.ok) return Response.json(result, { status: 400 });
+      broadcastSnapshot();
+      return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "DELETE") {
+      const result = telegramModule.handleDeleteConfig();
+      if (!result.ok) return Response.json(result, { status: 400 });
+      broadcastSnapshot();
+      return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+    }
+  }
+  if (method === "POST" && sub === "/telegram/test") {
+    const body = await readOptionalJsonObject(req);
+    const result = await telegramModule.handleTestConnection(body);
+    if (!result.ok) return Response.json(result, { status: 400 });
+    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  }
   if (method === "GET" && sub === "/runtime") {
     return await handleHubBotRuntimeRoute();
   }
@@ -20521,6 +20563,37 @@ const watchers = createWatchersModule({
   broadcast: broadcastHubBotWatchersEvent,
   onWatcherTriggered: wakeHubBotForWatcherDelta,
 });
+// Telegram Bot API subsystem (broker/telegram.ts): long-polling inbound
+// bridge + outbound mirror behind authenticated /api/hubbot/telegram/* routes.
+// Inbound allowlisted messages reuse the exact canonical HubBot turn pipeline
+// (handleHubBotSendMessage inserts into direct:hubbot and triggers
+// processHubBotTurn), so Telegram chat and the dashboard share one source of
+// truth for every HubBot conversation (architecture gate: LLM-native, no
+// template replies are ever synthesized here).
+async function handleTelegramInboundMessage(evt: TelegramInboundEvent): Promise<void> {
+  const human = db.query(
+    "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
+  ).get() as { id: string } | null;
+  const senderId = (human?.id ?? `telegram:${evt.userId}`).trim() || "dashboard";
+  const alias = evt.displayName.trim() || (evt.username.trim() ? `@${evt.username.trim()}` : "");
+  const result = handleHubBotSendMessage({
+    from_id: senderId,
+    from_alias: alias || null,
+    from_role: "human",
+    text: evt.text,
+    attachments: [],
+    reply_to_id: null,
+  });
+  if (!result.ok) throw new Error(result.error || "telegram_inbound_rejected");
+}
+const telegramModule = createTelegramModule({
+  getSetting: (key: string) => hubBotSettingStore.getSetting(key),
+  setSetting: (key: string, value: string) => hubBotSettingStore.setSetting(key, value),
+  deleteSetting: (key: string) => hubBotSettingStore.deleteSetting(key),
+  maskSecret,
+  apiBaseUrl: process.env.CLAUDE_PEERS_TELEGRAM_API_BASE_URL || undefined,
+  onInboundMessage: handleTelegramInboundMessage,
+});
 // Bot Inspector subsystem (broker/inspector.ts): the read-only per-bot
 // inspector behind GET /api/peers/:id/inspector, created with this broker's
 // runtime deps injected, keeping the module decoupled from broker internals.
@@ -20699,6 +20772,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && path === "/hubbot/auth/status") ||
     (method === "GET" && path === "/hubbot/briefing") ||
     (method === "POST" && path === "/hubbot/watchdog/scan") ||
+    ((method === "GET" || method === "PUT" || method === "DELETE") && path === "/hubbot/telegram/config") ||
+    (method === "POST" && path === "/hubbot/telegram/test") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/memories") ||
     (method === "POST" && path === "/hubbot/memories/seed-defaults") ||
     (method === "GET" && path === "/hubbot/memories/search") ||
@@ -20817,7 +20892,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isHubBotOptionalBodyPost = method === "POST" &&
-    /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel)|watchers\/\d+\/check)$/.test(path);
+    /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel)|watchers\/\d+\/check|telegram\/test)$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
@@ -22582,6 +22657,12 @@ const botScheduleWakeupTimer = PEERS_SCHEDULE_WAKEUP_INTERVAL_MS > 0 && isSchedu
 // disables the timer entirely (tests). Default is a lightweight 30s tick that
 // only checks due enabled watchers; unchanged fingerprints cost zero tokens.
 watchers.start();
+// Telegram Bot API polling loop: starts only when a config with enabled +
+// bot_token is already stored; `CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL=1`
+// skips even that probe (tests / operators who drive polling manually).
+if (process.env.CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL !== "1") {
+  telegramModule.start();
+}
 
 function requestUrl(req: Request): URL {
   try {
