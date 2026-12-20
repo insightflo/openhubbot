@@ -113,6 +113,29 @@ class HubBotReportsTests(unittest.TestCase):
                 parsed = {"raw": raw}
             return err.code, parsed
 
+    def _req_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = TOKEN,
+    ) -> tuple[int, Any, str]:
+        # Non-JSON endpoint helper: returns (status, headers, body text).
+        headers: dict[str, str] = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        target = path if path.startswith("http://") or path.startswith("https://") else f"{self.base}{path}"
+        req = urllib.request.Request(target, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status, resp.headers, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read().decode("utf-8", errors="replace")
+            finally:
+                err.close()
+            return err.code, err.headers, raw
+
     def _create(
         self,
         title: str,
@@ -365,6 +388,122 @@ class HubBotReportsTests(unittest.TestCase):
         self.assertEqual(status, 404)
         status, data = self._req("DELETE", "/api/hubbot/reports/999999")
         self.assertEqual(status, 404)
+
+    # --- HTML reports (T1 html-reports) -----------------------------------
+    def test_create_html_report_with_signed_view_url_and_csp(self) -> None:
+        html_body = (
+            '<!DOCTYPE html><html><head><title>HTML 브리핑</title>'
+            '<style>body{font-family:sans-serif}</style></head>'
+            '<body><h1>HTML 브리핑</h1><p>스크립트 없는 본문</p></body></html>'
+        )
+        status, data = self._req("POST", "/api/hubbot/reports", {
+            "title": "HTML 브리핑",
+            "summary": "html 요약",
+            "category": "analysis",
+            "body_md": "# 마크다운 본문",
+            "body_html": html_body,
+        })
+        self.assertEqual(status, 201)
+        report = data["report"]
+        report_id = data["id"]
+        self.assertTrue(report["has_html"])
+        self.assertEqual(report["format"], "html")
+        self.assertEqual(report["body_html"], html_body)
+        self.assertTrue(report["html_view_url"].startswith(
+            f"{self.base}/api/hubbot/reports/{report_id}/html?exp="
+        ))
+        view_url = report["html_view_url"]
+        self.assertTrue(view_url.startswith(f"{self.base}/api/hubbot/reports/{report_id}/html?exp="))
+        self.assertIn("&sig=", view_url)
+
+        # Compact list rows expose has_html/format/html_view_url without the body.
+        status, listed = self._req("GET", "/api/hubbot/reports")
+        self.assertEqual(status, 200)
+        item = listed["reports"][0]
+        self.assertTrue(item["has_html"])
+        self.assertEqual(item["format"], "html")
+        self.assertIn("html_view_url", item)
+        self.assertNotIn("body_html", item)
+
+        # Unauthenticated HTML view is rejected.
+        status, _, _ = self._req_raw("GET", f"/api/hubbot/reports/{report_id}/html", token=None)
+        self.assertEqual(status, 401)
+
+        # Tampered signature is rejected.
+        parsed = urllib.parse.urlparse(view_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        bad_sig = ("0" if not qs["sig"][0].startswith("0") else "1") + qs["sig"][0][1:]
+        tampered = urllib.parse.urlunparse(parsed._replace(query=f"exp={qs['exp'][0]}&sig={bad_sig}"))
+        status, _, _ = self._req_raw("GET", tampered, token=None)
+        self.assertEqual(status, 401)
+
+        # Valid signed URL serves the raw HTML with the no-script CSP.
+        status, headers, body = self._req_raw("GET", view_url, token=None)
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("Content-Type", "").startswith("text/html"))
+        self.assertEqual(
+            headers.get("Content-Security-Policy"),
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src data: https:; frame-ancestors 'self'",
+        )
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(body, html_body)
+
+        # Standard hub auth also works without a signature.
+        status, _, body = self._req_raw("GET", f"/api/hubbot/reports/{report_id}/html")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, html_body)
+
+    def test_html_view_rejects_expired_signature(self) -> None:
+        import hashlib
+        import hmac as hmac_mod
+        _, created = self._req("POST", "/api/hubbot/reports", {"title": "만료 링크", "body_html": "<p>hi</p>"})
+        report_id = created["id"]
+        exp = int(time.time()) - 3600
+        sig = hmac_mod.new(TOKEN.encode(), f"{report_id}.{exp}".encode(), hashlib.sha256).hexdigest()
+        path = f"/api/hubbot/reports/{report_id}/html?exp={exp}&sig={sig}"
+        status, _, _ = self._req_raw("GET", path, token=None)
+        self.assertEqual(status, 401)
+
+    def test_html_view_404_for_missing_report_or_markdown_only_body(self) -> None:
+        _, created = self._create("마크다운 단독", body_md="# md")
+        report_id = created["id"]
+        status, data = self._req("GET", f"/api/hubbot/reports/{report_id}/html")
+        self.assertEqual(status, 404)
+        status, data = self._req("GET", "/api/hubbot/reports/999999/html")
+        self.assertEqual(status, 404)
+
+    def test_patch_report_html_body_and_format_validation(self) -> None:
+        _, created = self._create("HTML 패치 대상", body_md="초본")
+        report_id = created["id"]
+        self.assertFalse(created["report"]["has_html"])
+        self.assertEqual(created["report"]["format"], "markdown")
+
+        # PATCHing an HTML body auto-sets format to 'html'.
+        status, data = self._req("PATCH", f"/api/hubbot/reports/{report_id}", {"body_html": "<p>html 본문</p>"})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["report"]["has_html"])
+        self.assertEqual(data["report"]["format"], "html")
+        self.assertEqual(data["report"]["body_html"], "<p>html 본문</p>")
+
+        # Clearing the HTML body falls back to markdown format.
+        status, data = self._req("PATCH", f"/api/hubbot/reports/{report_id}", {"body_html": ""})
+        self.assertEqual(status, 200)
+        self.assertFalse(data["report"]["has_html"])
+        self.assertEqual(data["report"]["format"], "markdown")
+
+        # Explicit invalid format and oversized body_html are rejected.
+        status, _ = self._req("PATCH", f"/api/hubbot/reports/{report_id}", {"format": "bogus"})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", "/api/hubbot/reports", {"title": "x", "body_html": "y" * 400_001})
+        self.assertEqual(status, 400)
+        status, _ = self._req("POST", "/api/hubbot/reports", {"title": "x", "format": "pdf"})
+        self.assertEqual(status, 400)
+
+        # Explicit markdown format with an HTML body is honored as-is.
+        status, data = self._req("POST", "/api/hubbot/reports", {"title": "명시 형식", "body_html": "<p>z</p>", "format": "markdown"})
+        self.assertEqual(status, 201)
+        self.assertEqual(data["report"]["format"], "markdown")
+        self.assertTrue(data["report"]["has_html"])
 
     # --- direct client alias ----------------------------------------------
     def test_hubbot_reports_direct_alias_matches_api_routes(self) -> None:

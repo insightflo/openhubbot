@@ -3411,7 +3411,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       throw error;
     }
   }
-  if (sub === "/briefing" || sub.startsWith("/watchdog/") || sub.startsWith("/memories") || sub.startsWith("/missions") || sub.startsWith("/routines") || sub === "/reports" || /^\/reports\/\d+$/.test(sub)) {
+  if (sub === "/briefing" || sub.startsWith("/watchdog/") || sub.startsWith("/memories") || sub.startsWith("/missions") || sub.startsWith("/routines") || sub === "/reports" || /^\/reports\/\d+$/.test(sub) || /^\/reports\/\d+\/html$/.test(sub)) {
     try {
       return await handleHubBotOpsRoute(req, url, sub, method);
     } catch (error) {
@@ -3475,6 +3475,11 @@ const HUBBOT_REPORT_CATEGORIES = new Set(["briefing", "analysis", "incident", "p
 const HUBBOT_REPORT_STATUSES = new Set(["published", "archived"]);
 const HUBBOT_REPORT_TITLE_MAX = 240;
 const HUBBOT_REPORT_BODY_MAX = 200_000;
+// HTML bodies (T1 html-reports) are larger than Markdown but still bounded so
+// a runaway generator can never bloat the SQLite row or the JSON payloads.
+const HUBBOT_REPORT_BODY_HTML_MAX = 400_000;
+// Signed `html_view_url` lifetime: short-lived share links (24h TTL).
+const HUBBOT_REPORT_HTML_TTL_MS = 24 * 60 * 60 * 1000;
 
 type HubBotReportRow = {
   id: number;
@@ -3483,6 +3488,8 @@ type HubBotReportRow = {
   summary: string;
   category: string;
   body_md: string;
+  body_html: string;
+  format: string;
   sections_json: string;
   status: string;
   room_id: string;
@@ -3502,6 +3509,43 @@ function normalizeHubBotReportCategory(raw: unknown): string {
   return "briefing";
 }
 
+// `format` defaults to 'markdown'; an HTML body without an explicit format
+// self-describes as 'html'. Explicit junk is rejected like `status`.
+function normalizeHubBotReportFormat(raw: unknown, hasHtml: boolean): string {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "html" || value === "markdown") return value;
+  if (value) throw new RequestValidationError("format must be 'markdown' or 'html'");
+  return hasHtml ? "html" : "markdown";
+}
+
+// --- Signed HTML view URLs (T1) -------------------------------------------
+//
+// `GET /api/hubbot/reports/:id/html` accepts the standard hub auth OR a
+// short-lived HMAC-SHA256 signature (`?exp=<unix-seconds>&sig=<hex>`)
+// derived from the hub token, so report bodies can be shared as plain
+// `text/html` without leaking the token itself.
+
+function hubBotReportHtmlSignature(reportId: number, exp: number): string {
+  return createHmac("sha256", HUB_TOKEN).update(`${reportId}.${exp}`).digest("hex");
+}
+
+function hubBotReportHtmlViewUrl(reportId: number, origin: string): string {
+  const exp = Math.floor(Date.now() / 1000) + Math.floor(HUBBOT_REPORT_HTML_TTL_MS / 1000);
+  const sig = hubBotReportHtmlSignature(reportId, exp);
+  return `${origin}/api/hubbot/reports/${reportId}/html?exp=${exp}&sig=${sig}`;
+}
+
+function verifyHubBotReportHtmlSignature(reportId: number, url: URL): boolean {
+  const expRaw = url.searchParams.get("exp") ?? "";
+  const sigRaw = url.searchParams.get("sig") ?? "";
+  if (!/^[0-9]{1,12}$/.test(expRaw) || !/^[0-9a-fA-F]{16,128}$/.test(sigRaw)) return false;
+  const exp = Number(expRaw);
+  if (exp * 1000 < Date.now()) return false;
+  const expected = Buffer.from(hubBotReportHtmlSignature(reportId, exp), "utf8");
+  const actual = Buffer.from(sigRaw.toLowerCase(), "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
 function parseHubBotReportSections(raw: string): unknown[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -3515,7 +3559,10 @@ function hubBotReportRow(id: number): HubBotReportRow | null {
   return (db.query("SELECT * FROM hubbot_reports WHERE id = ?").get(id) as HubBotReportRow | undefined) ?? null;
 }
 
-function hubBotReportToPublic(row: HubBotReportRow, opts?: { includeBody?: boolean }): Record<string, unknown> {
+function hubBotReportToPublic(
+  row: HubBotReportRow,
+  opts?: { includeBody?: boolean; htmlViewOrigin?: string },
+): Record<string, unknown> {
   const sections = parseHubBotReportSections(row.sections_json);
   const base: Record<string, unknown> = {
     id: row.id,
@@ -3524,6 +3571,8 @@ function hubBotReportToPublic(row: HubBotReportRow, opts?: { includeBody?: boole
     summary: row.summary,
     category: row.category,
     status: row.status,
+    format: row.format,
+    has_html: Boolean(row.body_html),
     room_id: row.room_id,
     source_message_id: row.source_message_id,
     task_id: row.task_id,
@@ -3534,8 +3583,12 @@ function hubBotReportToPublic(row: HubBotReportRow, opts?: { includeBody?: boole
     body_len: row.body_md.length,
     sections_count: sections.length,
   };
+  if (row.body_html && opts?.htmlViewOrigin) {
+    base.html_view_url = hubBotReportHtmlViewUrl(row.id, opts.htmlViewOrigin);
+  }
   if (opts?.includeBody) {
     base.body_md = row.body_md;
+    base.body_html = row.body_html;
     base.sections = sections;
   }
   return base;
@@ -3583,7 +3636,10 @@ function optionalHubBotReportSections(raw: unknown): string | null {
   return JSON.stringify(raw);
 }
 
-function listHubBotReports(filters: Record<string, unknown>): { ok: boolean; reports: Array<Record<string, unknown>> } {
+function listHubBotReports(
+  filters: Record<string, unknown>,
+  htmlViewOrigin?: string,
+): { ok: boolean; reports: Array<Record<string, unknown>> } {
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   const q = typeof filters.q === "string" ? filters.q.trim().toLowerCase() : "";
@@ -3612,13 +3668,15 @@ function listHubBotReports(filters: Record<string, unknown>): { ok: boolean; rep
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = db.query(`SELECT * FROM hubbot_reports ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
     .all(...params, limit) as HubBotReportRow[];
-  return { ok: true, reports: rows.map((row) => hubBotReportToPublic(row, { includeBody })) };
+  return { ok: true, reports: rows.map((row) => hubBotReportToPublic(row, { includeBody, htmlViewOrigin })) };
 }
 
 function createHubBotReport(body: Record<string, unknown>): HubBotReportRow {
   const title = requiredHubBotReportTitle(body.title);
   const summary = optionalHubBotReportText(body.summary, "summary", 6_000);
   const bodyMd = optionalHubBotReportText(body.body_md, "body_md", HUBBOT_REPORT_BODY_MAX);
+  const bodyHtml = optionalHubBotReportText(body.body_html, "body_html", HUBBOT_REPORT_BODY_HTML_MAX);
+  const format = normalizeHubBotReportFormat(body.format, Boolean(bodyHtml));
   const category = normalizeHubBotReportCategory(body.category);
   const sectionsJson = optionalHubBotReportSections(body.sections) ?? "[]";
   const roomId = typeof body.room_id === "string" ? body.room_id.trim() : "";
@@ -3629,9 +3687,9 @@ function createHubBotReport(body: Record<string, unknown>): HubBotReportRow {
   const now = new Date().toISOString();
   const tx = db.transaction(() => {
     const result = db.query(`INSERT INTO hubbot_reports
-      (hub_id, title, summary, category, body_md, sections_json, status, room_id, source_message_id, task_id, bot_id, created_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run("default", title, summary, category, bodyMd, sectionsJson, "published", roomId, sourceMessageId, taskId, botId, createdBy, now, now);
+      (hub_id, title, summary, category, body_md, body_html, format, sections_json, status, room_id, source_message_id, task_id, bot_id, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run("default", title, summary, category, bodyMd, bodyHtml, format, sectionsJson, "published", roomId, sourceMessageId, taskId, botId, createdBy, now, now);
     return Number(result.lastInsertRowid);
   });
   const id = tx();
@@ -3648,6 +3706,16 @@ function patchHubBotReport(id: number, body: Record<string, unknown>): HubBotRep
   if ("summary" in body) { fields.push("summary = ?"); values.push(optionalHubBotReportText(body.summary, "summary", 6_000)); }
   if ("category" in body) { fields.push("category = ?"); values.push(normalizeHubBotReportCategory(body.category)); }
   if ("body_md" in body) { fields.push("body_md = ?"); values.push(optionalHubBotReportText(body.body_md, "body_md", HUBBOT_REPORT_BODY_MAX)); }
+  if ("body_html" in body || "format" in body) {
+    const bodyHtml = "body_html" in body
+      ? optionalHubBotReportText(body.body_html, "body_html", HUBBOT_REPORT_BODY_HTML_MAX)
+      : current.body_html;
+    fields.push("body_html = ?");
+    values.push(bodyHtml);
+    // Auto-set 'html' when an HTML body arrives without an explicit format.
+    fields.push("format = ?");
+    values.push(normalizeHubBotReportFormat("format" in body ? body.format : undefined, Boolean(bodyHtml)));
+  }
   if ("sections" in body) {
     const sectionsJson = optionalHubBotReportSections(body.sections);
     if (sectionsJson !== null) { fields.push("sections_json = ?"); values.push(sectionsJson); }
@@ -4023,7 +4091,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
   if (sub === "/reports") {
     if (method === "GET") {
       return Response.json(
-        listHubBotReports(Object.fromEntries(url.searchParams.entries())),
+        listHubBotReports(Object.fromEntries(url.searchParams.entries()), url.origin),
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -4037,7 +4105,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
         {
           ok: true,
           id: report.id,
-          report: hubBotReportToPublic(report, { includeBody: true }),
+          report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: url.origin }),
           open_marker: `[[report:${report.id}|${safeTitle}]]`,
         },
         { status: 201 },
@@ -4051,7 +4119,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       const report = hubBotReportRow(id);
       if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
       return Response.json(
-        { ok: true, report: hubBotReportToPublic(report, { includeBody: true }) },
+        { ok: true, report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: url.origin }) },
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -4059,13 +4127,40 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       const body = await readJsonObject(req, { allowEmpty: true });
       const report = patchHubBotReport(id, body);
       if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
-      return Response.json({ ok: true, report: hubBotReportToPublic(report, { includeBody: true }) });
+      return Response.json({ ok: true, report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: url.origin }) });
     }
     if (method === "DELETE") {
       const report = deleteHubBotReport(id);
       if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
       return Response.json({ ok: true, deleted: report.id });
     }
+  }
+  // Raw HTML render of a stored report body. Auth accepts the standard hub
+  // gate (Bearer / Cloudflare Access, already enforced in `route()`) OR a
+  // valid short-lived HMAC signature in the query string.
+  const reportHtmlRoute = /^\/reports\/(\d+)\/html$/.exec(sub);
+  if (reportHtmlRoute && method === "GET") {
+    const id = hubBotReportIdParam(reportHtmlRoute[1]);
+    const authed = (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req)))
+      || Boolean(await verifyCloudflareAccess(req));
+    const signed = verifyHubBotReportHtmlSignature(id, url);
+    if (!authed && !signed) {
+      return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+    }
+    const row = hubBotReportRow(id);
+    if (!row) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
+    if (!row.body_html) return Response.json({ ok: false, error: "report_html_not_found" }, { status: 404 });
+    return new Response(row.body_html, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        // Zero script execution: the served document may style itself and
+        // load data/https images and data fonts, nothing else.
+        "Content-Security-Policy":
+          "default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src data: https:; frame-ancestors 'self'",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
   }
   if (sub === "/missions") {
     if (method === "GET") {
@@ -4373,6 +4468,14 @@ db.run(`
 `);
 db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_reports_hub_created ON hubbot_reports(hub_id, created_at DESC)");
 db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_reports_room ON hubbot_reports(room_id)");
+// HTML reports (T1): legacy hubs gain the HTML body + format columns
+// idempotently; fresh databases already include them in CREATE TABLE.
+if (!hasColumn("hubbot_reports", "body_html")) {
+  db.run("ALTER TABLE hubbot_reports ADD COLUMN body_html TEXT NOT NULL DEFAULT ''");
+}
+if (!hasColumn("hubbot_reports", "format")) {
+  db.run("ALTER TABLE hubbot_reports ADD COLUMN format TEXT NOT NULL DEFAULT 'markdown'");
+}
 
 db.run(`
   CREATE TABLE IF NOT EXISTS messages (
@@ -20780,6 +20883,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/memories\/\d+$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/reports") ||
     ((method === "GET" || method === "PATCH" || method === "DELETE") && /^\/hubbot\/reports\/\d+$/.test(path)) ||
+    (method === "GET" && /^\/hubbot\/reports\/\d+\/html$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/missions") ||
     (method === "POST" && /^\/hubbot\/missions\/\d+\/(?:launch|cancel|retry)$/.test(path)) ||
     (method === "GET" && /^\/hubbot\/missions\/\d+\/effects$/.test(path)) ||
@@ -20858,13 +20962,18 @@ async function route(req: Request, url: URL): Promise<Response> {
   )) || (method === "GET" && !!bootstrapRoute);
   const attachmentDownload = method === "GET" || method === "HEAD" ? /^\/attachments\/([^/]+)$/.exec(path) : null;
   const telephonyWebhookSecretBypass = method === "POST" && rawPath === "/api/webhooks/telephony" && telephony.hasValidTelephonyWebhookSecret(req);
+  // Signed share links bypass the Bearer gate: a valid non-expired HMAC on
+  // `/api/hubbot/reports/:id/html` grants read access to that one document.
+  const hubbotReportHtmlMatch = method === "GET" ? /^\/api\/hubbot\/reports\/(\d+)\/html$/.exec(path) : null;
+  const hubbotReportHtmlSigBypass = Boolean(hubbotReportHtmlMatch)
+    && verifyHubBotReportHtmlSignature(Number(hubbotReportHtmlMatch![1]), url);
   if (HUB_TOKEN && !publicShell) {
     const auth = req.headers.get("Authorization") ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     const sse = method === "GET" && (path === "/events" || path === "/api/stream");
     // Downloads also accept the SSE-style query token so the dashboard can embed them.
     const tokenOk = validToken(bearer) || ((sse || attachmentDownload) && validToken(url.searchParams.get("token") ?? ""));
-    if (!tokenOk && !telephonyWebhookSecretBypass) {
+    if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
       if (clientDirectAlias) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }

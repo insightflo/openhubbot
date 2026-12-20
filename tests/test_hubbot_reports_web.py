@@ -183,7 +183,7 @@ class HubBotReportsStaticTests(unittest.TestCase):
         self.assertIn(include, lines)
         idx = lines.index(include)
         self.assertEqual(lines[idx - 1], "<!-- @include js/70-hubbot-drawer.js -->")
-        self.assertEqual(lines[idx + 1], "<!-- @include js/74-hubbot-routines.js -->")
+        self.assertEqual(lines[idx + 1], "<!-- @include js/72-hubbot-telegram-watchers.js -->")
         self.assertIn("// --- HubBot Reports (T3 web)", self.html)
 
     def test_module_has_no_forbidden_dom_writers_or_em_dashes(self) -> None:
@@ -233,6 +233,28 @@ class HubBotReportsStaticTests(unittest.TestCase):
             with self.subTest(rule=m.group(0)[:40]):
                 self.assertNotRegex(m.group(0), r"#(?:245fc2|91b6ff|fee500)")
 
+
+    def test_html_report_module_tokens_and_sandboxed_frame(self) -> None:
+        for token in (
+            "function hbrRenderHtmlBody(container, report)",
+            "frame.srcdoc = text(report.body_html)",
+            "setAttribute('sandbox', '')",
+            "setAttribute('referrerpolicy', 'no-referrer')",
+            "function hbrDownloadHtml(report)",
+            "function hbrRenderViewerTools(report)",
+            "'noopener noreferrer'",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.module)
+
+    def test_html_report_css_frame_badge_and_mode_chips(self) -> None:
+        self.assertIn(".hbr-html-badge{", self.css)
+        self.assertIn(".hbr-mode-chip.is-active{", self.css)
+        self.assertIn(".hbr-viewer-tools{", self.css)
+        self.assertRegex(self.css, r"\.hbr-html-frame\{[^}]*min-height:560px")
+        self.assertRegex(self.css, r"\.hbr-html-frame\{[^}]*border:1px solid var\(--border\)")
+        # Mode chip accent stays on the single --teal brand accent.
+        self.assertRegex(self.css, r"\.hbr-mode-chip\.is-active\{[^}]*background:var\(--teal\)")
 
 class HubBotReportsBehaviorTests(unittest.TestCase):
     @classmethod
@@ -374,6 +396,138 @@ return { cards, titles, cta, textNodes, helperCards: viaHelper ? viaHelper.child
         self.assertEqual(result["helperCards"], 1)
         self.assertTrue(result["noMarkerIsNull"])
         self.assertIn("주간 브리핑", result["aria"])
+
+    def test_viewer_renders_sandboxed_html_frame_with_mode_toggle(self) -> None:
+        report = {
+            "id": 21,
+            "title": "HTML 보고서",
+            "summary": "요약",
+            "category": "briefing",
+            "status": "published",
+            "format": "html",
+            "has_html": True,
+            "body_md": "# 마크다운 본문",
+            "body_html": "<h1>HTML 본문</h1><script>alert(1)</script>",
+            "html_view_url": "/api/hubbot/reports/21/html?exp=999&sig=ab",
+            "body_len": 14,
+            "sections_count": 0,
+            "created_at": "2026-11-20T09:00:00Z",
+            "updated_at": "2026-11-20T09:00:00Z",
+        }
+        result = self._run(
+            """
+openHubBotReportViewer(21);
+await __hostTick();
+const body = elementsRef.get('hubbotReportViewerBody');
+const frame = body.children.find(n => n.tagName === 'IFRAME');
+const tools = elementsRef.get('hubbotReportViewerTools');
+const modes = tools.children.find(n => n.classList.contains('hbr-mode-toggle'));
+const chips = modes ? modes.children.map(c => ({ label: c.textContent, pressed: c.attrs['aria-pressed'] })) : [];
+const acts = tools.children.find(n => n.classList.contains('hbr-viewer-tools-acts'));
+const openLink = acts ? acts.children.find(n => n.tagName === 'A') : null;
+const downloadBtn = acts ? acts.children.find(n => n.classList.contains('hbr-html-download')) : null;
+// Toggle to markdown mode: the iframe is replaced by the markdown renderer.
+hubBotReportsState.viewerMode = 'md';
+hbrRenderViewer();
+const bodyAfter = elementsRef.get('hubbotReportViewerBody');
+const frameAfter = bodyAfter.children.find(n => n.tagName === 'IFRAME');
+const mdHeading = bodyAfter.children.find(n => n.classList.contains('hbr-heading'));
+return {
+ frame: Boolean(frame), srcdoc: frame ? frame.srcdoc : '', sandbox: frame ? frame.attrs['sandbox'] : '',
+ referrerpolicy: frame ? frame.attrs['referrerpolicy'] : '', frameClass: frame ? frame.className : '',
+ toolsVisible: !tools.hidden, chips,
+ openHref: openLink ? openLink.href : '', openRel: openLink ? openLink.rel : '',
+ openTarget: openLink ? openLink.target : '', openLabel: openLink ? openLink.textContent : '',
+ downloadLabel: downloadBtn ? downloadBtn.textContent : '', downloadType: downloadBtn ? downloadBtn.type : '',
+ frameAfter: Boolean(frameAfter), mdHeading: mdHeading ? mdHeading.textContent : '',
+};
+""",
+            api_queue=[{"report": report}],
+        )
+        self.assertTrue(result["frame"])
+        self.assertEqual(result["srcdoc"], report["body_html"])
+        self.assertEqual(result["sandbox"], "")
+        self.assertEqual(result["referrerpolicy"], "no-referrer")
+        self.assertIn("hbr-html-frame", result["frameClass"])
+        self.assertTrue(result["toolsVisible"])
+        self.assertEqual(result["chips"], [
+            {"label": "HTML", "pressed": "true"},
+            {"label": "마크다운", "pressed": "false"},
+        ])
+        self.assertEqual(result["openHref"], report["html_view_url"])
+        self.assertEqual(result["openRel"], "noopener noreferrer")
+        self.assertEqual(result["openTarget"], "_blank")
+        self.assertEqual(result["openLabel"], "새 탭 열기")
+        self.assertEqual(result["downloadLabel"], "HTML 다운로드")
+        self.assertEqual(result["downloadType"], "button")
+        self.assertFalse(result["frameAfter"])
+        self.assertEqual(result["mdHeading"], "마크다운 본문")
+
+    def test_viewer_html_only_report_has_no_mode_toggle(self) -> None:
+        report = {
+            "id": 22,
+            "title": "HTML 단독",
+            "summary": "",
+            "category": "briefing",
+            "status": "published",
+            "format": "html",
+            "has_html": True,
+            "body_md": "",
+            "body_html": "<p>html 만 있음</p>",
+            "html_view_url": "/api/hubbot/reports/22/html?exp=999&sig=ab",
+            "body_len": 0,
+            "sections_count": 0,
+            "created_at": "2026-11-20T09:00:00Z",
+            "updated_at": "2026-11-20T09:00:00Z",
+        }
+        result = self._run(
+            """
+openHubBotReportViewer(22);
+await __hostTick();
+const tools = elementsRef.get('hubbotReportViewerTools');
+const modes = tools.children.find(n => n.classList.contains('hbr-mode-toggle'));
+const body = elementsRef.get('hubbotReportViewerBody');
+const frame = body.children.find(n => n.tagName === 'IFRAME');
+return { toolsVisible: !tools.hidden, hasToggle: Boolean(modes), hasFrame: Boolean(frame) };
+""",
+            api_queue=[{"report": report}],
+        )
+        self.assertTrue(result["toolsVisible"])
+        self.assertFalse(result["hasToggle"])
+        self.assertTrue(result["hasFrame"])
+
+    def test_list_card_shows_html_badge_for_html_reports(self) -> None:
+        rows = [
+            {
+                "id": 2,
+                "title": "HTML 카드",
+                "summary": "s",
+                "category": "briefing",
+                "status": "published",
+                "format": "html",
+                "has_html": True,
+                "body_len": 10,
+                "sections_count": 0,
+                "created_at": "2026-11-20T09:00:00Z",
+                "updated_at": "2026-11-20T09:00:00Z",
+            }
+        ]
+        result = self._run(
+            """
+const state = hubBotReportsState;
+state.open = true;
+hbrEnsureDrawer();
+await loadHubBotReports({ force: true });
+const list = elementsRef.get('hubbotReportsList');
+const card = list.children.find(n => n.classList.contains('hbr-card'));
+const top = card.children[0];
+const badge = top.children.find(n => n.classList.contains('hbr-html-badge'));
+return { hasBadge: Boolean(badge), badgeText: badge ? badge.textContent : '' };
+""",
+            api_queue=[{"reports": rows}],
+        )
+        self.assertTrue(result["hasBadge"])
+        self.assertEqual(result["badgeText"], "HTML")
 
     def test_sse_handler_defers_while_viewer_open_and_refreshes_open_list(self) -> None:
         result = self._run(

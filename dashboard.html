@@ -1355,6 +1355,16 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .hbr-viewer-summary-text{margin:0;font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
 .hbr-viewer-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:16px 20px 22px;font-size:13.5px;line-height:1.7;color:var(--text)}
 .hbr-viewer-status{padding:8px 20px;border-top:1px solid var(--border);min-height:30px;font-size:11.5px;color:var(--muted);background:var(--chrome-bg);flex-shrink:0}
+.hbr-html-badge{display:inline-flex;align-items:center;padding:2px 7px;border:1px solid var(--ok-border);border-radius:var(--r-pill);background:transparent;color:var(--teal);font-size:9.5px;font-weight:800;letter-spacing:.06em;white-space:nowrap}
+.hbr-viewer-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 20px 0;flex-shrink:0}
+.hbr-mode-toggle{display:inline-flex;align-items:center;gap:3px;padding:2px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--input-bg)}
+.hbr-mode-chip{min-height:24px;padding:2px 11px;border:0;border-radius:var(--r-pill);background:transparent;color:var(--soft);font-size:10.5px;font-weight:700;white-space:nowrap;cursor:pointer}
+.hbr-mode-chip:hover{color:var(--text)}
+.hbr-mode-chip.is-active{background:var(--teal);color:var(--send-btn-text)}
+.hbr-mode-chip:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.hbr-viewer-tools-acts{display:flex;align-items:center;gap:6px;margin-left:auto;flex-shrink:0}
+.hbr-viewer-act.hbr-html-open{display:inline-flex;text-decoration:none}
+.hbr-viewer-body .hbr-html-frame{display:block;width:100%;min-height:560px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--panel);margin:0}
 .hbr-viewer-status.error{color:var(--error-text)}
 .hbr-empty-note{margin:14px 0;color:var(--muted);font-size:12.5px;text-align:center}
 .hbr-body p,.hbr-viewer-body .hbr-p{margin:0 0 14px}
@@ -40292,7 +40302,7 @@ const HUBBOT_REPORTS_LIMIT = 50;
 let hubBotReportsState = {
  open: false, loading: false, inFlight: null, unsupported: false,
  rows: [], query: '', category: 'all', archived: false, error: '',
- viewerId: 0, viewerReport: null, viewerLoading: false, viewerError: '', viewerBusy: false,
+ viewerId: 0, viewerReport: null, viewerLoading: false, viewerError: '', viewerBusy: false, viewerMode: '',
  listDirty: false, listDeferred: false, renderSig: '',
  returnFocus: null, viewerReturnFocus: null, searchTimer: null, refreshTimer: null,
 };
@@ -40549,6 +40559,7 @@ function hbrBuildListCard(report) {
  const cat = hbrCategoryFor(report.category);
  const top = el('div', 'hbr-card-top');
  top.append(hbrBuildBadge(cat));
+ if (report.has_html) top.append(el('span', 'hbr-html-badge', 'HTML'));
  if (text(report.status) === 'archived') top.append(el('span', 'hbr-archived-chip', t('보관됨', 'Archived')));
  top.append(el('span', 'hbr-card-time', relative(report.created_at)));
  const title = el('strong', 'hbr-card-title', report.title);
@@ -40734,6 +40745,9 @@ function hbrEnsureViewer() {
  const summary = el('div', 'hbr-viewer-summary');
  summary.id = 'hubbotReportViewerSummary';
  summary.hidden = true;
+ const tools = el('div', 'hbr-viewer-tools');
+ tools.id = 'hubbotReportViewerTools';
+ tools.hidden = true;
  const body = el('div', 'hbr-viewer-body');
  body.id = 'hubbotReportViewerBody';
  const status = el('div', 'hbr-viewer-status');
@@ -40741,7 +40755,7 @@ function hbrEnsureViewer() {
  status.setAttribute('role', 'status');
  status.setAttribute('aria-live', 'polite');
  status.hidden = true;
- shell.append(head, summary, body, status);
+ shell.append(head, summary, tools, body, status);
  dlg.append(shell);
  copyBtn.addEventListener('click', () => {
   const report = hubBotReportsState.viewerReport;
@@ -40758,6 +40772,7 @@ function hbrEnsureViewer() {
   st.viewerLoading = false;
   st.viewerError = '';
   st.viewerBusy = false;
+  st.viewerMode = '';
   const focusTarget = st.viewerReturnFocus;
   st.viewerReturnFocus = null;
   if (focusTarget && document.contains(focusTarget) && typeof focusTarget.focus === 'function') focusTarget.focus();
@@ -40776,6 +40791,7 @@ function openHubBotReportViewer(reportId) {
  st.viewerReport = null;
  st.viewerLoading = true;
  st.viewerError = '';
+ st.viewerMode = '';
  if (isNewOpen) {
   st.viewerReturnFocus = (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.focus === 'function') ? document.activeElement : null;
   dlg.showModal();
@@ -40813,6 +40829,94 @@ function hbrToggleViewerArchive() {
   st.viewerBusy = false;
   hbrRenderViewer();
  });
+}
+// --- HTML report body (T1): sandboxed iframe, never markup injection ---
+function hbrReportHasHtml(report) {
+ return Boolean(report && report.has_html && text(report.body_html));
+}
+function hbrSafeHtmlFileName(title) {
+ const cleaned = text(title).replace(/[\\/:*?"<>|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+ return (cleaned || t('허브봇 보고서', 'hubbot-report')).slice(0, 120);
+}
+function hbrRenderHtmlBody(container, report) {
+ container.replaceChildren();
+ const frame = document.createElement('iframe');
+ frame.className = 'hbr-html-frame';
+ // sandbox="" blocks every capability (scripts, forms, navigation) while
+ // still rendering the document; srcdoc assignment is plain property
+ // assignment, so report markup is never parsed into the dashboard DOM.
+ frame.setAttribute('sandbox', '');
+ frame.setAttribute('referrerpolicy', 'no-referrer');
+ frame.setAttribute('title', text(report.title) || t('보고서 HTML 본문', 'Report HTML body'));
+ frame.srcdoc = text(report.body_html);
+ container.append(frame);
+}
+function hbrDownloadHtml(report) {
+ const html = text(report && report.body_html);
+ if (!html) return;
+ try {
+  const blob = new Blob([html], { type: 'text/html' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = hbrSafeHtmlFileName(report.title) + '.html';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 4000);
+  showToast(t('HTML 파일을 내려받았습니다.', 'Downloaded the HTML file.'), 'success');
+ } catch {
+  showToast(t('HTML 파일을 내려받지 못했습니다.', 'Could not download the HTML file.'), 'error');
+ }
+}
+function hbrBuildModeChip(mode, active, label) {
+ const chip = el('button', 'hbr-mode-chip' + (active ? ' is-active' : ''));
+ chip.type = 'button';
+ chip.textContent = label;
+ chip.setAttribute('aria-pressed', String(active));
+ chip.addEventListener('click', () => {
+  if (hubBotReportsState.viewerMode === mode) return;
+  hubBotReportsState.viewerMode = mode;
+  hbrRenderViewer();
+ });
+ return chip;
+}
+function hbrRenderViewerTools(report) {
+ const tools = $('hubbotReportViewerTools');
+ if (!tools) return;
+ tools.replaceChildren();
+ const st = hubBotReportsState;
+ const hasMd = Boolean(text(report.body_md).trim());
+ if (hasMd) {
+  const modes = el('div', 'hbr-mode-toggle');
+  modes.setAttribute('role', 'group');
+  modes.setAttribute('aria-label', t('본문 표시 방식', 'Body display mode'));
+  modes.append(
+   hbrBuildModeChip('html', st.viewerMode === 'html', 'HTML'),
+   hbrBuildModeChip('md', st.viewerMode === 'md', t('마크다운', 'Markdown')),
+  );
+  tools.append(modes);
+ }
+ const acts = el('div', 'hbr-viewer-tools-acts');
+ const viewUrl = text(report.html_view_url);
+ if (viewUrl) {
+  const openLink = document.createElement('a');
+  openLink.className = 'hbr-viewer-act hbr-html-open';
+  openLink.href = viewUrl;
+  openLink.target = '_blank';
+  openLink.rel = 'noopener noreferrer';
+  openLink.textContent = t('새 탭 열기', 'Open in new tab');
+  openLink.setAttribute('aria-label', t('보고서 HTML 새 탭에서 열기', 'Open the report HTML in a new tab'));
+  acts.append(openLink);
+ }
+ const downloadBtn = el('button', 'hbr-viewer-act hbr-html-download');
+ downloadBtn.type = 'button';
+ downloadBtn.textContent = t('HTML 다운로드', 'Download HTML');
+ downloadBtn.setAttribute('aria-label', t('보고서 HTML 파일로 내려받기', 'Download the report as an HTML file'));
+ downloadBtn.addEventListener('click', () => hbrDownloadHtml(report));
+ acts.append(downloadBtn);
+ tools.append(acts);
+ tools.hidden = false;
 }
 function hbrRenderViewer() {
  const st = hubBotReportsState;
@@ -40884,6 +40988,16 @@ function hbrRenderViewer() {
    status.classList.add('error');
    status.hidden = false;
   }
+  return;
+ }
+ const hasHtml = hbrReportHasHtml(report);
+ if (!st.viewerMode) st.viewerMode = hasHtml ? 'html' : 'md';
+ if (!hasHtml) st.viewerMode = 'md';
+ const toolsRow = $('hubbotReportViewerTools');
+ if (toolsRow) toolsRow.hidden = true;
+ if (hasHtml) hbrRenderViewerTools(report);
+ if (st.viewerMode === 'html' && hasHtml) {
+  hbrRenderHtmlBody(body, report);
   return;
  }
  hbrRenderMarkdownBody(body, report.body_md);
