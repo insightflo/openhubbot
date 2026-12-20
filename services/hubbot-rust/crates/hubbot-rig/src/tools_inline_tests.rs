@@ -539,6 +539,7 @@ fn unattended_routine_blocks_task_room_infra_routine_and_approval_mutations() {
             due_at: None,
             latest_update: None,
             assignees: None,
+            expected_revision: None,
         },
         HubBotAction::CreateRoom {
             name: "운영방".to_owned(),
@@ -731,6 +732,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 due_at: Some("2026-01-01T00:00:00Z".to_owned()),
                 latest_update: None,
                 assignees: Some(vec!["bot-1".to_owned(), "헌터".to_owned()]),
+                expected_revision: None,
             },
         ),
         (
@@ -1307,6 +1309,7 @@ async fn executes_update_task_with_resolved_assignees() {
         due_at: Some("2026-01-01T00:00:00Z".to_owned()),
         latest_update: Some("테스트 통과".to_owned()),
         assignees: Some(vec!["Hunter".to_owned(), "섭스".to_owned()]),
+        expected_revision: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
 
@@ -1324,6 +1327,495 @@ async fn executes_update_task_with_resolved_assignees() {
     assert_eq!(body["due_at"], "2026-01-01T00:00:00Z");
     assert_eq!(body["latest_update"], "테스트 통과");
     assert_eq!(body["assignees"], json!(["bot-1", "bot-2"]));
+    // Without expected_revision the field never reaches the wire.
+    assert!(body.get("expected_revision").is_none());
+}
+
+#[test]
+fn watcher_tools_parse_round_trip_and_definitions_are_exposed() {
+    let cases: Vec<(&str, Value, HubBotAction)> = vec![
+        (
+            "create_watcher",
+            json!({
+                "name": "릴리스 감시",
+                "url": "https://example.com/releases.json",
+                "kind": "json",
+                "json_path": "version",
+                "interval_sec": 600,
+                "instruction": "새 버전이 보이면 요약해 보고",
+                "room_id": "direct:hubbot"
+            }),
+            HubBotAction::CreateWatcher {
+                name: "릴리스 감시".to_owned(),
+                url: "https://example.com/releases.json".to_owned(),
+                kind: Some("json".to_owned()),
+                json_path: Some("version".to_owned()),
+                interval_sec: Some(600),
+                instruction: Some("새 버전이 보이면 요약해 보고".to_owned()),
+                room_id: Some("direct:hubbot".to_owned()),
+            },
+        ),
+        (
+            "list_watchers",
+            json!({"enabled": false}),
+            HubBotAction::ListWatchers {
+                enabled: Some(false),
+            },
+        ),
+        (
+            "list_watchers",
+            json!({}),
+            HubBotAction::ListWatchers { enabled: None },
+        ),
+        (
+            "toggle_watcher",
+            json!({"id": 7, "enabled": false}),
+            HubBotAction::ToggleWatcher {
+                id: 7,
+                enabled: false,
+            },
+        ),
+        (
+            "delete_watcher",
+            json!({"id": 7}),
+            HubBotAction::DeleteWatcher { id: 7 },
+        ),
+        (
+            "check_watcher_now",
+            json!({"id": "7"}),
+            HubBotAction::CheckWatcherNow { id: 7 },
+        ),
+    ];
+
+    for (name, args, expected) in cases {
+        let parsed = parse_tool_call(name, &args).expect("watcher tool should parse");
+        assert_eq!(parsed, expected, "parsed action for {name}");
+        assert_eq!(parsed.tool_name(), name);
+        let serialized = serde_json::to_value(&parsed).expect("action should serialize");
+        let decoded: HubBotAction =
+            serde_json::from_value(serialized).expect("action should deserialize");
+        assert_eq!(decoded, parsed, "serde round-trip for {name}");
+    }
+
+    // Tool definitions and registry specs must both advertise the surface.
+    let definitions = hubbot_tool_definitions();
+    let mut seen = StdHashSet::new();
+    for def in definitions.iter().filter(|def| {
+        [
+            "create_watcher",
+            "list_watchers",
+            "toggle_watcher",
+            "delete_watcher",
+            "check_watcher_now",
+        ]
+        .contains(&def.name.as_str())
+    }) {
+        assert!(seen.insert(def.name.as_str()), "duplicate def {}", def.name);
+        let spec = tool_spec(&def.name).unwrap_or_else(|| panic!("{} registry spec", def.name));
+        let expected_required = match def.name.as_str() {
+            "create_watcher" => json!(["name", "url"]),
+            "toggle_watcher" => json!(["id", "enabled"]),
+            "delete_watcher" | "check_watcher_now" => json!(["id"]),
+            _ => json!([]),
+        };
+        assert_eq!(
+            def.parameters["required"], expected_required,
+            "{} required",
+            def.name
+        );
+        assert_eq!(
+            spec.action_kind,
+            match def.name.as_str() {
+                "list_watchers" => ACTION_READ,
+                _ => ACTION_ROOM_OR_ROUTINE,
+            },
+            "{} action kind",
+            def.name
+        );
+        assert_eq!(
+            spec.surface,
+            match def.name.as_str() {
+                "create_watcher" | "list_watchers" => ToolSurface::Core,
+                _ => ToolSurface::Extended,
+            },
+            "{} surface",
+            def.name
+        );
+        assert!(
+            !spec.is_read_only_inspection,
+            "{} stays out of inspection set",
+            def.name
+        );
+        assert!(
+            !spec.routine_outreach_opt_in,
+            "{} is not outreach",
+            def.name
+        );
+    }
+    assert_eq!(seen.len(), 5, "all five watcher tools must be defined");
+
+    // Routine allowlist: only the read tool is base-allowed; watcher
+    // mutations stay out of unattended routine allowlists.
+    assert!(routine_tool_allowed("list_watchers", false));
+    for blocked in [
+        "create_watcher",
+        "toggle_watcher",
+        "delete_watcher",
+        "check_watcher_now",
+    ] {
+        assert!(
+            !routine_tool_allowed(blocked, true),
+            "{blocked} is never routine-allowed"
+        );
+    }
+}
+
+#[test]
+fn watcher_parse_rejects_missing_fields_bad_urls_and_bad_ids() {
+    // Missing required fields fail closed at the parse layer.
+    assert!(parse_tool_call("create_watcher", &json!({"name": "n"})).is_err());
+    assert!(parse_tool_call("create_watcher", &json!({"url": "https://x.dev"})).is_err());
+    assert!(parse_tool_call("toggle_watcher", &json!({"id": 1})).is_err());
+    assert!(parse_tool_call("toggle_watcher", &json!({"id": 1, "enabled": "maybe"})).is_err());
+    assert!(parse_tool_call("delete_watcher", &json!({})).is_err());
+    assert!(parse_tool_call("check_watcher_now", &json!({})).is_err());
+
+    let peers = peers();
+    // Non-http schemes, interior whitespace, and empty names fail shape
+    // validation even when parsing succeeds.
+    for bad_url in [
+        "ftp://example.com/feed",
+        "https://exa mple.com/feed",
+        "file:///etc/hosts",
+    ] {
+        let action = parse_tool_call("create_watcher", &json!({"name": "n", "url": bad_url}))
+            .expect("parse should succeed; shape rejects the URL");
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_DENY,
+            "bad watcher url must be denied: {bad_url}"
+        );
+    }
+    let blank_name = parse_tool_call(
+        "create_watcher",
+        &json!({"name": "   ", "url": "https://example.com"}),
+    );
+    assert!(
+        blank_name.is_err(),
+        "blank name must be rejected before shape validation"
+    );
+    let long_name = parse_tool_call(
+        "create_watcher",
+        &json!({
+            "name": "나".repeat(121),
+            "url": "https://example.com"
+        }),
+    )
+    .expect("long name parses");
+    assert_eq!(
+        evaluate_action(&long_name, &peers, false, false, false, false),
+        DECISION_DENY,
+        "watcher name over 120 chars must be denied"
+    );
+    let bad_interval = parse_tool_call(
+        "create_watcher",
+        &json!({
+            "name": "n",
+            "url": "https://example.com",
+            "interval_sec": 0
+        }),
+    )
+    .expect("zero interval parses");
+    assert_eq!(
+        evaluate_action(&bad_interval, &peers, false, false, false, false),
+        DECISION_DENY,
+        "zero interval must be denied"
+    );
+    for tool in ["delete_watcher", "check_watcher_now"] {
+        let action = parse_tool_call(tool, &json!({"id": 0})).expect("zero id parses");
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_DENY,
+            "{tool} with non-positive id must be denied"
+        );
+    }
+
+    // Policy ladder: watcher mutations are interactive confirm-gated and
+    // never run unattended; the list tool is always allowed.
+    let create = parse_tool_call(
+        "create_watcher",
+        &json!({"name": "n", "url": "https://example.com/feed"}),
+    )
+    .expect("create_watcher parses");
+    assert_eq!(
+        evaluate_action(&create, &peers, false, false, false, false),
+        DECISION_ALLOW
+    );
+    assert_eq!(
+        evaluate_action(&create, &peers, true, false, false, false),
+        DECISION_REQUIRE_CONFIRMATION
+    );
+    assert_eq!(
+        evaluate_action(&create, &peers, false, false, true, true),
+        DECISION_DENY,
+        "watcher creation must never run unattended"
+    );
+    let list = parse_tool_call("list_watchers", &json!({})).expect("list_watchers parses");
+    assert_eq!(
+        evaluate_action(&list, &peers, false, false, true, false),
+        DECISION_ALLOW
+    );
+}
+
+#[tokio::test]
+async fn executes_watcher_tools_through_broker() {
+    let (client, server) =
+        client_and_server(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/watchers") => (
+                    201,
+                    json!({
+                        "id": 7,
+                        "name": "릴리스 감시",
+                        "url": "https://example.com/releases.json",
+                        "enabled": true
+                    }),
+                ),
+                ("GET", path) if path.starts_with("/api/hubbot/watchers") => (
+                    200,
+                    json!({
+                        "watchers": [{"id": 7, "name": "릴리스 감시", "enabled": true}],
+                        "count": 1
+                    }),
+                ),
+                ("PATCH", "/api/hubbot/watchers/7") => {
+                    let body: Value =
+                        serde_json::from_str(&request.body).expect("toggle watcher body");
+                    assert_eq!(body, json!({"enabled": false}));
+                    (
+                        200,
+                        json!({"id": 7, "name": "릴리스 감시", "enabled": false}),
+                    )
+                }
+                ("POST", "/api/hubbot/watchers/7/check") => (
+                    202,
+                    json!({
+                        "ok": true,
+                        "watcher_id": 7,
+                        "changed": false,
+                        "checked_at": "2026-12-24T01:02:03Z"
+                    }),
+                ),
+                ("DELETE", "/api/hubbot/watchers/7") => {
+                    assert_eq!(request.body, "");
+                    (200, json!({"ok": true, "deleted_id": 7}))
+                }
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            },
+        )
+        .await;
+
+    let create = parse_tool_call(
+        "create_watcher",
+        &json!({
+            "name": "릴리스 감시",
+            "url": "https://example.com/releases.json",
+            "kind": "json",
+            "json_path": "version",
+            "interval_sec": 600,
+            "instruction": "새 버전이 보이면 요약해 보고",
+            "room_id": "direct:hubbot"
+        }),
+    )
+    .expect("create_watcher parses");
+    let created = execute_broker_action(&create, &client, &context(), "human").await;
+    assert!(created.ok, "{}", created.message);
+    assert_eq!(created.data["id"], 7);
+
+    let list_all = execute_broker_action(
+        &HubBotAction::ListWatchers { enabled: None },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(list_all.ok, "{}", list_all.message);
+    assert_eq!(list_all.data["count"], 1);
+
+    let list_enabled = execute_broker_action(
+        &HubBotAction::ListWatchers {
+            enabled: Some(true),
+        },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(list_enabled.ok, "{}", list_enabled.message);
+
+    let toggled = execute_broker_action(
+        &HubBotAction::ToggleWatcher {
+            id: 7,
+            enabled: false,
+        },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(toggled.ok, "{}", toggled.message);
+    assert_eq!(toggled.data["enabled"], false);
+
+    let checked = execute_broker_action(
+        &HubBotAction::CheckWatcherNow { id: 7 },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(checked.ok, "{}", checked.message);
+    assert_eq!(checked.data["watcher_id"], 7);
+    assert_eq!(checked.data["changed"], false);
+
+    let deleted = execute_broker_action(
+        &HubBotAction::DeleteWatcher { id: 7 },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(deleted.ok, "{}", deleted.message);
+    assert_eq!(deleted.data["deleted_id"], 7);
+
+    let requests = server.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("POST", "/api/hubbot/watchers"),
+            ("GET", "/api/hubbot/watchers"),
+            ("GET", "/api/hubbot/watchers?enabled=true"),
+            ("PATCH", "/api/hubbot/watchers/7"),
+            ("POST", "/api/hubbot/watchers/7/check"),
+            ("DELETE", "/api/hubbot/watchers/7"),
+        ]
+    );
+    let create_body: Value = serde_json::from_str(&requests[0].body).expect("create watcher body");
+    assert_eq!(
+        create_body,
+        json!({
+            "name": "릴리스 감시",
+            "url": "https://example.com/releases.json",
+            "kind": "json",
+            "json_path": "version",
+            "interval_sec": 600,
+            "instruction": "새 버전이 보이면 요약해 보고",
+            "room_id": "direct:hubbot"
+        })
+    );
+    let check_body: Value = serde_json::from_str(&requests[4].body).expect("check watcher body");
+    assert_eq!(check_body, json!({}));
+}
+
+#[tokio::test]
+async fn update_task_forwards_expected_revision_and_surfaces_409_conflict() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "task": {"id": 42, "revision": 6}}))).await;
+    let action = parse_tool_call(
+        "update_task",
+        &json!({"task_id": 42, "status": "done", "expected_revision": 5}),
+    )
+    .expect("update_task with expected_revision parses");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+    assert_eq!(body["expected_revision"], 5);
+
+    // A 409 revision_conflict from the broker must surface as a distinct,
+    // model-readable retry instruction, not a generic broker error.
+    let (client, server) = client_and_server(|_| {
+        (
+            409,
+            json!({
+                "error": "revision_conflict",
+                "message": "task 42 changed since revision 5",
+                "current_revision": 6
+            }),
+        )
+    })
+    .await;
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!result.ok);
+    assert!(result.message.contains("리비전 충돌"), "{}", result.message);
+    assert!(
+        result.message.contains("최신 상태를 다시 조회"),
+        "{}",
+        result.message
+    );
+    assert_eq!(result.data["error"], "revision_conflict");
+    assert!(!is_broker_error_result(&result), "conflict is not a defect");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn record_shared_state_forwards_expected_revision_and_surfaces_409_conflict() {
+    let (client, server) = client_and_server(|_| {
+        (
+            201,
+            json!({"state": {"id": 12, "topic": "배포", "revision": 4}}),
+        )
+    })
+    .await;
+    let action = parse_tool_call(
+        "record_shared_state",
+        &json!({
+            "topic": "배포",
+            "summary": "v0.9.42 확정",
+            "expected_revision": 3
+        }),
+    )
+    .expect("record_shared_state with expected_revision parses");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("state body");
+    assert_eq!(body["expected_revision"], 3);
+
+    // Without expected_revision the field is omitted entirely.
+    let plain = parse_tool_call(
+        "record_shared_state",
+        &json!({"topic": "배포", "summary": "재시도"}),
+    )
+    .expect("record_shared_state parses");
+    let result = execute_broker_action(&plain, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[1].body).expect("plain body");
+    assert!(body.get("expected_revision").is_none());
+
+    // A 409 revision_conflict must surface the retry instruction clearly.
+    let (client, _server) = client_and_server(|_| {
+        (
+            409,
+            json!({
+                "error": "revision_conflict",
+                "current_revision": 4
+            }),
+        )
+    })
+    .await;
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!result.ok);
+    assert!(result.message.contains("리비전 충돌"), "{}", result.message);
+    assert!(result.message.contains("409"), "{}", result.message);
+    assert_eq!(result.data["error"], "revision_conflict");
+    assert!(!is_broker_error_result(&result), "conflict is not a defect");
 }
 
 #[tokio::test]
@@ -5296,11 +5788,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_59_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_64_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        59,
-        "TOOL_REGISTRY must cover exactly 59 tools"
+        64,
+        "TOOL_REGISTRY must cover exactly 64 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -5314,8 +5806,8 @@ fn tool_registry_covers_exactly_59_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        59,
-        "tool definitions must expose 59 tools"
+        64,
+        "tool definitions must expose 64 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -5354,11 +5846,11 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 34, "ACTION_READ must cover exactly 34");
+    assert_eq!(count(ACTION_READ), 35, "ACTION_READ must cover exactly 35");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
-    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 11);
+    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 15);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
         count(hubbot_policy_core::ACTION_DESTRUCTIVE),
@@ -5395,12 +5887,13 @@ fn tool_registry_routine_allowlists_are_exact() {
         "list_missions",
         "diagnose_stuck_task",
         "create_decision_card",
+        "list_watchers",
     ]
     .into_iter()
     .collect();
     assert_eq!(
         base, expected_base,
-        "routine base allowlist must be exact 19"
+        "routine base allowlist must be exact 20"
     );
     assert!(!base.contains("list_background_jobs"));
     assert!(!base.contains("list_host_capabilities"));
@@ -5476,6 +5969,7 @@ fn action_summary_and_preview_localize_timestamps_only_with_context() {
         due_at: Some(iso.clone()),
         assignees: None,
         latest_update: None,
+        expected_revision: None,
     };
     let plain_update = action_preview_lines_with_context(&update_task, &peers, None).join("\n");
     let kst_update = action_preview_lines_with_context(&update_task, &peers, Some(&ctx)).join("\n");
@@ -5530,6 +6024,7 @@ fn action_summary_and_preview_localize_timestamps_only_with_context() {
         theme: None,
         supersedes_id: None,
         task_id: None,
+        expected_revision: None,
     };
     let plain_ss = action_preview_lines_with_context(&record_state, &peers, None).join("\n");
     let kst_ss = action_preview_lines_with_context(&record_state, &peers, Some(&ctx)).join("\n");
@@ -5763,6 +6258,7 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
             theme: None,
             supersedes_id: None,
             task_id: None,
+            expected_revision: None,
         },
         &client,
         &ctx,
@@ -5789,6 +6285,7 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
             theme: None,
             supersedes_id: None,
             task_id: None,
+            expected_revision: None,
         },
         &client,
         &ctx,
@@ -5818,12 +6315,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_32_core_and_59_extended_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_34_core_and_64_extended_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        32,
-        "hubbot_core_tool_definitions must expose exactly 32 Core tools"
+        34,
+        "hubbot_core_tool_definitions must expose exactly 34 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -5873,6 +6370,9 @@ fn core_and_chat_tool_definitions_expose_exact_32_core_and_59_extended_surfaces(
         "update_task",
         "upsert_dossier",
         "save_shared_memory",
+        // Zero-Token Watchers (2)
+        "create_watcher",
+        "list_watchers",
     ]
     .into_iter()
     .collect();
@@ -5880,7 +6380,7 @@ fn core_and_chat_tool_definitions_expose_exact_32_core_and_59_extended_surfaces(
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 32);
+    assert_eq!(chat_default.len(), 34);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -5897,7 +6397,7 @@ fn core_and_chat_tool_definitions_expose_exact_32_core_and_59_extended_surfaces(
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 59);
+    assert_eq!(chat_extended.len(), 64);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [

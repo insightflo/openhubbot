@@ -1115,6 +1115,59 @@ impl BrokerClient {
             .await
     }
 
+    /// Create one Zero-Token Watcher (`POST /api/hubbot/watchers`).
+    ///
+    /// The broker owns the watcher schema (`name`, `url`, optional `kind`,
+    /// `json_path`, `interval_sec`, `instruction`, `room_id`), polls the
+    /// target silently, and returns the created row. No LLM tokens are
+    /// spent until the watched content actually changes.
+    pub async fn create_watcher(&self, payload: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/watchers", payload).await
+    }
+
+    /// List Zero-Token Watchers (`GET /api/hubbot/watchers`), optionally
+    /// filtering to enabled or disabled watchers. Returns the broker's raw
+    /// JSON envelope so the broker stays the schema owner for row shapes.
+    pub async fn list_watchers(&self, enabled: Option<bool>) -> Result<Value, BrokerError> {
+        let mut params: Vec<(&str, String)> = Vec::with_capacity(1);
+        if let Some(enabled) = enabled {
+            params.push(("enabled", enabled.to_string()));
+        }
+        self.send_json(
+            self.request(Method::GET, "/api/hubbot/watchers")
+                .query(&params),
+        )
+        .await
+    }
+
+    /// Patch one Zero-Token Watcher by numeric id
+    /// (`PATCH /api/hubbot/watchers/{id}`).
+    pub async fn update_watcher(&self, id: i64, payload: &Value) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/hubbot/watchers/{id}"))
+                .json(payload),
+        )
+        .await
+    }
+
+    /// Delete one Zero-Token Watcher by numeric id
+    /// (`DELETE /api/hubbot/watchers/{id}`).
+    pub async fn delete_watcher(&self, id: i64) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::DELETE, &format!("/api/hubbot/watchers/{id}")))
+            .await
+    }
+
+    /// Trigger one immediate Zero-Token Watcher check
+    /// (`POST /api/hubbot/watchers/{id}/check`). The broker performs the
+    /// fetch and diff now instead of waiting for the next interval tick.
+    pub async fn check_watcher_now(&self, id: i64) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::POST, &format!("/api/hubbot/watchers/{id}/check"))
+                .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
     async fn post_empty(&self, path: &str) -> Result<Value, BrokerError> {
         self.send_json(
             self.request(Method::POST, path)
@@ -2691,5 +2744,145 @@ mod tests {
             .to_string();
         assert!(error.contains("404"), "unexpected error text: {error}");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_methods_use_expected_routes_methods_and_payloads() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/api/hubbot/watchers") => (
+                        201,
+                        json!({
+                            "id": 7,
+                            "name": "릴리스 감시",
+                            "url": "https://example.com/releases.json",
+                            "enabled": true
+                        }),
+                    ),
+                    ("GET", path) if path.starts_with("/api/hubbot/watchers") => (
+                        200,
+                        json!({
+                            "watchers": [
+                                {"id": 7, "name": "릴리스 감시", "enabled": true}
+                            ],
+                            "count": 1
+                        }),
+                    ),
+                    ("PATCH", "/api/hubbot/watchers/7") => {
+                        let body: Value =
+                            serde_json::from_str(&request.body).expect("patch watcher body");
+                        assert_eq!(body, json!({"enabled": false}));
+                        (
+                            200,
+                            json!({"id": 7, "name": "릴리스 감시", "enabled": false}),
+                        )
+                    }
+                    ("POST", "/api/hubbot/watchers/7/check") => (
+                        202,
+                        json!({
+                            "ok": true,
+                            "watcher_id": 7,
+                            "changed": false,
+                            "checked_at": "2026-12-24T01:02:03Z",
+                        }),
+                    ),
+                    ("DELETE", "/api/hubbot/watchers/7") => {
+                        assert_eq!(request.body, "");
+                        (200, json!({"ok": true, "deleted_id": 7}))
+                    }
+                    _ => (404, json!({"ok": false, "error": "not_found"})),
+                },
+            )
+            .await;
+
+        let payload = json!({
+            "name": "릴리스 감시",
+            "url": "https://example.com/releases.json",
+            "kind": "json",
+            "json_path": "version",
+            "interval_sec": 600,
+            "instruction": "새 버전이 보이면 요약해 보고하세요",
+            "room_id": "direct:hubbot"
+        });
+        let created = client
+            .create_watcher(&payload)
+            .await
+            .expect("create watcher");
+        assert_eq!(created["id"], 7);
+
+        // Unfiltered list: no `enabled` query parameter on the wire.
+        let listed = client.list_watchers(None).await.expect("list watchers");
+        assert_eq!(listed["count"], 1);
+
+        let toggled = client
+            .update_watcher(7, &json!({ "enabled": false }))
+            .await
+            .expect("toggle watcher");
+        assert_eq!(toggled["enabled"], false);
+
+        let checked = client
+            .check_watcher_now(7)
+            .await
+            .expect("check watcher now");
+        assert_eq!(checked["watcher_id"], 7);
+        assert_eq!(checked["changed"], false);
+
+        let deleted = client.delete_watcher(7).await.expect("delete watcher");
+        assert_eq!(deleted["deleted_id"], 7);
+
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("POST", "/api/hubbot/watchers"),
+                ("GET", "/api/hubbot/watchers"),
+                ("PATCH", "/api/hubbot/watchers/7"),
+                ("POST", "/api/hubbot/watchers/7/check"),
+                ("DELETE", "/api/hubbot/watchers/7"),
+            ]
+        );
+        let create_body: Value =
+            serde_json::from_str(&requests[0].body).expect("create watcher body");
+        assert_eq!(create_body, payload);
+        let check_body: Value =
+            serde_json::from_str(&requests[3].body).expect("check watcher body");
+        assert_eq!(check_body, json!({}));
+    }
+
+    #[tokio::test]
+    async fn list_watchers_sends_enabled_filter_only_when_given() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            (200, json!({"watchers": [], "count": 0}))
+        })
+        .await;
+
+        let listed = client
+            .list_watchers(Some(true))
+            .await
+            .expect("list enabled watchers");
+        assert_eq!(listed["count"], 0);
+        let listed = client
+            .list_watchers(Some(false))
+            .await
+            .expect("list disabled watchers");
+        assert_eq!(listed["count"], 0);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].path.contains("enabled=true"),
+            "path: {}",
+            requests[0].path
+        );
+        assert!(
+            requests[1].path.contains("enabled=false"),
+            "path: {}",
+            requests[1].path
+        );
     }
 }

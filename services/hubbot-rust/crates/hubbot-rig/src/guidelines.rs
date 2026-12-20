@@ -276,6 +276,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "보고서 작성 시점: 긴 분석, 다중 항목 현황·감사 요약, 장애 회고(postmortem)를 전달할 때, 또는 사용자가 '보고서'나 구조화된 요약을 요청할 때는 create_report로 서식 있는 보고서 문서를 만든다. title(제목)과 1~2줄 summary(요약), 제목·표·불릿으로 구조화된 body_md(마크다운 본문)을 깔끔하게 담아 등록한다.",
     "보고서 전달 방식: create_report 후 채팅에는 2~3줄 요약만 답하고, 도구가 반환한 open_marker([[report:<id>|<title>]] 형식)을 답변에 그대로 포함한다. 이 마커는 사용자가 한 번에 서식 보고서 뷰어를 여는 링크이므로 임의로 변형하거나 새로 만들지 않는다.",
     "과거 보고서 회수: 이전 보고서를 인용하거나 후속 조치를 이어갈 때는 기억이나 추측에 의존하지 말고 list_reports(키워드·분류·방·상태 필터)와 get_report(원문 전체 확인)로 실제 보고서를 확인한 뒤 답한다.",
+    "제로토큰 워처(Zero-Token Watchers) 우선 원칙: 사용자가 웹사이트·릴리스 페이지·RSS 피드·GitHub 저장소·JSON 엔드포인트를 주기적으로 지켜봐 달라고 하면, LLM이 반복적으로 읽으러 가는 루틴을 만들지 말고 create_watcher로 제로토큰 워처를 등록한다. 브로커가 소리 없이 감시하다 실제 변경이 생겼을 때만 허브봇을 깨우므로 조용한 시간에는 토큰이 0이고, 변경 전까지는 어떤 보고도 만들지 않는다. 기존 워처 확인은 list_watchers, 일시 정지·재개는 toggle_watcher, 삭제는 delete_watcher, 기다림 없는 즉시 점검은 check_watcher_now로 처리한다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
