@@ -17,6 +17,8 @@ import 'package:peers_bridge_mobile/services/notification_service.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 double _linearChannel(double channel) {
   return channel <= 0.03928
       ? channel / 12.92
@@ -1050,6 +1052,8 @@ Summary line
         await tester.pumpAndSettle();
 
         final card = find.byKey(const ValueKey('hubs-workspace-prefs-card'));
+        // Workspace preferences live inside the collapsed advanced section.
+        await expandHubsAdvancedSettings(tester);
         await tester.scrollUntilVisible(
           card,
           200,
@@ -1319,6 +1323,8 @@ Summary line
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
           expect(find.byType(HubsTab), findsOneWidget);
+          // Workspace preferences live inside the collapsed advanced section.
+          await expandHubsAdvancedSettings(tester);
           final hapticsSwitch = find.byKey(const ValueKey('hubs-haptics-switch'));
           await tester.scrollUntilVisible(
             hapticsSwitch,

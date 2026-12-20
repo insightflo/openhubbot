@@ -12,6 +12,8 @@ import 'package:peers_bridge_mobile/screens/hubs_tab.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 class _LiveFakeHub {
   final List<StreamController<List<int>>> _sse = [];
 
@@ -235,6 +237,10 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+
+    // The GitHub Star card is tucked inside the collapsed 1-depth
+    // advanced settings section once a hub is connected.
+    await expandHubsAdvancedSettings(tester);
 
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('hubs-github-star-already-btn')),

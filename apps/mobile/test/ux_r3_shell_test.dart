@@ -19,6 +19,8 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 double _linearChannel(double channel) {
   return channel <= 0.03928
       ? channel / 12.92
@@ -811,6 +813,8 @@ void main() {
       await tester.pumpAndSettle();
 
       final selector = find.byKey(const ValueKey('hubs-font-scale-selector'));
+      // Font size controls live inside the collapsed advanced section.
+      await expandHubsAdvancedSettings(tester);
       await tester.scrollUntilVisible(selector, 200, scrollable: find.byType(Scrollable).first);
       await tester.pumpAndSettle();
 
@@ -889,6 +893,8 @@ void main() {
           await tester.tap(find.byIcon(Icons.smart_toy_outlined));
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
+          // Font size controls live inside the collapsed advanced section.
+          await expandHubsAdvancedSettings(tester);
           final fontSelector = find.byKey(const ValueKey('hubs-font-scale-selector'));
           await tester.scrollUntilVisible(
             fontSelector,

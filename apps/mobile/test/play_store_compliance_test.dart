@@ -18,6 +18,8 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/services/play_store_update_service.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 
+import 'home_shell_sheet_nav.dart';
+
 http.Response _json(Object data, [int status = 200]) => http.Response(
   jsonEncode(data),
   status,
@@ -269,21 +271,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // Version sync card sits inside the collapsed 1-depth advanced
+        // section; expand it before scrolling deeper.
+        await expandHubsAdvancedSettings(tester);
+
         final scrollable = find
             .descendant(of: find.byType(HubsTab), matching: find.byType(Scrollable))
             .first;
-
-        // Privacy Policy row exists and opens kPrivacyPolicyUrl.
-        await tester.scrollUntilVisible(
-          find.byKey(const ValueKey('hubs-privacy-policy-tile')),
-          200,
-          scrollable: scrollable,
-        );
-        await tester.pumpAndSettle();
-        expect(find.text('개인정보처리방침'), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('hubs-privacy-policy-tile')));
-        await tester.pumpAndSettle();
-        expect(opened, [Uri.parse(kPrivacyPolicyUrl)]);
 
         // Version card shows Up to date (Google Play) for app, hides both APK and premature Play button, keeps server update.
         await tester.scrollUntilVisible(
@@ -302,6 +296,19 @@ void main() {
         expect(find.text('최신 Android APK 다운로드 · 설치'), findsNothing);
         expect(find.byKey(const ValueKey('hubs-play-store-update-tile')), findsNothing);
         expect(find.text('서버 지금 업데이트'), findsOneWidget);
+
+        // Privacy Policy footer row (always visible, below the advanced
+        // section) exists and opens kPrivacyPolicyUrl.
+        await tester.scrollUntilVisible(
+          find.byKey(const ValueKey('hubs-privacy-policy-tile')),
+          200,
+          scrollable: scrollable,
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('개인정보처리방침'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('hubs-privacy-policy-tile')));
+        await tester.pumpAndSettle();
+        expect(opened, [Uri.parse(kPrivacyPolicyUrl)]);
       },
     );
 

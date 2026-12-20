@@ -546,7 +546,9 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool('peers_bridge.onboardingDismissed'), isTrue);
 
-      // Scroll to Backup/Restore card and import fontScale = 1.15.
+      // Scroll to Backup/Restore card (inside the collapsed advanced
+      // section) and import fontScale = 1.15.
+      await expandHubsAdvancedSettings(tester);
       final importPrefsBtn = find.byKey(const ValueKey('hubs-prefs-import-btn'));
       await tester.scrollUntilVisible(
         importPrefsBtn,
@@ -669,6 +671,7 @@ void main() {
       await tester.pumpAndSettle();
 
       final quietSwitch = find.byKey(const ValueKey('hubs-quiet-hours-switch'));
+      await expandHubsAdvancedSettings(tester);
       await tester.scrollUntilVisible(
         quietSwitch,
         200,
@@ -790,36 +793,6 @@ void main() {
               .dy;
           expect(botAlertsY, lessThan(backgroundPushY));
 
-          final workspaceCard = find.byKey(
-            const ValueKey('hubs-workspace-prefs-card'),
-          );
-          await reveal(workspaceCard);
-          expect(workspaceCard, findsOneWidget);
-          expectRoundedCard(workspaceCard);
-          expectInternalDivider(workspaceCard);
-          expect(
-            find.descendant(
-              of: workspaceCard,
-              matching: find.byKey(const ValueKey('hubs-haptics-switch')),
-            ),
-            findsOneWidget,
-          );
-
-          final appearanceCard = find.byKey(
-            const ValueKey('hubs-appearance-language-card'),
-          );
-          await reveal(appearanceCard);
-          expect(appearanceCard, findsOneWidget);
-          expectRoundedCard(appearanceCard);
-          expectInternalDivider(appearanceCard);
-          expect(
-            find.descendant(
-              of: appearanceCard,
-              matching: find.byKey(const ValueKey('hubs-language-selector')),
-            ),
-            findsOneWidget,
-          );
-
           final voiceHubBotCard = find.byKey(
             const ValueKey('hubs-voice-hubbot-card'),
           );
@@ -854,13 +827,54 @@ void main() {
             greaterThanOrEqualTo(48),
           );
 
+          // Infrequent cards live behind the 1-depth advanced toggle.
+          await expandHubsAdvancedSettings(tester);
+
+          final workspaceCard = find.byKey(
+            const ValueKey('hubs-workspace-prefs-card'),
+          );
+          await reveal(workspaceCard);
+          expect(workspaceCard, findsOneWidget);
+          expectRoundedCard(workspaceCard);
+          expectInternalDivider(workspaceCard);
+          expect(
+            find.descendant(
+              of: workspaceCard,
+              matching: find.byKey(const ValueKey('hubs-haptics-switch')),
+            ),
+            findsOneWidget,
+          );
+
+          final appearanceCard = find.byKey(
+            const ValueKey('hubs-appearance-language-card'),
+          );
+          await reveal(appearanceCard);
+          expect(appearanceCard, findsOneWidget);
+          expectRoundedCard(appearanceCard);
+          expectInternalDivider(appearanceCard);
+          expect(
+            find.descendant(
+              of: appearanceCard,
+              matching: find.byKey(const ValueKey('hubs-language-selector')),
+            ),
+            findsOneWidget,
+          );
+
           final backupCard = find.byKey(
             const ValueKey('hubs-prefs-backup-card'),
           );
           await reveal(backupCard);
           expect(backupCard, findsOneWidget);
           expectRoundedCard(backupCard);
-          expectInternalDivider(backupCard);
+          // Compact backup card: header + export/import actions (no divider
+          // rows after the simplification; the import row is a single group).
+          expect(
+            find.descendant(
+              of: backupCard,
+              matching: find.byKey(const ValueKey('hubs-prefs-import-btn')),
+            ),
+            findsOneWidget,
+          );
           expect(
             find.descendant(
               of: backupCard,
@@ -868,10 +882,12 @@ void main() {
             ),
             findsOneWidget,
           );
-          final privacyTile = find.descendant(
-            of: backupCard,
-            matching: find.byKey(const ValueKey('hubs-privacy-policy-tile')),
+          // Privacy policy is a compact always-visible footer below the
+          // advanced section, independent of the disclosure state.
+          final privacyTile = find.byKey(
+            const ValueKey('hubs-privacy-policy-tile'),
           );
+          await reveal(privacyTile);
           expect(privacyTile, findsOneWidget);
           expect(tester.getSize(privacyTile).height, greaterThanOrEqualTo(48));
 
@@ -1244,6 +1260,7 @@ void main() {
         // ManageTab -> HubsTab (rendered directly): pairing, onboarding, workspace prefs + quiet hours + backup card
         await openManageHubsTab(tester);
         expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
+        await expandHubsAdvancedSettings(tester);
         final hubsScroll = find.descendant(
           of: find.byType(HubsTab),
           matching: find.byType(Scrollable),
