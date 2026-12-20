@@ -19,12 +19,16 @@ network calls. Covers:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -510,6 +514,213 @@ process.exit(0);
         )
 
         self.assertEqual(len(self.server.sent_messages), 9)
+
+
+class LiveBrokerTelegramRouteTests(unittest.TestCase):
+    """Live-broker wiring tests for /api/hubbot/telegram/* (brief spec 2).
+
+    Boots the real broker.remote-hub.ts subprocess against a temporary SQLite
+    hub, with CLAUDE_PEERS_TELEGRAM_API_BASE_URL pointed at the loopback fake
+    Telegram API, then verifies:
+
+    - Unauthenticated GET /api/hubbot/telegram/config (and the client-direct
+      /hubbot/telegram/config alias) answer 401.
+    - Authenticated GET -> PUT -> POST test -> GET -> DELETE flow works
+      end-to-end, the token is never echoed back, and POST test really hits
+      /bot<token>/getMe on the fake API.
+    """
+
+    TOKEN = "live-wire-telegram-broker-token"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_path = self.root / "peers.db"
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.fake = FakeTelegramApiServer(BOT_TOKEN, BOT_USERNAME)
+        self.fake_thread = threading.Thread(target=self.fake.serve_forever, daemon=True)
+        self.fake_thread.start()
+        self.fake_base = f"http://127.0.0.1:{self.fake.server_address[1]}"
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(self.port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(self.db_path),
+                "CLAUDE_PEERS_HUB_TOKEN": self.TOKEN,
+                "CLAUDE_PEERS_TELEGRAM_API_BASE_URL": self.fake_base,
+                "CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL": "1",
+                "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+                "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+                "HUBBOT_CLI_PROBE_MOCK": json.dumps(
+                    {
+                        "codex": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+                        "claude": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+                        "grok": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+                    }
+                ),
+            }
+        )
+        for key in (
+            "HUBBOT_PROVIDER",
+            "HUBBOT_AUTH_TYPE",
+            "HUBBOT_MODEL",
+            "HUBBOT_BASE_URL",
+            "HUBBOT_API_KEY",
+            "HUBBOT_RUNTIME",
+            "HUBBOT_RUST_SCHEDULER",
+            "HUBBOT_RUST_URL",
+            "HUBBOT_RUST_TIMEOUT_MS",
+            "HUBBOT_RUST_ROUTINE_TIMEOUT_MS",
+        ):
+            self.env.pop(key, None)
+        self.broker = subprocess.Popen(
+            ["bun", str(REPO_ROOT / "broker.remote-hub.ts")],
+            cwd=REPO_ROOT,
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            self._wait_for_health()
+        except Exception:
+            self._stop_broker()
+            raise
+
+    def tearDown(self) -> None:
+        self._stop_broker()
+        self.fake.shutdown()
+        self.fake.server_close()
+        self.fake_thread.join(timeout=2.0)
+        self.tmp.cleanup()
+
+    def _stop_broker(self) -> None:
+        if getattr(self, "broker", None) is not None and self.broker.poll() is None:
+            self.broker.terminate()
+            try:
+                self.broker.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                self.broker.kill()
+                self.broker.wait(timeout=2)
+
+    def _wait_for_health(self, timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{self.base}/health", timeout=0.5) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception:
+                pass
+            time.sleep(0.05)
+        raise AssertionError("timed out waiting for broker health")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = "default",
+    ) -> tuple[int, dict[str, Any]]:
+        effective_token = self.TOKEN if token == "default" else token
+        headers: dict[str, str] = {}
+        if effective_token is not None:
+            headers["Authorization"] = f"Bearer {effective_token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                status = resp.status
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return status, payload
+
+    def test_unauthenticated_requests_answer_401(self) -> None:
+        for path in ("/api/hubbot/telegram/config", "/hubbot/telegram/config"):
+            with self.subTest(path=path):
+                status, payload = self._request("GET", path, token=None)
+                self.assertEqual(status, 401)
+                self.assertEqual(payload.get("error"), "unauthorized")
+        # No auth header at all, not just a wrong token.
+        status, _ = self._request("PUT", "/api/hubbot/telegram/config", body={}, token=None)
+        self.assertEqual(status, 401)
+        status, _ = self._request("POST", "/api/hubbot/telegram/test", body={}, token=None)
+        self.assertEqual(status, 401)
+
+    def test_authenticated_config_lifecycle_end_to_end(self) -> None:
+        # GET before any config: structured empty state, no token fields.
+        status, initial = self._request("GET", "/api/hubbot/telegram/config")
+        self.assertEqual(status, 200)
+        self.assertTrue(initial["ok"])
+        self.assertFalse(initial["has_bot_token"])
+        self.assertEqual(initial["allowed_chat_ids"], [])
+        self.assertNotIn("bot_token", initial)
+
+        # PUT stores the token + allowlist; only the masked hint comes back.
+        status, put = self._request(
+            "PUT",
+            "/api/hubbot/telegram/config",
+            body={
+                "enabled": True,
+                "bot_token": BOT_TOKEN,
+                "allowed_chat_ids": ["-100200"],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(put["ok"])
+        self.assertTrue(put["has_bot_token"])
+        self.assertTrue(put["token_hint"])
+        self.assertNotEqual(put["token_hint"], BOT_TOKEN)
+        self.assertEqual(put["allowed_chat_ids"], ["-100200"])
+        self.assertTrue(put["enabled"])
+        self.assertNotIn("bot_token", put)
+        self.assertNotIn(BOT_TOKEN, json.dumps(put))
+
+        # POST test probes the saved token against the loopback fake getMe.
+        status, test = self._request("POST", "/api/hubbot/telegram/test", body={})
+        self.assertEqual(status, 200)
+        self.assertTrue(test["ok"])
+        self.assertEqual(test["bot_id"], BOT_ID)
+        self.assertEqual(test["bot_username"], BOT_USERNAME)
+        self.assertEqual(test["first_name"], BOT_FIRST_NAME)
+        get_me_paths = [r["path"] for r in self.fake.api_requests("/getMe")]
+        self.assertIn(f"/bot{BOT_TOKEN}/getMe", get_me_paths)
+
+        # GET again: the getMe identity is cached into the public view.
+        status, after = self._request("GET", "/api/hubbot/telegram/config")
+        self.assertEqual(status, 200)
+        self.assertTrue(after["ok"])
+        self.assertTrue(after["has_bot_token"])
+        self.assertEqual(after["bot_username"], BOT_USERNAME)
+        self.assertNotIn(BOT_TOKEN, json.dumps(after))
+
+        # The client-direct alias answers the same route (mobile/web surface).
+        status, alias = self._request("GET", "/hubbot/telegram/config")
+        self.assertEqual(status, 200)
+        self.assertTrue(alias["ok"])
+        self.assertTrue(alias["has_bot_token"])
+
+        # DELETE clears the stored token and allowlist again.
+        status, deleted = self._request("DELETE", "/api/hubbot/telegram/config")
+        self.assertEqual(status, 200)
+        self.assertTrue(deleted["ok"])
+        self.assertFalse(deleted["has_bot_token"])
+        self.assertEqual(deleted["allowed_chat_ids"], [])
+
+        # Nothing but getMe ever hit the fake Telegram API in this scenario
+        # (no updates were queued and no chat message was ever sent).
+        self.assertEqual(self.fake.sent_messages, [])
 
 
 if __name__ == "__main__":
