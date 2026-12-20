@@ -29,6 +29,10 @@ class _FakePolishHub {
   bool autoHideCompleted = false;
   int inboxTotalAction = 3;
 
+  /// Recorded `PATCH /api/tasks/:id` requests so tests can assert exactly
+  /// what the mobile client sent to the hub.
+  final List<Map<String, dynamic>> taskPatches = [];
+
   final List<Map<String, dynamic>> tasks = [
     {
       'id': 1,
@@ -73,6 +77,12 @@ class _FakePolishHub {
       'id': 'task:3',
       'name': '빌링 이벤트 연결',
       'members': ['scout', 'builder'],
+      'updated_at': '2026-12-06T00:00:00Z',
+    },
+    {
+      'id': 'task:99',
+      'name': '막힌 결제 검토',
+      'members': ['scout'],
       'updated_at': '2026-12-06T00:00:00Z',
     },
     {
@@ -202,6 +212,22 @@ class _FakePolishHub {
       }
       if (p.endsWith('/api/messages') && req.method == 'GET') {
         return _jsonResp({'messages': const [], 'has_more': false});
+      }
+      if (p.contains('/api/tasks/') && req.method == 'PATCH') {
+        final raw = await bodyStream.bytesToString();
+        Map<String, dynamic> decoded = {};
+        if (raw.trim().isNotEmpty) {
+          try {
+            final obj = jsonDecode(raw);
+            if (obj is Map<String, dynamic>) decoded = obj;
+          } catch (_) {}
+        }
+        taskPatches.add({'path': p, 'method': 'PATCH', 'body': decoded});
+        final taskId = p.substring(p.lastIndexOf('/') + 1);
+        return _jsonResp({
+          'ok': true,
+          'task': {'id': int.tryParse(taskId) ?? 0, 'title': 'task', 'status': 'done'},
+        });
       }
       if (p.endsWith('/api/messages') && req.method == 'POST') {
         return _jsonResp({'ok': true, 'id': 99});
@@ -639,6 +665,52 @@ void main() {
         );
 
         // No layout overflow and no exceptions at 1.3x.
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('CEO polish 6 - long-press 완료 확인 on uncached unpinned task rooms', () {
+    testWidgets(
+      'long-pressing an unpinned task:99 room that is NOT in controller.tasks still shows 완료 확인 and PATCHes status done',
+      (tester) async {
+        final hub = _FakePolishHub();
+        final controller = await _createController(hub);
+        await _pumpChats(tester, controller);
+
+        // The room exists on the hub but task 99 is not in the snapshot
+        // tasks list, so `controller.taskForRoom('task:99')` is null.
+        expect(controller.taskForRoom('task:99'), isNull);
+        final row = find.byKey(const ValueKey('task-topic-row-task:99'));
+        expect(row, findsOneWidget);
+
+        await tester.ensureVisible(row);
+        await tester.pumpAndSettle();
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+
+        // The quick-actions sheet offers the 1-tap confirm-done action.
+        expect(
+          find.byKey(const ValueKey('quick-confirm-done-task-room')),
+          findsOneWidget,
+        );
+        expect(find.text('완료 확인'), findsOneWidget);
+
+        await tester.tap(
+          find.byKey(const ValueKey('quick-confirm-done-task-room')),
+        );
+        await tester.pumpAndSettle();
+
+        // Exactly one PATCH hit the hub with status 'done'.
+        expect(hub.taskPatches, hasLength(1));
+        final patch = hub.taskPatches.single;
+        expect(
+          (patch['path'] as String).endsWith('/api/tasks/99'),
+          isTrue,
+          reason: 'must PATCH /api/tasks/99, got ${patch['path']}',
+        );
+        final body = patch['body'] as Map<String, dynamic>;
+        expect(body['status'], 'done');
         expect(tester.takeException(), isNull);
       },
     );

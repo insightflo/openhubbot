@@ -424,12 +424,15 @@ class _ChatsTabState extends State<ChatsTab> {
       );
   }
 
-  /// Marks [task] as `done` (the 1-tap `완료 확인` confirmation).
-  Future<void> _confirmTaskDone(TaskItem task) async {
+  /// Marks the task behind a `task:<id>` room as `done` (the 1-tap
+  /// `완료 확인` confirmation). Works even when the `TaskItem` is not in
+  /// the cached `_tasks` list, so older/unpinned task rooms can still be
+  /// confirmed directly from the long-press quick actions.
+  Future<void> _confirmTaskDone(int taskId, String title) async {
     final s = AppStrings.of(context, controller);
     final failed = s.t('완료 확인에 실패했습니다.', 'Failed to confirm done.');
     try {
-      await controller.updateTaskStatus(task.id, 'done');
+      await controller.updateTaskStatus(taskId, 'done');
       if (!mounted) return;
       setState(() {});
       ScaffoldMessenger.of(context)
@@ -439,8 +442,8 @@ class _ChatsTabState extends State<ChatsTab> {
             duration: const Duration(seconds: 2),
             content: Text(
               s.t(
-                '${task.title} 업무를 완료로 확인했습니다.',
-                'Confirmed ${task.title} as done.',
+                '$title 업무를 완료로 확인했습니다.',
+                'Confirmed $title as done.',
               ),
             ),
           ),
@@ -523,8 +526,12 @@ class _ChatsTabState extends State<ChatsTab> {
     final canMute = peer != null && !peer.isHuman;
     final task = controller.taskForRoom(roomId);
     final taskStatus = task?.status.trim().toLowerCase() ?? '';
-    final canConfirmDone =
-        task != null && taskStatus != 'done' && taskStatus != 'completed';
+    final taskId = HubController.parseTaskRoomId(roomId);
+    final isCompleted = controller.isCompletedTaskRoom(roomId) ||
+        taskStatus == 'done' ||
+        taskStatus == 'completed';
+    final canConfirmDone = taskId != null && !isCompleted;
+    final taskTitle = task?.title ?? controller.roomTitle(roomId);
 
     await showAppModalBottomSheet<void>(
       context: context,
@@ -624,7 +631,7 @@ class _ChatsTabState extends State<ChatsTab> {
                     ),
                     onTap: () {
                       Navigator.of(ctx).pop();
-                      unawaited(_confirmTaskDone(task));
+                      unawaited(_confirmTaskDone(taskId, taskTitle));
                     },
                   ),
                 if (controller.isCompletedTaskRoom(roomId))
