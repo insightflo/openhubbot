@@ -56,11 +56,39 @@ Finder hubsVerticalScrollable() => find
     .descendant(of: find.byType(HubsTab), matching: find.byType(Scrollable))
     .first;
 
+/// Expands the collapsed 1-depth `hubs-advanced-settings-toggle` section when
+/// HubsTab is mounted and no tucked card is built yet. Drags the lazy list
+/// until the toggle row is built, then taps it. No-op when the section is
+/// already expanded or the toggle is absent (older layouts / other tabs).
+Future<void> expandHubsAdvancedSettings(WidgetTester tester) async {
+  const probe = ValueKey('hubs-workspace-prefs-card');
+  if (find.byKey(probe).evaluate().isNotEmpty) return;
+  final toggle = find.byKey(const ValueKey('hubs-advanced-settings-toggle'));
+  final scrollable = hubsVerticalScrollable();
+  for (var i = 0; i < 80 && toggle.evaluate().isEmpty; i++) {
+    await tester.drag(scrollable, const Offset(0, -220));
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+  if (toggle.evaluate().isEmpty) return;
+  await tester.ensureVisible(toggle);
+  await tester.pumpAndSettle();
+  await tester.tap(toggle);
+  await tester.pumpAndSettle();
+}
+
 Future<void> revealHubsWorkspaceKey(WidgetTester tester, Key key) async {
   final target = find.byKey(key);
   final scrollable = hubsVerticalScrollable();
 
   if (target.evaluate().isEmpty) {
+    for (var i = 0; i < 80 && target.evaluate().isEmpty; i++) {
+      await tester.drag(scrollable, const Offset(0, -220));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+  }
+  // Target may live inside the collapsed 1-depth advanced section.
+  if (target.evaluate().isEmpty) {
+    await expandHubsAdvancedSettings(tester);
     for (var i = 0; i < 80 && target.evaluate().isEmpty; i++) {
       await tester.drag(scrollable, const Offset(0, -220));
       await tester.pump(const Duration(milliseconds: 50));

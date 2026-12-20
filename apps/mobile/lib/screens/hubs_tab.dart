@@ -338,6 +338,7 @@ class _HubsTabState extends State<HubsTab> {
   final Map<String, DateTime> _lastAuthAtByHubId = <String, DateTime>{};
   bool _onboardingDismissed = false;
   bool _onboardingLoaded = false;
+  bool _advancedSettingsExpanded = false;
   bool _enteringDemo = false;
 
   HubController get controller => widget.controller;
@@ -1535,6 +1536,8 @@ class _HubsTabState extends State<HubsTab> {
           ),
         ],
         const SizedBox(height: 14),
+        _buildQuickActionsSection(context, s, isDark, activityCount),
+        const SizedBox(height: 14),
         _buildSettingsSectionHeader(
           s.t('일반', 'General'),
           headerKey: _notificationsSectionKey,
@@ -1763,718 +1766,6 @@ class _HubsTabState extends State<HubsTab> {
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        Card(
-          key: const ValueKey('hubs-workspace-prefs-card'),
-          shape: _hubsWarmCardShape(isDark),
-          elevation: isDark ? 1.0 : 1.6,
-          shadowColor: isDark
-              ? Colors.black.withValues(alpha: 0.30)
-              : const Color(0xFF3B342C).withValues(alpha: 0.08),
-          surfaceTintColor: Colors.transparent,
-          color: isDark ? AppColors.darkCard : AppColors.lightCard,
-          margin: EdgeInsets.zero,
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _buildQuickSheetTile(
-                tileKey: const Key('home-more-ceo-inbox-btn'),
-                icon: KubaiIconName.list,
-                title: s.t('확인할 일', 'Decision Inbox'),
-                subtitle: s.t(
-                  '승인 · 응답 · 차단 항목 처리',
-                  'Resolve approvals, replies, and blockers',
-                ),
-                semanticLabel: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
-                isDark: isDark,
-                badgeCount: controller.inboxActionCount,
-                onTap: () =>
-                    unawaited(openHomeCeoInboxSheet(context, controller)),
-              ),
-              const Divider(height: 1, indent: 58),
-              _buildQuickSheetTile(
-                tileKey: const ValueKey('home-today-brief-btn'),
-                icon: KubaiIconName.today,
-                title: s.t('오늘의 브리핑', 'Today Brief'),
-                subtitle: s.t(
-                  '핵심 KPI와 바로가기를 확인',
-                  'Review live KPIs and quick jumps',
-                ),
-                semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
-                isDark: isDark,
-                onTap: () =>
-                    unawaited(openHomeTodayBriefSheet(context, controller)),
-              ),
-              const Divider(height: 1, indent: 58),
-              _buildQuickSheetTile(
-                tileKey: const ValueKey('home-command-sheet-btn'),
-                icon: KubaiIconName.bolt,
-                title: s.t('빠른 명령', 'Quick Commands'),
-                subtitle: s.t(
-                  '검색 · 이동 · 테마 전환',
-                  'Search, jump, and toggle theme',
-                ),
-                semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
-                isDark: isDark,
-                onTap: () =>
-                    unawaited(openHomeCommandPaletteSheet(context, controller)),
-              ),
-              const Divider(height: 1, indent: 58),
-              _buildQuickSheetTile(
-                tileKey: const Key('home-activity-btn'),
-                icon: KubaiIconName.bell,
-                title: s.t('활동 센터', 'Activity Center'),
-                subtitle: s.t(
-                  '승인 · 업무 · 대화방 알림',
-                  'Approvals, tasks, and room alerts',
-                ),
-                semanticLabel: s.t(
-                  '활동 및 알림 센터',
-                  'Activity and notifications center',
-                ),
-                isDark: isDark,
-                badgeCount: activityCount,
-                onTap: () =>
-                    unawaited(openHomeActivityCenterSheet(context, controller)),
-              ),
-              const Divider(height: 1),
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        _PastelIconBadge(
-                          accent: isDark
-                              ? AppColors.teal
-                              : AppColors.chatUnreadLight,
-                          size: 26,
-                          child: Icon(
-                            Icons.home_outlined,
-                            size: 15,
-                            color: isDark
-                                ? AppColors.teal
-                                : AppColors.chatUnreadLight,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            s.t('기본 시작 탭', 'Default Startup Tab'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Semantics(
-                      label: s.t('기본 시작 탭 선택', 'Select default startup tab'),
-                      child: Wrap(
-                        key: const ValueKey('hubs-default-tab-selector'),
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          for (final tab in [
-                            (0, s.t('대화방', 'Chats')),
-                            (1, s.t('현황판', 'Board')),
-                            (2, s.t('봇·설정', 'Manage')),
-                          ])
-                            ChoiceChip(
-                              key: ValueKey('hubs-default-tab-${tab.$1}'),
-                              visualDensity: VisualDensity.standard,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.padded,
-                              showCheckmark: false,
-                              shape: const StadiumBorder(),
-                              label: Text(tab.$2),
-                              selected: controller.defaultTabIndex == tab.$1,
-                              onSelected: (_) =>
-                                  controller.setDefaultTabIndex(tab.$1),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              SwitchListTile(
-                key: const Key('hubs-ui-mode-toggle'),
-                secondary: _PastelIconBadge(
-                  accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
-                  child: KubaiDuoIcon(
-                    KubaiIconName.tune,
-                    size: 18,
-                    color: isDark
-                        ? AppColors.teal
-                        : AppColors.chatUnreadLight,
-                  ),
-                ),
-                title: Text(
-                  s.t('고급 도구 표시', 'Show Advanced Tools'),
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  s.t(
-                    '항상 상단바에 CEO 인박스와 고급 제어 표시',
-                    'Always keep CEO Inbox and power controls in the top bar',
-                  ),
-                  style: const TextStyle(fontSize: 12),
-                ),
-                value: controller.isAdvancedMode,
-                onChanged: (v) => controller.setUiMode(
-                  v ? HubUiMode.advanced : HubUiMode.simple,
-                ),
-              ),
-              const Divider(height: 1),
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        _PastelIconBadge(
-                          accent: isDark ? AppColors.cyan : AppColors.cyanLightText,
-                          size: 26,
-                          child: Icon(
-                            Icons.view_agenda_outlined,
-                            size: 15,
-                            color: isDark
-                                ? AppColors.cyan
-                                : AppColors.cyanLightText,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            s.t('채팅 밀도', 'Chat Density'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Semantics(
-                        label: s.t('채팅 밀도 선택', 'Select chat density'),
-                        child: SegmentedButton<String>(
-                          key: const ValueKey('hubs-chat-density-selector'),
-                          showSelectedIcon: false,
-                          style: const ButtonStyle(
-                            minimumSize: WidgetStatePropertyAll(Size(48, 48)),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                            padding: WidgetStatePropertyAll(
-                              EdgeInsets.symmetric(horizontal: 6),
-                            ),
-                          ),
-                          segments: [
-                            ButtonSegment<String>(
-                              value: 'comfortable',
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  s.t('여유롭게', 'Comfortable'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  softWrap: false,
-                                ),
-                              ),
-                            ),
-                            ButtonSegment<String>(
-                              value: 'compact',
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  s.t('컴팩트', 'Compact'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  softWrap: false,
-                                ),
-                              ),
-                            ),
-                          ],
-                          selected: {
-                            controller.chatDensity == 'compact'
-                                ? 'compact'
-                                : 'comfortable',
-                          },
-                          onSelectionChanged: (sel) =>
-                              controller.setChatDensity(sel.first),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        _PastelIconBadge(
-                          accent: isDark
-                              ? AppColors.violet
-                              : AppColors.violetLightText,
-                          size: 26,
-                          child: Icon(
-                            Icons.text_fields_rounded,
-                            size: 15,
-                            color: isDark
-                                ? AppColors.violet
-                                : AppColors.violetLightText,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            s.t('글자 크기', 'Font Size'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                        Text(
-                          '${(controller.fontScale * 100).round()}%',
-                          key: const ValueKey('hubs-font-scale-pct'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: Theme.of(context).brightness ==
-                                    Brightness.dark
-                                ? AppColors.teal
-                                : AppColors.chatUnreadLight,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Semantics(
-                        label: s.t('글자 크기 선택', 'Select font size scale'),
-                        child: SegmentedButton<double>(
-                          key: const ValueKey('hubs-font-scale-selector'),
-                          showSelectedIcon: false,
-                          style: const ButtonStyle(
-                            minimumSize: WidgetStatePropertyAll(Size(48, 48)),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                            padding: WidgetStatePropertyAll(
-                              EdgeInsets.symmetric(horizontal: 4),
-                            ),
-                          ),
-                          segments: [
-                            ButtonSegment<double>(
-                              value: 0.9,
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  s.t('작게', 'Small'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  softWrap: false,
-                                ),
-                              ),
-                            ),
-                            ButtonSegment<double>(
-                              value: 1.0,
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  s.t('기본', 'Default'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  softWrap: false,
-                                ),
-                              ),
-                            ),
-                            ButtonSegment<double>(
-                              value: 1.15,
-                              label: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  s.t('크게', 'Large'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  softWrap: false,
-                                ),
-                              ),
-                            ),
-                          ],
-                          selected: {
-                            controller.fontScale <= 0.95
-                                ? 0.9
-                                : (controller.fontScale >= 1.08 ? 1.15 : 1.0),
-                          },
-                          onSelectionChanged: (sel) =>
-                              controller.setFontScale(sel.first),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              SwitchListTile(
-                key: const ValueKey('hubs-sound-switch'),
-                secondary: _PastelIconBadge(
-                  accent: isDark ? AppColors.amber : AppColors.amberLightText,
-                  child: KubaiDuoIcon(
-                    KubaiIconName.sound,
-                    size: 18,
-                    color: isDark ? AppColors.amber : AppColors.amberLightText,
-                  ),
-                ),
-                title: Text(
-                  s.t('알림 효과음', 'Sound Effects'),
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  s.t(
-                    '새 메시지 및 작업 상태 변경 시 소리 재생',
-                    'Play sounds on incoming alerts and task updates',
-                  ),
-                  style: const TextStyle(fontSize: 12),
-                ),
-                value: controller.soundEnabled,
-                onChanged: (v) => controller.setSoundEnabled(v),
-              ),
-              const Divider(height: 1, indent: 54),
-              SwitchListTile(
-                key: const ValueKey('hubs-haptics-switch'),
-                secondary: _PastelIconBadge(
-                  accent: isDark ? AppColors.violet : AppColors.violetLightText,
-                  child: Icon(
-                    Icons.vibration_outlined,
-                    size: 18,
-                    color: isDark
-                        ? AppColors.violet
-                        : AppColors.violetLightText,
-                  ),
-                ),
-                title: Text(
-                  s.t('햅틱 진동 피드백', 'Haptic Feedback'),
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  s.t(
-                    '주요 버튼 탭 및 상태 전환 시 가벼운 진동',
-                    'Subtle tactile feedback on key taps and actions',
-                  ),
-                  style: const TextStyle(fontSize: 12),
-                ),
-                value: controller.hapticsEnabled,
-                onChanged: (v) => controller.setHapticsEnabled(v),
-              ),
-              const Divider(height: 1, indent: 54),
-              SwitchListTile(
-                key: const ValueKey('hubs-quiet-hours-switch'),
-                secondary: _PastelIconBadge(
-                  accent: isDark ? AppColors.amber : AppColors.amberLightText,
-                  child: Icon(
-                    Icons.bedtime_outlined,
-                    size: 18,
-                    color: isDark ? AppColors.amber : AppColors.amberLightText,
-                  ),
-                ),
-                title: Text(
-                  s.t('방해금지 시간 (DND)', 'Quiet Hours (DND)'),
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                subtitle: Text(
-                  controller.quietHoursEnabled
-                      ? s.t(
-                          '${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)} 알림 일시 중지',
-                          'Mute alerts ${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)}',
-                        )
-                      : s.t(
-                          '야간 시간대 푸시 알림 일시 중지 (${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)})',
-                          'Silence push alerts overnight (${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)})',
-                        ),
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-                value: controller.quietHoursEnabled,
-                onChanged: (v) => controller.setQuietHours(enabled: v),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Semantics(
-                      button: true,
-                      label: s.t('방해금지 시작 시각 변경', 'Change quiet hours start'),
-                      child: Tooltip(
-                        message: s.t('시작 시각 선택', 'Select start hour'),
-                        child: OutlinedButton.icon(
-                          key: const ValueKey('hubs-quiet-start-btn'),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: () => _pickQuietHour(s, isStart: true),
-                          icon: const Icon(Icons.nights_stay_outlined, size: 17),
-                          label: Text(
-                            s.t(
-                              '시작 ${_formatHourLabel(controller.quietStartHour)}',
-                              'Start ${_formatHourLabel(controller.quietStartHour)}',
-                            ),
-                            style: const TextStyle(
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Semantics(
-                      button: true,
-                      label: s.t('방해금지 종료 시각 변경', 'Change quiet hours end'),
-                      child: Tooltip(
-                        message: s.t('종료 시각 선택', 'Select end hour'),
-                        child: OutlinedButton.icon(
-                          key: const ValueKey('hubs-quiet-end-btn'),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: () => _pickQuietHour(s, isStart: false),
-                          icon: const Icon(Icons.wb_twilight_outlined, size: 17),
-                          label: Text(
-                            s.t(
-                              '종료 ${_formatHourLabel(controller.quietEndHour)}',
-                              'End ${_formatHourLabel(controller.quietEndHour)}',
-                            ),
-                            style: const TextStyle(
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        Card(
-          key: const ValueKey('hubs-appearance-language-card'),
-          shape: _hubsWarmCardShape(isDark),
-          elevation: isDark ? 1.0 : 1.6,
-          shadowColor: isDark
-              ? Colors.black.withValues(alpha: 0.30)
-              : const Color(0xFF3B342C).withValues(alpha: 0.08),
-          surfaceTintColor: Colors.transparent,
-          color: isDark ? AppColors.darkCard : AppColors.lightCard,
-          margin: EdgeInsets.zero,
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      s.t('화면 테마', 'Theme'),
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<ThemeMode>(
-                        showSelectedIcon: false,
-                        style: const ButtonStyle(
-                          padding: WidgetStatePropertyAll(
-                            EdgeInsets.symmetric(horizontal: 4),
-                          ),
-                        ),
-                        segments: [
-                          ButtonSegment(
-                            value: ThemeMode.dark,
-                            label: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(Icons.dark_mode, size: 15),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    s.t('다크', 'Dark'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    softWrap: false,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          ButtonSegment(
-                            value: ThemeMode.light,
-                            label: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(Icons.light_mode, size: 15),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    s.t('라이트', 'Light'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    softWrap: false,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          ButtonSegment(
-                            value: ThemeMode.system,
-                            label: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(Icons.brightness_auto, size: 15),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    s.t('시스템', 'System'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    softWrap: false,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                        selected: {controller.themeMode},
-                        onSelectionChanged: (s) =>
-                            controller.setThemeMode(s.first),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.language_rounded, size: 18),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            s.t('언어 / Language', 'Language / 언어'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Semantics(
-                        label: s.t('앱 언어 선택', 'Select app language'),
-                        child: SegmentedButton<AppLanguage>(
-                          key: const ValueKey('hubs-language-selector'),
-                          showSelectedIcon: false,
-                          style: const ButtonStyle(
-                            minimumSize: WidgetStatePropertyAll(Size(48, 48)),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                            padding: WidgetStatePropertyAll(
-                              EdgeInsets.symmetric(horizontal: 4),
-                            ),
-                          ),
-                          segments: [
-                          ButtonSegment(
-                            value: AppLanguage.system,
-                            label: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                s.t('시스템', 'System'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                softWrap: false,
-                              ),
-                            ),
-                          ),
-                          const ButtonSegment(
-                            value: AppLanguage.ko,
-                            label: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                '한국어',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                softWrap: false,
-                              ),
-                            ),
-                          ),
-                          const ButtonSegment(
-                            value: AppLanguage.en,
-                            label: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                'English',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                softWrap: false,
-                              ),
-                            ),
-                          ),
-                        ],
-                        selected: {controller.appLanguage},
-                        onSelectionChanged: (sel) =>
-                            controller.setAppLanguage(sel.first),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
         const SizedBox(height: 18),
         _buildSettingsSectionHeader(s.t('허브봇 · 음성', 'HubBot · Voice')),
         const SizedBox(height: 7),
@@ -2613,12 +1904,28 @@ class _HubsTabState extends State<HubsTab> {
           ),
         ),
         const SizedBox(height: 18),
-        _buildSettingsSectionHeader(
-          s.t('기기 · 커넥터 · 데이터', 'Devices · Connectors · Data'),
-        ),
+        _buildAdvancedSettingsSection(context, s, isDark, controller),
+        const SizedBox(height: 12),
+        _buildPrivacyPolicyFooter(s),
+      ],
+    );
+  }
+
+
+  /// Quick everyday sheet entries (Decision Inbox, Today Brief, Quick
+  /// Commands, Activity Center) kept at the top of the Manage tab.
+  Widget _buildQuickActionsSection(
+    BuildContext context,
+    AppStrings s,
+    bool isDark,
+    int activityCount,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildSettingsSectionHeader(s.t('빠른 동작', 'Quick Actions')),
         const SizedBox(height: 7),
         Card(
-          key: const ValueKey('hubs-prefs-backup-card'),
           shape: _hubsWarmCardShape(isDark),
           elevation: isDark ? 1.0 : 1.6,
           shadowColor: isDark
@@ -2628,156 +1935,996 @@ class _HubsTabState extends State<HubsTab> {
           color: isDark ? AppColors.darkCard : AppColors.lightCard,
           margin: EdgeInsets.zero,
           clipBehavior: Clip.antiAlias,
-          child: Padding(
-            padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _buildQuickSheetTile(
+                tileKey: const Key('home-more-ceo-inbox-btn'),
+                icon: KubaiIconName.list,
+                title: s.t('확인할 일', 'Decision Inbox'),
+                subtitle: s.t(
+                  '승인 · 응답 · 차단 항목 처리',
+                  'Resolve approvals, replies, and blockers',
+                ),
+                semanticLabel: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
+                isDark: isDark,
+                badgeCount: controller.inboxActionCount,
+                onTap: () =>
+                    unawaited(openHomeCeoInboxSheet(context, controller)),
+              ),
+              const Divider(height: 1, indent: 58),
+              _buildQuickSheetTile(
+                tileKey: const ValueKey('home-today-brief-btn'),
+                icon: KubaiIconName.today,
+                title: s.t('오늘의 브리핑', 'Today Brief'),
+                subtitle: s.t(
+                  '핵심 KPI와 바로가기를 확인',
+                  'Review live KPIs and quick jumps',
+                ),
+                semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
+                isDark: isDark,
+                onTap: () =>
+                    unawaited(openHomeTodayBriefSheet(context, controller)),
+              ),
+              const Divider(height: 1, indent: 58),
+              _buildQuickSheetTile(
+                tileKey: const ValueKey('home-command-sheet-btn'),
+                icon: KubaiIconName.bolt,
+                title: s.t('빠른 명령', 'Quick Commands'),
+                subtitle: s.t(
+                  '검색 · 이동 · 테마 전환',
+                  'Search, jump, and toggle theme',
+                ),
+                semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
+                isDark: isDark,
+                onTap: () =>
+                    unawaited(openHomeCommandPaletteSheet(context, controller)),
+              ),
+              const Divider(height: 1, indent: 58),
+              _buildQuickSheetTile(
+                tileKey: const Key('home-activity-btn'),
+                icon: KubaiIconName.bell,
+                title: s.t('활동 센터', 'Activity Center'),
+                subtitle: s.t(
+                  '승인 · 업무 · 대화방 알림',
+                  'Approvals, tasks, and room alerts',
+                ),
+                semanticLabel: s.t(
+                  '활동 및 알림 센터',
+                  'Activity and notifications center',
+                ),
+                isDark: isDark,
+                badgeCount: activityCount,
+                onTap: () =>
+                    unawaited(openHomeActivityCenterSheet(context, controller)),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 1-depth collapsible row grouping infrequently used settings cards.
+  Widget _buildAdvancedSettingsSection(
+    BuildContext context,
+    AppStrings s,
+    bool isDark,
+    HubController controller,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildAdvancedSettingsToggle(s, isDark),
+        if (_advancedSettingsExpanded) ...[
+          const SizedBox(height: 10),
+          Card(
+            key: const ValueKey('hubs-workspace-prefs-card'),
+            shape: _hubsWarmCardShape(isDark),
+            elevation: isDark ? 1.0 : 1.6,
+            shadowColor: isDark
+                ? Colors.black.withValues(alpha: 0.30)
+                : const Color(0xFF3B342C).withValues(alpha: 0.08),
+            surfaceTintColor: Colors.transparent,
+            color: isDark ? AppColors.darkCard : AppColors.lightCard,
+            margin: EdgeInsets.zero,
+            clipBehavior: Clip.antiAlias,
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    KubaiDuoIcon(
-                      KubaiIconName.history,
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          _PastelIconBadge(
+                            accent: isDark
+                                ? AppColors.teal
+                                : AppColors.chatUnreadLight,
+                            size: 26,
+                            child: Icon(
+                              Icons.home_outlined,
+                              size: 15,
+                              color: isDark
+                                  ? AppColors.teal
+                                  : AppColors.chatUnreadLight,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              s.t('기본 시작 탭', 'Default Startup Tab'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Semantics(
+                        label: s.t('기본 시작 탭 선택', 'Select default startup tab'),
+                        child: Wrap(
+                          key: const ValueKey('hubs-default-tab-selector'),
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            for (final tab in [
+                              (0, s.t('대화방', 'Chats')),
+                              (1, s.t('현황판', 'Board')),
+                              (2, s.t('봇·설정', 'Manage')),
+                            ])
+                              ChoiceChip(
+                                key: ValueKey('hubs-default-tab-${tab.$1}'),
+                                visualDensity: VisualDensity.standard,
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.padded,
+                                showCheckmark: false,
+                                shape: const StadiumBorder(),
+                                label: Text(tab.$2),
+                                selected: controller.defaultTabIndex == tab.$1,
+                                onSelected: (_) =>
+                                    controller.setDefaultTabIndex(tab.$1),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  key: const Key('hubs-ui-mode-toggle'),
+                  secondary: _PastelIconBadge(
+                    accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+                    child: KubaiDuoIcon(
+                      KubaiIconName.tune,
                       size: 18,
-                      color: Theme.of(context).brightness == Brightness.dark
+                      color: isDark
                           ? AppColors.teal
                           : AppColors.chatUnreadLight,
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        s.t(
-                          '로컬 UI 설정 백업 · 복원',
-                          'Local UI Prefs Backup & Restore',
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  s.t(
-                    '허용된 peers_bridge.* UI 설정만 JSON으로 내보내거나 복원합니다 (인증 토큰 제외).',
-                    'Back up or restore strictly allowlisted peers_bridge.* UI prefs as JSON (excludes auth tokens).',
                   ),
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Theme.of(context).brightness == Brightness.dark
-                        ? AppColors.darkSoft
-                        : AppColors.slateLightText,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    Semantics(
-                      button: true,
-                      label: s.t(
-                        'UI 설정 JSON 내보내기',
-                        'Back up UI preferences JSON',
-                      ),
-                      child: Tooltip(
-                        message: s.t('JSON 복사', 'Copy JSON'),
-                        child: FilledButton.tonalIcon(
-                          key: const ValueKey('hubs-prefs-export-btn'),
-                          style: FilledButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: () => _exportUiPrefs(s),
-                          icon: const KubaiDuoIcon(
-                            KubaiIconName.export,
-                            size: 17,
-                          ),
-                          label: Text(s.t('JSON 내보내기', 'Back up JSON')),
-                        ),
-                      ),
-                    ),
-                    Semantics(
-                      button: true,
-                      label: s.t('UI 설정 JSON 복원', 'Import UI preferences JSON'),
-                      child: Tooltip(
-                        message: s.t('JSON 붙여넣기 복원', 'Paste JSON to restore'),
-                        child: OutlinedButton.icon(
-                          key: const ValueKey('hubs-prefs-import-btn'),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: () => _openImportUiPrefsDialog(s),
-                          icon: const KubaiDuoIcon(
-                            KubaiIconName.download,
-                            size: 17,
-                          ),
-                          label: Text(s.t('JSON 복원', 'Import JSON')),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                const Divider(height: 1, indent: 32),
-                ListTile(
-                  key: const ValueKey('hubs-privacy-policy-tile'),
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.privacy_tip_outlined, size: 20),
                   title: Text(
-                    s.t('개인정보처리방침', 'Privacy Policy'),
+                    s.t('고급 도구 표시', 'Show Advanced Tools'),
                     style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w500,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  trailing: const Icon(Icons.open_in_new, size: 18),
-                  onTap: () => _launch(Uri.parse(kPrivacyPolicyUrl)),
+                  subtitle: Text(
+                    s.t(
+                      '항상 상단바에 CEO 인박스와 고급 제어 표시',
+                      'Always keep CEO Inbox and power controls in the top bar',
+                    ),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  value: controller.isAdvancedMode,
+                  onChanged: (v) => controller.setUiMode(
+                    v ? HubUiMode.advanced : HubUiMode.simple,
+                  ),
+                ),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          _PastelIconBadge(
+                            accent: isDark ? AppColors.cyan : AppColors.cyanLightText,
+                            size: 26,
+                            child: Icon(
+                              Icons.view_agenda_outlined,
+                              size: 15,
+                              color: isDark
+                                  ? AppColors.cyan
+                                  : AppColors.cyanLightText,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              s.t('채팅 밀도', 'Chat Density'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: Semantics(
+                          label: s.t('채팅 밀도 선택', 'Select chat density'),
+                          child: SegmentedButton<String>(
+                            key: const ValueKey('hubs-chat-density-selector'),
+                            showSelectedIcon: false,
+                            style: const ButtonStyle(
+                              minimumSize: WidgetStatePropertyAll(Size(48, 48)),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                              padding: WidgetStatePropertyAll(
+                                EdgeInsets.symmetric(horizontal: 6),
+                              ),
+                            ),
+                            segments: [
+                              ButtonSegment<String>(
+                                value: 'comfortable',
+                                label: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    s.t('여유롭게', 'Comfortable'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              ),
+                              ButtonSegment<String>(
+                                value: 'compact',
+                                label: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    s.t('컴팩트', 'Compact'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            selected: {
+                              controller.chatDensity == 'compact'
+                                  ? 'compact'
+                                  : 'comfortable',
+                            },
+                            onSelectionChanged: (sel) =>
+                                controller.setChatDensity(sel.first),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          _PastelIconBadge(
+                            accent: isDark
+                                ? AppColors.violet
+                                : AppColors.violetLightText,
+                            size: 26,
+                            child: Icon(
+                              Icons.text_fields_rounded,
+                              size: 15,
+                              color: isDark
+                                  ? AppColors.violet
+                                  : AppColors.violetLightText,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              s.t('글자 크기', 'Font Size'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          Text(
+                            '${(controller.fontScale * 100).round()}%',
+                            key: const ValueKey('hubs-font-scale-pct'),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: Theme.of(context).brightness ==
+                                      Brightness.dark
+                                  ? AppColors.teal
+                                  : AppColors.chatUnreadLight,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: Semantics(
+                          label: s.t('글자 크기 선택', 'Select font size scale'),
+                          child: SegmentedButton<double>(
+                            key: const ValueKey('hubs-font-scale-selector'),
+                            showSelectedIcon: false,
+                            style: const ButtonStyle(
+                              minimumSize: WidgetStatePropertyAll(Size(48, 48)),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                              padding: WidgetStatePropertyAll(
+                                EdgeInsets.symmetric(horizontal: 4),
+                              ),
+                            ),
+                            segments: [
+                              ButtonSegment<double>(
+                                value: 0.9,
+                                label: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    s.t('작게', 'Small'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              ),
+                              ButtonSegment<double>(
+                                value: 1.0,
+                                label: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    s.t('기본', 'Default'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              ),
+                              ButtonSegment<double>(
+                                value: 1.15,
+                                label: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    s.t('크게', 'Large'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            selected: {
+                              controller.fontScale <= 0.95
+                                  ? 0.9
+                                  : (controller.fontScale >= 1.08 ? 1.15 : 1.0),
+                            },
+                            onSelectionChanged: (sel) =>
+                                controller.setFontScale(sel.first),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  key: const ValueKey('hubs-sound-switch'),
+                  secondary: _PastelIconBadge(
+                    accent: isDark ? AppColors.amber : AppColors.amberLightText,
+                    child: KubaiDuoIcon(
+                      KubaiIconName.sound,
+                      size: 18,
+                      color: isDark ? AppColors.amber : AppColors.amberLightText,
+                    ),
+                  ),
+                  title: Text(
+                    s.t('알림 효과음', 'Sound Effects'),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t(
+                      '새 메시지 및 작업 상태 변경 시 소리 재생',
+                      'Play sounds on incoming alerts and task updates',
+                    ),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  value: controller.soundEnabled,
+                  onChanged: (v) => controller.setSoundEnabled(v),
+                ),
+                const Divider(height: 1, indent: 54),
+                SwitchListTile(
+                  key: const ValueKey('hubs-haptics-switch'),
+                  secondary: _PastelIconBadge(
+                    accent: isDark ? AppColors.violet : AppColors.violetLightText,
+                    child: Icon(
+                      Icons.vibration_outlined,
+                      size: 18,
+                      color: isDark
+                          ? AppColors.violet
+                          : AppColors.violetLightText,
+                    ),
+                  ),
+                  title: Text(
+                    s.t('햅틱 진동 피드백', 'Haptic Feedback'),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t(
+                      '주요 버튼 탭 및 상태 전환 시 가벼운 진동',
+                      'Subtle tactile feedback on key taps and actions',
+                    ),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  value: controller.hapticsEnabled,
+                  onChanged: (v) => controller.setHapticsEnabled(v),
+                ),
+                const Divider(height: 1, indent: 54),
+                SwitchListTile(
+                  key: const ValueKey('hubs-quiet-hours-switch'),
+                  secondary: _PastelIconBadge(
+                    accent: isDark ? AppColors.amber : AppColors.amberLightText,
+                    child: Icon(
+                      Icons.bedtime_outlined,
+                      size: 18,
+                      color: isDark ? AppColors.amber : AppColors.amberLightText,
+                    ),
+                  ),
+                  title: Text(
+                    s.t('방해금지 시간 (DND)', 'Quiet Hours (DND)'),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    controller.quietHoursEnabled
+                        ? s.t(
+                            '${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)} 알림 일시 중지',
+                            'Mute alerts ${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)}',
+                          )
+                        : s.t(
+                            '야간 시간대 푸시 알림 일시 중지 (${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)})',
+                            'Silence push alerts overnight (${_formatHourLabel(controller.quietStartHour)} – ${_formatHourLabel(controller.quietEndHour)})',
+                          ),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  value: controller.quietHoursEnabled,
+                  onChanged: (v) => controller.setQuietHours(enabled: v),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Semantics(
+                        button: true,
+                        label: s.t('방해금지 시작 시각 변경', 'Change quiet hours start'),
+                        child: Tooltip(
+                          message: s.t('시작 시각 선택', 'Select start hour'),
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('hubs-quiet-start-btn'),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                            ),
+                            onPressed: () => _pickQuietHour(s, isStart: true),
+                            icon: const Icon(Icons.nights_stay_outlined, size: 17),
+                            label: Text(
+                              s.t(
+                                '시작 ${_formatHourLabel(controller.quietStartHour)}',
+                                'Start ${_formatHourLabel(controller.quietStartHour)}',
+                              ),
+                              style: const TextStyle(
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Semantics(
+                        button: true,
+                        label: s.t('방해금지 종료 시각 변경', 'Change quiet hours end'),
+                        child: Tooltip(
+                          message: s.t('종료 시각 선택', 'Select end hour'),
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('hubs-quiet-end-btn'),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                            ),
+                            onPressed: () => _pickQuietHour(s, isStart: false),
+                            icon: const Icon(Icons.wb_twilight_outlined, size: 17),
+                            label: Text(
+                              s.t(
+                                '종료 ${_formatHourLabel(controller.quietEndHour)}',
+                                'End ${_formatHourLabel(controller.quietEndHour)}',
+                              ),
+                              style: const TextStyle(
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
           ),
-        ),
-        const SizedBox(height: 20),
-        _VersionSyncCard(
-          s: s,
-          controller: controller,
-          launch: _launch,
-          preferInAppUpdater: widget.launcher == null,
-          isPlayStoreBuild: _isPlayStoreBuild,
-        ),
-        if (!controller.githubStarred) ...[
-          const SizedBox(height: 14),
-          _GithubStarCard(
-            s: s,
-            onStar: () async {
-              await _launch(Uri.parse(HubController.kGithubRepoUrl));
-              await controller.markGithubStarred();
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    s.t(
-                      'GitHub Star 응원 감사합니다! ⭐',
-                      'Thanks for starring on GitHub! ⭐',
-                    ),
+          const SizedBox(height: 10),
+          Card(
+            key: const ValueKey('hubs-appearance-language-card'),
+            shape: _hubsWarmCardShape(isDark),
+            elevation: isDark ? 1.0 : 1.6,
+            shadowColor: isDark
+                ? Colors.black.withValues(alpha: 0.30)
+                : const Color(0xFF3B342C).withValues(alpha: 0.08),
+            surfaceTintColor: Colors.transparent,
+            color: isDark ? AppColors.darkCard : AppColors.lightCard,
+            margin: EdgeInsets.zero,
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        s.t('화면 테마', 'Theme'),
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<ThemeMode>(
+                          showSelectedIcon: false,
+                          style: const ButtonStyle(
+                            padding: WidgetStatePropertyAll(
+                              EdgeInsets.symmetric(horizontal: 4),
+                            ),
+                          ),
+                          segments: [
+                            ButtonSegment(
+                              value: ThemeMode.dark,
+                              label: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.dark_mode, size: 15),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      s.t('다크', 'Dark'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      softWrap: false,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            ButtonSegment(
+                              value: ThemeMode.light,
+                              label: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.light_mode, size: 15),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      s.t('라이트', 'Light'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      softWrap: false,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            ButtonSegment(
+                              value: ThemeMode.system,
+                              label: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.brightness_auto, size: 15),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      s.t('시스템', 'System'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      softWrap: false,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                          selected: {controller.themeMode},
+                          onSelectionChanged: (s) =>
+                              controller.setThemeMode(s.first),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              );
-            },
-            onAlreadyStarred: () => controller.markGithubStarred(),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(Icons.language_rounded, size: 18),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              s.t('언어 / Language', 'Language / 언어'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        width: double.infinity,
+                        child: Semantics(
+                          label: s.t('앱 언어 선택', 'Select app language'),
+                          child: SegmentedButton<AppLanguage>(
+                            key: const ValueKey('hubs-language-selector'),
+                            showSelectedIcon: false,
+                            style: const ButtonStyle(
+                              minimumSize: WidgetStatePropertyAll(Size(48, 48)),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                              padding: WidgetStatePropertyAll(
+                                EdgeInsets.symmetric(horizontal: 4),
+                              ),
+                            ),
+                            segments: [
+                            ButtonSegment(
+                              value: AppLanguage.system,
+                              label: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  s.t('시스템', 'System'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  softWrap: false,
+                                ),
+                              ),
+                            ),
+                            const ButtonSegment(
+                              value: AppLanguage.ko,
+                              label: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  '한국어',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  softWrap: false,
+                                ),
+                              ),
+                            ),
+                            const ButtonSegment(
+                              value: AppLanguage.en,
+                              label: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  'English',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  softWrap: false,
+                                ),
+                              ),
+                            ),
+                          ],
+                          selected: {controller.appLanguage},
+                          onSelectionChanged: (sel) =>
+                              controller.setAppLanguage(sel.first),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
+          const SizedBox(height: 18),
+          Card(
+            key: const ValueKey('hubs-prefs-backup-card'),
+            shape: _hubsWarmCardShape(isDark),
+            elevation: isDark ? 1.0 : 1.6,
+            shadowColor: isDark
+                ? Colors.black.withValues(alpha: 0.30)
+                : const Color(0xFF3B342C).withValues(alpha: 0.08),
+            surfaceTintColor: Colors.transparent,
+            color: isDark ? AppColors.darkCard : AppColors.lightCard,
+            margin: EdgeInsets.zero,
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      KubaiDuoIcon(
+                        KubaiIconName.history,
+                        size: 18,
+                        color: Theme.of(context).brightness == Brightness.dark
+                            ? AppColors.teal
+                            : AppColors.chatUnreadLight,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          s.t(
+                            '로컬 UI 설정 백업 · 복원',
+                            'Local UI Prefs Backup & Restore',
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    s.t(
+                      '허용된 peers_bridge.* UI 설정만 JSON으로 내보내거나 복원합니다 (인증 토큰 제외).',
+                      'Back up or restore strictly allowlisted peers_bridge.* UI prefs as JSON (excludes auth tokens).',
+                    ),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? AppColors.darkSoft
+                          : AppColors.slateLightText,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      Semantics(
+                        button: true,
+                        label: s.t(
+                          'UI 설정 JSON 내보내기',
+                          'Back up UI preferences JSON',
+                        ),
+                        child: Tooltip(
+                          message: s.t('JSON 복사', 'Copy JSON'),
+                          child: FilledButton.tonalIcon(
+                            key: const ValueKey('hubs-prefs-export-btn'),
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                            ),
+                            onPressed: () => _exportUiPrefs(s),
+                            icon: const KubaiDuoIcon(
+                              KubaiIconName.export,
+                              size: 17,
+                            ),
+                            label: Text(s.t('JSON 내보내기', 'Back up JSON')),
+                          ),
+                        ),
+                      ),
+                      Semantics(
+                        button: true,
+                        label: s.t('UI 설정 JSON 복원', 'Import UI preferences JSON'),
+                        child: Tooltip(
+                          message: s.t('JSON 붙여넣기 복원', 'Paste JSON to restore'),
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('hubs-prefs-import-btn'),
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                              visualDensity: VisualDensity.standard,
+                              tapTargetSize: MaterialTapTargetSize.padded,
+                            ),
+                            onPressed: () => _openImportUiPrefsDialog(s),
+                            icon: const KubaiDuoIcon(
+                              KubaiIconName.download,
+                              size: 17,
+                            ),
+                            label: Text(s.t('JSON 복원', 'Import JSON')),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          _VersionSyncCard(
+            s: s,
+            controller: controller,
+            launch: _launch,
+            preferInAppUpdater: widget.launcher == null,
+            isPlayStoreBuild: _isPlayStoreBuild,
+          ),
+          if (!controller.githubStarred) ...[
+            const SizedBox(height: 14),
+            _GithubStarCard(
+              s: s,
+              onStar: () async {
+                await _launch(Uri.parse(HubController.kGithubRepoUrl));
+                await controller.markGithubStarred();
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      s.t(
+                        'GitHub Star 응원 감사합니다! ⭐',
+                        'Thanks for starring on GitHub! ⭐',
+                      ),
+                    ),
+                  ),
+                );
+              },
+              onAlreadyStarred: () => controller.markGithubStarred(),
+            ),
+          ],
         ],
       ],
     );
   }
 
+  Widget _buildAdvancedSettingsToggle(AppStrings s, bool isDark) {
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    return Card(
+      shape: _hubsWarmCardShape(isDark),
+      elevation: isDark ? 1.0 : 1.6,
+      shadowColor: isDark
+          ? Colors.black.withValues(alpha: 0.30)
+          : const Color(0xFF3B342C).withValues(alpha: 0.08),
+      surfaceTintColor: Colors.transparent,
+      color: isDark ? AppColors.darkCard : AppColors.lightCard,
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Semantics(
+        button: true,
+        label: s.t('고급 설정 메뉴 열기 또는 닫기', 'Toggle advanced settings menu'),
+        child: InkWell(
+          key: const ValueKey('hubs-advanced-settings-toggle'),
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          onTap: () => setState(() {
+            _advancedSettingsExpanded = !_advancedSettingsExpanded;
+          }),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  _PastelIconBadge(
+                    accent: accent,
+                    size: 30,
+                    child: Icon(Icons.tune_rounded, size: 16, color: accent),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          s.t('고급 설정 · 기타', 'Advanced · More'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.1,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          s.t(
+                            '화면·언어 · 방해금지 · 백업 · 버전',
+                            'Display · Language · DND · Backup · Version',
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.25,
+                            color: muted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  AnimatedRotation(
+                    turns: _advancedSettingsExpanded ? 0.5 : 0,
+                    duration: const Duration(milliseconds: 150),
+                    child: Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 22,
+                      color: accent,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Compact Play Store compliance footer, always visible regardless of
+  /// the advanced settings disclosure state.
+  Widget _buildPrivacyPolicyFooter(AppStrings s) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final mutedFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2),
+      child: ListTile(
+        key: const ValueKey('hubs-privacy-policy-tile'),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+        visualDensity: VisualDensity.standard,
+        leading: Icon(Icons.privacy_tip_outlined, size: 20, color: mutedFg),
+        title: Text(
+          s.t('개인정보처리방침', 'Privacy Policy'),
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w500,
+            color: mutedFg,
+          ),
+        ),
+        trailing: Icon(Icons.open_in_new, size: 16, color: mutedFg),
+        onTap: () => _launch(Uri.parse(kPrivacyPolicyUrl)),
+      ),
+    );
+  }
   Widget _buildPairingCard(
     BuildContext context,
     AppStrings s,
