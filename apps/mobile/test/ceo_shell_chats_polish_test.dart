@@ -282,6 +282,7 @@ Future<void> _pumpChats(
   WidgetTester tester,
   HubController controller, {
   Size physical = const Size(360, 640),
+  TextScaler? textScaler,
 }) async {
   tester.view.physicalSize = physical;
   tester.view.devicePixelRatio = 1.0;
@@ -291,7 +292,12 @@ Future<void> _pumpChats(
       listenable: controller,
       builder: (_, _) => MaterialApp(
         theme: buildLightTheme(),
-        home: ChatsTab(controller: controller),
+        home: textScaler == null
+            ? ChatsTab(controller: controller)
+            : MediaQuery(
+                data: MediaQueryData(textScaler: textScaler),
+                child: ChatsTab(controller: controller),
+              ),
       ),
     ),
   );
@@ -530,6 +536,109 @@ void main() {
         final room = find.byType(ChatRoomScreen);
         expect(room, findsOneWidget);
         expect(tester.widget<ChatRoomScreen>(room).roomId, 'task:1');
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('CEO polish 5 - compact top filter chip strip (screenshot #8630)', () {
+    testWidgets(
+      'filter pills are compact ~30dp visuals in a slimmer strip without overflow or key regressions',
+      (tester) async {
+        final hub = _FakePolishHub();
+        final controller = await _createController(hub);
+        await _pumpChats(tester, controller);
+
+        expect(
+          find.byKey(const ValueKey('chats-filter-pill-strip')),
+          findsOneWidget,
+        );
+
+        // Each pill keeps its widget key, a compact >= 36dp touch target
+        // (was a full 48dp row) and a tight ~30dp visual pill.
+        for (final value in const ['all', 'needs_you', 'online', 'groups', 'tasks']) {
+          final pill = find.byKey(ValueKey('chats-filter-$value'));
+          expect(pill, findsOneWidget, reason: '$value pill key must survive');
+          final targetHeight = tester.getSize(pill).height;
+          expect(
+            targetHeight,
+            allOf(greaterThanOrEqualTo(36), lessThanOrEqualTo(38)),
+            reason: '$value touch target measured $targetHeight dp',
+          );
+          final visual = find.descendant(
+            of: pill,
+            matching: find.byType(AnimatedContainer),
+          );
+          expect(visual, findsOneWidget);
+          final visualHeight = tester.getSize(visual).height;
+          expect(
+            visualHeight,
+            allOf(greaterThanOrEqualTo(28), lessThanOrEqualTo(33)),
+            reason: '$value visual pill height measured $visualHeight dp',
+          );
+        }
+
+        // The completed-manage (tune) button aligns with the slimmer strip.
+        final manageBtn = find.byKey(
+          const ValueKey('chats-completed-manage-btn'),
+        );
+        expect(manageBtn, findsOneWidget);
+        expect(
+          tester.getSize(manageBtn).height,
+          allOf(greaterThanOrEqualTo(28), lessThanOrEqualTo(34)),
+          reason: 'manage button must match the compact strip height',
+        );
+
+        // The whole strip is one compact row (36dp content + no extra
+        // vertical chrome), noticeably slimmer than the old 48dp row.
+        final stripHeight = tester
+            .getSize(find.byKey(const ValueKey('chats-filter-pill-strip')))
+            .height;
+        expect(
+          stripHeight,
+          allOf(greaterThanOrEqualTo(34), lessThanOrEqualTo(38)),
+          reason: 'strip height measured $stripHeight dp',
+        );
+
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'compact strip stays overflow-free with 1.3x text scale on a 360x640 viewport',
+      (tester) async {
+        final hub = _FakePolishHub();
+        final controller = await _createController(hub);
+        await _pumpChats(
+          tester,
+          controller,
+          textScaler: TextScaler.linear(1.3),
+        );
+
+        expect(
+          find.byKey(const ValueKey('chats-filter-pill-strip')),
+          findsOneWidget,
+        );
+        // All five pill keys survive at 1.3x text scale.
+        for (final value in const [
+          'all',
+          'needs_you',
+          'online',
+          'groups',
+          'tasks',
+        ]) {
+          expect(
+            find.byKey(ValueKey('chats-filter-$value')),
+            findsOneWidget,
+            reason: '$value pill key must survive at 1.3x text scale',
+          );
+        }
+        expect(
+          find.byKey(const ValueKey('chats-completed-manage-btn')),
+          findsOneWidget,
+        );
+
+        // No layout overflow and no exceptions at 1.3x.
         expect(tester.takeException(), isNull);
       },
     );

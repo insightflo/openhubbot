@@ -1095,8 +1095,9 @@ class _ChatsTabState extends State<ChatsTab> {
   }
 
   /// Minimal horizontal filter pills for the warm-soft messenger mockup.
-  /// The visual pill is centered inside a `>= 48dp` transparent touch target;
-  /// selected state uses the exact soft mint-teal pairing from the mockup.
+  /// Compact strip: the visual pill is ~30dp tall centered inside a 36dp
+  /// transparent touch target; selected state uses the exact soft mint-teal
+  /// pairing from the mockup.
   Widget _buildFilterPillStrip(
     BuildContext context,
     AppStrings s,
@@ -1119,7 +1120,7 @@ class _ChatsTabState extends State<ChatsTab> {
       child: Row(
         children: [
           for (var i = 0; i < options.length; i++) ...[
-            if (i > 0) const SizedBox(width: 6),
+            if (i > 0) const SizedBox(width: 5),
             () {
               final (value, label, count) = options[i];
               final selected = _filter == value;
@@ -1139,14 +1140,14 @@ class _ChatsTabState extends State<ChatsTab> {
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(
                         minWidth: 48,
-                        minHeight: 48,
+                        minHeight: 36,
                       ),
                       child: Center(
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 140),
                           curve: Curves.easeOutCubic,
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
+                            horizontal: 11,
                             vertical: 8,
                           ),
                           decoration: BoxDecoration(
@@ -1463,7 +1464,7 @@ class _ChatsTabState extends State<ChatsTab> {
           return Column(
             children: [
               Padding(
-                padding: const EdgeInsets.only(top: 8, bottom: 3),
+                padding: const EdgeInsets.only(top: 3, bottom: 2),
                 child: Row(
                   children: [
                     Expanded(
@@ -2852,8 +2853,8 @@ class _ChatsTabState extends State<ChatsTab> {
             borderRadius: BorderRadius.circular(AppRadius.md),
             onTap: () => unawaited(_showCompletedTaskManageSheet(context)),
             child: Container(
-              height: 40,
-              padding: EdgeInsets.symmetric(horizontal: count > 0 ? 9 : 8),
+              height: 32,
+              padding: EdgeInsets.symmetric(horizontal: count > 0 ? 8 : 7),
               decoration: BoxDecoration(
                 color: isDark ? AppColors.darkPanel : AppColors.lightBg,
                 borderRadius: BorderRadius.circular(AppRadius.md),
