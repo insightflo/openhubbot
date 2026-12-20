@@ -416,6 +416,8 @@ export interface HubBotConfig {
   system_prompt_extra: string;
   /** User IANA timezone ("" = auto). */
   user_timezone: string;
+  /** Reasoning effort knob for the main brain (additive; `auto` by default). */
+  reasoning_effort: HubBotReasoningEffort;
   /** 2-tier decision model (additive; `off` by default). */
   decision_mode: HubBotDecisionMode;
   decision_provider: string;
@@ -443,6 +445,10 @@ export interface HubBotPublicConfig {
   system_prompt_extra: string;
   user_timezone: string;
   resolved_timezone: string;
+  /** Normalized reasoning effort level for the main brain (`auto` = provider default). */
+  reasoning_effort: HubBotReasoningEffort;
+  /** Model-aware reasoning capability surface for the active provider+model. */
+  reasoning_capabilities: HubBotReasoningCapabilities;
   configured: boolean;
   decision_mode: HubBotDecisionMode;
   /** Always synchronized with `decision_mode !== "off"`. */
@@ -470,6 +476,7 @@ interface StoredHubBotConfig {
   stall_threshold_minutes?: number;
   system_prompt_extra?: string;
   user_timezone?: string;
+  reasoning_effort?: string;
   decision_mode?: string;
   decision_provider?: string;
   decision_model?: string;
@@ -737,6 +744,175 @@ export function buildHubBotCurrentTimeContext(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Reasoning effort (normalized levels + per-provider capability surface)
+// ---------------------------------------------------------------------------
+
+/** Normalized reasoning effort levels, cheapest first. `auto` = provider default. */
+export type HubBotReasoningEffort =
+  | "auto"
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export const HUBBOT_REASONING_EFFORT_LEVELS: readonly HubBotReasoningEffort[] = Object.freeze([
+  "auto",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+/** One reasoning capability entry (active model or a provider family reference). */
+export interface HubBotReasoningCapability {
+  /** Whether this provider+model accepts an explicit reasoning field. */
+  supported: boolean;
+  /** Normalized levels the model family accepts (`["auto"]` = knob only). */
+  levels: string[];
+  /** Wire mechanism the engine uses ("none"/"cli_native" = not applicable). */
+  mechanism: string;
+}
+
+/** Capability surface returned by `GET /api/hubbot/config`. */
+export interface HubBotReasoningCapabilities extends HubBotReasoningCapability {
+  by_provider: Record<string, HubBotReasoningCapability>;
+}
+
+const HUBBOT_REASONING_MECHANISM_ANTHROPIC = "anthropic_thinking_budget";
+const HUBBOT_REASONING_MECHANISM_OPENAI = "openai_reasoning_effort";
+const HUBBOT_REASONING_MECHANISM_GEMINI = "gemini_thinking_budget";
+const HUBBOT_REASONING_MECHANISM_NONE = "none";
+const HUBBOT_REASONING_MECHANISM_CLI = "cli_native";
+
+/** Canonical normalized levels per provider family (engine wire mappings match these). */
+const HUBBOT_REASONING_FAMILY_LEVELS: Record<string, readonly string[]> = {
+  // Anthropic Messages `thinking` (budget_tokens); DeepSeek via Anthropic-compat shares it.
+  anthropic: ["auto", "off", "low", "medium", "high", "max"],
+  // OpenAI chat-completions `reasoning_effort`.
+  openai: ["auto", "off", "low", "medium", "high", "xhigh"],
+  // Codex-style gateways (ocx-proxy / chatgpt-sub) speak the same OpenAI wire.
+  codex: ["auto", "off", "low", "medium", "high", "xhigh"],
+  // OpenCode Zen is OpenAI-compatible chat completions too.
+  opencode: ["auto", "off", "low", "medium", "high", "xhigh"],
+  // Gemini thinkingConfig budget levels.
+  google: ["auto", "off", "minimal", "low", "medium", "high"],
+  // Custom OpenAI-compatible gateways: unknown wire, knob-only.
+  custom: ["auto"],
+};
+
+/** Provider-id family buckets used by `by_provider` and the active lookup. */
+function reasoningFamilyForProvider(providerId: string): string | null {
+  switch (normalizeHubBotProviderId(providerId)) {
+    case "anthropic":
+    case "anthropic-compat":
+      return "anthropic";
+    case "opencode":
+      return "opencode";
+    case "gemini":
+      return "google";
+    case "ocx-proxy":
+      return "codex";
+    case "ollama":
+      return "custom";
+    case "openai":
+    case "zai":
+    case "zhipu-bigmodel":
+    case "xai":
+    case "deepseek":
+    case "moonshot":
+    case "kimi-coding":
+    case "qwen-cloud":
+    case "minimax":
+    case "groq":
+    case "cerebras":
+    case "openrouter":
+    case "oauth-bearer":
+      return "openai";
+    default:
+      return null;
+  }
+}
+
+/** Known legacy model ids that accept no explicit reasoning field at all. */
+const LEGACY_NON_REASONING_MODEL_RE =
+  /^(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|chatgpt-4o|claude-2|claude-instant|claude-3-haiku|claude-3-sonnet|claude-3-opus|claude-3-5-|gemini-1\.|gemini-2\.0|deepseek-chat|deepseek-v3|llama-3\.)/i;
+
+function isLegacyNonReasoningModel(model: string): boolean {
+  return LEGACY_NON_REASONING_MODEL_RE.test(model.trim().toLowerCase());
+}
+
+/** Never throws: unknown/empty values return null so callers decide the fallback. */
+export function normalizeHubBotReasoningEffort(value: unknown): HubBotReasoningEffort | null {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return (HUBBOT_REASONING_EFFORT_LEVELS as readonly string[]).includes(raw)
+    ? (raw as HubBotReasoningEffort)
+    : null;
+}
+
+/**
+ * Reasoning capability surface for one provider+model pair. The hub stays the
+ * SSOT: Web & Mobile render this instead of hardcoding model knowledge, and
+ * the Rust engine's wire mappings (`thinking` budget / `reasoning_effort`)
+ * are the mechanisms named here.
+ */
+export function hubBotReasoningCapabilitiesFor(provider: string, model: string): HubBotReasoningCapabilities {
+  const by_provider: Record<string, HubBotReasoningCapability> = {
+    anthropic: {
+      supported: true,
+      levels: [...HUBBOT_REASONING_FAMILY_LEVELS.anthropic],
+      mechanism: HUBBOT_REASONING_MECHANISM_ANTHROPIC,
+    },
+    openai: {
+      supported: true,
+      levels: [...HUBBOT_REASONING_FAMILY_LEVELS.openai],
+      mechanism: HUBBOT_REASONING_MECHANISM_OPENAI,
+    },
+    codex: {
+      supported: true,
+      levels: [...HUBBOT_REASONING_FAMILY_LEVELS.codex],
+      mechanism: HUBBOT_REASONING_MECHANISM_OPENAI,
+    },
+    opencode: {
+      supported: true,
+      levels: [...HUBBOT_REASONING_FAMILY_LEVELS.opencode],
+      mechanism: HUBBOT_REASONING_MECHANISM_OPENAI,
+    },
+    google: {
+      supported: true,
+      levels: [...HUBBOT_REASONING_FAMILY_LEVELS.google],
+      mechanism: HUBBOT_REASONING_MECHANISM_GEMINI,
+    },
+    // Custom OpenAI-compatible gateways have an unknown wire; the engine keeps
+    // them knob-only instead of guessing a reasoning field they may reject.
+    custom: {
+      supported: false,
+      levels: [...HUBBOT_REASONING_FAMILY_LEVELS.custom],
+      mechanism: HUBBOT_REASONING_MECHANISM_NONE,
+    },
+  };
+  // Vendor CLI subscriptions (claude-sub, chatgpt-sub, ...) negotiate reasoning
+  // inside their own CLIs, never through this config knob.
+  if (getHubBotProvider(provider)?.api_style === "cli") {
+    return { supported: false, levels: ["auto"], mechanism: HUBBOT_REASONING_MECHANISM_CLI, by_provider };
+  }
+  const family = reasoningFamilyForProvider(provider);
+  if (!family) {
+    return { supported: false, levels: ["auto"], mechanism: HUBBOT_REASONING_MECHANISM_NONE, by_provider };
+  }
+  const entry = by_provider[family];
+  if (!entry.supported || isLegacyNonReasoningModel(model)) {
+    return { supported: false, levels: ["auto"], mechanism: entry.mechanism, by_provider };
+  }
+  return { ...entry, by_provider };
+}
+
 export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
   const env = process.env;
   const stored = readStoredConfig(host);
@@ -775,6 +951,8 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     ),
     system_prompt_extra: asTrimmedString(stored.system_prompt_extra).slice(0, 4000),
     user_timezone: normalizeOptionalIanaTimeZone(stored.user_timezone ?? env.HUBBOT_TIMEZONE),
+    reasoning_effort:
+      normalizeHubBotReasoningEffort(stored.reasoning_effort ?? env.HUBBOT_REASONING_EFFORT) ?? "auto",
     decision_mode: normalizeDecisionMode(stored.decision_mode),
     decision_provider: normalizeDecisionProviderSlug(stored.decision_provider),
     decision_model: asTrimmedString(stored.decision_model).slice(0, 120),
@@ -809,6 +987,10 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     // Additive user IANA timezone ("" resets to auto).
     ...(typeof patch.user_timezone === "string"
       ? { user_timezone: normalizeOptionalIanaTimeZone(patch.user_timezone) }
+      : {}),
+    // Additive reasoning effort knob (unknown values normalize safely to auto).
+    ...(patch.reasoning_effort !== undefined
+      ? { reasoning_effort: normalizeHubBotReasoningEffort(patch.reasoning_effort) ?? "auto" }
       : {}),
     // Additive 2-tier decision model fields (independent of the main brain).
     ...(patch.decision_mode !== undefined ? { decision_mode: normalizeDecisionMode(patch.decision_mode) } : {}),
@@ -908,6 +1090,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes),
     system_prompt_extra: next.system_prompt_extra,
     ...(next.user_timezone ? { user_timezone: next.user_timezone } : {}),
+    reasoning_effort: normalizeHubBotReasoningEffort(next.reasoning_effort) ?? "auto",
     decision_mode: normalizeDecisionMode(next.decision_mode),
     decision_provider: normalizeDecisionProviderSlug(next.decision_provider),
     decision_model: next.decision_model,
@@ -971,6 +1154,8 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     system_prompt_extra: config.system_prompt_extra,
     user_timezone: config.user_timezone,
     resolved_timezone: resolveHubBotUserTimeZone(config.user_timezone),
+    reasoning_effort: config.reasoning_effort,
+    reasoning_capabilities: hubBotReasoningCapabilitiesFor(config.provider, config.model),
     configured,
     decision_mode: config.decision_mode,
     decision_enabled: config.decision_mode !== "off",

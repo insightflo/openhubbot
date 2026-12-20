@@ -46,10 +46,12 @@ import {
   getHubBotDecisionProvider,
   getHubBotProvider,
   HUBBOT_OPENCODE_DEFAULTS,
+  HUBBOT_REASONING_EFFORT_LEVELS,
   loadHubBotConfig,
   maskSecret,
   normalizeHubBotBaseUrl,
   normalizeHubBotProviderId,
+  normalizeHubBotReasoningEffort,
   normalizeOptionalIanaTimeZone,
   publicHubBotConfig,
   publicHubBotDecisionProviders,
@@ -3229,6 +3231,14 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     if (typeof rawTz === "string" && rawTz.trim() !== "" && !normalizeOptionalIanaTimeZone(rawTz)) {
       return Response.json({ ok: false, error: "invalid_timezone" }, { status: 400 });
     }
+    // Reasoning effort knob: explicit invalid spellings must fail loudly so
+    // clients never persist a silently-mangled "auto"; `saveHubBotConfig`
+    // still normalizes case/whitespace before storing.
+    if (patch.reasoning_effort !== undefined && !normalizeHubBotReasoningEffort(patch.reasoning_effort)) {
+      throw new RequestValidationError(
+        `reasoning_effort must be one of ${HUBBOT_REASONING_EFFORT_LEVELS.join(", ")}`,
+      );
+    }
     // 2-tier decision-model fields: `decision_mode` is canonical, while a bare
     // `decision_enabled` boolean (older clients / mobile settings sheet) still
     // maps onto on/off. Unknown `decision_provider` ids stay allowed (custom
@@ -3265,6 +3275,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.stall_threshold_minutes === "number" ? { stall_threshold_minutes: patch.stall_threshold_minutes } : {}),
       ...(typeof patch.system_prompt_extra === "string" ? { system_prompt_extra: patch.system_prompt_extra } : {}),
       ...(typeof rawTz === "string" ? { user_timezone: normalizeOptionalIanaTimeZone(rawTz) } : {}),
+      ...(patch.reasoning_effort !== undefined ? { reasoning_effort: patch.reasoning_effort } : {}),
       ...(decisionMode ? { decision_mode: decisionMode } : {}),
       ...(typeof patch.decision_provider === "string" && patch.decision_provider.trim()
         ? { decision_provider: patch.decision_provider }
