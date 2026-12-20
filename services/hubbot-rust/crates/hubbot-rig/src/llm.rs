@@ -30,10 +30,13 @@ const ENV_STREAMING: &str = "HUBBOT_LLM_STREAMING";
 const ENV_IDLE_TIMEOUT_SECS: &str = "HUBBOT_LLM_IDLE_TIMEOUT_SECS";
 const ENV_TIMEOUT_SECS: &str = "HUBBOT_LLM_TIMEOUT_SECS";
 const ENV_DEFERRED_TOOLS: &str = "HUBBOT_DEFERRED_TOOLS";
-const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4_096;
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 8_192;
 /// Headroom added on top of an Anthropic `thinking.budget_tokens` budget so
 /// `max_tokens` always has room for the visible answer, not just the thinking.
-const ANTHROPIC_THINKING_HEADROOM_TOKENS: u64 = 2_048;
+/// Large `create_report(body_html)` JSON tool calls must never truncate after
+/// the thinking block, so the room left for output stays >= the `medium`
+/// budget (4096 + 12288 = 16384 total).
+const ANTHROPIC_THINKING_HEADROOM_TOKENS: u64 = 12_288;
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 
@@ -3587,6 +3590,45 @@ mod tests {
             body["max_tokens"],
             8_192 + ANTHROPIC_THINKING_HEADROOM_TOKENS,
             "max_tokens must cover budget + headroom"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_thinking_medium_yields_at_least_16384_max_tokens() {
+        // Regression for #221: with a 4096 medium thinking budget, max_tokens
+        // must still leave >= 16384 so long tool-call JSON never truncates.
+        let server = MockHttpServer::start(|_| (200, anthropic_reasoning_ok())).await;
+        let client = HubBotLlmClient::new(
+            "anthropic",
+            "claude-sonnet-4-6",
+            server.url(""),
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("anthropic client")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+        client
+            .complete(
+                &[LlmMessage::user("중간 깊이로 답해줘")],
+                &[],
+                Some(100),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("anthropic completion");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(body["thinking"]["budget_tokens"], 4_096);
+        assert_eq!(
+            body["max_tokens"],
+            4_096 + ANTHROPIC_THINKING_HEADROOM_TOKENS
+        );
+        assert!(
+            body["max_tokens"].as_u64().unwrap() >= 16_384,
+            "medium thinking must produce max_tokens >= 16384, got {}",
+            body["max_tokens"]
         );
     }
 
