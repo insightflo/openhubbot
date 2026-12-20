@@ -34,7 +34,13 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-class HubBotReportsTests(unittest.TestCase):
+class HubBotReportsBrokerBase(unittest.TestCase):
+    """Shared broker subprocess plumbing; concrete classes own the tests."""
+
+    # Subclasses may inject extra broker env vars before startup (used by the
+    # #219 public-origin regression tests below).
+    broker_extra_env: dict[str, str] = {}
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "peers.db"
@@ -49,6 +55,7 @@ class HubBotReportsTests(unittest.TestCase):
                 "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
             }
         )
+        env.update(self.broker_extra_env)
         self.proc = subprocess.Popen(
             ["bun", str(BROKER_PATH)],
             cwd=REPO_ROOT,
@@ -83,8 +90,9 @@ class HubBotReportsTests(unittest.TestCase):
         body: dict[str, Any] | None = None,
         *,
         token: str | None = TOKEN,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        headers: dict[str, str] = {}
+        headers = dict(headers or {})
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         data = None
@@ -153,6 +161,8 @@ class HubBotReportsTests(unittest.TestCase):
             payload["room_id"] = room_id
         return self._req("POST", "/api/hubbot/reports", payload)
 
+
+class HubBotReportsTests(HubBotReportsBrokerBase):
     # --- auth boundary -----------------------------------------------------
     def test_reports_require_hub_authentication(self) -> None:
         status, _ = self._req("GET", "/api/hubbot/reports", token=None)
@@ -530,6 +540,68 @@ class HubBotReportsTests(unittest.TestCase):
         status, data = self._req("DELETE", f"/hubbot/reports/{report_id}")
         self.assertEqual(status, 200)
         self.assertEqual(data, {"ok": True, "deleted": report_id})
+
+# --- html_view_url public origin (#219) ------------------------------------
+
+class HubBotReportsPublicUrlEnvTests(HubBotReportsBrokerBase):
+    """With CLAUDE_PEERS_PUBLIC_URL set, every html_view_url uses its origin."""
+
+    broker_extra_env = {"CLAUDE_PEERS_PUBLIC_URL": "https://hub.example.com/"}
+
+    def test_html_view_url_prefers_configured_public_url(self) -> None:
+        status, data = self._req("POST", "/api/hubbot/reports", {
+            "title": "공개 URL 리포트",
+            "summary": "public env",
+            "body_md": "# 본문",
+            "body_html": "<h1>공개 URL 리포트</h1><p>본문</p>",
+        })
+        self.assertEqual(status, 201)
+        self.assertTrue(data["report"]["html_view_url"].startswith(
+            "https://hub.example.com/api/hubbot/reports/"
+        ))
+
+        # The list and detail endpoints resolve the same public origin.
+        status, detail = self._req("GET", f"/api/hubbot/reports/{data['id']}")
+        self.assertEqual(status, 200)
+        self.assertTrue(detail["report"]["html_view_url"].startswith(
+            "https://hub.example.com/api/hubbot/reports/"
+        ))
+        status, listed = self._req("GET", "/api/hubbot/reports")
+        self.assertEqual(status, 200)
+        self.assertTrue(listed["reports"][0]["html_view_url"].startswith(
+            "https://hub.example.com/api/hubbot/reports/"
+        ))
+
+
+class HubBotReportsForwardedOriginTests(HubBotReportsBrokerBase):
+    """Without the env var, proxy forward headers then request origin apply."""
+
+    def _create_html_report(self, title: str) -> tuple[int, dict[str, Any]]:
+        return self._req("POST", "/api/hubbot/reports", {
+            "title": title,
+            "summary": "origin fallback",
+            "body_md": "# 본문",
+            "body_html": f"<h1>{title}</h1><p>본문</p>",
+        })
+
+    def test_html_view_url_honors_forwarded_proxy_headers(self) -> None:
+        status, data = self._req(
+            "POST",
+            "/api/hubbot/reports",
+            {"title": "프록시 리포트", "body_html": "<p>프록시 본문</p>"},
+            headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "proxy.example.com"},
+        )
+        self.assertEqual(status, 201)
+        self.assertTrue(data["report"]["html_view_url"].startswith(
+            "https://proxy.example.com/api/hubbot/reports/"
+        ))
+
+    def test_html_view_url_falls_back_to_request_origin(self) -> None:
+        status, data = self._create_html_report("로컬 폴백 리포트")
+        self.assertEqual(status, 201)
+        self.assertTrue(data["report"]["html_view_url"].startswith(
+            f"{self.base}/api/hubbot/reports/"
+        ))
 
 
 if __name__ == "__main__":
