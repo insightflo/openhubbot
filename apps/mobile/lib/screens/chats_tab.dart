@@ -4507,12 +4507,29 @@ class _CreateGroupRoomSheetState extends State<_CreateGroupRoomSheet> {
               dense: true,
               value: _botRelay,
               onChanged: (v) => setState(() => _botRelay = v),
-              title: Text(
-                s.t('🤖 봇끼리 단톡방 (자동 릴레이)', '🤖 Bot-to-Bot Group (Auto-Relay)'),
-                style: const TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                ),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const BotAvatarWidget(
+                    key: ValueKey('create-room-bot-relay-hubbot-icon'),
+                    peerId: 'hubbot',
+                    size: 18,
+                    animate: false,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      s.t(
+                        '봇끼리 단톡방 (자동 릴레이)',
+                        'Bot-to-Bot Group (Auto-Relay)',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
               ),
               subtitle: Text(
                 s.t(
