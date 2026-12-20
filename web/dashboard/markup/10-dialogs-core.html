@@ -721,6 +721,57 @@
     <div id="hubbotSkillsList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
     <span id="hubbotSkillsStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
    </div>
+   <section id="hubbotTelegramSection" class="hubbot-ops-form" aria-labelledby="hubbotTelegramTitle">
+    <div class="hubbot-card-head"><strong id="hubbotTelegramTitle" class="hubbot-card-title">Telegram 봇 연결</strong><span id="hubbotTelegramState" class="hubbot-card-state">미설정</span></div>
+    <p class="hubbot-card-note" id="hubbotTelegramIntro">텔레그램 봇을 연결하면 허브봇이 브리핑과 주의 알림을 텔레그램으로도 보냅니다.</p>
+    <ol class="steps" id="hubbotTelegramGuide">
+     <li><strong>1. 봇 만들기</strong><span class="form-note">텔레그램에서 @BotFather 에게 /newbot 을 보내 새 봇을 만들고 발급된 토큰을 복사합니다.</span></li>
+     <li><strong>2. 토큰 붙여넣기</strong><span class="form-note">아래 봇 토큰 칸에 붙여넣고 저장을 누릅니다. 저장된 토큰은 다시 표시되지 않습니다.</span></li>
+     <li><strong>3. 채팅 허용</strong><span class="form-note">봇에게 아무 메시지나 보낸 뒤 안내가 뜨면 감지된 채팅 ID를 허용 목록에 추가합니다.</span></li>
+    </ol>
+    <div class="hubbot-field-grid">
+     <label for="hubbotTelegramToken">봇 토큰 (Bot Token)</label>
+     <input id="hubbotTelegramToken" name="telegram_bot_token" type="password" autocomplete="new-password" placeholder="123456:ABC-DEF 예시" aria-describedby="hubbotTelegramTokenHint">
+     <span id="hubbotTelegramTokenHint" class="hubbot-key-hint">저장된 토큰은 다시 표시하지 않습니다. 비워두면 기존 토큰을 유지합니다.</span>
+     <label for="hubbotTelegramChatIds">허용 채팅 ID</label>
+     <input id="hubbotTelegramChatIds" name="telegram_allowed_chat_ids" type="text" autocomplete="off" placeholder="예: 123456789, 987654321" aria-describedby="hubbotTelegramChatIdsHint">
+     <span id="hubbotTelegramChatIdsHint" class="hubbot-key-hint">알림을 받을 텔레그램 채팅 ID를 쉼표로 구분해 입력합니다.</span>
+    </div>
+    <button type="button" id="hubbotTelegramAllowBtn" class="ghost sm" hidden>최근 감지된 채팅 허용</button>
+    <label class="hubbot-toggle-row" for="hubbotTelegramEnabled"><span><strong>텔레그램 알림 사용</strong><br><span class="hubbot-key-hint">끄면 연결은 유지하고 알림 전송만 멈춥니다.</span></span><input id="hubbotTelegramEnabled" name="telegram_enabled" type="checkbox"></label>
+    <div class="hubbot-ops-actions">
+     <button type="button" id="hubbotTelegramTestBtn">연결 테스트</button>
+     <button type="button" id="hubbotTelegramSaveBtn" class="primary">저장</button>
+     <button type="button" id="hubbotTelegramResetBtn" class="danger">초기화</button>
+    </div>
+    <span id="hubbotTelegramStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+   </section>
+   <section id="hubbotWatchersSection" class="hubbot-ops-form" aria-labelledby="hubbotWatchersTitle">
+    <div class="hubbot-card-head"><strong id="hubbotWatchersTitle" class="hubbot-card-title">Zero-Token 감시자 (Watchers)</strong><span id="hubbotWatchersCount" class="hubbot-card-state">0개</span></div>
+    <p class="hubbot-card-note" id="hubbotWatchersHint">LLM 없이 URL을 주기적으로 확인해 변화를 감지하면 허브봇이 대화방에 알립니다.</p>
+    <div id="hubbotWatchersList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+    <div class="hubbot-field-grid">
+     <label for="hubbotWatcherName">이름</label>
+     <input id="hubbotWatcherName" type="text" autocomplete="off" placeholder="예: 경쟁사 랜딩 페이지">
+     <label for="hubbotWatcherUrl">URL</label>
+     <input id="hubbotWatcherUrl" type="url" autocomplete="off" placeholder="https://example.com">
+     <label for="hubbotWatcherKind">종류</label>
+     <input id="hubbotWatcherKind" type="text" list="hubbotWatcherKindOptions" autocomplete="off" placeholder="page">
+     <datalist id="hubbotWatcherKindOptions">
+      <option value="page">웹페이지 변화</option>
+      <option value="rss">RSS 피드</option>
+      <option value="http">HTTP 상태</option>
+     </datalist>
+     <label for="hubbotWatcherInterval">확인 주기 (초)</label>
+     <input id="hubbotWatcherInterval" type="number" min="30" max="86400" step="30" value="300" inputmode="numeric">
+     <label for="hubbotWatcherInstruction">감지 지시 (선택)</label>
+     <input id="hubbotWatcherInstruction" type="text" autocomplete="off" placeholder="예: 가격이 바뀌면 알려줘">
+    </div>
+    <div class="hubbot-ops-actions">
+     <button type="button" id="hubbotWatcherAddBtn" class="primary">감시자 추가</button>
+    </div>
+    <span id="hubbotWatchersStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+   </section>
   </div>
   <div id="hubbotPanelMemories" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabMemories" tabindex="0" hidden>
    <p class="hubbot-card-note" id="hubbotMemIntro">여기에 저장한 공유 규칙은 봇 제조사와 상관없이 모든 봇·업무 배분 요청에 자동으로 주입됩니다.</p>

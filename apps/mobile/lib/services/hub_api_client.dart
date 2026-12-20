@@ -864,6 +864,68 @@ class HubApiClient {
     return HubBotConfig.fromJson(data);
   }
 
+  /// Fetches the Telegram bot connection config
+  /// (`GET /hubbot/telegram/config`).
+  ///
+  /// Older hubs without the route (404/405/501) fail open with `null` so the
+  /// settings sheet can hide the Telegram card instead of surfacing an error.
+  Future<Map<String, dynamic>?> fetchHubBotTelegramConfig() async {
+    try {
+      return await _requestHubBot('GET', '/hubbot/telegram/config');
+    } on HubApiException catch (e) {
+      if (_isMissingRoute(e)) return null;
+      rethrow;
+    }
+  }
+
+  /// Persists the Telegram bot connection (`PUT /hubbot/telegram/config`).
+  ///
+  /// [body] carries `bot_token` (only when a new token was typed),
+  /// `allowed_chat_ids` and `enabled`. The response echoes the stored config
+  /// with the token masked as `token_hint`.
+  Future<Map<String, dynamic>> saveHubBotTelegramConfig(
+    Map<String, dynamic> body,
+  ) async {
+    return _requestHubBot('PUT', '/hubbot/telegram/config', body: body);
+  }
+
+  /// Clears the stored Telegram bot token and chat allow list
+  /// (`DELETE /hubbot/telegram/config`).
+  Future<Map<String, dynamic>> deleteHubBotTelegramConfig() async {
+    return _requestHubBot('DELETE', '/hubbot/telegram/config');
+  }
+
+  /// Probes the Telegram bot token (`POST /hubbot/telegram/test`).
+  ///
+  /// [botToken] lets the settings sheet test the *unsaved* token field; when
+  /// null the persisted token is probed. Always sends a JSON object body so
+  /// hubs behind reverse proxies never receive a bodyless POST. Older hubs
+  /// without the route fail open with a structured not-ok result (never an
+  /// exception) so the button stays safe on every hub.
+  Future<Map<String, dynamic>> testHubBotTelegramConnection({
+    String? botToken,
+  }) async {
+    final body = <String, dynamic>{};
+    final token = botToken?.trim() ?? '';
+    if (token.isNotEmpty) body['bot_token'] = token;
+    try {
+      return await _requestHubBot(
+        'POST',
+        '/hubbot/telegram/test',
+        body: body,
+        timeout: const Duration(seconds: 20),
+      );
+    } on HubApiException catch (e) {
+      if (_isMissingRoute(e)) {
+        return <String, dynamic>{
+          'ok': false,
+          'message': '이 허브는 텔레그램 연결 테스트를 지원하지 않습니다.',
+        };
+      }
+      rethrow;
+    }
+  }
+
   /// Runs a one-shot HubBot brain connectivity check (`POST /hubbot/test`).
   ///
   /// [override] lets the settings sheet probe the *unsaved* form values
