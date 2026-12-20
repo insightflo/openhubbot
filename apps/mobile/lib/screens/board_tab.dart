@@ -3767,6 +3767,64 @@ class _BoardTabState extends State<BoardTab> {
     );
   }
 
+  /// Muted neutral fallback time chip: surfaced only when the task has no
+  /// scheduled/due time (the schedule chip contract stays untouched). Falls
+  /// back to the task's last activity timestamp so list and board rows always
+  /// show when the task was last touched.
+  Widget _buildTaskFallbackTimeChip(
+    BuildContext context,
+    AppStrings s,
+    TaskItem task,
+  ) {
+    if (_taskScheduleDisplayTime(task) != null) return const SizedBox.shrink();
+    final dt = _parseTaskTime(task)?.toLocal();
+    if (dt == null) return const SizedBox.shrink();
+
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fg = isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(dt.year, dt.month, dt.day);
+    final dayDiff = day.difference(today).inDays;
+    final hm = '${_pad2(dt.hour)}:${_pad2(dt.minute)}';
+    final label = dayDiff == 0
+        ? s.t('오늘 $hm', 'Today $hm')
+        : '${_pad2(dt.month)}/${_pad2(dt.day)} $hm';
+
+    return Semantics(
+      label: s.t('마지막 활동 $label', 'Last activity $label'),
+      child: Container(
+        key: ValueKey('task-time-chip-${task.id}'),
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        decoration: BoxDecoration(
+          color: fg.withValues(alpha: isDark ? 0.12 : 0.09),
+          borderRadius: BorderRadius.circular(AppRadius.pill),
+          border: Border.all(color: fg.withValues(alpha: 0.24), width: 0.7),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.schedule_outlined, size: 12, color: fg),
+            const SizedBox(width: 3),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: fg,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildCompactTaskRow(
     BuildContext context,
     AppStrings s,
@@ -3847,6 +3905,7 @@ class _BoardTabState extends State<BoardTab> {
                               ),
                             _buildChecklistBadge(context, s, task),
                             _buildScheduleTimeChip(context, s, task),
+                            _buildTaskFallbackTimeChip(context, s, task),
                           ],
                         ),
                         const SizedBox(height: 4),
@@ -3981,6 +4040,7 @@ class _BoardTabState extends State<BoardTab> {
                             ),
                           _buildChecklistBadge(context, s, task),
                           _buildScheduleTimeChip(context, s, task),
+                          _buildTaskFallbackTimeChip(context, s, task),
                         ],
                       ),
                     ),
