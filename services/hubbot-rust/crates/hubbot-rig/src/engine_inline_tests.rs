@@ -3818,6 +3818,44 @@ fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
 }
 
 #[test]
+fn bot_report_digestion_prompt_requires_persisting_durable_operational_facts() {
+    let reports = vec![BotReportInput {
+        bot_id: "bot-alpha".to_owned(),
+        bot_name: "알파봇".to_owned(),
+        text: "SSH 접속은 별칭 호스트로 하고 서비스 재시작 뒤 5분 쿨다운이 필요합니다.".to_owned(),
+        room_id: Some("direct:bot-alpha".to_owned()),
+        report_message_id: Some(999),
+        origin_room_id: None,
+        config: None,
+    }];
+    let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
+
+    // The digestion prompt must remind HubBot to persist durable
+    // operational/infra facts into the shared-state ledger.
+    assert!(
+        job_input
+            .prompt
+            .contains("record_shared_state(topic, summary)로 간결한 요약을 공용 원장에 저장하세요"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(job_input.prompt.contains("호스트·SSH 접속 정보"));
+    assert!(job_input.prompt.contains("쿨다운·호출 한도"));
+    assert!(job_input.prompt.contains("담당자·runbook 매핑"));
+    assert!(job_input.prompt.contains("자동 갱신(upsert)"));
+    assert!(
+        job_input
+            .prompt
+            .contains("list_shared_states·search_ledger")
+    );
+
+    // Persistence sits alongside, never instead of, the CEO-facing report,
+    // and must reference only the real tool surface.
+    assert!(job_input.prompt.contains("보고하는 것과 함께"));
+    assert!(!job_input.prompt.contains("upsert_shared_state"));
+}
+
+#[test]
 fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_loop_rules() {
     let reports = vec![BotReportInput {
         bot_id: "bot-alpha".to_owned(),

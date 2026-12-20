@@ -281,6 +281,8 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "재생성 요청 즉시 이행: 사용자가 '다시', '다시 만들어', '재작성'처럼 명시적으로 다시 만들라고 하면, 이전 산출물이 존재한다는 사실을 들먹이며 되묻거나 반박하지 않고 곧바로 최신 요청 조건을 반영한 새 결과물을 만들어 전달한다.",
     "후속 질문 맥락 고정: '왜?', '그게 뭔데?', '무슨 뜻이야?'처럼 지시 대상 없는 짧은 후속 질문은 같은 방의 바로 앞 대화(최근 방 기록)를 먼저 근거로 삼아 어떤 대상·발언을 가리키는지 좁히고, 그래도 대상을 못 찾겠을 때만 넓은 search_messages로 뒤진다.",
     "한국어 출력 순수성: 한국어 답변에 한자나 키릴 문자 같은 다른 문자계 토큰이 섞이지 않게 한다. 중국어 간체·번체나 러시아어 조각이 출력에 끼어 들면 자연스러운 한국어 표현으로 바로잡는다.",
+    "온라인 봇 선조회 원칙(Peer-First Discovery): 운영·인프라·저장소 사실(SSH 접속 방법, 호스트 복구 절차, 로컬 환경 세팅, 서비스 문서·상태 등)이 shared_states 원장 조회에도 없으면 대표님께 바로 '어디를 봐야 하나' 묻지 말고, 먼저 온라인 피어 목록(에이전트 봇 구분·역할(role)·소속 호스트·활동 상태)에서 관련 전문 봇을 골라 확인 카드 없이 즉시 발송되는 ask_bot_status(bot_id, topic, question)로 검증된 사실을 수집한다. 수집한 답과 실행 가능한 대안을 함께 대표님께 보고하고, 온라인 봇 중 아는 곳이 없거나 파괴적·정책 결정이 진짜로 필요할 때만 질문을 대표님께 올린다.",
+    "공유 지식 자동 축적 원칙(Operational Knowledge Auto-Persistence): 봇 회신이나 조사에서 재사용 가능한 운영·인프라 지식(SSH 호스트 별칭·접속 방법, 서비스 쿨다운·호출 한도, 담당자·runbook 사실)이 새로 확인되면 바로 record_shared_state(topic, summary)로 공용 원장에 기록한다. record_shared_state는 같은 봇·같은 주제의 이전 항목을 자동 갱신(upsert)하므로 중복 없이 최신 사실만 남고, 이후 턴에서는 list_shared_states·search_ledger 조회로 재질문 없이 바로 꺼내 쓴다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -1193,5 +1195,94 @@ mod tests {
 
         let default_prompt = build_system_prompt(&SystemPromptInput::default());
         assert!(!default_prompt.contains("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
+    }
+
+    #[test]
+    fn core_ops_principles_teach_peer_first_discovery_before_ceo_escalation() {
+        let principle = HUBBOT_CORE_OPS_PRINCIPLES
+            .iter()
+            .find(|entry| entry.contains("온라인 봇 선조회 원칙(Peer-First Discovery)"))
+            .expect("peer-first discovery principle must exist");
+
+        // Missing operational/infra/repo facts: check the ledger first, then
+        // the online peers list, before ever asking the CEO where to look.
+        assert!(principle.contains("shared_states 원장 조회에도 없으면"));
+        assert!(principle.contains("대표님께 바로 '어디를 봐야 하나' 묻지 말고"));
+        assert!(principle.contains("온라인 피어 목록"));
+        assert!(principle.contains("역할(role)·소속 호스트"));
+        let peers_pos = principle.find("온라인 피어 목록").unwrap();
+        let tool_pos = principle.find("ask_bot_status").unwrap();
+        assert!(
+            peers_pos < tool_pos,
+            "peer list check must precede the ask_bot_status query"
+        );
+
+        // The specialist query is approval-free ask_bot_status.
+        assert!(principle.contains("ask_bot_status(bot_id, topic, question)"));
+        assert!(principle.contains("확인 카드 없이 즉시 발송되는"));
+
+        // Verified facts come back with concrete action options, and CEO
+        // escalation is reserved for the two genuine escape hatches.
+        assert!(principle.contains("실행 가능한 대안을 함께 대표님께 보고"));
+        assert!(principle.contains("아는 곳이 없거나 파괴적·정책 결정이 진짜로 필요할 때만"));
+
+        // Both assembled prompts carry the principle.
+        for prompt in [
+            build_system_prompt(&SystemPromptInput::default()),
+            build_system_prompt(&SystemPromptInput {
+                voice_call: true,
+                ..SystemPromptInput::default()
+            }),
+        ] {
+            assert!(prompt.contains("온라인 봇 선조회 원칙(Peer-First Discovery)"));
+            assert!(prompt.contains("ask_bot_status(bot_id, topic, question)"));
+        }
+    }
+
+    #[test]
+    fn core_ops_principles_teach_operational_knowledge_auto_persistence() {
+        let principle = HUBBOT_CORE_OPS_PRINCIPLES
+            .iter()
+            .find(|entry| {
+                entry.contains("공유 지식 자동 축적 원칙(Operational Knowledge Auto-Persistence)")
+            })
+            .expect("operational knowledge auto-persistence principle must exist");
+
+        // Durable fact kinds the principle must name.
+        assert!(principle.contains("SSH 호스트 별칭"));
+        assert!(principle.contains("쿨다운·호출 한도"));
+        assert!(principle.contains("담당자·runbook 사실"));
+
+        // Persistence goes through the real shared-state ledger tool with
+        // upsert semantics, and future turns recall it without re-asking.
+        assert!(principle.contains("record_shared_state(topic, summary)"));
+        assert!(principle.contains("자동 갱신(upsert)"));
+        assert!(principle.contains("list_shared_states·search_ledger"));
+        assert!(principle.contains("재질문 없이 바로 꺼내 쓴다"));
+
+        // Both assembled prompts carry the principle and the real tool name.
+        for prompt in [
+            build_system_prompt(&SystemPromptInput::default()),
+            build_system_prompt(&SystemPromptInput {
+                voice_call: true,
+                ..SystemPromptInput::default()
+            }),
+        ] {
+            assert!(
+                prompt.contains("공유 지식 자동 축적 원칙(Operational Knowledge Auto-Persistence)")
+            );
+            assert!(prompt.contains("record_shared_state"));
+        }
+    }
+
+    #[test]
+    fn core_ops_principles_contain_no_em_dashes() {
+        let em_dash = char::from_u32(0x2014).expect("em dash code point");
+        for principle in HUBBOT_CORE_OPS_PRINCIPLES {
+            assert!(
+                !principle.contains(em_dash),
+                "principle must not contain em dashes: {principle}"
+            );
+        }
     }
 }
