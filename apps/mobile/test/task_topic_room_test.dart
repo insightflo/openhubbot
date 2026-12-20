@@ -453,7 +453,7 @@ void main() {
       expect(find.textContaining('진행 중'), findsWidgets);
 
       final confirmBtn = find.byKey(
-        const ValueKey('chat-room-confirm-done-btn'),
+        const ValueKey('room-appbar-complete-task'),
       );
       expect(confirmBtn, findsOneWidget);
 

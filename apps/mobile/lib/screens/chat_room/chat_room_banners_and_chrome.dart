@@ -2313,12 +2313,23 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
       );
   }
 
-  /// Marks the current task room's task as `done` (`완료`) in one tap.
-  Future<void> _confirmTaskDone(TaskItem task, AppStrings s) async {
+  /// One-tap completion for `task:<id>` topic rooms: marks the task
+  /// `done` (or reopens it as `in_progress`) through the hub SSOT
+  /// (`PATCH /api/tasks/:id`, which atomically updates `tasks` and the
+  /// linked `chat_rooms` entry). `taskId` may come from
+  /// `taskForRoom(roomId)` or from `parseTaskRoomId(roomId)` fallback.
+  Future<void> _toggleTaskRoomCompletion(
+    int taskId, {
+    required bool markDone,
+    required AppStrings s,
+  }) async {
     if (_taskConfirmBusy) return;
     _mutate(() => _taskConfirmBusy = true);
     try {
-      await widget.controller.updateTaskStatus(task.id, 'done');
+      await widget.controller.updateTaskStatus(
+        taskId,
+        markDone ? 'done' : 'in_progress',
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -2326,22 +2337,31 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
           SnackBar(
             duration: const Duration(seconds: 2),
             content: Text(
-              s.t(
-                '#${task.id} 업무를 완료로 확인했습니다.',
-                'Confirmed #${task.id} as done.',
-              ),
+              markDone
+                  ? s.t(
+                      '#$taskId 업무를 완료 처리했습니다.',
+                      'Marked task #$taskId as done.',
+                    )
+                  : s.t(
+                      '#$taskId 업무를 다시 열었습니다.',
+                      'Reopened task #$taskId.',
+                    ),
             ),
           ),
         );
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
+      final detail = e.toString();
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
             duration: const Duration(seconds: 3),
             content: Text(
-              s.t('완료 확인에 실패했습니다.', 'Failed to confirm done.'),
+              s.t(
+                '업무 상태 변경에 실패했습니다. $detail',
+                'Failed to change task status. $detail',
+              ),
             ),
           ),
         );
