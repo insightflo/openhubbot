@@ -44,6 +44,7 @@ DEFAULT_SKILLS = {
     "delegation_boundary",
     "proactive_followthrough",
     "proactive_synthesis",
+    "problem_solving",
 }
 
 COO_SKILLS = {"room_intel", "fleet_guard", "deadline_loop"}
@@ -69,6 +70,7 @@ SKILL_PROMPT_MARKERS = {
     "delegation_boundary": "delegation_boundary: 사용자 액션에는 본인인증",
     "proactive_followthrough": "proactive_followthrough: 오늘·24시간 내 마감",
     "proactive_synthesis": "proactive_synthesis: 최근 대화의 인물·조건·예외",
+    "problem_solving": "하늘(사실)/비(해석)/우산(행동)",
 }
 
 SKILL_SECTION_HEADER = "[활성 운영 스킬]"
@@ -187,6 +189,15 @@ def _system_prompt_text(mock_request: dict[str, Any]) -> str:
     return str(content or "")
 
 
+def _skill_prompt_block(mock_request: dict[str, Any]) -> str:
+    """The `[활성 운영 스킬]` section rendered into the engine system prompt."""
+    system_prompt = _system_prompt_text(mock_request)
+    start = system_prompt.index(SKILL_SECTION_HEADER)
+    rest = system_prompt[start:]
+    boundary = rest.find(f"\n{SKILL_SECTION_NEXT_HEADER}")
+    return rest if boundary < 0 else rest[:boundary]
+
+
 PROMPT_SECTION_SCRIPT = """
 import {{ Database }} from "bun:sqlite";
 import {{
@@ -276,9 +287,10 @@ class SkillsRegistryTests(HubBotOpsTestCase):
     def test_legacy_explicit_selection_inherits_proactive_synthesis_until_disabled(self) -> None:
         # Pre-upgrade hubs stored the complete enabled-id array. That format
         # cannot express "proactive_synthesis was explicitly disabled" because
-        # the skill did not exist yet, so migration must merge the new
-        # default-enabled skill into that legacy selection. Restart the broker
-        # so its settings cache cannot hide the direct sqlite fixture.
+        # the skill did not exist yet, so migration must merge the newer
+        # default-enabled skills (proactive_synthesis, problem_solving) into
+        # that legacy selection. Restart the broker so its settings cache
+        # cannot hide the direct sqlite fixture.
         self._stop_broker()
         self.sqlite_exec(
             "INSERT INTO hub_settings (key, value) VALUES (?, ?) "
@@ -291,10 +303,11 @@ class SkillsRegistryTests(HubBotOpsTestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(
             set(payload["enabled_skills"]),
-            {"pstack", "mistology", "proactive_synthesis"},
+            {"pstack", "mistology", "proactive_synthesis", "problem_solving"},
         )
         enabled = {skill["id"]: skill["enabled"] for skill in payload["skills"]}
         self.assertTrue(enabled["proactive_synthesis"])
+        self.assertTrue(enabled["problem_solving"])
         self.assertFalse(enabled["dreaming"])
 
         # The user can still turn the inherited skill off explicitly through
@@ -311,6 +324,71 @@ class SkillsRegistryTests(HubBotOpsTestCase):
         self.assertEqual(set(payload["enabled_skills"]), {"pstack", "mistology"})
         enabled = {skill["id"]: skill["enabled"] for skill in payload["skills"]}
         self.assertFalse(enabled["proactive_synthesis"])
+        self.assertFalse(enabled["problem_solving"])
+
+    def test_problem_solving_harness_registered_toggleable_and_injected(self) -> None:
+        # The integrated problem-solving harness skill must register with its
+        # bilingual methodology metadata, default-enable, toggle through the
+        # Skills API, and inject its Sky/Rain/Umbrella + MECE + 2x2 rules into
+        # the engine prompt exactly like every other operating skill.
+        status, payload = self.request("GET", "/api/hubbot/skills")
+        self.assertEqual(status, 200, payload)
+        by_id = {skill["id"]: skill for skill in payload["skills"]}
+        skill = by_id["problem_solving"]
+        self.assertEqual(skill["category"], "executive")
+        self.assertTrue(skill["enabled"])
+        self.assertEqual(skill["license"], "Apache-2.0")
+        self.assertTrue(skill["tagline"])
+        self.assertTrue(skill["description"])
+        self.assertEqual(len(skill["prompt_rules"]), 5)
+        joined_rules = "\n".join(skill["prompt_rules"])
+        for keyword in ("갭 정의", "하늘", "MECE", "2×2", "피라미드"):
+            with self.subTest(keyword=keyword):
+                self.assertIn(keyword, joined_rules)
+        self.assertIn("하늘(사실)/비(해석)/우산(행동)", skill["prompt"])
+        self.assertIn("MECE", skill["prompt"])
+        self.assertIn("2×2", skill["prompt"])
+
+        # Toggling the harness off must drop its markers from the engine
+        # prompt section without disturbing any other operating skill.
+        without_ps = sorted(DEFAULT_SKILLS - {"problem_solving"})
+        status, payload = self.request("PUT", "/api/hubbot/skills", {"enabled_skills": without_ps})
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn("problem_solving", payload["enabled_skills"])
+
+        mock = MockLLMServer(responses=[_openai_text("문제를 갭 정의부터 정리했습니다.")])
+        self.mock_servers.append(mock)
+        status, payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-problem-solving-123456",
+                "base_url": mock.base_url,
+                "model": "gpt-test",
+                "confirm_before_action": False,
+            }
+        )
+        self.assertEqual(status, 200, payload)
+        human = self.create_peer("Owner", "human")
+        self.ask_hubbot(human, "이번 주 병목을 정리해줘", timeout=20.0)
+        _wait_for(lambda: mock.requests, timeout=10.0, description="HubBot LLM call")
+        block = _skill_prompt_block(mock.requests[0])
+        self.assertNotIn(SKILL_PROMPT_MARKERS["problem_solving"], block)
+        self.assertIn(SKILL_PROMPT_MARKERS["pstack"], block)
+        self.assertEqual(block.count("\n- "), len(DEFAULT_SKILLS) - 1, block)
+
+        # Re-enabling restores the full pack with the methodology rules.
+        status, payload = self.request(
+            "PUT", "/api/hubbot/skills", {"enabled_skills": sorted(DEFAULT_SKILLS)}
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(set(payload["enabled_skills"]), DEFAULT_SKILLS)
+        self.ask_hubbot(human, "문제해결 절차로 병목을 다시 정리해줘", timeout=20.0)
+        _wait_for(lambda: len(mock.requests) >= 2, timeout=10.0, description="second HubBot LLM call")
+        block = _skill_prompt_block(mock.requests[1])
+        self.assertIn(SKILL_PROMPT_MARKERS["problem_solving"], block)
+        self.assertIn("MECE", block)
+        self.assertIn("2×2", block)
+        self.assertEqual(block.count("\n- "), len(DEFAULT_SKILLS), block)
 
     def test_coo_skills_toggle_independently(self) -> None:
         # The COO pack alone must be a valid, fully toggleable skill set.
@@ -772,7 +850,7 @@ class Stage1SkillCommandTests(HubBotOpsTestCase):
 
 
 class PromptSectionBudgetTests(unittest.TestCase):
-    """All 12 built-in skills must render inside `PROMPT_SECTION_MAX_CHARS`.
+    """All 13 built-in skills must render inside `PROMPT_SECTION_MAX_CHARS`.
 
     `buildActiveSkillPromptSection()` used to `break` silently once the budget ran
     out, so adding skills dropped the tail of the pack with no error. This is the
@@ -790,7 +868,7 @@ class PromptSectionBudgetTests(unittest.TestCase):
         self.assertEqual(set(out["ids"]), DEFAULT_SKILLS)
         self.assertEqual(set(out["enabled"]), DEFAULT_SKILLS)
         self.assertGreaterEqual(out["max"], 2400)
-        self.assertEqual(out["categories"][-4:], ["executive"] * 4)
+        self.assertEqual(out["categories"][-5:], ["executive"] * 5)
         self.assertTrue(all(out["defaultEnabled"]))
 
         section = out["section"]
@@ -814,7 +892,7 @@ class PromptSectionBudgetTests(unittest.TestCase):
 
 
 class SkillPromptInjectionTests(HubBotOpsTestCase):
-    """The real Rust engine must ship the full 12-skill section in its prompt."""
+    """The real Rust engine must ship the full 13-skill section in its prompt."""
 
     def test_engine_system_prompt_carries_all_default_skills(self) -> None:
         status, listed = self.request("GET", "/api/hubbot/skills")
@@ -842,9 +920,7 @@ class SkillPromptInjectionTests(HubBotOpsTestCase):
         system_prompt = _system_prompt_text(mock.requests[0])
         self.assertEqual(mock.requests[0].get("messages", [{}])[0].get("role"), "system")
         self.assertIn(SKILL_SECTION_HEADER, system_prompt)
-        rest = system_prompt[system_prompt.index(SKILL_SECTION_HEADER):]
-        boundary = rest.find(f"\n{SKILL_SECTION_NEXT_HEADER}")
-        block = rest if boundary < 0 else rest[:boundary]
+        block = _skill_prompt_block(mock.requests[0])
         # Every default skill's distinctive marker must survive into the
         # engine-rendered section (the Rust prompt is the wire truth).
         for skill_id, marker in SKILL_PROMPT_MARKERS.items():

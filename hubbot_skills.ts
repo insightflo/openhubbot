@@ -1,5 +1,5 @@
 /**
- * HubBot built-in 8-skill operating pack (5 engineering/memory + 3 COO).
+ * HubBot built-in operating skill pack (5 engineering/memory + 3 COO + 4 executive + problem-solving).
  *
  * Clean-room TypeScript implementation of the operating disciplines promoted by
  * the HubBot skills story. Design concepts are attributed to their upstream
@@ -48,7 +48,8 @@ export interface HubBotBuiltinSkill {
     | "executive_briefing"
     | "delegation_boundary"
     | "proactive_followthrough"
-    | "proactive_synthesis";
+    | "proactive_synthesis"
+    | "problem_solving";
   name: string;
   category:
     | "execution"
@@ -65,6 +66,12 @@ export interface HubBotBuiltinSkill {
   summary: string;
   /** Ultra-compact prompt fragment (kept short so the whole section stays under the prompt budget). */
   prompt: string;
+  /** Optional bilingual one-liner for skill-detail surfaces (newer entries only). */
+  tagline?: string;
+  /** Optional bilingual long-form description for skill-detail surfaces (newer entries only). */
+  description?: string;
+  /** Optional structured methodology rules that `prompt` distills (newer entries only). */
+  prompt_rules?: readonly string[];
 }
 
 export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
@@ -188,14 +195,40 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     summary: "최근 대화의 인물·조건·예외를 자동 상속하고, 관련 읽기 확인을 한 턴에 묶은 뒤 추론 의도와 묶음 실행안을 한 번의 확인으로 제시합니다.",
     prompt: "proactive_synthesis: 최근 대화의 인물·조건·예외는 자동 상속하고 재질문하지 않는다.\n관련 읽기 확인·교차검증은 한 턴에 묶어 실행한다.\n열린 질문 대신 추론 의도 1줄+묶음 실행안을 제시해 '응'으로 확인받고, 승인 전 외부 변경은 금지한다.",
   },
+  {
+    id: "problem_solving",
+    name: "problem_solving (통합 문제해결 하네스 / Problem-Solving Harness)",
+    category: "executive",
+    defaultEnabled: true,
+    license: "Apache-2.0",
+    source_url: "https://github.com/insightflo/peers-bridge",
+    tagline:
+      "갭 정의에서 피라미드 결론까지, 사실과 해석을 갈라 문제를 끝내는 표준 절차 / From gap definition to pyramid conclusion, a standard that finishes problems with facts split from interpretation.",
+    description:
+      "CEO 문제해결 하네스(problem-solving-harness v2.1)의 5단계 방법론을 HubBot 대화·HTML 보고 워크플로에 적용한다: 갭 정의, 하늘(사실)·비(해석)·우산(행동) 분리, n Whys + MECE 트리, 2×2 우선순위 매트릭스, 피라미드 결론. / Applies the five-step CEO problem-solving harness methodology (gap definition, sky/rain/umbrella fact-vs-interpretation discipline, n Whys + MECE trees, 2x2 prioritization, pyramid conclusion) to HubBot chat and HTML report workflows.",
+    summary:
+      "갭 정의, 하늘(사실)·비(해석)·우산(행동) 분리, n Whys + MECE 트리, 영향도×난이도 2×2 우선순위, 피라미드 결론으로 문제를 구조적으로 풀고 긴 분석은 단일 스크롤 시각 HTML 보고서로 발행합니다.",
+    prompt:
+      "problem_solving: 갭 정의로 시작(현황 vs 목표를 수치·기준시점으로 고정), 하늘(사실)/비(해석)/우산(행동)으로 분리하고 하늘 칸에 추측·해석·당위 표현 금지, n Whys+MECE 트리로 원인·선택지를 중복·누락 없이 분해, 영향도×난이도 2×2 매트릭스로 Quick Win 선정, 결론·권고를 맨 앞에 두고 근거·다음 행동으로 닫기.",
+    prompt_rules: [
+      "갭 정의 (Gap Definition): 현황과 목표를 수치·기준시점으로 고정해 문제를 한 문장으로 정의한다. / Fix current vs target with numbers and a baseline date before anything else.",
+      "하늘·비·우산 (Sky/Rain/Umbrella): 하늘=검증된 사실, 비=해석, 우산=행동. 하늘 칸에 추측·해석·당위(~해야 한다) 표현을 절대 쓰지 않는다. / Sky=verified facts only, Rain=interpretation, Umbrella=action; guesses and 'should' statements never enter the sky column.",
+      "n Whys + MECE 트리: Why를 거듭 물어 원인·선택지를 이슈·로직 트리로 중복·누락 없이 분해한다. / Drill n Whys and decompose causes and options into MECE issue and logic trees.",
+      "2×2 우선순위 매트릭스: 영향도 × 실행난이도에 놓고 즉시 실행안(Quick Win)부터 고른다. / Plot impact x effort on a 2x2 matrix and pick Quick Wins first.",
+      "피라미드 결론: 결론·권고를 맨 앞에 두고 근거·다음 행동으로 닫고, 긴 분석은 단일 스크롤 시각 HTML 보고서로 발행한다. / Lead with the conclusion, close with evidence and next actions; publish long analyses as a single-scroll visual HTML report.",
+    ],
+  },
 ] as const;
 
 const BUILTIN_SKILL_IDS = HUBBOT_BUILTIN_SKILLS.map((skill) => skill.id) as string[];
 const SKILL_SETTINGS_SCHEMA_VERSION = 2;
 // Skills that already existed when settings were stored as a bare enabled-id
 // array. Absence in that legacy format means "disabled" for these skills, but
-// it cannot mean "explicitly disabled" for skills added later.
-const LEGACY_ARRAY_SKILL_IDS = new Set(BUILTIN_SKILL_IDS.filter((id) => id !== "proactive_synthesis"));
+// it cannot mean "explicitly disabled" for skills added later
+// (proactive_synthesis, problem_solving).
+const LEGACY_ARRAY_SKILL_IDS = new Set(
+  BUILTIN_SKILL_IDS.filter((id) => id !== "proactive_synthesis" && id !== "problem_solving"),
+);
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -284,7 +317,7 @@ export function ensureHubBotSkillsSchema(db: Database): void {
 // ---------------------------------------------------------------------------
 
 const PREFLIGHT_MAX_CHARS = 1200;
-/** Budget for the `[활성 운영 스킬]` block: all 8 built-in skills fit with headroom. */
+/** Budget for the `[활성 운영 스킬]` block: all 13 built-in skills fit with headroom. */
 export const PROMPT_SECTION_MAX_CHARS = 2400;
 const EDIT_BUDGET_PER_ROUND = 2;
 const STALE_RULE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -550,10 +583,10 @@ export class HubBotSkillsManager {
       parsed = null;
     }
     if (Array.isArray(parsed)) {
-      // Legacy format: a complete enabled-id array written before
-      // proactive_synthesis existed. Preserve every legacy disable exactly,
-      // but inherit newer default-enabled skills because their absence cannot
-      // represent an explicit operator choice.
+      // Legacy format: a complete enabled-id array written before the newer
+      // default-enabled skills (proactive_synthesis, problem_solving) existed.
+      // Preserve every legacy disable exactly, but inherit newer default-enabled
+      // skills because their absence cannot represent an explicit operator choice.
       const ids: string[] = [];
       for (const value of parsed) {
         if (typeof value !== "string") continue;
