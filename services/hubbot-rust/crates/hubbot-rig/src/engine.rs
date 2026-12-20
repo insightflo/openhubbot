@@ -581,6 +581,7 @@ const MAX_READ_ONLY_FOREGROUND_ROUNDS: usize = 6;
 const TRUNCATED_FRAGMENT_MIN_CHARS: usize = 24;
 const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 잘렸습니다. 긴 추론 없이 핵심 답변만 한국어로 완전한 문장으로 바로 작성해 주세요.";
 const ENGLISH_NARRATION_RETRY_PROMPT: &str = "영문 실행 예고 혼잣말(예: Let me check...)을 최종 답변으로 출력하지 말고, 필요한 도구를 지금 바로 호출하거나 이미 확인한 사실만으로 한국어 최종 보고를 작성하세요.";
+const KOREAN_PROMISE_RETRY_PROMPT: &str = "방금 응답은 실제 도구를 호출하지 않고 '만들겠습니다', '확인하겠습니다' 같은 앞으로 하겠다는 의지만으로 턴을 끝냈습니다. 의지 선언을 반복하지 말고 지금 즉시 필요한 실행 도구(create_report, list_tasks, get_task, list_reports, send_message_to_bot 등)를 호출해 실제로 실행하세요. 사용자 확인이 꼭 필요하면 물어볼 점을 명확한 질문으로만 작성하세요.";
 const ENGLISH_NARRATION_FOREGROUND_FALLBACK: &str = "죄송합니다. 필요한 확인을 끝까지 완료하지 못했습니다. 실제 확인이 끝나지 않은 상태라 결과를 확정해 보고드릴 수 없습니다.";
 const ENGLISH_NARRATION_BACKGROUND_ERROR: &str =
     "모델이 도구 실행 없이 영문 중간 문구만 반환했습니다";
@@ -1595,6 +1596,66 @@ fn looks_like_unbacked_confirmation_reply(text: &str) -> bool {
         || (text.contains("방 이름:")
             && (text.contains("초기 참여자:") || text.contains("참여자:")));
     has_preview_verb_or_ask && has_structured_preview_fields
+}
+
+/// Deterministic matcher for a Korean promise-only turn exit: a short or
+/// medium future-tense intention statement ("만들겠습니다", "작성하겠습니다",
+/// "올릴게요", ...) with zero tool calls behind it. The reply must not
+/// already carry a completed artifact or result marker (report open marker,
+/// past-tense completion, delivered confirmation) nor be a genuine
+/// clarifying question, because both of those are legitimate turn exits.
+/// A match means the model ended the turn by promising work it never
+/// performed, so the engine retries once with a self-correction nudge.
+fn is_korean_promise_only_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "[SILENT]" {
+        return false;
+    }
+    // Only short/medium replies qualify: a long structured answer already
+    // carries substance beyond the bare promise itself.
+    if trimmed.chars().count() > 300 || trimmed.lines().count() > 4 {
+        return false;
+    }
+    // Completed artifacts and factual results mean the promised work
+    // already ran (or the reply is a real answer), never a bare promise.
+    for completed in [
+        "[[report:",
+        "완료했습니다",
+        "등록 완료",
+        "작성 완료",
+        "보냈습니다",
+        "전달했습니다",
+        "확인했습니다:",
+    ] {
+        if trimmed.contains(completed) {
+            return false;
+        }
+    }
+    // A genuine clarifying question is a legitimate turn exit: honor every
+    // documented question tail shape before judging the reply a promise.
+    let question_tail = trimmed.trim_end().trim_end_matches(['.', '!']).trim_end();
+    if question_tail.ends_with('?')
+        || question_tail.ends_with("인가요")
+        || question_tail.ends_with("할까요")
+        || question_tail.ends_with("있을까요")
+        || question_tail.ends_with("알려주시겠습니까")
+    {
+        return false;
+    }
+    trimmed.contains("만들겠습니다")
+        || trimmed.contains("작성하겠습니다")
+        || trimmed.contains("등록하겠습니다")
+        || trimmed.contains("확인하겠습니다")
+        || trimmed.contains("추리겠습니다")
+        || trimmed.contains("정리하겠습니다")
+        || trimmed.contains("진행하겠습니다")
+        || trimmed.contains("처리하겠습니다")
+        || trimmed.contains("올리겠습니다")
+        || trimmed.contains("조회하겠습니다")
+        || trimmed.contains("보내겠습니다")
+        || trimmed.contains("만들게요")
+        || trimmed.contains("작성할게요")
+        || trimmed.contains("올릴게요")
 }
 
 /// Whether the CURRENT user turn explicitly asked to omit the revise note
@@ -7339,6 +7400,7 @@ impl HubBotEngine {
         let mut read_only_rounds_completed: usize = 0;
         let mut retried_fake_confirmation = false;
         let mut english_narration_retried = false;
+        let mut korean_promise_retry_used = false;
         let mut english_narration_seen = false;
         let mut write_only_phase = false;
         let mut active_tools: Vec<LlmToolDef> = tools.clone();
@@ -7664,6 +7726,31 @@ impl HubBotEngine {
                          create_and_assign_task, update_task, send_message_to_bot 등)를 호출하세요."
                             .to_owned(),
                     ));
+                    continue;
+                }
+                // Deterministic self-correction for a Korean promise-only
+                // turn exit: the model wrote a future-tense intention
+                // ("만들겠습니다" 등) with zero tool calls, so the promised
+                // work never actually ran. Exactly one retry per turn
+                // pushes a nudge demanding the real tool invocation now;
+                // the LLM-native contract forbids hard-coding the reply.
+                // A pending confirmation card or an already-started work
+                // phase makes the promise a legitimate status, and a
+                // truncated fragment keeps its own retry path.
+                if !truncated_fragment
+                    && pending_confirmation.is_empty()
+                    && !korean_promise_retry_used
+                    && !entered_work_phase.load(Ordering::SeqCst)
+                    && is_korean_promise_only_reply(&response.text)
+                    && round + 1 < FOREGROUND_MAX_TOOL_ROUNDS
+                {
+                    korean_promise_retry_used = true;
+                    tracing::warn!(
+                        round = round + 1,
+                        "Korean promise-only text reply; retrying once with self-correction nudge"
+                    );
+                    messages.push(LlmMessage::assistant(response.text.clone()));
+                    messages.push(LlmMessage::user(KOREAN_PROMISE_RETRY_PROMPT.to_owned()));
                     continue;
                 }
                 break;

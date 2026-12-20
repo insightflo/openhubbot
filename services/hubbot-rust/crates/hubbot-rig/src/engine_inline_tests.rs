@@ -1775,6 +1775,136 @@ async fn silent_or_empty_intermediate_text_alongside_tool_calls_posts_nothing() 
     }
 }
 
+#[tokio::test]
+async fn intermediate_assistant_text_suppresses_tldr_full_paragraph_leaks() {
+    // Issue #217: a full-paragraph TL;DR reply is final-answer material,
+    // never an intermediate progress post. The final reply delivers the
+    // TL;DR exactly once, so nothing leaks mid-turn.
+    let broker = MockHttpServer::start(|_| (200, json!({"ok": true, "message_id": 940}))).await;
+    let client = BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker");
+    let flag = Arc::new(AtomicBool::new(false));
+    let progress = ProgressNotificationContext::new("grp:ops", None, None, Arc::clone(&flag));
+
+    assert!(
+        !progress
+            .post_intermediate_assistant_text(
+                "**TL;DR:** 업무 누락 감사 보고서 초안을 정리했습니다.\n- 누락 업무 3건 확인\n- 일정표 대조 완료",
+                &client,
+            )
+            .await,
+        "bold TL;DR full paragraphs must never post as intermediate progress"
+    );
+    assert!(
+        !progress
+            .post_intermediate_assistant_text("tl;dr: 결과 요약입니다.", &client)
+            .await,
+        "plain lowercase TL;DR paragraphs must never post as intermediate progress"
+    );
+    assert!(
+        !progress
+            .post_intermediate_assistant_text(
+                "확인 결과입니다.\n1. 첫 번째 항목\n2. 두 번째 항목",
+                &client,
+            )
+            .await,
+        "multi-line numbered report lists must never post as intermediate progress"
+    );
+    assert!(
+        !flag.load(Ordering::Relaxed),
+        "suppressed TL;DR leaks must never mark natural progress as notified"
+    );
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .count();
+    assert_eq!(posts, 0, "no TL;DR leak may reach the room");
+}
+
+#[tokio::test]
+async fn intermediate_assistant_text_cooldown_and_prefix_guard_suppress_redundant_posts() {
+    // Issue #217: the first concise progress line lands exactly once;
+    // every back-to-back follow-up inside the shared 5s cooldown window
+    // and every whitespace-drifted repeat sharing the normalized prefix
+    // is skipped as redundant.
+    let broker = MockHttpServer::start(|_| (200, json!({"ok": true, "message_id": 941}))).await;
+    let client = BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker");
+    let flag = Arc::new(AtomicBool::new(false));
+    let progress = ProgressNotificationContext::new("grp:ops", None, None, Arc::clone(&flag));
+
+    assert!(
+        progress
+            .post_intermediate_assistant_text("원장 대조를 시작했습니다.", &client)
+            .await,
+        "the first concise progress line must reach the room"
+    );
+    assert!(
+        !progress
+            .post_intermediate_assistant_text("일정표 대조를 시작했습니다.", &client)
+            .await,
+        "a different sentence inside the cooldown window is redundant"
+    );
+    assert!(
+        !progress
+            .post_intermediate_assistant_text(
+                "  원장 대조를   시작했습니다. 추가로 확인합니다.  ",
+                &client,
+            )
+            .await,
+        "a whitespace-drifted repeat sharing the normalized prefix is redundant"
+    );
+    assert!(flag.load(Ordering::Relaxed));
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1, "only the first progress line may post");
+    assert!(
+        posts[0].body.contains("원장 대조를 시작했습니다."),
+        "the single post must carry the exact progress line: {}",
+        posts[0].body
+    );
+}
+
+#[test]
+fn final_answer_intermediate_matcher_and_prefix_normalizer_are_strict() {
+    use crate::tools::{looks_like_final_answer_intermediate, normalized_progress_prefix};
+    assert!(looks_like_final_answer_intermediate("**TL;DR:** 요약"));
+    assert!(looks_like_final_answer_intermediate("**tl;dr** 요약"));
+    assert!(looks_like_final_answer_intermediate("TL;DR: 요약"));
+    assert!(looks_like_final_answer_intermediate("tl;dr: 요약"));
+    assert!(looks_like_final_answer_intermediate(
+        "보고입니다.\n- 첫 항목"
+    ));
+    assert!(looks_like_final_answer_intermediate(
+        "보고입니다.\n1. 첫 항목"
+    ));
+    // A concise single-line status is genuine progress material.
+    assert!(!looks_like_final_answer_intermediate(
+        "원장 대조를 시작했습니다."
+    ));
+    assert!(!looks_like_final_answer_intermediate(""));
+
+    assert_eq!(
+        normalized_progress_prefix("  원장   대조를\n시작했습니다.  "),
+        "원장 대조를 시작했습니다."
+    );
+    let long = "가".repeat(100);
+    assert_eq!(
+        normalized_progress_prefix(&long).chars().count(),
+        60,
+        "the prefix cap must keep exactly 60 chars"
+    );
+    let shared = format!("{}서로 다른 꼬리", "공통 서두 ".repeat(20));
+    let drifted = format!("  {}  다른 꼬리  ", "공통  서두 ".repeat(20));
+    assert_eq!(
+        normalized_progress_prefix(&shared),
+        normalized_progress_prefix(&drifted),
+        "whitespace drift beyond the prefix window must not change the prefix"
+    );
+}
+
 #[test]
 fn llm_intermediate_text_sanitizer_skips_internal_artifacts() {
     assert_eq!(sanitize_llm_intermediate_text("   "), "");
@@ -3054,6 +3184,147 @@ async fn fake_confirmation_plain_text_triggers_single_self_correction_retry_and_
 }
 
 #[tokio::test]
+async fn korean_promise_only_reply_retries_once_then_executes_report_tool() {
+    // Issue #217: round 1 ends with a Korean future-tense promise and zero
+    // tool calls, so the promised work never ran. The engine pushes exactly
+    // one self-correction nudge; round 2 must invoke the real tool
+    // (create_report) and round 3 reports the executed result.
+    let promise_text = "업무 누락 감사 보고서를 만들겠습니다. 먼저 통합 업무 원장과 일정표를 확인해 작성하겠습니다.";
+    let final_text = "감사 보고서를 등록했습니다. [[report:1|업무 누락 감사 보고서]]";
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |request| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => (200, openai_response_text(promise_text)),
+                1 => {
+                    assert!(
+                        request.body.contains("의지만으로 턴을 끝냈습니다"),
+                        "the Korean promise self-correction nudge must reach the model: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_tool(&[(
+                            "create_report",
+                            json!({
+                                "title": "업무 누락 감사 보고서",
+                                "summary": "누락 업무 점검 결과",
+                                "body_md": "점검한 내용입니다."
+                            }),
+                        )]),
+                    )
+                }
+                _ => (200, openai_response_text(final_text)),
+            }
+        })
+        .await
+    };
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {},
+                    "peers": [
+                        {"id": "human", "role": "human", "status": "online"}
+                    ],
+                    "rooms": [],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.path == "/api/hubbot/reports" {
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "id": 1,
+                    "title": "업무 누락 감사 보고서",
+                    "open_marker": "[[report:1|업무 누락 감사 보고서]]"
+                }),
+            )
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request(
+            "업무 누락 감사 보고서 만들어줘",
+            test_config(&llm.url("/v1")),
+        ))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(
+        !response.staged,
+        "create_report runs directly: {response:?}"
+    );
+    assert!(
+        response.text.contains(final_text),
+        "the executed report result must ship as the final reply: {}",
+        response.text
+    );
+    // Exactly one retry: promise round, nudged tool round, final round.
+    assert_eq!(llm.requests().len(), 3);
+    let report_posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/reports")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        report_posts.len(),
+        1,
+        "the nudged round must execute create_report exactly once: {report_posts:?}"
+    );
+    assert!(
+        report_posts[0].body.contains("업무 누락 감사 보고서"),
+        "the report payload must carry the requested title: {}",
+        report_posts[0].body
+    );
+}
+
+#[tokio::test]
+async fn korean_promise_only_reply_retry_exhausted_ships_honest_promise_text() {
+    // The nudge is strictly bounded to one retry per turn: when the model
+    // insists on the promise-only reply, the engine gives up without
+    // inventing a canned completion and ships the model's own text.
+    let promise_text = "통합 원장을 확인하겠습니다. 누락 업무를 정리하겠습니다.";
+    let llm = MockHttpServer::start(move |_| (200, openai_response_text(promise_text))).await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({"config": {}, "peers": [], "recent_messages": []}),
+            )
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request(
+            "누락 업무 정리해줘",
+            test_config(&llm.url("/v1")),
+        ))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert_eq!(
+        response.text, promise_text,
+        "exhausted retry must ship the model's honest text unchanged: {}",
+        response.text
+    );
+    // Promise round plus exactly one retried round: no infinite loop.
+    assert_eq!(llm.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn fake_confirmation_retry_exhausted_never_ships_fake_header() {
     let fake_text = "🔎 실행 전 확인이 필요합니다.\n방 만들기 grp:ops\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
     let llm = MockHttpServer::start(move |_| (200, openai_response_text(fake_text))).await;
@@ -4091,6 +4362,55 @@ fn looks_like_unbacked_confirmation_reply_matches_only_boilerplate() {
     assert!(!looks_like_unbacked_confirmation_reply(
         "방 이름: 해커톤 진행방\n참여자: 헌터, 맥대표"
     ));
+}
+
+#[test]
+fn is_korean_promise_only_reply_matches_promises_not_answers_or_questions() {
+    // Issue #217: the model ended the turn with a future-tense intention
+    // statement and zero tool calls, so nothing has actually run yet.
+    assert!(is_korean_promise_only_reply(
+        "업무 누락 감사 보고서를 만들겠습니다. 먼저 통합 업무 원장과 일정표를 확인해 작성하겠습니다."
+    ));
+    assert!(is_korean_promise_only_reply(
+        "네, 알겠습니다. 바로 등록하겠습니다."
+    ));
+    assert!(is_korean_promise_only_reply("자료를 정리해서 올릴게요."));
+
+    // Completed replies carry an artifact or a past-tense result marker,
+    // so the work already ran and the reply is an answer, not a promise.
+    assert!(!is_korean_promise_only_reply(
+        "감사 보고서를 등록했습니다. [[report:1|업무 누락 감사 보고서]]"
+    ));
+    assert!(!is_korean_promise_only_reply(
+        "[[report:1|업무 누락 감사 보고서]]를 열어 확인해 주세요."
+    ));
+    assert!(!is_korean_promise_only_reply("보고서 등록 완료했습니다."));
+    assert!(!is_korean_promise_only_reply(
+        "요청하신 자료를 전달했습니다. 추가로 필요하면 말씀해 주세요."
+    ));
+    assert!(!is_korean_promise_only_reply(
+        "원장을 확인했습니다: 누락 업무는 3건입니다. 지금 정리하겠습니다."
+    ));
+
+    // Genuine clarifying questions are legitimate turn exits.
+    assert!(!is_korean_promise_only_reply("몇 건까지 확인할까요?"));
+    assert!(!is_korean_promise_only_reply("확인 부탁드립니다?"));
+    assert!(!is_korean_promise_only_reply("이어서 진행할까요?"));
+    assert!(!is_korean_promise_only_reply(
+        "어떤 범위로 작성할까요. 알려주시겠습니까"
+    ));
+
+    // Empty or internal markers are never promises.
+    assert!(!is_korean_promise_only_reply(""));
+    assert!(!is_korean_promise_only_reply("[SILENT]"));
+
+    // A long multi-paragraph reply already carries substance beyond the
+    // bare promise, so it never triggers the retry.
+    let structured = format!("{}\n{}", "초기 안내입니다.", "- 항목\n".repeat(20));
+    assert!(!is_korean_promise_only_reply(&format!(
+        "{}\n총평: 이어서 만들겠습니다.",
+        structured.repeat(10)
+    )));
 }
 
 #[test]
