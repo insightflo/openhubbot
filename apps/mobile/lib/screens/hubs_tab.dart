@@ -4462,6 +4462,8 @@ class _GetStartedOnboardingSheetState
   final GlobalKey _templatesSectionKey = GlobalKey();
   String _selectedCategory = 'all';
   String? _selectedTemplateId;
+  String? _copiedTemplateId;
+  Timer? _copyFeedbackTimer;
 
   Future<void> _skipSetup() async {
     try {
@@ -4474,21 +4476,87 @@ class _GetStartedOnboardingSheetState
     }
   }
 
-  void _applyTemplate(AppStrings s, GetStartedBotTemplate tpl) {
-    setState(() => _selectedTemplateId = tpl.id);
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          duration: const Duration(seconds: 2),
-          content: Text(
-            s.t(
-              '${tpl.titleKo} 템플릿을 선택했습니다.',
-              'Selected the ${tpl.titleEn} template.',
-            ),
-          ),
-        ),
-      );
+  /// Tapping a card selects and expands it; tapping the already-selected
+  /// card collapses it again. Selection feedback stays inline in the sheet
+  /// (the expanded detail container) instead of a SnackBar that renders
+  /// behind the modal bottom sheet.
+  void _applyTemplate(GetStartedBotTemplate tpl) {
+    setState(() {
+      _selectedTemplateId = _selectedTemplateId == tpl.id ? null : tpl.id;
+    });
+  }
+
+  /// Copies the template connection snippet and shows inline "copied"
+  /// feedback on the copy button for 2 seconds.
+  void _copyTemplateSnippet(String templateId, String snippet) {
+    Clipboard.setData(ClipboardData(text: snippet));
+    setState(() => _copiedTemplateId = templateId);
+    _copyFeedbackTimer?.cancel();
+    _copyFeedbackTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() => _copiedTemplateId = null);
+      }
+    });
+  }
+
+  /// Closes the onboarding sheet and switches to the Chats tab (index 0).
+  void _openChatFromTemplate() {
+    Navigator.of(context).pop();
+    widget.onOpenTab?.call(0);
+  }
+
+  /// Concise per-template connection steps shown in the expanded detail
+  /// container. Unknown template ids fall back to generic SSE steps.
+  List<String> _templateSetupSteps(AppStrings s, GetStartedBotTemplate tpl) {
+    switch (tpl.id) {
+      case 'openbot':
+        return [
+          s.t('1. 터미널에서 openbot을 설치합니다.', '1. Install openbot in a terminal.'),
+          s.t('2. 아래 허브 주소를 설정에 넣습니다.', '2. Put the hub URL below into its config.'),
+          s.t('3. 데몬을 시작하면 SSE로 자동 연결됩니다.', '3. Start the daemon and it connects via SSE.'),
+        ];
+      case 'grokbot':
+        return [
+          s.t('1. 클라우드에 grokbot 서비스를 배포합니다.', '1. Deploy the grokbot service in the cloud.'),
+          s.t('2. 허브 주소를 환경변수로 지정합니다.', '2. Set the hub URL as an environment variable.'),
+          s.t('3. 배포 후 브리핑 루틴이 자동 시작됩니다.', '3. Briefing routines start automatically after deploy.'),
+        ];
+      case 'claude':
+        return [
+          s.t('1. PC에 Claude Code CLI를 설치합니다.', '1. Install the Claude Code CLI on your PC.'),
+          s.t('2. MCP/데몬 설정에 허브 주소를 넣습니다.', '2. Add the hub URL to the MCP/daemon config.'),
+          s.t('3. 실행 후 이 대화방에서 지시를 주고받습니다.', '3. Run it and send instructions from this chat room.'),
+        ];
+      case 'codex':
+        return [
+          s.t('1. PC에 Codex CLI를 설치합니다.', '1. Install the Codex CLI on your PC.'),
+          s.t('2. 데몬 설정에 허브 주소를 지정합니다.', '2. Set the hub URL in the daemon config.'),
+          s.t('3. 테스트·PR 검증 작업을 대화방으로 요청합니다.', '3. Request testing and PR verification from the chat room.'),
+        ];
+      case 'muse':
+        return [
+          s.t('1. 클라우드에 Muse 워처를 등록합니다.', '1. Register the Muse watcher in the cloud.'),
+          s.t('2. 허브 주소와 토큰을 등록합니다.', '2. Register the hub URL and token.'),
+          s.t('3. 30초 폴링으로 업무를 자동 수행합니다.', '3. It handles work via 30-second polling.'),
+        ];
+      case 'appbot':
+        return [
+          s.t('1. 모바일 AI 앱에서 피클/부이를 엽니다.', '1. Open Pickle or Bui in a mobile AI app.'),
+          s.t('2. Vault 인증에 허브 주소를 입력합니다.', '2. Enter the hub URL for Vault auth.'),
+          s.t('3. 5분/15분 루틴이 자동 연결됩니다.', '3. 5m/15m routines connect automatically.'),
+        ];
+      default:
+        return [
+          s.t('1. 봇 클라이언트를 설치합니다.', '1. Install the bot client.'),
+          s.t('2. 허브 주소를 설정에 넣고 실행합니다.', '2. Add the hub URL to its config and run it.'),
+        ];
+    }
+  }
+
+  @override
+  void dispose() {
+    _copyFeedbackTimer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -4997,7 +5065,7 @@ class _GetStartedOnboardingSheetState
                                                   borderRadius:
                                                       BorderRadius.circular(12),
                                                   onTap: () =>
-                                                      _applyTemplate(s, tpl),
+                                                      _applyTemplate(tpl),
                                                   child: ConstrainedBox(
                                                     constraints:
                                                         const BoxConstraints(
@@ -5092,6 +5160,19 @@ class _GetStartedOnboardingSheetState
                                                                     ),
                                                                   ),
                                                                 ),
+                                                              const SizedBox(
+                                                                width: 4,
+                                                              ),
+                                                              // Chevron hint that cards expand on tap.
+                                                              Icon(
+                                                                isPicked
+                                                                    ? Icons
+                                                                        .expand_less
+                                                                    : Icons
+                                                                        .expand_more,
+                                                                size: 18,
+                                                                color: mutedFg,
+                                                              ),
                                                             ],
                                                           ),
                                                           const SizedBox(
@@ -5128,6 +5209,39 @@ class _GetStartedOnboardingSheetState
                                                               color: accentFg,
                                                             ),
                                                           ),
+                                                          if (isPicked)
+                                                            _TemplateSetupDetail(
+                                                              key: ValueKey(
+                                                                'template-card-detail-${tpl.id}',
+                                                              ),
+                                                              templateId:
+                                                                  tpl.id,
+                                                              isEnglish:
+                                                                  s.isEnglish,
+                                                              hubUrl:
+                                                                  c.activeHub
+                                                                      ?.url ??
+                                                                  'https://<your-hub>',
+                                                              steps:
+                                                                  _templateSetupSteps(
+                                                                    s,
+                                                                    tpl,
+                                                                  ),
+                                                              copied:
+                                                                  _copiedTemplateId ==
+                                                                      tpl.id,
+                                                              onCopy: () =>
+                                                                  _copyTemplateSnippet(
+                                                                    tpl.id,
+                                                                    c.activeHub
+                                                                            ?.url ??
+                                                                        'https://<your-hub>',
+                                                                  ),
+                                                              showOpenChat:
+                                                                  isOnline,
+                                                              onOpenChat:
+                                                                  _openChatFromTemplate,
+                                                            ),
                                                         ],
                                                       ),
                                                     ),
@@ -5153,6 +5267,131 @@ class _GetStartedOnboardingSheetState
           ),
         );
       },
+    );
+  }
+}
+
+/// Inline setup guide shown inside a selected template card: per-template
+/// connection steps, a copyable hub URL snippet, a 1-tap copy button with
+/// inline "copied" feedback, and (for online bots) a 1-tap open-chat button.
+class _TemplateSetupDetail extends StatelessWidget {
+  const _TemplateSetupDetail({
+    super.key,
+    required this.templateId,
+    required this.isEnglish,
+    required this.hubUrl,
+    required this.steps,
+    required this.copied,
+    required this.onCopy,
+    required this.showOpenChat,
+    required this.onOpenChat,
+  });
+
+  final String templateId;
+  final bool isEnglish;
+  final String hubUrl;
+  final List<String> steps;
+  final bool copied;
+  final VoidCallback onCopy;
+  final bool showOpenChat;
+  final VoidCallback onOpenChat;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final mutedFg =
+        isDark ? AppColors.darkSoft : AppColors.slateLightText;
+    final panelBg = isDark ? AppColors.darkPanel : AppColors.lightBg;
+
+    String t(String ko, String en) => isEnglish ? en : ko;
+
+    return Container(
+      margin: const EdgeInsets.only(top: 8),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: panelBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: accentFg.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final step in steps)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 2),
+              child: Text(
+                step,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.35,
+                  color: mutedFg,
+                ),
+              ),
+            ),
+          const SizedBox(height: 6),
+          SelectableText(
+            hubUrl,
+            maxLines: 1,
+            style: TextStyle(
+              fontSize: 11,
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w600,
+              color: accentFg,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: ValueKey('template-card-copy-$templateId'),
+                onPressed: onCopy,
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  foregroundColor: accentFg,
+                  side: BorderSide(color: accentFg.withValues(alpha: 0.5)),
+                ),
+                icon: const Icon(Icons.copy_rounded, size: 14),
+                label: Text(
+                  copied ? t('복사됨', 'Copied') : t('명령어 복사', 'Copy command'),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (showOpenChat)
+                FilledButton.icon(
+                  key: ValueKey('template-card-open-chat-$templateId'),
+                  onPressed: onOpenChat,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: accentFg,
+                    foregroundColor: isDark
+                        ? AppColors.darkPanel
+                        : Colors.white,
+                    visualDensity: VisualDensity.compact,
+                    minimumSize: const Size(0, 36),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.chat_bubble_rounded, size: 14),
+                  label: Text(
+                    t('대화방 열기', 'Open chat'),
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

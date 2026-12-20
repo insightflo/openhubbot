@@ -544,12 +544,19 @@ void main() {
       expect(find.byKey(const ValueKey('template-online-badge-muse')), findsOneWidget);
       expect(find.byKey(const ValueKey('template-online-badge-openbot')), findsOneWidget);
 
-      // Tapping a template selects it and shows a snackbar (no quick-draft fill anymore).
+      // Tapping a template selects and expands it inline (no SnackBar hidden
+      // behind the modal bottom sheet anymore).
       final museCard = find.byKey(const ValueKey('template-card-muse'));
       await tester.ensureVisible(museCard);
       await tester.tap(museCard);
       await tester.pumpAndSettle();
-      expect(find.textContaining('Selected the Muse template.'), findsOneWidget);
+      expect(find.byKey(const ValueKey('template-card-detail-muse')), findsOneWidget);
+      expect(find.byKey(const ValueKey('template-card-copy-muse')), findsOneWidget);
+      // Tapping the already-selected card collapses it cleanly.
+      await tester.ensureVisible(museCard);
+      await tester.tap(museCard);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('template-card-detail-muse')), findsNothing);
 
       final cloudCat = find.byKey(const ValueKey('template-cat-cloud'));
       expect(tester.getSize(cloudCat).height, greaterThanOrEqualTo(48));
@@ -568,6 +575,74 @@ void main() {
       expect(find.byKey(const ValueKey('get-started-checklist-section')), findsNothing);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getBool(kOnboardingDismissedPrefKey), isTrue);
+    });
+
+    testWidgets('template card expands inline setup guide with copy feedback and open-chat button at 360x640 with 1.3x text scale (no overflow)', (tester) async {
+      // Tight viewport (360x640 logical, DPR 1.0) + 1.3x text scaler must not
+      // overflow the inline template setup detail container.
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+      addTearDown(tester.platformDispatcher.clearAllTestValues);
+
+      final harness = _PostV080Harness();
+      final controller = await harness.createController(lang: AppLanguage.en);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        ListenableBuilder(
+          listenable: controller,
+          builder: (_, _) => MaterialApp(
+            theme: buildLightTheme(),
+            darkTheme: buildDarkTheme(),
+            themeMode: ThemeMode.dark,
+            home: Scaffold(body: HubsTab(controller: controller)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('get-started-open-btn')));
+      await tester.pumpAndSettle();
+
+      // Offline Claude card expands its inline setup detail cleanly.
+      final claudeCard = find.byKey(const ValueKey('template-card-claude'));
+      await tester.ensureVisible(claudeCard);
+      await tester.tap(claudeCard);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('template-card-detail-claude')), findsOneWidget);
+      expect(find.byKey(const ValueKey('template-card-copy-claude')), findsOneWidget);
+      // Offline bot: no open-chat button.
+      expect(find.byKey(const ValueKey('template-card-open-chat-claude')), findsNothing);
+      // Copyable snippet shows the active hub URL.
+      expect(find.text('https://hub.example.test'), findsOneWidget);
+
+      // 1-tap copy shows inline copied feedback on the button for 2 seconds.
+      final copyBtn = find.byKey(const ValueKey('template-card-copy-claude'));
+      await tester.ensureVisible(copyBtn);
+      await tester.tap(copyBtn);
+      await tester.pump();
+      expect(find.text('Copied'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('Copied'), findsNothing);
+      expect(find.text('Copy command'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Online bot card (Muse is online in the harness) shows the 1-tap
+      // open-chat button and tapping it closes the sheet.
+      final museCard = find.byKey(const ValueKey('template-card-muse'));
+      await tester.ensureVisible(museCard);
+      await tester.tap(museCard);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final openChatBtn = find.byKey(const ValueKey('template-card-open-chat-muse'));
+      expect(openChatBtn, findsOneWidget);
+      await tester.tap(openChatBtn);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('get-started-checklist-section')), findsNothing);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('HomeShell shows empty-bot Get Started prompt when live with 0 bots', (tester) async {
