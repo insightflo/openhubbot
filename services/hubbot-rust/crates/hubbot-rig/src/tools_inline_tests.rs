@@ -2259,7 +2259,14 @@ fn report_tools_parse_round_trip_and_definitions_are_exposed() {
         json!(["title", "summary", "body_md"])
     );
     for field in [
-        "title", "summary", "body_md", "category", "room_id", "task_id",
+        "title",
+        "summary",
+        "body_md",
+        "body_html",
+        "format",
+        "category",
+        "room_id",
+        "task_id",
     ] {
         assert!(
             create.parameters["properties"].get(field).is_some(),
@@ -2307,7 +2314,9 @@ fn report_tools_parse_round_trip_and_definitions_are_exposed() {
         "body_md": "# 주간 인프라 감사\n- 구버전 1대",
         "category": "감사",
         "room_id": "grp:ops",
-        "task_id": 46
+        "task_id": 46,
+        "body_html": "<!doctype html><html lang=\"ko\"><body><h1>주간 인프라 감사</h1></body></html>",
+        "format": "html"
     });
     let parsed = parse_tool_call("create_report", &create_args).expect("create_report parses");
     assert_eq!(
@@ -2316,6 +2325,11 @@ fn report_tools_parse_round_trip_and_definitions_are_exposed() {
             title: "주간 인프라 감사".to_owned(),
             summary: "구버전 1대".to_owned(),
             body_md: "# 주간 인프라 감사\n- 구버전 1대".to_owned(),
+            body_html: Some(
+                "<!doctype html><html lang=\"ko\"><body><h1>주간 인프라 감사</h1></body></html>"
+                    .to_owned()
+            ),
+            format: Some("html".to_owned()),
             category: Some("감사".to_owned()),
             room_id: Some("grp:ops".to_owned()),
             task_id: Some(46),
@@ -2426,6 +2440,8 @@ async fn executes_create_report_defaults_room_to_context_and_returns_marker() {
         title: "배포 장애 회고".to_owned(),
         summary: "원인과 재발 방지책 정리".to_owned(),
         body_md: "# 배포 장애 회고\n## 원인\n- 설정 누락".to_owned(),
+        body_html: None,
+        format: None,
         category: Some("회고".to_owned()),
         room_id: None,
         task_id: Some(46),
@@ -2449,6 +2465,73 @@ async fn executes_create_report_defaults_room_to_context_and_returns_marker() {
 }
 
 #[tokio::test]
+async fn executes_create_report_forwards_body_html_and_html_format() {
+    let (client, server) = client_and_server(|_| {
+        (
+            201,
+            json!({"id": 21, "title": "월간 경영 보고서", "open_marker": "[[report:21|월간 경영 보고서]]"}),
+        )
+    })
+    .await;
+    let action = HubBotAction::CreateReport {
+        title: "월간 경영 보고서".to_owned(),
+        summary: "KPI 요약".to_owned(),
+        body_md: "# 월간 경영 보고서\n- KPI 요약".to_owned(),
+        body_html: Some(
+            "<!doctype html><html lang=\"ko\"><head><style>body{max-width:720px;margin:0 auto;font-family:sans-serif}</style></head><body><h1>월간 경영 보고서</h1><table><tr><th>지표</th><th>값</th></tr></table></body></html>".to_owned(),
+        ),
+        format: Some("html".to_owned()),
+        category: Some("분석".to_owned()),
+        room_id: Some("grp:ops".to_owned()),
+        task_id: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("report body");
+    // Optional HTML fields are forwarded to the broker only when present.
+    assert_eq!(body["format"], "html");
+    assert!(
+        body["body_html"]
+            .as_str()
+            .unwrap()
+            .contains("월간 경영 보고서")
+    );
+    assert!(
+        body["body_html"]
+            .as_str()
+            .unwrap()
+            .starts_with("<!doctype html>")
+    );
+    assert_eq!(body["body_md"], "# 월간 경영 보고서\n- KPI 요약");
+}
+
+#[tokio::test]
+async fn executes_create_report_omits_html_fields_when_absent() {
+    let (client, server) = client_and_server(|_| (201, json!({"id": 22}))).await;
+    let action = HubBotAction::CreateReport {
+        title: "메모".to_owned(),
+        summary: "요약".to_owned(),
+        body_md: "# 메모".to_owned(),
+        body_html: None,
+        format: None,
+        category: None,
+        room_id: None,
+        task_id: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("report body");
+    assert!(body.get("body_html").is_none());
+    assert!(body.get("format").is_none());
+}
+
+#[tokio::test]
 async fn executes_create_report_prefers_explicit_room_and_synthesizes_marker() {
     let (client, server) = client_and_server(|_| (201, json!({"id": 11}))).await;
     let mut ctx = context();
@@ -2463,6 +2546,8 @@ async fn executes_create_report_prefers_explicit_room_and_synthesizes_marker() {
         title: "정기 감사".to_owned(),
         summary: "이상 없음".to_owned(),
         body_md: "# 정기 감사".to_owned(),
+        body_html: None,
+        format: None,
         category: None,
         room_id: Some("task:46".to_owned()),
         task_id: None,
@@ -2496,6 +2581,8 @@ async fn executes_create_report_without_any_room_omits_the_field() {
         title: "분석".to_owned(),
         summary: "요약".to_owned(),
         body_md: "# 분석".to_owned(),
+        body_html: None,
+        format: None,
         category: None,
         room_id: None,
         task_id: None,
