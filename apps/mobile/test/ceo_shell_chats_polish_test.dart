@@ -313,7 +313,7 @@ void main() {
 
   group('CEO polish 1 & 2 — HomeShell icon-only compact nav & retired inbox button', () {
     testWidgets(
-      'bottom NavigationBar is icon-only, compact (>=48 <=54), and keeps tooltip/semantics labels switching tabs',
+      'bottom NavigationBar is icon-only, compact (>=38 <=44), and keeps tooltip/semantics labels switching tabs',
       (tester) async {
         final hub = _FakePolishHub();
         final controller = await _createController(hub);
@@ -326,11 +326,11 @@ void main() {
           reason: 'bottom nav must hide text labels (icon-only)',
         );
         expect(navBar.height, kCompactBottomNavHeight);
-        expect(navBar.height, greaterThanOrEqualTo(48));
-        expect(navBar.height, lessThanOrEqualTo(54));
+        expect(navBar.height, greaterThanOrEqualTo(38));
+        expect(navBar.height, lessThanOrEqualTo(44));
 
         final barSize = tester.getSize(find.byType(NavigationBar));
-        expect(barSize.height, allOf(greaterThanOrEqualTo(48), lessThanOrEqualTo(54)));
+        expect(barSize.height, allOf(greaterThanOrEqualTo(38), lessThanOrEqualTo(44)));
 
         // Icon-only: the label Text widgets stay mounted for layout/semantics
         // but are fully faded out (opacity 0), so nothing visible renders.
