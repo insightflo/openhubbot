@@ -125,7 +125,7 @@ function hubBotSidebarSignature(hb) {
 function hubBotPlainObject(value) {
  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
-const HUBBOT_CONFIG_TOP_LEVEL_KEYS = Object.freeze(['subscription_clis', 'providers', 'active_auth_flow', 'subscriptions', 'cli_status', 'default_guidelines', 'default_system_prompt', 'decision_providers', 'decision_stats']);
+const HUBBOT_CONFIG_TOP_LEVEL_KEYS = Object.freeze(['subscription_clis', 'providers', 'active_auth_flow', 'subscriptions', 'cli_status', 'default_guidelines', 'default_system_prompt', 'decision_providers', 'decision_stats', 'reasoning_capabilities', 'reasoning_effort']);
 function hubBotConfigFromResponse(res) {
  if (!hubBotPlainObject(res)) return {};
  const config = hubBotPlainObject(res.config);
@@ -254,6 +254,9 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
  if (apiKey || ex.has_api_key === true) payload.auth_type = 'api_key';
  else if (text(ex.auth_type).trim()) payload.auth_type = text(ex.auth_type).trim();
  else payload.auth_type = 'none';
+ // Reasoning effort is normalized against the levels the hub reports for the
+ // provider + model being saved; an unsupported pick snaps to the safe 'auto'.
+ payload.reasoning_effort = hubBotNormalizeReasoningEffort(v.reasoningEffort, hubBotReasoningLevelsFor(ex, payload.provider, payload.model));
  return payload;
 }
 function hubBotProviderStatus(cfg, providerId) {
@@ -1068,6 +1071,7 @@ function syncHubBotDialog() {
  if ($('hubbotStallMinutes')) $('hubbotStallMinutes').value = String(hubBotClampStallMinutes(cfg.stall_threshold_minutes));
  if ($('hubbotSystemPromptExtra')) $('hubbotSystemPromptExtra').value = text(cfg.system_prompt_extra);
  if ($('hubbotUserTimezone')) $('hubbotUserTimezone').value = text(cfg.user_timezone);
+ syncHubBotReasoningGroup();
  const keyHint = $('hubbotApiKeyHint');
  if (keyHint) keyHint.textContent = hubBotMainKeyStatusText(cfg);
  const keyInput = $('hubbotApiKey');
@@ -1299,6 +1303,7 @@ function collectHubBotConfigFormValues() {
   stallThresholdMinutes: $('hubbotStallMinutes') ? $('hubbotStallMinutes').value : 15,
   systemPromptExtra: $('hubbotSystemPromptExtra') ? $('hubbotSystemPromptExtra').value : '',
   userTimezone: $('hubbotUserTimezone') ? $('hubbotUserTimezone').value : '',
+  reasoningEffort: hubBotReasoningEffort,
  };
 }
 async function saveHubBotConfig() {
@@ -1503,6 +1508,148 @@ function applyHubBotDecisionProviderDefaults() {
  if (hint) hint.textContent = hubBotDecisionKeyStatusText(hubBotConfigCache, needsKey);
  if (isHubBotLocalDecisionProvider(provider)) void loadHubBotDecisionLocalStatus(provider, false);
  syncHubBotDecisionModeUi();
+}
+// --- HubBot reasoning effort (provider + model aware) ---
+// The hub's authoritative `reasoning_capabilities` block (`levels`,
+// `supported`, `by_provider`) wins whenever present; the maps below are the
+// clean client-side fallback used only when an older hub omits the block.
+const HUBBOT_REASONING_KNOWN = Object.freeze(new Set(['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']));
+const HUBBOT_REASONING_DEFAULT_LEVELS = Object.freeze(['auto', 'off', 'low', 'medium', 'high']);
+const HUBBOT_REASONING_LABELS = Object.freeze({
+ auto: ['자동', 'Auto'],
+ off: ['끄기', 'Off'],
+ minimal: ['최소', 'Minimal'],
+ low: ['낮음', 'Low'],
+ medium: ['보통', 'Medium'],
+ high: ['높음', 'High'],
+ xhigh: ['최고', 'Highest'],
+ max: ['최대', 'Max'],
+});
+const HUBBOT_REASONING_FALLBACK_BY_MODEL = Object.freeze({
+ 'gpt-5': ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+ o1: ['auto', 'off', 'low', 'medium', 'high'],
+ o3: ['auto', 'off', 'low', 'medium', 'high'],
+ o4: ['auto', 'off', 'low', 'medium', 'high'],
+ 'glm-5': ['auto', 'off', 'low', 'medium', 'high'],
+ 'claude-opus-4': ['auto', 'off', 'low', 'high'],
+ 'claude-sonnet-4': ['auto', 'off', 'low', 'medium', 'high'],
+ 'gemini-3': ['auto', 'off', 'low', 'medium', 'high'],
+ 'gemini-2.5': ['auto', 'off', 'low', 'medium', 'high'],
+ 'deepseek-v4': ['auto', 'off', 'low', 'medium', 'high'],
+ 'jev-1.14': ['auto', 'off', 'low', 'medium', 'high'],
+});
+let hubBotReasoningEffort = 'auto';
+let hubBotReasoningRendered = '';
+let hubBotReasoningWired = false;
+function hubBotReasoningLabel(level) {
+ const labels = HUBBOT_REASONING_LABELS[text(level).trim().toLowerCase()];
+ return labels ? t(labels[0], labels[1]) : text(level).trim();
+}
+function hubBotNormalizeReasoningEffort(value, levels) {
+ const v = text(value).trim().toLowerCase();
+ const allowed = Array.isArray(levels) && levels.length ? levels : HUBBOT_REASONING_DEFAULT_LEVELS;
+ return allowed.indexOf(v) >= 0 ? v : 'auto';
+}
+// Resolves the supported reasoning levels for a provider + model from the
+// hub capabilities block, falling back to the client map. Returns levels in
+// canonical display order.
+function hubBotReasoningLevelsFor(cfg, provider, model) {
+ const src = hubBotPlainObject(cfg) || {};
+ const caps = hubBotPlainObject(src.reasoning_capabilities) || {};
+ const known = Array.isArray(caps.levels)
+  ? caps.levels.map(l => text(l).trim().toLowerCase()).filter(l => HUBBOT_REASONING_KNOWN.has(l))
+  : [];
+ const knownSet = known.length ? new Set(known) : HUBBOT_REASONING_KNOWN;
+ const usable = raw => {
+  const out = [];
+  for (const item of Array.isArray(raw) ? raw : []) {
+   const l = text(item).trim().toLowerCase();
+   if (knownSet.has(l) && out.indexOf(l) < 0) out.push(l);
+  }
+  return out;
+ };
+ const byProvider = hubBotPlainObject(caps.by_provider) || {};
+ const pid = text(provider).trim();
+ const entry = hubBotPlainObject(byProvider[pid]) || hubBotPlainObject(byProvider[pid.toLowerCase()]) || null;
+ const modelKey = text(model).trim();
+ let levels = [];
+ if (entry) {
+  const byModel = hubBotPlainObject(entry.by_model) || {};
+  const modelLevels = Array.isArray(byModel[modelKey]) ? byModel[modelKey] : (Array.isArray(byModel[modelKey.toLowerCase()]) ? byModel[modelKey.toLowerCase()] : null);
+  if (modelLevels) levels = usable(modelLevels);
+  if (!levels.length) levels = usable(Array.isArray(entry.supported) ? entry.supported : []);
+ }
+ if (!levels.length) levels = usable(Array.isArray(caps.supported) ? caps.supported : []);
+ if (!levels.length) {
+  const lower = modelKey.toLowerCase();
+  let prefix = '';
+  for (const p of Object.keys(HUBBOT_REASONING_FALLBACK_BY_MODEL)) {
+   if (lower.indexOf(p) === 0 && p.length > prefix.length) prefix = p;
+  }
+  levels = usable(prefix ? HUBBOT_REASONING_FALLBACK_BY_MODEL[prefix] : HUBBOT_REASONING_DEFAULT_LEVELS);
+ }
+ if (!levels.length) levels = usable(HUBBOT_REASONING_DEFAULT_LEVELS);
+ return levels;
+}
+function hubBotWireReasoningListeners() {
+ if (hubBotReasoningWired) return;
+ hubBotReasoningWired = true;
+ const providerSel = $('hubbotApiProvider');
+ if (providerSel) providerSel.addEventListener('change', () => renderHubBotReasoningGroup());
+ const modelInput = $('hubbotApiModel');
+ if (modelInput) modelInput.addEventListener('change', () => renderHubBotReasoningGroup());
+}
+// Rebuilds the segmented pills when the supported set changes; otherwise just
+// refreshes the pressed state, badge, and the 1-line unsupported note.
+function renderHubBotReasoningGroup() {
+ hubBotWireReasoningListeners();
+ const group = $('hubbotReasoningEffortGroup');
+ if (!group) return;
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const providerSel = $('hubbotApiProvider');
+ const modelInput = $('hubbotApiModel');
+ const provider = text(providerSel && providerSel.value).trim() || text(cfg.provider).trim();
+ const model = text(modelInput && modelInput.value).trim() || text(cfg.model).trim();
+ const levels = hubBotReasoningLevelsFor(cfg, provider, model);
+ const sig = levels.join(',');
+ if (sig !== hubBotReasoningRendered) {
+  hubBotReasoningRendered = sig;
+  group.replaceChildren();
+  for (const level of levels) {
+   const btn = document.createElement('button');
+   btn.type = 'button';
+   btn.dataset.effort = level;
+   btn.setAttribute('aria-pressed', level === hubBotReasoningEffort ? 'true' : 'false');
+   btn.textContent = hubBotReasoningLabel(level);
+   btn.addEventListener('click', () => {
+    hubBotReasoningEffort = level;
+    renderHubBotReasoningGroup();
+   });
+   group.append(btn);
+  }
+ } else {
+  for (const btn of group.querySelectorAll('button[data-effort]')) {
+   btn.setAttribute('aria-pressed', btn.dataset.effort === hubBotReasoningEffort ? 'true' : 'false');
+  }
+ }
+ const state = $('hubbotReasoningState');
+ if (state) state.textContent = hubBotReasoningLabel(hubBotReasoningEffort);
+ const note = $('hubbotReasoningNote');
+ if (note) {
+  const supported = levels.indexOf(hubBotReasoningEffort) >= 0;
+  note.hidden = supported;
+  if (!supported) {
+   note.textContent = t(
+    '이 모델은 "' + hubBotReasoningLabel(hubBotReasoningEffort) + '" 수준을 지원하지 않습니다. 저장하면 자동으로 조정됩니다.',
+    'This model does not support the "' + hubBotReasoningLabel(hubBotReasoningEffort) + '" level. Saving snaps it to Auto.'
+   );
+  }
+ }
+}
+function syncHubBotReasoningGroup() {
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ hubBotReasoningEffort = hubBotNormalizeReasoningEffort(text(cfg.reasoning_effort).trim(), null);
+ renderHubBotReasoningGroup();
 }
 function renderHubBotDecisionSection() {
  const section = $('hubbotDecisionSection');

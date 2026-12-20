@@ -2427,6 +2427,186 @@ class HubBotDefaultGuideline {
   }
 }
 
+/// Canonical reasoning-effort levels the hub can report, in display order.
+const kHubBotReasoningLevels = <String>[
+  'auto',
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+/// Conservative level set used when an older hub omits
+/// `reasoning_capabilities` and neither the provider- nor model-level
+/// fallback map matches.
+const kFallbackHubBotReasoningLevels = <String>[
+  'auto',
+  'off',
+  'low',
+  'medium',
+  'high',
+];
+
+/// Best-effort client refinement used only when an older hub omits
+/// `reasoning_capabilities`. Longest matching model-id prefix wins; anything
+/// unmapped keeps [kFallbackHubBotReasoningLevels]. The hub's authoritative
+/// `reasoning_capabilities` always replaces this map once advertised.
+const kFallbackHubBotReasoningByModelPrefix = <String, List<String>>{
+  'gpt-5': ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  'o1': ['auto', 'off', 'low', 'medium', 'high'],
+  'o3': ['auto', 'off', 'low', 'medium', 'high'],
+  'o4': ['auto', 'off', 'low', 'medium', 'high'],
+  'glm-5': ['auto', 'off', 'low', 'medium', 'high'],
+  'claude-opus-4': ['auto', 'off', 'low', 'high'],
+  'claude-sonnet-4': ['auto', 'off', 'low', 'medium', 'high'],
+  'gemini-3': ['auto', 'off', 'low', 'medium', 'high'],
+  'gemini-2.5': ['auto', 'off', 'low', 'medium', 'high'],
+  'deepseek-v4': ['auto', 'off', 'low', 'medium', 'high'],
+  'jev-1.14': ['auto', 'off', 'low', 'medium', 'high'],
+};
+
+/// Clamps [raw] to a known reasoning-effort level; `auto` is the safe
+/// fallback for anything unknown or empty.
+String normalizeHubBotReasoningEffort(String? raw) {
+  final value = raw?.trim().toLowerCase() ?? '';
+  return kHubBotReasoningLevels.contains(value) ? value : 'auto';
+}
+
+/// Per-provider slice of `GET /api/hubbot/config` `reasoning_capabilities`.
+///
+/// Shape (all optional, tolerated missing):
+/// `{"supported": [...], "by_model": {"<model-id>": [...]}}`
+class HubBotReasoningProviderCaps {
+  const HubBotReasoningProviderCaps({
+    this.supported = const <String>[],
+    this.byModel = const <String, List<String>>{},
+  });
+
+  final List<String> supported;
+  final Map<String, List<String>> byModel;
+
+  factory HubBotReasoningProviderCaps.fromJson(Map<String, dynamic> json) {
+    final byModel = <String, List<String>>{};
+    final rawByModel = json['by_model'];
+    if (rawByModel is Map) {
+      rawByModel.forEach((key, value) {
+        final levels = _reasoningLevelList(value);
+        if (levels.isNotEmpty && key is String && key.trim().isNotEmpty) {
+          byModel[key.trim()] = levels;
+        }
+      });
+    }
+    return HubBotReasoningProviderCaps(
+      supported: _reasoningLevelList(json['supported']),
+      byModel: Map.unmodifiable(byModel),
+    );
+  }
+}
+
+/// `reasoning_capabilities` block of `GET /api/hubbot/config`.
+///
+/// Shape (all optional, tolerated missing):
+/// `{"levels": [...], "supported": [...], "by_provider": {"<id>": {...}}}`.
+/// Older hubs omit the whole block; [isEmpty] is true then and clients fall
+/// back to [kFallbackHubBotReasoningLevels] plus
+/// [kFallbackHubBotReasoningByModelPrefix].
+class HubBotReasoningCapabilities {
+  const HubBotReasoningCapabilities({
+    this.levels = const <String>[],
+    this.supported = const <String>[],
+    this.byProvider = const <String, HubBotReasoningProviderCaps>{},
+  });
+
+  const HubBotReasoningCapabilities.empty() : this();
+
+  /// All levels the hub firmware knows about (display order source of truth).
+  final List<String> levels;
+
+  /// Hub-wide default supported set when a provider does not override it.
+  final List<String> supported;
+
+  final Map<String, HubBotReasoningProviderCaps> byProvider;
+
+  bool get isEmpty => levels.isEmpty && supported.isEmpty && byProvider.isEmpty;
+
+  factory HubBotReasoningCapabilities.fromJson(Map<String, dynamic> json) {
+    final byProvider = <String, HubBotReasoningProviderCaps>{};
+    final rawByProvider = json['by_provider'];
+    if (rawByProvider is Map) {
+      rawByProvider.forEach((key, value) {
+        if (key is String && key.trim().isNotEmpty && value is Map) {
+          byProvider[key.trim()] = HubBotReasoningProviderCaps.fromJson(
+            Map<String, dynamic>.from(value),
+          );
+        }
+      });
+    }
+    return HubBotReasoningCapabilities(
+      levels: _reasoningLevelList(json['levels']),
+      supported: _reasoningLevelList(json['supported']),
+      byProvider: Map.unmodifiable(byProvider),
+    );
+  }
+
+  /// Levels the given provider (+ optional model) supports.
+  ///
+  /// Resolution order: provider's `by_model[model]` exact match, then the
+  /// provider's `supported`, then the hub-wide `supported`, then the client
+  /// fallback map ([kFallbackHubBotReasoningByModelPrefix] longest-prefix
+  /// match, then [kFallbackHubBotReasoningLevels]). Only levels the hub
+  /// declares in `levels` (when present) survive, keeping unknown/garbage
+  /// values out of the UI.
+  List<String> levelsFor(String providerId, {String model = ''}) {
+    final known = levels.isEmpty ? kHubBotReasoningLevels : levels;
+    bool usable(String level) => known.contains(level);
+    List<String>? pick(Iterable<String>? raw) {
+      final list = raw?.where(usable).toList() ?? const <String>[];
+      return list.isEmpty ? null : list;
+    }
+
+    final entry = byProvider[providerId.trim()];
+    final modelKey = model.trim();
+    if (entry != null) {
+      final byModel = modelKey.isEmpty ? null : entry.byModel[modelKey];
+      final resolved =
+          pick(byModel) ?? pick(entry.supported) ?? pick(supported);
+      if (resolved != null) return List.unmodifiable(resolved);
+    }
+    final hubWide = pick(supported);
+    if (hubWide != null) return List.unmodifiable(hubWide);
+    // Client fallback: longest matching model-id prefix wins.
+    final lowerModel = modelKey.toLowerCase();
+    String? bestPrefix;
+    for (final prefix in kFallbackHubBotReasoningByModelPrefix.keys) {
+      if (lowerModel.startsWith(prefix) &&
+          (bestPrefix == null || prefix.length > bestPrefix.length)) {
+        bestPrefix = prefix;
+      }
+    }
+    final fallback = bestPrefix == null
+        ? kFallbackHubBotReasoningLevels
+        : kFallbackHubBotReasoningByModelPrefix[bestPrefix]!;
+    return List.unmodifiable(fallback.where(usable).toList());
+  }
+}
+
+List<String> _reasoningLevelList(dynamic raw) {
+  if (raw is! List) return const <String>[];
+  final out = <String>[];
+  for (final item in raw) {
+    if (item is String) {
+      final value = item.trim().toLowerCase();
+      if (kHubBotReasoningLevels.contains(value) && !out.contains(value)) {
+        out.add(value);
+      }
+    }
+  }
+  return out;
+}
+
 /// Result of `POST /hubbot/memories/seed-defaults`.
 class HubBotSeedGuidelinesResult {
   const HubBotSeedGuidelinesResult({
@@ -2494,6 +2674,8 @@ class HubBotConfig {
     this.decisionStats = const HubBotDecisionStats.empty(),
     this.userTimezone = '',
     this.resolvedTimezone = '',
+    this.reasoningEffort = 'auto',
+    this.reasoningCapabilities = const HubBotReasoningCapabilities(),
   });
 
   const HubBotConfig.empty() : this();
@@ -2579,9 +2761,37 @@ class HubBotConfig {
   /// older hubs do not report one.
   final String resolvedTimezone;
 
+  /// Raw reasoning effort for the main model (`reasoning_effort`), preserved
+  /// verbatim from the hub response for diagnostics. Normalize with
+  /// [normalizedReasoningEffort] before UI or wire use; older hubs omit it and
+  /// this then stays `auto`.
+  final String reasoningEffort;
+
+  /// Per-provider supported reasoning levels (`reasoning_capabilities`).
+  /// Empty when an older hub omits it; UI then falls back to
+  /// [kFallbackHubBotReasoningLevels] /
+  /// [kFallbackHubBotReasoningByModelPrefix].
+  final HubBotReasoningCapabilities reasoningCapabilities;
+
+  /// Normalized reasoning level, safe against hub garbage (`auto` fallback).
+  String get normalizedReasoningEffort =>
+      normalizeHubBotReasoningEffort(reasoningEffort);
+
+  /// Additive update fragment for `PUT /api/hubbot/config`: carries the
+  /// reasoning-effort fields so both the sheet and tests serialize the exact
+  /// wire shape from one place.
+  Map<String, dynamic> toUpdateJson() => <String, dynamic>{
+    'reasoning_effort': normalizedReasoningEffort,
+  };
+
   /// Additive copy helper: preserves every field and only swaps the two
   /// timezone strings when explicitly provided (`''` resets to auto).
-  HubBotConfig copyWith({String? userTimezone, String? resolvedTimezone}) {
+  HubBotConfig copyWith({
+    String? userTimezone,
+    String? resolvedTimezone,
+    String? reasoningEffort,
+    HubBotReasoningCapabilities? reasoningCapabilities,
+  }) {
     return HubBotConfig(
       configured: configured,
       mode: mode,
@@ -2618,6 +2828,9 @@ class HubBotConfig {
       decisionStats: decisionStats,
       userTimezone: userTimezone ?? this.userTimezone,
       resolvedTimezone: resolvedTimezone ?? this.resolvedTimezone,
+      reasoningEffort: reasoningEffort ?? this.reasoningEffort,
+      reasoningCapabilities:
+          reasoningCapabilities ?? this.reasoningCapabilities,
     );
   }
 
@@ -2812,8 +3025,26 @@ class HubBotConfig {
           _stringOrNull(raw['resolved_timezone']) ??
           _stringOrNull(json['resolved_timezone']) ??
           '',
+      // Raw value preserved verbatim (hub garbage stays visible); the
+      // `normalizedReasoningEffort` getter applies the safe `auto` fallback.
+      reasoningEffort:
+          _stringOrNull(raw['reasoning_effort'] ?? json['reasoning_effort']) ??
+          'auto',
+      reasoningCapabilities: _parseReasoningCapabilities(
+        raw['reasoning_capabilities'] ?? json['reasoning_capabilities'],
+      ),
     );
   }
+}
+
+/// Parses the optional `reasoning_capabilities` block defensively; `null`,
+/// non-map or empty payloads yield the shared empty instance.
+HubBotReasoningCapabilities _parseReasoningCapabilities(dynamic raw) {
+  if (raw is! Map) return const HubBotReasoningCapabilities.empty();
+  final parsed = HubBotReasoningCapabilities.fromJson(
+    Map<String, dynamic>.from(raw),
+  );
+  return parsed.isEmpty ? const HubBotReasoningCapabilities.empty() : parsed;
 }
 
 /// Resolves the 3-stage decision mode defensively.

@@ -249,6 +249,11 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   /// 3-stage decision model mode: `off` | `shadow` | `on`.
   String _decisionMode = 'off';
+
+  /// Reasoning effort for the main model (`reasoning_effort`): one of
+  /// [kHubBotReasoningLevels]. Chips render only the levels the current
+  /// provider + model supports; unsupported picks snap to `auto` on save.
+  String _reasoningEffort = 'auto';
   String _decisionProvider = 'none';
   double _decisionConfidenceThreshold = 0.70;
   List<HubBotDecisionProviderInfo> _decisionProviders =
@@ -761,6 +766,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     // Decision-model fields are always mirrored so telemetry and the mode
     // selector stay live even while the user is typing elsewhere.
     _decisionMode = cfg.decisionMode.trim().isEmpty ? 'off' : cfg.decisionMode;
+    _reasoningEffort = cfg.normalizedReasoningEffort;
     _decisionProvider = cfg.decisionProvider.trim().isEmpty
         ? 'none'
         : cfg.decisionProvider.trim();
@@ -1205,6 +1211,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         'stall_threshold_minutes': _stallThresholdMinutes(),
         'user_timezone': _userTimezoneCtrl.text.trim(),
         'system_prompt_extra': _systemPromptCtrl.text.trim(),
+        // Reasoning effort for the main model. Older hubs ignore the additive
+        // field; an unsupported pick snaps back to the safe `auto` fallback.
+        'reasoning_effort': _reasoningEffortForSave,
         // Optional 2-tier decision model (`off` | `shadow` | `on`). Older hubs
         // ignore the additive fields and simply keep decision_mode `off`.
         'decision_mode': _decisionMode,
@@ -2389,6 +2398,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             ),
           const Divider(height: 18),
         ],
+        _buildReasoningCard(s, cs, context),
+        const SizedBox(height: 12),
         _buildDecisionCard(s, cs, context),
         if (_telegramSupported) ...[
           const SizedBox(height: 12),
@@ -2770,6 +2781,154 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                     : (isDark
                           ? AppColors.primaryText
                           : AppColors.emeraldLightText),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Reasoning levels the currently selected main LLM provider + model
+  /// support, resolved from the hub's `reasoning_capabilities`. Older hubs
+  /// omit the block; the model layer then falls back to the clean client map
+  /// ([kFallbackHubBotReasoningLevels] + model-prefix refinements).
+  List<String> get _supportedReasoningLevels =>
+      _controller.hubBotConfig.reasoningCapabilities.levelsFor(
+        _apiProvider,
+        model: _modelCtrl.text.trim(),
+      );
+
+  /// Selected level as it is safe to persist: an unsupported pick snaps to
+  /// the `auto` fallback instead of shipping a value the model rejects.
+  String get _reasoningEffortForSave {
+    final levels = _supportedReasoningLevels;
+    return levels.contains(_reasoningEffort) ? _reasoningEffort : 'auto';
+  }
+
+  String _reasoningLevelLabel(String level, AppStrings s) => switch (level) {
+    'auto' => s.t('자동', 'Auto'),
+    'off' => s.t('끄기', 'Off'),
+    'minimal' => s.t('최소', 'Minimal'),
+    'low' => s.t('낮음', 'Low'),
+    'medium' => s.t('보통', 'Medium'),
+    'high' => s.t('높음', 'High'),
+    'xhigh' => s.t('최고', 'Highest'),
+    'max' => s.t('최대', 'Max'),
+    _ => level,
+  };
+
+  /// Compact "추론 수준 (Reasoning Effort)" card inside the 운영 옵션 pane.
+  ///
+  /// Renders a [Wrap] of [ChoiceChip]s for ONLY the levels the current
+  /// provider + model supports, teal selected styling, 48dp tap targets, and
+  /// a crisp one-line note when the stored level is unsupported. Everything
+  /// wraps so the card never overflows at `360x640` with `1.3x` text scale.
+  Widget _buildReasoningCard(
+    AppStrings s,
+    ColorScheme cs,
+    BuildContext context,
+  ) {
+    final levels = _supportedReasoningLevels;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    // Brand accent for the chip border/fill; the selected LABEL uses a
+    // tone that meets WCAG AA >= 4.5:1 on the teal-tinted chip background
+    // in both themes (bright mint ink on dark, deep teal on light).
+    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
+    final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
+    final selectedSupported = levels.contains(_reasoningEffort);
+    return Container(
+      key: const ValueKey('hubbot-reasoning-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        // Concentric: wraps AppRadius.md chips at a 12dp inset.
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.md, padding: 12),
+        ),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.10),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            s.t('추론 수준 (Reasoning Effort)', 'Reasoning effort'),
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              height: 1.25,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '모델이 답을 생각하는 깊이를 조절합니다. 현재 모델이 지원하는 수준만 표시됩니다.',
+              'Controls how deeply the model thinks. Only levels the current model supports are shown.',
+            ),
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.35,
+              color: cs.onSurface.withValues(alpha: 0.68),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            key: const ValueKey('hubbot-reasoning-level-selector'),
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              for (final level in levels)
+                ChoiceChip(
+                  key: ValueKey('hubbot-reasoning-chip-$level'),
+                  label: Text(
+                    _reasoningLevelLabel(level, s),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: _reasoningEffort == level
+                          ? FontWeight.w700
+                          : FontWeight.w600,
+                      color: _reasoningEffort == level ? labelAccent : null,
+                    ),
+                  ),
+                  selected: _reasoningEffort == level,
+                  selectedColor: isDark
+                      ? AppColors.teal.withValues(alpha: 0.18)
+                      : AppColors.teal.withValues(alpha: 0.12),
+                  side: BorderSide(
+                    color: _reasoningEffort == level
+                        ? accent
+                        : cs.onSurface.withValues(alpha: 0.14),
+                    width: _reasoningEffort == level ? 1.2 : 0.8,
+                  ),
+                  showCheckmark: false,
+                  // 48dp accessible tap target, matching the sibling chip
+                  // rows (standard density keeps the full 48dp height).
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: _busy
+                      ? null
+                      : (_) => setState(() => _reasoningEffort = level),
+                ),
+            ],
+          ),
+          if (!selectedSupported) ...[
+            const SizedBox(height: 6),
+            Text(
+              key: const ValueKey('hubbot-reasoning-note'),
+              s.t(
+                '이 모델은 선택한 수준을 지원하지 않습니다. 저장 시 자동으로 조정됩니다.',
+                'This model does not support the selected level. It snaps to Auto on save.',
+              ),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                height: 1.35,
+                color: cs.onSurface.withValues(alpha: 0.68),
               ),
             ),
           ],
