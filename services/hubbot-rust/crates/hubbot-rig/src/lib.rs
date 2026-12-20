@@ -17,6 +17,7 @@ pub mod llm;
 pub mod mention_boundary;
 pub mod redact;
 pub mod skills;
+pub mod task_watch;
 pub mod tools;
 
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};

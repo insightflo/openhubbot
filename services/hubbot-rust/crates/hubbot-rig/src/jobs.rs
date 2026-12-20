@@ -10,6 +10,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -17,6 +18,27 @@ use tokio_util::sync::CancellationToken;
 
 const STEERING_CHANNEL_CAPACITY: usize = 64;
 const INTERRUPTED_ERROR: &str = "interrupted by process restart before the job could resume";
+
+/// Default recovery attempt budget for expired-lease running jobs. A job is
+/// re-queued at most this many times before it is marked failed for good.
+pub const DEFAULT_MAX_RECOVERY_ATTEMPTS: i64 = 1;
+
+/// Structured failure reason for expired leases on job kinds that must never
+/// be re-queued automatically (detached turns already delivered effects).
+pub const LEASE_EXPIRED_NON_REQUEUEABLE_ERROR: &str =
+    "interrupted: job lease expired but detached turns cannot be re-queued automatically";
+
+/// Structured failure reason for expired leases whose recovery attempt
+/// budget is exhausted.
+pub const LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR: &str =
+    "interrupted: job lease expired and its recovery attempt budget was exhausted";
+
+/// TTL applied to leases the pool itself grants while a job runs.
+const JOB_LEASE_TTL_MS: i64 = 60_000;
+
+/// Period between lease heartbeat refreshes for running jobs; kept well
+/// under the lease TTL so a healthy executor never lets its lease lapse.
+const JOB_LEASE_HEARTBEAT_INTERVAL_MS: u64 = 20_000;
 
 /// Work-session kind persisted in `hubbot_jobs.kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,6 +876,9 @@ struct PoolInner {
     deferred_reports: Mutex<Vec<HubBotJobReport>>,
     emitted_batches: Mutex<HashSet<String>>,
     on_report: ReportCallback,
+    /// Lease identity granted to every job this pool runs. Recovery sweeps
+    /// use it to tell a live executor's lease from a dead process's lease.
+    lease_owner: String,
 }
 
 impl PoolInner {
@@ -889,10 +914,26 @@ impl PoolInner {
             let now = Utc::now();
             let updated = {
                 let conn = self.lock_db();
-                conn.execute(
+                let marked = conn.execute(
                     "UPDATE hubbot_jobs SET status = ?, started_at = ? WHERE id = ? AND status = 'queued'",
                     params![HubBotJobStatus::Running.as_str(), format_time(now), id],
-                )
+                )?;
+                if marked > 0
+                    && let Err(error) = acquire_job_lease(
+                        &conn,
+                        id,
+                        &self.lease_owner,
+                        JOB_LEASE_TTL_MS,
+                        now.timestamp_millis(),
+                    )
+                {
+                    tracing::warn!(
+                        job_id = id,
+                        error = %error,
+                        "failed to acquire job lease; continuing without one"
+                    );
+                }
+                Ok::<usize, rusqlite::Error>(marked)
             };
             match updated {
                 Ok(0) => continue,
@@ -924,6 +965,7 @@ impl PoolInner {
                 .executor
                 .execute(record, queued.cancellation.clone(), steering_rx);
             let inner = Arc::clone(self);
+            inner.spawn_lease_heartbeat(id);
             tokio::spawn(async move {
                 let outcome = future.await;
                 inner.finish_from_executor(id, outcome);
@@ -949,6 +991,43 @@ impl PoolInner {
         if let Err(error) = self.settle_job(id, terminal, outcome.receipt, outcome.trace) {
             tracing::error!(job_id = id, error = %error, "failed to settle HubBot job");
         }
+    }
+
+    /// Keep one running job's lease alive until its executor settles. The
+    /// loop refreshes the heartbeat periodically and exits once the row is
+    /// terminal; lease clearing itself happens in `settle_job`.
+    fn spawn_lease_heartbeat(self: &Arc<Self>, job_id: i64) {
+        let inner = Arc::clone(self);
+        let owner = self.lease_owner.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_millis(JOB_LEASE_HEARTBEAT_INTERVAL_MS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let terminal = {
+                    let conn = inner.lock_db();
+                    if let Err(error) = touch_job_heartbeat(
+                        &conn,
+                        job_id,
+                        &owner,
+                        JOB_LEASE_TTL_MS,
+                        Utc::now().timestamp_millis(),
+                    ) {
+                        tracing::warn!(
+                            job_id,
+                            error = %error,
+                            "job lease heartbeat refresh failed"
+                        );
+                    }
+                    job_status_is_terminal(&conn, job_id)
+                };
+                if terminal {
+                    break;
+                }
+            }
+        });
     }
 
     fn settle_job(
@@ -979,7 +1058,9 @@ impl PoolInner {
                  SET status = ?, result_summary = ?, error = ?, finished_at = ?,
                      input_tokens = ?, output_tokens = ?, total_tokens = ?,
                      tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
-                     cost_usd = ?, cost_status = ?, trace_json = ?
+                     cost_usd = ?, cost_status = ?, trace_json = ?,
+                     lease_owner = NULL, lease_expires_at_ms = NULL,
+                     heartbeat_at_ms = NULL
                  WHERE id = ? AND status IN ('queued','running')",
                 params![
                     status.as_str(),
@@ -1188,6 +1269,7 @@ impl WorkSessionPool {
                 deferred_reports: Mutex::new(Vec::new()),
                 emitted_batches: Mutex::new(HashSet::new()),
                 on_report: Arc::new(on_report),
+                lease_owner: format!("hubbot-rig-pool-{}", std::process::id()),
             }),
         };
         pool.recover_interrupted_jobs()?;
@@ -1200,7 +1282,8 @@ impl WorkSessionPool {
         let conn = self.inner.lock_db();
         let count = conn.execute(
             "UPDATE hubbot_jobs
-             SET status = 'failed', error = ?, finished_at = ?
+             SET status = 'failed', error = ?, finished_at = ?,
+                 lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
              WHERE status IN ('queued', 'running')",
             params![INTERRUPTED_ERROR, format_time(Utc::now())],
         )?;
@@ -2686,6 +2769,178 @@ fn ensure_compaction_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_jobs)")?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    const COLUMNS: [(&str, &str); 4] = [
+        ("lease_owner", "lease_owner TEXT"),
+        ("lease_expires_at_ms", "lease_expires_at_ms INTEGER"),
+        ("heartbeat_at_ms", "heartbeat_at_ms INTEGER"),
+        (
+            "recovery_attempts",
+            "recovery_attempts INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+    for (name, definition) in COLUMNS {
+        if !existing.contains(name) {
+            conn.execute_batch(&format!("ALTER TABLE hubbot_jobs ADD COLUMN {definition}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of one expired-lease recovery sweep over running jobs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaseRecoveryOutcome {
+    /// Jobs safely re-queued for another execution attempt.
+    pub requeued_job_ids: Vec<i64>,
+    /// Jobs marked failed because they exceeded the recovery budget or
+    /// their kind must never be re-queued.
+    pub failed_job_ids: Vec<i64>,
+}
+
+/// Acquire a running-job lease for `owner` until `now_ms + ttl_ms`.
+///
+/// Succeeds only while the row is `running` and its lease is free, already
+/// owned by `owner`, or expired; a live lease held by another owner is
+/// never stolen. Returns whether the lease is now held by `owner`.
+pub fn acquire_job_lease(
+    conn: &Connection,
+    job_id: i64,
+    owner: &str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> Result<bool, JobsError> {
+    let updated = conn.execute(
+        "UPDATE hubbot_jobs
+         SET lease_owner = ?2, lease_expires_at_ms = ?3 + ?4
+         WHERE id = ?1 AND status = 'running'
+           AND (lease_owner IS NULL
+                OR lease_owner = ?2
+                OR lease_expires_at_ms IS NULL
+                OR lease_expires_at_ms <= ?3)",
+        params![job_id, owner, now_ms, ttl_ms],
+    )?;
+    Ok(updated > 0)
+}
+
+/// Refresh the heartbeat and lease expiry of one running job for `owner`.
+///
+/// Succeeds only while the row is still `running` and still leased to
+/// `owner`; terminal rows and foreign leases are left untouched. Returns
+/// whether the refresh applied.
+pub fn touch_job_heartbeat(
+    conn: &Connection,
+    job_id: i64,
+    owner: &str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> Result<bool, JobsError> {
+    let updated = conn.execute(
+        "UPDATE hubbot_jobs
+         SET lease_expires_at_ms = ?3 + ?4, heartbeat_at_ms = ?3
+         WHERE id = ?1 AND status = 'running' AND lease_owner = ?2",
+        params![job_id, owner, now_ms, ttl_ms],
+    )?;
+    Ok(updated > 0)
+}
+
+/// Recover running jobs whose lease already expired at `now_ms`.
+///
+/// Re-queue-eligible kinds (`background`, `routine`) under the recovery
+/// attempt budget go back to `queued` with their lease cleared and one
+/// attempt consumed. Everything else still running on an expired lease
+/// (detached turns, budget-exhausted jobs) is marked `failed` with a
+/// structured interrupted error. Rows without any lease (legacy rows
+/// written before leasing existed) are left untouched here; startup
+/// recovery keeps its existing contract of failing those at pool open.
+pub fn recover_expired_running_jobs(
+    conn: &Connection,
+    now_ms: i64,
+    max_recovery_attempts: i64,
+) -> Result<LeaseRecoveryOutcome, JobsError> {
+    let mut outcome = LeaseRecoveryOutcome::default();
+
+    let requeue_ids: Vec<i64> = {
+        let mut statement = conn.prepare(
+            "SELECT id FROM hubbot_jobs
+             WHERE status = 'running'
+               AND kind IN ('background', 'routine')
+               AND recovery_attempts < ?1
+               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map(params![max_recovery_attempts, now_ms], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for id in &requeue_ids {
+        conn.execute(
+            "UPDATE hubbot_jobs
+             SET status = 'queued', recovery_attempts = recovery_attempts + 1,
+                 lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL,
+                 error = NULL
+             WHERE id = ?1 AND status = 'running'
+               AND kind IN ('background', 'routine')
+               AND recovery_attempts < ?2
+               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?3",
+            params![id, max_recovery_attempts, now_ms],
+        )?;
+    }
+    outcome.requeued_job_ids = requeue_ids;
+
+    let failed_ids: Vec<i64> = {
+        let mut statement = conn.prepare(
+            "SELECT id FROM hubbot_jobs
+             WHERE status = 'running'
+               AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map(params![now_ms], |row| row.get::<_, i64>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !failed_ids.is_empty() {
+        let finished_at = format_time(parse_time_millis(now_ms));
+        for id in &failed_ids {
+            conn.execute(
+                "UPDATE hubbot_jobs
+                 SET status = 'failed',
+                     error = CASE WHEN kind IN ('background', 'routine')
+                                 THEN ?2 ELSE ?3 END,
+                     finished_at = ?4,
+                     lease_owner = NULL, lease_expires_at_ms = NULL,
+                     heartbeat_at_ms = NULL
+                 WHERE id = ?1 AND status = 'running'
+                   AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?5",
+                params![
+                    id,
+                    LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR,
+                    LEASE_EXPIRED_NON_REQUEUEABLE_ERROR,
+                    finished_at,
+                    now_ms,
+                ],
+            )?;
+        }
+    }
+    outcome.failed_job_ids = failed_ids;
+    Ok(outcome)
+}
+
+/// Whether the row is already settled in a terminal status. A missing row
+/// counts as terminal so heartbeat loops never spin on deleted jobs.
+fn job_status_is_terminal(conn: &Connection, job_id: i64) -> bool {
+    conn.query_row(
+        "SELECT status FROM hubbot_jobs WHERE id = ?",
+        params![job_id],
+        |row| row.get::<_, String>(0),
+    )
+    .map(|status| matches!(status.as_str(), "completed" | "failed" | "cancelled"))
+    .unwrap_or(true)
+}
+
 fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS hubbot_jobs (
@@ -2805,6 +3060,7 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             ON hubbot_handoffs(scope_key, id DESC);",
     )?;
     ensure_usage_receipt_columns(conn)?;
+    ensure_lease_columns(conn)?;
     ensure_compaction_columns(conn)
 }
 
@@ -3198,6 +3454,7 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::sync::Notify;
 
     static NEXT_TEST_DB: AtomicUsize = AtomicUsize::new(0);
 
@@ -3544,6 +3801,505 @@ mod tests {
         assert_eq!(job.status, HubBotJobStatus::Failed);
         assert_eq!(job.error.as_deref(), Some(INTERRUPTED_ERROR));
         assert!(reports.lock().expect("reports").is_empty());
+    }
+
+    /// Insert one raw job row with full lease control for recovery tests.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_raw_job(
+        conn: &Connection,
+        title: &str,
+        kind: &str,
+        status: &str,
+        error: Option<&str>,
+        lease_owner: Option<&str>,
+        lease_expires_at_ms: Option<i64>,
+        heartbeat_at_ms: Option<i64>,
+        recovery_attempts: i64,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO hubbot_jobs (
+                batch_id, title, prompt, kind, source_room_id, requested_by,
+                allow_safe_outreach, status, progress_detail, steering_notes_json,
+                result_summary, error, reply_message_id, created_at, started_at, finished_at,
+                lease_owner, lease_expires_at_ms, heartbeat_at_ms, recovery_attempts
+            ) VALUES (
+                NULL, ?, 'prompt', ?, NULL, NULL, 0, ?, NULL, '[]', NULL, ?,
+                NULL, ?, ?, NULL, ?, ?, ?, ?
+            )",
+            params![
+                title,
+                kind,
+                status,
+                error,
+                format_time(Utc::now()),
+                status
+                    .eq_ignore_ascii_case("running")
+                    .then(|| format_time(Utc::now())),
+                lease_owner,
+                lease_expires_at_ms,
+                heartbeat_at_ms,
+                recovery_attempts,
+            ],
+        )
+        .expect("insert raw job");
+        conn.last_insert_rowid()
+    }
+
+    fn lease_columns(conn: &Connection, id: i64) -> LeaseRow {
+        conn.query_row(
+            "SELECT lease_owner, lease_expires_at_ms, heartbeat_at_ms, recovery_attempts,
+                    status, error FROM hubbot_jobs WHERE id = ?",
+            params![id],
+            |row| {
+                Ok(LeaseRow {
+                    lease_owner: row.get(0)?,
+                    lease_expires_at_ms: row.get(1)?,
+                    heartbeat_at_ms: row.get(2)?,
+                    recovery_attempts: row.get(3)?,
+                    status: row.get(4)?,
+                    error: row.get(5)?,
+                })
+            },
+        )
+        .expect("lease row")
+    }
+
+    #[derive(Debug)]
+    struct LeaseRow {
+        lease_owner: Option<String>,
+        lease_expires_at_ms: Option<i64>,
+        heartbeat_at_ms: Option<i64>,
+        recovery_attempts: i64,
+        status: String,
+        error: Option<String>,
+    }
+
+    #[tokio::test]
+    async fn lease_columns_are_added_idempotently_with_defaults() {
+        let db = TestDb::new();
+        {
+            let conn = Connection::open(&db.path).expect("open");
+            initialize_schema(&conn).expect("first pass");
+            initialize_schema(&conn).expect("second pass must not fail");
+            let mut statement = conn
+                .prepare("PRAGMA table_info(hubbot_jobs)")
+                .expect("pragma");
+            let names = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("map")
+                .collect::<Result<Vec<String>, _>>()
+                .expect("columns");
+            for expected in [
+                "lease_owner",
+                "lease_expires_at_ms",
+                "heartbeat_at_ms",
+                "recovery_attempts",
+            ] {
+                assert!(
+                    names.iter().any(|name| name == expected),
+                    "missing lease column {expected}"
+                );
+            }
+        }
+        let (_reports, callback) = report_capture();
+        let pool = WorkSessionPool::new(&db.path, 1, callback).expect("pool");
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("leased", "prompt"),
+                |_job, _token, _rx| async { Ok("done".to_owned()) },
+            )
+            .expect("enqueue");
+        wait_until(|| {
+            pool.get_job(job.id)
+                .expect("get")
+                .is_some_and(|record| record.is_terminal())
+        })
+        .await;
+        let conn = Connection::open(&db.path).expect("reopen");
+        let row = lease_columns(&conn, job.id);
+        assert_eq!(
+            row.recovery_attempts, 0,
+            "fresh rows start with zero attempts"
+        );
+    }
+
+    #[test]
+    fn acquire_job_lease_sets_owner_and_expiry_on_running_row() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let id = insert_raw_job(
+            &conn,
+            "leased",
+            "background",
+            "running",
+            None,
+            None,
+            None,
+            None,
+            0,
+        );
+        let now = 1_000_000;
+        assert!(acquire_job_lease(&conn, id, "worker-a", 5_000, now).expect("acquire"));
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.lease_owner.as_deref(), Some("worker-a"));
+        assert_eq!(row.lease_expires_at_ms, Some(now + 5_000));
+        assert!(
+            row.heartbeat_at_ms.is_none(),
+            "acquire must not fake a heartbeat"
+        );
+
+        // A live foreign lease is never stolen.
+        assert!(!acquire_job_lease(&conn, id, "worker-b", 5_000, now + 1).expect("steal"));
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.lease_owner.as_deref(), Some("worker-a"));
+
+        // The current owner may refresh its own lease.
+        assert!(acquire_job_lease(&conn, id, "worker-a", 9_000, now + 2).expect("refresh"));
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.lease_expires_at_ms, Some(now + 2 + 9_000));
+
+        // An expired foreign lease may be taken over.
+        assert!(
+            acquire_job_lease(&conn, id, "worker-b", 4_000, now + 2 + 9_000).expect("takeover")
+        );
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.lease_owner.as_deref(), Some("worker-b"));
+        assert_eq!(row.lease_expires_at_ms, Some(now + 2 + 9_000 + 4_000));
+    }
+
+    #[test]
+    fn acquire_job_lease_rejects_non_running_rows() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let queued = insert_raw_job(
+            &conn,
+            "queued",
+            "background",
+            "queued",
+            None,
+            None,
+            None,
+            None,
+            0,
+        );
+        let completed = insert_raw_job(
+            &conn,
+            "completed",
+            "background",
+            "completed",
+            None,
+            None,
+            None,
+            None,
+            0,
+        );
+        assert!(!acquire_job_lease(&conn, queued, "worker-a", 5_000, 1_000).expect("acquire"));
+        assert!(!acquire_job_lease(&conn, completed, "worker-a", 5_000, 1_000).expect("acquire"));
+        let row = lease_columns(&conn, queued);
+        assert!(row.lease_owner.is_none());
+    }
+
+    #[test]
+    fn touch_job_heartbeat_refreshes_only_the_lease_owner() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let id = insert_raw_job(
+            &conn,
+            "heartbeat",
+            "background",
+            "running",
+            None,
+            Some("worker-a"),
+            Some(10_000),
+            Some(9_000),
+            0,
+        );
+        assert!(
+            !touch_job_heartbeat(&conn, id, "worker-b", 5_000, 11_000).expect("touch"),
+            "a foreign touch must report that nothing was refreshed"
+        );
+        let row = lease_columns(&conn, id);
+        assert_eq!(
+            row.lease_expires_at_ms,
+            Some(10_000),
+            "foreign touch is a no-op"
+        );
+        assert_eq!(row.heartbeat_at_ms, Some(9_000));
+
+        assert!(touch_job_heartbeat(&conn, id, "worker-a", 5_000, 11_000).expect("touch"));
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.lease_expires_at_ms, Some(16_000));
+        assert_eq!(row.heartbeat_at_ms, Some(11_000));
+
+        conn.execute(
+            "UPDATE hubbot_jobs SET status = 'failed' WHERE id = ?",
+            params![id],
+        )
+        .expect("fail row");
+        assert!(!touch_job_heartbeat(&conn, id, "worker-a", 5_000, 12_000).expect("touch"));
+        let row = lease_columns(&conn, id);
+        assert_eq!(
+            row.heartbeat_at_ms,
+            Some(11_000),
+            "terminal rows are never refreshed"
+        );
+    }
+
+    #[test]
+    fn recover_requeues_expired_background_job_once_then_fails_on_budget() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let id = insert_raw_job(
+            &conn,
+            "stalled",
+            "background",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+
+        let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+            .expect("recover");
+        assert_eq!(outcome.requeued_job_ids, vec![id]);
+        assert!(outcome.failed_job_ids.is_empty());
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.status, "queued");
+        assert_eq!(row.recovery_attempts, 1);
+        assert_eq!(row.lease_owner, None);
+        assert_eq!(row.lease_expires_at_ms, None);
+        assert_eq!(row.heartbeat_at_ms, None);
+        assert_eq!(row.error, None, "requeue must clear stale errors");
+
+        // The same job running again on a fresh lease that expires a second
+        // time has exhausted its budget and must fail with a structured error.
+        conn.execute(
+            "UPDATE hubbot_jobs SET status = 'running' WHERE id = ?",
+            params![id],
+        )
+        .expect("re-run as running");
+        assert!(
+            acquire_job_lease(&conn, id, "worker-b", 5_000, 3_000).expect("re-lease"),
+            "the re-run worker must hold the fresh lease"
+        );
+        let outcome = recover_expired_running_jobs(&conn, 9_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+            .expect("recover again");
+        assert_eq!(outcome.failed_job_ids, vec![id]);
+        assert!(outcome.requeued_job_ids.is_empty());
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.status, "failed");
+        assert_eq!(
+            row.recovery_attempts, 1,
+            "failures never consume more budget"
+        );
+        assert_eq!(row.lease_owner, None);
+        assert_eq!(row.lease_expires_at_ms, None);
+        assert_eq!(
+            row.error.as_deref(),
+            Some(LEASE_EXPIRED_BUDGET_EXHAUSTED_ERROR)
+        );
+    }
+
+    #[test]
+    fn recover_fails_detached_turns_immediately_without_requeue() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let id = insert_raw_job(
+            &conn,
+            "detached",
+            "detached_turn",
+            "running",
+            None,
+            Some("dead-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+        let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+            .expect("recover");
+        assert_eq!(outcome.failed_job_ids, vec![id]);
+        assert!(outcome.requeued_job_ids.is_empty());
+        let row = lease_columns(&conn, id);
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.recovery_attempts, 0);
+        assert_eq!(
+            row.error.as_deref(),
+            Some(LEASE_EXPIRED_NON_REQUEUEABLE_ERROR)
+        );
+    }
+
+    #[test]
+    fn recover_leaves_legacy_unleased_rows_and_fresh_leases_alone() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let legacy = insert_raw_job(
+            &conn,
+            "legacy",
+            "background",
+            "running",
+            None,
+            None,
+            None,
+            None,
+            0,
+        );
+        let fresh = insert_raw_job(
+            &conn,
+            "fresh",
+            "background",
+            "running",
+            None,
+            Some("live-worker"),
+            Some(10_000),
+            Some(9_000),
+            0,
+        );
+        let terminal = insert_raw_job(
+            &conn,
+            "terminal",
+            "background",
+            "completed",
+            None,
+            Some("stale-worker"),
+            Some(1_000),
+            Some(900),
+            0,
+        );
+        let outcome = recover_expired_running_jobs(&conn, 2_000, DEFAULT_MAX_RECOVERY_ATTEMPTS)
+            .expect("recover");
+        assert!(outcome.requeued_job_ids.is_empty());
+        assert!(outcome.failed_job_ids.is_empty());
+        let legacy_row = lease_columns(&conn, legacy);
+        assert_eq!(
+            legacy_row.status, "running",
+            "legacy unleased rows stay untouched"
+        );
+        let fresh_row = lease_columns(&conn, fresh);
+        assert_eq!(fresh_row.status, "running");
+        assert_eq!(fresh_row.lease_owner.as_deref(), Some("live-worker"));
+        let terminal_row = lease_columns(&conn, terminal);
+        assert_eq!(terminal_row.status, "completed");
+    }
+
+    #[test]
+    fn recover_with_higher_budget_requeues_background_and_keeps_detached_failed() {
+        let db = TestDb::new();
+        let conn = Connection::open(&db.path).expect("open");
+        initialize_schema(&conn).expect("schema");
+        let background = insert_raw_job(
+            &conn,
+            "bg",
+            "background",
+            "running",
+            None,
+            Some("dead"),
+            Some(1_000),
+            Some(900),
+            1,
+        );
+        let routine = insert_raw_job(
+            &conn,
+            "rt",
+            "routine",
+            "running",
+            None,
+            Some("dead"),
+            Some(1_000),
+            Some(900),
+            2,
+        );
+        let outcome = recover_expired_running_jobs(&conn, 2_000, 3).expect("recover");
+        assert!(outcome.requeued_job_ids.contains(&background));
+        assert!(outcome.requeued_job_ids.contains(&routine));
+        let row = lease_columns(&conn, routine);
+        assert_eq!(row.recovery_attempts, 3);
+    }
+
+    #[test]
+    fn startup_recovery_also_clears_stale_lease_columns() {
+        let db = TestDb::new();
+        {
+            let conn = Connection::open(&db.path).expect("open");
+            initialize_schema(&conn).expect("schema");
+            insert_raw_job(
+                &conn,
+                "orphaned-leased",
+                "background",
+                "running",
+                None,
+                Some("dead-process"),
+                Some(1_000),
+                Some(900),
+                1,
+            );
+        }
+        let (_reports, callback) = report_capture();
+        let pool = WorkSessionPool::new(&db.path, 1, callback).expect("pool");
+        let job = pool.get_job(1).expect("get").expect("present");
+        assert_eq!(job.status, HubBotJobStatus::Failed);
+        assert_eq!(job.error.as_deref(), Some(INTERRUPTED_ERROR));
+        let conn = Connection::open(&db.path).expect("reopen");
+        let row = lease_columns(&conn, 1);
+        assert_eq!(row.lease_owner, None);
+        assert_eq!(row.lease_expires_at_ms, None);
+        assert_eq!(row.heartbeat_at_ms, None);
+    }
+
+    #[tokio::test]
+    async fn running_job_holds_lease_until_terminal_settlement() {
+        let db = TestDb::new();
+        let (pool, _reports) = pool_with_reports(&db, 1);
+        let gate = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let job_gate = Arc::clone(&gate);
+        let job_notify = Arc::clone(&notify);
+        let job = pool
+            .enqueue(
+                HubBotJobInput::background("leased run", "prompt"),
+                move |_job, _token, _rx| {
+                    let gate = Arc::clone(&job_gate);
+                    let notify = Arc::clone(&job_notify);
+                    async move {
+                        while !gate.load(Ordering::SeqCst) {
+                            tokio::select! {
+                                _ = notify.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                            }
+                        }
+                        Ok("leased done".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue");
+        wait_until(|| pool.running_len() == 1).await;
+        {
+            let conn = Connection::open(&db.path).expect("open while running");
+            let row = lease_columns(&conn, job.id);
+            assert!(row.lease_owner.is_some(), "running jobs must hold a lease");
+            assert!(row.lease_expires_at_ms.is_some());
+            assert_eq!(row.recovery_attempts, 0);
+        }
+        gate.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        wait_until(|| {
+            pool.get_job(job.id)
+                .expect("get")
+                .is_some_and(|record| record.is_terminal())
+        })
+        .await;
+        let conn = Connection::open(&db.path).expect("reopen");
+        let row = lease_columns(&conn, job.id);
+        assert_eq!(row.lease_owner, None, "terminal jobs must not keep a lease");
+        assert_eq!(row.lease_expires_at_ms, None);
+        assert_eq!(row.heartbeat_at_ms, None);
     }
 
     #[test]
