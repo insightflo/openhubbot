@@ -374,24 +374,41 @@ final RegExp _kTaskLineRegex = RegExp(
 
 final RegExp _kListMarkerRegex = RegExp(r'^(?:[-*•·>]|\d+[.)]|[A-Za-z][.)])\s+(.*)$');
 
-bool _startsWithBullet(String line) {
-  final t = line.trimLeft();
-  return t.startsWith('- ') ||
-      t.startsWith('* ') ||
-      t.startsWith('•') ||
-      t.startsWith('·') ||
-      RegExp(r'^\d+[.)]\s').hasMatch(t);
+/// Korean interrogative endings (`#214`): a HubBot line that ends by asking the
+/// CEO a follow-up question (`처리할까요?`, `진행할까요?`, ...) is conversational
+/// prose, never a task status row, even when it mentions `#N` and a status
+/// word mid-sentence.
+const List<String> _kQuestionEndings = <String>[
+  '할까요',
+  '어떨까요',
+  '진행할까요',
+  '처리할까요',
+  '알려주세요',
+];
+
+/// True when a line ends with `?` / full-width `？` or a Korean question
+/// ending (optionally without the question mark).
+bool _endsWithQuestion(String line) {
+  final t = line.trimRight();
+  if (t.isEmpty) return false;
+  if (t.endsWith('?') || t.endsWith('？')) return true;
+  for (final ending in _kQuestionEndings) {
+    if (t.endsWith(ending)) return true;
+  }
+  return false;
 }
 
 class _ParsedTaskLine {
-  const _ParsedTaskLine({required this.id, required this.item, required this.bulleted});
+  const _ParsedTaskLine({required this.id, required this.item});
 
   final String id;
   final HubBotReportItem item;
-  final bool bulleted;
 }
 
 _ParsedTaskLine? _parseTaskLine(String line) {
+  // `#214`: question lines must never promote into `_ReportTaskRow` items,
+  // otherwise a CEO question turns into a fake non-clickable status pill.
+  if (_endsWithQuestion(line)) return null;
   final match = _kTaskLineRegex.firstMatch(line.trim());
   if (match == null) return null;
   final id = match.group(1)!;
@@ -444,7 +461,6 @@ _ParsedTaskLine? _parseTaskLine(String line) {
 
   return _ParsedTaskLine(
     id: id,
-    bulleted: _startsWithBullet(line),
     item: HubBotReportItem(
       id: id,
       title: title.isEmpty ? '작업 #$id' : title,
@@ -478,8 +494,11 @@ List<HubBotReportAction> _parseChoiceLines(List<String> lines) {
   return out;
 }
 
-/// Deterministic markdown auto-parser (Path B).
-HubBotReportCardData? _parseMarkdownReport(String raw) {
+/// Deterministic markdown auto-parser (Path B). Returns `null` when the
+/// message does not carry the report shape; on success every body line the
+/// card did not consume is returned in [HubBotReportParse.rest] so the chat
+/// keeps rendering it below the card (zero body loss, `#214`).
+HubBotReportParse? _parseMarkdownReport(String raw) {
   final lines = const LineSplitter().convert(raw);
   if (lines.isEmpty) return null;
 
@@ -488,12 +507,18 @@ HubBotReportCardData? _parseMarkdownReport(String raw) {
     final parsed = _parseTaskLine(lines[i]);
     if (parsed != null) taskLines[i] = parsed;
   }
-  if (taskLines.isEmpty) return null;
-  final bulletedCount = taskLines.values.where((t) => t.bulleted).length;
-  if (taskLines.length < 2 && bulletedCount == 0) return null;
+  // `#214`: an unfenced briefing needs >= 2 real task rows before the
+  // auto-parser may hijack it into a card. A general `TL;DR:` prose reply
+  // with a single stray `#N` mention stays a normal markdown message.
+  if (taskLines.length < 2) return null;
+
+  // Lines the card itself renders (task rows, title, callout, choices,
+  // subtitle). Everything else survives in `rest`.
+  final consumed = <int>{};
 
   // Title: first meaningful non-task, non-callout, non-choice line.
   String? title;
+  var titleIndex = -1;
   for (var i = 0; i < lines.length; i++) {
     if (taskLines.containsKey(i)) continue;
     final t = lines[i].trim();
@@ -505,13 +530,13 @@ HubBotReportCardData? _parseMarkdownReport(String raw) {
     final cleaned = stripDecorativePrefix(t);
     if (cleaned.length < 2) continue;
     title = cleaned;
+    titleIndex = i;
     break;
   }
   title ??= '업무 리포트';
 
   // Callout: warning block lines + following body lines.
   HubBotReportCallout? callout;
-  final consumed = <int>{};
   for (var i = 0; i < lines.length; i++) {
     final t = lines[i].trim();
     if (t.isEmpty) continue;
@@ -566,14 +591,20 @@ HubBotReportCardData? _parseMarkdownReport(String raw) {
 
   String? subtitle;
   for (var i = 0; i < lines.length; i++) {
-    if (taskLines.containsKey(i) || consumed.contains(i)) continue;
+    if (taskLines.containsKey(i) || consumed.contains(i) || i == titleIndex) {
+      continue;
+    }
     final t = lines[i].trim();
     if (t.isEmpty) continue;
     if (stripDecorativePrefix(t) == title) continue;
     if (_looksLikeChoiceHeader(t) || _looksLikeCallout(t)) continue;
+    // `#214`: a CEO question line is body prose, not a card subtitle; it
+    // falls through to `rest` so it renders un-truncated below the card.
+    if (_endsWithQuestion(t)) continue;
     final cleaned = stripDecorativePrefix(_kListMarkerRegex.firstMatch(t)?.group(1)?.trim() ?? t);
     if (cleaned.isEmpty || cleaned.length > 64) continue;
     subtitle = cleaned;
+    consumed.add(i);
     break;
   }
 
@@ -581,12 +612,32 @@ HubBotReportCardData? _parseMarkdownReport(String raw) {
     for (final entry in taskLines.entries) entry.value.item,
   ];
 
-  return HubBotReportCardData(
-    title: title,
-    subtitle: subtitle,
-    items: items,
-    callout: callout,
-    actions: actions,
+  // `#214`: zero body loss: every meaningful line the card did not consume
+  // stays in `rest` so the chat renders it below the card instead of
+  // silently dropping it mid-sentence.
+  final restLines = <String>[];
+  for (var i = 0; i < lines.length; i++) {
+    if (taskLines.containsKey(i) ||
+        consumed.contains(i) ||
+        i == titleIndex) {
+      continue;
+    }
+    final t = lines[i].trim();
+    if (t.isEmpty) continue;
+    if (t.startsWith('```')) continue;
+    if (RegExp(r'^[-=_*]{3,}$').hasMatch(t)) continue;
+    restLines.add(t);
+  }
+
+  return HubBotReportParse(
+    card: HubBotReportCardData(
+      title: title,
+      subtitle: subtitle,
+      items: items,
+      callout: callout,
+      actions: actions,
+    ),
+    rest: restLines.join('\n'),
   );
 }
 
@@ -810,8 +861,8 @@ HubBotReportParse? parseHubBotReportCard(String raw) {
     }
     // Task rows outside a broken fence still win over a raw JSON dump.
     final markdown = _parseMarkdownReport(text);
-    if (markdown != null && !markdown.isEmpty) {
-      return HubBotReportParse(card: markdown);
+    if (markdown != null && !markdown.card.isEmpty) {
+      return markdown;
     }
     if (fence.payload.isEmpty) return null;
     return HubBotReportParse(
@@ -820,10 +871,11 @@ HubBotReportParse? parseHubBotReportCard(String raw) {
     );
   }
 
-  // Path B — deterministic markdown auto-parser.
-  final card = _parseMarkdownReport(text);
-  if (card == null || card.isEmpty) return null;
-  return HubBotReportParse(card: card);
+  // Path B deterministic markdown auto-parser. Unconsumed body lines
+  // survive in `rest` (`#214`: zero body loss).
+  final parsed = _parseMarkdownReport(text);
+  if (parsed == null || parsed.card.isEmpty) return null;
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -952,9 +1004,9 @@ class HubBotReportCard extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
+                  // `#214`: no silent 3-line truncation; the headline wraps
+                  // fully so long TL;DR briefings are never cut with `...`.
                   data.title,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 19,
                     fontWeight: FontWeight.w700,
