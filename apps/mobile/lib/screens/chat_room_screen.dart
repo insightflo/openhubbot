@@ -2726,59 +2726,37 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           ],
         ),
         actions: [
-          if (taskTopic != null && !isTaskDone)
-            Padding(
-              padding: const EdgeInsets.only(right: 2),
-              child: Semantics(
-                button: true,
-                label: s.t(
-                  '#${taskTopic.id} 업무 완료 확인',
-                  'Confirm task #${taskTopic.id} done',
-                ),
-                child: Tooltip(
-                  message: s.t('완료 확인', 'Confirm done'),
-                  child: TextButton(
-                    key: const ValueKey('chat-room-confirm-done-btn'),
-                    onPressed: _taskConfirmBusy
-                        ? null
-                        : () => unawaited(_confirmTaskDone(taskTopic, s)),
-                    style: TextButton.styleFrom(
-                      minimumSize: const Size(44, 40),
-                      visualDensity: VisualDensity.compact,
-                      tapTargetSize: MaterialTapTargetSize.padded,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      foregroundColor: isDark
-                          ? AppColors.teal
-                          : AppColors.chatUnreadLight,
-                      textStyle: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    child: _taskConfirmBusy
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        // Narrow phones keep the 1-tap confirm icon-only (with
-                        // tooltip + semantics) so the AppBar never overflows.
-                        : isNarrow
-                        ? const Icon(Icons.check_circle_outline_rounded, size: 20)
-                        : Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.check_circle_outline_rounded,
-                                size: 16,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(s.t('완료 확인', 'Confirm done')),
-                            ],
+          if (isTaskTopic && !isTaskDone)
+            IconButton(
+              key: const ValueKey('room-appbar-complete-task'),
+              visualDensity: VisualDensity.compact,
+              constraints: compactActionConstraints,
+              padding: isNarrow ? const EdgeInsets.all(6) : null,
+              tooltip: s.t('업무 완료', 'Complete task'),
+              onPressed: _taskConfirmBusy
+                  ? null
+                  : () {
+                      // `taskForRoom` can be null mid-refresh on a task room,
+                      // so the id falls back to the parsed `task:<id>`.
+                      final taskId = taskTopic?.id ??
+                          HubController.parseTaskRoomId(widget.roomId);
+                      if (taskId != null) {
+                        unawaited(
+                          _toggleTaskRoomCompletion(
+                            taskId,
+                            markDone: true,
+                            s: s,
                           ),
-                  ),
-                ),
-              ),
+                        );
+                      }
+                    },
+              icon: _taskConfirmBusy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.check_circle_outline, size: 22),
             ),
           // Header diet: HubBot keeps ONLY 🔍 + ⋮ in the tray. Ops, settings,
           // voice call, TTS, refresh and Zen live in the single overflow menu.
@@ -3061,6 +3039,30 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     );
                   case 'split_topic':
                     unawaited(_showSplitTopicRoomSheet(context));
+                  case 'complete_task':
+                    final completeId = taskTopic?.id ??
+                        HubController.parseTaskRoomId(widget.roomId);
+                    if (completeId != null) {
+                      unawaited(
+                        _toggleTaskRoomCompletion(
+                          completeId,
+                          markDone: true,
+                          s: s,
+                        ),
+                      );
+                    }
+                  case 'reopen_task':
+                    final reopenId = taskTopic?.id ??
+                        HubController.parseTaskRoomId(widget.roomId);
+                    if (reopenId != null) {
+                      unawaited(
+                        _toggleTaskRoomCompletion(
+                          reopenId,
+                          markDone: false,
+                          s: s,
+                        ),
+                      );
+                    }
                   case 'toggle_hide_task':
                     unawaited(_toggleHiddenTaskRoom(s));
                   case 'room_goal':
@@ -3331,6 +3333,35 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ),
                     ),
                   );
+                }
+                if (isTaskTopic) {
+                  if (!isTaskDone) {
+                    items.add(
+                      PopupMenuItem(
+                        key: const ValueKey('room-menu-complete-task'),
+                        value: 'complete_task',
+                        child: KubaiPopupMenuRow(
+                          icon: KubaiIconName.check,
+                          color: accentColor,
+                          compatIcon: Icons.check_circle_outline,
+                          label: s.t('업무 완료', 'Complete task'),
+                        ),
+                      ),
+                    );
+                  } else {
+                    items.add(
+                      PopupMenuItem(
+                        key: const ValueKey('room-menu-reopen-task'),
+                        value: 'reopen_task',
+                        child: KubaiPopupMenuRow(
+                          icon: KubaiIconName.refresh,
+                          color: accentColor,
+                          compatIcon: Icons.replay_outlined,
+                          label: s.t('업무 다시 열기', 'Reopen task'),
+                        ),
+                      ),
+                    );
+                  }
                 }
                 if (isTaskTopic &&
                     widget.controller.isCompletedTaskRoom(widget.roomId)) {
