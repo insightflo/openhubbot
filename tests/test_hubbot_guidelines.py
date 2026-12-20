@@ -195,8 +195,10 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         self.assertNotIn("task_status", api_rooms["grp:status-parity"])
         self.assertEqual(
             set(api_rooms["grp:status-parity"].keys()),
-            {"id", "name", "members", "bot_relay", "created_at", "updated_at"},
+            {"id", "name", "members", "bot_relay", "created_at", "updated_at", "created_by", "auto_created", "status", "completed_at"},
         )
+        self.assertEqual(api_rooms["grp:status-parity"]["status"], "active")
+        self.assertFalse(api_rooms["grp:status-parity"]["auto_created"])
 
         status, context = self.request("GET", "/api/hubbot/internal/context")
         self.assertEqual(status, 200, context)
