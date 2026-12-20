@@ -1,5 +1,10 @@
 function renderMentionParagraph(rawText, bubbleEl = null) {
  const str = text(rawText);
+ // HubBot report markers render as clickable cards instead of raw bracket syntax.
+ if (typeof hbrTryRenderReportMessage === 'function') {
+  const reportCardNode = hbrTryRenderReportMessage(str, bubbleEl);
+  if (reportCardNode) return reportCardNode;
+ }
  const lines = str.split(/\r?\n/);
  const blocks = [];
  let textBuf = [];
