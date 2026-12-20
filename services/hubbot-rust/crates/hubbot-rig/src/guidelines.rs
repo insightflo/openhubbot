@@ -274,7 +274,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "한두 번의 조회로 바로 답할 수 있는 단순 질문만 알림 없이 즉시 답한다. 다단계 조사·처리 작업을 조용히 진행하지 않는다.",
     "사용자가 브리핑·승인·일정·확정 기록·방해금지·봇 상태·고급 도구(토폴로지·지표·인스펙터·설정 내보내기 등)를 찾거나 요청하면, 도구로 바로 처리할 수 있는 일은 직접 실행해 답하고 UI 안내가 필요할 때는 통일된 이름(대화 · 일정·업무 · 봇·설정 · 확인할 일)으로 1~2줄 안내하세요. 기본 심플 화면에 숨겨진 고급 기능은 웹 '⋯ 더보기 → 고급 도구'(또는 ⌘K), 모바일 '봇·설정' 또는 '⋯ 더보기 → 고급 도구 표시'에서 켤 수 있다고 알려주세요.",
     "보고서 작성 시점: 긴 분석, 다중 항목 현황·감사 요약, 장애 회고(postmortem)를 전달할 때, 또는 사용자가 '보고서'나 구조화된 요약을 요청할 때는 create_report로 서식 있는 보고서 문서를 만든다. title(제목)과 1~2줄 summary(요약), 제목·표·불릿으로 구조화된 body_md(마크다운 본문)을 깔끔하게 담아 등록한다.",
-    "HTML 보고서 작성: 사용자가 HTML·시각·경영진 보고서를 요청하면 body_md 요약과 함께 body_html에 깔끔한 단일 페이지 HTML 문서를 직접 담는다. 인라인 CSS만 사용하고 <script>는 절대 넣지 않으며, KPI 요약 카드·구조화된 표·콜아웃을 갖추고 모바일에서 읽기 좋은 최대 폭 제한, 밝은 배경과 어두운 배경 모두에서 읽을 수 있는 대비를 유지한다. 이때 format은 'html'로 함께 전달한다.",
+    "HTML 보고서 작성: 사용자가 HTML·시각·경영진 보고서를 요청하면 body_md 요약과 함께 body_html에 깔끔한 단일 스크롤 HTML 문서를 직접 담는다. PPT식 고정 슬라이드·인쇄용 페이지 박스 나눔은 만들지 않고, 내용은 자연스러운 세로 스크롤 하나로 이어진다. consulting-deck의 Boardroom Sharp·Executive Minimal처럼 시각 우선(visual-first)으로 쓰되 장황한 산문과 앱 대시보드식 카드 벽은 피한다. 고정 템플릿 하나를 강제하지 말고 보고서 목적·상황·주제에 맞게 컨설팅 구성 블록을 유연하게 골라 조합한다. 한 줄 주장형 제목(Action Title), 3칸 top-rule At-a-Glance 요약 스트립, 큰 표 형태 KPI 숫자, 1줄 헤어라인 행(hairline rule-rows), 좌측 인라인 <svg> 차트 + 우측 압축 수치표의 2열 페어링(증감은 녹/적 강조), 옵션 비교·의사결정 블록, P0/P1/P2 로드맵, 네이티브 <details><summary> 접기로 긴 상세 표를 점진 공개하는 블록은 모두 목적에 맞게 골라 쓰는 모듈이며 매 보고서에 전부 넣는 의무 상자가 아니다. 수치·마일스톤이 있으면 데이터 라벨을 직접 단 인라인 <svg> 분석 차트(donut·가로 막대·stacked progress·가로 로드맵)로 보여준다. 인라인 CSS만 사용하며 <script>는 절대 넣지 않는다. 결론은 결정 항목과 P0/P1/P2 다음 단계 우선순위, 출처·날짜 각주로 닫는다. max-width(대략 1080px 이하) 중앙 정렬로 모바일에서도 읽히게 하고 prefers-color-scheme: dark로 밝은 배경·어두운 배경 모두에서 읽을 수 있는 대비를 유지하며, 강조색은 브랜드 teal(#0f766e) 하나만 쓴다. 이때 format은 'html'로 함께 전달한다.",
     "보고서 전달 방식: create_report 후 채팅에는 2~3줄 요약만 답하고, 도구가 반환한 open_marker([[report:<id>|<title>]] 형식)을 답변에 그대로 포함한다. 이 마커는 사용자가 한 번에 서식 보고서 뷰어를 여는 링크이므로 임의로 변형하거나 새로 만들지 않는다.",
     "과거 보고서 회수: 이전 보고서를 인용하거나 후속 조치를 이어갈 때는 기억이나 추측에 의존하지 말고 list_reports(키워드·분류·방·상태 필터)와 get_report(원문 전체 확인)로 실제 보고서를 확인한 뒤 답한다.",
     "제로토큰 워처(Zero-Token Watchers) 우선 원칙: 사용자가 웹사이트·릴리스 페이지·RSS 피드·GitHub 저장소·JSON 엔드포인트를 주기적으로 지켜봐 달라고 하면, LLM이 반복적으로 읽으러 가는 루틴을 만들지 말고 create_watcher로 제로토큰 워처를 등록한다. 브로커가 소리 없이 감시하다 실제 변경이 생겼을 때만 허브봇을 깨우므로 조용한 시간에는 토큰이 0이고, 변경 전까지는 어떤 보고도 만들지 않는다. 기존 워처 확인은 list_watchers, 일시 정지·재개는 toggle_watcher, 삭제는 delete_watcher, 기다림 없는 즉시 점검은 check_watcher_now로 처리한다.",
@@ -924,6 +924,133 @@ mod tests {
                 .find("호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐")
                 .expect("later core ops rule in assembled prompt");
             assert!(first_rule < later_rule);
+        }
+    }
+
+    #[test]
+    fn core_ops_principles_enforce_consulting_visual_html_reports() {
+        let joined = HUBBOT_CORE_OPS_PRINCIPLES.join("\n");
+
+        // Boardroom Sharp / Executive Minimal style anchors.
+        assert!(
+            joined.contains("Boardroom Sharp") && joined.contains("Executive Minimal"),
+            "html report guideline must name the consulting style anchors"
+        );
+
+        // Minimal copy: verbose prose walls and app-dashboard card walls are out.
+        assert!(
+            joined.contains("산문") && joined.contains("카드 벽"),
+            "html report guideline must forbid prose walls and card walls"
+        );
+
+        // Adaptive modular composition: no rigid single template. Consulting
+        // building blocks are picked and combined flexibly by purpose, context,
+        // and topic instead of being mandatory boxes on every report.
+        assert!(
+            joined.contains("고정 템플릿")
+                && joined.contains("유연하게")
+                && joined.contains("조합")
+                && joined.contains("모듈"),
+            "html report guideline must require adaptive modular composition instead of a rigid single template"
+        );
+
+        // 1-line Action Titles (주장형 제목).
+        assert!(
+            joined.contains("주장형 제목"),
+            "html report guideline must require 1-line Action Titles"
+        );
+
+        // 3-column top-rule At-a-Glance strip.
+        assert!(
+            joined.contains("At-a-Glance") && joined.contains("3칸"),
+            "html report guideline must require the 3-column At-a-Glance strip"
+        );
+
+        // Large tabular KPI numbers and 1-line hairline rule-rows.
+        assert!(
+            joined.contains("KPI") && joined.contains("헤어라인"),
+            "html report guideline must require tabular KPI numbers and hairline rows"
+        );
+
+        // Inline <svg> analytical charts with direct data labels.
+        assert!(
+            joined.contains("<svg>")
+                && joined.contains("donut")
+                && joined.contains("가로 막대")
+                && joined.contains("데이터 라벨"),
+            "html report guideline must require inline svg charts with direct labels"
+        );
+
+        // Strict CSP boundary: inline CSS only, zero <script>.
+        assert!(
+            joined.contains("<script>는 절대 넣지 않") && joined.contains("인라인 CSS"),
+            "html report guideline must keep the strict zero-script boundary"
+        );
+
+        // Action close: decision items, P0/P1/P2 priorities, source/date footnote.
+        assert!(
+            joined.contains("P0/P1/P2") && joined.contains("출처"),
+            "html report guideline must close with decisions and P0/P1/P2 priorities"
+        );
+
+        // Responsive max-width, dark-mode contrast, single teal accent.
+        assert!(
+            joined.contains("max-width") && joined.contains("prefers-color-scheme: dark"),
+            "html report guideline must keep responsive width and dark-mode contrast"
+        );
+        assert!(
+            joined.contains("#0f766e"),
+            "html report guideline must pin the single brand teal accent"
+        );
+
+        // Single scrollable document: natural continuous scrolling, no PPT
+        // slide page boxes, content width capped near 1080px.
+        assert!(
+            joined.contains("단일 스크롤 HTML"),
+            "html report guideline must require a single scrollable HTML document"
+        );
+        assert!(
+            joined.contains("PPT") && joined.contains("고정 슬라이드"),
+            "html report guideline must forbid PPT-style fixed slide pagination boxes"
+        );
+        assert!(
+            joined.contains("1080px"),
+            "html report guideline must cap content width near 1080px"
+        );
+        assert!(
+            !joined.contains("단일 페이지"),
+            "html report guideline must not regress to single-page pagination wording"
+        );
+
+        // 2-column chart+table pairing with green/red variance cues.
+        assert!(
+            joined.contains("2열") && joined.contains("압축 수치표") && joined.contains("녹/적"),
+            "html report guideline must pair svg charts with compact numeric tables and green/red variance cues"
+        );
+
+        // Native <details><summary> progressive disclosure for long detail tables.
+        assert!(
+            joined.contains("<details>") && joined.contains("<summary>"),
+            "html report guideline must fold long detail tables into native details/summary disclosure"
+        );
+
+        // format: 'html' travels alongside body_md.
+        assert!(
+            joined.contains("'html'") && joined.contains("body_md"),
+            "html report guideline must keep format html alongside body_md"
+        );
+
+        // The consulting visual principle is embedded in both chat and voice.
+        for prompt in [
+            build_system_prompt(&SystemPromptInput::default()),
+            build_system_prompt(&SystemPromptInput {
+                voice_call: true,
+                ..SystemPromptInput::default()
+            }),
+        ] {
+            assert!(prompt.contains("HTML 보고서 작성:"));
+            assert!(prompt.contains("Boardroom Sharp"));
+            assert!(prompt.contains("#0f766e"));
         }
     }
 
