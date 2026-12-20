@@ -15,6 +15,7 @@ const HUBBOT_PROVIDER_DEFAULTS = Object.freeze({
  groq: { baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
  cerebras: { baseUrl: 'https://api.cerebras.ai/v1', model: 'llama-3.3-70b' },
  openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4.1-mini' },
+ opencode: { baseUrl: 'https://opencode.ai/zen/v1', model: 'deepseek-v4.1-flash-free' },
  ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.1' },
  'anthropic-compat': { baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
  'ocx-proxy': { baseUrl: 'http://127.0.0.1:8080/v1', model: 'glm-zcode/glm-5.3' },
@@ -34,6 +35,7 @@ const HUBBOT_API_PROVIDER_FALLBACK = Object.freeze([
  { id: 'groq', label: 'Groq' },
  { id: 'cerebras', label: 'Cerebras' },
  { id: 'openrouter', label: 'OpenRouter' },
+ { id: 'opencode', label: 'OpenCode Zen (무료 모델)' },
  { id: 'ollama', label: 'Ollama / Custom OpenAI 호환' },
  { id: 'anthropic-compat', label: 'Custom Anthropic 호환' },
 ]);
@@ -300,6 +302,7 @@ const HUBBOT_DECISION_PROVIDER_FALLBACK = Object.freeze([
  { id: 'openai-nano', label: 'OpenAI GPT-5 nano', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5-nano', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
  { id: 'anthropic-haiku', label: 'Anthropic Claude Haiku', baseUrl: 'https://api.anthropic.com', model: 'claude-haiku-4-5', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
  { id: 'zai-flash', label: 'Z.AI GLM Flash', baseUrl: 'https://api.z.ai/api/coding/paas/v4', model: 'glm-5.3-flash', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
+ { id: 'opencode', label: 'OpenCode Zen (무료 모델)', baseUrl: 'https://opencode.ai/zen/v1', model: 'jev-1.13-free', needsKey: false, descKo: '무료 기본 디시전 · 키 없이 시작', descEn: 'Free default decision · start without a key' },
  { id: 'ocx-proxy', label: 'OpenCodex 게이트웨이 (ocx)', baseUrl: 'http://127.0.0.1:8080/v1', model: 'google/gemini-decision-2', needsKey: false, descKo: '출력 토큰 0 · 로컬 게이트웨이', descEn: 'Zero output tokens · local gateway' },
  { id: 'local-ollaya', label: '로컬 Ollaya (System-1)', baseUrl: 'http://127.0.0.1:11435/v1/systemone', model: 'laya:multilingual', needsKey: false, descKo: '출력 토큰 0 · 로컬 System-1 (Laya/Decima/Largha)', descEn: 'Zero output tokens · local System-1 (Ollaya)' },
  { id: 'local-ollama', label: '로컬 Ollama (/v1/systemone)', baseUrl: 'http://127.0.0.1:11434/v1/systemone', model: 'tev1:0.8b', needsKey: false, descKo: '출력 토큰 0 · 로컬 Ollama /v1/systemone', descEn: 'Zero output tokens · local Ollama /v1/systemone' },
@@ -1045,6 +1048,7 @@ function syncHubBotDialog() {
  if (summary) summary.textContent = hubBotSettingsSummaryText(cfg, hb);
  renderHubBotApiProviderOptions();
  renderHubBotDecisionSection();
+ renderHubBotOpenCodeCard();
  const providerSel = $('hubbotApiProvider');
  const provider = text(cfg.provider).trim();
  if (providerSel && provider && Array.from(providerSel.options).some(o => o.value === provider)) providerSel.value = provider;
@@ -1992,3 +1996,186 @@ async function deleteHubBotMemory(mem) {
   status('hubbotMemStatus', error && error.message ? error.message : t('규칙을 삭제하지 못했습니다.', 'Could not delete the rule.'), 'error');
  }
 }
+// --- OpenCode Zen free defaults & signup link (start) ---
+const HUBBOT_OPENCODE_ID = 'opencode';
+const HUBBOT_OPENCODE_AUTH_URL = 'https://opencode.ai/auth';
+function hubBotOpenCodeLlmDefaults() {
+ const def = hubBotProviderDefaultsFor(hubBotConfigCache, HUBBOT_OPENCODE_ID);
+ return {
+  baseUrl: text(def && def.baseUrl).trim() || 'https://opencode.ai/zen/v1',
+  model: text(def && def.model).trim() || 'deepseek-v4.1-flash-free',
+ };
+}
+function hubBotOpenCodeDecisionDefaults() {
+ const def = hubBotDecisionProviderDefaultsFor(hubBotConfigCache, HUBBOT_OPENCODE_ID);
+ return {
+  baseUrl: text(def.baseUrl).trim() || 'https://opencode.ai/zen/v1',
+  model: text(def.model).trim() || 'jev-1.13-free',
+ };
+}
+// "Unconfigured" means the hub still runs the keyless Stage 1 brain (no LLM
+// provider saved) or the fast decision model is off / not picked yet.
+function hubBotLlmUnconfigured() {
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ return !text(cfg.provider).trim() && !text(cfg.base_url).trim() && !text(cfg.model).trim();
+}
+function hubBotDecisionUnconfigured() {
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const provider = text(cfg.decision_provider).trim();
+ return hubBotDecisionModeFromConfig(cfg) === 'off' || !provider || provider === 'none';
+}
+function hubBotSelectedOpenCodeLlm() {
+ const sel = $('hubbotApiProvider');
+ return Boolean(sel) && text(sel.value).trim() === HUBBOT_OPENCODE_ID;
+}
+function hubBotSelectedOpenCodeDecision() {
+ const sel = $('hubbotDecisionProvider');
+ return Boolean(sel) && text(sel.value).trim() === HUBBOT_OPENCODE_ID;
+}
+function hubBotOpenCodeCardVisible() {
+ return hubBotSelectedOpenCodeLlm() || hubBotSelectedOpenCodeDecision() || hubBotLlmUnconfigured() || hubBotDecisionUnconfigured();
+}
+function hubBotSelectOptionExists(sel, value) {
+ return Boolean(sel) && Array.from(sel.options).some(option => option.value === value);
+}
+// Selects `opencode` on a provider dropdown, appending the option when an
+// older hub catalog does not advertise it, so the defaults pass fills the fields.
+function hubBotChooseOpenCode(sel, label) {
+ if (!sel) return;
+ if (!hubBotSelectOptionExists(sel, HUBBOT_OPENCODE_ID)) {
+  const option = document.createElement('option');
+  option.value = HUBBOT_OPENCODE_ID;
+  option.textContent = label;
+  sel.appendChild(option);
+ }
+ sel.value = HUBBOT_OPENCODE_ID;
+}
+function applyHubBotOpenCodeDefaults() {
+ const llm = hubBotOpenCodeLlmDefaults();
+ const decision = hubBotOpenCodeDecisionDefaults();
+ const label = 'OpenCode Zen (무료 모델)';
+ hubBotChooseOpenCode($('hubbotApiProvider'), label);
+ applyHubBotProviderDefaults();
+ if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = llm.baseUrl;
+ if ($('hubbotApiModel')) $('hubbotApiModel').value = llm.model;
+ hubBotChooseOpenCode($('hubbotDecisionProvider'), label);
+ applyHubBotDecisionProviderDefaults();
+ if ($('hubbotDecisionModel')) $('hubbotDecisionModel').value = decision.model;
+ if ($('hubbotDecisionBaseUrl')) $('hubbotDecisionBaseUrl').value = decision.baseUrl;
+ renderHubBotOpenCodeCard();
+ setHubBotSettingsStatus(t('OpenCode 무료 기본값을 채웠습니다. 확인 후 저장해 주세요.', 'Filled the OpenCode free defaults. Review them and press Save.'), 'success');
+}
+function hubBotOpenCodeAuthLink(id) {
+ const link = el('a', 'hubbot-auth-link');
+ link.id = id;
+ link.href = HUBBOT_OPENCODE_AUTH_URL;
+ link.target = '_blank';
+ link.rel = 'noopener noreferrer';
+ // Teal-family accent that keeps WCAG AA contrast in both themes.
+ link.style.color = 'var(--ktm-tab-accent-teal, var(--teal))';
+ return link;
+}
+let hubBotOpenCodeCardParts = null;
+function hubBotOpenCodeCard() {
+ if (hubBotOpenCodeCardParts) return hubBotOpenCodeCardParts;
+ const panel = $('hubbotPanelKey');
+ if (!panel) return null;
+ const card = el('div', 'hubbot-card');
+ card.id = 'hubbotOpenCodeCard';
+ card.setAttribute('role', 'group');
+ card.setAttribute('aria-labelledby', 'hubbotOpenCodeTitle');
+ const head = el('div', 'hubbot-card-head');
+ const title = el('span', 'hubbot-card-title');
+ title.id = 'hubbotOpenCodeTitle';
+ const badge = el('span', 'hubbot-card-state');
+ badge.id = 'hubbotOpenCodeBadge';
+ head.append(title, badge);
+ const note = el('p', 'hubbot-card-note');
+ note.id = 'hubbotOpenCodeNote';
+ const link = hubBotOpenCodeAuthLink('hubbotOpenCodeAuthLink');
+ const actions = el('div', 'hubbot-ops-actions');
+ const applyBtn = el('button', 'primary');
+ applyBtn.type = 'button';
+ applyBtn.id = 'hubbotOpenCodeApplyBtn';
+ const applyLbl = el('span', 'kub-lbl');
+ applyBtn.append(createKubaiIcon('key', { size: 'sm' }), applyLbl);
+ applyBtn.addEventListener('click', () => { applyHubBotOpenCodeDefaults(); });
+ actions.append(applyBtn);
+ card.append(head, note, link, actions);
+ card.hidden = true;
+ const grid = panel.querySelector('.hubbot-field-grid');
+ if (grid) panel.insertBefore(card, grid);
+ else panel.append(card);
+ hubBotOpenCodeCardParts = { card, title, badge, note, link, applyLbl };
+ return hubBotOpenCodeCardParts;
+}
+let hubBotOpenCodeDecisionParts = null;
+function hubBotOpenCodeDecisionRow() {
+ if (hubBotOpenCodeDecisionParts) return hubBotOpenCodeDecisionParts;
+ const section = $('hubbotDecisionSection');
+ if (!section) return null;
+ const row = el('div', 'hubbot-decision-strip');
+ row.id = 'hubbotOpenCodeDecisionRow';
+ row.setAttribute('role', 'group');
+ row.setAttribute('aria-label', t('OpenCode 무료 모델 안내', 'OpenCode free model guide'));
+ const note = el('span', 'hubbot-decision-metric');
+ note.id = 'hubbotOpenCodeDecisionNote';
+ const link = hubBotOpenCodeAuthLink('hubbotOpenCodeDecisionLink');
+ const btn = el('button');
+ btn.type = 'button';
+ btn.id = 'hubbotOpenCodeDecisionApplyBtn';
+ const btnLbl = el('span');
+ btn.append(btnLbl);
+ btn.addEventListener('click', () => { applyHubBotOpenCodeDefaults(); });
+ row.append(note, link, btn);
+ row.hidden = true;
+ const stats = $('hubbotDecisionStats');
+ if (stats) section.insertBefore(row, stats);
+ else section.append(row);
+ hubBotOpenCodeDecisionParts = { row, note, link, btnLbl };
+ return hubBotOpenCodeDecisionParts;
+}
+let hubBotOpenCodeWired = false;
+function hubBotWireOpenCodeListeners() {
+ if (hubBotOpenCodeWired) return;
+ hubBotOpenCodeWired = true;
+ const llmSel = $('hubbotApiProvider');
+ if (llmSel) llmSel.addEventListener('change', () => { renderHubBotOpenCodeCard(); });
+ const decSel = $('hubbotDecisionProvider');
+ if (decSel) decSel.addEventListener('change', () => { renderHubBotOpenCodeCard(); });
+}
+function renderHubBotOpenCodeCard() {
+ hubBotWireOpenCodeListeners();
+ const parts = hubBotOpenCodeCard();
+ if (parts) {
+  const visible = hubBotOpenCodeCardVisible();
+  parts.card.hidden = !visible;
+  if (visible) {
+   const llm = hubBotOpenCodeLlmDefaults();
+   const decision = hubBotOpenCodeDecisionDefaults();
+   parts.title.textContent = t('OpenCode Zen (무료 모델)', 'OpenCode Zen (free models)');
+   parts.badge.textContent = t('무료 기본값', 'Free defaults');
+   parts.note.textContent = t(
+    'OpenCode에 가입·로그인한 뒤 API 키를 붙여넣어 연결하거나, 키 없이 무료 기본 모델로 바로 시작할 수 있습니다. 무료 기본값: LLM ' + llm.model + ' · 빠른 판단 ' + decision.model + '.',
+    'Sign up or sign in to OpenCode and paste an API key, or start right away with the free models. Free defaults: LLM ' + llm.model + ' · decision ' + decision.model + '.'
+   );
+   parts.link.textContent = t('OpenCode 가입 / 로그인 열기', 'Open OpenCode sign up / sign in') + ' · ' + HUBBOT_OPENCODE_AUTH_URL;
+   parts.applyLbl.textContent = t('무료 기본값 사용', 'Use free defaults');
+  }
+ }
+ const rowParts = hubBotOpenCodeDecisionRow();
+ if (rowParts) {
+  const visible = hubBotSelectedOpenCodeDecision() || hubBotDecisionUnconfigured();
+  rowParts.row.hidden = !visible;
+  if (visible) {
+   const decision = hubBotOpenCodeDecisionDefaults();
+   rowParts.note.textContent = t(
+    '무료 디시전 ' + decision.model + ' · 키 없이 바로 시작, 가입 후 API 키 연결 가능.',
+    'Free decision ' + decision.model + ' · start keyless, or link an API key after signing up.'
+   );
+   rowParts.link.textContent = t('OpenCode 가입 / 로그인', 'OpenCode sign up / sign in');
+   rowParts.btnLbl.textContent = t('무료 기본값 사용', 'Use free defaults');
+  }
+ }
+}
+// --- OpenCode Zen free defaults & signup link (end) ---

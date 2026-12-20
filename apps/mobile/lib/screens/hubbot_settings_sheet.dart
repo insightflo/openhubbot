@@ -151,6 +151,13 @@ const _kFallbackApiProviders = <HubBotProviderSpec>[
     defaultModel: 'openai/gpt-4.1-mini',
   ),
   HubBotProviderSpec(
+    id: 'opencode',
+    label: 'OpenCode Zen (무료)',
+    authType: 'api_key',
+    baseUrl: 'https://opencode.ai/zen/v1',
+    defaultModel: 'deepseek-v4.1-flash-free',
+  ),
+  HubBotProviderSpec(
     id: 'ollama',
     label: 'Ollama / Custom',
     authType: 'api_key',
@@ -170,6 +177,12 @@ const _kFallbackApiProviders = <HubBotProviderSpec>[
 
 const _kOcxProxyDefaultBaseUrl = 'http://127.0.0.1:8080/v1';
 const _kOcxProxyDefaultModel = 'glm-zcode/glm-5.3';
+
+/// OpenCode Zen free-tier provider id and the signup / sign-in surface the
+/// guidance card links out to. Free defaults: LLM `deepseek-v4.1-flash-free`,
+/// decision `jev-1.13-free` (both work without an API key).
+const _kOpenCodeProviderId = 'opencode';
+const _kOpenCodeAuthUrl = 'https://opencode.ai/auth';
 
 /// Timezone preset chips under the user timezone field. `자동` maps to an
 /// empty (auto) value; every other entry is used verbatim as the IANA name.
@@ -405,6 +418,60 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     if (force || _modelCtrl.text.trim().isEmpty) {
       _modelCtrl.text = _kOcxProxyDefaultModel;
     }
+  }
+
+  /// The hub still runs the keyless Stage 1 brain: no provider, model or base
+  /// URL has been saved yet, so the OpenCode free-start guide is relevant.
+  bool get _llmUnconfigured {
+    final cfg = _controller.hubBotConfig;
+    return !cfg.configured && cfg.provider.trim().isEmpty;
+  }
+
+  /// The fast decision model is off or no provider is picked yet.
+  bool get _decisionUnconfigured =>
+      _decisionMode == 'off' ||
+      _decisionProvider.trim().isEmpty ||
+      _decisionProvider == 'none';
+
+  /// OpenCode guidance shows on the API 키 tab while OpenCode is selected or
+  /// the LLM / decision model is not configured yet.
+  bool get _showOpenCodeGuide =>
+      _apiProvider == _kOpenCodeProviderId ||
+      _decisionProvider == _kOpenCodeProviderId ||
+      _llmUnconfigured ||
+      _decisionUnconfigured;
+
+  /// Compact OpenCode row shown inside the decision card (운영 옵션 tab).
+  bool get _showOpenCodeDecisionGuide =>
+      _decisionProvider == _kOpenCodeProviderId || _decisionUnconfigured;
+
+  /// One-click apply for the OpenCode free defaults: selects the provider on
+  /// both dropdowns (when the catalog offers it) and fills the LLM
+  /// `deepseek-v4.1-flash-free` / decision `jev-1.13-free` fields. Saving is
+  /// still explicit via the footer 저장 button.
+  void _applyOpenCodeDefaults() {
+    final s = AppStrings.of(context, _controller);
+    setState(() {
+      if (_apiProviderOptions.any((spec) => spec.id == _kOpenCodeProviderId)) {
+        _apiProvider = _kOpenCodeProviderId;
+        final spec = _apiProviderSpec(_kOpenCodeProviderId);
+        _baseUrlCtrl.text = spec.baseUrl;
+        _modelCtrl.text = spec.defaultModel;
+      }
+      if (_decisionProviderOptions
+          .any((spec) => spec.id == _kOpenCodeProviderId)) {
+        _decisionProvider = _kOpenCodeProviderId;
+        final spec = _decisionProviderSpec(_kOpenCodeProviderId);
+        _decisionModelCtrl.text = spec.defaultModel;
+        _decisionBaseUrlCtrl.text = spec.defaultBaseUrl;
+      }
+    });
+    _setFeedback(
+      s.t(
+        'OpenCode 무료 기본값을 채웠습니다. 확인 후 저장해 주세요.',
+        'Filled the OpenCode free defaults. Review them and save.',
+      ),
+    );
   }
 
   /// Decision-provider catalog for the current render pass (never empty).
@@ -1879,6 +1946,10 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                   });
                 },
         ),
+        if (_showOpenCodeGuide) ...[
+          const SizedBox(height: 4),
+          _buildOpenCodeGuideCard(s, cs),
+        ],
         const SizedBox(height: 10),
         TextField(
           key: const ValueKey('hubbot-base-url-field'),
@@ -1936,6 +2007,153 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           hint: apiKeyHint,
         ),
       ],
+    );
+  }
+
+  /// OpenCode 가입 / 로그인 연계 안내 카드: explains the free defaults
+  /// (`deepseek-v4.1-flash-free` LLM, `jev-1.13-free` decision) and links out
+  /// to https://opencode.ai/auth for signup / login + API key linking.
+  Widget _buildOpenCodeGuideCard(AppStrings s, ColorScheme cs) {
+    return Container(
+      key: const ValueKey('hubbot-opencode-guide-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        // Concentric: wraps AppRadius.md inputs/controls at a 12dp inset.
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.md, padding: 12),
+        ),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.10),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            s.t('OpenCode Zen (무료)', 'OpenCode Zen (free)'),
+            key: const ValueKey('hubbot-opencode-guide-title'),
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              height: 1.25,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              'OpenCode에 가입·로그인한 뒤 API 키를 붙여넣어 연결하거나, 키 없이 무료 기본 모델로 바로 시작할 수 있습니다. 무료 기본값: LLM deepseek-v4.1-flash-free · 빠른 판단 jev-1.13-free.',
+              'Sign up or sign in to OpenCode and paste an API key, or start right away with the free models. Free defaults: LLM deepseek-v4.1-flash-free · decision jev-1.13-free.',
+            ),
+            key: const ValueKey('hubbot-opencode-guide-note'),
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.35,
+              color: cs.onSurface.withValues(alpha: 0.72),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            key: const ValueKey('hubbot-opencode-guide-actions'),
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('hubbot-opencode-auth-btn'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _busy
+                    ? null
+                    : () => _openUrl(_kOpenCodeAuthUrl),
+                icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                label: Text(
+                  s.t('OpenCode 가입 / 로그인 열기', 'Open OpenCode sign up / sign in'),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              FilledButton.icon(
+                key: const ValueKey('hubbot-opencode-apply-btn'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _busy ? null : _applyOpenCodeDefaults,
+                icon: const Icon(Icons.bolt_rounded, size: 17),
+                label: Text(s.t('무료 기본값 사용', 'Use free defaults')),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Compact OpenCode row inside the decision card: free `jev-1.13-free`
+  /// decision default, signup link and the same 1-click apply.
+  Widget _buildOpenCodeDecisionRow(AppStrings s, ColorScheme cs) {
+    return Container(
+      key: const ValueKey('hubbot-opencode-decision-row'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: cs.onSurface.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.sm, padding: 10),
+        ),
+        border: Border.all(color: cs.onSurface.withValues(alpha: 0.12)),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            s.t(
+              'OpenCode 무료 디시전 jev-1.13-free · 키 없이 바로 시작, 가입 후 API 키 연결 가능.',
+              'OpenCode free decision jev-1.13-free · start keyless, or link an API key after signing up.',
+            ),
+            key: const ValueKey('hubbot-opencode-decision-note'),
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.35,
+              color: cs.onSurface.withValues(alpha: 0.68),
+            ),
+          ),
+          OutlinedButton.icon(
+            key: const ValueKey('hubbot-opencode-decision-auth-btn'),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+            onPressed: _busy
+                ? null
+                : () => _openUrl(_kOpenCodeAuthUrl),
+            icon: const Icon(Icons.open_in_new_rounded, size: 17),
+            label: Text(
+              s.t('가입 / 로그인', 'Sign up / sign in'),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          FilledButton.tonalIcon(
+            key: const ValueKey('hubbot-opencode-decision-apply-btn'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+            onPressed: _busy ? null : _applyOpenCodeDefaults,
+            icon: const Icon(Icons.bolt_rounded, size: 17),
+            label: Text(
+              s.t('무료 기본값 사용', 'Use free defaults'),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -2277,6 +2495,10 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           if (!_decisionStats.isEmpty) ...[
             const SizedBox(height: 8),
             _buildDecisionStatsBanner(s, cs),
+          ],
+          if (_showOpenCodeDecisionGuide) ...[
+            const SizedBox(height: 8),
+            _buildOpenCodeDecisionRow(s, cs),
           ],
           if (_decisionMode != 'off') ...[
             const SizedBox(height: 10),
