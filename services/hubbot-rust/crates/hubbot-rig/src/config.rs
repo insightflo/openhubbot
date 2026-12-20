@@ -437,6 +437,12 @@ pub struct HubBotConfig {
     pub handoff_compact_saturation_count: u32,
     #[serde(default = "default_voice_call_timeout_ms")]
     pub voice_call_timeout_ms: u64,
+    /// Normalized reasoning effort knob for the main brain: `"auto" | "off" |
+    /// "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`. Empty,
+    /// missing, or unknown values normalize to `"auto"` (provider default
+    /// behavior: no explicit reasoning field reaches the wire).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Decision-model pre-turn fact-lookup classifier mode: `"off"` |
     /// `"shadow"` (observe only, never inject) | `"on"` (inject the
     /// verified fact snapshot). Empty falls back to the legacy
@@ -511,6 +517,7 @@ impl fmt::Debug for HubBotConfig {
                 &self.handoff_compact_saturation_count,
             )
             .field("voice_call_timeout_ms", &self.voice_call_timeout_ms)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("decision_mode", &self.decision_mode)
             .field("decision_enabled", &self.decision_enabled)
             .field("decision_provider", &self.decision_provider)
@@ -535,10 +542,16 @@ impl Default for HubBotConfig {
 }
 
 impl HubBotConfig {
-    /// The canonical provider id, applying the alias table used by the Bun
+    /// Canonical provider id, applying the alias table used by the Bun
     /// implementation for legacy config files.
     pub fn canonical_provider(&self) -> String {
         canonical_provider_id(&self.provider)
+    }
+
+    /// Normalized reasoning effort for the main brain (unknown spellings fall
+    /// back to [`ReasoningEffort::Auto`], which sends no reasoning field).
+    pub fn effective_reasoning_effort(&self) -> ReasoningEffort {
+        ReasoningEffort::parse(self.reasoning_effort.as_deref())
     }
 
     /// Whether the watchdog is enabled after considering both field names.
@@ -855,6 +868,74 @@ pub fn canonical_provider_id(id: &str) -> String {
     }
 }
 
+/// Normalized reasoning effort level shared by the broker config payload and
+/// the LLM wire builders. The broker advertises these exact levels in
+/// `GET /api/hubbot/config` (`reasoning_capabilities.levels`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReasoningEffort {
+    /// Provider default behavior: no explicit reasoning field is sent.
+    #[default]
+    Auto,
+    /// Reasoning explicitly disabled where the provider supports it.
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    /// Extra-high effort (OpenAI-style wires); Anthropic maps it to `max`.
+    XHigh,
+    /// The strongest reasoning the model family offers.
+    Max,
+}
+
+impl ReasoningEffort {
+    /// Parse one raw config value; unknown, empty, or missing spellings
+    /// normalize to [`ReasoningEffort::Auto`] so a corrupted config can never
+    /// produce a bogus wire field.
+    pub fn parse(raw: Option<&str>) -> Self {
+        let normalized = raw
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase);
+        match normalized.as_deref() {
+            Some("auto") => Self::Auto,
+            Some("off") => Self::Off,
+            Some("minimal") => Self::Minimal,
+            Some("low") => Self::Low,
+            Some("medium") => Self::Medium,
+            Some("high") => Self::High,
+            Some("xhigh") => Self::XHigh,
+            Some("max") => Self::Max,
+            _ => Self::Auto,
+        }
+    }
+
+    /// The canonical lowercase config word for this level.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// Whether an explicit reasoning field must reach the provider wire.
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Auto | Self::Off)
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Runtime environment for the sidecar process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubBotRuntimeEnv {
@@ -1113,6 +1194,36 @@ mod tests {
         assert!(config.watchdog_enabled);
         assert_eq!(config.stall_threshold_minutes, 15);
         assert_eq!(config.voice_call_timeout_ms, 30_000);
+        // The additive reasoning knob defaults to auto (no wire field).
+        assert_eq!(config.reasoning_effort, None);
+        assert_eq!(config.effective_reasoning_effort(), ReasoningEffort::Auto);
+    }
+
+    #[test]
+    fn reasoning_effort_parsing_normalizes_unknown_to_auto() {
+        for (raw, expected) in [
+            (None, ReasoningEffort::Auto),
+            (Some(""), ReasoningEffort::Auto),
+            (Some("   "), ReasoningEffort::Auto),
+            (Some("turbo"), ReasoningEffort::Auto),
+            (Some("HIGH"), ReasoningEffort::High),
+            (Some("  Medium "), ReasoningEffort::Medium),
+            (Some("xhigh"), ReasoningEffort::XHigh),
+            (Some("max"), ReasoningEffort::Max),
+            (Some("minimal"), ReasoningEffort::Minimal),
+            (Some("off"), ReasoningEffort::Off),
+            (Some("auto"), ReasoningEffort::Auto),
+        ] {
+            let config: HubBotConfig = serde_json::from_value(serde_json::json!({
+                "reasoning_effort": raw,
+            }))
+            .expect("parse");
+            assert_eq!(config.effective_reasoning_effort(), expected, "raw={raw:?}");
+        }
+        assert_eq!(ReasoningEffort::High.as_str(), "high");
+        assert!(ReasoningEffort::Max.is_active());
+        assert!(!ReasoningEffort::Auto.is_active());
+        assert!(!ReasoningEffort::Off.is_active());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::config::{
-    HubBotConfig, OPENCODE_DEFAULT_BASE_URL, OPENCODE_DEFAULT_FREE_LLM_MODEL,
+    HubBotConfig, OPENCODE_DEFAULT_BASE_URL, OPENCODE_DEFAULT_FREE_LLM_MODEL, ReasoningEffort,
     canonical_provider_id, is_opencode_free_model,
 };
 use crate::redact::SecretRedactor;
@@ -31,6 +31,9 @@ const ENV_IDLE_TIMEOUT_SECS: &str = "HUBBOT_LLM_IDLE_TIMEOUT_SECS";
 const ENV_TIMEOUT_SECS: &str = "HUBBOT_LLM_TIMEOUT_SECS";
 const ENV_DEFERRED_TOOLS: &str = "HUBBOT_DEFERRED_TOOLS";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4_096;
+/// Headroom added on top of an Anthropic `thinking.budget_tokens` budget so
+/// `max_tokens` always has room for the visible answer, not just the thinking.
+const ANTHROPIC_THINKING_HEADROOM_TOKENS: u64 = 2_048;
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 
@@ -867,6 +870,43 @@ pub fn is_context_overflow_llm_error(error: &LlmError) -> bool {
         || lower.contains("code 413")
 }
 
+/// Whether a provider error looks like an HTTP 400/422-style rejection of the
+/// `thinking` / `budget_tokens` / `reasoning_effort` request fields. The turn
+/// path retries once without reasoning on matches so unsupported models never
+/// fail hard; every other error keeps its original semantics.
+pub fn is_reasoning_rejection(error: &LlmError) -> bool {
+    let LlmError::Provider(message) = error else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let mentions_reasoning = lower.contains("thinking")
+        || lower.contains("budget_tokens")
+        || lower.contains("reasoning_effort")
+        || lower.contains("reasoning effort")
+        || lower.contains("reasoning");
+    if !mentions_reasoning {
+        return false;
+    }
+    const REJECTION_MARKERS: [&str; 13] = [
+        "400",
+        "422",
+        "bad request",
+        "invalid",
+        "unsupported",
+        "unrecognized",
+        "unknown",
+        "not supported",
+        "not allowed",
+        "disallowed",
+        "extra_forbidden",
+        "extra inputs",
+        "unexpected",
+    ];
+    REJECTION_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderKind {
     OpenAiCompatible,
@@ -895,6 +935,38 @@ pub struct HubBotLlmClient {
     deferred_tools: Option<bool>,
     deferred_disabled: Arc<AtomicBool>,
     replay_cache: AnthropicReplayCache,
+    reasoning: ReasoningEffort,
+}
+
+impl ReasoningEffort {
+    /// Anthropic `thinking.budget_tokens` budget for this level (`None` when
+    /// the level sends no explicit reasoning field). `xhigh` maps to the
+    /// `max` budget because Anthropic has no extra-high tier.
+    pub fn anthropic_budget_tokens(self) -> Option<u64> {
+        match self {
+            Self::Minimal | Self::Low => Some(1_024),
+            Self::Medium => Some(4_096),
+            Self::High => Some(8_192),
+            Self::XHigh | Self::Max => Some(16_384),
+            _ => None,
+        }
+    }
+
+    /// OpenAI-compatible `reasoning_effort` wire word for this level
+    /// (`None` when the level sends no explicit reasoning field). `max`
+    /// clamps to `high`, the strongest effort the chat-completions wire
+    /// accepts.
+    pub fn openai_reasoning_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Minimal => Some("minimal"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+            Self::Max => Some("high"),
+            _ => None,
+        }
+    }
 }
 
 impl HubBotLlmClient {
@@ -967,6 +1039,7 @@ impl HubBotLlmClient {
             deferred_tools: None,
             deferred_disabled: Arc::new(AtomicBool::new(false)),
             replay_cache: Arc::new(Mutex::new(VecDeque::new())),
+            reasoning: ReasoningEffort::Auto,
         })
     }
 
@@ -999,7 +1072,8 @@ impl HubBotLlmClient {
             &config.canonical_provider(),
             &config.base_url,
         ))
-        .with_idle_timeout(env_secs(ENV_IDLE_TIMEOUT_SECS).unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT)))
+        .with_idle_timeout(env_secs(ENV_IDLE_TIMEOUT_SECS).unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT))
+        .with_reasoning_effort(config.effective_reasoning_effort()))
     }
 
     /// Override the per-turn (non-streaming) timeout. `Duration::ZERO`
@@ -1029,6 +1103,18 @@ impl HubBotLlmClient {
         self
     }
 
+    /// Set the normalized reasoning effort level carried into provider
+    /// requests. `Auto` (the default) sends no reasoning field at all.
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning = effort;
+        self
+    }
+
+    /// The configured reasoning effort level.
+    pub fn reasoning_effort(&self) -> ReasoningEffort {
+        self.reasoning
+    }
+
     /// The canonical provider id.
     pub fn provider(&self) -> &str {
         &self.provider
@@ -1044,15 +1130,15 @@ impl HubBotLlmClient {
         &self.base_url
     }
 
-    /// Run one non-streaming completion turn. Dropping the provider future on
-    /// cancellation aborts the underlying HTTP request; each call takes its
-    /// own [`CancellationToken`], so independent work sessions never share a
-    /// cancellation lifecycle accidentally.
     /// Run one completion turn, streaming or not depending on
     /// configuration. Streaming turns apply a per-chunk idle timeout (every
     /// received chunk resets it, so an actively thinking/streaming model is
     /// never cut off by a wall clock); non-streaming turns apply the
-    /// configured total timeout, or none at all when it is zero.
+    /// configured total timeout, or none at all when it is zero. Dropping
+    /// the provider future on cancellation aborts the underlying HTTP
+    /// request; each call takes its own [`CancellationToken`], so
+    /// independent work sessions never share a cancellation lifecycle
+    /// accidentally.
     /// The configured model id, used for trace span labels.
     pub fn model_name(&self) -> &str {
         &self.model
@@ -1073,10 +1159,20 @@ impl HubBotLlmClient {
                 .complete_deferred(messages, tools, max_tokens, cancellation)
                 .await;
         }
-        let request = self.build_request(messages, tools, max_tokens)?;
-        if self.streaming {
-            return self.call_provider_streaming(request, &cancellation).await;
-        }
+        self.complete_non_deferred(messages, tools, max_tokens, &cancellation)
+            .await
+    }
+
+    /// One rig-wired completion attempt, streaming or not depending on
+    /// configuration. Streaming turns apply a per-chunk idle timeout (every
+    /// received chunk resets it, so an actively thinking/streaming model is
+    /// never cut off by a wall clock); non-streaming turns apply the
+    /// configured total timeout, or none at all when it is zero.
+    async fn attempt_non_streaming(
+        &self,
+        request: CompletionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<LlmTurnResponse, LlmError> {
         let call = self.call_provider(request);
         if self.timeout.is_zero() {
             let outcome = tokio::select! {
@@ -1103,11 +1199,50 @@ impl HubBotLlmClient {
         result
     }
 
+    /// Non-deferred completion with the graceful reasoning fallback: when the
+    /// provider rejects the `thinking` / `reasoning_effort` request field
+    /// (HTTP 400/422 mentioning it), the turn retries exactly once without
+    /// reasoning so unsupported models never fail hard.
+    async fn complete_non_deferred(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+        max_tokens: Option<u64>,
+        cancellation: &CancellationToken,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let request = self.build_request(messages, tools, max_tokens, true)?;
+        let used_reasoning = request.additional_params.is_some();
+        let outcome = if self.streaming {
+            self.call_provider_streaming(request, cancellation).await
+        } else {
+            self.attempt_non_streaming(request, cancellation).await
+        };
+        match outcome {
+            Ok(response) => Ok(response),
+            Err(error) if used_reasoning && is_reasoning_rejection(&error) => {
+                tracing::warn!(
+                    provider = %self.provider,
+                    model = %self.model,
+                    effort = %self.reasoning,
+                    "provider rejected the reasoning request field; retrying once without reasoning"
+                );
+                let retry = self.build_request(messages, tools, max_tokens, false)?;
+                if self.streaming {
+                    self.call_provider_streaming(retry, cancellation).await
+                } else {
+                    self.attempt_non_streaming(retry, cancellation).await
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn build_request(
         &self,
         messages: &[LlmMessage],
         tools: &[LlmToolDef],
         max_tokens: Option<u64>,
+        include_reasoning: bool,
     ) -> Result<CompletionRequest, LlmError> {
         if messages.is_empty() {
             return Err(LlmError::EmptyMessages);
@@ -1140,7 +1275,43 @@ impl HubBotLlmClient {
                 max_tokens
             }
         };
+        // Reasoning knob (broker `reasoning_effort`): normalized levels map
+        // onto the provider's own wire field. `auto`/`off` and providers with
+        // no mapping send nothing, matching pre-knob requests byte for byte.
+        let mut reasoning_params = serde_json::Map::new();
+        if include_reasoning && self.reasoning.is_active() {
+            match self.kind {
+                ProviderKind::Anthropic => {
+                    if let Some(budget) = self.reasoning.anthropic_budget_tokens() {
+                        reasoning_params.insert(
+                            "thinking".to_owned(),
+                            json!({"type": "enabled", "budget_tokens": budget}),
+                        );
+                    }
+                }
+                // rig speaks the OpenAI chat-completions wire for both kinds,
+                // so both take the same `reasoning_effort` field.
+                ProviderKind::OpenAiCompatible | ProviderKind::Ollama => {
+                    if let Some(effort) = self.reasoning.openai_reasoning_effort() {
+                        reasoning_params.insert("reasoning_effort".to_owned(), json!(effort));
+                    }
+                }
+                ProviderKind::Gemini => {}
+            }
+        }
+        let effective_max_tokens = match self.kind {
+            ProviderKind::Anthropic if include_reasoning && self.reasoning.is_active() => {
+                let budget = self.reasoning.anthropic_budget_tokens();
+                effective_max_tokens.map(|tokens| {
+                    tokens.max(budget.unwrap_or(0) + ANTHROPIC_THINKING_HEADROOM_TOKENS)
+                })
+            }
+            _ => effective_max_tokens,
+        };
         request = request.max_tokens(effective_max_tokens);
+        if !reasoning_params.is_empty() {
+            request.additional_params = Some(Value::Object(reasoning_params));
+        }
         Ok(request)
     }
 
@@ -1398,18 +1569,47 @@ impl HubBotLlmClient {
                     model = %self.model,
                     "Anthropic deferred tool loading unsupported; falling back to rig-core"
                 );
-                let request = self.build_request(messages, tools, max_tokens)?;
+                let request = self.build_request(messages, tools, max_tokens, true)?;
+                let used_reasoning = request.additional_params.is_some();
                 if self.streaming {
                     match self.call_provider_streaming(request, &cancellation).await {
                         Ok(response) => Ok(response),
+                        Err(fallback) if used_reasoning && is_reasoning_rejection(&fallback) => {
+                            tracing::warn!(
+                                provider = %self.provider,
+                                model = %self.model,
+                                effort = %self.reasoning,
+                                "provider rejected the reasoning request field; retrying once without reasoning"
+                            );
+                            let retry = self.build_request(messages, tools, max_tokens, false)?;
+                            match self.call_provider_streaming(retry, &cancellation).await {
+                                Ok(response) => Ok(response),
+                                Err(fallback) => {
+                                    Err(self.combine_fallback_error(&primary, fallback))
+                                }
+                            }
+                        }
                         Err(fallback) => Err(self.combine_fallback_error(&primary, fallback)),
                     }
                 } else {
-                    match self.call_provider(request).await {
-                        Ok(response) => Ok(self.convert_response(response)),
-                        Err(error) => {
-                            Err(self.combine_fallback_error(&primary, self.provider_error(error)))
+                    match self.attempt_non_streaming(request, &cancellation).await {
+                        Ok(response) => Ok(response),
+                        Err(fallback) if used_reasoning && is_reasoning_rejection(&fallback) => {
+                            tracing::warn!(
+                                provider = %self.provider,
+                                model = %self.model,
+                                effort = %self.reasoning,
+                                "provider rejected the reasoning request field; retrying once without reasoning"
+                            );
+                            let retry = self.build_request(messages, tools, max_tokens, false)?;
+                            match self.attempt_non_streaming(retry, &cancellation).await {
+                                Ok(response) => Ok(response),
+                                Err(fallback) => {
+                                    Err(self.combine_fallback_error(&primary, fallback))
+                                }
+                            }
                         }
+                        Err(error) => Err(self.combine_fallback_error(&primary, error)),
                     }
                 }
             }
@@ -1526,6 +1726,66 @@ impl HubBotLlmClient {
         stream: bool,
         cancellation: &CancellationToken,
     ) -> Result<AnthropicOutcome, DeferredFailure> {
+        // Reasoning knob: the deferred wire carries the same thinking budget
+        // as the rig path, with max_tokens always covering budget + headroom.
+        let thinking_budget = self
+            .reasoning
+            .anthropic_budget_tokens()
+            .filter(|_| self.reasoning.is_active());
+        let effective_max_tokens = thinking_budget.map_or(max_tokens, |budget| {
+            max_tokens.max(budget + ANTHROPIC_THINKING_HEADROOM_TOKENS)
+        });
+        let outcome = self
+            .anthropic_deferred_send(
+                messages,
+                system,
+                tools,
+                effective_max_tokens,
+                thinking_budget,
+                stream,
+                cancellation,
+            )
+            .await;
+        match outcome {
+            Ok(outcome) => Ok(outcome),
+            Err(DeferredFailure::Other(error))
+                if thinking_budget.is_some() && is_reasoning_rejection(&error) =>
+            {
+                tracing::warn!(
+                    provider = %self.provider,
+                    model = %self.model,
+                    effort = %self.reasoning,
+                    "provider rejected the thinking request field; retrying deferred turn without reasoning"
+                );
+                self.anthropic_deferred_send(
+                    messages,
+                    system,
+                    tools,
+                    effective_max_tokens,
+                    None,
+                    stream,
+                    cancellation,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Send one raw Anthropic Messages request for the deferred tool path.
+    /// `thinking_budget` (when set) adds `thinking: {type: enabled}` and the
+    /// caller already bumped `max_tokens` to cover budget + headroom.
+    #[allow(clippy::too_many_arguments)]
+    async fn anthropic_deferred_send(
+        &self,
+        messages: &[Value],
+        system: Option<&str>,
+        tools: &[Value],
+        max_tokens: u64,
+        thinking_budget: Option<u64>,
+        stream: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<AnthropicOutcome, DeferredFailure> {
         let mut body = json!({
             "model": self.model,
             "max_tokens": max_tokens,
@@ -1537,6 +1797,9 @@ impl HubBotLlmClient {
         }
         if stream {
             body["stream"] = json!(true);
+        }
+        if let Some(budget) = thinking_budget {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         }
         let request = reqwest::Client::new()
             .post(anthropic_messages_endpoint(&self.base_url))
@@ -3258,6 +3521,293 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
         assert_eq!(body["max_tokens"], ANTHROPIC_DEFAULT_MAX_TOKENS);
+    }
+
+    fn anthropic_reasoning_ok() -> Value {
+        json!({
+            "id":"msg_reasoning",
+            "type":"message",
+            "role":"assistant",
+            "model":"claude-sonnet-4-6",
+            "content":[{"type":"text","text":"추론 완료."}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":12,"output_tokens":6}
+        })
+    }
+
+    fn openai_reasoning_ok() -> Value {
+        json!({
+            "id":"chatcmpl-reasoning",
+            "object":"chat.completion",
+            "created":0,
+            "model":"glm-5.3",
+            "choices":[{
+                "index":0,
+                "message":{"role":"assistant","content":"추론 완료."},
+                "finish_reason":"stop"
+            }],
+            "usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}
+        })
+    }
+
+    #[tokio::test]
+    async fn anthropic_reasoning_effort_sets_thinking_budget_and_bumps_max_tokens() {
+        let server = MockHttpServer::start(|_| (200, anthropic_reasoning_ok())).await;
+        let client = HubBotLlmClient::new(
+            "anthropic",
+            "claude-sonnet-4-6",
+            server.url(""),
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("anthropic client")
+        .with_reasoning_effort(ReasoningEffort::High);
+        let response = client
+            .complete(
+                &[LlmMessage::user("깊게 생각해서 답해줘")],
+                &[],
+                Some(100),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("anthropic completion");
+        assert_eq!(response.text, "추론 완료.");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8_192}),
+            "high effort must request an explicit thinking budget"
+        );
+        // max_tokens must always cover the thinking budget plus visible-answer
+        // headroom, even when the caller asked for far fewer tokens.
+        assert_eq!(
+            body["max_tokens"],
+            8_192 + ANTHROPIC_THINKING_HEADROOM_TOKENS,
+            "max_tokens must cover budget + headroom"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_reasoning_auto_and_off_omit_thinking() {
+        for effort in [ReasoningEffort::Auto, ReasoningEffort::Off] {
+            let server = MockHttpServer::start(|_| (200, anthropic_reasoning_ok())).await;
+            let client = HubBotLlmClient::new(
+                "anthropic",
+                "claude-sonnet-4-6",
+                server.url(""),
+                API_SECRET,
+                Duration::from_secs(2),
+            )
+            .expect("anthropic client")
+            .with_reasoning_effort(effort);
+            client
+                .complete(
+                    &[LlmMessage::user("기본 동작으로 답해줘")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("anthropic completion");
+            let recorded = server.requests();
+            assert_eq!(recorded.len(), 1);
+            let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+            assert!(
+                body.get("thinking").is_none(),
+                "{effort} must send no thinking field: {body}"
+            );
+            assert_eq!(body["max_tokens"], ANTHROPIC_DEFAULT_MAX_TOKENS);
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_reasoning_effort_sets_wire_field() {
+        for (effort, expected) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::XHigh, "xhigh"),
+            (ReasoningEffort::Max, "high"),
+            (ReasoningEffort::Minimal, "minimal"),
+        ] {
+            let server = MockHttpServer::start(|_| (200, openai_reasoning_ok())).await;
+            let client = HubBotLlmClient::new(
+                "openai",
+                "glm-5.3",
+                server.url("/v1"),
+                API_SECRET,
+                Duration::from_secs(2),
+            )
+            .expect("openai client")
+            .with_reasoning_effort(effort);
+            client
+                .complete(
+                    &[LlmMessage::user("추론 수준으로 답해줘")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("openai completion");
+            let recorded = server.requests();
+            assert_eq!(recorded.len(), 1);
+            let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+            assert_eq!(
+                body["reasoning_effort"],
+                Value::String(expected.to_owned()),
+                "{effort} must map onto the {expected} wire word"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_reasoning_auto_and_off_omit_wire_field() {
+        for effort in [ReasoningEffort::Auto, ReasoningEffort::Off] {
+            let server = MockHttpServer::start(|_| (200, openai_reasoning_ok())).await;
+            let client = HubBotLlmClient::new(
+                "zai",
+                "glm-5.3",
+                server.url("/v1"),
+                API_SECRET,
+                Duration::from_secs(2),
+            )
+            .expect("openai-compatible client")
+            .with_reasoning_effort(effort);
+            client
+                .complete(
+                    &[LlmMessage::user("기본 동작으로 답해줘")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("openai completion");
+            let recorded = server.requests();
+            assert_eq!(recorded.len(), 1);
+            let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "{effort} must send no reasoning_effort field: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_rejection_retries_once_without_reasoning() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = {
+            let calls = std::sync::Arc::clone(&calls);
+            MockHttpServer::start(move |_| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        400,
+                        json!({
+                            "error": {
+                                "message": "Invalid request: reasoning_effort is not supported by this model",
+                                "type": "invalid_request_error"
+                            }
+                        }),
+                    )
+                } else {
+                    (200, openai_reasoning_ok())
+                }
+            })
+        }
+        .await;
+        let client = HubBotLlmClient::new(
+            "openai",
+            "glm-5.3",
+            server.url("/v1"),
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("openai client")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+        let response = client
+            .complete(
+                &[LlmMessage::user("이 모델은 추론 필드를 모른다")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("fallback retry must succeed");
+        assert_eq!(response.text, "추론 완료.");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 2, "exactly one reasoning-less retry");
+        let first: Value = serde_json::from_str(&recorded[0].body).expect("first body");
+        assert_eq!(first["reasoning_effort"], "medium");
+        let second: Value = serde_json::from_str(&recorded[1].body).expect("second body");
+        assert!(
+            second.get("reasoning_effort").is_none(),
+            "the retry must omit the rejected reasoning field: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_reasoning_400_keeps_original_error_without_retry() {
+        let server = MockHttpServer::start(|_| {
+            (
+                400,
+                json!({"error": {"message": "HTTP 400 bad request: invalid message payload"}}),
+            )
+        })
+        .await;
+        let client = HubBotLlmClient::new(
+            "openai",
+            "glm-5.3",
+            server.url("/v1"),
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("openai client")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+        let error = client
+            .complete(
+                &[LlmMessage::user("일반 400은 재시도 없이 그대로")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("plain 400 must keep failing");
+        assert!(
+            matches!(&error, LlmError::Provider(message) if message.contains("invalid message payload"))
+        );
+        assert_eq!(server.requests().len(), 1, "no retry for unrelated 400s");
+    }
+
+    #[test]
+    fn reasoning_rejection_classifier_matches_only_reasoning_400s() {
+        for message in [
+            "400 - thinking is not supported by this model",
+            "Invalid request: budget_tokens must be less than max_tokens",
+            "unrecognized request argument: reasoning_effort",
+            "extra_forbidden: reasoning effort field is not allowed",
+        ] {
+            assert!(
+                is_reasoning_rejection(&LlmError::Provider(message.to_owned())),
+                "should classify reasoning rejection: {message}"
+            );
+        }
+        for message in [
+            "HTTP 429 rate limit exceeded",
+            "400 - invalid message payload",
+            "context_length_exceeded: maximum context length is 128000",
+        ] {
+            assert!(
+                !is_reasoning_rejection(&LlmError::Provider(message.to_owned())),
+                "should reject non-reasoning errors: {message}"
+            );
+        }
+        assert!(!is_reasoning_rejection(&LlmError::Timeout {
+            milliseconds: 1
+        }));
     }
 
     #[tokio::test]
