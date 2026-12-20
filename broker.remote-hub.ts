@@ -3525,6 +3525,33 @@ function normalizeHubBotReportFormat(raw: unknown, hasHtml: boolean): string {
 // derived from the hub token, so report bodies can be shared as plain
 // `text/html` without leaking the token itself.
 
+// Resolve the origin embedded in report `html_view_url` links. The broker is
+// usually reached on a loopback bind (e.g. peers-hubbot -> 127.0.0.1:7899), so
+// a naive `url.origin` would hand out links that break outside the box. An
+// explicitly configured public URL wins, then trusted proxy forward headers,
+// then the request URL's own origin.
+function reportHtmlViewOrigin(req: Request, url: URL): string {
+  const configured = (process.env.CLAUDE_PEERS_PUBLIC_URL ?? process.env.PEERS_PUBLIC_URL ?? "").trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.origin;
+    } catch {}
+  }
+  const firstHeaderValue = (name: string): string => (req.headers.get(name) ?? "").split(",")[0].trim();
+  const proto = firstHeaderValue("X-Forwarded-Proto").toLowerCase();
+  const host = firstHeaderValue("X-Forwarded-Host");
+  if ((proto === "http" || proto === "https") && host && !/[\s/]/.test(host)) {
+    try {
+      const forwarded = new URL(`${proto}://${host}`);
+      // Round-trip check rejects junk like userinfo (`evil@real.host`) or
+      // malformed ports that URL parsing would silently rewrite.
+      if (forwarded.host === host) return forwarded.origin;
+    } catch {}
+  }
+  return url.origin;
+}
+
 function hubBotReportHtmlSignature(reportId: number, exp: number): string {
   return createHmac("sha256", HUB_TOKEN).update(`${reportId}.${exp}`).digest("hex");
 }
@@ -4091,7 +4118,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
   if (sub === "/reports") {
     if (method === "GET") {
       return Response.json(
-        listHubBotReports(Object.fromEntries(url.searchParams.entries()), url.origin),
+        listHubBotReports(Object.fromEntries(url.searchParams.entries()), reportHtmlViewOrigin(req, url)),
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -4105,7 +4132,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
         {
           ok: true,
           id: report.id,
-          report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: url.origin }),
+          report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: reportHtmlViewOrigin(req, url) }),
           open_marker: `[[report:${report.id}|${safeTitle}]]`,
         },
         { status: 201 },
@@ -4119,7 +4146,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       const report = hubBotReportRow(id);
       if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
       return Response.json(
-        { ok: true, report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: url.origin }) },
+        { ok: true, report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: reportHtmlViewOrigin(req, url) }) },
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -4127,7 +4154,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       const body = await readJsonObject(req, { allowEmpty: true });
       const report = patchHubBotReport(id, body);
       if (!report) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
-      return Response.json({ ok: true, report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: url.origin }) });
+      return Response.json({ ok: true, report: hubBotReportToPublic(report, { includeBody: true, htmlViewOrigin: reportHtmlViewOrigin(req, url) }) });
     }
     if (method === "DELETE") {
       const report = deleteHubBotReport(id);
