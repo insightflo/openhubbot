@@ -21,7 +21,7 @@ pub struct HubBotBuiltinSkill {
     pub prompt: &'static str,
 }
 
-/// The twelve built-in skills (eight COO skills plus four executive
+/// The thirteen built-in skills (eight COO skills plus five executive
 /// secretary skills) in stable registry order.
 pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
     HubBotBuiltinSkill {
@@ -132,6 +132,15 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         summary: "최근 대화의 인물·조건·예외를 자동 상속하고, 관련 읽기 확인을 한 턴에 묶은 뒤 추론 의도와 묶음 실행안을 한 번의 확인으로 제시합니다.",
         prompt: "proactive_synthesis: 최근 대화의 인물·조건·예외는 자동 상속하고 재질문하지 않는다.\n관련 읽기 확인·교차검증은 한 턴에 묶어 실행한다.\n열린 질문 대신 추론 의도 1줄+묶음 실행안을 제시해 '응'으로 확인받고, 승인 전 외부 변경은 금지한다.",
     },
+    HubBotBuiltinSkill {
+        id: "problem_solving",
+        name: "problem_solving (통합 문제해결 하네스 / Problem-Solving Harness)",
+        category: "executive",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "갭 정의, 하늘(사실)·비(해석)·우산(행동) 분리, n Whys + MECE 트리, 영향도×난이도 2×2 우선순위, 피라미드 결론으로 문제를 구조적으로 풀고 긴 분석은 단일 스크롤 시각 HTML 보고서로 발행합니다.",
+        prompt: "problem_solving: 갭 정의로 시작(현황 vs 목표를 수치·기준시점으로 고정), 하늘(사실)/비(해석)/우산(행동)으로 분리하고 하늘 칸에 추측·해석·당위 표현 금지, n Whys+MECE 트리로 원인·선택지를 중복·누락 없이 분해, 영향도×난이도 2×2 매트릭스로 Quick Win 선정, 결론·권고를 맨 앞에 두고 근거·다음 행동으로 닫기.",
+    },
 ];
 
 fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
@@ -150,7 +159,7 @@ fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
 
 /// Render the compact active-skills prompt section within its hard character
 /// budget. An empty `enabled_ids` slice means the deployment never stored an
-/// explicit selection, so all twelve built-ins are enabled by default.
+/// explicit selection, so all thirteen built-ins are enabled by default.
 pub fn render_active_skills_section(enabled_ids: &[String]) -> String {
     let enabled = skill_ids_default_or_requested(enabled_ids);
     if enabled.is_empty() {
@@ -183,8 +192,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_contains_exactly_the_twelve_builtin_skills() {
-        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 12);
+    fn registry_contains_exactly_the_thirteen_builtin_skills() {
+        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 13);
         let ids = HUBBOT_BUILTIN_SKILLS
             .iter()
             .map(|skill| skill.id)
@@ -203,7 +212,8 @@ mod tests {
                 "executive_briefing",
                 "delegation_boundary",
                 "proactive_followthrough",
-                "proactive_synthesis"
+                "proactive_synthesis",
+                "problem_solving"
             ]
         );
         let executive = HUBBOT_BUILTIN_SKILLS
@@ -217,7 +227,8 @@ mod tests {
                 "executive_briefing",
                 "delegation_boundary",
                 "proactive_followthrough",
-                "proactive_synthesis"
+                "proactive_synthesis",
+                "problem_solving"
             ]
         );
     }
@@ -274,10 +285,23 @@ mod tests {
         assert!(proactive.prompt.contains("'응'"));
         assert!(proactive.prompt.contains("승인 전 외부 변경은 금지"));
         assert_eq!(proactive.prompt.lines().count(), 3);
+        let problem_solving = HUBBOT_BUILTIN_SKILLS
+            .iter()
+            .find(|skill| skill.id == "problem_solving")
+            .expect("problem_solving skill");
+        assert!(problem_solving.prompt.contains("갭 정의"));
+        assert!(
+            problem_solving
+                .prompt
+                .contains("하늘(사실)/비(해석)/우산(행동)")
+        );
+        assert!(problem_solving.prompt.contains("MECE"));
+        assert!(problem_solving.prompt.contains("2×2"));
+        assert!(problem_solving.prompt.contains("Quick Win"));
     }
 
     #[test]
-    fn empty_enabled_list_defaults_to_all_twelve_within_budget() {
+    fn empty_enabled_list_defaults_to_all_thirteen_within_budget() {
         let rendered = render_active_skills_section(&[]);
         assert!(rendered.starts_with("[활성 운영 스킬]"));
         assert!(rendered.chars().count() <= PROMPT_SECTION_MAX_CHARS);
