@@ -672,6 +672,84 @@ class TaskTopicSplitTests(unittest.TestCase):
         self.assertEqual(res_zero["context_count"], 0)
         self.assertEqual(res_zero["task"]["title"], "주제 분리 업무")
 
+    def test_hubbot_sole_assignee_split_creates_task_and_topic_room(self) -> None:
+        # Issue #216 regression: assignees: ["hubbot"] must succeed (201) and
+        # create the task + topic room with hubbot assigned, never HTTP 400.
+        human_id = self._create_human("Boss")
+        bot_a = self._register_bot("HubSplitBot", pid=4112)
+
+        status, m1 = self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": human_id, "to_id": bot_a, "text": "허브봇 단독 업무 맥락 1", "auto_task": False},
+        )
+        self.assertEqual(status, 201, m1)
+        self._poll_messages(bot_a)
+        status, m2 = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": bot_a,
+                "to_id": human_id,
+                "room_id": f"direct:{bot_a}",
+                "text": "확인했습니다. 허브봇에 맡기면 됩니다.",
+            },
+        )
+        self.assertEqual(status, 201, m2)
+
+        status, res = self._req(
+            "POST",
+            "/api/tasks/split-from-room",
+            {
+                "source_room_id": f"direct:{bot_a}",
+                "title": "허브봇 단독 처리 업무",
+                "assignees": ["hubbot"],
+                "context_mode": "recent",
+                "recent_count": 5,
+                "notify_bots": True,
+                "post_source_notice": False,
+                "from_id": "human",
+            },
+        )
+        self.assertEqual(status, 201, res)
+        self.assertTrue(res["ok"])
+        task = res["task"]
+        tid = task["id"]
+        expected_room = f"task:{tid}"
+
+        self.assertEqual(task["title"], "허브봇 단독 처리 업무")
+        self.assertEqual(task["status"], "in_progress")
+        self.assertEqual(task["assignees"], ["hubbot"])
+        self.assertEqual(task["room_id"], expected_room)
+
+        room = res["room"]
+        self.assertIsNotNone(room)
+        self.assertEqual(room["id"], expected_room)
+        self.assertIn("hubbot", room["members"])
+
+        # Topic room persists with hubbot membership and a briefing row.
+        members_row = self._sqlite_one(
+            "SELECT members_json FROM chat_rooms WHERE id = ?", (expected_room,)
+        )
+        self.assertIsNotNone(members_row)
+        self.assertIn("hubbot", json.loads(members_row[0]))
+        task_row = self._sqlite_one(
+            "SELECT assignees_json FROM tasks WHERE id = ?", (tid,)
+        )
+        self.assertIsNotNone(task_row)
+        self.assertIn("hubbot", json.loads(task_row[0]))
+
+        self.assertIsInstance(res["briefing_message_id"], int)
+        self.assertTrue(res["briefing_message_id"] > 0)
+        topic_msgs = self._room_messages(expected_room)
+        briefing = next(
+            (m for m in topic_msgs if m["id"] == res["briefing_message_id"]), None
+        )
+        self.assertIsNotNone(briefing)
+        self.assertIn(f"[대화에서 분리된 업무 #{tid}] 허브봇 단독 처리 업무", briefing["text"])
+        # The briefing to the virtual hubbot identity is settled (no wake loop).
+        self.assertEqual(briefing["delivered"], 1)
+
     def test_peer_pair_room_split_and_notice_visible_without_triggering(self) -> None:
         bot_a = self._register_bot("PairBotA", pid=4112)
         bot_b = self._register_bot("PairBotB", pid=4113)
