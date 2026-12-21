@@ -416,7 +416,13 @@ void main() {
           findsOneWidget,
         );
 
-        await tester.tap(find.text('운영 옵션').first);
+        // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+        final optionsToggle = find.byKey(
+          const ValueKey('hubbot-options-toggle'),
+        );
+        await tester.ensureVisible(optionsToggle);
+        await tester.pump();
+        await tester.tap(optionsToggle);
         await _settle(tester);
 
         expect(
@@ -438,9 +444,12 @@ void main() {
         expect(tester.takeException(), isNull);
 
         // Toggle the first skill off and verify it persists locally + on hub.
-        await tester.tap(
-          find.byKey(const ValueKey('hubbot-skill-pstack-switch')),
+        final pstackSwitch = find.byKey(
+          const ValueKey('hubbot-skill-pstack-switch'),
         );
+        await tester.ensureVisible(pstackSwitch);
+        await tester.pump();
+        await tester.tap(pstackSwitch);
         await _settle(tester);
 
         final local = controller.hubBotSkills;
@@ -473,7 +482,13 @@ void main() {
       );
       await _settle(tester);
 
-      await tester.tap(find.text('운영 옵션').first);
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+      final optionsToggle = find.byKey(
+        const ValueKey('hubbot-options-toggle'),
+      );
+      await tester.ensureVisible(optionsToggle);
+      await tester.pump();
+      await tester.tap(optionsToggle);
       await _settle(tester);
 
       expect(

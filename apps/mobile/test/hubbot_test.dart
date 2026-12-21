@@ -508,6 +508,14 @@ Future<HubController> _createController(_FakeHub fake) async {
   return controller;
 }
 
+/// Taps [key] after scrolling it into view in the unified settings scroll.
+Future<void> _tapVisible(WidgetTester tester, Key key) async {
+  final finder = find.byKey(key);
+  await tester.ensureVisible(finder);
+  await tester.pump();
+  await tester.tap(finder);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -1365,7 +1373,7 @@ void main() {
   });
 
   group('HubBotSettingsSheet', () {
-    testWidgets('switches tabs, handles device/paste code UI, and 0 overflow '
+    testWidgets('unified scroll, inline device/paste code UI, and 0 overflow '
         'at 360x640 @ 1.3x', (tester) async {
       tester.view.physicalSize = const Size(360, 640);
       tester.view.devicePixelRatio = 1.0;
@@ -1401,18 +1409,68 @@ void main() {
       await pumpSheet();
 
       expect(find.byKey(const ValueKey('hubbot-settings-sheet')), findsOneWidget);
-      expect(find.byKey(const ValueKey('hubbot-pane-subscription')), findsOneWidget);
-      expect(find.byKey(const ValueKey('hubbot-cli-status-claude')), findsOneWidget);
+      // Unified single scroll: no 구독 인증 | API 키 | 운영 옵션 tab strip.
+      expect(find.byKey(const ValueKey('hubbot-tab-subscription')), findsNothing);
+      expect(find.byKey(const ValueKey('hubbot-tab-api-key')), findsNothing);
+      expect(find.byKey(const ValueKey('hubbot-tab-options')), findsNothing);
+      expect(find.byKey(const ValueKey('hubbot-primary-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-fallback-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-providers-card')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Device-code flow renders clickable URL + user code.
-      await tester.tap(
-        find.byKey(const ValueKey('hubbot-auth-provider-chatgpt-sub')),
+      // 연결됨: the saved primary (chatgpt-sub) and the logged-in Claude CLI.
+      // 연결 안 됨: Grok has no detected CLI.
+      final connectedGroup = find.byKey(
+        const ValueKey('hubbot-providers-connected'),
       );
+      final disconnectedGroup = find.byKey(
+        const ValueKey('hubbot-providers-disconnected'),
+      );
+      for (final id in ['chatgpt-sub', 'claude-sub']) {
+        expect(
+          find.descendant(
+            of: connectedGroup,
+            matching: find.byKey(ValueKey('hubbot-provider-row-$id')),
+          ),
+          findsOneWidget,
+          reason: '$id must be listed under 연결됨',
+        );
+      }
+      expect(
+        find.descendant(
+          of: disconnectedGroup,
+          matching: find.byKey(const ValueKey('hubbot-provider-row-grok-sub')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('hubbot-provider-status-grok-sub')),
+            )
+            .data,
+        '연결 안 됨',
+      );
+
+      // Tapping a disconnected subscription starts its device-code login at
+      // once, and the URL + user code land inside the visible viewport.
+      final grokRow = find.byKey(const ValueKey('hubbot-provider-row-grok-sub'));
+      await tester.ensureVisible(grokRow);
+      await tester.pump();
+      await tester.tap(grokRow);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-panel-grok-sub')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('hubbot-auth-url')), findsOneWidget);
       expect(find.byKey(const ValueKey('hubbot-auth-user-code')), findsOneWidget);
+      for (final key in ['hubbot-auth-url', 'hubbot-auth-user-code']) {
+        final rect = tester.getRect(find.byKey(ValueKey(key)));
+        expect(rect.top, greaterThanOrEqualTo(0.0), reason: '$key in view');
+        expect(rect.bottom, lessThanOrEqualTo(640.0), reason: '$key in view');
+      }
       expect(tester.takeException(), isNull);
 
       // Cancel cancels the polling timer cleanly.
@@ -1424,18 +1482,32 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      // Paste-code flow for Claude.
-      await tester.ensureVisible(
-        find.byKey(const ValueKey('hubbot-auth-provider-claude-sub')),
+      // Paste-code flow for Claude: a connected subscription opens its panel
+      // and re-login is one explicit tap away.
+      final claudeRow = find.byKey(
+        const ValueKey('hubbot-provider-row-claude-sub'),
       );
+      await tester.ensureVisible(claudeRow);
       await tester.pump();
-      await tester.tap(
-        find.byKey(const ValueKey('hubbot-auth-provider-claude-sub')),
+      await tester.tap(claudeRow);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      final claudeLogin = find.byKey(
+        const ValueKey('hubbot-provider-login-claude-sub'),
       );
+      expect(claudeLogin, findsOneWidget);
+      await tester.ensureVisible(claudeLogin);
+      await tester.pump();
+      await tester.tap(claudeLogin);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(find.byKey(const ValueKey('hubbot-auth-code-field')), findsOneWidget);
       expect(find.byKey(const ValueKey('hubbot-submit-code-btn')), findsOneWidget);
+      final codeRect = tester.getRect(
+        find.byKey(const ValueKey('hubbot-auth-code-field')),
+      );
+      expect(codeRect.top, greaterThanOrEqualTo(0.0));
+      expect(codeRect.bottom, lessThanOrEqualTo(640.0));
       expect(tester.takeException(), isNull);
 
       await tester.enterText(
@@ -1451,17 +1523,26 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
       expect(find.byKey(const ValueKey('hubbot-feedback')), findsOneWidget);
 
-      // API 키 tab.
-      await tester.tap(find.text('API 키').first);
+      // API-key providers open their key panel inline from the same list.
+      final openAiRow = find.byKey(const ValueKey('hubbot-provider-row-openai'));
+      await tester.ensureVisible(openAiRow);
+      await tester.pump();
+      await tester.tap(openAiRow);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
-      expect(find.byKey(const ValueKey('hubbot-pane-api-key')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-api-key-panel')), findsOneWidget);
       expect(find.byKey(const ValueKey('hubbot-api-provider-dropdown')), findsOneWidget);
       expect(find.byKey(const ValueKey('hubbot-api-key-field')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // 운영 옵션 tab.
-      await tester.tap(find.text('운영 옵션').first);
+      // 운영 옵션 card.
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+        await tester.ensureVisible(optionsToggle);
+        await tester.pump();
+        await tester.tap(optionsToggle);
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(find.byKey(const ValueKey('hubbot-pane-options')), findsOneWidget);
@@ -1493,7 +1574,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
 
       final oauthChip = find.byKey(
-        const ValueKey('hubbot-auth-provider-oauth-bearer'),
+        const ValueKey('hubbot-provider-row-oauth-bearer'),
       );
       await tester.ensureVisible(oauthChip);
       await tester.pump();
@@ -1518,7 +1599,7 @@ void main() {
         'https://api.example.test/v1',
       );
       await tester.enterText(
-        find.byKey(const ValueKey('hubbot-oauth-model-field')),
+        find.byKey(const ValueKey('hubbot-model-field')),
         'gpt-5.2-oauth',
       );
       await tester.pump();
@@ -1600,9 +1681,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      await tester.tap(find.text('API 키').first);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.byKey(const ValueKey('hubbot-tab-api-key')), findsNothing);
       expect(tester.takeException(), isNull);
 
       final dropdownFinder = find.byKey(
@@ -1630,6 +1709,15 @@ void main() {
 
       await tester.tap(find.text('Z.AI · GLM Coding Plan').last);
       await tester.pumpAndSettle();
+
+      // The base URL lives in the provider's inline panel: 연결하기 opens it.
+      await _tapVisible(tester, const ValueKey('hubbot-primary-connect-btn'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-panel-zai')),
+        findsOneWidget,
+      );
 
       expect(
         tester
@@ -1687,9 +1775,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      await tester.tap(find.text('API 키').first);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.byKey(const ValueKey('hubbot-tab-api-key')), findsNothing);
 
       final dropdownFinder = find.byKey(
         const ValueKey('hubbot-api-provider-dropdown'),
@@ -1724,7 +1810,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
 
       final chip = find.byKey(
-        const ValueKey('hubbot-auth-provider-ocx-proxy'),
+        const ValueKey('hubbot-provider-row-ocx-proxy'),
       );
       await tester.ensureVisible(chip);
       await tester.pump();
@@ -1739,9 +1825,7 @@ void main() {
       final baseFinder = find.byKey(
         const ValueKey('hubbot-ocx-proxy-base-url-field'),
       );
-      final modelFinder = find.byKey(
-        const ValueKey('hubbot-ocx-proxy-model-field'),
-      );
+      final modelFinder = find.byKey(const ValueKey('hubbot-model-field'));
       expect(
         tester.widget<TextField>(baseFinder).controller!.text,
         'http://127.0.0.1:8080/v1',
@@ -1795,10 +1879,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      await tester.tap(find.text('API 키').first);
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
-      expect(find.byKey(const ValueKey('hubbot-pane-api-key')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-api-key-panel')), findsOneWidget);
 
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-base-url-field')),
@@ -1899,7 +1983,13 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
-      await tester.tap(find.text('운영 옵션').first);
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+        await tester.ensureVisible(optionsToggle);
+        await tester.pump();
+        await tester.tap(optionsToggle);
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
     }
@@ -2333,12 +2423,12 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      await tester.tap(find.byKey(const ValueKey('hubbot-tab-api-key')));
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
       expect(
-        find.byKey(const ValueKey('hubbot-pane-api-key')),
+        find.byKey(const ValueKey('hubbot-api-key-panel')),
         findsOneWidget,
       );
       expect(
@@ -2375,7 +2465,7 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      await tester.tap(find.byKey(const ValueKey('hubbot-tab-api-key')));
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
@@ -2403,7 +2493,13 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      await tester.tap(find.byKey(const ValueKey('hubbot-tab-options')));
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+        await tester.ensureVisible(optionsToggle);
+        await tester.pump();
+        await tester.tap(optionsToggle);
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
@@ -2434,7 +2530,13 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      await tester.tap(find.byKey(const ValueKey('hubbot-tab-options')));
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+        await tester.ensureVisible(optionsToggle);
+        await tester.pump();
+        await tester.tap(optionsToggle);
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 

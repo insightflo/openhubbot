@@ -1,17 +1,19 @@
-// HubBot fallback LLM model + settings sheet tests (Track F2).
+// HubBot fallback LLM model + unified settings sheet tests (Tracks F2, U3).
 //
 // Covers:
 //  1. `HubBotConfig` fallback fields: defaults on older hubs, nested-envelope
-//     and flat payloads, `copyWith`, and the `toFallbackUpdateJson` wire
-//     shape (write-only key + clear flag).
-//  2. The 운영 옵션 fallback card: provider ChoiceChips, model/Base URL
-//     prefill, keyless OpenCode hiding the key field, and the saved PUT
-//     payload (`fallback_provider` / `fallback_model` / `fallback_base_url` /
-//     `fallback_api_key`).
-//  3. A saved fallback key shows the badge + clear action and wipes the key
-//     on save (`clear_fallback_api_key`).
-//  4. 360x640 @ 1.3x light+dark zero-overflow rendering of the options tab
-//     with a fully configured fallback.
+//     and flat payloads, `copyWith`, the `toFallbackUpdateJson` wire shape,
+//     the ordered `fallback_models` chain (multi-entry parse plus the legacy
+//     single `fallback_provider` synthesis) and `toFallbackChainUpdateJson`.
+//  2. Provider connection fields (`connected` / `connection_status` /
+//     `connection_hint`) with safe defaults on older hubs.
+//  3. The unified single-scroll sheet: no 3-tab split, 연결됨 / 연결 안 됨
+//     provider groups, ordered backup rows (1, 2, ...), Move Up / Move Down /
+//     Delete, the inline add / edit editor, and the saved `fallback_models`
+//     payload with the flat `fallback_*` mirror of entry [0].
+//  4. A saved backup key shows the badge + clear action and wipes on save.
+//  5. The 주 모델 card picks a subscription provider, model and reasoning.
+//  6. 360x640 @ 1.3x light+dark zero-overflow rendering.
 
 import 'dart:async';
 import 'dart:convert';
@@ -186,17 +188,16 @@ Future<HubController> _createController(_FakeHub fake) async {
 }
 
 /// 360x640 viewport with 1.3x text scaling, in either theme.
-Widget _sheetApp(HubController controller, {required bool dark}) =>
-    MaterialApp(
-      theme: dark ? buildDarkTheme() : buildLightTheme(),
-      home: MediaQuery(
-        data: const MediaQueryData(
-          size: Size(360, 640),
-          textScaler: TextScaler.linear(1.3),
-        ),
-        child: Scaffold(body: HubBotSettingsSheet(controller: controller)),
-      ),
-    );
+Widget _sheetApp(HubController controller, {required bool dark}) => MaterialApp(
+  theme: dark ? buildDarkTheme() : buildLightTheme(),
+  home: MediaQuery(
+    data: const MediaQueryData(
+      size: Size(360, 640),
+      textScaler: TextScaler.linear(1.3),
+    ),
+    child: Scaffold(body: HubBotSettingsSheet(controller: controller)),
+  ),
+);
 
 Future<void> _pumpSheet(
   WidgetTester tester,
@@ -208,22 +209,47 @@ Future<void> _pumpSheet(
   await tester.pump(const Duration(milliseconds: 80));
 }
 
-Future<void> _openTab(WidgetTester tester, String label) async {
-  await tester.tap(find.text(label).first);
+/// Taps [key] after scrolling it into view inside the unified scroll.
+Future<void> _tapVisible(WidgetTester tester, Key key) async {
+  final finder = find.byKey(key);
+  await tester.ensureVisible(finder);
+  await tester.pump();
+  await tester.tap(finder);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 80));
 }
+
+/// Expands the collapsible 운영 옵션 card (idempotent).
+Future<void> _openOptions(WidgetTester tester) async {
+  if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isNotEmpty) {
+    return;
+  }
+  await _tapVisible(tester, const ValueKey('hubbot-options-toggle'));
+}
+
+Future<void> _save(WidgetTester tester) =>
+    _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+
+/// Model text of every backup row, top to bottom.
+List<String> _rowModels(WidgetTester tester, int count) => [
+  for (var i = 0; i < count; i++)
+    tester
+        .widgetList<Text>(
+          find.descendant(
+            of: find.byKey(ValueKey('hubbot-fallback-edit-$i')),
+            matching: find.byType(Text),
+          ),
+        )
+        .first
+        .data!,
+];
 
 String _fieldText(WidgetTester tester, Key key) =>
     tester.widget<TextField>(find.byKey(key)).controller!.text;
 
 void _expectFallbackChips(WidgetTester tester) {
-  expect(
-    find.byKey(const ValueKey('hubbot-fallback-card')),
-    findsOneWidget,
-  );
+  expect(find.byKey(const ValueKey('hubbot-fallback-editor')), findsOneWidget);
   for (final id in <String>[
-    'none',
     'opencode',
     'anthropic',
     'openai',
@@ -233,10 +259,37 @@ void _expectFallbackChips(WidgetTester tester) {
     expect(
       find.byKey(ValueKey('hubbot-fallback-chip-$id')),
       findsOneWidget,
-      reason: 'missing fallback provider chip: $id',
+      reason: 'missing backup provider chip: $id',
     );
   }
+  // The chain itself is the on/off switch now: no `none` chip.
+  expect(find.byKey(const ValueKey('hubbot-fallback-chip-none')), findsNothing);
 }
+
+/// Three-entry ordered chain as a newer hub reports it.
+List<Map<String, dynamic>> _chainPayload() => <Map<String, dynamic>>[
+  {
+    'provider': 'opencode',
+    'model': 'deepseek-v4.1-flash-free',
+    'base_url': 'https://opencode.ai/zen/v1',
+    'has_api_key': false,
+    'api_key_hint': '',
+  },
+  {
+    'provider': 'anthropic',
+    'model': 'claude-sonnet-4-5',
+    'base_url': 'https://api.anthropic.com',
+    'has_api_key': true,
+    'api_key_hint': 'sk-ab12',
+  },
+  {
+    'provider': 'openai',
+    'model': 'gpt-4o-mini',
+    'base_url': 'https://api.openai.com/v1',
+    'has_api_key': false,
+    'api_key_hint': '',
+  },
+];
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -337,8 +390,193 @@ void main() {
     });
   });
 
-  testWidgets('fallback chips + inputs fill the saved PUT payload',
-      (tester) async {
+  group('HubBotConfig fallback_models chain (model layer)', () {
+    test('parses a multi-entry fallback_models chain in order', () {
+      final cfg = HubBotConfig.fromJson(<String, dynamic>{
+        'config': <String, dynamic>{
+          'fallback_provider': 'opencode',
+          'fallback_model': 'deepseek-v4.1-flash-free',
+          'fallback_models': <dynamic>[
+            ..._chainPayload(),
+            'garbage',
+            {'provider': 'none', 'model': 'x'},
+          ],
+        },
+      });
+      expect(cfg.fallbackModels, hasLength(3));
+      expect(cfg.fallbackModels.map((e) => e.provider).toList(), <String>[
+        'opencode',
+        'anthropic',
+        'openai',
+      ]);
+      expect(cfg.fallbackModels[1].model, 'claude-sonnet-4-5');
+      expect(cfg.fallbackModels[1].hasApiKey, isTrue);
+      expect(cfg.fallbackModels[1].apiKeyHint, 'sk-ab12');
+      expect(cfg.fallbackModels[1].keySaved, isTrue);
+      // Transient write-only fields are never parsed from a hub response.
+      expect(cfg.fallbackModels[1].apiKey, '');
+      expect(cfg.fallbackModels[1].clearApiKey, isFalse);
+    });
+
+    test('caps the chain at kHubBotMaxFallbackModels entries', () {
+      final cfg = HubBotConfig.fromJson(<String, dynamic>{
+        'fallback_models': <Map<String, dynamic>>[
+          for (var i = 0; i < 9; i++) {'provider': 'openai', 'model': 'm$i'},
+        ],
+      });
+      expect(cfg.fallbackModels, hasLength(kHubBotMaxFallbackModels));
+      expect(cfg.fallbackModels.last.model, 'm5');
+    });
+
+    test('falls back to the legacy single fallback_provider when the chain '
+        'is absent', () {
+      final legacy = HubBotConfig.fromJson(<String, dynamic>{
+        'fallback_provider': 'anthropic',
+        'fallback_model': 'claude-sonnet-4-5',
+        'fallback_base_url': 'https://api.anthropic.com',
+        'has_fallback_api_key': true,
+        'fallback_api_key_hint': 'sk-ab12',
+      });
+      expect(legacy.fallbackModels, hasLength(1));
+      final only = legacy.fallbackModels.single;
+      expect(only.provider, 'anthropic');
+      expect(only.model, 'claude-sonnet-4-5');
+      expect(only.baseUrl, 'https://api.anthropic.com');
+      expect(only.hasApiKey, isTrue);
+      expect(only.apiKeyHint, 'sk-ab12');
+
+      // A disabled legacy fallback and an older hub yield an empty chain.
+      expect(
+        HubBotConfig.fromJson(<String, dynamic>{
+          'fallback_provider': 'none',
+        }).fallbackModels,
+        isEmpty,
+      );
+      expect(
+        HubBotConfig.fromJson(<String, dynamic>{}).fallbackModels,
+        isEmpty,
+      );
+
+      // An explicit empty chain wins over stale flat fields.
+      expect(
+        HubBotConfig.fromJson(<String, dynamic>{
+          'fallback_provider': 'openai',
+          'fallback_model': 'gpt-4o-mini',
+          'fallback_models': <dynamic>[],
+        }).fallbackModels,
+        isEmpty,
+      );
+    });
+
+    test('toFallbackChainUpdateJson emits the chain and mirrors entry [0]', () {
+      const chain = <HubBotFallbackEntry>[
+        HubBotFallbackEntry(
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-5',
+          baseUrl: 'https://api.anthropic.com',
+          hasApiKey: true,
+          apiKeyHint: 'sk-ab12',
+          apiKey: ' sk-new ',
+          clearApiKey: false,
+        ),
+        HubBotFallbackEntry(provider: 'none', model: 'skip-me'),
+        HubBotFallbackEntry(
+          provider: 'opencode',
+          model: 'deepseek-v4.1-flash-free',
+          baseUrl: 'https://opencode.ai/zen/v1',
+          clearApiKey: true,
+        ),
+      ];
+      expect(
+        const HubBotConfig.empty().toFallbackChainUpdateJson(chain),
+        <String, dynamic>{
+          'fallback_models': <Map<String, dynamic>>[
+            {
+              'provider': 'anthropic',
+              'model': 'claude-sonnet-4-5',
+              'base_url': 'https://api.anthropic.com',
+              'api_key': 'sk-new',
+            },
+            {
+              'provider': 'opencode',
+              'model': 'deepseek-v4.1-flash-free',
+              'base_url': 'https://opencode.ai/zen/v1',
+              'clear_api_key': true,
+            },
+          ],
+          'fallback_provider': 'anthropic',
+          'fallback_model': 'claude-sonnet-4-5',
+          'fallback_base_url': 'https://api.anthropic.com',
+          'fallback_api_key': 'sk-new',
+        },
+      );
+      // An empty chain disables the legacy single fallback as well.
+      expect(
+        const HubBotConfig.empty().toFallbackChainUpdateJson(
+          const <HubBotFallbackEntry>[],
+        ),
+        <String, dynamic>{
+          'fallback_models': <Map<String, dynamic>>[],
+          'fallback_provider': 'none',
+          'fallback_model': '',
+          'fallback_base_url': '',
+        },
+      );
+      // Without an argument the parsed chain is re-emitted (no keys leak).
+      final parsed = HubBotConfig.fromJson(<String, dynamic>{
+        'fallback_models': _chainPayload(),
+      });
+      final wire = parsed.toFallbackChainUpdateJson();
+      expect((wire['fallback_models'] as List), hasLength(3));
+      expect(wire.toString(), isNot(contains('api_key\'')));
+      expect(wire['fallback_provider'], 'opencode');
+    });
+  });
+
+  group('HubBotProviderSpec connection status', () {
+    test('parses connected / connection_status / connection_hint', () {
+      final spec = HubBotProviderSpec.fromJson(<String, dynamic>{
+        'id': 'claude-sub',
+        'auth_type': 'subscription',
+        'connected': true,
+        'connection_status': 'connected',
+        'connection_hint': 'CLI 로그인됨',
+      });
+      expect(spec.connected, isTrue);
+      expect(spec.connectionStatus, 'connected');
+      expect(spec.connectionHint, 'CLI 로그인됨');
+      expect(spec.connectionReported, isTrue);
+
+      final installed = HubBotProviderSpec.fromJson(<String, dynamic>{
+        'id': 'chatgpt-sub',
+        'connected': false,
+        'connection_status': 'installed',
+      });
+      expect(installed.connected, isFalse);
+      expect(installed.connectionStatus, 'installed');
+    });
+
+    test('older hubs default safely to disconnected and unreported', () {
+      final spec = HubBotProviderSpec.fromJson(<String, dynamic>{
+        'id': 'openai',
+        'auth_type': 'api_key',
+      });
+      expect(spec.connected, isFalse);
+      expect(spec.connectionStatus, 'disconnected');
+      expect(spec.connectionHint, '');
+      expect(spec.connectionReported, isFalse);
+
+      final garbage = HubBotProviderSpec.fromJson(<String, dynamic>{
+        'id': 'openai',
+        'connection_status': 'sideways',
+      });
+      expect(garbage.connectionStatus, 'disconnected');
+      expect(garbage.connectionReported, isFalse);
+    });
+  });
+
+  testWidgets('quick add + inline editor build the ordered chain and save '
+      'fallback_models with the flat mirror', (tester) async {
     tester.view.physicalSize = const Size(360, 640);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -352,86 +590,35 @@ void main() {
     });
 
     await _pumpSheet(tester, controller);
-    await _openTab(tester, '운영 옵션');
-    _expectFallbackChips(tester);
-
-    // Keyless free default: the OpenCode chip prefills model + Base URL and
-    // hides the API key field entirely.
-    final opencodeChip = find.byKey(const ValueKey('hubbot-fallback-chip-opencode'));
-    await tester.ensureVisible(opencodeChip);
-    await tester.pump();
-    await tester.tap(opencodeChip);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
-
+    expect(find.byKey(const ValueKey('hubbot-fallback-card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('hubbot-fallback-empty')), findsOneWidget);
     expect(
-      _fieldText(tester, const ValueKey('hubbot-fallback-model-input')),
-      'deepseek-v4.1-flash-free',
+      tester
+          .widget<Text>(find.byKey(const ValueKey('hubbot-fallback-count')))
+          .data,
+      '자동 · 0',
     );
+
+    // Quick add: the keyless OpenCode free preset becomes backup #1.
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-add-opencode'));
+    expect(find.byKey(const ValueKey('hubbot-fallback-row-0')), findsOneWidget);
     expect(
-      _fieldText(tester, const ValueKey('hubbot-fallback-base-url-input')),
-      'https://opencode.ai/zen/v1',
-    );
-    expect(
-      find.byKey(const ValueKey('hubbot-fallback-api-key-input')),
+      find.byKey(const ValueKey('hubbot-fallback-add-opencode')),
       findsNothing,
     );
 
-    // Custom model id survives the provider switch and lands in the PUT.
-    final modelField = find.byKey(const ValueKey('hubbot-fallback-model-input'));
-    await tester.ensureVisible(modelField);
-    await tester.pump();
-    await tester.enterText(modelField, 'custom-fallback-model');
-    await tester.pump();
-
-    final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
-    await tester.ensureVisible(saveBtn);
-    await tester.pump();
-    await tester.tap(saveBtn);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
-
-    expect(fake.configPuts, hasLength(1));
-    final body = fake.configPuts.single;
-    expect(body['fallback_provider'], 'opencode');
-    expect(body['fallback_model'], 'custom-fallback-model');
-    expect(body['fallback_base_url'], 'https://opencode.ai/zen/v1');
-    expect(body.containsKey('fallback_api_key'), isFalse);
-    expect(body.containsKey('clear_fallback_api_key'), isFalse);
-    expect(tester.takeException(), isNull);
-  });
-
-  testWidgets('keyed provider shows the key field and sends fallback_api_key',
-      (tester) async {
-    tester.view.physicalSize = const Size(360, 640);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-
-    final fake = _FakeHub();
-    final controller = await _createController(fake);
-    addTearDown(() async {
-      controller.dispose();
-      await fake.dispose();
-    });
-
-    await _pumpSheet(tester, controller);
-    await _openTab(tester, '운영 옵션');
-
-    final anthropicChip = find.byKey(
-      const ValueKey('hubbot-fallback-chip-anthropic'),
-    );
-    await tester.ensureVisible(anthropicChip);
-    await tester.pump();
-    await tester.tap(anthropicChip);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
-
-    // Not-yet-saved state: key field appears with the not-saved badge and no
-    // clear action.
+    // 백업 모델 추가 opens the inline editor; a keyed provider shows the key
+    // field with the not-saved badge and no clear action.
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-add-btn'));
+    _expectFallbackChips(tester);
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-anthropic'));
     expect(
-      find.byKey(const ValueKey('hubbot-fallback-api-key-input')),
-      findsOneWidget,
+      _fieldText(tester, const ValueKey('hubbot-fallback-model-input')),
+      'claude-sonnet-4-5',
+    );
+    expect(
+      _fieldText(tester, const ValueKey('hubbot-fallback-base-url-input')),
+      'https://api.anthropic.com',
     );
     expect(
       find.byKey(const ValueKey('hubbot-fallback-api-key-status')),
@@ -441,36 +628,180 @@ void main() {
       find.byKey(const ValueKey('hubbot-fallback-api-key-clear')),
       findsNothing,
     );
-
-    final keyField = find.byKey(const ValueKey('hubbot-fallback-api-key-input'));
+    final keyField = find.byKey(
+      const ValueKey('hubbot-fallback-api-key-input'),
+    );
     await tester.ensureVisible(keyField);
-    await tester.pump();
     await tester.enterText(keyField, 'sk-anthropic-fallback');
     await tester.pump();
 
-    final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
-    await tester.ensureVisible(saveBtn);
+    // Switching to the keyless OpenCode chip hides the key field.
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-opencode'));
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-api-key-input')),
+      findsNothing,
+    );
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-anthropic'));
+    await tester.ensureVisible(keyField);
+    await tester.enterText(keyField, 'sk-anthropic-fallback');
     await tester.pump();
-    await tester.tap(saveBtn);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-editor-apply'));
 
+    expect(find.byKey(const ValueKey('hubbot-fallback-editor')), findsNothing);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('hubbot-fallback-index-0')))
+          .data,
+      '1',
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('hubbot-fallback-index-1')))
+          .data,
+      '2',
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('hubbot-fallback-count')))
+          .data,
+      '자동 · 2',
+    );
+
+    await _save(tester);
     expect(fake.configPuts, hasLength(1));
     final body = fake.configPuts.single;
-    expect(body['fallback_provider'], 'anthropic');
-    expect(body['fallback_model'], 'claude-sonnet-4-5');
-    expect(body['fallback_base_url'], 'https://api.anthropic.com');
-    expect(body['fallback_api_key'], 'sk-anthropic-fallback');
+    expect(body['fallback_models'], <Map<String, dynamic>>[
+      {
+        'provider': 'opencode',
+        'model': 'deepseek-v4.1-flash-free',
+        'base_url': 'https://opencode.ai/zen/v1',
+      },
+      {
+        'provider': 'anthropic',
+        'model': 'claude-sonnet-4-5',
+        'base_url': 'https://api.anthropic.com',
+        'api_key': 'sk-anthropic-fallback',
+      },
+    ]);
+    // Legacy flat fields mirror entry [0] for older hubs.
+    expect(body['fallback_provider'], 'opencode');
+    expect(body['fallback_model'], 'deepseek-v4.1-flash-free');
+    expect(body['fallback_base_url'], 'https://opencode.ai/zen/v1');
+    expect(body.containsKey('fallback_api_key'), isFalse);
+    // Untouched primary model: no provider block is re-sent.
+    expect(body.containsKey('provider'), isFalse);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('saved key shows the badge + clear action and wipes on save',
-      (tester) async {
+  testWidgets('Move Up / Move Down / Delete reorder the chain and save the '
+      'reordered fallback_models', (tester) async {
     tester.view.physicalSize = const Size(360, 640);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
+    final fake = _FakeHub(
+      configPayload: <String, dynamic>{
+        ..._configPayload(),
+        'fallback_provider': 'opencode',
+        'fallback_model': 'deepseek-v4.1-flash-free',
+        'fallback_models': _chainPayload(),
+      },
+    );
+    final controller = await _createController(fake);
+    addTearDown(() async {
+      controller.dispose();
+      await fake.dispose();
+    });
+
+    await _pumpSheet(tester, controller);
+    expect(_rowModels(tester, 3), <String>[
+      'deepseek-v4.1-flash-free',
+      'claude-sonnet-4-5',
+      'gpt-4o-mini',
+    ]);
+    for (var i = 0; i < 3; i++) {
+      expect(
+        tester
+            .widget<Text>(find.byKey(ValueKey('hubbot-fallback-index-$i')))
+            .data,
+        '${i + 1}',
+      );
+    }
+    // Icon-only actions are Material IconButtons with tooltips, and the
+    // ends of the list disable the impossible moves.
+    final up0 = tester.widget<IconButton>(
+      find.byKey(const ValueKey('hubbot-fallback-up-0')),
+    );
+    expect(up0.tooltip, '위로 이동');
+    expect(up0.onPressed, isNull);
+    expect(
+      tester
+          .widget<IconButton>(
+            find.byKey(const ValueKey('hubbot-fallback-down-2')),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<IconButton>(
+            find.byKey(const ValueKey('hubbot-fallback-delete-1')),
+          )
+          .tooltip,
+      '삭제',
+    );
+
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-down-0'));
+    expect(_rowModels(tester, 3), <String>[
+      'claude-sonnet-4-5',
+      'deepseek-v4.1-flash-free',
+      'gpt-4o-mini',
+    ]);
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-up-2'));
+    expect(_rowModels(tester, 3), <String>[
+      'claude-sonnet-4-5',
+      'gpt-4o-mini',
+      'deepseek-v4.1-flash-free',
+    ]);
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-delete-1'));
+    expect(_rowModels(tester, 2), <String>[
+      'claude-sonnet-4-5',
+      'deepseek-v4.1-flash-free',
+    ]);
+    expect(find.byKey(const ValueKey('hubbot-fallback-row-2')), findsNothing);
+
+    await _save(tester);
+    expect(fake.configPuts, hasLength(1));
+    final body = fake.configPuts.single;
+    expect(body['fallback_models'], <Map<String, dynamic>>[
+      {
+        'provider': 'anthropic',
+        'model': 'claude-sonnet-4-5',
+        'base_url': 'https://api.anthropic.com',
+      },
+      {
+        'provider': 'opencode',
+        'model': 'deepseek-v4.1-flash-free',
+        'base_url': 'https://opencode.ai/zen/v1',
+      },
+    ]);
+    expect(body['fallback_provider'], 'anthropic');
+    expect(body['fallback_model'], 'claude-sonnet-4-5');
+    // The stored anthropic key is kept server side, never echoed.
+    expect(body.containsKey('fallback_api_key'), isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('saved key shows the badge + clear action and wipes on save', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // Older hub: only the flat single-tier fields, synthesized into backup #1.
     final fake = _FakeHub(
       configPayload: <String, dynamic>{
         ..._configPayload(),
@@ -488,42 +819,109 @@ void main() {
     });
 
     await _pumpSheet(tester, controller);
-    await _openTab(tester, '운영 옵션');
+    expect(find.byKey(const ValueKey('hubbot-fallback-row-0')), findsOneWidget);
+    expect(_rowModels(tester, 1), <String>['gpt-4o-mini']);
+
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-edit-0'));
     _expectFallbackChips(tester);
+    expect(find.textContaining('키 저장됨 (sk-ab12)'), findsOneWidget);
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-api-key-clear'));
+    await _tapVisible(tester, const ValueKey('hubbot-fallback-editor-apply'));
 
-    // OpenAI is selected from config, so the saved badge + clear toggle show.
-    expect(
-      find.textContaining('키 저장됨'),
-      findsOneWidget,
-    );
-    expect(
-      find.byKey(const ValueKey('hubbot-fallback-api-key-clear')),
-      findsOneWidget,
-    );
-
-    final clearTile = find.byKey(const ValueKey('hubbot-fallback-api-key-clear'));
-    await tester.ensureVisible(clearTile);
-    await tester.pump();
-    await tester.tap(clearTile);
-    await tester.pump();
-
-    final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
-    await tester.ensureVisible(saveBtn);
-    await tester.pump();
-    await tester.tap(saveBtn);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
-
+    await _save(tester);
     expect(fake.configPuts, hasLength(1));
     final body = fake.configPuts.single;
+    expect(body['fallback_models'], <Map<String, dynamic>>[
+      {
+        'provider': 'openai',
+        'model': 'gpt-4o-mini',
+        'base_url': 'https://api.openai.com/v1',
+        'clear_api_key': true,
+      },
+    ]);
     expect(body['fallback_provider'], 'openai');
     expect(body['clear_fallback_api_key'], isTrue);
     expect(body.containsKey('fallback_api_key'), isFalse);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('options tab with a configured fallback stays overflow-free '
-      'at 360x640 @ 1.3x in both themes', (tester) async {
+  testWidgets('주 모델 card picks a subscription provider, model and reasoning '
+      'effort and saves them', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fake = _FakeHub();
+    final controller = await _createController(fake);
+    addTearDown(() async {
+      controller.dispose();
+      await fake.dispose();
+    });
+
+    await _pumpSheet(tester, controller);
+    final dropdown = find.byKey(const ValueKey('hubbot-api-provider-dropdown'));
+    final values = [
+      for (final item
+          in tester
+              .widget<DropdownButton<String>>(
+                find.descendant(
+                  of: dropdown,
+                  matching: find.byType(DropdownButton<String>),
+                ),
+              )
+              .items!)
+        item.value,
+    ];
+    // Subscription AND API-key providers share the one dropdown.
+    expect(
+      values,
+      containsAll(<String>['chatgpt-sub', 'claude-sub', 'openai', 'opencode']),
+    );
+
+    await tester.tap(dropdown);
+    await tester.pumpAndSettle();
+    // The open menu scrolls to the current selection, so scroll it up until
+    // the subscription item is built and hit-testable.
+    final claudeItem = find.descendant(
+      of: find.byType(DropdownMenuItem<String>),
+      matching: find.text('Claude 구독'),
+    );
+    await tester.scrollUntilVisible(
+      claudeItem,
+      -48,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(claudeItem.last);
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<DropdownButtonFormField<String>>(dropdown).initialValue,
+      'claude-sub',
+    );
+
+    final modelField = find.byKey(const ValueKey('hubbot-model-field'));
+    await tester.ensureVisible(modelField);
+    await tester.enterText(modelField, 'claude-sonnet-4-5');
+    await tester.pump();
+    await _tapVisible(tester, const ValueKey('hubbot-reasoning-chip-high'));
+
+    await _save(tester);
+    expect(fake.configPuts, hasLength(1));
+    final body = fake.configPuts.single;
+    expect(body['provider'], 'claude-sub');
+    expect(body['auth_type'], 'subscription');
+    expect(body['mode'], 'autonomous');
+    expect(body['model'], 'claude-sonnet-4-5');
+    expect(body['reasoning_effort'], 'high');
+    // CLI subscriptions authenticate through their login, never a key.
+    expect(body.containsKey('api_key'), isFalse);
+    expect(body.containsKey('base_url'), isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('unified sheet: no tabs, 연결됨 / 연결 안 됨 groups and zero '
+      'overflow at 360x640 @ 1.3x in both themes', (tester) async {
     tester.view.physicalSize = const Size(360, 640);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -532,11 +930,47 @@ void main() {
     final fake = _FakeHub(
       configPayload: <String, dynamic>{
         ..._configPayload(),
-        'fallback_provider': 'anthropic',
-        'fallback_model': 'claude-sonnet-4-5',
-        'fallback_base_url': 'https://api.anthropic.com',
-        'has_fallback_api_key': true,
-        'fallback_api_key_hint': 'sk-ab12',
+        'configured': true,
+        'mode': 'autonomous',
+        'provider': 'openai',
+        'auth_type': 'api_key',
+        'model': 'gpt-4.1-mini',
+        'api_key_set': true,
+        'api_key_hint': 'sk-9f2a',
+        'fallback_models': _chainPayload(),
+        'providers': <Map<String, dynamic>>[
+          {
+            'id': 'chatgpt-sub',
+            'label': 'ChatGPT 구독',
+            'auth_type': 'subscription',
+            'connected': false,
+            'connection_status': 'installed',
+            'connection_hint': 'CLI 설치됨',
+          },
+          {
+            'id': 'openai',
+            'label': 'OpenAI',
+            'auth_type': 'api_key',
+            'connected': true,
+            'connection_status': 'connected',
+            'connection_hint': 'sk-9f2a',
+          },
+          {
+            'id': 'opencode',
+            'label': 'OpenCode Zen (무료)',
+            'auth_type': 'api_key',
+            'connected': true,
+            'connection_status': 'connected',
+            'connection_hint': '무료 · 키 불필요',
+          },
+          {
+            'id': 'anthropic',
+            'label': 'Anthropic',
+            'auth_type': 'api_key',
+            'connected': false,
+            'connection_status': 'disconnected',
+          },
+        ],
       },
     );
     final controller = await _createController(fake);
@@ -547,18 +981,92 @@ void main() {
 
     for (final dark in [false, true]) {
       await _pumpSheet(tester, controller, dark: dark);
-      await _openTab(tester, '운영 옵션');
-      _expectFallbackChips(tester);
+      for (final key in [
+        'hubbot-tab-subscription',
+        'hubbot-tab-api-key',
+        'hubbot-tab-options',
+      ]) {
+        expect(find.byKey(ValueKey(key)), findsNothing);
+      }
+      expect(find.text('구독 인증'), findsNothing);
 
-      // The saved-key clear toggle (48dp padded) is reachable inside the
-      // viewport without layout exceptions in either theme.
-      final clearTile = find.byKey(
-        const ValueKey('hubbot-fallback-api-key-clear'),
+      final connected = find.byKey(
+        const ValueKey('hubbot-providers-connected'),
       );
-      await tester.ensureVisible(clearTile);
-      await tester.pump();
+      final disconnected = find.byKey(
+        const ValueKey('hubbot-providers-disconnected'),
+      );
+      for (final id in ['openai', 'opencode']) {
+        expect(
+          find.descendant(
+            of: connected,
+            matching: find.byKey(ValueKey('hubbot-provider-row-$id')),
+          ),
+          findsOneWidget,
+          reason: '$id is connected',
+        );
+      }
+      for (final id in ['chatgpt-sub', 'anthropic']) {
+        expect(
+          find.descendant(
+            of: disconnected,
+            matching: find.byKey(ValueKey('hubbot-provider-row-$id')),
+          ),
+          findsOneWidget,
+          reason: '$id is not connected',
+        );
+      }
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('hubbot-provider-status-chatgpt-sub')),
+            )
+            .data,
+        '설치됨',
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('hubbot-provider-hint-openai')),
+            )
+            .data,
+        'sk-9f2a',
+      );
 
-      expect(tester.takeException(), isNull);
+      // Open the backup editor, a provider panel and 운영 옵션 at once and
+      // walk the whole scroll: nothing may overflow in either theme.
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-edit-1'));
+      await _tapVisible(
+        tester,
+        const ValueKey('hubbot-provider-row-anthropic'),
+      );
+      await _openOptions(tester);
+      for (final key in [
+        'hubbot-primary-card',
+        'hubbot-fallback-delete-2',
+        'hubbot-fallback-api-key-clear',
+        'hubbot-api-key-field',
+        'hubbot-decision-card',
+        'hubbot-opencode-decision-row',
+        'hubbot-system-prompt-field',
+      ]) {
+        await tester.ensureVisible(find.byKey(ValueKey(key)));
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: key);
+      }
+      final rect = tester.getRect(
+        find.byKey(const ValueKey('hubbot-fallback-card')),
+      );
+      expect(rect.width, lessThanOrEqualTo(360.0));
+      // Reset the open panels for the next theme pass.
+      await _tapVisible(
+        tester,
+        const ValueKey('hubbot-fallback-editor-cancel'),
+      );
+      await _tapVisible(
+        tester,
+        const ValueKey('hubbot-provider-row-anthropic'),
+      );
     }
   });
 }

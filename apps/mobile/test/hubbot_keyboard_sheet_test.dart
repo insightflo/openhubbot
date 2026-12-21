@@ -219,6 +219,15 @@ void _expectScrollAlive(WidgetTester tester, Key scrollKey) {
   );
 }
 
+/// Opens a provider's inline credential panel from the 제공자 card of the
+/// unified HubBot settings scroll.
+Future<void> _openProviderPanel(WidgetTester tester, String provider) async {
+  final row = find.byKey(ValueKey('hubbot-provider-row-$provider'));
+  await tester.ensureVisible(row);
+  await tester.pump();
+  await tester.tap(row);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -246,11 +255,11 @@ void main() {
           findsOneWidget,
         );
 
-        await tester.tap(find.text('API 키').first);
+        await _openProviderPanel(tester, 'openai');
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 80));
         expect(
-          find.byKey(const ValueKey('hubbot-pane-api-key')),
+          find.byKey(const ValueKey('hubbot-api-key-panel')),
           findsOneWidget,
         );
 
@@ -298,7 +307,7 @@ void main() {
           sheetBuilder: (_) => HubBotSettingsSheet(controller: controller),
         );
 
-        await tester.tap(find.text('API 키').first);
+        await _openProviderPanel(tester, 'openai');
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 80));
 
@@ -444,7 +453,7 @@ void main() {
           settle: false,
         );
 
-        await tester.tap(find.text('API 키').first);
+        await _openProviderPanel(tester, 'openai');
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 80));
 
