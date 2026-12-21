@@ -5629,6 +5629,30 @@ fn current_context_room_id(ctx: &BrokerContext) -> Option<String> {
         .next()
 }
 
+/// `create_report` HTML preflight guard: `format='html'` promises a rendered
+/// HTML document for the report viewer. An empty or missing `body_html`
+/// would reach the broker as an invalid empty payload, so the combination is
+/// rejected here with an actionable error instead. Returns the actionable
+/// error message when the call is invalid, `None` when it may proceed.
+fn create_report_html_guard(format: Option<&str>, body_html: Option<&str>) -> Option<String> {
+    let html_requested = format
+        .map(str::trim)
+        .filter(|format| !format.is_empty())
+        .is_some_and(|format| format.eq_ignore_ascii_case("html"));
+    if !html_requested {
+        return None;
+    }
+    let body_html_present = body_html
+        .map(str::trim)
+        .is_some_and(|body| !body.is_empty());
+    if body_html_present {
+        return None;
+    }
+    Some(
+        "format='html' requires a non-empty body_html document. HTML 보고서를 등록하려면 완성된 단일 스크롤 HTML 문서를 body_html에 담아 다시 호출하세요(body_md만으로는 format='html'을 보낼 수 없습니다).".to_owned(),
+    )
+}
+
 /// Guarantee the `create_report` chat contract: the returned JSON always
 /// carries `title` and an `open_marker` link (`[[report:<id>|<title>]]`) the
 /// model echoes back so the user can open the formatted report viewer in one
@@ -7701,6 +7725,11 @@ pub async fn execute_broker_action_with_jobs(
             body_html,
             format,
         } => {
+            // HTML contract guard: `format='html'` without a usable document
+            // is rejected before any payload reaches the broker.
+            if let Some(error) = create_report_html_guard(format.as_deref(), body_html.as_deref()) {
+                return ActionExecutionResult::failure(error);
+            }
             // Room default contract: an explicit non-blank room wins, then
             // the progress-notification room (background job source room),
             // then the room of the most recent context message. When none of
@@ -9402,6 +9431,95 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "delete_watcher" => json!({"id": 1}),
         "check_watcher_now" => json!({"id": 1}),
         _ => json!({}),
+    }
+}
+
+#[cfg(test)]
+mod create_report_html_guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_rejects_html_format_with_missing_or_blank_body_html() {
+        for format in ["html", "HTML", "Html", " html "] {
+            let error = create_report_html_guard(Some(format), None)
+                .expect("missing body_html with format=html must be rejected");
+            assert!(
+                error.contains("format='html' requires a non-empty body_html document"),
+                "error must name the violated contract: {error}"
+            );
+        }
+        for blank in ["", "   ", "\n\t  "] {
+            assert!(
+                create_report_html_guard(Some("html"), Some(blank)).is_some(),
+                "blank body_html with format=html must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_passes_valid_documents_and_non_html_formats() {
+        assert!(
+            create_report_html_guard(Some("html"), Some("<div class=\"wrap\">보고서</div>"))
+                .is_none()
+        );
+        assert!(
+            create_report_html_guard(
+                Some("HTML"),
+                Some("   <section class=\"panel\"></section>   ")
+            )
+            .is_none()
+        );
+        // body_md-only reports and other formats keep working unchanged.
+        assert!(create_report_html_guard(None, None).is_none());
+        assert!(create_report_html_guard(None, Some("")).is_none());
+        assert!(create_report_html_guard(Some("md"), None).is_none());
+        assert!(create_report_html_guard(Some("markdown"), Some("")).is_none());
+    }
+
+    #[tokio::test]
+    async fn create_report_execution_rejects_empty_html_before_broker_roundtrip() {
+        // Unroutable broker address proves the guard fires before any network
+        // roundtrip: a transport failure here would mean the guard was skipped.
+        let client = BrokerClient::new("http://127.0.0.1:9", "test-token").expect("broker client");
+        let ctx = BrokerContext::default();
+        let action = HubBotAction::CreateReport {
+            title: "경영진 주간 보고서".to_owned(),
+            summary: "1줄 요약".to_owned(),
+            body_md: "마크다운 본문".to_owned(),
+            body_html: Some("   ".to_owned()),
+            format: Some("html".to_owned()),
+            category: None,
+            room_id: None,
+            task_id: None,
+        };
+
+        let blank = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(!blank.ok);
+        assert!(
+            blank
+                .message
+                .contains("format='html' requires a non-empty body_html document"),
+            "guard message must be actionable: {}",
+            blank.message
+        );
+
+        let missing = HubBotAction::CreateReport {
+            title: "경영진 주간 보고서".to_owned(),
+            summary: "1줄 요약".to_owned(),
+            body_md: "마크다운 본문".to_owned(),
+            body_html: None,
+            format: Some("html".to_owned()),
+            category: None,
+            room_id: None,
+            task_id: None,
+        };
+        let missing = execute_broker_action(&missing, &client, &ctx, "human").await;
+        assert!(!missing.ok);
+        assert!(
+            missing
+                .message
+                .contains("format='html' requires a non-empty body_html document")
+        );
     }
 }
 

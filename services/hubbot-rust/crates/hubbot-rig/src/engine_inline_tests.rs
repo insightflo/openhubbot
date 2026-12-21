@@ -9113,9 +9113,10 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
         String::new(),
     );
     assert_eq!(checkpoint.history.len(), 24);
-    // The current user request is mandatory and deliberately large so the
-    // initial checkpoint is guaranteed to exceed the 48k Unicode budget.
-    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(30_000));
+    // The current user request is deliberately large so the checkpoint is
+    // guaranteed to exceed the 48k Unicode budget, while still leaving at
+    // least one history row of headroom as the mandatory system core grows.
+    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(25_000));
     let context = BrokerContext::default();
     let assembly = engine.assemble_checkpoint_prompt(
         &context,
@@ -9151,7 +9152,16 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
     assert!(
         joined.contains("row23-marker"),
         "newest history rows are retained first: {}",
-        &joined[joined.len().saturating_sub(200)..]
+        // Byte-offset slicing can land inside a multi-byte char when the
+        // prompt length changes; walk back to the nearest char boundary so
+        // this evidence tail stays length-independent.
+        {
+            let mut tail_start = joined.len().saturating_sub(200);
+            while !joined.is_char_boundary(tail_start) {
+                tail_start -= 1;
+            }
+            &joined[tail_start..]
+        }
     );
     assert!(
         !joined.contains("row00-marker"),
