@@ -362,6 +362,110 @@ function normalizeHubBotFallbackProvider(value: unknown): string {
   return raw || "none";
 }
 
+/** Upper bound for the ordered automatic-failover chain (`fallback_models`). */
+export const HUBBOT_FALLBACK_MODELS_MAX = 6;
+
+/** One ordered failover tier. `api_key` stays server-side only. */
+export interface HubBotFallbackModelConfig {
+  provider: string;
+  model: string;
+  base_url: string;
+  api_key: string;
+}
+
+/** Masked public view of one failover tier (never carries the raw key). */
+export interface HubBotPublicFallbackModel {
+  provider: string;
+  model: string;
+  base_url: string;
+  has_api_key: boolean;
+  api_key_hint: string;
+}
+
+/**
+ * Write-side shape of one `fallback_models` entry in `PUT /api/hubbot/config`.
+ * `api_key` is write-only; `clear_api_key: true` wipes only this entry's key.
+ */
+export interface HubBotFallbackModelPatch {
+  provider?: unknown;
+  model?: unknown;
+  base_url?: unknown;
+  api_key?: unknown;
+  clear_api_key?: unknown;
+}
+
+/**
+ * Normalizes one chain entry. Returns null for disabled (`none`) or incomplete
+ * (blank provider/model) entries so they are dropped instead of persisted.
+ */
+function normalizeHubBotFallbackModel(raw: unknown): HubBotFallbackModelConfig | null {
+  if (!raw || typeof raw !== "object") return null;
+  const entry = raw as Record<string, unknown>;
+  const provider = normalizeHubBotFallbackProvider(entry.provider);
+  const model = asTrimmedString(entry.model).slice(0, 120);
+  if (provider === "none" || !model) return null;
+  return {
+    provider,
+    model,
+    base_url: normalizeHubBotBaseUrl(asTrimmedString(entry.base_url)),
+    api_key: asTrimmedString(entry.api_key),
+  };
+}
+
+function normalizeHubBotFallbackModels(raw: unknown): HubBotFallbackModelConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const out: HubBotFallbackModelConfig[] = [];
+  for (const item of raw) {
+    const entry = normalizeHubBotFallbackModel(item);
+    if (entry) out.push(entry);
+    if (out.length >= HUBBOT_FALLBACK_MODELS_MAX) break;
+  }
+  return out;
+}
+
+/**
+ * Applies a client-supplied chain with strict per-entry key scoping: a stored
+ * key survives only for the same provider at the same index, or for an
+ * existing entry with the same provider+model, and in both cases only while
+ * the base_url is unchanged. A key is never carried to another provider or
+ * endpoint (that would be a credential leak).
+ */
+function applyHubBotFallbackModelsPatch(
+  current: readonly HubBotFallbackModelConfig[],
+  patch: readonly HubBotFallbackModelPatch[],
+): HubBotFallbackModelConfig[] {
+  const out: HubBotFallbackModelConfig[] = [];
+  patch.forEach((raw, index) => {
+    if (out.length >= HUBBOT_FALLBACK_MODELS_MAX) return;
+    const entry = normalizeHubBotFallbackModel({ ...(raw ?? {}), api_key: "" });
+    if (!entry) return;
+    const suppliedKey = asTrimmedString(raw?.api_key);
+    if (raw?.clear_api_key === true) {
+      entry.api_key = "";
+    } else if (suppliedKey) {
+      entry.api_key = suppliedKey;
+    } else {
+      const sameSlot = current[index];
+      const previous = sameSlot && sameSlot.provider === entry.provider
+        ? sameSlot
+        : current.find((c) => c.provider === entry.provider && c.model === entry.model);
+      entry.api_key = previous && previous.base_url === entry.base_url ? previous.api_key : "";
+    }
+    out.push(entry);
+  });
+  return out;
+}
+
+function publicHubBotFallbackModels(models: readonly HubBotFallbackModelConfig[]): HubBotPublicFallbackModel[] {
+  return models.map((entry) => ({
+    provider: entry.provider,
+    model: entry.model,
+    base_url: entry.base_url,
+    has_api_key: Boolean(entry.api_key),
+    api_key_hint: maskSecret(entry.api_key),
+  }));
+}
+
 export const HUBBOT_CONFIG_SETTING_KEY = "hubbot_config";
 export const HUBBOT_CREDENTIALS_FILENAME = "hubbot-credentials.json";
 export const HUBBOT_AUTH_FLOW_TTL_MS = 10 * 60_000;
@@ -437,6 +541,8 @@ export interface HubBotConfig {
   fallback_base_url: string;
   /** Never echoed back through the public config surface. */
   fallback_api_key: string;
+  /** Ordered failover chain; entry [0] always mirrors the flat `fallback_*` fields. */
+  fallback_models: HubBotFallbackModelConfig[];
 }
 
 export interface HubBotPublicConfig {
@@ -479,6 +585,8 @@ export interface HubBotPublicConfig {
   fallback_base_url: string;
   has_fallback_api_key: boolean;
   fallback_api_key_hint: string;
+  /** Masked ordered failover chain (additive; flat fields mirror entry [0]). */
+  fallback_models: HubBotPublicFallbackModel[];
 }
 
 interface StoredHubBotConfig {
@@ -505,6 +613,7 @@ interface StoredHubBotConfig {
   fallback_model?: string;
   fallback_base_url?: string;
   fallback_api_key?: string;
+  fallback_models?: Array<Partial<HubBotFallbackModelConfig>>;
 }
 
 interface HubBotCredentialsFile {
@@ -956,6 +1065,20 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
   const oauthRefreshToken = asTrimmedString(
     cred.oauth_refresh_token ?? (provider === "oauth-bearer" ? env.HUBBOT_OAUTH_REFRESH_TOKEN : ""),
   );
+  let flatFallback: HubBotFallbackModelConfig = {
+    provider: normalizeHubBotFallbackProvider(stored.fallback_provider),
+    model: asTrimmedString(stored.fallback_model).slice(0, 120),
+    base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.fallback_base_url)),
+    api_key: asTrimmedString(stored.fallback_api_key),
+  };
+  // Bidirectional compatibility: a stored chain backfills empty flat fields,
+  // and a legacy flat-only tier is surfaced as a 1-entry chain.
+  let fallbackModels = normalizeHubBotFallbackModels(stored.fallback_models);
+  if (fallbackModels.length) {
+    if (flatFallback.provider === "none") flatFallback = { ...fallbackModels[0] };
+  } else if (flatFallback.provider !== "none") {
+    fallbackModels = normalizeHubBotFallbackModels([flatFallback]);
+  }
   return {
     provider,
     auth_type: provider === "none" ? "none" : authType,
@@ -981,18 +1104,21 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     decision_base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.decision_base_url)),
     decision_api_key: asTrimmedString(stored.decision_api_key),
     decision_confidence_threshold: clampDecisionConfidenceThreshold(stored.decision_confidence_threshold),
-    fallback_provider: normalizeHubBotFallbackProvider(stored.fallback_provider),
-    fallback_model: asTrimmedString(stored.fallback_model).slice(0, 120),
-    fallback_base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.fallback_base_url)),
-    fallback_api_key: asTrimmedString(stored.fallback_api_key),
+    fallback_provider: flatFallback.provider,
+    fallback_model: flatFallback.model,
+    fallback_base_url: flatFallback.base_url,
+    fallback_api_key: flatFallback.api_key,
+    fallback_models: fallbackModels,
   };
 }
 
-export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBotConfig> & {
+export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<HubBotConfig>, "fallback_models"> & {
   clear_api_key?: boolean;
   clear_oauth_token?: boolean;
   clear_decision_api_key?: boolean;
   clear_fallback_api_key?: boolean;
+  /** When supplied, replaces the whole ordered chain (flat fields mirror entry [0]). */
+  fallback_models?: HubBotFallbackModelPatch[];
 }): HubBotConfig {
   const current = loadHubBotConfig(host);
   const next: HubBotConfig = {
@@ -1089,6 +1215,28 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     next.fallback_base_url = "";
     next.fallback_api_key = "";
   }
+  if (Array.isArray(patch.fallback_models)) {
+    // The chain is authoritative: flat fields become a mirror of entry [0].
+    next.fallback_models = applyHubBotFallbackModelsPatch(current.fallback_models, patch.fallback_models);
+    const head = next.fallback_models[0];
+    next.fallback_provider = head?.provider ?? "none";
+    next.fallback_model = head?.model ?? "";
+    next.fallback_base_url = head?.base_url ?? "";
+    next.fallback_api_key = head?.api_key ?? "";
+  } else if (next.fallback_provider === "none") {
+    next.fallback_models = [];
+  } else {
+    // Legacy single-tier save: the (already key-scoped) flat tier replaces
+    // entry [0] and the rest of the chain is kept in order.
+    const head = normalizeHubBotFallbackModel({
+      provider: next.fallback_provider,
+      model: next.fallback_model,
+      base_url: next.fallback_base_url,
+      api_key: next.fallback_api_key,
+    });
+    next.fallback_models = [...(head ? [head] : []), ...current.fallback_models.slice(1)]
+      .slice(0, HUBBOT_FALLBACK_MODELS_MAX);
+  }
   const spec = getHubBotProvider(next.provider);
   if (!spec || next.provider === "none") {
     next.provider = "none";
@@ -1162,6 +1310,16 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     fallback_model: next.fallback_model,
     fallback_base_url: normalizeHubBotBaseUrl(next.fallback_base_url),
     ...(next.fallback_api_key ? { fallback_api_key: next.fallback_api_key } : {}),
+    ...(next.fallback_models.length
+      ? {
+        fallback_models: next.fallback_models.map((entry) => ({
+          provider: entry.provider,
+          model: entry.model,
+          base_url: entry.base_url,
+          ...(entry.api_key ? { api_key: entry.api_key } : {}),
+        })),
+      }
+      : {}),
   };
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
   return next;
@@ -1236,10 +1394,56 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     fallback_base_url: config.fallback_base_url,
     has_fallback_api_key: Boolean(config.fallback_api_key),
     fallback_api_key_hint: maskSecret(config.fallback_api_key),
+    fallback_models: publicHubBotFallbackModels(config.fallback_models),
   };
 }
 
-export function publicHubBotProviders(): Array<Record<string, unknown>> {
+export type HubBotProviderConnectionStatus = "connected" | "installed" | "disconnected";
+
+export interface HubBotProviderConnection {
+  connected: boolean;
+  connection_status: HubBotProviderConnectionStatus;
+  /** Masked, display-only hint (never a raw secret). */
+  connection_hint: string;
+}
+
+/**
+ * Derives the "Connected vs Not Connected" state of one catalog provider from
+ * the active config (primary + fallback chain keys, keyless endpoints) and the
+ * subscription CLI probe. Only masked hints ever leave this function.
+ */
+export function hubBotProviderConnection(
+  spec: HubBotProviderSpec,
+  config?: HubBotConfig | null,
+  clis?: HubBotSubscriptionClis | null,
+): HubBotProviderConnection {
+  const state = (connection_status: HubBotProviderConnectionStatus, connection_hint = ""): HubBotProviderConnection => ({
+    connected: connection_status === "connected",
+    connection_status,
+    connection_hint,
+  });
+  const isPrimary = config?.provider === spec.id;
+  const chain = (config?.fallback_models ?? []).filter((entry) => entry.provider === spec.id);
+  const apiKey = (isPrimary && spec.auth_type === "api_key" ? config?.api_key : "")
+    || chain.find((entry) => entry.api_key)?.api_key
+    || "";
+  if (apiKey) return state("connected", maskSecret(apiKey));
+  const cli = spec.cli ? clis?.[spec.cli as keyof HubBotSubscriptionClis] : undefined;
+  if (cli?.logged_in) return state("connected", "CLI 로그인됨");
+  if (cli?.installed) return state("installed", "CLI 설치됨 · 로그인 필요");
+  if (spec.api_style === "cli") return state("disconnected");
+  if (isPrimary && config?.oauth_token) return state("connected", maskSecret(config.oauth_token));
+  if (spec.free_tier && !spec.requires_api_key) return state("connected", "무료 · 키 불필요");
+  if (!spec.requires_api_key && config && ((isPrimary && deriveHubBotMode(config) === "autonomous") || chain.length)) {
+    return state("connected", "키 불필요");
+  }
+  return state("disconnected");
+}
+
+export function publicHubBotProviders(context: {
+  config?: HubBotConfig | null;
+  subscription_clis?: HubBotSubscriptionClis | null;
+} = {}): Array<Record<string, unknown>> {
   return HUBBOT_PROVIDERS.map((p) => ({
     id: p.id,
     label: p.label,
@@ -1259,6 +1463,7 @@ export function publicHubBotProviders(): Array<Record<string, unknown>> {
     ...(p.auth_url ? { auth_url: p.auth_url } : {}),
     ...(p.free_tier ? { free_tier: true } : {}),
     ...(p.api_key_optional_for_free ? { api_key_optional_for_free: true } : {}),
+    ...hubBotProviderConnection(p, context.config, context.subscription_clis),
   }));
 }
 

@@ -64,6 +64,7 @@ import {
   validateHubBotUrl,
   type HubBotConfig,
   type HubBotDecisionTestOverride,
+  type HubBotFallbackModelPatch,
   type HubBotSettingStore,
 } from "./hubbot_auth";
 import {
@@ -1704,6 +1705,7 @@ function hubBotRustSecretValues(): string[] {
       config.oauth_refresh_token,
       config.decision_api_key,
       config.fallback_api_key,
+      ...config.fallback_models.map((entry) => entry.api_key),
     );
   } catch { }
   return secrets;
@@ -3123,7 +3125,12 @@ async function hubBotConfigResponse(forceRefresh = false): Promise<Record<string
   return {
     ok: true,
     config,
-    providers: publicHubBotProviders(),
+    // Each provider carries `connected` / `connection_status` /
+    // `connection_hint` (masked) derived from the active config + CLI probe.
+    providers: publicHubBotProviders({
+      config: loadHubBotConfig(hubBotSettingStore),
+      subscription_clis: status.subscription_clis,
+    }),
     // Hub-SSOT decision provider catalog: Web & Mobile render this instead of
     // shipping their own copy, so new hub-side providers appear everywhere.
     decision_providers: publicHubBotDecisionProviders(),
@@ -3442,6 +3449,39 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         throw new RequestValidationError(`fallback_base_url rejected: ${fallbackValidation.error}`);
       }
     }
+    // Ordered failover chain: every entry's base_url goes through the same
+    // SSRF-safe validator, with `allow_private_http` scoped to that entry's own
+    // provider so a local provider in one slot never whitelists another slot.
+    let fallbackModels: HubBotFallbackModelPatch[] | undefined;
+    if (patch.fallback_models !== undefined) {
+      if (!Array.isArray(patch.fallback_models)) {
+        throw new RequestValidationError("fallback_models must be an array");
+      }
+      fallbackModels = patch.fallback_models.map((raw: unknown, index: number) => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new RequestValidationError(`fallback_models[${index}] must be an object`);
+        }
+        const entry = raw as Record<string, unknown>;
+        const entryProvider = typeof entry.provider === "string" ? entry.provider.trim().toLowerCase() : "";
+        const entryBaseUrl = typeof entry.base_url === "string" ? entry.base_url.trim() : "";
+        if (entryBaseUrl) {
+          const entryValidation = validateHubBotUrl(entryBaseUrl, {
+            optional: true,
+            allow_private_http: getHubBotProvider(normalizeHubBotProviderId(entryProvider))?.allow_private_http,
+          });
+          if (!entryValidation.ok) {
+            throw new RequestValidationError(`fallback_models[${index}].base_url rejected: ${entryValidation.error}`);
+          }
+        }
+        return {
+          provider: entryProvider,
+          model: typeof entry.model === "string" ? entry.model : "",
+          base_url: entryBaseUrl,
+          ...(typeof entry.api_key === "string" && entry.api_key.trim() ? { api_key: entry.api_key.trim() } : {}),
+          ...(entry.clear_api_key === true ? { clear_api_key: true } : {}),
+        };
+      });
+    }
     saveHubBotConfig(hubBotSettingStore, {
       ...(provider ? { provider } : {}),
       ...(typeof patch.model === "string" ? { model: patch.model } : {}),
@@ -3479,6 +3519,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         ? { fallback_api_key: patch.fallback_api_key.trim() }
         : {}),
       ...(patch.clear_fallback_api_key === true ? { clear_fallback_api_key: true } : {}),
+      ...(fallbackModels ? { fallback_models: fallbackModels } : {}),
       ...(patch.clear_api_key === true ? { clear_api_key: true } : {}),
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
     });
