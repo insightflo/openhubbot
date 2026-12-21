@@ -4977,6 +4977,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <option value="elevenlabs">ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)</option>
     <option value="groq">Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)</option>
     <option value="openai">OpenAI Whisper (gpt-4o-mini · 바로 사용 가능)</option>
+    <option value="cohere">Cohere Transcribe 2 (다국어·한국어 고정밀 · 2B/Nano)</option>
     <option value="livekit">LiveKit Inference / Realtime (아래 LiveKit 설정 사용)</option>
    </select>
   </label>
@@ -17093,6 +17094,7 @@ function applyStaticLang() {
   else if (opt.value === 'elevenlabs') opt.textContent = t('ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)', 'ElevenLabs Scribe v2 (high Korean accuracy · can share TTS key)');
   else if (opt.value === 'groq') opt.textContent = t('Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)', 'Groq Whisper Large v3 (very fast/free · ready to use)');
   else if (opt.value === 'openai') opt.textContent = t('OpenAI Whisper (gpt-4o-mini · 바로 사용 가능)', 'OpenAI Whisper (gpt-4o-mini · ready to use)');
+  else if (opt.value === 'cohere') opt.textContent = t('Cohere Transcribe 2 (다국어·한국어 고정밀 · 2B/Nano)', 'Cohere Transcribe 2 (Multilingual high-accuracy · 2B/Nano)');
   else if (opt.value === 'livekit') opt.textContent = t('실시간 통화 서버 음성 인식 (아래 설정 사용)', 'Live call server speech recognition (uses settings below)');
  }
  setTxt('#voiceSettingsTestBtn .kub-lbl', '음성 인식 테스트', 'Test Speech Recognition');
@@ -31786,6 +31788,7 @@ function voiceProviderShortLabel() {
  if (p === 'elevenlabs') return 'Scribe';
  if (p === 'groq') return 'Groq';
  if (p === 'openai') return 'Whisper';
+ if (p === 'cohere') return 'Cohere';
  if (p === 'livekit') {
   const m = String(voiceServerCfg.model || '').toLowerCase();
   if (m.startsWith('elevenlabs/') || m.startsWith('scribe_')) return 'Scribe';
@@ -32036,6 +32039,7 @@ function defaultDirectModelForProvider(p) {
  if (p === 'elevenlabs') return 'scribe_v2';
  if (p === 'groq') return 'whisper-large-v3-turbo';
  if (p === 'openai') return 'gpt-4o-mini-transcribe';
+ if (p === 'cohere') return 'cohere-transcribe-2.0';
  return 'nova-3';
 }
 function syncVoiceProviderFields(resetDefaultModel = false) {
@@ -32063,8 +32067,9 @@ function syncVoiceProviderFields(resetDefaultModel = false) {
    elevenlabs: t('ElevenLabs API Key (비우면 TTS 키 자동 공유)', 'ElevenLabs API Key (optional if shared with TTS)'),
    groq: 'Groq API Key',
    openai: 'OpenAI API Key',
+   cohere: 'Cohere API Key',
   };
-  const phMap = { deepgram: 'dg_xxxxxxxx…', elevenlabs: 'sk_xxxxxxxx…', groq: 'gsk_xxxxxxxx…', openai: 'sk-xxxxxxxx…' };
+  const phMap = { deepgram: 'dg_xxxxxxxx…', elevenlabs: 'sk_xxxxxxxx…', groq: 'gsk_xxxxxxxx…', openai: 'sk-xxxxxxxx…', cohere: 'co_xxxxxxxx...' };
   if ($('voiceDirectKeyLabel')) $('voiceDirectKeyLabel').textContent = labelMap[p] || 'API Key';
   if ($('voiceDirectKey')) {
    const isSameSaved = voiceServerCfg.direct_api_key_set && voiceServerCfg.direct_provider === p;

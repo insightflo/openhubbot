@@ -83,6 +83,8 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
         return 'whisper-large-v3-turbo';
       case 'openai':
         return 'gpt-4o-mini-transcribe';
+      case 'cohere':
+        return 'cohere-transcribe-2.0';
       default:
         return 'nova-3';
     }
@@ -123,6 +125,7 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
       'elevenlabs',
       'groq',
       'openai',
+      'cohere',
       'livekit',
     ];
     if (validProviders.contains(cfg.provider)) {
@@ -1242,12 +1245,14 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
       ),
       'groq' => 'Groq API Key',
       'openai' => 'OpenAI API Key',
+      'cohere' => 'Cohere API Key',
       _ => 'Deepgram API Key',
     };
     final directKeyPlaceholder = switch (_provider) {
       'elevenlabs' => 'sk_xxxxxxxx…',
       'groq' => 'gsk_xxxxxxxx…',
       'openai' => 'sk-xxxxxxxx…',
+      'cohere' => 'co_xxxxxxxx...',
       _ => 'dg_xxxxxxxx…',
     };
     final sameDirectSaved =
@@ -1395,6 +1400,16 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                     ),
                   ),
                   DropdownMenuItem(
+                    value: 'cohere',
+                    child: Text(
+                      s.t(
+                        'Cohere Transcribe 2 (다국어·한국어 고정밀 · 2B/Nano)',
+                        'Cohere Transcribe 2 (Multilingual high-accuracy · 2B/Nano)',
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  DropdownMenuItem(
                     value: 'livekit',
                     child: Text(
                       s.t(
@@ -1494,6 +1509,32 @@ class _VoiceSettingsSheetBodyState extends State<_VoiceSettingsSheetBody> {
                     ),
                   ],
                 ),
+                if (_provider == 'cohere') ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final preset in const [
+                        ('cohere-transcribe-2.0', '2B'),
+                        ('cohere-transcribe-2.0-nano', 'Nano 450M'),
+                      ])
+                        ActionChip(
+                          key: ValueKey('voice-direct-preset-${preset.$1}'),
+                          label: Text(
+                            '${preset.$1} (${preset.$2})',
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: busy
+                              ? null
+                              : () => setState(() {
+                                  _directModelCtrl.text = preset.$1;
+                                }),
+                        ),
+                    ],
+                  ),
+                ],
               ] else ...[
                 Text(
                   s.t(

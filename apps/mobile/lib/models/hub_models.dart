@@ -5877,9 +5877,9 @@ class VoiceSttConfig {
   }) : _callEnabled = callEnabled;
 
   final String
-  provider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'livekit' | 'none'
+  provider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere' | 'livekit' | 'none'
   final bool directSttEnabled;
-  final String directProvider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq'
+  final String directProvider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere'
   final bool directApiKeySet;
   final String directApiKeyHint;
   final String directModel;
@@ -5928,6 +5928,8 @@ class VoiceSttConfig {
         return 'Groq';
       case 'openai':
         return 'Whisper';
+      case 'cohere':
+        return 'Cohere';
       case 'livekit':
         final m = model.toLowerCase();
         if (m.startsWith('elevenlabs/') || m.startsWith('scribe_')) {
