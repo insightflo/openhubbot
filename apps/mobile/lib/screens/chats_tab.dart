@@ -1768,8 +1768,10 @@ class _ChatsTabState extends State<ChatsTab> {
                               case _ApprovalBannerEntry():
                                 final approval = pendingApprovals.first;
                                 final isMulti = pendingApprovals.length > 1;
-                                final targetRoomId =
-                                    'direct:${approval.requesterId}';
+                                final sourceRoom = approval.sourceRoomId.trim();
+                                final targetRoomId = sourceRoom.isNotEmpty
+                                    ? sourceRoom
+                                    : 'direct:${approval.requesterId}';
                                 final bannerText = s.t(
                                   '승인 대기 ${pendingApprovals.length}건 · ${approval.requesterAlias}: ${approval.title}',
                                   '${pendingApprovals.length} pending approval(s) · ${approval.requesterAlias}: ${approval.title}',
