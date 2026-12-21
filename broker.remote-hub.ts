@@ -46,10 +46,12 @@ import {
   getHubBotDecisionProvider,
   getHubBotProvider,
   HUBBOT_OPENCODE_DEFAULTS,
+  HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS,
   HUBBOT_REASONING_EFFORT_LEVELS,
   loadHubBotConfig,
   maskSecret,
   normalizeHubBotBaseUrl,
+  normalizeHubBotFrontierReasoningEffort,
   normalizeHubBotProviderId,
   normalizeHubBotReasoningEffort,
   normalizeOptionalIanaTimeZone,
@@ -1706,6 +1708,7 @@ function hubBotRustSecretValues(): string[] {
       config.decision_api_key,
       config.fallback_api_key,
       ...config.fallback_models.map((entry) => entry.api_key),
+      config.frontier_api_key,
     );
   } catch { }
   return secrets;
@@ -3449,6 +3452,34 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         throw new RequestValidationError(`fallback_base_url rejected: ${fallbackValidation.error}`);
       }
     }
+    // Optional Frontier (심화) slot: `frontier_base_url` gets the same SSRF-safe
+    // validation, with `allow_private_http` scoped to the EFFECTIVE frontier
+    // provider (this patch's value, else the stored one) so another slot's
+    // local provider can never whitelist a private host for this slot.
+    const frontierProviderPatch = typeof patch.frontier_provider === "string"
+      ? patch.frontier_provider.trim().toLowerCase()
+      : undefined;
+    const frontierBaseUrl = typeof patch.frontier_base_url === "string" ? patch.frontier_base_url.trim() : "";
+    if (frontierBaseUrl) {
+      const effectiveFrontierProvider = frontierProviderPatch !== undefined
+        ? frontierProviderPatch
+        : loadHubBotConfig(hubBotSettingStore).frontier_provider;
+      const frontierValidation = validateHubBotUrl(frontierBaseUrl, {
+        optional: true,
+        allow_private_http: getHubBotProvider(normalizeHubBotProviderId(effectiveFrontierProvider))?.allow_private_http,
+      });
+      if (!frontierValidation.ok) {
+        throw new RequestValidationError(`frontier_base_url rejected: ${frontierValidation.error}`);
+      }
+    }
+    const frontierReasoningEffort = patch.frontier_reasoning_effort !== undefined
+      ? normalizeHubBotFrontierReasoningEffort(patch.frontier_reasoning_effort)
+      : undefined;
+    if (frontierReasoningEffort === null) {
+      throw new RequestValidationError(
+        `frontier_reasoning_effort must be one of ${HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS.map((level) => JSON.stringify(level)).join(", ")}`,
+      );
+    }
     // Ordered failover chain: every entry's base_url goes through the same
     // SSRF-safe validator, with `allow_private_http` scoped to that entry's own
     // provider so a local provider in one slot never whitelists another slot.
@@ -3520,6 +3551,15 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         : {}),
       ...(patch.clear_fallback_api_key === true ? { clear_fallback_api_key: true } : {}),
       ...(fallbackModels ? { fallback_models: fallbackModels } : {}),
+      // An explicit "" or "none" provider resets the whole Frontier slot.
+      ...(frontierProviderPatch !== undefined ? { frontier_provider: frontierProviderPatch } : {}),
+      ...(typeof patch.frontier_model === "string" ? { frontier_model: patch.frontier_model } : {}),
+      ...(typeof patch.frontier_base_url === "string" ? { frontier_base_url: frontierBaseUrl } : {}),
+      ...(typeof patch.frontier_api_key === "string" && patch.frontier_api_key.trim()
+        ? { frontier_api_key: patch.frontier_api_key.trim() }
+        : {}),
+      ...(patch.clear_frontier_api_key === true ? { clear_frontier_api_key: true } : {}),
+      ...(frontierReasoningEffort !== undefined ? { frontier_reasoning_effort: frontierReasoningEffort } : {}),
       ...(patch.clear_api_key === true ? { clear_api_key: true } : {}),
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
     });
