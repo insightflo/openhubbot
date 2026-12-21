@@ -230,8 +230,16 @@ Future<void> _pumpSheet(
   await tester.pump(const Duration(milliseconds: 80));
 }
 
-Future<void> _openTab(WidgetTester tester, String label) async {
-  await tester.tap(find.text(label).first);
+/// Expands the collapsible 운영 옵션 card at the bottom of the unified
+/// scroll. Idempotent: an already open card stays open.
+Future<void> _openOptions(WidgetTester tester) async {
+  if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isNotEmpty) {
+    return;
+  }
+  final toggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+  await tester.ensureVisible(toggle);
+  await tester.pump();
+  await tester.tap(toggle);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 80));
 }
@@ -270,7 +278,6 @@ void main() {
     });
 
     await _pumpSheet(tester, controller);
-    await _openTab(tester, 'API 키');
 
     final dropdown = find.byKey(const ValueKey('hubbot-api-provider-dropdown'));
     expect(dropdown, findsOneWidget);
@@ -350,7 +357,7 @@ void main() {
     });
 
     await _pumpSheet(tester, controller);
-    await _openTab(tester, '운영 옵션');
+    await _openOptions(tester);
 
     // Decision unconfigured: the compact OpenCode row renders in the card.
     expect(
@@ -380,12 +387,18 @@ void main() {
       contains('opencode'),
     );
 
-    // Manually pick OpenCode from the menu (unique text on this tab).
+    // Manually pick OpenCode from the open menu. The same label also appears
+    // in the 제공자 list and guide card, so scope the finder to menu items.
     await tester.ensureVisible(dropdown);
     await tester.pump();
     await tester.tap(dropdown);
     await tester.pumpAndSettle();
-    final menuItem = find.text('OpenCode Zen (무료)');
+    final menuItem = find
+        .descendant(
+          of: find.byType(DropdownMenuItem<String>),
+          matching: find.text('OpenCode Zen (무료)'),
+        )
+        .last;
     expect(menuItem, findsOneWidget);
     await tester.ensureVisible(menuItem);
     await tester.pump();
@@ -434,7 +447,6 @@ void main() {
 
     for (final dark in [false, true]) {
       await _pumpSheet(tester, controller, dark: dark);
-      await _openTab(tester, 'API 키');
 
       expect(
         find.byKey(const ValueKey('hubbot-opencode-guide-card')),
@@ -460,7 +472,7 @@ void main() {
         findsOneWidget,
       );
 
-      await _openTab(tester, '운영 옵션');
+      await _openOptions(tester);
       expect(
         find.byKey(const ValueKey('hubbot-opencode-decision-row')),
         findsOneWidget,
@@ -499,13 +511,12 @@ void main() {
     });
 
     await _pumpSheet(tester, controller);
-    await _openTab(tester, 'API 키');
     expect(
       find.byKey(const ValueKey('hubbot-opencode-guide-card')),
       findsNothing,
     );
 
-    await _openTab(tester, '운영 옵션');
+    await _openOptions(tester);
     expect(
       find.byKey(const ValueKey('hubbot-opencode-decision-row')),
       findsNothing,

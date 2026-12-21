@@ -25,7 +25,9 @@ Future<void> showHubBotSettingsSheet(
   );
 }
 
-/// Three-tab HubBot settings: 구독 인증 / API 키 / 운영 옵션.
+/// Unified single-scroll HubBot settings: 주 모델 (provider, model,
+/// reasoning effort), ordered 백업 모델, 제공자 split into 연결됨 / 연결 안 됨
+/// with inline login / credential panels, and a collapsible 운영 옵션 card.
 ///
 /// Renders cleanly at `360x640` with `1.3x` text scaling and owns (and always
 /// cancels) its auth polling [Timer] plus all text controllers in [dispose].
@@ -201,10 +203,10 @@ String _normalizeProviderId(String id) {
   return trimmed == 'openai-compat' ? 'ollama' : trimmed;
 }
 
-/// Fallback LLM provider row (`fallback_provider`), mirroring the web
-/// dashboard chips. `none` disables the auto switch; OpenCode is the free
-/// default with a keyless preset, `custom` means a hand-entered OpenAI
-/// compatible endpoint.
+/// Backup model provider presets offered by the inline backup editor
+/// (`fallback_models[i].provider`), mirroring the web dashboard chips.
+/// OpenCode is the free default with a keyless preset, `custom` means a
+/// hand-entered OpenAI compatible endpoint.
 typedef _HubBotFallbackProvider = ({
   String id,
   String labelKo,
@@ -217,14 +219,6 @@ typedef _HubBotFallbackProvider = ({
 const List<_HubBotFallbackProvider> _kFallbackProviders = <
   _HubBotFallbackProvider
 >[
-  (
-    id: 'none',
-    labelKo: '미사용',
-    labelEn: 'Unused',
-    model: '',
-    baseUrl: '',
-    needsKey: false,
-  ),
   (
     id: 'opencode',
     labelKo: 'OpenCode (무료)',
@@ -277,8 +271,6 @@ HubBotProviderSpec? _fallbackApiProvider(String id) {
 class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   static const _pollInterval = Duration(seconds: 2);
 
-  String _tab = 'subscription';
-
   late final TextEditingController _baseUrlCtrl;
   late final TextEditingController _modelCtrl;
   late final TextEditingController _apiKeyCtrl;
@@ -300,7 +292,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   /// Telegram integration card state. `_telegramSupported` is false until
   /// `GET /hubbot/telegram/config` answers (null on older hubs keeps the
-  /// options tab unchanged, matching the guidelines-card contract).
+  /// 운영 옵션 card unchanged, matching the guidelines-card contract).
   bool _telegramSupported = false;
   bool _telegramEnabled = false;
   bool _telegramSaving = false;
@@ -311,7 +303,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   String? _telegramFeedback;
   bool _telegramFeedbackIsError = false;
 
-  String _apiProvider = 'openai';
+  /// 주 모델 provider id: any subscription / gateway or API-key provider.
+  String _primaryProvider = 'openai';
   bool _confirmBeforeAction = true;
   bool _autoWelcome = true;
   bool _proactiveWatchdog = true;
@@ -325,13 +318,39 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   String _reasoningEffort = 'auto';
   String _decisionProvider = 'none';
 
-  /// Fallback LLM provider id (`fallback_provider`), one of
-  /// [_kFallbackProviders]. Chips mirror the web dashboard row.
-  String _fallbackProvider = 'none';
+  /// Ordered backup model chain (`fallback_models`) edited in the 백업 모델
+  /// card; reset from the hub config on every sync.
+  List<HubBotFallbackEntry> _fallbackEntries = const <HubBotFallbackEntry>[];
 
-  /// Set when the user asks to wipe the stored fallback API key
-  /// (`clear_fallback_api_key`); reset on every config sync.
-  bool _clearFallbackApiKey = false;
+  /// Inline backup editor target: `null` closed, `-1` adding a new entry,
+  /// otherwise the index being edited.
+  int? _fallbackEditorIndex;
+
+  /// Provider picked in the inline backup editor.
+  String _fallbackEditorProvider = _kOpenCodeProviderId;
+
+  /// Set when the user asks to wipe the edited entry's stored key.
+  bool _fallbackEditorClearKey = false;
+
+  /// `true` once the user touched the 주 모델 provider or its credentials, so
+  /// saving re-sends the primary provider block. Untouched saves only update
+  /// the operational fields, exactly like the old 운영 옵션 tab did.
+  bool _primaryDirty = false;
+
+  /// Provider whose login / credential panel is open in the 제공자 card.
+  String? _expandedProvider;
+
+  /// The 운영 옵션 card starts collapsed so the sheet stays scannable.
+  bool _optionsExpanded = false;
+
+  /// Anchors used to scroll the open provider panel and the backup editor
+  /// fully into view the moment they open.
+  final GlobalKey _providerPanelKey = GlobalKey(
+    debugLabel: 'hubbot-provider-panel',
+  );
+  final GlobalKey _fallbackEditorKey = GlobalKey(
+    debugLabel: 'hubbot-fallback-editor',
+  );
 
   double _decisionConfidenceThreshold = 0.70;
   List<HubBotDecisionProviderInfo> _decisionProviders =
@@ -418,6 +437,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _telegramChatIdsCtrl = TextEditingController();
     _applyConfig(_controller.hubBotConfig);
     _flow = _controller.hubBotAuthFlow;
+    // A login that is still waiting reopens inside its provider panel.
+    if (_flow?.isPending == true) _expandedProvider = _flowProviderId;
     unawaited(_refreshConfig());
     unawaited(_loadTelegramConfig());
     unawaited(_loadSkills());
@@ -512,12 +533,184 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     return _fallbackApiProvider(id) ?? HubBotProviderSpec(id: id);
   }
 
-  /// Keeps [_apiProvider] inside the exactly-rendered dropdown items so
+  /// Every provider the 주 모델 dropdown and the 제공자 card offer:
+  /// subscription / gateway providers first, then API-key providers, keyed
+  /// by id so a provider can never appear twice.
+  List<({String id, String label})> get _primaryProviderOptions {
+    final out = <String, ({String id, String label})>{
+      for (final provider in _authProviderOptions) provider.id: provider,
+    };
+    for (final spec in _apiProviderOptions) {
+      out.putIfAbsent(spec.id, () => (id: spec.id, label: spec.displayLabel));
+    }
+    return out.values.toList(growable: false);
+  }
+
+  bool _isApiKeyProvider(String id) =>
+      _apiProviderOptions.any((spec) => spec.id == id);
+
+  /// Vendor CLI subscriptions (ChatGPT, Claude, Gemini, Grok, ...) that log
+  /// in through a device / paste-code flow instead of inline credentials.
+  bool _isCliSubscription(String id) =>
+      id != 'ocx-proxy' && id != 'oauth-bearer' && !_isApiKeyProvider(id);
+
+  /// Keeps [_primaryProvider] inside the exactly-rendered dropdown items so
   /// [DropdownButtonFormField] never asserts on a missing value.
-  String _safeApiProvider(List<HubBotProviderSpec> options) {
+  String _safePrimaryProvider(List<({String id, String label})> options) {
     if (options.isEmpty) return 'openai';
-    if (options.any((spec) => spec.id == _apiProvider)) return _apiProvider;
+    if (options.any((option) => option.id == _primaryProvider)) {
+      return _primaryProvider;
+    }
     return options.first.id;
+  }
+
+  /// Default model the hub advertises for [id] (empty when unknown).
+  String _serverDefaultModel(String id) {
+    for (final spec in _providers) {
+      if (_normalizeProviderId(spec.id) == id) return spec.defaultModel.trim();
+    }
+    return '';
+  }
+
+  /// Subscription provider id to the detected CLI id (`subscription_clis`).
+  static const Map<String, String> _kCliByProvider = <String, String>{
+    'chatgpt-sub': 'codex',
+    'claude-sub': 'claude',
+    'gemini-sub': 'gemini',
+    'grok-sub': 'grok',
+  };
+
+  /// Connection status of one provider: `connected` | `installed` |
+  /// `disconnected` plus a masked hint. Hubs that report
+  /// `connection_status` win; older hubs are derived locally from an
+  /// authorized login flow, the saved primary provider, detected CLIs and
+  /// the saved backup chain. Never returns a raw secret.
+  ({String status, String hint}) _connectionOf(String id, AppStrings s) {
+    for (final spec in _providers) {
+      if (_normalizeProviderId(spec.id) == id && spec.connectionReported) {
+        return (status: spec.connectionStatus, hint: spec.connectionHint);
+      }
+    }
+    final cfg = _controller.hubBotConfig;
+    final flow = _flow;
+    if (flow != null &&
+        flow.authorized &&
+        _normalizeProviderId(flow.provider) == id) {
+      return (status: 'connected', hint: s.t('로그인됨', 'Signed in'));
+    }
+    if (cfg.isAutonomous && _normalizeProviderId(cfg.provider) == id) {
+      final apiHint = cfg.apiKeyHint.trim();
+      final tokenHint = cfg.oauthTokenHint.trim();
+      return (
+        status: 'connected',
+        hint: apiHint.isNotEmpty
+            ? apiHint
+            : (tokenHint.isNotEmpty ? tokenHint : s.t('주 모델', 'Primary')),
+      );
+    }
+    final cliId = _kCliByProvider[id];
+    if (cliId != null) {
+      for (final cli in _cliStatus) {
+        if (cli.id != cliId && cli.id != id) continue;
+        if (cli.authenticated) {
+          return (status: 'connected', hint: s.t('CLI 로그인됨', 'CLI signed in'));
+        }
+        if (cli.installed) {
+          return (
+            status: 'installed',
+            hint: s.t('CLI 설치됨 · 로그인 필요', 'CLI installed · sign-in needed'),
+          );
+        }
+      }
+    }
+    for (final entry in cfg.fallbackModels) {
+      if (entry.provider.trim() != id || !entry.keySaved) continue;
+      final hint = entry.apiKeyHint.trim();
+      return (
+        status: 'connected',
+        hint: hint.isNotEmpty ? hint : s.t('백업 키 저장됨', 'Backup key saved'),
+      );
+    }
+    return (status: 'disconnected', hint: '');
+  }
+
+  /// Provider row that hosts the auth flow card: the flow's own provider when
+  /// it is listed, otherwise the provider whose login was started last.
+  String get _flowProviderId {
+    final id = _normalizeProviderId(_flow?.provider ?? '');
+    if (id.isNotEmpty && _primaryProviderOptions.any((o) => o.id == id)) {
+      return id;
+    }
+    return _authProvider;
+  }
+
+  /// Switches the 주 모델 provider and pre-fills that provider's default
+  /// model (plus base URL for API-key and gateway providers). Nothing is
+  /// persisted until 저장; [_primaryDirty] makes the save re-send the block.
+  void _selectPrimaryProvider(String id) {
+    if (!_primaryProviderOptions.any((option) => option.id == id)) return;
+    setState(() {
+      final changed = _primaryProvider != id;
+      _primaryProvider = id;
+      _primaryDirty = true;
+      _userEditedFields = true;
+      if (!changed) return;
+      // A panel opened for another provider would now edit the wrong
+      // credentials, so it closes; 연결하기 reopens the right one.
+      if (_expandedProvider != null && _expandedProvider != id) {
+        _expandedProvider = null;
+      }
+      if (_isApiKeyProvider(id)) {
+        final spec = _apiProviderSpec(id);
+        _baseUrlCtrl.text = spec.baseUrl;
+        _modelCtrl.text = spec.defaultModel;
+      } else if (id == 'ocx-proxy') {
+        _applyOcxProxyDefaults(force: true);
+      } else if (id != 'oauth-bearer') {
+        _baseUrlCtrl.clear();
+        _modelCtrl.text = _serverDefaultModel(id);
+      }
+    });
+  }
+
+  /// Opens (or closes) a provider's login / credential panel right under its
+  /// row and scrolls it into view. Picking another provider also makes it
+  /// the 주 모델 candidate, and a CLI subscription that is not connected yet
+  /// starts its login flow at once, so the device / paste code appears in
+  /// the visible panel instead of somewhere below the fold.
+  void _onProviderRowTap(String id) {
+    if (_expandedProvider == id) {
+      setState(() => _expandedProvider = null);
+      return;
+    }
+    if (id != _primaryProvider) _selectPrimaryProvider(id);
+    setState(() => _expandedProvider = id);
+    _revealAfterFrame(_providerPanelKey);
+    final s = AppStrings.of(context, _controller);
+    final flowRunning = _flow?.isPending == true && _flowProviderId == id;
+    if (_isCliSubscription(id) &&
+        !flowRunning &&
+        !_busy &&
+        _connectionOf(id, s).status != 'connected') {
+      unawaited(_startAuth(id));
+    }
+  }
+
+  /// Typing into any 주 모델 credential field protects the input from
+  /// background refreshes and re-sends the primary block on save.
+  void _markPrimaryEdited() {
+    _userEditedFields = true;
+    _primaryDirty = true;
+  }
+
+  /// Scrolls [key]'s widget to the top of the sheet viewport after the next
+  /// frame. Instant (no animation), so nothing exceeds the 150ms budget.
+  void _revealAfterFrame(GlobalKey key) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final target = key.currentContext;
+      if (!mounted || target == null) return;
+      Scrollable.ensureVisible(target);
+    });
   }
 
   void _applyOcxProxyDefaults({bool force = false}) {
@@ -542,32 +735,41 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       _decisionProvider.trim().isEmpty ||
       _decisionProvider == 'none';
 
-  /// OpenCode guidance shows on the API 키 tab while OpenCode is selected or
-  /// the LLM / decision model is not configured yet.
+  /// OpenCode guidance shows in the 주 모델 card (or the OpenCode provider
+  /// panel) while OpenCode is selected or the LLM / decision model is not
+  /// configured yet.
   bool get _showOpenCodeGuide =>
-      _apiProvider == _kOpenCodeProviderId ||
+      _primaryProvider == _kOpenCodeProviderId ||
       _decisionProvider == _kOpenCodeProviderId ||
       _llmUnconfigured ||
       _decisionUnconfigured;
 
-  /// Compact OpenCode row shown inside the decision card (운영 옵션 tab).
+  /// Compact OpenCode row shown inside the decision card (운영 옵션).
   bool get _showOpenCodeDecisionGuide =>
       _decisionProvider == _kOpenCodeProviderId || _decisionUnconfigured;
 
-  /// One-click apply for the OpenCode free defaults: selects the provider on
-  /// both dropdowns (when the catalog offers it) and fills the LLM
-  /// `deepseek-v4.1-flash-free` / decision `jev-1.13-free` fields. Saving is
-  /// still explicit via the footer 저장 button.
-  void _applyOpenCodeDefaults() {
+  /// One-click apply for the OpenCode free defaults: selects the provider
+  /// (when the catalog offers it) and fills the LLM
+  /// `deepseek-v4.1-flash-free` and / or decision `jev-1.13-free` fields.
+  /// The 주 모델 guide applies both and opens the OpenCode panel in view; the
+  /// decision card row only fills the decision model. Saving is still
+  /// explicit via the footer 저장 button.
+  void _applyOpenCodeDefaults({bool llm = true, bool decision = true}) {
     final s = AppStrings.of(context, _controller);
+    final llmApplied =
+        llm && _apiProviderOptions.any((spec) => spec.id == _kOpenCodeProviderId);
     setState(() {
-      if (_apiProviderOptions.any((spec) => spec.id == _kOpenCodeProviderId)) {
-        _apiProvider = _kOpenCodeProviderId;
+      if (llmApplied) {
+        _primaryProvider = _kOpenCodeProviderId;
+        _primaryDirty = true;
+        _userEditedFields = true;
+        _expandedProvider = _kOpenCodeProviderId;
         final spec = _apiProviderSpec(_kOpenCodeProviderId);
         _baseUrlCtrl.text = spec.baseUrl;
         _modelCtrl.text = spec.defaultModel;
       }
-      if (_decisionProviderOptions
+      if (decision &&
+          _decisionProviderOptions
           .any((spec) => spec.id == _kOpenCodeProviderId)) {
         _decisionProvider = _kOpenCodeProviderId;
         final spec = _decisionProviderSpec(_kOpenCodeProviderId);
@@ -575,6 +777,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         _decisionBaseUrlCtrl.text = spec.defaultBaseUrl;
       }
     });
+    if (llmApplied) _revealAfterFrame(_providerPanelKey);
     _setFeedback(
       s.t(
         'OpenCode 무료 기본값을 채웠습니다. 확인 후 저장해 주세요.',
@@ -860,15 +1063,18 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         : cfg.decisionProviders;
     _decisionStats = cfg.decisionStats;
     final providerId = _normalizeProviderId(cfg.provider);
-    final apiOptions = _apiProviderOptions;
-    _apiProvider = apiOptions.any((p) => p.id == providerId)
-        ? providerId
-        : (apiOptions.isEmpty ? 'openai' : apiOptions.first.id);
     final authOptions = _authProviderOptions;
     if (authOptions.any((p) => p.id == providerId)) {
       _authProvider = providerId;
     }
     if (_userEditedFields) return;
+    // The 주 모델 provider follows the hub only while the user is not
+    // editing, so a background refresh never flips a pending pick.
+    final apiOptions = _apiProviderOptions;
+    _primaryProvider = _primaryProviderOptions.any((p) => p.id == providerId)
+        ? providerId
+        : (apiOptions.isEmpty ? 'openai' : apiOptions.first.id);
+    _primaryDirty = false;
     _stallThresholdCtrl.text = '${cfg.stallThresholdMinutes}';
     _userTimezoneCtrl.text = cfg.userTimezone;
     _baseUrlCtrl.text = cfg.baseUrl;
@@ -882,13 +1088,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionModelCtrl.text = cfg.decisionModel;
     _decisionBaseUrlCtrl.text = cfg.decisionBaseUrl;
     _decisionApiKeyCtrl.clear();
-    _fallbackProvider = cfg.fallbackProvider.trim().isEmpty
-        ? 'none'
-        : cfg.fallbackProvider.trim();
-    _fallbackModelCtrl.text = cfg.fallbackModel;
-    _fallbackBaseUrlCtrl.text = cfg.fallbackBaseUrl;
-    _fallbackApiKeyCtrl.clear();
-    _clearFallbackApiKey = false;
+    _fallbackEntries = List<HubBotFallbackEntry>.of(cfg.fallbackModels);
+    _resetFallbackEditor();
   }
 
   Future<void> _refreshConfig() async {
@@ -913,7 +1114,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   }
 
   /// Loads the Telegram bot connection config; hubs without the route keep
-  /// the options tab unchanged by leaving `_telegramSupported` false.
+  /// the 운영 옵션 card unchanged by leaving `_telegramSupported` false.
   Future<void> _loadTelegramConfig() async {
     final client = _controller.client;
     if (client == null) return;
@@ -1107,7 +1308,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     try {
       final flow = await _controller.startHubBotAuth(provider);
       if (!mounted) return;
-      setState(() => _flow = flow);
+      setState(() {
+        _flow = flow;
+        _expandedProvider = _flowProviderId;
+      });
+      // Keep the device / paste code inside the visible viewport.
+      _revealAfterFrame(_providerPanelKey);
       final label = _authProviderOptions
           .firstWhere(
             (p) => p.id == provider,
@@ -1251,45 +1457,66 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     return parsed.clamp(1, 1440);
   }
 
-  /// Unsaved form values forwarded to `POST /hubbot/test`.
+  /// Unsaved 주 모델 values forwarded to `POST /hubbot/test`.
   ///
   /// The broker accepts `overrideConfig` (`provider`, `base_url`, `model`,
   /// `api_key`, `oauth_token`), so 연결 테스트 probes exactly what the user just
-  /// typed instead of the persisted server config. Older hubs ignore the extra
-  /// payload and fall back to their saved config; an empty map keeps the body a
-  /// valid JSON object `{}` (never a bodyless POST).
+  /// picked or typed instead of the persisted server config. An untouched
+  /// primary model sends `{}` so the hub tests its saved config; older hubs
+  /// ignore the extra payload, and the body always stays a valid JSON object.
   Map<String, dynamic> _buildTestOverride() {
-    final baseUrl = _baseUrlCtrl.text.trim();
+    if (!_primaryDirty) return const <String, dynamic>{};
+    final provider = _primaryProvider;
+    final override = <String, dynamic>{'provider': provider};
     final model = _modelCtrl.text.trim();
-    if (_tab == 'api_key') {
-      final override = <String, dynamic>{'provider': _apiProvider};
-      if (baseUrl.isNotEmpty) override['base_url'] = baseUrl;
-      if (model.isNotEmpty) override['model'] = model;
+    if (model.isNotEmpty) override['model'] = model;
+    if (_isCliSubscription(provider)) return override;
+    final baseUrl = _baseUrlCtrl.text.trim();
+    if (baseUrl.isNotEmpty) override['base_url'] = baseUrl;
+    if (provider == 'oauth-bearer' || provider == 'ocx-proxy') {
+      final token =
+          (provider == 'ocx-proxy' ? _gatewayTokenCtrl : _oauthTokenCtrl).text
+              .trim();
+      if (token.isNotEmpty) override['oauth_token'] = token;
+    } else {
       final key = _apiKeyCtrl.text.trim();
       if (key.isNotEmpty) override['api_key'] = key;
-      return override;
     }
-    if (_tab == 'subscription' && _authProvider == 'oauth-bearer') {
-      final override = <String, dynamic>{'provider': 'oauth-bearer'};
-      if (baseUrl.isNotEmpty) override['base_url'] = baseUrl;
-      if (model.isNotEmpty) override['model'] = model;
+    return override;
+  }
+
+  /// 주 모델 fragment for `PUT /hubbot/config`, shaped by provider kind: API
+  /// key, OAuth bearer token, local OpenCodex gateway, or a vendor CLI
+  /// subscription (provider + model only; the CLI login holds the auth).
+  Map<String, dynamic> _primaryUpdateBody() {
+    final provider = _primaryProvider;
+    if (provider == 'ocx-proxy') _applyOcxProxyDefaults();
+    final body = <String, dynamic>{
+      'mode': 'autonomous',
+      'provider': provider,
+      'auth_type': _isApiKeyProvider(provider) ? 'api_key' : 'subscription',
+      'model': _modelCtrl.text.trim(),
+    };
+    if (_isCliSubscription(provider)) return body;
+    body['base_url'] = _baseUrlCtrl.text.trim();
+    if (provider == 'oauth-bearer') {
+      body['oauth_refresh_url'] = _oauthRefreshUrlCtrl.text.trim();
       final token = _oauthTokenCtrl.text.trim();
-      if (token.isNotEmpty) override['oauth_token'] = token;
-      return override;
-    }
-    if (_tab == 'subscription' && _authProvider == 'ocx-proxy') {
-      final override = <String, dynamic>{'provider': 'ocx-proxy'};
-      if (baseUrl.isNotEmpty) override['base_url'] = baseUrl;
-      if (model.isNotEmpty) override['model'] = model;
+      if (token.isNotEmpty) body['oauth_token'] = token;
+    } else if (provider == 'ocx-proxy') {
       final token = _gatewayTokenCtrl.text.trim();
-      if (token.isNotEmpty) override['oauth_token'] = token;
-      return override;
+      if (token.isNotEmpty) body['oauth_token'] = token;
+    } else {
+      final key = _apiKeyCtrl.text.trim();
+      if (key.isNotEmpty) body['api_key'] = key;
     }
-    return const <String, dynamic>{};
+    return body;
   }
 
   Future<void> _save() async {
     final s = AppStrings.of(context, _controller);
+    // An open backup editor is applied first; an invalid entry blocks saving.
+    if (!_commitFallbackEditor()) return;
     setState(() {
       _saving = true;
       _feedback = null;
@@ -1316,52 +1543,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       };
       final decisionKey = _decisionApiKeyCtrl.text.trim();
       if (decisionKey.isNotEmpty) body['decision_api_key'] = decisionKey;
-      // Optional fallback LLM (auto switch on main-model errors). The wire
-      // shape comes from the model layer so tests and the sheet share it.
+      // Ordered backup chain plus the legacy flat mirror of entry [0]. The
+      // wire shape comes from the model layer so tests and the sheet share it.
       body.addAll(
-        _controller.hubBotConfig.toFallbackUpdateJson(
-          provider: _fallbackProvider,
-          model: _fallbackModelCtrl.text.trim(),
-          baseUrl: _fallbackBaseUrlCtrl.text.trim(),
-          apiKey: _fallbackApiKeyCtrl.text.trim(),
-          clearApiKey: _clearFallbackApiKey,
-        ),
+        _controller.hubBotConfig.toFallbackChainUpdateJson(_fallbackEntries),
       );
-      if (_tab == 'api_key') {
-        body.addAll({
-          'mode': 'autonomous',
-          'provider': _apiProvider,
-          'auth_type': 'api_key',
-          'model': _modelCtrl.text.trim(),
-          'base_url': _baseUrlCtrl.text.trim(),
-        });
-        final key = _apiKeyCtrl.text.trim();
-        if (key.isNotEmpty) body['api_key'] = key;
-      }
-      if (_tab == 'subscription' && _authProvider == 'oauth-bearer') {
-        body.addAll({
-          'mode': 'autonomous',
-          'provider': 'oauth-bearer',
-          'auth_type': 'subscription',
-          'model': _modelCtrl.text.trim(),
-          'base_url': _baseUrlCtrl.text.trim(),
-          'oauth_refresh_url': _oauthRefreshUrlCtrl.text.trim(),
-        });
-        final token = _oauthTokenCtrl.text.trim();
-        if (token.isNotEmpty) body['oauth_token'] = token;
-      }
-      if (_tab == 'subscription' && _authProvider == 'ocx-proxy') {
-        _applyOcxProxyDefaults();
-        body.addAll({
-          'mode': 'autonomous',
-          'provider': 'ocx-proxy',
-          'auth_type': 'subscription',
-          'model': _modelCtrl.text.trim(),
-          'base_url': _baseUrlCtrl.text.trim(),
-        });
-        final token = _gatewayTokenCtrl.text.trim();
-        if (token.isNotEmpty) body['oauth_token'] = token;
-      }
+      if (_primaryDirty) body.addAll(_primaryUpdateBody());
       final cfg = await _controller.saveHubBotConfig(body);
       if (!mounted) return;
       setState(() {
@@ -1418,6 +1605,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       _pollTimer = null;
       setState(() {
         _flow = null;
+        _expandedProvider = null;
         _userEditedFields = false;
         _applyConfig(cfg);
       });
@@ -1446,11 +1634,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final isCompact = constraints.maxHeight < 360;
-            final body = switch (_tab) {
-              'api_key' => _buildApiKeyTab(s, cs, isDark),
-              'options' => _buildOptionsTab(context, s, cs),
-              _ => _buildSubscriptionTab(s, cs, isDark),
-            };
+            final body = _buildUnifiedBody(context, s, cs, isDark);
             final footer = <Widget>[
               const Divider(height: 14),
               _buildFooterActions(s),
@@ -1474,8 +1658,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _buildHeader(s, cs),
-                    const SizedBox(height: 6),
-                    _buildTabs(s),
                     const SizedBox(height: 8),
                     body,
                     ...footer,
@@ -1492,8 +1674,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   _buildHeader(s, cs),
-                  const SizedBox(height: 6),
-                  _buildTabs(s),
                   const SizedBox(height: 8),
                   Flexible(
                     child: SingleChildScrollView(
@@ -1554,46 +1734,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           icon: const Icon(Icons.close_rounded, size: 20),
         ),
       ],
-    );
-  }
-
-  Widget _buildTabs(AppStrings s) {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: SegmentedButton<String>(
-        showSelectedIcon: false,
-        style: ButtonStyle(
-          visualDensity: VisualDensity.compact,
-          tapTargetSize: MaterialTapTargetSize.padded,
-          minimumSize: WidgetStateProperty.all(const Size(48, 48)),
-        ),
-        segments: [
-          ButtonSegment<String>(
-            value: 'subscription',
-            label: Text(
-              s.t('구독 인증', 'Subscription'),
-              key: const ValueKey('hubbot-tab-subscription'),
-            ),
-          ),
-          ButtonSegment<String>(
-            value: 'api_key',
-            label: Text(
-              s.t('API 키', 'API Key'),
-              key: const ValueKey('hubbot-tab-api-key'),
-            ),
-          ),
-          ButtonSegment<String>(
-            value: 'options',
-            label: Text(
-              s.t('운영 옵션', 'Options'),
-              key: const ValueKey('hubbot-tab-options'),
-            ),
-          ),
-        ],
-        selected: {_tab},
-        onSelectionChanged: (selection) =>
-            setState(() => _tab = selection.first),
-      ),
     );
   }
 
@@ -1658,496 +1798,74 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     );
   }
 
-  Widget _buildSubscriptionTab(
+  /// The whole sheet in one scannable scroll: 주 모델, 백업 모델, 제공자
+  /// (연결됨 / 연결 안 됨) and the collapsible 운영 옵션 card.
+  Widget _buildUnifiedBody(
+    BuildContext context,
     AppStrings s,
     ColorScheme cs,
     bool isDark,
   ) {
-    final flow = _flow;
-    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     return Column(
-      key: const ValueKey('hubbot-pane-subscription'),
+      key: const ValueKey('hubbot-settings-body'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          s.t(
-            'ChatGPT·Claude·Gemini·Grok 구독을 그대로 연결하거나 OAuth 토큰, 로컬 OpenCodex 게이트웨이를 직접 연결할 수 있습니다.',
-            'Reuse a ChatGPT, Claude, Gemini or Grok subscription, or connect an OAuth token or a local OpenCodex gateway.',
-          ),
-          style: TextStyle(
-            fontSize: 12,
-            height: 1.35,
-            color: cs.onSurface.withValues(alpha: 0.72),
-          ),
-        ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final provider in _authProviderOptions)
-              ChoiceChip(
-                key: ValueKey('hubbot-auth-provider-${provider.id}'),
-                visualDensity: VisualDensity.standard,
-                materialTapTargetSize: MaterialTapTargetSize.padded,
-                label: Text(provider.label),
-                selected: _authProvider == provider.id,
-                onSelected: _busy
-                    ? null
-                    : (_) {
-                        // Direct OAuth-bearer tokens and the local OpenCodex
-                        // gateway are configured inline instead of starting a
-                        // device-code flow.
-                        if (provider.id == 'oauth-bearer' ||
-                            provider.id == 'ocx-proxy') {
-                          setState(() {
-                            final wasSelected = _authProvider == provider.id;
-                            _authProvider = provider.id;
-                            if (provider.id == 'ocx-proxy') {
-                              _applyOcxProxyDefaults(force: !wasSelected);
-                            }
-                          });
-                          return;
-                        }
-                        _startAuth(provider.id);
-                      },
-              ),
-          ],
-        ),
-        if (_authProvider == 'ocx-proxy') ...[
-          const SizedBox(height: 12),
-          Container(
-            key: const ValueKey('hubbot-ocx-proxy-form'),
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: cs.onSurface.withValues(alpha: 0.04),
-              // Concentric: outer = inner (AppRadius.md fields) + padding + border.
-              borderRadius: BorderRadius.circular(
-                AppRadius.concentric(AppRadius.md, padding: 12),
-              ),
-              border: Border.all(
-                color: cs.onSurface.withValues(alpha: 0.12),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  s.t(
-                    '로컬 OpenCodex 게이트웨이 주소와 모델을 지정합니다. 구독 인증은 게이트웨이가 대신 처리합니다.',
-                    'Point HubBot at your local OpenCodex gateway; it handles subscription auth.',
-                  ),
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    height: 1.35,
-                    color: cs.onSurface.withValues(alpha: 0.72),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-ocx-proxy-base-url-field'),
-                  controller: _baseUrlCtrl,
-                  enabled: !_busy,
-                  keyboardType: TextInputType.url,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t('게이트웨이 Base URL', 'Gateway base URL'),
-                    hintText: _kOcxProxyDefaultBaseUrl,
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-ocx-proxy-model-field'),
-                  controller: _modelCtrl,
-                  enabled: !_busy,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t('모델', 'Model'),
-                    hintText: _kOcxProxyDefaultModel,
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-ocx-proxy-token-field'),
-                  controller: _gatewayTokenCtrl,
-                  enabled: !_busy,
-                  obscureText: true,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t('Bearer 토큰 (선택)', 'Bearer token (optional)'),
-                    hintText: 'ocx-...',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  s.t(
-                    '토큰을 비워 저장하면 게이트웨이의 기존 인증을 그대로 사용합니다.',
-                    'Leave the token empty to reuse the gateway\'s existing auth.',
-                  ),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: cs.onSurface.withValues(alpha: 0.62),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-        if (_authProvider == 'oauth-bearer') ...[
-          const SizedBox(height: 12),
-          Container(
-            key: const ValueKey('hubbot-oauth-bearer-form'),
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: cs.onSurface.withValues(alpha: 0.04),
-              // Concentric: outer = inner (AppRadius.md fields) + padding + border.
-              borderRadius: BorderRadius.circular(
-                AppRadius.concentric(AppRadius.md, padding: 12),
-              ),
-              border: Border.all(
-                color: cs.onSurface.withValues(alpha: 0.12),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  s.t(
-                    'OAuth 액세스 토큰과 갱신 주소를 직접 저장합니다.',
-                    'Store an OAuth access token and refresh URL directly.',
-                  ),
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    height: 1.35,
-                    color: cs.onSurface.withValues(alpha: 0.72),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-oauth-token-field'),
-                  controller: _oauthTokenCtrl,
-                  enabled: !_busy,
-                  obscureText: true,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t('OAuth 액세스 토큰', 'OAuth access token'),
-                    hintText: _controller.hubBotConfig.oauthTokenHint
-                            .trim()
-                            .isNotEmpty
-                        ? s.t(
-                            '저장됨: ${_controller.hubBotConfig.oauthTokenHint}',
-                            'Saved: ${_controller.hubBotConfig.oauthTokenHint}',
-                          )
-                        : 'ya29...',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-oauth-refresh-url-field'),
-                  controller: _oauthRefreshUrlCtrl,
-                  enabled: !_busy,
-                  keyboardType: TextInputType.url,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t(
-                      'OAuth 갱신 주소 (선택)',
-                      'OAuth refresh URL (optional)',
-                    ),
-                    hintText: 'https://oauth2.googleapis.com/token',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-oauth-base-url-field'),
-                  controller: _baseUrlCtrl,
-                  enabled: !_busy,
-                  keyboardType: TextInputType.url,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
-                    hintText: 'https://api.openai.com/v1',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  key: const ValueKey('hubbot-oauth-model-field'),
-                  controller: _modelCtrl,
-                  enabled: !_busy,
-                  scrollPadding: const EdgeInsets.only(bottom: 72),
-                  onChanged: (_) => _userEditedFields = true,
-                  decoration: InputDecoration(
-                    labelText: s.t('모델', 'Model'),
-                    hintText: 'gpt-5.2',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  s.t(
-                    '토큰을 비워 저장하면 기존 토큰을 유지합니다.',
-                    'Leave the token empty to keep the existing token.',
-                  ),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: cs.onSurface.withValues(alpha: 0.62),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
+        _buildPrimaryCard(s, cs, isDark),
         const SizedBox(height: 12),
-        _sectionTitle(s.t('감지된 CLI 상태', 'Detected CLI status'), cs),
-        const SizedBox(height: 6),
-        if (_cliStatus.isEmpty)
-          Text(
-            s.t('감지된 구독 CLI가 없습니다.', 'No subscription CLI detected.'),
-            style: TextStyle(
-              fontSize: 12,
-              color: cs.onSurface.withValues(alpha: 0.66),
+        _buildFallbackCard(s, cs, context),
+        const SizedBox(height: 12),
+        _buildProvidersCard(s, cs, isDark),
+        const SizedBox(height: 12),
+        _buildOptionsCard(context, s, cs),
+      ],
+    );
+  }
+
+  /// Shared surface for the four section cards: flat, hairline border, no
+  /// gradient or glow, concentric radius around AppRadius.md content.
+  BoxDecoration _cardDecoration(ColorScheme cs) => BoxDecoration(
+    color: cs.surfaceContainerLowest,
+    // Concentric: wraps AppRadius.md inputs/chips at a 12dp inset.
+    borderRadius: BorderRadius.circular(
+      AppRadius.concentric(AppRadius.md, padding: 12),
+    ),
+    border: Border.all(
+      color: cs.onSurface.withValues(alpha: 0.10),
+      width: 0.8,
+    ),
+  );
+
+  /// Card heading with an optional tabular-figure trailing counter.
+  Widget _cardTitle(
+    String title,
+    ColorScheme cs, {
+    String? trailing,
+    Key? trailingKey,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              height: 1.25,
             ),
-          )
-        else
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final cli in _cliStatus)
-                Container(
-                  key: ValueKey('hubbot-cli-status-${cli.id}'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: cs.onSurface.withValues(alpha: 0.05),
-                    borderRadius: BorderRadius.circular(AppRadius.pill),
-                    border: Border.all(
-                      color: cs.onSurface.withValues(alpha: 0.12),
-                    ),
-                  ),
-                  child: Text(
-                    '${cli.displayLabel} · ${cli.statusLabel}',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-            ],
           ),
-        if (flow != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            key: const ValueKey('hubbot-auth-flow-card'),
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: accent.withValues(alpha: isDark ? 0.12 : 0.08),
-              // Concentric: wraps AppRadius.md buttons/pills at 12dp inset.
-              borderRadius: BorderRadius.circular(
-                AppRadius.concentric(AppRadius.md, padding: 12),
-              ),
-              border: Border.all(color: accent.withValues(alpha: 0.34)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    _statusChip(
-                      flow.authorized
-                          ? s.t('인증 완료', 'Authorized')
-                          : flow.failed
-                          ? s.t('인증 실패', 'Failed')
-                          : s.t('인증 대기', 'Waiting'),
-                      flow.authorized
-                          ? AppColors.emerald
-                          : flow.failed
-                          ? AppColors.rose
-                          : AppColors.amber,
-                    ),
-                    if (flow.provider.trim().isNotEmpty)
-                      _statusChip(flow.provider, AppColors.violet),
-                  ],
-                ),
-                if (flow.verificationUrl.trim().isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    s.t('아래 주소를 브라우저에서 여세요', 'Open this URL in your browser'),
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  SelectableText(
-                    flow.verificationUrl,
-                    key: const ValueKey('hubbot-auth-url'),
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: isDark
-                          ? AppColors.primaryText
-                          : AppColors.chatUnreadLight,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      OutlinedButton.icon(
-                        key: const ValueKey('hubbot-open-auth-url-btn'),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          tapTargetSize: MaterialTapTargetSize.padded,
-                        ),
-                        onPressed: () => _openUrl(flow.verificationUrl),
-                        icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                        label: Text(s.t('주소 열기', 'Open URL')),
-                      ),
-                      OutlinedButton.icon(
-                        key: const ValueKey('hubbot-copy-auth-url-btn'),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          tapTargetSize: MaterialTapTargetSize.padded,
-                        ),
-                        onPressed: () => _copy(
-                          flow.verificationUrl,
-                          s.t('인증 주소', 'authorization URL'),
-                        ),
-                        icon: const Icon(Icons.copy_rounded, size: 16),
-                        label: Text(s.t('주소 복사', 'Copy URL')),
-                      ),
-                    ],
-                  ),
-                ],
-                if (flow.userCode.trim().isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    s.t('일회용 코드', 'One-time code'),
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SelectableText(
-                          flow.userCode,
-                          key: const ValueKey('hubbot-auth-user-code'),
-                          style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.4,
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        key: const ValueKey('hubbot-copy-user-code-btn'),
-                        tooltip: s.t('코드 복사', 'Copy code'),
-                        constraints: const BoxConstraints(
-                          minWidth: 48,
-                          minHeight: 48,
-                        ),
-                        onPressed: () => _copy(
-                          flow.userCode,
-                          s.t('일회용 코드', 'one-time code'),
-                        ),
-                        icon: const Icon(Icons.copy_rounded, size: 18),
-                      ),
-                    ],
-                  ),
-                ],
-                if (flow.needsCodeInput && !flow.authorized) ...[
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const ValueKey('hubbot-auth-code-field'),
-                    controller: _codeCtrl,
-                    enabled: !_busy,
-                    textInputAction: TextInputAction.done,
-                    scrollPadding: const EdgeInsets.only(bottom: 72),
-                    onSubmitted: (_) => _submitCode(),
-                    decoration: InputDecoration(
-                      labelText: s.t('인증 코드 붙여넣기', 'Paste authorization code'),
-                      hintText: s.t('브라우저에 표시된 코드', 'Code shown in browser'),
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  FilledButton.icon(
-                    key: const ValueKey('hubbot-submit-code-btn'),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      tapTargetSize: MaterialTapTargetSize.padded,
-                    ),
-                    onPressed: _polling ? null : _submitCode,
-                    icon: const Icon(Icons.check_rounded, size: 17),
-                    label: Text(s.t('코드 확인', 'Submit code')),
-                  ),
-                ],
-                if (flow.error.trim().isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    flow.error,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: isDark
-                          ? AppColors.rose
-                          : AppColors.roseLightText,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    TextButton.icon(
-                      key: const ValueKey('hubbot-cancel-auth-btn'),
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        tapTargetSize: MaterialTapTargetSize.padded,
-                      ),
-                      onPressed: _busy ? null : _cancelAuth,
-                      icon: const Icon(Icons.close_rounded, size: 16),
-                      label: Text(s.t('인증 취소', 'Cancel')),
-                    ),
-                    TextButton.icon(
-                      key: const ValueKey('hubbot-signout-btn'),
-                      style: TextButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        tapTargetSize: MaterialTapTargetSize.padded,
-                      ),
-                      onPressed: _busy ? null : _signOut,
-                      icon: const Icon(Icons.logout_rounded, size: 16),
-                      label: Text(s.t('로그아웃', 'Sign out')),
-                    ),
-                  ],
-                ),
-              ],
+        ),
+        if (trailing != null) ...[
+          const SizedBox(width: 8),
+          Text(
+            trailing,
+            key: trailingKey,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurface.withValues(alpha: 0.66),
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
         ],
@@ -2155,88 +1873,481 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     );
   }
 
-  Widget _buildApiKeyTab(AppStrings s, ColorScheme cs, bool isDark) {
-    final providerSpecs = _apiProviderOptions;
-    final selectedProvider = _safeApiProvider(providerSpecs);
-    final apiKeyHint = _controller.hubBotConfig.apiKeyHint.trim();
-    final hasApiKey =
-        _controller.hubBotConfig.apiKeySet || apiKeyHint.isNotEmpty;
+  TextStyle _noteStyle(ColorScheme cs) => TextStyle(
+    fontSize: 11,
+    height: 1.35,
+    color: cs.onSurface.withValues(alpha: 0.68),
+  );
+
+  /// Section 1, 주 모델 (두뇌): provider (subscription AND API-key providers in
+  /// one dropdown), model and reasoning effort, editable without hunting
+  /// through tabs. A one-line status tells whether the picked provider is
+  /// connected and opens its panel in the 제공자 card when it is not.
+  Widget _buildPrimaryCard(AppStrings s, ColorScheme cs, bool isDark) {
+    final options = _primaryProviderOptions;
+    final selected = _safePrimaryProvider(options);
+    final connection = _connectionOf(selected, s);
+    final connected = connection.status == 'connected';
+    final statusColor = connected
+        ? (isDark ? AppColors.primaryText : AppColors.lightTeal)
+        : AppColors.amberTextFor(isDark ? Brightness.dark : Brightness.light);
+    final statusText = connected
+        ? (connection.hint.isEmpty
+              ? s.t('연결됨', 'Connected')
+              : s.t('연결됨 · ${connection.hint}', 'Connected · ${connection.hint}'))
+        : (connection.status == 'installed'
+              ? s.t('설치됨 · 로그인이 필요합니다', 'Installed · sign-in needed')
+              : s.t('연결 안 됨 · 제공자에서 연결하세요', 'Not connected · connect it below'));
+    final modelHint = _isApiKeyProvider(selected)
+        ? _apiProviderSpec(selected).defaultModel
+        : (selected == 'ocx-proxy'
+              ? _kOcxProxyDefaultModel
+              : _serverDefaultModel(selected));
+    return Container(
+      key: const ValueKey('hubbot-primary-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: _cardDecoration(cs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _cardTitle(s.t('주 모델', 'Primary model'), cs, trailing: s.t('두뇌', 'Brain')),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '구독 또는 API 키 제공자를 고르고 모델과 추론 수준을 정합니다.',
+              'Pick a subscription or API-key provider, then the model and reasoning effort.',
+            ),
+            style: _noteStyle(cs),
+          ),
+          const SizedBox(height: 10),
+          // Rebuilt per selection so the field always shows the provider a
+          // provider-row tap or the OpenCode preset just picked.
+          KeyedSubtree(
+            key: ValueKey('hubbot-primary-provider-$selected'),
+            child: DropdownButtonFormField<String>(
+              key: const ValueKey('hubbot-api-provider-dropdown'),
+              initialValue: selected,
+              isExpanded: true,
+              decoration: InputDecoration(
+                labelText: s.t('제공자', 'Provider'),
+                isDense: true,
+              ),
+              items: [
+                for (final option in options)
+                  DropdownMenuItem<String>(
+                    value: option.id,
+                    child: Text(option.label, overflow: TextOverflow.ellipsis),
+                  ),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      if (value == null) return;
+                      _selectPrimaryProvider(value);
+                    },
+            ),
+          ),
+          const SizedBox(height: 2),
+          Row(
+            key: const ValueKey('hubbot-primary-connection'),
+            children: [
+              Expanded(
+                child: Text(
+                  statusText,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    height: 1.35,
+                    color: statusColor,
+                  ),
+                ),
+              ),
+              if (_expandedProvider != selected)
+                TextButton(
+                  key: const ValueKey('hubbot-primary-connect-btn'),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: _busy ? null : () => _onProviderRowTap(selected),
+                  child: Text(
+                    connected ? s.t('관리', 'Manage') : s.t('연결하기', 'Connect'),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          TextField(
+            key: const ValueKey('hubbot-model-field'),
+            controller: _modelCtrl,
+            enabled: !_busy,
+            scrollPadding: const EdgeInsets.only(bottom: 72),
+            onChanged: (_) {
+              _userEditedFields = true;
+              _primaryDirty = true;
+            },
+            decoration: InputDecoration(
+              labelText: s.t('모델', 'Model'),
+              hintText: modelHint.trim().isEmpty ? 'gpt-5.2' : modelHint,
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 12),
+          _buildReasoningSection(s, cs, isDark),
+          if (_showOpenCodeGuide &&
+              _expandedProvider != _kOpenCodeProviderId) ...[
+            const SizedBox(height: 10),
+            _buildOpenCodeGuideCard(s, cs),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Section 3, 제공자: every provider on one page, split into 연결됨 and
+  /// 연결 안 됨. Tapping a row opens its login / credential panel right
+  /// below it and scrolls it into view.
+  Widget _buildProvidersCard(AppStrings s, ColorScheme cs, bool isDark) {
+    final connectedRows = <({String id, String label, String status, String hint})>[];
+    final otherRows = <({String id, String label, String status, String hint})>[];
+    final options = _primaryProviderOptions;
+    for (final option in options) {
+      final connection = _connectionOf(option.id, s);
+      final row = (
+        id: option.id,
+        label: option.label,
+        status: connection.status,
+        hint: connection.hint,
+      );
+      (connection.status == 'connected' ? connectedRows : otherRows).add(row);
+    }
+    final flow = _flow;
+    // A flow whose provider is not listed still renders, at the top.
+    final orphanFlow =
+        flow != null && !options.any((option) => option.id == _flowProviderId);
+    return Container(
+      key: const ValueKey('hubbot-providers-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: _cardDecoration(cs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _cardTitle(s.t('제공자', 'Providers'), cs),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '제공자를 누르면 바로 아래에서 로그인하거나 키를 입력합니다.',
+              'Tap a provider to sign in or enter its key right below it.',
+            ),
+            style: _noteStyle(cs),
+          ),
+          if (orphanFlow) ...[
+            const SizedBox(height: 10),
+            _buildAuthFlowCard(flow, s, cs, isDark),
+          ],
+          const SizedBox(height: 10),
+          Column(
+            key: const ValueKey('hubbot-providers-connected'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _providerGroupLabel(s.t('연결됨', 'Connected'), connectedRows.length, cs),
+              if (connectedRows.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    s.t('아직 연결된 제공자가 없습니다.', 'No provider is connected yet.'),
+                    style: _noteStyle(cs),
+                  ),
+                ),
+              for (final row in connectedRows)
+                _buildProviderRow(row, s, cs, isDark),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Column(
+            key: const ValueKey('hubbot-providers-disconnected'),
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _providerGroupLabel(s.t('연결 안 됨', 'Not connected'), otherRows.length, cs),
+              for (final row in otherRows) _buildProviderRow(row, s, cs, isDark),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _providerGroupLabel(String label, int count, ColorScheme cs) {
+    final style = TextStyle(
+      fontSize: 12,
+      fontWeight: FontWeight.w700,
+      letterSpacing: -0.1,
+      color: cs.onSurface.withValues(alpha: 0.78),
+    );
+    return Row(
+      children: [
+        Text(label, style: style),
+        const SizedBox(width: 6),
+        Text(
+          '$count',
+          style: style.copyWith(
+            color: cs.onSurface.withValues(alpha: 0.62),
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// One provider row: name, masked hint and a `연결됨 >` / `설치됨 >` /
+  /// `연결 안 됨 >` status. The open row carries [_providerPanelKey] so it can
+  /// be scrolled fully into view together with its panel.
+  Widget _buildProviderRow(
+    ({String id, String label, String status, String hint}) row,
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final expanded = _expandedProvider == row.id;
+    final connected = row.status == 'connected';
+    final statusLabel = switch (row.status) {
+      'connected' => s.t('연결됨', 'Connected'),
+      'installed' => s.t('설치됨', 'Installed'),
+      _ => s.t('연결 안 됨', 'Not connected'),
+    };
+    final statusColor = connected
+        ? (isDark ? AppColors.primaryText : AppColors.lightTeal)
+        : cs.onSurface.withValues(alpha: 0.66);
+    return Container(
+      key: expanded ? _providerPanelKey : null,
+      margin: const EdgeInsets.only(top: 6),
+      decoration: BoxDecoration(
+        color: expanded ? cs.onSurface.withValues(alpha: 0.04) : null,
+        // Concentric: wraps the AppRadius.sm inputs at a 10dp inset.
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.sm, padding: 10),
+        ),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: expanded ? 0.16 : 0.10),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Semantics(
+            button: true,
+            expanded: expanded,
+            child: InkWell(
+              key: ValueKey('hubbot-provider-row-${row.id}'),
+              borderRadius: BorderRadius.circular(
+                AppRadius.concentric(AppRadius.sm, padding: 10),
+              ),
+              onTap: _busy ? null : () => _onProviderRowTap(row.id),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              row.label,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                height: 1.25,
+                              ),
+                            ),
+                            if (row.hint.isNotEmpty)
+                              Text(
+                                row.hint,
+                                key: ValueKey('hubbot-provider-hint-${row.id}'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: cs.onSurface.withValues(alpha: 0.62),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        statusLabel,
+                        key: ValueKey('hubbot-provider-status-${row.id}'),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: statusColor,
+                        ),
+                      ),
+                      Icon(
+                        expanded
+                            ? Icons.expand_less_rounded
+                            : Icons.chevron_right_rounded,
+                        size: 18,
+                        color: statusColor,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (expanded)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: _buildProviderPanel(row.id, s, cs, isDark),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Inline login / credential panel for [id]: a CLI subscription login
+  /// (device or paste code), the local OpenCodex gateway, a direct OAuth
+  /// token, or an API key + base URL.
+  Widget _buildProviderPanel(
+    String id,
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final savedProvider = _normalizeProviderId(_controller.hubBotConfig.provider);
+    final cli = _isCliSubscription(id);
+    final Widget panel;
+    if (id == 'ocx-proxy') {
+      panel = _buildOcxProxyForm(s, cs);
+    } else if (id == 'oauth-bearer') {
+      panel = _buildOauthBearerForm(s, cs);
+    } else if (cli) {
+      panel = _buildCliLoginPanel(id, s, cs, isDark);
+    } else {
+      panel = _buildApiKeyPanel(id, s, cs, isDark);
+    }
     return Column(
-      key: const ValueKey('hubbot-pane-api-key'),
+      key: ValueKey('hubbot-provider-panel-$id'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (savedProvider != id) ...[
+          Text(
+            cli
+                ? s.t(
+                    '로그인을 마치면 이 제공자가 주 모델로 전환됩니다.',
+                    'Finishing sign-in makes this provider the primary model.',
+                  )
+                : s.t(
+                    '저장하면 이 제공자가 주 모델로 연결됩니다.',
+                    'Saving makes this provider the primary model.',
+                  ),
+            key: const ValueKey('hubbot-provider-primary-note'),
+            style: _noteStyle(cs),
+          ),
+          const SizedBox(height: 8),
+        ],
+        panel,
+      ],
+    );
+  }
+
+  /// CLI subscription login: status copy, a login / re-login button, and the
+  /// device / paste-code flow card once this provider's login is running.
+  Widget _buildCliLoginPanel(
+    String id,
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final connected = _connectionOf(id, s).status == 'connected';
+    final flow = _flow;
+    final showFlow = flow != null && _flowProviderId == id;
+    return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          s.t(
-            'API 키 방식은 서버에 키를 저장하고 모델을 직접 호출합니다.',
-            'API-key mode stores the key on the hub and calls the model directly.',
-          ),
-          style: TextStyle(
-            fontSize: 12,
-            height: 1.35,
-            color: cs.onSurface.withValues(alpha: 0.72),
-          ),
-        ),
-        const SizedBox(height: 10),
-        DropdownButtonFormField<String>(
-          key: const ValueKey('hubbot-api-provider-dropdown'),
-          initialValue: selectedProvider,
-          isExpanded: true,
-          decoration: InputDecoration(
-            labelText: s.t('제공자', 'Provider'),
-            isDense: true,
-          ),
-          items: [
-            for (final spec in providerSpecs)
-              DropdownMenuItem<String>(
-                value: spec.id,
-                child: Text(
-                  spec.displayLabel,
-                  overflow: TextOverflow.ellipsis,
+          connected
+              ? s.t(
+                  '구독 로그인이 연결되어 있습니다. 다시 로그인하면 계정을 바꿀 수 있습니다.',
+                  'The subscription is signed in. Sign in again to switch accounts.',
+                )
+              : s.t(
+                  '구독 계정으로 로그인하면 API 키 없이 사용할 수 있습니다.',
+                  'Sign in with your subscription to use it without an API key.',
                 ),
-              ),
-          ],
-          onChanged: _busy
-              ? null
-              : (value) {
-                  if (value == null) return;
-                  // Ignore stale selections from a catalog that just changed.
-                  if (!providerSpecs.any((spec) => spec.id == value)) return;
-                  setState(() {
-                    _apiProvider = value;
-                    final spec = _apiProviderSpec(value);
-                    _baseUrlCtrl.text = spec.baseUrl;
-                    _modelCtrl.text = spec.defaultModel;
-                  });
-                },
+          style: _noteStyle(cs),
         ),
-        if (_showOpenCodeGuide) ...[
-          const SizedBox(height: 4),
-          _buildOpenCodeGuideCard(s, cs),
+        const SizedBox(height: 8),
+        FilledButton.tonalIcon(
+          key: ValueKey('hubbot-provider-login-$id'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: _busy ? null : () => _startAuth(id),
+          icon: const Icon(Icons.login_rounded, size: 17),
+          label: Text(
+            connected ? s.t('다시 로그인', 'Sign in again') : s.t('로그인 시작', 'Start sign-in'),
+          ),
+        ),
+        if (showFlow) ...[
+          const SizedBox(height: 10),
+          _buildAuthFlowCard(flow, s, cs, isDark),
         ],
-        const SizedBox(height: 10),
+      ],
+    );
+  }
+
+  /// API-key provider panel: base URL + write-only API key with the saved /
+  /// not-saved status, plus the OpenCode free-start guide for OpenCode.
+  Widget _buildApiKeyPanel(
+    String id,
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final cfg = _controller.hubBotConfig;
+    // The hub keeps one primary key and only replaces it when a new key is
+    // typed, so the saved status reflects exactly what the next save keeps.
+    final apiKeyHint = cfg.apiKeyHint.trim();
+    final hasApiKey = cfg.apiKeySet || apiKeyHint.isNotEmpty;
+    final spec = _apiProviderSpec(id);
+    return Column(
+      key: const ValueKey('hubbot-api-key-panel'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (id == _kOpenCodeProviderId) ...[
+          _buildOpenCodeGuideCard(s, cs),
+          const SizedBox(height: 10),
+        ],
         TextField(
           key: const ValueKey('hubbot-base-url-field'),
           controller: _baseUrlCtrl,
           enabled: !_busy,
           keyboardType: TextInputType.url,
           scrollPadding: const EdgeInsets.only(bottom: 72),
-          onChanged: (_) => _userEditedFields = true,
+          onChanged: (_) {
+            _userEditedFields = true;
+            _primaryDirty = true;
+          },
           decoration: InputDecoration(
-            labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
-            hintText: 'https://api.openai.com/v1',
-            isDense: true,
-          ),
-        ),
-        const SizedBox(height: 10),
-        TextField(
-          key: const ValueKey('hubbot-model-field'),
-          controller: _modelCtrl,
-          enabled: !_busy,
-          scrollPadding: const EdgeInsets.only(bottom: 72),
-          onChanged: (_) => _userEditedFields = true,
-          decoration: InputDecoration(
-            labelText: s.t('모델', 'Model'),
-            hintText: 'gpt-5.2',
+            labelText: spec.requiresBaseUrl
+                ? 'Base URL'
+                : s.t('Base URL (선택)', 'Base URL (optional)'),
+            hintText: spec.baseUrl.trim().isEmpty
+                ? 'https://api.openai.com/v1'
+                : spec.baseUrl,
             isDense: true,
           ),
         ),
@@ -2249,7 +2360,10 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           autocorrect: false,
           enableSuggestions: false,
           scrollPadding: const EdgeInsets.only(bottom: 72),
-          onChanged: (_) => _userEditedFields = true,
+          onChanged: (_) {
+            _userEditedFields = true;
+            _primaryDirty = true;
+          },
           decoration: InputDecoration(
             labelText: s.t('API 키', 'API key'),
             // "비우면 기존 키 유지" is only truthful when a key is actually saved.
@@ -2270,6 +2384,362 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           hint: apiKeyHint,
         ),
       ],
+    );
+  }
+
+  /// Local OpenCodex gateway panel (base URL + optional bearer token). The
+  /// model lives in the 주 모델 card.
+  Widget _buildOcxProxyForm(AppStrings s, ColorScheme cs) {
+    return Column(
+      key: const ValueKey('hubbot-ocx-proxy-form'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          s.t(
+            '로컬 OpenCodex 게이트웨이 주소를 지정합니다. 구독 인증은 게이트웨이가 대신 처리합니다.',
+            'Point HubBot at your local OpenCodex gateway; it handles subscription auth.',
+          ),
+          style: TextStyle(
+            fontSize: 11.5,
+            height: 1.35,
+            color: cs.onSurface.withValues(alpha: 0.72),
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-ocx-proxy-base-url-field'),
+          controller: _baseUrlCtrl,
+          enabled: !_busy,
+          keyboardType: TextInputType.url,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          onChanged: (_) => _markPrimaryEdited(),
+          decoration: InputDecoration(
+            labelText: s.t('게이트웨이 Base URL', 'Gateway base URL'),
+            hintText: _kOcxProxyDefaultBaseUrl,
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-ocx-proxy-token-field'),
+          controller: _gatewayTokenCtrl,
+          enabled: !_busy,
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          onChanged: (_) => _markPrimaryEdited(),
+          decoration: InputDecoration(
+            labelText: s.t('Bearer 토큰 (선택)', 'Bearer token (optional)'),
+            hintText: 'ocx-...',
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          s.t(
+            '토큰을 비워 저장하면 게이트웨이의 기존 인증을 그대로 사용합니다.',
+            'Leave the token empty to reuse the gateway\'s existing auth.',
+          ),
+          style: TextStyle(
+            fontSize: 11,
+            color: cs.onSurface.withValues(alpha: 0.62),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Direct OAuth token panel (token, refresh URL, base URL). The model lives
+  /// in the 주 모델 card.
+  Widget _buildOauthBearerForm(AppStrings s, ColorScheme cs) {
+    return Column(
+      key: const ValueKey('hubbot-oauth-bearer-form'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          s.t(
+            'OAuth 액세스 토큰과 갱신 주소를 직접 저장합니다.',
+            'Store an OAuth access token and refresh URL directly.',
+          ),
+          style: TextStyle(
+            fontSize: 11.5,
+            height: 1.35,
+            color: cs.onSurface.withValues(alpha: 0.72),
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-oauth-token-field'),
+          controller: _oauthTokenCtrl,
+          enabled: !_busy,
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          onChanged: (_) => _markPrimaryEdited(),
+          decoration: InputDecoration(
+            labelText: s.t('OAuth 액세스 토큰', 'OAuth access token'),
+            hintText: _controller.hubBotConfig.oauthTokenHint
+                    .trim()
+                    .isNotEmpty
+                ? s.t(
+                    '저장됨: ${_controller.hubBotConfig.oauthTokenHint}',
+                    'Saved: ${_controller.hubBotConfig.oauthTokenHint}',
+                  )
+                : 'ya29...',
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-oauth-refresh-url-field'),
+          controller: _oauthRefreshUrlCtrl,
+          enabled: !_busy,
+          keyboardType: TextInputType.url,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          onChanged: (_) => _markPrimaryEdited(),
+          decoration: InputDecoration(
+            labelText: s.t(
+              'OAuth 갱신 주소 (선택)',
+              'OAuth refresh URL (optional)',
+            ),
+            hintText: 'https://oauth2.googleapis.com/token',
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-oauth-base-url-field'),
+          controller: _baseUrlCtrl,
+          enabled: !_busy,
+          keyboardType: TextInputType.url,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          onChanged: (_) => _markPrimaryEdited(),
+          decoration: InputDecoration(
+            labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
+            hintText: 'https://api.openai.com/v1',
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          s.t(
+            '토큰을 비워 저장하면 기존 토큰을 유지합니다.',
+            'Leave the token empty to keep the existing token.',
+          ),
+          style: TextStyle(
+            fontSize: 11,
+            color: cs.onSurface.withValues(alpha: 0.62),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Device-code / paste-code login card: status chips, the verification URL
+  /// and user code with open / copy actions, the paste-code field, and the
+  /// cancel / sign-out actions.
+  Widget _buildAuthFlowCard(
+    HubBotAuthFlow flow,
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    return Container(
+      key: const ValueKey('hubbot-auth-flow-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: isDark ? 0.12 : 0.08),
+        // Concentric: wraps AppRadius.md buttons/pills at 12dp inset.
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.md, padding: 12),
+        ),
+        border: Border.all(color: accent.withValues(alpha: 0.34)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              _statusChip(
+                flow.authorized
+                    ? s.t('인증 완료', 'Authorized')
+                    : flow.failed
+                    ? s.t('인증 실패', 'Failed')
+                    : s.t('인증 대기', 'Waiting'),
+                flow.authorized
+                    ? AppColors.emerald
+                    : flow.failed
+                    ? AppColors.rose
+                    : AppColors.amber,
+              ),
+              if (flow.provider.trim().isNotEmpty)
+                _statusChip(flow.provider, AppColors.violet),
+            ],
+          ),
+          if (flow.verificationUrl.trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              s.t('아래 주소를 브라우저에서 여세요', 'Open this URL in your browser'),
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 3),
+            SelectableText(
+              flow.verificationUrl,
+              key: const ValueKey('hubbot-auth-url'),
+              style: TextStyle(
+                fontSize: 12,
+                color: isDark
+                    ? AppColors.primaryText
+                    : AppColors.chatUnreadLight,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const ValueKey('hubbot-open-auth-url-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: () => _openUrl(flow.verificationUrl),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                  label: Text(s.t('주소 열기', 'Open URL')),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey('hubbot-copy-auth-url-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: () => _copy(
+                    flow.verificationUrl,
+                    s.t('인증 주소', 'authorization URL'),
+                  ),
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: Text(s.t('주소 복사', 'Copy URL')),
+                ),
+              ],
+            ),
+          ],
+          if (flow.userCode.trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              s.t('일회용 코드', 'One-time code'),
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Row(
+              children: [
+                Expanded(
+                  child: SelectableText(
+                    flow.userCode,
+                    key: const ValueKey('hubbot-auth-user-code'),
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.4,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  key: const ValueKey('hubbot-copy-user-code-btn'),
+                  tooltip: s.t('코드 복사', 'Copy code'),
+                  constraints: const BoxConstraints(
+                    minWidth: 48,
+                    minHeight: 48,
+                  ),
+                  onPressed: () => _copy(
+                    flow.userCode,
+                    s.t('일회용 코드', 'one-time code'),
+                  ),
+                  icon: const Icon(Icons.copy_rounded, size: 18),
+                ),
+              ],
+            ),
+          ],
+          if (flow.needsCodeInput && !flow.authorized) ...[
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('hubbot-auth-code-field'),
+              controller: _codeCtrl,
+              enabled: !_busy,
+              textInputAction: TextInputAction.done,
+              scrollPadding: const EdgeInsets.only(bottom: 72),
+              onSubmitted: (_) => _submitCode(),
+              decoration: InputDecoration(
+                labelText: s.t('인증 코드 붙여넣기', 'Paste authorization code'),
+                hintText: s.t('브라우저에 표시된 코드', 'Code shown in browser'),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+              key: const ValueKey('hubbot-submit-code-btn'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _polling ? null : _submitCode,
+              icon: const Icon(Icons.check_rounded, size: 17),
+              label: Text(s.t('코드 확인', 'Submit code')),
+            ),
+          ],
+          if (flow.error.trim().isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Text(
+              flow.error,
+              style: TextStyle(
+                fontSize: 11.5,
+                color: isDark
+                    ? AppColors.rose
+                    : AppColors.roseLightText,
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              TextButton.icon(
+                key: const ValueKey('hubbot-cancel-auth-btn'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _busy ? null : _cancelAuth,
+                icon: const Icon(Icons.close_rounded, size: 16),
+                label: Text(s.t('인증 취소', 'Cancel')),
+              ),
+              TextButton.icon(
+                key: const ValueKey('hubbot-signout-btn'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _busy ? null : _signOut,
+                icon: const Icon(Icons.logout_rounded, size: 16),
+                label: Text(s.t('로그아웃', 'Sign out')),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -2408,7 +2878,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
               minimumSize: const Size(48, 48),
               tapTargetSize: MaterialTapTargetSize.padded,
             ),
-            onPressed: _busy ? null : _applyOpenCodeDefaults,
+            onPressed: _busy
+                ? null
+                : () => _applyOpenCodeDefaults(llm: false),
             icon: const Icon(Icons.bolt_rounded, size: 17),
             label: Text(
               s.t('무료 기본값 사용', 'Use free defaults'),
@@ -2420,7 +2892,78 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     );
   }
 
-  Widget _buildOptionsTab(
+  /// Section 4, 운영 옵션: a compact card that starts collapsed and expands
+  /// in place to the operational toggles and integrations.
+  Widget _buildOptionsCard(BuildContext context, AppStrings s, ColorScheme cs) {
+    final radius = BorderRadius.circular(
+      AppRadius.concentric(AppRadius.md, padding: 12),
+    );
+    return Container(
+      key: const ValueKey('hubbot-options-card'),
+      width: double.infinity,
+      decoration: _cardDecoration(cs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Semantics(
+            button: true,
+            expanded: _optionsExpanded,
+            child: InkWell(
+              key: const ValueKey('hubbot-options-toggle'),
+              borderRadius: radius,
+              onTap: () => setState(() => _optionsExpanded = !_optionsExpanded),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              s.t('운영 옵션', 'Options'),
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                height: 1.25,
+                              ),
+                            ),
+                            Text(
+                              s.t('세부 동작과 연동 설정', 'Behavior and integrations'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: _noteStyle(cs),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        _optionsExpanded
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 20,
+                        color: cs.onSurface.withValues(alpha: 0.72),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (_optionsExpanded)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              child: _buildOptionsPane(context, s, cs),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOptionsPane(
     BuildContext context,
     AppStrings s,
     ColorScheme cs,
@@ -2500,11 +3043,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             ),
           const Divider(height: 18),
         ],
-        _buildReasoningCard(s, cs, context),
-        const SizedBox(height: 12),
         _buildDecisionCard(s, cs, context),
-        const SizedBox(height: 12),
-        _buildFallbackCard(s, cs, context),
         if (_telegramSupported) ...[
           const SizedBox(height: 12),
           _buildTelegramCard(s, cs, Theme.of(context).brightness == Brightness.dark),
@@ -2674,7 +3213,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// @BotFather hint, password-obscured token field, allowed chat IDs field
   /// with a quick-add chip when the hub reports `last_seen_chat_id`, plus
   /// 연결 테스트 and 저장 buttons. Hidden on hubs without the
-  /// `/hubbot/telegram/*` routes so older hubs keep the tab unchanged.
+  /// `/hubbot/telegram/*` routes so older hubs keep the card unchanged.
   /// Everything wraps or ellipsizes so the card never overflows at
   /// 360x640 with 1.3x text scaling in both themes.
   Widget _buildTelegramCard(AppStrings s, ColorScheme cs, bool isDark) {
@@ -2899,7 +3438,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// ([kFallbackHubBotReasoningLevels] + model-prefix refinements).
   List<String> get _supportedReasoningLevels =>
       _controller.hubBotConfig.reasoningCapabilities.levelsFor(
-        _apiProvider,
+        _primaryProvider,
         model: _modelCtrl.text.trim(),
       );
 
@@ -2922,122 +3461,99 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _ => level,
   };
 
-  /// Compact "추론 수준 (Reasoning Effort)" card inside the 운영 옵션 pane.
+  /// 추론 수준 row inside the 주 모델 card.
   ///
   /// Renders a [Wrap] of [ChoiceChip]s for ONLY the levels the current
   /// provider + model supports, teal selected styling, 48dp tap targets, and
   /// a crisp one-line note when the stored level is unsupported. Everything
-  /// wraps so the card never overflows at `360x640` with `1.3x` text scale.
-  Widget _buildReasoningCard(
-    AppStrings s,
-    ColorScheme cs,
-    BuildContext context,
-  ) {
+  /// wraps so the row never overflows at `360x640` with `1.3x` text scale.
+  Widget _buildReasoningSection(AppStrings s, ColorScheme cs, bool isDark) {
     final levels = _supportedReasoningLevels;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     // Brand accent for the chip border/fill; the selected LABEL uses a
     // tone that meets WCAG AA >= 4.5:1 on the teal-tinted chip background
     // in both themes (bright mint ink on dark, deep teal on light).
     final accent = isDark ? AppColors.teal : AppColors.lightTeal;
     final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
     final selectedSupported = levels.contains(_reasoningEffort);
-    return Container(
+    return Column(
       key: const ValueKey('hubbot-reasoning-card'),
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLowest,
-        // Concentric: wraps AppRadius.md chips at a 12dp inset.
-        borderRadius: BorderRadius.circular(
-          AppRadius.concentric(AppRadius.md, padding: 12),
-        ),
-        border: Border.all(
-          color: cs.onSurface.withValues(alpha: 0.10),
-          width: 0.8,
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            s.t('추론 수준 (Reasoning Effort)', 'Reasoning effort'),
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              height: 1.25,
-            ),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          s.t('추론 수준', 'Reasoning effort'),
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.1,
+            color: cs.onSurface.withValues(alpha: 0.78),
           ),
-          const SizedBox(height: 2),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          s.t(
+            '현재 모델이 지원하는 수준만 표시됩니다.',
+            'Only levels the current model supports are shown.',
+          ),
+          style: _noteStyle(cs),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          key: const ValueKey('hubbot-reasoning-level-selector'),
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            for (final level in levels)
+              ChoiceChip(
+                key: ValueKey('hubbot-reasoning-chip-$level'),
+                label: Text(
+                  _reasoningLevelLabel(level, s),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: _reasoningEffort == level
+                        ? FontWeight.w700
+                        : FontWeight.w600,
+                    color: _reasoningEffort == level ? labelAccent : null,
+                  ),
+                ),
+                selected: _reasoningEffort == level,
+                selectedColor: isDark
+                    ? AppColors.teal.withValues(alpha: 0.18)
+                    : AppColors.teal.withValues(alpha: 0.12),
+                side: BorderSide(
+                  color: _reasoningEffort == level
+                      ? accent
+                      : cs.onSurface.withValues(alpha: 0.14),
+                  width: _reasoningEffort == level ? 1.2 : 0.8,
+                ),
+                showCheckmark: false,
+                // 48dp accessible tap target, matching the sibling chip
+                // rows (standard density keeps the full 48dp height).
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+                onSelected: _busy
+                    ? null
+                    : (_) => setState(() => _reasoningEffort = level),
+              ),
+          ],
+        ),
+        if (!selectedSupported) ...[
+          const SizedBox(height: 6),
           Text(
+            key: const ValueKey('hubbot-reasoning-note'),
             s.t(
-              '모델이 답을 생각하는 깊이를 조절합니다. 현재 모델이 지원하는 수준만 표시됩니다.',
-              'Controls how deeply the model thinks. Only levels the current model supports are shown.',
+              '이 모델은 선택한 수준을 지원하지 않습니다. 저장 시 자동으로 조정됩니다.',
+              'This model does not support the selected level. It snaps to Auto on save.',
             ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 11,
               height: 1.35,
               color: cs.onSurface.withValues(alpha: 0.68),
             ),
           ),
-          const SizedBox(height: 8),
-          Wrap(
-            key: const ValueKey('hubbot-reasoning-level-selector'),
-            spacing: 6,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              for (final level in levels)
-                ChoiceChip(
-                  key: ValueKey('hubbot-reasoning-chip-$level'),
-                  label: Text(
-                    _reasoningLevelLabel(level, s),
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: _reasoningEffort == level
-                          ? FontWeight.w700
-                          : FontWeight.w600,
-                      color: _reasoningEffort == level ? labelAccent : null,
-                    ),
-                  ),
-                  selected: _reasoningEffort == level,
-                  selectedColor: isDark
-                      ? AppColors.teal.withValues(alpha: 0.18)
-                      : AppColors.teal.withValues(alpha: 0.12),
-                  side: BorderSide(
-                    color: _reasoningEffort == level
-                        ? accent
-                        : cs.onSurface.withValues(alpha: 0.14),
-                    width: _reasoningEffort == level ? 1.2 : 0.8,
-                  ),
-                  showCheckmark: false,
-                  // 48dp accessible tap target, matching the sibling chip
-                  // rows (standard density keeps the full 48dp height).
-                  materialTapTargetSize: MaterialTapTargetSize.padded,
-                  onSelected: _busy
-                      ? null
-                      : (_) => setState(() => _reasoningEffort = level),
-                ),
-            ],
-          ),
-          if (!selectedSupported) ...[
-            const SizedBox(height: 6),
-            Text(
-              key: const ValueKey('hubbot-reasoning-note'),
-              s.t(
-                '이 모델은 선택한 수준을 지원하지 않습니다. 저장 시 자동으로 조정됩니다.',
-                'This model does not support the selected level. It snaps to Auto on save.',
-              ),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11,
-                height: 1.35,
-                color: cs.onSurface.withValues(alpha: 0.68),
-              ),
-            ),
-          ],
         ],
-      ),
+      ],
     );
   }
 
@@ -3273,70 +3789,267 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     );
   }
 
-  /// Compact "대체 모델 (장애·오류 시 자동 전환)" card inside the 운영 옵션 pane.
+  /// Section 2, 백업 모델 (`자동 · N`): the ordered `fallback_models` chain.
   ///
-  /// A [Wrap] of provider [ChoiceChip]s (no dropdown), the model input, and
-  /// the optional Base URL + API-key pair with the saved/not-saved badge and
-  /// the clear action once a key is stored. Chips reuse the reasoning card's
-  /// teal accent with a WCAG AA compliant selected label in both themes, and
-  /// everything wraps so the card never overflows at `360x640` with `1.3x`
-  /// text scale.
+  /// Each row shows its 1-based index, model and provider plus Material
+  /// [IconButton]s (with tooltips) to move it up / down or delete it. 백업
+  /// 모델 추가 (and the OpenCode free quick add) opens a compact inline
+  /// editor. Everything wraps or ellipsizes so the card never overflows at
+  /// `360x640` with `1.3x` text scale.
   Widget _buildFallbackCard(
     AppStrings s,
     ColorScheme cs,
     BuildContext context,
   ) {
-    final cfg = _controller.hubBotConfig;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    // Same pair as the reasoning card: bright mint chip border on dark, deep
-    // teal on light; the selected LABEL keeps a >= 4.5:1 ink on the teal
-    // tinted chip background in both themes.
-    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
-    final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
-    final keySaved =
-        cfg.hasFallbackApiKey || cfg.fallbackApiKeyHint.trim().isNotEmpty;
-    final keyHint = cfg.fallbackApiKeyHint.trim();
-    final spec = _fallbackProviderSpec(_fallbackProvider);
+    final entries = _fallbackEntries;
+    final canAdd = entries.length < kHubBotMaxFallbackModels;
+    final hasOpenCode = entries.any(
+      (entry) => entry.provider.trim() == _kOpenCodeProviderId,
+    );
     return Container(
       key: const ValueKey('hubbot-fallback-card'),
       width: double.infinity,
       padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLowest,
-        // Concentric: wraps AppRadius.md inputs/chips at a 12dp inset.
-        borderRadius: BorderRadius.circular(
-          AppRadius.concentric(AppRadius.md, padding: 12),
-        ),
-        border: Border.all(
-          color: cs.onSurface.withValues(alpha: 0.10),
-          width: 0.8,
-        ),
-      ),
+      decoration: _cardDecoration(cs),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            s.t(
-              '대체 모델 (장애·오류 시 자동 전환)',
-              'Fallback model (auto-switch on errors)',
-            ),
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              height: 1.25,
-            ),
+          _cardTitle(
+            s.t('백업 모델', 'Backup models'),
+            cs,
+            trailing: s.t('자동 · ${entries.length}', 'Auto · ${entries.length}'),
+            trailingKey: const ValueKey('hubbot-fallback-count'),
           ),
           const SizedBox(height: 2),
           Text(
             s.t(
-              '메인 LLM 호출이 실패하면 이 모델로 자동 전환합니다. 미사용이면 전환하지 않습니다.',
-              'Switches to this model when the main LLM call fails. Unused keeps a single path.',
+              '주 모델이 실패하면 1번부터 차례로 자동 전환합니다.',
+              'When the primary model fails, HubBot tries these in order from 1.',
             ),
-            style: TextStyle(
-              fontSize: 11,
-              height: 1.35,
-              color: cs.onSurface.withValues(alpha: 0.68),
+            style: _noteStyle(cs),
+          ),
+          const SizedBox(height: 4),
+          if (entries.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                s.t(
+                  '백업 모델이 없습니다. 추가하면 장애 때도 답을 이어 갑니다.',
+                  'No backup model yet. Add one to keep replying during outages.',
+                ),
+                key: const ValueKey('hubbot-fallback-empty'),
+                style: _noteStyle(cs),
+              ),
             ),
+          for (var i = 0; i < entries.length; i++)
+            _buildFallbackRow(i, entries[i], s, cs, isDark),
+          if (_fallbackEditorIndex != null) ...[
+            const SizedBox(height: 8),
+            _buildFallbackEditor(s, cs, isDark),
+          ] else if (canAdd) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  key: const ValueKey('hubbot-fallback-add-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: _busy ? null : () => _openFallbackEditor(-1),
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: Text(s.t('백업 모델 추가', 'Add backup model')),
+                ),
+                if (!hasOpenCode)
+                  TextButton.icon(
+                    key: const ValueKey('hubbot-fallback-add-opencode'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    onPressed: _busy ? null : _addOpenCodeBackup,
+                    icon: const Icon(Icons.bolt_rounded, size: 17),
+                    label: Text(s.t('OpenCode 무료', 'OpenCode free')),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// One ordered backup row: tabular index badge, tappable model / provider
+  /// summary (opens the editor) and move up / move down / delete buttons.
+  Widget _buildFallbackRow(
+    int index,
+    HubBotFallbackEntry entry,
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final accent = isDark ? AppColors.primaryText : AppColors.lightTeal;
+    final preset = _fallbackProviderSpec(entry.provider);
+    final model = entry.model.trim();
+    final detail = <String>[
+      s.t(preset.labelKo, preset.labelEn),
+      if (entry.apiKey.trim().isNotEmpty)
+        s.t('새 키 입력됨', 'new key')
+      else if (entry.keySaved && !entry.clearApiKey)
+        s.t('키 저장됨', 'key saved'),
+    ].join(' · ');
+    return Padding(
+      key: ValueKey('hubbot-fallback-row-$index'),
+      padding: const EdgeInsets.only(top: 4),
+      child: Row(
+        children: [
+          Container(
+            width: 24,
+            height: 24,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: AppColors.teal.withValues(alpha: isDark ? 0.18 : 0.12),
+              shape: BoxShape.circle,
+            ),
+            child: Text(
+              '${index + 1}',
+              key: ValueKey('hubbot-fallback-index-$index'),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: accent,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: InkWell(
+              key: ValueKey('hubbot-fallback-edit-$index'),
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              onTap: _busy ? null : () => _openFallbackEditor(index),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      model.isEmpty ? s.t('기본 모델', 'Default model') : model,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        height: 1.25,
+                      ),
+                    ),
+                    Text(
+                      detail,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurface.withValues(alpha: 0.62),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          _fallbackIconButton(
+            key: ValueKey('hubbot-fallback-up-$index'),
+            tooltip: s.t('위로 이동', 'Move up'),
+            icon: Icons.arrow_upward_rounded,
+            onPressed: index == 0 ? null : () => _moveFallback(index, -1),
+          ),
+          _fallbackIconButton(
+            key: ValueKey('hubbot-fallback-down-$index'),
+            tooltip: s.t('아래로 이동', 'Move down'),
+            icon: Icons.arrow_downward_rounded,
+            onPressed: index == _fallbackEntries.length - 1
+                ? null
+                : () => _moveFallback(index, 1),
+          ),
+          _fallbackIconButton(
+            key: ValueKey('hubbot-fallback-delete-$index'),
+            tooltip: s.t('삭제', 'Delete'),
+            icon: Icons.delete_outline_rounded,
+            onPressed: () => _removeFallback(index),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Compact icon-only action; the tooltip doubles as the Semantics label.
+  Widget _fallbackIconButton({
+    required Key key,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback? onPressed,
+  }) {
+    return IconButton(
+      key: key,
+      tooltip: tooltip,
+      constraints: const BoxConstraints(minWidth: 44, minHeight: 48),
+      padding: EdgeInsets.zero,
+      iconSize: 20,
+      onPressed: _busy ? null : onPressed,
+      icon: Icon(icon),
+    );
+  }
+
+  /// Inline add / edit form for one backup entry: provider chips, model,
+  /// optional base URL and (for keyed providers) a write-only API key with
+  /// the saved / not-saved badge and a clear option once a key is stored.
+  Widget _buildFallbackEditor(AppStrings s, ColorScheme cs, bool isDark) {
+    final index = _fallbackEditorIndex ?? -1;
+    final previous = index >= 0 && index < _fallbackEntries.length
+        ? _fallbackEntries[index]
+        : null;
+    // Same pair as the reasoning chips: bright mint chip border on dark,
+    // deep teal on light; the selected LABEL keeps a >= 4.5:1 ink on the
+    // teal tinted chip background in both themes.
+    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
+    final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
+    final preset = _fallbackProviderSpec(_fallbackEditorProvider);
+    final chips = <_HubBotFallbackProvider>[
+      ..._kFallbackProviders,
+      if (!_kFallbackProviders.any((entry) => entry.id == preset.id)) preset,
+    ];
+    // A stored key only belongs to the provider it was saved for.
+    final keySaved =
+        previous != null &&
+        previous.provider.trim() == preset.id &&
+        previous.keySaved;
+    final keyHint = keySaved ? previous.apiKeyHint.trim() : '';
+    return Container(
+      key: _fallbackEditorKey,
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: cs.onSurface.withValues(alpha: 0.04),
+        // Concentric: wraps AppRadius.sm inputs/chips at a 10dp inset.
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.sm, padding: 10),
+        ),
+        border: Border.all(color: cs.onSurface.withValues(alpha: 0.12)),
+      ),
+      child: Column(
+        key: const ValueKey('hubbot-fallback-editor'),
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            previous == null
+                ? s.t('새 백업 모델', 'New backup model')
+                : s.t('백업 모델 ${index + 1} 편집', 'Edit backup model ${index + 1}'),
+            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -3345,37 +4058,37 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              for (final entry in _kFallbackProviders)
-                ChoiceChip(
-                  key: ValueKey('hubbot-fallback-chip-${entry.id}'),
-                  label: Text(
-                    s.t(entry.labelKo, entry.labelEn),
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: _fallbackProvider == entry.id
-                          ? FontWeight.w700
-                          : FontWeight.w600,
-                      color: _fallbackProvider == entry.id ? labelAccent : null,
-                    ),
+            for (final entry in chips)
+              ChoiceChip(
+                key: ValueKey('hubbot-fallback-chip-${entry.id}'),
+                label: Text(
+                  s.t(entry.labelKo, entry.labelEn),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: _fallbackEditorProvider == entry.id
+                        ? FontWeight.w700
+                        : FontWeight.w600,
+                    color: _fallbackEditorProvider == entry.id ? labelAccent : null,
                   ),
-                  selected: _fallbackProvider == entry.id,
-                  selectedColor: isDark
-                      ? AppColors.teal.withValues(alpha: 0.18)
-                      : AppColors.teal.withValues(alpha: 0.12),
-                  side: BorderSide(
-                    color: _fallbackProvider == entry.id
-                        ? accent
-                        : cs.onSurface.withValues(alpha: 0.14),
-                    width: _fallbackProvider == entry.id ? 1.2 : 0.8,
-                  ),
-                  showCheckmark: false,
-                  // 48dp accessible tap target, matching the sibling chip
-                  // rows (standard density keeps the full 48dp height).
-                  materialTapTargetSize: MaterialTapTargetSize.padded,
-                  onSelected: _busy
-                      ? null
-                      : (_) => _selectFallbackProvider(entry),
                 ),
+                selected: _fallbackEditorProvider == entry.id,
+                selectedColor: isDark
+                    ? AppColors.teal.withValues(alpha: 0.18)
+                    : AppColors.teal.withValues(alpha: 0.12),
+                side: BorderSide(
+                  color: _fallbackEditorProvider == entry.id
+                      ? accent
+                      : cs.onSurface.withValues(alpha: 0.14),
+                  width: _fallbackEditorProvider == entry.id ? 1.2 : 0.8,
+                ),
+                showCheckmark: false,
+                // 48dp accessible tap target, matching the sibling chip
+                // rows (standard density keeps the full 48dp height).
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+                onSelected: _busy
+                    ? null
+                    : (_) => _selectFallbackProvider(entry),
+              ),
             ],
           ),
           const SizedBox(height: 8),
@@ -3384,12 +4097,11 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             controller: _fallbackModelCtrl,
             enabled: !_busy,
             scrollPadding: const EdgeInsets.only(bottom: 72),
-            onChanged: (_) => _userEditedFields = true,
             decoration: InputDecoration(
               labelText: s.t('모델', 'Model'),
-              hintText: spec.model.trim().isEmpty
-                  ? s.t('비워두면 허브 기본값', 'Leave empty for the hub default')
-                  : spec.model,
+              hintText: preset.model.trim().isEmpty
+                  ? s.t('모델 이름 입력', 'Enter a model name')
+                  : preset.model,
               isDense: true,
             ),
           ),
@@ -3400,16 +4112,15 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             enabled: !_busy,
             keyboardType: TextInputType.url,
             scrollPadding: const EdgeInsets.only(bottom: 72),
-            onChanged: (_) => _userEditedFields = true,
             decoration: InputDecoration(
               labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
-              hintText: spec.baseUrl.trim().isEmpty
+              hintText: preset.baseUrl.trim().isEmpty
                   ? 'https://api.openai.com/v1'
-                  : spec.baseUrl,
+                  : preset.baseUrl,
               isDense: true,
             ),
           ),
-          if (spec.needsKey) ...[
+          if (preset.needsKey) ...[
             const SizedBox(height: 8),
             TextField(
               key: const ValueKey('hubbot-fallback-api-key-input'),
@@ -3419,7 +4130,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
               autocorrect: false,
               enableSuggestions: false,
               scrollPadding: const EdgeInsets.only(bottom: 72),
-              onChanged: (_) => _userEditedFields = true,
               decoration: InputDecoration(
                 labelText: s.t('API Key (선택)', 'API key (optional)'),
                 // "비우면 기존 키 유지" is only truthful when a key is saved.
@@ -3450,48 +4160,199 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                 visualDensity: VisualDensity.compact,
                 controlAffinity: ListTileControlAffinity.leading,
                 title: Text(
-                  s.t('저장된 대체 API 키 삭제', 'Delete the saved fallback API key'),
+                  s.t('저장된 백업 API 키 삭제', 'Delete the saved backup API key'),
                   style: const TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                value: _clearFallbackApiKey,
+                value: _fallbackEditorClearKey,
                 onChanged: _busy
                     ? null
                     : (value) =>
-                          setState(() => _clearFallbackApiKey = value == true),
+                          setState(() => _fallbackEditorClearKey = value == true),
               ),
           ],
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              TextButton(
+                key: const ValueKey('hubbot-fallback-editor-cancel'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _busy ? null : () => setState(_resetFallbackEditor),
+                child: Text(s.t('취소', 'Cancel')),
+              ),
+              FilledButton(
+                key: const ValueKey('hubbot-fallback-editor-apply'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 48),
+                  tapTargetSize: MaterialTapTargetSize.padded,
+                ),
+                onPressed: _busy ? null : () => _commitFallbackEditor(),
+                child: Text(
+                  previous == null ? s.t('추가', 'Add') : s.t('적용', 'Apply'),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
   }
 
+  /// Preset for a backup provider id. Ids outside [_kFallbackProviders] (for
+  /// example a chain saved from the web dashboard) borrow the API catalog
+  /// label and defaults, so they still render and edit cleanly.
   _HubBotFallbackProvider _fallbackProviderSpec(String id) {
     final wanted = id.trim();
     for (final entry in _kFallbackProviders) {
       if (entry.id == wanted) return entry;
     }
-    return _kFallbackProviders.first;
+    final api = _apiProviderSpec(wanted);
+    return (
+      id: wanted,
+      labelKo: api.displayLabel,
+      labelEn: api.displayLabel,
+      model: api.defaultModel,
+      baseUrl: api.baseUrl,
+      needsKey: true,
+    );
   }
 
-  /// Applies a provider chip pick: stores the id and, only when the matching
-  /// field is still empty, fills the provider's default model / Base URL so a
-  /// switch never overwrites text the user already typed.
-  void _selectFallbackProvider(_HubBotFallbackProvider entry) {
+  /// Opens the inline editor: `-1` adds a new entry (OpenCode preset),
+  /// otherwise edits the entry at [index]. The editor scrolls into view.
+  void _openFallbackEditor(int index) {
+    final editing = index >= 0 && index < _fallbackEntries.length
+        ? _fallbackEntries[index]
+        : null;
+    final provider = editing?.provider.trim() ?? _kOpenCodeProviderId;
+    final preset = _fallbackProviderSpec(provider);
     setState(() {
-      _fallbackProvider = entry.id;
+      _fallbackEditorIndex = editing == null ? -1 : index;
+      _fallbackEditorProvider = provider;
+      _fallbackEditorClearKey = editing?.clearApiKey ?? false;
+      _fallbackModelCtrl.text = editing?.model ?? preset.model;
+      _fallbackBaseUrlCtrl.text = editing?.baseUrl ?? preset.baseUrl;
+      _fallbackApiKeyCtrl.text = editing?.apiKey ?? '';
+    });
+    _revealAfterFrame(_fallbackEditorKey);
+  }
+
+  /// Closes the editor and clears its fields. Plain mutation: callers wrap it
+  /// in `setState` (or run it inside [_applyConfig]).
+  void _resetFallbackEditor() {
+    _fallbackEditorIndex = null;
+    _fallbackEditorProvider = _kOpenCodeProviderId;
+    _fallbackEditorClearKey = false;
+    _fallbackModelCtrl.clear();
+    _fallbackBaseUrlCtrl.clear();
+    _fallbackApiKeyCtrl.clear();
+  }
+
+  /// Applies a provider chip pick in the editor and swaps in that provider's
+  /// default model / base URL, since the previous values belonged to another
+  /// provider.
+  void _selectFallbackProvider(_HubBotFallbackProvider entry) {
+    if (_fallbackEditorProvider == entry.id) return;
+    setState(() {
+      _fallbackEditorProvider = entry.id;
+      _fallbackModelCtrl.text = entry.model;
+      _fallbackBaseUrlCtrl.text = entry.baseUrl;
+      _fallbackApiKeyCtrl.clear();
+      _fallbackEditorClearKey = false;
+    });
+  }
+
+  /// Applies the open editor to the chain (no-op `true` when closed). A
+  /// blank model falls back to the provider preset; with neither the hub
+  /// would drop the entry, so the editor stays open with a hint and this
+  /// returns `false`.
+  bool _commitFallbackEditor() {
+    final index = _fallbackEditorIndex;
+    if (index == null) return true;
+    final s = AppStrings.of(context, _controller);
+    final preset = _fallbackProviderSpec(_fallbackEditorProvider);
+    final typedModel = _fallbackModelCtrl.text.trim();
+    final model = typedModel.isEmpty ? preset.model.trim() : typedModel;
+    if (model.isEmpty) {
+      _setFeedback(
+        s.t('백업 모델 이름을 입력해 주세요.', 'Enter a backup model name.'),
+        isError: true,
+      );
+      return false;
+    }
+    final previous = index >= 0 && index < _fallbackEntries.length
+        ? _fallbackEntries[index]
+        : null;
+    final sameProvider =
+        previous != null && previous.provider.trim() == preset.id;
+    final entry = HubBotFallbackEntry(
+      provider: preset.id,
+      model: model,
+      baseUrl: _fallbackBaseUrlCtrl.text.trim(),
+      // A stored key never follows an entry onto another provider.
+      hasApiKey: sameProvider && previous.hasApiKey,
+      apiKeyHint: sameProvider ? previous.apiKeyHint : '',
+      apiKey: preset.needsKey ? _fallbackApiKeyCtrl.text.trim() : '',
+      clearApiKey: sameProvider && _fallbackEditorClearKey,
+    );
+    setState(() {
+      final next = List<HubBotFallbackEntry>.of(_fallbackEntries);
+      if (previous == null) {
+        next.add(entry);
+      } else {
+        next[index] = entry;
+      }
+      _fallbackEntries = next;
+      _userEditedFields = true;
+      _resetFallbackEditor();
+    });
+    return true;
+  }
+
+  void _moveFallback(int index, int delta) {
+    final target = index + delta;
+    if (target < 0 || target >= _fallbackEntries.length) return;
+    setState(() {
+      final next = List<HubBotFallbackEntry>.of(_fallbackEntries);
+      next.insert(target, next.removeAt(index));
+      _fallbackEntries = next;
+      _userEditedFields = true;
+      _resetFallbackEditor();
+    });
+  }
+
+  void _removeFallback(int index) {
+    if (index < 0 || index >= _fallbackEntries.length) return;
+    setState(() {
+      _fallbackEntries = List<HubBotFallbackEntry>.of(_fallbackEntries)
+        ..removeAt(index);
+      _userEditedFields = true;
+      _resetFallbackEditor();
+    });
+  }
+
+  /// Quick add: appends the keyless OpenCode free preset to the chain.
+  void _addOpenCodeBackup() {
+    if (_fallbackEntries.length >= kHubBotMaxFallbackModels) return;
+    final preset = _fallbackProviderSpec(_kOpenCodeProviderId);
+    setState(() {
+      _fallbackEntries = <HubBotFallbackEntry>[
+        ..._fallbackEntries,
+        HubBotFallbackEntry(
+          provider: preset.id,
+          model: preset.model,
+          baseUrl: preset.baseUrl,
+        ),
+      ];
       _userEditedFields = true;
     });
-    if (entry.model.trim().isNotEmpty &&
-        _fallbackModelCtrl.text.trim().isEmpty) {
-      _fallbackModelCtrl.text = entry.model;
-    }
-    if (entry.baseUrl.trim().isNotEmpty &&
-        _fallbackBaseUrlCtrl.text.trim().isEmpty) {
-      _fallbackBaseUrlCtrl.text = entry.baseUrl;
-    }
   }
 
   /// Compact observed-stats banner (`decision_stats`).
@@ -3689,7 +4550,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// Compact, collapsible card listing the hub's public default guidelines.
   ///
   /// Shown only when `GET /hubbot/config` advertises `default_guidelines` so
-  /// older hubs keep the options tab unchanged.
+  /// older hubs keep the 운영 옵션 card unchanged.
   Widget _buildDefaultGuidelinesCard(
     List<HubBotDefaultGuideline> guidelines,
     AppStrings s,

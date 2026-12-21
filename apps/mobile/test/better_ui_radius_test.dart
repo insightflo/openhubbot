@@ -390,20 +390,22 @@ void main() {
         );
         expect(tester.takeException(), isNull);
 
-        // The tab strip is horizontally scrollable on narrow viewports, so at
-        // 360dp @ 1.3x the last segment starts off-screen. Bring it into view
-        // and tap the exact segment before asserting on the decision panel.
-        final optionsTab = find.byKey(const ValueKey('hubbot-tab-options'));
-        expect(optionsTab, findsOneWidget);
-        await tester.ensureVisible(optionsTab);
+        // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+        // Bring its header into view, confirm it fits the 360dp viewport and
+        // expand it before asserting on the decision panel.
+        final optionsToggle = find.byKey(
+          const ValueKey('hubbot-options-toggle'),
+        );
+        expect(optionsToggle, findsOneWidget);
+        await tester.ensureVisible(optionsToggle);
         await tester.pumpAndSettle();
-        final tabRect = tester.getRect(optionsTab);
-        expect(tabRect.left, greaterThanOrEqualTo(0.0));
-        expect(tabRect.right, lessThanOrEqualTo(360.0));
+        final toggleRect = tester.getRect(optionsToggle);
+        expect(toggleRect.left, greaterThanOrEqualTo(0.0));
+        expect(toggleRect.right, lessThanOrEqualTo(360.0));
 
         // Concentric geometry is computed from the *actual* inner radius:
         // the decision panel pads its AppRadius.md inputs by 12dp + 1dp border.
-        await tester.tap(optionsTab);
+        await tester.tap(optionsToggle);
         await tester.pumpAndSettle();
         final decisionCard = find.byKey(
           const ValueKey('hubbot-decision-card'),

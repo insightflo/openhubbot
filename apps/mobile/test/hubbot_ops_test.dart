@@ -990,7 +990,19 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
 
-      await tester.tap(find.text('운영 옵션').first);
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+
+      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+
+        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+
+        await tester.ensureVisible(optionsToggle);
+
+        await tester.pump();
+
+        await tester.tap(optionsToggle);
+
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
 
@@ -1104,7 +1116,19 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
 
-      await tester.tap(find.text('운영 옵션').first);
+      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+
+      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+
+        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+
+        await tester.ensureVisible(optionsToggle);
+
+        await tester.pump();
+
+        await tester.tap(optionsToggle);
+
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
 
@@ -1163,7 +1187,19 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 80));
 
-        await tester.tap(find.text('운영 옵션').first);
+        // 운영 옵션 is a collapsible card at the bottom of the single scroll.
+
+        if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
+
+          final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+
+          await tester.ensureVisible(optionsToggle);
+
+          await tester.pump();
+
+          await tester.tap(optionsToggle);
+
+        }
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 80));
 

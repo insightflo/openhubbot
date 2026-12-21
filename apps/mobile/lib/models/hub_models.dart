@@ -2152,6 +2152,10 @@ class HubBotProviderSpec {
     this.defaultModel = '',
     this.baseUrl = '',
     this.requiresBaseUrl = false,
+    this.connected = false,
+    this.connectionStatus = 'disconnected',
+    this.connectionHint = '',
+    this.connectionReported = false,
   });
 
   final String id;
@@ -2161,9 +2165,37 @@ class HubBotProviderSpec {
   final String baseUrl;
   final bool requiresBaseUrl;
 
+  /// `true` when the hub reports this provider as usable right now
+  /// (`connected`).
+  final bool connected;
+
+  /// Normalized `connection_status`: `connected` | `installed` |
+  /// `disconnected`. Older hubs omit it, so the safe default is
+  /// `disconnected`.
+  final String connectionStatus;
+
+  /// Masked, display-safe hint (`connection_hint`), for example an API key
+  /// hint or a CLI login note. Never a raw secret.
+  final String connectionHint;
+
+  /// `true` only when the hub actually sent `connected` or
+  /// `connection_status`; older hubs leave it `false` so clients can derive
+  /// the status locally instead of trusting the default.
+  final bool connectionReported;
+
   String get displayLabel => label.trim().isNotEmpty ? label.trim() : id;
 
   factory HubBotProviderSpec.fromJson(Map<String, dynamic> json) {
+    final rawStatus = _stringOrNull(json['connection_status'])?.toLowerCase();
+    final reported =
+        json['connected'] is bool ||
+        rawStatus == 'connected' ||
+        rawStatus == 'installed' ||
+        rawStatus == 'disconnected';
+    final status = switch (rawStatus) {
+      'connected' || 'installed' || 'disconnected' => rawStatus!,
+      _ => json['connected'] == true ? 'connected' : 'disconnected',
+    };
     return HubBotProviderSpec(
       id:
           _stringOrNull(json['id']) ??
@@ -2175,6 +2207,10 @@ class HubBotProviderSpec {
       defaultModel: _stringOrNull(json['default_model']) ?? '',
       baseUrl: _stringOrNull(json['base_url']) ?? '',
       requiresBaseUrl: json['requires_base_url'] == true,
+      connected: json['connected'] == true || status == 'connected',
+      connectionStatus: status,
+      connectionHint: _stringOrNull(json['connection_hint']) ?? '',
+      connectionReported: reported,
     );
   }
 }
@@ -2637,6 +2673,106 @@ class HubBotSeedGuidelinesResult {
   }
 }
 
+/// Maximum number of ordered backup models the hub keeps
+/// (`fallback_models`); extra entries are dropped client side too.
+const int kHubBotMaxFallbackModels = 6;
+
+/// One ordered backup model in the HubBot fallback chain (`fallback_models`).
+///
+/// The hub never returns raw keys: [hasApiKey] / [apiKeyHint] mirror the
+/// masked public fields. [apiKey] and [clearApiKey] are transient,
+/// write-only save inputs and are never parsed from a hub response.
+class HubBotFallbackEntry {
+  const HubBotFallbackEntry({
+    this.provider = '',
+    this.model = '',
+    this.baseUrl = '',
+    this.hasApiKey = false,
+    this.apiKeyHint = '',
+    this.apiKey = '',
+    this.clearApiKey = false,
+  });
+
+  final String provider;
+  final String model;
+  final String baseUrl;
+  final bool hasApiKey;
+  final String apiKeyHint;
+
+  /// Write-only replacement key for this entry; empty keeps the stored key.
+  final String apiKey;
+
+  /// Asks the hub to wipe this entry's stored key on save.
+  final bool clearApiKey;
+
+  /// `false` for the disabled `none` provider or an empty provider id.
+  bool get isActive {
+    final id = provider.trim();
+    return id.isNotEmpty && id != 'none';
+  }
+
+  /// `true` when a key is stored on the hub for this entry.
+  bool get keySaved => hasApiKey || apiKeyHint.trim().isNotEmpty;
+
+  HubBotFallbackEntry copyWith({
+    String? provider,
+    String? model,
+    String? baseUrl,
+    bool? hasApiKey,
+    String? apiKeyHint,
+    String? apiKey,
+    bool? clearApiKey,
+  }) {
+    return HubBotFallbackEntry(
+      provider: provider ?? this.provider,
+      model: model ?? this.model,
+      baseUrl: baseUrl ?? this.baseUrl,
+      hasApiKey: hasApiKey ?? this.hasApiKey,
+      apiKeyHint: apiKeyHint ?? this.apiKeyHint,
+      apiKey: apiKey ?? this.apiKey,
+      clearApiKey: clearApiKey ?? this.clearApiKey,
+    );
+  }
+
+  factory HubBotFallbackEntry.fromJson(Map<String, dynamic> json) {
+    return HubBotFallbackEntry(
+      provider: _stringOrNull(json['provider']) ?? '',
+      model: _stringOrNull(json['model']) ?? '',
+      baseUrl: _stringOrNull(json['base_url']) ?? '',
+      hasApiKey: json['has_api_key'] == true,
+      apiKeyHint: _stringOrNull(json['api_key_hint']) ?? '',
+    );
+  }
+
+  /// Save payload for one chain entry: `api_key` ships only when typed and
+  /// `clear_api_key` only when requested, so stored keys are never echoed.
+  Map<String, dynamic> toUpdateJson() => <String, dynamic>{
+    'provider': provider.trim(),
+    'model': model.trim(),
+    'base_url': baseUrl.trim(),
+    if (apiKey.trim().isNotEmpty) 'api_key': apiKey.trim(),
+    if (clearApiKey) 'clear_api_key': true,
+  };
+
+  /// Parses a `fallback_models` array defensively: non-map items and
+  /// inactive entries are skipped and the list is capped at
+  /// [kHubBotMaxFallbackModels].
+  static List<HubBotFallbackEntry> parseAll(dynamic raw) {
+    if (raw is! List) return const <HubBotFallbackEntry>[];
+    final out = <HubBotFallbackEntry>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final entry = HubBotFallbackEntry.fromJson(
+        Map<String, dynamic>.from(item),
+      );
+      if (!entry.isActive) continue;
+      out.add(entry);
+      if (out.length >= kHubBotMaxFallbackModels) break;
+    }
+    return List<HubBotFallbackEntry>.unmodifiable(out);
+  }
+}
+
 class HubBotConfig {
   const HubBotConfig({
     this.configured = false,
@@ -2681,6 +2817,7 @@ class HubBotConfig {
     this.fallbackBaseUrl = '',
     this.hasFallbackApiKey = false,
     this.fallbackApiKeyHint = '',
+    this.fallbackModels = const <HubBotFallbackEntry>[],
   });
 
   const HubBotConfig.empty() : this();
@@ -2796,6 +2933,11 @@ class HubBotConfig {
   /// Masked fallback API key hint (`fallback_api_key_hint`).
   final String fallbackApiKeyHint;
 
+  /// Ordered backup model chain (`fallback_models`), tried top to bottom when
+  /// the main LLM fails. Older hubs only send the flat `fallback_*` fields;
+  /// [HubBotConfig.fromJson] then synthesizes a single entry from them.
+  final List<HubBotFallbackEntry> fallbackModels;
+
   /// Normalized reasoning level, safe against hub garbage (`auto` fallback).
   String get normalizedReasoningEffort =>
       normalizeHubBotReasoningEffort(reasoningEffort);
@@ -2823,13 +2965,38 @@ class HubBotConfig {
   }) {
     final resolvedProvider = (provider ?? fallbackProvider).trim();
     return <String, dynamic>{
-      'fallback_provider': resolvedProvider.isEmpty
-          ? 'none'
-          : resolvedProvider,
+      'fallback_provider': resolvedProvider.isEmpty ? 'none' : resolvedProvider,
       'fallback_model': (model ?? fallbackModel).trim(),
       'fallback_base_url': (baseUrl ?? fallbackBaseUrl).trim(),
       if (apiKey.trim().isNotEmpty) 'fallback_api_key': apiKey.trim(),
       if (clearApiKey) 'clear_fallback_api_key': true,
+    };
+  }
+
+  /// Additive update fragment for the ordered backup chain: emits the
+  /// `fallback_models` array (active entries only, capped at
+  /// [kHubBotMaxFallbackModels]) AND mirrors entry `[0]` onto the legacy flat
+  /// `fallback_*` keys through [toFallbackUpdateJson], so older hubs keep the
+  /// first backup and an empty chain disables the fallback (`none`).
+  Map<String, dynamic> toFallbackChainUpdateJson([
+    List<HubBotFallbackEntry>? entries,
+  ]) {
+    final chain = (entries ?? fallbackModels)
+        .where((entry) => entry.isActive)
+        .take(kHubBotMaxFallbackModels)
+        .toList();
+    final first = chain.isEmpty ? null : chain.first;
+    return <String, dynamic>{
+      'fallback_models': <Map<String, dynamic>>[
+        for (final entry in chain) entry.toUpdateJson(),
+      ],
+      ...toFallbackUpdateJson(
+        provider: first?.provider ?? 'none',
+        model: first?.model ?? '',
+        baseUrl: first?.baseUrl ?? '',
+        apiKey: first?.apiKey ?? '',
+        clearApiKey: first?.clearApiKey ?? false,
+      ),
     };
   }
 
@@ -2845,6 +3012,7 @@ class HubBotConfig {
     String? fallbackBaseUrl,
     bool? hasFallbackApiKey,
     String? fallbackApiKeyHint,
+    List<HubBotFallbackEntry>? fallbackModels,
   }) {
     return HubBotConfig(
       configured: configured,
@@ -2890,6 +3058,7 @@ class HubBotConfig {
       fallbackBaseUrl: fallbackBaseUrl ?? this.fallbackBaseUrl,
       hasFallbackApiKey: hasFallbackApiKey ?? this.hasFallbackApiKey,
       fallbackApiKeyHint: fallbackApiKeyHint ?? this.fallbackApiKeyHint,
+      fallbackModels: fallbackModels ?? this.fallbackModels,
     );
   }
 
@@ -2943,6 +3112,7 @@ class HubBotConfig {
       fallbackBaseUrl: fallbackBaseUrl,
       hasFallbackApiKey: hasFallbackApiKey,
       fallbackApiKeyHint: fallbackApiKeyHint,
+      fallbackModels: fallbackModels,
       hasDecisionApiKey: hasDecisionApiKey,
       decisionApiKeyHint: decisionApiKeyHint,
       decisionConfidenceThreshold: decisionConfidenceThreshold,
@@ -3005,6 +3175,39 @@ class HubBotConfig {
       raw['decision_mode'] ?? json['decision_mode'],
       legacyEnabled: raw['decision_enabled'] ?? json['decision_enabled'],
     );
+    final fallbackProvider =
+        _stringOrNull(raw['fallback_provider'] ?? json['fallback_provider']) ??
+        'none';
+    final fallbackModel =
+        _stringOrNull(raw['fallback_model'] ?? json['fallback_model']) ?? '';
+    final fallbackBaseUrl =
+        _stringOrNull(raw['fallback_base_url'] ?? json['fallback_base_url']) ??
+        '';
+    final hasFallbackApiKey =
+        raw['has_fallback_api_key'] == true ||
+        json['has_fallback_api_key'] == true;
+    final fallbackApiKeyHint =
+        _stringOrNull(
+          raw['fallback_api_key_hint'] ?? json['fallback_api_key_hint'],
+        ) ??
+        '';
+    // Newer hubs send the ordered `fallback_models` chain; older hubs only
+    // know the flat single-tier fields, which become a 1-entry chain.
+    final rawFallbackModels = raw['fallback_models'] ?? json['fallback_models'];
+    final legacyFallback = HubBotFallbackEntry(
+      provider: fallbackProvider,
+      model: fallbackModel,
+      baseUrl: fallbackBaseUrl,
+      hasApiKey: hasFallbackApiKey,
+      apiKeyHint: fallbackApiKeyHint,
+    );
+    final fallbackModels = rawFallbackModels is List
+        ? HubBotFallbackEntry.parseAll(rawFallbackModels)
+        : (legacyFallback.isActive
+              ? List<HubBotFallbackEntry>.unmodifiable(<HubBotFallbackEntry>[
+                  legacyFallback,
+                ])
+              : const <HubBotFallbackEntry>[]);
     final decisionThreshold = _doubleOr(
       raw['decision_confidence_threshold'] ??
           json['decision_confidence_threshold'],
@@ -3097,26 +3300,12 @@ class HubBotConfig {
       reasoningCapabilities: _parseReasoningCapabilities(
         raw['reasoning_capabilities'] ?? json['reasoning_capabilities'],
       ),
-      fallbackProvider:
-          _stringOrNull(
-            raw['fallback_provider'] ?? json['fallback_provider'],
-          ) ??
-          'none',
-      fallbackModel:
-          _stringOrNull(raw['fallback_model'] ?? json['fallback_model']) ?? '',
-      fallbackBaseUrl:
-          _stringOrNull(
-            raw['fallback_base_url'] ?? json['fallback_base_url'],
-          ) ??
-          '',
-      hasFallbackApiKey:
-          raw['has_fallback_api_key'] == true ||
-          json['has_fallback_api_key'] == true,
-      fallbackApiKeyHint:
-          _stringOrNull(
-            raw['fallback_api_key_hint'] ?? json['fallback_api_key_hint'],
-          ) ??
-          '',
+      fallbackProvider: fallbackProvider,
+      fallbackModel: fallbackModel,
+      fallbackBaseUrl: fallbackBaseUrl,
+      hasFallbackApiKey: hasFallbackApiKey,
+      fallbackApiKeyHint: fallbackApiKeyHint,
+      fallbackModels: fallbackModels,
     );
   }
 }
@@ -5879,7 +6068,8 @@ class VoiceSttConfig {
   final String
   provider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere' | 'livekit' | 'none'
   final bool directSttEnabled;
-  final String directProvider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere'
+  final String
+  directProvider; // 'deepgram' | 'elevenlabs' | 'openai' | 'groq' | 'cohere'
   final bool directApiKeySet;
   final String directApiKeyHint;
   final String directModel;
@@ -6928,8 +7118,8 @@ class HubBotReport {
       roomId: _stringOrNull(json['room_id'] ?? json['roomId']) ?? '',
       taskId: taskId,
       botId: _stringOrNull(json['bot_id'] ?? json['botId']) ?? 'hubbot',
-      createdBy: _stringOrNull(json['created_by'] ?? json['createdBy']) ??
-          'hubbot',
+      createdBy:
+          _stringOrNull(json['created_by'] ?? json['createdBy']) ?? 'hubbot',
       createdAt: _epochOrNull(json['created_at'] ?? json['createdAt']) ?? 0,
       updatedAt: _epochOrNull(json['updated_at'] ?? json['updatedAt']) ?? 0,
       bodyLen: _intOr(json['body_len'] ?? json['bodyLen'], body.length),
