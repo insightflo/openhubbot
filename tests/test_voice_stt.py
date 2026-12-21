@@ -2,14 +2,19 @@ import base64
 import hashlib
 import hmac
 import json
+import io
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -565,6 +570,227 @@ def test_custom_cloud_tts_openai_elevenlabs_google_and_stt_key_reuse(tmp_path: P
         with urllib.request.urlopen(req, timeout=5) as resp3:
             assert resp3.read() == b"ID3GOOGLEMP3"
         assert seen[-1][1].startswith("/v1/text:synthesize?key=AIzaGoogleTest")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        srv.shutdown()
+        srv.server_close()
+
+
+def _parse_multipart(content_type: str, body: bytes) -> dict[str, dict]:
+    boundary = content_type.split("boundary=", 1)[1].strip().strip('"').encode()
+    fields: dict[str, dict] = {}
+    for part in body.split(b"--" + boundary):
+        part = part.strip(b"\r\n")
+        if not part or part == b"--":
+            continue
+        raw_headers, _, content = part.partition(b"\r\n\r\n")
+        headers = {}
+        for line in raw_headers.decode("utf-8", "replace").split("\r\n"):
+            key, _, value = line.partition(":")
+            headers[key.strip().lower()] = value.strip()
+        disp = headers.get("content-disposition", "")
+        attrs = {}
+        for item in disp.split(";")[1:]:
+            k, _, v = item.strip().partition("=")
+            attrs[k] = v.strip('"')
+        fields[attrs.get("name", "")] = {
+            "filename": attrs.get("filename"),
+            "content_type": headers.get("content-type", ""),
+            "data": content,
+        }
+    return fields
+
+
+def _start_mock_cohere():
+    import http.server
+    import threading
+
+    state: dict = {"status": 200, "gets": [], "posts": []}
+
+    class _MockCohereHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["gets"].append((self.path, self.headers.get("Authorization", "")))
+            code = state["status"]
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"models":[]}' if code == 200 else b'{"message":"invalid api token"}')
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            state["posts"].append(
+                {
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization", ""),
+                    "fields": _parse_multipart(self.headers.get("Content-Type", ""), body),
+                }
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"text": "코히어 전사 성공"}).encode())
+
+        def log_message(self, format, *args):
+            return
+
+    port = _free_port()
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _MockCohereHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port, state
+
+
+def _wav_bytes(seconds: float = 0.2) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * int(16000 * seconds))
+    return buf.getvalue()
+
+
+def _transcribe_raw(base: str, token: str, data: bytes, content_type: str, query: str = ""):
+    req = urllib.request.Request(
+        f"{base}/api/voice/transcribe{query}",
+        data=data,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode())
+
+
+def test_direct_stt_cohere_config_test_and_transcribe(tmp_path: Path):
+    srv, mock_port, state = _start_mock_cohere()
+    proc, base, token = _start_broker(tmp_path)
+    try:
+        st, saved = _req(
+            base,
+            token,
+            "PUT",
+            "/api/voice/config",
+            {
+                "provider": "cohere",
+                "direct_api_key": "co_secret_key_555",
+                "direct_base_url": f"http://127.0.0.1:{mock_port}",
+                "language": "ko",
+            },
+        )
+        assert st == 200
+        assert saved["provider"] == "cohere"
+        assert saved["direct_provider"] == "cohere"
+        assert saved["direct_model"] == "cohere-transcribe-2.0"
+        assert saved["direct_stt_enabled"] is True
+        assert saved["direct_api_key_set"] is True
+        assert "co_secret_key_555" not in json.dumps(saved)
+
+        st_t, r_t = _req(base, token, "POST", "/api/voice/test", {"provider": "cohere"})
+        assert st_t == 200
+        assert r_t["ok"] is True
+        assert state["gets"][-1] == ("/v2/models?page_size=1", "Bearer co_secret_key_555")
+        assert "co_secret_key_555" not in json.dumps(r_t)
+
+        wav = _wav_bytes()
+        st_tr, tr = _transcribe_raw(base, token, wav, "audio/wav", "?language=ko")
+        assert st_tr == 200
+        assert tr["ok"] is True
+        assert tr["provider"] == "cohere"
+        assert tr["text"] == "코히어 전사 성공"
+        post = state["posts"][-1]
+        assert post["path"] == "/v2/audio/transcriptions"
+        assert post["auth"] == "Bearer co_secret_key_555"
+        assert post["fields"]["model"]["data"] == b"cohere-transcribe-2.0"
+        assert post["fields"]["language"]["data"] == b"ko"
+        assert post["fields"]["file"]["filename"] == "voice.wav"
+        assert post["fields"]["file"]["data"] == wav
+
+        st_m, tr_m = _transcribe_raw(base, token, wav, "audio/wav", "?language=multi")
+        assert st_m == 200
+        assert tr_m["ok"] is True
+        assert state["posts"][-1]["fields"]["language"]["data"] == b"auto"
+
+        st_n, saved_n = _req(
+            base,
+            token,
+            "PUT",
+            "/api/voice/config",
+            {"provider": "cohere", "direct_model": "cohere-transcribe-2.0-nano", "language": "multi"},
+        )
+        assert st_n == 200
+        assert saved_n["direct_model"] == "cohere-transcribe-2.0-nano"
+        st_nano, tr_nano = _transcribe_raw(base, token, wav, "audio/wav")
+        assert st_nano == 200
+        assert tr_nano["model"] == "cohere-transcribe-2.0-nano"
+        nano_post = state["posts"][-1]
+        assert nano_post["fields"]["model"]["data"] == b"cohere-transcribe-2.0-nano"
+        assert nano_post["fields"]["language"]["data"] == b"auto"
+
+        state["status"] = 401
+        st_bad, r_bad = _req(base, token, "POST", "/api/voice/test", {"provider": "cohere"})
+        assert st_bad == 200
+        assert r_bad["ok"] is False
+        assert "401" in r_bad["detail"]
+        assert "co_secret_key_555" not in json.dumps(r_bad)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_direct_stt_cohere_transcodes_m4a_and_rejects_corrupt_audio(tmp_path: Path):
+    srv, mock_port, state = _start_mock_cohere()
+    proc, base, token = _start_broker(tmp_path)
+    try:
+        st, _ = _req(
+            base,
+            token,
+            "PUT",
+            "/api/voice/config",
+            {
+                "provider": "cohere",
+                "direct_api_key": "co_secret_key_555",
+                "direct_base_url": f"http://127.0.0.1:{mock_port}",
+                "language": "ko",
+            },
+        )
+        assert st == 200
+
+        posts_before = len(state["posts"])
+        st_bad, bad = _transcribe_raw(base, token, b"\x00" * 256, "audio/mp4", "?language=ko")
+        assert st_bad == 400
+        assert bad["ok"] is False
+        assert bad["error"] == "unsupported_audio_format"
+        assert len(state["posts"]) == posts_before
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            pytest.skip("ffmpeg not available for m4a fixture generation")
+        m4a_path = tmp_path / "voice.m4a"
+        subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", str(m4a_path)],
+            check=True,
+            timeout=30,
+        )
+        m4a = m4a_path.read_bytes()
+        st_tr, tr = _transcribe_raw(base, token, m4a, "audio/mp4", "?language=ko")
+        assert st_tr == 200, tr
+        assert tr["ok"] is True
+        assert tr["text"] == "코히어 전사 성공"
+        post = state["posts"][-1]
+        assert post["path"] == "/v2/audio/transcriptions"
+        assert post["auth"] == "Bearer co_secret_key_555"
+        assert post["fields"]["file"]["filename"] == "voice.wav"
+        assert post["fields"]["file"]["content_type"].startswith("audio/wav")
+        assert post["fields"]["file"]["data"][:4] == b"RIFF"
+        assert post["fields"]["file"]["data"][8:12] == b"WAVE"
+        assert post["fields"]["model"]["data"] == b"cohere-transcribe-2.0"
+        assert post["fields"]["language"]["data"] == b"ko"
     finally:
         proc.terminate()
         proc.wait(timeout=5)
