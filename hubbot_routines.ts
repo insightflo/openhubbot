@@ -39,6 +39,7 @@ export const HUBBOT_ROUTINE_NOTIFY_POLICIES: readonly HubBotRoutineNotifyPolicy[
 export const HUBBOT_ROUTINE_TITLE_MAX = 120;
 export const HUBBOT_ROUTINE_PROMPT_MAX = 4000;
 export const HUBBOT_ROUTINE_SUMMARY_MAX = 500;
+export const HUBBOT_ROUTINE_REPORT_ROOM_ID_MAX = 120;
 export const HUBBOT_ROUTINE_INTERVAL_MIN_MINUTES = 5;
 export const HUBBOT_ROUTINE_INTERVAL_MAX_MINUTES = 10_080;
 export const HUBBOT_ROUTINE_INTERVAL_DEFAULT_MINUTES = 120;
@@ -83,6 +84,7 @@ export interface HubBotRoutinePublic {
   quiet_hours_start: string;
   quiet_hours_end: string;
   enabled: boolean;
+  report_room_id: string;
   next_run_at: number;
   last_run_at: number;
   last_status: HubBotRoutineLastStatus;
@@ -107,6 +109,7 @@ export interface CreateHubBotRoutineInput {
   quiet_hours_start?: unknown;
   quiet_hours_end?: unknown;
   enabled?: unknown;
+  report_room_id?: unknown;
 }
 
 export interface UpdateHubBotRoutineInput {
@@ -122,6 +125,7 @@ export interface UpdateHubBotRoutineInput {
   quiet_hours_start?: unknown;
   quiet_hours_end?: unknown;
   enabled?: unknown;
+  report_room_id?: unknown;
   /** Explicit override (ops/testing only); normally derived from the schedule. */
   next_run_at?: unknown;
 }
@@ -182,6 +186,7 @@ interface HubBotRoutineRow {
   quiet_hours_start: string;
   quiet_hours_end: string;
   enabled: number;
+  report_room_id: string;
   next_run_at: number;
   last_run_at: number;
   last_status: string;
@@ -259,6 +264,7 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
       quiet_hours_start TEXT NOT NULL DEFAULT '',
       quiet_hours_end TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
+      report_room_id TEXT NOT NULL DEFAULT '',
       next_run_at INTEGER NOT NULL DEFAULT 0,
       last_run_at INTEGER NOT NULL DEFAULT 0,
       last_status TEXT NOT NULL DEFAULT 'idle',
@@ -300,6 +306,14 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
     if (!runColumns.has(column)) {
       db.run(`ALTER TABLE hubbot_routine_runs ADD COLUMN ${column} ${usageColumnTypes[column]}`);
     }
+  }
+  // Idempotent migration for databases created before report_room_id existed
+  // (e.g. the A1 deployment): additive column, safe to run on every boot.
+  const routineColumns = new Set(
+    (db.query("PRAGMA table_info(hubbot_routines)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  if (!routineColumns.has("report_room_id")) {
+    db.run("ALTER TABLE hubbot_routines ADD COLUMN report_room_id TEXT NOT NULL DEFAULT ''");
   }
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_routines_due ON hubbot_routines(enabled, next_run_at)");
   db.run(
@@ -358,6 +372,38 @@ export function normalizeNotifyPolicy(value: unknown): HubBotRoutineNotifyPolicy
   return (HUBBOT_ROUTINE_NOTIFY_POLICIES as readonly string[]).includes(raw)
     ? raw as HubBotRoutineNotifyPolicy
     : "changes_only";
+}
+
+/**
+ * Optional report destination for routine reports (Track RT1). Empty string
+ * means the default `direct:hubbot` DM. Allowed destinations are `grp:<name>`,
+ * `task:<digits>` and the explicit `direct:hubbot`; a foreign
+ * `direct:<other-bot>` DM room or an unknown prefix fails closed with a 400
+ * (Issue #209 defense-in-depth: routines must never post into arbitrary
+ * rooms).
+ */
+export function normalizeRoutineReportRoomId(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") {
+    throw new HubBotRoutinesError("report_room_id 값은 문자열이어야 합니다.", 400, "invalid_report_room_id");
+  }
+  const raw = value.trim();
+  if (!raw) return "";
+  if (raw.length > HUBBOT_ROUTINE_REPORT_ROOM_ID_MAX || /\s/.test(raw)) {
+    throw new HubBotRoutinesError(
+      `report_room_id는 공백 없이 ${HUBBOT_ROUTINE_REPORT_ROOM_ID_MAX}자 이내여야 합니다.`,
+      400,
+      "invalid_report_room_id",
+    );
+  }
+  if (raw === "direct:hubbot") return raw;
+  if (raw.startsWith("grp:") && raw.length > "grp:".length) return raw;
+  if (raw.startsWith("task:") && /^\d+$/.test(raw.slice("task:".length))) return raw;
+  throw new HubBotRoutinesError(
+    `report_room_id는 grp:<이름>, task:<번호> 또는 direct:hubbot만 허용됩니다: ${clipText(raw, 40)}`,
+    400,
+    "invalid_report_room_id",
+  );
 }
 
 export function clampRoutineIntervalMinutes(value: unknown): number {
@@ -984,6 +1030,7 @@ export class HubBotRoutinesStore {
       quiet_hours_start: normalizeTimeOfDay(row.quiet_hours_start) ?? "",
       quiet_hours_end: normalizeTimeOfDay(row.quiet_hours_end) ?? "",
       enabled: Boolean(row.enabled),
+      report_room_id: row.report_room_id ?? "",
       next_run_at: Number(row.next_run_at) || 0,
       last_run_at: Number(row.last_run_at) || 0,
       last_status: (["idle", "running", "ok", "silent", "error"] as readonly string[]).includes(row.last_status)
@@ -1044,6 +1091,7 @@ export class HubBotRoutinesStore {
     const quietStart = requireQuietHours(input.quiet_hours_start);
     const quietEnd = requireQuietHours(input.quiet_hours_end);
     const enabled = asBoolean(input.enabled, true);
+    const reportRoomId = normalizeRoutineReportRoomId(input.report_room_id);
     const schedule: HubBotRoutineScheduleSpec = {
       schedule_kind: scheduleKind,
       interval_minutes: intervalMinutes,
@@ -1058,9 +1106,9 @@ export class HubBotRoutinesStore {
       `INSERT INTO hubbot_routines (
         title, prompt, schedule_kind, interval_minutes, time_of_day, days_of_week_json, timezone,
         notify_policy, allow_bot_outreach, quiet_hours_start, quiet_hours_end, enabled,
-        next_run_at, last_run_at, last_status, last_summary, run_count, consecutive_failures,
+        report_room_id, next_run_at, last_run_at, last_status, last_summary, run_count, consecutive_failures,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'idle', '', 0, 0, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'idle', '', 0, 0, ?, ?)`,
       [
         title,
         prompt,
@@ -1074,6 +1122,7 @@ export class HubBotRoutinesStore {
         quietStart,
         quietEnd,
         enabled ? 1 : 0,
+        reportRoomId,
         nextRunAt,
         stamp,
         stamp,
@@ -1121,6 +1170,9 @@ export class HubBotRoutinesStore {
       ? (normalizeTimeOfDay(row.quiet_hours_end) ?? "")
       : requireQuietHours(patch.quiet_hours_end);
     const enabled = patch.enabled === undefined ? Boolean(row.enabled) : asBoolean(patch.enabled, Boolean(row.enabled));
+    const reportRoomId = patch.report_room_id === undefined
+      ? (row.report_room_id ?? "")
+      : normalizeRoutineReportRoomId(patch.report_room_id);
 
     const schedule: HubBotRoutineScheduleSpec = {
       schedule_kind: scheduleKind,
@@ -1148,7 +1200,7 @@ export class HubBotRoutinesStore {
       `UPDATE hubbot_routines SET
         title = ?, prompt = ?, schedule_kind = ?, interval_minutes = ?, time_of_day = ?,
         days_of_week_json = ?, timezone = ?, notify_policy = ?, allow_bot_outreach = ?,
-        quiet_hours_start = ?, quiet_hours_end = ?, enabled = ?, next_run_at = ?, updated_at = ?
+        quiet_hours_start = ?, quiet_hours_end = ?, enabled = ?, report_room_id = ?, next_run_at = ?, updated_at = ?
        WHERE id = ?`,
       [
         title,
@@ -1163,6 +1215,7 @@ export class HubBotRoutinesStore {
         quietStart,
         quietEnd,
         enabled ? 1 : 0,
+        reportRoomId,
         nextRunAt,
         stamp,
         Number(id),

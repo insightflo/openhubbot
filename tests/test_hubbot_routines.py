@@ -771,6 +771,77 @@ class RoutineCrudTests(HubBotRoutinesTestCase):
         self.assertEqual(set(payload["hubbot"].keys()), SNAPSHOT_HUBBOT_KEYS)
 
 
+class RoutineReportRoomTests(HubBotRoutinesTestCase):
+    """Track RT1: optional report_room_id routes routine reports to topic rooms."""
+
+    def test_report_room_id_default_persist_update_and_400(self) -> None:
+        # Default: an absent report_room_id normalizes to "" (direct:hubbot).
+        default_routine = self.create_routine(
+            {
+                "title": "기본 보고방",
+                "prompt": "기본 방으로 보고",
+                "schedule_kind": "interval",
+                "interval_minutes": 30,
+            }
+        )
+        self.assertEqual(default_routine["report_room_id"], "")
+
+        # Create with a grp: destination; it must persist and round-trip via GET.
+        grp_routine = self.create_routine(
+            {
+                "title": "운영 브리핑",
+                "prompt": "운영 방에 브리핑 보고",
+                "schedule_kind": "daily",
+                "time_of_day": "09:00",
+                "report_room_id": "grp:ops-briefing",
+            }
+        )
+        self.assertEqual(grp_routine["report_room_id"], "grp:ops-briefing")
+        listed = {routine["id"]: routine for routine in self.list_routines()}
+        self.assertEqual(listed[grp_routine["id"]]["report_room_id"], "grp:ops-briefing")
+
+        # Update to a task: destination, then clear back to the default "".
+        status, body = self.request(
+            "PATCH", f"/api/hubbot/routines/{grp_routine['id']}", {"report_room_id": "task:166"}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["routine"]["report_room_id"], "task:166")
+        status, body = self.request(
+            "PATCH", f"/api/hubbot/routines/{grp_routine['id']}", {"report_room_id": ""}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["routine"]["report_room_id"], "")
+
+        # Defense-in-depth (Issue #209): a foreign direct:<bot> DM room, a
+        # whitespace-containing id and a non-string value all fail with 400.
+        invalid_payloads = ["direct:otherbot", "invalid room", 123]
+        for value in invalid_payloads:
+            with self.subTest(value=value):
+                status, body = self.request(
+                    "PATCH", f"/api/hubbot/routines/{default_routine['id']}", {"report_room_id": value}
+                )
+                self.assertEqual(status, 400, body)
+                self.assertFalse(body.get("ok"))
+        # Failed patches must not have mutated the stored value.
+        status, body = self.request("GET", f"/api/hubbot/routines/{default_routine['id']}")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["routine"]["report_room_id"], "")
+
+        # Explicit direct:hubbot is allowed; create-side validation is 400 too.
+        status, body = self.request(
+            "PATCH", f"/api/hubbot/routines/{default_routine['id']}", {"report_room_id": "direct:hubbot"}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["routine"]["report_room_id"], "direct:hubbot")
+        status, body = self.request(
+            "POST",
+            "/api/hubbot/routines",
+            {"title": "잘못된 보고방", "prompt": "생성도 400", "report_room_id": "grp:"},
+        )
+        self.assertEqual(status, 400, body)
+        self.assertEqual(len(self.list_routines()), 2)
+
+
 class RoutineRunTests(HubBotRoutinesTestCase):
     """Routine execution contracts after the 3A-2b final cutover.
 
