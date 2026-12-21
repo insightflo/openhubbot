@@ -20,6 +20,7 @@ use crate::config::{
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{self, DecisionFactPlan};
+use crate::deferred_queue::{DeferredReportQueue, is_urgent_report_bypass};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
 use crate::handoff::{
     AutoHandoffState, AutoHandoffTriggerInput, HANDOFF_TRIGGER_SOFT_DETACH, build_handoff_packet,
@@ -59,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -595,6 +596,12 @@ const ENGLISH_NARRATION_BACKGROUND_ERROR: &str =
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
+/// Active-conversation window for the HubBot operations room
+/// (`direct:hubbot`): a human turn within this many milliseconds marks the
+/// CEO conversation as active, so non-urgent bot-report digestion reports
+/// are buffered in the durable deferred queue instead of interrupting, and
+/// buffered items drain once the room has been idle at least this long.
+const DIRECT_CONVERSATION_ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
 const DETACHED_JOB_PREFIX: &str = "이어서 확인";
 /// The legacy voice hard-abort budget. A config value equal to this is
 /// treated as "unset" for the soft-detach threshold so the production
@@ -4994,6 +5001,16 @@ pub struct HubBotEngine {
     /// file when opened through [`HubBotEngine::open`]; in-memory otherwise.
     /// Fail-open: a ledger error never breaks or delays the user turn.
     activation_store: Arc<Mutex<rusqlite::Connection>>,
+    /// Durable FIFO interrupt queue (`hubbot_deferred_reports`) for non-urgent
+    /// bot-report digestion posts that would otherwise interrupt an active CEO
+    /// conversation in `direct:hubbot`. Shares the engine database file when
+    /// opened through [`HubBotEngine::open`]; in-memory otherwise. Fail-open:
+    /// an enqueue error falls back to posting the report immediately.
+    deferred_queue: DeferredReportQueue,
+    /// Millisecond timestamp of the last human turn seen in the HubBot
+    /// operations room (`direct:hubbot`); `0` until the first such turn.
+    /// Drives the [`DIRECT_CONVERSATION_ACTIVE_WINDOW_MS`] interrupt window.
+    last_human_direct_activity_ms: Arc<AtomicI64>,
 }
 
 impl HubBotEngine {
@@ -5007,6 +5024,14 @@ impl HubBotEngine {
     ) -> Result<Self, EngineError> {
         let report_broker = Arc::clone(&broker);
         let db_path = db_path.as_ref().to_path_buf();
+        // Durable interrupt queue for non-urgent bot-report digestion posts
+        // plus the last-human-activity marker for `direct:hubbot`. Both are
+        // created before the work pool so the completion callback can defer
+        // reports without a cycle back into the engine.
+        let deferred_queue = DeferredReportQueue::open_at_path(db_path.as_ref());
+        let last_human_direct_activity_ms = Arc::new(AtomicI64::new(0));
+        let queue_for_pool = deferred_queue.clone();
+        let activity_for_pool = Arc::clone(&last_human_direct_activity_ms);
         let pool = WorkSessionPool::new(&db_path, max_concurrent_jobs, move |report| {
             if report.jobs.iter().all(is_silent_digest_result) {
                 tracing::debug!(
@@ -5048,6 +5073,46 @@ impl HubBotEngine {
                 } else {
                     report_room_id
                 };
+            // Active-conversation interrupt buffer: a non-urgent bot-report
+            // digestion report must not cut into an ongoing CEO conversation
+            // in the HubBot operations room, so it is buffered in the durable
+            // FIFO queue and drained as the next topic once the room goes
+            // idle. Fail-open: any enqueue error (storage or per-room cap)
+            // falls through to the immediate post below so a report is never
+            // lost.
+            let is_digestion_report =
+                !report.jobs.is_empty() && report.jobs.iter().all(is_bot_report_digestion_job);
+            if should_defer_bot_report_to_queue(
+                &report_room_id,
+                is_digestion_report,
+                &report.text,
+                activity_for_pool.load(Ordering::Relaxed),
+                now_ms() as i64,
+            ) && queue_for_pool
+                .enqueue(
+                    HUBBOT_ROOM_ID,
+                    report
+                        .jobs
+                        .iter()
+                        .rev()
+                        .find_map(|job| {
+                            job.requested_by
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|bot| !bot.is_empty())
+                        })
+                        .unwrap_or_default(),
+                    &report.text,
+                    now_ms() as i64,
+                )
+                .is_ok()
+            {
+                tracing::info!(
+                    room = %report_room_id,
+                    "buffered non-urgent bot-report digestion report to avoid interrupting the active CEO conversation"
+                );
+                return;
+            }
             let broker = Arc::clone(&report_broker);
             tokio::spawn(async move {
                 // Batch reports coalesce several jobs; carry the most recent
@@ -5067,6 +5132,8 @@ impl HubBotEngine {
         // engine is durable; a ledger open failure falls back to the bounded
         // in-memory ledger instead of blocking engine startup.
         engine.activation_store = Self::activation_store_at_path(db_path.as_ref());
+        engine.deferred_queue = deferred_queue;
+        engine.last_human_direct_activity_ms = last_human_direct_activity_ms;
         engine.activation_prune_stale_sources();
         // Rehydrate the durable pending-outreach wakeups so a restart never
         // silently abandons an unanswered outreach (Issue #209).
@@ -5106,6 +5173,8 @@ impl HubBotEngine {
                 emitted: Arc::new(AtomicU64::new(0)),
             },
             activation_store: Self::activation_gate_in_memory_store(),
+            deferred_queue: DeferredReportQueue::open_in_memory(),
+            last_human_direct_activity_ms: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -5176,6 +5245,44 @@ impl HubBotEngine {
         ) {
             tracing::debug!(error = %error, "activation ledger stale prune failed");
         }
+    }
+
+    /// Drain buffered deferred bot reports as one clean new-topic post when
+    /// the CEO conversation in `direct:hubbot` has gone idle for at least
+    /// [`DIRECT_CONVERSATION_ACTIVE_WINDOW_MS`]. Called from the periodic
+    /// scheduler tick. Strictly fail-open: a queue error leaves the items
+    /// buffered for the next tick and never raises.
+    fn maybe_drain_deferred_reports(&self) {
+        let now = now_ms() as i64;
+        let last_activity = self.last_human_direct_activity_ms.load(Ordering::Relaxed);
+        let conversation_idle = last_activity == 0
+            || now.saturating_sub(last_activity) >= DIRECT_CONVERSATION_ACTIVE_WINDOW_MS;
+        if !conversation_idle {
+            return;
+        }
+        let Ok(items) = self
+            .deferred_queue
+            .claim_pending_for_room(HUBBOT_ROOM_ID, now)
+        else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let message = crate::deferred_queue::format_drained_queue_message(&items);
+        tracing::info!(
+            count = items.len(),
+            "draining buffered bot reports as the next topic in the HubBot operations room"
+        );
+        let broker = Arc::clone(&self.broker);
+        tokio::spawn(async move {
+            if let Err(error) = broker
+                .post_hubbot_message(&message, Some(HUBBOT_ROOM_ID), None, None, None)
+                .await
+            {
+                tracing::warn!(error = %error, "failed to post drained deferred-report topic");
+            }
+        });
     }
 
     /// Ledger connection bound to the engine database file. Fail-open: any
@@ -5670,6 +5777,10 @@ impl HubBotEngine {
             stats.last_tick_at = Some(Utc::now().to_rfc3339());
             stats.last_error = None;
         }
+
+        // Periodic maintenance: once the operations room has gone idle,
+        // flush buffered non-urgent bot reports as the next topic.
+        self.maybe_drain_deferred_reports();
 
         let mut executed: usize = 0;
         let max_runs = max_concurrency.max(1);
@@ -6799,6 +6910,15 @@ impl HubBotEngine {
 
         if request.sender_id.trim().is_empty() || request.text.trim().is_empty() {
             return HubBotTurnResponse::text("보내실 내용을 입력해 주세요.");
+        }
+
+        // Active-conversation marker: a human turn in the HubBot operations
+        // room keeps the CEO conversation "active" for
+        // [`DIRECT_CONVERSATION_ACTIVE_WINDOW_MS`], so non-urgent bot-report
+        // digestion reports buffer instead of interrupting mid-conversation.
+        if request.reply_room_id() == HUBBOT_ROOM_ID {
+            self.last_human_direct_activity_ms
+                .store(now_ms() as i64, Ordering::Relaxed);
         }
 
         self.record_turn_config(&request.config);
@@ -9020,6 +9140,29 @@ impl HubBotEngine {
 {work_ledger}"
             ));
         }
+        // Single-topic focus: while non-urgent bot reports sit in the
+        // deferred queue behind the active CEO conversation in the operations
+        // room, give the model a one-line heads-up so the buffered reports
+        // become the next topic once the current one closes, without
+        // derailing the current reply.
+        if let Some(checkpoint) = checkpoint
+            && let TurnScope::Foreground { room_id } = &checkpoint.scope
+            && room_id == HUBBOT_ROOM_ID
+        {
+            let pending = self.deferred_queue.pending_count_for_room(HUBBOT_ROOM_ID);
+            if pending > 0 {
+                if !extra.trim().is_empty() {
+                    extra.push_str(
+                        "
+
+",
+                    );
+                }
+                extra.push_str(&format!(
+                    "[대기열 안내: 다른 봇 보고 {pending}건이 대기 중입니다. 현재 주제가 마무리되면 이어서 다루세요.]"
+                ));
+            }
+        }
         let (agent_lines, host_lines) = peer_prompt_lines(peers);
         build_system_prompt(&SystemPromptInput {
             voice_call,
@@ -9397,6 +9540,38 @@ fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
             .result_summary
             .as_deref()
             .is_some_and(is_silent_reply_marker)
+}
+
+/// Whether one settled job is a bot-report digestion job whose completion
+/// report lands CEO-facing in the HubBot operations room. Mirrors the title
+/// prefixes [`format_single_job_report`] treats as digestion prose.
+fn is_bot_report_digestion_job(job: &HubBotJobRecord) -> bool {
+    job.kind == HubBotJobKind::Background
+        && (job.title.starts_with("봇 보고 통합 분석") || job.title.starts_with("봇 보고 분석"))
+}
+
+/// Whether a settled bot-report digestion report must be buffered in the
+/// durable deferred queue instead of posting immediately: the report targets
+/// the HubBot operations room, every sibling job is bot-report digestion, the
+/// text carries no urgent/approval marker, and a human turn was seen in the
+/// operations room within [`DIRECT_CONVERSATION_ACTIVE_WINDOW_MS`]. Urgent
+/// reports, scoped `grp:*`/`task:*` rooms, and idle rooms post immediately.
+fn should_defer_bot_report_to_queue(
+    report_room_id: &str,
+    is_digestion_report: bool,
+    report_text: &str,
+    last_human_direct_activity_ms: i64,
+    now_ms: i64,
+) -> bool {
+    if report_room_id != HUBBOT_ROOM_ID || !is_digestion_report {
+        return false;
+    }
+    if is_urgent_report_bypass(report_text) {
+        return false;
+    }
+    last_human_direct_activity_ms > 0
+        && now_ms.saturating_sub(last_human_direct_activity_ms)
+            < DIRECT_CONVERSATION_ACTIVE_WINDOW_MS
 }
 
 /// Format a bot's active task-linked timeline slots (`pending` / `hold` /
