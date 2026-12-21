@@ -568,6 +568,47 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
         # Injection is idempotent: the marker appears exactly once.
         self.assertEqual(body.count("data-openhubbot-report-base"), 1)
 
+    def test_html_view_wraps_fragment_with_doctype_and_viewport(self) -> None:
+        # Fragment HTML (no <head>/<html>, e.g. the guideline skeleton that
+        # starts with <div class="wrap">) is auto-wrapped into a complete
+        # HTML5 document so mobile browsers get charset + viewport meta and
+        # the injected base stylesheet lands in a real <head>.
+        fragment = (
+            '<div class="wrap">'
+            '<header><div><h1>프래그먼트 브리핑</h1><div class="sub">뷰포트 자동 감싸기</div></div>'
+            '<span class="badge">weekly</span></header>'
+            '<section class="panel"><h2>요약</h2><p>본문 내용이 그대로 보존된다.</p></section>'
+            '</div>'
+        )
+        _, created = self._req("POST", "/api/hubbot/reports", {
+            "title": "프래그먼트 브리핑",
+            "body_md": "# 프래그먼트",
+            "body_html": fragment,
+        })
+        self.assertEqual(created["report"]["body_html"], fragment)
+        report_id = created["id"]
+
+        status, headers, body = self._req_raw("GET", f"/api/hubbot/reports/{report_id}/html")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("Content-Type", "").startswith("text/html"))
+        # Complete HTML5 shell with charset and viewport meta.
+        self.assertTrue(body.startswith("<!DOCTYPE html>"))
+        self.assertIn('<html lang="ko">', body)
+        self.assertIn("<meta charset=\"utf-8\">", body)
+        self.assertIn('<meta name="viewport" content="width=device-width,initial-scale=1">', body)
+        self.assertIn("<head>", body)
+        self.assertIn("</head><body>", body)
+        self.assertTrue(body.rstrip().endswith("</body></html>"))
+        # Base design system injected inside the wrapped <head>.
+        self.assertIn('data-openhubbot-report-base="1"', body)
+        self.assertLess(body.index("<meta charset"), body.index('data-openhubbot-report-base="1"'))
+        self.assertLess(body.index('data-openhubbot-report-base="1"'), body.index("</head>"))
+        # Author content survives verbatim inside <body>.
+        self.assertIn(f"<body>{fragment}</body>", body)
+        # Still zero scripts and idempotent injection.
+        self.assertNotIn("<script", body)
+        self.assertEqual(body.count("data-openhubbot-report-base"), 1)
+
     def test_html_view_rejects_expired_signature(self) -> None:
         import hashlib
         import hmac as hmac_mod
