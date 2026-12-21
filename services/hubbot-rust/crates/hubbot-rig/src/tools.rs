@@ -645,6 +645,8 @@ pub enum HubBotAction {
         quiet_hours_start: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quiet_hours_end: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report_room_id: Option<String>,
     },
     UpdateRoutine {
         routine_id: i64,
@@ -670,6 +672,8 @@ pub enum HubBotAction {
         quiet_hours_start: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quiet_hours_end: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report_room_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
@@ -2007,6 +2011,9 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "allow_bot_outreach": bool_schema("루틴이 봇에게 안전한 확인 메시지를 보낼 수 있는지"),
                     "quiet_hours_start": opt_str_schema("조용 시간 시작 HH:MM"),
                     "quiet_hours_end": opt_str_schema("조용 시간 종료 HH:MM"),
+                    "report_room_id": opt_str_schema(
+                        "루틴 보고를 게시할 대상 방 ID(grp:<slug> 또는 task:<id>). 비우거나 생략하면 direct:hubbot으로 보고",
+                    ),
                 }),
                 &["title", "prompt", "schedule_kind"],
             ),
@@ -2028,6 +2035,9 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "allow_bot_outreach": bool_schema("봇 안전 outreach 허용 여부"),
                     "quiet_hours_start": opt_str_schema("조용 시간 시작 HH:MM"),
                     "quiet_hours_end": opt_str_schema("조용 시간 종료 HH:MM"),
+                    "report_room_id": opt_str_schema(
+                        "새 보고 대상 방 ID(grp:<slug> 또는 task:<id>). 빈 문자열을 넣으면 direct:hubbot으로 되돌립니다",
+                    ),
                     "enabled": bool_schema("활성 여부"),
                 }),
                 &["routine_id"],
@@ -2312,6 +2322,18 @@ fn value_to_trimmed_string(value: &Value) -> Option<String> {
 
 fn opt_string(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(value_to_trimmed_string)
+}
+
+/// Optional string arg that preserves an explicit empty value. Ordinary
+/// `opt_string` drops empty strings, but `report_room_id` uses `""` as a
+/// signal to clear the routine's report room back to the broker default
+/// (`direct:hubbot`), so the empty string must survive parsing and reach
+/// the payload on `update_routine`.
+fn opt_string_keep_empty(args: &Value, key: &str) -> Option<String> {
+    match args.get(key) {
+        Some(Value::String(text)) => Some(text.trim().to_owned()),
+        _ => None,
+    }
 }
 
 fn opt_string_any(args: &Value, keys: &[&str]) -> Option<String> {
@@ -2676,6 +2698,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             allow_bot_outreach: opt_bool(args, "allow_bot_outreach"),
             quiet_hours_start: opt_string(args, "quiet_hours_start"),
             quiet_hours_end: opt_string(args, "quiet_hours_end"),
+            report_room_id: opt_string_keep_empty(args, "report_room_id"),
         }),
         "update_routine" => Ok(HubBotAction::UpdateRoutine {
             routine_id: req_i64(args, "routine_id", name)?,
@@ -2692,6 +2715,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             allow_bot_outreach: opt_bool(args, "allow_bot_outreach"),
             quiet_hours_start: opt_string(args, "quiet_hours_start"),
             quiet_hours_end: opt_string(args, "quiet_hours_end"),
+            report_room_id: opt_string_keep_empty(args, "report_room_id"),
             enabled: opt_bool(args, "enabled"),
         }),
         "delete_routine" => Ok(HubBotAction::DeleteRoutine {
@@ -6322,6 +6346,7 @@ struct RoutinePayloadFields<'a> {
     allow_bot_outreach: Option<bool>,
     quiet_hours_start: Option<&'a String>,
     quiet_hours_end: Option<&'a String>,
+    report_room_id: Option<&'a String>,
     enabled: Option<bool>,
 }
 
@@ -6343,6 +6368,9 @@ fn routine_payload(fields: RoutinePayloadFields<'_>) -> Value {
     put_opt_bool(&mut map, "allow_bot_outreach", fields.allow_bot_outreach);
     put_opt_string(&mut map, "quiet_hours_start", fields.quiet_hours_start);
     put_opt_string(&mut map, "quiet_hours_end", fields.quiet_hours_end);
+    // An explicit empty string is forwarded as-is so update_routine can
+    // clear a routine back to the HubBot operations room (direct:hubbot).
+    put_opt_string(&mut map, "report_room_id", fields.report_room_id);
     put_opt_bool(&mut map, "enabled", fields.enabled);
     Value::Object(map)
 }
@@ -8606,6 +8634,7 @@ pub async fn execute_broker_action_with_jobs(
             allow_bot_outreach,
             quiet_hours_start,
             quiet_hours_end,
+            report_room_id,
         } => {
             // Timezone resolution: an explicit non-empty arg wins; otherwise
             // fall back to the user's effective timezone from the broker
@@ -8630,6 +8659,7 @@ pub async fn execute_broker_action_with_jobs(
                 allow_bot_outreach: *allow_bot_outreach,
                 quiet_hours_start: quiet_hours_start.as_ref(),
                 quiet_hours_end: quiet_hours_end.as_ref(),
+                report_room_id: report_room_id.as_ref(),
                 enabled: None,
             });
             match broker.create_routine(&payload).await {
@@ -8653,6 +8683,7 @@ pub async fn execute_broker_action_with_jobs(
             allow_bot_outreach,
             quiet_hours_start,
             quiet_hours_end,
+            report_room_id,
             enabled,
         } => {
             let payload = routine_payload(RoutinePayloadFields {
@@ -8667,6 +8698,7 @@ pub async fn execute_broker_action_with_jobs(
                 allow_bot_outreach: *allow_bot_outreach,
                 quiet_hours_start: quiet_hours_start.as_ref(),
                 quiet_hours_end: quiet_hours_end.as_ref(),
+                report_room_id: report_room_id.as_ref(),
                 enabled: *enabled,
             });
             match broker.update_routine(*routine_id, &payload).await {
