@@ -3684,7 +3684,8 @@ const HUBBOT_REPORT_BASE_CSS = [
   "*{box-sizing:border-box}",
   "body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Georgia,'Times New Roman',serif}",
   ".wrap{max-width:1080px;margin:0 auto;padding:48px 24px 64px}",
-  "header{border-bottom:2px solid var(--ink);padding-bottom:20px;margin-bottom:28px}",
+  "header{display:flex;justify-content:space-between;align-items:flex-end;gap:8px 12px;flex-wrap:wrap;border-bottom:2px solid var(--ink);padding-bottom:20px;margin-bottom:28px}",
+  "header>h1,header>.sub{flex:1 1 100%}",
   "header h1{font-size:30px;line-height:1.25;margin:0 0 6px;letter-spacing:-.01em}",
   ".sub{color:var(--mut);font-size:15px;margin:0}",
   ".badge{display:inline-block;font:12px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--s1);border:1px solid var(--s1);border-radius:999px;padding:5px 12px;margin-bottom:12px}",
@@ -3696,6 +3697,7 @@ const HUBBOT_REPORT_BASE_CSS = [
   ".ks2{font-size:12px;color:var(--mut);margin-top:6px}",
   ".panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px 24px;margin:0 0 24px}",
   ".panel h2{font-size:19px;margin:0 0 14px;letter-spacing:-.01em}",
+  ".panel h2:first-child{margin-top:0}",
   ".grid2{display:grid;grid-template-columns:1.5fr 1fr;gap:18px;align-items:stretch;margin:0 0 24px}",
   ".tw{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;overflow-x:auto}",
   "table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}",
@@ -3725,19 +3727,28 @@ const HUBBOT_REPORT_BASE_CSS = [
   "@media print{body{background:#fff;color:#000}.wrap{max-width:none;padding:0}header{border-color:#000}.panel,.kpi,.tw,details.card{border-color:#ccc;background:#fff;break-inside:avoid}}",
 ].join("");
 
-// Pure, idempotent injection: prepends the base stylesheet as the first
-// element inside `<head>` (so author `<style>` rules that come later win on
-// equal specificity). Documents without a `<head>` get the style tag prefixed
-// to the raw content. Runs are skipped when the marker is already present.
+// Pure, idempotent injection. Complete documents get the viewport meta (when
+// missing) plus the base stylesheet as the first elements inside `<head>` (so
+// author `<style>` rules that come later win on equal specificity). HTML
+// fragments without a `<head>` are wrapped in a complete HTML5 document so
+// mobile browsers receive charset and viewport meta instead of a
+// desktop-zoomed page. Runs are skipped when the marker is already present.
 function injectHubBotReportBaseStyles(rawHtml: string): string {
   if (!rawHtml || rawHtml.includes("data-openhubbot-report-base")) return rawHtml;
   const styleTag = `<style data-openhubbot-report-base="1">${HUBBOT_REPORT_BASE_CSS}</style>`;
+  const viewportTag = `<meta name="viewport" content="width=device-width,initial-scale=1">`;
+  const viewport = /<meta\s[^>]*name=(['"])viewport\1/i.test(rawHtml) ? "" : viewportTag;
   const headMatch = /<head(\s[^>]*)?>/i.exec(rawHtml);
   if (headMatch) {
     const insertAt = headMatch.index + headMatch[0].length;
-    return `${rawHtml.slice(0, insertAt)}${styleTag}${rawHtml.slice(insertAt)}`;
+    return `${rawHtml.slice(0, insertAt)}${viewport}${styleTag}${rawHtml.slice(insertAt)}`;
   }
-  return `${styleTag}${rawHtml}`;
+  // Fragment (no <head>, no <html>): wrap in a full HTML5 document.
+  if (!/<html(\s[^>]*)?>/i.test(rawHtml)) {
+    return `<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">${viewport}${styleTag}</head><body>${rawHtml}</body></html>`;
+  }
+  // `<html>` shell without `<head>`: keep the prefix injection (no nesting).
+  return `${viewport}${styleTag}${rawHtml}`;
 }
 
 // Signed `html_view_url` lifetime: short-lived share links (24h TTL).
