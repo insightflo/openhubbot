@@ -287,6 +287,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   late final TextEditingController _fallbackModelCtrl;
   late final TextEditingController _fallbackBaseUrlCtrl;
   late final TextEditingController _fallbackApiKeyCtrl;
+  late final TextEditingController _frontierModelCtrl;
+  late final TextEditingController _frontierBaseUrlCtrl;
+  late final TextEditingController _frontierApiKeyCtrl;
   late final TextEditingController _telegramTokenCtrl;
   late final TextEditingController _telegramChatIdsCtrl;
 
@@ -331,6 +334,15 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   /// Set when the user asks to wipe the edited entry's stored key.
   bool _fallbackEditorClearKey = false;
+
+  /// Optional 심화 모델 (frontier) provider id; `none` disables the slot.
+  String _frontierProvider = 'none';
+
+  /// Frontier reasoning effort: `low` | `medium` | `high` (default `high`).
+  String _frontierReasoningEffort = 'high';
+
+  /// Set when the user asks to wipe the saved frontier API key.
+  bool _frontierClearKey = false;
 
   /// `true` once the user touched the 주 모델 provider or its credentials, so
   /// saving re-sends the primary provider block. Untouched saves only update
@@ -433,6 +445,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _fallbackModelCtrl = TextEditingController();
     _fallbackBaseUrlCtrl = TextEditingController();
     _fallbackApiKeyCtrl = TextEditingController();
+    _frontierModelCtrl = TextEditingController();
+    _frontierBaseUrlCtrl = TextEditingController();
+    _frontierApiKeyCtrl = TextEditingController();
     _telegramTokenCtrl = TextEditingController();
     _telegramChatIdsCtrl = TextEditingController();
     _applyConfig(_controller.hubBotConfig);
@@ -465,6 +480,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _fallbackModelCtrl.dispose();
     _fallbackBaseUrlCtrl.dispose();
     _fallbackApiKeyCtrl.dispose();
+    _frontierModelCtrl.dispose();
+    _frontierBaseUrlCtrl.dispose();
+    _frontierApiKeyCtrl.dispose();
     _telegramTokenCtrl.dispose();
     _telegramChatIdsCtrl.dispose();
     super.dispose();
@@ -1090,6 +1108,16 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionApiKeyCtrl.clear();
     _fallbackEntries = List<HubBotFallbackEntry>.of(cfg.fallbackModels);
     _resetFallbackEditor();
+    _frontierProvider = cfg.isFrontierActive
+        ? cfg.frontierProvider.trim()
+        : 'none';
+    _frontierModelCtrl.text = cfg.frontierModel;
+    _frontierBaseUrlCtrl.text = cfg.frontierBaseUrl;
+    _frontierApiKeyCtrl.clear();
+    _frontierClearKey = false;
+    _frontierReasoningEffort = _normalizedFrontierEffort(
+      cfg.frontierReasoningEffort,
+    );
   }
 
   Future<void> _refreshConfig() async {
@@ -1548,6 +1576,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       body.addAll(
         _controller.hubBotConfig.toFallbackChainUpdateJson(_fallbackEntries),
       );
+      // Optional 심화 모델 slot; `none` resets it on the hub.
+      body.addAll(_frontierUpdateBody());
       if (_primaryDirty) body.addAll(_primaryUpdateBody());
       final cfg = await _controller.saveHubBotConfig(body);
       if (!mounted) return;
@@ -1812,6 +1842,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       children: [
         _buildPrimaryCard(s, cs, isDark),
         const SizedBox(height: 12),
+        _buildFrontierCard(s, cs, isDark),
+        const SizedBox(height: 12),
         _buildFallbackCard(s, cs, context),
         const SizedBox(height: 12),
         _buildProvidersCard(s, cs, isDark),
@@ -2001,6 +2033,323 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
               _expandedProvider != _kOpenCodeProviderId) ...[
             const SizedBox(height: 10),
             _buildOpenCodeGuideCard(s, cs),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Snaps a hub frontier effort to `low` | `medium` | `high`; empty or
+  /// unknown values default to `high`, the tier this slot exists for.
+  static String _normalizedFrontierEffort(String raw) {
+    final value = raw.trim().toLowerCase();
+    return kHubBotFrontierReasoningLevels.contains(value) ? value : 'high';
+  }
+
+  /// `true` when the hub holds a key for the frontier provider still picked.
+  /// The hub wipes the key when the provider changes, so a new pick never
+  /// claims the old key.
+  bool get _frontierKeySaved {
+    final cfg = _controller.hubBotConfig;
+    return cfg.hasFrontierApiKey &&
+        cfg.frontierProvider.trim() == _frontierProvider;
+  }
+
+  /// Frontier slot fragment of the save body. CLI subscriptions sign in
+  /// through their own login, so they never send a base URL or key.
+  Map<String, dynamic> _frontierUpdateBody() {
+    final provider = _frontierProvider;
+    final usesKey = _isApiKeyProvider(provider);
+    return _controller.hubBotConfig.toFrontierUpdateJson(
+      provider: provider,
+      model: _frontierModelCtrl.text,
+      baseUrl: usesKey ? _frontierBaseUrlCtrl.text : '',
+      apiKey: usesKey ? _frontierApiKeyCtrl.text : '',
+      clearApiKey: usesKey && _frontierKeySaved && _frontierClearKey,
+      reasoningEffort: _frontierReasoningEffort,
+    );
+  }
+
+  void _selectFrontierProvider(String id) {
+    if (id == _frontierProvider) return;
+    final cfg = _controller.hubBotConfig;
+    setState(() {
+      _frontierProvider = id;
+      _userEditedFields = true;
+      _frontierClearKey = false;
+      _frontierApiKeyCtrl.clear();
+      // Returning to the saved provider restores its saved values; any other
+      // pick starts blank and shows the provider defaults as hints.
+      final saved = cfg.frontierProvider.trim() == id;
+      _frontierModelCtrl.text = saved ? cfg.frontierModel : '';
+      _frontierBaseUrlCtrl.text = saved ? cfg.frontierBaseUrl : '';
+    });
+  }
+
+  /// Section 1.5, 심화 모델 (자동 승격): an optional frontier model that
+  /// complex planning / verification turns escalate to while the decision
+  /// model is on. `사용 안 함` keeps the card to one dropdown.
+  Widget _buildFrontierCard(AppStrings s, ColorScheme cs, bool isDark) {
+    final options = <({String id, String label})>[
+      (id: 'none', label: s.t('사용 안 함', 'Off')),
+      ..._primaryProviderOptions,
+    ];
+    // A provider saved from another client that this catalog lacks still
+    // renders, so the dropdown never asserts on a missing value.
+    if (!options.any((option) => option.id == _frontierProvider)) {
+      options.add((id: _frontierProvider, label: _frontierProvider));
+    }
+    final selected = _frontierProvider;
+    final active = selected != 'none';
+    final providerLabel = options
+        .firstWhere((option) => option.id == selected)
+        .label;
+    final model = _frontierModelCtrl.text.trim();
+    final badgeText = active
+        ? (model.isEmpty ? providerLabel : '$providerLabel · $model')
+        : s.t('비활성', 'Off');
+    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
+    final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
+    final usesKey = active && _isApiKeyProvider(selected);
+    final spec = usesKey ? _apiProviderSpec(selected) : null;
+    final modelHint = spec != null
+        ? spec.defaultModel
+        : (selected == 'ocx-proxy'
+              ? _kOcxProxyDefaultModel
+              : _serverDefaultModel(selected));
+    final keySaved = usesKey && _frontierKeySaved;
+    final keyHint = _controller.hubBotConfig.frontierApiKeyHint.trim();
+    return Container(
+      key: const ValueKey('hubbot-frontier-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: _cardDecoration(cs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                s.t('심화 모델 (자동 승격)', 'Frontier Model (Auto-Escalate)'),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  height: 1.25,
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 220),
+                child: Container(
+                  key: const ValueKey('hubbot-frontier-badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: active
+                        ? AppColors.teal.withValues(alpha: isDark ? 0.18 : 0.12)
+                        : null,
+                    borderRadius: BorderRadius.circular(AppRadius.pill),
+                    border: Border.all(
+                      color: active
+                          ? accent
+                          : cs.onSurface.withValues(alpha: 0.14),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Text(
+                    badgeText,
+                    key: const ValueKey('hubbot-frontier-badge-text'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: active
+                          ? labelAccent
+                          : cs.onSurface.withValues(alpha: 0.70),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '평소 대화는 주 모델이 답합니다. 판단 모델이 켜져 있으면 복잡한 계획·검증은 이 모델로 자동 승격되고 방마다 5분간 유지됩니다.',
+              'Everyday chat stays on the primary model. With the Decision Model on, complex planning and verification escalate here and stay for 5 minutes per room.',
+            ),
+            key: const ValueKey('hubbot-frontier-helper'),
+            style: _noteStyle(cs),
+          ),
+          const SizedBox(height: 10),
+          KeyedSubtree(
+            key: ValueKey('hubbot-frontier-provider-$selected'),
+            child: DropdownButtonFormField<String>(
+              key: const ValueKey('hubbot-frontier-provider-dropdown'),
+              initialValue: selected,
+              isExpanded: true,
+              decoration: InputDecoration(
+                labelText: s.t('심화 모델 제공자', 'Frontier provider'),
+                isDense: true,
+              ),
+              items: [
+                for (final option in options)
+                  DropdownMenuItem<String>(
+                    value: option.id,
+                    child: Text(option.label, overflow: TextOverflow.ellipsis),
+                  ),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      if (value == null) return;
+                      _selectFrontierProvider(value);
+                    },
+            ),
+          ),
+          if (active) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('hubbot-frontier-model-field'),
+              controller: _frontierModelCtrl,
+              enabled: !_busy,
+              scrollPadding: const EdgeInsets.only(bottom: 72),
+              onChanged: (_) => setState(() => _userEditedFields = true),
+              decoration: InputDecoration(
+                labelText: s.t('모델', 'Model'),
+                hintText: modelHint.trim().isEmpty
+                    ? s.t('모델 이름 입력', 'Enter a model name')
+                    : modelHint,
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              s.t('추론 수준', 'Reasoning effort'),
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.1,
+                color: cs.onSurface.withValues(alpha: 0.78),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              key: const ValueKey('hubbot-frontier-reasoning-selector'),
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final level in kHubBotFrontierReasoningLevels)
+                  ChoiceChip(
+                    key: ValueKey('hubbot-frontier-reasoning-chip-$level'),
+                    label: Text(
+                      _reasoningLevelLabel(level, s),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: _frontierReasoningEffort == level
+                            ? FontWeight.w700
+                            : FontWeight.w600,
+                        color: _frontierReasoningEffort == level
+                            ? labelAccent
+                            : null,
+                      ),
+                    ),
+                    selected: _frontierReasoningEffort == level,
+                    selectedColor: AppColors.teal.withValues(
+                      alpha: isDark ? 0.18 : 0.12,
+                    ),
+                    side: BorderSide(
+                      color: _frontierReasoningEffort == level
+                          ? accent
+                          : cs.onSurface.withValues(alpha: 0.14),
+                      width: _frontierReasoningEffort == level ? 1.2 : 0.8,
+                    ),
+                    showCheckmark: false,
+                    materialTapTargetSize: MaterialTapTargetSize.padded,
+                    onSelected: _busy
+                        ? null
+                        : (_) => setState(
+                            () => _frontierReasoningEffort = level,
+                          ),
+                  ),
+              ],
+            ),
+          ],
+          if (usesKey) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('hubbot-frontier-base-url-field'),
+              controller: _frontierBaseUrlCtrl,
+              enabled: !_busy,
+              keyboardType: TextInputType.url,
+              scrollPadding: const EdgeInsets.only(bottom: 72),
+              onChanged: (_) => _userEditedFields = true,
+              decoration: InputDecoration(
+                labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
+                hintText: spec!.baseUrl.trim().isEmpty
+                    ? 'https://api.openai.com/v1'
+                    : spec.baseUrl,
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('hubbot-frontier-api-key-field'),
+              controller: _frontierApiKeyCtrl,
+              enabled: !_busy,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              scrollPadding: const EdgeInsets.only(bottom: 72),
+              onChanged: (_) => _userEditedFields = true,
+              decoration: InputDecoration(
+                labelText: s.t('API Key (선택)', 'API key (optional)'),
+                hintText: keySaved
+                    ? (keyHint.isNotEmpty
+                          ? s.t('저장됨: $keyHint', 'Saved: $keyHint')
+                          : s.t(
+                              '비우면 기존 키 유지',
+                              'Leave empty to keep the key',
+                            ))
+                    : s.t('새 API 키 입력', 'Enter a new API key'),
+                isDense: true,
+              ),
+            ),
+            if (keySaved) ...[
+              const SizedBox(height: 6),
+              _buildKeyStatusRow(
+                key: const ValueKey('hubbot-frontier-api-key-status'),
+                s: s,
+                isDark: isDark,
+                saved: true,
+                hint: keyHint,
+              ),
+              CheckboxListTile(
+                key: const ValueKey('hubbot-frontier-api-key-clear'),
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                visualDensity: VisualDensity.compact,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(
+                  s.t('저장된 심화 모델 API 키 삭제', 'Delete the saved frontier API key'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                value: _frontierClearKey,
+                onChanged: _busy
+                    ? null
+                    : (value) =>
+                          setState(() => _frontierClearKey = value == true),
+              ),
+            ],
           ],
         ],
       ),
