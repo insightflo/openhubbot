@@ -356,6 +356,12 @@ export function normalizeDecisionProviderSlug(value: unknown): string {
   return raw || "none";
 }
 
+/** Persistence-level slug for a fallback provider id (blank -> `none`). */
+function normalizeHubBotFallbackProvider(value: unknown): string {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return raw || "none";
+}
+
 export const HUBBOT_CONFIG_SETTING_KEY = "hubbot_config";
 export const HUBBOT_CREDENTIALS_FILENAME = "hubbot-credentials.json";
 export const HUBBOT_AUTH_FLOW_TTL_MS = 10 * 60_000;
@@ -425,6 +431,12 @@ export interface HubBotConfig {
   decision_base_url: string;
   decision_api_key: string;
   decision_confidence_threshold: number;
+  /** Optional automatic LLM failover tier (additive; `none` disables it). */
+  fallback_provider: string;
+  fallback_model: string;
+  fallback_base_url: string;
+  /** Never echoed back through the public config surface. */
+  fallback_api_key: string;
 }
 
 export interface HubBotPublicConfig {
@@ -461,6 +473,12 @@ export interface HubBotPublicConfig {
   decision_api_key_configured: boolean;
   decision_api_key_hint: string;
   decision_confidence_threshold: number;
+  /** Optional automatic LLM failover tier (additive; `none` disables it). */
+  fallback_provider: string;
+  fallback_model: string;
+  fallback_base_url: string;
+  has_fallback_api_key: boolean;
+  fallback_api_key_hint: string;
 }
 
 interface StoredHubBotConfig {
@@ -483,6 +501,10 @@ interface StoredHubBotConfig {
   decision_base_url?: string;
   decision_api_key?: string;
   decision_confidence_threshold?: number;
+  fallback_provider?: string;
+  fallback_model?: string;
+  fallback_base_url?: string;
+  fallback_api_key?: string;
 }
 
 interface HubBotCredentialsFile {
@@ -959,6 +981,10 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     decision_base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.decision_base_url)),
     decision_api_key: asTrimmedString(stored.decision_api_key),
     decision_confidence_threshold: clampDecisionConfidenceThreshold(stored.decision_confidence_threshold),
+    fallback_provider: normalizeHubBotFallbackProvider(stored.fallback_provider),
+    fallback_model: asTrimmedString(stored.fallback_model).slice(0, 120),
+    fallback_base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.fallback_base_url)),
+    fallback_api_key: asTrimmedString(stored.fallback_api_key),
   };
 }
 
@@ -966,6 +992,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
   clear_api_key?: boolean;
   clear_oauth_token?: boolean;
   clear_decision_api_key?: boolean;
+  clear_fallback_api_key?: boolean;
 }): HubBotConfig {
   const current = loadHubBotConfig(host);
   const next: HubBotConfig = {
@@ -1004,6 +1031,17 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     ...(patch.decision_confidence_threshold !== undefined
       ? { decision_confidence_threshold: clampDecisionConfidenceThreshold(patch.decision_confidence_threshold) }
       : {}),
+    // Additive automatic-failover tier fields (independent of the main brain
+    // and of the decision classifier).
+    ...(patch.fallback_provider !== undefined
+      ? { fallback_provider: normalizeHubBotFallbackProvider(patch.fallback_provider) }
+      : {}),
+    ...(typeof patch.fallback_model === "string"
+      ? { fallback_model: patch.fallback_model.trim().slice(0, 120) }
+      : {}),
+    ...(typeof patch.fallback_base_url === "string"
+      ? { fallback_base_url: normalizeHubBotBaseUrl(patch.fallback_base_url) }
+      : {}),
   };
   if (typeof patch.decision_api_key === "string" && patch.decision_api_key.trim()) {
     next.decision_api_key = patch.decision_api_key.trim();
@@ -1027,6 +1065,29 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     next.decision_model = "";
     next.decision_base_url = "";
     next.decision_api_key = "";
+  }
+  if (typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim()) {
+    next.fallback_api_key = patch.fallback_api_key.trim();
+  }
+  if (patch.clear_fallback_api_key) next.fallback_api_key = "";
+  // Switching fallback providers must never forward the previous provider's
+  // key (a stale cloud key sent to a local endpoint would be a credential leak).
+  const requestedFallbackProvider = patch.fallback_provider !== undefined
+    ? normalizeHubBotFallbackProvider(patch.fallback_provider)
+    : "";
+  if (
+    requestedFallbackProvider
+    && requestedFallbackProvider !== current.fallback_provider
+    && !(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim())
+  ) {
+    next.fallback_api_key = "";
+  }
+  if (next.fallback_provider === "none") {
+    // A disabled fallback tier keeps no stale model/base/key material.
+    next.fallback_provider = "none";
+    next.fallback_model = "";
+    next.fallback_base_url = "";
+    next.fallback_api_key = "";
   }
   const spec = getHubBotProvider(next.provider);
   if (!spec || next.provider === "none") {
@@ -1097,6 +1158,10 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     decision_base_url: normalizeHubBotBaseUrl(next.decision_base_url),
     ...(next.decision_api_key ? { decision_api_key: next.decision_api_key } : {}),
     decision_confidence_threshold: clampDecisionConfidenceThreshold(next.decision_confidence_threshold),
+    fallback_provider: normalizeHubBotFallbackProvider(next.fallback_provider),
+    fallback_model: next.fallback_model,
+    fallback_base_url: normalizeHubBotBaseUrl(next.fallback_base_url),
+    ...(next.fallback_api_key ? { fallback_api_key: next.fallback_api_key } : {}),
   };
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
   return next;
@@ -1166,6 +1231,11 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     decision_api_key_configured: Boolean(config.decision_api_key),
     decision_api_key_hint: maskSecret(config.decision_api_key),
     decision_confidence_threshold: config.decision_confidence_threshold,
+    fallback_provider: config.fallback_provider,
+    fallback_model: config.fallback_model,
+    fallback_base_url: config.fallback_base_url,
+    has_fallback_api_key: Boolean(config.fallback_api_key),
+    fallback_api_key_hint: maskSecret(config.fallback_api_key),
   };
 }
 
@@ -1873,7 +1943,7 @@ export const HUBBOT_LLM_TIMEOUT_DEFAULT_MS = 120_000;
 export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 90_000;
 
 function configSecrets(config: HubBotConfig): string[] {
-  return [config.api_key, config.oauth_token, config.oauth_refresh_token].filter(Boolean);
+  return [config.api_key, config.oauth_token, config.oauth_refresh_token, config.fallback_api_key].filter(Boolean);
 }
 
 async function fetchWithTimeout(
