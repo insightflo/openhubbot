@@ -595,6 +595,105 @@ function buildHubBotDecisionPayload(values = {}) {
  if (v.clearApiKey === true) payload.clear_decision_api_key = true;
  return payload;
 }
+// --- HubBot fallback LLM (main-model error auto switch) ---
+// Compact provider row (buttons, no <select>) mirroring the mobile sheet.
+const HUBBOT_FALLBACK_PROVIDERS = Object.freeze([
+ { id: 'none', labelKo: '미사용', labelEn: 'Unused', model: '', baseUrl: '', needsKey: false },
+ { id: 'opencode', labelKo: 'OpenCode(무료)', labelEn: 'OpenCode (free)', model: 'deepseek-v4.1-flash-free', baseUrl: 'https://opencode.ai/zen/v1', needsKey: false },
+ { id: 'anthropic', labelKo: 'Anthropic', labelEn: 'Anthropic', model: 'claude-sonnet-4-5', baseUrl: 'https://api.anthropic.com', needsKey: true },
+ { id: 'openai', labelKo: 'OpenAI', labelEn: 'OpenAI', model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1', needsKey: true },
+ { id: 'google', labelKo: 'Google', labelEn: 'Google', model: 'gemini-2.5-flash', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', needsKey: true },
+ { id: 'custom', labelKo: 'Custom', labelEn: 'Custom', model: '', baseUrl: '', needsKey: true },
+]);
+let hubBotFallbackProvider = 'none';
+let hubBotFallbackWired = false;
+function hubBotFallbackProviderFor(id) {
+ const wanted = text(id).trim() || 'none';
+ return HUBBOT_FALLBACK_PROVIDERS.find(entry => entry.id === wanted) || HUBBOT_FALLBACK_PROVIDERS[0];
+}
+function hubBotFallbackKeySaved(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ return hubBotKeySavedFlag(src.has_fallback_api_key) || Boolean(text(src.fallback_api_key_hint).trim());
+}
+function collectHubBotFallbackFormValues() {
+ return {
+  provider: hubBotFallbackProvider,
+  model: $('hubbotFallbackModel') ? $('hubbotFallbackModel').value : '',
+  baseUrl: $('hubbotFallbackBaseUrl') ? $('hubbotFallbackBaseUrl').value : '',
+  apiKey: $('hubbotFallbackApiKey') ? $('hubbotFallbackApiKey').value : '',
+  clearApiKey: Boolean($('hubbotFallbackApiKeyClear') && $('hubbotFallbackApiKeyClear').checked),
+ };
+}
+function buildHubBotFallbackPayload(values = {}) {
+ const v = hubBotPlainObject(values) || {};
+ const payload = {
+  fallback_provider: hubBotFallbackProviderFor(v.provider).id,
+  fallback_model: text(v.model).trim(),
+  fallback_base_url: text(v.baseUrl).trim(),
+ };
+ const apiKey = text(v.apiKey).trim();
+ if (apiKey) payload.fallback_api_key = apiKey;
+ if (v.clearApiKey === true) payload.clear_fallback_api_key = true;
+ return payload;
+}
+// Refreshes only the pressed chips, badge, and key-input gate so a provider
+// click never wipes in-progress text in the model / Base URL fields.
+function syncHubBotFallbackChips() {
+ const spec = hubBotFallbackProviderFor(hubBotFallbackProvider);
+ const group = $('hubbotFallbackProviderGroup');
+ if (group) {
+  for (const btn of group.querySelectorAll('button[data-fallback-provider]')) {
+   btn.setAttribute('aria-pressed', btn.dataset.fallbackProvider === spec.id ? 'true' : 'false');
+  }
+ }
+ const badge = $('hubbotFallbackProviderBadge');
+ if (badge) badge.textContent = t(spec.labelKo, spec.labelEn);
+ const keyInput = $('hubbotFallbackApiKey');
+ if (keyInput) keyInput.disabled = !spec.needsKey;
+}
+function renderHubBotFallbackSection() {
+ const section = $('hubbotFallbackSection');
+ if (!section) return;
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ hubBotFallbackProvider = hubBotFallbackProviderFor(cfg.fallback_provider).id;
+ const group = $('hubbotFallbackProviderGroup');
+ if (group) {
+  if (!hubBotFallbackWired) {
+   hubBotFallbackWired = true;
+   group.addEventListener('click', event => {
+    const target = event.target;
+    const btn = target && typeof target.closest === 'function' ? target.closest('button[data-fallback-provider]') : null;
+    if (!btn) return;
+    hubBotFallbackProvider = btn.dataset.fallbackProvider;
+    const def = hubBotFallbackProviderFor(hubBotFallbackProvider);
+    const modelEl = $('hubbotFallbackModel');
+    if (modelEl && def.model && !modelEl.value.trim()) modelEl.value = def.model;
+    const baseEl = $('hubbotFallbackBaseUrl');
+    if (baseEl && def.baseUrl && !baseEl.value.trim()) baseEl.value = def.baseUrl;
+    syncHubBotFallbackChips();
+   });
+  }
+  group.replaceChildren();
+  for (const entry of HUBBOT_FALLBACK_PROVIDERS) {
+   const btn = document.createElement('button');
+   btn.type = 'button';
+   btn.dataset.fallbackProvider = entry.id;
+   btn.setAttribute('aria-pressed', entry.id === hubBotFallbackProvider ? 'true' : 'false');
+   btn.textContent = t(entry.labelKo, entry.labelEn);
+   group.append(btn);
+  }
+ }
+ if ($('hubbotFallbackModel')) $('hubbotFallbackModel').value = text(cfg.fallback_model);
+ if ($('hubbotFallbackBaseUrl')) $('hubbotFallbackBaseUrl').value = text(cfg.fallback_base_url);
+ if ($('hubbotFallbackApiKey')) $('hubbotFallbackApiKey').value = '';
+ if ($('hubbotFallbackApiKeyClear')) $('hubbotFallbackApiKeyClear').checked = false;
+ const keySaved = hubBotFallbackKeySaved(cfg);
+ const keyInput = $('hubbotFallbackApiKey');
+ if (keyInput) keyInput.placeholder = hubBotKeyPlaceholder(keySaved);
+ const keyHint = $('hubbotFallbackApiKeyHint');
+ if (keyHint) keyHint.textContent = hubBotKeyStatusText(keySaved, cfg.fallback_api_key_hint);
+ syncHubBotFallbackChips();
+}
 // --- HubBot ops helpers (briefing / shared rules / missions) ---
 const HUBBOT_MEMORY_SCOPES = Object.freeze(['global', 'tasks', 'bots']);
 const HUBBOT_MISSION_STATUS_ALIASES = Object.freeze({
@@ -1051,6 +1150,7 @@ function syncHubBotDialog() {
  if (summary) summary.textContent = hubBotSettingsSummaryText(cfg, hb);
  renderHubBotApiProviderOptions();
  renderHubBotDecisionSection();
+ renderHubBotFallbackSection();
  renderHubBotOpenCodeCard();
  const providerSel = $('hubbotApiProvider');
  const provider = text(cfg.provider).trim();
@@ -1312,7 +1412,8 @@ async function saveHubBotConfig() {
  setHubBotSettingsStatus(t('저장 중…', 'Saving…'), 'success');
  try {
   const payload = buildHubBotConfigPayload(collectHubBotConfigFormValues(), hubBotConfigCache || {});
- Object.assign(payload, buildHubBotDecisionPayload(collectHubBotDecisionFormValues()));
+  Object.assign(payload, buildHubBotDecisionPayload(collectHubBotDecisionFormValues()));
+  Object.assign(payload, buildHubBotFallbackPayload(collectHubBotFallbackFormValues()));
   const res = await api('/api/hubbot/config', { method: 'PUT', body: JSON.stringify(payload) });
   hubBotConfigCache = hubBotConfigFromResponse(res);
   syncHubBotDialog();
