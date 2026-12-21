@@ -1121,15 +1121,34 @@ class HubController extends ChangeNotifier {
     }
     for (final r in _rooms) {
       if (r.id == normalized) {
-        return r.members
+        final mapped = r.members
             .map(peerById)
             .whereType<PeerInfo>()
             .where((p) => !p.isHuman)
             .toList();
+        // HubBot-only topic rooms (`members: [human, 'hubbot']`) list HubBot
+        // as a member, but it never joins `_peers`, so surface the virtual
+        // peer once (skipped when a real `hubbot` peer is already mapped).
+        final hubBotPeer = normalized.startsWith('grp:')
+            ? _topicGroupHubBotPeer(normalized)
+            : null;
+        if (hubBotPeer != null &&
+            r.members.any(_isHubBotMemberId) &&
+            !mapped.any((p) => p.id == hubBotPeer.id)) {
+          mapped.add(
+            hubBotPeer.copyWith(
+              status: _hubbot?.online == false ? 'offline' : 'online',
+            ),
+          );
+        }
+        return mapped;
       }
     }
     return const [];
   }
+
+  static bool _isHubBotMemberId(String id) =>
+      id.trim().toLowerCase() == 'hubbot';
 
   int roomMemberCount(String roomId) {
     final normalized = normalizeRoomId(roomId);
@@ -5334,9 +5353,15 @@ class HubController extends ChangeNotifier {
     List<String>? explicitMentionIds,
     bool includeOfflineInAll = false,
   }) {
-    final pool = roomId == 'all'
+    final members = roomId == 'all'
         ? (includeOfflineInAll ? botPeers : onlineBots)
         : roomMembers(roomId);
+    // Multi-bot `grp:` rooms keep plain/`@all` broadcasts on the real bots so
+    // a member HubBot only answers when mentioned; HubBot-only rooms keep it.
+    final realBots = roomId.startsWith('grp:')
+        ? members.where((b) => !_isHubBotMemberId(b.id)).toList()
+        : members;
+    final pool = realBots.isNotEmpty ? realBots : members;
     final poolIds = pool.map((b) => b.id).toSet();
     if (_hasAllMention(text)) {
       return pool.map((b) => b.id).toList();
@@ -5357,8 +5382,9 @@ class HubController extends ChangeNotifier {
     // Parse typed @Name mentions against all bots in room (longest name first).
     final hubBotPeer = _topicGroupHubBotPeer(roomId);
     final candidates = <PeerInfo>[
-      if (roomId == 'all') ...botPeers else ...roomMembers(roomId),
-      ?hubBotPeer,
+      if (roomId == 'all') ...botPeers else ...members,
+      if (hubBotPeer != null && !members.any((p) => p.id == hubBotPeer.id))
+        hubBotPeer,
     ];
     for (final id in _matchExplicitBotMentions(text, candidates)) {
       addId(id);
@@ -5789,6 +5815,13 @@ class HubController extends ChangeNotifier {
                 .toList();
           }
         }
+      }
+      // HubBot-only topic room: plain sends fall back to HubBot instead of
+      // failing, even before the HubBot descriptor has loaded.
+      if (targets.isEmpty &&
+          roomId.startsWith('grp:') &&
+          (roomById(roomId)?.members.any(_isHubBotMemberId) ?? false)) {
+        targets = ['hubbot'];
       }
       if (targets.isEmpty) {
         throw HubApiException(
