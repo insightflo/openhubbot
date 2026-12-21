@@ -418,6 +418,7 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
         report_id = data["id"]
         self.assertTrue(report["has_html"])
         self.assertEqual(report["format"], "html")
+        # Storage stays raw (Track H1 injects the base CSS only at serve time).
         self.assertEqual(report["body_html"], html_body)
         self.assertTrue(report["html_view_url"].startswith(
             f"{self.base}/api/hubbot/reports/{report_id}/html?exp="
@@ -447,7 +448,9 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
         status, _, _ = self._req_raw("GET", tampered, token=None)
         self.assertEqual(status, 401)
 
-        # Valid signed URL serves the raw HTML with the no-script CSP.
+        # Valid signed URL serves the HTML with the no-script CSP. Track H1:
+        # the stored author HTML is preserved alongside the injected base
+        # editorial stylesheet (injected inside <head>, before author <style>).
         status, headers, body = self._req_raw("GET", view_url, token=None)
         self.assertEqual(status, 200)
         self.assertTrue(headers.get("Content-Type", "").startswith("text/html"))
@@ -456,12 +459,114 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
             "default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src data: https:; frame-ancestors 'self'",
         )
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
-        self.assertEqual(body, html_body)
+        # Track H1: author HTML is preserved alongside the injected base
+        # stylesheet. Injection sits inside <head>, so the original document
+        # splits there; both halves must appear in the served body.
+        head_prefix, html_rest = html_body.split("<head>", 1)
+        self.assertIn(f"{head_prefix}<head>", body)
+        self.assertIn(html_rest, body)
+        self.assertIn('data-openhubbot-report-base="1"', body)
+        self.assertIn("--s1:#0f766e", body)
+        # Base stylesheet lands inside <head>, ahead of the author <style> so
+        # author overrides keep winning on equal specificity.
+        self.assertLess(body.index('data-openhubbot-report-base="1"'), body.index("<title>"))
+        self.assertLess(
+            body.index('data-openhubbot-report-base="1"'),
+            body.index("body{font-family:sans-serif}"),
+        )
 
         # Standard hub auth also works without a signature.
         status, _, body = self._req_raw("GET", f"/api/hubbot/reports/{report_id}/html")
         self.assertEqual(status, 200)
-        self.assertEqual(body, html_body)
+        self.assertIn(html_rest, body)
+        self.assertIn('data-openhubbot-report-base="1"', body)
+
+    def test_create_html_report_rejects_empty_body_html(self) -> None:
+        # Track H1 fail-closed guard: format=html demands a real body; an
+        # empty or whitespace-only body_html must 400 and persist no row.
+        for payload in (
+            {"title": "빈 HTML", "format": "html"},
+            {"title": "빈 HTML", "format": "html", "body_html": ""},
+            {"title": "빈 HTML", "format": "html", "body_html": "   \n\t "},
+            # No explicit format: a whitespace body still self-describes as
+            # html and hits the same guard.
+            {"title": "빈 HTML", "body_html": "  "},
+        ):
+            status, data = self._req("POST", "/api/hubbot/reports", payload)
+            self.assertEqual(status, 400)
+            self.assertEqual(data.get("error"), "invalid_request")
+            self.assertEqual(data.get("message"), "body_html is required when format is html")
+
+        # Nothing was persisted: the list stays empty (no 0-byte HTML rows).
+        status, data = self._req("GET", "/api/hubbot/reports?status=all")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["reports"], [])
+
+    def test_html_view_injects_base_design_system_and_preserves_author_style(self) -> None:
+        # Track H1: a minimal semantic report (.wrap/.kpis/.grid2) is served
+        # with the editorial base design system injected before the author
+        # <style>, so author overrides keep winning on equal specificity.
+        html_body = (
+            '<!DOCTYPE html><html><head><title>에디토리얼 브리핑</title>'
+            '<style>.kpi{border-color:#123456}.num.pos{color:#004400}</style></head>'
+            '<body><div class="wrap">'
+            '<header><span class="badge">weekly</span><h1>에디토리얼 브리핑</h1><p class="sub">2026년 2주차</p></header>'
+            '<section class="kpis">'
+            '<div class="kpi"><span class="kl">매출</span><div class="kv">1,240만원</div><span class="ks">전주 대비 +8%</span></div>'
+            '<div class="kpi"><span class="kl">처리 건수</span><div class="kv">37</div><span class="ks2">지연 2건</span></div>'
+            '</section>'
+            '<div class="grid2">'
+            '<div class="panel"><h2>추이</h2><div class="chart"><div class="b1"></div><div class="b2"></div><div class="b3"></div><div class="b4"></div><div class="b5"></div></div>'
+            '<ul class="legend"><li><span class="sw"></span>매출</li></ul></div>'
+            '<div class="tw"><table><thead><tr><th>항목</th><th class="num">금액</th></tr></thead>'
+            '<tbody><tr><td>매출</td><td class="num pos">+8%</td></tr><tr class="tot"><td>합계</td><td class="num">1,240</td></tr></tbody></table></div>'
+            '</div>'
+            '<details class="card"><summary>부록</summary><ul class="bul"><li>상세 지표</li></ul></details>'
+            '<p class="note">각주: 데이터는 사내 대장 기준</p>'
+            '<footer>HubBot 생성 리포트</footer>'
+            '</div></body></html>'
+        )
+        status, data = self._req("POST", "/api/hubbot/reports", {
+            "title": "에디토리얼 브리핑",
+            "body_md": "# 브리핑",
+            "body_html": html_body,
+        })
+        self.assertEqual(status, 201)
+        report_id = data["id"]
+        # Stored body stays raw.
+        self.assertEqual(data["report"]["body_html"], html_body)
+
+        status, headers, body = self._req_raw("GET", f"/api/hubbot/reports/{report_id}/html")
+        self.assertEqual(status, 200)
+        self.assertTrue(headers.get("Content-Type", "").startswith("text/html"))
+        # Base design system markers.
+        self.assertIn('data-openhubbot-report-base="1"', body)
+        self.assertIn("--s1:#0f766e", body)
+        self.assertIn("--s2:#eb6834", body)
+        self.assertIn("--s3:#2a78d6", body)
+        self.assertIn("--neg:#d03b3b", body)
+        self.assertIn("--pos:#006300", body)
+        self.assertIn("max-width:1080px", body)
+        self.assertIn(".grid2{display:grid;grid-template-columns:1.5fr 1fr", body)
+        self.assertIn("details.card", body)
+        self.assertIn("@media (prefers-color-scheme:dark)", body)
+        self.assertIn("@media print", body)
+        # Author markup and override stylesheet are preserved. Injection only
+        # touches the inside of <head>, so everything from <body> onward stays
+        # contiguous, and the author <style> block survives verbatim.
+        head_prefix, html_rest = html_body.split("<head>", 1)
+        self.assertIn(f"{head_prefix}<head>", body)
+        self.assertIn(html_rest, body)
+        self.assertIn(".kpi{border-color:#123456}.num.pos{color:#004400}", body)
+        # Override ordering: base style tag sits inside <head>, strictly
+        # before the author <style> that follows it.
+        base_idx = body.index('data-openhubbot-report-base="1"')
+        author_idx = body.index(".kpi{border-color:#123456}")
+        self.assertLess(base_idx, author_idx)
+        self.assertLess(base_idx, body.index("</head>"))
+
+        # Injection is idempotent: the marker appears exactly once.
+        self.assertEqual(body.count("data-openhubbot-report-base"), 1)
 
     def test_html_view_rejects_expired_signature(self) -> None:
         import hashlib
