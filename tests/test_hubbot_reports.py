@@ -516,7 +516,14 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
             '<div class="kpi"><span class="kl">처리 건수</span><div class="kv">37</div><span class="ks2">지연 2건</span></div>'
             '</section>'
             '<div class="grid2">'
-            '<div class="panel"><h2>추이</h2><div class="chart"><div class="b1"></div><div class="b2"></div><div class="b3"></div><div class="b4"></div><div class="b5"></div></div>'
+            '<div class="panel"><h2>추이</h2>'
+            '<svg class="chart" viewBox="0 0 320 160" role="img" aria-label="주간 매출 추이">'
+            '<line class="grid" x1="0" y1="130" x2="320" y2="130"/>'
+            '<rect class="b1" x="20" y="60" width="40" height="70"/>'
+            '<rect class="b2" x="80" y="40" width="40" height="90"/>'
+            '<text class="val" x="40" y="54">70</text>'
+            '<text class="axis" x="40" y="148">1주</text>'
+            '</svg>'
             '<ul class="legend"><li><span class="sw"></span>매출</li></ul></div>'
             '<div class="tw"><table><thead><tr><th>항목</th><th class="num">금액</th></tr></thead>'
             '<tbody><tr><td>매출</td><td class="num pos">+8%</td></tr><tr class="tot"><td>합계</td><td class="num">1,240</td></tr></tbody></table></div>'
@@ -547,7 +554,13 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
         self.assertIn("--neg:#d03b3b", body)
         self.assertIn("--pos:#006300", body)
         self.assertIn("max-width:1080px", body)
-        self.assertIn(".grid2{display:grid;grid-template-columns:1.5fr 1fr", body)
+        self.assertIn(".grid2{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)", body)
+        # SVG-native chart rules (#6): bars are <rect> fills, never <div>
+        # heights, and the body font is the Korean system sans stack.
+        self.assertIn(".b1{fill:var(--s1)}", body)
+        self.assertIn(".chart{width:100%;height:auto;display:block}", body)
+        self.assertNotIn(".b1{height:", body)
+        self.assertNotIn("Georgia", body)
         self.assertIn("details.card", body)
         self.assertIn("@media (prefers-color-scheme:dark)", body)
         self.assertIn("@media print", body)
