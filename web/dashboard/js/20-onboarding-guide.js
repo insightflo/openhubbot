@@ -1411,6 +1411,7 @@ function applyStaticLang() {
   else if (opt.value === 'elevenlabs') opt.textContent = t('ElevenLabs Scribe v2 (한국어 고정밀 · TTS 키 공유 가능)', 'ElevenLabs Scribe v2 (high Korean accuracy · can share TTS key)');
   else if (opt.value === 'groq') opt.textContent = t('Groq Whisper Large v3 (초고속·무료 · 바로 사용 가능)', 'Groq Whisper Large v3 (very fast/free · ready to use)');
   else if (opt.value === 'openai') opt.textContent = t('OpenAI Whisper (gpt-4o-mini · 바로 사용 가능)', 'OpenAI Whisper (gpt-4o-mini · ready to use)');
+  else if (opt.value === 'cohere') opt.textContent = t('Cohere Transcribe 2 (다국어·한국어 고정밀 · 2B/Nano)', 'Cohere Transcribe 2 (Multilingual high-accuracy · 2B/Nano)');
   else if (opt.value === 'livekit') opt.textContent = t('실시간 통화 서버 음성 인식 (아래 설정 사용)', 'Live call server speech recognition (uses settings below)');
  }
  setTxt('#voiceSettingsTestBtn .kub-lbl', '음성 인식 테스트', 'Test Speech Recognition');

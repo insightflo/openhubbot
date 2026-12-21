@@ -852,6 +852,7 @@ function voiceProviderShortLabel() {
  if (p === 'elevenlabs') return 'Scribe';
  if (p === 'groq') return 'Groq';
  if (p === 'openai') return 'Whisper';
+ if (p === 'cohere') return 'Cohere';
  if (p === 'livekit') {
   const m = String(voiceServerCfg.model || '').toLowerCase();
   if (m.startsWith('elevenlabs/') || m.startsWith('scribe_')) return 'Scribe';
@@ -1102,6 +1103,7 @@ function defaultDirectModelForProvider(p) {
  if (p === 'elevenlabs') return 'scribe_v2';
  if (p === 'groq') return 'whisper-large-v3-turbo';
  if (p === 'openai') return 'gpt-4o-mini-transcribe';
+ if (p === 'cohere') return 'cohere-transcribe-2.0';
  return 'nova-3';
 }
 function syncVoiceProviderFields(resetDefaultModel = false) {
@@ -1129,8 +1131,9 @@ function syncVoiceProviderFields(resetDefaultModel = false) {
    elevenlabs: t('ElevenLabs API Key (비우면 TTS 키 자동 공유)', 'ElevenLabs API Key (optional if shared with TTS)'),
    groq: 'Groq API Key',
    openai: 'OpenAI API Key',
+   cohere: 'Cohere API Key',
   };
-  const phMap = { deepgram: 'dg_xxxxxxxx…', elevenlabs: 'sk_xxxxxxxx…', groq: 'gsk_xxxxxxxx…', openai: 'sk-xxxxxxxx…' };
+  const phMap = { deepgram: 'dg_xxxxxxxx…', elevenlabs: 'sk_xxxxxxxx…', groq: 'gsk_xxxxxxxx…', openai: 'sk-xxxxxxxx…', cohere: 'co_xxxxxxxx...' };
   if ($('voiceDirectKeyLabel')) $('voiceDirectKeyLabel').textContent = labelMap[p] || 'API Key';
   if ($('voiceDirectKey')) {
    const isSameSaved = voiceServerCfg.direct_api_key_set && voiceServerCfg.direct_provider === p;

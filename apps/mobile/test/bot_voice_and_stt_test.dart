@@ -174,6 +174,91 @@ void main() {
     },
   );
 
+  test('VoiceSttConfig parses Cohere Transcribe 2 direct STT config', () {
+    final cfg = VoiceSttConfig.fromJson(const {
+      'provider': 'cohere',
+      'direct_stt_enabled': true,
+      'direct_provider': 'cohere',
+      'direct_model': 'cohere-transcribe-2.0',
+    });
+    expect(cfg.provider, 'cohere');
+    expect(cfg.directProvider, 'cohere');
+    expect(cfg.directModel, 'cohere-transcribe-2.0');
+    expect(cfg.directSttEnabled, isTrue);
+    expect(cfg.shortLabel, 'Cohere');
+  });
+
+  test('effectiveVoiceEngine resolves Cohere Direct STT to cloud', () async {
+    final controller = HubController(
+      enableNotifications: false,
+      clientFactory: (_) => _ConfigurableVoiceDemoClient(),
+    );
+    addTearDown(controller.dispose);
+    await controller.enterDemoMode();
+
+    await controller.saveVoiceConfig(
+      provider: 'cohere',
+      directApiKey: 'co-test-key',
+      directModel: 'cohere-transcribe-2.0',
+    );
+    expect(controller.voiceConfig.directProvider, 'cohere');
+    expect(controller.effectiveVoiceEngine, 'cloud');
+  });
+
+  testWidgets(
+    'VoiceSettingsSheet offers Cohere STT and defaults to cohere-transcribe-2.0',
+    (tester) async {
+      final controller = HubController(enableNotifications: false);
+      addTearDown(controller.dispose);
+      await controller.enterDemoMode();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () => showVoiceSettingsSheet(ctx, controller),
+                  child: const Text('Open Voice Settings'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open Voice Settings'));
+      await tester.pumpAndSettle();
+
+      final providerSelect = find.byKey(
+        const ValueKey('voice-provider-select'),
+      );
+      await tester.ensureVisible(providerSelect);
+      await tester.pumpAndSettle();
+      await tester.tap(providerSelect);
+      await tester.pumpAndSettle();
+
+      final cohereItem = find.byWidgetPredicate(
+        (w) => w is DropdownMenuItem<String> && w.value == 'cohere',
+      );
+      expect(cohereItem, findsWidgets);
+      await tester.tap(cohereItem.last);
+      await tester.pumpAndSettle();
+
+      final modelField = tester.widget<TextField>(
+        find.byKey(const ValueKey('voice-direct-model')),
+      );
+      expect(modelField.controller!.text, 'cohere-transcribe-2.0');
+      expect(
+        find.byKey(
+          const ValueKey('voice-direct-preset-cohere-transcribe-2.0-nano'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('local-cohere-stt-card')), findsOneWidget);
+    },
+  );
+
   test('splitChatTextForTts strips markdown/choices and keeps first chunk short', () {
     const longMsg =
         '네, 바로 확인했습니다! '
