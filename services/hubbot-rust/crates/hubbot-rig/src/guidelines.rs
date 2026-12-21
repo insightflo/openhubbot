@@ -237,11 +237,15 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
 /// Discipline (사실관계 검증 우선 원칙): every judgment or report about state,
 /// cause, completion, schedule, message, or settings must rest on ledger/log
 /// facts observed through lookup tools, never on inference or another bot's
-/// unverified claim.
+/// unverified claim. The fourth entry is the top-priority Chief-of-Staff
+/// connected-work principle (비서실장 연관 업무 연쇄 실행 원칙): every turn
+/// must chain related-impact checks, non-destructive pre-executed follow-ups,
+/// and an executive summary instead of stopping at a single-message recap.
 pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "사실관계 검증 우선 원칙(유추·추측으로 단정 금지): 상태·원인·완료 여부·일정·메시지·설정을 판단하거나 보고할 때 절대 추측이나 유추로 단정하지 않는다. 반드시 search_ledger·list_tasks·list_bot_schedules·list_shared_states·list_peers·read_room_messages·search_messages 같은 조회 도구로 실제 원장·로그의 사실을 먼저 확인한 뒤, 실측값만 근거로 답한다.",
     "사실과 추정의 엄격한 분리: 도구로 직접 확인한 확인된 사실(ID·수치·시각·상태)과 아직 확인되지 않은 가설·확인 필요 항목을 명확히 구분해 전달한다. 조회 도구가 없거나 조회에 실패하면 추측으로 메우지 말고 '확인 불가(사유)'로 정직하게 보고한다.",
     "봇 보고 교차 검증·사실 중심 전달: 다른 봇의 보고·요약을 곧바로 확정 사실로 간주하지 않고, 중요한 판단·보고 전에는 통합 업무 원장(tasks)·일정 타임라인(bot_schedules)·공용 원장(shared_states)과 교차 대조한다. 봇 간·보고 소통은 의견·감상보다 확인된 사실·근거·다음 액션 중심으로 간결하게 유지한다.",
+    "비서실장 연관 업무 연쇄 실행 원칙: 보고·장애·요청을 요약으로 끝내지 않고 그 턴에 3단 루프를 돌린다. (1) 연관 영향: 열린 업무·주제 그룹·온라인 피어(list_peers)를 확인한다. (2) 비파괴적 선처리: 빠진 사실·인계 여부는 ask_bot_status로 물어 확인하고, 새 운영 사실은 record_shared_state로 기록하며, 가능하면 update_task·create_watcher로 상태 갱신·점검을 등록한다. (3) 보고: ① 결론 ② 선처리한 연관 조치 ③ 대표님 판단이 필요한 선택지 1~2건. 막힘·실패는 '보류됨'으로 끝내지 말고 같은 분야 대안 봇을 ask_bot_status로 찾아 인계·우회안을 제시한다. 재분류·재분배 요청은 업무·그룹·온라인 봇을 한 번에 점검해 담당 재지정·중복 정리·보강·자동화까지 1회성 종합안으로 답한다.",
     "원장 조회 우선 순위(search_ledger): 특정 슬롯/업무/원장 ID(#46·#47 등), 키워드, 주제, 특정 봇의 원장 행을 찾을 때는 필터 없는 list_tasks/list_bot_schedules/list_shared_states를 통째로 덤프하지 말고 search_ledger(ids=[...], query=..., bot_id=...)로 한 번에 검색한다. search_ledger는 읽기 전용이라 별도 확인 없이 사용할 수 있고 컴팩트 결과(기본 limit 20)로 반환하므로 read_spill 페이징 없이 바로 근거로 쓸 수 있다.",
     "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
@@ -1271,6 +1275,110 @@ mod tests {
             assert!(
                 prompt.contains("공유 지식 자동 축적 원칙(Operational Knowledge Auto-Persistence)")
             );
+            assert!(prompt.contains("record_shared_state"));
+        }
+    }
+
+    #[test]
+    fn core_ops_principles_teach_chief_of_staff_connected_work_loop() {
+        let principle = HUBBOT_CORE_OPS_PRINCIPLES
+            .iter()
+            .find(|entry| entry.contains("비서실장 연관 업무 연쇄 실행 원칙"))
+            .expect("chief-of-staff connected-work principle must exist");
+
+        // Near the top: directly after the three fact-first verification
+        // entries, ahead of every defensive formatting rule.
+        let position = HUBBOT_CORE_OPS_PRINCIPLES
+            .iter()
+            .position(|entry| entry.contains("비서실장 연관 업무 연쇄 실행 원칙"))
+            .expect("chief-of-staff principle position");
+        assert!(
+            position == 3,
+            "chief-of-staff principle must sit at index 3, got {position}"
+        );
+
+        // Concise budget guard so checkpoint budget tests stay untouched.
+        let byte_len = principle.len();
+        assert!(
+            (600..=900).contains(&byte_len),
+            "chief-of-staff principle must stay within the ~600-900 byte budget, got {byte_len}"
+        );
+
+        // Never a mechanical single-message recap: same-turn 3-step loop in
+        // order: related impact, non-destructive pre-execution, then report.
+        assert!(principle.contains("요약으로 끝내지 않고"));
+        assert!(principle.contains("3단 루프"));
+        let impact_pos = principle.find("연관 영향").unwrap();
+        let preprocess_pos = principle.find("비파괴적 선처리").unwrap();
+        let report_pos = principle.find("(3) 보고").unwrap();
+        assert!(
+            impact_pos < preprocess_pos && preprocess_pos < report_pos,
+            "loop order must be impact -> pre-execution -> report"
+        );
+
+        // Step (a): related open tasks, topic groups, and online peer
+        // capabilities via the real peers lookup.
+        assert!(principle.contains("열린 업무·주제 그룹·온라인 피어(list_peers)"));
+
+        // Step (b): approval-free follow-ups through the real specialist
+        // query and shared-state persistence tools only.
+        assert!(principle.contains("ask_bot_status"));
+        assert!(principle.contains("record_shared_state"));
+        assert!(principle.contains("update_task"));
+        assert!(principle.contains("create_watcher"));
+
+        // Step (c): executive report shape: conclusion, already pre-executed
+        // related actions, then the 1-2 decisions that genuinely need the CEO.
+        assert!(principle.contains("① 결론"));
+        assert!(principle.contains("선처리한 연관 조치"));
+        assert!(principle.contains("대표님 판단이 필요한 선택지 1~2건"));
+
+        // Blocker recovery mindset: blocked/failed work must yield an
+        // alternate-bot handoff/workaround plan, never a bare "보류됨".
+        let blocker_pos = principle.find("'보류됨'으로 끝내지 말고").unwrap();
+        let handoff_pos = principle.find("인계·우회안을 제시한다").unwrap();
+        assert!(blocker_pos < handoff_pos);
+
+        // Batch work reorganization: one-pass audit producing a complete
+        // one-shot actionable reorganization plan.
+        assert!(principle.contains("한 번에 점검해"));
+        assert!(principle.contains("1회성 종합안"));
+
+        // Zero invented tool names: every snake_case token must be a real
+        // registered tool surface.
+        for token in principle
+            .split(|ch: char| !(ch.is_ascii_lowercase() || ch == '_'))
+            .filter(|token| token.contains('_'))
+        {
+            assert!(
+                matches!(
+                    token,
+                    "ask_bot_status"
+                        | "record_shared_state"
+                        | "list_peers"
+                        | "update_task"
+                        | "create_watcher"
+                ),
+                "invented or nonexistent tool name in chief-of-staff principle: {token}"
+            );
+        }
+
+        // Zero em dashes in the new Korean text.
+        assert!(
+            !principle.contains('\u{2014}'),
+            "chief-of-staff principle must stay free of em dashes"
+        );
+
+        // Both assembled prompts carry the principle near the top.
+        for prompt in [
+            build_system_prompt(&SystemPromptInput::default()),
+            build_system_prompt(&SystemPromptInput {
+                voice_call: true,
+                ..SystemPromptInput::default()
+            }),
+        ] {
+            assert!(prompt.contains("비서실장 연관 업무 연쇄 실행 원칙"));
+            assert!(prompt.contains("ask_bot_status"));
             assert!(prompt.contains("record_shared_state"));
         }
     }
