@@ -520,9 +520,17 @@ class _ChatsTabState extends State<ChatsTab> {
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final isPinned = _userPinnedRooms.contains(roomId);
     final unread = controller.unreadCountForRoom(roomId);
-    final peer = roomId.startsWith('direct:')
-        ? controller.peerById(roomId.substring(7))
+    final directPeerId = roomId.startsWith('direct:')
+        ? roomId.substring(7)
         : null;
+    // Track M2: `direct:hubbot` resolves the virtual HubBot peer so the sheet
+    // offers the same 알림 끄기/켜기 action as regular bot direct rooms.
+    final peer = directPeerId == null
+        ? null
+        : (controller.peerById(directPeerId) ??
+              (directPeerId.trim() == 'hubbot'
+                  ? controller.virtualHubBotPeer()
+                  : null));
     final canMute = peer != null && !peer.isHuman;
     final task = controller.taskForRoom(roomId);
     final taskStatus = task?.status.trim().toLowerCase() ?? '';
@@ -2507,6 +2515,10 @@ class _ChatsTabState extends State<ChatsTab> {
             ),
           );
         },
+        // Track M2: long-pressing the HubBot card opens the same quick
+        // actions sheet as regular rooms, so 알림 끄기/켜기 lives here too.
+        onLongPress: () =>
+            _showRoomQuickActionsSheet(context, _hubBotCanonicalRoomId),
         child: Container(
           key: const ValueKey('chats-hubbot-card'),
           margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

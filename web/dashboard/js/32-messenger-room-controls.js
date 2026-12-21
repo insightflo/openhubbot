@@ -144,6 +144,7 @@ function renderMessengerSidebar(opts) {
  }
  const me = mePeer(), bots = botPeers(), list = $('ktmRoomList');
  $('ktmMeBanner').hidden = !!me;
+ void hydrateHubBotNotifyMutedFromBroker();
  const allMsgs = messengerMessagePool();
  const roomIdx = buildRoomIndex(allMsgs);
  const peerById = new Map(peers().map(p => [p.id, p]));
@@ -202,6 +203,7 @@ function renderMessengerSidebar(opts) {
   archivedGroupRoomIdsList().join(','),
   showArchivedGroupRooms ? 1 : 0,
   hubBotSidebarSignature(hbSidebar),
+  hubBotNotifyMutedState() ? 1 : 0,
   pendingApprovals.map(a => text(a.id) + ':' + text(a.source_room_id) + ':' + text(a.requester_id)).join(','),
   me ? me.id : '',
   allMsgs.length,
@@ -351,7 +353,8 @@ function renderMessengerSidebar(opts) {
     qMute.setAttribute('aria-label', muteLbl);
     qMute.addEventListener('click', ev => {
      ev.stopPropagation();
-     void togglePeerNotifyMute(bot, qMute, 'ktmStatus');
+     if (isHubBot(bot) && !peers().some(p => p && p.id === 'hubbot')) void toggleHubBotNotifyMute(qMute);
+     else void togglePeerNotifyMute(bot, qMute, 'ktmStatus');
     });
     qActs.append(qMute);
    }
@@ -477,7 +480,7 @@ function renderMessengerSidebar(opts) {
    avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length, subtitle: hbSub,
    lastTime: last ? (localHourMinute(last.created_at) || relative(last.created_at)) : '',
    lastTs: last ? (Date.parse(last.created_at) || 0) : 0,
-   activityState: working ? 'working' : '', typingList: hbTypingList, notifyMuted: false, bot: hbPeer,
+   activityState: working ? 'working' : '', typingList: hbTypingList, notifyMuted: hubBotNotifyMutedState(), bot: hbPeer,
    pendingApprovals: (pendingApprovalsByRoom.get(hbCfg.id) || 0) + (pendingApprovalsByRoom.get('hubbot') || 0), unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
    modeBadge: hubBotModeLabel(hbSidebar), liveWorkingDot: working,
    needsYouCount: hubBotNeedsCount(hbSidebar),
@@ -908,6 +911,56 @@ function renderBookmarksPopover(roomId = activeRoomId) {
   body.append(row);
  }
 }
+// HubBot is a virtual peer (never in peers()), so its room alert bell rides a
+// local store plus PATCH /api/peers/hubbot instead of the generic peer PATCH path.
+function hubBotNotifyMutedState() {
+ const realPeer = peers().find(p => p && p.id === 'hubbot');
+ if (realPeer) return isNotifyMuted(realPeer);
+ const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+ if (hb && typeof hb.notify_muted === 'boolean') return Boolean(hb.notify_muted);
+ try { return localStorage.getItem('peers_bridge.ktmHubBotNotifyMuted') === '1'; } catch (e) { return false; }
+}
+async function toggleHubBotNotifyMute(buttonEl) {
+ const nextMuted = !hubBotNotifyMutedState();
+ try { localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', nextMuted ? '1' : '0'); } catch (e) {}
+ if (buttonEl) buttonEl.disabled = true;
+ renderMessengerRooms({ force: true });
+ renderMessengerIfOpen();
+ try {
+  await api('/api/peers/hubbot', { method: 'PATCH', body: JSON.stringify({ notify_muted: nextMuted }) });
+  showToast(nextMuted ? t('허브봇 봇 알림을 껐습니다', 'Muted alerts for HubBot') : t('허브봇 봇 알림을 켰습니다', 'Enabled alerts for HubBot'), 'success');
+ } catch (error) {
+  showToast(error && error.message ? error.message : String(error), 'warn');
+ } finally {
+  if (buttonEl) buttonEl.disabled = false;
+  renderMessengerRooms({ force: true });
+  renderMessengerIfOpen();
+ }
+}
+// Cold-start hydration: the hub snapshot's hubbot object carries no mute flag,
+// so once peers are live we read the broker's top-level virtual peer view
+// (GET /api/peers -> hubbot_peer.notify_muted) and seed the local store. The
+// stronger sources above (real hubbot peer row, snapshot flag) always win.
+let hubBotNotifyMutedHydrationDone = false;
+async function hydrateHubBotNotifyMutedFromBroker() {
+ if (hubBotNotifyMutedHydrationDone || !peers().length) return;
+ hubBotNotifyMutedHydrationDone = true;
+ try {
+  const data = await api('/api/peers');
+  const virtual = data && typeof data === 'object' ? data.hubbot_peer : null;
+  if (!virtual || typeof virtual !== 'object' || typeof virtual.notify_muted !== 'boolean') return;
+  if (peers().some(p => p && p.id === 'hubbot')) return;
+  const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+  if (hb && typeof hb.notify_muted === 'boolean') return;
+  const next = virtual.notify_muted ? '1' : '0';
+  let current = '0';
+  try { current = localStorage.getItem('peers_bridge.ktmHubBotNotifyMuted') === '1' ? '1' : '0'; } catch (e) {}
+  if (next === current) return;
+  try { localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', next); } catch (e) { return; }
+  renderMessengerRooms({ force: true });
+  renderMessengerIfOpen();
+ } catch (e) { /* best-effort hydration; the local seed stays untouched */ }
+}
 function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
  if (typeof syncTaskRoomHideHeaderBtn === 'function') syncTaskRoomHideHeaderBtn(cfg);
  if (typeof syncGroupRoomArchiveHeaderBtn === 'function') syncGroupRoomArchiveHeaderBtn(cfg);
@@ -960,7 +1013,7 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
   const showNotify = !!(cfg.type === 'direct' && directPeer && !isHuman(directPeer));
   ktmNotifyBtn.hidden = !showNotify;
   if (showNotify) {
-   const notifyMuted = isNotifyMuted(directPeer);
+   const notifyMuted = isHubBot(directPeer) ? hubBotNotifyMutedState() : isNotifyMuted(directPeer);
    setKtmBtnIconSwap(ktmNotifyBtn, !notifyMuted);
    setKtmBtnLabel(ktmNotifyBtn, notifyMuted ? t('알림 꺼짐', 'Muted') : t('알림', 'Alerts'));
    ktmNotifyBtn.setAttribute('aria-pressed', String(notifyMuted));
@@ -1018,6 +1071,8 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
   }
  }
  if (typeof applyHubBotHeaderVisibility === 'function') applyHubBotHeaderVisibility(readHubBotRoom ? readHubBotSnapshot() : null);
+ // Track M2: the HubBot room keeps its alert bell like any bot direct room.
+ if (readHubBotRoom && ktmNotifyBtn) ktmNotifyBtn.hidden = !(cfg.type === 'direct' && directPeer && !isHuman(directPeer));
  ktmApplyToolbarVisibility();
  const toolbarEditPop = $('ktmToolbarEditPopover');
  if (toolbarEditPop && !toolbarEditPop.hidden) renderKtmToolbarEditList();
@@ -2427,3 +2482,14 @@ $('messengerDialog').addEventListener('click', event => {
  if ($('ktmMembersPopover') && !$('ktmMembersPopover').hidden && !inside('ktmMembersPopover', 'ktmMembersPopList') && !inside('ktmMembersPopover', 'ktmMembersPopClose') && !(document.querySelector('.ktm-member-rep-btn') && target.closest && target.closest('.ktm-member-rep-btn'))) closeKtmMembersPopover(false);
 });
 ktmApplyToolbarVisibility();
+// Track M2: the HubBot room header bell needs its own click path because the
+// generic ktmNotifyBtn handler skips peers missing from peers() (virtual HubBot).
+if ($('ktmNotifyBtn') && !$('ktmNotifyBtn').dataset.hubBotNotifyHook) {
+ $('ktmNotifyBtn').dataset.hubBotNotifyHook = '1';
+ $('ktmNotifyBtn').addEventListener('click', () => {
+  const hbCfg = roomConfig(activeRoomId);
+  if (!hbCfg || hbCfg.type !== 'direct' || !Array.isArray(hbCfg.members) || hbCfg.members[0] !== 'hubbot') return;
+  if (peers().some(p => p && p.id === 'hubbot')) return;
+  void toggleHubBotNotifyMute($('ktmNotifyBtn'));
+ });
+}
