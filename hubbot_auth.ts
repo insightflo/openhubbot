@@ -1478,15 +1478,29 @@ function extractAllowListedUrl(text: string, allowHosts: string[]): string | nul
   return null;
 }
 
-function extractUserCode(text: string): string | null {
+const USER_CODE_REJECT = new Set([
+  "true", "false", "null", "none", "undefined", "code", "paste", "login", "token",
+  "challenge", "verifier", "state", "scope", "http", "https",
+]);
+
+function looksLikeUserCode(candidate: string): boolean {
+  if (USER_CODE_REJECT.has(candidate.toLowerCase())) return false;
+  return /\d/.test(candidate) || /^[A-Z]+(?:-[A-Z]+)+$/.test(candidate);
+}
+
+export function extractUserCode(text: string): string | null {
+  // OAuth authorize URLs carry params like ?code=true; never read codes from URLs.
+  const stripped = (text ?? "").replace(/https?:\/\/\S+/gi, " ");
   const patterns = [
-    /(?:enter|use|submit)?\s*(?:the\s+)?(?:user\s*)?code[^A-Za-z0-9]{0,8}([A-Z0-9]{4,}(?:-[A-Z0-9]{4,})*)/i,
-    /\b([A-Z0-9]{4,8}-[A-Z0-9]{4,8})\b/,
-    /(?:코드)[^A-Za-z0-9]{0,8}([A-Za-z0-9-]{4,})/,
+    /(?:enter|use|submit)?\s*(?:the\s+)?(?:user\s*)?code[^A-Za-z0-9]{0,8}([A-Z0-9]{4,}(?:-[A-Z0-9]{4,})*)/gi,
+    /\b([A-Z0-9]{4,8}-[A-Z0-9]{4,8})\b/g,
+    /(?:코드)[^A-Za-z0-9]{0,8}([A-Za-z0-9-]{4,})/g,
   ];
   for (const re of patterns) {
-    const m = re.exec(text);
-    if (m && m[1]) return m[1].trim();
+    for (const m of stripped.matchAll(re)) {
+      const candidate = (m[1] ?? "").trim();
+      if (candidate && looksLikeUserCode(candidate)) return candidate;
+    }
   }
   return null;
 }
