@@ -3,7 +3,7 @@
 Covers the CEO-approved state of ``dashboard.html`` after removing the
 face-only Live Bots rail (per CEO feedback: face-only avatars are not
 recognizable; the named room list is the canonical navigation):
-1. Static invariants: module wiring (32 modular sources), the rail module
+1. Static invariants: module wiring (34 modular sources), the rail module
    / include / CSS / runtime markers are fully absent, zero HTML-string
    sinks / ``eval`` / ``state.peers``, and the cute/clean menu polish
    keeping every existing DOM id intact.
@@ -144,7 +144,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 32, "template must wire exactly 32 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 34, "template must wire exactly 34 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -156,13 +156,13 @@ class HybridBotUiStaticTests(unittest.TestCase):
         js_35 = self.template.index("<!-- @include js/35-messenger-visuals.js -->")
         self.assertLess(js_33, js_35)
 
-    def test_module_wiring_32_modules(self) -> None:
+    def test_module_wiring_34_modules(self) -> None:
         modules: list[Path] = []
         for subdir in MODULE_DIRS:
             directory = ROOT / "web" / "dashboard" / subdir
             self.assertTrue(directory.is_dir(), f"missing module directory: {directory}")
             modules.extend(sorted(p for p in directory.iterdir() if p.is_file()))
-        self.assertEqual(len(modules), 32, f"expected 32 modular sources, found {len(modules)}")
+        self.assertEqual(len(modules), 34, f"expected 34 modular sources, found {len(modules)}")
         data = HYBRID_CSS_PATH.read_bytes()
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")

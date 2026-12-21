@@ -20,6 +20,11 @@ DASHBOARD_PATH = ROOT / "dashboard.html"
 
 HELPERS_START = "// --- HubBot UI helpers (start) ---"
 HELPERS_END = "// --- HubBot UI helpers (end) ---"
+# Reasoning-effort block in 70-hubbot-drawer.js: sibling constants read by
+# hubBotNormalizeReasoningEffort / hubBotReasoningLevelsFor, which
+# buildHubBotConfigPayload calls but the helpers block alone does not carry.
+REASONING_START = "// --- HubBot reasoning effort (provider + model aware) ---"
+REASONING_END = "return levels;\n}"  # close of hubBotReasoningLevelsFor
 
 FORBIDDEN_HTML_WRITERS = ("innerHTML", "outerHTML", "insertAdjacentHTML")
 FORBIDDEN_EVAL = ("eval(", "new Function")
@@ -323,6 +328,9 @@ class HubBotOpsBehaviorTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.helpers = _extract_between(cls.html, HELPERS_START, HELPERS_END)
+        # buildHubBotConfigPayload resolves reasoning_effort through the
+        # drawer's reasoning helpers; provide them next to the helpers block.
+        cls.helpers += "\n" + _extract_between(cls.html, REASONING_START, REASONING_END)
 
     def _run_helpers(self, assertions: str) -> dict:
         script = (
