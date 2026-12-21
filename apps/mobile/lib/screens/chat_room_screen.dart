@@ -2218,9 +2218,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     final topicHubBot = (isGroup || isTaskTopic)
         ? widget.controller.virtualHubBotPeer()
         : null;
+    // Dedupe by id: HubBot-member `grp:` rooms already list it in [members].
     final mentionMembers = <PeerInfo>[
       ...members,
-      ?topicHubBot,
+      if (topicHubBot != null && !members.any((p) => p.id == topicHubBot.id))
+        topicHubBot,
     ];
     final mentionCandidates = _buildMentionCandidates(s, mentionMembers);
     final showSlashPopup =
