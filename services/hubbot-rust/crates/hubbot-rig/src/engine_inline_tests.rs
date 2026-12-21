@@ -521,7 +521,10 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
     HubBotTurnRequest {
         sender_id: "human".to_owned(),
         text: text.to_owned(),
-        message_id: Some(1),
+        // The current turn's stored message id. It deliberately sits above
+        // fixture history ids so history-row exclusion (Issue #224) only
+        // drops the current message, never an earlier fixture row.
+        message_id: Some(9_001),
         voice_call: false,
         config,
         mode: "chat".to_owned(),
@@ -13701,5 +13704,173 @@ async fn pending_deferred_reports_surface_as_queue_note_in_turn_context() {
         ),
         "the queue note must surface in the turn system context: {}",
         requests[requests.len() - 1].body
+    );
+}
+
+fn issue_224_user_turns(messages: &[LlmMessage]) -> Vec<(LlmRole, String)> {
+    messages
+        .iter()
+        .filter(|message| message.role != LlmRole::System)
+        .map(|message| (message.role, message.content.clone()))
+        .collect()
+}
+
+fn assert_no_adjacent_duplicate_user(messages: &[LlmMessage]) {
+    for pair in messages.windows(2) {
+        assert!(
+            !(pair[0].role == LlmRole::User
+                && pair[1].role == LlmRole::User
+                && pair[0].content.trim() == pair[1].content.trim()),
+            "adjacent duplicate user turns must never reach the LLM: {messages:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_224_current_message_id_row_is_excluded_from_turn_history() {
+    let broker = MockHttpServer::start(|_| (200, json!({"ok": true}))).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let context = BrokerContext {
+        recent_messages: vec![
+            json!({"id": 10, "role": "user", "content": "1", "sent_at": "2026-12-22T00:00:00Z"}),
+            json!({"id": 11, "role": "assistant", "content": "첫 번째 항목을 확인했어요.", "sent_at": "2026-12-22T00:00:05Z"}),
+            json!({"id": 12, "role": "user", "content": "1", "sent_at": "2026-12-22T00:01:00Z"}),
+        ],
+        ..BrokerContext::default()
+    };
+    let checkpoint = engine.capture_scope_checkpoint_excluding(
+        TurnScope::foreground(HUBBOT_ROOM_ID),
+        &context,
+        Some(HUBBOT_ROOM_ID),
+        None,
+        Some(12),
+    );
+    assert_eq!(
+        checkpoint.history.len(),
+        2,
+        "the current message_id row must not enter history: {:?}",
+        checkpoint.history
+    );
+    let assembly =
+        engine.assemble_checkpoint_prompt(&context, &[], false, "1", "1", &checkpoint, None);
+
+    assert_eq!(
+        issue_224_user_turns(&assembly.messages),
+        vec![
+            (LlmRole::User, "1".to_owned()),
+            (LlmRole::Assistant, "첫 번째 항목을 확인했어요.".to_owned()),
+            (LlmRole::User, "1".to_owned()),
+        ],
+        "earlier \"1\" turn is preserved and the current \"1\" is sent exactly once"
+    );
+    let last = assembly.messages.last().expect("final message");
+    assert_eq!(last.role, LlmRole::User);
+    assert_eq!(last.content, "1");
+    assert_no_adjacent_duplicate_user(&assembly.messages);
+}
+
+#[tokio::test]
+async fn issue_224_trailing_duplicate_user_without_message_id_is_dropped_once() {
+    let broker = MockHttpServer::start(|_| (200, json!({"ok": true}))).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let context = BrokerContext {
+        recent_messages: vec![
+            json!({"role": "user", "content": "1"}),
+            json!({"role": "assistant", "content": "첫 번째 항목을 확인했어요."}),
+            json!({"role": "user", "content": " 1 "}),
+        ],
+        ..BrokerContext::default()
+    };
+    let checkpoint = engine.capture_scope_checkpoint_excluding(
+        TurnScope::foreground(HUBBOT_ROOM_ID),
+        &context,
+        Some(HUBBOT_ROOM_ID),
+        None,
+        None,
+    );
+    let assembly =
+        engine.assemble_checkpoint_prompt(&context, &[], false, "1", "1", &checkpoint, None);
+
+    assert_eq!(
+        issue_224_user_turns(&assembly.messages),
+        vec![
+            (LlmRole::User, "1".to_owned()),
+            (LlmRole::Assistant, "첫 번째 항목을 확인했어요.".to_owned()),
+            (LlmRole::User, "1".to_owned()),
+        ],
+        "only the single trailing duplicate is dropped; the earlier turn stays"
+    );
+    assert_no_adjacent_duplicate_user(&assembly.messages);
+}
+
+#[tokio::test]
+async fn issue_224_foreground_turn_sends_current_message_once() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("네, 확인했어요."))).await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({"config": {}, "peers": [], "recent_messages": []}),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut request = turn_request("1", test_config(&llm.url("/v1")));
+    request.message_id = Some(42);
+    request.history = vec![
+        json!({"id": 40, "role": "user", "content": "1"}),
+        json!({"id": 41, "role": "assistant", "content": "첫 번째 항목을 확인했어요."}),
+        json!({"id": 42, "role": "user", "content": "1"}),
+    ];
+    let response = timeout(Duration::from_secs(5), engine.handle_turn(request))
+        .await
+        .expect("foreground turn completes");
+    assert!(response.ok, "{response:?}");
+
+    let llm_reqs = llm.requests();
+    assert!(!llm_reqs.is_empty(), "the LLM must be called");
+    let body: Value = serde_json::from_str(&llm_reqs[0].body).expect("llm request json");
+    let messages = body["messages"].as_array().expect("messages");
+    // Provider adapters fold adjacent user turns into one message with
+    // several text parts, so flatten every user message into its parts.
+    let user_texts = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| match &message["content"] {
+            Value::String(text) => vec![text.clone()],
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    let conversational = user_texts
+        .iter()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|text| !text.starts_with("[runtime meter:"))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        conversational,
+        vec![vec!["1".to_owned()], vec!["1".to_owned()]],
+        "earlier \"1\" stays in history and the current \"1\" is sent exactly once: {body}"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .count(),
+        1,
+        "only the earlier assistant reply is history: {body}"
     );
 }

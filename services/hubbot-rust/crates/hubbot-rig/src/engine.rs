@@ -7454,8 +7454,13 @@ impl HubBotEngine {
             TurnScope::Foreground { room_id } => Some(room_id.clone()),
             _ => None,
         };
-        let checkpoint =
-            self.capture_scope_checkpoint(scope, &context, history_scope_room.as_deref(), None);
+        let checkpoint = self.capture_scope_checkpoint_excluding(
+            scope,
+            &context,
+            history_scope_room.as_deref(),
+            None,
+            request.message_id,
+        );
 
         self.run_foreground_agent_loop(
             &request,
@@ -7482,6 +7487,28 @@ impl HubBotEngine {
         history_scope_room_id: Option<&str>,
         attribution_job: Option<&HubBotJobRecord>,
     ) -> ScopeContextCheckpoint {
+        self.capture_scope_checkpoint_excluding(
+            scope,
+            context,
+            history_scope_room_id,
+            attribution_job,
+            None,
+        )
+    }
+
+    /// Same as [`Self::capture_scope_checkpoint`], but drops the history row
+    /// whose numeric `id` equals `exclude_message_id` (the current turn's
+    /// already-persisted user message). The current request is appended as
+    /// the final user turn separately, so keeping its stored row would send
+    /// the same user text twice in a row (Issue #224).
+    fn capture_scope_checkpoint_excluding(
+        &self,
+        scope: TurnScope,
+        context: &BrokerContext,
+        history_scope_room_id: Option<&str>,
+        attribution_job: Option<&HubBotJobRecord>,
+        exclude_message_id: Option<i64>,
+    ) -> ScopeContextCheckpoint {
         let mut jobs = self.pool.list_jobs(None, 20).unwrap_or_default();
         let mut bot_reports = lock_mutex(&self.bot_reports)
             .iter()
@@ -7506,15 +7533,15 @@ impl HubBotEngine {
             // it must not inherit the unrelated global work ledger.
             work_ledger.clear();
         }
-        let history_rows: &[Value] = if matches!(&scope, TurnScope::BackgroundJob { .. }) {
-            &[]
+        let history_rows: Vec<Value> = if matches!(&scope, TurnScope::BackgroundJob { .. }) {
+            Vec::new()
         } else {
-            &context.recent_messages
+            history_rows_excluding_message(&context.recent_messages, exclude_message_id)
         };
         let brain_scope_key = scope_key_for_turn_scope(&scope);
         let checkpoint = ScopeContextCheckpoint::new(
             scope,
-            history_rows,
+            &history_rows,
             history_scope_room_id,
             jobs,
             bot_reports,
@@ -7846,11 +7873,12 @@ impl HubBotEngine {
                     .effective_user_timezone()
                     .unwrap_or_else(|| "UTC".to_owned());
                 active_checkpoint = self
-                    .capture_scope_checkpoint(
+                    .capture_scope_checkpoint_excluding(
                         handoff_scope,
                         context,
                         history_scope_room.as_deref(),
                         None,
+                        request.message_id,
                     )
                     .with_compaction_stats(prior_stats);
                 let prompt_assembly = self.assemble_checkpoint_prompt(
@@ -9285,10 +9313,12 @@ impl HubBotEngine {
             messages
         };
 
+        let base_history =
+            history_without_trailing_duplicate_user(&checkpoint.history, user_content);
         let max_reports = checkpoint.bot_reports.len();
         let full_system = build_system(max_reports, true, true);
-        for drop_oldest in 0..=checkpoint.history.len() {
-            let history = &checkpoint.history[drop_oldest..];
+        for drop_oldest in 0..=base_history.len() {
+            let history = &base_history[drop_oldest..];
             if checkpoint_messages_fit(&full_system, history, user_content, budget) {
                 return CheckpointPromptAssembly {
                     messages: finish(full_system, history),
@@ -11763,6 +11793,39 @@ fn history_row_in_scope(row: &Value, scope_room_id: &str) -> bool {
 
 fn row_numeric_id(row: &Value) -> Option<i64> {
     row.get("id").and_then(Value::as_i64)
+}
+
+/// Copy history rows, dropping the row whose numeric `id` is the current
+/// turn's positive `message_id`. Rows without an `id` are kept; the
+/// trailing-duplicate guard in prompt assembly covers that fallback.
+fn history_rows_excluding_message(rows: &[Value], message_id: Option<i64>) -> Vec<Value> {
+    match message_id.filter(|id| *id > 0) {
+        Some(id) => rows
+            .iter()
+            .filter(|row| row_numeric_id(row) != Some(id))
+            .cloned()
+            .collect(),
+        None => rows.to_vec(),
+    }
+}
+
+/// Drop a single trailing history user turn whose trimmed text equals the
+/// current user request. The current request is always appended as the final
+/// user message, so an identical trailing user row would produce adjacent
+/// `User(x) + User(x)` turns that provider adapters merge into `xx`
+/// (Issue #224). Earlier identical user turns are kept intact.
+fn history_without_trailing_duplicate_user<'a>(
+    history: &'a [LlmMessage],
+    user_content: &str,
+) -> &'a [LlmMessage] {
+    match history.split_last() {
+        Some((last, rest))
+            if last.role == LlmRole::User && last.content.trim() == user_content.trim() =>
+        {
+            rest
+        }
+        _ => history,
+    }
 }
 
 fn history_row_is_assistant(row: &Value) -> bool {
