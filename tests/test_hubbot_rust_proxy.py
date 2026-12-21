@@ -569,6 +569,31 @@ class RustTurnProxyTests(HubBotRustProxyTestCase):
         self.assertTrue(health_checks, "runtime probe never reached the Rust sidecar")
         self.assertEqual(health_checks[0]["headers"].get("authorization"), f"Bearer {TOKEN}")
 
+    def test_rust_turn_history_excludes_current_user_message_id(self) -> None:
+        # Issue #224: the broker stores the user message before calling
+        # /internal/turn, so the history window must drop that row; the
+        # current text travels only as `text`.
+        human = self.create_peer("Owner", "human")
+        first_id = self.send_to_hubbot(human, "1")
+        self.wait_hub_reply(first_id)
+        second_id = self.send_to_hubbot(human, "1")
+        self.wait_hub_reply(second_id)
+        stored = self.sqlite_one("SELECT id, text FROM messages WHERE id = ?", (second_id,))
+        self.assertEqual(stored, (second_id, "1"))
+
+        turns = self.rust.received("POST", "/internal/turn")
+        self.assertEqual(len(turns), 2, turns)
+        body = turns[1]["body"]
+        self.assertEqual(body["message_id"], second_id)
+        self.assertEqual(body["text"], "1")
+        history_ids = [row.get("id") for row in body["history"]]
+        self.assertNotIn(second_id, history_ids, body["history"])
+        self.assertIn(first_id, history_ids, body["history"])
+        self.assertTrue(
+            any(row.get("id") == first_id and row.get("role") == "user" and row.get("content") == "1" for row in body["history"]),
+            body["history"],
+        )
+
 
 class RustFallbackTests(HubBotRustProxyTestCase):
     def test_sidecar_500_surfaces_error_reply_without_ts_fallback(self) -> None:
