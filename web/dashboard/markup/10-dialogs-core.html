@@ -727,6 +727,22 @@
      <span id="hubbotDecisionLocalStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
     </div>
    </section>
+   <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (메인 LLM 오류 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
+    <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
+    <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
+    <div class="hubbot-field-grid">
+     <label for="hubbotFallbackModel">Model</label>
+     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
+     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
+     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
+     <label for="hubbotFallbackApiKey">API Key (선택)</label>
+     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
+     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
+    </div>
+   </section>
    <div id="hubbotSkillsSection" class="hubbot-ops-form" hidden>
     <div class="hubbot-card-head"><strong id="hubbotSkillsTitle" class="hubbot-card-title">기본 탑재 스킬</strong><span id="hubbotSkillsCount" class="hubbot-card-state">0/0</span></div>
     <p class="hubbot-card-note" id="hubbotSkillsHint">허브봇이 항상 따르는 내장 운영 스킬입니다. 필요한 스킬만 켜 두세요.</p>

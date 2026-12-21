@@ -2676,6 +2676,11 @@ class HubBotConfig {
     this.resolvedTimezone = '',
     this.reasoningEffort = 'auto',
     this.reasoningCapabilities = const HubBotReasoningCapabilities(),
+    this.fallbackProvider = 'none',
+    this.fallbackModel = '',
+    this.fallbackBaseUrl = '',
+    this.hasFallbackApiKey = false,
+    this.fallbackApiKeyHint = '',
   });
 
   const HubBotConfig.empty() : this();
@@ -2773,6 +2778,24 @@ class HubBotConfig {
   /// [kFallbackHubBotReasoningByModelPrefix].
   final HubBotReasoningCapabilities reasoningCapabilities;
 
+  /// Fallback LLM provider id (`fallback_provider`) used when the main LLM
+  /// call fails. `none` disables the auto switch; older hubs omit the field.
+  final String fallbackProvider;
+
+  /// Fallback model id (`fallback_model`); empty when unused or unset.
+  final String fallbackModel;
+
+  /// Optional OpenAI-compatible base URL for the fallback model
+  /// (`fallback_base_url`); empty means the provider default.
+  final String fallbackBaseUrl;
+
+  /// `true` when the hub holds a stored fallback API key; the key itself is
+  /// NEVER returned (`has_fallback_api_key`).
+  final bool hasFallbackApiKey;
+
+  /// Masked fallback API key hint (`fallback_api_key_hint`).
+  final String fallbackApiKeyHint;
+
   /// Normalized reasoning level, safe against hub garbage (`auto` fallback).
   String get normalizedReasoningEffort =>
       normalizeHubBotReasoningEffort(reasoningEffort);
@@ -2784,6 +2807,32 @@ class HubBotConfig {
     'reasoning_effort': normalizedReasoningEffort,
   };
 
+  /// Additive update fragment for the fallback LLM fields. Lives next to
+  /// [toUpdateJson] as the single wire-shape source for `fallback_provider`,
+  /// `fallback_model` and `fallback_base_url` (always sent) plus the
+  /// write-only key fields: `fallback_api_key` ships only when [apiKey] is
+  /// non-empty and `clear_fallback_api_key` only when [clearApiKey] is true.
+  /// [toUpdateJson] keeps its exact reasoning-only map, so the reasoning
+  /// wire test stays untouched.
+  Map<String, dynamic> toFallbackUpdateJson({
+    String? provider,
+    String? model,
+    String? baseUrl,
+    String apiKey = '',
+    bool clearApiKey = false,
+  }) {
+    final resolvedProvider = (provider ?? fallbackProvider).trim();
+    return <String, dynamic>{
+      'fallback_provider': resolvedProvider.isEmpty
+          ? 'none'
+          : resolvedProvider,
+      'fallback_model': (model ?? fallbackModel).trim(),
+      'fallback_base_url': (baseUrl ?? fallbackBaseUrl).trim(),
+      if (apiKey.trim().isNotEmpty) 'fallback_api_key': apiKey.trim(),
+      if (clearApiKey) 'clear_fallback_api_key': true,
+    };
+  }
+
   /// Additive copy helper: preserves every field and only swaps the two
   /// timezone strings when explicitly provided (`''` resets to auto).
   HubBotConfig copyWith({
@@ -2791,6 +2840,11 @@ class HubBotConfig {
     String? resolvedTimezone,
     String? reasoningEffort,
     HubBotReasoningCapabilities? reasoningCapabilities,
+    String? fallbackProvider,
+    String? fallbackModel,
+    String? fallbackBaseUrl,
+    bool? hasFallbackApiKey,
+    String? fallbackApiKeyHint,
   }) {
     return HubBotConfig(
       configured: configured,
@@ -2831,6 +2885,11 @@ class HubBotConfig {
       reasoningEffort: reasoningEffort ?? this.reasoningEffort,
       reasoningCapabilities:
           reasoningCapabilities ?? this.reasoningCapabilities,
+      fallbackProvider: fallbackProvider ?? this.fallbackProvider,
+      fallbackModel: fallbackModel ?? this.fallbackModel,
+      fallbackBaseUrl: fallbackBaseUrl ?? this.fallbackBaseUrl,
+      hasFallbackApiKey: hasFallbackApiKey ?? this.hasFallbackApiKey,
+      fallbackApiKeyHint: fallbackApiKeyHint ?? this.fallbackApiKeyHint,
     );
   }
 
@@ -2879,6 +2938,11 @@ class HubBotConfig {
       decisionProvider: decisionProvider ?? this.decisionProvider,
       decisionModel: decisionModel ?? this.decisionModel,
       decisionBaseUrl: decisionBaseUrl ?? this.decisionBaseUrl,
+      fallbackProvider: fallbackProvider,
+      fallbackModel: fallbackModel,
+      fallbackBaseUrl: fallbackBaseUrl,
+      hasFallbackApiKey: hasFallbackApiKey,
+      fallbackApiKeyHint: fallbackApiKeyHint,
       hasDecisionApiKey: hasDecisionApiKey,
       decisionApiKeyHint: decisionApiKeyHint,
       decisionConfidenceThreshold: decisionConfidenceThreshold,
@@ -3033,6 +3097,26 @@ class HubBotConfig {
       reasoningCapabilities: _parseReasoningCapabilities(
         raw['reasoning_capabilities'] ?? json['reasoning_capabilities'],
       ),
+      fallbackProvider:
+          _stringOrNull(
+            raw['fallback_provider'] ?? json['fallback_provider'],
+          ) ??
+          'none',
+      fallbackModel:
+          _stringOrNull(raw['fallback_model'] ?? json['fallback_model']) ?? '',
+      fallbackBaseUrl:
+          _stringOrNull(
+            raw['fallback_base_url'] ?? json['fallback_base_url'],
+          ) ??
+          '',
+      hasFallbackApiKey:
+          raw['has_fallback_api_key'] == true ||
+          json['has_fallback_api_key'] == true,
+      fallbackApiKeyHint:
+          _stringOrNull(
+            raw['fallback_api_key_hint'] ?? json['fallback_api_key_hint'],
+          ) ??
+          '',
     );
   }
 }

@@ -201,6 +201,72 @@ String _normalizeProviderId(String id) {
   return trimmed == 'openai-compat' ? 'ollama' : trimmed;
 }
 
+/// Fallback LLM provider row (`fallback_provider`), mirroring the web
+/// dashboard chips. `none` disables the auto switch; OpenCode is the free
+/// default with a keyless preset, `custom` means a hand-entered OpenAI
+/// compatible endpoint.
+typedef _HubBotFallbackProvider = ({
+  String id,
+  String labelKo,
+  String labelEn,
+  String model,
+  String baseUrl,
+  bool needsKey,
+});
+
+const List<_HubBotFallbackProvider> _kFallbackProviders = <
+  _HubBotFallbackProvider
+>[
+  (
+    id: 'none',
+    labelKo: '미사용',
+    labelEn: 'Unused',
+    model: '',
+    baseUrl: '',
+    needsKey: false,
+  ),
+  (
+    id: 'opencode',
+    labelKo: 'OpenCode (무료)',
+    labelEn: 'OpenCode (free)',
+    model: 'deepseek-v4.1-flash-free',
+    baseUrl: 'https://opencode.ai/zen/v1',
+    needsKey: false,
+  ),
+  (
+    id: 'anthropic',
+    labelKo: 'Anthropic',
+    labelEn: 'Anthropic',
+    model: 'claude-sonnet-4-5',
+    baseUrl: 'https://api.anthropic.com',
+    needsKey: true,
+  ),
+  (
+    id: 'openai',
+    labelKo: 'OpenAI',
+    labelEn: 'OpenAI',
+    model: 'gpt-4o-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    needsKey: true,
+  ),
+  (
+    id: 'google',
+    labelKo: 'Google',
+    labelEn: 'Google',
+    model: 'gemini-2.5-flash',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    needsKey: true,
+  ),
+  (
+    id: 'custom',
+    labelKo: '직접 입력',
+    labelEn: 'Custom',
+    model: '',
+    baseUrl: '',
+    needsKey: true,
+  ),
+];
+
 HubBotProviderSpec? _fallbackApiProvider(String id) {
   for (final spec in _kFallbackApiProviders) {
     if (spec.id == id) return spec;
@@ -226,6 +292,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   late final TextEditingController _decisionModelCtrl;
   late final TextEditingController _decisionBaseUrlCtrl;
   late final TextEditingController _decisionApiKeyCtrl;
+  late final TextEditingController _fallbackModelCtrl;
+  late final TextEditingController _fallbackBaseUrlCtrl;
+  late final TextEditingController _fallbackApiKeyCtrl;
   late final TextEditingController _telegramTokenCtrl;
   late final TextEditingController _telegramChatIdsCtrl;
 
@@ -255,6 +324,15 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// provider + model supports; unsupported picks snap to `auto` on save.
   String _reasoningEffort = 'auto';
   String _decisionProvider = 'none';
+
+  /// Fallback LLM provider id (`fallback_provider`), one of
+  /// [_kFallbackProviders]. Chips mirror the web dashboard row.
+  String _fallbackProvider = 'none';
+
+  /// Set when the user asks to wipe the stored fallback API key
+  /// (`clear_fallback_api_key`); reset on every config sync.
+  bool _clearFallbackApiKey = false;
+
   double _decisionConfidenceThreshold = 0.70;
   List<HubBotDecisionProviderInfo> _decisionProviders =
       kFallbackHubBotDecisionProviders;
@@ -333,6 +411,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionModelCtrl = TextEditingController();
     _decisionBaseUrlCtrl = TextEditingController();
     _decisionApiKeyCtrl = TextEditingController();
+    _fallbackModelCtrl = TextEditingController();
+    _fallbackBaseUrlCtrl = TextEditingController();
+    _fallbackApiKeyCtrl = TextEditingController();
     _telegramTokenCtrl = TextEditingController();
     _telegramChatIdsCtrl = TextEditingController();
     _applyConfig(_controller.hubBotConfig);
@@ -360,6 +441,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionModelCtrl.dispose();
     _decisionBaseUrlCtrl.dispose();
     _decisionApiKeyCtrl.dispose();
+    _fallbackModelCtrl.dispose();
+    _fallbackBaseUrlCtrl.dispose();
+    _fallbackApiKeyCtrl.dispose();
     _telegramTokenCtrl.dispose();
     _telegramChatIdsCtrl.dispose();
     super.dispose();
@@ -798,6 +882,13 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionModelCtrl.text = cfg.decisionModel;
     _decisionBaseUrlCtrl.text = cfg.decisionBaseUrl;
     _decisionApiKeyCtrl.clear();
+    _fallbackProvider = cfg.fallbackProvider.trim().isEmpty
+        ? 'none'
+        : cfg.fallbackProvider.trim();
+    _fallbackModelCtrl.text = cfg.fallbackModel;
+    _fallbackBaseUrlCtrl.text = cfg.fallbackBaseUrl;
+    _fallbackApiKeyCtrl.clear();
+    _clearFallbackApiKey = false;
   }
 
   Future<void> _refreshConfig() async {
@@ -1225,6 +1316,17 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       };
       final decisionKey = _decisionApiKeyCtrl.text.trim();
       if (decisionKey.isNotEmpty) body['decision_api_key'] = decisionKey;
+      // Optional fallback LLM (auto switch on main-model errors). The wire
+      // shape comes from the model layer so tests and the sheet share it.
+      body.addAll(
+        _controller.hubBotConfig.toFallbackUpdateJson(
+          provider: _fallbackProvider,
+          model: _fallbackModelCtrl.text.trim(),
+          baseUrl: _fallbackBaseUrlCtrl.text.trim(),
+          apiKey: _fallbackApiKeyCtrl.text.trim(),
+          clearApiKey: _clearFallbackApiKey,
+        ),
+      );
       if (_tab == 'api_key') {
         body.addAll({
           'mode': 'autonomous',
@@ -2401,6 +2503,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         _buildReasoningCard(s, cs, context),
         const SizedBox(height: 12),
         _buildDecisionCard(s, cs, context),
+        const SizedBox(height: 12),
+        _buildFallbackCard(s, cs, context),
         if (_telegramSupported) ...[
           const SizedBox(height: 12),
           _buildTelegramCard(s, cs, Theme.of(context).brightness == Brightness.dark),
@@ -3167,6 +3271,227 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         ],
       ),
     );
+  }
+
+  /// Compact "대체 모델 (장애·오류 시 자동 전환)" card inside the 운영 옵션 pane.
+  ///
+  /// A [Wrap] of provider [ChoiceChip]s (no dropdown), the model input, and
+  /// the optional Base URL + API-key pair with the saved/not-saved badge and
+  /// the clear action once a key is stored. Chips reuse the reasoning card's
+  /// teal accent with a WCAG AA compliant selected label in both themes, and
+  /// everything wraps so the card never overflows at `360x640` with `1.3x`
+  /// text scale.
+  Widget _buildFallbackCard(
+    AppStrings s,
+    ColorScheme cs,
+    BuildContext context,
+  ) {
+    final cfg = _controller.hubBotConfig;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    // Same pair as the reasoning card: bright mint chip border on dark, deep
+    // teal on light; the selected LABEL keeps a >= 4.5:1 ink on the teal
+    // tinted chip background in both themes.
+    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
+    final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
+    final keySaved =
+        cfg.hasFallbackApiKey || cfg.fallbackApiKeyHint.trim().isNotEmpty;
+    final keyHint = cfg.fallbackApiKeyHint.trim();
+    final spec = _fallbackProviderSpec(_fallbackProvider);
+    return Container(
+      key: const ValueKey('hubbot-fallback-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        // Concentric: wraps AppRadius.md inputs/chips at a 12dp inset.
+        borderRadius: BorderRadius.circular(
+          AppRadius.concentric(AppRadius.md, padding: 12),
+        ),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.10),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            s.t(
+              '대체 모델 (장애·오류 시 자동 전환)',
+              'Fallback model (auto-switch on errors)',
+            ),
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              height: 1.25,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '메인 LLM 호출이 실패하면 이 모델로 자동 전환합니다. 미사용이면 전환하지 않습니다.',
+              'Switches to this model when the main LLM call fails. Unused keeps a single path.',
+            ),
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.35,
+              color: cs.onSurface.withValues(alpha: 0.68),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            key: const ValueKey('hubbot-fallback-provider-selector'),
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              for (final entry in _kFallbackProviders)
+                ChoiceChip(
+                  key: ValueKey('hubbot-fallback-chip-${entry.id}'),
+                  label: Text(
+                    s.t(entry.labelKo, entry.labelEn),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: _fallbackProvider == entry.id
+                          ? FontWeight.w700
+                          : FontWeight.w600,
+                      color: _fallbackProvider == entry.id ? labelAccent : null,
+                    ),
+                  ),
+                  selected: _fallbackProvider == entry.id,
+                  selectedColor: isDark
+                      ? AppColors.teal.withValues(alpha: 0.18)
+                      : AppColors.teal.withValues(alpha: 0.12),
+                  side: BorderSide(
+                    color: _fallbackProvider == entry.id
+                        ? accent
+                        : cs.onSurface.withValues(alpha: 0.14),
+                    width: _fallbackProvider == entry.id ? 1.2 : 0.8,
+                  ),
+                  showCheckmark: false,
+                  // 48dp accessible tap target, matching the sibling chip
+                  // rows (standard density keeps the full 48dp height).
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: _busy
+                      ? null
+                      : (_) => _selectFallbackProvider(entry),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('hubbot-fallback-model-input'),
+            controller: _fallbackModelCtrl,
+            enabled: !_busy,
+            scrollPadding: const EdgeInsets.only(bottom: 72),
+            onChanged: (_) => _userEditedFields = true,
+            decoration: InputDecoration(
+              labelText: s.t('모델', 'Model'),
+              hintText: spec.model.trim().isEmpty
+                  ? s.t('비워두면 허브 기본값', 'Leave empty for the hub default')
+                  : spec.model,
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const ValueKey('hubbot-fallback-base-url-input'),
+            controller: _fallbackBaseUrlCtrl,
+            enabled: !_busy,
+            keyboardType: TextInputType.url,
+            scrollPadding: const EdgeInsets.only(bottom: 72),
+            onChanged: (_) => _userEditedFields = true,
+            decoration: InputDecoration(
+              labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
+              hintText: spec.baseUrl.trim().isEmpty
+                  ? 'https://api.openai.com/v1'
+                  : spec.baseUrl,
+              isDense: true,
+            ),
+          ),
+          if (spec.needsKey) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('hubbot-fallback-api-key-input'),
+              controller: _fallbackApiKeyCtrl,
+              enabled: !_busy,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              scrollPadding: const EdgeInsets.only(bottom: 72),
+              onChanged: (_) => _userEditedFields = true,
+              decoration: InputDecoration(
+                labelText: s.t('API Key (선택)', 'API key (optional)'),
+                // "비우면 기존 키 유지" is only truthful when a key is saved.
+                hintText: keySaved
+                    ? (keyHint.isNotEmpty
+                          ? s.t('저장됨: $keyHint', 'Saved: $keyHint')
+                          : s.t(
+                              '비우면 기존 키 유지',
+                              'Leave empty to keep the key',
+                            ))
+                    : s.t('새 API 키 입력', 'Enter a new API key'),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 6),
+            _buildKeyStatusRow(
+              key: const ValueKey('hubbot-fallback-api-key-status'),
+              s: s,
+              isDark: isDark,
+              saved: keySaved,
+              hint: keyHint,
+            ),
+            if (keySaved)
+              CheckboxListTile(
+                key: const ValueKey('hubbot-fallback-api-key-clear'),
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                visualDensity: VisualDensity.compact,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: Text(
+                  s.t('저장된 대체 API 키 삭제', 'Delete the saved fallback API key'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                value: _clearFallbackApiKey,
+                onChanged: _busy
+                    ? null
+                    : (value) =>
+                          setState(() => _clearFallbackApiKey = value == true),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  _HubBotFallbackProvider _fallbackProviderSpec(String id) {
+    final wanted = id.trim();
+    for (final entry in _kFallbackProviders) {
+      if (entry.id == wanted) return entry;
+    }
+    return _kFallbackProviders.first;
+  }
+
+  /// Applies a provider chip pick: stores the id and, only when the matching
+  /// field is still empty, fills the provider's default model / Base URL so a
+  /// switch never overwrites text the user already typed.
+  void _selectFallbackProvider(_HubBotFallbackProvider entry) {
+    setState(() {
+      _fallbackProvider = entry.id;
+      _userEditedFields = true;
+    });
+    if (entry.model.trim().isNotEmpty &&
+        _fallbackModelCtrl.text.trim().isEmpty) {
+      _fallbackModelCtrl.text = entry.model;
+    }
+    if (entry.baseUrl.trim().isNotEmpty &&
+        _fallbackBaseUrlCtrl.text.trim().isEmpty) {
+      _fallbackBaseUrlCtrl.text = entry.baseUrl;
+    }
   }
 
   /// Compact observed-stats banner (`decision_stats`).
