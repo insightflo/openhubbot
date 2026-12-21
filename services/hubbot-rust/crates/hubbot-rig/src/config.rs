@@ -382,6 +382,69 @@ pub fn clamp_report_coalesce_ms(value: u64) -> u64 {
     value.min(MAX_REPORT_COALESCE_MS)
 }
 
+/// Upper bound on active entries in the ordered multi-fallback chain.
+pub const MAX_FALLBACK_MODELS: usize = 6;
+
+/// One entry of the ordered automatic-failover chain
+/// ([`HubBotConfig::fallback_models`]). Field names mirror the Bun broker's
+/// JSON payload; every field has a serde default. The manual `Debug`
+/// implementation redacts `api_key`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubBotFallbackEntry {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for HubBotFallbackEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubBotFallbackEntry")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &redacted_secret_field(self.api_key.as_deref().unwrap_or("")),
+            )
+            .finish()
+    }
+}
+
+fn option_is_blank(value: &Option<String>) -> bool {
+    value.as_deref().unwrap_or_default().trim().is_empty()
+}
+
+/// Fill blank `api_key`s on `entries` from `donors`, only across the same
+/// canonical provider (an exact model match is preferred), so a key never
+/// leaks to a different provider.
+fn inherit_fallback_entry_keys(
+    entries: &mut [HubBotFallbackEntry],
+    donors: &[HubBotFallbackEntry],
+) {
+    for entry in entries
+        .iter_mut()
+        .filter(|entry| option_is_blank(&entry.api_key))
+    {
+        let provider = canonical_provider_id(&entry.provider);
+        let same_provider = |donor: &&HubBotFallbackEntry| {
+            !option_is_blank(&donor.api_key) && canonical_provider_id(&donor.provider) == provider
+        };
+        let donor = donors
+            .iter()
+            .filter(same_provider)
+            .find(|donor| donor.model.trim() == entry.model.trim())
+            .or_else(|| donors.iter().find(same_provider));
+        if let Some(donor) = donor {
+            entry.api_key = donor.api_key.clone();
+        }
+    }
+}
+
 /// HubBot's persisted model configuration.
 ///
 /// The field names intentionally mirror the Bun broker's JSON payload. An
@@ -492,6 +555,11 @@ pub struct HubBotConfig {
     /// exactly like `decision_api_key`.
     #[serde(default)]
     pub fallback_api_key: Option<String>,
+    /// Ordered automatic-failover chain tried after the primary, in order.
+    /// When non-empty it is authoritative over the legacy flat `fallback_*`
+    /// fields; see [`HubBotConfig::effective_fallback_chain`].
+    #[serde(default)]
+    pub fallback_models: Vec<HubBotFallbackEntry>,
 }
 
 fn redacted_secret_field(value: &str) -> &str {
@@ -556,6 +624,7 @@ impl fmt::Debug for HubBotConfig {
                 "fallback_api_key",
                 &redacted_secret_field(self.fallback_api_key.as_deref().unwrap_or("")),
             )
+            .field("fallback_models", &self.fallback_models)
             .finish()
     }
 }
@@ -820,6 +889,67 @@ impl HubBotConfig {
         }
     }
 
+    /// The legacy flat fallback tier as a raw entry (provider normalized,
+    /// other fields untouched), or `None` when the tier is disabled.
+    fn legacy_fallback_entry(&self) -> Option<HubBotFallbackEntry> {
+        let provider = self.effective_fallback_provider();
+        (provider != "none").then(|| HubBotFallbackEntry {
+            provider,
+            model: self.fallback_model.clone().unwrap_or_default(),
+            base_url: self.fallback_base_url.clone(),
+            api_key: self.fallback_api_key.clone(),
+        })
+    }
+
+    /// Every fallback entry that may donate a same-provider API key.
+    fn fallback_key_donors(&self) -> Vec<HubBotFallbackEntry> {
+        let mut donors = self.fallback_models.clone();
+        donors.extend(self.legacy_fallback_entry());
+        donors
+    }
+
+    /// Normalized, ordered automatic-failover chain. A non-empty
+    /// `fallback_models` list is authoritative: its active entries (non-blank,
+    /// non-`"none"` provider and non-blank model) are returned trimmed, with
+    /// lowercased providers and blank optional fields mapped to `None`, capped
+    /// at [`MAX_FALLBACK_MODELS`]. Otherwise the legacy flat `fallback_*`
+    /// fields synthesize a one-entry chain for backward compatibility.
+    pub fn effective_fallback_chain(&self) -> Vec<HubBotFallbackEntry> {
+        fn normalized(entry: &HubBotFallbackEntry) -> Option<HubBotFallbackEntry> {
+            let provider = entry.provider.trim().to_ascii_lowercase();
+            let model = entry.model.trim();
+            if provider.is_empty() || provider == "none" || model.is_empty() {
+                return None;
+            }
+            let trimmed = |value: &Option<String>| {
+                value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
+            Some(HubBotFallbackEntry {
+                provider,
+                model: model.to_owned(),
+                base_url: trimmed(&entry.base_url),
+                api_key: trimmed(&entry.api_key),
+            })
+        }
+        if !self.fallback_models.is_empty() {
+            return self
+                .fallback_models
+                .iter()
+                .filter_map(normalized)
+                .take(MAX_FALLBACK_MODELS)
+                .collect();
+        }
+        self.legacy_fallback_entry()
+            .as_ref()
+            .and_then(normalized)
+            .into_iter()
+            .collect()
+    }
+
     /// Copy non-empty fallback-tier fields from `source` onto blank fields
     /// of `self`. Shared by [`HubBotConfig::merge_authenticated`] and
     /// [`HubBotConfig::overlay_cached_credentials`] so the failover tier and
@@ -862,6 +992,10 @@ impl HubBotConfig {
         {
             self.fallback_api_key = source.fallback_api_key.clone();
         }
+        // The ordered chain itself is never adopted from `source` (the stored
+        // side stays authoritative, so a cleared chain is never resurrected);
+        // only blank entry keys inherit, and only from a same-provider entry.
+        inherit_fallback_entry_keys(&mut self.fallback_models, &source.fallback_key_donors());
     }
 
     /// Reconcile a conflicting fallback-tier intent onto `self`. The stored
@@ -872,7 +1006,14 @@ impl HubBotConfig {
     /// is the Rust mirror of the broker's save-time rule that a fallback
     /// provider switch never forwards the previous tier's key. The stored
     /// tier's own (consistent) key, when present, replaces it.
+    ///
+    /// The stored `fallback_models` chain is likewise authoritative: it
+    /// replaces the traveling chain, and its blank (redacted) keys inherit
+    /// only from a same-provider traveling entry.
     fn reconcile_fallback_tier(&mut self, stored: &HubBotConfig) {
+        let traveling_donors = self.fallback_key_donors();
+        self.fallback_models = stored.fallback_models.clone();
+        inherit_fallback_entry_keys(&mut self.fallback_models, &traveling_donors);
         let stored_tier = stored.effective_fallback_provider();
         if stored_tier.eq_ignore_ascii_case(&self.effective_fallback_provider()) {
             return;
@@ -2053,6 +2194,226 @@ mod tests {
         assert_eq!(
             merged_kept.fallback_api_key.as_deref(),
             Some("kept-fallback-key")
+        );
+    }
+
+    fn entry(provider: &str, model: &str, api_key: Option<&str>) -> HubBotFallbackEntry {
+        HubBotFallbackEntry {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            base_url: None,
+            api_key: api_key.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn fallback_models_parse_and_debug_redacts_entry_keys() {
+        assert!(HubBotConfig::default().fallback_models.is_empty());
+        let config: HubBotConfig = serde_json::from_value(serde_json::json!({
+            "fallback_models": [
+                {"provider": "opencode", "model": "jev-1.13-free"},
+                {"provider": "zai", "model": "glm-5.3-air",
+                 "base_url": "https://api.z.ai/v4", "api_key": "sk-chain-secret"}
+            ]
+        }))
+        .expect("config");
+        assert_eq!(config.fallback_models.len(), 2);
+        assert_eq!(config.fallback_models[0].base_url, None);
+        assert_eq!(config.fallback_models[0].api_key, None);
+        assert_eq!(
+            config.fallback_models[1].api_key.as_deref(),
+            Some("sk-chain-secret")
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("sk-chain-secret"), "{debug}");
+        assert!(debug.contains("glm-5.3-air"), "{debug}");
+    }
+
+    #[test]
+    fn effective_fallback_chain_normalizes_skips_inactive_and_caps() {
+        let mut models = vec![
+            HubBotFallbackEntry {
+                provider: " OpenCode ".to_owned(),
+                model: " jev-1.13-free ".to_owned(),
+                base_url: Some("  ".to_owned()),
+                api_key: Some(" key-a ".to_owned()),
+            },
+            entry("", "m", None),
+            entry("none", "m", None),
+            entry("zai", "  ", None),
+        ];
+        models.extend((0..8).map(|index| entry("openai", &format!("model-{index}"), None)));
+        let config = HubBotConfig {
+            // Legacy fields never mix into an explicit chain.
+            fallback_provider: Some("zai".to_owned()),
+            fallback_model: Some("legacy".to_owned()),
+            fallback_models: models,
+            ..HubBotConfig::default()
+        };
+        let chain = config.effective_fallback_chain();
+        assert_eq!(chain.len(), MAX_FALLBACK_MODELS);
+        assert_eq!(
+            chain[0],
+            HubBotFallbackEntry {
+                provider: "opencode".to_owned(),
+                model: "jev-1.13-free".to_owned(),
+                base_url: None,
+                api_key: Some("key-a".to_owned()),
+            }
+        );
+        assert_eq!(chain[1].model, "model-0");
+        assert_eq!(chain[5].model, "model-4");
+
+        // A non-empty list with no active entries disables failover entirely.
+        let all_inactive = HubBotConfig {
+            fallback_provider: Some("zai".to_owned()),
+            fallback_model: Some("legacy".to_owned()),
+            fallback_models: vec![entry("none", "m", None)],
+            ..HubBotConfig::default()
+        };
+        assert!(all_inactive.effective_fallback_chain().is_empty());
+    }
+
+    #[test]
+    fn effective_fallback_chain_synthesizes_legacy_flat_tier() {
+        let legacy = HubBotConfig {
+            fallback_provider: Some("OpenCode-Zen".to_owned()),
+            fallback_model: Some(" jev-1.13-free ".to_owned()),
+            fallback_base_url: Some("https://opencode.ai/zen/v1".to_owned()),
+            fallback_api_key: Some("sk-legacy".to_owned()),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(
+            legacy.effective_fallback_chain(),
+            vec![HubBotFallbackEntry {
+                provider: "opencode-zen".to_owned(),
+                model: "jev-1.13-free".to_owned(),
+                base_url: Some("https://opencode.ai/zen/v1".to_owned()),
+                api_key: Some("sk-legacy".to_owned()),
+            }]
+        );
+        let blank_model = HubBotConfig {
+            fallback_model: Some(" ".to_owned()),
+            ..legacy.clone()
+        };
+        assert!(blank_model.effective_fallback_chain().is_empty());
+        let disabled = HubBotConfig {
+            fallback_provider: Some("none".to_owned()),
+            ..legacy
+        };
+        assert!(disabled.effective_fallback_chain().is_empty());
+        assert!(
+            HubBotConfig::default()
+                .effective_fallback_chain()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn fallback_models_merges_keep_stored_chain_and_never_cross_providers() {
+        // Stored (broker-redacted) chain: authoritative order, blank keys.
+        let stored = HubBotConfig {
+            provider: "zai".to_owned(),
+            model: "glm-5.3".to_owned(),
+            fallback_models: vec![
+                entry("opencode-zen", "jev-1.13-free", None),
+                entry("openai", "gpt-mini", Some("")),
+                entry("zai", "glm-5.3-air", Some("stored-zai-key")),
+            ],
+            ..HubBotConfig::default()
+        };
+        // Authenticated turn chain carries live keys in a different order and
+        // an entry the stored chain no longer declares.
+        let turn_auth = HubBotConfig {
+            provider: "zai".to_owned(),
+            api_key: "live-zai".to_owned(),
+            fallback_models: vec![
+                entry("anthropic", "claude-x", Some("anthropic-key")),
+                entry("opencode", "jev-1.13-free", Some("live-opencode-key")),
+                entry("zai", "glm-5.3-air", Some("live-zai-air-key")),
+            ],
+            ..HubBotConfig::default()
+        };
+        let merged = stored.merge_authenticated(&turn_auth);
+        assert_eq!(
+            merged.fallback_models,
+            vec![
+                entry("opencode-zen", "jev-1.13-free", Some("live-opencode-key")),
+                // No same-provider donor: the anthropic key never leaks here.
+                entry("openai", "gpt-mini", Some("")),
+                // The stored entry's own key stays authoritative.
+                entry("zai", "glm-5.3-air", Some("stored-zai-key")),
+            ]
+        );
+
+        // A stored chain that was cleared is never resurrected by the turn.
+        let cleared = HubBotConfig {
+            fallback_models: Vec::new(),
+            ..stored.clone()
+        };
+        assert!(
+            cleared
+                .merge_authenticated(&turn_auth)
+                .fallback_models
+                .is_empty()
+        );
+
+        // The legacy flat key donates only within its own provider.
+        let legacy_auth = HubBotConfig {
+            provider: "zai".to_owned(),
+            fallback_provider: Some("openai".to_owned()),
+            fallback_model: Some("gpt-legacy".to_owned()),
+            fallback_api_key: Some("legacy-openai-key".to_owned()),
+            ..HubBotConfig::default()
+        };
+        let merged_legacy = stored.merge_authenticated(&legacy_auth);
+        assert_eq!(
+            merged_legacy.fallback_models[1].api_key.as_deref(),
+            Some("legacy-openai-key")
+        );
+        assert_eq!(merged_legacy.fallback_models[0].api_key, None);
+    }
+
+    #[test]
+    fn fallback_models_overlay_inherits_same_provider_keys_only() {
+        let fresh = HubBotConfig {
+            provider: "zai".to_owned(),
+            model: "glm-5.3".to_owned(),
+            fallback_models: vec![
+                entry("opencode", "jev-1.13-free", None),
+                entry("openai", "gpt-mini", None),
+            ],
+            ..HubBotConfig::default()
+        };
+        let cached = HubBotConfig {
+            provider: "zai".to_owned(),
+            api_key: "cached-zai".to_owned(),
+            fallback_models: vec![
+                entry("opencode", "other-free", Some("cached-opencode-key")),
+                entry("anthropic", "claude-x", Some("cached-anthropic-key")),
+            ],
+            ..HubBotConfig::default()
+        };
+        let overlaid = fresh.overlay_cached_credentials(&cached);
+        assert_eq!(
+            overlaid.fallback_models,
+            vec![
+                entry("opencode", "jev-1.13-free", Some("cached-opencode-key")),
+                entry("openai", "gpt-mini", None),
+            ]
+        );
+
+        // A fresh (stored) empty chain stays empty: the cached chain is
+        // never resurrected.
+        let fresh_empty = HubBotConfig {
+            fallback_models: Vec::new(),
+            ..fresh
+        };
+        assert!(
+            fresh_empty
+                .overlay_cached_credentials(&cached)
+                .fallback_models
+                .is_empty()
         );
     }
 }

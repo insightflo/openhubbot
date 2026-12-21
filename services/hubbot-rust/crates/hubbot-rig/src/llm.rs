@@ -952,9 +952,9 @@ pub struct HubBotLlmClient {
     deferred_disabled: Arc<AtomicBool>,
     replay_cache: AnthropicReplayCache,
     reasoning: ReasoningEffort,
-    /// Optional automatic-failover client (the additive `fallback_*` config
-    /// tier). Kept boxed so the primary client's address stays stable.
-    fallback: Option<Box<HubBotLlmClient>>,
+    /// Ordered automatic-failover clients (the `fallback_models` chain, or
+    /// the legacy flat `fallback_*` tier), tried in order after the primary.
+    fallbacks: Vec<HubBotLlmClient>,
 }
 
 impl ReasoningEffort {
@@ -1059,7 +1059,7 @@ impl HubBotLlmClient {
             deferred_disabled: Arc::new(AtomicBool::new(false)),
             replay_cache: Arc::new(Mutex::new(VecDeque::new())),
             reasoning: ReasoningEffort::Auto,
-            fallback: None,
+            fallbacks: Vec::new(),
         })
     }
 
@@ -1095,90 +1095,71 @@ impl HubBotLlmClient {
         ))
         .with_idle_timeout(env_secs(ENV_IDLE_TIMEOUT_SECS).unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT))
         .with_reasoning_effort(config.effective_reasoning_effort());
-        // The optional failover tier fails open: a misconfigured fallback
-        // never blocks the primary brain.
-        let fallback = Self::fallback_client_from_config(config, &client);
-        Ok(client.with_fallback(fallback))
+        // The optional failover chain fails open: a misconfigured fallback
+        // entry never blocks the primary brain or the remaining entries.
+        let fallbacks = Self::fallback_clients_from_config(config, &client);
+        Ok(client.with_fallbacks(fallbacks))
     }
 
-    /// Build the optional automatic-failover client from the additive
-    /// `fallback_*` config fields. Returns `None` when the tier is disabled
-    /// (`"none"`/blank provider or a blank model), when it duplicates the
-    /// primary provider+model pair, or when the fallback wire is
-    /// misconfigured (logged secret-free; fail-open). A blank
-    /// `fallback_api_key` inherits the primary credential only within the
-    /// same provider; a keyless OpenCode free model runs with its optional
-    /// Bearer wire, so it needs no key at all.
-    fn fallback_client_from_config(config: &HubBotConfig, primary: &Self) -> Option<Self> {
-        let raw_provider = config
-            .fallback_provider
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if raw_provider.is_empty() || raw_provider == "none" {
-            return None;
-        }
-        let model = config
-            .fallback_model
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        if model.is_empty() {
-            return None;
-        }
-        let fallback_provider = canonical_provider_id(&raw_provider);
-        let distinct = fallback_provider != primary.provider || model != primary.model.trim();
-        if !distinct {
-            return None;
-        }
-        let explicit_key = config
-            .fallback_api_key
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let credential = if !explicit_key.is_empty() {
-            explicit_key
-        } else if fallback_provider == primary.provider {
-            primary.credential.clone()
-        } else {
-            String::new()
-        };
-        let base_url = config
-            .fallback_base_url
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .trim_end_matches('/')
-            .to_owned();
-        match Self::new(
-            fallback_provider.clone(),
-            model.clone(),
-            base_url.clone(),
-            credential,
-            primary.timeout,
-        ) {
-            Ok(client) => Some(
-                client
-                    .with_streaming(streaming_from_env_and_endpoint(
-                        &fallback_provider,
-                        &base_url,
-                    ))
-                    .with_idle_timeout(primary.idle_timeout)
-                    .with_reasoning_effort(config.effective_reasoning_effort()),
-            ),
-            Err(error) => {
-                tracing::warn!(
-                    fallback_provider = %fallback_provider,
-                    fallback_model = %model,
-                    error = %error,
-                    "fallback LLM config invalid; automatic failover disabled"
-                );
-                None
+    /// Build the ordered automatic-failover clients from
+    /// [`HubBotConfig::effective_fallback_chain`] (the `fallback_models`
+    /// chain, or the legacy flat `fallback_*` tier). Entries are kept in
+    /// order; an entry whose canonical provider+model pair duplicates the
+    /// primary or an earlier built fallback is skipped, and a misconfigured
+    /// entry is skipped with a secret-free warning (fail-open) so the
+    /// remaining entries still run. A blank entry key inherits the primary
+    /// credential only within the same provider; a keyless OpenCode free
+    /// model runs with its optional Bearer wire, so it needs no key at all.
+    fn fallback_clients_from_config(config: &HubBotConfig, primary: &Self) -> Vec<Self> {
+        let mut seen = vec![(primary.provider.clone(), primary.model.trim().to_owned())];
+        let mut clients = Vec::new();
+        for entry in config.effective_fallback_chain() {
+            let fallback_provider = canonical_provider_id(&entry.provider);
+            let pair = (fallback_provider.clone(), entry.model.clone());
+            if seen.contains(&pair) {
+                continue;
+            }
+            let credential = match entry.api_key {
+                Some(key) => key,
+                None if fallback_provider == primary.provider => primary.credential.clone(),
+                None => String::new(),
+            };
+            let base_url = entry
+                .base_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned();
+            match Self::new(
+                fallback_provider.clone(),
+                entry.model.clone(),
+                base_url.clone(),
+                credential,
+                primary.timeout,
+            ) {
+                Ok(client) => {
+                    seen.push(pair);
+                    clients.push(
+                        client
+                            .with_streaming(streaming_from_env_and_endpoint(
+                                &fallback_provider,
+                                &base_url,
+                            ))
+                            .with_idle_timeout(primary.idle_timeout)
+                            .with_reasoning_effort(config.effective_reasoning_effort()),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        fallback_provider = %fallback_provider,
+                        fallback_model = %entry.model,
+                        error = %error,
+                        "fallback LLM config entry invalid; skipping it in the failover chain"
+                    );
+                }
             }
         }
+        clients
     }
 
     /// Override the per-turn (non-streaming) timeout. `Duration::ZERO`
@@ -1215,11 +1196,29 @@ impl HubBotLlmClient {
         self
     }
 
-    /// Attach the automatic-failover client used by [`Self::complete`] when
-    /// the primary provider fails with a non-cancellation error.
+    /// Append one automatic-failover client to the end of the chain used by
+    /// [`Self::complete`] when earlier attempts fail with a non-cancellation
+    /// error. `None` leaves the chain unchanged.
     pub fn with_fallback(mut self, fallback: Option<HubBotLlmClient>) -> Self {
-        self.fallback = fallback.map(Box::new);
+        self.fallbacks.extend(fallback);
         self
+    }
+
+    /// Replace the ordered automatic-failover chain used by
+    /// [`Self::complete`].
+    pub fn with_fallbacks(mut self, fallbacks: Vec<HubBotLlmClient>) -> Self {
+        self.fallbacks = fallbacks;
+        self
+    }
+
+    /// Whether at least one automatic-failover client is configured.
+    pub fn has_fallback(&self) -> bool {
+        !self.fallbacks.is_empty()
+    }
+
+    /// Number of automatic-failover clients in the chain.
+    pub fn fallback_count(&self) -> usize {
+        self.fallbacks.len()
     }
 
     /// The configured reasoning effort level.
@@ -1266,58 +1265,83 @@ impl HubBotLlmClient {
         if cancellation.is_cancelled() {
             return Err(LlmError::Cancelled);
         }
-        match self
+        let primary_error = match self
             .complete_once(messages, tools, max_tokens, &cancellation)
             .await
         {
-            Ok(response) => Ok(response),
+            Ok(response) => return Ok(response),
             // A cancelled turn is a client decision, never a provider
-            // failure: it must never trigger the failover tier.
-            Err(error) if matches!(error, LlmError::Cancelled) => Err(error),
-            Err(error) => match &self.fallback {
-                None => Err(error),
-                Some(fallback) => {
-                    // Secret-free failover notice: only the error kind is
-                    // logged, never the provider message text.
-                    tracing::warn!(
-                        provider = %self.provider,
-                        model = %self.model,
-                        fallback_provider = %fallback.provider,
-                        fallback_model = %fallback.model,
-                        error_kind = llm_error_kind(&error),
-                        "primary LLM completion failed; failing over to the fallback provider"
-                    );
-                    // Boxed so the recursive `complete` future stays sized.
-                    let outcome =
-                        Box::pin(fallback.complete(messages, tools, max_tokens, cancellation))
-                            .await;
-                    match outcome {
-                        Ok(response) => Ok(response),
-                        Err(fallback_error) => {
-                            Err(self.combine_failover_errors(&error, fallback_error))
-                        }
-                    }
-                }
-            },
+            // failure: it must never trigger the failover chain.
+            Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
+            Err(error) => error,
+        };
+        if self.fallbacks.is_empty() {
+            return Err(primary_error);
         }
+        let mut previous_kind = llm_error_kind(&primary_error);
+        let mut failures = Vec::with_capacity(self.fallbacks.len());
+        for (index, fallback) in self.fallbacks.iter().enumerate() {
+            // Secret-free failover notice: only the error kind is logged,
+            // never the provider message text.
+            tracing::warn!(
+                provider = %self.provider,
+                model = %self.model,
+                fallback_index = index + 1,
+                fallback_provider = %fallback.provider,
+                fallback_model = %fallback.model,
+                error_kind = previous_kind,
+                "LLM completion failed; failing over to the next fallback provider"
+            );
+            match fallback
+                .complete_once(messages, tools, max_tokens, &cancellation)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
+                Err(error) => {
+                    previous_kind = llm_error_kind(&error);
+                    failures.push((fallback, error));
+                }
+            }
+        }
+        Err(self.combine_failover_errors(&primary_error, &failures))
     }
 
-    /// Combine primary + fallback failures after a failed automatic failover.
-    /// Timeout/Cancelled from the fallback keep their identity (callers key
-    /// retry and cancellation handling off them); everything else collapses
-    /// into one redacted provider error that names the primary failure kind.
-    fn combine_failover_errors(&self, primary: &LlmError, fallback: LlmError) -> LlmError {
-        if matches!(fallback, LlmError::Cancelled | LlmError::Timeout { .. }) {
-            return fallback;
+    /// Combine the primary failure with every fallback failure (in chain
+    /// order) after the whole failover chain failed. A timeout from the last
+    /// fallback keeps its identity (callers key retry handling off it);
+    /// everything else collapses into one redacted provider error that names
+    /// the primary failure kind and each fallback failure in order.
+    fn combine_failover_errors(
+        &self,
+        primary: &LlmError,
+        failures: &[(&HubBotLlmClient, LlmError)],
+    ) -> LlmError {
+        if let Some((_, last @ LlmError::Timeout { .. })) = failures.last() {
+            return last.clone();
         }
+        let summary = failures
+            .iter()
+            .enumerate()
+            .map(|(index, (client, error))| {
+                format!(
+                    "#{} {}/{}: {error}",
+                    index + 1,
+                    client.provider,
+                    client.model
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
         self.redacted_provider_error(format!(
-            "primary LLM ({}) and fallback LLM completions both failed: {fallback}",
+            "primary LLM ({}) and all {} fallback LLM completions failed: {summary}",
             llm_error_kind(primary),
+            failures.len(),
         ))
     }
 
     /// One primary completion attempt (streaming/deferred dispatch), with no
-    /// failover. [`Self::complete`] wraps this with the fallback tier.
+    /// failover. [`Self::complete`] wraps this with the fallback chain.
     async fn complete_once(
         &self,
         messages: &[LlmMessage],
@@ -3081,7 +3105,7 @@ mod tests {
             ..HubBotConfig::default()
         };
         let client = HubBotLlmClient::from_config(&inherit).expect("client");
-        let fb = client.fallback.as_ref().expect("same-provider fallback");
+        let fb = client.fallbacks.first().expect("same-provider fallback");
         assert_eq!(fb.provider, "zai");
         assert_eq!(fb.model, "glm-5.3-air");
         assert_eq!(fb.credential, "zai-secret", "must inherit the primary key");
@@ -3101,7 +3125,7 @@ mod tests {
             ..HubBotConfig::default()
         };
         let client = HubBotLlmClient::from_config(&keyless).expect("client");
-        let fb = client.fallback.as_ref().expect("keyless opencode fallback");
+        let fb = client.fallbacks.first().expect("keyless opencode fallback");
         assert_eq!(fb.provider, "opencode");
         assert_eq!(fb.model, "jev-1.13-free");
         assert_eq!(fb.base_url, "https://opencode.ai/zen/v1");
@@ -3113,7 +3137,7 @@ mod tests {
             ..keyless.clone()
         };
         let client = HubBotLlmClient::from_config(&explicit).expect("client");
-        let fb = client.fallback.as_ref().expect("explicit-key fallback");
+        let fb = client.fallbacks.first().expect("explicit-key fallback");
         assert_eq!(fb.credential, "explicit-fallback-key");
 
         // A duplicate provider+model pair is not a fallback: the tier stays
@@ -3125,7 +3149,7 @@ mod tests {
         };
         let client = HubBotLlmClient::from_config(&duplicate).expect("client");
         assert!(
-            client.fallback.is_none(),
+            client.fallbacks.is_empty(),
             "duplicate provider+model must not build a fallback"
         );
 
@@ -3137,7 +3161,7 @@ mod tests {
         };
         let client = HubBotLlmClient::from_config(&broken).expect("client");
         assert!(
-            client.fallback.is_none(),
+            client.fallbacks.is_empty(),
             "broken fallback config must disable the tier, not fail the primary"
         );
     }
@@ -3173,6 +3197,301 @@ mod tests {
         assert_eq!(response.text, "config fallback reply");
         assert_eq!(primary.requests().len(), 1);
         assert_eq!(fallback.requests().len(), 1);
+    }
+
+    fn fallback_entry(
+        provider: &str,
+        model: &str,
+        base_url: Option<String>,
+        api_key: Option<&str>,
+    ) -> crate::config::HubBotFallbackEntry {
+        crate::config::HubBotFallbackEntry {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            base_url,
+            api_key: api_key.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn three_entry_chain_fails_over_sequentially_until_one_succeeds() {
+        let primary =
+            MockHttpServer::start(|_| (429, json!({"error": {"message": "rate limited"}}))).await;
+        let first =
+            MockHttpServer::start(|_| (500, json!({"error": {"message": "first down"}}))).await;
+        let second = MockHttpServer::start(|_| (200, openai_reply("second fallback reply"))).await;
+        let client =
+            openai_client(primary.url("/v1"), Duration::from_secs(5)).with_fallbacks(vec![
+                openai_client(first.url("/v1"), Duration::from_secs(5)),
+                openai_client(second.url("/v1"), Duration::from_secs(5)),
+            ]);
+        assert!(client.has_fallback());
+        assert_eq!(client.fallback_count(), 2);
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("second fallback completion");
+        assert_eq!(response.text, "second fallback reply");
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(first.requests().len(), 1);
+        assert_eq!(second.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn chain_stops_at_the_first_successful_fallback() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let first = MockHttpServer::start(|_| (200, openai_reply("first fallback reply"))).await;
+        let second = MockHttpServer::start(|_| (200, openai_reply("second fallback reply"))).await;
+        let client =
+            openai_client(primary.url("/v1"), Duration::from_secs(5)).with_fallbacks(vec![
+                openai_client(first.url("/v1"), Duration::from_secs(5)),
+                openai_client(second.url("/v1"), Duration::from_secs(5)),
+            ]);
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("first fallback completion");
+        assert_eq!(response.text, "first fallback reply");
+        assert_eq!(first.requests().len(), 1);
+        assert_eq!(
+            second.requests().len(),
+            0,
+            "a later fallback must not run once an earlier one succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_on_primary_or_a_fallback_aborts_the_rest_of_the_chain() {
+        // Cancelled while the primary is in flight: no fallback runs.
+        let (primary_url, primary_task) = start_hanging_server().await;
+        let first = MockHttpServer::start(|_| (200, openai_reply("first"))).await;
+        let second = MockHttpServer::start(|_| (200, openai_reply("second"))).await;
+        let client = openai_client(primary_url, Duration::from_secs(30)).with_fallbacks(vec![
+            openai_client(first.url("/v1"), Duration::from_secs(5)),
+            openai_client(second.url("/v1"), Duration::from_secs(5)),
+        ]);
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let error = client
+            .complete(&[LlmMessage::user("ping")], &[], None, token)
+            .await
+            .expect_err("cancelled primary");
+        assert_eq!(error, LlmError::Cancelled);
+        assert_eq!(first.requests().len(), 0);
+        assert_eq!(second.requests().len(), 0);
+        primary_task.abort();
+
+        // Cancelled while fallback #1 is in flight: fallback #2 never runs.
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let (first_url, first_task) = start_hanging_server().await;
+        let second = MockHttpServer::start(|_| (200, openai_reply("second"))).await;
+        let client =
+            openai_client(primary.url("/v1"), Duration::from_secs(5)).with_fallbacks(vec![
+                openai_client(first_url, Duration::from_secs(30)),
+                openai_client(second.url("/v1"), Duration::from_secs(5)),
+            ]);
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel.cancel();
+        });
+        let error = client
+            .complete(&[LlmMessage::user("ping")], &[], None, token)
+            .await
+            .expect_err("cancelled fallback #1");
+        assert_eq!(error, LlmError::Cancelled);
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(
+            second.requests().len(),
+            0,
+            "cancellation must abort the chain without trying later fallbacks"
+        );
+        first_task.abort();
+    }
+
+    #[tokio::test]
+    async fn exhausted_chain_combines_failures_in_order_without_secrets() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let first =
+            MockHttpServer::start(|_| (500, json!({"error": {"message": "first broke"}}))).await;
+        let second =
+            MockHttpServer::start(|_| (502, json!({"error": {"message": "second broke"}}))).await;
+        let client =
+            openai_client(primary.url("/v1"), Duration::from_secs(5)).with_fallbacks(vec![
+                openai_client(first.url("/v1"), Duration::from_secs(5)),
+                openai_client(second.url("/v1"), Duration::from_secs(5)),
+            ]);
+        let error = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("whole chain fails");
+        let LlmError::Provider(message) = error else {
+            panic!("expected a combined provider error");
+        };
+        assert!(
+            message.contains("all 2 fallback LLM completions failed"),
+            "{message}"
+        );
+        let first_at = message.find("#1 ").expect("first fallback summary");
+        let second_at = message.find("#2 ").expect("second fallback summary");
+        assert!(
+            first_at < second_at,
+            "summaries must keep chain order: {message}"
+        );
+        assert!(!message.contains(API_SECRET), "{message}");
+    }
+
+    #[test]
+    fn from_config_chain_dedupes_pairs_and_skips_broken_entries() {
+        let config = HubBotConfig {
+            provider: "openai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "gpt-test".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: API_SECRET.to_owned(),
+            // Legacy fields are ignored once the ordered chain is present.
+            fallback_provider: Some("zai".to_owned()),
+            fallback_model: Some("glm-legacy".to_owned()),
+            fallback_api_key: Some("legacy-key".to_owned()),
+            fallback_models: vec![
+                fallback_entry(
+                    "opencode",
+                    "jev-1.13-free",
+                    Some("https://opencode.ai/zen/v1/".to_owned()),
+                    None,
+                ),
+                fallback_entry("totally-unknown", "m", None, None),
+                fallback_entry("OpenAI", " gpt-test ", None, None),
+                fallback_entry("opencode-zen", "jev-1.13-free", None, None),
+                fallback_entry("none", "ignored", None, None),
+                fallback_entry("openai", "gpt-mini", None, Some("  ")),
+                fallback_entry("zai", "glm-5.3-air", None, Some("zai-explicit")),
+                fallback_entry("zai", "glm-5.3-no-key", None, None),
+            ],
+            ..HubBotConfig::default()
+        };
+        let client = HubBotLlmClient::from_config(&config).expect("client");
+        let pairs = client
+            .fallbacks
+            .iter()
+            .map(|fb| (fb.provider.as_str(), fb.model.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            vec![
+                ("opencode", "jev-1.13-free"),
+                ("openai", "gpt-mini"),
+                ("zai", "glm-5.3-air"),
+            ],
+            "duplicates, disabled, and broken entries are skipped in order"
+        );
+        assert_eq!(client.fallback_count(), 3);
+        assert_eq!(client.fallbacks[0].base_url, "https://opencode.ai/zen/v1");
+        assert!(
+            client.fallbacks[0].credential.is_empty(),
+            "keyless opencode"
+        );
+        assert_eq!(
+            client.fallbacks[1].credential, API_SECRET,
+            "same-provider entry inherits the primary key"
+        );
+        assert_eq!(client.fallbacks[2].credential, "zai-explicit");
+    }
+
+    #[tokio::test]
+    async fn from_config_chain_fails_open_past_a_broken_middle_entry() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let first =
+            MockHttpServer::start(|_| (500, json!({"error": {"message": "first down"}}))).await;
+        let last = MockHttpServer::start(|_| (200, openai_reply("last entry reply"))).await;
+        let config = HubBotConfig {
+            provider: "openai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "gpt-test".to_owned(),
+            base_url: primary.url("/v1"),
+            api_key: API_SECRET.to_owned(),
+            fallback_models: vec![
+                fallback_entry("opencode", "jev-1.13-free", Some(first.url("/v1")), None),
+                // Missing required key for a different provider: skipped.
+                fallback_entry("zai", "glm-5.3", None, None),
+                fallback_entry(
+                    "openai",
+                    "gpt-backup",
+                    Some(last.url("/v1")),
+                    Some("backup-key"),
+                ),
+            ],
+            ..HubBotConfig::default()
+        };
+        let client = HubBotLlmClient::from_config(&config).expect("client");
+        assert_eq!(client.fallback_count(), 2);
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("last entry completion");
+        assert_eq!(response.text, "last entry reply");
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(first.requests().len(), 1);
+        assert_eq!(last.requests().len(), 1);
+    }
+
+    #[test]
+    fn from_config_legacy_flat_fields_build_a_single_entry_chain() {
+        let config = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            api_key: "zai-secret".to_owned(),
+            fallback_provider: Some("OpenCode".to_owned()),
+            fallback_model: Some(" jev-1.13-free ".to_owned()),
+            fallback_base_url: Some("https://opencode.ai/zen/v1".to_owned()),
+            ..HubBotConfig::default()
+        };
+        let client = HubBotLlmClient::from_config(&config).expect("client");
+        assert_eq!(client.fallback_count(), 1);
+        let fb = &client.fallbacks[0];
+        assert_eq!(fb.provider, "opencode");
+        assert_eq!(fb.model, "jev-1.13-free");
+        assert!(
+            fb.credential.is_empty(),
+            "never inherits a cross-provider key"
+        );
+
+        let disabled = HubBotConfig {
+            fallback_provider: Some("none".to_owned()),
+            ..config
+        };
+        let client = HubBotLlmClient::from_config(&disabled).expect("client");
+        assert!(!client.has_fallback());
     }
 
     #[test]
