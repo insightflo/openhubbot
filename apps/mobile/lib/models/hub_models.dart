@@ -2677,6 +2677,10 @@ class HubBotSeedGuidelinesResult {
 /// (`fallback_models`); extra entries are dropped client side too.
 const int kHubBotMaxFallbackModels = 6;
 
+/// Reasoning levels the optional frontier (심화) model slot accepts
+/// (`frontier_reasoning_effort`); `''` means the provider default.
+const kHubBotFrontierReasoningLevels = <String>['low', 'medium', 'high'];
+
 /// One ordered backup model in the HubBot fallback chain (`fallback_models`).
 ///
 /// The hub never returns raw keys: [hasApiKey] / [apiKeyHint] mirror the
@@ -2818,6 +2822,12 @@ class HubBotConfig {
     this.hasFallbackApiKey = false,
     this.fallbackApiKeyHint = '',
     this.fallbackModels = const <HubBotFallbackEntry>[],
+    this.frontierProvider = 'none',
+    this.frontierModel = '',
+    this.frontierBaseUrl = '',
+    this.hasFrontierApiKey = false,
+    this.frontierApiKeyHint = '',
+    this.frontierReasoningEffort = '',
   });
 
   const HubBotConfig.empty() : this();
@@ -2938,6 +2948,35 @@ class HubBotConfig {
   /// [HubBotConfig.fromJson] then synthesizes a single entry from them.
   final List<HubBotFallbackEntry> fallbackModels;
 
+  /// Optional frontier (심화) model provider id (`frontier_provider`) that
+  /// complex planning / verification turns auto-escalate to while the
+  /// decision model is on. `none` disables the slot; older hubs omit it.
+  final String frontierProvider;
+
+  /// Frontier model id (`frontier_model`); empty when unused or unset.
+  final String frontierModel;
+
+  /// Optional OpenAI-compatible base URL for the frontier model
+  /// (`frontier_base_url`); empty means the provider default.
+  final String frontierBaseUrl;
+
+  /// `true` when the hub holds a stored frontier API key; the key itself is
+  /// NEVER returned (`has_frontier_api_key`).
+  final bool hasFrontierApiKey;
+
+  /// Masked frontier API key hint (`frontier_api_key_hint`).
+  final String frontierApiKeyHint;
+
+  /// Frontier reasoning effort (`frontier_reasoning_effort`): `''` (provider
+  /// default) | `low` | `medium` | `high`.
+  final String frontierReasoningEffort;
+
+  /// `true` when a frontier provider is configured (not `none`).
+  bool get isFrontierActive {
+    final id = frontierProvider.trim();
+    return id.isNotEmpty && id != 'none';
+  }
+
   /// Normalized reasoning level, safe against hub garbage (`auto` fallback).
   String get normalizedReasoningEffort =>
       normalizeHubBotReasoningEffort(reasoningEffort);
@@ -3000,6 +3039,43 @@ class HubBotConfig {
     };
   }
 
+  /// Additive update fragment for the optional frontier (심화) model slot:
+  /// the single wire-shape source for `frontier_provider`, `frontier_model`,
+  /// `frontier_base_url` and `frontier_reasoning_effort` (always sent) plus
+  /// the write-only key fields: `frontier_api_key` ships only when [apiKey]
+  /// is non-empty and `clear_frontier_api_key` only when [clearApiKey] is
+  /// true. `none` (or empty) resets the whole slot, matching the hub, and a
+  /// reasoning effort outside `low` / `medium` / `high` falls back to `''`.
+  Map<String, dynamic> toFrontierUpdateJson({
+    required String provider,
+    required String model,
+    String baseUrl = '',
+    String apiKey = '',
+    bool clearApiKey = false,
+    String reasoningEffort = '',
+  }) {
+    final id = provider.trim();
+    if (id.isEmpty || id == 'none') {
+      return const <String, dynamic>{
+        'frontier_provider': 'none',
+        'frontier_model': '',
+        'frontier_base_url': '',
+        'frontier_reasoning_effort': '',
+      };
+    }
+    final effort = reasoningEffort.trim().toLowerCase();
+    return <String, dynamic>{
+      'frontier_provider': id,
+      'frontier_model': model.trim(),
+      'frontier_base_url': baseUrl.trim(),
+      'frontier_reasoning_effort': kHubBotFrontierReasoningLevels.contains(effort)
+          ? effort
+          : '',
+      if (apiKey.trim().isNotEmpty) 'frontier_api_key': apiKey.trim(),
+      if (clearApiKey) 'clear_frontier_api_key': true,
+    };
+  }
+
   /// Additive copy helper: preserves every field and only swaps the two
   /// timezone strings when explicitly provided (`''` resets to auto).
   HubBotConfig copyWith({
@@ -3013,6 +3089,12 @@ class HubBotConfig {
     bool? hasFallbackApiKey,
     String? fallbackApiKeyHint,
     List<HubBotFallbackEntry>? fallbackModels,
+    String? frontierProvider,
+    String? frontierModel,
+    String? frontierBaseUrl,
+    bool? hasFrontierApiKey,
+    String? frontierApiKeyHint,
+    String? frontierReasoningEffort,
   }) {
     return HubBotConfig(
       configured: configured,
@@ -3059,6 +3141,13 @@ class HubBotConfig {
       hasFallbackApiKey: hasFallbackApiKey ?? this.hasFallbackApiKey,
       fallbackApiKeyHint: fallbackApiKeyHint ?? this.fallbackApiKeyHint,
       fallbackModels: fallbackModels ?? this.fallbackModels,
+      frontierProvider: frontierProvider ?? this.frontierProvider,
+      frontierModel: frontierModel ?? this.frontierModel,
+      frontierBaseUrl: frontierBaseUrl ?? this.frontierBaseUrl,
+      hasFrontierApiKey: hasFrontierApiKey ?? this.hasFrontierApiKey,
+      frontierApiKeyHint: frontierApiKeyHint ?? this.frontierApiKeyHint,
+      frontierReasoningEffort:
+          frontierReasoningEffort ?? this.frontierReasoningEffort,
     );
   }
 
@@ -3113,6 +3202,12 @@ class HubBotConfig {
       hasFallbackApiKey: hasFallbackApiKey,
       fallbackApiKeyHint: fallbackApiKeyHint,
       fallbackModels: fallbackModels,
+      frontierProvider: frontierProvider,
+      frontierModel: frontierModel,
+      frontierBaseUrl: frontierBaseUrl,
+      hasFrontierApiKey: hasFrontierApiKey,
+      frontierApiKeyHint: frontierApiKeyHint,
+      frontierReasoningEffort: frontierReasoningEffort,
       hasDecisionApiKey: hasDecisionApiKey,
       decisionApiKeyHint: decisionApiKeyHint,
       decisionConfidenceThreshold: decisionConfidenceThreshold,
@@ -3306,6 +3401,28 @@ class HubBotConfig {
       hasFallbackApiKey: hasFallbackApiKey,
       fallbackApiKeyHint: fallbackApiKeyHint,
       fallbackModels: fallbackModels,
+      frontierProvider:
+          _stringOrNull(raw['frontier_provider'] ?? json['frontier_provider']) ??
+          'none',
+      frontierModel:
+          _stringOrNull(raw['frontier_model'] ?? json['frontier_model']) ?? '',
+      frontierBaseUrl:
+          _stringOrNull(raw['frontier_base_url'] ?? json['frontier_base_url']) ??
+          '',
+      hasFrontierApiKey:
+          raw['has_frontier_api_key'] == true ||
+          json['has_frontier_api_key'] == true,
+      frontierApiKeyHint:
+          _stringOrNull(
+            raw['frontier_api_key_hint'] ?? json['frontier_api_key_hint'],
+          ) ??
+          '',
+      frontierReasoningEffort:
+          _stringOrNull(
+            raw['frontier_reasoning_effort'] ??
+                json['frontier_reasoning_effort'],
+          ) ??
+          '',
     );
   }
 }
