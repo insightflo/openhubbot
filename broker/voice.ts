@@ -6,8 +6,9 @@
 // via VoiceDeps so this module never imports the broker directly.
 
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import type { Database } from "bun:sqlite";
 
 import { RequestValidationError } from "./link_preview";
@@ -95,9 +96,9 @@ export function createVoiceModule(deps: VoiceDeps) {
     PeerNotFoundError,
   } = deps;
 
-// Voice STT configuration: Direct API (Deepgram Nova-3 / ElevenLabs Scribe / OpenAI / Groq, zero worker)
+// Voice STT configuration: Direct API (Deepgram Nova-3 / ElevenLabs Scribe / OpenAI / Groq / Cohere Transcribe 2, zero worker)
 // + optional LiveKit WebRTC real-time calls (persisted in hub_settings or env).
-type DirectSttProvider = "deepgram" | "elevenlabs" | "openai" | "groq";
+type DirectSttProvider = "deepgram" | "elevenlabs" | "openai" | "groq" | "cohere";
 type VoiceSttProvider = DirectSttProvider | "livekit" | "device" | "none";
 type CloudTtsProvider = "openai" | "elevenlabs" | "google" | "deepgram";
 type VoiceTtsProvider = CloudTtsProvider | "device";
@@ -166,7 +167,7 @@ const MAX_VOICE_AUDIO_BYTES = 15 * 1024 * 1024; // 15 MB
 
 function normalizeDirectProvider(raw: unknown): DirectSttProvider | null {
   const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (s === "deepgram" || s === "elevenlabs" || s === "openai" || s === "groq") return s;
+  if (s === "deepgram" || s === "elevenlabs" || s === "openai" || s === "groq" || s === "cohere") return s;
   return null;
 }
 
@@ -257,6 +258,8 @@ function defaultDirectSttModel(provider: DirectSttProvider): string {
       return "gpt-4o-mini-transcribe";
     case "groq":
       return "whisper-large-v3-turbo";
+    case "cohere":
+      return "cohere-transcribe-2.0";
   }
 }
 
@@ -270,6 +273,8 @@ function defaultDirectSttBaseUrl(provider: DirectSttProvider): string {
       return "https://api.openai.com";
     case "groq":
       return "https://api.groq.com/openai";
+    case "cohere":
+      return "https://api.cohere.com";
   }
 }
 
@@ -337,13 +342,14 @@ function getVoiceSttConfig(): VoiceSttConfig {
   const envElevenLabsKey = (process.env.ELEVENLABS_API_KEY ?? process.env.ELEVEN_API_KEY ?? "").trim();
   const envOpenAiKey = (process.env.OPENAI_STT_API_KEY ?? "").trim();
   const envGroqKey = (process.env.GROQ_STT_API_KEY ?? "").trim();
+  const envCohereKey = (process.env.COHERE_STT_API_KEY ?? "").trim();
   const envDirectProvider = normalizeDirectProvider(process.env.PEERS_STT_PROVIDER);
   const storedDirectProvider = normalizeDirectProvider(stored.provider);
 
   const directProvider: DirectSttProvider =
     storedDirectProvider
     ?? envDirectProvider
-    ?? (envDeepgramKey ? "deepgram" : envElevenLabsKey ? "elevenlabs" : envGroqKey ? "groq" : envOpenAiKey ? "openai" : "deepgram");
+    ?? (envDeepgramKey ? "deepgram" : envElevenLabsKey ? "elevenlabs" : envGroqKey ? "groq" : envOpenAiKey ? "openai" : envCohereKey ? "cohere" : "deepgram");
 
   const envKeyForProvider = directProvider === "deepgram"
     ? envDeepgramKey
@@ -351,7 +357,9 @@ function getVoiceSttConfig(): VoiceSttConfig {
       ? envElevenLabsKey
       : directProvider === "groq"
         ? (envGroqKey || (envDirectProvider === "groq" ? (process.env.GROQ_API_KEY ?? "").trim() : ""))
-        : (envOpenAiKey || (envDirectProvider === "openai" ? (process.env.OPENAI_API_KEY ?? "").trim() : ""));
+        : directProvider === "cohere"
+          ? (envCohereKey || (envDirectProvider === "cohere" ? (process.env.COHERE_API_KEY ?? "").trim() : ""))
+          : (envOpenAiKey || (envDirectProvider === "openai" ? (process.env.OPENAI_API_KEY ?? "").trim() : ""));
 
   const uiDirectKey = (stored.direct_api_key ?? "").trim();
   const uiTtsKeyShared = (stored.tts_api_key ?? "").trim();
@@ -601,8 +609,8 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
 
   if (typeof body.provider === "string") {
     const p = body.provider.trim().toLowerCase();
-    if (p && p !== "device" && p !== "deepgram" && p !== "elevenlabs" && p !== "openai" && p !== "groq" && p !== "livekit") {
-      throw new RequestValidationError("지원하지 않는 음성 STT 제공자입니다 (device, deepgram, elevenlabs, openai, groq, livekit).");
+    if (p && p !== "device" && p !== "deepgram" && p !== "elevenlabs" && p !== "openai" && p !== "groq" && p !== "cohere" && p !== "livekit") {
+      throw new RequestValidationError("지원하지 않는 음성 STT 제공자입니다 (device, deepgram, elevenlabs, openai, groq, cohere, livekit).");
     }
     if (p) next.provider = p;
   }
@@ -1148,7 +1156,9 @@ async function testDirectSttConfig(
       ? "ElevenLabs Scribe"
       : provider === "groq"
         ? "Groq Whisper"
-        : "OpenAI Whisper";
+        : provider === "cohere"
+          ? "Cohere Transcribe 2"
+          : "OpenAI Whisper";
 
   if (!apiKey) {
     return Response.json({
@@ -1168,7 +1178,9 @@ async function testDirectSttConfig(
     ? `${base}/v1/projects`
     : provider === "elevenlabs"
       ? `${base}/v1/user`
-      : `${base}/v1/models`;
+      : provider === "cohere"
+        ? `${base}/v2/models?page_size=1`
+        : `${base}/v1/models`;
   const headers: Record<string, string> = { "Accept": "application/json" };
   if (provider === "deepgram") {
     headers["Authorization"] = `Token ${apiKey}`;
@@ -1932,6 +1944,51 @@ function resolveVoiceTranscribeSaveOpts(url: URL, form?: FormData): { enabled: b
   return { enabled, roomId, callKey };
 }
 
+const COHERE_NATIVE_AUDIO_FORMATS = new Set(["wav", "mp3", "mpeg", "mpga", "ogg", "flac"]);
+const FFMPEG_FALLBACK_PATHS = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"];
+
+function resolveFfmpegBinary(): string | null {
+  const found = Bun.which("ffmpeg");
+  if (found) return found;
+  for (const candidate of FFMPEG_FALLBACK_PATHS) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function prepareAudioForCohere(
+  audioBytes: Uint8Array,
+  mimeType: string,
+  filename: string,
+): Promise<{ bytes: Uint8Array; mimeType: string; filename: string } | null> {
+  const mimeSubtype = (mimeType.split("/")[1] ?? "").toLowerCase().replace(/^x-/, "");
+  const ext = (filename.includes(".") ? filename.split(".").pop() ?? "" : "").toLowerCase();
+  if (COHERE_NATIVE_AUDIO_FORMATS.has(mimeSubtype) || COHERE_NATIVE_AUDIO_FORMATS.has(ext)) {
+    return { bytes: audioBytes, mimeType, filename };
+  }
+  const ffmpeg = resolveFfmpegBinary();
+  if (!ffmpeg) return null;
+  const workDir = mkdtempSync(join(tmpdir(), "peers-cohere-stt-"));
+  try {
+    const inPath = join(workDir, `input.${/^[a-z0-9]{1,8}$/.test(ext) ? ext : "bin"}`);
+    const outPath = join(workDir, "output.wav");
+    writeFileSync(inPath, audioBytes);
+    const proc = Bun.spawn(
+      [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", inPath, "-ar", "16000", "-ac", "1", "-f", "wav", outPath],
+      { stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 15_000, killSignal: "SIGKILL" },
+    );
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) return null;
+    const wavBytes = new Uint8Array(readFileSync(outPath));
+    if (wavBytes.byteLength <= 44) return null;
+    return { bytes: wavBytes, mimeType: "audio/wav", filename: "voice.wav" };
+  } catch {
+    return null;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 async function handleVoiceTranscribe(req: Request, url: URL) {
   const cfg = getVoiceSttConfig();
   if (!cfg.directSttEnabled) {
@@ -1939,7 +1996,7 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
       {
         ok: false,
         error: "direct_stt_not_configured",
-        message: "클라우드 STT API 키(Deepgram / ElevenLabs / OpenAI / Groq)가 설정되지 않았습니다.",
+        message: "클라우드 STT API 키(Deepgram / ElevenLabs / OpenAI / Groq / Cohere)가 설정되지 않았습니다.",
       },
       { status: 503 },
     );
@@ -2070,6 +2127,51 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
         provider,
         model: elModel,
         language,
+        latency_ms: Math.max(1, Date.now() - startedAt),
+      }, transcript, saveOpts);
+    }
+
+    if (provider === "cohere") {
+      const prepared = await prepareAudioForCohere(audioBytes, mimeType, filename);
+      if (!prepared) {
+        return Response.json(
+          {
+            ok: false,
+            error: "unsupported_audio_format",
+            message: "Cohere STT 오디오 변환(WAV)에 실패했습니다. wav/ogg/mp3/flac 형식을 사용하거나 서버 ffmpeg 상태를 확인해 주세요.",
+          },
+          { status: 400 },
+        );
+      }
+      const cohereModel = rawModel.replace(/^cohere\//i, "").trim() || "cohere-transcribe-2.0";
+      const cohereLang = (!language || language === "multi") ? "auto" : language;
+      const upstreamForm = new FormData();
+      upstreamForm.append("file", new Blob([prepared.bytes], { type: prepared.mimeType }), prepared.filename);
+      upstreamForm.append("model", cohereModel);
+      upstreamForm.append("language", cohereLang);
+      const res = await fetch(`${base}/v2/audio/transcriptions`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${cfg.directApiKey}`,
+        },
+        body: upstreamForm,
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) {
+        const errTxt = (await res.text().catch(() => "")).trim().slice(0, 200);
+        return Response.json(
+          { ok: false, error: "stt_upstream_error", message: `Cohere 전사 오류 (HTTP ${res.status}${errTxt ? `: ${errTxt}` : ""})` },
+          { status: 502 },
+        );
+      }
+      const data = await res.json() as Record<string, unknown>;
+      const transcript = typeof data?.text === "string" ? data.text.trim() : "";
+      return voiceTranscribeJsonResponse({
+        ok: true,
+        text: transcript,
+        provider,
+        model: cohereModel,
+        language: cohereLang,
         latency_ms: Math.max(1, Date.now() - startedAt),
       }, transcript, saveOpts);
     }
@@ -2479,7 +2581,7 @@ async function testLiveKitSttConfig(body: Record<string, unknown>) {
   const hasDirectKeyInput = typeof body.direct_api_key === "string" && body.direct_api_key.trim().length > 0;
   const shouldTestDirect =
     requestedDirect !== null
-    || (rawProvider !== "livekit" && (hasDirectKeyInput || saved.provider === "deepgram" || saved.provider === "elevenlabs" || saved.provider === "openai" || saved.provider === "groq"));
+    || (rawProvider !== "livekit" && (hasDirectKeyInput || saved.provider === "deepgram" || saved.provider === "elevenlabs" || saved.provider === "openai" || saved.provider === "groq" || saved.provider === "cohere"));
 
   if (shouldTestDirect) {
     const provider: DirectSttProvider = requestedDirect ?? saved.directProvider;
