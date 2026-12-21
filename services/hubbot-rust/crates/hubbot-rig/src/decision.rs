@@ -54,7 +54,7 @@ const GOOGLE_OPENAI_COMPAT_CHAT_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 
 /// Compact classifier system prompt: classify factual-status intent only.
-const DECISION_SYSTEM_PROMPT: &str = "You are a fast pre-turn fact-lookup classifier for a team-hub assistant. Decide whether the user's message needs CURRENT factual hub state (task counts/status, schedules, bot or peer health, shared progress ledgers, rooms, pending approvals) to answer accurately.\nReply with STRICT JSON only: {\"needs_facts\": true|false, \"domains\": [subset of \"tasks\",\"schedules\",\"shared_states\",\"peers\",\"rooms\",\"approvals\"], \"focus\": \"<short question focus, <=120 chars, same language as the user>\", \"confidence\": <number 0.0..1.0>}.\nRules: chit-chat, greetings, opinions, and creative requests need no facts (needs_facts=false, domains=[]). Questions about counts, status, who/what/when, progress, schedules, health, or approvals need facts — pick the minimum domain set. Examples needing facts: \"지금 업무 몇 개야\", \"일정 불일치 있는지 확인해줘\", \"봇들 상태 어때\", \"대기 중 승인 있어?\". No markdown, no code fences, no extra keys.";
+const DECISION_SYSTEM_PROMPT: &str = "You are a fast pre-turn fact-lookup classifier for a team-hub assistant. Decide whether the user's message needs CURRENT factual hub state (task counts/status, schedules, bot or peer health, shared progress ledgers, rooms, pending approvals) to answer accurately.\nReply with STRICT JSON only: {\"needs_facts\": true|false, \"needs_frontier\": true|false, \"domains\": [subset of \"tasks\",\"schedules\",\"shared_states\",\"peers\",\"rooms\",\"approvals\"], \"focus\": \"<short question focus, <=120 chars, same language as the user>\", \"confidence\": <number 0.0..1.0>}.\nRules: chit-chat, greetings, opinions, and creative requests need no facts (needs_facts=false, domains=[]). Questions about counts, status, who/what/when, progress, schedules, health, or approvals need facts; pick the minimum domain set. Set needs_frontier=true ONLY for complex planning, multi-bot orchestration or rebalancing, deep review or verification, or high-risk judgment; everyday chat, status lookups, and short confirmations are needs_frontier=false. Examples needing facts: \"지금 업무 몇 개야\", \"일정 불일치 있는지 확인해줘\", \"봇들 상태 어때\", \"대기 중 승인 있어?\". No markdown, no code fences, no extra keys.";
 
 /// The classifier's verdict for one user message.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +65,10 @@ pub struct DecisionFactPlan {
     pub domains: Vec<String>,
     /// Short focus of the question (<= 120 chars, classifier's language).
     pub focus: String,
+    /// Whether the classifier asks to escalate the turn to the Frontier
+    /// model slot (complex planning, orchestration, deep review, high-risk
+    /// judgment). Defaults to `false` when the classifier omits the key.
+    pub needs_frontier: bool,
     /// Classifier confidence clamped into `0.0..=1.0`.
     pub confidence: f64,
     /// Observed classifier round-trip latency in milliseconds.
@@ -276,10 +280,15 @@ fn parse_decision_plan_content(content: &str, model: &str) -> Option<DecisionFac
         })
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
+    let needs_frontier = value
+        .get("needs_frontier")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(DecisionFactPlan {
         needs_facts,
         domains,
         focus,
+        needs_frontier,
         confidence,
         latency_ms: 0,
         model: model.to_owned(),
@@ -678,6 +687,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_decision_plan_reads_needs_frontier_and_defaults_false() {
+        let escalated = parse_decision_plan_content(
+            "{\"needs_facts\": false, \"needs_frontier\": true, \"domains\": [], \"focus\": \"재배치 계획\", \"confidence\": 0.8}",
+            "m",
+        )
+        .expect("plan with needs_frontier");
+        assert!(escalated.needs_frontier);
+        assert!(!escalated.needs_facts);
+
+        let legacy = parse_decision_plan_content(
+            "{\"needs_facts\": true, \"domains\": [\"tasks\"], \"focus\": \"현황\", \"confidence\": 0.9}",
+            "m",
+        )
+        .expect("legacy plan without needs_frontier");
+        assert!(!legacy.needs_frontier, "omitted key defaults to false");
+
+        let malformed = parse_decision_plan_content(
+            "{\"needs_facts\": true, \"needs_frontier\": \"yes\", \"domains\": [], \"confidence\": 0.9}",
+            "m",
+        )
+        .expect("non-boolean needs_frontier still parses");
+        assert!(
+            !malformed.needs_frontier,
+            "non-boolean value never escalates"
+        );
+        assert!(DECISION_SYSTEM_PROMPT.contains("\"needs_frontier\": true|false"));
+    }
+
+    #[test]
     fn resolve_decision_chat_url_maps_known_shapes() {
         // Already-full OpenAI-compatible endpoint stays untouched.
         assert_eq!(
@@ -1037,6 +1075,7 @@ mod tests {
                 "rooms".to_owned(),
             ],
             focus: "전체 현황".to_owned(),
+            needs_frontier: false,
             confidence: 0.95,
             latency_ms: 42,
             model: "test-decision-model".to_owned(),
@@ -1079,6 +1118,7 @@ mod tests {
             needs_facts: false,
             domains: vec!["tasks".to_owned()],
             focus: String::new(),
+            needs_frontier: false,
             confidence: 0.9,
             latency_ms: 10,
             model: "m".to_owned(),
@@ -1111,6 +1151,7 @@ mod tests {
             needs_facts: true,
             domains: vec!["tasks".to_owned()],
             focus: "금칙어".repeat(80),
+            needs_frontier: false,
             confidence: 1.0,
             latency_ms: 10,
             model: "m".to_owned(),

@@ -560,6 +560,26 @@ pub struct HubBotConfig {
     /// fields; see [`HubBotConfig::effective_fallback_chain`].
     #[serde(default)]
     pub fallback_models: Vec<HubBotFallbackEntry>,
+    /// Optional Frontier-slot provider id for escalated foreground turns.
+    /// `"none"`/empty (or a missing field) disables the slot so every turn
+    /// stays on the Fast (primary) model; see
+    /// [`HubBotConfig::effective_frontier_config`].
+    #[serde(default)]
+    pub frontier_provider: Option<String>,
+    /// Optional Frontier-slot model id.
+    #[serde(default)]
+    pub frontier_model: Option<String>,
+    /// Optional Frontier-slot endpoint base URL.
+    #[serde(default)]
+    pub frontier_base_url: Option<String>,
+    /// Frontier-slot API key. Redacted by the `Debug` implementation and
+    /// preserved by the credential merges only when the frontier provider
+    /// matches, exactly like `fallback_api_key`.
+    #[serde(default)]
+    pub frontier_api_key: Option<String>,
+    /// Frontier-slot reasoning effort; blank resolves to `"high"`.
+    #[serde(default)]
+    pub frontier_reasoning_effort: Option<String>,
 }
 
 fn redacted_secret_field(value: &str) -> &str {
@@ -625,6 +645,14 @@ impl fmt::Debug for HubBotConfig {
                 &redacted_secret_field(self.fallback_api_key.as_deref().unwrap_or("")),
             )
             .field("fallback_models", &self.fallback_models)
+            .field("frontier_provider", &self.frontier_provider)
+            .field("frontier_model", &self.frontier_model)
+            .field("frontier_base_url", &self.frontier_base_url)
+            .field(
+                "frontier_api_key",
+                &redacted_secret_field(self.frontier_api_key.as_deref().unwrap_or("")),
+            )
+            .field("frontier_reasoning_effort", &self.frontier_reasoning_effort)
             .finish()
     }
 }
@@ -1027,6 +1055,175 @@ impl HubBotConfig {
             .filter(|key| !key.trim().is_empty());
     }
 
+    /// Trimmed Frontier-slot provider id, or `None` when the slot is disabled
+    /// (missing, blank, or `"none"`).
+    pub fn effective_frontier_provider(&self) -> Option<&str> {
+        self.frontier_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty() && !provider.eq_ignore_ascii_case("none"))
+    }
+
+    /// The credential the LLM client builds the primary slot with: the OAuth
+    /// token for OAuth/subscription auth, else the API key, each falling back
+    /// to the other when blank.
+    fn primary_credential(&self) -> String {
+        let oauth = self.auth_type.eq_ignore_ascii_case("oauth")
+            || self.auth_type.eq_ignore_ascii_case("subscription");
+        let (first, second) = if oauth {
+            (&self.oauth_token, &self.api_key)
+        } else {
+            (&self.api_key, &self.oauth_token)
+        };
+        if first.trim().is_empty() {
+            second.clone()
+        } else {
+            first.clone()
+        }
+    }
+
+    /// The Frontier-slot configuration for escalated foreground turns, or
+    /// `None` when the slot is disabled or has no model.
+    ///
+    /// The returned config is a clone of `self` with the primary
+    /// provider/model/base URL/reasoning effort swapped to the frontier slot
+    /// (effort defaults to `"high"`). Its API key is the explicit
+    /// `frontier_api_key`, else the primary credential only when the
+    /// frontier provider matches the primary provider, else blank (keyless
+    /// providers such as the OpenCode free tier), so a key never crosses
+    /// providers. The failover chain is preserved and the Fast primary model
+    /// is appended as a last-resort entry (when distinct and within
+    /// [`MAX_FALLBACK_MODELS`]) so a frontier outage still degrades to the
+    /// working Fast model.
+    pub fn effective_frontier_config(&self) -> Option<HubBotConfig> {
+        let provider = self.effective_frontier_provider()?.to_ascii_lowercase();
+        let model = self
+            .frontier_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())?
+            .to_owned();
+        let non_blank = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let fast_provider = self.canonical_provider();
+        let same_provider = canonical_provider_id(&provider) == fast_provider;
+        let explicit_key = non_blank(&self.frontier_api_key);
+
+        let fast_credential = self.primary_credential();
+        let fast_entry = HubBotFallbackEntry {
+            provider: self.provider.trim().to_ascii_lowercase(),
+            model: self.model.trim().to_owned(),
+            base_url: Some(self.base_url.trim().to_owned()).filter(|url| !url.is_empty()),
+            api_key: Some(fast_credential).filter(|key| !key.trim().is_empty()),
+        };
+        let mut chain = self.effective_fallback_chain();
+        // Blank entry keys that the Fast slot used to supply (same provider
+        // as the Fast primary) keep inheriting it once the frontier model
+        // becomes the primary.
+        inherit_fallback_entry_keys(&mut chain, std::slice::from_ref(&fast_entry));
+        let fast_is_distinct = fast_provider != "none"
+            && !fast_entry.model.is_empty()
+            && !(same_provider && fast_entry.model == model)
+            && !chain.iter().any(|entry| {
+                canonical_provider_id(&entry.provider) == fast_provider
+                    && entry.model == fast_entry.model
+            });
+        if fast_is_distinct && chain.len() < MAX_FALLBACK_MODELS {
+            chain.push(fast_entry);
+        }
+
+        let mut frontier = self.clone();
+        frontier.base_url = match non_blank(&self.frontier_base_url) {
+            Some(url) => url,
+            None if same_provider => self.base_url.clone(),
+            None => String::new(),
+        };
+        frontier.provider = provider;
+        frontier.model = model;
+        frontier.reasoning_effort =
+            Some(non_blank(&self.frontier_reasoning_effort).unwrap_or_else(|| "high".to_owned()));
+        if explicit_key.is_some() || !same_provider {
+            frontier.auth_type = "api_key".to_owned();
+            frontier.api_key = explicit_key.unwrap_or_default();
+            frontier.oauth_token = String::new();
+            frontier.oauth_refresh_token = String::new();
+            frontier.oauth_refresh_url = String::new();
+        }
+        // The normalized chain (legacy flat tier folded in) becomes the
+        // authoritative ordered list for the frontier slot.
+        frontier.fallback_models = chain;
+        frontier.fallback_provider = None;
+        frontier.fallback_model = None;
+        frontier.fallback_base_url = None;
+        frontier.fallback_api_key = None;
+        Some(frontier)
+    }
+
+    /// Copy non-empty frontier-slot fields from `source` onto blank fields of
+    /// `self`, mirroring [`HubBotConfig::backfill_fallback_fields`]: blank-only
+    /// backfill never resurrects cleared values, and the frontier API key
+    /// never crosses frontier providers.
+    fn backfill_frontier_fields(&mut self, source: &HubBotConfig) {
+        fn backfill_str(target: &mut Option<String>, source: Option<&str>) {
+            let source = source.unwrap_or_default().trim();
+            if option_is_blank(target) && !source.is_empty() {
+                *target = Some(source.to_owned());
+            }
+        }
+        backfill_str(
+            &mut self.frontier_provider,
+            source.frontier_provider.as_deref(),
+        );
+        backfill_str(&mut self.frontier_model, source.frontier_model.as_deref());
+        backfill_str(
+            &mut self.frontier_base_url,
+            source.frontier_base_url.as_deref(),
+        );
+        backfill_str(
+            &mut self.frontier_reasoning_effort,
+            source.frontier_reasoning_effort.as_deref(),
+        );
+        if let (Some(target), Some(origin)) = (
+            self.effective_frontier_provider(),
+            source.effective_frontier_provider(),
+        ) && canonical_provider_id(target) == canonical_provider_id(origin)
+            && option_is_blank(&self.frontier_api_key)
+            && !option_is_blank(&source.frontier_api_key)
+        {
+            self.frontier_api_key = source.frontier_api_key.clone();
+        }
+    }
+
+    /// Reconcile a conflicting frontier-slot intent onto `self`, mirroring
+    /// [`HubBotConfig::reconcile_fallback_tier`]: the stored broker
+    /// configuration is the authority on which frontier slot is active, so a
+    /// traveling key declared for a different (or disabled) frontier
+    /// provider is voided and the stored slot replaces it.
+    fn reconcile_frontier_tier(&mut self, stored: &HubBotConfig) {
+        let stored_slot = stored
+            .effective_frontier_provider()
+            .map(canonical_provider_id);
+        let traveling_slot = self
+            .effective_frontier_provider()
+            .map(canonical_provider_id);
+        if stored_slot == traveling_slot {
+            return;
+        }
+        self.frontier_provider = stored.frontier_provider.clone();
+        self.frontier_model = stored.frontier_model.clone();
+        self.frontier_base_url = stored.frontier_base_url.clone();
+        self.frontier_reasoning_effort = stored.frontier_reasoning_effort.clone();
+        self.frontier_api_key = stored
+            .frontier_api_key
+            .clone()
+            .filter(|key| !key.trim().is_empty());
+    }
+
     /// Merge an authenticated turn configuration onto this (potentially
     /// broker-redacted) configuration with strict clear and provider-match
     /// semantics so stale credentials are never resurrected or mixed across
@@ -1040,6 +1237,7 @@ impl HubBotConfig {
             let mut merged = self.clone();
             merged.backfill_decision_fields(auth);
             merged.backfill_fallback_fields(auth);
+            merged.backfill_frontier_fields(auth);
             return merged;
         }
         let self_provider = self.canonical_provider();
@@ -1063,10 +1261,13 @@ impl HubBotConfig {
         // matches) survive the broker overlay instead of being dropped with
         // the redacted main credentials. The optional failover tier follows
         // the same blank-only, same-provider rules, and a conflicting stored
-        // tier intent voids the traveling key.
+        // tier intent voids the traveling key. The frontier slot obeys the
+        // same rules.
         merged.backfill_decision_fields(self);
         merged.backfill_fallback_fields(self);
         merged.reconcile_fallback_tier(self);
+        merged.backfill_frontier_fields(self);
+        merged.reconcile_frontier_tier(self);
         merged
     }
 
@@ -1093,9 +1294,10 @@ impl HubBotConfig {
         }
         // Decision-model credentials (same blank-only, same-provider rules)
         // survive the fresh broker fetch exactly like the main credentials.
-        // The fallback tier follows the same rules.
+        // The fallback tier and the frontier slot follow the same rules.
         merged.backfill_decision_fields(cached);
         merged.backfill_fallback_fields(cached);
+        merged.backfill_frontier_fields(cached);
         merged
     }
 }
@@ -2415,5 +2617,199 @@ mod tests {
                 .fallback_models
                 .is_empty()
         );
+    }
+
+    fn frontier_base() -> HubBotConfig {
+        HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3-air".to_owned(),
+            base_url: "https://api.z.ai/api/coding/paas/v4".to_owned(),
+            api_key: "zai-fast-secret".to_owned(),
+            reasoning_effort: Some("low".to_owned()),
+            ..HubBotConfig::default()
+        }
+    }
+
+    #[test]
+    fn effective_frontier_config_is_none_when_disabled_or_modelless() {
+        let base = frontier_base();
+        assert!(base.effective_frontier_config().is_none());
+        for provider in ["", "  ", "none", " NONE "] {
+            let disabled = HubBotConfig {
+                frontier_provider: Some(provider.to_owned()),
+                frontier_model: Some("glm-5.3".to_owned()),
+                ..base.clone()
+            };
+            assert_eq!(disabled.effective_frontier_provider(), None);
+            assert!(
+                disabled.effective_frontier_config().is_none(),
+                "{provider:?}"
+            );
+        }
+        let modelless = HubBotConfig {
+            frontier_provider: Some("zai".to_owned()),
+            frontier_model: Some("   ".to_owned()),
+            ..base
+        };
+        assert_eq!(modelless.effective_frontier_provider(), Some("zai"));
+        assert!(modelless.effective_frontier_config().is_none());
+    }
+
+    #[test]
+    fn effective_frontier_config_swaps_slot_and_inherits_same_provider_key() {
+        let config = HubBotConfig {
+            frontier_provider: Some(" ZAI ".to_owned()),
+            frontier_model: Some(" glm-5.3 ".to_owned()),
+            ..frontier_base()
+        };
+        let frontier = config.effective_frontier_config().expect("frontier slot");
+        assert_eq!(frontier.provider, "zai");
+        assert_eq!(frontier.model, "glm-5.3");
+        assert_eq!(
+            frontier.base_url, config.base_url,
+            "same provider keeps base URL"
+        );
+        assert_eq!(frontier.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(frontier.api_key, "zai-fast-secret");
+        // The Fast primary model is the last-resort fallback.
+        let last = frontier.fallback_models.last().expect("fast fallback");
+        assert_eq!(last.provider, "zai");
+        assert_eq!(last.model, "glm-5.3-air");
+
+        // Explicit frontier settings win.
+        let explicit = HubBotConfig {
+            frontier_base_url: Some("https://frontier.example/v4".to_owned()),
+            frontier_api_key: Some("zai-frontier-secret".to_owned()),
+            frontier_reasoning_effort: Some("max".to_owned()),
+            ..config
+        };
+        let frontier = explicit.effective_frontier_config().expect("frontier slot");
+        assert_eq!(frontier.base_url, "https://frontier.example/v4");
+        assert_eq!(frontier.api_key, "zai-frontier-secret");
+        assert_eq!(frontier.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn effective_frontier_config_never_leaks_key_across_providers() {
+        let oauth_fast = HubBotConfig {
+            auth_type: "oauth".to_owned(),
+            oauth_token: "zai-oauth-secret".to_owned(),
+            oauth_refresh_token: "zai-refresh-secret".to_owned(),
+            frontier_provider: Some("opencode".to_owned()),
+            frontier_model: Some("jev-1.13-free".to_owned()),
+            ..frontier_base()
+        };
+        let frontier = oauth_fast
+            .effective_frontier_config()
+            .expect("frontier slot");
+        assert_eq!(frontier.provider, "opencode");
+        assert_eq!(frontier.model, "jev-1.13-free");
+        assert!(
+            frontier.base_url.is_empty(),
+            "cross-provider base URL dropped"
+        );
+        assert!(frontier.api_key.is_empty(), "keyless cross-provider slot");
+        assert!(frontier.oauth_token.is_empty());
+        assert!(frontier.oauth_refresh_token.is_empty());
+        assert_eq!(frontier.auth_type, "api_key");
+        let rendered = format!("{:?}", frontier.effective_fallback_chain());
+        assert!(!rendered.contains("secret"), "{rendered}");
+        // The Fast fallback keeps only its own (same-provider) credential.
+        let fast = frontier
+            .effective_fallback_chain()
+            .into_iter()
+            .find(|entry| entry.provider == "zai")
+            .expect("fast fallback");
+        assert_eq!(fast.api_key.as_deref(), Some("zai-oauth-secret"));
+    }
+
+    #[test]
+    fn effective_frontier_config_preserves_fallback_chain() {
+        let entry = |provider: &str, model: &str| HubBotFallbackEntry {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            ..HubBotFallbackEntry::default()
+        };
+        let chained = HubBotConfig {
+            frontier_provider: Some("anthropic".to_owned()),
+            frontier_model: Some("claude-frontier".to_owned()),
+            frontier_api_key: Some("anthropic-secret".to_owned()),
+            fallback_models: vec![entry("opencode", "jev-1.13-free"), entry("zai", "glm-4.6")],
+            ..frontier_base()
+        };
+        let frontier = chained.effective_frontier_config().expect("frontier slot");
+        let chain = frontier.effective_fallback_chain();
+        let pairs: Vec<(&str, &str)> = chain
+            .iter()
+            .map(|entry| (entry.provider.as_str(), entry.model.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("opencode", "jev-1.13-free"),
+                ("zai", "glm-4.6"),
+                ("zai", "glm-5.3-air"),
+            ]
+        );
+        assert_eq!(chain[0].api_key, None, "cross-provider entry stays keyless");
+        assert_eq!(chain[1].api_key.as_deref(), Some("zai-fast-secret"));
+
+        // The legacy flat tier is folded into the frontier chain.
+        let legacy = HubBotConfig {
+            fallback_models: Vec::new(),
+            fallback_provider: Some("opencode".to_owned()),
+            fallback_model: Some("jev-1.13-free".to_owned()),
+            ..chained
+        };
+        let frontier = legacy.effective_frontier_config().expect("frontier slot");
+        let models: Vec<String> = frontier
+            .effective_fallback_chain()
+            .into_iter()
+            .map(|entry| entry.model)
+            .collect();
+        assert_eq!(models, vec!["jev-1.13-free", "glm-5.3-air"]);
+    }
+
+    #[test]
+    fn credential_merges_scope_frontier_key_to_same_provider() {
+        let stored = HubBotConfig {
+            frontier_provider: Some("anthropic".to_owned()),
+            frontier_model: Some("claude-frontier".to_owned()),
+            frontier_api_key: None,
+            ..frontier_base()
+        };
+        let traveling = HubBotConfig {
+            frontier_api_key: Some("anthropic-secret".to_owned()),
+            ..stored.clone()
+        };
+        let merged = stored.merge_authenticated(&traveling);
+        assert_eq!(merged.frontier_api_key.as_deref(), Some("anthropic-secret"));
+
+        // Stored slot switched provider: the traveling key is voided.
+        let switched = HubBotConfig {
+            frontier_provider: Some("openai".to_owned()),
+            frontier_model: Some("gpt-frontier".to_owned()),
+            ..stored.clone()
+        };
+        let merged = switched.merge_authenticated(&traveling);
+        assert_eq!(merged.frontier_provider.as_deref(), Some("openai"));
+        assert_eq!(merged.frontier_api_key, None);
+
+        // Cached overlay restores only a same-provider frontier key.
+        let overlaid = stored.overlay_cached_credentials(&traveling);
+        assert_eq!(
+            overlaid.frontier_api_key.as_deref(),
+            Some("anthropic-secret")
+        );
+        assert_eq!(
+            switched
+                .overlay_cached_credentials(&traveling)
+                .frontier_api_key,
+            None
+        );
+
+        let rendered = format!("{traveling:?}");
+        assert!(!rendered.contains("anthropic-secret"), "{rendered}");
     }
 }
