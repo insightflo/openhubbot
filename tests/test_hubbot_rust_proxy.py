@@ -613,6 +613,35 @@ class RustFallbackTests(HubBotRustProxyTestCase):
             "detached Rust turn produced an unexpected immediate reply",
         )
 
+    def test_cancelled_rust_turn_ack_posts_no_empty_response_error(self) -> None:
+        # Issue #222: a turn superseded by a newer turn in the same room comes
+        # back as an explicit `cancelled` ack. It must never fall through to the
+        # `empty_response` failure path and post a spurious error reply.
+        human = self.create_peer("Owner", "human")
+        mock = MockLLMServer()
+        self.use_mock_llm(mock)
+        self.rust.turn_payload = {"ok": True, "text": "", "cancelled": True}
+
+        message_id = self.send_to_hubbot(human, "주제방 진행 상황 알려줘")
+        _wait_for(
+            lambda: self.rust.received("POST", "/internal/turn"),
+            timeout=5.0,
+            description="cancelled Rust turn",
+        )
+        time.sleep(0.75)
+
+        self.assertFalse(mock.requests, "cancelled Rust turn duplicated into the Bun engine")
+        hub_replies = [
+            message
+            for message in self.messages()
+            if message.get("from_id") == "hubbot" and message.get("reply_to_id") == message_id
+        ]
+        self.assertEqual(hub_replies, [], "cancelled Rust turn produced an unexpected reply")
+        self.assertFalse(
+            any("empty_response" in str(message.get("text", "")) for message in self.messages()),
+            "cancelled Rust turn surfaced an empty_response error",
+        )
+
 
 class RustJobsProxyTests(HubBotRustProxyTestCase):
     def test_jobs_aliases_require_bearer_and_proxy_list_create_message_cancel(self) -> None:

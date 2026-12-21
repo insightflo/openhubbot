@@ -11682,6 +11682,128 @@ fn hubbot_turn_response_serializes_optional_turn_trace() {
     assert_eq!(wire["trace"]["spans"].as_array().expect("spans").len(), 2);
 }
 
+fn idle_foreground_slot(turn_id: u64, scope_room_id: &str) -> (ForegroundSlot, CancellationToken) {
+    let token = CancellationToken::new();
+    let slot = ForegroundSlot {
+        turn_id,
+        token: token.clone(),
+        entered_work_phase: Arc::new(AtomicBool::new(false)),
+        completed: Arc::new(AtomicBool::new(false)),
+        handle: Arc::new(Mutex::new(None)),
+        sender_id: "human".to_owned(),
+        text: "진행 중인 주제방 요청".to_owned(),
+        scope_room_id: Some(scope_room_id.to_owned()),
+    };
+    (slot, token)
+}
+
+fn scoped_turn_request(scope_room_id: Option<&str>) -> HubBotTurnRequest {
+    HubBotTurnRequest {
+        scope_room_id: scope_room_id.map(str::to_owned),
+        ..turn_request("새 요청", HubBotConfig::default())
+    }
+}
+
+#[tokio::test]
+async fn foreground_slot_is_scoped_per_room_and_only_supersedes_same_room() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let (slot, topic_token) = idle_foreground_slot(7, "grp:topic-1");
+    lock_mutex(&engine.foreground).insert("grp:topic-1".to_owned(), slot);
+
+    // A turn in the operations room (explicit or legacy blank scope) must
+    // never cancel the in-flight topic-room turn.
+    for scope in [None, Some(""), Some("direct:hubbot")] {
+        engine.detach_or_cancel_previous(&scoped_turn_request(scope));
+        assert!(
+            !topic_token.is_cancelled(),
+            "scope {scope:?} cancelled a grp:topic-1 turn"
+        );
+        assert!(lock_mutex(&engine.foreground).contains_key("grp:topic-1"));
+    }
+
+    // A turn in a different topic room is isolated too.
+    engine.detach_or_cancel_previous(&scoped_turn_request(Some("grp:topic-2")));
+    assert!(!topic_token.is_cancelled());
+
+    // A second turn in the SAME room supersedes the previous one.
+    engine.detach_or_cancel_previous(&scoped_turn_request(Some("  grp:topic-1 ")));
+    assert!(topic_token.is_cancelled());
+    assert!(!lock_mutex(&engine.foreground).contains_key("grp:topic-1"));
+
+    // Turn-exit cleanup removes only the matching room + turn id.
+    let (topic_slot, _) = idle_foreground_slot(9, "grp:topic-1");
+    let (direct_slot, _) = idle_foreground_slot(9, HUBBOT_ROOM_ID);
+    lock_mutex(&engine.foreground).insert("grp:topic-1".to_owned(), topic_slot);
+    lock_mutex(&engine.foreground).insert(HUBBOT_ROOM_ID.to_owned(), direct_slot);
+    engine.remove_foreground_slot(HUBBOT_ROOM_ID, 9);
+    assert!(!lock_mutex(&engine.foreground).contains_key(HUBBOT_ROOM_ID));
+    assert!(lock_mutex(&engine.foreground).contains_key("grp:topic-1"));
+    engine.remove_foreground_slot("grp:topic-1", 8);
+    assert!(lock_mutex(&engine.foreground).contains_key("grp:topic-1"));
+    engine.remove_foreground_slot("grp:topic-1", 9);
+    assert!(lock_mutex(&engine.foreground).is_empty());
+}
+
+#[test]
+fn cancelled_turn_settles_as_explicit_ok_ack() {
+    for voice_call in [false, true] {
+        let response =
+            HubBotEngine::settle_turn_result(Ok(Err(TurnExecutionError::Cancelled)), voice_call);
+        assert!(response.ok, "{response:?}");
+        assert!(response.cancelled, "{response:?}");
+        assert!(response.text.is_empty(), "{response:?}");
+        assert!(!response.detached && !response.staged, "{response:?}");
+        let wire = serde_json::to_value(&response).expect("serialize cancelled response");
+        assert_eq!(wire["cancelled"], json!(true));
+        assert_eq!(wire["ok"], json!(true));
+        assert_eq!(wire["text"], json!(""));
+    }
+
+    // The flag stays off the wire for every non-cancelled response and
+    // defaults to false when an older payload omits it.
+    let plain = serde_json::to_value(HubBotTurnResponse::text("완료")).expect("serialize");
+    assert!(plain.get("cancelled").is_none());
+    let parsed: HubBotTurnResponse =
+        serde_json::from_value(json!({"ok": true, "text": "", "staged": false, "detached": true}))
+            .expect("deserialize legacy response");
+    assert!(!parsed.cancelled);
+}
+
+#[tokio::test]
+async fn empty_ok_text_after_meter_strip_uses_silent_fallback() {
+    let llm = MockHttpServer::start(|_| {
+        (
+            200,
+            openai_response_text(
+                "[runtime meter: round 1/12 | elapsed 0s | context 0.0k/48.0k chars]",
+            ),
+        )
+    })
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({"config": {}, "peers": [], "recent_messages": []}),
+            )
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let response = engine
+        .handle_turn(HubBotTurnRequest {
+            scope_room_id: Some("grp:topic-1".to_owned()),
+            ..turn_request("진행 상황 알려줘", test_config(&llm.url("/v1")))
+        })
+        .await;
+    assert!(response.ok, "{response:?}");
+    assert!(!response.cancelled, "{response:?}");
+    assert!(!response.text.trim().is_empty(), "{response:?}");
+    assert_eq!(response.text, FOREGROUND_SILENT_REPLY_FALLBACK);
+}
+
 include!("engine_handoff_tests.rs");
 include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");

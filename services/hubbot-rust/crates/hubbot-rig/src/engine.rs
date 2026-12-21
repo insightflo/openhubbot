@@ -181,6 +181,13 @@ impl HubBotTurnRequest {
             .filter(|room_id| !room_id.is_empty())
             .unwrap_or(HUBBOT_ROOM_ID)
     }
+
+    /// Foreground slot key for this turn. Slots are scoped per trusted room so
+    /// a new turn only supersedes an in-flight turn of the same room; a turn in
+    /// `direct:hubbot` never cancels a running `grp:*` / `task:*` turn.
+    fn foreground_slot_key(&self) -> &str {
+        self.reply_room_id()
+    }
 }
 
 /// Exact durable brain-state scope key for one trusted turn scope. Routine
@@ -595,7 +602,6 @@ const ENGLISH_NARRATION_BACKGROUND_ERROR: &str =
     "모델이 도구 실행 없이 영문 중간 문구만 반환했습니다";
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
-const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
 /// Active-conversation window for the HubBot operations room
 /// (`direct:hubbot`): a human turn within this many milliseconds marks the
 /// CEO conversation as active, so non-urgent bot-report digestion reports
@@ -704,6 +710,11 @@ pub struct HubBotTurnResponse {
     /// for turns that completed in the foreground.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<TurnTrace>,
+    /// Explicit acknowledgement that this turn was superseded by a newer turn
+    /// in the same room. The broker treats it as a clean accept (never as an
+    /// `empty_response` failure). Omitted from the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 impl HubBotTurnResponse {
@@ -716,6 +727,7 @@ impl HubBotTurnResponse {
             job_id: None,
             detached: false,
             trace: None,
+            cancelled: false,
         }
     }
 
@@ -728,6 +740,14 @@ impl HubBotTurnResponse {
             job_id: None,
             detached,
             trace: None,
+            cancelled: false,
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            ..Self::accepted_without_text(false)
         }
     }
 
@@ -740,6 +760,7 @@ impl HubBotTurnResponse {
             job_id: None,
             detached: false,
             trace: None,
+            cancelled: false,
         }
     }
 }
@@ -7008,6 +7029,7 @@ impl HubBotEngine {
                         job_id: Some(job.id),
                         detached: true,
                         trace: None,
+                        cancelled: false,
                     };
                 }
                 Err(error) => {
@@ -7089,7 +7111,8 @@ impl HubBotEngine {
             text: request.text.clone(),
             scope_room_id: request.scope_room_id.clone(),
         };
-        lock_mutex(&self.foreground).insert(FOREGROUND_SLOT_KEY.to_owned(), slot);
+        let slot_key = request.foreground_slot_key().to_owned();
+        lock_mutex(&self.foreground).insert(slot_key.clone(), slot);
 
         let soft_detach_ms = self.soft_detach_ms(&request);
         let mut foreground_guard = Some(foreground_guard);
@@ -7143,7 +7166,7 @@ impl HubBotEngine {
                     // detached completion report flushes immediately with
                     // zero double-posting.
                     drop(result_rx);
-                    self.remove_foreground_slot(turn_id);
+                    self.remove_foreground_slot(&slot_key, turn_id);
                     if let Some(guard) = foreground_guard.take() {
                         guard.exit_foreground_turn();
                     }
@@ -7167,12 +7190,13 @@ impl HubBotEngine {
                         job_id,
                         detached: true,
                         trace: None,
+                        cancelled: false,
                     }
                 }
             }
         };
 
-        self.cleanup_finished_slot(turn_id);
+        self.remove_foreground_slot(&slot_key, turn_id);
         if response.ok && !response.text.trim().is_empty() {
             self.record_chat_turn(&request, &response.text);
         }
@@ -7215,11 +7239,13 @@ impl HubBotEngine {
                 job_id: output.job_id,
                 detached: false,
                 trace: output.trace,
+                cancelled: false,
             },
             Ok(Err(error)) => match error {
                 // A cancelled turn is not a detach: no background job was
-                // spawned, so the follow-up caller sees a clean ack.
-                TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(false),
+                // spawned, so the follow-up caller sees an explicit
+                // `cancelled` ack instead of an ambiguous empty response.
+                TurnExecutionError::Cancelled => HubBotTurnResponse::cancelled(),
                 other if other.should_fallback_to_bun() => HubBotTurnResponse::fallback(),
                 other => {
                     if voice_call {
@@ -7236,19 +7262,21 @@ impl HubBotEngine {
         }
     }
 
-    /// Remove this turn's foreground slot if it is still registered.
-    fn remove_foreground_slot(&self, turn_id: u64) {
+    /// Remove this turn's foreground slot (keyed by its room) if it is still
+    /// registered to the same turn id.
+    fn remove_foreground_slot(&self, slot_key: &str, turn_id: u64) {
         let mut slots = lock_mutex(&self.foreground);
         if slots
-            .get(FOREGROUND_SLOT_KEY)
+            .get(slot_key)
             .is_some_and(|slot| slot.turn_id == turn_id)
         {
-            slots.remove(FOREGROUND_SLOT_KEY);
+            slots.remove(slot_key);
         }
     }
 
+    /// Supersede the previous in-flight foreground turn of the SAME room only.
     fn detach_or_cancel_previous(&self, request: &HubBotTurnRequest) {
-        let previous = lock_mutex(&self.foreground).remove(FOREGROUND_SLOT_KEY);
+        let previous = lock_mutex(&self.foreground).remove(request.foreground_slot_key());
         let Some(previous) = previous else {
             return;
         };
@@ -7306,16 +7334,6 @@ impl HubBotEngine {
         }
     }
 
-    fn cleanup_finished_slot(&self, turn_id: u64) {
-        let mut slots = lock_mutex(&self.foreground);
-        if slots
-            .get(FOREGROUND_SLOT_KEY)
-            .is_some_and(|slot| slot.turn_id == turn_id)
-        {
-            slots.remove(FOREGROUND_SLOT_KEY);
-        }
-    }
-
     fn prune_expired_batches(&self) {
         let now = now_ms();
         lock_mutex(&self.pending_batches).retain(|_, batch| !batch.expired(now));
@@ -7346,7 +7364,9 @@ impl HubBotEngine {
         .await
         .map(|mut output| {
             output.text = strip_runtime_meter_mentions(&output.text);
-            if !output.staged && is_silent_reply_marker(&output.text) {
+            if !output.staged
+                && (output.text.trim().is_empty() || is_silent_reply_marker(&output.text))
+            {
                 output.text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
             }
             if request.voice_call {

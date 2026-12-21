@@ -3029,7 +3029,11 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           }
           return;
         }
+        // `cancelled: true` is the Rust engine's explicit ack for a turn that a
+        // newer turn in the same room superseded: a clean accept, never an
+        // `empty_response` failure reply.
         const acceptedWithoutImmediateText = Boolean(data && data.ok === true && (
+          data.cancelled === true ||
           data.detached === true ||
           data.staged === true ||
           (typeof data.action_id === "string" && data.action_id.trim()) ||
