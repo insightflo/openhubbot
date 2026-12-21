@@ -1698,7 +1698,13 @@ function hubBotRustSecretValues(): string[] {
   const secrets = [HUB_TOKEN];
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
-    secrets.push(config.api_key, config.oauth_token, config.oauth_refresh_token, config.decision_api_key);
+    secrets.push(
+      config.api_key,
+      config.oauth_token,
+      config.oauth_refresh_token,
+      config.decision_api_key,
+      config.fallback_api_key,
+    );
   } catch { }
   return secrets;
 }
@@ -3410,6 +3416,23 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         throw new RequestValidationError(`base_url rejected: ${decisionValidation.error}`);
       }
     }
+    // Optional automatic-failover tier: `fallback_base_url` goes through the
+    // same SSRF-safe URL validation as the main `base_url`. The fallback
+    // provider id stays a permissive slug (custom OpenAI-compatible gateways
+    // allowed), mirroring `decision_provider`.
+    const fallbackBaseUrl = typeof patch.fallback_base_url === "string" ? patch.fallback_base_url.trim() : "";
+    if (fallbackBaseUrl) {
+      const fallbackProviderSlug = typeof patch.fallback_provider === "string"
+        ? patch.fallback_provider.trim().toLowerCase()
+        : "";
+      const fallbackValidation = validateHubBotUrl(fallbackBaseUrl, {
+        optional: true,
+        allow_private_http: getHubBotProvider(normalizeHubBotProviderId(fallbackProviderSlug))?.allow_private_http,
+      });
+      if (!fallbackValidation.ok) {
+        throw new RequestValidationError(`fallback_base_url rejected: ${fallbackValidation.error}`);
+      }
+    }
     saveHubBotConfig(hubBotSettingStore, {
       ...(provider ? { provider } : {}),
       ...(typeof patch.model === "string" ? { model: patch.model } : {}),
@@ -3438,6 +3461,15 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         ? { decision_api_key: patch.decision_api_key.trim() }
         : {}),
       ...(patch.clear_decision_api_key === true ? { clear_decision_api_key: true } : {}),
+      ...(typeof patch.fallback_provider === "string" && patch.fallback_provider.trim()
+        ? { fallback_provider: patch.fallback_provider }
+        : {}),
+      ...(typeof patch.fallback_model === "string" ? { fallback_model: patch.fallback_model } : {}),
+      ...(typeof patch.fallback_base_url === "string" ? { fallback_base_url: fallbackBaseUrl } : {}),
+      ...(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim()
+        ? { fallback_api_key: patch.fallback_api_key.trim() }
+        : {}),
+      ...(patch.clear_fallback_api_key === true ? { clear_fallback_api_key: true } : {}),
       ...(patch.clear_api_key === true ? { clear_api_key: true } : {}),
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
     });

@@ -474,6 +474,24 @@ pub struct HubBotConfig {
     /// defaults to 0.65 when unset.
     #[serde(default)]
     pub decision_confidence_threshold: Option<f64>,
+    /// Optional automatic-failover provider id. `"none"`/empty (or a missing
+    /// field, via the serde default) disables the tier. Any
+    /// OpenAI-compatible id is accepted, mirroring the Bun broker's
+    /// permissive fallback provider slug.
+    #[serde(default)]
+    pub fallback_provider: Option<String>,
+    /// Optional failover model id (e.g. `jev-1.13-free`).
+    #[serde(default)]
+    pub fallback_model: Option<String>,
+    /// Optional failover endpoint base URL (SSRF-validated by the broker
+    /// before it is ever persisted or forwarded).
+    #[serde(default)]
+    pub fallback_base_url: Option<String>,
+    /// Failover API key. Redacted by the `Debug` implementation and preserved
+    /// by the credential merges only when the fallback provider matches,
+    /// exactly like `decision_api_key`.
+    #[serde(default)]
+    pub fallback_api_key: Option<String>,
 }
 
 fn redacted_secret_field(value: &str) -> &str {
@@ -530,6 +548,13 @@ impl fmt::Debug for HubBotConfig {
             .field(
                 "decision_confidence_threshold",
                 &self.decision_confidence_threshold,
+            )
+            .field("fallback_provider", &self.fallback_provider)
+            .field("fallback_model", &self.fallback_model)
+            .field("fallback_base_url", &self.fallback_base_url)
+            .field(
+                "fallback_api_key",
+                &redacted_secret_field(self.fallback_api_key.as_deref().unwrap_or("")),
             )
             .finish()
     }
@@ -779,6 +804,88 @@ impl HubBotConfig {
         }
     }
 
+    /// Normalized fallback provider id: trimmed and lowercased, with the
+    /// disabling `"none"`/empty/missing spellings mapped to `"none"`.
+    pub fn effective_fallback_provider(&self) -> String {
+        let provider = self
+            .fallback_provider
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if provider.is_empty() {
+            "none".to_owned()
+        } else {
+            provider
+        }
+    }
+
+    /// Copy non-empty fallback-tier fields from `source` onto blank fields
+    /// of `self`. Shared by [`HubBotConfig::merge_authenticated`] and
+    /// [`HubBotConfig::overlay_cached_credentials`] so the failover tier and
+    /// its API key survive broker redaction. Blank-only backfill never
+    /// resurrects cleared values, and the fallback API key additionally
+    /// never crosses fallback providers.
+    fn backfill_fallback_fields(&mut self, source: &HubBotConfig) {
+        fn backfill_str(target: &mut Option<String>, source: Option<&str>) {
+            let source = source.unwrap_or_default().trim();
+            let target_blank = target.as_deref().unwrap_or_default().trim().is_empty();
+            if target_blank && !source.is_empty() {
+                *target = Some(source.to_owned());
+            }
+        }
+        backfill_str(
+            &mut self.fallback_provider,
+            source.fallback_provider.as_deref(),
+        );
+        backfill_str(&mut self.fallback_model, source.fallback_model.as_deref());
+        backfill_str(
+            &mut self.fallback_base_url,
+            source.fallback_base_url.as_deref(),
+        );
+        let same_fallback_provider = self
+            .effective_fallback_provider()
+            .eq_ignore_ascii_case(&source.effective_fallback_provider());
+        if same_fallback_provider
+            && self
+                .fallback_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            && !source
+                .fallback_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        {
+            self.fallback_api_key = source.fallback_api_key.clone();
+        }
+    }
+
+    /// Reconcile a conflicting fallback-tier intent onto `self`. The stored
+    /// broker configuration is the authority on which fallback tier is
+    /// active: when its declared tier differs from the tier the traveling
+    /// key was declared for (provider switched or disabled), the key was
+    /// scoped to a tier that is no longer active and must be voided. This
+    /// is the Rust mirror of the broker's save-time rule that a fallback
+    /// provider switch never forwards the previous tier's key. The stored
+    /// tier's own (consistent) key, when present, replaces it.
+    fn reconcile_fallback_tier(&mut self, stored: &HubBotConfig) {
+        let stored_tier = stored.effective_fallback_provider();
+        if stored_tier.eq_ignore_ascii_case(&self.effective_fallback_provider()) {
+            return;
+        }
+        self.fallback_provider = stored.fallback_provider.clone();
+        self.fallback_model = stored.fallback_model.clone();
+        self.fallback_base_url = stored.fallback_base_url.clone();
+        self.fallback_api_key = stored
+            .fallback_api_key
+            .clone()
+            .filter(|key| !key.trim().is_empty());
+    }
+
     /// Merge an authenticated turn configuration onto this (potentially
     /// broker-redacted) configuration with strict clear and provider-match
     /// semantics so stale credentials are never resurrected or mixed across
@@ -791,6 +898,7 @@ impl HubBotConfig {
             // the fail-open classifier keeps its configuration.
             let mut merged = self.clone();
             merged.backfill_decision_fields(auth);
+            merged.backfill_fallback_fields(auth);
             return merged;
         }
         let self_provider = self.canonical_provider();
@@ -812,8 +920,12 @@ impl HubBotConfig {
         }
         // Decision-model fields (including the API key when the provider
         // matches) survive the broker overlay instead of being dropped with
-        // the redacted main credentials.
+        // the redacted main credentials. The optional failover tier follows
+        // the same blank-only, same-provider rules, and a conflicting stored
+        // tier intent voids the traveling key.
         merged.backfill_decision_fields(self);
+        merged.backfill_fallback_fields(self);
+        merged.reconcile_fallback_tier(self);
         merged
     }
 
@@ -840,7 +952,9 @@ impl HubBotConfig {
         }
         // Decision-model credentials (same blank-only, same-provider rules)
         // survive the fresh broker fetch exactly like the main credentials.
+        // The fallback tier follows the same rules.
         merged.backfill_decision_fields(cached);
+        merged.backfill_fallback_fields(cached);
         merged
     }
 }
@@ -1827,5 +1941,118 @@ mod tests {
         assert_eq!(overlaid_same.api_key, "cached-zai-secret");
         assert_eq!(overlaid_same.oauth_token, "cached-oauth");
         assert_eq!(overlaid_same.oauth_refresh_token, "cached-refresh");
+    }
+
+    #[test]
+    fn fallback_fields_parse_with_defaults_and_debug_redacts_key() {
+        // A missing fallback section defaults to a fully disabled tier.
+        let config: HubBotConfig = serde_json::from_str("{}").expect("parse");
+        assert_eq!(config.fallback_provider, None);
+        assert_eq!(config.fallback_model, None);
+        assert_eq!(config.fallback_base_url, None);
+        assert_eq!(config.fallback_api_key, None);
+        assert_eq!(config.effective_fallback_provider(), "none");
+
+        // The broker payload shape parses into the additive fields.
+        let config: HubBotConfig = serde_json::from_value(serde_json::json!({
+            "fallback_provider": "OpenCode-Zen",
+            "fallback_model": " jev-1.13-free ",
+            "fallback_base_url": "https://opencode.ai/zen/v1",
+            "fallback_api_key": "sk-fallback-secret"
+        }))
+        .expect("parse");
+        assert_eq!(config.effective_fallback_provider(), "opencode-zen");
+        assert_eq!(config.fallback_model.as_deref(), Some(" jev-1.13-free "));
+        assert_eq!(
+            config.fallback_base_url.as_deref(),
+            Some("https://opencode.ai/zen/v1")
+        );
+        assert_eq!(
+            config.fallback_api_key.as_deref(),
+            Some("sk-fallback-secret")
+        );
+
+        // `{:?}` must never carry the raw failover key.
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("sk-fallback-secret"),
+            "debug leaked key: {debug}"
+        );
+        assert!(
+            debug.contains("fallback_api_key"),
+            "debug missing field label: {debug}"
+        );
+
+        // The disabling spellings all normalize to "none".
+        for raw in ["", "none", "  "] {
+            let config: HubBotConfig =
+                serde_json::from_value(serde_json::json!({"fallback_provider": raw}))
+                    .expect("parse");
+            assert_eq!(config.effective_fallback_provider(), "none", "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn fallback_fields_backfill_blank_only_and_never_cross_providers() {
+        let redacted = HubBotConfig {
+            provider: "zai".to_owned(),
+            model: "glm-5.3".to_owned(),
+            fallback_provider: Some("opencode".to_owned()),
+            fallback_model: Some("jev-1.13-free".to_owned()),
+            fallback_base_url: Some("https://opencode.ai/zen/v1".to_owned()),
+            // The broker context redacts the failover key to blank.
+            fallback_api_key: Some(String::new()),
+            ..HubBotConfig::default()
+        };
+        let turn_auth = HubBotConfig {
+            provider: "zai".to_owned(),
+            model: "glm-5.3".to_owned(),
+            api_key: "live-zai-key".to_owned(),
+            // The broker serializes the full stored config into the turn
+            // request, so the live fallback key always travels together with
+            // the fallback provider it was declared for.
+            fallback_provider: Some("opencode".to_owned()),
+            fallback_api_key: Some("live-fallback-key".to_owned()),
+            ..HubBotConfig::default()
+        };
+
+        let merged = redacted.merge_authenticated(&turn_auth);
+        assert_eq!(merged.fallback_provider.as_deref(), Some("opencode"));
+        assert_eq!(merged.fallback_model.as_deref(), Some("jev-1.13-free"));
+        assert_eq!(
+            merged.fallback_base_url.as_deref(),
+            Some("https://opencode.ai/zen/v1")
+        );
+        assert_eq!(
+            merged.fallback_api_key.as_deref(),
+            Some("live-fallback-key")
+        );
+
+        // A different fallback provider never inherits the old key: the
+        // stored tier intent ("openai") wins over the traveling tier, and
+        // the key scoped to the previous tier ("opencode") is voided.
+        let switched_fallback = HubBotConfig {
+            fallback_provider: Some("openai".to_owned()),
+            fallback_api_key: Some(String::new()),
+            ..redacted.clone()
+        };
+        let merged_switched = switched_fallback.merge_authenticated(&turn_auth);
+        assert_eq!(merged_switched.fallback_provider.as_deref(), Some("openai"));
+        assert_eq!(merged_switched.fallback_api_key.as_deref(), None);
+
+        // Blank-only backfill: a set target key survives an overlay whose
+        // cached source key is blank.
+        let keyed = HubBotConfig {
+            provider: "zai".to_owned(),
+            fallback_provider: Some("opencode".to_owned()),
+            fallback_model: Some("jev-1.13-free".to_owned()),
+            fallback_api_key: Some("kept-fallback-key".to_owned()),
+            ..HubBotConfig::default()
+        };
+        let merged_kept = keyed.overlay_cached_credentials(&redacted);
+        assert_eq!(
+            merged_kept.fallback_api_key.as_deref(),
+            Some("kept-fallback-key")
+        );
     }
 }
