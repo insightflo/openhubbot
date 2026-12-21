@@ -13520,8 +13520,53 @@ function isPeerMuted(peerId: string): boolean {
   return false;
 }
 
+// --- Built-in HubBot notify mute (virtual peer SSOT) ---
+// HubBot is a virtual peer and never gets a `peers` row, so its notify_muted is
+// persisted in the `hub_settings` key-value store ('1'/'0', default false).
+// This is the single source of truth for isPeerNotifyMuted, the alert peers
+// list, the synthesized hubbot peer view, and PATCH /api/peers/hubbot.
+const HUBBOT_NOTIFY_MUTED_SETTINGS_KEY = "hubbot_notify_muted";
+
+function getHubBotNotifyMuted(): boolean {
+  const row = db.query("SELECT value FROM hub_settings WHERE key = ?")
+    .get(HUBBOT_NOTIFY_MUTED_SETTINGS_KEY) as { value: string } | null;
+  return row ? row.value === "1" : false;
+}
+
+function setHubBotNotifyMuted(muted: boolean): boolean {
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [HUBBOT_NOTIFY_MUTED_SETTINGS_KEY, muted ? "1" : "0"],
+  );
+  return muted;
+}
+
+/**
+ * Synthesized HubBot entry for client surfaces that consume peer-shaped
+ * objects: HubBot has no `peers` row, so clients merge this view the same way
+ * they merge regular peer rows. Field names mirror the web client's own
+ * hubBotPeer() synthesis plus the notify_muted SSOT flag.
+ */
+function hubBotVirtualPeerView(): Record<string, unknown> {
+  return {
+    id: HUBBOT_ID,
+    alias: HUBBOT_NAME,
+    alias_custom: true,
+    name: HUBBOT_NAME,
+    display_name: HUBBOT_NAME,
+    kind: "hubbot",
+    role: "hubbot",
+    status: "online",
+    muted: false,
+    notify_muted: getHubBotNotifyMuted(),
+    managed: 1,
+    room_id: HUBBOT_ROOM_ID,
+  };
+}
+
 function isPeerNotifyMuted(peerId: string): boolean {
   if (!peerId || peerId === "dashboard") return false;
+  if (peerId === HUBBOT_ID) return getHubBotNotifyMuted();
   const row = db.query("SELECT notify_muted FROM peers WHERE id = ?").get(peerId) as {
     notify_muted: number;
   } | null;
@@ -17643,11 +17688,18 @@ function buildAlertPeersList(): { id: string; role: string; notify_muted: boolea
   const rows = db.query(
     "SELECT id, role, notify_muted FROM peers ORDER BY registered_at, id",
   ).all() as { id: string; role: string | null; notify_muted: number | null }[];
-  return rows.map((r) => ({
-    id: r.id,
-    role: r.role ?? "peer",
-    notify_muted: Boolean(r.notify_muted),
-  }));
+  const list = rows
+    .filter((r) => r.id !== HUBBOT_ID)
+    .map((r) => ({
+      id: r.id,
+      role: r.role ?? "peer",
+      notify_muted: Boolean(r.notify_muted),
+    }));
+  // The built-in HubBot is a virtual peer (no `peers` row): append its
+  // hub_settings-backed notify_muted so push/FCM/WebPush alert clients filter
+  // it exactly like regular bots (filtered here, so a stray row cannot duplicate).
+  list.push({ id: HUBBOT_ID, role: "hubbot", notify_muted: getHubBotNotifyMuted() });
+  return list;
 }
 
 function buildAlertInitPayload() {
@@ -18647,7 +18699,30 @@ function createManagedPeer(body: Record<string, unknown>) {
   return dashboardPeers().find((peer) => peer.id === id);
 }
 
+/**
+ * PATCH /api/peers/hubbot: the built-in HubBot is a virtual peer, so only
+ * `notify_muted` is mutable and it persists through the hub_settings SSOT.
+ * Validation and the 200 response shape mirror the regular peer PATCH contract
+ * (boolean/0/1 accepted, 400 otherwise, peer-shaped body plus ok flag).
+ */
+function patchHubBotPeerNotifyMuted(body: Record<string, unknown>) {
+  if ("notify_muted" in body) {
+    if (typeof body.notify_muted !== "boolean" && body.notify_muted !== 0 && body.notify_muted !== 1) {
+      throw new RequestValidationError("notify_muted must be a boolean");
+    }
+  }
+  const prevNotifyMuted = getHubBotNotifyMuted();
+  const nextNotifyMutedBool = "notify_muted" in body ? Boolean(body.notify_muted) : prevNotifyMuted;
+  setHubBotNotifyMuted(nextNotifyMutedBool);
+  broadcastSnapshot();
+  if (nextNotifyMutedBool !== prevNotifyMuted) broadcastAlertPeers();
+  return { ok: true, ...hubBotVirtualPeerView() };
+}
+
 function patchPeer(id: string, body: Record<string, unknown>) {
+  if (id === HUBBOT_ID) {
+    return patchHubBotPeerNotifyMuted(body);
+  }
   const peer = getPeer(id);
   if (!peer) throw new PeerNotFoundError(`Peer ${id} not found`);
   validatePeerFields(body);
@@ -21628,7 +21703,9 @@ async function route(req: Request, url: URL): Promise<Response> {
       switch (path) {
         case "/api/peers":
           cleanStalePeers();
-          return Response.json({ peers: dashboardPeers() });
+          // Additive virtual HubBot peer view: the `peers` array keeps its exact
+          // registered-peer contract; hubbot's notify_muted SSOT rides along.
+          return Response.json({ peers: dashboardPeers(), hubbot_peer: hubBotVirtualPeerView() });
         case "/api/peers/deleted":
           return Response.json({ deleted_peers: listDeletedPeers(50) });
         case "/api/auth-token":
