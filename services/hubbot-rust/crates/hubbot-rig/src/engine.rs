@@ -98,6 +98,11 @@ const DEFECT_DETAIL_MAX_CHARS: usize = 2_000;
 /// entries flagged for routines. Destructive mutations and mission execution
 /// remain strictly excluded per the `hubbot-policy-core` Lean 4 theorem.
 const MAX_HISTORY_MESSAGES: usize = 48;
+/// Per-room sticky hold for the Frontier model slot: once a decision-model
+/// escalation routes a room to Frontier, follow-up turns in that room stay
+/// on Frontier until this long passes without a turn (sliding window), which
+/// keeps the prompt cache warm and the tone consistent during a complex topic.
+const FRONTIER_STICKY_WINDOW_MS: i64 = 5 * 60 * 1000;
 const HISTORY_USER_COALESCE_WINDOW_MS: u64 = 20_000;
 const HISTORY_USER_COALESCE_MAX_FRAGMENTS: usize = 6;
 const HISTORY_MESSAGE_MAX_CHARS: usize = 1_500;
@@ -2339,6 +2344,72 @@ fn resolve_decision_fact_snapshot(
         }
         _ => None,
     }
+}
+
+/// Whether the decision-model verdict escalates this foreground turn to the
+/// Frontier model slot. Escalation is strictly gated: only `"on"` decision
+/// mode, a `needs_frontier` verdict, and confidence at or above the
+/// configured threshold escalate. `"shadow"` mode only logs the would-be
+/// escalation; `"off"` mode and a `None` (fail-open) plan never escalate.
+fn decision_escalates_frontier(plan: Option<&DecisionFactPlan>, config: &HubBotConfig) -> bool {
+    let Some(plan) = plan else {
+        return false;
+    };
+    let threshold = config.decision_confidence_threshold_or_default();
+    let confident_frontier = plan.needs_frontier && plan.confidence >= threshold;
+    match config.decision_mode_normalized() {
+        "on" => confident_frontier,
+        "shadow" => {
+            if confident_frontier {
+                tracing::info!(
+                    mode = "shadow",
+                    confidence = plan.confidence,
+                    threshold,
+                    "decision model would escalate to frontier slot (shadow); model unchanged"
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Pick the LLM config for one foreground turn from the 2-slot Fast/Frontier
+/// routing. Returns `(config, frontier_active)`.
+///
+/// * No usable Frontier slot: always the Fast (primary) config.
+/// * A decision escalation routes the room to Frontier and (re)arms its
+///   [`FRONTIER_STICKY_WINDOW_MS`] hold.
+/// * An active hold keeps the room on Frontier and slides the window.
+/// * Otherwise (no hold, or an expired one) the room uses the Fast config.
+///
+/// Holds are isolated per room key (blank rooms map to [`HUBBOT_ROOM_ID`]);
+/// expired holds are pruned so the map stays bounded.
+fn select_foreground_llm_config(
+    config: &HubBotConfig,
+    room_id: &str,
+    now_ms: i64,
+    decision_escalate_frontier: bool,
+    sticky_map: &mut HashMap<String, i64>,
+) -> (HubBotConfig, bool) {
+    let Some(frontier) = config.effective_frontier_config() else {
+        return (config.clone(), false);
+    };
+    let room_id = room_id.trim();
+    let room_key = if room_id.is_empty() {
+        HUBBOT_ROOM_ID
+    } else {
+        room_id
+    };
+    sticky_map.retain(|_, until| now_ms <= *until);
+    if decision_escalate_frontier || sticky_map.contains_key(room_key) {
+        sticky_map.insert(
+            room_key.to_owned(),
+            now_ms.saturating_add(FRONTIER_STICKY_WINDOW_MS),
+        );
+        return (frontier, true);
+    }
+    (config.clone(), false)
 }
 
 fn sanitize_capability_text(raw: &str, redactor: &SecretRedactor) -> String {
@@ -4998,6 +5069,9 @@ pub struct HubBotEngine {
     /// Bounded to [`MAX_PENDING_OUTREACH_FOLLOWUPS`] entries; an entry is
     /// cancelled (removed) as soon as the target bot reports back.
     pending_outreach_followups: Arc<Mutex<HashMap<i64, PendingOutreachFollowup>>>,
+    /// Per-room Frontier sticky-hold deadlines (epoch ms) keyed by the
+    /// trusted reply room id; see [`select_foreground_llm_config`].
+    frontier_sticky_until_ms: Arc<Mutex<HashMap<String, i64>>>,
     /// Env overrides (`HUBBOT_VOICE_SOFT_DETACH_MS` / `HUBBOT_TEXT_SOFT_DETACH_MS`).
     /// `Some(0)` explicitly disables soft detach; `None` falls back to config/defaults.
     voice_soft_detach_env: Option<u64>,
@@ -5178,6 +5252,7 @@ impl HubBotEngine {
             report_coalesce_ms: report_coalesce_ms_from_env(),
             outreach_followup_ms: outreach_followup_ms_from_env(),
             pending_outreach_followups: Arc::new(Mutex::new(HashMap::new())),
+            frontier_sticky_until_ms: Arc::new(Mutex::new(HashMap::new())),
             voice_soft_detach_env: voice_soft_detach_ms_from_env(),
             text_soft_detach_env: text_soft_detach_ms_from_env(),
             chat_work_split_enabled: chat_work_split_from_env(),
@@ -7449,6 +7524,8 @@ impl HubBotEngine {
         let mut context = context;
         let decision_snapshot =
             resolve_decision_fact_snapshot(decision_plan.as_ref(), &context, &trace);
+        let decision_escalate_frontier =
+            decision_escalates_frontier(decision_plan.as_ref(), &context.config);
         let scope = request.turn_scope();
         let history_scope_room = match &scope {
             TurnScope::Foreground { room_id } => Some(room_id.clone()),
@@ -7470,6 +7547,7 @@ impl HubBotEngine {
             entered_work_phase,
             false,
             decision_snapshot,
+            decision_escalate_frontier,
             usage,
             trace,
             progress_context,
@@ -7648,13 +7726,36 @@ impl HubBotEngine {
         entered_work_phase: Arc<AtomicBool>,
         is_unattended_routine: bool,
         decision_snapshot: Option<String>,
+        decision_escalate_frontier: bool,
         usage: SharedUsageAccumulator,
         trace: SharedTraceRecorder,
         progress_context: ProgressNotificationContext,
     ) -> TurnExecutionResult {
         let mut peers = parse_peer_infos(&context.peers);
+        // Unattended routine turns always stay on the Fast (primary) slot.
+        let (selected_config, frontier_active) = if is_unattended_routine {
+            (context.config.clone(), false)
+        } else {
+            let mut sticky = lock_mutex(&self.frontier_sticky_until_ms);
+            select_foreground_llm_config(
+                &context.config,
+                request.reply_room_id(),
+                i64::try_from(now_ms()).unwrap_or(i64::MAX),
+                decision_escalate_frontier,
+                &mut sticky,
+            )
+        };
+        if frontier_active {
+            tracing::info!(
+                room_id = %request.reply_room_id(),
+                provider = %selected_config.provider,
+                model = %selected_config.model,
+                decision_escalated = decision_escalate_frontier,
+                "foreground turn routed to frontier model slot"
+            );
+        }
         let llm = self
-            .build_llm_client(&context.config, request.voice_call)
+            .build_llm_client(&selected_config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         let tools = hubbot_chat_tool_definitions(self.extended_tools);
         let prompt_assembly = self.assemble_checkpoint_prompt(

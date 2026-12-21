@@ -13874,3 +13874,122 @@ async fn issue_224_foreground_turn_sends_current_message_once() {
         "only the earlier assistant reply is history: {body}"
     );
 }
+
+/// Fast/Frontier 2-slot config with the decision model in `mode`.
+fn frontier_routing_config(mode: &str) -> HubBotConfig {
+    HubBotConfig {
+        decision_mode: mode.to_owned(),
+        decision_confidence_threshold: Some(0.7),
+        frontier_provider: Some("openai".to_owned()),
+        frontier_model: Some("frontier-model".to_owned()),
+        ..test_config("http://127.0.0.1:9")
+    }
+}
+
+fn frontier_plan(needs_frontier: bool, confidence: f64) -> DecisionFactPlan {
+    DecisionFactPlan {
+        needs_facts: false,
+        domains: Vec::new(),
+        focus: String::new(),
+        needs_frontier,
+        confidence,
+        latency_ms: 0,
+        model: "test-decision-model".to_owned(),
+    }
+}
+
+#[test]
+fn frontier_routing_uses_fast_model_without_escalation_or_slot() {
+    let config = frontier_routing_config("on");
+    let mut sticky = HashMap::new();
+    let (selected, frontier) =
+        select_foreground_llm_config(&config, "room_a", 1_000, false, &mut sticky);
+    assert!(!frontier);
+    assert_eq!(selected.model, "test-model");
+    assert!(sticky.is_empty());
+
+    // Without a usable Frontier slot even an escalation stays on Fast.
+    let no_slot = test_config("http://127.0.0.1:9");
+    let (selected, frontier) =
+        select_foreground_llm_config(&no_slot, "room_a", 1_000, true, &mut sticky);
+    assert!(!frontier);
+    assert_eq!(selected, no_slot);
+    assert!(sticky.is_empty());
+}
+
+#[test]
+fn frontier_escalation_requires_on_mode_flag_and_confidence() {
+    let confident = frontier_plan(true, 0.9);
+    for mode in ["off", "shadow", ""] {
+        let config = frontier_routing_config(mode);
+        assert!(
+            !decision_escalates_frontier(Some(&confident), &config),
+            "mode {mode:?} must never escalate"
+        );
+    }
+    let on = frontier_routing_config("on");
+    assert!(decision_escalates_frontier(Some(&confident), &on));
+    assert!(decision_escalates_frontier(
+        Some(&frontier_plan(true, 0.7)),
+        &on
+    ));
+    assert!(!decision_escalates_frontier(
+        Some(&frontier_plan(true, 0.69)),
+        &on
+    ));
+    assert!(!decision_escalates_frontier(
+        Some(&frontier_plan(false, 1.0)),
+        &on
+    ));
+    assert!(!decision_escalates_frontier(None, &on));
+}
+
+#[test]
+fn frontier_sticky_hold_is_per_room_and_expires_after_idle_window() {
+    let config = frontier_routing_config("on");
+    let mut sticky = HashMap::new();
+    let now = 1_700_000_000_000_i64;
+    let minute = 60 * 1000;
+
+    let escalate = decision_escalates_frontier(Some(&frontier_plan(true, 0.9)), &config);
+    let (selected, frontier) =
+        select_foreground_llm_config(&config, "room_a", now, escalate, &mut sticky);
+    assert!(frontier);
+    assert_eq!(selected.model, "frontier-model");
+    assert_eq!(selected.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        sticky.get("room_a"),
+        Some(&(now + FRONTIER_STICKY_WINDOW_MS))
+    );
+
+    // Follow-up at +2m without escalation stays on Frontier and slides.
+    let later = now + 2 * minute;
+    let (selected, frontier) =
+        select_foreground_llm_config(&config, "room_a", later, false, &mut sticky);
+    assert!(frontier);
+    assert_eq!(selected.model, "frontier-model");
+    assert_eq!(
+        sticky.get("room_a"),
+        Some(&(later + FRONTIER_STICKY_WINDOW_MS))
+    );
+
+    // Another room at the same moment is isolated and uses Fast.
+    let (selected, frontier) =
+        select_foreground_llm_config(&config, "room_b", later, false, &mut sticky);
+    assert!(!frontier);
+    assert_eq!(selected.model, "test-model");
+    assert!(!sticky.contains_key("room_b"));
+
+    // After a 6m idle gap the hold has expired: back to Fast.
+    let idle = later + 6 * minute;
+    let (selected, frontier) =
+        select_foreground_llm_config(&config, "room_a", idle, false, &mut sticky);
+    assert!(!frontier);
+    assert_eq!(selected.model, "test-model");
+    assert!(sticky.is_empty(), "expired hold is pruned");
+
+    // A blank room id normalizes to the HubBot operations room.
+    let (_, frontier) = select_foreground_llm_config(&config, "  ", idle, true, &mut sticky);
+    assert!(frontier);
+    assert!(sticky.contains_key(HUBBOT_ROOM_ID));
+}
