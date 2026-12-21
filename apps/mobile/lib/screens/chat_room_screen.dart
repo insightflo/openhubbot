@@ -2206,6 +2206,12 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     final directPeer = isDirect
         ? widget.controller.peerById(widget.roomId.substring(7))
         : null;
+    // Track M2: HubBot is a virtual peer, so the notify-mute bell resolves a
+    // fallback PeerInfo from the controller's HubBot state so the control never
+    // disappears on `direct:hubbot` (other AppBar actions keep using directPeer).
+    final notifyPeer = isHubBot
+        ? (directPeer ?? widget.controller.virtualHubBotPeer())
+        : directPeer;
     // Topic/group rooms surface the virtual HubBot as an extra mentionable
     // member (`@허브봇` / `@hubbot`) without adding it to the raw peer list,
     // so member counts and summarize targets keep using [members].
@@ -2882,27 +2888,27 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               onPressed: () => unawaited(_toggleZenMode()),
             ),
           ),
-          if (!isHubBot && !isNarrow && directPeer != null && !directPeer.isHuman)
+          if (!isNarrow && notifyPeer != null && !notifyPeer.isHuman)
             IconButton(
               key: const ValueKey('chat-notify-mute-btn'),
               visualDensity: VisualDensity.compact,
-              tooltip: directPeer.notifyMuted
+              tooltip: notifyPeer.notifyMuted
                   ? s.t('알림 켜기', 'Unmute alerts')
                   : s.t('알림 끄기', 'Mute alerts'),
               icon: KubaiDuoIcon(
-                directPeer.notifyMuted
+                notifyPeer.notifyMuted
                     ? KubaiIconName.bellOff
                     : KubaiIconName.bell,
                 size: 20,
-                active: directPeer.notifyMuted,
-                color: directPeer.notifyMuted
+                active: notifyPeer.notifyMuted,
+                color: notifyPeer.notifyMuted
                     ? (isDark ? AppColors.amber : const Color(0xFFB45309))
                     : null,
-                compatIcon: directPeer.notifyMuted
+                compatIcon: notifyPeer.notifyMuted
                     ? Icons.notifications_off_outlined
                     : Icons.notifications_outlined,
               ),
-              onPressed: () => _toggleNotifyMute(s, directPeer),
+              onPressed: () => _toggleNotifyMute(s, notifyPeer),
             ),
           // Muse-style Bot Inspector: wide viewports keep a dedicated 48dp
           // icon button; phones (<600dp) intentionally route through the
@@ -3072,8 +3078,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                   case 'toggle_density':
                     unawaited(_toggleChatDensity());
                   case 'notify_mute':
-                    if (directPeer != null) {
-                      unawaited(_toggleNotifyMute(s, directPeer));
+                    if (notifyPeer != null) {
+                      unawaited(_toggleNotifyMute(s, notifyPeer));
                     }
                   case 'auto_read_tts':
                     unawaited(_toggleAutoReadTts(s));
@@ -3189,6 +3195,24 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                         ),
                       ),
                     ),
+                    // Track M2: HubBot room keeps the alert toggle in the `⋯`
+                    // menu on every viewport, just like regular bot rooms.
+                    if (notifyPeer != null && !notifyPeer.isHuman)
+                      PopupMenuItem(
+                        key: const ValueKey('chat-notify-mute-menu-item'),
+                        value: 'notify_mute',
+                        child: KubaiPopupMenuRow(
+                          icon: notifyPeer.notifyMuted
+                              ? KubaiIconName.bell
+                              : KubaiIconName.bellOff,
+                          color: notifyPeer.notifyMuted
+                              ? accentColor
+                              : amberColor,
+                          label: notifyPeer.notifyMuted
+                              ? s.t('알림 켜기', 'Unmute alerts')
+                              : s.t('알림 끄기', 'Mute alerts'),
+                        ),
+                      ),
                     if (hubbot != null && hubbot.isAutonomous)
                       PopupMenuItem(
                         key: const ValueKey('chat-voice-call-btn'),
@@ -3441,7 +3465,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       ),
                     ),
                   );
-                  if (directPeer != null && !directPeer.isHuman) {
+                  // `!isHubBot` keeps this generic row from duplicating the
+                  // HubBot menu entry above when a hub exposes a real peer row.
+                  if (!isHubBot && directPeer != null && !directPeer.isHuman) {
                     items.add(
                       PopupMenuItem(
                         value: 'notify_mute',

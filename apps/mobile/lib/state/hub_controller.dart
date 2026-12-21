@@ -383,6 +383,13 @@ class HubController extends ChangeNotifier {
   // ---- Built-in HubBot ----
   HubBotInfo? _hubbot;
 
+  /// Notification-only mute state for the built-in HubBot.
+  ///
+  /// HubBot never joins `_peers`, so the generic peer mute path cannot carry
+  /// its `notify_muted`; this mirrors the optimistic/local state until a real
+  /// `hubbot` broker peer appears in `_peers` (then that peer is the truth).
+  bool _hubBotNotifyMuted = false;
+
   /// Built-in HubBot descriptor from the hub snapshot.
   ///
   /// `null` on older hubs that do not send `snapshot.hubbot`; every HubBot UI
@@ -989,7 +996,10 @@ class HubController extends ChangeNotifier {
   bool isPeerNotifyMuted(String peerId) {
     final trimmed = peerId.trim();
     if (trimmed.isEmpty) return false;
-    return peerById(trimmed)?.notifyMuted == true;
+    final peer = peerById(trimmed);
+    if (peer != null) return peer.notifyMuted;
+    if (trimmed == 'hubbot') return _hubBotNotifyMuted;
+    return false;
   }
 
   /// True when [msg] should trigger a user-facing push notification.
@@ -1062,7 +1072,9 @@ class HubController extends ChangeNotifier {
   PeerInfo? virtualHubBotPeer() {
     final hb = _hubbot;
     if (hb == null) return null;
-    return hb.toVirtualPeerInfo().copyWith(alias: 'hubbot');
+    return hb
+        .toVirtualPeerInfo()
+        .copyWith(alias: 'hubbot', notifyMuted: _hubBotNotifyMuted);
   }
 
   List<PeerInfo> roomMembers(String roomId) {
@@ -4862,6 +4874,11 @@ class HubController extends ChangeNotifier {
 
   void _applySnapshot(HubSnapshot snap) {
     _peers = snap.peers;
+    final hubBotIdx = _peers.indexWhere((p) => p.id == 'hubbot');
+    // Hydration: when a real `hubbot` peer is present in the peer list, its
+    // notify_muted row is the SSOT; otherwise the optimistic local flag stays
+    // (the broker keeps HubBot virtual, so absence must not reset the state).
+    if (hubBotIdx >= 0) _hubBotNotifyMuted = _peers[hubBotIdx].notifyMuted;
     _rooms = snap.rooms;
     _tasks = snap.tasks;
     _approvals = snap.approvals;
@@ -6719,7 +6736,10 @@ class HubController extends ChangeNotifier {
   /// background alert notifications from this peer are silenced.
   Future<bool> setPeerNotifyMuted(String peerId, bool muted) async {
     final idx = _peers.indexWhere((p) => p.id == peerId);
-    if (idx < 0) return false;
+    if (idx < 0) {
+      if (peerId.trim() == 'hubbot') return _setHubBotNotifyMuted(muted);
+      return false;
+    }
     final previous = _peers[idx];
     final optimistic = List<PeerInfo>.from(_peers);
     optimistic[idx] = previous.copyWith(notifyMuted: muted);
@@ -6761,6 +6781,38 @@ class HubController extends ChangeNotifier {
         _peers = rollback;
         notifyListeners();
       }
+      return false;
+    }
+  }
+
+  /// Optimistic notify-mute toggle for the virtual HubBot peer.
+  ///
+  /// Updates [_hubBotNotifyMuted] locally, then persists through
+  /// `PATCH /api/peers/hubbot { notify_muted }`; a missing client rolls back
+  /// unless demo mode, and an HTTP failure rolls back and reports false.
+  Future<bool> _setHubBotNotifyMuted(bool muted) async {
+    final previous = _hubBotNotifyMuted;
+    _hubBotNotifyMuted = muted;
+    notifyListeners();
+
+    final c = _client;
+    if (c == null) {
+      if (isDemoMode) return true;
+      _hubBotNotifyMuted = previous;
+      notifyListeners();
+      return false;
+    }
+    try {
+      // The PATCH response echoes the peer-shaped HubBot view (including the
+      // persisted notify_muted), so the local flag converges on server truth.
+      final confirmed = await c.setPeerNotifyMuted('hubbot', muted);
+      if (confirmed != null && confirmed.id == 'hubbot') {
+        _hubBotNotifyMuted = confirmed.notifyMuted;
+      }
+      return true;
+    } catch (_) {
+      _hubBotNotifyMuted = previous;
+      notifyListeners();
       return false;
     }
   }
