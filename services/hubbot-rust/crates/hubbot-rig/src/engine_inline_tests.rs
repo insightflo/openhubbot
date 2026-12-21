@@ -13351,3 +13351,233 @@ async fn routine_report_posts_to_configured_report_room_id() {
     assert_eq!(job.status, HubBotJobStatus::Completed);
     assert_eq!(job.source_room_id.as_deref(), Some("grp:weekly-ops"));
 }
+
+#[test]
+fn deferral_decision_defers_non_urgent_only_while_conversation_is_active() {
+    let now = 1_000_000_i64;
+    let active_recently = now - (DIRECT_CONVERSATION_ACTIVE_WINDOW_MS - 1_000);
+    let idle_long_ago = now - DIRECT_CONVERSATION_ACTIVE_WINDOW_MS;
+    let never_active = 0_i64;
+
+    // Non-urgent digestion report into the operations room while the CEO
+    // conversation is active: buffer instead of posting.
+    assert!(should_defer_bot_report_to_queue(
+        HUBBOT_ROOM_ID,
+        true,
+        "일상 상태 보고입니다",
+        active_recently,
+        now
+    ));
+    // Urgent markers bypass the queue immediately.
+    for urgent in [
+        "[승인요청] 배포 승인 필요",
+        "[긴급] 서비스 장애",
+        "P0 장애 보고",
+    ] {
+        assert!(
+            !should_defer_bot_report_to_queue(HUBBOT_ROOM_ID, true, urgent, active_recently, now),
+            "urgent report must post immediately: {urgent}"
+        );
+    }
+    // Conversation idle >= 5 minutes (or never seen active): post immediately.
+    assert!(!should_defer_bot_report_to_queue(
+        HUBBOT_ROOM_ID,
+        true,
+        "일상 상태 보고입니다",
+        idle_long_ago,
+        now
+    ));
+    assert!(!should_defer_bot_report_to_queue(
+        HUBBOT_ROOM_ID,
+        true,
+        "일상 상태 보고입니다",
+        never_active,
+        now
+    ));
+    // Scoped topic rooms and non-digestion jobs are unaffected.
+    assert!(!should_defer_bot_report_to_queue(
+        "grp:weekly-ops",
+        true,
+        "일상 상태 보고입니다",
+        active_recently,
+        now
+    ));
+    assert!(!should_defer_bot_report_to_queue(
+        "task:12",
+        true,
+        "일상 상태 보고입니다",
+        active_recently,
+        now
+    ));
+    assert!(!should_defer_bot_report_to_queue(
+        HUBBOT_ROOM_ID,
+        false,
+        "일상 상태 보고입니다",
+        active_recently,
+        now
+    ));
+}
+
+#[test]
+fn bot_report_digestion_job_detection_matches_digestion_titles_only() {
+    let digestion_job = HubBotJobRecord {
+        id: 1,
+        batch_id: None,
+        title: "봇 보고 통합 분석: mighty-ops".to_owned(),
+        prompt: String::new(),
+        kind: HubBotJobKind::Background,
+        source_room_id: Some(HUBBOT_ROOM_ID.to_owned()),
+        requested_by: Some("mighty-ops".to_owned()),
+        allow_safe_outreach: false,
+        status: HubBotJobStatus::Completed,
+        progress_detail: None,
+        steering_notes_json: "[]".to_owned(),
+        result_summary: Some("완료 보고".to_owned()),
+        error: None,
+        reply_message_id: None,
+        created_at: Utc::now(),
+        started_at: None,
+        finished_at: None,
+        receipt: None,
+        trace: None,
+    };
+    assert!(is_bot_report_digestion_job(&digestion_job));
+    let analysis_job = HubBotJobRecord {
+        title: "봇 보고 분석: scout".to_owned(),
+        ..digestion_job.clone()
+    };
+    assert!(is_bot_report_digestion_job(&analysis_job));
+    // Detached chat turns, routines, and plain background work never defer.
+    for kind in [HubBotJobKind::DetachedTurn, HubBotJobKind::Routine] {
+        let other_kind = HubBotJobRecord {
+            kind,
+            ..digestion_job.clone()
+        };
+        assert!(!is_bot_report_digestion_job(&other_kind));
+    }
+    let plain_background = HubBotJobRecord {
+        title: "별도 조사 작업".to_owned(),
+        ..digestion_job
+    };
+    assert!(!is_bot_report_digestion_job(&plain_background));
+}
+
+#[tokio::test]
+async fn deferred_reports_drain_as_next_topic_once_operations_room_goes_idle() {
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 91}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+
+    // Buffer two non-urgent reports, then keep the conversation active:
+    // no drain may post while the CEO conversation is still recent.
+    let now = now_ms() as i64;
+    engine
+        .deferred_queue
+        .enqueue(HUBBOT_ROOM_ID, "bot-a", "봇 A 상태 보고", now)
+        .expect("enqueue");
+    engine
+        .deferred_queue
+        .enqueue(HUBBOT_ROOM_ID, "bot-b", "봇 B 완료 보고", now)
+        .expect("enqueue");
+    engine
+        .last_human_direct_activity_ms
+        .store(now, Ordering::Relaxed);
+    engine.maybe_drain_deferred_reports();
+    sleep(Duration::from_millis(120)).await;
+    assert!(
+        !broker.requests().iter().any(|request| {
+            request.path == "/api/hubbot/internal/post"
+                && request.body.contains("대기 중이던 다음 주제")
+        }),
+        "active conversation must not be interrupted by a drain"
+    );
+    assert_eq!(
+        engine.deferred_queue.pending_count_for_room(HUBBOT_ROOM_ID),
+        2
+    );
+
+    // The conversation goes idle: the next scheduler tick drains the whole
+    // queue as one new-topic post and empties the pending rows.
+    engine.last_human_direct_activity_ms.store(
+        now - DIRECT_CONVERSATION_ACTIVE_WINDOW_MS,
+        Ordering::Relaxed,
+    );
+    engine.maybe_drain_deferred_reports();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let drained = broker.requests().iter().any(|request| {
+                request.path == "/api/hubbot/internal/post"
+                    && request.body.contains("대기 중이던 다음 주제")
+                    && request.body.contains("봇 A 상태 보고")
+                    && request.body.contains("봇 B 완료 보고")
+            });
+            if drained {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("drained topic post");
+    assert_eq!(
+        engine.deferred_queue.pending_count_for_room(HUBBOT_ROOM_ID),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pending_deferred_reports_surface_as_queue_note_in_turn_context() {
+    let llm =
+        MockHttpServer::start(move |_| (200, openai_response_text("현재 주제 답변입니다."))).await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+    let config = test_config(&llm.url("/v1"));
+
+    // Without buffered reports the queue note must not appear.
+    let _ = engine
+        .handle_turn(turn_request("첫 번째 질문", config.clone()))
+        .await;
+    let requests = llm.requests();
+    assert!(!requests.is_empty());
+    assert!(!requests[requests.len() - 1].body.contains("대기열 안내"));
+
+    // Buffer one non-urgent report, then ask again: the turn context must
+    // carry the one-line queue note so HubBot picks it up as the next topic.
+    engine
+        .deferred_queue
+        .enqueue(HUBBOT_ROOM_ID, "bot-a", "대기 중 보고", now_ms() as i64)
+        .expect("enqueue");
+    let _ = engine
+        .handle_turn(turn_request("두 번째 질문", config))
+        .await;
+    let requests = llm.requests();
+    assert!(requests.len() >= 2);
+    assert!(
+        requests[requests.len() - 1].body.contains(
+            "[대기열 안내: 다른 봇 보고 1건이 대기 중입니다. 현재 주제가 마무리되면 이어서 다루세요.]"
+        ),
+        "the queue note must surface in the turn system context: {}",
+        requests[requests.len() - 1].body
+    );
+}

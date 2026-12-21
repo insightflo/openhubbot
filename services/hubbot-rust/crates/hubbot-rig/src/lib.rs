@@ -10,6 +10,7 @@ pub mod broker_client;
 pub mod compaction;
 pub mod config;
 pub mod decision;
+pub mod deferred_queue;
 pub mod engine;
 pub mod guidelines;
 pub mod handoff;
@@ -30,6 +31,10 @@ pub use compaction::{
 };
 pub use config::{HubBotConfig, HubBotRuntimeEnv};
 pub use decision::{DecisionFactPlan, build_decision_fact_snapshot, classify_fact_prefetch};
+pub use deferred_queue::{
+    DRAINED_RETENTION_MS, DeferredQueueError, DeferredReport, DeferredReportQueue,
+    MAX_PENDING_PER_ROOM, format_drained_queue_message, is_urgent_report_bypass,
+};
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
     ScopeCompactionStats, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
