@@ -6407,12 +6407,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_34_core_and_64_extended_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_38_core_and_64_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        34,
-        "hubbot_core_tool_definitions must expose exactly 34 Core tools"
+        38,
+        "hubbot_core_tool_definitions must expose exactly 38 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -6465,6 +6465,11 @@ fn core_and_chat_tool_definitions_expose_exact_34_core_and_64_extended_surfaces(
         // Zero-Token Watchers (2)
         "create_watcher",
         "list_watchers",
+        // Room/Routine operating mutations (4)
+        "create_room",
+        "update_room",
+        "create_routine",
+        "update_routine",
     ]
     .into_iter()
     .collect();
@@ -6472,7 +6477,7 @@ fn core_and_chat_tool_definitions_expose_exact_34_core_and_64_extended_surfaces(
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 34);
+    assert_eq!(chat_default.len(), 38);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -6503,6 +6508,33 @@ fn core_and_chat_tool_definitions_expose_exact_34_core_and_64_extended_surfaces(
             chat_extended_set.contains(extended),
             "Extended tool `{extended}` must be exposed when extended_tools=true"
         );
+    }
+}
+
+#[test]
+fn room_and_routine_operating_tools_are_promoted_to_core_surface() {
+    for name in [
+        "create_room",
+        "update_room",
+        "create_routine",
+        "update_routine",
+    ] {
+        let spec = tool_spec(name).unwrap_or_else(|| panic!("{name} registry spec"));
+        assert_eq!(
+            spec.surface,
+            ToolSurface::Core,
+            "{name} must be on the Core tool surface"
+        );
+        // Promotion must not change the mutation/approval classification.
+        assert_eq!(
+            spec.action_kind, ACTION_ROOM_OR_ROUTINE,
+            "{name} action kind"
+        );
+        let def = hubbot_core_tool_definitions()
+            .into_iter()
+            .find(|def| def.name == name)
+            .unwrap_or_else(|| panic!("{name} must be exposed as a Core tool definition"));
+        assert_eq!(def.name, name);
     }
 }
 

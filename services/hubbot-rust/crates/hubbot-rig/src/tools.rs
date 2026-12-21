@@ -1310,19 +1310,19 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ),
     mutation(
         "create_room",
-        ToolSurface::Extended,
+        ToolSurface::Core,
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
     mutation(
         "create_routine",
-        ToolSurface::Extended,
+        ToolSurface::Core,
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
     mutation(
         "update_routine",
-        ToolSurface::Extended,
+        ToolSurface::Core,
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
@@ -1390,7 +1390,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ),
     mutation(
         "update_room",
-        ToolSurface::Extended,
+        ToolSurface::Core,
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
@@ -1468,7 +1468,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 34-tool Core surface, preserving
+/// LLM tool definitions for the default 38-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1478,7 +1478,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 34-tool Core surface when `extended_tools` is `false`, or all 64 tools
+/// the 38-tool Core surface when `extended_tools` is `false`, or all 64 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2180,6 +2180,21 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
+            "update_room",
+            "그룹 대화방의 이름·참여자·봇 릴레이 설정을 수정합니다.",
+            schema_object(
+                json!({
+                    "room_id": str_schema("그룹방 id 또는 이름"),
+                    "name": opt_str_schema("새 방 이름"),
+                    "members": opt_str_schema("참여자 전체 교체 목록"),
+                    "add_members": str_array_schema("추가할 참여자 목록"),
+                    "remove_members": str_array_schema("제외할 참여자 목록"),
+                    "bot_relay": bool_schema("봇 릴레이 허용 여부"),
+                }),
+                &["room_id"],
+            ),
+        ),
+        tool_def(
             "decide_approval",
             "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다. revise는 수정 사유(note)가 필수이며, 사용자가 사유를 주지 않았거나 '메모 없이'를 명시한 경우 note를 지어내지 말고 사용자에게 수정 사유를 요청하세요.",
             schema_object(
@@ -2230,21 +2245,6 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "enabled": bool_schema("활성 여부"),
                 }),
                 &["host_id", "alias", "cli"],
-            ),
-        ),
-        tool_def(
-            "update_room",
-            "그룹 대화방의 이름·참여자·봇 릴레이 설정을 수정합니다.",
-            schema_object(
-                json!({
-                    "room_id": str_schema("그룹방 id 또는 이름"),
-                    "name": opt_str_schema("새 방 이름"),
-                    "members": opt_str_schema("참여자 전체 교체 목록"),
-                    "add_members": str_array_schema("추가할 참여자 목록"),
-                    "remove_members": str_array_schema("제외할 참여자 목록"),
-                    "bot_relay": bool_schema("봇 릴레이 허용 여부"),
-                }),
-                &["room_id"],
             ),
         ),
         tool_def(
