@@ -1875,11 +1875,13 @@ class HubController extends ChangeNotifier {
   /// Counts pending human approvals targeting [roomId].
   int pendingApprovalCountForRoom(String roomId) {
     final normalized = normalizeRoomId(roomId);
-    if (!normalized.startsWith('direct:')) return 0;
-    final requesterId = normalized.substring(7);
     var count = 0;
     for (final a in pendingApprovals) {
-      if (a.requesterId == requesterId) count++;
+      final sourceRoom = a.sourceRoomId.trim();
+      final effectiveRoom = normalizeRoomId(
+        sourceRoom.isNotEmpty ? sourceRoom : 'direct:${a.requesterId}',
+      );
+      if (effectiveRoom == normalized) count++;
     }
     return count;
   }
