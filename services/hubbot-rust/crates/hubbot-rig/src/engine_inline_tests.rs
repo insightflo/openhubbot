@@ -187,6 +187,7 @@ fn hub_capabilities_injected_in_chat_and_routine_only_when_long_context_enabled(
         notify_policy: "changes".to_owned(),
         allow_bot_outreach: false,
         last_summary: String::new(),
+        report_room_id: String::new(),
     };
     let routine_full = build_routine_system_prompt(&meta, &context, &[], true);
     let r_caps_pos = routine_full
@@ -9071,6 +9072,7 @@ fn routine_user_message_filters_done_tasks_before_take_twelve() {
         notify_policy: "changes_only".to_owned(),
         allow_bot_outreach: false,
         last_summary: String::new(),
+        report_room_id: String::new(),
     };
     let rendered = build_routine_user_message(&meta, &context, &[], true);
     assert!(
@@ -13221,4 +13223,131 @@ async fn defect_reports_post_redacted_bounded_payloads_and_fail_quiet_on_404() {
         "detail must be bounded"
     );
     assert_eq!(defect_emissions(&engine), 2);
+}
+
+#[test]
+fn resolve_routine_report_room_id_routes_shared_rooms_and_defaults_to_hubbot() {
+    // Shared group/topic/task rooms pass through trimmed.
+    assert_eq!(
+        resolve_routine_report_room_id(Some("grp:weekly-ops")),
+        "grp:weekly-ops"
+    );
+    assert_eq!(resolve_routine_report_room_id(Some("task:42")), "task:42");
+    assert_eq!(
+        resolve_routine_report_room_id(Some("  grp:  padded  ")),
+        "grp:  padded"
+    );
+    // An explicit direct:hubbot stays in the operations room.
+    assert_eq!(
+        resolve_routine_report_room_id(Some("direct:hubbot")),
+        HUBBOT_ROOM_ID
+    );
+    // Empty, blank, and missing all default to the operations room.
+    assert_eq!(resolve_routine_report_room_id(Some("")), HUBBOT_ROOM_ID);
+    assert_eq!(resolve_routine_report_room_id(Some("   ")), HUBBOT_ROOM_ID);
+    assert_eq!(resolve_routine_report_room_id(None), HUBBOT_ROOM_ID);
+    // Defense-in-depth (Issue #209): another bot's DM room is overridden.
+    assert_eq!(
+        resolve_routine_report_room_id(Some("direct:otherbot")),
+        HUBBOT_ROOM_ID
+    );
+}
+
+#[test]
+fn routine_meta_parses_report_room_id_from_routine_payload() {
+    let request = RoutineRunRequest {
+        routine: json!({
+            "id": 7,
+            "title": "주간 점검",
+            "prompt": "상태 보고",
+            "report_room_id": "  grp:weekly-ops  "
+        }),
+        trigger: "schedule".to_owned(),
+        config: None,
+        timeout_ms: None,
+    };
+    let meta = RoutineMeta::from_request(&request);
+    assert_eq!(meta.report_room_id, "grp:weekly-ops");
+
+    // Missing, null, and blank fields all parse to an empty string, which
+    // resolve_routine_report_room_id maps to direct:hubbot.
+    for report_room_id in [Value::Null, json!("   ")] {
+        let mut routine = request.routine.clone();
+        routine["report_room_id"] = report_room_id;
+        let meta = RoutineMeta::from_request(&RoutineRunRequest {
+            routine,
+            trigger: "schedule".to_owned(),
+            config: None,
+            timeout_ms: None,
+        });
+        assert_eq!(meta.report_room_id, "");
+    }
+    let no_field = RoutineRunRequest {
+        routine: json!({"id": 7, "title": "주간 점검"}),
+        trigger: "schedule".to_owned(),
+        config: None,
+        timeout_ms: None,
+    };
+    assert_eq!(RoutineMeta::from_request(&no_field).report_room_id, "");
+}
+
+#[tokio::test]
+async fn routine_report_posts_to_configured_report_room_id() {
+    let llm = MockHttpServer::start(move |_| {
+        (
+            200,
+            openai_response_text("점검 완료: 모든 시스템 정상입니다."),
+        )
+    })
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else if request.method == "GET" && request.path.starts_with("/api/hubbot/memories") {
+            (200, json!({"memories": []}))
+        } else if request.method == "GET" && request.path.starts_with("/api/hubbot/routines") {
+            (200, json!({"routines": []}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 911}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut routine = routine_fixture(41, "주간 점검", "상태를 보고해줘", "always", false);
+    routine["report_room_id"] = json!("grp:weekly-ops");
+    let resp = engine
+        .execute_routine_turn(RoutineRunRequest {
+            routine,
+            trigger: "manual".to_owned(),
+            config: Some(test_config(&llm.url("/v1"))),
+            timeout_ms: Some(60_000),
+        })
+        .await;
+
+    assert!(resp.ok, "{resp:?}");
+    assert!(resp.posted, "{resp:?}");
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(posts.len(), 1, "exactly one routine report post");
+    let body: Value = serde_json::from_str(&posts[0].body).expect("post body");
+    assert_eq!(body["room_id"], "grp:weekly-ops");
+    assert!(body["text"].as_str().unwrap().contains("주간 점검"));
+
+    // The tracked routine job row keeps the same resolved room so any
+    // later completion query matches where the report landed.
+    let job = engine
+        .pool()
+        .get_job(resp.job_id.expect("routine job id"))
+        .expect("get routine job")
+        .expect("routine job row");
+    assert_eq!(job.status, HubBotJobStatus::Completed);
+    assert_eq!(job.source_room_id.as_deref(), Some("grp:weekly-ops"));
 }

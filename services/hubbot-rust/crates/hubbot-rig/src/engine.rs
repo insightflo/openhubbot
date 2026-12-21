@@ -6199,6 +6199,9 @@ impl HubBotEngine {
         };
 
         let meta = RoutineMeta::from_request(&request);
+        // One resolved report target shared by the tracked job row and the
+        // final `⏰ [루틴]` chat post so both land in the same room.
+        let report_room_id = resolve_routine_report_room_id(Some(&meta.report_room_id));
         let job_prompt = if meta.prompt.is_empty() {
             meta.title.clone()
         } else {
@@ -6208,7 +6211,7 @@ impl HubBotEngine {
             format!("루틴 · {}", clip_chars(&meta.title, 80)),
             job_prompt,
         )
-        .from_room(HUBBOT_ROOM_ID)
+        .from_room(&report_room_id)
         .requested_by(format!("routine:{}", meta.trigger))
         .allowing_safe_outreach(meta.allow_bot_outreach);
         let job_id = self
@@ -6704,7 +6707,7 @@ impl HubBotEngine {
             .broker
             .post_hubbot_message(
                 &post_text,
-                Some(HUBBOT_ROOM_ID),
+                Some(&report_room_id),
                 None,
                 None,
                 Some(&turn_trace),
@@ -9485,6 +9488,30 @@ fn is_other_bot_dm_room(room_id: &str) -> bool {
     room_id.starts_with("direct:") && room_id != HUBBOT_ROOM_ID
 }
 
+/// Resolve the room a routine report must land in: the routine's configured
+/// `report_room_id` when it names a shared group/topic/task room (`grp:` /
+/// `task:`), the HubBot operations room (`direct:hubbot`) when unset or
+/// blank, and never another bot's DM room. Defense-in-depth (Issue #209): a
+/// foreign `direct:<bot>` target is overridden to the operations room so a
+/// stale or misconfigured routine cannot leak CEO-facing reports into
+/// another bot's DM.
+fn resolve_routine_report_room_id(report_room_id: Option<&str>) -> String {
+    let trimmed = report_room_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match trimmed {
+        Some(room_id) if is_other_bot_dm_room(room_id) => {
+            tracing::debug!(
+                room = %room_id,
+                "overriding bot-DM routine report room to the HubBot operations room"
+            );
+            HUBBOT_ROOM_ID.to_owned()
+        }
+        Some(room_id) => room_id.to_owned(),
+        None => HUBBOT_ROOM_ID.to_owned(),
+    }
+}
+
 /// Whether a room id is a shared group/topic/task room whose members expect
 /// in-room bot-report answers.
 fn is_shared_topic_room(room_id: &str) -> bool {
@@ -11912,6 +11939,10 @@ struct RoutineMeta {
     allow_bot_outreach: bool,
     last_summary: String,
     trigger: String,
+    /// Configured report target room (`grp:*` / `task:*`); empty means the
+    /// HubBot operations room (`direct:hubbot`). Resolved through
+    /// [`resolve_routine_report_room_id`] before any chat post.
+    report_room_id: String,
 }
 
 impl RoutineMeta {
@@ -11953,6 +11984,12 @@ impl RoutineMeta {
         } else {
             request.trigger.trim().to_owned()
         };
+        let report_room_id = routine
+            .get("report_room_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
         Self {
             id,
             title,
@@ -11961,6 +11998,7 @@ impl RoutineMeta {
             allow_bot_outreach,
             last_summary,
             trigger,
+            report_room_id,
         }
     }
 }

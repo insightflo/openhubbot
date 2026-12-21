@@ -211,6 +211,7 @@ fn create_routine_action(title: &str) -> HubBotAction {
         allow_bot_outreach: None,
         quiet_hours_start: None,
         quiet_hours_end: None,
+        report_room_id: None,
     }
 }
 
@@ -561,6 +562,7 @@ fn unattended_routine_blocks_task_room_infra_routine_and_approval_mutations() {
             allow_bot_outreach: None,
             quiet_hours_start: None,
             quiet_hours_end: None,
+            report_room_id: None,
             enabled: Some(true),
         },
         HubBotAction::DeleteRoutine { routine_id: 3 },
@@ -638,6 +640,7 @@ fn coalescing_preserves_distinct_create_routine_actions() {
         allow_bot_outreach: Some(false),
         quiet_hours_start: None,
         quiet_hours_end: None,
+        report_room_id: None,
     };
     let coalesced = coalesce_actions(vec![first.clone(), second.clone()]);
     assert_eq!(coalesced, vec![first, second]);
@@ -773,6 +776,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 allow_bot_outreach: Some(true),
                 quiet_hours_start: None,
                 quiet_hours_end: None,
+                report_room_id: None,
             },
         ),
         (
@@ -791,6 +795,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 allow_bot_outreach: None,
                 quiet_hours_start: None,
                 quiet_hours_end: None,
+                report_room_id: None,
                 enabled: Some(false),
             },
         ),
@@ -6739,4 +6744,96 @@ async fn executes_list_tasks_with_default_limit_50_and_explicit_limit_up_to_500(
         "explicit limit must reach 500: {}",
         requests[1].path
     );
+}
+
+#[tokio::test]
+async fn create_routine_forwards_report_room_id_and_omits_it_when_unset() {
+    // A configured group/topic room is forwarded verbatim so the broker can
+    // post routine reports there.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 11}}))).await;
+    let action = parse_tool_call(
+        "create_routine",
+        &json!({
+            "title": "주간 점검",
+            "prompt": "상태 보고",
+            "schedule_kind": "weekly",
+            "time_of_day": "09:00",
+            "report_room_id": "grp:weekly-ops"
+        }),
+    )
+    .expect("routine action");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert_eq!(body["report_room_id"], "grp:weekly-ops");
+
+    // Without the field the key is omitted so the broker keeps its default.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 12}}))).await;
+    let action = parse_tool_call(
+        "create_routine",
+        &json!({
+            "title": "아침 점검",
+            "prompt": "상태 보고",
+            "schedule_kind": "daily",
+            "time_of_day": "09:00"
+        }),
+    )
+    .expect("routine action");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert!(body.get("report_room_id").is_none());
+}
+
+#[tokio::test]
+async fn update_routine_forwards_report_room_id_including_clearing_with_empty_string() {
+    // Re-targeting a routine to a task room.
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "routine": {"id": 13}}))).await;
+    let action = parse_tool_call(
+        "update_routine",
+        &json!({"routine_id": 13, "report_room_id": "task:42"}),
+    )
+    .expect("routine action");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert_eq!(body["report_room_id"], "task:42");
+
+    // An explicit empty string clears the override back to direct:hubbot on
+    // the broker side, so it must reach the wire (not be dropped like an
+    // omitted field).
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "routine": {"id": 13}}))).await;
+    let action = parse_tool_call(
+        "update_routine",
+        &json!({"routine_id": 13, "report_room_id": ""}),
+    )
+    .expect("routine action");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert_eq!(body["report_room_id"], Value::String(String::new()));
+
+    // Omitted on update: the key stays off the wire so other fields are
+    // untouched.
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "routine": {"id": 13}}))).await;
+    let action = parse_tool_call(
+        "update_routine",
+        &json!({"routine_id": 13, "enabled": false}),
+    )
+    .expect("routine action");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert!(body.get("report_room_id").is_none());
+    assert_eq!(body["enabled"], false);
 }
