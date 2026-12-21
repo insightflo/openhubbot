@@ -490,6 +490,8 @@ const taskStatusLabel = () => '진행 중';
 const voiceCallState = { active: false, peerId: '' };
 // Global owned by 50-pwa-voice-livekit.js; header sync reads it for the call badge.
 let voiceServerCfg = null;
+const isHubBot = (p) => Boolean(p && p.id === 'hubbot');
+const hubBotNotifyMutedState = () => false;
 const resolveLangToggleMeta = l => ({ label: l === 'ko' ? 'EN' : '한', ariaLabel: 'Switch language' });
 const setRegisterKind = () => {};
 const syncGithubStarUi = () => {};
