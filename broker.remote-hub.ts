@@ -3670,6 +3670,76 @@ const HUBBOT_REPORT_BODY_MAX = 200_000;
 // HTML bodies (T1 html-reports) are larger than Markdown but still bounded so
 // a runaway generator can never bloat the SQLite row or the JSON payloads.
 const HUBBOT_REPORT_BODY_HTML_MAX = 400_000;
+
+// --- HubBot report base design system (Track H1) ---------------------------
+//
+// Warm editorial consulting stylesheet injected into every served HTML report
+// (GET /api/hubbot/reports/:id/html). The base rules are intentionally lenient
+// (class-scoped, low specificity) and are injected at the START of `<head>` so
+// any author `<style>` that follows can override them cleanly. Storage stays
+// raw: injection happens only at serve time, never in the persisted row.
+const HUBBOT_REPORT_BASE_CSS = [
+  ":root{--bg:#f9f9f7;--card:#fcfcfb;--ink:#1c1c1a;--mut:#6b6b66;--line:#e4e2dc;--s1:#0f766e;--s2:#eb6834;--s3:#2a78d6;--neg:#d03b3b;--pos:#006300}",
+  "@media (prefers-color-scheme:dark){:root{--bg:#0d0d0d;--card:#1a1a19;--ink:#ececea;--mut:#9a9a94;--line:#2a2a28;--s1:#2dd4bf}}",
+  "*{box-sizing:border-box}",
+  "body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 Georgia,'Times New Roman',serif}",
+  ".wrap{max-width:1080px;margin:0 auto;padding:48px 24px 64px}",
+  "header{border-bottom:2px solid var(--ink);padding-bottom:20px;margin-bottom:28px}",
+  "header h1{font-size:30px;line-height:1.25;margin:0 0 6px;letter-spacing:-.01em}",
+  ".sub{color:var(--mut);font-size:15px;margin:0}",
+  ".badge{display:inline-block;font:12px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--s1);border:1px solid var(--s1);border-radius:999px;padding:5px 12px;margin-bottom:12px}",
+  ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin:0 0 26px}",
+  ".kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}",
+  ".kl{font:11px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;letter-spacing:.1em;text-transform:uppercase;color:var(--mut)}",
+  ".kv{font-size:26px;font-weight:600;margin:8px 0 2px;letter-spacing:-.01em}",
+  ".ks{font-size:13px;color:var(--mut)}",
+  ".ks2{font-size:12px;color:var(--mut);margin-top:6px}",
+  ".panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px 24px;margin:0 0 24px}",
+  ".panel h2{font-size:19px;margin:0 0 14px;letter-spacing:-.01em}",
+  ".grid2{display:grid;grid-template-columns:1.5fr 1fr;gap:18px;align-items:stretch;margin:0 0 24px}",
+  ".tw{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;overflow-x:auto}",
+  "table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}",
+  "th{text-align:left;font:11px/1.3 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);border-bottom:2px solid var(--ink);padding:8px 10px}",
+  "td{border-bottom:1px solid var(--line);padding:9px 10px}",
+  "tr.tot td{border-top:2px solid var(--ink);border-bottom:none;font-weight:600}",
+  ".num{text-align:right;font-variant-numeric:tabular-nums}",
+  ".num.pos{color:var(--pos)}",
+  ".num.neg{color:var(--neg)}",
+  ".chart{display:flex;align-items:flex-end;gap:14px;height:220px;padding:10px 6px 0}",
+  ".chart div{flex:1;border-radius:4px 4px 0 0}",
+  ".b1{height:35%;background:var(--s1)}",
+  ".b2{height:55%;background:var(--s2)}",
+  ".b3{height:72%;background:var(--s3)}",
+  ".b4{height:48%;background:var(--s1)}",
+  ".b5{height:88%;background:var(--s2)}",
+  ".legend{list-style:none;display:flex;flex-wrap:wrap;gap:14px;margin:14px 0 0;padding:0;font-size:12px;color:var(--mut)}",
+  ".sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}",
+  ".note{font-size:13px;color:var(--mut);border-left:3px solid var(--line);padding:2px 0 2px 14px;margin:18px 0}",
+  ".bul{margin:0;padding-left:20px}",
+  ".bul li{margin:6px 0}",
+  "details.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:0 0 18px}",
+  "details.card summary{cursor:pointer;font-weight:600}",
+  "footer{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;color:var(--mut)}",
+  "@media (max-width:860px){.grid2{grid-template-columns:1fr}}",
+  "@media (max-width:480px){.wrap{padding:28px 16px 48px}header h1{font-size:24px}.kv{font-size:22px}}",
+  "@media print{body{background:#fff;color:#000}.wrap{max-width:none;padding:0}header{border-color:#000}.panel,.kpi,.tw,details.card{border-color:#ccc;background:#fff;break-inside:avoid}}",
+].join("");
+
+// Pure, idempotent injection: prepends the base stylesheet as the first
+// element inside `<head>` (so author `<style>` rules that come later win on
+// equal specificity). Documents without a `<head>` get the style tag prefixed
+// to the raw content. Runs are skipped when the marker is already present.
+function injectHubBotReportBaseStyles(rawHtml: string): string {
+  if (!rawHtml || rawHtml.includes("data-openhubbot-report-base")) return rawHtml;
+  const styleTag = `<style data-openhubbot-report-base="1">${HUBBOT_REPORT_BASE_CSS}</style>`;
+  const headMatch = /<head(\s[^>]*)?>/i.exec(rawHtml);
+  if (headMatch) {
+    const insertAt = headMatch.index + headMatch[0].length;
+    return `${rawHtml.slice(0, insertAt)}${styleTag}${rawHtml.slice(insertAt)}`;
+  }
+  return `${styleTag}${rawHtml}`;
+}
+
 // Signed `html_view_url` lifetime: short-lived share links (24h TTL).
 const HUBBOT_REPORT_HTML_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -3896,6 +3966,11 @@ function createHubBotReport(body: Record<string, unknown>): HubBotReportRow {
   const bodyMd = optionalHubBotReportText(body.body_md, "body_md", HUBBOT_REPORT_BODY_MAX);
   const bodyHtml = optionalHubBotReportText(body.body_html, "body_html", HUBBOT_REPORT_BODY_HTML_MAX);
   const format = normalizeHubBotReportFormat(body.format, Boolean(bodyHtml));
+  // Fail-closed empty-HTML guard (Track H1): `format=html` without a real
+  // body would persist a 0-byte/whitespace report that 404s at the HTML view.
+  if (format === "html" && bodyHtml.trim() === "") {
+    throw new RequestValidationError("body_html is required when format is html");
+  }
   const category = normalizeHubBotReportCategory(body.category);
   const sectionsJson = optionalHubBotReportSections(body.sections) ?? "[]";
   const roomId = typeof body.room_id === "string" ? body.room_id.trim() : "";
@@ -4369,7 +4444,10 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
     const row = hubBotReportRow(id);
     if (!row) return Response.json({ ok: false, error: "report_not_found" }, { status: 404 });
     if (!row.body_html) return Response.json({ ok: false, error: "report_html_not_found" }, { status: 404 });
-    return new Response(row.body_html, {
+    // Track H1: serve the stored author HTML with the editorial base design
+    // system injected ahead of any author `<style>`. Storage stays raw and
+    // the CSP below keeps the document script-free, byte-identical to before.
+    return new Response(injectHubBotReportBaseStyles(row.body_html), {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         // Zero script execution: the served document may style itself and
