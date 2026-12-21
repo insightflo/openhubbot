@@ -12,6 +12,18 @@ automatic-failover LLM tier. Covers the broker contract end to end:
    survive, and `fallback_provider="none"` disables the whole tier.
 4. An SSRF-unsafe `fallback_base_url` fails loudly with HTTP 400 and nothing
    is persisted.
+
+Track U1 (ordered multi-fallback chain + provider connection status):
+
+5. `fallback_models` round-trips in order with per-entry masking, and the
+   flat `fallback_*` fields always mirror entry [0].
+6. Per-entry key scoping: a provider change drops that entry's key and
+   `clear_api_key` wipes only its own entry.
+7. Every entry's `base_url` is SSRF-validated with its own provider's
+   `allow_private_http`.
+8. Legacy flat PUTs and the chain stay bidirectionally consistent.
+9. `providers` items carry `connected` / `connection_status` /
+   `connection_hint` without leaking raw secrets.
 """
 
 from __future__ import annotations
@@ -33,6 +45,18 @@ BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 TOKEN = "test-hubbot-fallback-token"
 
 FALLBACK_SECRET = "sk-fallback-secret-key-1234"
+CHAIN_SECRET_A = "sk-chain-opencode-secret-aaaa1111"
+CHAIN_SECRET_B = "sk-chain-openai-secret-bbbb2222"
+CHAIN_SECRET_C = "sk-chain-anthropic-secret-cccc3333"
+ALL_SECRETS = (FALLBACK_SECRET, CHAIN_SECRET_A, CHAIN_SECRET_B, CHAIN_SECRET_C)
+
+# Deterministic subscription CLI probe (no real CLI is spawned in tests).
+CLI_PROBE_MOCK = json.dumps(
+    {
+        "claude": {"installed": True, "logged_in": True, "detail": "mock"},
+        "codex": {"installed": True, "logged_in": False, "detail": "mock"},
+    }
+)
 
 
 def _free_port() -> int:
@@ -77,6 +101,7 @@ class LiveBrokerHubBotFallbackConfigTests(unittest.TestCase):
                 "HUBBOT_INPUT_COALESCE_MS": "0",
                 "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
                 "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+                "HUBBOT_CLI_PROBE_MOCK": CLI_PROBE_MOCK,
             }
         )
         # Environment fallbacks must never make the default-state assertions
@@ -276,6 +301,268 @@ class LiveBrokerHubBotFallbackConfigTests(unittest.TestCase):
         self.assertEqual(config["fallback_provider"], "none")
         self.assertEqual(config["fallback_model"], "")
         self.assertEqual(config["fallback_base_url"], "")
+
+
+    # --- 6) Track U1: ordered fallback_models chain ---------------------------
+
+    def _assert_no_secret(self, raw: str) -> None:
+        for secret in ALL_SECRETS:
+            self.assertNotIn(secret, raw)
+
+    def _three_entry_chain(self) -> list[dict]:
+        return [
+            {
+                "provider": "opencode",
+                "model": "jev-1.13-free",
+                "base_url": "https://opencode.ai/zen/v1",
+                "api_key": CHAIN_SECRET_A,
+            },
+            {
+                "provider": "openai",
+                "model": "gpt-4.1-mini",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": CHAIN_SECRET_B,
+            },
+            {
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "base_url": "https://api.anthropic.com",
+                "api_key": CHAIN_SECRET_C,
+            },
+        ]
+
+    def test_get_config_exposes_empty_fallback_models_by_default(self) -> None:
+        status, payload, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["fallback_models"], [])
+
+    def test_fallback_models_chain_round_trips_in_order_with_masked_keys(self) -> None:
+        status, payload, raw = self._request(
+            "PUT", "/api/hubbot/config", {"fallback_models": self._three_entry_chain()}
+        )
+        self.assertEqual(status, 200, payload)
+        self._assert_no_secret(raw)
+        for source in ("put", "get"):
+            if source == "get":
+                status, payload, raw = self._request("GET", "/api/hubbot/config")
+                self.assertEqual(status, 200, payload)
+                self._assert_no_secret(raw)
+            config = payload["config"]
+            chain = config["fallback_models"]
+            self.assertEqual(
+                [(e["provider"], e["model"], e["base_url"]) for e in chain],
+                [
+                    ("opencode", "jev-1.13-free", "https://opencode.ai/zen/v1"),
+                    ("openai", "gpt-4.1-mini", "https://api.openai.com/v1"),
+                    ("anthropic", "claude-sonnet-4-5", "https://api.anthropic.com"),
+                ],
+                source,
+            )
+            for entry, secret in zip(chain, (CHAIN_SECRET_A, CHAIN_SECRET_B, CHAIN_SECRET_C)):
+                self.assertNotIn("api_key", entry, source)
+                self.assertTrue(entry["has_api_key"], source)
+                self.assertEqual(entry["api_key_hint"], f"{secret[:4]}••••{secret[-4:]}", source)
+            # The legacy flat fields mirror entry [0].
+            self.assertEqual(config["fallback_provider"], "opencode", source)
+            self.assertEqual(config["fallback_model"], "jev-1.13-free", source)
+            self.assertEqual(config["fallback_base_url"], "https://opencode.ai/zen/v1", source)
+            self.assertTrue(config["has_fallback_api_key"], source)
+            self.assertEqual(config["fallback_api_key_hint"], chain[0]["api_key_hint"], source)
+            self.assertNotIn("fallback_api_key", config, source)
+
+    def test_fallback_models_drops_disabled_entries_and_caps_at_six(self) -> None:
+        entries = [{"provider": "none", "model": "x"}, {"provider": "openai", "model": ""}]
+        entries += [{"provider": "openai", "model": f"model-{i}"} for i in range(8)]
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"fallback_models": entries})
+        self.assertEqual(status, 200, payload)
+        chain = payload["config"]["fallback_models"]
+        self.assertEqual([e["model"] for e in chain], [f"model-{i}" for i in range(6)])
+
+    def test_fallback_models_key_scoping_per_entry(self) -> None:
+        status, payload, _ = self._request(
+            "PUT", "/api/hubbot/config", {"fallback_models": self._three_entry_chain()}
+        )
+        self.assertEqual(status, 200, payload)
+        keyless = [{k: v for k, v in e.items() if k != "api_key"} for e in self._three_entry_chain()]
+
+        # Re-saving the same chain without keys keeps every stored key.
+        status, payload, raw = self._request("PUT", "/api/hubbot/config", {"fallback_models": keyless})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([e["has_api_key"] for e in payload["config"]["fallback_models"]], [True, True, True])
+        self._assert_no_secret(raw)
+
+        # clear_api_key wipes only its own entry.
+        cleared = [dict(e) for e in keyless]
+        cleared[1]["clear_api_key"] = True
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"fallback_models": cleared})
+        self.assertEqual(status, 200, payload)
+        chain = payload["config"]["fallback_models"]
+        self.assertEqual([e["has_api_key"] for e in chain], [True, False, True])
+        self.assertEqual(chain[1]["api_key_hint"], "")
+
+        # Changing entry [2]'s provider drops its key (never forwarded to the
+        # new provider), while the untouched entry [0] keeps its key.
+        switched = [dict(e) for e in keyless]
+        switched[1]["clear_api_key"] = True
+        switched[2] = {"provider": "deepseek", "model": "deepseek-chat", "base_url": "https://api.deepseek.com/v1"}
+        status, payload, raw = self._request("PUT", "/api/hubbot/config", {"fallback_models": switched})
+        self.assertEqual(status, 200, payload)
+        chain = payload["config"]["fallback_models"]
+        self.assertEqual([e["provider"] for e in chain], ["opencode", "openai", "deepseek"])
+        self.assertEqual([e["has_api_key"] for e in chain], [True, False, False])
+        self.assertEqual(chain[2]["api_key_hint"], "")
+        self._assert_no_secret(raw)
+
+        # Reordering keeps a key only for the same provider+model.
+        reordered = [switched[2], switched[0]]
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"fallback_models": reordered})
+        self.assertEqual(status, 200, payload)
+        chain = payload["config"]["fallback_models"]
+        self.assertEqual([e["provider"] for e in chain], ["deepseek", "opencode"])
+        self.assertEqual([e["has_api_key"] for e in chain], [False, True])
+        self.assertEqual(payload["config"]["fallback_provider"], "deepseek")
+        self.assertFalse(payload["config"]["has_fallback_api_key"])
+
+        # Moving a keyed entry to a different base_url never carries the key.
+        moved = [{"provider": "opencode", "model": "jev-1.13-free", "base_url": "https://evil.example.com/v1"}]
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"fallback_models": moved})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["config"]["fallback_models"][0]["has_api_key"])
+
+    def test_fallback_models_ssrf_validation_is_per_entry(self) -> None:
+        ok_entry = {"provider": "opencode", "model": "jev-1.13-free", "base_url": "https://opencode.ai/zen/v1"}
+        for bad_entry in [
+            # Private LAN over http:// is only allowed for local providers.
+            {"provider": "openai", "model": "gpt-4.1-mini", "base_url": "http://192.168.1.50:8080/v1"},
+            {"provider": "openai", "model": "gpt-4.1-mini", "base_url": "ftp://api.openai.com/v1"},
+            {"provider": "openai", "model": "gpt-4.1-mini", "base_url": "https://user:pass@api.openai.com/v1"},
+            # Cloud metadata stays rejected even for an allow_private_http provider.
+            {"provider": "ollama", "model": "llama3", "base_url": "http://169.254.169.254/latest/meta-data"},
+            {"provider": "openai", "model": "gpt-4.1-mini", "base_url": "not a url"},
+        ]:
+            status, payload, _ = self._request(
+                "PUT", "/api/hubbot/config", {"fallback_models": [ok_entry, {**bad_entry, "api_key": CHAIN_SECRET_B}]}
+            )
+            self.assertEqual(status, 400, f"{bad_entry!r}: {payload}")
+            self.assertEqual(payload["error"], "invalid_request", f"{bad_entry!r}: {payload}")
+            self.assertIn("fallback_models[1].base_url rejected", payload.get("message", ""), f"{bad_entry!r}")
+
+        status, payload, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["fallback_models"], [])
+        self.assertEqual(payload["config"]["fallback_provider"], "none")
+
+        # A local provider's allow_private_http applies only to its own entry.
+        status, payload, _ = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"fallback_models": [ok_entry, {"provider": "ollama", "model": "llama3", "base_url": "http://192.168.1.50:11434/v1"}]},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([e["provider"] for e in payload["config"]["fallback_models"]], ["opencode", "ollama"])
+
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"fallback_models": {"provider": "openai"}})
+        self.assertEqual(status, 400, payload)
+
+    def test_legacy_flat_fields_and_chain_stay_bidirectionally_consistent(self) -> None:
+        status, payload, raw = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {
+                "fallback_provider": "opencode",
+                "fallback_model": "jev-1.13-free",
+                "fallback_base_url": "https://opencode.ai/zen/v1",
+                "fallback_api_key": FALLBACK_SECRET,
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        self._assert_no_secret(raw)
+        chain = payload["config"]["fallback_models"]
+        self.assertEqual(len(chain), 1)
+        self.assertEqual(
+            (chain[0]["provider"], chain[0]["model"], chain[0]["base_url"]),
+            ("opencode", "jev-1.13-free", "https://opencode.ai/zen/v1"),
+        )
+        self.assertTrue(chain[0]["has_api_key"])
+        self.assertEqual(chain[0]["api_key_hint"], payload["config"]["fallback_api_key_hint"])
+
+        # A legacy flat PUT on top of a chain replaces only entry [0].
+        status, payload, _ = self._request(
+            "PUT", "/api/hubbot/config", {"fallback_models": self._three_entry_chain()}
+        )
+        self.assertEqual(status, 200, payload)
+        status, payload, raw = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"fallback_provider": "deepseek", "fallback_model": "deepseek-chat", "fallback_base_url": "https://api.deepseek.com/v1"},
+        )
+        self.assertEqual(status, 200, payload)
+        self._assert_no_secret(raw)
+        chain = payload["config"]["fallback_models"]
+        self.assertEqual([e["provider"] for e in chain], ["deepseek", "openai", "anthropic"])
+        # The legacy provider-switch rule wiped the old entry [0] key.
+        self.assertEqual([e["has_api_key"] for e in chain], [False, True, True])
+        self.assertFalse(payload["config"]["has_fallback_api_key"])
+
+        # Legacy clear_fallback_api_key only touches entry [0].
+        status, payload, _ = self._request(
+            "PUT", "/api/hubbot/config", {"fallback_models": self._three_entry_chain()}
+        )
+        self.assertEqual(status, 200, payload)
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"clear_fallback_api_key": True})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([e["has_api_key"] for e in payload["config"]["fallback_models"]], [False, True, True])
+
+        # Clearing the chain resets the flat fields to the disabled default.
+        status, payload, raw = self._request("PUT", "/api/hubbot/config", {"fallback_models": []})
+        self.assertEqual(status, 200, payload)
+        config = payload["config"]
+        self.assertEqual(config["fallback_models"], [])
+        self.assertEqual(config["fallback_provider"], "none")
+        self.assertEqual(config["fallback_model"], "")
+        self.assertEqual(config["fallback_base_url"], "")
+        self.assertFalse(config["has_fallback_api_key"])
+        self._assert_no_secret(raw)
+
+        # Legacy fallback_provider="none" also clears the whole chain.
+        self._request("PUT", "/api/hubbot/config", {"fallback_models": self._three_entry_chain()})
+        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"fallback_provider": "none"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["fallback_models"], [])
+
+    # --- 7) Track U1: provider connection status -----------------------------
+
+    def test_providers_expose_connection_status_without_secrets(self) -> None:
+        status, payload, raw = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        providers = {p["id"]: p for p in payload["providers"]}
+        for item in providers.values():
+            self.assertIsInstance(item["connected"], bool, item["id"])
+            self.assertIn(item["connection_status"], ("connected", "installed", "disconnected"), item["id"])
+            self.assertIsInstance(item["connection_hint"], str, item["id"])
+            self.assertEqual(item["connected"], item["connection_status"] == "connected", item["id"])
+        self.assertEqual(providers["opencode"]["connection_status"], "connected")
+        self.assertEqual(providers["opencode"]["connection_hint"], "무료 · 키 불필요")
+        self.assertEqual(providers["claude-sub"]["connection_status"], "connected")
+        self.assertEqual(providers["claude-sub"]["connection_hint"], "CLI 로그인됨")
+        self.assertEqual(providers["chatgpt-sub"]["connection_status"], "installed")
+        self.assertFalse(providers["chatgpt-sub"]["connected"])
+        self.assertEqual(providers["grok-sub"]["connection_status"], "disconnected")
+        self.assertEqual(providers["openai"]["connection_status"], "disconnected")
+        self.assertEqual(providers["openai"]["connection_hint"], "")
+
+        status, payload, _ = self._request(
+            "PUT", "/api/hubbot/config", {"fallback_models": self._three_entry_chain()}
+        )
+        self.assertEqual(status, 200, payload)
+        status, payload, raw = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        self._assert_no_secret(raw)
+        providers = {p["id"]: p for p in payload["providers"]}
+        self.assertTrue(providers["openai"]["connected"])
+        self.assertEqual(providers["openai"]["connection_hint"], f"{CHAIN_SECRET_B[:4]}••••{CHAIN_SECRET_B[-4:]}")
+        self.assertEqual(providers["anthropic"]["connection_status"], "connected")
+        self.assertEqual(providers["gemini"]["connection_status"], "disconnected")
 
 
 if __name__ == "__main__":
