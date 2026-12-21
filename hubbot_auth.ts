@@ -362,6 +362,20 @@ function normalizeHubBotFallbackProvider(value: unknown): string {
   return raw || "none";
 }
 
+/** Allowed reasoning effort levels for the optional Frontier (심화) slot ("" = provider default). */
+export const HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS = ["", "low", "medium", "high"] as const;
+export type HubBotFrontierReasoningEffort = (typeof HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS)[number];
+
+/** Returns the canonical Frontier effort level, or null for unknown spellings. */
+export function normalizeHubBotFrontierReasoningEffort(value: unknown): HubBotFrontierReasoningEffort | null {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") return null;
+  const raw = value.trim().toLowerCase();
+  return (HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS as readonly string[]).includes(raw)
+    ? raw as HubBotFrontierReasoningEffort
+    : null;
+}
+
 /** Upper bound for the ordered automatic-failover chain (`fallback_models`). */
 export const HUBBOT_FALLBACK_MODELS_MAX = 6;
 
@@ -543,6 +557,13 @@ export interface HubBotConfig {
   fallback_api_key: string;
   /** Ordered failover chain; entry [0] always mirrors the flat `fallback_*` fields. */
   fallback_models: HubBotFallbackModelConfig[];
+  /** Optional Frontier (심화) model slot (additive; `none` disables it). */
+  frontier_provider: string;
+  frontier_model: string;
+  frontier_base_url: string;
+  /** Write-only: never echoed back through the public config surface. */
+  frontier_api_key: string;
+  frontier_reasoning_effort: HubBotFrontierReasoningEffort;
 }
 
 export interface HubBotPublicConfig {
@@ -587,6 +608,13 @@ export interface HubBotPublicConfig {
   fallback_api_key_hint: string;
   /** Masked ordered failover chain (additive; flat fields mirror entry [0]). */
   fallback_models: HubBotPublicFallbackModel[];
+  /** Optional Frontier (심화) model slot (additive; `none` disables it). */
+  frontier_provider: string;
+  frontier_model: string;
+  frontier_base_url: string;
+  has_frontier_api_key: boolean;
+  frontier_api_key_hint: string;
+  frontier_reasoning_effort: HubBotFrontierReasoningEffort;
 }
 
 interface StoredHubBotConfig {
@@ -614,6 +642,11 @@ interface StoredHubBotConfig {
   fallback_base_url?: string;
   fallback_api_key?: string;
   fallback_models?: Array<Partial<HubBotFallbackModelConfig>>;
+  frontier_provider?: string;
+  frontier_model?: string;
+  frontier_base_url?: string;
+  frontier_api_key?: string;
+  frontier_reasoning_effort?: string;
 }
 
 interface HubBotCredentialsFile {
@@ -1079,6 +1112,9 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
   } else if (flatFallback.provider !== "none") {
     fallbackModels = normalizeHubBotFallbackModels([flatFallback]);
   }
+  // A disabled Frontier slot never surfaces stale model/base/key material.
+  const frontierProvider = normalizeHubBotFallbackProvider(stored.frontier_provider);
+  const frontierEnabled = frontierProvider !== "none";
   return {
     provider,
     auth_type: provider === "none" ? "none" : authType,
@@ -1109,6 +1145,13 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     fallback_base_url: flatFallback.base_url,
     fallback_api_key: flatFallback.api_key,
     fallback_models: fallbackModels,
+    frontier_provider: frontierProvider,
+    frontier_model: frontierEnabled ? asTrimmedString(stored.frontier_model).slice(0, 120) : "",
+    frontier_base_url: frontierEnabled ? normalizeHubBotBaseUrl(asTrimmedString(stored.frontier_base_url)) : "",
+    frontier_api_key: frontierEnabled ? asTrimmedString(stored.frontier_api_key) : "",
+    frontier_reasoning_effort: frontierEnabled
+      ? normalizeHubBotFrontierReasoningEffort(stored.frontier_reasoning_effort) ?? ""
+      : "",
   };
 }
 
@@ -1117,6 +1160,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   clear_oauth_token?: boolean;
   clear_decision_api_key?: boolean;
   clear_fallback_api_key?: boolean;
+  clear_frontier_api_key?: boolean;
   /** When supplied, replaces the whole ordered chain (flat fields mirror entry [0]). */
   fallback_models?: HubBotFallbackModelPatch[];
 }): HubBotConfig {
@@ -1168,6 +1212,19 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     ...(typeof patch.fallback_base_url === "string"
       ? { fallback_base_url: normalizeHubBotBaseUrl(patch.fallback_base_url) }
       : {}),
+    // Additive Frontier (심화) slot fields (independent of every other tier).
+    ...(patch.frontier_provider !== undefined
+      ? { frontier_provider: normalizeHubBotFallbackProvider(patch.frontier_provider) }
+      : {}),
+    ...(typeof patch.frontier_model === "string"
+      ? { frontier_model: patch.frontier_model.trim().slice(0, 120) }
+      : {}),
+    ...(typeof patch.frontier_base_url === "string"
+      ? { frontier_base_url: normalizeHubBotBaseUrl(patch.frontier_base_url) }
+      : {}),
+    ...(patch.frontier_reasoning_effort !== undefined
+      ? { frontier_reasoning_effort: normalizeHubBotFrontierReasoningEffort(patch.frontier_reasoning_effort) ?? "" }
+      : {}),
   };
   if (typeof patch.decision_api_key === "string" && patch.decision_api_key.trim()) {
     next.decision_api_key = patch.decision_api_key.trim();
@@ -1214,6 +1271,26 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.fallback_model = "";
     next.fallback_base_url = "";
     next.fallback_api_key = "";
+  }
+  // Frontier key scoping: a key is bound to the provider AND base_url it was
+  // saved for, so switching either drops it unless a new key is supplied.
+  const newFrontierKey = typeof patch.frontier_api_key === "string" ? patch.frontier_api_key.trim() : "";
+  if (newFrontierKey) {
+    next.frontier_api_key = newFrontierKey;
+  } else if (
+    next.frontier_provider !== current.frontier_provider
+    || next.frontier_base_url !== current.frontier_base_url
+  ) {
+    next.frontier_api_key = "";
+  }
+  if (patch.clear_frontier_api_key) next.frontier_api_key = "";
+  if (next.frontier_provider === "none") {
+    // A disabled Frontier slot keeps no stale model/base/key/effort material.
+    next.frontier_provider = "none";
+    next.frontier_model = "";
+    next.frontier_base_url = "";
+    next.frontier_api_key = "";
+    next.frontier_reasoning_effort = "";
   }
   if (Array.isArray(patch.fallback_models)) {
     // The chain is authoritative: flat fields become a mirror of entry [0].
@@ -1320,6 +1397,11 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
         })),
       }
       : {}),
+    frontier_provider: normalizeHubBotFallbackProvider(next.frontier_provider),
+    frontier_model: next.frontier_model,
+    frontier_base_url: normalizeHubBotBaseUrl(next.frontier_base_url),
+    frontier_reasoning_effort: next.frontier_reasoning_effort,
+    ...(next.frontier_api_key ? { frontier_api_key: next.frontier_api_key } : {}),
   };
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
   return next;
@@ -1395,6 +1477,12 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     has_fallback_api_key: Boolean(config.fallback_api_key),
     fallback_api_key_hint: maskSecret(config.fallback_api_key),
     fallback_models: publicHubBotFallbackModels(config.fallback_models),
+    frontier_provider: config.frontier_provider,
+    frontier_model: config.frontier_model,
+    frontier_base_url: config.frontier_base_url,
+    has_frontier_api_key: Boolean(config.frontier_api_key),
+    frontier_api_key_hint: maskSecret(config.frontier_api_key),
+    frontier_reasoning_effort: config.frontier_reasoning_effort,
   };
 }
 
@@ -1424,8 +1512,10 @@ export function hubBotProviderConnection(
   });
   const isPrimary = config?.provider === spec.id;
   const chain = (config?.fallback_models ?? []).filter((entry) => entry.provider === spec.id);
+  const isFrontier = Boolean(config && config.frontier_provider !== "none" && config.frontier_provider === spec.id);
   const apiKey = (isPrimary && spec.auth_type === "api_key" ? config?.api_key : "")
     || chain.find((entry) => entry.api_key)?.api_key
+    || (isFrontier ? config?.frontier_api_key : "")
     || "";
   if (apiKey) return state("connected", maskSecret(apiKey));
   const cli = spec.cli ? clis?.[spec.cli as keyof HubBotSubscriptionClis] : undefined;
@@ -1434,7 +1524,7 @@ export function hubBotProviderConnection(
   if (spec.api_style === "cli") return state("disconnected");
   if (isPrimary && config?.oauth_token) return state("connected", maskSecret(config.oauth_token));
   if (spec.free_tier && !spec.requires_api_key) return state("connected", "무료 · 키 불필요");
-  if (!spec.requires_api_key && config && ((isPrimary && deriveHubBotMode(config) === "autonomous") || chain.length)) {
+  if (!spec.requires_api_key && config && ((isPrimary && deriveHubBotMode(config) === "autonomous") || chain.length || isFrontier)) {
     return state("connected", "키 불필요");
   }
   return state("disconnected");
