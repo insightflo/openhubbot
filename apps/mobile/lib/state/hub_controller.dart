@@ -1872,16 +1872,32 @@ class HubController extends ChangeNotifier {
     }
   }
 
+  /// Resolves the room where [approval]'s card is rendered.
+  ///
+  /// The card attaches to the message matching `relayMessageId`, which may
+  /// live in a different room than `sourceRoomId` (relayed approvals). When
+  /// that message is cached, its room wins; otherwise fall back to
+  /// `sourceRoomId`, then the requester's direct room.
+  String resolveApprovalRoomId(HumanApproval approval) {
+    final relayId = approval.relayMessageId;
+    if (relayId != null) {
+      for (final entry in _roomMessages.entries) {
+        if (entry.key.trim().isEmpty) continue;
+        if (entry.value.any((m) => m.id == relayId)) return entry.key;
+      }
+    }
+    final sourceRoom = approval.sourceRoomId.trim();
+    return normalizeRoomId(
+      sourceRoom.isNotEmpty ? sourceRoom : 'direct:${approval.requesterId}',
+    );
+  }
+
   /// Counts pending human approvals targeting [roomId].
   int pendingApprovalCountForRoom(String roomId) {
     final normalized = normalizeRoomId(roomId);
     var count = 0;
     for (final a in pendingApprovals) {
-      final sourceRoom = a.sourceRoomId.trim();
-      final effectiveRoom = normalizeRoomId(
-        sourceRoom.isNotEmpty ? sourceRoom : 'direct:${a.requesterId}',
-      );
-      if (effectiveRoom == normalized) count++;
+      if (resolveApprovalRoomId(a) == normalized) count++;
     }
     return count;
   }

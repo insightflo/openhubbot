@@ -14,11 +14,13 @@ HumanApproval _approval({
   int id = 1,
   String sourceRoomId = '',
   String requesterId = 'krru4prd',
+  int? relayMessageId,
 }) => HumanApproval(
   id: id,
   requesterId: requesterId,
   requesterAlias: 'Krru',
   sourceRoomId: sourceRoomId,
+  relayMessageId: relayMessageId,
   title: 'Deploy approval',
   createdAt: '2026-01-02T03:04:05Z',
 );
@@ -34,6 +36,13 @@ class _FixedApprovalsDemoClient extends DemoHubApiClient {
   @override
   Future<List<HumanApproval>> fetchApprovals({String status = 'all'}) async =>
       fixed;
+}
+
+/// Returns the id of a cached message in [roomId] to act as the relay message.
+int _cachedMessageIdIn(HubController controller, String roomId) {
+  final messages = controller.messagesForRoom(roomId);
+  expect(messages, isNotEmpty);
+  return messages.last.id;
 }
 
 Future<HubController> _controllerWith(List<HumanApproval> approvals) async {
@@ -108,6 +117,23 @@ void main() {
     testWidgets('falls back to the requester direct room', (tester) async {
       final controller = await _controllerWith([_approval()]);
       await _tapBannerAndExpectRoom(tester, controller, 'direct:krru4prd');
+    });
+
+    testWidgets('opens the room holding the cached relay message', (
+      tester,
+    ) async {
+      final controller = await _controllerWith([]);
+      final relayId = _cachedMessageIdIn(controller, 'direct:scout');
+      final client = controller.client as _FixedApprovalsDemoClient;
+      client.fixed.add(
+        _approval(sourceRoomId: 'grp:launch', relayMessageId: relayId),
+      );
+      await controller.refreshApprovals();
+      final approval = controller.pendingApprovals.single;
+      expect(controller.resolveApprovalRoomId(approval), 'direct:scout');
+      expect(controller.pendingApprovalCountForRoom('direct:scout'), 1);
+      expect(controller.pendingApprovalCountForRoom('grp:launch'), 0);
+      await _tapBannerAndExpectRoom(tester, controller, 'direct:scout');
     });
   });
 }
