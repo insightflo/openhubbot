@@ -455,6 +455,8 @@ const t = (ko, _en) => ko;
 let soundAlertEnabled = true;
 let autoReadTtsEnabled = true;
 let activeRoomId = 'direct:bot1';
+// Global owned by 50-pwa-voice-livekit.js; header sync reads it for the call badge.
+let voiceServerCfg = null;
 const bookmarksStore = { count: () => 3 };
 const voiceCallState = { active: true, peerId: 'bot1' };
 const isHuman = () => false;

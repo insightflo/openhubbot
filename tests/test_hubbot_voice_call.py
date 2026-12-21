@@ -217,7 +217,10 @@ class HubBotVoiceCallTests(HubBotRustSidecarMixin, hub_broker.HubBotBrokerTestCa
         mock = self.start_mock(
             "openai",
             responses=[
-                _openai_text("네, 바로 확인하겠습니다."),
+                # Completed spoken reply: a promise-only reply (e.g. "바로
+                # 확인하겠습니다") would trip the Rust promise-only 1-retry
+                # guard and turn the expected 2 requests into 3.
+                _openai_text("네, 지금 봇 3대가 모두 정상 연결되어 있습니다."),
                 _openai_text("봇 현황을 확인했습니다."),
             ],
         )

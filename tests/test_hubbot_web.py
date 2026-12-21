@@ -18,6 +18,11 @@ STALLED_TIME_CSS_MARKER = "/* --- Stalled task rows: scheduled-time pill"
 
 HELPERS_START = "// --- HubBot UI helpers (start) ---"
 HELPERS_END = "// --- HubBot UI helpers (end) ---"
+# Reasoning-effort block in 70-hubbot-drawer.js: sibling constants read by
+# hubBotNormalizeReasoningEffort / hubBotReasoningLevelsFor, which
+# buildHubBotConfigPayload calls but the helpers block alone does not carry.
+REASONING_START = "// --- HubBot reasoning effort (provider + model aware) ---"
+REASONING_END = "return levels;\n}"  # close of hubBotReasoningLevelsFor
 
 FORBIDDEN_HTML_WRITERS = ("innerHTML", "outerHTML", "insertAdjacentHTML")
 FORBIDDEN_EVAL = ("eval(", "new Function")
@@ -273,6 +278,9 @@ class HubBotWebBehaviorTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.helpers = _extract_between(cls.html, HELPERS_START, HELPERS_END)
+        # buildHubBotConfigPayload resolves reasoning_effort through the
+        # drawer's reasoning helpers; provide them next to the helpers block.
+        cls.helpers += "\n" + _extract_between(cls.html, REASONING_START, REASONING_END)
 
     def _run_helpers(self, assertions: str) -> dict:
         script = (
@@ -406,6 +414,9 @@ class HubBotCanonicalBrokerContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.helpers = _extract_between(cls.html, HELPERS_START, HELPERS_END)
+        # buildHubBotConfigPayload resolves reasoning_effort through the
+        # drawer's reasoning helpers; provide them next to the helpers block.
+        cls.helpers += "\n" + _extract_between(cls.html, REASONING_START, REASONING_END)
 
     def _run_helpers(self, assertions: str) -> dict:
         script = (
@@ -586,6 +597,9 @@ class HubBotDecisionWebTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.helpers = _extract_between(cls.html, HELPERS_START, HELPERS_END)
+        # buildHubBotConfigPayload resolves reasoning_effort through the
+        # drawer's reasoning helpers; provide them next to the helpers block.
+        cls.helpers += "\n" + _extract_between(cls.html, REASONING_START, REASONING_END)
 
     def _run_helpers(self, assertions: str) -> dict:
         script = (
@@ -656,6 +670,9 @@ const out = {
  googleBaseUrl: hubBotDecisionProviderDefaultsFor({}, 'google-decision').baseUrl,
  nanoModel: hubBotDecisionProviderDefaultsFor({}, 'openai-nano').model,
  zaiModel: hubBotDecisionProviderDefaultsFor({}, 'zai-flash').model,
+ opencodeModel: hubBotDecisionProviderDefaultsFor({}, 'opencode').model,
+ opencodeBaseUrl: hubBotDecisionProviderDefaultsFor({}, 'opencode').baseUrl,
+ opencodeNeedsKey: hubBotDecisionProviderNeedsKey({}, 'opencode'),
  ocxModel: hubBotDecisionProviderDefaultsFor({}, 'ocx-proxy').model,
  localModel: hubBotDecisionProviderDefaultsFor({}, 'local-ollama').model,
  localBaseUrl: hubBotDecisionProviderDefaultsFor({}, 'local-ollama').baseUrl,
@@ -694,13 +711,14 @@ console.log(JSON.stringify(out));
                 "openai-nano",
                 "anthropic-haiku",
                 "zai-flash",
+                "opencode",
                 "ocx-proxy",
                 "local-ollaya",
                 "local-ollama",
                 "custom-openai",
             ],
         )
-        self.assertEqual(len(result["fallbackIds"]), 11)
+        self.assertEqual(len(result["fallbackIds"]), 12)
         self.assertEqual(result["jevTypesafeModel"], "jev-1.13.0")
         self.assertEqual(result["jevTypesafeBaseUrl"], "https://api.typesafe.ai/v1/systemone")
         self.assertEqual(result["jevOpenrouterBaseUrl"], "https://openrouter.ai/api/alpha/decisions")
@@ -712,6 +730,9 @@ console.log(JSON.stringify(out));
         )
         self.assertEqual(result["nanoModel"], "gpt-5-nano")
         self.assertEqual(result["zaiModel"], "glm-5.3-flash")
+        self.assertEqual(result["opencodeModel"], "jev-1.13-free")
+        self.assertEqual(result["opencodeBaseUrl"], "https://opencode.ai/zen/v1")
+        self.assertFalse(result["opencodeNeedsKey"])
         self.assertEqual(result["ocxModel"], "google/gemini-decision-2")
         self.assertEqual(result["localModel"], "tev1:0.8b")
         self.assertEqual(result["localBaseUrl"], "http://127.0.0.1:11434/v1/systemone")
