@@ -561,6 +561,20 @@ class HubBotReportsTests(HubBotReportsBrokerBase):
         self.assertIn(".chart{width:100%;height:auto;display:block}", body)
         self.assertNotIn(".b1{height:", body)
         self.assertNotIn("Georgia", body)
+        # Defensive SVG line/donut rules: polylines and rings never fall back
+        # to SVG's default solid-black fill, and .chart polyline sets no
+        # stroke so .l2..l5 classes and inline stroke="..." still win.
+        self.assertIn(".chart polyline{fill:none;stroke-linecap:round;stroke-linejoin:round}", body)
+        polyline_rule = body.split(".chart polyline{", 1)[1].split("}", 1)[0]
+        self.assertNotIn("stroke:", polyline_rule)
+        self.assertIn(":where(.chart) polyline:not([class]):not([stroke]){stroke:var(--s1);stroke-width:2.5}", body)
+        self.assertIn(".l1{stroke:var(--s1)}", body)
+        self.assertIn(".ring{fill:none;stroke-linecap:round}", body)
+        self.assertNotIn("<script", body)
+        self.assertEqual(
+            headers.get("Content-Security-Policy"),
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data: https:; font-src data: https:; frame-ancestors 'self'",
+        )
         self.assertIn("details.card", body)
         self.assertIn("@media (prefers-color-scheme:dark)", body)
         self.assertIn("@media print", body)
