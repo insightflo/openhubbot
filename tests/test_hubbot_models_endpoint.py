@@ -134,7 +134,15 @@ class LiveBrokerTestCase(unittest.TestCase):
                 "HUBBOT_CLI_PROBE_MOCK": CLI_PROBE_MOCK,
             }
         )
-        for name in ("HUBBOT_PROVIDER", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY"):
+        for name in (
+            "HUBBOT_PROVIDER",
+            "HUBBOT_MODEL",
+            "HUBBOT_BASE_URL",
+            "HUBBOT_API_KEY",
+            "HUBBOT_REASONING_EFFORT",
+            "HUBBOT_STALL_THRESHOLD_MINUTES",
+            "HUBBOT_TIMEZONE",
+        ):
             env.pop(name, None)
         env.update(getattr(cls, "extra_env", {}) or {})
         if cls.allow_private_models:
@@ -598,6 +606,78 @@ class EnvOnlyConfigTests(LiveBrokerTestCase):
         for entry in creds.values():
             if isinstance(entry, dict):
                 self.assertNotIn("api_key", entry)
+
+
+class EnvOnlyEffectiveDefaultsTests(LiveBrokerTestCase):
+    extra_env = {
+        "HUBBOT_PROVIDER": "openai",
+        "HUBBOT_MODEL": "gpt-5-mini",
+        "HUBBOT_API_KEY": "sk-env-secret",
+        "HUBBOT_REASONING_EFFORT": "high",
+        "HUBBOT_STALL_THRESHOLD_MINUTES": "30",
+        "HUBBOT_TIMEZONE": "Asia/Seoul",
+    }
+
+    def test_unrelated_save_preserves_env_effective_defaults_without_persisting_them(self) -> None:
+        status, before, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, before)
+        self.assertEqual(before["config"]["reasoning_effort"], "high")
+        self.assertEqual(before["config"]["stall_threshold_minutes"], 30)
+        self.assertEqual(before["config"]["user_timezone"], "Asia/Seoul")
+
+        payload = self._put_config({"auto_welcome": False})
+        self.assertFalse(payload["config"]["auto_welcome"])
+
+        status, after, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after)
+        for cfg in (payload["config"], after["config"]):
+            self.assertEqual(cfg["provider"], "openai")
+            self.assertEqual(cfg["model"], "gpt-5-mini")
+            self.assertEqual(cfg["reasoning_effort"], "high")
+            self.assertEqual(cfg["stall_threshold_minutes"], 30)
+            self.assertEqual(cfg["user_timezone"], "Asia/Seoul")
+            self.assertFalse(cfg["auto_welcome"])
+
+        raw_db, stored = self._raw_hubbot_config()
+        self.assertNotIn("sk-env-secret", raw_db)
+        for key in (
+            "reasoning_effort",
+            "stall_threshold_minutes",
+            "user_timezone",
+            "provider",
+            "model",
+            "api_key",
+        ):
+            self.assertNotIn(key, stored)
+
+        # Explicit knobs do persist and override the env defaults.
+        payload = self._put_config({"reasoning_effort": "low", "stall_threshold_minutes": 45})
+        self.assertEqual(payload["config"]["reasoning_effort"], "low")
+        self.assertEqual(payload["config"]["stall_threshold_minutes"], 45)
+        status, after_override, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after_override)
+        self.assertEqual(after_override["config"]["reasoning_effort"], "low")
+        self.assertEqual(after_override["config"]["stall_threshold_minutes"], 45)
+        _, stored = self._raw_hubbot_config()
+        self.assertEqual(stored.get("reasoning_effort"), "low")
+        self.assertEqual(stored.get("stall_threshold_minutes"), 45)
+        self.assertNotIn("user_timezone", stored)
+        self.assertNotIn("provider", stored)
+        self.assertNotIn("model", stored)
+        self.assertNotIn("api_key", stored)
+
+    def test_user_timezone_override_and_explicit_clear_persist(self) -> None:
+        self._put_config({"user_timezone": "UTC"})
+        _, stored = self._raw_hubbot_config()
+        self.assertEqual(stored.get("user_timezone"), "UTC")
+        status, after, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after)
+        self.assertEqual(after["config"]["user_timezone"], "UTC")
+
+        self._put_config({"user_timezone": ""})
+        _, stored = self._raw_hubbot_config()
+        self.assertIn("user_timezone", stored)
+        self.assertEqual(stored.get("user_timezone"), "")
 
 
 class ModelsEndpointTests(LiveBrokerTestCase):

@@ -1641,8 +1641,8 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   // the working config, the primary api_key, or any slot.
   let envInheritedFromEnv = false;
   let current = currentRaw;
+  const envResolved = loadHubBotConfigInternal(host, { applyEnv: true, hydrate: false });
   if (!storedProviderPresent && !patchedPrimaryProvider) {
-    const envResolved = loadHubBotConfigInternal(host, { applyEnv: true, hydrate: false });
     if (envResolved.provider !== "none") {
       envInheritedFromEnv = true;
       current = {
@@ -1654,6 +1654,15 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       };
     }
   }
+  // Non-secret env-backed defaults stay effective on the working/returned
+  // config even on an unrelated save. They are only persisted when already
+  // stored or explicitly patched below (env API keys are never copied).
+  current = {
+    ...current,
+    stall_threshold_minutes: envResolved.stall_threshold_minutes,
+    user_timezone: envResolved.user_timezone,
+    reasoning_effort: envResolved.reasoning_effort,
+  };
   // Only persist primary fields this save can claim: previously stored, or
   // explicitly part of the patch. An unrelated save on an env-only hub writes
   // neither provider/auth_type nor model/base_url into storage.
@@ -1661,6 +1670,14 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   const persistPrimaryAuthType = persistPrimaryProvider || patchedPrimaryAuthType || storedAuthTypePresent;
   const persistPrimaryModel = persistPrimaryProvider || patchedPrimaryModel || storedModelPresent;
   const persistPrimaryBaseUrl = persistPrimaryProvider || patchedPrimaryBaseUrl || storedBaseUrlPresent;
+  // Env-backed knobs follow the same claim rule: an unrelated save must not
+  // materialize env/default values that would shadow the env on later loads.
+  const persistStallThreshold = patch.stall_threshold_minutes !== undefined
+    || storedRaw.stall_threshold_minutes !== undefined;
+  const persistUserTimezone = typeof patch.user_timezone === "string"
+    || storedRaw.user_timezone !== undefined;
+  const persistReasoningEffort = typeof patch.reasoning_effort === "string"
+    || asTrimmedString(storedRaw.reasoning_effort) !== "";
   const vault = normalizeStoredProviderCredentials(storedRaw.provider_credentials);
   // First-save migration: seed the legacy single-provider key into the vault
   // before any mutation so switching away and back never loses it.
@@ -2188,10 +2205,12 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     confirm_before_action: next.confirm_before_action,
     auto_welcome: next.auto_welcome,
     proactive_watchdog: next.proactive_watchdog,
-    stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes),
+    ...(persistStallThreshold ? { stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes) } : {}),
     system_prompt_extra: next.system_prompt_extra,
-    ...(next.user_timezone ? { user_timezone: next.user_timezone } : {}),
-    reasoning_effort: normalizeHubBotReasoningEffort(next.reasoning_effort) ?? "auto",
+    ...(persistUserTimezone ? { user_timezone: next.user_timezone } : {}),
+    ...(persistReasoningEffort
+      ? { reasoning_effort: normalizeHubBotReasoningEffort(next.reasoning_effort) ?? "auto" }
+      : {}),
     decision_mode: normalizeDecisionMode(next.decision_mode),
     decision_provider: normalizeDecisionProviderSlug(next.decision_provider),
     decision_model: next.decision_model,
