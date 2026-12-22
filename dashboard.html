@@ -2518,6 +2518,10 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .ba-toggle{padding:4px 8px;font-size:11px;border-radius:999px;flex-shrink:0}
  .ba-head-meta{flex:1;min-width:0;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 }
+#boardSpace.is-board-compact .task-card[data-topic-color]{padding-left:12px}
+#boardSpace.is-board-compact .task-card[data-topic-color]::before{left:3px;top:5px;bottom:5px;width:3px}
+#boardSpace.is-board-compact .board-list-table tbody tr[data-topic-color] td:first-child{padding-left:12px}
+#boardSpace.is-board-compact .board-list-table tbody tr[data-topic-color] td:first-child::before{left:3px;top:4px;bottom:4px;width:3px}
  /* --- Post-v0.8.0 UX: Hippo AI 3-Part Onboarding (#getStartedDialog) & CLI Daemon Manager (#hostCliManagerDialog) --- */
  .get-started-btn{background:#0b3324;color:#86efac;border-color:#15803d;font-weight:600}
  :root[data-theme="light"] .get-started-btn{background:#dcfce7;color:#14532d;border-color:#86efac}
@@ -3733,6 +3737,73 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .shared-state-empty button{display:block;margin:12px auto 0}
 @media(max-width:560px){.shared-states-drawer{width:100vw}.shared-states-filters{gap:6px;padding:8px}.shared-states-filters button{font-size:10.5px;padding:5px 7px}}
 @media(max-width:560px){.ceo-inbox-drawer{width:100vw}.ceo-inbox-tabs{gap:4px;padding:8px}.ceo-inbox-tab{font-size:10.5px}}
+
+/* --- Topic Color Coding: 10-color semantic topic palette (dual theme) --- */
+:root{
+ --topic-bar-emerald:#34d399;--topic-bar-sky:#38bdf8;--topic-bar-violet:#a78bfa;--topic-bar-amber:#fbbf24;--topic-bar-rose:#fb7185;
+ --topic-bar-teal:#2dd4bf;--topic-bar-indigo:#818cf8;--topic-bar-orange:#fb923c;--topic-bar-cyan:#22d3ee;--topic-bar-pink:#f472b6;
+ --topic-text-emerald:#a7f3d0;--topic-text-sky:#bae6fd;--topic-text-violet:#ddd6fe;--topic-text-amber:#fde68a;--topic-text-rose:#fecdd3;
+ --topic-text-teal:#99f6e4;--topic-text-indigo:#c7d2fe;--topic-text-orange:#fed7aa;--topic-text-cyan:#a5f3fc;--topic-text-pink:#fbcfe8;
+ --topic-bg-emerald:#12302a;--topic-bg-sky:#12283d;--topic-bg-violet:#211a3a;--topic-bg-amber:#322611;--topic-bg-rose:#331a24;
+ --topic-bg-teal:#0f2d2b;--topic-bg-indigo:#1b1f3d;--topic-bg-orange:#332010;--topic-bg-cyan:#0e2c33;--topic-bg-pink:#331a2c;
+}
+:root[data-theme="light"]{
+ --topic-bar-emerald:#047857;--topic-bar-sky:#0369a1;--topic-bar-violet:#6d28d9;--topic-bar-amber:#b45309;--topic-bar-rose:#be123c;
+ --topic-bar-teal:#0f766e;--topic-bar-indigo:#4338ca;--topic-bar-orange:#c2410c;--topic-bar-cyan:#0e7490;--topic-bar-pink:#be185d;
+ --topic-text-emerald:#065f46;--topic-text-sky:#075985;--topic-text-violet:#5b21b6;--topic-text-amber:#92400e;--topic-text-rose:#9f1239;
+ --topic-text-teal:#115e59;--topic-text-indigo:#3730a3;--topic-text-orange:#9a3412;--topic-text-cyan:#155e75;--topic-text-pink:#9d174d;
+ --topic-bg-emerald:#ecfdf5;--topic-bg-sky:#f0f9ff;--topic-bg-violet:#f5f3ff;--topic-bg-amber:#fffbeb;--topic-bg-rose:#fff1f2;
+ --topic-bg-teal:#f0fdfa;--topic-bg-indigo:#eef2ff;--topic-bg-orange:#fff7ed;--topic-bg-cyan:#ecfeff;--topic-bg-pink:#fdf2f8;
+}
+.topic-chip{display:inline-flex;align-items:center;gap:5px;min-height:24px;max-width:168px;padding:2px 8px;border:1px solid color-mix(in srgb,var(--topic-bar-color,var(--border)) 55%,var(--border));border-radius:999px;background:var(--topic-bg-color,var(--panel-card-head));color:var(--topic-text-color,var(--text));font:inherit;font-size:10.5px;font-weight:700;line-height:1.2;cursor:pointer}
+.topic-chip:hover{border-color:var(--topic-bar-color,var(--border))}
+.topic-chip:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.topic-chip-dot{display:inline-block;width:8px;height:8px;border-radius:999px;background:var(--topic-bar-color,var(--sched-accent));flex:0 0 auto}
+.topic-chip-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.topic-chip--compact{font-size:10px;gap:4px;padding:1px 6px;min-height:24px}
+.topic-status-pill{display:inline-flex;align-items:center;min-height:24px;padding:1px 7px;border:1px solid transparent;border-radius:999px;font-size:10px;font-weight:750;line-height:1.2;white-space:nowrap}
+.topic-status-pill[data-status="queued"]{background:var(--sched-status-hold-bg);border-color:var(--sched-status-hold-border);color:var(--sched-status-hold-ink)}
+.topic-status-pill[data-status="in_progress"]{background:var(--sched-status-pending-bg);border-color:var(--sched-status-pending-border);color:var(--sched-status-pending-ink)}
+.topic-status-pill[data-status="review"]{background:var(--sched-status-deferred-bg);border-color:var(--sched-status-deferred-border);color:var(--sched-status-deferred-ink)}
+.topic-status-pill[data-status="done"]{background:var(--sched-status-done-bg);border-color:var(--sched-status-done-border);color:var(--sched-status-done-ink)}
+.task-card[data-topic-color]{position:relative;padding-left:14px}
+.task-card[data-topic-color]::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal));z-index:1}
+.task-card[data-topic-color] .topic-chip{flex:0 0 auto}
+.board-list-table tbody tr[data-topic-color] td:first-child{position:relative;padding-left:16px}
+.board-list-table tbody tr[data-topic-color] td:first-child::before{content:"";position:absolute;left:4px;top:6px;bottom:6px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal));pointer-events:none}
+.board-list-meta.has-topic-chip{display:flex;align-items:center;overflow:visible;text-overflow:clip}
+.board-list-table tbody tr[data-topic-color] .bl-st-pill{min-height:24px}
+.btl-row[data-topic-color]{position:relative;padding-left:16px}
+.btl-row[data-topic-color]::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal));z-index:1}
+.sched-card[data-topic-color]{padding-left:14px}
+.sched-card[data-topic-color] .sched-card-move-grip{left:4px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--sched-card-accent,var(--sched-accent)));opacity:1}
+.sched-card[data-topic-color] .sched-card-move-grip::after{content:"";position:absolute;left:-4px;right:-4px;top:0;bottom:0}
+.sched-agenda-card[data-topic-color]::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--sched-accent));z-index:1}
+.sched-card[data-topic-color] .sched-card-theme[data-topic-swatch-trigger],.sched-agenda-card[data-topic-color] .sched-agenda-theme[data-topic-swatch-trigger],.sched-topic-chip{display:inline-flex;align-items:center;gap:4px;min-height:22px;padding:1px 6px;border:1px solid color-mix(in srgb,var(--topic-bar-color,var(--border)) 55%,var(--border));border-radius:999px;background:var(--topic-bg-color,var(--sched-surface-soft));color:var(--topic-text-color,var(--sched-text));font-size:10.5px;font-weight:700;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
+.sched-card[data-topic-color] .sched-card-theme[data-topic-swatch-trigger]::before,.sched-agenda-card[data-topic-color] .sched-agenda-theme[data-topic-swatch-trigger]::before,.sched-topic-chip::before{content:"";display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--topic-bar-color,var(--sched-accent));flex:0 0 auto}
+.sched-card[data-topic-color] .sched-card-theme[data-topic-swatch-trigger]:focus-visible,.sched-agenda-card[data-topic-color] .sched-agenda-theme[data-topic-swatch-trigger]:focus-visible{outline:2px solid var(--sched-focus);outline-offset:1px}
+.ktm-color-picker{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.ktm-color-swatch,.topic-color-swatch{min-height:24px;padding:2px 8px;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);color:var(--text);font:inherit;font-size:10px;font-weight:700;cursor:pointer}
+.ktm-color-swatch[aria-checked="true"],.topic-color-swatch[aria-pressed="true"]{outline:2px solid var(--text);outline-offset:1px}
+.ktm-color-swatch:focus-visible,.topic-color-swatch:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.ktm-color-swatch.is-auto,.topic-color-swatch.is-auto{background:var(--bg);padding:2px 7px}
+.ktm-color-swatch:disabled,.topic-color-swatch:disabled{opacity:.55;cursor:default}
+.ktm-color-swatch[data-color-id="emerald"],.topic-color-swatch[data-color-id="emerald"]{background:var(--topic-bar-emerald);border-color:var(--topic-bar-emerald)}
+.ktm-color-swatch[data-color-id="sky"],.topic-color-swatch[data-color-id="sky"]{background:var(--topic-bar-sky);border-color:var(--topic-bar-sky)}
+.ktm-color-swatch[data-color-id="violet"],.topic-color-swatch[data-color-id="violet"]{background:var(--topic-bar-violet);border-color:var(--topic-bar-violet)}
+.ktm-color-swatch[data-color-id="amber"],.topic-color-swatch[data-color-id="amber"]{background:var(--topic-bar-amber);border-color:var(--topic-bar-amber)}
+.ktm-color-swatch[data-color-id="rose"],.topic-color-swatch[data-color-id="rose"]{background:var(--topic-bar-rose);border-color:var(--topic-bar-rose)}
+.ktm-color-swatch[data-color-id="teal"],.topic-color-swatch[data-color-id="teal"]{background:var(--topic-bar-teal);border-color:var(--topic-bar-teal)}
+.ktm-color-swatch[data-color-id="indigo"],.topic-color-swatch[data-color-id="indigo"]{background:var(--topic-bar-indigo);border-color:var(--topic-bar-indigo)}
+.ktm-color-swatch[data-color-id="orange"],.topic-color-swatch[data-color-id="orange"]{background:var(--topic-bar-orange);border-color:var(--topic-bar-orange)}
+.ktm-color-swatch[data-color-id="cyan"],.topic-color-swatch[data-color-id="cyan"]{background:var(--topic-bar-cyan);border-color:var(--topic-bar-cyan)}
+.ktm-color-swatch[data-color-id="pink"],.topic-color-swatch[data-color-id="pink"]{background:var(--topic-bar-pink);border-color:var(--topic-bar-pink)}
+.topic-color-popover{position:fixed;z-index:90;min-width:208px;max-width:min(320px,calc(100vw - 16px));padding:10px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-bg,var(--bg));color:var(--text);box-shadow:0 12px 30px rgba(0,0,0,.28)}
+.topic-color-popover[hidden]{display:none}
+.topic-color-popover-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:11px}
+.topic-color-popover-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.topic-color-swatch-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+.topic-color-swatch.is-auto{grid-column:span 2}
 /* --- Track 3: Muse-style Bot Inspector Panel, Work Step Modal, Trace Waterfall & Side-Chat Tree --- */
 /* Right bot inspector panel: right-edge overlay drawer on desktop, tablet, and mobile. */
 .ktm-bot-panel{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;border-left:1px solid var(--ktm-tab-border);background:var(--panel);color:var(--text)}
@@ -5909,6 +5980,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <input type="text" id="ktmGroupName" maxlength="48" placeholder="방 이름 (비우면 멤버 이름)">
    <div class="field-label"><span>초대할 봇 선택</span><button type="button" id="ktmPickOnline">온라인만 선택</button></div>
    <div id="ktmMemberPicks" class="ktm-member-picks"></div>
+   <div id="ktmGroupColorPicker" class="ktm-color-picker" role="radiogroup" aria-label="주제 색상"></div>
    <label class="ktm-relay-opt" for="ktmGroupBotRelay"><input type="checkbox" id="ktmGroupBotRelay"><span id="ktmGroupBotRelayLabel"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">봇끼리 단톡방 (봇 간 자동 릴레이)</span></span></label>
    <div class="group"><button type="button" id="ktmGroupSave" class="primary">대화방 열기</button><button type="button" id="ktmGroupCancel">취소</button></div>
   </div>
@@ -11405,6 +11477,211 @@ function buildBoardListPageNumbers(page, totalPages) {
  return out;
 }
 // --- End Task Board List Pagination Pure Helpers ---
+
+// --- Topic Color Coding: canonical palette & pure topic resolvers ---
+// One semantic color per topic (a `grp:*` room, a goal parent room, or a
+// non-default schedule theme). Individual `task:N` rooms inherit their topic
+// color and are never auto-colored server-side.
+var TOPIC_COLOR_PALETTE = [
+ { id: 'emerald', labelKo: '에메랄드', labelEn: 'Emerald' },
+ { id: 'sky', labelKo: '하늘', labelEn: 'Sky' },
+ { id: 'violet', labelKo: '보라', labelEn: 'Violet' },
+ { id: 'amber', labelKo: '호박', labelEn: 'Amber' },
+ { id: 'rose', labelKo: '장미', labelEn: 'Rose' },
+ { id: 'teal', labelKo: '청록', labelEn: 'Teal' },
+ { id: 'indigo', labelKo: '남보라', labelEn: 'Indigo' },
+ { id: 'orange', labelKo: '주황', labelEn: 'Orange' },
+ { id: 'cyan', labelKo: '시안', labelEn: 'Cyan' },
+ { id: 'pink', labelKo: '분홍', labelEn: 'Pink' },
+];
+var TOPIC_COLOR_IDS = TOPIC_COLOR_PALETTE.map(function(c) { return c.id; });
+
+function normalizeTopicColorId(value) {
+ const id = String(value == null ? '' : value).trim().toLowerCase();
+ return TOPIC_COLOR_IDS.indexOf(id) >= 0 ? id : null;
+}
+
+function topicColorMeta(id) {
+ const norm = normalizeTopicColorId(id);
+ return norm ? (TOPIC_COLOR_PALETTE.find(function(c) { return c.id === norm; }) || null) : null;
+}
+
+function topicColorLabel(id, preferKo) {
+ const meta = topicColorMeta(id);
+ if (!meta) return '';
+ return preferKo ? meta.labelKo : meta.labelEn;
+}
+
+function isDefaultTopicTheme(theme) {
+ const s = String(theme == null ? '' : theme).trim();
+ return !s || s === '업무';
+}
+
+function _topicCtxList(value) {
+ if (Array.isArray(value)) return value;
+ if (value instanceof Map) return Array.from(value.values());
+ if (value && typeof value === 'object') return Object.values(value);
+ return [];
+}
+
+function _topicFindRoom(ctx, roomId) {
+ const rid = String(roomId == null ? '' : roomId).trim();
+ if (!rid) return null;
+ return _topicCtxList(ctx.rooms).find(function(r) { return r && String(r.id) === rid; }) || null;
+}
+
+function _topicFindTask(ctx, taskId) {
+ const tid = Number(taskId);
+ if (!Number.isInteger(tid)) return null;
+ return _topicCtxList(ctx.tasks).find(function(t) { return t && Number(t.id) === tid; }) || null;
+}
+
+function _topicTaskSchedules(ctx, taskId) {
+ const tid = Number(taskId);
+ const out = [];
+ if (!Number.isInteger(tid)) return out;
+ const idx = ctx.scheduleIndex;
+ if (idx && idx.byTaskId instanceof Map && idx.byTaskId.has(tid)) {
+  const rows = idx.byTaskId.get(tid);
+  if (Array.isArray(rows)) out.push.apply(out, rows);
+ }
+ const byTask = ctx.schedulesByTaskId;
+ if (byTask instanceof Map && byTask.has(tid)) {
+  const rows = byTask.get(tid);
+  if (Array.isArray(rows)) out.push.apply(out, rows);
+ } else if (byTask && typeof byTask === 'object' && Array.isArray(byTask[tid])) {
+  out.push.apply(out, byTask[tid]);
+ }
+ for (const s of _topicCtxList(ctx.schedules)) {
+  if (s && Number(s.task_id) === tid && out.indexOf(s) < 0) out.push(s);
+ }
+ return out;
+}
+
+function _topicRoomIdentity(ctx, roomId) {
+ const rid = String(roomId == null ? '' : roomId).trim();
+ if (!rid) return null;
+ const room = _topicFindRoom(ctx, rid);
+ const label = String((room && room.name) || rid).trim() || rid;
+ return { key: 'room:' + rid, label: label, color: normalizeTopicColorId(room && room.color), roomId: rid, themeKey: null };
+}
+
+function _topicThemeIdentity(ctx, rawTheme) {
+ if (isDefaultTopicTheme(rawTheme)) return null;
+ const theme = String(rawTheme).trim();
+ const key = 'theme:' + theme;
+ const colors = ctx.topicColors && typeof ctx.topicColors === 'object' && !Array.isArray(ctx.topicColors) ? ctx.topicColors : {};
+ return { key: key, label: theme, color: normalizeTopicColorId(colors[key]), roomId: null, themeKey: key };
+}
+
+function _topicResolveParentRoom(ctx, rawParent, seen) {
+ let current = String(rawParent == null ? '' : rawParent).trim();
+ let guard = 0;
+ while (current && guard < 64) {
+  guard += 1;
+  if (current.indexOf('grp:') === 0) return _topicRoomIdentity(ctx, current);
+  const m = /^task:(\d+)$/.exec(current);
+  if (!m) {
+   return _topicFindRoom(ctx, current) ? _topicRoomIdentity(ctx, current) : null;
+  }
+  const refId = Number(m[1]);
+  const cycleKey = 'pt:' + refId;
+  if (seen.has(cycleKey)) return null;
+  seen.add(cycleKey);
+  const parentTask = _topicFindTask(ctx, refId);
+  if (!parentTask) return null;
+  const nextParent = String(parentTask.parent_room_id || '').trim();
+  if (nextParent) {
+   current = nextParent;
+   continue;
+  }
+  const roomId = String(parentTask.room_id || '').trim();
+  return roomId.indexOf('grp:') === 0 ? _topicRoomIdentity(ctx, roomId) : null;
+ }
+ return null;
+}
+
+/**
+ * Canonical task topic identity. Priority:
+ * 1. `parent_room_id` (following `task:M` parent chain, cycle-safe)
+ * 2. `room_id` when it is a `grp:*` room
+ * 3. linked schedule's non-default theme
+ * 4. `room_id` pointing at another task's `task:M` (follow that task's topic)
+ * 5. self `task:N` room only when explicitly colored
+ */
+function resolveTaskTopicIdentity(task, ctx, visited) {
+ if (!task || typeof task !== 'object') return null;
+ const c = ctx && typeof ctx === 'object' ? ctx : {};
+ const seen = visited instanceof Set ? visited : new Set();
+ if (task.id != null) {
+  const selfKey = 't:' + String(task.id);
+  if (seen.has(selfKey)) return null;
+  seen.add(selfKey);
+ }
+ const parentId = String(task.parent_room_id || '').trim();
+ if (parentId) {
+  const ident = _topicResolveParentRoom(c, parentId, seen);
+  if (ident) return ident;
+ }
+ const roomId = String(task.room_id || '').trim();
+ if (roomId.indexOf('grp:') === 0) return _topicRoomIdentity(c, roomId);
+ for (const s of _topicTaskSchedules(c, task.id)) {
+  const ident = _topicThemeIdentity(c, s && s.theme);
+  if (ident) return ident;
+ }
+ const taskRoomMatch = /^task:(\d+)$/.exec(roomId);
+ if (taskRoomMatch) {
+  const refId = Number(taskRoomMatch[1]);
+  if (refId !== Number(task.id)) {
+   const refTask = _topicFindTask(c, refId);
+   if (refTask) {
+    const ident = resolveTaskTopicIdentity(refTask, c, seen);
+    if (ident) return ident;
+   }
+  }
+ }
+ if (task.id != null) {
+  const selfRoom = _topicFindRoom(c, 'task:' + task.id);
+  if (selfRoom && normalizeTopicColorId(selfRoom.color)) return _topicRoomIdentity(c, 'task:' + task.id);
+ }
+ return null;
+}
+
+/**
+ * Canonical schedule topic identity. Priority:
+ * 1. `task_id` (the linked task's topic)
+ * 2. `room_id` (grp room, task room, or explicitly colored room)
+ * 3. non-default `theme`
+ */
+function resolveScheduleTopicIdentity(item, ctx, visited) {
+ if (!item || typeof item !== 'object') return null;
+ const c = ctx && typeof ctx === 'object' ? ctx : {};
+ const seen = visited instanceof Set ? visited : new Set();
+ const taskId = Number(item.task_id);
+ if (Number.isInteger(taskId) && taskId > 0) {
+  const task = _topicFindTask(c, taskId);
+  if (task) {
+   const ident = resolveTaskTopicIdentity(task, c, new Set(seen));
+   if (ident) return ident;
+  }
+ }
+ const roomId = String(item.room_id || '').trim();
+ if (roomId) {
+  if (roomId.indexOf('grp:') === 0) return _topicRoomIdentity(c, roomId);
+  const tm = /^task:(\d+)$/.exec(roomId);
+  if (tm) {
+   const task = _topicFindTask(c, Number(tm[1]));
+   if (task) {
+    const ident = resolveTaskTopicIdentity(task, c, new Set(seen));
+    if (ident) return ident;
+   }
+  } else {
+   const room = _topicFindRoom(c, roomId);
+   if (room && normalizeTopicColorId(room.color)) return _topicRoomIdentity(c, roomId);
+  }
+ }
+ return _topicThemeIdentity(c, item.theme);
+}
 function mePeer() { return peers().find(isHuman) || null; }
 function botPeers() { return orderedPeers().filter(p => !isHost(p) && !isHuman(p)); }
 function peerLabel(peer) {
@@ -12129,7 +12406,8 @@ function normalize(data) {
   ...data,
   peers: data.peers.filter(p => p && typeof p.id === 'string'),
   deleted_peers: Array.isArray(data.deleted_peers) ? data.deleted_peers.filter(p => p && typeof p.id === 'string') : [],
-  rooms: Array.isArray(data.rooms) ? data.rooms.filter(r => r && typeof r.id === 'string' && Array.isArray(r.members)).map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay)})) : null,
+  rooms: Array.isArray(data.rooms) ? data.rooms.filter(r => r && typeof r.id === 'string' && Array.isArray(r.members)).map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay),color:typeof normalizeTopicColorId === 'function' ? normalizeTopicColorId(r.color) : null})) : null,
+  topic_colors: data.topic_colors && typeof data.topic_colors === 'object' && !Array.isArray(data.topic_colors) ? Object.fromEntries(Object.entries(data.topic_colors).filter(([k, v]) => typeof k === 'string' && (typeof normalizeTopicColorId === 'function' ? normalizeTopicColorId(v) : false))) : {},
   tasks: Array.isArray(data.tasks) ? data.tasks.filter(x => x && typeof x === 'object') : [],
   task_counts: data.task_counts && typeof data.task_counts === 'object' ? data.task_counts : null,
   auto_task_enabled: data.auto_task_enabled === true,
@@ -19224,7 +19502,7 @@ function loadCustomRooms() {
  try {
   const parsed = JSON.parse(localStorage.getItem('peers_bridge.chatRooms') || '[]');
   if (!Array.isArray(parsed)) return [];
-  return parsed.filter(r => r && typeof r.id === 'string' && Array.isArray(r.members)).map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay)}));
+  return parsed.filter(r => r && typeof r.id === 'string' && Array.isArray(r.members)).map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay),color:normalizeTopicColorId(r.color)}));
  } catch { return []; }
 }
 function saveCustomRooms() {
@@ -19248,7 +19526,7 @@ function syncServerRooms(serverRooms) {
    }
   }
  }
- customRooms = serverRooms.map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay)}));
+ customRooms = serverRooms.map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay),color:normalizeTopicColorId(r.color)}));
  saveCustomRooms();
 }
 let activeRoomId = 'all', allRoomScope = 'online', editingGroupId = null, ktmPendingFiles = [];
@@ -25433,7 +25711,48 @@ if ($('ktmRoomSearchInput')) {
 if ($('ktmRoomSearchPrev')) $('ktmRoomSearchPrev').addEventListener('click', () => stepKtmRoomSearch(-1));
 if ($('ktmRoomSearchNext')) $('ktmRoomSearchNext').addEventListener('click', () => stepKtmRoomSearch(1));
 if ($('ktmRoomSearchClose')) $('ktmRoomSearchClose').addEventListener('click', () => closeKtmRoomSearch(true));
-$('ktmNewGroup').addEventListener('click',() => showGroupEditor(null,[]));
+let ktmGroupColorSelection = 'auto';
+function currentTopicColorForRoom(roomId) {
+ const room = (Array.isArray(customRooms) ? customRooms : []).find(r => r && r.id === roomId)
+  || ((displayed && Array.isArray(displayed.rooms)) ? displayed.rooms.find(r => r && r.id === roomId) : null);
+ return normalizeTopicColorId(room && room.color);
+}
+function renderKtmGroupColorPicker(roomIdToEdit) {
+ const box = $('ktmGroupColorPicker');
+ if (!box) return;
+ const initial = roomIdToEdit ? (currentTopicColorForRoom(roomIdToEdit) || 'auto') : 'auto';
+ ktmGroupColorSelection = initial;
+ box.dataset.initial = initial;
+ box.dataset.selected = initial;
+ box.replaceChildren();
+ const preferKo = (typeof lang !== 'undefined' ? lang : (document.documentElement.lang || 'ko')) !== 'en';
+ const makeSwatch = (id, label, isAuto) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'ktm-color-swatch' + (isAuto ? ' is-auto' : '');
+  b.dataset.colorId = id;
+  b.setAttribute('role', 'radio');
+  b.setAttribute('aria-checked', String(id === initial));
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  if (isAuto) b.textContent = t('자동', 'Auto');
+  b.addEventListener('click', () => {
+   ktmGroupColorSelection = id;
+   box.dataset.selected = id;
+   for (const sw of box.querySelectorAll('.ktm-color-swatch')) sw.setAttribute('aria-checked', String(sw.dataset.colorId === id));
+  });
+  return b;
+ };
+ box.append(makeSwatch('auto', preferKo ? '자동 색상' : 'Auto color', true));
+ for (const meta of TOPIC_COLOR_PALETTE) box.append(makeSwatch(meta.id, preferKo ? meta.labelKo : meta.labelEn, false));
+}
+if ($('ktmGroupEditor') && typeof MutationObserver === 'function') {
+ new MutationObserver(() => {
+  if ($('ktmGroupEditor').hidden) return;
+  renderKtmGroupColorPicker(editingGroupId);
+ }).observe($('ktmGroupEditor'), { attributes: true, attributeFilter: ['hidden'] });
+}
+$('ktmNewGroup').addEventListener('click', () => showGroupEditor(null,[]));
 $('ktmGroupCancel').addEventListener('click',hideGroupEditor);
 $('ktmPickOnline').addEventListener('click',() => {
  const onlineSet = new Set(assignableBotsWithHubBot().filter(online).map(p => p.id));
@@ -25450,19 +25769,25 @@ $('ktmGroupSave').addEventListener('click',async () => {
  const targetEditId = editingGroupId;
  const roomId = targetEditId || ('grp:' + Date.now().toString(36));
  const existsInCustom = Boolean(targetEditId && customRooms.some(r => r.id === targetEditId));
+ const colorPicker = $('ktmGroupColorPicker');
+ const colorChoice = (colorPicker && colorPicker.dataset.selected) || ktmGroupColorSelection || 'auto';
+ const initialColor = (colorPicker && colorPicker.dataset.initial) || 'auto';
+ const colorChanged = colorChoice !== initialColor;
  if (existsInCustom) {
-  customRooms = customRooms.map(r => r.id === targetEditId ? {...r,name,members,bot_relay} : r);
+  customRooms = customRooms.map(r => r.id === targetEditId ? {...r,name,members,bot_relay,color:normalizeTopicColorId(colorChoice) || r.color || null} : r);
   activeRoomId = targetEditId;
  } else {
-  customRooms = [{id:roomId,name,members,bot_relay},...customRooms];
+  customRooms = [{id:roomId,name,members,bot_relay,color:normalizeTopicColorId(colorChoice)},...customRooms];
   activeRoomId = roomId;
  }
  saveCustomRooms(); syncRoomDraftOnSwitch(activeRoomId); hideGroupEditor(); renderMessenger(true);
  try {
   if (existsInCustom) {
-   await api('/api/rooms/' + encodeURIComponent(targetEditId), {method:'PATCH', body:JSON.stringify({name,members,bot_relay})});
+   const patchBody = {name,members,bot_relay};
+   if (colorChanged) patchBody.color = colorChoice;
+   await api('/api/rooms/' + encodeURIComponent(targetEditId), {method:'PATCH', body:JSON.stringify(patchBody)});
   } else {
-   await api('/api/rooms', {method:'POST', body:JSON.stringify({id:roomId,name,members,bot_relay})});
+   await api('/api/rooms', {method:'POST', body:JSON.stringify({id:roomId,name,members,bot_relay,color:colorChoice})});
   }
  } catch (error) {
   status('ktmStatus', error.message);
@@ -29722,7 +30047,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : ''
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : '', typeof boardTopicColorSig === 'function' ? boardTopicColorSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -30272,7 +30597,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   tdUpdated.append(el('span', 'board-list-time', typeof relative === 'function' ? relative(updatedStamp) : text(updatedStamp)));
 
   tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdSched, tdUpdated);
-  tbody.append(tr);
+  if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(tr, tk); tbody.append(tr);
  }
  table.append(tbody);
 }
@@ -30847,7 +31172,7 @@ function renderBoard() {
    if (focusedFollowup && focusedFollowup.taskId === tk.id) fInput.value = focusedFollowup.val;
    card.append(fForm);
   }
-  return card;
+  if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(card, tk); return card;
  };
 
  if (isSwimlaneMode && typeof renderBoardSwimlanes === 'function') {
@@ -36152,6 +36477,7 @@ function renderBoardTimeline(visibleTasks, peerById, allTasksLength) {
    const ageEl = el('span', 'btl-age', formatRelativeAgeBadge(tk.updated_at || tk.created_at, nowMs));
    ageEl.title = text(tk.updated_at || tk.created_at);
    row.append(stBtn, main, ageEl);
+   if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(row, tk);
    row.addEventListener('click', ev => {
     if (ev.target.closest('button')) return;
     openTaskInspector(tk.id, row);
@@ -47537,6 +47863,7 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  titleSpan.className = 'sched-card-title';
  titleSpan.textContent = titleText || '—';
  btn.appendChild(titleSpan);
+ if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
  btn.addEventListener('click', event => {
   if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
   if (typeof onSelect === 'function') onSelect(item, btn);
@@ -49021,6 +49348,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
    whyEl.textContent = whyText;
    btn.appendChild(whyEl);
   }
+  if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
   btn.addEventListener('click', event => {
    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
    if (typeof cb.onSelect === 'function') cb.onSelect(item, btn);
@@ -50458,6 +50786,309 @@ function timeblockTaskById(rawId) {
  if (!Number.isInteger(id) || id <= 0) return null;
  return boardTasks().find(row => Number(row && row.id) === id) || null;
 }
+
+// --- Topic Color Coding: view decorators & quick color popover ---
+function boardTopicColorSig() {
+ const snap = typeof displayed !== 'undefined' && displayed ? displayed : null;
+ if (!snap) return '';
+ const rooms = Array.isArray(snap.rooms) ? snap.rooms : [];
+ const tc = snap.topic_colors && typeof snap.topic_colors === 'object' && !Array.isArray(snap.topic_colors) ? snap.topic_colors : {};
+ const roomSig = rooms.filter(r => r && r.color).map(r => String(r.id) + '=' + normalizeTopicColorId(r.color)).join(',');
+ const themeSig = Object.keys(tc).sort().map(k => k + '=' + normalizeTopicColorId(tc[k])).join(',');
+ return roomSig + ';' + themeSig;
+}
+
+function taskTopicContext() {
+ const snap = typeof displayed !== 'undefined' && displayed ? displayed : {};
+ const tasks = typeof boardTasks === 'function' ? boardTasks() : (Array.isArray(snap.tasks) ? snap.tasks : []);
+ const rooms = Array.isArray(snap.rooms) ? snap.rooms : (typeof customRooms !== 'undefined' && Array.isArray(customRooms) ? customRooms : []);
+ const topicColors = snap.topic_colors && typeof snap.topic_colors === 'object' && !Array.isArray(snap.topic_colors) ? snap.topic_colors : {};
+ const idx = typeof getTaskScheduleIndexState === 'function' ? getTaskScheduleIndexState() : null;
+ const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+ const schedules = [];
+ if (st && Array.isArray(st.schedules)) schedules.push(...st.schedules);
+ if (st && Array.isArray(st.upcomingSchedules)) schedules.push(...st.upcomingSchedules);
+ return { tasks, rooms, topicColors, scheduleIndex: idx, schedules };
+}
+
+function applyTopicCssVars(node, colorId) {
+ if (!node || !node.style) return;
+ const c = normalizeTopicColorId(colorId);
+ if (!c) {
+  node.style.removeProperty('--topic-bar-color');
+  node.style.removeProperty('--topic-text-color');
+  node.style.removeProperty('--topic-bg-color');
+  return;
+ }
+ node.style.setProperty('--topic-bar-color', 'var(--topic-bar-' + c + ')');
+ node.style.setProperty('--topic-text-color', 'var(--topic-text-' + c + ')');
+ node.style.setProperty('--topic-bg-color', 'var(--topic-bg-' + c + ')');
+}
+
+function topicStatusLabel(status) {
+ const s = String(status || 'queued');
+ const map = {
+  queued: ['대기', 'Queued'],
+  in_progress: ['진행', 'Active'],
+  review: ['검토', 'Review'],
+  done: ['완료', 'Done'],
+ };
+ const pair = map[s] || map.queued;
+ return t(pair[0], pair[1]);
+}
+
+let topicPopoverEl = null;
+let topicPopoverAnchor = null;
+let topicPopoverIdent = null;
+
+function ensureTopicPopover() {
+ if (topicPopoverEl && topicPopoverEl.isConnected) return topicPopoverEl;
+ const pop = document.createElement('div');
+ pop.id = 'topicColorPopover';
+ pop.className = 'topic-color-popover';
+ pop.setAttribute('role', 'dialog');
+ pop.setAttribute('aria-modal', 'false');
+ pop.hidden = true;
+ document.body.appendChild(pop);
+ topicPopoverEl = pop;
+ return pop;
+}
+
+function positionTopicPopover(anchor) {
+ const pop = topicPopoverEl;
+ if (!pop || !anchor || typeof anchor.getBoundingClientRect !== 'function') return;
+ const rect = anchor.getBoundingClientRect();
+ const popRect = pop.getBoundingClientRect();
+ const vw = window.innerWidth || 1024;
+ const vh = window.innerHeight || 768;
+ const gap = 6;
+ let left = rect.left;
+ let top = rect.bottom + gap;
+ if (left + popRect.width > vw - 8) left = Math.max(8, vw - popRect.width - 8);
+ if (top + popRect.height > vh - 8) top = Math.max(8, rect.top - popRect.height - gap);
+ if (left < 8) left = 8;
+ if (top < 8) top = 8;
+ pop.style.left = Math.round(left) + 'px';
+ pop.style.top = Math.round(top) + 'px';
+}
+
+function closeTopicColorPopover(restoreFocus) {
+ if (!topicPopoverEl) return;
+ topicPopoverEl.hidden = true;
+ if (restoreFocus && topicPopoverAnchor && typeof topicPopoverAnchor.focus === 'function') {
+  try { topicPopoverAnchor.focus(); } catch {}
+ }
+ topicPopoverAnchor = null;
+ topicPopoverIdent = null;
+}
+
+async function applyTopicColorSelection(ident, colorChoice) {
+ if (!ident) return false;
+ const choice = colorChoice === 'auto' ? 'auto' : normalizeTopicColorId(colorChoice);
+ if (!choice) return false;
+ try {
+  if (ident.roomId && !String(ident.key || '').startsWith('theme:')) {
+   await api('/api/rooms/' + encodeURIComponent(ident.roomId), { method: 'PATCH', body: JSON.stringify({ color: choice }) });
+  } else if (ident.themeKey) {
+   await api('/api/topic-colors', { method: 'PATCH', body: JSON.stringify({ key: ident.themeKey, color: choice }) });
+  } else {
+   return false;
+  }
+  closeTopicColorPopover(false);
+  if (typeof showToast === 'function') {
+   const name = topicColorLabel(choice, true) || t('자동', 'Auto');
+   showToast(t('주제 색상을 ' + name + '(으)로 변경했습니다.', 'Topic color set to ' + name + '.'), 'success');
+  }
+  if (typeof refresh === 'function') await refresh();
+  return true;
+ } catch (err) {
+  if (typeof showToast === 'function') showToast(String(err && err.message ? err.message : err), 'warn');
+  return false;
+ }
+}
+
+function openTopicColorPopover(anchor, ident) {
+ if (!anchor || !ident) return;
+ const pop = ensureTopicPopover();
+ topicPopoverAnchor = anchor;
+ topicPopoverIdent = ident;
+ pop.replaceChildren();
+ const preferKo = typeof t === 'function' ? (t('ko', 'en') === 'ko') : true;
+ const head = document.createElement('div');
+ head.className = 'topic-color-popover-head';
+ const title = document.createElement('strong');
+ title.textContent = t('주제 색상', 'Topic color');
+ const topicName = document.createElement('span');
+ topicName.className = 'topic-color-popover-name';
+ topicName.textContent = String(ident.label || '');
+ head.append(title, topicName);
+ pop.appendChild(head);
+ const grid = document.createElement('div');
+ grid.className = 'topic-color-swatch-grid';
+ const currentColor = normalizeTopicColorId(ident.color);
+ const addSwatch = (id, label, isAuto) => {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'topic-color-swatch' + (isAuto ? ' is-auto' : '');
+  btn.dataset.colorId = id;
+  btn.setAttribute('aria-pressed', String(id === (currentColor || 'auto')));
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+  if (isAuto) btn.textContent = t('자동', 'Auto');
+  btn.addEventListener('click', async ev => {
+   ev.preventDefault();
+   ev.stopPropagation();
+   for (const sw of grid.querySelectorAll('.topic-color-swatch')) sw.disabled = true;
+   await applyTopicColorSelection(topicPopoverIdent, id);
+  });
+  grid.appendChild(btn);
+ };
+ addSwatch('auto', preferKo ? '자동 (충돌 없는 색 자동 선택)' : 'Auto (first non-colliding color)', true);
+ for (const meta of TOPIC_COLOR_PALETTE) addSwatch(meta.id, preferKo ? meta.labelKo : meta.labelEn, false);
+ pop.appendChild(grid);
+ pop.hidden = false;
+ positionTopicPopover(anchor);
+ const first = grid.querySelector('.topic-color-swatch[aria-pressed="true"]') || grid.querySelector('.topic-color-swatch');
+ if (first && typeof first.focus === 'function') {
+  try { first.focus({ preventScroll: true }); } catch { first.focus(); }
+ }
+}
+
+function wireTopicTrigger(node, ident) {
+ if (!node || !ident) return;
+ node.dataset.topicSwatchTrigger = '1';
+ node.setAttribute('role', 'button');
+ node.setAttribute('aria-label', t((ident.label || '주제') + ' 색상 변경', 'Change color for ' + (ident.label || 'topic')));
+ node.title = node.getAttribute('aria-label');
+ const open = ev => {
+  if (ev) {
+   ev.preventDefault();
+   ev.stopPropagation();
+  }
+  openTopicColorPopover(node, ident);
+ };
+ node.addEventListener('click', open);
+ node.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' || ev.key === ' ') open(ev);
+ });
+}
+
+function buildTopicChipElement(ident, extraClass) {
+ const chip = document.createElement('button');
+ chip.type = 'button';
+ chip.className = 'topic-chip' + (extraClass ? ' ' + extraClass : '');
+ chip.dataset.topicDynamic = '1';
+ chip.dataset.topicKey = ident.key;
+ chip.dataset.topicColor = ident.color || '';
+ if (ident.roomId) chip.dataset.topicRoomId = ident.roomId;
+ if (ident.themeKey) chip.dataset.topicThemeKey = ident.themeKey;
+ chip.setAttribute('aria-haspopup', 'dialog');
+ chip.setAttribute('aria-label', t((ident.label || '주제') + ' 색상 변경', 'Change color for ' + (ident.label || 'topic')));
+ chip.title = chip.getAttribute('aria-label');
+ const dot = document.createElement('i');
+ dot.className = 'topic-chip-dot';
+ dot.setAttribute('aria-hidden', 'true');
+ const lbl = document.createElement('span');
+ lbl.className = 'topic-chip-label';
+ lbl.textContent = String(ident.label || '');
+ chip.append(dot, lbl);
+ chip.addEventListener('click', ev => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  openTopicColorPopover(chip, ident);
+ });
+ return chip;
+}
+
+function clearTopicDecoration(el) {
+ if (!el) return;
+ delete el.dataset.topicColor;
+ delete el.dataset.topicKey;
+ applyTopicCssVars(el, null);
+ for (const n of el.querySelectorAll('[data-topic-dynamic="1"]')) n.remove();
+ const listMeta = el.querySelector('.board-list-meta');
+ if (listMeta) listMeta.classList.remove('has-topic-chip');
+}
+
+function decorateBoardTaskTopic(el, task) {
+ if (!el || !task) return;
+ const ident = resolveTaskTopicIdentity(task, taskTopicContext());
+ clearTopicDecoration(el);
+ if (!ident || !ident.color) return;
+ el.dataset.topicColor = ident.color;
+ el.dataset.topicKey = ident.key;
+ applyTopicCssVars(el, ident.color);
+ if (el.classList.contains('task-card')) {
+  const metaLeft = el.querySelector('.task-card-meta-left');
+  if (metaLeft) {
+   metaLeft.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+   const st = document.createElement('span');
+   st.className = 'topic-status-pill';
+   st.dataset.topicDynamic = '1';
+   st.dataset.status = String(task.status || 'queued');
+   st.textContent = topicStatusLabel(task.status);
+   metaLeft.appendChild(st);
+  }
+  return;
+ }
+ if (el.classList.contains('board-list-row')) {
+  // The colored pill replaces the plain topic text in list rows so the topic
+  // name is never rendered twice (plain span + pill) side by side.
+  const meta = el.querySelector('.board-list-meta');
+  if (meta) {
+   meta.textContent = '';
+   meta.classList.add('has-topic-chip');
+   meta.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+  }
+  return;
+ }
+ const main = el.querySelector('.btl-main');
+ if (main) main.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+}
+
+function decorateScheduleTopicElement(el, item) {
+ if (!el || !item) return;
+ const ident = resolveScheduleTopicIdentity(item, taskTopicContext());
+ clearTopicDecoration(el);
+ if (!ident || !ident.color) return;
+ el.dataset.topicColor = ident.color;
+ el.dataset.topicKey = ident.key;
+ applyTopicCssVars(el, ident.color);
+ let themeSpan = el.querySelector('.sched-card-theme, .sched-agenda-theme');
+ if (!themeSpan) {
+  const host = el.querySelector('.sched-card-head, .sched-agenda-card-top');
+  if (host) {
+   themeSpan = document.createElement('span');
+   themeSpan.className = el.classList.contains('sched-agenda-card') ? 'sched-agenda-theme sched-topic-chip' : 'sched-card-theme sched-topic-chip';
+   themeSpan.dataset.topicDynamic = '1';
+   themeSpan.textContent = String(ident.label || '');
+   const timeEl = host.querySelector('.sched-time');
+   if (timeEl) host.insertBefore(themeSpan, timeEl);
+   else host.appendChild(themeSpan);
+  }
+ }
+ if (themeSpan) wireTopicTrigger(themeSpan, ident);
+}
+
+document.addEventListener('pointerdown', ev => {
+ if (!topicPopoverEl || topicPopoverEl.hidden) return;
+ const tgt = ev.target;
+ if (tgt && (topicPopoverEl.contains(tgt) || (topicPopoverAnchor && topicPopoverAnchor.contains(tgt)))) return;
+ closeTopicColorPopover(false);
+}, true);
+document.addEventListener('keydown', ev => {
+ if (ev.key === 'Escape' && topicPopoverEl && !topicPopoverEl.hidden) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  closeTopicColorPopover(true);
+ }
+}, true);
+window.addEventListener('resize', () => {
+ if (topicPopoverEl && !topicPopoverEl.hidden && topicPopoverAnchor) positionTopicPopover(topicPopoverAnchor);
+});
+window.addEventListener('scroll', () => {
+ if (topicPopoverEl && !topicPopoverEl.hidden) closeTopicColorPopover(false);
+}, true);
 function scheduleRowsForTask(taskId) {
  const id = Number(taskId);
  if (!Number.isInteger(id) || id <= 0) return [];
@@ -51501,6 +52132,13 @@ function setScheduleMode(open, pushUrl = true) {
 
 function onScheduleSnapshotUpdate(snap) {
  const st = getScheduleState();
+ if (typeof boardTopicColorSig === 'function') {
+  const csig = boardTopicColorSig();
+  if (csig !== st.lastTopicColorSig) {
+   st.lastTopicColorSig = csig;
+   if (scheduleOpen) renderScheduleView();
+  }
+ }
  const summary = snap && snap.schedules_summary && typeof snap.schedules_summary === 'object' ? snap.schedules_summary : null;
  if (!summary) return;
  updateSchedulePendingBadge(summary.pending);

@@ -2153,3 +2153,208 @@ function buildBoardListPageNumbers(page, totalPages) {
  return out;
 }
 // --- End Task Board List Pagination Pure Helpers ---
+
+// --- Topic Color Coding: canonical palette & pure topic resolvers ---
+// One semantic color per topic (a `grp:*` room, a goal parent room, or a
+// non-default schedule theme). Individual `task:N` rooms inherit their topic
+// color and are never auto-colored server-side.
+var TOPIC_COLOR_PALETTE = [
+ { id: 'emerald', labelKo: '에메랄드', labelEn: 'Emerald' },
+ { id: 'sky', labelKo: '하늘', labelEn: 'Sky' },
+ { id: 'violet', labelKo: '보라', labelEn: 'Violet' },
+ { id: 'amber', labelKo: '호박', labelEn: 'Amber' },
+ { id: 'rose', labelKo: '장미', labelEn: 'Rose' },
+ { id: 'teal', labelKo: '청록', labelEn: 'Teal' },
+ { id: 'indigo', labelKo: '남보라', labelEn: 'Indigo' },
+ { id: 'orange', labelKo: '주황', labelEn: 'Orange' },
+ { id: 'cyan', labelKo: '시안', labelEn: 'Cyan' },
+ { id: 'pink', labelKo: '분홍', labelEn: 'Pink' },
+];
+var TOPIC_COLOR_IDS = TOPIC_COLOR_PALETTE.map(function(c) { return c.id; });
+
+function normalizeTopicColorId(value) {
+ const id = String(value == null ? '' : value).trim().toLowerCase();
+ return TOPIC_COLOR_IDS.indexOf(id) >= 0 ? id : null;
+}
+
+function topicColorMeta(id) {
+ const norm = normalizeTopicColorId(id);
+ return norm ? (TOPIC_COLOR_PALETTE.find(function(c) { return c.id === norm; }) || null) : null;
+}
+
+function topicColorLabel(id, preferKo) {
+ const meta = topicColorMeta(id);
+ if (!meta) return '';
+ return preferKo ? meta.labelKo : meta.labelEn;
+}
+
+function isDefaultTopicTheme(theme) {
+ const s = String(theme == null ? '' : theme).trim();
+ return !s || s === '업무';
+}
+
+function _topicCtxList(value) {
+ if (Array.isArray(value)) return value;
+ if (value instanceof Map) return Array.from(value.values());
+ if (value && typeof value === 'object') return Object.values(value);
+ return [];
+}
+
+function _topicFindRoom(ctx, roomId) {
+ const rid = String(roomId == null ? '' : roomId).trim();
+ if (!rid) return null;
+ return _topicCtxList(ctx.rooms).find(function(r) { return r && String(r.id) === rid; }) || null;
+}
+
+function _topicFindTask(ctx, taskId) {
+ const tid = Number(taskId);
+ if (!Number.isInteger(tid)) return null;
+ return _topicCtxList(ctx.tasks).find(function(t) { return t && Number(t.id) === tid; }) || null;
+}
+
+function _topicTaskSchedules(ctx, taskId) {
+ const tid = Number(taskId);
+ const out = [];
+ if (!Number.isInteger(tid)) return out;
+ const idx = ctx.scheduleIndex;
+ if (idx && idx.byTaskId instanceof Map && idx.byTaskId.has(tid)) {
+  const rows = idx.byTaskId.get(tid);
+  if (Array.isArray(rows)) out.push.apply(out, rows);
+ }
+ const byTask = ctx.schedulesByTaskId;
+ if (byTask instanceof Map && byTask.has(tid)) {
+  const rows = byTask.get(tid);
+  if (Array.isArray(rows)) out.push.apply(out, rows);
+ } else if (byTask && typeof byTask === 'object' && Array.isArray(byTask[tid])) {
+  out.push.apply(out, byTask[tid]);
+ }
+ for (const s of _topicCtxList(ctx.schedules)) {
+  if (s && Number(s.task_id) === tid && out.indexOf(s) < 0) out.push(s);
+ }
+ return out;
+}
+
+function _topicRoomIdentity(ctx, roomId) {
+ const rid = String(roomId == null ? '' : roomId).trim();
+ if (!rid) return null;
+ const room = _topicFindRoom(ctx, rid);
+ const label = String((room && room.name) || rid).trim() || rid;
+ return { key: 'room:' + rid, label: label, color: normalizeTopicColorId(room && room.color), roomId: rid, themeKey: null };
+}
+
+function _topicThemeIdentity(ctx, rawTheme) {
+ if (isDefaultTopicTheme(rawTheme)) return null;
+ const theme = String(rawTheme).trim();
+ const key = 'theme:' + theme;
+ const colors = ctx.topicColors && typeof ctx.topicColors === 'object' && !Array.isArray(ctx.topicColors) ? ctx.topicColors : {};
+ return { key: key, label: theme, color: normalizeTopicColorId(colors[key]), roomId: null, themeKey: key };
+}
+
+function _topicResolveParentRoom(ctx, rawParent, seen) {
+ let current = String(rawParent == null ? '' : rawParent).trim();
+ let guard = 0;
+ while (current && guard < 64) {
+  guard += 1;
+  if (current.indexOf('grp:') === 0) return _topicRoomIdentity(ctx, current);
+  const m = /^task:(\d+)$/.exec(current);
+  if (!m) {
+   return _topicFindRoom(ctx, current) ? _topicRoomIdentity(ctx, current) : null;
+  }
+  const refId = Number(m[1]);
+  const cycleKey = 'pt:' + refId;
+  if (seen.has(cycleKey)) return null;
+  seen.add(cycleKey);
+  const parentTask = _topicFindTask(ctx, refId);
+  if (!parentTask) return null;
+  const nextParent = String(parentTask.parent_room_id || '').trim();
+  if (nextParent) {
+   current = nextParent;
+   continue;
+  }
+  const roomId = String(parentTask.room_id || '').trim();
+  return roomId.indexOf('grp:') === 0 ? _topicRoomIdentity(ctx, roomId) : null;
+ }
+ return null;
+}
+
+/**
+ * Canonical task topic identity. Priority:
+ * 1. `parent_room_id` (following `task:M` parent chain, cycle-safe)
+ * 2. `room_id` when it is a `grp:*` room
+ * 3. linked schedule's non-default theme
+ * 4. `room_id` pointing at another task's `task:M` (follow that task's topic)
+ * 5. self `task:N` room only when explicitly colored
+ */
+function resolveTaskTopicIdentity(task, ctx, visited) {
+ if (!task || typeof task !== 'object') return null;
+ const c = ctx && typeof ctx === 'object' ? ctx : {};
+ const seen = visited instanceof Set ? visited : new Set();
+ if (task.id != null) {
+  const selfKey = 't:' + String(task.id);
+  if (seen.has(selfKey)) return null;
+  seen.add(selfKey);
+ }
+ const parentId = String(task.parent_room_id || '').trim();
+ if (parentId) {
+  const ident = _topicResolveParentRoom(c, parentId, seen);
+  if (ident) return ident;
+ }
+ const roomId = String(task.room_id || '').trim();
+ if (roomId.indexOf('grp:') === 0) return _topicRoomIdentity(c, roomId);
+ for (const s of _topicTaskSchedules(c, task.id)) {
+  const ident = _topicThemeIdentity(c, s && s.theme);
+  if (ident) return ident;
+ }
+ const taskRoomMatch = /^task:(\d+)$/.exec(roomId);
+ if (taskRoomMatch) {
+  const refId = Number(taskRoomMatch[1]);
+  if (refId !== Number(task.id)) {
+   const refTask = _topicFindTask(c, refId);
+   if (refTask) {
+    const ident = resolveTaskTopicIdentity(refTask, c, seen);
+    if (ident) return ident;
+   }
+  }
+ }
+ if (task.id != null) {
+  const selfRoom = _topicFindRoom(c, 'task:' + task.id);
+  if (selfRoom && normalizeTopicColorId(selfRoom.color)) return _topicRoomIdentity(c, 'task:' + task.id);
+ }
+ return null;
+}
+
+/**
+ * Canonical schedule topic identity. Priority:
+ * 1. `task_id` (the linked task's topic)
+ * 2. `room_id` (grp room, task room, or explicitly colored room)
+ * 3. non-default `theme`
+ */
+function resolveScheduleTopicIdentity(item, ctx, visited) {
+ if (!item || typeof item !== 'object') return null;
+ const c = ctx && typeof ctx === 'object' ? ctx : {};
+ const seen = visited instanceof Set ? visited : new Set();
+ const taskId = Number(item.task_id);
+ if (Number.isInteger(taskId) && taskId > 0) {
+  const task = _topicFindTask(c, taskId);
+  if (task) {
+   const ident = resolveTaskTopicIdentity(task, c, new Set(seen));
+   if (ident) return ident;
+  }
+ }
+ const roomId = String(item.room_id || '').trim();
+ if (roomId) {
+  if (roomId.indexOf('grp:') === 0) return _topicRoomIdentity(c, roomId);
+  const tm = /^task:(\d+)$/.exec(roomId);
+  if (tm) {
+   const task = _topicFindTask(c, Number(tm[1]));
+   if (task) {
+    const ident = resolveTaskTopicIdentity(task, c, new Set(seen));
+    if (ident) return ident;
+   }
+  } else {
+   const room = _topicFindRoom(c, roomId);
+   if (room && normalizeTopicColorId(room.color)) return _topicRoomIdentity(c, roomId);
+  }
+ }
+ return _topicThemeIdentity(c, item.theme);
+}

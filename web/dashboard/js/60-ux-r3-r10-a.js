@@ -1654,6 +1654,7 @@ function renderBoardTimeline(visibleTasks, peerById, allTasksLength) {
    const ageEl = el('span', 'btl-age', formatRelativeAgeBadge(tk.updated_at || tk.created_at, nowMs));
    ageEl.title = text(tk.updated_at || tk.created_at);
    row.append(stBtn, main, ageEl);
+   if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(row, tk);
    row.addEventListener('click', ev => {
     if (ev.target.closest('button')) return;
     openTaskInspector(tk.id, row);

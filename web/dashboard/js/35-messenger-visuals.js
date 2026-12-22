@@ -96,7 +96,48 @@ if ($('ktmRoomSearchInput')) {
 if ($('ktmRoomSearchPrev')) $('ktmRoomSearchPrev').addEventListener('click', () => stepKtmRoomSearch(-1));
 if ($('ktmRoomSearchNext')) $('ktmRoomSearchNext').addEventListener('click', () => stepKtmRoomSearch(1));
 if ($('ktmRoomSearchClose')) $('ktmRoomSearchClose').addEventListener('click', () => closeKtmRoomSearch(true));
-$('ktmNewGroup').addEventListener('click',() => showGroupEditor(null,[]));
+let ktmGroupColorSelection = 'auto';
+function currentTopicColorForRoom(roomId) {
+ const room = (Array.isArray(customRooms) ? customRooms : []).find(r => r && r.id === roomId)
+  || ((displayed && Array.isArray(displayed.rooms)) ? displayed.rooms.find(r => r && r.id === roomId) : null);
+ return normalizeTopicColorId(room && room.color);
+}
+function renderKtmGroupColorPicker(roomIdToEdit) {
+ const box = $('ktmGroupColorPicker');
+ if (!box) return;
+ const initial = roomIdToEdit ? (currentTopicColorForRoom(roomIdToEdit) || 'auto') : 'auto';
+ ktmGroupColorSelection = initial;
+ box.dataset.initial = initial;
+ box.dataset.selected = initial;
+ box.replaceChildren();
+ const preferKo = (typeof lang !== 'undefined' ? lang : (document.documentElement.lang || 'ko')) !== 'en';
+ const makeSwatch = (id, label, isAuto) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'ktm-color-swatch' + (isAuto ? ' is-auto' : '');
+  b.dataset.colorId = id;
+  b.setAttribute('role', 'radio');
+  b.setAttribute('aria-checked', String(id === initial));
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  if (isAuto) b.textContent = t('자동', 'Auto');
+  b.addEventListener('click', () => {
+   ktmGroupColorSelection = id;
+   box.dataset.selected = id;
+   for (const sw of box.querySelectorAll('.ktm-color-swatch')) sw.setAttribute('aria-checked', String(sw.dataset.colorId === id));
+  });
+  return b;
+ };
+ box.append(makeSwatch('auto', preferKo ? '자동 색상' : 'Auto color', true));
+ for (const meta of TOPIC_COLOR_PALETTE) box.append(makeSwatch(meta.id, preferKo ? meta.labelKo : meta.labelEn, false));
+}
+if ($('ktmGroupEditor') && typeof MutationObserver === 'function') {
+ new MutationObserver(() => {
+  if ($('ktmGroupEditor').hidden) return;
+  renderKtmGroupColorPicker(editingGroupId);
+ }).observe($('ktmGroupEditor'), { attributes: true, attributeFilter: ['hidden'] });
+}
+$('ktmNewGroup').addEventListener('click', () => showGroupEditor(null,[]));
 $('ktmGroupCancel').addEventListener('click',hideGroupEditor);
 $('ktmPickOnline').addEventListener('click',() => {
  const onlineSet = new Set(assignableBotsWithHubBot().filter(online).map(p => p.id));
@@ -113,19 +154,25 @@ $('ktmGroupSave').addEventListener('click',async () => {
  const targetEditId = editingGroupId;
  const roomId = targetEditId || ('grp:' + Date.now().toString(36));
  const existsInCustom = Boolean(targetEditId && customRooms.some(r => r.id === targetEditId));
+ const colorPicker = $('ktmGroupColorPicker');
+ const colorChoice = (colorPicker && colorPicker.dataset.selected) || ktmGroupColorSelection || 'auto';
+ const initialColor = (colorPicker && colorPicker.dataset.initial) || 'auto';
+ const colorChanged = colorChoice !== initialColor;
  if (existsInCustom) {
-  customRooms = customRooms.map(r => r.id === targetEditId ? {...r,name,members,bot_relay} : r);
+  customRooms = customRooms.map(r => r.id === targetEditId ? {...r,name,members,bot_relay,color:normalizeTopicColorId(colorChoice) || r.color || null} : r);
   activeRoomId = targetEditId;
  } else {
-  customRooms = [{id:roomId,name,members,bot_relay},...customRooms];
+  customRooms = [{id:roomId,name,members,bot_relay,color:normalizeTopicColorId(colorChoice)},...customRooms];
   activeRoomId = roomId;
  }
  saveCustomRooms(); syncRoomDraftOnSwitch(activeRoomId); hideGroupEditor(); renderMessenger(true);
  try {
   if (existsInCustom) {
-   await api('/api/rooms/' + encodeURIComponent(targetEditId), {method:'PATCH', body:JSON.stringify({name,members,bot_relay})});
+   const patchBody = {name,members,bot_relay};
+   if (colorChanged) patchBody.color = colorChoice;
+   await api('/api/rooms/' + encodeURIComponent(targetEditId), {method:'PATCH', body:JSON.stringify(patchBody)});
   } else {
-   await api('/api/rooms', {method:'POST', body:JSON.stringify({id:roomId,name,members,bot_relay})});
+   await api('/api/rooms', {method:'POST', body:JSON.stringify({id:roomId,name,members,bot_relay,color:colorChoice})});
   }
  } catch (error) {
   status('ktmStatus', error.message);

@@ -3,7 +3,7 @@ function loadCustomRooms() {
  try {
   const parsed = JSON.parse(localStorage.getItem('peers_bridge.chatRooms') || '[]');
   if (!Array.isArray(parsed)) return [];
-  return parsed.filter(r => r && typeof r.id === 'string' && Array.isArray(r.members)).map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay)}));
+  return parsed.filter(r => r && typeof r.id === 'string' && Array.isArray(r.members)).map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay),color:normalizeTopicColorId(r.color)}));
  } catch { return []; }
 }
 function saveCustomRooms() {
@@ -27,7 +27,7 @@ function syncServerRooms(serverRooms) {
    }
   }
  }
- customRooms = serverRooms.map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay)}));
+ customRooms = serverRooms.map(r => ({id:text(r.id),name:text(r.name),members:r.members.map(text).filter(Boolean),bot_relay:Boolean(r.bot_relay),color:normalizeTopicColorId(r.color)}));
  saveCustomRooms();
 }
 let activeRoomId = 'all', allRoomScope = 'online', editingGroupId = null, ktmPendingFiles = [];
