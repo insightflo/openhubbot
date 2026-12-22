@@ -1400,6 +1400,7 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .hbr-inline-title{font-size:12.5px;font-weight:750;line-height:1.35;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hbr-inline-cta{font-size:11px;font-weight:700;color:var(--teal)}
 @media(max-width:560px){.hbr-drawer{width:100%}.hbr-drawer-tools{padding:8px}.hbr-viewer-body{padding:14px}.hbr-viewer-head{padding:12px 14px 10px}.hbr-viewer-summary{margin:10px 14px 0}.hbr-inline-title{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}}
+.board-list-table tbody tr.board-focus-highlight,.btl-row.board-focus-highlight{background:color-mix(in srgb,var(--teal) 15%,transparent);box-shadow:inset 3px 0 0 var(--teal);transition:background-color .14s ease-out,box-shadow .14s ease-out}
 /* --- R1 UX Polish: W1 Command Palette & Shortcuts, W2 Triage Sidebar, W3 Board Quick-Add, W4 Search/Divider/Code-Copy, W5 Optimistic/Empty/Toast --- */
 .unread-dot,.board-col-cnt,.ktm-room-cnt,.ktm-room-search-count,.ktm-room-sec-triage{font-variant-numeric:tabular-nums}
 .toast-notice{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center}
@@ -19909,6 +19910,36 @@ async function openCeoInboxTask(item) {
   requestAnimationFrame(() => { if (typeof openTaskInspector === 'function') openTaskInspector(item.id); });
  }
 }
+async function openTaskOnBoard(taskId) {
+ const tid = Number(taskId);
+ if (!Number.isInteger(tid) || tid <= 0) return;
+ const itemId = String(tid);
+ let task = (typeof boardTasks === 'function' ? boardTasks() : []).find(row => Number(row && row.id) === tid) || null;
+ if (!task) {
+  let resp = null;
+  try {
+   resp = await api('/api/tasks/' + encodeURIComponent(itemId));
+  } catch {
+   resp = null;
+  }
+  if (resp && resp.task && Number(resp.task.id) === tid) {
+   task = resp.task;
+   if (typeof upsertDisplayedTaskForRoute === 'function') upsertDisplayedTaskForRoute(task);
+   else if (typeof displayed !== 'undefined' && displayed && typeof displayed === 'object') {
+    const rows = Array.isArray(displayed.tasks) ? displayed.tasks : [];
+    if (!rows.some(row => Number(row && row.id) === tid)) displayed = {...displayed, tasks: [...rows, task]};
+   }
+  }
+ }
+ if (!task) {
+  if (typeof showToast === 'function') showToast(t('업무를 불러올 수 없습니다.', 'Task is unavailable.'), 'warn');
+  return;
+ }
+ if (typeof ceoInboxPinnedTask !== 'undefined') ceoInboxPinnedTask = task;
+ if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();
+ if (typeof focusBoardTask === 'function') focusBoardTask(tid);
+ requestAnimationFrame(() => { if (typeof openTaskInspector === 'function') openTaskInspector(tid, null); });
+}
 async function openCeoInboxSchedule(item) {
  if (!item || item.id == null) return;
  const itemId = String(item.id);
@@ -21001,7 +21032,7 @@ function syncTaskHeaderReviewControls(roomId) {
  const isDoneTask = status === 'done' || status === 'completed';
  const confirmBtn = $('ktmConfirmTaskDoneBtn');
  if (confirmBtn) {
-  const showConfirm = Boolean(isTask && taskId && task && !isDoneTask);
+  const showConfirm = Boolean(isTask && taskId && !isDoneTask);
   confirmBtn.hidden = !showConfirm;
   confirmBtn.dataset.taskId = showConfirm ? String(taskId) : '';
   confirmBtn.classList.toggle('is-review', showConfirm && status === 'review');
@@ -25087,7 +25118,7 @@ $('ktmTaskBoardBtn').addEventListener('click',() => {
  const tid = cfg.taskId;
  cancelInlineRename();
  closeMessengerIfOpenForNav();
- focusBoardTask(tid);
+ openTaskOnBoard(tid);
 });
 if ($('ktmHideTaskRoomBtn')) {
  $('ktmHideTaskRoomBtn').addEventListener('click', () => {
@@ -29725,15 +29756,7 @@ function focusBoardTask(taskId, pushUrl = true) {
  const tid = Number(taskId);
  const tk = Number.isInteger(tid) && tid > 0 ? boardTasks().find(x => Number(x.id) === tid) : null;
  if (tk) {
-  if (boardAssigneeFilter && !(tk.assignees || []).includes(boardAssigneeFilter)) boardAssigneeFilter = '';
-  if (boardHighOnly && tk.priority !== 'high') boardHighOnly = false;
-  if (boardUnassignedOnly && Array.isArray(tk.assignees) && tk.assignees.length) boardUnassignedOnly = false;
-  if (boardHideDone && tk.status === 'done') boardHideDone = false;
-  if (boardStatusFilter && tk.status !== boardStatusFilter) boardStatusFilter = '';
-  if (boardSearchQuery) {
-   boardSearchQuery = '';
-   if ($('boardSearch')) $('boardSearch').value = '';
-  }
+  if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();
   boardMobileStatus = tk.status || 'in_progress';
   boardMobilePicked = true;
  }
@@ -29743,8 +29766,12 @@ function focusBoardTask(taskId, pushUrl = true) {
    const activeBoardContainer = (typeof boardGroupBy !== 'undefined' && boardGroupBy !== 'status' && $('boardSwimlanes'))
     ? $('boardSwimlanes')
     : $('boardColumns');
-   const target = (boardViewMode === 'list' && $('boardListTable'))
-    ? $('boardListTable').querySelector('tr[data-task-id="' + tid + '"]')
+   const listTable = boardViewMode === 'list' ? $('boardListTable') : null;
+   const timelineWrap = boardViewMode === 'timeline' ? $('boardTimelineWrap') : null;
+   const target = listTable
+    ? listTable.querySelector('tr[data-task-id="' + tid + '"]')
+    : timelineWrap
+    ? timelineWrap.querySelector('.btl-row[data-task-id="' + tid + '"]')
     : (activeBoardContainer && activeBoardContainer.querySelector('.task-card[data-task-id="' + tid + '"]'));
    if (target) {
     target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });

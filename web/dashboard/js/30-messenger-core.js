@@ -1042,6 +1042,36 @@ async function openCeoInboxTask(item) {
   requestAnimationFrame(() => { if (typeof openTaskInspector === 'function') openTaskInspector(item.id); });
  }
 }
+async function openTaskOnBoard(taskId) {
+ const tid = Number(taskId);
+ if (!Number.isInteger(tid) || tid <= 0) return;
+ const itemId = String(tid);
+ let task = (typeof boardTasks === 'function' ? boardTasks() : []).find(row => Number(row && row.id) === tid) || null;
+ if (!task) {
+  let resp = null;
+  try {
+   resp = await api('/api/tasks/' + encodeURIComponent(itemId));
+  } catch {
+   resp = null;
+  }
+  if (resp && resp.task && Number(resp.task.id) === tid) {
+   task = resp.task;
+   if (typeof upsertDisplayedTaskForRoute === 'function') upsertDisplayedTaskForRoute(task);
+   else if (typeof displayed !== 'undefined' && displayed && typeof displayed === 'object') {
+    const rows = Array.isArray(displayed.tasks) ? displayed.tasks : [];
+    if (!rows.some(row => Number(row && row.id) === tid)) displayed = {...displayed, tasks: [...rows, task]};
+   }
+  }
+ }
+ if (!task) {
+  if (typeof showToast === 'function') showToast(t('업무를 불러올 수 없습니다.', 'Task is unavailable.'), 'warn');
+  return;
+ }
+ if (typeof ceoInboxPinnedTask !== 'undefined') ceoInboxPinnedTask = task;
+ if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();
+ if (typeof focusBoardTask === 'function') focusBoardTask(tid);
+ requestAnimationFrame(() => { if (typeof openTaskInspector === 'function') openTaskInspector(tid, null); });
+}
 async function openCeoInboxSchedule(item) {
  if (!item || item.id == null) return;
  const itemId = String(item.id);

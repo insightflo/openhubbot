@@ -137,7 +137,7 @@ $('ktmTaskBoardBtn').addEventListener('click',() => {
  const tid = cfg.taskId;
  cancelInlineRename();
  closeMessengerIfOpenForNav();
- focusBoardTask(tid);
+ openTaskOnBoard(tid);
 });
 if ($('ktmHideTaskRoomBtn')) {
  $('ktmHideTaskRoomBtn').addEventListener('click', () => {
