@@ -2039,3 +2039,14 @@ function ktmRoomListFlipPlay() {
   }
  });
 }
+
+function ktmShouldHideGhostTaskRoom(room, opts) {
+ const o = opts || {};
+ if (!room || room.is_ghost !== true) return false;
+ if (o.isActive === true || (o.activeRoomId && o.activeRoomId === room.id)) return false;
+ if (Number(o.unreadCnt ?? o.unreadCount ?? 0) > 0) return false;
+ if (Number(o.pendingApprovals ?? 0) > 0) return false;
+ if (o.hasDraft === true) return false;
+ if (o.pinned === true || o.isPinned === true) return false;
+ return true;
+}

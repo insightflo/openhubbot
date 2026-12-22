@@ -259,6 +259,7 @@ export const HUBBOT_CORE_OPS_PRINCIPLES: readonly string[] = [
   "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
   "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고) → 사람의 '완료 확인' 후 done 이다.",
   "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
+  "업무방 남발 방지 원칙: 새 업무를 만들기 전 기존 열린 업무·주제방(parent_room_id)을 재사용하고, 단발 지시는 send_message_to_bot 또는 open_room=false(1:1/부모 방)로 보내며, open_room=true는 다중 봇·다단계 산출물처럼 여러 턴의 협업이 필요할 때만 쓴다.",
   "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
   "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
   "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",

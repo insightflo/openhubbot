@@ -182,6 +182,8 @@ fn assign_action(target: &str) -> HubBotAction {
         scheduled_at: None,
         duration_min: None,
         theme: None,
+        open_room: false,
+        parent_room_id: None,
     }
 }
 
@@ -722,6 +724,8 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 scheduled_at: None,
                 duration_min: None,
                 theme: None,
+                open_room: false,
+                parent_room_id: None,
             },
         ),
         (
@@ -1835,6 +1839,8 @@ async fn executes_create_and_assign_task_with_dispatch_parity() {
         scheduled_at: None,
         duration_min: None,
         theme: None,
+        open_room: false,
+        parent_room_id: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
 
@@ -1922,6 +1928,114 @@ async fn create_and_assign_task_posts_unified_schedule_fields() {
     assert_eq!(body["scheduled_at"], "2026-12-19T09:00:00+09:00");
     assert_eq!(body["duration_min"], json!(45));
     assert_eq!(body["theme"], "Shipmas 해커톤");
+}
+
+#[tokio::test]
+async fn create_and_assign_task_open_room_dispatch_policy() {
+    // Default (open_room=false), immediate, non-hubbot assignee: DM-first delivery
+    // into `direct:<assignee>` with dispatch=true and no task-room creation.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 81}}))).await;
+    let dm_first = HubBotAction::CreateAndAssignTask {
+        title: "단발 지시".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
+        open_room: false,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&dm_first, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["dispatch"], json!(true));
+    assert_eq!(body["room_id"], json!("direct:bot-1"));
+    assert!(body.get("open_room").is_none(), "open_room omitted for default DM");
+
+    // open_room=false with parent_room_id reuses the parent room for delivery.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 82}}))).await;
+    let parent_room = HubBotAction::CreateAndAssignTask {
+        title: "부모 방 지시".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
+        open_room: false,
+        parent_room_id: Some("grp:team".to_owned()),
+    };
+    let result = execute_broker_action(&parent_room, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["dispatch"], json!(true));
+    assert_eq!(body["room_id"], json!("grp:team"));
+    assert_eq!(body["parent_room_id"], json!("grp:team"));
+
+    // open_room=false scheduled task never dispatches a kickoff message.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 83}}))).await;
+    let scheduled = HubBotAction::CreateAndAssignTask {
+        title: "예약 지시".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: Some("2026-12-19T09:00:00+09:00".to_owned()),
+        duration_min: Some(30),
+        theme: None,
+        open_room: false,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&scheduled, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["dispatch"], json!(false));
+    assert!(body.get("room_id").is_none());
+
+    // open_room=true opens the task:<id> topic room and dispatches immediately.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 84}}))).await;
+    let open_topic = HubBotAction::CreateAndAssignTask {
+        title: "협업 업무".to_owned(),
+        description: None,
+        bot_id: Some("Hunter".to_owned()),
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
+        open_room: true,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&open_topic, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["open_room"], json!(true));
+    assert_eq!(body["dispatch"], json!(true));
+    assert!(body.get("room_id").is_none(), "no DM room override when opening a topic room");
+
+    // HubBot-default owner stays ledger-only (no dispatch) even when open_room=false.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 85}}))).await;
+    let hubbot_owned = HubBotAction::CreateAndAssignTask {
+        title: "원장 전용 업무".to_owned(),
+        description: None,
+        bot_id: None,
+        due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
+        open_room: false,
+        parent_room_id: None,
+    };
+    let result = execute_broker_action(&hubbot_owned, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
+    assert_eq!(body["assignees"], json!(["hubbot"]));
+    assert_eq!(body["dispatch"], json!(false));
+    assert!(body.get("room_id").is_none());
 }
 
 #[test]
@@ -6044,6 +6158,8 @@ fn action_summary_and_preview_localize_timestamps_only_with_context() {
         scheduled_at: None,
         duration_min: None,
         theme: None,
+        open_room: false,
+        parent_room_id: None,
     };
     assert!(
         action_summary_with_context(&create_task, &peers, None).contains(&iso),

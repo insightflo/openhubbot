@@ -568,6 +568,7 @@ class HubBotOpsTestCase(unittest.TestCase):
         return self.request("PUT", "/api/hubbot/config", payload)
 
     def create_task(self, title: str, assignees: list[str], **extra: Any) -> dict[str, Any]:
+        extra.setdefault("open_room", True)
         status, payload = self.request(
             "POST",
             "/api/tasks",

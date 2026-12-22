@@ -724,10 +724,10 @@ class Stage1DeterministicTests(HubBotBrokerTestCase):
         self.assertEqual(len(tasks["tasks"]), 1)
         task = tasks["tasks"][0]
         self.assertEqual(task["assignees"], [idle])
-        self.assertEqual(task["room_id"], f"task:{task['id']}")
+        self.assertEqual(task["room_id"], f"direct:{idle}")
         status, rooms = self.request("GET", "/api/rooms")
         self.assertEqual(status, 200, rooms)
-        self.assertIn(f"task:{task['id']}", [room["id"] for room in rooms["rooms"]])
+        self.assertNotIn(f"task:{task['id']}", [room["id"] for room in rooms["rooms"]])
         # Confirming the staged batch never calls the LLM again.
         self.assertEqual(len(mock.requests), 1)
 
