@@ -464,10 +464,12 @@ function normalizeHubBotFallbackModels(raw: unknown): HubBotFallbackModelConfig[
 
 /**
  * Applies a client-supplied chain with strict per-entry key scoping: a stored
- * key survives only for the same provider at the same index, or for an
- * existing entry with the same provider+model, and in both cases only while
- * the base_url is unchanged. A key is never carried to another provider or
- * endpoint (that would be a credential leak).
+ * tier is matched by (provider, model) identity (the old index slot is only a
+ * last-resort fallback), and its key survives only while the base_url is
+ * unchanged. Removed or reordered tiers never lend another tier's key or
+ * endpoint, and a cleared key never resurrects on an unrelated edit. A key is
+ * never carried to another provider or endpoint (that would be a credential
+ * leak).
  */
 function applyHubBotFallbackModelsPatch(
   current: readonly HubBotFallbackModelConfig[],
@@ -477,10 +479,11 @@ function applyHubBotFallbackModelsPatch(
   persistVaultKey?: (provider: string, baseUrl: string, model: string, apiKey: string) => void,
 ): HubBotFallbackModelConfig[] {
   const out: HubBotFallbackModelConfig[] = [];
-  // Endpoint resolution for chain entries: explicit -> catalog default. An
-  // already-stored blank endpoint must never inherit another tier's custom
-  // vault endpoint; vault[provider].base_url is used only when a chain slot
-  // actively switches provider and omits base_url.
+  // Endpoint resolution for chain entries: explicit -> stored tier (catalog
+  // default if blank) -> vault when no stored tier matches -> catalog default.
+  // An already-stored blank endpoint must never inherit another tier's custom
+  // vault endpoint; vault[provider].base_url is used only for a genuinely new
+  // (unmatched) chain entry that omits base_url.
   const canonicalBaseUrl = (provider: string, rawBaseUrl: string): string =>
     normalizeHubBotBaseUrl(asTrimmedString(rawBaseUrl))
     || normalizeHubBotBaseUrl(getHubBotProvider(provider)?.default_base_url ?? "");
@@ -489,11 +492,22 @@ function applyHubBotFallbackModelsPatch(
     const entry = normalizeHubBotFallbackModel({ ...(raw ?? {}), api_key: "" });
     if (!entry) return;
     const sameSlot = current[index];
-    const slotProviderChanged = Boolean(sameSlot && sameSlot.provider !== entry.provider);
+    const sameProviderSlot = sameSlot?.provider === entry.provider ? sameSlot : undefined;
+    // Match the stored counterpart by (provider, model) identity first so
+    // reordering or removing unrelated tiers never borrows another slot's key
+    // or endpoint; the old index slot is only a last-resort fallback.
+    const previous =
+      (sameProviderSlot?.model === entry.model ? sameProviderSlot : undefined)
+      ?? current.find((c) => c.provider === entry.provider && c.model === entry.model)
+      ?? sameProviderSlot;
     const explicitBaseUrl = normalizeHubBotBaseUrl(asTrimmedString(entry.base_url));
     if (explicitBaseUrl) {
       entry.base_url = explicitBaseUrl;
-    } else if (slotProviderChanged && typeof resolveVaultBaseUrl === "function") {
+    } else if (previous) {
+      // An existing tier keeps its stored endpoint (catalog default if blank);
+      // vault[provider].base_url must never overwrite it on a reorder/edit.
+      entry.base_url = canonicalBaseUrl(previous.provider, previous.base_url);
+    } else if (typeof resolveVaultBaseUrl === "function") {
       entry.base_url = normalizeHubBotBaseUrl(asTrimmedString(resolveVaultBaseUrl(entry.provider)))
         || canonicalBaseUrl(entry.provider, "");
     } else {
@@ -511,18 +525,14 @@ function applyHubBotFallbackModelsPatch(
         persistVaultKey(entry.provider, entry.base_url, entry.model, suppliedKey);
       }
     } else {
-      const previous = sameSlot && sameSlot.provider === entry.provider
-        ? sameSlot
-        : current.find((c) => c.provider === entry.provider && c.model === entry.model);
       const previousBaseUrl = previous
-        ? canonicalBaseUrl(previous.provider, previous.base_url)
+        ? comparableHubBotBaseUrl(canonicalBaseUrl(previous.provider, previous.base_url))
         : "";
-      entry.api_key = previous && previousBaseUrl === entry.base_url
+      const nextBaseUrl = comparableHubBotBaseUrl(entry.base_url);
+      const slotSwitched = !previous || previousBaseUrl !== nextBaseUrl;
+      entry.api_key = previous && previousBaseUrl === nextBaseUrl
         ? previous.api_key
         : "";
-      const slotSwitched = !previous
-        || slotProviderChanged
-        || previousBaseUrl !== entry.base_url;
       // Vault restore is scoped to an explicit provider/endpoint switch so a
       // cleared key never resurrects on an unrelated chain edit.
       if (!entry.api_key && slotSwitched && typeof resolveVaultKey === "function") {

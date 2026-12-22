@@ -2348,6 +2348,126 @@ eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "http://127.
   eq(after.frontier_api_key, "", "P2 previous provider key cleared on switch with same base_url");
 }
 
+// Gate 3 Round 3 P1 (identity matching): removing an unrelated chain tier must
+// not resurrect a cleared key by borrowing the removed tier's index slot.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-r3" });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro", api_key: "sk-gemini-r3" },
+      { provider: "anthropic", model: "claude-sonnet-4-5", api_key: "sk-anthropic-r3" },
+    ],
+  });
+  eq(loadHubBotConfig(host).fallback_models[1]?.api_key, "sk-anthropic-r3", "R3 case1 chain B key saved");
+  const vaultBefore = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}")).provider_credentials ?? {};
+  eq(vaultBefore["anthropic"]?.api_key, "sk-anthropic-r3", "R3 case1 B key present in vault");
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro" },
+      { provider: "anthropic", model: "claude-sonnet-4-5", clear_api_key: true },
+    ],
+  });
+  eq(loadHubBotConfig(host).fallback_models[1]?.api_key, "", "R3 case1 B key cleared");
+  saveHubBotConfig(host, {
+    fallback_models: [{ provider: "anthropic", model: "claude-sonnet-4-5" }],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models.length, 1, "R3 case1 only B remains");
+  eq(after.fallback_models[0]?.provider, "anthropic", "R3 case1 B provider kept");
+  eq(after.fallback_models[0]?.api_key, "", "R3 case1 removing A keeps B key cleared");
+}
+
+// Gate 3 Round 3 P1 (identity matching): reordering [A, B] -> [B, A] with B's
+// base_url omitted must keep B's stored endpoint and cleared key, never the
+// provider's different vault/frontier URL or key.
+{
+  const host = makeHost();
+  const vaultUrl = "https://frontier-vault.example.com/v1";
+  const openaiDefault = "https://api.openai.com/v1";
+  saveHubBotConfig(host, {
+    provider: "openai",
+    model: "gpt-4.1-mini",
+    base_url: vaultUrl,
+    api_key: "sk-vault-openai-r3",
+  });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro", api_key: "sk-gemini-r3" },
+      { provider: "openai", model: "gpt-4.1-mini", base_url: openaiDefault, clear_api_key: true },
+    ],
+  });
+  const before = loadHubBotConfig(host);
+  eq(before.fallback_models[1]?.base_url, openaiDefault, "R3 case2 B stored endpoint");
+  eq(before.fallback_models[1]?.api_key, "", "R3 case2 B key cleared");
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "openai", model: "gpt-4.1-mini" },
+      { provider: "gemini", model: "gemini-2.5-pro" },
+    ],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models[0]?.provider, "openai", "R3 case2 reordered B first");
+  eq(after.fallback_models[0]?.api_key, "", "R3 case2 omitted base_url keeps B key cleared");
+  eq(after.fallback_models[0]?.base_url, openaiDefault, "R3 case2 omitted base_url keeps B endpoint, not vault URL");
+  eq(after.fallback_models[1]?.api_key, "sk-gemini-r3", "R3 case2 A key preserved through reorder");
+}
+
+// Gate 3 Round 3 P1 (identity matching): reordering with an explicit base_url
+// on B matching its stored endpoint must still keep B's key cleared.
+{
+  const host = makeHost();
+  const vaultUrl = "https://frontier-vault.example.com/v1";
+  const openaiDefault = "https://api.openai.com/v1";
+  saveHubBotConfig(host, {
+    provider: "openai",
+    model: "gpt-4.1-mini",
+    base_url: vaultUrl,
+    api_key: "sk-vault-openai-r3",
+  });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro", api_key: "sk-gemini-r3" },
+      { provider: "openai", model: "gpt-4.1-mini", base_url: openaiDefault, clear_api_key: true },
+    ],
+  });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "openai", model: "gpt-4.1-mini", base_url: openaiDefault },
+      { provider: "gemini", model: "gemini-2.5-pro" },
+    ],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models[0]?.api_key, "", "R3 case2b explicit base_url keeps B key cleared");
+  eq(after.fallback_models[0]?.base_url, openaiDefault, "R3 case2b explicit base_url keeps B endpoint");
+  eq(after.fallback_models[1]?.api_key, "sk-gemini-r3", "R3 case2b A key preserved");
+}
+
+// Gate 3 Round 3 P1 (identity matching): same-provider [m1, m2] where m1 is
+// removed must not hand m1's key to the remaining cleared m2.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-r3" });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "moonshot", model: "kimi-k2", api_key: "sk-m1-r3" },
+      { provider: "moonshot", model: "kimi-k2-thinking", clear_api_key: true },
+    ],
+  });
+  const before = loadHubBotConfig(host);
+  eq(before.fallback_models[0]?.api_key, "sk-m1-r3", "R3 case3 m1 key saved");
+  eq(before.fallback_models[1]?.api_key, "", "R3 case3 m2 key cleared");
+  const vaultBefore = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}")).provider_credentials ?? {};
+  eq(vaultBefore["moonshot"]?.api_key, "sk-m1-r3", "R3 case3 m1 key present in vault");
+  saveHubBotConfig(host, {
+    fallback_models: [{ provider: "moonshot", model: "kimi-k2-thinking" }],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models.length, 1, "R3 case3 only m2 remains");
+  eq(after.fallback_models[0]?.model, "kimi-k2-thinking", "R3 case3 m2 model kept");
+  eq(after.fallback_models[0]?.api_key, "", "R3 case3 m2 does not inherit m1 key");
+}
+
 console.log("OPENAI_COMPAT_OK");
 '''
 
