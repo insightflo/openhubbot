@@ -17541,8 +17541,11 @@ function handleSendMessage(
   // Clear the Rust outreach dedup window for this bot as soon as it replies to
   // the human in its own `direct:<bot>` room. Evaluated BEFORE any task-room
   // rewrite so a split-task reply still closes the direct outreach loop.
+  // System notes (scheduler/split-task annotations) are not real replies, so
+  // they must not close the loop and silently suppress the next outreach.
   const shouldClearRecentOutreach = Boolean(
-    sender && senderRole !== "human" && targetIsHuman && roomId === `direct:${sender.id}`,
+    !isSystemNote && sender && senderRole !== "human" && targetIsHuman &&
+      roomId === `direct:${sender.id}`,
   );
   // A bot answering a message that was split into `task:N` must reply there,
   // not back into the room the in-flight turn originally belonged to.

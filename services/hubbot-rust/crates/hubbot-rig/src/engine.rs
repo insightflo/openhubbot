@@ -9367,11 +9367,17 @@ impl HubBotEngine {
         // Strict scope guard: cross-room activity may include 1:1 DM content, so
         // it is injected ONLY into the HubBot operations room (`direct:hubbot`)
         // for non-voice chat turns — never into grp:*/task:* rooms or voice calls.
-        let cross_room_activity_block = match checkpoint.map(|checkpoint| &checkpoint.scope) {
-            Some(TurnScope::Foreground { room_id }) if !voice_call && room_id == HUBBOT_ROOM_ID => {
-                format_cross_room_activity_context_block(&context.recent_cross_room_activity)
+        let cross_room_activity_block = if include_long_context_details {
+            match checkpoint.map(|checkpoint| &checkpoint.scope) {
+                Some(TurnScope::Foreground { room_id })
+                    if !voice_call && room_id == HUBBOT_ROOM_ID =>
+                {
+                    format_cross_room_activity_context_block(&context.recent_cross_room_activity)
+                }
+                _ => String::new(),
             }
-            _ => String::new(),
+        } else {
+            String::new()
         };
         if !bot_report_context.is_empty() {
             if !extra.trim().is_empty() {
@@ -12686,10 +12692,14 @@ fn build_routine_system_prompt(
         if !hub_capabilities.trim().is_empty() {
             sections.push(hub_capabilities);
         }
-        let cross_room_activity =
-            format_cross_room_activity_context_block(&context.recent_cross_room_activity);
-        if !cross_room_activity.trim().is_empty() {
-            sections.push(cross_room_activity);
+        // Strict scope guard: the cross-room digest can contain 1:1 DM content, so a
+        // routine whose report room is `grp:*`/`task:*` must never receive it.
+        if resolve_routine_report_room_id(Some(&meta.report_room_id)) == HUBBOT_ROOM_ID {
+            let cross_room_activity =
+                format_cross_room_activity_context_block(&context.recent_cross_room_activity);
+            if !cross_room_activity.trim().is_empty() {
+                sections.push(cross_room_activity);
+            }
         }
         let shared_states =
             format_shared_states_context_block(&context.shared_states, routine_tz, &redactor);
