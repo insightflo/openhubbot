@@ -724,7 +724,9 @@ void main() {
         await fake.dispose();
       });
 
-      await tester.pumpWidget(_scaledApp(HubBotOpsSheet(controller: controller)));
+      await tester.pumpWidget(
+        _scaledApp(HubBotOpsSheet(controller: controller)),
+      );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
 
@@ -735,10 +737,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('확인 필요'), findsWidgets);
-      expect(
-        find.byKey(const ValueKey('hubbot-ops-scan-btn')),
-        findsOneWidget,
-      );
+      expect(find.byKey(const ValueKey('hubbot-ops-scan-btn')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       final scanBtn = find.byKey(const ValueKey('hubbot-ops-scan-btn'));
@@ -761,6 +760,19 @@ void main() {
         find.byKey(const ValueKey('hubbot-ops-pane-memories')),
         findsOneWidget,
       );
+      // List-first: the create form is hidden until the CTA is tapped.
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-title')),
+        findsNothing,
+      );
+      final memoryNewBtn = find.byKey(
+        const ValueKey('hubbot-ops-memory-new-btn'),
+      );
+      expect(memoryNewBtn, findsOneWidget);
+      await tester.ensureVisible(memoryNewBtn);
+      await tester.tap(memoryNewBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
       expect(
         find.byKey(const ValueKey('hubbot-ops-memory-title')),
         findsOneWidget,
@@ -776,15 +788,23 @@ void main() {
         '금요일 배포는 사람이 승인한다.',
       );
       await tester.pump();
-      await tester.tap(
-        find.byKey(const ValueKey('hubbot-ops-memory-add-btn')),
+      final memoryAddBtn = find.byKey(
+        const ValueKey('hubbot-ops-memory-add-btn'),
       );
+      await tester.ensureVisible(memoryAddBtn);
+      await tester.tap(memoryAddBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
       expect(fake.memoryPosts, hasLength(1));
       expect(fake.memoryPosts.single['title'], '배포 규칙');
       expect(fake.memoryPosts.single['content'], '금요일 배포는 사람이 승인한다.');
       expect(find.text('배포 규칙'), findsOneWidget);
+      // Returned to the list with a top-level confirmation banner.
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-title')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // 미션 tab.
@@ -797,6 +817,18 @@ void main() {
       );
       expect(
         find.byKey(const ValueKey('hubbot-ops-mission-goal')),
+        findsNothing,
+      );
+      final missionNewBtn = find.byKey(
+        const ValueKey('hubbot-ops-mission-new-btn'),
+      );
+      expect(missionNewBtn, findsOneWidget);
+      await tester.ensureVisible(missionNewBtn);
+      await tester.tap(missionNewBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-goal')),
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
@@ -806,14 +838,20 @@ void main() {
         '오래된 알림 정리',
       );
       await tester.pump();
-      await tester.tap(
-        find.byKey(const ValueKey('hubbot-ops-mission-create-btn')),
+      final missionCreateBtn = find.byKey(
+        const ValueKey('hubbot-ops-mission-create-btn'),
       );
+      await tester.ensureVisible(missionCreateBtn);
+      await tester.tap(missionCreateBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 120));
       expect(fake.missionPosts, hasLength(1));
       expect(fake.missionPosts.single['goal'], '오래된 알림 정리');
       expect(find.text('오래된 알림 정리'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-goal')),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
 
       final launchBtn = find.byKey(
@@ -831,6 +869,380 @@ void main() {
       expect(controller.hubBotMissions.first.isRunning, isTrue);
       expect(tester.takeException(), isNull);
     });
+  });
+
+  group('HubBotOpsSheet list-first drill-down', () {
+    Future<(HubController, _FakeHub)> openAtPhone(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+      await tester.pumpWidget(
+        _scaledApp(HubBotOpsSheet(controller: controller)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      return (controller, fake);
+    }
+
+    Future<void> tapKey(WidgetTester tester, String key) async {
+      final finder = find.byKey(ValueKey(key));
+      await tester.ensureVisible(finder);
+      await tester.pump();
+      await tester.tap(finder);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+
+    testWidgets('hides inline forms until + new is tapped and back returns '
+        'to the list without closing the sheet', (tester) async {
+      await openAtPhone(tester);
+
+      // 공유 규칙
+      await tapKey(tester, 'hubbot-ops-tab-memories');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-title')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-new-btn')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'hubbot-ops-memory-new-btn');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-title')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'hubbot-ops-drill-back');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-new-btn')),
+        findsOneWidget,
+      );
+      expect(find.byType(HubBotOpsSheet), findsOneWidget);
+
+      // 루틴
+      await tapKey(tester, 'hubbot-ops-tab-routines');
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-title-field')),
+        findsNothing,
+      );
+      await tapKey(tester, 'hubbot-ops-routine-new-btn');
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-title-field')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'hubbot-ops-drill-back');
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-routine-new-btn')),
+        findsOneWidget,
+      );
+      expect(find.byType(HubBotOpsSheet), findsOneWidget);
+
+      // 미션
+      await tapKey(tester, 'hubbot-ops-tab-missions');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-form')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-goal')),
+        findsNothing,
+      );
+      await tapKey(tester, 'hubbot-ops-mission-new-btn');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-form')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-goal')),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'hubbot-ops-drill-back');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-form')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-new-btn')),
+        findsOneWidget,
+      );
+      expect(find.byType(HubBotOpsSheet), findsOneWidget);
+
+      // All existing tab keys stay intact.
+      for (final key in <String>[
+        'hubbot-ops-tab-needs-you',
+        'hubbot-ops-tab-memories',
+        'hubbot-ops-tab-routines',
+        'hubbot-ops-tab-missions',
+        'hubbot-ops-tab-jobs',
+      ]) {
+        expect(find.byKey(ValueKey(key)), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('edit on an existing shared rule drills down and saves', (
+      tester,
+    ) async {
+      final (_, fake) = await openAtPhone(tester);
+      await tapKey(tester, 'hubbot-ops-tab-memories');
+
+      await tapKey(tester, 'hubbot-ops-memory-edit-1');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsOneWidget,
+      );
+      final titleField = find.byKey(const ValueKey('hubbot-ops-memory-title'));
+      expect(tester.widget<TextField>(titleField).controller?.text, '승인 기준');
+
+      await tester.enterText(titleField, '승인 기준 수정');
+      await tester.pump();
+      final saveBtn = find.byKey(const ValueKey('hubbot-ops-memory-add-btn'));
+      await tester.ensureVisible(saveBtn);
+      await tester.tap(saveBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(fake.memories.first['title'], '승인 기준 수정');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
+      expect(find.textContaining('수정했습니다'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'long rules list resets scroll into edit and keeps the saved status '
+      'banner pinned outside the scroll view',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final fake = _FakeHub();
+        fake.memories
+          ..clear()
+          ..addAll(
+            List<Map<String, dynamic>>.generate(
+              14,
+              (i) => <String, dynamic>{
+                'id': i + 1,
+                'title': '규칙 ${i + 1}',
+                'content': '내용 ${i + 1}',
+                'active': true,
+              },
+            ),
+          );
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+        await tester.pumpWidget(
+          _scaledApp(HubBotOpsSheet(controller: controller)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        await tapKey(tester, 'hubbot-ops-tab-memories');
+        final scrollFinder = find.byKey(const ValueKey('hubbot-ops-scroll'));
+        final scrollController = tester
+            .widget<SingleChildScrollView>(scrollFinder)
+            .controller!;
+        await tester.drag(scrollFinder, const Offset(0, -2000));
+        await tester.pump();
+        expect(scrollController.offset, greaterThan(0));
+
+        // Tapping edit at the bottom jumps back to the top of the form so the
+        // back header and title input are visible.
+        await tapKey(tester, 'hubbot-ops-memory-edit-14');
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-form')),
+          findsOneWidget,
+        );
+        expect(scrollController.offset, 0.0);
+
+        // Saving returns to the list with the confirmation banner pinned
+        // outside the scroll view and on-screen.
+        await tapKey(tester, 'hubbot-ops-memory-add-btn');
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-form')),
+          findsNothing,
+        );
+        final feedback = find.byKey(const ValueKey('hubbot-ops-feedback'));
+        expect(feedback, findsOneWidget);
+        expect(
+          find.descendant(of: scrollFinder, matching: feedback),
+          findsNothing,
+        );
+        final feedbackRect = tester.getRect(feedback);
+        expect(feedbackRect.top, greaterThanOrEqualTo(0));
+        expect(feedbackRect.bottom, lessThanOrEqualTo(640));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('returning from a form clears stale validation errors', (
+      tester,
+    ) async {
+      await openAtPhone(tester);
+      await tapKey(tester, 'hubbot-ops-tab-memories');
+      await tapKey(tester, 'hubbot-ops-memory-new-btn');
+      await tapKey(tester, 'hubbot-ops-memory-add-btn');
+      expect(find.text('제목이나 규칙 내용을 입력해 주세요.'), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
+
+      await tapKey(tester, 'hubbot-ops-drill-back');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsNothing);
+      expect(find.text('제목이나 규칙 내용을 입력해 주세요.'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('확인 필요 mission jump lands on the missions list view', (
+      tester,
+    ) async {
+      await openAtPhone(tester);
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-tab-needs-you')),
+        findsOneWidget,
+      );
+      final jumpBtn = find.byKey(
+        const ValueKey('hubbot-ops-needs-you-missions-btn'),
+      );
+      await tester.ensureVisible(jumpBtn);
+      await tester.tap(jumpBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-pane-missions')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-form')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-new-btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-mission-goal')),
+        findsNothing,
+      );
+      expect(find.text('이번 주 봇 알림 정리'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final dark in <bool>[false, true]) {
+      testWidgets('360x640 @ 1.3x has zero overflow in list and drill-down '
+          '(${dark ? 'dark' : 'light'})', (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final fake = _FakeHub();
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: dark ? buildDarkTheme() : buildLightTheme(),
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: Scaffold(body: HubBotOpsSheet(controller: controller)),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(tester.takeException(), isNull);
+
+        for (final (tabKey, newKey, formKey) in <(String, String, String)>[
+          (
+            'hubbot-ops-tab-memories',
+            'hubbot-ops-memory-new-btn',
+            'hubbot-ops-memory-form',
+          ),
+          (
+            'hubbot-ops-tab-routines',
+            'hubbot-ops-routine-new-btn',
+            'hubbot-ops-routine-form',
+          ),
+          (
+            'hubbot-ops-tab-missions',
+            'hubbot-ops-mission-new-btn',
+            'hubbot-ops-mission-form',
+          ),
+        ]) {
+          await tapKey(tester, tabKey);
+          expect(find.byKey(ValueKey(formKey)), findsNothing);
+          expect(tester.takeException(), isNull);
+
+          // List view scrolls without overflow.
+          await tester.drag(
+            find.byKey(const ValueKey('hubbot-ops-scroll')),
+            const Offset(0, -400),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+
+          await tapKey(tester, newKey);
+          expect(find.byKey(ValueKey(formKey)), findsOneWidget);
+          await tester.drag(
+            find.byKey(const ValueKey('hubbot-ops-scroll')),
+            const Offset(0, -500),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+
+          await tapKey(tester, 'hubbot-ops-drill-back');
+          expect(find.byKey(ValueKey(formKey)), findsNothing);
+          expect(tester.takeException(), isNull);
+        }
+      });
+    }
   });
 
   group('HubBotOpsSheet navigation & touch targets', () {
@@ -967,6 +1379,63 @@ void main() {
       );
       expect(tester.takeException(), isNull);
     });
+    testWidgets(
+      'system back inside a drill-down returns to the list without closing '
+      'the sheet, then a second back closes it',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fake = _FakeHub();
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+
+        await tester.pumpWidget(sheetHost(controller, null));
+        await tester.pump();
+        await openSheet(tester);
+        expect(find.byType(HubBotOpsSheet), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('hubbot-ops-tab-memories')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        final newBtn = find.byKey(const ValueKey('hubbot-ops-memory-new-btn'));
+        await tester.ensureVisible(newBtn);
+        await tester.tap(newBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-title')),
+          findsOneWidget,
+        );
+
+        // Simulated system back: PopScope intercepts and returns to the list.
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(find.byType(HubBotOpsSheet), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-title')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-new-btn')),
+          findsOneWidget,
+        );
+
+        // Second system back on the list closes the sheet route.
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.byType(HubBotOpsSheet), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 
   group('HubBotSettingsSheet ops options', () {
