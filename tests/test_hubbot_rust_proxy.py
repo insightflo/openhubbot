@@ -1398,7 +1398,7 @@ class RustWatchdogTriageProxyTests(HubBotRustProxyTestCase):
         self.assertIsInstance(body["recent_messages"], list)
         config = body.get("config")
         self.assertIsInstance(config, dict)
-        self.assertEqual(config.get("provider"), "ollama")
+        self.assertEqual(config.get("provider"), "openai-compat")
         self.assertEqual(config.get("model"), "mock-model")
         self.assertEqual(config.get("api_key"), "sk-local-rust-proxy-test")
 
@@ -1522,7 +1522,7 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
         body = rust_calls[0]["body"]
         self.assertEqual(body["routine"]["id"], routine_id)
         self.assertEqual(body["trigger"], "manual")
-        self.assertEqual(body["config"]["provider"], "ollama")
+        self.assertEqual(body["config"]["provider"], "openai-compat")
         self.assertEqual(body["config"]["base_url"], f"{mock.base_url}/v1")
         # Default routine timeout is 300_000ms, independent of HUBBOT_RUST_TIMEOUT_MS=3000.
         self.assertEqual(body["timeout_ms"], 300_000)
@@ -1728,7 +1728,7 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
         self.assertEqual(claimed["mode"], "autonomous")
         self.assertEqual(len(claimed["routines"]), 1, claimed)
         self.assertEqual(claimed["routines"][0]["id"], routine_id)
-        self.assertEqual(claimed["config"]["provider"], "ollama")
+        self.assertEqual(claimed["config"]["provider"], "openai-compat")
 
         row_claimed = self.sqlite_one("SELECT next_run_at FROM hubbot_routines WHERE id = ?", (routine_id,))
         self.assertGreater(row_claimed[0], past, "claim-due must atomically advance next_run_at")

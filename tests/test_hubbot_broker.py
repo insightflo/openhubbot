@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import stat
@@ -1276,7 +1277,7 @@ class DualAuthAndSecurityTests(HubBotBrokerTestCase):
         )
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["config"]["mode"], "autonomous")
-        self.assertEqual(payload["config"]["provider"], "ollama")
+        self.assertEqual(payload["config"]["provider"], "openai-compat")
         status, payload = self.put_config(
             {"provider": "oauth-bearer", "base_url": "http://localhost:9999/v1", "oauth_token": "oauth-token-abc"}
         )
@@ -1285,10 +1286,8 @@ class DualAuthAndSecurityTests(HubBotBrokerTestCase):
     def test_provider_aliases_never_return_unknown_provider(self) -> None:
         cases = [
             ("ollama", "ollama"),
-            ("openai-compat", "ollama"),
             ("ollama-compat", "ollama"),
             ("custom", "ollama"),
-            ("custom-openai", "ollama"),
             ("litellm", "ollama"),
             ("vllm", "ollama"),
             ("zai", "zai"),
@@ -1309,6 +1308,22 @@ class DualAuthAndSecurityTests(HubBotBrokerTestCase):
             ("opencodex", "ocx-proxy"),
             ("ocx-proxy", "ocx-proxy"),
         ]
+        # `openai-compat` is its own provider and `custom-openai` is its alias;
+        # it has no default endpoint/model, so it needs explicit values.
+        for requested in ("openai-compat", "custom-openai"):
+            with self.subTest(provider=requested):
+                status, payload = self.put_config({
+                    "provider": requested,
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "llama3.1",
+                })
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["config"]["provider"], "openai-compat",
+                                 f"{requested} should normalize to openai-compat")
+        # Reset to a provider with a default so the rest of the alias table can
+        # be saved with a provider-only patch.
+        status, payload = self.put_config({"provider": "ollama"})
+        self.assertEqual(status, 200, payload)
         for requested, canonical in cases:
             with self.subTest(provider=requested):
                 status, payload = self.put_config({"provider": requested})
@@ -1683,6 +1698,312 @@ class EmptyChunkedBodyAndConfigHardeningTests(HubBotBrokerTestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["config"]["provider"], "zai")
         self.assertEqual(payload["config"]["mode"], "autonomous")
+
+
+OPENAI_COMPAT_TS = r'''
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RequestValidationError } from "./broker/link_preview.ts";
+import {
+  HUBBOT_CONFIG_SETTING_KEY,
+  deriveHubBotMode,
+  getHubBotProvider,
+  loadHubBotConfig,
+  normalizeHubBotProviderId,
+  saveHubBotConfig,
+  testHubBotConnection,
+  testHubBotDecisionConnection,
+} from "./hubbot_auth.ts";
+
+function assert(cond: unknown, msg: string): void {
+  if (!cond) throw new Error("ASSERT: " + msg);
+}
+function eq(actual: unknown, expected: unknown, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT ${msg}: expected ${JSON.stringify(expected)} got ${JSON.stringify(actual)}`);
+  }
+}
+async function rejects(fn: () => unknown, msg: string, contains?: string): Promise<void> {
+  let threw = false;
+  try {
+    await fn();
+  } catch (error) {
+    threw = true;
+    assert(error instanceof RequestValidationError, msg + " must throw RequestValidationError");
+    const err = error as { message?: string };
+    if (contains) assert((err.message ?? "").includes(contains), `${msg} message: ${err.message}`);
+  }
+  assert(threw, msg + " should throw");
+}
+function makeHost() {
+  const settings = new Map<string, string>();
+  const dir = mkdtempSync(join(tmpdir(), "hubbot-oc-"));
+  return {
+    getSetting: (key: string) => (settings.has(key) ? settings.get(key)! : null),
+    setSetting: (key: string, value: string) => settings.set(key, value),
+    deleteSetting: (key: string) => settings.delete(key),
+    credentialsPath: join(dir, "hubbot-credentials.json"),
+    settings,
+  };
+}
+
+// --- 1. Provider catalog + aliases -----------------------------------------
+const spec = getHubBotProvider("openai-compat");
+assert(Boolean(spec), "openai-compat provider must exist in catalog");
+eq(spec!.label, "Custom OpenAI 호환", "openai-compat label");
+eq(spec!.default_base_url, "", "openai-compat has empty default base_url");
+eq(spec!.default_model, "", "openai-compat has empty default model");
+eq(getHubBotProvider("ollama")!.label, "Ollama (로컬)", "ollama label");
+eq(normalizeHubBotProviderId("openai-compat"), "openai-compat", "openai-compat stays openai-compat");
+eq(normalizeHubBotProviderId("custom-openai"), "openai-compat", "custom-openai -> openai-compat");
+for (const alias of ["vllm", "litellm", "custom", "ollama-compat"]) {
+  eq(normalizeHubBotProviderId(alias), "ollama", `${alias} -> ollama`);
+}
+
+// deriveHubBotMode requires BOTH base_url and model for openai-compat.
+const bare = loadHubBotConfig(makeHost());
+eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "", model: "m" }), "builtin_stage1", "openai-compat without base_url");
+eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "http://127.0.0.1:9000/v1", model: "" }), "builtin_stage1", "openai-compat without model");
+eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "http://127.0.0.1:9000/v1", model: "m" }), "autonomous", "openai-compat with base_url+model");
+
+// --- 2. saveHubBotConfig validation (400 before any store mutation) -------
+{
+  const host = makeHost();
+  await rejects(() => saveHubBotConfig(host, { provider: "openai-compat", base_url: "", model: "m" }), "empty base_url", "base_url");
+  await rejects(() => saveHubBotConfig(host, { provider: "openai-compat", base_url: "http://127.0.0.1:9000/v1", model: "   " }), "empty model", "model");
+  eq(host.getSetting(HUBBOT_CONFIG_SETTING_KEY), null, "rejected save must not write settings");
+}
+// Stale inherited model rejected when switching TO openai-compat.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-main-key" });
+  const before = host.getSetting(HUBBOT_CONFIG_SETTING_KEY);
+  await rejects(() => saveHubBotConfig(host, { provider: "openai-compat", base_url: "http://127.0.0.1:9100/v1" }), "stale inherited model on provider switch", "model");
+  eq(host.getSetting(HUBBOT_CONFIG_SETTING_KEY), before, "rejected provider switch must not mutate config");
+  saveHubBotConfig(host, { provider: "openai-compat", base_url: "http://127.0.0.1:9100/v1", model: "fresh-model" });
+  eq(loadHubBotConfig(host).model, "fresh-model", "explicit model accepted on switch");
+}
+
+// --- 3. loadHubBotConfig env key guard -------------------------------------.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai-compat", base_url: "http://127.0.0.1:9100/v1", model: "local-m" });
+  process.env.HUBBOT_API_KEY = "sk-env-secret-key";
+  process.env.HUBBOT_BASE_URL = "http://127.0.0.1:9200/v1";
+  process.env.HUBBOT_PROVIDER = "openai-compat";
+  eq(loadHubBotConfig(host).api_key, "", "env key not backfilled for different base_url");
+  process.env.HUBBOT_BASE_URL = "http://127.0.0.1:9100/v1/";
+  eq(loadHubBotConfig(host).api_key, "sk-env-secret-key", "env key backfilled for same normalized base_url");
+  process.env.HUBBOT_PROVIDER = "openai";
+  eq(loadHubBotConfig(host).api_key, "", "env key not backfilled when env provider is not openai-compat");
+  delete process.env.HUBBOT_PROVIDER;
+  eq(loadHubBotConfig(host).api_key, "sk-env-secret-key", "env key backfilled when env provider unset and URL matches");
+  delete process.env.HUBBOT_API_KEY;
+  delete process.env.HUBBOT_BASE_URL;
+  eq(loadHubBotConfig(host).api_key, "", "no env key -> no api_key");
+}
+
+// --- 4. saveHubBotConfig base_url credential scoping ----------------------
+{
+  const host = makeHost();
+  const urlA = "http://127.0.0.1:9100/v1";
+  const urlB = "http://127.0.0.1:9200/v1";
+  saveHubBotConfig(host, { provider: "openai-compat", base_url: urlA, model: "m", api_key: "sk-key-a" });
+  saveHubBotConfig(host, { model: "m2" });
+  eq(loadHubBotConfig(host).api_key, "sk-key-a", "same URL save preserves key");
+  saveHubBotConfig(host, { base_url: urlB });
+  eq(loadHubBotConfig(host).api_key, "", "base_url change drops stored key");
+  assert(!String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "").includes("sk-key-a"), "dropped key must not remain in stored config");
+  saveHubBotConfig(host, { api_key: "sk-key-b" });
+  eq(loadHubBotConfig(host).api_key, "sk-key-b", "explicit key saved for URL B");
+  saveHubBotConfig(host, { base_url: urlA, api_key: "sk-key-a2" });
+  eq(loadHubBotConfig(host).api_key, "sk-key-a2", "new key saved alongside base_url change");
+  saveHubBotConfig(host, { base_url: urlA + "/" });
+  eq(loadHubBotConfig(host).api_key, "sk-key-a2", "trailing-slash equivalent URL preserves key");
+}
+
+// --- 5. testHubBotConnection key scoping + blank guard ---------------------
+{
+  const host = makeHost();
+  const urlA = "http://127.0.0.1:9100/v1";
+  const urlB = "http://127.0.0.1:9200/v1";
+  saveHubBotConfig(host, { provider: "openai-compat", base_url: urlA, model: "m", api_key: "sk-saved-a" });
+  const seen: Array<{ url: string; auth: string | null; body: string }> = [];
+  const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    seen.push({ url: String(input), auth: headers.get("authorization"), body: String(init?.body ?? "") });
+    return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  // Different base_url override: stored key must NOT be forwarded.
+  const different = await testHubBotConnection(host, { overrideConfig: { base_url: urlB, model: "m" }, fetchImpl: fetchImpl as typeof fetch });
+  assert(different.ok, "probe to other URL should still succeed: " + different.message);
+  eq(seen[seen.length - 1].auth, null, "different base_url probe must not send stored key");
+  // Same base_url: stored key IS forwarded.
+  const same = await testHubBotConnection(host, { fetchImpl: fetchImpl as typeof fetch });
+  assert(same.ok, "same URL probe ok: " + same.message);
+  eq(seen[seen.length - 1].auth, "Bearer sk-saved-a", "same base_url probe sends stored key");
+
+  // Blank base_url/model on provider switch: ok:false BEFORE mode check.
+  const blankHost = makeHost();
+  saveHubBotConfig(blankHost, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-cloud-key" });
+  const blankBase = await testHubBotConnection(blankHost, {
+    overrideConfig: { provider: "openai-compat", model: "m" },
+    fetchImpl: fetchImpl as typeof fetch,
+  });
+  eq(blankBase.ok, false, "blank base_url probe must fail");
+  assert(blankBase.message.includes("base_url"), "blank base_url message: " + blankBase.message);
+  const blankModel = await testHubBotConnection(blankHost, {
+    overrideConfig: { provider: "openai-compat", base_url: urlA },
+    fetchImpl: fetchImpl as typeof fetch,
+  });
+  eq(blankModel.ok, false, "blank model probe must fail");
+  assert(blankModel.message.includes("model"), "blank model message: " + blankModel.message);
+
+  // env HUBBOT_API_KEY forwarding gate on provider-switch probes.
+  const envHost = makeHost();
+  saveHubBotConfig(envHost, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-cloud-key" });
+  process.env.HUBBOT_API_KEY = "sk-env-probe-key";
+  process.env.HUBBOT_BASE_URL = urlA;
+  process.env.HUBBOT_PROVIDER = "openai";
+  await testHubBotConnection(envHost, { overrideConfig: { provider: "openai-compat", base_url: urlA, model: "m" }, fetchImpl: fetchImpl as typeof fetch });
+  eq(seen[seen.length - 1].auth, null, "env key not forwarded when env provider is not openai-compat");
+  process.env.HUBBOT_PROVIDER = "openai-compat";
+  process.env.HUBBOT_BASE_URL = urlB;
+  await testHubBotConnection(envHost, { overrideConfig: { provider: "openai-compat", base_url: urlA, model: "m" }, fetchImpl: fetchImpl as typeof fetch });
+  eq(seen[seen.length - 1].auth, null, "env key not forwarded when env base_url differs");
+  process.env.HUBBOT_BASE_URL = urlA + "/";
+  await testHubBotConnection(envHost, { overrideConfig: { provider: "openai-compat", base_url: urlA, model: "m" }, fetchImpl: fetchImpl as typeof fetch });
+  eq(seen[seen.length - 1].auth, "Bearer sk-env-probe-key", "env key forwarded when provider and normalized base_url match");
+  delete process.env.HUBBOT_API_KEY;
+  delete process.env.HUBBOT_BASE_URL;
+  delete process.env.HUBBOT_PROVIDER;
+}
+
+// --- 6. fallback_base_url change drops fallback_api_key --------------------
+{
+  const host = makeHost();
+  const urlA = "http://127.0.0.1:9300/v1";
+  const urlB = "http://127.0.0.1:9301/v1";
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-main" });
+  saveHubBotConfig(host, { fallback_provider: "openai-compat", fallback_base_url: urlA, fallback_model: "fb", fallback_api_key: "sk-fb-a" });
+  eq(loadHubBotConfig(host).fallback_api_key, "sk-fb-a", "fallback key saved");
+  saveHubBotConfig(host, { fallback_model: "fb2" });
+  eq(loadHubBotConfig(host).fallback_api_key, "sk-fb-a", "fallback key kept on same base_url");
+  saveHubBotConfig(host, { fallback_base_url: urlB });
+  eq(loadHubBotConfig(host).fallback_api_key, "", "fallback_base_url change drops fallback_api_key without fallback_provider in patch");
+}
+
+// --- 7. Frontier/fallback openai-compat validation only when touched ------
+{
+  const host = makeHost();
+  const urlA = "http://127.0.0.1:9400/v1";
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-main" });
+  // Inject a legacy incomplete frontier+fallback slot directly.
+  const stored = JSON.parse(host.getSetting(HUBBOT_CONFIG_SETTING_KEY)!);
+  stored.frontier_provider = "openai-compat";
+  stored.frontier_model = "fm";
+  stored.frontier_base_url = "";
+  stored.fallback_provider = "openai-compat";
+  stored.fallback_model = "fbm";
+  stored.fallback_base_url = "";
+  host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
+  // Loads and unrelated saves must NOT fail.
+  eq(loadHubBotConfig(host).frontier_provider, "openai-compat", "legacy config loads");
+  saveHubBotConfig(host, { model: "gpt-4.1" });
+  // Touching frontier slot must reject blank base_url.
+  await rejects(() => saveHubBotConfig(host, { frontier_provider: "openai-compat", frontier_model: "fm", frontier_base_url: "" }), "frontier blank base_url", "frontier_base_url");
+  // Touching fallback slot must reject blank base_url.
+  await rejects(() => saveHubBotConfig(host, { fallback_provider: "openai-compat", fallback_base_url: "" }), "fallback blank base_url", "fallback_base_url");
+  await rejects(() => saveHubBotConfig(host, { fallback_models: [{ provider: "openai-compat", model: "fbm", base_url: "" }] }), "fallback_models blank base_url", "base_url");
+  // canonicalize custom-openai -> openai-compat in frontier/fallback slots.
+  saveHubBotConfig(host, { frontier_provider: "custom-openai", frontier_model: "fm", frontier_base_url: urlA });
+  eq(loadHubBotConfig(host).frontier_provider, "openai-compat", "custom-openai frontier normalizes");
+  saveHubBotConfig(host, { fallback_provider: "custom-openai", fallback_model: "fbm", fallback_base_url: urlA });
+  eq(loadHubBotConfig(host).fallback_provider, "openai-compat", "custom-openai fallback normalizes");
+}
+
+// --- 8. decision_base_url save scoping + testHubBotDecisionConnection -----
+{
+  const host = makeHost();
+  const recordedA: Array<{ path: string; auth: string | null }> = [];
+  const recordedB: Array<{ path: string; auth: string | null }> = [];
+  const mkServer = (sink: Array<{ path: string; auth: string | null }>) => Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const parsed = new URL(req.url);
+      sink.push({ path: parsed.pathname, auth: req.headers.get("authorization") });
+      return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  const serverA = mkServer(recordedA);
+  const serverB = mkServer(recordedB);
+  const urlA = `http://127.0.0.1:${serverA.port}/v1`;
+  const urlB = `http://127.0.0.1:${serverB.port}/v1`;
+  try {
+    saveHubBotConfig(host, {
+      provider: "openai",
+      model: "gpt-4.1-mini",
+      api_key: "sk-main",
+      decision_provider: "custom-gw",
+      decision_base_url: urlA,
+      decision_model: "dec-model",
+      decision_api_key: "sk-dec-a",
+    });
+    eq(loadHubBotConfig(host).decision_api_key, "sk-dec-a", "decision key saved");
+    saveHubBotConfig(host, { decision_model: "dec-model-2" });
+    eq(loadHubBotConfig(host).decision_api_key, "sk-dec-a", "decision key kept on same decision_base_url");
+
+    // Stored decision key forwarded only to the stored decision_base_url.
+    const resSame = await testHubBotDecisionConnection(host);
+    assert(resSame.ok, "decision probe same URL ok: " + resSame.message);
+    assert(recordedA.length > 0, "server A received probe");
+    eq(recordedA[recordedA.length - 1].auth, "Bearer sk-dec-a", "stored decision key sent to same URL");
+
+    const resDifferent = await testHubBotDecisionConnection(host, { override: { base_url: urlB } });
+    assert(resDifferent.ok, "decision probe other URL ok: " + resDifferent.message);
+    assert(recordedB.length > 0, "server B received probe");
+    eq(recordedB[recordedB.length - 1].auth, null, "overriding decision base_url must not forward stored key");
+
+    // Changing decision_base_url on save drops the stored decision key.
+    saveHubBotConfig(host, { decision_base_url: urlB });
+    eq(loadHubBotConfig(host).decision_api_key, "", "decision_base_url change drops decision_api_key");
+    saveHubBotConfig(host, { decision_base_url: urlB, decision_api_key: "sk-dec-b" });
+    eq(loadHubBotConfig(host).decision_api_key, "sk-dec-b", "explicit decision key saved for URL B");
+    saveHubBotConfig(host, { decision_base_url: urlB + "/" });
+    eq(loadHubBotConfig(host).decision_api_key, "sk-dec-b", "equivalent decision_base_url preserves key");
+  } finally {
+    serverA.stop(true);
+    serverB.stop(true);
+  }
+}
+
+console.log("OPENAI_COMPAT_OK");
+'''
+
+
+@unittest.skipUnless(shutil.which("bun"), "bun not installed")
+class OpenAICompatBrokerRegressionTests(unittest.TestCase):
+    """Regression tests for Issue #238: openai-compat provider + credential isolation.
+
+    Runs against `hubbot_auth.ts` directly with bun so each TS key-scoping path
+    is exercised without paying for a full broker+sidecar spawn per case.
+    """
+
+    def test_openai_compat_provider_and_credential_isolation(self) -> None:
+        proc = subprocess.run(
+            ["bun", "-e", OPENAI_COMPAT_TS],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("OPENAI_COMPAT_OK", proc.stdout)
 
 
 if __name__ == "__main__":
