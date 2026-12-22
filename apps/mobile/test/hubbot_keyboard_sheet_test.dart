@@ -375,6 +375,15 @@ void main() {
           findsOneWidget,
         );
 
+        // List-first: drill into the create form before focusing the field.
+        final newRuleBtn = find.byKey(
+          const ValueKey('hubbot-ops-memory-new-btn'),
+        );
+        await tester.ensureVisible(newRuleBtn);
+        await tester.tap(newRuleBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
         await _openKeyboard(tester, keyboard);
         expect(tester.takeException(), isNull);
 
@@ -423,6 +432,15 @@ void main() {
           find.byKey(const ValueKey('hubbot-ops-pane-missions')),
           findsOneWidget,
         );
+
+        // List-first: drill into the create form before focusing the field.
+        final newMissionBtn = find.byKey(
+          const ValueKey('hubbot-ops-mission-new-btn'),
+        );
+        await tester.ensureVisible(newMissionBtn);
+        await tester.tap(newMissionBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
 
         await _openKeyboard(tester, keyboard);
         expect(tester.takeException(), isNull);
