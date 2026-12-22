@@ -390,9 +390,7 @@ void main() {
         );
         expect(tester.takeException(), isNull);
 
-        // 운영 옵션 is a collapsible card at the bottom of the single scroll.
-        // Bring its header into view, confirm it fits the 360dp viewport and
-        // expand it before asserting on the decision panel.
+        // The 운영 동작 tab fits inside the 360dp viewport.
         final optionsToggle = find.byKey(
           const ValueKey('hubbot-options-toggle'),
         );
@@ -403,10 +401,25 @@ void main() {
         expect(toggleRect.left, greaterThanOrEqualTo(0.0));
         expect(toggleRect.right, lessThanOrEqualTo(360.0));
 
-        // Concentric geometry is computed from the *actual* inner radius:
-        // the decision panel pads its AppRadius.md inputs by 12dp + 1dp border.
+        // The decision detail lives inside the 제공자 tab drill-down in the
+        // 3-tab sheet. Open it before asserting on the decision panel.
         await tester.tap(optionsToggle);
         await tester.pumpAndSettle();
+        final providersTab = find.byKey(
+          const ValueKey('hubbot-settings-tab-providers'),
+        );
+        await tester.tap(providersTab);
+        await tester.pumpAndSettle();
+        final decisionRow = find.byKey(
+          const ValueKey('hubbot-provider-row-decision'),
+        );
+        await tester.ensureVisible(decisionRow);
+        await tester.pumpAndSettle();
+        await tester.tap(decisionRow);
+        await tester.pumpAndSettle();
+
+        // Concentric geometry is computed from the *actual* inner radius:
+        // the decision panel pads its AppRadius.md inputs by 12dp + 1dp border.
         final decisionCard = find.byKey(
           const ValueKey('hubbot-decision-card'),
         );

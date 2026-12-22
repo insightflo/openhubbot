@@ -36,6 +36,45 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
         : (selected == 'ocx-proxy'
               ? _kOcxProxyDefaultModel
               : _serverDefaultModel(selected));
+    final statusBadge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: connected
+            ? AppColors.teal.withValues(alpha: isDark ? 0.18 : 0.12)
+            : cs.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(AppRadius.pill),
+        border: Border.all(
+          color: connected
+              ? (isDark ? AppColors.teal : AppColors.lightTeal)
+              : cs.onSurface.withValues(alpha: 0.14),
+          width: 0.8,
+        ),
+      ),
+      child: Text(
+        connected ? s.t('연결됨', 'Connected') : s.t('미연결', 'Not connected'),
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: connected
+              ? (isDark ? AppColors.primaryText : AppColors.lightTeal)
+              : cs.onSurface.withValues(alpha: 0.64),
+        ),
+      ),
+    );
+    final manageButton = TextButton(
+      key: const ValueKey('hubbot-primary-connect-btn'),
+      style: TextButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
+      onPressed: _busy ? null : _goToProvidersTab,
+      child: Text(s.t('제공자 관리', 'Manage')),
+    );
+    // At large text scales the badge and the Manage button plus the provider
+    // column cannot share one line at 360dp, so they move under the status.
+    final stackConnectionActions =
+        MediaQuery.textScalerOf(context).scale(1) > 1.15 ||
+        MediaQuery.sizeOf(context).width < 360;
     return Container(
       key: const ValueKey('hubbot-primary-card'),
       width: double.infinity,
@@ -97,45 +136,22 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
                   ],
                 ),
               ),
-              const SizedBox(width: 6),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                decoration: BoxDecoration(
-                  color: connected
-                      ? AppColors.teal.withValues(alpha: isDark ? 0.18 : 0.12)
-                      : cs.onSurface.withValues(alpha: 0.06),
-                  borderRadius: BorderRadius.circular(AppRadius.pill),
-                  border: Border.all(
-                    color: connected
-                        ? (isDark ? AppColors.teal : AppColors.lightTeal)
-                        : cs.onSurface.withValues(alpha: 0.14),
-                    width: 0.8,
-                  ),
-                ),
-                child: Text(
-                  connected
-                      ? s.t('연결됨', 'Connected')
-                      : s.t('미연결', 'Not connected'),
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w700,
-                    color: connected
-                        ? (isDark ? AppColors.primaryText : AppColors.lightTeal)
-                        : cs.onSurface.withValues(alpha: 0.64),
-                  ),
-                ),
-              ),
-              TextButton(
-                key: const ValueKey('hubbot-primary-connect-btn'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(48, 48),
-                  tapTargetSize: MaterialTapTargetSize.padded,
-                ),
-                onPressed: _busy ? null : _goToProvidersTab,
-                child: Text(s.t('제공자 관리', 'Manage')),
-              ),
+              if (!stackConnectionActions) ...[
+                const SizedBox(width: 6),
+                statusBadge,
+                manageButton,
+              ],
             ],
           ),
+          if (stackConnectionActions) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [statusBadge, manageButton],
+            ),
+          ],
           // 12dp keeps the provider dropdown's floating label from overlapping
           // this status row at 360dp / 1.3x text scale.
           const SizedBox(height: 12),

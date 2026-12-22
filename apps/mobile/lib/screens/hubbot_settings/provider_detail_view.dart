@@ -147,6 +147,37 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
       );
     }
 
+    final statusBadge = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: connected
+            ? AppColors.teal.withValues(alpha: isDark ? 0.18 : 0.12)
+            : cs.onSurface.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(AppRadius.pill),
+        border: Border.all(
+          color: connected
+              ? (isDark ? AppColors.teal : AppColors.lightTeal)
+              : cs.onSurface.withValues(alpha: 0.14),
+          width: 0.8,
+        ),
+      ),
+      child: Text(
+        connected
+            ? s.t('연결됨', 'Connected')
+            : s.t('미연결', 'Not connected'),
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: connected ? accent : cs.onSurface.withValues(alpha: 0.64),
+        ),
+      ),
+    );
+    // Keep the badge on its own line at large text scales where the back
+    // button, provider icon and title already fill most of a 360dp row.
+    final stackHeaderBadge =
+        MediaQuery.textScalerOf(context).scale(1) > 1.15 ||
+        MediaQuery.sizeOf(context).width < 360;
+
     return Column(
       key: const ValueKey('hubbot-provider-detail'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -201,34 +232,16 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
                 ],
               ),
             ),
-            const SizedBox(width: 6),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: connected
-                    ? AppColors.teal.withValues(alpha: isDark ? 0.18 : 0.12)
-                    : cs.onSurface.withValues(alpha: 0.06),
-                borderRadius: BorderRadius.circular(AppRadius.pill),
-                border: Border.all(
-                  color: connected
-                      ? (isDark ? AppColors.teal : AppColors.lightTeal)
-                      : cs.onSurface.withValues(alpha: 0.14),
-                  width: 0.8,
-                ),
-              ),
-              child: Text(
-                connected
-                    ? s.t('연결됨', 'Connected')
-                    : s.t('미연결', 'Not connected'),
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w700,
-                  color: connected ? accent : cs.onSurface.withValues(alpha: 0.64),
-                ),
-              ),
-            ),
+            if (!stackHeaderBadge) ...[
+              const SizedBox(width: 6),
+              statusBadge,
+            ],
           ],
         ),
+        if (stackHeaderBadge) ...[
+          const SizedBox(height: 6),
+          statusBadge,
+        ],
         const SizedBox(height: 8),
         body,
       ],
