@@ -2299,6 +2299,17 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .today-jump-list{display:grid;gap:6px}
  .today-jump-row{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;padding:8px 11px;border-radius:8px;border:1px solid #263248;background:#141e2d;color:#e8eef8;font-size:12px;transition:opacity 140ms ease,transform 140ms ease}
  :root[data-theme="light"] .today-jump-row{border-color:#cbd5e1;background:#f8fafc;color:#0f172a}
+ /* #227 Today dialog: header buttons keep natural width + two-line jump rows with ellipsis */
+ .today-head .group{margin-top:0;flex-shrink:0;gap:8px;align-items:center}
+ .today-head .group button{flex:0 0 auto;white-space:nowrap}
+ #todayOverviewCloseBtn{min-width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;font-size:18px;line-height:1}
+ .today-item-ico{display:inline-flex;align-items:center;flex-shrink:0}
+ .today-item-main{display:grid;gap:2px;min-width:0;flex:1;text-align:left}
+ .today-item-title{font-weight:600;color:#e8eef8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .today-item-sub{font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ :root[data-theme="light"] .today-item-title{color:#0f172a}
+ :root[data-theme="light"] .today-item-sub{color:#475569}
+ .today-jump-row .kt-read-chip{flex-shrink:0}
  /* #96 Command Palette v2 Mark & Recent Badge */
  .cmd-hl{background:#fde047;color:#0b101a;border-radius:3px;padding:0 2px}
  :root[data-theme="light"] .cmd-hl{background:#fef08a;color:#1e293b}
@@ -9638,13 +9649,14 @@ function buildTodayExecutiveBrief(snap = {}) {
  const onlineBots = botList.filter(p => p && Boolean(p.online) && p.role !== 'human');
  const jumpItems = [];
  for (const ap of pendingApprovals.slice(0, 4)) {
-  jumpItems.push({ kind: 'approval', title: String(ap.title || ('Approval #' + ap.id)), meta: 'Pending Approval', target: { type: 'room', roomId: ap.room_id || (ap.requester_id ? ('direct:' + ap.requester_id) : 'all'), msgId: ap.relay_message_id || null } });
+  jumpItems.push({ kind: 'approval', title: String(ap.title || ('Approval #' + ap.id)), meta: 'Pending Approval', summary: String(ap.summary || ap.action || ap.title || '').trim().slice(0, 80), requester: String(ap.requester_name || ap.requester || ''), target: { type: 'room', roomId: ap.room_id || (ap.requester_id ? ('direct:' + ap.requester_id) : 'all'), msgId: ap.relay_message_id || null } });
  }
  for (const tk of highTasks.slice(0, 4)) {
-  jumpItems.push({ kind: 'task', title: String(tk.title || ('Task #' + tk.id)), meta: String(tk.status || 'queued'), target: { type: 'task', taskId: tk.id } });
+  jumpItems.push({ kind: 'task', title: String(tk.title || ('Task #' + tk.id)), meta: String(tk.status || 'queued'), status: String(tk.status || 'queued'), assignee: String(tk.assignee || tk.assigned_to || ''), priority: String(tk.priority || ''), target: { type: 'task', taskId: tk.id } });
  }
  for (const rm of needsYouRooms.slice(0, 4)) {
-  jumpItems.push({ kind: 'room', title: String(rm.name || rm.id), meta: String((Number(rm.unreadCnt) || 0)) + ' unread', target: { type: 'room', roomId: rm.id } });
+  const unreadCnt = Number(rm.unreadCnt) || 0;
+  jumpItems.push({ kind: 'room', title: String((rm.cfg && rm.cfg.name) || rm.name || rm.id), meta: String(unreadCnt) + ' unread', unread: unreadCnt, preview: String(rm.preview || rm.subtitle || rm.lastText || (rm.latest && rm.latest.body) || '').trim().slice(0, 80), target: { type: 'room', roomId: rm.id } });
  }
  return {
   kpis: {
@@ -36751,10 +36763,46 @@ if ($('bulkClearBtn')) $('bulkClearBtn').addEventListener('click', () => { selec
   for (const item of brief.jumpItems) {
    const row = el('button', 'today-jump-row');
    row.type = 'button';
-   row.setAttribute('aria-label', item.title + ' — ' + item.meta);
-   const lead = el('span', '');
-   lead.append(createKubaiIcon(item.kind === 'approval' ? 'bell' : (item.kind === 'task' ? 'flame' : 'chat'), { size: 'sm' }), el('span', 'kub-lbl', item.title));
-   row.append(lead, el('span', 'kt-read-chip', item.meta));
+   let title = String(item.title || '');
+   if (title.startsWith('direct:')) {
+    const peerId = title.slice('direct:'.length);
+    let resolved = '';
+    if (typeof roomConfig === 'function' && item.target && item.target.type === 'room' && item.target.roomId === title) {
+     const cfg = roomConfig(item.target.roomId);
+     const cfgName = String((cfg && cfg.name) || '').trim();
+     if (cfgName && cfgName !== peerId) resolved = cfgName;
+    }
+    if (!resolved && typeof displayName === 'function') {
+     const dn = String(displayName(peerId) || '').trim();
+     if (dn && dn !== peerId) resolved = dn;
+    }
+    if (resolved) title = resolved;
+   }
+   let badge = String(item.meta || '');
+   if (item.kind === 'task') {
+    badge = typeof taskStatusLabel === 'function' ? taskStatusLabel(item.status) : String(item.meta || '');
+   } else if (item.kind === 'room') {
+    const unread = Number(item.unread) || 0;
+    badge = t('안 읽음 ' + unread + '건', unread + ' unread');
+   } else if (item.kind === 'approval') {
+    badge = t('승인 대기', 'Pending approval');
+   }
+   let sub = '';
+   if (item.kind === 'room') {
+    sub = String(item.preview || '');
+   } else if (item.kind === 'task') {
+    const asg = String(item.assignee || '');
+    sub = asg ? (typeof displayName === 'function' ? String(displayName(asg) || asg) : asg) : '';
+   } else if (item.kind === 'approval') {
+    sub = [item.requester, item.summary].filter(Boolean).map(v => String(v).trim()).filter(Boolean).join(' · ');
+   }
+   row.setAttribute('aria-label', title + ' · ' + badge);
+   const lead = el('span', 'today-item-ico');
+   lead.append(createKubaiIcon(item.kind === 'approval' ? 'bell' : (item.kind === 'task' ? 'flame' : 'chat'), { size: 'sm' }));
+   const main = el('span', 'today-item-main');
+   main.append(el('span', 'today-item-title', title));
+   if (sub) main.append(el('span', 'today-item-sub', sub));
+   row.append(lead, main, el('span', 'kt-read-chip', badge));
    row.addEventListener('click', () => navigateToWorkspaceTarget(item.target));
    jumpList.append(row);
   }

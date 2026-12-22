@@ -635,10 +635,46 @@
   for (const item of brief.jumpItems) {
    const row = el('button', 'today-jump-row');
    row.type = 'button';
-   row.setAttribute('aria-label', item.title + ' — ' + item.meta);
-   const lead = el('span', '');
-   lead.append(createKubaiIcon(item.kind === 'approval' ? 'bell' : (item.kind === 'task' ? 'flame' : 'chat'), { size: 'sm' }), el('span', 'kub-lbl', item.title));
-   row.append(lead, el('span', 'kt-read-chip', item.meta));
+   let title = String(item.title || '');
+   if (title.startsWith('direct:')) {
+    const peerId = title.slice('direct:'.length);
+    let resolved = '';
+    if (typeof roomConfig === 'function' && item.target && item.target.type === 'room' && item.target.roomId === title) {
+     const cfg = roomConfig(item.target.roomId);
+     const cfgName = String((cfg && cfg.name) || '').trim();
+     if (cfgName && cfgName !== peerId) resolved = cfgName;
+    }
+    if (!resolved && typeof displayName === 'function') {
+     const dn = String(displayName(peerId) || '').trim();
+     if (dn && dn !== peerId) resolved = dn;
+    }
+    if (resolved) title = resolved;
+   }
+   let badge = String(item.meta || '');
+   if (item.kind === 'task') {
+    badge = typeof taskStatusLabel === 'function' ? taskStatusLabel(item.status) : String(item.meta || '');
+   } else if (item.kind === 'room') {
+    const unread = Number(item.unread) || 0;
+    badge = t('안 읽음 ' + unread + '건', unread + ' unread');
+   } else if (item.kind === 'approval') {
+    badge = t('승인 대기', 'Pending approval');
+   }
+   let sub = '';
+   if (item.kind === 'room') {
+    sub = String(item.preview || '');
+   } else if (item.kind === 'task') {
+    const asg = String(item.assignee || '');
+    sub = asg ? (typeof displayName === 'function' ? String(displayName(asg) || asg) : asg) : '';
+   } else if (item.kind === 'approval') {
+    sub = [item.requester, item.summary].filter(Boolean).map(v => String(v).trim()).filter(Boolean).join(' · ');
+   }
+   row.setAttribute('aria-label', title + ' · ' + badge);
+   const lead = el('span', 'today-item-ico');
+   lead.append(createKubaiIcon(item.kind === 'approval' ? 'bell' : (item.kind === 'task' ? 'flame' : 'chat'), { size: 'sm' }));
+   const main = el('span', 'today-item-main');
+   main.append(el('span', 'today-item-title', title));
+   if (sub) main.append(el('span', 'today-item-sub', sub));
+   row.append(lead, main, el('span', 'kt-read-chip', badge));
    row.addEventListener('click', () => navigateToWorkspaceTarget(item.target));
    jumpList.append(row);
   }
