@@ -1291,6 +1291,37 @@ function hubBotTopicScopeRoomId(roomId: string | null | undefined): string | nul
   return normalized.startsWith("grp:") || normalized.startsWith("task:") ? normalized : null;
 }
 
+/**
+ * Durable HubBot outreach provenance allow-list (Issue #239). Only rooms that
+ * are real owner-facing destinations may be persisted as `source_room_id`:
+ * `direct:hubbot`; `task:<N>` where the task row exists (task rooms are
+ * created lazily, so they are not in `chat_rooms` yet); or `grp:<...>` where
+ * the group room exists and is not deleted. Anything else is ignored so a
+ * spoofed/stale room id can never auto-create a phantom room on relay.
+ */
+function validateHubBotOriginRoomId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let normalized: string | null = null;
+  try {
+    normalized = normalizeRoomId(raw);
+  } catch {
+    return null;
+  }
+  if (!normalized) return null;
+  if (normalized === HUBBOT_ROOM_ID) return normalized;
+  if (normalized.startsWith("task:")) {
+    const taskId = parseTaskRoomId(normalized);
+    if (taskId === null) return null;
+    const taskRow = db.query("SELECT id FROM tasks WHERE id = ?").get(taskId) as { id: number } | null;
+    return taskRow ? normalized : null;
+  }
+  if (normalized.startsWith("grp:")) {
+    const room = db.query("SELECT id FROM chat_rooms WHERE id = ? AND deleted = 0").get(normalized) as { id: string } | null;
+    return room ? normalized : null;
+  }
+  return null;
+}
+
 const HUBBOT_INPUT_COALESCE_MS = (() => {
   const raw = Number.parseInt(String(process.env.HUBBOT_INPUT_COALESCE_MS ?? ""), 10);
   if (!Number.isFinite(raw)) return 700;
@@ -1461,6 +1492,7 @@ function handleHubBotSendMessage(input: {
 }
 
 const HUBBOT_BOT_REPLY_WINDOW_MS = 60 * 60_000;
+const HUBBOT_BOT_ORIGIN_LOOKBACK_MS = 2 * 60 * 60_000;
 const HUBBOT_BOT_REPLY_MAX_PER_OUTREACH = 2;
 const HUBBOT_BOT_REPLY_FALLBACK_WINDOW_MS = 10 * 60_000;
 const HUBBOT_PROACTIVE_REPORT_WINDOW_MS = 60 * 60_000;
@@ -1500,6 +1532,15 @@ function handleHubBotBotReport(input: {
   const sourceRoomId = typeof input.source_room_id === "string" && input.source_room_id.trim()
     ? input.source_room_id.trim()
     : null;
+  // Recover the owner-facing origin from the matched outreach BEFORE deciding
+  // whether this report answers an outreach or is proactive. This keeps the
+  // 2h rejection window independent of the 1h reply-intake window, and the
+  // incoming row only carries `task:`/`grp:` origins (never `direct:hubbot`,
+  // which would break same-room schedule reply matching).
+  const originRoomId = recoverHubBotOriginRoomId(input.from_id, originalReplyToId);
+  const replyRowSourceRoomId = originRoomId
+    ? (originRoomId.startsWith("task:") || originRoomId.startsWith("grp:") ? originRoomId : null)
+    : sourceRoomId;
   const outreach = resolveHubBotOutreach(input.from_id, input.reply_to_id);
   if (!outreach) {
     // Guard 1: Registered assignable agent bots only (no unknown senders,
@@ -1556,7 +1597,7 @@ function handleHubBotBotReport(input: {
       {
         reply_to_inferred: 0,
         reply_to_suppressed: input.reply_to_id != null ? 1 : 0,
-        source_room_id: sourceRoomId,
+        source_room_id: replyRowSourceRoomId,
       },
     );
     markMessageDelivered(id);
@@ -1578,6 +1619,7 @@ function handleHubBotBotReport(input: {
       text,
       reportMessageId: id,
       roomId: `direct:${input.from_id}`,
+      originRoomId,
     });
     return {
       ok: true,
@@ -1612,7 +1654,7 @@ function handleHubBotBotReport(input: {
     {
       reply_to_inferred: input.reply_to_id == null && outreach != null ? 1 : 0,
       reply_to_suppressed: 0,
-      source_room_id: sourceRoomId,
+      source_room_id: replyRowSourceRoomId,
     },
   );
   markMessageDelivered(id);
@@ -1637,6 +1679,7 @@ function handleHubBotBotReport(input: {
     text,
     reportMessageId: id,
     roomId: `direct:${input.from_id}`,
+    originRoomId,
   });
   return {
     ok: true,
@@ -1651,11 +1694,12 @@ function handleHubBotBotReport(input: {
 function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: number; sent_at: string } | null {
   const directRoom = `direct:${botId}`;
   if (replyToId != null) {
-    const target = db.query(
+    // An explicit quote is authoritative: if the parent is not a HubBot ->
+    // this-bot outreach, never fall through to an unrelated latest outreach.
+    return db.query(
       `SELECT id, sent_at FROM messages
        WHERE id = ? AND from_id = ? AND (to_id = ? OR room_id = ?)`,
     ).get(replyToId, HUBBOT_ID, botId, directRoom) as { id: number; sent_at: string } | null;
-    if (target) return target;
   }
   const cutoff = new Date(Date.now() - HUBBOT_BOT_REPLY_WINDOW_MS).toISOString();
   return db.query(
@@ -1663,6 +1707,84 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
      WHERE from_id = ? AND (to_id = ? OR room_id = ?) AND sent_at >= ?
      ORDER BY id DESC LIMIT 1`,
   ).get(HUBBOT_ID, botId, directRoom, cutoff) as { id: number; sent_at: string } | null;
+}
+
+/**
+ * Recover the owner-facing origin room for one bot report (Issue #239).
+ *
+ * With `replyToId`, only a matching non-system HubBot -> this-bot outreach
+ * parent is accepted; a foreign/quote-mismatched parent yields `null` and
+ * never falls through to a latest-outreach lookup. Without `replyToId`, the
+ * single latest non-system outreach in `direct:<bot>` within the 2h lookback
+ * is inspected: if THAT message carries no valid `source_room_id`, return
+ * `null` rather than walking back to an older `task:*` outreach.
+ *
+ * Unquoted replies follow the 2-reply outreach contract: a bot may inherit
+ * the outreach origin for its first two replies even after the first reply
+ * has been persisted. A newer schedule wake (system message inserted into
+ * `direct:<bot>` after the outreach) takes over the turn and returns `null`
+ * so schedule reply correlation keeps working without a stale `task:*` tag.
+ */
+function recoverHubBotOriginRoomId(
+  botId: string,
+  replyToId: number | null,
+  replyMsgId: number | null = null,
+): string | null {
+  const directRoom = `direct:${botId}`;
+  type OriginRow = { id: number; source_room_id: string | null };
+  let outreach: OriginRow | null = null;
+  if (replyToId != null) {
+    outreach = db.query(
+      `SELECT id, source_room_id FROM messages
+       WHERE id = ?
+         AND from_id = ?
+         AND COALESCE(from_kind, '') != 'system'
+         AND (to_id = ? OR room_id = ?)`,
+    ).get(replyToId, HUBBOT_ID, botId, directRoom) as OriginRow | null;
+    if (!outreach) return null;
+  } else {
+    const cutoff = new Date(Date.now() - HUBBOT_BOT_ORIGIN_LOOKBACK_MS).toISOString();
+    outreach = db.query(
+      `SELECT id, source_room_id FROM messages
+       WHERE from_id = ?
+         AND COALESCE(from_kind, '') != 'system'
+         AND (to_id = ? OR room_id = ?)
+         AND sent_at >= ?
+       ORDER BY id DESC LIMIT 1`,
+    ).get(HUBBOT_ID, botId, directRoom, cutoff) as OriginRow | null;
+    if (!outreach) return null;
+
+    // A newer schedule wake (or any newer system wake in direct:<bot>) owns
+    // the bot's latest turn; never tag that reply with an older task origin.
+    const wakeFilter = replyMsgId != null ? "AND id < ?" : "";
+    const wakeParams: Array<string | number> = [HUBBOT_ID, botId, directRoom, outreach.id];
+    if (replyMsgId != null) wakeParams.push(replyMsgId);
+    const newerWake = db.query(
+      `SELECT id FROM messages
+       WHERE from_id = ?
+         AND COALESCE(from_kind, '') = 'system'
+         AND (to_id = ? OR room_id = ?)
+         AND id > ?
+         ${wakeFilter}
+       ORDER BY id DESC LIMIT 1`,
+    ).get(...wakeParams) as { id: number } | null;
+    if (newerWake) return null;
+
+    // Count only replies that belong to this outreach (id > outreach.id) and
+    // remain at the two-reply limit enforced by resolveHubBotOutreach.
+    const replyFilter = replyMsgId != null ? "AND id < ?" : "";
+    const replyParams: Array<string | number> = [botId, HUBBOT_ID, directRoom, outreach.id];
+    if (replyMsgId != null) replyParams.push(replyMsgId);
+    const priorReplies = db.query(
+      `SELECT COUNT(*) AS n FROM messages
+       WHERE from_id = ? AND to_id = ? AND room_id = ? AND id > ?
+         ${replyFilter}`,
+    ).get(...replyParams) as { n: number } | null;
+    if ((Number(priorReplies?.n ?? 0) || 0) >= HUBBOT_BOT_REPLY_MAX_PER_OUTREACH) return null;
+  }
+  const rawOrigin = typeof outreach.source_room_id === "string" ? outreach.source_room_id.trim() : "";
+  if (!rawOrigin) return null;
+  return validateHubBotOriginRoomId(rawOrigin);
 }
 
 type HubBotRuntimeKind = "bun" | "rust";
@@ -3036,10 +3158,13 @@ async function processHubBotBotReport(input: {
   reportMessageId: number;
   /** Room the report lives in (bot's direct room), forwarded to Rust when known. */
   roomId?: string;
+  /** Recovered owner-facing origin room (validated before forwarding/relay). */
+  originRoomId?: string | null;
 }): Promise<void> {
   try {
     const report = (input.text ?? "").trim();
     if (!report) return;
+    const originRoomId = validateHubBotOriginRoomId(input.originRoomId);
     if (hubBotRuntime() === "rust") {
       const config = loadHubBotConfig(hubBotSettingStore);
       const rustResult = await callRustHubBot<{ digested?: unknown }>("POST", "/internal/bot-report", {
@@ -3048,6 +3173,8 @@ async function processHubBotBotReport(input: {
         text: report,
         report_message_id: input.reportMessageId,
         room_id: input.roomId ?? null,
+        origin_room_id: originRoomId,
+        origin_room_resolved: true,
         config,
       }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
       if (
@@ -3064,7 +3191,7 @@ async function processHubBotBotReport(input: {
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
-    const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
+    const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", [], originRoomId || HUBBOT_ROOM_ID, null);
     // Issue #213: relayed bot reports to the human stay unread (delivered = 0)
     // until POST /api/messages/read.
     broadcastDashboardMessage(id);
@@ -7750,17 +7877,18 @@ function deliverObjectThreadMessagePlan(input: {
   roomId: string | null;
   replyToId: number | null;
   trace?: Record<string, unknown> | null;
+  provenance?: { source_room_id?: string | null } | null;
 }): { mode: "note"; messageId: number; targetId: string } | { mode: "send"; sent: { id: number; to_id: string; to_alias: string | null }[] } {
   if (input.plan.mode === "note") {
     const targetId = input.plan.targetId;
-    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId, null, null, input.trace ?? undefined);
+    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId, null, input.provenance ?? null, input.trace ?? undefined);
     notifyMessage(targetId, messageId);
     return { mode: "note", messageId, targetId };
   }
   const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
   for (const targetId of input.plan.targetIds) {
     const targetPeer = targetId === "dashboard" ? null : getPeer(targetId);
-    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId, null, null, input.trace ?? undefined);
+    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId, null, input.provenance ?? null, input.trace ?? undefined);
     notifyMessage(targetId, messageId);
     sent.push({ id: messageId, to_id: targetId, to_alias: targetPeer?.alias ?? (targetId === "dashboard" ? "Dashboard" : null) });
   }
@@ -13243,6 +13371,11 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
   let briefingSettledOnly = false;
   let hubbotBriefingId = 0;
   let hubbotTurnText = "";
+  const earliestSplitMessageId = contextMode === "none"
+    ? null
+    : (contextMessages.length > 0
+      ? contextMessages.reduce((min, message) => (message.id < min ? message.id : min), contextMessages[0].id)
+      : null);
 
   db.transaction(() => {
     const created = createTaskRecord({
@@ -13343,6 +13476,30 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
       "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
       [topicRoomId, sourceRoomId, briefingMessageId, now, createdTaskId],
     );
+
+    // Narrow split back-fill (Issue #239): in-flight HubBot -> bot outreach
+    // rows that were sent from this source room but landed in the bot's DM
+    // carry `source_room_id = oldSourceRoomId`. When the owner splits that
+    // conversation into `task:N`, re-anchor only those recent, unanswered,
+    // non-system outreach rows addressed to the new task's assignees so the
+    // bot's reply routes into the new task room. Rows with NULL provenance
+    // (e.g. schedule wakeups) are never touched.
+    if (earliestSplitMessageId !== null) {
+      const assigneePlaceholders = assignees.map(() => "?").join(", ");
+      const recentOutreachCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
+      db.run(
+        `UPDATE messages
+            SET source_room_id = ?
+          WHERE from_id = ?
+            AND COALESCE(from_kind, '') != 'system'
+            AND to_id IN (${assigneePlaceholders})
+            AND source_room_id = ?
+            AND replied_at IS NULL
+            AND id >= ?
+            AND sent_at >= ?`,
+        [topicRoomId, HUBBOT_ID, ...assignees, sourceRoomId, earliestSplitMessageId, recentOutreachCutoff],
+      );
+    }
 
     if (postSourceNotice) {
       const noticeText = `📌 업무 #${createdTaskId} "${title}" 전용 주제방(task:${createdTaskId})으로 대화를 분리했습니다. 진행 상황과 최종 답변은 해당 업무방으로 안내해 드릴게요.`;
@@ -13707,6 +13864,7 @@ function resolveSplitTaskReplyRoom(
     if (!row || !row.room_id) return null;
     const assignees = parseRoomMembersJson(row.assignees_json);
     if (!assignees.includes(senderId) && roomId !== `direct:${senderId}`) return null;
+    if (hasNewerHumanOrHubBotOutreach(row, roomId, senderId)) return null;
     return { roomId: row.room_id, taskId: row.id, sourceMessageId: row.source_message_id };
   }
   const row = db.query(
@@ -13716,19 +13874,34 @@ function resolveSplitTaskReplyRoom(
   ).get(roomId) as SplitTaskRow | null;
   if (!row || !row.room_id) return null;
   if (!parseRoomMembersJson(row.assignees_json).includes(senderId)) return null;
+  if (hasNewerHumanOrHubBotOutreach(row, roomId, senderId)) return null;
+  return { roomId: row.room_id, taskId: row.id, sourceMessageId: row.source_message_id };
+}
+
+/**
+ * True when the conversation in `sourceRoomId` moved on after a split anchor:
+ * either a human (or dashboard) message, or a fresh non-system HubBot 1:1
+ * outreach in `direct:<bot>`. In both cases a bot reply that still quotes the
+ * old split anchor must stay in the source room instead of being rerouted into
+ * the old open task room. Split system notices are deliberately ignored.
+ */
+function hasNewerHumanOrHubBotOutreach(row: SplitTaskRow, sourceRoomId: string, senderId: string): boolean {
   const anchorId = Number.isInteger(row.source_message_id) ? Number(row.source_message_id) : 0;
-  const newerHuman = db.query(
+  const directBotRoomId = `direct:${senderId}`;
+  return Boolean(db.query(
     `SELECT 1 AS present FROM messages m
        LEFT JOIN peers p ON p.id = m.from_id
       WHERE COALESCE(m.room_id, '') = ?
         AND m.id > ?
         AND m.to_id = ?
         AND COALESCE(m.from_kind, '') != 'system'
-        AND (m.from_id = 'dashboard' OR LOWER(COALESCE(p.role, '')) = 'human')
+        AND (
+          m.from_id = 'dashboard'
+          OR LOWER(COALESCE(p.role, '')) = 'human'
+          OR (m.from_id = 'hubbot' AND m.room_id = ? AND COALESCE(m.from_kind, '') != 'system')
+        )
       LIMIT 1`,
-  ).get(roomId, anchorId, senderId) as { present: number } | null;
-  if (newerHuman) return null;
-  return { roomId: row.room_id, taskId: row.id, sourceMessageId: row.source_message_id };
+  ).get(sourceRoomId, anchorId, senderId, directBotRoomId));
 }
 
 const SPLIT_REPLY_MIRROR_PREVIEW_MAX = 200;
@@ -22979,6 +23152,10 @@ async function route(req: Request, url: URL): Promise<Response> {
           const attachments = resolveAttachmentIds(body.attachments);
           const requestedRoomId = normalizeRoomId(body.room_id);
           const bodyTrace = optionalTraceRecord(body.trace);
+          const hubBotOriginRoomId = fromId === HUBBOT_ID
+            ? validateHubBotOriginRoomId((body as Record<string, unknown>).source_room_id)
+            : null;
+          const hubBotProvenance = hubBotOriginRoomId ? { source_room_id: hubBotOriginRoomId } : null;
           let roomId = requestedRoomId;
           const replyToId = normalizeReplyToId(body.reply_to_id);
           const objectSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
@@ -22995,7 +23172,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             const objectText = normalizeLiteralNewlines(body.text);
             if (objectPlan.mode === "note") {
               const noteTarget = objectPlan.targetId;
-              const noteId = insertMessageRow(fromId, noteTarget, objectText, fromAlias, fromKind, attachments, roomId, replyToId, null, null, bodyTrace);
+              const noteId = insertMessageRow(fromId, noteTarget, objectText, fromAlias, fromKind, attachments, roomId, replyToId, null, hubBotProvenance, bodyTrace);
               notifyMessage(noteTarget, noteId);
               return Response.json({
                 ok: true,
@@ -23012,7 +23189,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
             for (const targetId of objectPlan.targetIds) {
               const targetPeer = targetId === "dashboard" ? null : getPeer(targetId);
-              const objectMessageId = insertMessageRow(fromId, targetId, objectText, fromAlias, fromKind, attachments, roomId, replyToId, null, null, bodyTrace);
+              const objectMessageId = insertMessageRow(fromId, targetId, objectText, fromAlias, fromKind, attachments, roomId, replyToId, null, hubBotProvenance, bodyTrace);
               notifyMessage(targetId, objectMessageId);
               sent.push({ id: objectMessageId, to_id: targetId, to_alias: targetPeer?.alias ?? (targetId === "dashboard" ? "Dashboard" : null) });
             }
@@ -23155,7 +23332,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               const outgoingText = fromId === HUBBOT_ID
                 ? hubBotOps.injectIntoText(body.text, memoryTargetPeer)
                 : body.text;
-              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, targetRoomId, targetReplyToId, null, null, bodyTrace);
+              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, targetRoomId, targetReplyToId, null, hubBotProvenance, bodyTrace);
               notifyMessage(target.id, id);
               sent.push({
                 id,
@@ -23219,6 +23396,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 roomId,
                 replyToId,
                 trace: bodyTrace,
+                provenance: hubBotProvenance,
               });
               if (delivered.mode === "note") {
                 return Response.json({
@@ -23322,7 +23500,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             ? resolveMemoryTargetPeer(target.id)
             : null;
           const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text, memoryTargetPeer) : body.text;
-          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, null, bodyTrace);
+          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, hubBotProvenance, bodyTrace);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).
           const mirrorTaskId = parseTaskRoomId(effectiveRoomId);
