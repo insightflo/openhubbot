@@ -15,6 +15,8 @@ let hubBotApiDirtyAt = 0;
 let hubBotOauthDirtyAt = 0;
 let hubBotProviderMasterSig = '';
 let hubBotProviderSubCardsSig = '';
+let hubBotPendingProviderResync = false;
+let hubBotResyncBrowseTab = 'hubbotTabSub';
 
 function markHubBotApiDirty() {
  hubBotApiDirtyAt = Math.max(Date.now(), hubBotApiDirtyAt + 1);
@@ -693,6 +695,72 @@ function hubBotProviderSaveIntent() {
  return 'preserve';
 }
 
+function hubBotEnsureApiProviderOption(providerId) {
+ const sel = $('hubbotApiProvider');
+ if (!sel) return null;
+ if (providerId && !Array.from(sel.options).some(opt => opt.value === providerId)) {
+  const opt = document.createElement('option');
+  opt.value = providerId;
+  opt.textContent = providerId;
+  sel.appendChild(opt);
+ }
+ return sel;
+}
+
+function hubBotClearApiKeyInputs() {
+ if ($('hubbotApiKey')) $('hubbotApiKey').value = '';
+ if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+}
+
+function hubBotBrowseSnapshotFromConfig(cfg, activeTab) {
+ const src = hubBotPlainObject(cfg) || {};
+ const provider = text(src.provider).trim();
+ const oauthBound = src.auth_type === 'oauth_bearer' || src.auth_type === 'subscription' || provider === 'oauth-bearer';
+ const sel = $('hubbotApiProvider');
+ const decisionSel = $('hubbotDecisionProvider');
+ const decisionModel = $('hubbotDecisionModel');
+ return {
+  apiProvider: provider || (sel ? sel.value : ''),
+  apiBaseUrl: text(src.base_url),
+  apiModel: text(src.model),
+  apiKey: '',
+  apiKeyClear: false,
+  oauthBaseUrl: text(src.oauth_base_url || (oauthBound ? src.base_url : '')),
+  oauthModel: text(src.oauth_model || (oauthBound ? src.model : '')),
+  oauthToken: '',
+  oauthRefreshUrl: text(src.oauth_refresh_url),
+  oauthRefreshToken: '',
+  decisionProvider: decisionSel ? decisionSel.value : text(src.decision_provider),
+  decisionModel: decisionModel ? decisionModel.value : text(src.decision_model),
+  reasoningEffort: typeof hubBotReasoningEffort !== 'undefined' ? hubBotReasoningEffort : 'auto',
+  activeTab: activeTab || 'hubbotTabSub',
+  apiDirtyAt: 0,
+  oauthDirtyAt: 0,
+ };
+}
+
+function hubBotReapplyProviderDetailAfterSync(browseTab) {
+ const detail = hubBotProviderDetail;
+ if (!detail) return;
+ if (detail.kind !== 'api' && detail.panel !== 'hubbotPanelKey') return;
+ const savedCfg = hubBotPlainObject(hubBotConfigCache) || {};
+ hubBotProviderDetailSnapshot = hubBotBrowseSnapshotFromConfig(savedCfg, browseTab);
+ const detailProviderId = text(detail.providerId).trim();
+ if (!detailProviderId) return;
+ const sel = hubBotEnsureApiProviderOption(detailProviderId);
+ if (sel) sel.value = detailProviderId;
+ const sameSaved = detailProviderId === text(savedCfg.provider).trim() && text(savedCfg.auth_type).trim() === 'api_key';
+ if (sameSaved) {
+  if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = text(savedCfg.base_url || '');
+  if ($('hubbotApiModel')) $('hubbotApiModel').value = text(savedCfg.model || '');
+ } else if (typeof applyHubBotProviderDefaults === 'function') {
+  applyHubBotProviderDefaults();
+ }
+ hubBotClearApiKeyInputs();
+ if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
+}
+
 function hubBotEnterProviderDetail(kind, providerId) {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotTakeProviderFormSnapshot();
@@ -704,22 +772,17 @@ function hubBotEnterProviderDetail(kind, providerId) {
  };
  if (kind === 'api') {
   const sameSaved = text(cfg.provider).trim() === providerId && text(cfg.auth_type).trim() === 'api_key';
-  const sel = $('hubbotApiProvider');
-  if (sel) {
-   if (!Array.from(sel.options).some(opt => opt.value === providerId)) {
-    const opt = document.createElement('option');
-    opt.value = providerId;
-    opt.textContent = providerId;
-    sel.appendChild(opt);
-   }
-   sel.value = providerId;
-  }
-  if (!sameSaved) {
+  const sel = hubBotEnsureApiProviderOption(providerId);
+  if (sel) sel.value = providerId;
+  if (sameSaved) {
+   if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = text(cfg.base_url || '');
+   if ($('hubbotApiModel')) $('hubbotApiModel').value = text(cfg.model || '');
+   hubBotClearApiKeyInputs();
+  } else {
    const def = hubBotProviderDefaultsFor(cfg, providerId) || { baseUrl: '', model: '' };
    if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = text(def.baseUrl);
    if ($('hubbotApiModel')) $('hubbotApiModel').value = text(def.model);
-   if ($('hubbotApiKey')) $('hubbotApiKey').value = '';
-   if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+   hubBotClearApiKeyInputs();
   }
   hubBotShowPanel('hubbotTabKey');
   if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
@@ -772,7 +835,10 @@ function hubBotHandleProviderTabSwitch(tabId) {
 function hubBotOnProviderConfigSynced() {
  hubBotApiDirtyAt = 0;
  hubBotOauthDirtyAt = 0;
+ const prev = hubBotProviderDetailSnapshot;
+ hubBotResyncBrowseTab = prev && prev.activeTab ? prev.activeTab : 'hubbotTabSub';
  hubBotProviderDetailSnapshot = null;
+ hubBotPendingProviderResync = true;
 }
 
 function hubBotOnProviderDialogClosed() {
@@ -789,6 +855,12 @@ function hubBotOnProviderDialogClosed() {
 
 function renderHubBotProviderUi() {
  hubBotEnsureProviderDetailHeads();
+ if (hubBotPendingProviderResync) {
+  hubBotPendingProviderResync = false;
+  const browseTab = hubBotResyncBrowseTab;
+  hubBotResyncBrowseTab = 'hubbotTabSub';
+  hubBotReapplyProviderDetailAfterSync(browseTab);
+ }
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  const connMap = hubBotProviderConnections(cfg);
  const rows = hubBotProviderRows(cfg);

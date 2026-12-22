@@ -349,6 +349,20 @@ function applyHubBotDecisionProviderDefaults() {
  if ($('hubbotDecisionModel')) $('hubbotDecisionModel').value = def.model;
  if ($('hubbotDecisionBaseUrl')) $('hubbotDecisionBaseUrl').value = def.baseUrl;
 }
+function renderHubBotApiProviderOptions() {}
+function renderHubBotDecisionSection() {}
+function renderHubBotFallbackSection() {}
+function syncHubBotWebSearchUi(cfg) {}
+function syncHubBotReasoningGroup() {}
+function hubBotWatchdogEnabled(cfg) { return true; }
+function hubBotMainKeyStatusText(cfg) { return ''; }
+function hubBotKeyPlaceholder(hasSavedKey) { return ''; }
+function hubBotMainKeySaved(cfg) { return false; }
+function renderHubBotDefaultGuidelines() {}
+function renderHubBotMemories() {}
+function renderHubBotMissions() {}
+function renderHubBotRoutines() {}
+function renderHubBotJobs() {}
 """
 
 _WIRE_JS = r"""
@@ -1185,6 +1199,146 @@ _SCENARIO_SAVE_BACK = r"""
 })()
 """
 
+_SCENARIO_RESYNC_BEFORE_FETCH_DEEPSEEK = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = null;
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ document.querySelector('.hubbot-prov-row[data-provider-id="deepseek"]').click();
+ const beforeSync = {
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  provider: $('hubbotApiProvider').value,
+  baseUrl: $('hubbotApiBaseUrl').value,
+  model: $('hubbotApiModel').value,
+ };
+ hubBotConfigCache = __hubBotTestConfig({
+  provider: 'openai',
+  auth_type: 'api_key',
+  base_url: 'https://api.openai.com/v1',
+  model: 'gpt-4.1-mini',
+  has_api_key: true,
+  api_key_hint: 'sk-openai...9999',
+ });
+ syncHubBotDialog();
+ const afterSync = {
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  provider: $('hubbotApiProvider').value,
+  baseUrl: $('hubbotApiBaseUrl').value,
+  model: $('hubbotApiModel').value,
+  apiKey: $('hubbotApiKey').value,
+  keyClear: $('hubbotApiKeyClear').checked,
+  headTitle: document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-detail-title').textContent,
+ };
+ const keyInput = $('hubbotApiKey');
+ keyInput.value = 'sk-deepseek-scenario-a';
+ keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+ const values = collectHubBotConfigFormValues();
+ const payload = buildHubBotConfigPayload(values, hubBotConfigCache);
+ return {
+  beforeSync,
+  afterSync,
+  saveIntent: values.saveIntent,
+  payload,
+ };
+})()
+"""
+
+_SCENARIO_REOPEN_SAVED_PROVIDER_RESETS_FIELDS = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig({
+  provider: 'openai',
+  auth_type: 'api_key',
+  base_url: 'https://api.openai.com/v1',
+  model: 'gpt-4.1-mini',
+  has_api_key: true,
+  api_key_hint: 'sk-openai...9999',
+ });
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ document.querySelector('.hubbot-prov-row[data-provider-id="deepseek"]').click();
+ const setInput = (id, value) => {
+  const node = $(id);
+  node.value = value;
+  node.dispatchEvent(new Event('input', { bubbles: true }));
+ };
+ setInput('hubbotApiBaseUrl', 'https://api.deepseek.com');
+ setInput('hubbotApiModel', 'deepseek-chat');
+ setInput('hubbotApiKey', 'sk-deepseek-stale-b');
+ $('hubbotTabSub').click();
+ const afterTabSwitch = {
+  detail: hubBotProviderDetail,
+  provider: $('hubbotApiProvider').value,
+  baseUrl: $('hubbotApiBaseUrl').value,
+  model: $('hubbotApiModel').value,
+  apiKey: $('hubbotApiKey').value,
+ };
+ document.querySelector('.hubbot-prov-row[data-provider-id="openai"]').click();
+ const afterOpenSaved = {
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  provider: $('hubbotApiProvider').value,
+  baseUrl: $('hubbotApiBaseUrl').value,
+  model: $('hubbotApiModel').value,
+  apiKey: $('hubbotApiKey').value,
+  keyClear: $('hubbotApiKeyClear').checked,
+ };
+ const values = collectHubBotConfigFormValues();
+ const payload = buildHubBotConfigPayload(values, hubBotConfigCache);
+ return {
+  afterTabSwitch,
+  afterOpenSaved,
+  saveIntent: values.saveIntent,
+  payload,
+ };
+})()
+"""
+
+_SCENARIO_RESYNC_IN_DETAIL_DEEPSEEK = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig();
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ document.querySelector('.hubbot-prov-row[data-provider-id="deepseek"]').click();
+ const beforeSync = {
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  provider: $('hubbotApiProvider').value,
+  baseUrl: $('hubbotApiBaseUrl').value,
+  model: $('hubbotApiModel').value,
+ };
+ hubBotConfigCache = __hubBotTestConfig({
+  provider: 'openai',
+  auth_type: 'api_key',
+  base_url: 'https://api.openai.com/v1',
+  model: 'gpt-4.1-mini',
+  has_api_key: true,
+  api_key_hint: 'sk-openai...9999',
+ });
+ syncHubBotDialog();
+ const afterSync = {
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  provider: $('hubbotApiProvider').value,
+  baseUrl: $('hubbotApiBaseUrl').value,
+  model: $('hubbotApiModel').value,
+  apiKey: $('hubbotApiKey').value,
+  keyClear: $('hubbotApiKeyClear').checked,
+  headTitle: document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-detail-title').textContent,
+ };
+ const keyInput = $('hubbotApiKey');
+ keyInput.value = 'sk-deepseek-scenario-c';
+ keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+ const values = collectHubBotConfigFormValues();
+ const payload = buildHubBotConfigPayload(values, hubBotConfigCache);
+ return {
+  beforeSync,
+  afterSync,
+  saveIntent: values.saveIntent,
+  payload,
+ };
+})()
+"""
+
 _SCENARIOS = [
     {
         "name": "browse_icons_groups_filter_and_enter",
@@ -1284,6 +1438,30 @@ _SCENARIOS = [
         "theme": "dark",
         "script": _SCENARIO_SAVE_BACK,
     },
+    {
+        "name": "resync_before_fetch_deepseek_detail",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_RESYNC_BEFORE_FETCH_DEEPSEEK,
+    },
+    {
+        "name": "reopen_saved_provider_resets_fields",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_REOPEN_SAVED_PROVIDER_RESETS_FIELDS,
+    },
+    {
+        "name": "resync_in_detail_deepseek",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_RESYNC_IN_DETAIL_DEEPSEEK,
+    },
 ]
 
 
@@ -1325,6 +1503,7 @@ def _extracted_provider_helpers_js() -> str:
         "setHubBotSettingsStatus",
         "setHubBotAuthStatus",
         "renderHubBotSubCards",
+        "syncHubBotDialog",
         "renderHubBotAuthCard",
         "hubBotIsTerminalAuthStatus",
         "activateHubBotTab",
@@ -2050,6 +2229,73 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
             self.assertNotIn(key, r["payload"], f"Back must not leak unsaved {key} into save payload")
         self.assertTrue(r["savedUnchanged"], "Back mutated saved hubBotConfigCache")
 
+    # --- 5. Gate 3 provider-detail resync / stale-field scenarios (A, B, C) ---
+
+    def test_scenario_a_resync_before_initial_fetch_keeps_deepseek_detail(self) -> None:
+        r = self.results["resync_before_fetch_deepseek_detail"]["first"]
+        self.assertEqual(r["beforeSync"]["detailProvider"], "deepseek")
+        self.assertEqual(r["beforeSync"]["provider"], "deepseek")
+        self.assertEqual(r["beforeSync"]["baseUrl"], "https://api.deepseek.com")
+        after = r["afterSync"]
+        self.assertEqual(after["detailProvider"], "deepseek")
+        self.assertEqual(after["headTitle"], "DeepSeek")
+        self.assertEqual(after["provider"], "deepseek")
+        self.assertEqual(after["baseUrl"], "https://api.deepseek.com", "sync leaked saved OpenAI base_url into DeepSeek detail")
+        self.assertEqual(after["model"], "deepseek-chat", "sync leaked saved OpenAI model into DeepSeek detail")
+        self.assertEqual(after["apiKey"], "")
+        self.assertFalse(after["keyClear"])
+        self.assertEqual(r["saveIntent"], "api")
+        payload = r["payload"]
+        self.assertEqual(payload["provider"], "deepseek")
+        self.assertEqual(payload["base_url"], "https://api.deepseek.com")
+        self.assertEqual(payload["model"], "deepseek-chat")
+        self.assertEqual(payload["api_key"], "sk-deepseek-scenario-a")
+        self.assertNotEqual(payload["base_url"], "https://api.openai.com/v1")
+        self.assertNotEqual(payload["model"], "gpt-4.1-mini")
+
+    def test_scenario_b_reopening_saved_provider_resets_stale_edits(self) -> None:
+        r = self.results["reopen_saved_provider_resets_fields"]["first"]
+        switched = r["afterTabSwitch"]
+        self.assertIsNone(switched["detail"])
+        self.assertEqual(switched["baseUrl"], "https://api.deepseek.com")
+        self.assertEqual(switched["model"], "deepseek-chat")
+        self.assertEqual(switched["apiKey"], "sk-deepseek-stale-b")
+        opened = r["afterOpenSaved"]
+        self.assertEqual(opened["detailProvider"], "openai")
+        self.assertEqual(opened["provider"], "openai")
+        self.assertEqual(opened["baseUrl"], "https://api.openai.com/v1", "stale DeepSeek base_url survived reopening saved OpenAI")
+        self.assertEqual(opened["model"], "gpt-4.1-mini", "stale DeepSeek model survived reopening saved OpenAI")
+        self.assertEqual(opened["apiKey"], "", "stale DeepSeek api key survived reopening saved OpenAI")
+        self.assertFalse(opened["keyClear"])
+        self.assertEqual(r["saveIntent"], "api")
+        payload = r["payload"]
+        self.assertEqual(payload["provider"], "openai")
+        self.assertEqual(payload["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(payload["model"], "gpt-4.1-mini")
+        self.assertNotIn("api_key", payload)
+        self.assertNotEqual(payload.get("api_key"), "sk-deepseek-stale-b")
+
+    def test_scenario_c_config_resync_in_detail_keeps_deepseek_detail(self) -> None:
+        r = self.results["resync_in_detail_deepseek"]["first"]
+        self.assertEqual(r["beforeSync"]["detailProvider"], "deepseek")
+        self.assertEqual(r["beforeSync"]["baseUrl"], "https://api.deepseek.com")
+        after = r["afterSync"]
+        self.assertEqual(after["detailProvider"], "deepseek")
+        self.assertEqual(after["headTitle"], "DeepSeek")
+        self.assertEqual(after["provider"], "deepseek")
+        self.assertEqual(after["baseUrl"], "https://api.deepseek.com", "config resync leaked saved OpenAI base_url into DeepSeek detail")
+        self.assertEqual(after["model"], "deepseek-chat", "config resync leaked saved OpenAI model into DeepSeek detail")
+        self.assertEqual(after["apiKey"], "")
+        self.assertFalse(after["keyClear"])
+        self.assertEqual(r["saveIntent"], "api")
+        payload = r["payload"]
+        self.assertEqual(payload["provider"], "deepseek")
+        self.assertEqual(payload["base_url"], "https://api.deepseek.com")
+        self.assertEqual(payload["model"], "deepseek-chat")
+        self.assertEqual(payload["api_key"], "sk-deepseek-scenario-c")
+        self.assertNotEqual(payload["base_url"], "https://api.openai.com/v1")
+        self.assertNotEqual(payload["model"], "gpt-4.1-mini")
+
 
 # ---------------------------------------------------------------------------
 # Backend credential isolation (hubbot_auth.ts)
@@ -2145,6 +2391,30 @@ try {
     results.probeAfterOauth = { storedOauthToken: stored.oauth_token, probe, requests: seen.slice() };
   }
 
+  // 2d. Provider switch keeps Provider B's own oauth_refresh_token while blocking Provider A's.
+  {
+    const host = makeHost();
+    saveHubBotConfig(host, {
+      provider: "claude-sub",
+      auth_type: "subscription",
+      oauth_refresh_token: "refresh-token-provider-b",
+    });
+    saveHubBotConfig(host, {
+      provider: "oauth-bearer",
+      auth_type: "subscription",
+      base_url: "https://api.openai.com/v1",
+      oauth_token: "oauth-token-provider-a",
+      oauth_refresh_token: "refresh-token-provider-a",
+    });
+    const afterA = loadHubBotConfig(host);
+    saveHubBotConfig(host, { provider: "claude-sub", auth_type: "subscription" });
+    const afterB = loadHubBotConfig(host);
+    results.saveRefreshTokenScope = {
+      providerA: { provider: afterA.provider, oauth_refresh_token: afterA.oauth_refresh_token },
+      providerB: { provider: afterB.provider, oauth_token: afterB.oauth_token, oauth_refresh_token: afterB.oauth_refresh_token },
+    };
+  }
+
   // 2c. Direct probe of a saved ollama provider still reaches the local mock.
   {
     const host = makeHost();
@@ -2233,6 +2503,19 @@ class HubBotAuthCredentialIsolationTests(unittest.TestCase):
         payload = self.results["probeAfterOauth"]
         self.assertEqual(payload["storedOauthToken"], "oauth-leak-canary-token-3333")
         self._assert_probe_isolated(payload, ("oauth-leak-canary-token-3333", "oauth-refresh-canary-4444"), "probe_after_oauth")
+
+    def test_provider_switch_preserves_provider_b_refresh_token_and_blocks_a(self) -> None:
+        r = self.results["saveRefreshTokenScope"]
+        self.assertEqual(r["providerA"]["provider"], "oauth-bearer")
+        self.assertEqual(r["providerA"]["oauth_refresh_token"], "refresh-token-provider-a")
+        self.assertEqual(r["providerB"]["provider"], "claude-sub")
+        self.assertEqual(
+            r["providerB"]["oauth_refresh_token"],
+            "refresh-token-provider-b",
+            "Provider B existing oauth_refresh_token was not preserved on switch",
+        )
+        self.assertNotEqual(r["providerB"]["oauth_refresh_token"], "refresh-token-provider-a")
+        self.assertEqual(r["providerB"]["oauth_token"], "", "Provider A oauth_token leaked on provider switch")
 
     def test_direct_ollama_probe_reaches_mock_without_credentials(self) -> None:
         payload = self.results["directOllamaProbe"]
