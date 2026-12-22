@@ -238,8 +238,13 @@
    single-line room rows: 24px avatars, compact padding, and a single teal
    accent while pressed. .ktm-room-time/.ktm-room-prev collapse, but
    .ktm-room-sub itself stays visible so the .unread-dot badge keeps
-   rendering next to the title (same contract as the mobile strip). */
-.ktm-side-compact-btn{padding:4px 9px;font-size:10.5px;font-weight:600;white-space:nowrap;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--soft);flex-shrink:0}
+   rendering next to the title (same contract as the mobile strip).
+   W6: the toggle is an icon-only 28x28 square (inline SVG panel glyph);
+   aria-pressed/aria-label/title carry the state instead of a text label. */
+/* Sizing sits under .ktm-side-head so padding:0 beats the generic
+   ".ktm-side-head button" rule (0,1,1 > bare class 0,1,0). */
+.ktm-side-head .ktm-side-compact-btn{width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--soft);flex-shrink:0}
+.ktm-side-compact-btn .ktm-ico{width:14px;height:14px;display:block;flex-shrink:0;pointer-events:none}
 .ktm-side-compact-btn:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
 .ktm-side-compact-btn[aria-pressed="true"]{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));background:color-mix(in srgb,var(--teal) 14%,transparent);color:var(--teal)}
 @media (hover: hover){
@@ -255,6 +260,7 @@
  .is-side-compact .ktm-side-head{flex-wrap:wrap;row-gap:5px;gap:5px;padding:8px 9px}
  .is-side-compact .ktm-side-head strong{font-size:12.5px}
  .is-side-compact .ktm-side-head button{padding:4px 7px;font-size:10.5px}
+ .is-side-compact .ktm-side-head .ktm-side-compact-btn{padding:0}
  .is-side-compact .ktm-side-tools{padding:7px 8px 5px;gap:5px}
  .is-side-compact .ktm-side-search{padding:5px 24px 5px 9px;font-size:11.5px}
  .is-side-compact .ktm-side-filters{gap:3px}
