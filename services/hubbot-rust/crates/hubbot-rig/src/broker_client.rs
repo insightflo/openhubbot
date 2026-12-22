@@ -151,6 +151,106 @@ pub enum ManualNoteWriteOutcome {
     Deactivated,
 }
 
+/// Known broker-side web-fetch rejection codes. Every one of these is an
+/// expected, model-retry outcome (never a public GitHub defect issue), so the
+/// client maps them to [`WebFetchOutcome::Rejected`] instead of
+/// [`BrokerError`].
+pub const WEB_FETCH_ERROR_CODES: [&str; 11] = [
+    "invalid_url",
+    "private_address_blocked",
+    "url_contains_secret_or_pii",
+    "unsupported_content_type",
+    "unsupported_content_encoding",
+    "empty_content",
+    "response_too_large",
+    "too_many_redirects",
+    "upstream_http_error",
+    "upstream_timeout",
+    "upstream_fetch_failed",
+];
+
+/// One successful `POST /api/hubbot/internal/web-fetch` payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebFetchResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub final_url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub total_chars: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_offset: usize,
+}
+
+/// Result of one broker web fetch: either page content or a known,
+/// non-defect rejection (blocked URL, unsupported type, upstream failure).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebFetchOutcome {
+    Ok(WebFetchResult),
+    Rejected { code: String, message: String },
+}
+
+/// Known broker custom-skill client rejections (validation, critic screen,
+/// duplicate slug, quota, or missing target). These are model-guidance
+/// outcomes, never broker defects.
+pub const CUSTOM_SKILL_REJECTION_CODES: [&str; 5] = [
+    "critic_rejected",
+    "duplicate_skill_slug",
+    "custom_skill_limit",
+    "invalid_custom_skill",
+    "not_found",
+];
+
+/// Result of one custom-skill create/update request.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CustomSkillWriteOutcome {
+    Ok(Value),
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+/// Typed view of one `custom_skills` row from the broker context or skill
+/// list. `prompt_chars` / `prompt_truncated` are additive and default cleanly
+/// for older brokers that only sent `prompt`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerCustomSkill {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub prompt_chars: Option<usize>,
+    #[serde(default)]
+    pub prompt_truncated: Option<bool>,
+}
+
 #[derive(Deserialize)]
 struct ManualNotesGetResponse {
     #[serde(default)]
@@ -737,6 +837,83 @@ impl BrokerClient {
             status.as_u16(),
             self.redact(body_text.trim())
         ))
+    }
+
+    /// Fetch one external web page through the broker's internal web-fetch
+    /// proxy (`POST /api/hubbot/internal/web-fetch`).
+    ///
+    /// Known broker rejection codes map to [`WebFetchOutcome::Rejected`] so
+    /// expected URL/content rejections never become broker-defect telemetry.
+    /// Error strings never echo the raw request URL.
+    pub async fn web_fetch(
+        &self,
+        url: &str,
+        max_chars: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<WebFetchOutcome, BrokerError> {
+        let mut body = serde_json::Map::new();
+        body.insert("url".to_owned(), Value::String(url.to_owned()));
+        if let Some(max_chars) = max_chars {
+            body.insert(
+                "max_chars".to_owned(),
+                Value::Number(serde_json::Number::from(max_chars)),
+            );
+        }
+        if let Some(offset) = offset {
+            body.insert(
+                "offset".to_owned(),
+                Value::Number(serde_json::Number::from(offset)),
+            );
+        }
+        let response = self
+            .request(Method::POST, "/api/hubbot/internal/web-fetch")
+            .timeout(Duration::from_secs(20))
+            .json(&Value::Object(body))
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        if let Some(value) = parsed.as_ref() {
+            let ok_false = value.get("ok").and_then(Value::as_bool) == Some(false);
+            if ok_false
+                && let Some(code) = value.get("error").and_then(Value::as_str)
+            {
+                if WEB_FETCH_ERROR_CODES.contains(&code) {
+                    let message = value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    return Ok(WebFetchOutcome::Rejected {
+                        code: code.to_owned(),
+                        message: sanitize_web_fetch_message(message, url, &self.redactor),
+                    });
+                }
+                if !(200..300).contains(&status) {
+                    return Err(BrokerError::Status {
+                        status,
+                        body: "web_fetch_rejected".to_owned(),
+                    });
+                }
+                return Err(BrokerError::Decode(
+                    "web_fetch_unknown_error_code".to_owned(),
+                ));
+            }
+        }
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "web_fetch_request_failed".to_owned(),
+            });
+        }
+        let value = parsed.ok_or_else(|| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
+        let result: WebFetchResult = serde_json::from_value(value)
+            .map_err(|_| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
+        Ok(WebFetchOutcome::Ok(result))
     }
 
     /// List chat rooms, optionally filtering by room kind and search text.
@@ -1463,7 +1640,7 @@ impl BrokerClient {
         category: Option<&str>,
         prompt: &str,
         enabled: Option<bool>,
-    ) -> Result<Value, BrokerError> {
+    ) -> Result<CustomSkillWriteOutcome, BrokerError> {
         let mut body = serde_json::Map::new();
         body.insert("slug".to_owned(), Value::from(slug));
         body.insert("name".to_owned(), Value::from(name));
@@ -1474,7 +1651,7 @@ impl BrokerClient {
         if let Some(enabled) = enabled {
             body.insert("enabled".to_owned(), Value::from(enabled));
         }
-        self.send_json(
+        self.send_custom_skill_write(
             self.request(Method::POST, "/api/hubbot/skills/custom")
                 .json(&Value::Object(body)),
         )
@@ -1494,7 +1671,7 @@ impl BrokerClient {
         category: Option<&str>,
         prompt: Option<&str>,
         enabled: Option<bool>,
-    ) -> Result<Value, BrokerError> {
+    ) -> Result<CustomSkillWriteOutcome, BrokerError> {
         let id_or_slug = id_or_slug.trim();
         if id_or_slug.chars().all(|ch| ch == '.') {
             return Err(BrokerError::Encode(
@@ -1518,8 +1695,50 @@ impl BrokerClient {
             "/api/hubbot/skills/custom/{}",
             percent_encode_path_segment(id_or_slug)
         );
-        self.send_json(self.request(Method::PUT, &path).json(&Value::Object(body)))
+        self.send_custom_skill_write(
+            self.request(Method::PUT, &path).json(&Value::Object(body)),
+        )
+        .await
+    }
+
+    async fn send_custom_skill_write(
+        &self,
+        builder: RequestBuilder,
+    ) -> Result<CustomSkillWriteOutcome, BrokerError> {
+        let response = builder
+            .send()
             .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        if let Some(value) = parsed.as_ref()
+            && value.get("ok").and_then(Value::as_bool) == Some(false)
+            && let Some(code) = value.get("error").and_then(Value::as_str)
+            && CUSTOM_SKILL_REJECTION_CODES.contains(&code)
+        {
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Ok(CustomSkillWriteOutcome::Rejected {
+                status,
+                code: code.to_owned(),
+                message: self.redact(message),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "custom_skill_request_failed".to_owned(),
+            });
+        }
+        let value = parsed
+            .ok_or_else(|| BrokerError::Decode("custom_skill_response_malformed".to_owned()))?;
+        Ok(CustomSkillWriteOutcome::Ok(value))
     }
 
     async fn post_empty(&self, path: &str) -> Result<Value, BrokerError> {
@@ -1591,6 +1810,21 @@ impl BrokerClient {
     fn redact(&self, input: &str) -> String {
         self.redactor.redact(input)
     }
+}
+
+fn sanitize_web_fetch_message(
+    message: &str,
+    request_url: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    let redacted = redactor.redact(message);
+    let trimmed_url = request_url.trim();
+    let without_url = if trimmed_url.is_empty() {
+        redacted
+    } else {
+        redacted.replace(trimmed_url, "[URL]")
+    };
+    without_url.trim().to_owned()
 }
 
 fn validate_loopback_base_url(raw: &str) -> Result<(), BrokerError> {
@@ -3423,11 +3657,17 @@ mod tests {
             )
             .await
             .expect("create custom skill");
+        let CustomSkillWriteOutcome::Ok(created) = created else {
+            panic!("expected created skill payload");
+        };
         assert_eq!(created["skill"]["version"], 1);
         let updated = client
             .update_custom_skill("weekly-wrap", None, Some("ops"), Some("개선된 절차"), None)
             .await
             .expect("update custom skill");
+        let CustomSkillWriteOutcome::Ok(updated) = updated else {
+            panic!("expected updated skill payload");
+        };
         assert_eq!(updated["skill"]["version"], 2);
 
         let requests = server.requests();
