@@ -222,6 +222,7 @@ function renderMessengerSidebar(opts) {
  ].join('|');
  if (list.dataset.renderSig === sidebarSig) return;
  list.dataset.renderSig = sidebarSig;
+ if (typeof ktmRoomListFlipCapture === 'function') ktmRoomListFlipCapture();
  const prevScrollTop = list.scrollTop, prevScrollLeft = list.scrollLeft;
  list.replaceChildren();
  const renderRoomRow = (entry, rowParent = list) => {

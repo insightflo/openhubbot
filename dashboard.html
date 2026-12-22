@@ -4051,6 +4051,25 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .is-side-compact .ktm-room-sub{margin-top:0;justify-content:flex-start;flex-shrink:0}
  .is-side-compact .ktm-room-sub .unread-dot{min-width:16px;height:16px;font-size:9.5px;padding:0 4px}
 }
+
+/* --- W7: unread->read 2-stage settling (Stage 1 pill + 1800ms bar, Stage 2 FLIP 220ms) --- */
+.ktm-room-item.is-read-settling{opacity:.75}
+.ktm-room-item.is-read-settling .unread-dot{display:none}
+.ktm-read-settle-pill{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;border:1px solid color-mix(in srgb,var(--teal) 45%,var(--border));background:color-mix(in srgb,var(--teal) 10%,transparent);color:var(--ktm-tab-accent-teal,var(--teal));font:700 10px/1.5 ui-monospace,SFMono-Regular,monospace;white-space:nowrap;flex-shrink:0}
+/* Light-theme settling contrast: .is-read-settling keeps opacity:.75, so muted
+   text and the teal pill would drop below AA after compositing. Darken both
+   foregrounds so the effective (0.75-opacity) contrast stays >= 4.5:1. */
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-time,
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-prev{color:var(--text)}
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:var(--text)}
+.ktm-room-item.is-read-settling.active .ktm-room-time,
+.ktm-room-item.is-read-settling.active .ktm-room-prev{color:var(--text)}
+.ktm-read-settle-bar{position:absolute;left:12px;right:12px;bottom:1px;height:2px;border-radius:1px;background:var(--teal);transform-origin:left center;transform:scaleX(1);animation:ktmReadSettleBar 1800ms linear forwards;pointer-events:none}
+@keyframes ktmReadSettleBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+.ktm-room-row-wrap.ktm-flip-settling{transition:transform 220ms cubic-bezier(.22,1,.36,1);z-index:1}
+@media (prefers-reduced-motion:reduce){.ktm-read-settle-bar{animation:none;transform:scaleX(0)}.ktm-room-row-wrap.ktm-flip-settling{transition:none}}
+:root.reduced-motion .ktm-read-settle-bar{animation:none;transform:scaleX(0)}
+:root.reduced-motion .ktm-room-row-wrap.ktm-flip-settling{transition:none}
 </style>
 </head>
 <body>
@@ -20515,6 +20534,7 @@ function markActiveRoomReadOnLeave(roomId, opts = {}) {
  if (!cfg || cfg.id !== roomId || cfg.type === 'history') return;
  const raw = roomRawMessages(cfg, buildRoomIndex(messengerMessagePool()));
  void markIncomingRead(raw, opts);
+ if (typeof ktmRoomSettleBegin === 'function') ktmRoomSettleBegin(roomId);
  clearRoomUnreadDivider(roomId);
  updateUnreadBadge();
  const unloading = Boolean(opts && (opts.unloading || opts.keepalive));
@@ -21236,6 +21256,7 @@ function renderMessengerSidebar(opts) {
  ].join('|');
  if (list.dataset.renderSig === sidebarSig) return;
  list.dataset.renderSig = sidebarSig;
+ if (typeof ktmRoomListFlipCapture === 'function') ktmRoomListFlipCapture();
  const prevScrollTop = list.scrollTop, prevScrollLeft = list.scrollLeft;
  list.replaceChildren();
  const renderRoomRow = (entry, rowParent = list) => {
@@ -26872,6 +26893,160 @@ if ($('ktmSidebarCompactBtn')) {
 }
 applyKtmSidebarCompact(ktmSidebarCompactStored(), { persist: false });
 
+// --- W7: unread->read 2-stage settling ---
+const KTM_ROOM_SETTLE_TIMEOUT_MS = 4000;
+const KTM_ROOM_FLIP_DURATION_MS = 220;
+const ktmRoomSettleState = new Map();
+let ktmRoomFlipBeforeTops = null;
+let ktmRoomFlipScheduled = false;
+function ktmIsReducedMotion() {
+ return Boolean((typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList.contains('reduced-motion')));
+}
+function ktmReadRowUnreadCount(item, roomId) {
+ // Exact live count beats the 99+-clamped dot text so unread regrowth is always detected.
+ if (typeof roomRawMessages === 'function' && typeof unreadForMe === 'function') {
+  try {
+   const cfg = typeof roomConfig === 'function' ? roomConfig(roomId) : null;
+   const raw = cfg ? roomRawMessages(cfg) : null;
+   if (Array.isArray(raw)) return unreadForMe(raw).length;
+  } catch {}
+ }
+ if (item && item.classList.contains('has-unread')) {
+  const dot = item.querySelector('.unread-dot');
+  return parseInt(dot && dot.textContent, 10) || 1;
+ }
+ return 0;
+}
+function ktmClearRoomSettleDom(roomId) {
+ const item = document.querySelector(`#ktmRoomList .ktm-room-item[data-room-id="${CSS.escape(roomId)}"]`);
+ if (!item) return;
+ item.classList.remove('is-read-settling');
+ const pill = item.querySelector('.ktm-read-settle-pill');
+ if (pill) pill.remove();
+ const wrap = item.closest('.ktm-room-row-wrap');
+ if (wrap) {
+  const bar = wrap.querySelector('.ktm-read-settle-bar');
+  if (bar) bar.remove();
+ }
+}
+function ktmApplyRoomSettleDom(item, startedAt) {
+ if (!item) return;
+ item.classList.add('is-read-settling');
+ const sub = item.querySelector('.ktm-room-sub');
+ if (sub && !sub.querySelector('.ktm-read-settle-pill')) {
+  sub.append(el('span', 'ktm-read-settle-pill', typeof t === 'function' ? t('✓ 읽음', '✓ Read') : '✓ 읽음'));
+ }
+ const wrap = item.closest('.ktm-room-row-wrap');
+ if (wrap && !wrap.querySelector('.ktm-read-settle-bar')) {
+  const bar = el('i', 'ktm-read-settle-bar');
+  bar.setAttribute('aria-hidden', 'true');
+  if (startedAt != null) {
+   const elapsed = Math.max(0, Date.now() - startedAt);
+   if (elapsed > 0) bar.style.animationDelay = `-${elapsed}ms`;
+  }
+  wrap.append(bar);
+ }
+}
+function ktmRoomSettleBegin(roomId) {
+ if (!roomId || ktmIsReducedMotion()) return;
+ const item = document.querySelector(`#ktmRoomList .ktm-room-item[data-room-id="${CSS.escape(String(roomId))}"]`);
+ if (!item || !item.classList.contains('has-unread')) return;
+ const prev = ktmRoomSettleState.get(roomId);
+ if (prev && prev.timer) clearTimeout(prev.timer);
+ const startedAt = Date.now();
+ const unreadCount = ktmReadRowUnreadCount(item, roomId);
+ const timer = setTimeout(() => {
+  ktmRoomSettleState.delete(roomId);
+  ktmClearRoomSettleDom(roomId);
+ }, KTM_ROOM_SETTLE_TIMEOUT_MS);
+ ktmRoomSettleState.set(roomId, { startedAt, unreadCount, timer });
+ ktmApplyRoomSettleDom(item, startedAt);
+}
+function ktmRoomListFlipCapture() {
+ if (ktmRoomSettleState.size === 0) return;
+ const list = document.getElementById('ktmRoomList');
+ if (!list) return;
+ const listRect = list.getBoundingClientRect();
+ const scrollTop = list.scrollTop || 0;
+ const tops = new Map();
+ for (const wrap of list.querySelectorAll('.ktm-room-row-wrap')) {
+  const item = wrap.querySelector('.ktm-room-item[data-room-id]');
+  const rid = item ? item.dataset.roomId : '';
+  if (!rid) continue;
+  const rect = wrap.getBoundingClientRect();
+  if (rect.height <= 0) continue;
+  tops.set(rid, rect.top - listRect.top + scrollTop);
+ }
+ ktmRoomFlipBeforeTops = tops;
+ if (!ktmRoomFlipScheduled) {
+  ktmRoomFlipScheduled = true;
+  queueMicrotask(ktmRoomListFlipPlay);
+ }
+}
+function ktmRoomListFlipPlay() {
+ ktmRoomFlipScheduled = false;
+ const beforeTops = ktmRoomFlipBeforeTops;
+ ktmRoomFlipBeforeTops = null;
+ if (ktmRoomSettleState.size === 0) return;
+ const list = document.getElementById('ktmRoomList');
+ if (!list) return;
+ let settledCount = 0;
+ for (const [roomId, entry] of Array.from(ktmRoomSettleState.entries())) {
+  const item = list.querySelector(`.ktm-room-item[data-room-id="${CSS.escape(String(roomId))}"]`);
+  if (item && item.classList.contains('has-unread')) {
+   const nextCount = ktmReadRowUnreadCount(item, roomId);
+   if (nextCount > entry.unreadCount) {
+    if (entry.timer) clearTimeout(entry.timer);
+    ktmRoomSettleState.delete(roomId);
+   } else if (!ktmIsReducedMotion()) {
+    ktmApplyRoomSettleDom(item, entry.startedAt);
+   }
+  } else {
+   if (entry.timer) clearTimeout(entry.timer);
+   ktmRoomSettleState.delete(roomId);
+   settledCount++;
+  }
+ }
+ if (settledCount === 0 || ktmIsReducedMotion() || !beforeTops || beforeTops.size === 0) return;
+ const listRect = list.getBoundingClientRect();
+ const scrollTop = list.scrollTop || 0;
+ const moved = [];
+ for (const wrap of list.querySelectorAll('.ktm-room-row-wrap')) {
+  const item = wrap.querySelector('.ktm-room-item[data-room-id]');
+  const rid = item ? item.dataset.roomId : '';
+  if (!rid) continue;
+  const before = beforeTops.get(rid);
+  if (before == null) continue;
+  const rect = wrap.getBoundingClientRect();
+  if (rect.height <= 0) continue;
+  const after = rect.top - listRect.top + scrollTop;
+  const dy = before - after;
+  if (Math.abs(dy) >= 1) moved.push({ wrap, dy });
+ }
+ if (moved.length === 0) return;
+ for (const { wrap, dy } of moved) {
+  wrap.classList.remove('ktm-flip-settling');
+  wrap.style.transform = `translateY(${dy}px)`;
+ }
+ void list.offsetWidth;
+ requestAnimationFrame(() => {
+  for (const { wrap } of moved) {
+   wrap.classList.add('ktm-flip-settling');
+   wrap.style.transform = '';
+   let cleaned = false;
+   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    wrap.classList.remove('ktm-flip-settling');
+    wrap.removeEventListener('transitionend', onEnd);
+    clearTimeout(fallbackTimer);
+   };
+   const onEnd = ev => { if (ev && ev.target === wrap && ev.propertyName === 'transform') cleanup(); };
+   const fallbackTimer = setTimeout(cleanup, KTM_ROOM_FLIP_DURATION_MS + 100);
+   wrap.addEventListener('transitionend', onEnd);
+  }
+ });
+}
 function renderMentionParagraph(rawText, bubbleEl = null) {
  const str = text(rawText);
  // HubBot report markers render as clickable cards instead of raw bracket syntax.

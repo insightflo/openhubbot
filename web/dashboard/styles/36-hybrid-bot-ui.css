@@ -277,3 +277,22 @@
  .is-side-compact .ktm-room-sub{margin-top:0;justify-content:flex-start;flex-shrink:0}
  .is-side-compact .ktm-room-sub .unread-dot{min-width:16px;height:16px;font-size:9.5px;padding:0 4px}
 }
+
+/* --- W7: unread->read 2-stage settling (Stage 1 pill + 1800ms bar, Stage 2 FLIP 220ms) --- */
+.ktm-room-item.is-read-settling{opacity:.75}
+.ktm-room-item.is-read-settling .unread-dot{display:none}
+.ktm-read-settle-pill{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;border:1px solid color-mix(in srgb,var(--teal) 45%,var(--border));background:color-mix(in srgb,var(--teal) 10%,transparent);color:var(--ktm-tab-accent-teal,var(--teal));font:700 10px/1.5 ui-monospace,SFMono-Regular,monospace;white-space:nowrap;flex-shrink:0}
+/* Light-theme settling contrast: .is-read-settling keeps opacity:.75, so muted
+   text and the teal pill would drop below AA after compositing. Darken both
+   foregrounds so the effective (0.75-opacity) contrast stays >= 4.5:1. */
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-time,
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-prev{color:var(--text)}
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:var(--text)}
+.ktm-room-item.is-read-settling.active .ktm-room-time,
+.ktm-room-item.is-read-settling.active .ktm-room-prev{color:var(--text)}
+.ktm-read-settle-bar{position:absolute;left:12px;right:12px;bottom:1px;height:2px;border-radius:1px;background:var(--teal);transform-origin:left center;transform:scaleX(1);animation:ktmReadSettleBar 1800ms linear forwards;pointer-events:none}
+@keyframes ktmReadSettleBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+.ktm-room-row-wrap.ktm-flip-settling{transition:transform 220ms cubic-bezier(.22,1,.36,1);z-index:1}
+@media (prefers-reduced-motion:reduce){.ktm-read-settle-bar{animation:none;transform:scaleX(0)}.ktm-room-row-wrap.ktm-flip-settling{transition:none}}
+:root.reduced-motion .ktm-read-settle-bar{animation:none;transform:scaleX(0)}
+:root.reduced-motion .ktm-room-row-wrap.ktm-flip-settling{transition:none}
