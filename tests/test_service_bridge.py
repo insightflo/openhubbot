@@ -90,6 +90,7 @@ class _FakePage:
         self.composer_visible = True
         self.login_visible = False
         self.busy = False
+        self.stay_busy = False
         self.filled: list[str] = []
         self.submitted = False
         self._closed = False
@@ -102,8 +103,98 @@ class _FakePage:
     def goto(self, url: str, **_kwargs: Any) -> None:
         self.url = url
 
-    def evaluate(self, _script: str) -> str:
+    def evaluate(self, script: str, arg: Any = None) -> Any:
+        # Serve the structured turn-extraction dict for the shared _TURN_EXTRACT_JS
+        # poll; everything else (body sniff, busy probe) falls back to body_text so
+        # locator-based fallbacks keep their original behavior.
+        if isinstance(script, str) and "peers-turn-extract" in script:
+            return self._turn_extract_result(arg)
         return self.body_text
+
+    @staticmethod
+    def _norm_match_text(s: str) -> str:
+        for ch in "*_`#>":
+            s = s.replace(ch, " ")
+        return " ".join(s.split()).lower()
+
+    def _user_node_matches(self, node_text: str, turn_text: str) -> bool:
+        node_key = self._norm_match_text(node_text)
+        turn_key = self._norm_match_text(turn_text)
+        if not node_key or not turn_key:
+            return False
+        return turn_key in node_key or node_key in turn_key
+
+    def _turn_extract_result(self, arg: Any) -> dict[str, Any]:
+        """Muse-like simulation of the shared _TURN_EXTRACT_JS result (issue #231).
+
+        Before submit the page has only pre-existing assistant messages. After the
+        prompt is submitted a user message node (unique per submitted prompt) appears,
+        followed by the streaming assistant reply — so the candidate is ONLY the
+        latest turn's reply, never the cumulative history.
+        """
+        cfg = arg if isinstance(arg, dict) else {}
+        user_sels = [str(s) for s in (cfg.get("userSelectors") or [])]
+        assistant_sels = [str(s) for s in (cfg.get("assistantSelectors") or [])]
+        before_user_ids = {str(x) for x in (cfg.get("beforeUserIds") or []) if x}
+        turn_text = str(cfg.get("turnText") or "")
+        prompt_text = str(cfg.get("promptText") or "")
+        user_mode = bool(cfg.get("userMode"))
+
+        user_nodes: list[tuple[str, str]] = []
+        if self.submitted and self.filled:
+            for idx, filled_text in enumerate(self.filled, start=1):
+                user_nodes.append((f"user-msg-{idx}", filled_text))
+
+        assistant_texts = list(self.responses)
+        if self.submitted and self.stream_sequence:
+            idx = min(self._stream_step, len(self.stream_sequence) - 1)
+            self._stream_step += 1
+            self.busy = self._stream_step < len(self.stream_sequence)
+            assistant_texts = assistant_texts + [self.stream_sequence[idx]]
+        elif self.submitted and self.stay_busy:
+            assistant_texts = assistant_texts + ["스트리밍 중..."]
+
+        result: dict[str, Any] = {
+            "mode": "fallback",
+            "anchor_id": None,
+            "candidate": "",
+            "user_selector": user_sels[0] if (user_nodes and user_sels) else None,
+            "assistant_selector": assistant_sels[0] if (assistant_texts and assistant_sels) else None,
+            "user_count": len(user_nodes),
+            "assistant_count": len(assistant_texts),
+            "responses": assistant_texts,
+            "user_ids": [uid for uid, _ in user_nodes],
+        }
+
+        if user_nodes:
+            result["mode"] = "anchor"
+            new_nodes = [(uid, txt) for uid, txt in user_nodes if uid not in before_user_ids]
+            matches = [(uid, txt) for uid, txt in new_nodes if self._user_node_matches(txt, turn_text)]
+            if matches:
+                result["anchor_id"] = matches[-1][0]
+                if self.submitted and self.stream_sequence:
+                    result["candidate"] = assistant_texts[-1]
+                elif self.submitted and self.stay_busy:
+                    result["candidate"] = "스트리밍 중..."
+        elif user_mode:
+            # User nodes were seen before: stay locked on the anchor path.
+            result["mode"] = "anchor"
+        else:
+            before_count = int(cfg.get("beforeCount") or 0)
+            before_last = str(cfg.get("beforeLast") or "")
+            current_last = assistant_texts[-1] if assistant_texts else ""
+            if (
+                (before_count == 0 and len(assistant_texts) == 1)
+                or (before_count > 0 and len(assistant_texts) > before_count)
+                or (
+                    before_count > 0
+                    and len(assistant_texts) == before_count
+                    and current_last != before_last
+                    and current_last != prompt_text
+                )
+            ):
+                result["candidate"] = current_last
+        return result
 
     def locator(self, selector: str) -> _FakeLocator:
         if "textarea" in selector or "contenteditable" in selector:

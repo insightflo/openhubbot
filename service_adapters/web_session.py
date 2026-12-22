@@ -27,6 +27,12 @@ from .base import AdapterReply, IncomingTurn, NeedsLoginError, ProgressCallback,
 
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 
+DEFAULT_USER_SELECTORS: tuple[str, ...] = (
+    "[data-message-item='true'][data-message-role='user']",
+    "[data-message-role='user']",
+    "[data-message-author-role='user']",
+)
+
 CAPTCHA_MARKERS = (
     "challenges.cloudflare.com",
     "cf-turnstile",
@@ -35,6 +41,290 @@ CAPTCHA_MARKERS = (
     "verify you are human",
     "로봇이 아닙니다",
 )
+
+_REPLY_POLL_INTERVAL_SEC = 0.45
+_SETTLE_STABLE_SEC = 1.0
+_SETTLE_MAX_SEC = 4.0
+_SETTLE_POLL_INTERVAL_SEC = 0.25
+
+# Single shared DOM extraction JS used by BOTH the Playwright driver and the Ego Lite
+# driver (issue #231). It returns the latest-turn candidate anchored on the user's own
+# message node — NEVER a cumulative join of every message after the pre-submit snapshot.
+#
+# Evaluates to a function `(a) => {...}` taking:
+#   userSelectors, assistantSelectors, beforeUserIds, beforeCount, beforeLast,
+#   turnText, promptText, userMode
+# and returning:
+#   { mode: "anchor"|"fallback", anchor_id, candidate, user_selector,
+#     assistant_selector, user_count, assistant_count, responses, user_ids }
+_TURN_EXTRACT_JS = r"""(a) => {
+  /* peers-turn-extract v1 — shared Playwright & Ego turn extraction (issue #231) */
+  const args = (a && typeof a === "object") ? a : {};
+  const userSelectors = Array.isArray(args.userSelectors) ? args.userSelectors.map(String) : [];
+  const assistantSelectors = Array.isArray(args.assistantSelectors) ? args.assistantSelectors.map(String) : [];
+  const beforeUserIds = new Set(
+    (Array.isArray(args.beforeUserIds) ? args.beforeUserIds : [])
+      .map((x) => (x === null || x === undefined ? "" : String(x)))
+      .filter(Boolean)
+  );
+  const beforeCount = Number(args.beforeCount) || 0;
+  const beforeLast = args.beforeLast === null || args.beforeLast === undefined ? "" : String(args.beforeLast);
+  const promptText = args.promptText === null || args.promptText === undefined ? "" : String(args.promptText);
+  const turnText = args.turnText === null || args.turnText === undefined ? "" : String(args.turnText);
+  const userModeLocked = !!args.userMode;
+
+  const IGNORE_BTN = /^(?:예약된 작업 보기|업그레이드|upgrade|복사|copy|다시 시도|retry|공유|share|좋아요|싫어요|like|dislike|더 보기|more|닫기|close|취소|cancel|편집|edit|삭제|delete|작업 중지|stop)$/i;
+
+  const extractChoices = (node) => {
+    const seen = new Set();
+    const out = [];
+    for (const btn of node.querySelectorAll("button")) {
+      try {
+        if (btn.disabled) continue;
+        const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const cs = getComputedStyle(btn);
+        if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.05) continue;
+        const label = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim();
+        if (!label || label.length > 100 || IGNORE_BTN.test(label) || seen.has(label)) continue;
+        seen.add(label);
+        out.push(label);
+      } catch (err) {}
+    }
+    return out.length <= 8 ? out : [];
+  };
+
+  const cleanAssistantText = (node) => {
+    const choices = extractChoices(node);
+    const allBtns = Array.from(node.querySelectorAll("button"));
+    const removeIdx = new Set();
+    const choiceSet = new Set(choices);
+    allBtns.forEach((btn, idx) => {
+      const label = (btn.innerText || btn.textContent || "").replace(/\s+/g, " ").trim();
+      if (choiceSet.has(label) || IGNORE_BTN.test(label)) removeIdx.add(idx);
+    });
+    let body = "";
+    if (removeIdx.size) {
+      const host = document.createElement("div");
+      host.style.cssText = "position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;white-space:normal;";
+      const clone = node.cloneNode(true);
+      const cloneBtns = Array.from(clone.querySelectorAll("button"));
+      for (const idx of removeIdx) if (cloneBtns[idx]) cloneBtns[idx].remove();
+      clone.querySelectorAll("[data-message-accessibility-surrogate], .sr-only").forEach((el) => el.remove());
+      host.appendChild(clone);
+      document.body.appendChild(host);
+      try {
+        body = (clone.innerText || clone.textContent || "").replace(/^(?:어시스턴트 메시지|Assistant message):\s*/i, "").trim();
+      } finally {
+        host.remove();
+      }
+    } else {
+      body = (node.innerText || "").replace(/^(?:어시스턴트 메시지|Assistant message):\s*/i, "").trim();
+    }
+    if (choices.length) {
+      const block = "[선택지]\n" + choices.map((c) => "- " + c).join("\n");
+      return body ? body + "\n\n" + block : block;
+    }
+    return body;
+  };
+
+  const stripMarkdown = (s) => String(s === null || s === undefined ? "" : s).replace(/[*_`#>]+/g, " ");
+  const normText = (s) => stripMarkdown(s).replace(/\s+/g, " ").trim();
+  const normKey = (s) => normText(s).toLowerCase();
+
+  // Clean a user message node: strip surrogate labels, sr-only text, buttons, the
+  // "You:"-style prefix, markdown punctuation, then collapse whitespace.
+  const userNodeText = (node) => {
+    let text = "";
+    try {
+      const host = document.createElement("div");
+      host.style.cssText = "position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;white-space:normal;";
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll("[data-message-accessibility-surrogate], .sr-only, button").forEach((el) => el.remove());
+      host.appendChild(clone);
+      document.body.appendChild(host);
+      try {
+        text = String(clone.innerText || clone.textContent || "");
+      } finally {
+        host.remove();
+      }
+    } catch (err) {
+      try {
+        text = String(node.textContent || "");
+      } catch (err2) {
+        text = "";
+      }
+    }
+    text = text.replace(/^(?:사용자 메시지|User message|You):\s*/i, "");
+    return normText(text);
+  };
+
+  const PB_LINE_RE = /^\[\s*peers-bridge[^\]]*\]$/i;
+  const turnLines = String(turnText).split(/\r?\n/).map(normText).filter(Boolean);
+  const coreLines = turnLines.filter((l) => !PB_LINE_RE.test(l));
+  const useLines = coreLines.length ? coreLines : turnLines;
+  const coreFull = normKey(useLines.join(" "));
+  const longestLine = normKey(useLines.slice().sort((x, y) => y.length - x.length)[0] || "");
+  const shortExactOk = coreFull.length > 0 && coreFull.length <= 40;
+
+  const userTextMatches = (uTxt) => {
+    if (!uTxt) return false;
+    const u = uTxt.toLowerCase();
+    if (coreFull && u.indexOf(coreFull) !== -1) return true;
+    if (longestLine && u.indexOf(longestLine) !== -1) return true;
+    if (shortExactOk && u === coreFull) return true;
+    return false;
+  };
+
+  // Stamp used to filter out pre-existing user nodes: data-message-id, or data-pb-seen.
+  const nodeStamp = (el) => {
+    try {
+      const id = el.getAttribute("data-message-id");
+      if (id) return String(id);
+      const seen = el.getAttribute("data-pb-seen");
+      if (seen) return String(seen);
+    } catch (err) {}
+    return null;
+  };
+
+  const firstMatching = (selectors) => {
+    for (const sel of selectors) {
+      try {
+        const nodes = Array.from(document.querySelectorAll(sel));
+        if (nodes.length) return { selector: sel, nodes: nodes };
+      } catch (err) {}
+    }
+    return { selector: null, nodes: [] };
+  };
+
+  const userHit = firstMatching(userSelectors);
+  const assistantHit = firstMatching(assistantSelectors);
+  const userNodes = userHit.nodes;
+  const assistantNodes = assistantHit.nodes;
+  const responses = assistantNodes.map(cleanAssistantText).filter(Boolean);
+
+  const result = {
+    mode: "fallback",
+    anchor_id: null,
+    candidate: "",
+    user_selector: userHit.selector,
+    assistant_selector: assistantHit.selector,
+    user_count: userNodes.length,
+    assistant_count: assistantNodes.length,
+    responses: responses,
+    user_ids: userNodes.map(nodeStamp),
+  };
+
+  if (userNodes.length > 0) {
+    // Primary path: user nodes matched — NEVER falls back to the non-user path.
+    result.mode = "anchor";
+    const newNodes = userNodes.filter((el) => !beforeUserIds.has(nodeStamp(el)));
+    const matches = [];
+    for (const el of newNodes) {
+      const text = userNodeText(el);
+      if (text && userTextMatches(text)) matches.push(el);
+    }
+    let anchor = null;
+    if (matches.length) {
+      const rightmost = matches[matches.length - 1];
+      let hasSubsequentUser = false;
+      for (const u of userNodes) {
+        if (u === rightmost) continue;
+        if (rightmost.compareDocumentPosition(u) & Node.DOCUMENT_POSITION_FOLLOWING) {
+          hasSubsequentUser = true;
+          break;
+        }
+      }
+      if (!hasSubsequentUser) anchor = rightmost;
+    }
+    if (anchor) {
+      result.anchor_id = nodeStamp(anchor);
+      const subsequentUsers = userNodes.filter(
+        (u) => u !== anchor && (anchor.compareDocumentPosition(u) & Node.DOCUMENT_POSITION_FOLLOWING)
+      );
+      const afterTexts = [];
+      for (const n of assistantNodes) {
+        if (!(anchor.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+        let beforeSubsequentUser = true;
+        for (const u of subsequentUsers) {
+          if (!(n.compareDocumentPosition(u) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+            beforeSubsequentUser = false;
+            break;
+          }
+        }
+        if (!beforeSubsequentUser) continue;
+        const t = cleanAssistantText(n);
+        if (t) afterTexts.push(t);
+      }
+      result.candidate = afterTexts.join("\n\n");
+    }
+    // No valid anchor yet -> candidate stays "" (NEVER dump history).
+  } else if (userModeLocked) {
+    // User nodes were detected earlier: stay locked on the anchor path.
+    result.mode = "anchor";
+  } else {
+    // Fallback path (site has 0 matching user-selector nodes): exact safe condition.
+    const currentCount = responses.length;
+    const currentLast = currentCount ? responses[currentCount - 1] : "";
+    const safe =
+      (beforeCount === 0 && currentCount === 1) ||
+      (beforeCount > 0 && currentCount > beforeCount) ||
+      (beforeCount > 0 && currentCount === beforeCount && currentLast !== beforeLast && currentLast !== promptText);
+    if (safe) result.candidate = currentLast;
+  }
+  return result;
+}"""
+
+
+def _log_turn_timeout_diag(name: str, diag: dict[str, Any], timeout_sec: int, driver: str = "playwright") -> None:
+    """Log matched selectors + node counts on reply timeout. NEVER logs message bodies."""
+    info = diag if isinstance(diag, dict) else {}
+    mode = str(info.get("mode") or "unknown")
+    user_selector = info.get("user_selector") or "-"
+    assistant_selector = info.get("assistant_selector") or "-"
+    user_count = int(info.get("user_count") or 0)
+    assistant_count = int(info.get("assistant_count") or 0)
+    print(
+        f"[web-session] {name} ({driver}) reply timeout after {timeout_sec}s: "
+        f"mode={mode} user_selector={user_selector!r} assistant_selector={assistant_selector!r} "
+        f"user_count={user_count} assistant_count={assistant_count}",
+        flush=True,
+    )
+
+
+def _poll_turn_candidate(
+    page: Any,
+    *,
+    user_selectors: Any = None,
+    assistant_selectors: Any = None,
+    before_user_ids: Any = None,
+    before_responses: Any = None,
+    turn_text: str = "",
+    prompt_text: str = "",
+    user_mode: bool = False,
+) -> dict[str, Any]:
+    """One shared DOM poll for the latest turn reply (used by Playwright, Ego and service_bridge).
+
+    Runs `_TURN_EXTRACT_JS` in the page and returns the structured extraction dict.
+    Returns `{}` when `page.evaluate` raises so the caller retries on the next poll —
+    it NEVER falls back to an inner_text locator history dump.
+    """
+    before_list = [str(x) for x in (before_responses or [])]
+    args = {
+        "userSelectors": [str(s) for s in (user_selectors or [])],
+        "assistantSelectors": [str(s) for s in (assistant_selectors or [])],
+        "beforeUserIds": [str(x) for x in (before_user_ids or []) if x],
+        "beforeCount": len(before_list),
+        "beforeLast": before_list[-1] if before_list else "",
+        "turnText": str(turn_text or prompt_text or ""),
+        "promptText": str(prompt_text or ""),
+        "userMode": bool(user_mode),
+    }
+    try:
+        result = page.evaluate(_TURN_EXTRACT_JS, args)
+    except Exception:
+        return {}
+    return result if isinstance(result, dict) else {}
 
 
 def load_web_preset(preset_name: str) -> dict[str, Any]:
@@ -270,6 +560,12 @@ class WebSessionAdapter(ServiceAdapter):
         self.composer_selectors = [str(s) for s in (self.config.get("composer_selectors") or ["textarea", "div[contenteditable='true']"])]
         self.send_button_selectors = [str(s) for s in (self.config.get("send_button_selectors") or [])]
         self.response_selectors = [str(s) for s in (self.config.get("response_selectors") or ["article"])]
+        # Prioritized user-message selectors for turn anchoring (issue #231). First
+        # matching selector wins — never comma-merged, never data-testid-based.
+        self.user_selectors = [
+            str(s)
+            for s in (self.config.get("user_selectors") or DEFAULT_USER_SELECTORS)
+        ]
         self.busy_selectors = [str(s) for s in (self.config.get("busy_selectors") or [])]
         self.file_input_selector = str(self.config.get("file_input_selector") or "").strip()
         self.submit_key = str(self.config.get("submit_key") or "Enter").strip()
@@ -464,6 +760,9 @@ console.log("PEERS_EGO_JSON:" + JSON.stringify({{ spaceId: task.spaceId, url: CF
             "spaceName": f"peers-bridge: {self.name}",
             "url": self.url,
             "prompt": prompt_text,
+            "turnText": turn.text,
+            "inboundOnly": self.inbound_only,
+            "userSelectors": self.user_selectors,
             "loginPatterns": self.login_url_patterns,
             "captchaMarkers": list(CAPTCHA_MARKERS),
             "composerSelectors": self.composer_selectors,
@@ -473,9 +772,12 @@ console.log("PEERS_EGO_JSON:" + JSON.stringify({{ spaceId: task.spaceId, url: CF
             "submitKey": self.submit_key,
             "timeoutMs": int(self.response_timeout_sec * 1000),
             "stableMs": self.stable_ms,
+            "settleStableMs": int(_SETTLE_STABLE_SEC * 1000),
+            "settleMaxMs": int(_SETTLE_MAX_SEC * 1000),
         })
         script = f"""
 const CFG = {cfg_json};
+const TURN_EXTRACT = {_TURN_EXTRACT_JS};
 const spaces = await listTaskSpaces();
 const entry = CFG.spaceId === null ? spaces.find((s) => s.name === CFG.spaceName) : spaces.find((s) => s.id === CFG.spaceId);
 const task = !entry
@@ -509,74 +811,6 @@ const checkGate = () => page.evaluate((c) => {{
   for (const s of c.composerSelectors) if (vis(s)) return null;
   return "Chat composer not visible — sign in to " + c.url + " in Ego Lite";
 }}, CFG);
-const readResponses = () => page.evaluate((sels) => {{
-  const IGNORE_BTN = /^(?:예약된 작업 보기|업그레이드|upgrade|복사|copy|다시 시도|retry|공유|share|좋아요|싫어요|like|dislike|더 보기|more|닫기|close|취소|cancel|편집|edit|삭제|delete|작업 중지|stop)$/i;
-  const extractChoices = (node) => {{
-    const seen = new Set();
-    const out = [];
-    for (const btn of node.querySelectorAll("button")) {{
-      try {{
-        if (btn.disabled) continue;
-        const r = btn.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
-        const cs = getComputedStyle(btn);
-        if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.05) continue;
-        const label = (btn.innerText || btn.textContent || "").replace(/\\s+/g, " ").trim();
-        if (!label || label.length > 100 || IGNORE_BTN.test(label) || seen.has(label)) continue;
-        seen.add(label);
-        out.push(label);
-      }} catch {{}}
-    }}
-    return out.length <= 8 ? out : [];
-  }};
-  const cleanText = (node) => {{
-    const choices = extractChoices(node);
-    const allBtns = [...node.querySelectorAll("button")];
-    const removeIdx = new Set();
-    const choiceSet = new Set(choices);
-    allBtns.forEach((btn, idx) => {{
-      const label = (btn.innerText || btn.textContent || "").replace(/\\s+/g, " ").trim();
-      if (choiceSet.has(label) || IGNORE_BTN.test(label)) removeIdx.add(idx);
-    }});
-    let body = "";
-    if (removeIdx.size) {{
-      const host = document.createElement("div");
-      host.style.cssText = "position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;white-space:normal;";
-      const clone = node.cloneNode(true);
-      const cloneBtns = [...clone.querySelectorAll("button")];
-      for (const idx of removeIdx) if (cloneBtns[idx]) cloneBtns[idx].remove();
-      clone.querySelectorAll("[data-message-accessibility-surrogate], .sr-only").forEach((s) => s.remove());
-      host.appendChild(clone);
-      document.body.appendChild(host);
-      try {{
-        body = (clone.innerText || clone.textContent || "").replace(/^(?:어시스턴트 메시지|Assistant message):\\s*/i, "").trim();
-      }} finally {{
-        host.remove();
-      }}
-    }} else {{
-      body = (node.innerText || "").replace(/^(?:어시스턴트 메시지|Assistant message):\\s*/i, "").trim();
-      if (!body) {{
-        try {{
-          const clone = node.cloneNode(true);
-          clone.querySelectorAll("[data-message-accessibility-surrogate], .sr-only").forEach((s) => s.remove());
-          body = (clone.textContent || "").trim();
-        }} catch {{ body = ""; }}
-      }}
-    }}
-    if (choices.length) {{
-      const block = "[선택지]\\n" + choices.map((c) => "- " + c).join("\\n");
-      return body ? body + "\\n\\n" + block : block;
-    }}
-    return body;
-  }};
-  for (const s of sels) {{
-    try {{
-      const nodes = [...document.querySelectorAll(s)].map(cleanText).filter(Boolean);
-      if (nodes.length) return nodes;
-    }} catch {{}}
-  }}
-  return [];
-}}, CFG.responseSelectors);
 const isBusy = () => page.evaluate((sels) => {{
   const trulyActive = (el) => {{
     if (!el || el.disabled) return false;
@@ -607,7 +841,42 @@ if (gate) {{
   await task.handOff();
   console.log("PEERS_EGO_JSON:" + JSON.stringify({{ spaceId: task.spaceId, needsLogin: true, reason: gate }}));
 }} else {{
-  const before = await readResponses();
+  // Pre-submit hydration settle (issue #231): poll total message count until stable
+  // (~1s, hard cap CFG.settleMaxMs) so late-rendering history is captured as "before".
+  let snap = {{ user_count: 0, assistant_count: 0, responses: [], user_ids: [] }};
+  if (!CFG.inboundOnly) {{
+    const settleStart = Date.now();
+    let stableTotal = -1;
+    let stableSince = Date.now();
+    while (Date.now() - settleStart < CFG.settleMaxMs) {{
+      snap = await page.evaluate(TURN_EXTRACT, {{
+        userSelectors: CFG.userSelectors,
+        assistantSelectors: CFG.responseSelectors,
+        beforeUserIds: [],
+        beforeCount: 0,
+        beforeLast: "",
+        turnText: "",
+        promptText: "",
+        userMode: false,
+      }});
+      const total = (snap.user_count || 0) + (snap.assistant_count || 0);
+      if (total !== stableTotal) {{ stableTotal = total; stableSince = Date.now(); }}
+      if (Date.now() - stableSince >= CFG.settleStableMs) break;
+      await page.waitForTimeout(250);
+    }}
+  }}
+  const beforeResponses = Array.isArray(snap.responses) ? snap.responses : [];
+  const beforeUserIds = Array.isArray(snap.user_ids) ? snap.user_ids.filter(Boolean) : [];
+  const pollArgs = {{
+    userSelectors: CFG.userSelectors,
+    assistantSelectors: CFG.responseSelectors,
+    beforeUserIds: beforeUserIds,
+    beforeCount: beforeResponses.length,
+    beforeLast: beforeResponses.length ? beforeResponses[beforeResponses.length - 1] : "",
+    turnText: CFG.turnText,
+    promptText: CFG.prompt,
+    userMode: (snap.user_count || 0) > 0,
+  }};
   const composerSel = await page.evaluate((sels) => {{
     for (const s of sels) {{
       try {{
@@ -631,22 +900,44 @@ if (gate) {{
     }}
     await page.press(composerSel, CFG.submitKey);
     const start = Date.now();
-    let lastText = "", lastChange = Date.now();
-    const beforeLast = before.length ? before[before.length - 1] : "";
+    let lastCandidate = "";
+    let lastAnchorId = null;
+    let lastChange = Date.now();
+    let lastDiag = {{}};
     while (Date.now() - start < CFG.timeoutMs) {{
       await page.waitForTimeout(500);
-      const curList = await readResponses();
-      let cand = "";
-      if (curList.length > before.length) cand = curList.slice(before.length).join("\\n\\n");
-      else if (curList.length && curList[curList.length - 1] !== beforeLast && curList[curList.length - 1] !== CFG.prompt) cand = curList[curList.length - 1];
-      if (cand && cand !== lastText) {{ lastText = cand; lastChange = Date.now(); }}
-      else if (lastText) {{
+      let curSnap = {{}};
+      try {{ curSnap = await page.evaluate(TURN_EXTRACT, pollArgs); }} catch (err) {{ curSnap = {{}}; }}
+      const anchorId = (curSnap && curSnap.anchor_id) || null;
+      const cand = String((curSnap && curSnap.candidate) || "").trim();
+      if (curSnap) {{
+        lastDiag = curSnap;
+        if ((curSnap.user_count || 0) > 0) pollArgs.userMode = true;
+      }}
+      if (anchorId !== lastAnchorId || !cand) {{
+        lastCandidate = "";
+        lastChange = Date.now();
+        lastAnchorId = anchorId;
+      }}
+      if (cand && cand !== lastCandidate) {{
+        lastCandidate = cand;
+        lastChange = Date.now();
+      }} else if (lastCandidate) {{
         const idleMs = Date.now() - lastChange;
         if ((!(await isBusy()) && idleMs >= CFG.stableMs) || idleMs >= Math.max(CFG.stableMs * 3, 7000)) break;
       }}
     }}
     await task.finish({{ keep: [page.label] }});
-    console.log("PEERS_EGO_JSON:" + JSON.stringify({{ spaceId: task.spaceId, ok: !!lastText, reply: lastText }}));
+    const diag = lastDiag
+      ? {{
+          mode: lastDiag.mode || null,
+          user_selector: lastDiag.user_selector || null,
+          assistant_selector: lastDiag.assistant_selector || null,
+          user_count: lastDiag.user_count || 0,
+          assistant_count: lastDiag.assistant_count || 0,
+        }}
+      : null;
+    console.log("PEERS_EGO_JSON:" + JSON.stringify({{ spaceId: task.spaceId, ok: !!lastCandidate, reply: lastCandidate, diag: diag }}));
   }}
 }}
 """
@@ -659,6 +950,8 @@ if (gate) {{
             raise self._login_error(reason, f"Ego Lite 창에서 {self.url} 로그인을 완료해 주세요.")
         reply = str(res.get("reply") or "").strip()
         if not reply:
+            diag = res.get("diag") if isinstance(res.get("diag"), dict) else {}
+            _log_turn_timeout_diag(self.name, diag, int(self.response_timeout_sec), driver="ego")
             raise TimeoutError(f"{self.name} (Ego Lite) did not produce a reply within {int(self.response_timeout_sec)}s")
         self._save_session_meta("ok", "replied via Ego Lite")
         return AdapterReply(text=reply)
@@ -927,19 +1220,57 @@ if (gate) {{
             lines.append(turn.text.strip())
         return "\n".join(lines).strip() or "(attachment)"
 
+    def _settle_before_state(self, page: Any) -> tuple[list[str], list[str], bool]:
+        """Wait for late-hydrating chat history to settle, then capture pre-submit turn state.
+
+        Polls the total message count (assistant + user) until it has been stable for
+        ~1.0s (hard cap 4.0s), then returns (before_responses, before_user_ids,
+        had_user_nodes) captured from the settled DOM so the reply wait can anchor on
+        the NEW user message instead of mis-detecting hydrated history as new replies.
+        """
+        deadline = time.monotonic() + _SETTLE_MAX_SEC
+        last_total = -1
+        last_change = time.monotonic()
+        snapshot: dict[str, Any] = {}
+        while True:
+            snapshot = _poll_turn_candidate(
+                page,
+                user_selectors=self.user_selectors,
+                assistant_selectors=self.response_selectors,
+                before_user_ids=[],
+                before_responses=[],
+            )
+            total = int(snapshot.get("user_count") or 0) + int(snapshot.get("assistant_count") or 0)
+            now = time.monotonic()
+            if total != last_total:
+                last_total = total
+                last_change = now
+            if now - last_change >= _SETTLE_STABLE_SEC or now >= deadline:
+                break
+            time.sleep(_SETTLE_POLL_INTERVAL_SEC)
+        before_responses = [str(x) for x in (snapshot.get("responses") or []) if str(x).strip()]
+        before_user_ids = [str(x) for x in (snapshot.get("user_ids") or []) if x and str(x).strip()]
+        had_user_nodes = int(snapshot.get("user_count") or 0) > 0
+        return before_responses, before_user_ids, had_user_nodes
+
     def _wait_for_reply(
         self,
         page: Any,
         before_responses: list[str],
         prompt_text: str,
         on_progress: ProgressCallback | None = None,
+        *,
+        before_user_ids: list[str] | None = None,
+        had_user_nodes: bool = False,
+        turn_text: str = "",
     ) -> str:
         deadline = time.monotonic() + self.response_timeout_sec
-        before_count = len(before_responses)
-        before_last = before_responses[-1] if before_responses else ""
-        last_candidate = ""
-        last_change = time.monotonic()
         stable_sec = self.stable_ms / 1000.0
+        last_candidate = ""
+        last_anchor_id: str | None = None
+        user_mode = bool(had_user_nodes)
+        last_change = time.monotonic()
+        last_diag: dict[str, Any] = {}
 
         while time.monotonic() < deadline:
             block = self._detect_auth_or_gate_block(page)
@@ -947,25 +1278,40 @@ if (gate) {{
                 self._save_session_meta("needs_login", block)
                 raise self._login_error(block, f"Run --login for {self.name}")
 
-            current = self._extract_responses(page)
-            candidate = ""
-            if len(current) > before_count:
-                candidate = "\n\n".join(x for x in current[before_count:] if x.strip()).strip()
-            elif current and current[-1] != before_last and current[-1] != prompt_text:
-                candidate = current[-1]
+            result = _poll_turn_candidate(
+                page,
+                user_selectors=self.user_selectors,
+                assistant_selectors=self.response_selectors,
+                before_user_ids=before_user_ids or [],
+                before_responses=before_responses,
+                turn_text=turn_text,
+                prompt_text=prompt_text,
+                user_mode=user_mode,
+            )
+            if result:
+                user_mode = user_mode or int(result.get("user_count") or 0) > 0
+                anchor_id = result.get("anchor_id") or None
+                candidate = str(result.get("candidate") or "").strip()
+                last_diag = result
+                if anchor_id != last_anchor_id or not candidate:
+                    # Anchor moved (re-render / new turn) or the candidate vanished:
+                    # never keep (or return) a stale candidate from the previous anchor.
+                    last_candidate = ""
+                    last_change = time.monotonic()
+                    last_anchor_id = anchor_id
+                if candidate and candidate != last_candidate:
+                    last_candidate = candidate
+                    last_change = time.monotonic()
+                    if on_progress:
+                        on_progress(f"{self.name} 응답 수신 중… ({len(candidate)}자)")
+                elif last_candidate and not self._is_busy(page) and (time.monotonic() - last_change) >= stable_sec:
+                    return last_candidate
 
-            if candidate and candidate != last_candidate:
-                last_candidate = candidate
-                last_change = time.monotonic()
-                if on_progress:
-                    on_progress(f"{self.name} 응답 수신 중… ({len(candidate)}자)")
-            elif last_candidate and not self._is_busy(page) and (time.monotonic() - last_change) >= stable_sec:
-                return last_candidate
-
-            time.sleep(0.45)
+            time.sleep(_REPLY_POLL_INTERVAL_SEC)
 
         if last_candidate:
             return last_candidate
+        _log_turn_timeout_diag(self.name, last_diag, int(self.response_timeout_sec))
         raise TimeoutError(f"{self.name} did not produce a reply within {int(self.response_timeout_sec)}s")
 
     def handle_turn(
@@ -992,7 +1338,14 @@ if (gate) {{
             self._save_session_meta("needs_login", block)
             raise self._login_error(block, f"Run --login for {self.name}")
 
-        before = [] if self.inbound_only else self._extract_responses(page)
+        before: list[str] = []
+        before_user_ids: list[str] = []
+        had_user_nodes = False
+        if not self.inbound_only:
+            # Pre-submit hydration settle (issue #231): snapshot what already existed
+            # only after the message count has stopped changing, so late-hydrating
+            # history is never mistaken for new replies.
+            before, before_user_ids, had_user_nodes = self._settle_before_state(page)
         prompt_text = self._format_prompt(turn)
 
         local_files = [
@@ -1039,7 +1392,15 @@ if (gate) {{
         if on_progress:
             on_progress(f"{self.name} 응답 대기 중…")
 
-        reply_text = self._wait_for_reply(page, before, prompt_text, on_progress=on_progress)
+        reply_text = self._wait_for_reply(
+            page,
+            before,
+            prompt_text,
+            on_progress=on_progress,
+            before_user_ids=before_user_ids,
+            had_user_nodes=had_user_nodes,
+            turn_text=turn.text,
+        )
         self._persist_storage_state()
         self._save_session_meta("ok", "replied")
         return AdapterReply(text=reply_text)
