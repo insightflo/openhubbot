@@ -196,8 +196,8 @@ class HubBotWebSearchCardStaticTests(unittest.TestCase):
                 self.assertNotIn(removed_id, self.html)
         self.assertIn("id=\"hubbotFrontierCredentialNote\"", self.html)
         self.assertIn("id=\"hubbotFallbackCredentialNote\"", self.html)
-        self.assertIn("id=\"hubbotFrontierLegacyCredentialBadge\" hidden", self.html)
-        self.assertIn("id=\"hubbotFallbackLegacyCredentialBadge\" hidden", self.html)
+        self.assertIn('id="hubbotFrontierLegacyCredentialBadge" class="hubbot-decision-badge" hidden', self.html)
+        self.assertIn('id="hubbotFallbackLegacyCredentialBadge" class="hubbot-decision-badge" hidden', self.html)
         self.assertGreaterEqual(self.html.count("제공자 탭에 저장된 인증·주소를 자동 사용합니다."), 4)
         self.assertIn("기존 개별 인증 유지 중", self.html)
 
