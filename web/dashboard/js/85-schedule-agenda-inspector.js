@@ -1269,3 +1269,298 @@ function timeblockTaskById(rawId) {
  if (!Number.isInteger(id) || id <= 0) return null;
  return boardTasks().find(row => Number(row && row.id) === id) || null;
 }
+
+// --- Topic Color Coding: view decorators & quick color popover ---
+function boardTopicColorSig() {
+ const snap = typeof displayed !== 'undefined' && displayed ? displayed : null;
+ if (!snap) return '';
+ const rooms = Array.isArray(snap.rooms) ? snap.rooms : [];
+ const tc = snap.topic_colors && typeof snap.topic_colors === 'object' && !Array.isArray(snap.topic_colors) ? snap.topic_colors : {};
+ const roomSig = rooms.filter(r => r && r.color).map(r => String(r.id) + '=' + normalizeTopicColorId(r.color)).join(',');
+ const themeSig = Object.keys(tc).sort().map(k => k + '=' + normalizeTopicColorId(tc[k])).join(',');
+ return roomSig + ';' + themeSig;
+}
+
+function taskTopicContext() {
+ const snap = typeof displayed !== 'undefined' && displayed ? displayed : {};
+ const tasks = typeof boardTasks === 'function' ? boardTasks() : (Array.isArray(snap.tasks) ? snap.tasks : []);
+ const rooms = Array.isArray(snap.rooms) ? snap.rooms : (typeof customRooms !== 'undefined' && Array.isArray(customRooms) ? customRooms : []);
+ const topicColors = snap.topic_colors && typeof snap.topic_colors === 'object' && !Array.isArray(snap.topic_colors) ? snap.topic_colors : {};
+ const idx = typeof getTaskScheduleIndexState === 'function' ? getTaskScheduleIndexState() : null;
+ const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+ const schedules = [];
+ if (st && Array.isArray(st.schedules)) schedules.push(...st.schedules);
+ if (st && Array.isArray(st.upcomingSchedules)) schedules.push(...st.upcomingSchedules);
+ return { tasks, rooms, topicColors, scheduleIndex: idx, schedules };
+}
+
+function applyTopicCssVars(node, colorId) {
+ if (!node || !node.style) return;
+ const c = normalizeTopicColorId(colorId);
+ if (!c) {
+  node.style.removeProperty('--topic-bar-color');
+  node.style.removeProperty('--topic-text-color');
+  node.style.removeProperty('--topic-bg-color');
+  return;
+ }
+ node.style.setProperty('--topic-bar-color', 'var(--topic-bar-' + c + ')');
+ node.style.setProperty('--topic-text-color', 'var(--topic-text-' + c + ')');
+ node.style.setProperty('--topic-bg-color', 'var(--topic-bg-' + c + ')');
+}
+
+function topicStatusLabel(status) {
+ const s = String(status || 'queued');
+ const map = {
+  queued: ['대기', 'Queued'],
+  in_progress: ['진행', 'Active'],
+  review: ['검토', 'Review'],
+  done: ['완료', 'Done'],
+ };
+ const pair = map[s] || map.queued;
+ return t(pair[0], pair[1]);
+}
+
+let topicPopoverEl = null;
+let topicPopoverAnchor = null;
+let topicPopoverIdent = null;
+
+function ensureTopicPopover() {
+ if (topicPopoverEl && topicPopoverEl.isConnected) return topicPopoverEl;
+ const pop = document.createElement('div');
+ pop.id = 'topicColorPopover';
+ pop.className = 'topic-color-popover';
+ pop.setAttribute('role', 'dialog');
+ pop.setAttribute('aria-modal', 'false');
+ pop.hidden = true;
+ document.body.appendChild(pop);
+ topicPopoverEl = pop;
+ return pop;
+}
+
+function positionTopicPopover(anchor) {
+ const pop = topicPopoverEl;
+ if (!pop || !anchor || typeof anchor.getBoundingClientRect !== 'function') return;
+ const rect = anchor.getBoundingClientRect();
+ const popRect = pop.getBoundingClientRect();
+ const vw = window.innerWidth || 1024;
+ const vh = window.innerHeight || 768;
+ const gap = 6;
+ let left = rect.left;
+ let top = rect.bottom + gap;
+ if (left + popRect.width > vw - 8) left = Math.max(8, vw - popRect.width - 8);
+ if (top + popRect.height > vh - 8) top = Math.max(8, rect.top - popRect.height - gap);
+ if (left < 8) left = 8;
+ if (top < 8) top = 8;
+ pop.style.left = Math.round(left) + 'px';
+ pop.style.top = Math.round(top) + 'px';
+}
+
+function closeTopicColorPopover(restoreFocus) {
+ if (!topicPopoverEl) return;
+ topicPopoverEl.hidden = true;
+ if (restoreFocus && topicPopoverAnchor && typeof topicPopoverAnchor.focus === 'function') {
+  try { topicPopoverAnchor.focus(); } catch {}
+ }
+ topicPopoverAnchor = null;
+ topicPopoverIdent = null;
+}
+
+async function applyTopicColorSelection(ident, colorChoice) {
+ if (!ident) return false;
+ const choice = colorChoice === 'auto' ? 'auto' : normalizeTopicColorId(colorChoice);
+ if (!choice) return false;
+ try {
+  if (ident.roomId && !String(ident.key || '').startsWith('theme:')) {
+   await api('/api/rooms/' + encodeURIComponent(ident.roomId), { method: 'PATCH', body: JSON.stringify({ color: choice }) });
+  } else if (ident.themeKey) {
+   await api('/api/topic-colors', { method: 'PATCH', body: JSON.stringify({ key: ident.themeKey, color: choice }) });
+  } else {
+   return false;
+  }
+  closeTopicColorPopover(false);
+  if (typeof showToast === 'function') {
+   const name = topicColorLabel(choice, true) || t('자동', 'Auto');
+   showToast(t('주제 색상을 ' + name + '(으)로 변경했습니다.', 'Topic color set to ' + name + '.'), 'success');
+  }
+  if (typeof refresh === 'function') await refresh();
+  return true;
+ } catch (err) {
+  if (typeof showToast === 'function') showToast(String(err && err.message ? err.message : err), 'warn');
+  return false;
+ }
+}
+
+function openTopicColorPopover(anchor, ident) {
+ if (!anchor || !ident) return;
+ const pop = ensureTopicPopover();
+ topicPopoverAnchor = anchor;
+ topicPopoverIdent = ident;
+ pop.replaceChildren();
+ const preferKo = typeof t === 'function' ? (t('ko', 'en') === 'ko') : true;
+ const head = document.createElement('div');
+ head.className = 'topic-color-popover-head';
+ const title = document.createElement('strong');
+ title.textContent = t('주제 색상', 'Topic color');
+ const topicName = document.createElement('span');
+ topicName.className = 'topic-color-popover-name';
+ topicName.textContent = String(ident.label || '');
+ head.append(title, topicName);
+ pop.appendChild(head);
+ const grid = document.createElement('div');
+ grid.className = 'topic-color-swatch-grid';
+ const currentColor = normalizeTopicColorId(ident.color);
+ const addSwatch = (id, label, isAuto) => {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'topic-color-swatch' + (isAuto ? ' is-auto' : '');
+  btn.dataset.colorId = id;
+  btn.setAttribute('aria-pressed', String(id === (currentColor || 'auto')));
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+  if (isAuto) btn.textContent = t('자동', 'Auto');
+  btn.addEventListener('click', async ev => {
+   ev.preventDefault();
+   ev.stopPropagation();
+   for (const sw of grid.querySelectorAll('.topic-color-swatch')) sw.disabled = true;
+   await applyTopicColorSelection(topicPopoverIdent, id);
+  });
+  grid.appendChild(btn);
+ };
+ addSwatch('auto', preferKo ? '자동 (충돌 없는 색 자동 선택)' : 'Auto (first non-colliding color)', true);
+ for (const meta of TOPIC_COLOR_PALETTE) addSwatch(meta.id, preferKo ? meta.labelKo : meta.labelEn, false);
+ pop.appendChild(grid);
+ pop.hidden = false;
+ positionTopicPopover(anchor);
+ const first = grid.querySelector('.topic-color-swatch[aria-pressed="true"]') || grid.querySelector('.topic-color-swatch');
+ if (first && typeof first.focus === 'function') {
+  try { first.focus({ preventScroll: true }); } catch { first.focus(); }
+ }
+}
+
+function wireTopicTrigger(node, ident) {
+ if (!node || !ident) return;
+ node.dataset.topicSwatchTrigger = '1';
+ node.setAttribute('role', 'button');
+ node.setAttribute('aria-label', t((ident.label || '주제') + ' 색상 변경', 'Change color for ' + (ident.label || 'topic')));
+ node.title = node.getAttribute('aria-label');
+ const open = ev => {
+  if (ev) {
+   ev.preventDefault();
+   ev.stopPropagation();
+  }
+  openTopicColorPopover(node, ident);
+ };
+ node.addEventListener('click', open);
+ node.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' || ev.key === ' ') open(ev);
+ });
+}
+
+function buildTopicChipElement(ident, extraClass) {
+ const chip = document.createElement('button');
+ chip.type = 'button';
+ chip.className = 'topic-chip' + (extraClass ? ' ' + extraClass : '');
+ chip.dataset.topicDynamic = '1';
+ chip.dataset.topicKey = ident.key;
+ chip.dataset.topicColor = ident.color || '';
+ if (ident.roomId) chip.dataset.topicRoomId = ident.roomId;
+ if (ident.themeKey) chip.dataset.topicThemeKey = ident.themeKey;
+ chip.setAttribute('aria-haspopup', 'dialog');
+ chip.setAttribute('aria-label', t((ident.label || '주제') + ' 색상 변경', 'Change color for ' + (ident.label || 'topic')));
+ chip.title = chip.getAttribute('aria-label');
+ const dot = document.createElement('i');
+ dot.className = 'topic-chip-dot';
+ dot.setAttribute('aria-hidden', 'true');
+ const lbl = document.createElement('span');
+ lbl.className = 'topic-chip-label';
+ lbl.textContent = String(ident.label || '');
+ chip.append(dot, lbl);
+ chip.addEventListener('click', ev => {
+  ev.preventDefault();
+  ev.stopPropagation();
+  openTopicColorPopover(chip, ident);
+ });
+ return chip;
+}
+
+function clearTopicDecoration(el) {
+ if (!el) return;
+ delete el.dataset.topicColor;
+ delete el.dataset.topicKey;
+ applyTopicCssVars(el, null);
+ for (const n of el.querySelectorAll('[data-topic-dynamic="1"]')) n.remove();
+}
+
+function decorateBoardTaskTopic(el, task) {
+ if (!el || !task) return;
+ const ident = resolveTaskTopicIdentity(task, taskTopicContext());
+ clearTopicDecoration(el);
+ if (!ident || !ident.color) return;
+ el.dataset.topicColor = ident.color;
+ el.dataset.topicKey = ident.key;
+ applyTopicCssVars(el, ident.color);
+ if (el.classList.contains('task-card')) {
+  const metaLeft = el.querySelector('.task-card-meta-left');
+  if (metaLeft) {
+   metaLeft.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+   const st = document.createElement('span');
+   st.className = 'topic-status-pill';
+   st.dataset.topicDynamic = '1';
+   st.dataset.status = String(task.status || 'queued');
+   st.textContent = topicStatusLabel(task.status);
+   metaLeft.appendChild(st);
+  }
+  return;
+ }
+ if (el.classList.contains('board-list-row')) {
+  const meta = el.querySelector('.board-list-meta');
+  if (meta) meta.appendChild(buildTopicChipElement(ident, 'topic-chip--compact topic-chip--inline'));
+  return;
+ }
+ const main = el.querySelector('.btl-main');
+ if (main) main.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+}
+
+function decorateScheduleTopicElement(el, item) {
+ if (!el || !item) return;
+ const ident = resolveScheduleTopicIdentity(item, taskTopicContext());
+ clearTopicDecoration(el);
+ if (!ident || !ident.color) return;
+ el.dataset.topicColor = ident.color;
+ el.dataset.topicKey = ident.key;
+ applyTopicCssVars(el, ident.color);
+ let themeSpan = el.querySelector('.sched-card-theme, .sched-agenda-theme');
+ if (!themeSpan) {
+  const host = el.querySelector('.sched-card-head, .sched-agenda-card-top');
+  if (host) {
+   themeSpan = document.createElement('span');
+   themeSpan.className = el.classList.contains('sched-agenda-card') ? 'sched-agenda-theme sched-topic-chip' : 'sched-card-theme sched-topic-chip';
+   themeSpan.dataset.topicDynamic = '1';
+   themeSpan.textContent = String(ident.label || '');
+   const timeEl = host.querySelector('.sched-time');
+   if (timeEl) host.insertBefore(themeSpan, timeEl);
+   else host.appendChild(themeSpan);
+  }
+ }
+ if (themeSpan) wireTopicTrigger(themeSpan, ident);
+}
+
+document.addEventListener('pointerdown', ev => {
+ if (!topicPopoverEl || topicPopoverEl.hidden) return;
+ const tgt = ev.target;
+ if (tgt && (topicPopoverEl.contains(tgt) || (topicPopoverAnchor && topicPopoverAnchor.contains(tgt)))) return;
+ closeTopicColorPopover(false);
+}, true);
+document.addEventListener('keydown', ev => {
+ if (ev.key === 'Escape' && topicPopoverEl && !topicPopoverEl.hidden) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  closeTopicColorPopover(true);
+ }
+}, true);
+window.addEventListener('resize', () => {
+ if (topicPopoverEl && !topicPopoverEl.hidden && topicPopoverAnchor) positionTopicPopover(topicPopoverAnchor);
+});
+window.addEventListener('scroll', () => {
+ if (topicPopoverEl && !topicPopoverEl.hidden) closeTopicColorPopover(false);
+}, true);

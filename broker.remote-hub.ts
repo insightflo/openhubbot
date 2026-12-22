@@ -5471,6 +5471,12 @@ if (!hasColumn("chat_rooms", "status")) {
 if (!hasColumn("chat_rooms", "completed_at")) {
   db.run("ALTER TABLE chat_rooms ADD COLUMN completed_at TEXT");
 }
+// Topic color coding: one curated palette id per group room ("topic room").
+// Idempotent ALTER keeps every existing database compatible (legacy rooms
+// backfill through `ensureTopicColors` once the palette tables exist).
+if (!hasColumn("chat_rooms", "color")) {
+  db.run("ALTER TABLE chat_rooms ADD COLUMN color TEXT");
+}
 mkdirSync(ATTACHMENT_DIR, { recursive: true });
 const migrateAliases = db.transaction(() => {
   db.run(`
@@ -5524,6 +5530,9 @@ interface ChatRoomRow {
   auto_created?: number | null;
   status?: string | null;
   completed_at?: string | null;
+  // Topic color coding: curated palette id (`emerald`..`pink`) or NULL/absent
+  // for result sets that do not project it.
+  color?: string | null;
   // task:<id> SSOT join fields: tasks.auto_created / tasks.completed_at win
   // over the room row on mismatch.
   task_auto_created?: number | null;
@@ -5553,6 +5562,8 @@ interface ChatRoomPublic {
   auto_created?: boolean;
   status?: string;
   completed_at?: string | null;
+  /** Curated topic palette id (`emerald`..`pink`), or null when uncolored. */
+  color?: string | null;
   child_task_ids?: number[];
   goal_summary?: GoalSummary;
   // Direct-room discovery only (issue #208): false when the room's peer never
@@ -5603,6 +5614,7 @@ function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
     auto_created: row.auto_created === 1,
     status: row.status === "completed" ? "completed" : "active",
     completed_at: row.completed_at ?? null,
+    color: row.color ?? null,
   };
   if (room.id.startsWith("task:") && typeof row.task_status === "string" && row.task_status.trim()) {
     room.task_status = row.task_status;
@@ -5641,7 +5653,7 @@ function summarizeGoalChildren(rows: GoalChildTaskRow[]): GoalSummary {
 function listChatRooms(): ChatRoomPublic[] {
   const rows = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
-            r.created_by, r.auto_created, r.status, r.completed_at,
+            r.created_by, r.auto_created, r.status, r.completed_at, r.color,
             t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at,
             t.responded_json AS task_responded_json
        FROM chat_rooms r
@@ -6524,6 +6536,231 @@ function normalizeChatRoomCreator(body: Record<string, unknown>): string {
   return "dashboard";
 }
 
+// --- Topic color coding (curated 10-color palette) ---
+//
+// One semantic color per "topic": a `grp:*` group room, a room used as a task
+// `parent_room_id` (a goal), or an active non-default schedule theme. Individual
+// `task:N` leaf rooms are NEVER auto-colored: they inherit their topic's color
+// from the resolvers on the client, so a goal and its children stay one color.
+const TOPIC_COLOR_IDS = [
+  "emerald", "sky", "violet", "amber", "rose",
+  "teal", "indigo", "orange", "cyan", "pink",
+] as const;
+type TopicColorId = (typeof TOPIC_COLOR_IDS)[number];
+const TOPIC_COLOR_SET: ReadonlySet<string> = new Set<string>(TOPIC_COLOR_IDS);
+/** `hub_settings` key persisting the `theme:<name> -> color` map. */
+const TOPIC_COLORS_SETTINGS_KEY = "topic_theme_colors";
+/** Schedule themes that mean "no topic" and are never auto-colored. */
+const DEFAULT_SCHEDULE_THEMES: ReadonlySet<string> = new Set<string>(["", "업무"]);
+/** Flipped once `hub_settings` exists so boot-order calls stay harmless. */
+let topicColorStorageReady = false;
+
+function normalizeTopicColorId(raw: unknown): TopicColorId | null {
+  if (typeof raw !== "string") return null;
+  const id = raw.trim().toLowerCase();
+  return TOPIC_COLOR_SET.has(id) ? (id as TopicColorId) : null;
+}
+
+/**
+ * Parses a client-supplied `color` value. Returns the allowlisted palette id,
+ * or `null` for `"auto"` (and for an explicit null/empty value) which asks the
+ * caller to pick a non-colliding color. Anything else is a 400.
+ */
+function parseTopicColorPatch(raw: unknown): TopicColorId | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new RequestValidationError(`color must be one of ${TOPIC_COLOR_IDS.join(", ")} or auto`);
+  }
+  const value = raw.trim().toLowerCase();
+  if (!value || value === "auto") return null;
+  const color = normalizeTopicColorId(value);
+  if (!color) throw new RequestValidationError(`color must be one of ${TOPIC_COLOR_IDS.join(", ")} or auto`);
+  return color;
+}
+
+function readTopicColorPrefs(): Record<string, string> {
+  if (!topicColorStorageReady) return {};
+  try {
+    const row = db.query("SELECT value FROM hub_settings WHERE key = ?").get(TOPIC_COLORS_SETTINGS_KEY) as
+      { value: string } | null;
+    if (!row || typeof row.value !== "string" || !row.value.trim()) return {};
+    const parsed: unknown = JSON.parse(row.value);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const cleanKey = typeof key === "string" ? key.trim().slice(0, 96) : "";
+      const color = normalizeTopicColorId(value);
+      if (cleanKey && color) out[cleanKey] = color;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeTopicColorPrefs(map: Record<string, string>): void {
+  if (!topicColorStorageReady) return;
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [TOPIC_COLORS_SETTINGS_KEY, JSON.stringify(map)],
+  );
+}
+
+/**
+ * Picks the first palette entry nobody uses yet; once all ten are taken it
+ * falls back to the least-used entry (palette order breaks ties) so a hub with
+ * more than ten open topics still gets stable, evenly spread colors.
+ */
+function pickTopicColor(used: Map<string, number>): TopicColorId {
+  let best: TopicColorId = TOPIC_COLOR_IDS[0];
+  let bestCount = Number.POSITIVE_INFINITY;
+  for (const id of TOPIC_COLOR_IDS) {
+    const count = used.get(id) ?? 0;
+    if (count === 0) return id;
+    if (count < bestCount) {
+      best = id;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+/**
+ * A palette id that collides with nothing else. `currentColor` is discounted
+ * from the tallies so re-running "auto" on an already-colored topic is free to
+ * move it to a genuinely free slot.
+ */
+function nextFreeTopicColor(currentColor?: string | null): TopicColorId {
+  const used = new Map<string, number>();
+  const bump = (raw: unknown, delta = 1) => {
+    const color = normalizeTopicColorId(raw);
+    if (color) used.set(color, (used.get(color) ?? 0) + delta);
+  };
+  try {
+    const rows = db.query("SELECT color FROM chat_rooms WHERE deleted = 0 AND color IS NOT NULL AND color <> ''")
+      .all() as Array<{ color: string | null }>;
+    for (const row of rows) bump(row.color);
+  } catch {
+    // Column not migrated yet: the settings map alone still gives a free slot.
+  }
+  for (const value of Object.values(readTopicColorPrefs())) bump(value);
+  bump(currentColor, -1);
+  return pickTopicColor(used);
+}
+
+/**
+ * Every key that participates in topic coloring: live `grp:*` rooms, rooms a
+ * task names as its `parent_room_id`, and active non-default schedule themes.
+ * Never individual `task:N` leaf rooms.
+ */
+function listTopicColorCandidates(): string[] {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  const push = (key: string) => {
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  };
+  const queryAll = <T>(sql: string): T[] => {
+    try {
+      return db.query(sql).all() as T[];
+    } catch {
+      return [];
+    }
+  };
+  for (const row of queryAll<{ id: string }>("SELECT id FROM chat_rooms WHERE deleted = 0 AND id LIKE 'grp:%' ORDER BY created_at ASC, id ASC")) {
+    if (typeof row.id === "string" && ARCHIVED_GROUP_ROOM_ID_RE.test(row.id)) push(row.id);
+  }
+  for (const row of queryAll<{ parent_room_id: string | null }>("SELECT DISTINCT parent_room_id FROM tasks WHERE parent_room_id LIKE 'grp:%'")) {
+    const parentRoomId = typeof row.parent_room_id === "string" ? row.parent_room_id.trim() : "";
+    if (ARCHIVED_GROUP_ROOM_ID_RE.test(parentRoomId)) push(parentRoomId);
+  }
+  const themeQueries = [
+    "SELECT DISTINCT theme FROM bot_schedules WHERE status <> 'done'",
+    "SELECT DISTINCT theme FROM bot_schedule_series WHERE active = 1",
+  ];
+  for (const sql of themeQueries) {
+    for (const row of queryAll<{ theme: string | null }>(sql)) {
+      const theme = typeof row.theme === "string" ? row.theme.trim() : "";
+      if (theme && !DEFAULT_SCHEDULE_THEMES.has(theme)) push(`theme:${theme}`);
+    }
+  }
+  return keys;
+}
+
+/**
+ * Idempotent backfill: assigns a non-colliding palette color to every topic
+ * that has none yet. Safe to call any number of times (it only writes when a
+ * topic is still uncolored) and NEVER broadcasts a snapshot itself, so it can
+ * run from inside the snapshot builder without recursion.
+ */
+function ensureTopicColors(dbHandle = db): void {
+  if (!topicColorStorageReady) return;
+  try {
+    const keys = listTopicColorCandidates();
+    if (!keys.length) return;
+    const prefs = readTopicColorPrefs();
+    const openRoomColors = new Map<string, TopicColorId>();
+    const roomRows = dbHandle
+      .query("SELECT id, color FROM chat_rooms WHERE deleted = 0 AND color IS NOT NULL AND color <> ''")
+      .all() as Array<{ id: string; color: string | null }>;
+    for (const row of roomRows) {
+      const color = normalizeTopicColorId(row.color);
+      if (color) openRoomColors.set(row.id, color);
+    }
+    const used = new Map<string, number>();
+    for (const key of keys) {
+      const color = key.startsWith("theme:") ? normalizeTopicColorId(prefs[key]) : (openRoomColors.get(key) ?? normalizeTopicColorId(prefs[key]));
+      if (color) used.set(color, (used.get(color) ?? 0) + 1);
+    }
+    let prefsDirty = false;
+    const roomAssignments: Array<{ id: string; color: TopicColorId }> = [];
+    for (const key of keys) {
+      const exists = key.startsWith("theme:")
+        ? Boolean(normalizeTopicColorId(prefs[key]))
+        : Boolean(openRoomColors.get(key) ?? normalizeTopicColorId(prefs[key]));
+      if (exists) continue;
+      const color = pickTopicColor(used);
+      used.set(color, (used.get(color) ?? 0) + 1);
+      if (key.startsWith("theme:")) {
+        prefs[key] = color;
+        prefsDirty = true;
+      } else {
+        roomAssignments.push({ id: key, color });
+      }
+    }
+    if (prefsDirty) writeTopicColorPrefs(prefs);
+    for (const assignment of roomAssignments) {
+      dbHandle.run("UPDATE chat_rooms SET color = ? WHERE id = ? AND (color IS NULL OR color = '')", [assignment.color, assignment.id]);
+    }
+  } catch {
+    // Coloring is additive metadata: a failure must never break a snapshot.
+  }
+}
+
+/**
+ * `PATCH /api/topic-colors` `{ key, color }`: persists a schedule-theme topic
+ * color (`theme:<name>`) in `hub_settings`. `"auto"`/null immediately picks a
+ * non-colliding palette slot and saves it. Broadcasts the new snapshot.
+ */
+function patchTopicColor(body: Record<string, unknown>): { key: string; color: TopicColorId; topic_colors: Record<string, string> } {
+  const rawKey = typeof body.key === "string" ? body.key.trim() : "";
+  if (!rawKey.startsWith("theme:")) throw new RequestValidationError("key must be theme:<name>");
+  const themeName = rawKey.slice("theme:".length).trim();
+  if (!themeName) throw new RequestValidationError("theme key must not be empty");
+  if (themeName.length > 96) throw new RequestValidationError("theme key must be at most 96 characters");
+  if (!hasOwnKey(body, "color")) throw new RequestValidationError("color is required");
+  const key = `theme:${themeName}`;
+  const prefs = readTopicColorPrefs();
+  const requested = parseTopicColorPatch(body.color);
+  const color = requested ?? nextFreeTopicColor(prefs[key] ?? null);
+  prefs[key] = color;
+  writeTopicColorPrefs(prefs);
+  broadcastSnapshot();
+  return { key, color, topic_colors: prefs };
+}
+
 function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
   const id = normalizeChatRoomId(body.id, true);
   const name = normalizeChatRoomName(body.name);
@@ -6533,29 +6770,40 @@ function createOrUpsertChatRoom(body: Record<string, unknown>): ChatRoomPublic {
   // Manual creation is always user-owned (auto_created = 0): the dashboard, a
   // human, or an explicit API caller — never the broker's auto-provisioning.
   const createdBy = normalizeChatRoomCreator(body);
-  const existing = db.query("SELECT id, created_at FROM chat_rooms WHERE id = ?").get(id) as { id: string; created_at: string } | null;
+  // Topic color: an explicit palette id wins, `"auto"`/null immediately picks a
+  // non-colliding one, and an omitted field auto-colors new `grp:*` topics.
+  const requestedColor = hasOwnKey(body, "color") ? parseTopicColorPatch(body.color) : undefined;
+  const existing = db.query("SELECT id, created_at, color FROM chat_rooms WHERE id = ?").get(id) as
+    { id: string; created_at: string; color?: string | null } | null;
+  const existingColor = normalizeTopicColorId(existing?.color ?? null);
+  // Upserts without an explicit color keep an existing color; brand-new
+  // `grp:*` rooms get one automatically. `"auto"`/null always re-picks.
+  const newGrpColor = id.startsWith("grp:") ? nextFreeTopicColor(existingColor) : null;
+  const nextColor = requestedColor === undefined
+    ? (existingColor ?? newGrpColor)
+    : (requestedColor ?? nextFreeTopicColor(existingColor));
   if (existing) {
     // Upsert refreshes name/members only: origin (created_by / auto_created)
     // and lifecycle (status / completed_at) are historical facts, never reset.
     db.run(
-      "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, deleted = 0, updated_at = ? WHERE id = ?",
-      [name, JSON.stringify(members), botRelay, now, id],
+      "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, color = ?, deleted = 0, updated_at = ? WHERE id = ?",
+      [name, JSON.stringify(members), botRelay, nextColor, now, id],
     );
   } else {
     db.run(
-      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, 'active', NULL)",
-      [id, name, JSON.stringify(members), botRelay, now, now, createdBy],
+      "INSERT INTO chat_rooms (id, name, members_json, bot_relay, color, deleted, created_at, updated_at, created_by, auto_created, status, completed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 'active', NULL)",
+      [id, name, JSON.stringify(members), botRelay, nextColor, now, now, createdBy],
     );
   }
   broadcastSnapshot();
-  const row = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
+  const row = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at, color FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
   return toChatRoomPublic(row);
 }
 
 function patchChatRoom(rawId: string, body: Record<string, unknown>, opts?: { actorId?: string | null }): ChatRoomPublic {
   const id = normalizeChatRoomId(rawId, false);
   const existing = db.query(
-    "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at FROM chat_rooms WHERE id = ? AND deleted = 0",
+    "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at, color FROM chat_rooms WHERE id = ? AND deleted = 0",
   ).get(id) as ChatRoomRow | null;
   if (!existing) throw new PeerNotFoundError(`Chat room ${id} not found`);
   const nextName = "name" in body ? normalizeChatRoomName(body.name) : existing.name;
@@ -6593,12 +6841,21 @@ function patchChatRoom(rawId: string, body: Record<string, unknown>, opts?: { ac
     nextStatus = statusPatch;
     nextCompletedAt = statusPatch === "completed" ? now : null;
   }
+  const existingColor = existing.color ?? null;
+  // Color-only patches (actor metadata ignored) must not touch `updated_at`: a
+  // palette change is presentation, not a content edit, so list ordering and
+  // "last updated" badges stay truthful.
+  const identityFieldsPresent = hasOwnKey(body, "name") || hasOwnKey(body, "members")
+    || hasOwnKey(body, "bot_relay") || hasOwnKey(body, "status");
+  const hasColorField = hasOwnKey(body, "color");
+  const nextColor = hasColorField ? (parseTopicColorPatch(body.color) ?? nextFreeTopicColor(existingColor)) : existingColor;
+  const nextUpdatedAt = hasColorField && !identityFieldsPresent ? existing.updated_at : now;
   db.run(
-    "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, status = ?, completed_at = ?, updated_at = ? WHERE id = ?",
-    [nextName, JSON.stringify(nextMembers), nextBotRelay, nextStatus, nextCompletedAt, now, id],
+    "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = ?, status = ?, completed_at = ?, color = ?, updated_at = ? WHERE id = ?",
+    [nextName, JSON.stringify(nextMembers), nextBotRelay, nextStatus, nextCompletedAt, nextColor, nextUpdatedAt, id],
   );
   broadcastSnapshot();
-  const updated = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
+  const updated = db.query("SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status, completed_at, color FROM chat_rooms WHERE id = ?").get(id) as ChatRoomRow;
   return toChatRoomPublic(updated);
 }
 
@@ -6654,8 +6911,8 @@ function ensureGroupRoomOnMessage(roomId: string, participantIds: string[], sent
   // assigned bots may complete it without extra human confirmation. INSERT OR
   // IGNORE never overwrites the origin of an already user-created room.
   db.run(
-    "INSERT OR IGNORE INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at, created_by, auto_created, status) VALUES (?, ?, ?, 0, 0, ?, ?, 'hubbot', 1, 'active')",
-    [roomId, roomId.slice("grp:".length).slice(0, 64), JSON.stringify(members), sentAt, sentAt],
+    "INSERT OR IGNORE INTO chat_rooms (id, name, members_json, bot_relay, color, deleted, created_at, updated_at, created_by, auto_created, status) VALUES (?, ?, ?, 0, ?, 0, ?, ?, 'hubbot', 1, 'active')",
+    [roomId, roomId.slice("grp:".length).slice(0, 64), JSON.stringify(members), nextFreeTopicColor(null), sentAt, sentAt],
   );
   broadcastSnapshot();
 }
@@ -6697,6 +6954,9 @@ function recoverLegacyGroupRooms() {
   }
 }
 recoverLegacyGroupRooms();
+// Auto-color any recovered `grp:*` topic that still has no palette color.
+// Harmless no-op until the palette tables below exist (see the later calls).
+ensureTopicColors();
 
 db.run(`
   CREATE TABLE IF NOT EXISTS deleted_peers (
@@ -6723,6 +6983,8 @@ db.run(`
     value TEXT NOT NULL
   )
 `);
+topicColorStorageReady = true;
+ensureTopicColors();
 db.run(`
   CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint TEXT PRIMARY KEY,
@@ -6780,6 +7042,7 @@ if (!hasColumn("tasks", "parent_room_id")) {
   db.run("ALTER TABLE tasks ADD COLUMN parent_room_id TEXT");
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_parent_room_id ON tasks(parent_room_id)");
+ensureTopicColors();
 db.run("UPDATE tasks SET assignees_json = '[\"hubbot\"]' WHERE assignees_json IS NULL OR trim(assignees_json) IN ('', '[]')");
 if (!hasColumn("tasks", "updates_json")) {
   db.run("ALTER TABLE tasks ADD COLUMN updates_json TEXT NOT NULL DEFAULT '[]'");
@@ -9630,7 +9893,7 @@ function ensureTaskTopicRoom(task: TaskRow, opts?: { includeHubbot?: boolean }):
   if (linkedRoomId && linkedRoomId !== roomId && (linkedRoomId.startsWith("grp:") || linkedRoomId.startsWith("task:"))) {
     const linkedRow = db.query(
       `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
-              r.created_by, r.auto_created, r.status, r.completed_at,
+              r.created_by, r.auto_created, r.status, r.completed_at, r.color,
               t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
          FROM chat_rooms r
          LEFT JOIN tasks t ON r.id = 'task:' || t.id
@@ -9662,7 +9925,7 @@ function ensureTaskTopicRoom(task: TaskRow, opts?: { includeHubbot?: boolean }):
   }
   const row = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
-            r.created_by, r.auto_created, r.status, r.completed_at,
+            r.created_by, r.auto_created, r.status, r.completed_at, r.color,
             t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
        FROM chat_rooms r
        LEFT JOIN tasks t ON r.id = 'task:' || t.id
@@ -18065,6 +18328,10 @@ function deepFreezeDeltaValue<T>(value: T): T {
 }
 
 function snapshot() {
+  // Idempotent topic-color backfill runs right before every payload build so a
+  // newly created room/schedule theme never renders uncolored. It never touches
+  // `broadcastSnapshot`, so there is no recursion.
+  ensureTopicColors();
   // Single-pass: peers/tasks are read once and shared by the dashboard payload
   // and the HubBot briefing (which used to re-walk peers ~21 times).
   const peers = dashboardPeers() as (PeerWithAlias & { undelivered_count: number })[];
@@ -18107,6 +18374,7 @@ function snapshot() {
     peers,
     deleted_peers: listDeletedPeers(20),
     rooms: listChatRooms(),
+    topic_colors: readTopicColorPrefs(),
     tasks,
     task_counts: taskCounts(),
     schedules_summary: botSchedulesSummary(),
@@ -22866,6 +23134,9 @@ async function route(req: Request, url: URL): Promise<Response> {
       }
       if (method === "PATCH" && roomRoute) {
         return Response.json(patchChatRoom(decodeURIComponent(roomRoute[1]), body, { actorId: peerActorIdFromRequest(req) }));
+      }
+      if (method === "PATCH" && path === "/api/topic-colors") {
+        return Response.json(patchTopicColor(body));
       }
       const scheduleSeriesMutationRoute = /^\/api\/schedule-series\/(\d+)$/.exec(path);
       const scheduleSeriesExceptionsRoute = /^\/api\/schedule-series\/(\d+)\/exceptions$/.exec(path);

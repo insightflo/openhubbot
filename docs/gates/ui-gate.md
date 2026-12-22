@@ -5,6 +5,7 @@ Every UI change (web dashboard or mobile) MUST satisfy all items below at **Gate
 ## 1. Visual System & Accent Consistency
 - **Single brand accent**: `--teal` (`#2dd4bf` dark / `#0f766e` light) across ALL spaces (Board, List, Schedule, Messenger Send, Settings).
   - **Only approved exception**: `.chat-launch` (`💬 대화방` button) stays classic warm yellow (`#fee500` / `#191919`).
+  - **Approved semantic exception**: the 10-color topic-classification palette (`--topic-bar-*` / `--topic-text-*` / `--topic-bg-*` for emerald, sky, violet, amber, rose, teal, indigo, orange, cyan, pink) may color a topic's inset bar, dot, chip, and swatch across Board, List, and Schedule. It classifies topics, never replaces the single brand accent for buttons/navigation, and must keep WCAG AA contrast (bar >= 3:1, text >= 4.5:1) in both themes.
   - **Forbidden**: legacy blue accent tokens (`#245fc2`, `#91b6ff`) or mixed accent colors across peer views.
 - **Header symmetry**: Peer views (`보드` · `리스트` · `일정`) MUST share the exact same left-anchored navigation strip (`[← 토폴로지] + 제목 + [ 보드 | 리스트 | 일정 ]`), matching header height, pill radius, and spacing.
 - **Interaction minimalism**:
