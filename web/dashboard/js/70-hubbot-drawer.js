@@ -1084,7 +1084,7 @@ function ensureHubBotMenuButton() {
  if (btn) return btn;
  const grid = $('telephonyAppBtn') ? $('telephonyAppBtn').parentElement : null;
  if (!grid) return null;
- btn = el('button', 'mob-secondary');
+ btn = el('button', 'mob-secondary ui-adv-only');
  btn.type = 'button';
  btn.id = 'hubbotSettingsMenuBtn';
  btn.hidden = true;
@@ -1159,6 +1159,7 @@ function syncHubBotDialog() {
  if ($('hubbotApiModel')) $('hubbotApiModel').value = text(cfg.model);
  if ($('hubbotApiKey')) $('hubbotApiKey').value = '';
  if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+ if (typeof syncHubBotWebSearchUi === 'function') syncHubBotWebSearchUi(cfg);
  const oauthBound = cfg.auth_type === 'oauth_bearer' || cfg.auth_type === 'subscription' || text(cfg.provider) === 'oauth-bearer';
  if ($('hubbotOauthBaseUrl')) $('hubbotOauthBaseUrl').value = text(cfg.oauth_base_url || (oauthBound ? cfg.base_url : ''));
  if ($('hubbotOauthModel')) $('hubbotOauthModel').value = text(cfg.oauth_model || (oauthBound ? cfg.model : ''));
@@ -1414,6 +1415,7 @@ async function saveHubBotConfig() {
   const payload = buildHubBotConfigPayload(collectHubBotConfigFormValues(), hubBotConfigCache || {});
   Object.assign(payload, buildHubBotDecisionPayload(collectHubBotDecisionFormValues()));
   Object.assign(payload, buildHubBotFallbackPayload(collectHubBotFallbackFormValues()));
+  Object.assign(payload, typeof buildHubBotWebSearchPayload === 'function' ? buildHubBotWebSearchPayload() : {});
   const res = await api('/api/hubbot/config', { method: 'PUT', body: JSON.stringify(payload) });
   hubBotConfigCache = hubBotConfigFromResponse(res);
   syncHubBotDialog();
