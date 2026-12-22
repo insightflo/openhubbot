@@ -376,6 +376,16 @@ export function normalizeHubBotFrontierReasoningEffort(value: unknown): HubBotFr
     : null;
 }
 
+/** Built-in web search providers (Firecrawl is the default, Tavily the secondary). */
+export const HUBBOT_WEB_SEARCH_PROVIDERS = ["firecrawl", "tavily"] as const;
+export type HubBotWebSearchProvider = (typeof HUBBOT_WEB_SEARCH_PROVIDERS)[number];
+
+/** Returns the canonical web search provider; anything but "tavily" falls back to "firecrawl". */
+export function normalizeHubBotWebSearchProvider(value: unknown): HubBotWebSearchProvider {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return raw === "tavily" ? "tavily" : "firecrawl";
+}
+
 /** Upper bound for the ordered automatic-failover chain (`fallback_models`). */
 export const HUBBOT_FALLBACK_MODELS_MAX = 6;
 
@@ -564,6 +574,12 @@ export interface HubBotConfig {
   /** Write-only: never echoed back through the public config surface. */
   frontier_api_key: string;
   frontier_reasoning_effort: HubBotFrontierReasoningEffort;
+  /** Built-in web search provider tried first (`firecrawl` by default). */
+  web_search_provider: HubBotWebSearchProvider;
+  /** Write-only: never echoed back through the public config surface. */
+  firecrawl_api_key: string;
+  /** Write-only: never echoed back through the public config surface. */
+  tavily_api_key: string;
 }
 
 export interface HubBotPublicConfig {
@@ -615,6 +631,12 @@ export interface HubBotPublicConfig {
   has_frontier_api_key: boolean;
   frontier_api_key_hint: string;
   frontier_reasoning_effort: HubBotFrontierReasoningEffort;
+  /** Built-in web search provider tried first (additive; `firecrawl` by default). */
+  web_search_provider: HubBotWebSearchProvider;
+  has_firecrawl_api_key: boolean;
+  firecrawl_api_key_hint: string;
+  has_tavily_api_key: boolean;
+  tavily_api_key_hint: string;
 }
 
 interface StoredHubBotConfig {
@@ -647,6 +669,9 @@ interface StoredHubBotConfig {
   frontier_base_url?: string;
   frontier_api_key?: string;
   frontier_reasoning_effort?: string;
+  web_search_provider?: string;
+  firecrawl_api_key?: string;
+  tavily_api_key?: string;
 }
 
 interface HubBotCredentialsFile {
@@ -1152,6 +1177,9 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     frontier_reasoning_effort: frontierEnabled
       ? normalizeHubBotFrontierReasoningEffort(stored.frontier_reasoning_effort) ?? ""
       : "",
+    web_search_provider: normalizeHubBotWebSearchProvider(stored.web_search_provider),
+    firecrawl_api_key: asTrimmedString(stored.firecrawl_api_key),
+    tavily_api_key: asTrimmedString(stored.tavily_api_key),
   };
 }
 
@@ -1161,6 +1189,8 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   clear_decision_api_key?: boolean;
   clear_fallback_api_key?: boolean;
   clear_frontier_api_key?: boolean;
+  clear_firecrawl_api_key?: boolean;
+  clear_tavily_api_key?: boolean;
   /** When supplied, replaces the whole ordered chain (flat fields mirror entry [0]). */
   fallback_models?: HubBotFallbackModelPatch[];
 }): HubBotConfig {
@@ -1225,7 +1255,21 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     ...(patch.frontier_reasoning_effort !== undefined
       ? { frontier_reasoning_effort: normalizeHubBotFrontierReasoningEffort(patch.frontier_reasoning_effort) ?? "" }
       : {}),
+    // Additive built-in web search provider (unknown values normalize to firecrawl).
+    ...(patch.web_search_provider !== undefined
+      ? { web_search_provider: normalizeHubBotWebSearchProvider(patch.web_search_provider) }
+      : {}),
   };
+  // Web search keys are write-only: a blank value keeps the stored key, and only
+  // the explicit clear flag wipes it.
+  if (typeof patch.firecrawl_api_key === "string" && patch.firecrawl_api_key.trim()) {
+    next.firecrawl_api_key = patch.firecrawl_api_key.trim();
+  }
+  if (patch.clear_firecrawl_api_key) next.firecrawl_api_key = "";
+  if (typeof patch.tavily_api_key === "string" && patch.tavily_api_key.trim()) {
+    next.tavily_api_key = patch.tavily_api_key.trim();
+  }
+  if (patch.clear_tavily_api_key) next.tavily_api_key = "";
   if (typeof patch.decision_api_key === "string" && patch.decision_api_key.trim()) {
     next.decision_api_key = patch.decision_api_key.trim();
   }
@@ -1402,6 +1446,9 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     frontier_base_url: normalizeHubBotBaseUrl(next.frontier_base_url),
     frontier_reasoning_effort: next.frontier_reasoning_effort,
     ...(next.frontier_api_key ? { frontier_api_key: next.frontier_api_key } : {}),
+    web_search_provider: normalizeHubBotWebSearchProvider(next.web_search_provider),
+    ...(next.firecrawl_api_key ? { firecrawl_api_key: next.firecrawl_api_key } : {}),
+    ...(next.tavily_api_key ? { tavily_api_key: next.tavily_api_key } : {}),
   };
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
   return next;
@@ -1483,6 +1530,11 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     has_frontier_api_key: Boolean(config.frontier_api_key),
     frontier_api_key_hint: maskSecret(config.frontier_api_key),
     frontier_reasoning_effort: config.frontier_reasoning_effort,
+    web_search_provider: config.web_search_provider,
+    has_firecrawl_api_key: Boolean(config.firecrawl_api_key),
+    firecrawl_api_key_hint: maskSecret(config.firecrawl_api_key),
+    has_tavily_api_key: Boolean(config.tavily_api_key),
+    tavily_api_key_hint: maskSecret(config.tavily_api_key),
   };
 }
 

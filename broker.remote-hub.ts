@@ -54,6 +54,7 @@ import {
   normalizeHubBotFrontierReasoningEffort,
   normalizeHubBotProviderId,
   normalizeHubBotReasoningEffort,
+  normalizeHubBotWebSearchProvider,
   normalizeOptionalIanaTimeZone,
   publicHubBotConfig,
   publicHubBotDecisionProviders,
@@ -68,6 +69,7 @@ import {
   type HubBotDecisionTestOverride,
   type HubBotFallbackModelPatch,
   type HubBotSettingStore,
+  type HubBotWebSearchProvider,
 } from "./hubbot_auth";
 import {
   HUBBOT_DEFAULT_GUIDELINES,
@@ -1709,6 +1711,8 @@ function hubBotRustSecretValues(): string[] {
       config.fallback_api_key,
       ...config.fallback_models.map((entry) => entry.api_key),
       config.frontier_api_key,
+      config.firecrawl_api_key,
+      config.tavily_api_key,
     );
   } catch { }
   return secrets;
@@ -3196,6 +3200,179 @@ function seedHubBotWelcome(): { ok: true; seeded: boolean; message: { id: number
   return { ok: true, seeded: true, message: { id: row.id, from_id: row.from_id, text: row.text, created_at: row.sent_at } };
 }
 
+// --- HubBot built-in web search (Firecrawl default, Tavily secondary) -------
+
+const HUBBOT_WEB_SEARCH_TIMEOUT_MS = 15_000;
+const HUBBOT_WEB_SEARCH_QUERY_MAX = 500;
+const HUBBOT_WEB_SEARCH_SNIPPET_MAX = 400;
+const HUBBOT_WEB_SEARCH_DEFAULT_LIMIT = 5;
+const HUBBOT_WEB_SEARCH_MAX_LIMIT = 10;
+
+type HubBotWebSearchTopic = "general" | "news";
+
+interface HubBotWebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+interface HubBotWebSearchOutcome {
+  results: HubBotWebSearchResult[];
+  answer: string;
+}
+
+/** True only for explicit `firecrawl` / `tavily` spellings (case/whitespace insensitive). */
+function isHubBotWebSearchProviderSpelling(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const raw = value.trim().toLowerCase();
+  return raw === "firecrawl" || raw === "tavily";
+}
+
+function hubBotWebSearchText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** Config key first, then the process env fallback (`FIRECRAWL_API_KEY` / `TAVILY_API_KEY`). */
+function hubBotWebSearchKeys(config: HubBotConfig): Record<HubBotWebSearchProvider, string> {
+  return {
+    firecrawl: config.firecrawl_api_key || hubBotWebSearchText(process.env.FIRECRAWL_API_KEY),
+    tavily: config.tavily_api_key || hubBotWebSearchText(process.env.TAVILY_API_KEY),
+  };
+}
+
+function normalizeHubBotWebSearchItems(items: unknown[], limit: number): HubBotWebSearchResult[] {
+  const results: HubBotWebSearchResult[] = [];
+  for (const raw of items) {
+    if (results.length >= limit) break;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const url = hubBotWebSearchText(item.url) || hubBotWebSearchText(item.link);
+    if (!url) continue;
+    const snippet = hubBotWebSearchText(item.description)
+      || hubBotWebSearchText(item.snippet)
+      || hubBotWebSearchText(item.content)
+      || hubBotWebSearchText(item.markdown);
+    results.push({
+      title: hubBotWebSearchText(item.title) || url,
+      url,
+      snippet: snippet.slice(0, HUBBOT_WEB_SEARCH_SNIPPET_MAX),
+    });
+  }
+  return results;
+}
+
+/** One provider attempt. Throws on non-2xx, network, timeout, or malformed JSON. */
+async function callHubBotWebSearchProvider(
+  provider: HubBotWebSearchProvider,
+  apiKey: string,
+  query: string,
+  limit: number,
+  topic: HubBotWebSearchTopic,
+): Promise<HubBotWebSearchOutcome> {
+  const endpoint = provider === "firecrawl"
+    ? hubBotWebSearchText(process.env.HUBBOT_FIRECRAWL_API_URL) || "https://api.firecrawl.dev/v2/search"
+    : hubBotWebSearchText(process.env.HUBBOT_TAVILY_API_URL) || "https://api.tavily.com/search";
+  const body = provider === "firecrawl"
+    ? { query, limit, sources: [topic === "news" ? "news" : "web"] }
+    : { query, max_results: limit, topic, search_depth: "basic", include_answer: true };
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(HUBBOT_WEB_SEARCH_TIMEOUT_MS),
+  });
+  if (!resp.ok) {
+    const detail = (await resp.text().catch(() => "")).slice(0, 200);
+    throw new Error(`${provider} HTTP ${resp.status}${detail ? `: ${detail}` : ""}`);
+  }
+  const payload = await resp.json() as Record<string, unknown>;
+  if (!payload || typeof payload !== "object") throw new Error(`${provider} returned a non-object payload`);
+  if (provider === "tavily") {
+    return {
+      results: normalizeHubBotWebSearchItems(Array.isArray(payload.results) ? payload.results : [], limit),
+      answer: hubBotWebSearchText(payload.answer),
+    };
+  }
+  // Firecrawl v2 returns `data: { web, news }`; older shapes return `data: [...]`.
+  const data = payload.data;
+  let items: unknown[] = [];
+  if (Array.isArray(data)) {
+    items = data;
+  } else if (data && typeof data === "object") {
+    const grouped = data as Record<string, unknown>;
+    const web = Array.isArray(grouped.web) ? grouped.web : [];
+    const news = Array.isArray(grouped.news) ? grouped.news : [];
+    items = topic === "news" ? [...news, ...web] : [...web, ...news];
+  }
+  return { results: normalizeHubBotWebSearchItems(items, limit), answer: "" };
+}
+
+/**
+ * `POST /api/hubbot/search`: proxies a web search through the configured
+ * provider and automatically fails over to the other provider when it has a
+ * key. Keys never leave the hub; error messages are secret-redacted.
+ */
+async function handleHubBotWebSearchRoute(req: Request): Promise<Response> {
+  const body = await readJsonObject(req);
+  const query = typeof body.query === "string" ? body.query.trim() : "";
+  if (!query) throw new RequestValidationError("query must not be empty");
+  if (query.length > HUBBOT_WEB_SEARCH_QUERY_MAX) {
+    throw new RequestValidationError(`query must be at most ${HUBBOT_WEB_SEARCH_QUERY_MAX} characters`);
+  }
+  const rawLimit = Number(body.limit);
+  const limit = body.limit === undefined || body.limit === null || !Number.isFinite(rawLimit)
+    ? HUBBOT_WEB_SEARCH_DEFAULT_LIMIT
+    : Math.min(HUBBOT_WEB_SEARCH_MAX_LIMIT, Math.max(1, Math.round(rawLimit)));
+  const topic: HubBotWebSearchTopic = hubBotWebSearchText(body.topic).toLowerCase() === "news" ? "news" : "general";
+  const explicitProvider = body.provider === undefined || body.provider === null || body.provider === ""
+    ? null
+    : body.provider;
+  if (explicitProvider !== null && !isHubBotWebSearchProviderSpelling(explicitProvider)) {
+    throw new RequestValidationError("provider must be one of firecrawl, tavily");
+  }
+  const config = loadHubBotConfig(hubBotSettingStore);
+  const keys = hubBotWebSearchKeys(config);
+  const requested = explicitProvider !== null
+    ? normalizeHubBotWebSearchProvider(explicitProvider)
+    : null;
+  const primary: HubBotWebSearchProvider = requested && keys[requested]
+    ? requested
+    : config.web_search_provider;
+  const secondary: HubBotWebSearchProvider = primary === "firecrawl" ? "tavily" : "firecrawl";
+  const order = [primary, secondary].filter((provider) => Boolean(keys[provider]));
+  if (!order.length) {
+    return Response.json({
+      ok: false,
+      error: "web_search_not_configured",
+      message: "No web search API key is configured. Save a Firecrawl or Tavily API key in HubBot settings.",
+    }, { status: 503 });
+  }
+  const redactionSecrets = [...hubBotRustSecretValues(), keys.firecrawl, keys.tavily].filter(Boolean);
+  const attempts: Array<{ provider: HubBotWebSearchProvider; error: string }> = [];
+  for (const provider of order) {
+    try {
+      const outcome = await callHubBotWebSearchProvider(provider, keys[provider], query, limit, topic);
+      return Response.json({
+        ok: true,
+        provider,
+        fallback_used: attempts.length > 0,
+        query,
+        answer: outcome.answer,
+        results: outcome.results,
+      }, { headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      attempts.push({ provider, error: redactSecrets(message, redactionSecrets).slice(0, 240) });
+    }
+  }
+  return Response.json({
+    ok: false,
+    error: "web_search_failed",
+    message: attempts.map((attempt) => `${attempt.provider}: ${attempt.error}`).join("; "),
+    attempts,
+  }, { status: 502 });
+}
+
 async function hubBotConfigResponse(forceRefresh = false): Promise<Record<string, unknown>> {
   const status = await hubBotAuth.getAuthStatus(undefined, forceRefresh);
   const defaultGuidelines = HUBBOT_DEFAULT_GUIDELINES;
@@ -3464,6 +3641,9 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   if (method === "GET" && sub === "/rooms/search") {
     return handleHubBotRoomMessageSearchRoute(url);
   }
+  if (method === "POST" && sub === "/search") {
+    return await handleHubBotWebSearchRoute(req);
+  }
   if (method === "GET" && sub === "/config") {
     const forceRefresh = (url.searchParams.get("refresh") ?? "") === "1";
     return Response.json(await hubBotConfigResponse(forceRefresh), { headers: { "Cache-Control": "no-store" } });
@@ -3496,6 +3676,11 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       throw new RequestValidationError(
         `reasoning_effort must be one of ${HUBBOT_REASONING_EFFORT_LEVELS.join(", ")}`,
       );
+    }
+    // Web search provider: same loud-failure contract as `reasoning_effort`
+    // (case/whitespace variants are fine, unknown spellings are rejected).
+    if (patch.web_search_provider !== undefined && !isHubBotWebSearchProviderSpelling(patch.web_search_provider)) {
+      throw new RequestValidationError("web_search_provider must be one of firecrawl, tavily");
     }
     // 2-tier decision-model fields: `decision_mode` is canonical, while a bare
     // `decision_enabled` boolean (older clients / mobile settings sheet) still
@@ -3644,6 +3829,17 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         : {}),
       ...(patch.clear_frontier_api_key === true ? { clear_frontier_api_key: true } : {}),
       ...(frontierReasoningEffort !== undefined ? { frontier_reasoning_effort: frontierReasoningEffort } : {}),
+      ...(patch.web_search_provider !== undefined
+        ? { web_search_provider: normalizeHubBotWebSearchProvider(patch.web_search_provider) }
+        : {}),
+      ...(typeof patch.firecrawl_api_key === "string" && patch.firecrawl_api_key.trim()
+        ? { firecrawl_api_key: patch.firecrawl_api_key.trim() }
+        : {}),
+      ...(patch.clear_firecrawl_api_key === true ? { clear_firecrawl_api_key: true } : {}),
+      ...(typeof patch.tavily_api_key === "string" && patch.tavily_api_key.trim()
+        ? { tavily_api_key: patch.tavily_api_key.trim() }
+        : {}),
+      ...(patch.clear_tavily_api_key === true ? { clear_tavily_api_key: true } : {}),
       ...(patch.clear_api_key === true ? { clear_api_key: true } : {}),
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
     });
@@ -21463,6 +21659,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/messages/clear-unanswered") ||
     ((method === "GET" || method === "PUT" || method === "DELETE") && path === "/hubbot/config") ||
     (method === "GET" && path === "/hubbot/runtime") ||
+    (method === "POST" && path === "/hubbot/search") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/jobs") ||
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
