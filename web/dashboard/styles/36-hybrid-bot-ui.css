@@ -232,3 +232,42 @@
    in both dark and light themes. */
 .hubbot-stalled-row .hubbot-stalled-time{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:auto;padding:1px 8px;border:1px solid color-mix(in srgb,var(--teal) 40%,var(--border));border-radius:999px;background:color-mix(in srgb,var(--teal) 12%,transparent);color:var(--ktm-tab-accent-teal);font:700 10px/1.5 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 .hubbot-stalled-row .hubbot-stalled-time.is-overdue{border-color:color-mix(in srgb,var(--amber) 45%,var(--border));background:color-mix(in srgb,var(--amber) 12%,transparent);color:var(--ktm-tab-accent-amber)}
+
+/* --- W4: persisted compact room list sidebar (.is-side-compact, desktop only) --- */
+/* #ktmSidebarCompactBtn narrows the desktop sidebar to a 188px rail with
+   single-line room rows: 24px avatars, compact padding, and a single teal
+   accent while pressed. .ktm-room-time/.ktm-room-prev collapse, but
+   .ktm-room-sub itself stays visible so the .unread-dot badge keeps
+   rendering next to the title (same contract as the mobile strip). */
+.ktm-side-compact-btn{padding:4px 9px;font-size:10.5px;font-weight:600;white-space:nowrap;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--soft);flex-shrink:0}
+.ktm-side-compact-btn:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.ktm-side-compact-btn[aria-pressed="true"]{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));background:color-mix(in srgb,var(--teal) 14%,transparent);color:var(--teal)}
+@media (hover: hover){
+ .ktm-side-compact-btn:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+/* The compact rail is a desktop-only affordance; the mobile horizontal pill
+   strip keeps its own layout, so the toggle never renders there. */
+@media (max-width:760px){
+ #ktmSidebarCompactBtn{display:none}
+}
+@media (min-width:761px){
+ dialog.kt-messenger.is-side-compact[open]{grid-template-columns:188px minmax(0,1fr)}
+ .is-side-compact .ktm-side-head{flex-wrap:wrap;row-gap:5px;gap:5px;padding:8px 9px}
+ .is-side-compact .ktm-side-head strong{font-size:12.5px}
+ .is-side-compact .ktm-side-head button{padding:4px 7px;font-size:10.5px}
+ .is-side-compact .ktm-side-tools{padding:7px 8px 5px;gap:5px}
+ .is-side-compact .ktm-side-search{padding:5px 24px 5px 9px;font-size:11.5px}
+ .is-side-compact .ktm-side-filters{gap:3px}
+ .is-side-compact .ktm-filter-pill{padding:2.5px 8px;font-size:10.5px}
+ .is-side-compact .ktm-room-list{padding:4px 6px 10px;gap:2px}
+ .is-side-compact .ktm-room-sec{padding:8px 6px 4px;font-size:11px}
+ .is-side-compact .ktm-room-item{padding:5px 8px;gap:7px;border-radius:10px}
+ .is-side-compact .ktm-room-av{width:24px;height:24px;border-radius:8px;font-size:11px}
+ .is-side-compact .ktm-room-av .ktm-av-dot{width:7px;height:7px;border-width:1.5px;right:-1px;bottom:-1px}
+ .is-side-compact .ktm-room-info{display:flex;align-items:center;gap:4px;flex:1;min-width:0}
+ .is-side-compact .ktm-room-top{flex:0 1 auto;min-width:0;gap:4px}
+ .is-side-compact .ktm-room-name{font-size:11.5px;max-width:92px}
+ .is-side-compact .ktm-room-time,.is-side-compact .ktm-room-prev,.is-side-compact .ktm-room-cnt{display:none}
+ .is-side-compact .ktm-room-sub{margin-top:0;justify-content:flex-start;flex-shrink:0}
+ .is-side-compact .ktm-room-sub .unread-dot{min-width:16px;height:16px;font-size:9.5px;padding:0 4px}
+}
