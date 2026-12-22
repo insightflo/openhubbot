@@ -2828,6 +2828,11 @@ class HubBotConfig {
     this.hasFrontierApiKey = false,
     this.frontierApiKeyHint = '',
     this.frontierReasoningEffort = '',
+    this.webSearchProvider = 'firecrawl',
+    this.hasFirecrawlApiKey = false,
+    this.firecrawlApiKeyHint = '',
+    this.hasTavilyApiKey = false,
+    this.tavilyApiKeyHint = '',
   });
 
   const HubBotConfig.empty() : this();
@@ -2971,6 +2976,24 @@ class HubBotConfig {
   /// default) | `low` | `medium` | `high`.
   final String frontierReasoningEffort;
 
+  /// Default web search provider (`web_search_provider`): `firecrawl` |
+  /// `tavily`. Older hubs omit it and this stays `firecrawl`.
+  final String webSearchProvider;
+
+  /// `true` when the hub holds a stored Firecrawl API key; the key itself is
+  /// NEVER returned (`has_firecrawl_api_key`).
+  final bool hasFirecrawlApiKey;
+
+  /// Masked Firecrawl API key hint (`firecrawl_api_key_hint`).
+  final String firecrawlApiKeyHint;
+
+  /// `true` when the hub holds a stored Tavily API key; the key itself is
+  /// NEVER returned (`has_tavily_api_key`).
+  final bool hasTavilyApiKey;
+
+  /// Masked Tavily API key hint (`tavily_api_key_hint`).
+  final String tavilyApiKeyHint;
+
   /// `true` when a frontier provider is configured (not `none`).
   bool get isFrontierActive {
     final id = frontierProvider.trim();
@@ -3076,6 +3099,30 @@ class HubBotConfig {
     };
   }
 
+  /// Additive update fragment for the web search settings: the single
+  /// wire-shape source for `web_search_provider` (always sent, normalized to
+  /// `firecrawl` | `tavily`) plus the write-only key fields. A key ships only
+  /// when non-empty and a `clear_*_api_key` flag only when requested.
+  Map<String, dynamic> toWebSearchUpdateJson({
+    String? provider,
+    String firecrawlApiKey = '',
+    bool clearFirecrawlApiKey = false,
+    String tavilyApiKey = '',
+    bool clearTavilyApiKey = false,
+  }) {
+    final firecrawl = firecrawlApiKey.trim();
+    final tavily = tavilyApiKey.trim();
+    return <String, dynamic>{
+      'web_search_provider': normalizeHubBotWebSearchProvider(
+        provider ?? webSearchProvider,
+      ),
+      if (firecrawl.isNotEmpty) 'firecrawl_api_key': firecrawl,
+      if (clearFirecrawlApiKey) 'clear_firecrawl_api_key': true,
+      if (tavily.isNotEmpty) 'tavily_api_key': tavily,
+      if (clearTavilyApiKey) 'clear_tavily_api_key': true,
+    };
+  }
+
   /// Additive copy helper: preserves every field and only swaps the two
   /// timezone strings when explicitly provided (`''` resets to auto).
   HubBotConfig copyWith({
@@ -3095,6 +3142,11 @@ class HubBotConfig {
     bool? hasFrontierApiKey,
     String? frontierApiKeyHint,
     String? frontierReasoningEffort,
+    String? webSearchProvider,
+    bool? hasFirecrawlApiKey,
+    String? firecrawlApiKeyHint,
+    bool? hasTavilyApiKey,
+    String? tavilyApiKeyHint,
   }) {
     return HubBotConfig(
       configured: configured,
@@ -3148,6 +3200,11 @@ class HubBotConfig {
       frontierApiKeyHint: frontierApiKeyHint ?? this.frontierApiKeyHint,
       frontierReasoningEffort:
           frontierReasoningEffort ?? this.frontierReasoningEffort,
+      webSearchProvider: webSearchProvider ?? this.webSearchProvider,
+      hasFirecrawlApiKey: hasFirecrawlApiKey ?? this.hasFirecrawlApiKey,
+      firecrawlApiKeyHint: firecrawlApiKeyHint ?? this.firecrawlApiKeyHint,
+      hasTavilyApiKey: hasTavilyApiKey ?? this.hasTavilyApiKey,
+      tavilyApiKeyHint: tavilyApiKeyHint ?? this.tavilyApiKeyHint,
     );
   }
 
@@ -3208,6 +3265,11 @@ class HubBotConfig {
       hasFrontierApiKey: hasFrontierApiKey,
       frontierApiKeyHint: frontierApiKeyHint,
       frontierReasoningEffort: frontierReasoningEffort,
+      webSearchProvider: webSearchProvider,
+      hasFirecrawlApiKey: hasFirecrawlApiKey,
+      firecrawlApiKeyHint: firecrawlApiKeyHint,
+      hasTavilyApiKey: hasTavilyApiKey,
+      tavilyApiKeyHint: tavilyApiKeyHint,
       hasDecisionApiKey: hasDecisionApiKey,
       decisionApiKeyHint: decisionApiKeyHint,
       decisionConfidenceThreshold: decisionConfidenceThreshold,
@@ -3423,9 +3485,38 @@ class HubBotConfig {
                 json['frontier_reasoning_effort'],
           ) ??
           '',
+      webSearchProvider: normalizeHubBotWebSearchProvider(
+        raw['web_search_provider'] ?? json['web_search_provider'],
+      ),
+      hasFirecrawlApiKey:
+          raw['has_firecrawl_api_key'] == true ||
+          json['has_firecrawl_api_key'] == true,
+      firecrawlApiKeyHint:
+          _stringOrNull(
+            raw['firecrawl_api_key_hint'] ?? json['firecrawl_api_key_hint'],
+          ) ??
+          '',
+      hasTavilyApiKey:
+          raw['has_tavily_api_key'] == true ||
+          json['has_tavily_api_key'] == true,
+      tavilyApiKeyHint:
+          _stringOrNull(
+            raw['tavily_api_key_hint'] ?? json['tavily_api_key_hint'],
+          ) ??
+          '',
     );
   }
 }
+
+/// Web search providers HubBot can use, default first.
+const List<String> kHubBotWebSearchProviders = <String>['firecrawl', 'tavily'];
+
+/// Normalizes a web search provider id: `tavily` (case-insensitive) stays,
+/// anything else (missing, empty, unknown) falls back to `firecrawl`.
+String normalizeHubBotWebSearchProvider(Object? value) =>
+    value is String && value.trim().toLowerCase() == 'tavily'
+    ? 'tavily'
+    : 'firecrawl';
 
 /// Parses the optional `reasoning_capabilities` block defensively; `null`,
 /// non-map or empty payloads yield the shared empty instance.

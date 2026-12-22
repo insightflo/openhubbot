@@ -290,6 +290,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   late final TextEditingController _frontierModelCtrl;
   late final TextEditingController _frontierBaseUrlCtrl;
   late final TextEditingController _frontierApiKeyCtrl;
+  late final TextEditingController _firecrawlApiKeyCtrl;
+  late final TextEditingController _tavilyApiKeyCtrl;
   late final TextEditingController _telegramTokenCtrl;
   late final TextEditingController _telegramChatIdsCtrl;
 
@@ -343,6 +345,13 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   /// Set when the user asks to wipe the saved frontier API key.
   bool _frontierClearKey = false;
+
+  /// Default web search provider: `firecrawl` (default) | `tavily`.
+  String _webSearchProvider = 'firecrawl';
+
+  /// Set when the user asks to wipe the saved Firecrawl / Tavily API key.
+  bool _clearFirecrawlKey = false;
+  bool _clearTavilyKey = false;
 
   /// `true` once the user touched the 주 모델 provider or its credentials, so
   /// saving re-sends the primary provider block. Untouched saves only update
@@ -448,6 +457,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _frontierModelCtrl = TextEditingController();
     _frontierBaseUrlCtrl = TextEditingController();
     _frontierApiKeyCtrl = TextEditingController();
+    _firecrawlApiKeyCtrl = TextEditingController();
+    _tavilyApiKeyCtrl = TextEditingController();
     _telegramTokenCtrl = TextEditingController();
     _telegramChatIdsCtrl = TextEditingController();
     _applyConfig(_controller.hubBotConfig);
@@ -483,6 +494,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _frontierModelCtrl.dispose();
     _frontierBaseUrlCtrl.dispose();
     _frontierApiKeyCtrl.dispose();
+    _firecrawlApiKeyCtrl.dispose();
+    _tavilyApiKeyCtrl.dispose();
     _telegramTokenCtrl.dispose();
     _telegramChatIdsCtrl.dispose();
     super.dispose();
@@ -1118,6 +1131,13 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _frontierReasoningEffort = _normalizedFrontierEffort(
       cfg.frontierReasoningEffort,
     );
+    _webSearchProvider = normalizeHubBotWebSearchProvider(
+      cfg.webSearchProvider,
+    );
+    _firecrawlApiKeyCtrl.clear();
+    _tavilyApiKeyCtrl.clear();
+    _clearFirecrawlKey = false;
+    _clearTavilyKey = false;
   }
 
   Future<void> _refreshConfig() async {
@@ -1578,6 +1598,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       );
       // Optional 심화 모델 slot; `none` resets it on the hub.
       body.addAll(_frontierUpdateBody());
+      // Web search provider plus write-only Firecrawl / Tavily key fields.
+      body.addAll(_webSearchUpdateBody());
       if (_primaryDirty) body.addAll(_primaryUpdateBody());
       final cfg = await _controller.saveHubBotConfig(body);
       if (!mounted) return;
@@ -3398,6 +3420,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           _buildTelegramCard(s, cs, Theme.of(context).brightness == Brightness.dark),
         ],
         const SizedBox(height: 12),
+        _buildWebSearchCard(
+          s,
+          cs,
+          Theme.of(context).brightness == Brightness.dark,
+        ),
+        const SizedBox(height: 12),
         SwitchListTile(
           key: const ValueKey('hubbot-confirm-before-action-switch'),
           contentPadding: EdgeInsets.zero,
@@ -3554,6 +3582,177 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         ),
       ],
     );
+  }
+
+  /// Web search fragment of the save body. A clear flag only ships while the
+  /// hub actually holds that key.
+  Map<String, dynamic> _webSearchUpdateBody() {
+    final cfg = _controller.hubBotConfig;
+    return cfg.toWebSearchUpdateJson(
+      provider: _webSearchProvider,
+      firecrawlApiKey: _firecrawlApiKeyCtrl.text,
+      clearFirecrawlApiKey: cfg.hasFirecrawlApiKey && _clearFirecrawlKey,
+      tavilyApiKey: _tavilyApiKeyCtrl.text,
+      clearTavilyApiKey: cfg.hasTavilyApiKey && _clearTavilyKey,
+    );
+  }
+
+  /// Compact "웹 검색 (Firecrawl / Tavily)" card inside the 운영 옵션 pane:
+  /// default provider chips, one obscured key field per provider with the
+  /// masked saved hint and a clear toggle, plus a one-line failover caption.
+  Widget _buildWebSearchCard(AppStrings s, ColorScheme cs, bool isDark) {
+    final cfg = _controller.hubBotConfig;
+    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
+    final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
+    return Container(
+      key: const ValueKey('hubbot-web-search-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: _cardDecoration(cs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _cardTitle(s.t('웹 검색 (Firecrawl / Tavily)', 'Web Search (Firecrawl / Tavily)'), cs),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '두 키를 모두 등록하면 기본 검색 실패 시 자동으로 다른 검색으로 전환됩니다.',
+              'With both keys saved, a failed default search switches to the other one automatically.',
+            ),
+            key: const ValueKey('hubbot-web-search-helper'),
+            style: _noteStyle(cs),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            key: const ValueKey('hubbot-web-search-provider-selector'),
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              for (final provider in kHubBotWebSearchProviders)
+                ChoiceChip(
+                  key: ValueKey('hubbot-web-search-provider-chip-$provider'),
+                  label: Text(
+                    provider == 'tavily'
+                        ? 'Tavily'
+                        : s.t('Firecrawl (기본)', 'Firecrawl (default)'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: _webSearchProvider == provider
+                          ? FontWeight.w700
+                          : FontWeight.w600,
+                      color: _webSearchProvider == provider
+                          ? labelAccent
+                          : null,
+                    ),
+                  ),
+                  selected: _webSearchProvider == provider,
+                  selectedColor: AppColors.teal.withValues(
+                    alpha: isDark ? 0.18 : 0.12,
+                  ),
+                  side: BorderSide(
+                    color: _webSearchProvider == provider
+                        ? accent
+                        : cs.onSurface.withValues(alpha: 0.14),
+                    width: _webSearchProvider == provider ? 1.2 : 0.8,
+                  ),
+                  showCheckmark: false,
+                  materialTapTargetSize: MaterialTapTargetSize.padded,
+                  onSelected: _busy
+                      ? null
+                      : (_) => setState(() {
+                          _webSearchProvider = provider;
+                          _userEditedFields = true;
+                        }),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ..._buildWebSearchKeyFields(
+            s: s,
+            isDark: isDark,
+            id: 'firecrawl',
+            label: 'Firecrawl API Key',
+            controller: _firecrawlApiKeyCtrl,
+            saved: cfg.hasFirecrawlApiKey,
+            hint: cfg.firecrawlApiKeyHint.trim(),
+            clear: _clearFirecrawlKey,
+            onClear: (value) => setState(() => _clearFirecrawlKey = value),
+          ),
+          const SizedBox(height: 8),
+          ..._buildWebSearchKeyFields(
+            s: s,
+            isDark: isDark,
+            id: 'tavily',
+            label: 'Tavily API Key',
+            controller: _tavilyApiKeyCtrl,
+            saved: cfg.hasTavilyApiKey,
+            hint: cfg.tavilyApiKeyHint.trim(),
+            clear: _clearTavilyKey,
+            onClear: (value) => setState(() => _clearTavilyKey = value),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// One obscured key field plus, when the hub holds that key, the masked
+  /// status row and a `저장된 키 삭제` toggle.
+  List<Widget> _buildWebSearchKeyFields({
+    required AppStrings s,
+    required bool isDark,
+    required String id,
+    required String label,
+    required TextEditingController controller,
+    required bool saved,
+    required String hint,
+    required bool clear,
+    required ValueChanged<bool> onClear,
+  }) {
+    return [
+      TextField(
+        key: ValueKey('hubbot-web-search-$id-key-field'),
+        controller: controller,
+        enabled: !_busy,
+        obscureText: true,
+        autocorrect: false,
+        enableSuggestions: false,
+        scrollPadding: const EdgeInsets.only(bottom: 72),
+        onChanged: (_) => _userEditedFields = true,
+        decoration: InputDecoration(
+          labelText: label,
+          hintText: saved
+              ? (hint.isNotEmpty
+                    ? s.t('저장됨: $hint', 'Saved: $hint')
+                    : s.t('비우면 기존 키 유지', 'Leave empty to keep the key'))
+              : s.t('새 API 키 입력', 'Enter a new API key'),
+          isDense: true,
+        ),
+      ),
+      if (saved) ...[
+        const SizedBox(height: 6),
+        _buildKeyStatusRow(
+          key: ValueKey('hubbot-web-search-$id-key-status'),
+          s: s,
+          isDark: isDark,
+          saved: true,
+          hint: hint,
+        ),
+        CheckboxListTile(
+          key: ValueKey('hubbot-web-search-$id-key-clear'),
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          controlAffinity: ListTileControlAffinity.leading,
+          title: Text(
+            s.t('저장된 키 삭제', 'Delete the saved key'),
+            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+          ),
+          value: clear,
+          onChanged: _busy ? null : (value) => onClear(value == true),
+        ),
+      ],
+    ];
   }
 
   /// Compact "Telegram 봇 연동" card inside the 운영 옵션 pane.
