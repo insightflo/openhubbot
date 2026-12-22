@@ -13883,7 +13883,20 @@ function advanceTasksOnBotReply(params: {
     && parseRoomMembersJson(task.assignees_json).includes(params.botId);
   const topicTaskId = parseTaskRoomId(params.roomId);
   const replyTopicTaskId = parseTaskRoomId(replyToRoomId);
-  if (topicTaskId !== null) {
+  // A task can reuse another task's room (`parent_room_id = task:N`), so the
+  // room number alone does not identify which task is being answered. Prefer
+  // an explicit `reply_to_id` match against a task's kickoff/source/tracked
+  // message for this bot before falling back to the `task:N` room lookup.
+  const anchorTask = params.replyToId !== null
+    ? findTaskByKickoffAnchorForBot(params.botId, params.replyToId)
+    : null;
+  if (
+    anchorTask
+    && ((anchorTask.status !== "done" && anchorTask.status !== "cancelled") || allowDoneAnchor(anchorTask))
+    && canAttachTaskFromReply(anchorTask, params.botId, params.roomId, replyToRoomId, params.replyToId)
+  ) {
+    match = anchorTask;
+  } else if (topicTaskId !== null) {
     const exactTask = getTaskById(topicTaskId);
     if (!exactTask) return;
     if ((exactTask.status === "done" || exactTask.status === "cancelled") && !allowDoneAnchor(exactTask)) return;

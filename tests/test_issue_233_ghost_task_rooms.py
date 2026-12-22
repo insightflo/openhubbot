@@ -326,6 +326,100 @@ class GhostTaskRoomsTests(unittest.TestCase):
         self.assertEqual([u["text"] for u in replies], ["자료 수집을 진행 중입니다", "최종 보고서를 완성했습니다"])
         self.assertIn(bot_id, tasks[tid]["responded"])
 
+    def test_reused_task_room_reply_to_new_kickoff_advances_new_task_not_in_progress_old(self) -> None:
+        human_id = self._create_human()
+        bot_id = self._register_bot("ReuseBot233A", pid=42337)
+        old = self._create_task(
+            title="기존 진행 중 업무",
+            assignees=[bot_id],
+            status="in_progress",
+            open_room=True,
+        )
+        old_id = int(old["task"]["id"])
+        reused_room = f"task:{old_id}"
+        self.assertEqual(old["task"]["room_id"], reused_room)
+
+        new = self._create_task(
+            title="같은 방을 재사용하는 새 업무",
+            assignees=[bot_id],
+            room_id=reused_room,
+            parent_room_id=reused_room,
+            dispatch=True,
+            from_id=human_id,
+        )
+        new_id = int(new["task"]["id"])
+        new_kickoff = int(new["task"]["source_message_id"])
+        self.assertNotEqual(new_id, old_id)
+        self.assertEqual(new["task"]["room_id"], reused_room)
+
+        status, reply = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": bot_id,
+                "to_id": human_id,
+                "room_id": reused_room,
+                "reply_to_id": new_kickoff,
+                "text": "새 업무 진행 결과를 보고합니다",
+            },
+        )
+        self.assertEqual(status, 201, reply)
+
+        tasks = self._tasks()
+        self.assertEqual(tasks[old_id]["responded"], [], "old in_progress task must not absorb the new task reply")
+        self.assertEqual([u for u in tasks[old_id]["updates"] if u.get("kind") == "reply"], [])
+        self.assertEqual(tasks[new_id]["responded"], [bot_id])
+        replies = [u for u in tasks[new_id]["updates"] if u.get("kind") == "reply"]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["by"], bot_id)
+
+    def test_reused_task_room_reply_to_new_kickoff_advances_new_task_not_dropped_for_done_old(self) -> None:
+        human_id = self._create_human()
+        bot_id = self._register_bot("ReuseBot233B", pid=42338)
+        old = self._create_task(
+            title="기존 완료 업무",
+            assignees=[bot_id],
+            status="done",
+            open_room=True,
+        )
+        old_id = int(old["task"]["id"])
+        reused_room = f"task:{old_id}"
+        self.assertEqual(old["task"]["room_id"], reused_room)
+
+        new = self._create_task(
+            title="완료된 방을 재사용하는 새 업무",
+            assignees=[bot_id],
+            room_id=reused_room,
+            parent_room_id=reused_room,
+            dispatch=True,
+            from_id=human_id,
+        )
+        new_id = int(new["task"]["id"])
+        new_kickoff = int(new["task"]["source_message_id"])
+        self.assertNotEqual(new_id, old_id)
+        self.assertEqual(new["task"]["room_id"], reused_room)
+
+        status, reply = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": bot_id,
+                "to_id": human_id,
+                "room_id": reused_room,
+                "reply_to_id": new_kickoff,
+                "text": "완료된 방에서 새 업무 진행 결과를 보고합니다",
+            },
+        )
+        self.assertEqual(status, 201, reply)
+
+        tasks = self._tasks()
+        self.assertEqual(tasks[old_id]["responded"], [], "done old task must not absorb the new task reply")
+        self.assertEqual([u for u in tasks[old_id]["updates"] if u.get("kind") == "reply"], [])
+        self.assertEqual(tasks[new_id]["responded"], [bot_id], "reply must not be dropped when old task room is done")
+        replies = [u for u in tasks[new_id]["updates"] if u.get("kind") == "reply"]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["by"], bot_id)
+
     # -- 3. hubbot bot report -------------------------------------------
 
     def test_bot_report_to_hubbot_flips_ghost_room_to_non_ghost(self) -> None:
