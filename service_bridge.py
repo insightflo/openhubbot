@@ -47,6 +47,7 @@ from typing import Any
 from service_adapters import AdapterReply, IncomingTurn, NeedsLoginError, ServiceAdapter
 from service_adapters.api_chat import ApiChatAdapter
 from service_adapters.base import default_state_dir, slugify
+from service_adapters.web_session import _log_turn_timeout_diag, _poll_turn_candidate
 from service_adapters.webhook import WebhookAdapter
 
 USER_AGENT = "peers-bridge-service/1.0"
@@ -135,14 +136,33 @@ def ensure_adapter_interrupt(adapter: Any) -> Any:
             before_responses: list[str],
             prompt_text: str,
             on_progress: Any = None,
+            **kwargs: Any,
         ) -> str:
             deadline = time.monotonic() + float(getattr(adapter, "response_timeout_sec", 120.0))
-            before_count = len(before_responses)
-            before_last = before_responses[-1] if before_responses else ""
-            last_candidate = ""
-            last_change = time.monotonic()
             stable_sec = float(getattr(adapter, "stable_ms", 2200)) / 1000.0
             cancel_ev: threading.Event = adapter.cancel_event
+            user_selectors = [str(s) for s in (getattr(adapter, "user_selectors", None) or [])]
+            assistant_selectors = [str(s) for s in (getattr(adapter, "response_selectors", None) or [])]
+            # Baseline state is stored on the adapter by handle_turn so the 4-arg
+            # _wait_for_reply signature stays compatible; kwargs remain a fallback
+            # for direct unit-test calls.
+            ctx = getattr(adapter, "_current_turn_ctx", None)
+            ctx = ctx if isinstance(ctx, dict) else {}
+            raw_before_ids = kwargs.get("before_user_ids")
+            if raw_before_ids is None:
+                raw_before_ids = ctx.get("before_user_ids") or []
+            before_user_ids = [str(x) for x in raw_before_ids if x]
+            raw_had_users = kwargs.get("had_user_nodes")
+            had_user_nodes = bool(ctx.get("had_user_nodes")) if raw_had_users is None else bool(raw_had_users)
+            raw_turn_text = kwargs.get("turn_text")
+            turn_text = str(ctx.get("turn_text") or "") if raw_turn_text is None else str(raw_turn_text or "")
+            raw_turn_token = kwargs.get("turn_token")
+            turn_token = str(ctx.get("turn_token") or "") if raw_turn_token is None else str(raw_turn_token or "")
+            last_candidate = ""
+            last_anchor_id: str | None = None
+            user_mode = had_user_nodes
+            last_change = time.monotonic()
+            last_diag: dict[str, Any] = {}
 
             while time.monotonic() < deadline:
                 if cancel_ev.is_set():
@@ -156,20 +176,35 @@ def ensure_adapter_interrupt(adapter: Any) -> Any:
                     reason = login_reason_fn(block) if callable(login_reason_fn) else block
                     raise NeedsLoginError(reason, f"Run --login for {adapter.name}")
 
-                current = adapter._extract_responses(page)
-                candidate = ""
-                if len(current) > before_count:
-                    candidate = "\n\n".join(x for x in current[before_count:] if x.strip()).strip()
-                elif current and current[-1] != before_last and current[-1] != prompt_text:
-                    candidate = current[-1]
-
-                if candidate and candidate != last_candidate:
-                    last_candidate = candidate
-                    last_change = time.monotonic()
-                    if on_progress:
-                        on_progress(f"{adapter.name} 응답 수신 중… ({len(candidate)}자)")
-                elif last_candidate and not adapter._is_busy(page) and (time.monotonic() - last_change) >= stable_sec:
-                    return last_candidate
+                result = _poll_turn_candidate(
+                    page,
+                    user_selectors=user_selectors,
+                    assistant_selectors=assistant_selectors,
+                    before_user_ids=before_user_ids,
+                    before_responses=before_responses,
+                    turn_text=turn_text,
+                    prompt_text=prompt_text,
+                    user_mode=user_mode,
+                    turn_token=turn_token,
+                )
+                if result:
+                    user_mode = user_mode or int(result.get("user_count") or 0) > 0
+                    anchor_id = result.get("anchor_id") or None
+                    candidate = str(result.get("candidate") or "").strip()
+                    last_diag = result
+                    if anchor_id != last_anchor_id or not candidate:
+                        # Anchor moved (re-render / new turn) or the candidate vanished:
+                        # never keep (or return) a stale candidate from the previous anchor.
+                        last_candidate = ""
+                        last_change = time.monotonic()
+                        last_anchor_id = anchor_id
+                    if candidate and candidate != last_candidate:
+                        last_candidate = candidate
+                        last_change = time.monotonic()
+                        if on_progress:
+                            on_progress(f"{adapter.name} 응답 수신 중… ({len(candidate)}자)")
+                    elif last_candidate and not adapter._is_busy(page) and (time.monotonic() - last_change) >= stable_sec:
+                        return last_candidate
 
                 if cancel_ev.wait(0.45):
                     _web_click_stop_or_escape(adapter)
@@ -177,6 +212,7 @@ def ensure_adapter_interrupt(adapter: Any) -> Any:
 
             if last_candidate:
                 return last_candidate
+            _log_turn_timeout_diag(adapter.name, last_diag, int(getattr(adapter, "response_timeout_sec", 120)))
             raise TimeoutError(f"{adapter.name} did not produce a reply within {int(getattr(adapter, 'response_timeout_sec', 120))}s")
 
         adapter._wait_for_reply = _interruptible_wait_for_reply
