@@ -1525,7 +1525,7 @@ class RsiSandbox:
             return False, f"S13 preview missing assignee: {preview['text'][:300]}"
         self.confirm()
         rows = self.sqlite_all(
-            "SELECT id, assignees_json FROM tasks WHERE title = ?", (S13_TASK_TITLE,)
+            "SELECT id, assignees_json, room_id FROM tasks WHERE title = ?", (S13_TASK_TITLE,)
         )
         if not rows:
             return False, "S13 task row not created"
@@ -1534,10 +1534,18 @@ class RsiSandbox:
             return False, f"S13 assignee mismatch: {assignees}"
         if self.host_id in assignees or self.ceo_id in assignees:
             return False, f"S13 assigned to non-agent: {assignees}"
-        task_id = rows[0]["id"]
+        # Dispatch parity: kickoff lands in the task's delivery room, which is
+        # `direct:<assignee>` by default (open_room is opt-in) or `task:<id>`
+        # when a topic room is explicitly opened.
+        delivery_room = rows[0]["room_id"]
+        if not delivery_room:
+            return False, "S13 task has no delivery room recorded"
+        allowed_rooms = {f"direct:{self.bot_ids['헌터']}", f"task:{rows[0]['id']}"}
+        if delivery_room not in allowed_rooms:
+            return False, f"S13 unexpected delivery room: {delivery_room} (expected one of {sorted(allowed_rooms)})"
         kickoff = self.sqlite_all(
             "SELECT id, from_id, to_id, room_id FROM messages WHERE from_id = 'hubbot' AND to_id = ? AND room_id = ?",
-            (self.bot_ids["헌터"], f"task:{task_id}"),
+            (self.bot_ids["헌터"], delivery_room),
         )
         if not kickoff:
             return False, "S13 kickoff message from hubbot to assignee missing (dispatch parity)"
