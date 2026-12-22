@@ -21,6 +21,7 @@
 
 - **UI Gate (`docs/gates/ui-gate.md`)**: 웹·모바일 UI 변경은 Gate 1(계획)·Gate 3(머지 전)에서 반드시 `docs/gates/ui-gate.md` 체크리스트(단일 브랜드 강조색 `--teal`·`.chat-launch` 노랑 예외, 보드/리스트/일정 좌측 헤더 앵커 일치, 불필요 `<select>` 지양, SSE 포커스 보호, WCAG AA 대비, 2,500줄 캡, `bun`/`node --check`)를 대조한다.
 - **Architecture Gate (`docs/gates/architecture-gate.md`)**: API·DB·허브봇·구조 변경은 Gate 1(계획)에서 반드시 `docs/gates/architecture-gate.md` 체크리스트(2단계 도메인 SSOT `주제방=목표 그룹 → 업무=일정`·미배정 없음·기본 `hubbot`, 멀티테넌트 `hub_id` 준비, 클라이언트 중립 HTTP+SSE 경계, 허브봇 LLM-네이티브 원칙, 트랜잭션 원자성·배치 조인)를 대조한다.
+- **Living Operator Manual (`docs/gates/architecture-gate.md`)**: Go `peers` CLI 플래그/모드·환경변수 탐색 순서·HubBot 운영 도구를 바꾸는 기능 변경은 같은 변경에서 `services/hubbot-rust/crates/hubbot-rig/src/operator_manual.rs`를 함께 갱신하고 Architecture Gate에서 대조한다(CI가 참조 플래그·도구·환경 순서·주제 parity·Dockerfile 전이 import 드리프트를 검증). 2계층 계약을 정확히 지킨다: 기본 매뉴얼(`operator_manual.rs`)은 항상 권위 있는 기준이며, Broker의 수동 메모(`hubbot_manual.ts`)는 `/hubbot/memories`와 동일한 Bearer 인증으로 쓰지만 HubBot LLM의 쓰기는 항상 사람 확인이 필요하다.
 
 ## 자동 GitHub 이슈 등록 · 검토 · 수정 계약 (Auto-Issue & HubBot Defect Loop — 필수)
 

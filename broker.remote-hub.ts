@@ -118,6 +118,11 @@ import {
   type HubBotStuckDiagnosis,
 } from "./hubbot_skills";
 import {
+  HubBotManualNoteError,
+  HubBotManualNotesStore,
+  ensureHubBotManualSchema,
+} from "./hubbot_manual";
+import {
   HUBBOT_ROUTINE_KEEP_RUNS,
   HubBotRoutinesError,
   HubBotRoutinesStore,
@@ -1158,9 +1163,15 @@ const hubBotOpsHost: HubBotOpsHost = {
 };
 
 ensureHubBotOpsSchema(db);
+ensureHubBotManualSchema(db);
 ensureHubBotSkillsSchema(db);
 const hubBotOps = new HubBotOps(db, hubBotOpsHost);
-const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore);
+const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore, { hubVersion: HUB_VERSION });
+const hubbotManualNotesStore = new HubBotManualNotesStore(db, {
+  hubVersion: HUB_VERSION,
+  getRuntimeSecrets: () => hubBotRustSecretValues(),
+  redactFn: redactSecrets,
+});
 hubBotOps.setSkillsManager(hubBotSkills);
 
 /** `hub_settings` marker of the one-time startup auto-seed (v7 catalog). */
@@ -3738,6 +3749,16 @@ async function handleHubBotRoute(req: Request, url: URL, path: string, method: s
     if (error instanceof HubBotStoreError) {
       return Response.json({ ok: false, error: error.code, message: error.message }, { status: error.status });
     }
+    if (error instanceof HubBotManualNoteError) {
+      return Response.json(
+        {
+          ok: false,
+          error: error.code,
+          ...(error.existing !== undefined ? { existing: error.existing } : {}),
+        },
+        { status: error.status },
+      );
+    }
     throw error;
   }
 }
@@ -3807,6 +3828,52 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   }
   if (method === "POST" && sub === "/internal/settings") {
     return await handleHubBotInternalSettingsRoute(req);
+  }
+  // Living Operator Manual notes (two-layer contract): durable operator-curated
+  // supplements to the shipped Rust baseline. Bearer auth matches /hubbot/memories.
+  if (sub === "/internal/manual-notes") {
+    if (method === "GET") {
+      const topicParam = url.searchParams.get("topic");
+      const topic = topicParam === null || topicParam.trim() === "" ? undefined : topicParam;
+      const listed = hubbotManualNotesStore.listNotes(topic);
+      return Response.json(
+        { ok: true, hub_version: HUB_VERSION, notes: listed.notes },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (method === "PUT") {
+      const body = await readJsonObject(req);
+      const note = hubbotManualNotesStore.upsertNote({
+        topic: body.topic,
+        note: body.note,
+        evidence: body.evidence,
+        expected_revision_ms: body.expected_revision_ms,
+      });
+      return Response.json(
+        { ok: true, hub_version: HUB_VERSION, note },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (method === "DELETE") {
+      const body = await readOptionalJsonObject(req);
+      const topicParam = url.searchParams.get("topic");
+      const topic = topicParam === null ? body.topic : topicParam;
+      const expectedParam = url.searchParams.get("expected_revision_ms");
+      let expected: unknown;
+      if (expectedParam !== null) {
+        expected = expectedParam.trim() === "" ? undefined : Number(expectedParam);
+      } else {
+        expected = body.expected_revision_ms;
+      }
+      const cleared = hubbotManualNotesStore.clearNote({
+        topic,
+        expected_revision_ms: expected,
+      });
+      return Response.json(
+        { ok: true, deactivated: true, topic: cleared.topic },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
   }
   if (method === "POST" && sub === "/internal/routines/claim-due") {
     const body = await readOptionalJsonObject(req);
@@ -22540,6 +22607,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "PATCH" && /^\/hubbot\/defects\/\d+$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/self-audit") ||
     (method === "POST" && path === "/hubbot/internal/settings") ||
+    ((method === "GET" || method === "PUT" || method === "DELETE") && path === "/hubbot/internal/manual-notes") ||
     (method === "POST" && path === "/hubbot/internal/routines/claim-due") ||
     (method === "POST" && /^\/hubbot\/internal\/routines\/\d+\/record-run$/.test(path)) ||
     (method === "GET" && path === "/hubbot/rooms/search") ||

@@ -105,6 +105,71 @@ pub struct BrokerContext {
     pub turn_room_id: Option<String>,
 }
 
+/// One persisted, HubBot-authored living-manual field note.
+///
+/// Field notes are additive to the shipped baseline manual: they are stored
+/// per canonical topic slug and guarded by optimistic concurrency
+/// (`revision_ms`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualFieldNote {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub hub_version: String,
+    #[serde(default)]
+    pub revision_ms: i64,
+    /// Numeric millisecond timestamps mirroring the broker's
+    /// `hubbot_manual_notes` row shape (`INTEGER NOT NULL`).
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Live fetch result for one topic: broker hub version plus optional note.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManualNoteFetchResult {
+    pub hub_version: String,
+    pub note: Option<ManualFieldNote>,
+}
+
+/// Outcome of one manual-note write/delete call.
+///
+/// `Conflict` and `Rejected` are expected model-retry outcomes rather than
+/// broker errors, so they map to `Ok(...)` and never trigger defect telemetry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualNoteWriteOutcome {
+    Ok(ManualFieldNote),
+    Conflict(Option<ManualFieldNote>),
+    Rejected(String),
+    Deactivated,
+}
+
+#[derive(Deserialize)]
+struct ManualNotesGetResponse {
+    #[serde(default)]
+    hub_version: String,
+    #[serde(default)]
+    notes: Vec<ManualFieldNote>,
+}
+
+#[derive(Deserialize)]
+struct ManualNotePutResponse {
+    note: ManualFieldNote,
+}
+
+#[derive(Deserialize)]
+struct ManualNoteConflictResponse {
+    #[serde(default)]
+    existing: Option<ManualFieldNote>,
+}
+
 /// Deserialization shadow capturing the nested `config.user_timezone` /
 /// `config.resolved_timezone` strings before the config object is typed.
 #[derive(Default, Deserialize)]
@@ -444,6 +509,149 @@ impl BrokerClient {
     pub async fn fetch_context(&self) -> Result<BrokerContext, BrokerError> {
         self.send_json::<BrokerContext>(self.request(Method::GET, "/api/hubbot/internal/context"))
             .await
+    }
+
+    /// Fetch the live field note for one canonical manual topic.
+    ///
+    /// A `404` from an older broker is a clean "no note" result; transport,
+    /// 5xx, and malformed response bodies surface as errors so callers can
+    /// choose fail-quiet (read path) or fail-closed (write preflight).
+    pub async fn get_manual_note(&self, topic: &str) -> Result<ManualNoteFetchResult, BrokerError> {
+        let encoded = percent_encode_path_segment(topic);
+        let path = format!("/api/hubbot/internal/manual-notes?topic={encoded}");
+        let response = self
+            .request(Method::GET, &path)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        if status == 404 {
+            return Ok(ManualNoteFetchResult {
+                hub_version: String::new(),
+                note: None,
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "manual_note_request_failed".to_owned(),
+            });
+        }
+        let decoded: ManualNotesGetResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| BrokerError::Decode("manual_note_response_malformed".to_owned()))?;
+        // Exact (case-insensitive) topic match only: a different topic's
+        // note must NEVER be returned as a fallback.
+        let note = decoded
+            .notes
+            .into_iter()
+            .find(|candidate| candidate.topic.eq_ignore_ascii_case(topic.trim()));
+        Ok(ManualNoteFetchResult {
+            hub_version: decoded.hub_version,
+            note,
+        })
+    }
+
+    /// Upsert one topic's field note with optional optimistic concurrency.
+    ///
+    /// Error strings never include the raw request/response note text.
+    pub async fn put_manual_note(
+        &self,
+        topic: &str,
+        note: &str,
+        evidence: &str,
+        expected_revision_ms: Option<i64>,
+    ) -> Result<ManualNoteWriteOutcome, BrokerError> {
+        let mut body = serde_json::Map::new();
+        body.insert("topic".to_owned(), Value::String(topic.to_owned()));
+        body.insert("note".to_owned(), Value::String(note.to_owned()));
+        body.insert("evidence".to_owned(), Value::String(evidence.to_owned()));
+        if let Some(expected_revision_ms) = expected_revision_ms {
+            body.insert(
+                "expected_revision_ms".to_owned(),
+                Value::Number(serde_json::Number::from(expected_revision_ms)),
+            );
+        }
+        let response = self
+            .request(Method::PUT, "/api/hubbot/internal/manual-notes")
+            .json(&Value::Object(body))
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        match status {
+            200 => {
+                let decoded: ManualNotePutResponse =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        BrokerError::Decode("manual_note_response_malformed".to_owned())
+                    })?;
+                Ok(ManualNoteWriteOutcome::Ok(decoded.note))
+            }
+            409 => {
+                let existing = serde_json::from_slice::<ManualNoteConflictResponse>(&bytes)
+                    .ok()
+                    .and_then(|response| response.existing);
+                Ok(ManualNoteWriteOutcome::Conflict(existing))
+            }
+            422 => Ok(ManualNoteWriteOutcome::Rejected(
+                "note_contains_secret_or_pii".to_owned(),
+            )),
+            400 => Err(BrokerError::Status {
+                status,
+                body: "manual_note_invalid_request".to_owned(),
+            }),
+            _ => Err(BrokerError::Status {
+                status,
+                body: "manual_note_request_failed".to_owned(),
+            }),
+        }
+    }
+
+    /// Deactivate one topic's field note, guarded by its exact revision.
+    pub async fn delete_manual_note(
+        &self,
+        topic: &str,
+        expected_revision_ms: i64,
+    ) -> Result<ManualNoteWriteOutcome, BrokerError> {
+        let encoded = percent_encode_path_segment(topic);
+        let path = format!(
+            "/api/hubbot/internal/manual-notes?topic={encoded}&expected_revision_ms={expected_revision_ms}"
+        );
+        let response = self
+            .request(Method::DELETE, &path)
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        match status {
+            200 => Ok(ManualNoteWriteOutcome::Deactivated),
+            409 => {
+                let existing = serde_json::from_slice::<ManualNoteConflictResponse>(&bytes)
+                    .ok()
+                    .and_then(|response| response.existing);
+                Ok(ManualNoteWriteOutcome::Conflict(existing))
+            }
+            400 => Err(BrokerError::Status {
+                status,
+                body: "manual_note_invalid_request".to_owned(),
+            }),
+            _ => Err(BrokerError::Status {
+                status,
+                body: "manual_note_request_failed".to_owned(),
+            }),
+        }
     }
 
     /// Post a HubBot-authored user-facing message. When `trace` is supplied
@@ -1369,6 +1577,15 @@ impl BrokerClient {
         }
         serde_json::from_slice(&bytes)
             .map_err(|error| BrokerError::Decode(self.redact(&error.to_string())))
+    }
+
+    /// Whether `input` contains the broker's configured runtime auth token.
+    ///
+    /// Empty tokens never count as present. Used by write preflights so the
+    /// live hub token is rejected before any confirmation card is emitted.
+    pub fn contains_runtime_secret(&self, input: &str) -> bool {
+        let token = self.token.trim();
+        !token.is_empty() && input.contains(token)
     }
 
     fn redact(&self, input: &str) -> String {
@@ -3262,5 +3479,232 @@ mod tests {
             1,
             "rejected ids never hit the wire"
         );
+    }
+
+    #[tokio::test]
+    async fn get_manual_note_decodes_numeric_timestamps_and_never_crosses_topics() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            if request.path.contains("topic=cli") {
+                (
+                    200,
+                    json!({
+                        "hub_version": "0.9.0",
+                        "notes": [{
+                            "id": 1,
+                            "topic": "overview",
+                            "note": "wrong topic note",
+                            "evidence": "wrong topic evidence",
+                            "hub_version": "0.9.0",
+                            "revision_ms": 1000,
+                            "created_at": 900,
+                            "updated_at": 1000
+                        }]
+                    }),
+                )
+            } else if request.path.contains("topic=herdr") {
+                (
+                    200,
+                    json!({
+                        "hub_version": "0.9.0",
+                        "notes": [{
+                            "id": 2,
+                            "topic": "Herdr",
+                            "note": "right topic note",
+                            "evidence": "verified evidence",
+                            "hub_version": "0.9.0",
+                            "revision_ms": 1700000000123_i64,
+                            "created_at": 1700000000000_i64,
+                            "updated_at": 1700000000123_i64
+                        }]
+                    }),
+                )
+            } else {
+                (404, json!({"error": "not_found"}))
+            }
+        })
+        .await;
+
+        let cli = client.get_manual_note("cli").await.expect("cli fetch");
+        assert_eq!(cli.hub_version, "0.9.0");
+        assert!(
+            cli.note.is_none(),
+            "a note from another topic must never be returned as a fallback"
+        );
+
+        let herdr = client.get_manual_note("herdr").await.expect("herdr fetch");
+        let note = herdr.note.expect("matching note");
+        assert_eq!(note.topic, "Herdr");
+        assert_eq!(note.revision_ms, 1_700_000_000_123);
+        assert_eq!(note.created_at, 1_700_000_000_000);
+        assert_eq!(note.updated_at, 1_700_000_000_123);
+
+        let missing = client
+            .get_manual_note("troubleshooting")
+            .await
+            .expect("404 is a clean no-note result");
+        assert!(missing.hub_version.is_empty());
+        assert!(missing.note.is_none());
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn put_manual_note_decodes_numeric_ok_conflict_and_rejected() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "PUT");
+            let body: Value = serde_json::from_str(&request.body).expect("put body");
+            let note = body["note"].as_str().unwrap_or_default();
+            if note == "create-ok" {
+                (
+                    200,
+                    json!({
+                        "note": {
+                            "id": 10,
+                            "topic": "cli",
+                            "note": "create-ok",
+                            "evidence": "verified evidence",
+                            "hub_version": "0.9.0",
+                            "revision_ms": 1700000000200_i64,
+                            "created_at": 1700000000200_i64,
+                            "updated_at": 1700000000200_i64
+                        }
+                    }),
+                )
+            } else if note == "conflict" {
+                (
+                    409,
+                    json!({
+                        "error": "manual_note_conflict",
+                        "existing": {
+                            "id": 9,
+                            "topic": "cli",
+                            "note": "stale note",
+                            "evidence": "stale evidence",
+                            "hub_version": "0.9.0",
+                            "revision_ms": 1700000000100_i64,
+                            "created_at": 1700000000000_i64,
+                            "updated_at": 1700000000100_i64
+                        }
+                    }),
+                )
+            } else {
+                (
+                    422,
+                    json!({"error": "note_contains_secret_or_pii", "message": "rejected"}),
+                )
+            }
+        })
+        .await;
+
+        let outcome = client
+            .put_manual_note("cli", "create-ok", "verified evidence", None)
+            .await
+            .expect("put ok");
+        match outcome {
+            ManualNoteWriteOutcome::Ok(note) => {
+                assert_eq!(note.id, json!(10));
+                assert_eq!(note.revision_ms, 1_700_000_000_200);
+                assert_eq!(note.created_at, 1_700_000_000_200);
+                assert_eq!(note.updated_at, 1_700_000_000_200);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        let outcome = client
+            .put_manual_note(
+                "cli",
+                "conflict",
+                "verified evidence",
+                Some(1_700_000_000_050),
+            )
+            .await
+            .expect("409 is an expected outcome");
+        match outcome {
+            ManualNoteWriteOutcome::Conflict(Some(existing)) => {
+                assert_eq!(existing.note, "stale note");
+                assert_eq!(existing.revision_ms, 1_700_000_000_100);
+                assert_eq!(existing.created_at, 1_700_000_000_000);
+                assert_eq!(existing.updated_at, 1_700_000_000_100);
+            }
+            other => panic!("expected Conflict(Some), got {other:?}"),
+        }
+
+        let outcome = client
+            .put_manual_note("cli", "rejected", "verified evidence", None)
+            .await
+            .expect("422 is an expected outcome");
+        assert_eq!(
+            outcome,
+            ManualNoteWriteOutcome::Rejected("note_contains_secret_or_pii".to_owned())
+        );
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 3);
+        let conflict_body: Value = serde_json::from_str(&recorded[1].body).expect("body");
+        assert_eq!(
+            conflict_body["expected_revision_ms"],
+            json!(1_700_000_000_050_i64)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_manual_note_decodes_numeric_deactivated_and_conflict() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "DELETE");
+            if request.path.contains("expected_revision_ms=42") {
+                (
+                    200,
+                    json!({"ok": true, "deactivated": true, "topic": "cli"}),
+                )
+            } else {
+                (
+                    409,
+                    json!({
+                        "error": "manual_note_conflict",
+                        "existing": {
+                            "id": 7,
+                            "topic": "cli",
+                            "note": "current note",
+                            "evidence": "current evidence",
+                            "hub_version": "0.9.0",
+                            "revision_ms": 42,
+                            "created_at": 40,
+                            "updated_at": 42
+                        }
+                    }),
+                )
+            }
+        })
+        .await;
+
+        let outcome = client
+            .delete_manual_note("cli", 42)
+            .await
+            .expect("delete ok");
+        assert_eq!(outcome, ManualNoteWriteOutcome::Deactivated);
+
+        let outcome = client
+            .delete_manual_note("cli", 43)
+            .await
+            .expect("delete conflict");
+        match outcome {
+            ManualNoteWriteOutcome::Conflict(Some(existing)) => {
+                assert_eq!(existing.revision_ms, 42);
+                assert_eq!(existing.created_at, 40);
+                assert_eq!(existing.updated_at, 42);
+            }
+            other => panic!("expected Conflict(Some), got {other:?}"),
+        }
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn contains_runtime_secret_matches_only_the_configured_non_empty_token() {
+        let client = BrokerClient::new("http://127.0.0.1:1", "hub-runtime-secret").expect("client");
+        assert!(client.contains_runtime_secret("prefix hub-runtime-secret suffix"));
+        assert!(!client.contains_runtime_secret("no credential here"));
+
+        let empty = BrokerClient::new("http://127.0.0.1:1", "   ").expect("client");
+        assert!(!empty.contains_runtime_secret("anything"));
     }
 }
