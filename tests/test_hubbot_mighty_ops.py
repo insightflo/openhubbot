@@ -1929,11 +1929,15 @@ class BotReportDigestionTests(MightyOpsTestCase):
         )
         history = turns[0]["body"]["history"]
         self.assertEqual(len(history), 24, history)
-        # Chronological order (oldest -> newest), ending with the just-sent prompt.
+        # Chronological order (oldest -> newest). Issue #224: the just-sent
+        # prompt travels as `text`/`message_id` and is excluded from history,
+        # so the window holds the 24 prior entries (#01..#24).
         ids = [entry["id"] for entry in history]
         self.assertEqual(ids, sorted(ids))
-        self.assertEqual(history[-1]["content"], "지금 상태 알려줘")
-        self.assertEqual(history[0]["content"], "히스토리 본문 #02")
+        self.assertEqual(history[-1]["content"], "히스토리 본문 #24")
+        self.assertEqual(history[0]["content"], "히스토리 본문 #01")
+        self.assertEqual(turns[0]["body"]["text"], "지금 상태 알려줘")
+        self.assertNotIn(turns[0]["body"]["message_id"], ids)
         for entry in history:
             self.assertIsInstance(entry.get("id"), int)
             self.assertGreater(entry["id"], 0)

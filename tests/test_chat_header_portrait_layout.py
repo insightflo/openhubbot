@@ -258,13 +258,17 @@ function launchChrome(userDataDir) {
       `--user-data-dir=${userDataDir}`,
       'about:blank',
     ];
-    if (process.platform === 'linux') args.push('--no-sandbox');
-    const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = { ...process.env };
+    if (process.platform === 'linux') {
+      args.push('--no-sandbox', '--disable-dev-shm-usage');
+      env.DBUS_SESSION_BUS_ADDRESS = '/dev/null';
+    }
+    const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
     let stderr = '';
     const timer = setTimeout(() => {
       try { proc.kill('SIGKILL'); } catch {}
       reject(new Error('Chrome startup timed out. stderr=' + stderr));
-    }, 15000);
+    }, 45000);
     proc.stderr.on('data', chunk => {
       stderr += chunk.toString('utf8');
       const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
@@ -603,7 +607,7 @@ class ChatHeaderPortraitBrowserGeometryTests(unittest.TestCase):
                 [node, str(js_path), chrome, str(html_path)],
                 capture_output=True,
                 text=True,
-                timeout=45,
+                timeout=90,
                 check=False,
             )
         if proc.returncode != 0:
