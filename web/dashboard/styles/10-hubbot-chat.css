@@ -3,6 +3,22 @@
 #hubbotSettingsDialog::backdrop{overflow:hidden;overscroll-behavior:contain}
 .hubbot-summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--border);border-radius:10px;background:var(--panel-card-head);padding:9px 11px;font-size:12px;color:var(--text)}
 .hubbot-summary[hidden]{display:none!important}
+#hubbotSettingsSummary:empty{display:none!important}
+/* Footer modes: ops shows only 닫기+저장, other tabs only 닫기 so the
+   in-panel "규칙 추가"/"루틴 저장" controls never compete with dialog 저장. */
+#hubbotSettingsDialog[data-footer-mode="ops"] #hubbotTestBtn,
+#hubbotSettingsDialog[data-footer-mode="ops"] #hubbotResetBtn,
+#hubbotSettingsDialog[data-footer-mode="other"] #hubbotTestBtn,
+#hubbotSettingsDialog[data-footer-mode="other"] #hubbotResetBtn,
+#hubbotSettingsDialog[data-footer-mode="other"] #hubbotSaveBtn{display:none!important}
+/* The summary banner is redundant on the Providers tab, whose hero card
+   already repeats the active provider/model state. */
+#hubbotSettingsDialog[data-footer-mode="master"] #hubbotSettingsSummary,
+#hubbotSettingsDialog[data-footer-mode="detail-sub"] #hubbotSettingsSummary,
+#hubbotSettingsDialog[data-footer-mode="detail-edit"] #hubbotSettingsSummary,
+#hubbotSettingsDialog.is-provider-detail #hubbotSettingsSummary,
+#hubbotSettingsDialog.is-websearch-detail #hubbotSettingsSummary,
+#hubbotSettingsDialog.is-decision-detail #hubbotSettingsSummary{display:none!important}
 .hubbot-tabs{display:flex;gap:4px;margin-top:12px;padding:3px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);overflow-x:auto}
 .hubbot-tab{flex:1 1 auto;min-height:36px;padding:7px 11px;border:0;border-radius:8px;background:transparent;color:var(--soft);font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer}
 .hubbot-tab[aria-selected="true"],.hubbot-tab.is-active{background:var(--panel-card-head);color:var(--text);box-shadow:inset 0 0 0 1px var(--border);font-weight:700}
@@ -26,10 +42,27 @@
 .hubbot-auth-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .hubbot-auth-actions button{flex:0 1 auto}
 .hubbot-field-grid{display:grid;gap:8px}
-.hubbot-toggle-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px 11px}
-.hubbot-toggle-row label{display:flex;align-items:flex-start;gap:9px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer}
-.hubbot-toggle-row input{margin-top:2px;width:16px;height:16px;accent-color:var(--teal);flex:0 0 auto}
+.form label.hubbot-toggle-row,.hubbot-toggle-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px 12px;cursor:pointer}
+.form label.hubbot-toggle-row>span,.hubbot-toggle-row>span{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0;flex:1 1 auto;font-size:12px;line-height:1.45;color:var(--text)}
+.form label.hubbot-toggle-row>span>br,.hubbot-toggle-row>span>br{display:none}
+.hubbot-toggle-row>label{display:flex;align-items:center;gap:9px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer}
+.hubbot-toggle-row input{margin-top:0;flex:0 0 auto}
 .hubbot-key-hint{font-size:11px;color:var(--soft);overflow-wrap:anywhere}
+/* Pure-CSS pill toggle switch: upgrades every HubBot checkbox (skills, ops
+   toggles, key-delete rows, routine outreach) without the legacy 16px box. */
+.form label.hubbot-toggle-row input[type="checkbox"],.hubbot-toggle-row input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;width:38px;min-width:38px;height:22px;min-height:22px;padding:0;margin:0;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);flex:0 0 auto;cursor:pointer;transition:background-color 120ms ease-out,border-color 120ms ease-out}
+.form label.hubbot-toggle-row input[type="checkbox"]::after,.hubbot-toggle-row input[type="checkbox"]::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--soft);transition:transform 120ms ease-out,background-color 120ms ease-out}
+.form label.hubbot-toggle-row input[type="checkbox"]:checked,.hubbot-toggle-row input[type="checkbox"]:checked{background:var(--teal);border-color:var(--teal)}
+.form label.hubbot-toggle-row input[type="checkbox"]:checked::after,.hubbot-toggle-row input[type="checkbox"]:checked::after{transform:translateX(16px);background:var(--bg)}
+:root[data-theme="light"] .form label.hubbot-toggle-row input[type="checkbox"]:checked::after,:root[data-theme="light"] .hubbot-toggle-row input[type="checkbox"]:checked::after{background:#ffffff}
+.form label.hubbot-toggle-row input[type="checkbox"]:focus-visible,.hubbot-toggle-row input[type="checkbox"]:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.form label.hubbot-toggle-row input[type="checkbox"][hidden],.hubbot-toggle-row input[type="checkbox"][hidden]{display:none!important}
+/* Inline value rows (stall minutes, timezone): a real 36px field, never a
+   16px circle. They stack only at <=520px; checkbox rows never stack. */
+.form label.hubbot-toggle-row input[type="number"],.form label.hubbot-toggle-row .hubbot-stall-input{width:96px;min-width:84px;height:36px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel-card-head);color:var(--text);font-size:13px;text-align:right;font-variant-numeric:tabular-nums;flex:0 0 auto;margin:0}
+.form label.hubbot-toggle-row input[type="text"]{width:min(220px,46%);min-width:160px;height:36px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel-card-head);color:var(--text);font-size:12.5px;flex:0 1 220px;margin:0}
+@media(prefers-reduced-motion:reduce){.form label.hubbot-toggle-row input[type="checkbox"],.hubbot-toggle-row input[type="checkbox"],.form label.hubbot-toggle-row input[type="checkbox"]::after,.hubbot-toggle-row input[type="checkbox"]::after{transition:none}}
+@media(max-width:520px){.form label.hubbot-inline-field-row{flex-direction:column;align-items:stretch;gap:8px}.form label.hubbot-inline-field-row input,.form label.hubbot-inline-field-row input[type="number"],.form label.hubbot-inline-field-row input[type="text"]{width:100%;min-width:0;text-align:left;flex:1 1 auto}}
 /* --- HubBot decision model (3-stage off/shadow/on + telemetry) --- */
 .hubbot-decision{display:grid;gap:9px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
 .hubbot-decision[hidden]{display:none!important}
@@ -52,7 +85,7 @@
 .ktm-room-working-dot[hidden]{display:none!important}
 @keyframes hubbotWorkingPulse{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1.1)}}
 @media(prefers-reduced-motion:reduce){.ktm-room-working-dot{animation:none}}
-@media(max-width:760px){#hubbotSettingsDialog{width:100vw;max-width:100vw;border-radius:0;padding:16px 14px}.hubbot-tabs{flex-wrap:nowrap}.hubbot-tab{flex:1 1 20%;min-height:42px;padding:7px 8px}.hubbot-toggle-row{flex-direction:column}.hubbot-auth-actions button{flex:1 1 40%;min-height:40px}}
+@media(max-width:760px){#hubbotSettingsDialog{width:100vw;max-width:100vw;border-radius:0;padding:16px 14px}.hubbot-tabs{flex-wrap:nowrap}.hubbot-tab{flex:1 1 20%;min-height:42px;padding:7px 8px}.hubbot-auth-actions button{flex:1 1 40%;min-height:40px}}
 /* --- HubBot ops: needs-you strip, shared rules & missions --- */
 .hubbot-needs-bar{flex-shrink:0;display:grid;gap:6px;padding:9px 12px;border-bottom:1px solid var(--border);background:var(--panel-card-head);color:var(--text)}
 .hubbot-needs-bar[hidden]{display:none!important}
@@ -112,7 +145,7 @@
 .hubbot-routine-next{padding:1px 8px;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);color:var(--text);font-size:10px;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
 .hubbot-routine-last{margin:0;font-size:11px;line-height:1.5;color:var(--soft);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .hubbot-routine-days{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.hubbot-routine-day{display:inline-flex;align-items:center;gap:5px;min-height:30px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:11.5px;font-weight:700;cursor:pointer}
+.form label.hubbot-routine-day,.hubbot-routine-day{display:inline-flex;flex-direction:row;align-items:center;gap:5px;min-height:30px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:11.5px;font-weight:700;cursor:pointer}
 .hubbot-routine-day input{width:14px;height:14px;margin:0;accent-color:var(--teal)}
 .hubbot-routine-day:focus-within{outline:2px solid var(--cyan);outline-offset:2px}
 .hubbot-ops-badge.st-active{border-color:var(--ok-border);color:var(--success-text)}
@@ -449,3 +482,46 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
  #hubbotSettingsDialog .hubbot-sticky-foot .svc-guide-foot button{flex:1 1 40%!important;min-height:40px}
 }
 @media(prefers-reduced-motion:reduce){.hubbot-prov-row{transition:none!important}}
+
+/* --- HubBot brain settings overhaul: 5-section providers, decision drill-down,
+   model tiers tab and list-first -> form drill-down for rules/missions/routines --- */
+/* Every provider/settings section owns exactly one group + empty hint; the
+   search header lives inside the FIRST visible section so it never disappears. */
+.hubbot-prov-section[hidden],.hubbot-prov-group[hidden],.hubbot-prov-empty[hidden]{display:none!important}
+/* Decision drills down into #hubbotPanelKey: ONLY the detail head plus the
+   decision section stay visible, so the API-key form never leaks through. */
+#hubbotPanelKey.is-decision-detail > :not(.hubbot-prov-detail-head):not(#hubbotDecisionSection){display:none!important}
+#hubbotPanelKey:not(.is-decision-detail) #hubbotDecisionSection{display:none!important}
+#hubbotPanelKey.is-decision-detail #hubbotDecisionSection > .hubbot-decision-head{display:none!important}
+/* Duplicate inner card heads are redundant once the detail head is showing the
+   same provider title + status pill. #hubbotOauthCard keeps its head on the
+   ocx-proxy preset because that card carries extra gateway copy. */
+#hubbotSettingsDialog.is-provider-detail #hubbotSubCards .hubbot-card-head,
+#hubbotSettingsDialog.is-websearch-detail #hubbotWebSearchSection > .hubbot-card-head{display:none!important}
+#hubbotSettingsDialog.is-provider-detail[data-detail-id="oauth-direct"] #hubbotOauthCard > .hubbot-card-head{display:none!important}
+/* Model tiers tab cards */
+.hubbot-model-card{display:grid;gap:9px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
+.hubbot-model-card[hidden]{display:none!important}
+.hubbot-model-summary{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;border:1px solid var(--border-subtle);border-radius:10px;background:var(--input-bg);padding:9px 10px}
+.hubbot-model-summary .hubbot-prov-ico{width:30px;height:30px;border-radius:9px;color:var(--teal)}
+.hubbot-model-summary-main{display:grid;gap:1px;min-width:0;flex:1 1 140px}
+.hubbot-model-summary-title{font-size:12.5px;font-weight:700;color:var(--text);overflow-wrap:anywhere}
+.hubbot-model-summary-sub{font-size:10.5px;line-height:1.4;color:var(--soft);overflow-wrap:anywhere}
+.hubbot-model-summary .hubbot-prov-row-pill{margin-left:auto}
+.hubbot-model-edit{flex:0 0 auto;min-height:30px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);color:var(--soft);font-size:11px;font-weight:700;white-space:nowrap}
+.hubbot-model-edit:hover{border-color:var(--teal);color:var(--text)}
+.hubbot-model-edit:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.hubbot-model-fields{display:grid;gap:8px;min-width:0}
+.hubbot-model-fields[hidden]{display:none!important}
+.hubbot-model-note{margin:0;font-size:11px;line-height:1.5;color:var(--soft);overflow-wrap:anywhere}
+/* List-first -> 1-step-deeper create/edit drill-down for the three ops tabs. */
+.hubbot-view-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.hubbot-view-bar[hidden],.hubbot-subview[hidden]{display:none!important}
+.hubbot-view-title{flex:1 1 140px;min-width:0;font-size:13px;font-weight:750;color:var(--text);overflow-wrap:anywhere}
+.hubbot-view-bar .primary{margin-left:auto;flex:0 0 auto}
+.hubbot-form-back{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:9px 11px}
+.hubbot-form-back .hubbot-prov-back{min-height:30px}
+.hubbot-form-back-title{flex:1 1 120px;min-width:0;font-size:12.5px;font-weight:750;color:var(--text);overflow-wrap:anywhere}
+.hubbot-ops-acts button.hubbot-ops-edit{padding:5px 10px;font-size:11px;min-height:28px}
+@media(max-width:520px){.hubbot-view-bar .primary{width:100%;margin-left:0}}
+@media(prefers-reduced-motion:reduce){.hubbot-model-edit{transition:none!important}}

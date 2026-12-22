@@ -33,6 +33,7 @@ function hubBotProviderIconSvg(providerId) {
   'anthropic-compat': 'anthropic',
   'grok-sub': 'xai',
   'gemini-sub': 'gemini',
+  'google': 'gemini',
   'kimi-coding': 'moonshot',
   'zhipu-bigmodel': 'zai',
  };
@@ -134,6 +135,16 @@ function hubBotProviderIconSvg(providerId) {
    add('circle', { cx: '7.5', cy: '8.2', r: '.6', fill: 'currentColor', stroke: 'none' });
    add('circle', { cx: '10.5', cy: '8.2', r: '.6', fill: 'currentColor', stroke: 'none' });
    break;
+  case 'openai-compat':
+   // Generic OpenAI-compatible endpoint: the OpenAI-style outline plus a plug pin.
+   path('M9 2.6 14 5.4v5.2L9 13.4 4 10.6V5.4z');
+   add('circle', { cx: '9', cy: '8.4', r: '1.5' });
+   path('M9 6.9V4.4');
+   break;
+  case 'decision':
+   // Fast decision tier: a bolt beside a compass needle.
+   path('M9 2.4 4.6 9.6h3.1l-1.3 6 4.9-7.6H8.3z', { fill: 'currentColor', stroke: 'none' });
+   break;
   case 'oauth-direct':
    add('circle', { cx: '6', cy: '9', r: '2.6' });
    path('M8.6 9h6.4');
@@ -204,25 +215,31 @@ function hubBotWebSearchKeyConfigured(cfg, flagKey, hintKey) {
  return flag === true || flag === 'true' || Boolean(text(src[hintKey]).trim());
 }
 
+// `kind` decides which section of the master list a row belongs to;
+// `mode` decides what its detail view does (sub/oauth/api/websearch/decision).
+// Splitting them keeps the 5-section grouping independent of detail routing.
 function hubBotProviderRows(cfg) {
  const rows = [];
  for (const p of HUBBOT_AUTH_PROVIDERS) {
   rows.push({
    id: p.id,
-   kind: p.preset ? 'oauth' : 'sub',
+   kind: 'subscription',
+   mode: p.preset ? 'oauth' : 'sub',
    title: t(p.titleKo, p.titleEn),
    desc: t(p.descKo, p.descEn),
   });
  }
  rows.push({
   id: HUBBOT_PROVIDER_OAUTH_DIRECT_ID,
-  kind: 'oauth',
+  kind: 'subscription',
+  mode: 'oauth',
   title: t('OAuth / 구독 토큰 직접 연결', 'OAuth / Direct subscription token'),
   desc: t('발급받은 구독 토큰과 엔드포인트를 직접 입력합니다.', 'Paste an issued subscription token and endpoint.'),
  });
  rows.push({
   id: 'web-search',
   kind: 'websearch',
+  mode: 'websearch',
   title: t('웹 검색 (Firecrawl / Tavily)', 'Web Search (Firecrawl / Tavily)'),
   desc: t('Firecrawl 또는 Tavily 키로 웹 검색을 연결합니다.', 'Connect web search with a Firecrawl or Tavily key.'),
  });
@@ -230,27 +247,57 @@ function hubBotProviderRows(cfg) {
   rows.push({
    id: entry.id,
    kind: 'api',
+   mode: 'api',
    title: entry.label || entry.id,
    desc: entry.model ? t('기본 모델 ', 'Default model ') + entry.model : entry.id,
    baseUrl: entry.baseUrl,
    model: entry.model,
   });
  }
- if (!rows.some(row => row.id === 'opencode')) {
-  const def = HUBBOT_PROVIDER_DEFAULTS.opencode || { baseUrl: '', model: '' };
+ const pushApiIfMissing = (id, labelKo, labelEn) => {
+  if (rows.some(row => row.id === id)) return;
+  const def = HUBBOT_PROVIDER_DEFAULTS[id] || { baseUrl: '', model: '' };
   rows.push({
-   id: 'opencode',
+   id,
    kind: 'api',
-   title: t('OpenCode Zen (무료 모델)', 'OpenCode Zen (free models)'),
-   desc: def.model ? t('기본 모델 ', 'Default model ') + def.model : 'opencode',
+   mode: 'api',
+   title: t(labelKo, labelEn),
+   desc: def.model ? t('기본 모델 ', 'Default model ') + def.model : t('직접 설정', 'Custom setup'),
    baseUrl: def.baseUrl,
    model: def.model,
   });
- }
+ };
+ pushApiIfMissing('opencode', 'OpenCode Zen (무료 모델)', 'OpenCode Zen (free models)');
+ pushApiIfMissing('openai-compat', 'Custom OpenAI 호환', 'Custom OpenAI-compatible');
+ // The decision tier is a single pseudo-provider row: it never replaces the
+ // main LLM provider, it only classifies short requests with a fast model.
+ rows.push({
+  id: 'decision',
+  kind: 'decision',
+  mode: 'decision',
+  title: t('빠른 판단(디시전) 모델', 'Fast decision model'),
+  desc: t('짧은 분류를 빠른 모델로 처리', 'Classify short requests with a fast model'),
+ });
  return rows;
 }
-
+// The decision row reports its own 3-stage state (on/shadow/off) instead of a
+// connection status, so it never gets mixed up with LLM provider health.
+function hubBotDecisionRowState(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ const mode = hubBotDecisionModeFromConfig(src);
+ const provider = text(src.decision_provider).trim();
+ const model = text(src.decision_model).trim();
+ const summary = [provider && provider !== 'none' ? provider : '', model].filter(Boolean).join(' · ');
+ if (mode === 'on') {
+  return { connected: true, tone: 'is-ok', label: t('적용 중', 'Applied'), hint: summary || t('짧은 분류를 빠른 모델로 처리', 'Classify short requests with a fast model') };
+ }
+ if (mode === 'shadow') {
+  return { connected: false, tone: 'is-warn', label: t('관찰 모드', 'Shadow'), hint: summary || t('실제 응답은 그대로, 속도·절감만 측정', 'Keeps answers unchanged, measures savings only') };
+ }
+ return { connected: false, tone: 'is-off', label: t('끄기', 'Off'), hint: summary || t('짧은 분류를 빠른 모델로 처리', 'Classify short requests with a fast model') };
+}
 function hubBotProviderRowState(cfg, row, connMap) {
+ if (row.kind === 'decision') return hubBotDecisionRowState(cfg);
  if (row.kind === 'websearch') {
   const firecrawl = hubBotWebSearchKeyConfigured(cfg, 'has_firecrawl_api_key', 'firecrawl_api_key_hint');
   const tavily = hubBotWebSearchKeyConfigured(cfg, 'has_tavily_api_key', 'tavily_api_key_hint');
@@ -272,7 +319,7 @@ function hubBotProviderRowState(cfg, row, connMap) {
   }
   return { connected: false, tone: 'is-off', label: t('미연결', 'Not connected'), hint: info.connection_hint || row.desc };
  }
- if (row.kind === 'sub') {
+ if (row.mode === 'sub') {
   const st = hubBotProviderStatus(cfg, row.id);
   const connected = st.tone === 'is-ok' || st.loggedIn === true;
   if (connected) return { connected: true, tone: 'is-ok', label: st.label || t('연결됨', 'Connected'), hint: row.desc };
@@ -287,6 +334,18 @@ function hubBotProviderRowState(cfg, row, connMap) {
  return { connected: false, tone: 'is-off', label: t('미연결', 'Not connected'), hint: row.desc };
 }
 
+// The master list is split into 5 sections. `search: true` marks the section
+// that owns the search header: it stays mounted even with zero connected rows
+// so the query box never disappears mid-typing.
+function hubBotProviderSectionSpecs() {
+ return [
+  { sectionId: 'hubbotProviderConnectedSection', groupId: 'hubbotProviderConnectedGroup', labelId: 'hubbotProviderConnectedLabel', emptyId: 'hubbotProviderConnectedEmpty', titleKo: '연결됨', titleEn: 'Connected', emptyKo: '아직 연결된 제공자가 없습니다.', emptyEn: 'No connected providers yet.', search: true },
+  { sectionId: 'hubbotProviderSubSection', groupId: 'hubbotProviderSubGroup', labelId: 'hubbotProviderSubLabel', emptyId: 'hubbotProviderSubEmpty', titleKo: '구독 인증', titleEn: 'Subscription auth', emptyKo: '연결할 구독이 없습니다.', emptyEn: 'No subscriptions to connect.', search: false },
+  { sectionId: 'hubbotProviderApiSection', groupId: 'hubbotProviderApiGroup', labelId: 'hubbotProviderApiLabel', emptyId: 'hubbotProviderApiEmpty', titleKo: 'API 제공자', titleEn: 'API providers', emptyKo: '연결할 API 제공자가 없습니다.', emptyEn: 'No API providers to connect.', search: false },
+  { sectionId: 'hubbotProviderWebSearchSection', groupId: 'hubbotProviderWebSearchGroup', labelId: 'hubbotProviderWebSearchLabel', emptyId: 'hubbotProviderWebSearchEmpty', titleKo: '웹 검색', titleEn: 'Web search', emptyKo: '연결할 웹 검색 제공자가 없습니다.', emptyEn: 'No web search providers to connect.', search: false },
+  { sectionId: 'hubbotProviderDecisionSection', groupId: 'hubbotProviderDecisionGroup', labelId: 'hubbotProviderDecisionLabel', emptyId: 'hubbotProviderDecisionEmpty', titleKo: '빠른 판단(디시전) 모델', titleEn: 'Fast decision model', emptyKo: '빠른 판단 모델을 불러오지 못했습니다.', emptyEn: 'Could not load the fast decision model.', search: false },
+ ];
+}
 function hubBotEnsureProviderMasterShell() {
  const panel = $('hubbotPanelSub');
  if (!panel) return null;
@@ -306,55 +365,48 @@ function hubBotEnsureProviderMasterShell() {
  defSub.id = 'hubbotProviderDefaultSub';
  defMain.append(defTitle, defSub);
  def.append(defIco, defMain);
-
- const head1 = el('div', 'hubbot-prov-section-head');
- const lbl1 = el('span', 'hubbot-prov-section-title', t('연결됨', 'Connected'));
- lbl1.id = 'hubbotProviderConnectedLabel';
- const search = document.createElement('input');
- search.id = 'hubbotProviderSearch';
- search.type = 'search';
- search.className = 'hubbot-prov-search';
- search.placeholder = t('제공자 검색', 'Search providers');
- search.setAttribute('aria-label', t('제공자 검색', 'Search providers'));
- search.setAttribute('autocomplete', 'off');
- search.addEventListener('keydown', event => {
-  if (event.key === 'Enter') {
-   event.preventDefault();
-   event.stopPropagation();
+ shell.append(def);
+ for (const spec of hubBotProviderSectionSpecs()) {
+  const section = el('div', 'hubbot-prov-section');
+  section.id = spec.sectionId;
+  const head = el('div', 'hubbot-prov-section-head');
+  const label = el('span', 'hubbot-prov-section-title', t(spec.titleKo, spec.titleEn));
+  label.id = spec.labelId;
+  head.append(label);
+  if (spec.search) {
+   const search = document.createElement('input');
+   search.id = 'hubbotProviderSearch';
+   search.type = 'search';
+   search.className = 'hubbot-prov-search';
+   search.placeholder = t('제공자 검색', 'Search providers');
+   search.setAttribute('aria-label', t('제공자 검색', 'Search providers'));
+   search.setAttribute('autocomplete', 'off');
+   search.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+     event.preventDefault();
+     event.stopPropagation();
+    }
+   });
+   search.addEventListener('input', () => applyHubBotProviderSearchFilter());
+   search.addEventListener('search', () => applyHubBotProviderSearchFilter());
+   head.append(search);
   }
- });
- search.addEventListener('input', () => applyHubBotProviderSearchFilter());
- search.addEventListener('search', () => applyHubBotProviderSearchFilter());
- head1.append(lbl1, search);
- const connGroup = el('div', 'hubbot-prov-group');
- connGroup.id = 'hubbotProviderConnectedGroup';
- connGroup.setAttribute('role', 'group');
- connGroup.setAttribute('aria-labelledby', 'hubbotProviderConnectedLabel');
- connGroup.hidden = true;
- const connEmpty = el('p', 'hubbot-prov-empty', t('아직 연결된 제공자가 없습니다.', 'No connected providers yet.'));
- connEmpty.id = 'hubbotProviderConnectedEmpty';
- connEmpty.hidden = true;
- const sec1 = el('div', 'hubbot-prov-section');
- sec1.append(head1, connGroup, connEmpty);
-
- const head2 = el('div', 'hubbot-prov-section-head');
- const lbl2 = el('span', 'hubbot-prov-section-title', t('다른 제공자', 'Other providers'));
- lbl2.id = 'hubbotProviderOtherLabel';
- head2.append(lbl2);
- const otherGroup = el('div', 'hubbot-prov-group');
- otherGroup.id = 'hubbotProviderOtherGroup';
- otherGroup.setAttribute('role', 'group');
- otherGroup.setAttribute('aria-labelledby', 'hubbotProviderOtherLabel');
- const otherEmpty = el('p', 'hubbot-prov-empty', t('조건에 맞는 제공자가 없습니다.', 'No matching providers.'));
- otherEmpty.id = 'hubbotProviderOtherEmpty';
- otherEmpty.hidden = true;
- const sec2 = el('div', 'hubbot-prov-section');
- sec2.append(head2, otherGroup, otherEmpty);
-
+  const group = el('div', 'hubbot-prov-group');
+  group.id = spec.groupId;
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-labelledby', spec.labelId);
+  group.hidden = true;
+  const empty = el('p', 'hubbot-prov-empty', t(spec.emptyKo, spec.emptyEn));
+  empty.id = spec.emptyId;
+  empty.hidden = true;
+  section.append(head, group, empty);
+  if (!spec.search) section.hidden = true;
+  shell.append(section);
+ }
  const searchEmpty = el('p', 'hubbot-prov-empty', t('검색 결과가 없습니다.', 'No matching providers.'));
  searchEmpty.id = 'hubbotProviderSearchEmpty';
  searchEmpty.hidden = true;
- shell.append(def, sec1, sec2, searchEmpty);
+ shell.append(searchEmpty);
  const intro = $('hubbotSubIntro');
  if (intro && intro.parentElement === panel) panel.insertBefore(shell, intro);
  else panel.insertBefore(shell, panel.firstChild);
@@ -394,8 +446,11 @@ function hubBotProviderRowButton(row, state) {
  const btn = el('button', 'hubbot-prov-row');
  btn.type = 'button';
  btn.dataset.providerId = row.id;
+ // `kind` is the section bucket, `mode` is the detail routing.
  btn.dataset.providerKind = row.kind;
- btn.dataset.providerSearch = [row.id, row.title, row.desc, state.label, state.hint].join(' ').toLowerCase();
+ btn.dataset.providerMode = row.mode;
+ const keywords = row.kind === 'decision' ? '디시전 판단 decision jev fast' : '';
+ btn.dataset.providerSearch = [row.id, row.title, row.desc, state.label, state.hint, keywords].join(' ').toLowerCase();
  const ico = el('span', 'hubbot-prov-ico');
  ico.setAttribute('aria-hidden', 'true');
  ico.append(hubBotProviderIconSvg(row.id));
@@ -407,7 +462,7 @@ function hubBotProviderRowButton(row, state) {
  const chev = el('span', 'hubbot-prov-row-chev', '›');
  chev.setAttribute('aria-hidden', 'true');
  btn.append(ico, main, pill, chev);
- btn.addEventListener('click', () => hubBotEnterProviderDetail(row.kind, row.id));
+ btn.addEventListener('click', () => hubBotEnterProviderDetail(row.mode, row.id));
  return btn;
 }
 
@@ -417,8 +472,8 @@ function applyHubBotProviderSearchFilter() {
  const input = $('hubbotProviderSearch');
  const query = text(input && input.value).trim().toLowerCase();
  let total = 0;
- for (const gid of ['hubbotProviderConnectedGroup', 'hubbotProviderOtherGroup']) {
-  const group = $(gid);
+ for (const spec of hubBotProviderSectionSpecs()) {
+  const group = $(spec.groupId);
   if (!group) continue;
   let visible = 0;
   for (const rowEl of group.querySelectorAll('.hubbot-prov-row')) {
@@ -427,8 +482,11 @@ function applyHubBotProviderSearchFilter() {
    if (match) visible += 1;
   }
   group.hidden = visible === 0;
-  const empty = $(gid === 'hubbotProviderConnectedGroup' ? 'hubbotProviderConnectedEmpty' : 'hubbotProviderOtherEmpty');
+  const empty = $(spec.emptyId);
   if (empty) empty.hidden = !(visible === 0 && !query);
+  // The search header lives in the Connected section and must stay visible.
+  const section = $(spec.sectionId);
+  if (section && !spec.search) section.hidden = visible === 0;
   total += visible;
  }
  const searchEmpty = $('hubbotProviderSearchEmpty');
@@ -455,22 +513,30 @@ function renderHubBotProviderMaster(cfg, connMap, rows) {
   defSub.textContent = hubBotSettingsSummaryText(cfg, hb);
  }
  const decorated = rows.map(row => ({ row, state: hubBotProviderRowState(cfg, row, connMap) }));
- const connectedRows = decorated.filter(item => item.state.connected);
- const otherRows = decorated.filter(item => !item.state.connected);
+ const connectedRows = decorated.filter(item => item.row.kind !== 'decision' && item.state.connected);
+ const unconnectedOf = kind => decorated.filter(item => item.row.kind === kind && !item.state.connected);
+ const buckets = [
+  ['hubbotProviderConnectedGroup', connectedRows],
+  ['hubbotProviderSubGroup', unconnectedOf('subscription')],
+  ['hubbotProviderApiGroup', unconnectedOf('api')],
+  ['hubbotProviderWebSearchGroup', unconnectedOf('websearch')],
+  ['hubbotProviderDecisionGroup', decorated.filter(item => item.row.kind === 'decision')],
+ ];
  const connEntries = Array.from(connMap.entries()).map(([id, rec]) => [id, rec.connected, rec.connection_status, rec.connection_hint]);
  const sig = JSON.stringify([
   text(cfg && cfg.provider), text(cfg && cfg.auth_type), text(cfg && cfg.model), text(cfg && cfg.base_url),
   cfg && cfg.has_api_key === true, cfg && cfg.has_oauth_token === true,
   cfg && cfg.has_firecrawl_api_key === true, cfg && cfg.has_tavily_api_key === true,
   text(cfg && cfg.firecrawl_api_key_hint), text(cfg && cfg.tavily_api_key_hint), text(cfg && cfg.web_search_provider),
+  text(cfg && cfg.decision_mode), text(cfg && cfg.decision_enabled), text(cfg && cfg.decision_provider), text(cfg && cfg.decision_model),
   connEntries,
-  decorated.map(item => [item.row.id, item.row.kind, item.row.title, item.row.desc, item.state.connected, item.state.tone, item.state.label, item.state.hint]),
+  decorated.map(item => [item.row.id, item.row.kind, item.row.mode, item.row.title, item.row.desc, item.state.connected, item.state.tone, item.state.label, item.state.hint]),
  ]);
  if (sig !== hubBotProviderMasterSig) {
-  const connGroup = $('hubbotProviderConnectedGroup');
-  if (connGroup) connGroup.replaceChildren(...connectedRows.map(item => hubBotProviderRowButton(item.row, item.state)));
-  const otherGroup = $('hubbotProviderOtherGroup');
-  if (otherGroup) otherGroup.replaceChildren(...otherRows.map(item => hubBotProviderRowButton(item.row, item.state)));
+  for (const [groupId, items] of buckets) {
+   const group = $(groupId);
+   if (group) group.replaceChildren(...items.map(item => hubBotProviderRowButton(item.row, item.state)));
+  }
   hubBotProviderMasterSig = sig;
  }
  applyHubBotProviderSearchFilter();
@@ -518,10 +584,22 @@ function hubBotApplyProviderDetailVisibility() {
  const subDetail = Boolean(detail && detail.panel === 'hubbotPanelSub');
  const keyDetail = Boolean(detail && detail.panel === 'hubbotPanelKey');
  const webSearchDetail = Boolean(detail && detail.kind === 'websearch');
+ const decisionDetail = Boolean(detail && detail.kind === 'decision');
  if (subPanel) subPanel.classList.toggle('is-provider-detail', subDetail);
  if (keyPanel) {
   keyPanel.classList.toggle('is-provider-detail', keyDetail);
   keyPanel.classList.toggle('is-websearch-detail', webSearchDetail);
+  keyPanel.classList.toggle('is-decision-detail', decisionDetail);
+ }
+ // The dialog carries the detail context so CSS can drop the duplicate inner
+ // card heads (subscription / web search / oauth-direct) instead of stacking
+ // two identical titles in one view.
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) {
+  dlg.classList.toggle('is-provider-detail', subDetail);
+  dlg.classList.toggle('is-websearch-detail', webSearchDetail);
+  if (detail && detail.providerId) dlg.dataset.detailId = text(detail.providerId).trim();
+  else dlg.removeAttribute('data-detail-id');
  }
  const master = $('hubbotProviderMasterShell');
  if (master) master.hidden = Boolean(detail);
@@ -577,7 +655,13 @@ function hubBotApplyProviderDetailVisibility() {
  if (oauthCard) oauthCard.hidden = true;
  if (authCard) authCard.hidden = true;
  if (keyIntro) keyIntro.hidden = true;
- if (detail.kind === 'websearch') {
+ if (detail.kind === 'decision') {
+  // Decision detail reuses the Key panel; CSS leaves only the detail head and
+  // #hubbotDecisionSection visible, so the API form stays out of reach.
+  if (webSearch) webSearch.hidden = true;
+  if (opencodeCard) opencodeCard.hidden = true;
+  if (directGrid) directGrid.hidden = true;
+ } else if (detail.kind === 'websearch') {
   if (webSearch) webSearch.hidden = false;
   if (opencodeCard) opencodeCard.hidden = true;
   if (directGrid) directGrid.hidden = true;
@@ -687,22 +771,27 @@ function hubBotSyncFooterMode() {
   }
  } else if (keyPanel && !keyPanel.hidden) {
   if (detail && detail.kind === 'websearch') mode = 'detail-websearch';
+  else if (detail && detail.kind === 'decision') mode = 'detail-decision';
   else if (detail && detail.panel === 'hubbotPanelKey') mode = 'detail-edit';
   else mode = 'master';
  } else {
   const selected = HUBBOT_TAB_IDS.find(id => $(id) && $(id).getAttribute('aria-selected') === 'true') || '';
-  mode = selected === 'hubbotTabOps' ? 'ops' : 'other';
+  mode = selected === 'hubbotTabOps' ? 'ops' : (selected === 'hubbotTabModels' ? 'models' : 'other');
  }
  dlg.dataset.footerMode = mode;
  const subActive = mode === 'detail-sub' && hubBotSubscriptionProviderConnected(detail && detail.providerId);
- const showTest = mode === 'ops' || mode === 'detail-edit' || (mode === 'detail-sub' && subActive);
- const showReset = mode === 'ops' || (mode === 'detail-sub' && subActive);
- const showSave = mode === 'ops' || mode === 'detail-edit' || mode === 'detail-websearch';
- const showAll = mode === 'other';
- hubBotSetFooterButton('hubbotTestBtn', showAll || showTest);
- hubBotSetFooterButton('hubbotResetBtn', showAll || showReset);
- hubBotSetFooterButton('hubbotSaveBtn', showAll || showSave);
+ // ops shows only 닫기+저장 (matching the models tab); the list/form tabs
+ // (공유 규칙/미션/루틴/작업) show only 닫기 so in-panel 저장 controls are
+ // never confused with the dialog-level save button.
+ const showTest = mode === 'detail-edit' || (mode === 'detail-sub' && subActive);
+ const showReset = mode === 'detail-sub' && subActive;
+ const showSave = mode === 'ops' || mode === 'models' || mode === 'detail-edit' || mode === 'detail-websearch' || mode === 'detail-decision';
+ hubBotSetFooterButton('hubbotTestBtn', showTest);
+ hubBotSetFooterButton('hubbotResetBtn', showReset);
+ hubBotSetFooterButton('hubbotSaveBtn', showSave);
  hubBotSetFooterButton('hubbotCloseBtn', true);
+ const summary = $('hubbotSettingsSummary');
+ if (summary) summary.hidden = mode === 'master' || mode.indexOf('detail-') === 0;
  return mode;
 }
 
@@ -741,6 +830,7 @@ function hubBotTakeProviderFormSnapshot() {
   oauthRefreshToken: val('hubbotOauthRefreshToken'),
   decisionProvider: val('hubbotDecisionProvider'),
   decisionModel: val('hubbotDecisionModel'),
+  frontier: typeof collectHubBotFrontierFormValues === 'function' ? collectHubBotFrontierFormValues() : null,
   reasoningEffort: typeof hubBotReasoningEffort !== 'undefined' ? hubBotReasoningEffort : 'auto',
   activeTab: selectedTab,
   apiDirtyAt: hubBotApiDirtyAt,
@@ -769,6 +859,18 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
  setVal('hubbotOauthRefreshToken', snapshot.oauthRefreshToken);
  setVal('hubbotDecisionProvider', snapshot.decisionProvider);
  setVal('hubbotDecisionModel', snapshot.decisionModel);
+ const frontier = snapshot.frontier && typeof snapshot.frontier === 'object' ? snapshot.frontier : null;
+ if (frontier) {
+  const frontierSel = $('hubbotFrontierProvider');
+  if (frontierSel) frontierSel.value = text(frontier.provider) || 'none';
+  setVal('hubbotFrontierModel', frontier.model || '');
+  setVal('hubbotFrontierBaseUrl', frontier.baseUrl || '');
+  setVal('hubbotFrontierApiKey', frontier.apiKey || '');
+  if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = frontier.clearApiKey === true;
+  const effortGroup = $('hubbotFrontierReasoningGroup');
+  if (effortGroup) effortGroup.dataset.effort = text(frontier.effort) || 'high';
+  if (typeof syncHubBotFrontierVisibility === 'function') syncHubBotFrontierVisibility();
+ }
  if (typeof hubBotReasoningEffort !== 'undefined') hubBotReasoningEffort = snapshot.reasoningEffort || 'auto';
  hubBotApiDirtyAt = Number(snapshot.apiDirtyAt) || 0;
  hubBotOauthDirtyAt = Number(snapshot.oauthDirtyAt) || 0;
@@ -778,6 +880,9 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
 
 function hubBotProviderSaveIntent() {
  const detail = hubBotProviderDetail;
+ // The decision tier is not the main LLM provider: never let a decision save
+ // overwrite #hubbotApiProvider, its base URL, or its model.
+ if (detail && detail.kind === 'decision') return 'preserve';
  if (detail && detail.kind === 'websearch') return 'preserve';
  if (detail) {
   if (detail.panel === 'hubbotPanelKey') return 'api';
@@ -842,7 +947,7 @@ function hubBotBrowseSnapshotFromConfig(cfg, activeTab) {
 function hubBotReapplyProviderDetailAfterSync(browseTab) {
  const detail = hubBotProviderDetail;
  if (!detail) return;
- if (detail.kind === 'websearch') return;
+ if (detail.kind === 'websearch' || detail.kind === 'decision') return;
  if (detail.kind !== 'api' && detail.panel !== 'hubbotPanelKey') return;
  const savedCfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotBrowseSnapshotFromConfig(savedCfg, browseTab);
@@ -884,6 +989,7 @@ function hubBotDiscardProviderDraft() {
  hubBotOauthDirtyAt = 0;
  if (typeof syncHubBotWebSearchUi === 'function') syncHubBotWebSearchUi(cfg);
  if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ if (typeof renderHubBotDecisionSection === 'function') renderHubBotDecisionSection();
  if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
 }
 
@@ -891,7 +997,7 @@ function hubBotEnterProviderDetail(kind, providerId) {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotTakeProviderFormSnapshot();
  hubBotProviderLastFocusId = providerId;
- const panelId = kind === 'api' || kind === 'websearch' ? 'hubbotPanelKey' : 'hubbotPanelSub';
+ const panelId = kind === 'api' || kind === 'websearch' || kind === 'decision' ? 'hubbotPanelKey' : 'hubbotPanelSub';
  hubBotProviderDetail = {
   kind,
   providerId,
@@ -916,6 +1022,10 @@ function hubBotEnterProviderDetail(kind, providerId) {
  } else if (kind === 'websearch') {
   // Web search reuses #hubbotPanelKey's section without touching the saved
   // LLM API provider selection; the CSS/visibility helpers swap the grids.
+  hubBotShowPanel('hubbotTabKey');
+ } else if (kind === 'decision') {
+  // The decision tier drills into the same panel but only the detail head and
+  // #hubbotDecisionSection survive the is-decision-detail CSS gate.
   hubBotShowPanel('hubbotTabKey');
  } else {
   hubBotShowPanel('hubbotTabSub');
