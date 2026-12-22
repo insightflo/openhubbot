@@ -69,6 +69,8 @@ pub struct BrokerContext {
     #[serde(default)]
     pub skills: Vec<Value>,
     #[serde(default)]
+    pub custom_skills: Vec<Value>,
+    #[serde(default)]
     pub routines: Vec<Value>,
     #[serde(default)]
     pub briefing: Value,
@@ -107,6 +109,8 @@ struct RawBrokerContext {
     shared_states: Vec<Value>,
     memories: Vec<Value>,
     skills: Vec<Value>,
+    #[serde(default)]
+    custom_skills: Vec<Value>,
     routines: Vec<Value>,
     briefing: Value,
     recent_messages: Vec<Value>,
@@ -158,6 +162,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             shared_states: raw.shared_states,
             memories: raw.memories,
             skills: raw.skills,
+            custom_skills: raw.custom_skills,
             routines: raw.routines,
             briefing: raw.briefing,
             recent_messages: raw.recent_messages,
@@ -186,6 +191,7 @@ impl Default for BrokerContext {
             shared_states: Vec::new(),
             memories: Vec::new(),
             skills: Vec::new(),
+            custom_skills: Vec::new(),
             routines: Vec::new(),
             briefing: Value::Null,
             recent_messages: Vec::new(),
@@ -1166,6 +1172,80 @@ impl BrokerClient {
                 .json(&serde_json::json!({})),
         )
         .await
+    }
+
+    /// List built-in and hub-authored custom skills (`GET /api/hubbot/skills`).
+    pub async fn list_hubbot_skills(&self) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, "/api/hubbot/skills"))
+            .await
+    }
+
+    /// Create one custom skill (`POST /api/hubbot/skills/custom`). The broker
+    /// owns slug/length validation, the critic screen, and versioning.
+    pub async fn create_custom_skill(
+        &self,
+        slug: &str,
+        name: &str,
+        category: Option<&str>,
+        prompt: &str,
+        enabled: Option<bool>,
+    ) -> Result<Value, BrokerError> {
+        let mut body = serde_json::Map::new();
+        body.insert("slug".to_owned(), Value::from(slug));
+        body.insert("name".to_owned(), Value::from(name));
+        if let Some(category) = category {
+            body.insert("category".to_owned(), Value::from(category));
+        }
+        body.insert("prompt".to_owned(), Value::from(prompt));
+        if let Some(enabled) = enabled {
+            body.insert("enabled".to_owned(), Value::from(enabled));
+        }
+        self.send_json(
+            self.request(Method::POST, "/api/hubbot/skills/custom")
+                .json(&Value::Object(body)),
+        )
+        .await
+    }
+
+    /// Patch one custom skill by numeric id or slug
+    /// (`PUT /api/hubbot/skills/custom/{id_or_slug}`). The identifier comes
+    /// from LLM tool arguments, so it is percent-encoded as a single path
+    /// segment to keep `/`, `?`, and `#` from escaping the route. Empty and
+    /// all-dot identifiers are rejected up front because URL normalization
+    /// would resolve `.`/`..` (even percent-encoded) to a parent route.
+    pub async fn update_custom_skill(
+        &self,
+        id_or_slug: &str,
+        name: Option<&str>,
+        category: Option<&str>,
+        prompt: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<Value, BrokerError> {
+        let id_or_slug = id_or_slug.trim();
+        if id_or_slug.chars().all(|ch| ch == '.') {
+            return Err(BrokerError::Encode(
+                "custom skill id_or_slug must not be empty or a dot segment".to_owned(),
+            ));
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(name) = name {
+            body.insert("name".to_owned(), Value::from(name));
+        }
+        if let Some(category) = category {
+            body.insert("category".to_owned(), Value::from(category));
+        }
+        if let Some(prompt) = prompt {
+            body.insert("prompt".to_owned(), Value::from(prompt));
+        }
+        if let Some(enabled) = enabled {
+            body.insert("enabled".to_owned(), Value::from(enabled));
+        }
+        let path = format!(
+            "/api/hubbot/skills/custom/{}",
+            percent_encode_path_segment(id_or_slug)
+        );
+        self.send_json(self.request(Method::PUT, &path).json(&Value::Object(body)))
+            .await
     }
 
     async fn post_empty(&self, path: &str) -> Result<Value, BrokerError> {
@@ -2883,6 +2963,117 @@ mod tests {
             requests[1].path.contains("enabled=false"),
             "path: {}",
             requests[1].path
+        );
+    }
+
+    #[test]
+    fn broker_context_deserializes_custom_skills_and_defaults_to_empty() {
+        let context = serde_json::from_value::<BrokerContext>(json!({
+            "config": {},
+            "skills": ["pstack"],
+            "custom_skills": [
+                {"id": 3, "slug": "weekly-wrap", "name": "주간 정리", "prompt": "p", "enabled": true}
+            ]
+        }))
+        .expect("context with custom skills");
+        assert_eq!(context.skills, vec![json!("pstack")]);
+        assert_eq!(context.custom_skills.len(), 1);
+        assert_eq!(context.custom_skills[0]["slug"], "weekly-wrap");
+
+        let legacy =
+            serde_json::from_value::<BrokerContext>(json!({"config": {}})).expect("legacy");
+        assert!(legacy.custom_skills.is_empty());
+        assert!(BrokerContext::default().custom_skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn custom_skill_methods_use_expected_routes_and_payloads() {
+        let (client, server) = client_and_server(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/hubbot/skills") => (
+                    200,
+                    json!({"ok": true, "skills": [], "enabled_skills": [], "custom_skills": []}),
+                ),
+                ("POST", "/api/hubbot/skills/custom") => (
+                    201,
+                    json!({"ok": true, "skill": {"id": 4, "slug": "weekly-wrap", "version": 1}}),
+                ),
+                ("PUT", "/api/hubbot/skills/custom/weekly-wrap") => (
+                    200,
+                    json!({"ok": true, "skill": {"id": 4, "slug": "weekly-wrap", "version": 2}}),
+                ),
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            }
+        })
+        .await;
+
+        let listed = client.list_hubbot_skills().await.expect("list skills");
+        assert_eq!(listed["ok"], true);
+        let created = client
+            .create_custom_skill(
+                "weekly-wrap",
+                "주간 정리",
+                None,
+                "금요일 정리 절차",
+                Some(true),
+            )
+            .await
+            .expect("create custom skill");
+        assert_eq!(created["skill"]["version"], 1);
+        let updated = client
+            .update_custom_skill("weekly-wrap", None, Some("ops"), Some("개선된 절차"), None)
+            .await
+            .expect("update custom skill");
+        assert_eq!(updated["skill"]["version"], 2);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 3);
+        let create_body: Value = serde_json::from_str(&requests[1].body).expect("create body");
+        assert_eq!(
+            create_body,
+            json!({"slug": "weekly-wrap", "name": "주간 정리", "prompt": "금요일 정리 절차", "enabled": true})
+        );
+        let update_body: Value = serde_json::from_str(&requests[2].body).expect("update body");
+        assert_eq!(
+            update_body,
+            json!({"category": "ops", "prompt": "개선된 절차"})
+        );
+    }
+
+    #[tokio::test]
+    async fn update_custom_skill_percent_encodes_untrusted_identifier() {
+        let (client, server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+        client
+            .update_custom_skill(
+                "../../internal/settings?x=1#y",
+                None,
+                None,
+                None,
+                Some(false),
+            )
+            .await
+            .expect("update with hostile id");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(
+            requests[0].path,
+            "/api/hubbot/skills/custom/..%2F..%2Finternal%2Fsettings%3Fx%3D1%23y"
+        );
+        for hostile in ["", "  ", ".", ".."] {
+            let error = client
+                .update_custom_skill(hostile, Some("n"), None, None, None)
+                .await
+                .expect_err("dot or empty identifiers must be rejected locally");
+            assert!(
+                matches!(error, BrokerError::Encode(_)),
+                "{hostile:?}: {error}"
+            );
+        }
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "rejected ids never hit the wire"
         );
     }
 }

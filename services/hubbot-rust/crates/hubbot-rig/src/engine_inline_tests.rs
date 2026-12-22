@@ -4549,6 +4549,7 @@ fn read_only_tool_names_match_action_set() {
             bot_id: None,
             query: None,
         },
+        HubBotAction::ListSkills,
     ];
     for action in &read_actions {
         assert!(is_read_only_action(action), "{}", action.tool_name());
@@ -8768,7 +8769,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 64);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 67);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -8801,10 +8802,10 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "64-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "67-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
-    assert_eq!(base.len(), 20, "routine base is exactly 20 tools");
+    assert_eq!(base.len(), 21, "routine base is exactly 21 tools");
     let opt_in: HashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
     assert_eq!(
         opt_in.len(),
@@ -11543,7 +11544,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_38_core_by_default_and_64_when_extended() {
+async fn foreground_and_background_turns_advertise_41_core_by_default_and_67_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -11559,7 +11560,7 @@ async fn foreground_and_background_turns_advertise_38_core_by_default_and_64_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 38_usize), (true, 64_usize)] {
+    for (extended, expected_count) in [(false, 41_usize), (true, 67_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
@@ -13992,4 +13993,258 @@ fn frontier_sticky_hold_is_per_room_and_expires_after_idle_window() {
     let (_, frontier) = select_foreground_llm_config(&config, "  ", idle, true, &mut sticky);
     assert!(frontier);
     assert!(sticky.contains_key(HUBBOT_ROOM_ID));
+}
+
+#[test]
+fn skill_authoring_tools_parse_with_expected_shape_and_policy_class() {
+    let listed = parse_tool_call("list_skills", &json!({})).expect("list_skills parses");
+    assert_eq!(listed, HubBotAction::ListSkills);
+    assert_eq!(listed.action_kind(), ACTION_READ);
+    assert!(is_read_only_action(&listed));
+
+    let created = parse_tool_call(
+        "create_custom_skill",
+        &json!({
+            "slug": " Weekly-Wrap ",
+            "name": "주간 정리",
+            "category": "ops",
+            "prompt": "금요일 보고는 완료·지연·다음 계획 3칸으로 묶는다.",
+            "enabled": true
+        }),
+    )
+    .expect("create_custom_skill parses");
+    assert_eq!(
+        created,
+        HubBotAction::CreateCustomSkill {
+            slug: "weekly-wrap".to_owned(),
+            name: "주간 정리".to_owned(),
+            category: Some("ops".to_owned()),
+            prompt: "금요일 보고는 완료·지연·다음 계획 3칸으로 묶는다.".to_owned(),
+            enabled: Some(true),
+        }
+    );
+    assert_eq!(
+        created.action_kind(),
+        hubbot_policy_core::ACTION_ROOM_OR_ROUTINE
+    );
+    assert!(!is_read_only_action(&created));
+    for missing in ["slug", "name", "prompt"] {
+        let mut args = json!({"slug": "weekly-wrap", "name": "n", "prompt": "p"});
+        args.as_object_mut().expect("object").remove(missing);
+        assert!(
+            parse_tool_call("create_custom_skill", &args).is_err(),
+            "create_custom_skill without {missing} must fail"
+        );
+    }
+
+    let updated = parse_tool_call(
+        "update_custom_skill",
+        &json!({"id_or_slug": "weekly-wrap", "prompt": "개선된 절차", "enabled": false}),
+    )
+    .expect("update_custom_skill parses");
+    assert_eq!(
+        updated,
+        HubBotAction::UpdateCustomSkill {
+            id_or_slug: "weekly-wrap".to_owned(),
+            name: None,
+            category: None,
+            prompt: Some("개선된 절차".to_owned()),
+            enabled: Some(false),
+        }
+    );
+    assert_eq!(
+        updated.action_kind(),
+        hubbot_policy_core::ACTION_ROOM_OR_ROUTINE
+    );
+    assert!(
+        parse_tool_call("update_custom_skill", &json!({"id_or_slug": "weekly-wrap"})).is_err(),
+        "update without any mutable field must fail"
+    );
+    assert!(parse_tool_call("update_custom_skill", &json!({"prompt": "p"})).is_err());
+
+    for name in ["create_custom_skill", "update_custom_skill"] {
+        let spec = crate::tools::tool_spec(name).expect("registered");
+        assert_eq!(spec.surface, crate::tools::ToolSurface::Core);
+        assert_eq!(spec.action_kind, hubbot_policy_core::ACTION_ROOM_OR_ROUTINE);
+        assert!(!spec.routine_base_allowed && !spec.routine_outreach_opt_in);
+    }
+    let list_spec = crate::tools::tool_spec("list_skills").expect("registered");
+    assert!(list_spec.is_read_only_inspection && list_spec.routine_base_allowed);
+}
+
+#[test]
+fn skill_authoring_tools_deny_bad_shapes_and_require_confirmation_or_block_routines() {
+    let peers = Vec::<PeerInfo>::new();
+    let create = |slug: &str| HubBotAction::CreateCustomSkill {
+        slug: slug.to_owned(),
+        name: "n".to_owned(),
+        category: None,
+        prompt: "p".to_owned(),
+        enabled: None,
+    };
+    for bad_slug in ["a", "-lead", "has space", "../x", "UPPER", &"a".repeat(49)] {
+        assert_eq!(
+            evaluate_action(&create(bad_slug), &peers, false, false, false, false),
+            DECISION_DENY,
+            "slug {bad_slug:?} must be denied"
+        );
+    }
+    let update = |id: &str| HubBotAction::UpdateCustomSkill {
+        id_or_slug: id.to_owned(),
+        name: None,
+        category: None,
+        prompt: Some("p".to_owned()),
+        enabled: None,
+    };
+    for bad_ref in ["..", ".", "a/b", "0", "-3"] {
+        assert_eq!(
+            evaluate_action(&update(bad_ref), &peers, false, false, false, false),
+            DECISION_DENY,
+            "reference {bad_ref:?} must be denied"
+        );
+    }
+    let over_long = HubBotAction::CreateCustomSkill {
+        slug: "weekly-wrap".to_owned(),
+        name: "n".to_owned(),
+        category: None,
+        prompt: "가".repeat(401),
+        enabled: None,
+    };
+    assert_eq!(
+        evaluate_action(&over_long, &peers, false, false, false, false),
+        DECISION_DENY
+    );
+
+    for action in [create("weekly-wrap"), update("weekly-wrap"), update("12")] {
+        assert_ne!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_DENY,
+            "{} with a valid shape must not be denied",
+            action.tool_name()
+        );
+        assert_eq!(
+            evaluate_action(&action, &peers, true, false, false, false),
+            DECISION_REQUIRE_CONFIRMATION,
+            "{} must ask the human before mutating skills",
+            action.tool_name()
+        );
+        assert_eq!(
+            evaluate_action(&action, &peers, true, true, false, false),
+            DECISION_ALLOW,
+            "{} runs after confirmation",
+            action.tool_name()
+        );
+        for outreach in [false, true] {
+            assert!(
+                !is_routine_tool_allowed(action.tool_name(), outreach),
+                "{} must be blocked in routine turns (outreach={outreach})",
+                action.tool_name()
+            );
+        }
+    }
+    assert!(is_routine_tool_allowed("list_skills", false));
+}
+
+#[tokio::test]
+async fn routine_turn_rejects_custom_skill_authoring_but_allows_list_skills() {
+    let step = Arc::new(AtomicUsize::new(0));
+    let llm_step = Arc::clone(&step);
+    let llm = MockHttpServer::start(move |_| {
+        let current = llm_step.fetch_add(1, Ordering::SeqCst);
+        if current == 0 {
+            (
+                200,
+                openai_response_tool(&[
+                    ("list_skills", json!({})),
+                    (
+                        "create_custom_skill",
+                        json!({"slug": "auto-skill", "name": "자동 스킬", "prompt": "루틴이 만든 스킬"}),
+                    ),
+                    (
+                        "update_custom_skill",
+                        json!({"id_or_slug": "weekly-wrap", "prompt": "루틴이 고친 지침"}),
+                    ),
+                ]),
+            )
+        } else {
+            (200, openai_response_text("스킬 목록 확인 완료."))
+        }
+    })
+    .await;
+
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else if request.method == "GET" && request.path == "/api/hubbot/skills" {
+            (
+                200,
+                json!({"ok": true, "skills": [], "enabled_skills": [], "custom_skills": []}),
+            )
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 601}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let resp = engine
+        .execute_routine_turn(RoutineRunRequest {
+            routine: routine_fixture(2, "스킬 점검", "스킬 상태를 확인해줘", "changes_only", true),
+            trigger: "schedule".to_owned(),
+            config: Some(test_config(&llm.url("/v1"))),
+            timeout_ms: Some(60_000),
+        })
+        .await;
+
+    assert!(resp.ok, "{resp:?}");
+    assert_eq!(resp.actions, vec!["list_skills".to_owned()]);
+    let broker_reqs = broker.requests();
+    assert!(
+        broker_reqs
+            .iter()
+            .any(|req| req.method == "GET" && req.path == "/api/hubbot/skills"),
+        "list_skills must reach the broker"
+    );
+    assert!(
+        broker_reqs
+            .iter()
+            .all(|req| !req.path.starts_with("/api/hubbot/skills/custom")),
+        "routine turns must never create or update custom skills"
+    );
+    let llm_reqs = llm.requests();
+    assert_eq!(llm_reqs.len(), 2);
+    assert!(llm_reqs[1].body.contains("허용되지 않습니다"));
+}
+
+#[test]
+fn prompt_skill_section_includes_enabled_custom_skills_only() {
+    let rows = vec![
+        json!({"id": 1, "slug": "weekly-wrap", "name": "주간 정리", "prompt": "금요일 정리 절차", "enabled": true}),
+        json!({"id": 2, "slug": "off-flag", "name": "꺼진 스킬", "prompt": "보이면 안 됨", "enabled": false}),
+        json!({"id": 3, "slug": "off-int", "name": "정수 꺼짐", "prompt": "보이면 안 됨", "enabled": 0}),
+        json!({"id": 4, "slug": "no-prompt", "name": "지침 없음", "prompt": "  "}),
+        json!({"slug": "default-on", "name": "기본 활성", "prompt": "enabled 생략 시 활성", "enabled": 1}),
+    ];
+    let prompts = enabled_custom_skill_prompts(&rows);
+    assert_eq!(
+        prompts,
+        vec![
+            crate::skills::CustomSkillPrompt {
+                id: "1".to_owned(),
+                name: "주간 정리".to_owned(),
+                prompt: "금요일 정리 절차".to_owned(),
+            },
+            crate::skills::CustomSkillPrompt {
+                id: "default-on".to_owned(),
+                name: "기본 활성".to_owned(),
+                prompt: "enabled 생략 시 활성".to_owned(),
+            },
+        ]
+    );
+    let section = crate::skills::render_active_skills_with_custom(&[], &prompts);
+    assert!(section.contains("- [주간 정리] 금요일 정리 절차"));
+    assert!(section.contains("- [기본 활성] enabled 생략 시 활성"));
+    assert!(!section.contains("보이면 안 됨"));
 }

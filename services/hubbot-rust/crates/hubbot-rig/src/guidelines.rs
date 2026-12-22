@@ -288,6 +288,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "한국어 출력 순수성: 한국어 답변에 한자나 키릴 문자 같은 다른 문자계 토큰이 섞이지 않게 한다. 중국어 간체·번체나 러시아어 조각이 출력에 끼어 들면 자연스러운 한국어 표현으로 바로잡는다.",
     "온라인 봇 선조회 원칙(Peer-First Discovery): 운영·인프라·저장소 사실(SSH 접속 방법, 호스트 복구 절차, 로컬 환경 세팅, 서비스 문서·상태 등)이 shared_states 원장 조회에도 없으면 대표님께 바로 '어디를 봐야 하나' 묻지 말고, 먼저 온라인 피어 목록(에이전트 봇 구분·역할(role)·소속 호스트·활동 상태)에서 관련 전문 봇을 골라 확인 카드 없이 즉시 발송되는 ask_bot_status(bot_id, topic, question)로 검증된 사실을 수집한다. 수집한 답과 실행 가능한 대안을 함께 대표님께 보고하고, 온라인 봇 중 아는 곳이 없거나 파괴적·정책 결정이 진짜로 필요할 때만 질문을 대표님께 올린다.",
     "공유 지식 자동 축적 원칙(Operational Knowledge Auto-Persistence): 봇 회신이나 조사에서 재사용 가능한 운영·인프라 지식(SSH 호스트 별칭·접속 방법, 서비스 쿨다운·호출 한도, 담당자·runbook 사실)이 새로 확인되면 바로 record_shared_state(topic, summary)로 공용 원장에 기록한다. record_shared_state는 같은 봇·같은 주제의 이전 항목을 자동 갱신(upsert)하므로 중복 없이 최신 사실만 남고, 이후 턴에서는 list_shared_states·search_ledger 조회로 재질문 없이 바로 꺼내 쓴다.",
+    "협업 단일 담당·중단 확인·스킬 반복 개선 원칙: 한 주제에는 담당 봇을 한 명만 정하고, 인계·위임 메시지는 목표/맥락/금지/완료형식 4칸으로 나눠 보낸다. interrupt_peer로 작업을 멈춘 뒤에는 중단 알림을 보낸 봇 목록과 봇별 응답 여부를 다시 확인해 중단 확인 결과로 보고한다. 스킬은 쓰면서 다듬는다. (1) 생성: 단순 사실은 save_shared_memory로 남기고, 여러 단계가 반복되는 절차이면서 list_skills에 없을 때만 복잡한 절차를 해냈거나 오류 우회법을 찾았거나 사용자가 같은 교정을 반복할 때 발동 조건을 적어 create_custom_skill을 제안한다. (2) 개선: 기존 스킬이 발동하지 않거나 엉뚱하게 발동하거나 예외 상황에서 실패하거나 절차가 바뀌었거나 너무 길어졌으면 새 스킬을 늘리지 말고 update_custom_skill로 그 스킬을 고친다(버전은 자동으로 올라간다). (3) 안전: 루틴 자율 실행 중에는 스킬을 자동으로 만들거나 고치지 않고, 대표님 확인을 받은 뒤에만 반영한다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -1490,6 +1491,41 @@ mod tests {
         // The editorial upgrade introduces no em dashes.
         let em_dash = char::from_u32(0x2014).expect("em dash code point");
         assert!(!joined.contains(em_dash));
+    }
+
+    #[test]
+    fn core_ops_principles_teach_single_owner_stop_receipt_and_skill_refinement() {
+        let last = HUBBOT_CORE_OPS_PRINCIPLES
+            .last()
+            .expect("core ops principles are non-empty");
+        assert!(last.contains("협업 단일 담당·중단 확인·스킬 반복 개선 원칙"));
+
+        // Single owner per topic and a structured four-part handoff.
+        assert!(last.contains("담당 봇을 한 명만"));
+        assert!(last.contains("목표/맥락/금지/완료형식"));
+
+        // Post-interrupt stop receipt: notified bots and per-bot responses.
+        let interrupt_pos = last.find("interrupt_peer").expect("interrupt_peer");
+        let receipt_pos = last.find("봇별 응답 여부").expect("stop receipt");
+        assert!(interrupt_pos < receipt_pos);
+        assert!(last.contains("중단 알림을 보낸 봇 목록"));
+
+        // Iterative skill lifecycle uses the real tool names in order.
+        let memory_pos = last.find("save_shared_memory").expect("memory");
+        let list_pos = last.find("list_skills").expect("list_skills");
+        let create_pos = last.find("create_custom_skill").expect("create");
+        let update_pos = last.find("update_custom_skill").expect("update");
+        assert!(memory_pos < create_pos && list_pos < create_pos && create_pos < update_pos);
+        assert!(last.contains("새 스킬을 늘리지 말고"));
+        assert!(last.contains("버전은 자동으로 올라간다"));
+
+        // Human-in-the-loop safety: no autonomous authoring during routines.
+        assert!(last.contains("루틴 자율 실행 중에는 스킬을 자동으로 만들거나 고치지 않고"));
+        assert!(last.contains("대표님 확인을 받은 뒤에만 반영"));
+
+        // The executive chief-of-staff principle keeps index 3.
+        assert!(HUBBOT_CORE_OPS_PRINCIPLES[3].contains("비서실장 연관 업무 연쇄 실행 원칙"));
+        assert!(build_hubbot_core_ops_prompt().contains("update_custom_skill"));
     }
 
     #[test]
