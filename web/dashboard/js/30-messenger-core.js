@@ -1641,6 +1641,7 @@ function markActiveRoomReadOnLeave(roomId, opts = {}) {
  if (!cfg || cfg.id !== roomId || cfg.type === 'history') return;
  const raw = roomRawMessages(cfg, buildRoomIndex(messengerMessagePool()));
  void markIncomingRead(raw, opts);
+ if (typeof ktmRoomSettleBegin === 'function') ktmRoomSettleBegin(roomId);
  clearRoomUnreadDivider(roomId);
  updateUnreadBadge();
  const unloading = Boolean(opts && (opts.unloading || opts.keepalive));

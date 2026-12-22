@@ -1885,3 +1885,157 @@ if ($('ktmSidebarCompactBtn')) {
 }
 applyKtmSidebarCompact(ktmSidebarCompactStored(), { persist: false });
 
+// --- W7: unread->read 2-stage settling ---
+const KTM_ROOM_SETTLE_TIMEOUT_MS = 4000;
+const KTM_ROOM_FLIP_DURATION_MS = 220;
+const ktmRoomSettleState = new Map();
+let ktmRoomFlipBeforeTops = null;
+let ktmRoomFlipScheduled = false;
+function ktmIsReducedMotion() {
+ return Boolean((typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) || (typeof document !== 'undefined' && document.documentElement && document.documentElement.classList.contains('reduced-motion')));
+}
+function ktmReadRowUnreadCount(item, roomId) {
+ // Exact live count beats the 99+-clamped dot text so unread regrowth is always detected.
+ if (typeof roomRawMessages === 'function' && typeof unreadForMe === 'function') {
+  try {
+   const cfg = typeof roomConfig === 'function' ? roomConfig(roomId) : null;
+   const raw = cfg ? roomRawMessages(cfg) : null;
+   if (Array.isArray(raw)) return unreadForMe(raw).length;
+  } catch {}
+ }
+ if (item && item.classList.contains('has-unread')) {
+  const dot = item.querySelector('.unread-dot');
+  return parseInt(dot && dot.textContent, 10) || 1;
+ }
+ return 0;
+}
+function ktmClearRoomSettleDom(roomId) {
+ const item = document.querySelector(`#ktmRoomList .ktm-room-item[data-room-id="${CSS.escape(roomId)}"]`);
+ if (!item) return;
+ item.classList.remove('is-read-settling');
+ const pill = item.querySelector('.ktm-read-settle-pill');
+ if (pill) pill.remove();
+ const wrap = item.closest('.ktm-room-row-wrap');
+ if (wrap) {
+  const bar = wrap.querySelector('.ktm-read-settle-bar');
+  if (bar) bar.remove();
+ }
+}
+function ktmApplyRoomSettleDom(item, startedAt) {
+ if (!item) return;
+ item.classList.add('is-read-settling');
+ const sub = item.querySelector('.ktm-room-sub');
+ if (sub && !sub.querySelector('.ktm-read-settle-pill')) {
+  sub.append(el('span', 'ktm-read-settle-pill', typeof t === 'function' ? t('✓ 읽음', '✓ Read') : '✓ 읽음'));
+ }
+ const wrap = item.closest('.ktm-room-row-wrap');
+ if (wrap && !wrap.querySelector('.ktm-read-settle-bar')) {
+  const bar = el('i', 'ktm-read-settle-bar');
+  bar.setAttribute('aria-hidden', 'true');
+  if (startedAt != null) {
+   const elapsed = Math.max(0, Date.now() - startedAt);
+   if (elapsed > 0) bar.style.animationDelay = `-${elapsed}ms`;
+  }
+  wrap.append(bar);
+ }
+}
+function ktmRoomSettleBegin(roomId) {
+ if (!roomId || ktmIsReducedMotion()) return;
+ const item = document.querySelector(`#ktmRoomList .ktm-room-item[data-room-id="${CSS.escape(String(roomId))}"]`);
+ if (!item || !item.classList.contains('has-unread')) return;
+ const prev = ktmRoomSettleState.get(roomId);
+ if (prev && prev.timer) clearTimeout(prev.timer);
+ const startedAt = Date.now();
+ const unreadCount = ktmReadRowUnreadCount(item, roomId);
+ const timer = setTimeout(() => {
+  ktmRoomSettleState.delete(roomId);
+  ktmClearRoomSettleDom(roomId);
+ }, KTM_ROOM_SETTLE_TIMEOUT_MS);
+ ktmRoomSettleState.set(roomId, { startedAt, unreadCount, timer });
+ ktmApplyRoomSettleDom(item, startedAt);
+}
+function ktmRoomListFlipCapture() {
+ if (ktmRoomSettleState.size === 0) return;
+ const list = document.getElementById('ktmRoomList');
+ if (!list) return;
+ const listRect = list.getBoundingClientRect();
+ const scrollTop = list.scrollTop || 0;
+ const tops = new Map();
+ for (const wrap of list.querySelectorAll('.ktm-room-row-wrap')) {
+  const item = wrap.querySelector('.ktm-room-item[data-room-id]');
+  const rid = item ? item.dataset.roomId : '';
+  if (!rid) continue;
+  const rect = wrap.getBoundingClientRect();
+  if (rect.height <= 0) continue;
+  tops.set(rid, rect.top - listRect.top + scrollTop);
+ }
+ ktmRoomFlipBeforeTops = tops;
+ if (!ktmRoomFlipScheduled) {
+  ktmRoomFlipScheduled = true;
+  queueMicrotask(ktmRoomListFlipPlay);
+ }
+}
+function ktmRoomListFlipPlay() {
+ ktmRoomFlipScheduled = false;
+ const beforeTops = ktmRoomFlipBeforeTops;
+ ktmRoomFlipBeforeTops = null;
+ if (ktmRoomSettleState.size === 0) return;
+ const list = document.getElementById('ktmRoomList');
+ if (!list) return;
+ let settledCount = 0;
+ for (const [roomId, entry] of Array.from(ktmRoomSettleState.entries())) {
+  const item = list.querySelector(`.ktm-room-item[data-room-id="${CSS.escape(String(roomId))}"]`);
+  if (item && item.classList.contains('has-unread')) {
+   const nextCount = ktmReadRowUnreadCount(item, roomId);
+   if (nextCount > entry.unreadCount) {
+    if (entry.timer) clearTimeout(entry.timer);
+    ktmRoomSettleState.delete(roomId);
+   } else if (!ktmIsReducedMotion()) {
+    ktmApplyRoomSettleDom(item, entry.startedAt);
+   }
+  } else {
+   if (entry.timer) clearTimeout(entry.timer);
+   ktmRoomSettleState.delete(roomId);
+   settledCount++;
+  }
+ }
+ if (settledCount === 0 || ktmIsReducedMotion() || !beforeTops || beforeTops.size === 0) return;
+ const listRect = list.getBoundingClientRect();
+ const scrollTop = list.scrollTop || 0;
+ const moved = [];
+ for (const wrap of list.querySelectorAll('.ktm-room-row-wrap')) {
+  const item = wrap.querySelector('.ktm-room-item[data-room-id]');
+  const rid = item ? item.dataset.roomId : '';
+  if (!rid) continue;
+  const before = beforeTops.get(rid);
+  if (before == null) continue;
+  const rect = wrap.getBoundingClientRect();
+  if (rect.height <= 0) continue;
+  const after = rect.top - listRect.top + scrollTop;
+  const dy = before - after;
+  if (Math.abs(dy) >= 1) moved.push({ wrap, dy });
+ }
+ if (moved.length === 0) return;
+ for (const { wrap, dy } of moved) {
+  wrap.classList.remove('ktm-flip-settling');
+  wrap.style.transform = `translateY(${dy}px)`;
+ }
+ void list.offsetWidth;
+ requestAnimationFrame(() => {
+  for (const { wrap } of moved) {
+   wrap.classList.add('ktm-flip-settling');
+   wrap.style.transform = '';
+   let cleaned = false;
+   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    wrap.classList.remove('ktm-flip-settling');
+    wrap.removeEventListener('transitionend', onEnd);
+    clearTimeout(fallbackTimer);
+   };
+   const onEnd = ev => { if (ev && ev.target === wrap && ev.propertyName === 'transform') cleanup(); };
+   const fallbackTimer = setTimeout(cleanup, KTM_ROOM_FLIP_DURATION_MS + 100);
+   wrap.addEventListener('transitionend', onEnd);
+  }
+ });
+}
