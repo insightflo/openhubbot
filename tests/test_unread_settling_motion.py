@@ -3,7 +3,7 @@
 Stage 1: ktmRoomSettleBegin() dims the still-unread room row (opacity .75), swaps the
 unread dot for a "✓ 읽음 / ✓ Read" pill and runs a 1800ms scaleX(1->0) progress bar.
 Stage 2: when the room becomes read on a non-force renderMessengerSidebar(), the row
-FLIP-animates 220ms down out of the 안 읽음 section. Unread regrowth cancels settling.
+FLIP-animates 150ms down out of the 안 읽음 section. Unread regrowth cancels settling.
 reduced-motion disables both stages.
 
 The browser tests drive the real dashboard.html served from a local HTTP gateway with
@@ -437,7 +437,7 @@ _STAGE1_ALL_JS = _PREAMBLE_JS + r"""
   const wrap = roomItem(rid).closest('.ktm-room-row-wrap');
   const bar = wrap ? wrap.querySelector('.ktm-read-settle-bar') : null;
   out.surviveBarDelayMs = bar ? (parseFloat(getComputedStyle(bar).animationDelay) || 0) * 1000 : null;
-  // Probe: the 220ms FLIP transition exists when motion is allowed.
+  // Probe: the 150ms FLIP transition exists when motion is allowed.
   const probeWrap = document.createElement('div');
   probeWrap.className = 'ktm-room-row-wrap ktm-flip-settling';
   $id('ktmRoomList').append(probeWrap);
@@ -550,10 +550,10 @@ _FLIP_JS = _PREAMBLE_JS + r"""
   const wrapAfter = itemAfter.closest('.ktm-room-row-wrap');
   out.readNow = { hasUnread: itemAfter.classList.contains('has-unread'), settling: itemAfter.classList.contains('is-read-settling'), stateSize: $W.ktmRoomSettleState.size };
   // Two rAFs: the flip play's own rAF has added .ktm-flip-settling and cleared the
-  // transform, so the 220ms transition is running by the time this resolves.
+  // transform, so the 150ms transition is running by the time this resolves.
   await raf2();
   out.early = { cls: wrapAfter.classList.contains('ktm-flip-settling'), transform: getComputedStyle(wrapAfter).transform };
-  await sleep(90);
+  await sleep(60);
   out.mid = { cls: wrapAfter.classList.contains('ktm-flip-settling'), transform: getComputedStyle(wrapAfter).transform };
   await sleep(300);
   out.late = { cls: wrapAfter.classList.contains('ktm-flip-settling'), transform: getComputedStyle(wrapAfter).transform };
@@ -826,10 +826,10 @@ class UnreadSettlingStaticHygieneTests(unittest.TestCase):
         # Unread regrowth guard compares the exact live unread count against the count
         # captured when settling started.
         self.assertIn("nextCount > entry.unreadCount", self.visuals)
-        # Stage 2 FLIP: forced reflow flush + 220ms transition.
+        # Stage 2 FLIP: forced reflow flush + 150ms transition.
         self.assertIn("void list.offsetWidth;", self.visuals)
-        self.assertIn("const KTM_ROOM_FLIP_DURATION_MS = 220;", self.visuals)
-        self.assertIn(".ktm-room-row-wrap.ktm-flip-settling{transition:transform 220ms cubic-bezier(.22,1,.36,1)", self.w7_css)
+        self.assertIn("const KTM_ROOM_FLIP_DURATION_MS = 150;", self.visuals)
+        self.assertIn(".ktm-room-row-wrap.ktm-flip-settling{transition:transform 150ms cubic-bezier(.22,1,.36,1)", self.w7_css)
         # reduced-motion skip (both matchMedia and the root class) + CSS kill switches.
         self.assertIn("prefers-reduced-motion: reduce", self.visuals)
         self.assertIn("classList.contains('reduced-motion')", self.visuals)
@@ -852,7 +852,7 @@ class UnreadSettlingStaticHygieneTests(unittest.TestCase):
             "ktm-flip-settling",
             "opacity:.75",
             "1800ms",
-            "220ms",
+            "150ms",
             "KTM_ROOM_SETTLE_TIMEOUT_MS = 4000",
             ":root.reduced-motion .ktm-read-settle-bar{animation:none",
         ):
@@ -997,9 +997,9 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
             0.0,
             f"re-applied bar must carry a negative animation-delay to continue elapsed time, got {r['surviveBarDelayMs']}",
         )
-        # The 220ms FLIP transition exists when motion is allowed.
+        # The 150ms FLIP transition exists when motion is allowed.
         self.assertEqual(r["flipTransition"]["property"], "transform")
-        self.assertEqual(r["flipTransition"]["duration"], "0.22s")
+        self.assertEqual(r["flipTransition"]["duration"], "0.15s")
 
     def test_2_stage1_settling_unread_filter_view(self) -> None:
         r = self.results["stage1_unread"]
@@ -1046,7 +1046,7 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
             60.0,
             f"room must move down out of the 안 읽음 section by a real distance, moved {r['moveDistancePx']}px",
         )
-        # Mid-transition (~90ms into the 220ms run): non-identity matrix with real translateY.
+        # Mid-transition (~60ms into the 150ms run): non-identity matrix with real translateY.
         matrix_re = re.compile(r"^matrix\(([^)]+)\)$")
         mid = r["mid"]
         self.assertTrue(mid["cls"], "wrap must carry .ktm-flip-settling mid-transition")

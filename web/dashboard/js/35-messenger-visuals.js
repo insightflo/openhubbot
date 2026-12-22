@@ -1887,7 +1887,7 @@ applyKtmSidebarCompact(ktmSidebarCompactStored(), { persist: false });
 
 // --- W7: unread->read 2-stage settling ---
 const KTM_ROOM_SETTLE_TIMEOUT_MS = 4000;
-const KTM_ROOM_FLIP_DURATION_MS = 220;
+const KTM_ROOM_FLIP_DURATION_MS = 150;
 const ktmRoomSettleState = new Map();
 let ktmRoomFlipBeforeTops = null;
 let ktmRoomFlipScheduled = false;
