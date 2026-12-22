@@ -76,6 +76,10 @@ pub struct BrokerContext {
     pub briefing: Value,
     #[serde(default)]
     pub recent_messages: Vec<Value>,
+    /// Sanitized, labelled recent activity from other rooms (last 2h), fed as
+    /// read-only reference data only in `direct:hubbot` (non-voice) and routines.
+    #[serde(default)]
+    pub recent_cross_room_activity: Vec<Value>,
     #[serde(default)]
     pub pending_approvals: Vec<Value>,
     #[serde(default)]
@@ -121,6 +125,7 @@ struct RawBrokerContext {
     routines: Vec<Value>,
     briefing: Value,
     recent_messages: Vec<Value>,
+    recent_cross_room_activity: Vec<Value>,
     pending_approvals: Vec<Value>,
     hub_settings: Value,
     dossiers: Vec<Value>,
@@ -174,6 +179,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             routines: raw.routines,
             briefing: raw.briefing,
             recent_messages: raw.recent_messages,
+            recent_cross_room_activity: raw.recent_cross_room_activity,
             pending_approvals: raw.pending_approvals,
             hub_settings: raw.hub_settings,
             dossiers: raw.dossiers,
@@ -204,6 +210,7 @@ impl Default for BrokerContext {
             routines: Vec::new(),
             briefing: Value::Null,
             recent_messages: Vec::new(),
+            recent_cross_room_activity: Vec::new(),
             pending_approvals: Vec::new(),
             hub_settings: Value::Null,
             dossiers: Vec::new(),
@@ -274,6 +281,12 @@ pub struct BrokerRoomMessagesPage {
     pub has_more: bool,
     #[serde(default)]
     pub next_before_id: Option<i64>,
+    /// Forward-delta cursor returned when the request carried `since_id`.
+    #[serde(default)]
+    pub next_since_id: Option<i64>,
+    /// Broker-wide latest message id at read time (delta/liveness hint).
+    #[serde(default)]
+    pub latest_id: Option<i64>,
 }
 
 /// Broker task list plus queue metadata.
@@ -553,12 +566,17 @@ impl BrokerClient {
         &self,
         room_id: &str,
         limit: Option<u32>,
+        since_id: Option<i64>,
     ) -> Result<BrokerRoomMessagesPage, BrokerError> {
         let encoded = percent_encode_path_segment(room_id);
         let limit = limit.unwrap_or(40).clamp(1, 1000);
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(since_id) = since_id {
+            query.push(("since_id", since_id.to_string()));
+        }
         self.send_json::<BrokerRoomMessagesPage>(
             self.request(Method::GET, &format!("/api/rooms/{encoded}/messages"))
-                .query(&[("limit", limit)]),
+                .query(&query),
         )
         .await
     }
@@ -1594,7 +1612,7 @@ mod tests {
             1
         );
         let page = client
-            .read_room_messages("task:1", Some(10))
+            .read_room_messages("task:1", Some(10), None)
             .await
             .expect("messages");
         assert_eq!(page.messages.len(), 1);
@@ -2013,6 +2031,87 @@ mod tests {
         assert_eq!(legacy_context.hub_settings, Value::Null);
         assert!(legacy_context.dossiers.is_empty());
         assert!(legacy_context.schedules.is_empty());
+    }
+
+    #[tokio::test]
+    async fn context_decodes_recent_cross_room_activity_and_defaults_when_absent() {
+        let (client, _server) = client_and_server(|_| {
+            (
+                200,
+                json!({
+                    "config": {},
+                    "mode": "chat",
+                    "recent_cross_room_activity": [{
+                        "id": 3,
+                        "room_id": "direct:bot-1",
+                        "room_label": "리서처",
+                        "from_label": "사용자",
+                        "text": "진행 공유",
+                        "sent_at": "2026-01-01T00:00:00Z"
+                    }]
+                }),
+            )
+        })
+        .await;
+        let context = client.fetch_context().await.expect("context");
+        assert_eq!(context.recent_cross_room_activity.len(), 1);
+        assert_eq!(
+            context.recent_cross_room_activity[0]["room_label"],
+            "리서처"
+        );
+
+        let legacy: BrokerContext = serde_json::from_value(json!({"config": {}, "mode": "chat"}))
+            .expect("legacy payload deserializes");
+        assert!(legacy.recent_cross_room_activity.is_empty());
+        assert!(
+            BrokerContext::default()
+                .recent_cross_room_activity
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_room_messages_delta_cursor_keeps_legacy_url_and_appends_since_id() {
+        let (client, server) = client_and_server(|_| {
+            (
+                200,
+                json!({
+                    "messages": [{"id": 42, "room_id": "direct:bot-1"}],
+                    "has_more": false,
+                    "next_before_id": null,
+                    "next_since_id": 42,
+                    "latest_id": 50
+                }),
+            )
+        })
+        .await;
+
+        let page = client
+            .read_room_messages("direct:bot-1", Some(15), None)
+            .await
+            .expect("legacy page");
+        assert_eq!(page.next_since_id, Some(42));
+        assert_eq!(page.latest_id, Some(50));
+
+        let delta = client
+            .read_room_messages("direct:bot-1", Some(15), Some(41))
+            .await
+            .expect("delta page");
+        assert_eq!(delta.next_since_id, Some(42));
+        assert_eq!(delta.latest_id, Some(50));
+
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/rooms/direct%3Abot-1/messages?limit=15".to_owned(),
+                "/api/rooms/direct%3Abot-1/messages?limit=15&since_id=41".to_owned()
+            ]
+        );
     }
 
     #[tokio::test]

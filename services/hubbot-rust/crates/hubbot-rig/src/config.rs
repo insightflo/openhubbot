@@ -1263,8 +1263,7 @@ impl HubBotConfig {
             self.frontier_base_url.as_deref().unwrap_or_default(),
             origin,
             source.frontier_base_url.as_deref().unwrap_or_default(),
-        )
-            && option_is_blank(&self.frontier_api_key)
+        ) && option_is_blank(&self.frontier_api_key)
             && !option_is_blank(&source.frontier_api_key)
         {
             self.frontier_api_key = source.frontier_api_key.clone();
@@ -1362,7 +1361,10 @@ impl HubBotConfig {
         );
 
         let mut merged = self.clone();
-        if credentials_match && merged.api_key.trim().is_empty() && !cached.api_key.trim().is_empty() {
+        if credentials_match
+            && merged.api_key.trim().is_empty()
+            && !cached.api_key.trim().is_empty()
+        {
             merged.api_key = cached.api_key.clone();
         }
         if credentials_match
@@ -2906,7 +2908,10 @@ mod tests {
             assert_eq!(canonical_provider_id(alias), "ollama", "alias={alias}");
         }
         // Legacy provider ids stay backward compatible.
-        assert_eq!(canonical_provider_id("custom-anthropic"), "anthropic-compat");
+        assert_eq!(
+            canonical_provider_id("custom-anthropic"),
+            "anthropic-compat"
+        );
     }
 
     #[test]
@@ -2945,8 +2950,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_cached_credentials_never_restores_openai_compat_credentials_across_base_urls()
-    {
+    fn overlay_cached_credentials_never_restores_openai_compat_credentials_across_base_urls() {
         let cached = HubBotConfig {
             provider: "openai-compat".to_owned(),
             auth_type: "api_key".to_owned(),

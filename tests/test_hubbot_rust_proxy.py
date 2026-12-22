@@ -83,6 +83,8 @@ INTERNAL_CONTEXT_KEYS = {
     "schedules",
     "briefing",
     "recent_messages",
+    # Additive real-time cross-room activity digest (2h, labelled, redacted).
+    "recent_cross_room_activity",
     # Additive mighty-ops context keys (context diet + 3-tier memory).
     "pending_approvals",
     "hub_settings",

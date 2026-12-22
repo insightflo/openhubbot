@@ -336,6 +336,10 @@ pub enum HubBotAction {
         peer: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// Forward-delta cursor: when set, broker returns messages with id >
+        /// since_id in ascending (oldest-first) order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_id: Option<i64>,
     },
     SearchMessages {
         query: String,
@@ -1563,10 +1567,10 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "list_rooms",
-            "허브의 활성 채팅방(grp:*·task:*)과 필요 시 타 봇 1:1방(direct:<봇>) 목록을 조회합니다. kind(all/grp/task/direct)와 q로 좁히고, 미참여 방·타 봇 1:1방은 읽기 전용 근거 확인에만 사용합니다.",
+            "허브의 활성 채팅방(grp:*·task:*)과 필요 시 타 봇 1:1방(direct:<봇>)·봇↔봇 방(peer:*) 목록을 조회합니다. kind(all/grp/task/direct/peer)와 q로 좁히고, 미참여 방·타 봇 1:1방·봇↔봇 방은 읽기 전용 근거 확인에만 사용합니다.",
             schema_object(
                 json!({
-                    "kind": opt_str_schema("방 종류 필터(예: task, grp, direct)"),
+                    "kind": opt_str_schema("방 종류 필터(all/grp/task/direct/peer)"),
                     "q": opt_str_schema("방 이름 검색어"),
                 }),
                 &[],
@@ -1574,12 +1578,13 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "read_room_messages",
-            "특정 방의 최근 대화를 읽습니다. room_id(grp:*·task:*·direct:*·peer:*·all) 또는 봇 id/표시 이름을 주면 그 봇의 1:1방을 읽습니다. 미참여 그룹·업무방과 타 봇 1:1방도 읽기 전용 근거 확인용으로 조회할 수 있습니다.",
+            "특정 방의 최근 대화를 읽습니다. room_id(grp:*·task:*·direct:*·peer:*·all) 또는 봇 id/표시 이름을 주면 그 봇의 1:1방을 읽습니다. since_id를 주면 그 이후 새 메시지를 오래된 순(오름차순)으로 증분 조회하고 next_since_id 커서를 반환합니다. 미참여 그룹·업무방과 타 봇 1:1방·봇↔봇 방도 읽기 전용 근거 확인용으로 조회할 수 있습니다.",
             schema_object(
                 json!({
                     "room_id": opt_str_schema("방 ID(grp:*, task:*, direct:*, peer:*, all)"),
                     "peer": opt_str_schema("봇 id/표시 이름. room_id 대신 1:1방을 읽을 때 사용"),
                     "limit": int_schema("읽을 메시지 수(1-40, 기본 15)"),
+                    "since_id": int_schema("선택: 이 id 이후의 새 메시지만 오래된 순(오름차순)으로 증분 조회"),
                 }),
                 &[],
             ),
@@ -2648,6 +2653,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             room_id: opt_string(args, "room_id"),
             peer: opt_string_any(args, &["peer", "bot_id", "peer_id"]),
             limit: opt_u32(args, "limit"),
+            since_id: opt_i64(args, "since_id").filter(|id| *id >= 0),
         }),
         "search_messages" => Ok(HubBotAction::SearchMessages {
             query: req_string(args, "query", name)?,
@@ -7594,12 +7600,16 @@ pub async fn execute_broker_action_with_jobs(
             room_id,
             peer,
             limit,
+            since_id,
         } => {
             let Some(room) = resolve_room_target(room_id.as_ref(), peer.as_ref(), &peers) else {
                 return ActionExecutionResult::failure("읽을 방 또는 봇을 찾을 수 없습니다.");
             };
             let safe_limit = clamp_limit(*limit, 15, 40);
-            match broker.read_room_messages(&room, Some(safe_limit)).await {
+            match broker
+                .read_room_messages(&room, Some(safe_limit), *since_id)
+                .await
+            {
                 Ok(page) => ActionExecutionResult::success(
                     format!("{}의 메시지 {}건을 읽었습니다.", room, page.messages.len()),
                     json!({
@@ -7607,6 +7617,8 @@ pub async fn execute_broker_action_with_jobs(
                         "messages": page.messages,
                         "has_more": page.has_more,
                         "next_before_id": page.next_before_id,
+                        "next_since_id": page.next_since_id,
+                        "latest_id": page.latest_id,
                     }),
                 ),
                 Err(error) => broker_error("방 메시지 조회", error),
@@ -8505,9 +8517,7 @@ pub async fn execute_broker_action_with_jobs(
             let dispatch = if *open_room {
                 payload.insert("open_room".to_owned(), json!(true));
                 !scheduled
-            } else if is_hubbot_owner {
-                false
-            } else if scheduled {
+            } else if is_hubbot_owner || scheduled {
                 false
             } else {
                 let room_id = parent_room_id
@@ -9763,7 +9773,7 @@ async fn execute_diagnose_stuck_task(
 
         let messages = if id > 0 {
             broker
-                .read_room_messages(&room_id, Some(12))
+                .read_room_messages(&room_id, Some(12), None)
                 .await
                 .map(|page| page.messages)
                 .unwrap_or_default()

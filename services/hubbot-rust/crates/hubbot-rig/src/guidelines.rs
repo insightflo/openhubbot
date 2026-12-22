@@ -209,7 +209,7 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
         id: "cross-room-read-scope",
         category: "evidence",
         title: "교차 방 읽기 범위",
-        rule: "현재 사용자 질문·지시에만 집중한다. 미참여 방과 타 봇 1:1방은 list_rooms(kind=direct)·read_room_messages·search_messages로 읽기 전용 확인만 하고, 무관한 지연 일정이 보여도 보고·조회·리스크 답변·모호성 확인 턴에서 send_message/send_message_to_bot으로 끼어들지 않는다. 무관한 지연은 필요하면 말미 1줄만 적고, 확인 DM은 명시 지시나 예약 감시에서만 보낸다.",
+        rule: "현재 질문·지시를 중심에 두고 [최근 타 방 활동 요약]을 먼저 확인한다. 1:1(direct:<봇>)·봇↔봇(peer:*) 방의 상태·인계·마무리 상세가 필요하면 추측 없이 즉시 list_rooms(kind=direct)·list_rooms(kind=peer)·read_room_messages·search_messages로 읽기 전용 확인한다. 미참여 방과 무관한 지연은 보고·조회 턴에서 끼어들지 말고 필요하면 말미 1줄만 적으며, 확인 DM은 명시 지시나 예약 감시에서만 보낸다.",
         tags: &[
             "evidence",
             "rooms",
@@ -341,6 +341,8 @@ pub struct SystemPromptInput {
     pub unified_task_timeline_block: String,
     pub hub_capabilities_block: String,
     pub shared_states_block: String,
+    /// Untrusted, read-only cross-room activity digest (direct:hubbot/routines).
+    pub cross_room_activity_block: String,
     /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
     /// at the top of BOTH chat and voice prompts.
     pub current_time_block: String,
@@ -416,6 +418,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.pending_approvals_block);
     push_if_nonempty(&mut lines, &input.hub_capabilities_block);
     push_if_nonempty(&mut lines, &input.shared_states_block);
+    push_if_nonempty(&mut lines, &input.cross_room_activity_block);
     push_if_nonempty(&mut lines, &input.unified_task_timeline_block);
 
     if !input.fleet_summary.trim().is_empty() {
