@@ -591,17 +591,22 @@ function hubBotDecisionLocalModelInstalled(raw, model, providerId) {
 function buildHubBotDecisionPayload(values = {}) {
  const v = hubBotPlainObject(values) || {};
  const mode = hubBotDecisionMode(v.mode, v.enabled === true);
+ const provider = text(v.provider).trim() || 'none';
  const payload = {
   decision_mode: mode,
   decision_enabled: mode !== 'off',
-  decision_provider: text(v.provider).trim() || 'none',
+  decision_provider: provider,
   decision_model: text(v.model).trim(),
-  decision_base_url: text(v.baseUrl).trim(),
   decision_confidence_threshold: hubBotDecisionThreshold(v.threshold),
  };
- const apiKey = text(v.apiKey).trim();
- if (apiKey) payload.decision_api_key = apiKey;
- if (v.clearApiKey === true) payload.clear_decision_api_key = true;
+ if (typeof hubBotDecisionCredentialPayloadFields === 'function') {
+  hubBotDecisionCredentialPayloadFields(payload, v, provider);
+ } else {
+  payload.decision_base_url = text(v.baseUrl).trim();
+  const apiKey = text(v.apiKey).trim();
+  if (apiKey) payload.decision_api_key = apiKey;
+  if (v.clearApiKey === true) payload.clear_decision_api_key = true;
+ }
  return payload;
 }
 // --- HubBot fallback LLM (main-model error auto switch) ---
@@ -620,24 +625,27 @@ function collectHubBotFallbackFormValues() {
  return {
   provider: hubBotFallbackProvider,
   model: $('hubbotFallbackModel') ? $('hubbotFallbackModel').value : '',
-  baseUrl: $('hubbotFallbackBaseUrl') ? $('hubbotFallbackBaseUrl').value : '',
-  apiKey: $('hubbotFallbackApiKey') ? $('hubbotFallbackApiKey').value : '',
-  clearApiKey: Boolean($('hubbotFallbackApiKeyClear') && $('hubbotFallbackApiKeyClear').checked),
  };
 }
+// Vault-safe: credentials and base URLs live in the Providers tab, so model
+// settings saves never echo fallback_base_url / fallback_api_key.
 function buildHubBotFallbackPayload(values = {}) {
  const v = hubBotPlainObject(values) || {};
+ const src = typeof hubBotConfigCache !== 'undefined' ? (hubBotPlainObject(hubBotConfigCache) || {}) : {};
+ const provider = hubBotFallbackProviderFor(v.provider, src);
  const payload = {
-  fallback_provider: hubBotFallbackProviderFor(v.provider).id,
+  fallback_provider: provider.id,
   fallback_model: text(v.model).trim(),
-  fallback_base_url: text(v.baseUrl).trim(),
  };
- const apiKey = text(v.apiKey).trim();
- if (apiKey) payload.fallback_api_key = apiKey;
- if (v.clearApiKey === true) payload.clear_fallback_api_key = true;
+ const chain = Array.isArray(src.fallback_models) ? src.fallback_models : [];
+ const storedProvider = text(src.fallback_provider || (chain[0] && chain[0].provider)).trim() || 'none';
+ const switching = provider.id !== storedProvider;
+ const storedMode = typeof hubBotSlotCredentialMode === 'function' ? hubBotSlotCredentialMode(src, 'fallback') : text(src.fallback_credential_mode).trim();
+ if (switching && provider.id !== 'none') payload.fallback_credential_mode = 'inherit';
+ else if (storedMode === 'inherit' || storedMode === 'own' || storedMode === 'none') payload.fallback_credential_mode = storedMode;
  return payload;
 }
-// Refreshes the pressed chips, badge, key-input gate and saved-credential note.
+// Refreshes the pressed chips, badge and saved-credential note.
 function syncHubBotFallbackChips() {
  const cfg = hubBotPlainObject(typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {}) || {};
  const spec = hubBotFallbackProviderFor(hubBotFallbackProvider, cfg);
@@ -649,16 +657,13 @@ function syncHubBotFallbackChips() {
  }
  const badge = $('hubbotFallbackProviderBadge');
  if (badge) badge.textContent = t(spec.labelKo, spec.labelEn);
- const keyInput = $('hubbotFallbackApiKey');
- if (keyInput) keyInput.disabled = false;
  const hint = $('hubbotFallbackProviderHint');
  if (hint) {
   hint.textContent = hubBotFallbackProvider === 'none'
-   ? t('제공자를 고르면 모델과 Base URL이 자동으로 채워집니다.', 'Choosing a provider fills the model and Base URL.')
-   : (spec.saved
-    ? t('제공자에 저장된 키를 사용합니다. 다른 키를 쓰려면 아래 API Key에 입력하세요.', 'Uses the key saved in Providers. Enter a different key below to override.')
-    : t('연결된 제공자만 표시됩니다. 선택하면 모델과 Base URL이 채워집니다.', 'Only connected providers are listed. Choosing one fills the model and Base URL.'));
+   ? t('제공자를 고르면 저장된 모델을 불러옵니다.', 'Choosing a provider loads the saved model.')
+   : t('제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
  }
+ if (typeof hubBotSyncSlotCredentialModeUi === 'function') hubBotSyncSlotCredentialModeUi('fallback');
 }
 function renderHubBotFallbackSection() {
  const section = $('hubbotFallbackSection');
@@ -677,7 +682,7 @@ function renderHubBotFallbackSection() {
     hubBotFallbackProvider = btn.dataset.fallbackProvider;
     const def = hubBotFallbackSwitchValues(hubBotFallbackProvider, currentCfg);
     if ($('hubbotFallbackModel')) $('hubbotFallbackModel').value = text(def.model);
-    if ($('hubbotFallbackBaseUrl')) $('hubbotFallbackBaseUrl').value = text(def.baseUrl);
+    if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFallbackModelSelect', input: 'hubbotFallbackModel', providerId: hubBotFallbackProvider === 'none' ? '' : hubBotFallbackProvider, slot: 'fallback', currentValue: text(def.model) });
     syncHubBotFallbackChips();
    });
   }
@@ -692,14 +697,7 @@ function renderHubBotFallbackSection() {
   }
  }
  if ($('hubbotFallbackModel')) $('hubbotFallbackModel').value = text(cfg.fallback_model);
- if ($('hubbotFallbackBaseUrl')) $('hubbotFallbackBaseUrl').value = text(cfg.fallback_base_url);
- if ($('hubbotFallbackApiKey')) $('hubbotFallbackApiKey').value = '';
- if ($('hubbotFallbackApiKeyClear')) $('hubbotFallbackApiKeyClear').checked = false;
- const keySaved = hubBotFallbackKeySaved(cfg);
- const keyInput = $('hubbotFallbackApiKey');
- if (keyInput) keyInput.placeholder = hubBotKeyPlaceholder(keySaved);
- const keyHint = $('hubbotFallbackApiKeyHint');
- if (keyHint) keyHint.textContent = hubBotKeyStatusText(keySaved, cfg.fallback_api_key_hint);
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFallbackModelSelect', input: 'hubbotFallbackModel', providerId: hubBotFallbackProvider === 'none' ? '' : hubBotFallbackProvider, slot: 'fallback', currentValue: text(cfg.fallback_model) });
  syncHubBotFallbackChips();
 }
 // --- HubBot ops helpers (briefing / shared rules / missions) ---
@@ -1640,6 +1638,12 @@ function applyHubBotDecisionProviderDefaults() {
  const hint = $('hubbotDecisionApiKeyHint');
  if (hint) hint.textContent = hubBotDecisionKeyStatusText(hubBotConfigCache, needsKey);
  if (isHubBotLocalDecisionProvider(provider)) void loadHubBotDecisionLocalStatus(provider, false);
+ if (typeof hubBotSyncDecisionCredentialUi === 'function') hubBotSyncDecisionCredentialUi(provider, hubBotConfigCache);
+ if (typeof hubBotHydrateTierModelPicker === 'function') {
+  const modelVal = $('hubbotDecisionModel') ? $('hubbotDecisionModel').value : def.model;
+  const lookup = typeof hubBotDecisionModelProvider === 'function' ? hubBotDecisionModelProvider(provider) : provider;
+  hubBotHydrateTierModelPicker({ select: 'hubbotDecisionModelSelect', input: 'hubbotDecisionModel', providerId: lookup === 'none' ? '' : lookup, slot: 'decision', currentValue: modelVal });
+ }
  syncHubBotDecisionModeUi();
 }
 // --- HubBot reasoning effort (provider + model aware) ---
@@ -1807,6 +1811,12 @@ function renderHubBotDecisionSection() {
  if (hint) hint.textContent = hubBotDecisionKeyStatusText(cfg, needsKey);
  const decisionKeyInput = $('hubbotDecisionApiKey');
  if (decisionKeyInput) decisionKeyInput.placeholder = needsKey ? hubBotKeyPlaceholder(hubBotDecisionKeySaved(cfg)) : '';
+ if (typeof hubBotSyncDecisionCredentialUi === 'function') hubBotSyncDecisionCredentialUi(provider, cfg);
+ if (typeof hubBotHydrateTierModelPicker === 'function') {
+  const modelVal = $('hubbotDecisionModel') ? $('hubbotDecisionModel').value : text(cfg.decision_model).trim() || def.model;
+  const lookup = typeof hubBotDecisionModelProvider === 'function' ? hubBotDecisionModelProvider(provider) : provider;
+  hubBotHydrateTierModelPicker({ select: 'hubbotDecisionModelSelect', input: 'hubbotDecisionModel', providerId: lookup === 'none' ? '' : lookup, slot: 'decision', currentValue: modelVal });
+ }
  renderHubBotDecisionStats();
  syncHubBotDecisionModeUi();
  if (isHubBotLocalDecisionProvider(provider) && (!hubBotDecisionLocalStatusCache || hubBotDecisionLocalStatusCache.provider !== hubBotDecisionLocalProviderId(provider))) void loadHubBotDecisionLocalStatus(provider, false);

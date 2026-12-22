@@ -431,6 +431,7 @@ function renderHubBotPrimaryModelCard(cfg) {
  }
  const modelInput = $('hubbotPrimaryModelInput');
  if (modelInput) modelInput.value = text(src.model).trim();
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotPrimaryModelSelect', input: 'hubbotPrimaryModelInput', providerId: savedProvider === 'none' ? '' : savedProvider, slot: 'primary', currentValue: text(src.model).trim() });
  syncHubBotPrimaryModelSummary(savedProvider, src.model);
 }
 function onHubBotPrimaryModelProviderChange() {
@@ -445,6 +446,7 @@ function onHubBotPrimaryModelProviderChange() {
  else if (provider === original) model = text(src.model).trim();
  else if (entry) model = text(entry.savedModel || entry.model).trim();
  if ($('hubbotPrimaryModelInput')) $('hubbotPrimaryModelInput').value = model;
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotPrimaryModelSelect', input: 'hubbotPrimaryModelInput', providerId: provider === 'none' ? '' : provider, slot: 'primary', currentValue: model });
  syncHubBotPrimaryModelSummary(provider, model);
 }
 function onHubBotPrimaryModelInputChange() {
@@ -488,7 +490,7 @@ function syncHubBotFrontierProviderHint(cfg) {
  if (provider === 'none') {
   hint.textContent = t('어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.', 'Only hard plans and verification are promoted here. A model you already trust keeps normal replies fast.');
  } else if (spec.saved) {
-  hint.textContent = t('제공자에 저장된 키를 사용합니다. 다른 키를 쓰려면 아래 API Key에 입력하세요.', 'Uses the key saved in Providers. Enter a different key below to override.');
+  hint.textContent = t('제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
  } else {
   hint.textContent = t('연결된 제공자만 표시됩니다. 이 모델은 어려운 계획·검증에만 사용됩니다.', 'Only connected providers are listed. This model runs only for hard plans and verification.');
  }
@@ -499,14 +501,12 @@ function syncHubBotFrontierVisibility() {
  const fields = $('hubbotFrontierFields');
  if (fields) fields.hidden = provider === 'none';
  const cfg = typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {};
- const spec = hubBotFrontierProviderFor(provider, cfg);
- const baseWrap = $('hubbotFrontierBaseUrlWrap');
- if (baseWrap) baseWrap.hidden = !spec.needsBaseUrl;
  const state = $('hubbotFrontierState');
  if (state) {
   state.textContent = provider === 'none' ? t('사용 안 함', 'Off') : t('활성', 'Enabled');
   state.className = 'hubbot-card-state ' + (provider === 'none' ? '' : 'is-ok');
  }
+ if (typeof hubBotSyncSlotCredentialModeUi === 'function') hubBotSyncSlotCredentialModeUi('frontier');
  syncHubBotFrontierProviderHint(cfg);
  syncHubBotFrontierEffortUi();
 }
@@ -515,8 +515,9 @@ function onHubBotFrontierProviderChange() {
  const provider = sel ? text(sel.value).trim() || 'none' : 'none';
  const cfg = typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {};
  const values = hubBotTierSavedOrDefaults(cfg, 'frontier', provider);
- if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = provider === 'none' ? '' : text(values.model);
- if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = provider === 'none' ? '' : text(values.baseUrl);
+ const model = provider === 'none' ? '' : text(values.model);
+ if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = model;
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFrontierModelSelect', input: 'hubbotFrontierModel', providerId: provider === 'none' ? '' : provider, slot: 'frontier', currentValue: model });
  syncHubBotFrontierVisibility();
 }
 function renderHubBotFrontierSection(cfg) {
@@ -526,7 +527,6 @@ function renderHubBotFrontierSection(cfg) {
  const sel = $('hubbotFrontierProvider');
  if (!sel) return;
  const storedProvider = text(src.frontier_provider).trim() || 'none';
- const storedBaseUrl = text(src.frontier_base_url).trim();
  sel.replaceChildren();
  const choices = hubBotTierProviderChoices(src, 'frontier');
  for (const entry of choices) {
@@ -546,20 +546,6 @@ function renderHubBotFrontierSection(cfg) {
  sel.value = storedProvider;
  const spec = hubBotFrontierProviderFor(storedProvider, src);
  if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = text(src.frontier_model).trim() || spec.model;
- // Keep the stored base URL verbatim (including blank): backfilling the
- // provider default here would make an unchanged provider look edited and
- // wipe the saved frontier API key on the next save.
- if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = storedBaseUrl;
- if ($('hubbotFrontierApiKey')) $('hubbotFrontierApiKey').value = '';
- if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = false;
- const keySaved = hubBotKeySavedFlag(src.has_frontier_api_key) || Boolean(text(src.frontier_api_key_hint).trim());
- const keyInput = $('hubbotFrontierApiKey');
- if (keyInput) {
-  keyInput.placeholder = hubBotKeyPlaceholder(keySaved);
-  keyInput.disabled = false;
- }
- const keyHint = $('hubbotFrontierApiKeyHint');
- if (keyHint) keyHint.textContent = hubBotKeyStatusText(keySaved, src.frontier_api_key_hint);
  const group = $('hubbotFrontierReasoningGroup');
  if (group) {
   const effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
@@ -567,8 +553,9 @@ function renderHubBotFrontierSection(cfg) {
  }
  renderHubBotFrontierSection._hydrated = true;
  renderHubBotFrontierSection._hydratedProvider = storedProvider;
- renderHubBotFrontierSection._storedBaseUrl = storedBaseUrl;
  renderHubBotFrontierSection._storedModel = text(src.frontier_model).trim();
+ const currentModel = $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : text(src.frontier_model).trim() || spec.model;
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFrontierModelSelect', input: 'hubbotFrontierModel', providerId: storedProvider === 'none' ? '' : storedProvider, slot: 'frontier', currentValue: currentModel });
  syncHubBotFrontierVisibility();
 }
 function collectHubBotFrontierFormValues() {
@@ -577,44 +564,28 @@ function collectHubBotFrontierFormValues() {
  return {
   provider: sel ? text(sel.value).trim() || 'none' : 'none',
   model: $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : '',
-  baseUrl: $('hubbotFrontierBaseUrl') ? $('hubbotFrontierBaseUrl').value : '',
-  apiKey: $('hubbotFrontierApiKey') ? $('hubbotFrontierApiKey').value : '',
-  clearApiKey: Boolean($('hubbotFrontierApiKeyClear') && $('hubbotFrontierApiKeyClear').checked),
   effort: group ? text(group.dataset.effort).trim() || 'high' : 'high',
  };
 }
 // Early saves (before the models tab was ever rendered) must not blank the
 // stored frontier config, so an unhydrated form returns an empty payload.
+// Vault-safe: credentials and base URLs live in the Providers tab, so model
+// settings saves never echo frontier_base_url / frontier_api_key.
 function buildHubBotFrontierPayload(cfg) {
  if (!renderHubBotFrontierSection._hydrated) return {};
  const src = hubBotPlainObject(cfg) || {};
  const v = collectHubBotFrontierFormValues();
  const spec = hubBotFrontierProviderFor(v.provider, src);
- const switching = text(v.provider).trim() !== text(renderHubBotFrontierSection._hydratedProvider).trim();
- const typedBaseUrl = text(v.baseUrl).trim();
- // Same provider: keep whatever is in the field (which may be the stored
- // value). Switched provider: the change handler already refilled the field, so
- // the only way an old endpoint could survive is if it still equals the value
- // that was stored for the previous provider. Never echo that one.
- const storedBase = text(renderHubBotFrontierSection._storedBaseUrl).trim();
- const previousDefault = text(hubBotFrontierProviderFor(renderHubBotFrontierSection._hydratedProvider, src).baseUrl).trim();
- const echoesOldProvider = switching && ((storedBase && typedBaseUrl === storedBase) || (!storedBase && typedBaseUrl && typedBaseUrl === previousDefault));
- const baseHidden = Boolean($('hubbotFrontierBaseUrlWrap') && $('hubbotFrontierBaseUrlWrap').hidden);
- // Unchanged provider: never replace a blank stored base URL with the
- // provider default (the server treats any base_url change as a credential
- // boundary and clears the saved frontier API key).
- const unchangedBlank = !switching && !storedBase && (typedBaseUrl === '' || typedBaseUrl === text(spec.baseUrl).trim());
- const baseUrl = !switching && (baseHidden || unchangedBlank)
-  ? storedBase
-  : (echoesOldProvider ? (spec.needsBaseUrl ? text(spec.baseUrl) : '') : typedBaseUrl);
+ const hydratedProvider = text(renderHubBotFrontierSection._hydratedProvider).trim() || 'none';
+ const provider = spec.id;
+ const switching = provider !== hydratedProvider;
  const payload = {
-  frontier_provider: spec.id,
+  frontier_provider: provider,
   frontier_model: text(v.model).trim() || spec.model,
-  frontier_base_url: baseUrl,
   frontier_reasoning_effort: ['low', 'medium', 'high'].indexOf(text(v.effort).trim()) >= 0 ? text(v.effort).trim() : 'high',
  };
- const apiKey = text(v.apiKey).trim();
- if (apiKey) payload.frontier_api_key = apiKey;
- if (v.clearApiKey === true) payload.clear_frontier_api_key = true;
+ const storedMode = typeof hubBotSlotCredentialMode === 'function' ? hubBotSlotCredentialMode(src, 'frontier') : text(src.frontier_credential_mode).trim();
+ if (switching && provider !== 'none') payload.frontier_credential_mode = 'inherit';
+ else if (storedMode === 'inherit' || storedMode === 'own' || storedMode === 'none') payload.frontier_credential_mode = storedMode;
  return payload;
 }
