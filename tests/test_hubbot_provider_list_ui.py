@@ -1443,9 +1443,18 @@ _SCENARIO_FOOTER_MODES = r"""
   },
   submit: submitProbe(),
  };
+ // Logged-in-but-inactive subscription: chatgpt-sub is connected while anthropic stays active.
  document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
- out.detailSubConnected = { ...snap(), submit: submitProbe(), selectedTab: $('hubbotTabSub').getAttribute('aria-selected') };
+ out.detailSubLoggedInInactive = { ...snap(), submit: submitProbe(), selectedTab: $('hubbotTabSub').getAttribute('aria-selected') };
  document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ // Currently active subscription: chatgpt-sub is the saved active provider.
+ hubBotConfigCache = __hubBotTestConfig({ provider: 'chatgpt-sub' });
+ syncHubBotDialog();
+ document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
+ out.detailSubActive = { ...snap(), submit: submitProbe(), selectedTab: $('hubbotTabSub').getAttribute('aria-selected') };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ hubBotConfigCache = __hubBotTestConfig();
+ syncHubBotDialog();
  document.querySelector('.hubbot-prov-row[data-provider-id="claude-sub"]').click();
  out.detailSubUnconnected = { ...snap(), submit: submitProbe() };
  document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
@@ -2727,14 +2736,29 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(m["submit"]["after"], m["submit"]["before"])
         self.assertTrue(m["submit"]["defaultPrevented"])
 
-        sub_connected = r["detailSubConnected"]
-        self.assertEqual(sub_connected["mode"], "detail-sub")
-        self.assertFalse(sub_connected["saveShown"])
-        self.assertTrue(sub_connected["testShown"])
-        self.assertTrue(sub_connected["resetShown"])
-        self.assertTrue(sub_connected["closeShown"])
-        self.assertEqual(sub_connected["submit"]["after"], sub_connected["submit"]["before"])
-        self.assertEqual(sub_connected["selectedTab"], "true")
+        sub_logged_in_inactive = r["detailSubLoggedInInactive"]
+        self.assertEqual(sub_logged_in_inactive["mode"], "detail-sub")
+        self.assertFalse(sub_logged_in_inactive["saveShown"])
+        self.assertTrue(sub_logged_in_inactive["saveHidden"])
+        self.assertFalse(sub_logged_in_inactive["testShown"])
+        self.assertFalse(sub_logged_in_inactive["resetShown"])
+        self.assertTrue(sub_logged_in_inactive["testHidden"])
+        self.assertTrue(sub_logged_in_inactive["resetHidden"])
+        self.assertTrue(sub_logged_in_inactive["closeShown"])
+        self.assertEqual(sub_logged_in_inactive["submit"]["after"], sub_logged_in_inactive["submit"]["before"])
+        self.assertEqual(sub_logged_in_inactive["selectedTab"], "true")
+
+        sub_active = r["detailSubActive"]
+        self.assertEqual(sub_active["mode"], "detail-sub")
+        self.assertFalse(sub_active["saveShown"])
+        self.assertTrue(sub_active["saveHidden"])
+        self.assertTrue(sub_active["testShown"])
+        self.assertTrue(sub_active["resetShown"])
+        self.assertFalse(sub_active["testHidden"])
+        self.assertFalse(sub_active["resetHidden"])
+        self.assertTrue(sub_active["closeShown"])
+        self.assertEqual(sub_active["submit"]["after"], sub_active["submit"]["before"])
+        self.assertEqual(sub_active["selectedTab"], "true")
 
         sub_unconnected = r["detailSubUnconnected"]
         self.assertEqual(sub_unconnected["mode"], "detail-sub")

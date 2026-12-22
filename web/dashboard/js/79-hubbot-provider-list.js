@@ -661,12 +661,10 @@ function hubBotApplyVisibilitySoft() {
  syncHubBotProviderDetailStatus();
 }
 
+// Footer Test/Reset act on the saved active provider only, not every logged-in subscription.
 function hubBotSubscriptionProviderConnected(providerId) {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
- const rows = hubBotProviderRows(cfg);
- const row = rows.find(item => item.id === providerId);
- if (!row) return hubBotActiveProviderId(cfg) === providerId;
- return hubBotProviderRowState(cfg, row, hubBotProviderConnections(cfg)).connected === true;
+ return Boolean(providerId) && hubBotActiveProviderId(cfg) === providerId;
 }
 
 function hubBotSetFooterButton(id, visible) {
@@ -696,9 +694,9 @@ function hubBotSyncFooterMode() {
   mode = selected === 'hubbotTabOps' ? 'ops' : 'other';
  }
  dlg.dataset.footerMode = mode;
- const subConnected = mode === 'detail-sub' && hubBotSubscriptionProviderConnected(detail && detail.providerId);
- const showTest = mode === 'ops' || mode === 'detail-edit' || (mode === 'detail-sub' && subConnected);
- const showReset = mode === 'ops' || (mode === 'detail-sub' && subConnected);
+ const subActive = mode === 'detail-sub' && hubBotSubscriptionProviderConnected(detail && detail.providerId);
+ const showTest = mode === 'ops' || mode === 'detail-edit' || (mode === 'detail-sub' && subActive);
+ const showReset = mode === 'ops' || (mode === 'detail-sub' && subActive);
  const showSave = mode === 'ops' || mode === 'detail-edit' || mode === 'detail-websearch';
  const showAll = mode === 'other';
  hubBotSetFooterButton('hubbotTestBtn', showAll || showTest);
