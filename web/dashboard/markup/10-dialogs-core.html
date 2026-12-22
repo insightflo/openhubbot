@@ -952,7 +952,15 @@
      <span id="hubbotFastModelIcon" class="hubbot-prov-ico" aria-hidden="true"></span>
      <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">기본 모드</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
      <span id="hubbotFastModelPill" class="hubbot-prov-row-pill is-off">미연결</span>
-     <button type="button" id="hubbotModelsEditPrimaryBtn" class="hubbot-model-edit">제공자에서 변경</button>
+     <button type="button" id="hubbotModelsEditPrimaryBtn" class="hubbot-model-edit">제공자 관리</button>
+    </div>
+    <div class="hubbot-model-fields">
+     <label for="hubbotPrimaryModelProvider">제공자</label>
+     <select id="hubbotPrimaryModelProvider" name="primary_model_provider" aria-describedby="hubbotPrimaryModelProviderHint"></select>
+     <span id="hubbotPrimaryModelProviderHint" class="hubbot-key-hint">연결된 제공자만 표시됩니다. 새 제공자는 제공자 관리에서 API 키를 저장하세요.</span>
+     <label for="hubbotPrimaryModelInput">모델</label>
+     <input id="hubbotPrimaryModelInput" name="primary_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5" aria-describedby="hubbotPrimaryModelHint">
+     <span id="hubbotPrimaryModelHint" class="hubbot-key-hint" role="note"></span>
     </div>
     <p class="hubbot-model-note" id="hubbotFastModelNote">일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.</p>
    <section id="hubbotReasoningSection" class="hubbot-decision" role="group" aria-labelledby="hubbotReasoningTitle">

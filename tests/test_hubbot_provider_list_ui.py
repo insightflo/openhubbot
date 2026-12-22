@@ -395,6 +395,8 @@ let hubBotReasoningWired = false;
 let hubBotOpenCodeCardParts = null;
 let hubBotOpenCodeDecisionParts = null;
 let hubBotOpenCodeWired = false;
+let hubBotFallbackProvider = 'none';
+let hubBotFallbackWired = false;
 function hubBotSnapshot() {
  const cfg = hubBotConfigCache && typeof hubBotConfigCache === 'object' ? hubBotConfigCache : {};
  return {
@@ -417,7 +419,6 @@ function applyHubBotDecisionProviderDefaults() {
 }
 function renderHubBotApiProviderOptions() {}
 function renderHubBotDecisionSection() {}
-function renderHubBotFallbackSection() {}
 function syncHubBotReasoningGroup() {}
 function hubBotWatchdogEnabled(cfg) { return true; }
 function hubBotMainKeyStatusText(cfg) { return ''; }
@@ -592,6 +593,7 @@ const __HUBBOT_TEST_PROVIDERS = [
  ['openrouter', 'OpenRouter', 'api_key', 'https://openrouter.ai/api/v1', 'openai/gpt-4.1-mini', false, 'disconnected', ''],
  ['opencode', 'OpenCode Zen (Free)', 'api_key', 'https://opencode.ai/zen/v1', 'deepseek-v4.1-flash-free', false, 'disconnected', ''],
  ['ollama', 'Ollama Custom OpenAI', 'api_key', 'http://127.0.0.1:11434/v1', 'llama3.1', false, 'disconnected', ''],
+ ['openai-compat', 'Custom OpenAI 호환', 'api_key', '', '', false, 'disconnected', ''],
  ['chatgpt-sub', 'ChatGPT 구독 (Codex Device Auth)', 'subscription', '', 'gpt-5-codex', true, 'connected', 'CLI 로그인됨'],
  ['claude-sub', 'Claude 구독 (공식 CLI 로그인)', 'subscription', '', 'claude-sonnet-4-5', false, 'installed', 'CLI 설치됨 · 로그인 필요'],
  ['grok-sub', 'Grok 구독 (Device Auth)', 'subscription', '', 'grok-4', false, 'disconnected', ''],
@@ -2006,6 +2008,9 @@ _SCENARIO_MODELS_TAB = r"""
    iconSvg: !!$('hubbotFastModelIcon').querySelector('svg'),
    reasoningInside: !!$('hubbotFastModelCard').querySelector('#hubbotReasoningSection'),
    effortButtons,
+   primaryOptions: Array.from($('hubbotPrimaryModelProvider').options).map(o => o.value),
+   primarySelected: $('hubbotPrimaryModelProvider').value,
+   primaryModel: $('hubbotPrimaryModelInput').value,
   },
   frontier: {
    shown: __isShown($('hubbotFrontierSection')),
@@ -2020,8 +2025,30 @@ _SCENARIO_MODELS_TAB = r"""
    effortChecked: frontierButtons.filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.frontierEffort),
    baseWrapHidden: $('hubbotFrontierBaseUrlWrap').hidden,
   },
+  fallbackChips: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).map(b => b.dataset.fallbackProvider),
+  fallbackPressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider),
   fallbackInsideModels: !!$('hubbotPanelModels').querySelector('#hubbotFallbackSection'),
   fallbackShown: __isShown($('hubbotFallbackSection')),
+  modelsPayload: buildHubBotModelsPrimaryPayload(hubBotConfigCache),
+ };
+
+ // Card 1 inline provider/model switch works without leaving 모델 설정.
+ hubBotConfigCache = __hubBotTestConfig({
+  providers: __hubBotTestProviders({
+   openai: { connected: true, connection_status: 'connected', connection_hint: 'sk-ooo••••1111', saved_model: 'gpt-5.1-custom', saved_base_url: 'https://api.openai.com/v2' },
+  }),
+ });
+ renderHubBotPrimaryModelCard(hubBotConfigCache);
+ renderHubBotFrontierSection(hubBotConfigCache);
+ $('hubbotPrimaryModelProvider').value = 'openai';
+ $('hubbotPrimaryModelProvider').dispatchEvent(new Event('change', { bubbles: true }));
+ const primaryInline = {
+  selected: $('hubbotPrimaryModelProvider').value,
+  model: $('hubbotPrimaryModelInput').value,
+  meta: $('hubbotFastModelMeta').textContent,
+  hint: $('hubbotPrimaryModelHint').textContent,
+  payload: buildHubBotModelsPrimaryPayload(hubBotConfigCache),
+  footerMode: dlg.dataset.footerMode,
  };
 
  const sel = $('hubbotFrontierProvider');
@@ -2035,7 +2062,23 @@ _SCENARIO_MODELS_TAB = r"""
   base: $('hubbotFrontierBaseUrl').value,
   state: $('hubbotFrontierState').textContent,
  };
+ sel.value = 'openai';
+ sel.dispatchEvent(new Event('change', { bubbles: true }));
+ onHubBotFrontierProviderChange();
+ const afterSavedOpenAI = {
+  model: $('hubbotFrontierModel').value,
+  base: $('hubbotFrontierBaseUrl').value,
+  hint: $('hubbotFrontierProviderHint').textContent,
+  options: Array.from(sel.options).map(o => o.value),
+ };
 
+ // Custom endpoint: connected openai-compat is selectable; base URL stays hidden until needed.
+ hubBotConfigCache = __hubBotTestConfig({
+  providers: __hubBotTestProviders({
+   'openai-compat': { connected: true, connection_status: 'connected', connection_hint: 'sk-cmp••••2222' },
+  }),
+ });
+ renderHubBotFrontierSection(hubBotConfigCache);
  sel.value = 'openai-compat';
  sel.dispatchEvent(new Event('change', { bubbles: true }));
  onHubBotFrontierProviderChange();
@@ -2055,7 +2098,13 @@ _SCENARIO_MODELS_TAB = r"""
 
  // Stored-provider preservation: re-rendering from config keeps the saved base
  // URL, and switching away never echoes that old endpoint.
- hubBotConfigCache = __hubBotTestConfig({ frontier_provider: 'anthropic', frontier_model: 'claude-opus-4-1', frontier_base_url: 'https://anthropic.example/v1', frontier_reasoning_effort: 'medium' });
+ hubBotConfigCache = __hubBotTestConfig({
+  providers: __hubBotTestProviders({ openai: { connected: true, connection_status: 'connected' } }),
+  frontier_provider: 'anthropic',
+  frontier_model: 'claude-opus-4-1',
+  frontier_base_url: 'https://anthropic.example/v1',
+  frontier_reasoning_effort: 'medium',
+ });
  renderHubBotFrontierSection(hubBotConfigCache);
  const storedRender = {
   selected: $('hubbotFrontierProvider').value,
@@ -2070,9 +2119,7 @@ _SCENARIO_MODELS_TAB = r"""
  onHubBotFrontierProviderChange();
  const switchedPayload = buildHubBotFrontierPayload(hubBotConfigCache);
 
- // Blank stored base URL: an unchanged provider must round-trip "" verbatim
- // instead of the UI backfilling the provider default (which would look like
- // a base_url change and clear the saved frontier API key).
+ // Blank stored base URL: an unchanged provider must round-trip "" verbatim.
  hubBotConfigCache = __hubBotTestConfig({ frontier_provider: 'anthropic', frontier_model: 'claude-opus-4-1', frontier_base_url: '', frontier_reasoning_effort: 'medium' });
  renderHubBotFrontierSection(hubBotConfigCache);
  const blankStored = {
@@ -2080,15 +2127,61 @@ _SCENARIO_MODELS_TAB = r"""
   payloadBaseUrl: buildHubBotFrontierPayload(hubBotConfigCache).frontier_base_url,
  };
 
+ // Legacy/disconnected stored provider IDs stay selectable and never collapse to none.
+ hubBotConfigCache = __hubBotTestConfig({
+  provider: 'google',
+  model: 'legacy-model',
+  frontier_provider: 'google',
+  frontier_model: 'legacy-frontier',
+  frontier_base_url: 'https://legacy.example/v1',
+  fallback_provider: 'custom',
+  fallback_model: 'legacy-fallback',
+  fallback_base_url: 'https://legacy-fb.example/v1',
+ });
+ renderHubBotPrimaryModelCard(hubBotConfigCache);
+ renderHubBotFrontierSection(hubBotConfigCache);
+ renderHubBotFallbackSection();
+ const legacyPreserved = {
+  primaryOptions: Array.from($('hubbotPrimaryModelProvider').options).map(o => o.value),
+  primarySelected: $('hubbotPrimaryModelProvider').value,
+  primaryPayloadProvider: buildHubBotModelsPrimaryPayload(hubBotConfigCache).provider,
+  frontierOptions: Array.from($('hubbotFrontierProvider').options).map(o => o.value),
+  frontierSelected: $('hubbotFrontierProvider').value,
+  frontierPayloadProvider: buildHubBotFrontierPayload(hubBotConfigCache).frontier_provider,
+  fallbackChips: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).map(b => b.dataset.fallbackProvider),
+  fallbackPressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider),
+  fallbackPayload: buildHubBotFallbackPayload(collectHubBotFallbackFormValues()),
+ };
+
+ // Fallback chips overwrite model/base on switch and restore the saved original on return.
+ hubBotConfigCache = __hubBotTestConfig({
+  providers: __hubBotTestProviders({ openai: { connected: true, connection_status: 'connected', saved_model: 'gpt-4o-saved', saved_base_url: 'https://api.openai.com/v2' } }),
+  fallback_provider: 'anthropic',
+  fallback_model: 'claude-sonnet-4-5',
+  fallback_base_url: 'https://api.anthropic.com',
+ });
+ renderHubBotFallbackSection();
+ const chipsBefore = Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).map(b => b.dataset.fallbackProvider);
+ document.querySelector('#hubbotFallbackProviderGroup button[data-fallback-provider="openai"]').click();
+ const chipOpenAI = { model: $('hubbotFallbackModel').value, base: $('hubbotFallbackBaseUrl').value, pressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider) };
+ document.querySelector('#hubbotFallbackProviderGroup button[data-fallback-provider="anthropic"]').click();
+ const chipBack = { model: $('hubbotFallbackModel').value, base: $('hubbotFallbackBaseUrl').value, pressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider) };
+
  return {
   preHydration,
   base,
+  primaryInline,
   afterFixed,
+  afterSavedOpenAI,
   afterCustom,
   customPayload,
   storedRender,
   switchedPayload,
   blankStored,
+  legacyPreserved,
+  chipsBefore,
+  chipOpenAI,
+  chipBack,
  };
 })()
 """
@@ -2609,6 +2702,12 @@ def _extracted_provider_helpers_js() -> str:
         "hubBotMemoryScopeLabel",
         "hubBotMissionStatusLabel",
         "normalizeHubBotMissionStatus",
+        "hubBotFallbackProviderFor",
+        "hubBotFallbackKeySaved",
+        "collectHubBotFallbackFormValues",
+        "buildHubBotFallbackPayload",
+        "syncHubBotFallbackChips",
+        "renderHubBotFallbackSection",
     ]
     parts = [_extract_js_const(drawer_src, name) for name in consts]
     parts.append(_extract_tab_id_declarations(drawer_src))
@@ -3718,19 +3817,30 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertIn("anthropic", fast["meta"])
         self.assertEqual(fast["pill"], "\uc5f0\uacb0\ub428")
         self.assertIn("is-ok", fast["pillClass"])
-        self.assertEqual(fast["jump"], "\uc81c\uacf5\uc790\uc5d0\uc11c \ubcc0\uacbd")
+        self.assertEqual(fast["jump"], "\uc81c\uacf5\uc790 \uad00\ub9ac")
         self.assertEqual(fast["jumpProvider"], "anthropic")
         self.assertTrue(fast["iconSvg"])
         self.assertTrue(fast["reasoningInside"], "reasoning effort must sit inside the fast-model card")
         self.assertEqual(fast["effortButtons"], ["\uc790\ub3d9", "\ub044\uae30", "\ub0ae\uc74c", "\ubcf4\ud1b5", "\ub192\uc74c"])
+        self.assertEqual(fast["primarySelected"], "anthropic")
+        self.assertEqual(fast["primaryModel"], "claude-sonnet-4-5")
+        self.assertIn("none", fast["primaryOptions"])
+        self.assertIn("anthropic", fast["primaryOptions"])
+        self.assertNotIn("openai", fast["primaryOptions"], "disconnected providers must not be listed")
+        self.assertNotIn("websearch", fast["primaryOptions"])
+        self.assertNotIn("decision", fast["primaryOptions"])
+        self.assertNotIn("base_url", base["modelsPayload"], "models intent must never emit base_url")
+        self.assertEqual(base["modelsPayload"]["provider"], "anthropic")
+        self.assertEqual(base["modelsPayload"]["model"], "claude-sonnet-4-5")
 
         frontier = base["frontier"]
         self.assertTrue(frontier["shown"])
         self.assertEqual(frontier["title"], "\uc5b4\ub824\uc6b4 \uc791\uc5c5\uc6a9 \ubaa8\ub378 (\uc2ec\ud654 \ubaa8\ub378 \u00b7 \uc790\ub3d9 \uc2b9\uaca9)")
         self.assertEqual(frontier["state"], "\uc0ac\uc6a9 \uc548 \ud568")
         self.assertIn("5\ubd84\uac04", frontier["intro"])
-        for pid in ("none", "anthropic", "openai", "google", "zai", "openrouter", "opencode", "ocx-proxy", "ollama", "openai-compat", "anthropic-compat"):
-            self.assertIn(pid, frontier["options"])
+        self.assertEqual(frontier["options"], ["none", "anthropic"])
+        self.assertEqual(base["fallbackChips"], ["none", "anthropic"])
+        self.assertEqual(base["fallbackPressed"], ["none"])
         self.assertEqual(frontier["selected"], "none")
         self.assertTrue(frontier["fieldsHidden"])
         self.assertEqual(frontier["effortCount"], 3)
@@ -3738,6 +3848,19 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(frontier["effortChecked"], ["high"])
         self.assertTrue(base["fallbackInsideModels"])
         self.assertTrue(base["fallbackShown"])
+
+        inline = r["primaryInline"]
+        self.assertEqual(inline["selected"], "openai")
+        self.assertEqual(inline["model"], "gpt-5.1-custom")
+        self.assertIn("openai", inline["meta"])
+        self.assertIn("\uc81c\uacf5\uc790", inline["hint"])
+        self.assertEqual(inline["footerMode"], "models")
+        self.assertEqual(inline["payload"]["provider"], "openai")
+        self.assertEqual(inline["payload"]["model"], "gpt-5.1-custom")
+        self.assertNotIn("base_url", inline["payload"])
+        self.assertEqual(r["afterSavedOpenAI"]["options"], ["none", "openai", "anthropic"])
+        self.assertEqual(r["afterSavedOpenAI"]["model"], "gpt-5.1-custom")
+        self.assertIn("\uc81c\uacf5\uc790", r["afterSavedOpenAI"]["hint"])
 
         # Fixed cloud provider: model defaults in, custom base URL stays hidden.
         self.assertFalse(r["afterFixed"]["fieldsHidden"])
@@ -3770,6 +3893,25 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(switched["frontier_model"], "gpt-5.1")
         self.assertEqual(r["blankStored"]["base"], "", "blank stored base URL must not be backfilled")
         self.assertEqual(r["blankStored"]["payloadBaseUrl"], "", "blank stored base URL must round-trip as blank")
+
+        legacy = r["legacyPreserved"]
+        self.assertIn("google", legacy["primaryOptions"])
+        self.assertEqual(legacy["primarySelected"], "google")
+        self.assertEqual(legacy["primaryPayloadProvider"], "google")
+        self.assertIn("google", legacy["frontierOptions"])
+        self.assertEqual(legacy["frontierSelected"], "google")
+        self.assertEqual(legacy["frontierPayloadProvider"], "google")
+        self.assertIn("custom", legacy["fallbackChips"])
+        self.assertEqual(legacy["fallbackPressed"], ["custom"])
+        self.assertEqual(legacy["fallbackPayload"]["fallback_provider"], "custom")
+
+        self.assertEqual(r["chipsBefore"], ["none", "openai", "anthropic"])
+        self.assertEqual(r["chipOpenAI"]["model"], "gpt-4o-saved")
+        self.assertEqual(r["chipOpenAI"]["base"], "https://api.openai.com/v2")
+        self.assertEqual(r["chipOpenAI"]["pressed"], ["openai"])
+        self.assertEqual(r["chipBack"]["model"], "claude-sonnet-4-5")
+        self.assertEqual(r["chipBack"]["base"], "https://api.anthropic.com")
+        self.assertEqual(r["chipBack"]["pressed"], ["anthropic"])
 
     def test_duplicate_inner_card_heads_hidden_in_detail_views(self) -> None:
         r = self.results["detail_heads"]["first"]
