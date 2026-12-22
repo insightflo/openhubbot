@@ -14280,7 +14280,10 @@ async fn bot_report_coalescing_partitions_by_origin_room() {
     let llm_url = llm.url("/v1");
     let broker = MockHttpServer::start(|request| {
         if request.path == "/api/hubbot/internal/context" {
-            (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+            (
+                200,
+                json!({"config": {}, "peers": [], "recent_messages": []}),
+            )
         } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
             (200, json!({"schedules": []}))
         } else if request.path == "/api/hubbot/internal/post" {
@@ -14311,7 +14314,10 @@ async fn bot_report_coalescing_partitions_by_origin_room() {
                 config: Some(test_config(&llm_url)),
             })
             .await;
-        assert!(ack.accepted && ack.digested, "unexpected ack for {origin}: {ack:?}");
+        assert!(
+            ack.accepted && ack.digested,
+            "unexpected ack for {origin}: {ack:?}"
+        );
     }
 
     timeout(Duration::from_secs(3), async {
@@ -14359,7 +14365,10 @@ async fn resolved_roomless_origin_does_not_resurrect_pending_outreach_room() {
     let llm_url = llm.url("/v1");
     let broker = MockHttpServer::start(|request| {
         if request.path == "/api/hubbot/internal/context" {
-            (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+            (
+                200,
+                json!({"config": {}, "peers": [], "recent_messages": []}),
+            )
         } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
             (200, json!({"schedules": []}))
         } else if request.path == "/api/hubbot/internal/post" {

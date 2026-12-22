@@ -46,7 +46,10 @@ const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 const OPENAI_COMPAT_DEFAULT_BASE_URLS: &[(&str, &str)] = &[
     ("openai", "https://api.openai.com/v1"),
     ("zai", "https://api.z.ai/api/coding/paas/v4"),
-    ("zhipu-bigmodel", "https://open.bigmodel.cn/api/coding/paas/v4"),
+    (
+        "zhipu-bigmodel",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+    ),
     ("xai", "https://api.x.ai/v1"),
     ("deepseek", "https://api.deepseek.com"),
     ("moonshot", "https://api.moonshot.ai/v1"),
@@ -1028,8 +1031,9 @@ impl HubBotLlmClient {
         let kind = match provider.as_str() {
             "openai" | "zai" | "zhipu-bigmodel" | "xai" | "deepseek" | "moonshot"
             | "kimi-coding" | "qwen-cloud" | "minimax" | "groq" | "cerebras" | "openrouter"
-            | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode"
-            | "openai-compat" => ProviderKind::OpenAiCompatible,
+            | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode" | "openai-compat" => {
+                ProviderKind::OpenAiCompatible
+            }
             "anthropic" | "anthropic-compat" => ProviderKind::Anthropic,
             "gemini" => ProviderKind::Gemini,
             "ollama" => ProviderKind::Ollama,
@@ -1055,10 +1059,10 @@ impl HubBotLlmClient {
         if base_url.is_empty() && provider == "opencode" {
             base_url = OPENCODE_DEFAULT_BASE_URL.to_owned();
         }
-        if base_url.is_empty() {
-            if let Some(default_base_url) = openai_compat_default_base_url(&provider) {
-                base_url = default_base_url.to_owned();
-            }
+        if base_url.is_empty()
+            && let Some(default_base_url) = openai_compat_default_base_url(&provider)
+        {
+            base_url = default_base_url.to_owned();
         }
         let credential = credential.into();
         let requires_credential = matches!(
@@ -1187,7 +1191,10 @@ impl HubBotLlmClient {
                     &primary.base_url,
                     &fallback_provider,
                     &base_url,
-                ) => primary.credential.clone(),
+                ) =>
+                {
+                    primary.credential.clone()
+                }
                 None => String::new(),
             };
             match Self::new(
@@ -6810,11 +6817,7 @@ mod tests {
         assert_eq!(parsed, rich);
     }
 
-    async fn start_recording_sse_server() -> (
-        String,
-        Arc<Mutex<Vec<String>>>,
-        JoinHandle<()>,
-    ) {
+    async fn start_recording_sse_server() -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -7038,8 +7041,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_compat_frontier_with_different_base_url_gets_no_authorization_or_reasoning()
-    {
+    async fn openai_compat_frontier_with_different_base_url_gets_no_authorization_or_reasoning() {
         let fast = MockHttpServer::start(|_| (200, openai_reply("fast ok"))).await;
         let frontier = MockHttpServer::start(|_| (200, openai_reply("frontier ok"))).await;
         let config = HubBotConfig {
@@ -7101,7 +7103,10 @@ mod tests {
             ("minimax", "https://api.minimax.io/v1"),
             ("groq", "https://api.groq.com/openai/v1"),
             ("cerebras", "https://api.cerebras.ai/v1"),
-            ("zhipu-bigmodel", "https://open.bigmodel.cn/api/coding/paas/v4"),
+            (
+                "zhipu-bigmodel",
+                "https://open.bigmodel.cn/api/coding/paas/v4",
+            ),
         ];
         for (provider, expected_base) in expected {
             let client = HubBotLlmClient::new(
@@ -7113,16 +7118,15 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{provider} client: {error:?}"));
             assert_eq!(client.provider(), provider, "provider={provider}");
-            assert_eq!(client.kind, ProviderKind::OpenAiCompatible, "provider={provider}");
+            assert_eq!(
+                client.kind,
+                ProviderKind::OpenAiCompatible,
+                "provider={provider}"
+            );
             assert_eq!(client.base_url(), expected_base, "provider={provider}");
 
-            let missing_key = HubBotLlmClient::new(
-                provider,
-                "test-model",
-                "",
-                "",
-                Duration::from_secs(5),
-            );
+            let missing_key =
+                HubBotLlmClient::new(provider, "test-model", "", "", Duration::from_secs(5));
             match missing_key {
                 Ok(_) => panic!("{provider} must reject a missing key"),
                 Err(LlmError::InvalidConfig(ref message)) => assert!(

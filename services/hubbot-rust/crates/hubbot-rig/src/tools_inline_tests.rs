@@ -1952,7 +1952,10 @@ async fn create_and_assign_task_open_room_dispatch_policy() {
     let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
     assert_eq!(body["dispatch"], json!(true));
     assert_eq!(body["room_id"], json!("direct:bot-1"));
-    assert!(body.get("open_room").is_none(), "open_room omitted for default DM");
+    assert!(
+        body.get("open_room").is_none(),
+        "open_room omitted for default DM"
+    );
 
     // open_room=false with parent_room_id reuses the parent room for delivery.
     let (client, server) =
@@ -2014,7 +2017,10 @@ async fn create_and_assign_task_open_room_dispatch_policy() {
     let body: Value = serde_json::from_str(&server.requests()[0].body).expect("task body");
     assert_eq!(body["open_room"], json!(true));
     assert_eq!(body["dispatch"], json!(true));
-    assert!(body.get("room_id").is_none(), "no DM room override when opening a topic room");
+    assert!(
+        body.get("room_id").is_none(),
+        "no DM room override when opening a topic room"
+    );
 
     // HubBot-default owner stays ledger-only (no dispatch) even when open_room=false.
     let (client, server) =

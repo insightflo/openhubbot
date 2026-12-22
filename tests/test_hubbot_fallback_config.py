@@ -146,8 +146,12 @@ class LiveBrokerHubBotFallbackConfigTests(unittest.TestCase):
             return False
 
     def setUp(self) -> None:
-        # Every test starts from the disabled default so tests never depend on
-        # each other through the persisted hub_settings store.
+        # Every test starts from a fully reset hub config, including the
+        # per-provider credential vault persisted inside the same config blob.
+        # PUT alone only clears the fallback slot, so a prior test's saved
+        # provider key would leak into this one's connection-status assertions.
+        status, payload, _ = self._request("DELETE", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
         status, payload, _ = self._request(
             "PUT", "/api/hubbot/config", {"fallback_provider": "none", "clear_fallback_api_key": True}
         )

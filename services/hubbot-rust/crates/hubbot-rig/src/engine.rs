@@ -918,6 +918,8 @@ struct BotReportCoalesce {
     timer_active: bool,
 }
 
+type BotReportCoalesceMap = HashMap<(String, Option<String>), BotReportCoalesce>;
+
 #[derive(Clone, Debug, Default)]
 struct TurnExecutionOutput {
     text: String,
@@ -5100,7 +5102,7 @@ pub struct HubBotEngine {
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
     /// Coalescing buffers partitioned by (bot_id, origin_room_id) so reports
     /// from the same bot for different rooms never merge (Issue #239).
-    bot_report_coalesce: Arc<Mutex<HashMap<(String, Option<String>), BotReportCoalesce>>>,
+    bot_report_coalesce: Arc<Mutex<BotReportCoalesceMap>>,
     report_coalesce_ms: u64,
     /// Bounded auto-wakeup wait for unanswered outreach
     /// (`HUBBOT_OUTREACH_FOLLOWUP_MS`, default 120s, `0` disables).

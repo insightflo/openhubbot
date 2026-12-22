@@ -8505,9 +8505,7 @@ pub async fn execute_broker_action_with_jobs(
             let dispatch = if *open_room {
                 payload.insert("open_room".to_owned(), json!(true));
                 !scheduled
-            } else if is_hubbot_owner {
-                false
-            } else if scheduled {
+            } else if is_hubbot_owner || scheduled {
                 false
             } else {
                 let room_id = parent_room_id

@@ -116,8 +116,10 @@ class HubBotWebSearchCardStaticTests(unittest.TestCase):
             "if (typeof syncHubBotWebSearchUi === 'function') syncHubBotWebSearchUi(cfg);",
             drawer,
         )
+        # Web-search/frontier payload hooks are wired only for non-models saves,
+        # so the Model Settings (modelsMode) save never overwrites those fields.
         self.assertIn(
-            "Object.assign(payload, typeof buildHubBotWebSearchPayload === 'function' ? buildHubBotWebSearchPayload() : {});",
+            "if (!modelsMode) Object.assign(payload, typeof buildHubBotWebSearchPayload === 'function' ? buildHubBotWebSearchPayload() : {}, typeof buildHubBotFrontierPayload === 'function' ? buildHubBotFrontierPayload(hubBotConfigCache || {}) : {});",
             drawer,
         )
 

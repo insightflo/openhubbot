@@ -165,7 +165,25 @@ class TopicRoomGoalHierarchyLiveTests(unittest.TestCase):
         task = created["task"]
         task_id = int(task["id"])
         self.assertEqual(task["parent_room_id"], goal_room)
-        self.assertEqual(task.get("room_id"), f"task:{task_id}")
+        # Task topic rooms are opt-in: default creation leaves room_id unset.
+        self.assertIsNone(task.get("room_id"))
+
+        # Explicit open_room: true provisions task:<id> while keeping parent_room_id.
+        status, opened = self._req(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "prepare shipmas demo (open room)",
+                "assignees": [worker],
+                "parent_room_id": f"  {goal_room}  ",
+                "open_room": True,
+            },
+        )
+        self.assertEqual(status, 201, opened)
+        opened_task = opened["task"]
+        opened_task_id = int(opened_task["id"])
+        self.assertEqual(opened_task["parent_room_id"], goal_room)
+        self.assertEqual(opened_task.get("room_id"), f"task:{opened_task_id}")
 
         listed = {item["id"]: item for item in self._list_tasks()}
         self.assertEqual(listed[task_id]["parent_room_id"], goal_room)
