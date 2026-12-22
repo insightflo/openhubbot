@@ -370,6 +370,15 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    WebSearch {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
     FleetHealthAudit,
     ListTasks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -883,6 +892,7 @@ impl HubBotAction {
             Self::ReadRoomMessages { .. } => "read_room_messages",
             Self::SearchMessages { .. } => "search_messages",
             Self::SearchLedger { .. } => "search_ledger",
+            Self::WebSearch { .. } => "web_search",
             Self::FleetHealthAudit => "fleet_health_audit",
             Self::ListTasks { .. } => "list_tasks",
             Self::ListBotSchedules { .. } => "list_bot_schedules",
@@ -956,6 +966,7 @@ impl HubBotAction {
             | Self::ReadRoomMessages { .. }
             | Self::SearchMessages { .. }
             | Self::SearchLedger { .. }
+            | Self::WebSearch { .. }
             | Self::FleetHealthAudit
             | Self::ListTasks { .. }
             | Self::ListBotSchedules { .. }
@@ -1039,6 +1050,15 @@ impl HubBotAction {
         }
     }
 }
+
+/// Upper bound for `web_search` query length (characters, after trimming).
+pub(crate) const WEB_SEARCH_QUERY_MAX_CHARS: usize = 500;
+/// Upper bound for `web_search` result count; the broker clamps the same way.
+pub(crate) const WEB_SEARCH_MAX_LIMIT: u32 = 10;
+/// Accepted `web_search` topics, mirrored by the broker search endpoint.
+pub(crate) const WEB_SEARCH_TOPICS: [&str; 2] = ["general", "news"];
+/// Accepted `web_search` providers, mirrored by the broker search endpoint.
+pub(crate) const WEB_SEARCH_PROVIDERS: [&str; 2] = ["firecrawl", "tavily"];
 
 fn schema_object(properties: Value, required: &[&str]) -> Value {
     json!({
@@ -1212,7 +1232,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 67-tool HubBot surface, in the same order as
+/// The complete 68-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1222,6 +1242,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("read_room_messages", ToolSurface::Core, true),
     inspection("search_messages", ToolSurface::Core, true),
     inspection("search_ledger", ToolSurface::Core, true),
+    inspection("web_search", ToolSurface::Core, true),
     local_brain("todo_write", ToolSurface::Core, 2),
     local_brain("read_spill", ToolSurface::Core, 1),
     user_progress("notify_user_progress", ToolSurface::Core),
@@ -1518,7 +1539,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 41-tool Core surface when `extended_tools` is `false`, or all 67 tools
+/// the 42-tool Core surface when `extended_tools` is `false`, or all 68 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -1595,6 +1616,32 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "limit": int_schema("최대 결과 수(1-100, 기본 20)"),
                 }),
                 &[],
+            ),
+        ),
+        tool_def(
+            "web_search",
+            "허브 브로커 프록시(기본 Firecrawl, 보조·장애 시 Tavily)를 통해 공개 웹을 검색합니다. 최신 외부 사실·뉴스·문서를 확인할 때 사용하며, 결과는 제목·URL·요약 스니펫 목록으로 반환됩니다. 읽기 전용입니다.",
+            schema_object(
+                json!({
+                    "query": str_schema("웹 검색어(최대 500자)"),
+                    "limit": json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": WEB_SEARCH_MAX_LIMIT,
+                        "description": "최대 결과 수(1-10, 기본은 브로커 설정)"
+                    }),
+                    "topic": json!({
+                        "type": "string",
+                        "enum": WEB_SEARCH_TOPICS,
+                        "description": "검색 주제(general 또는 news)"
+                    }),
+                    "provider": json!({
+                        "type": "string",
+                        "enum": WEB_SEARCH_PROVIDERS,
+                        "description": "우선 사용할 검색 공급자(firecrawl 또는 tavily, 생략 시 허브 설정)"
+                    }),
+                }),
+                &["query"],
             ),
         ),
         tool_def(
@@ -2541,6 +2588,44 @@ fn parse_days(args: &Value, key: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Parse `web_search` args: a non-empty query of at most
+/// [`WEB_SEARCH_QUERY_MAX_CHARS`] characters, an optional `limit` clamped to
+/// `1..=WEB_SEARCH_MAX_LIMIT`, and optional `topic`/`provider` restricted to
+/// the broker-supported enums. Unknown enum values fail closed instead of
+/// being silently dropped so the model can correct the call.
+fn parse_web_search(args: &Value, name: &str) -> Result<HubBotAction, String> {
+    let query = req_string(args, "query", name)?;
+    if query.chars().count() > WEB_SEARCH_QUERY_MAX_CHARS {
+        return Err(format!(
+            "{name}: `query` must be at most {WEB_SEARCH_QUERY_MAX_CHARS} characters"
+        ));
+    }
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let value = opt_i64(args, "limit")
+                .ok_or_else(|| format!("{name}: `limit` must be an integer"))?;
+            Some(value.clamp(1, i64::from(WEB_SEARCH_MAX_LIMIT)) as u32)
+        }
+    };
+    let enum_arg = |key: &str, allowed: &[&str]| -> Result<Option<String>, String> {
+        match opt_string(args, key).map(|value| value.to_ascii_lowercase()) {
+            None => Ok(None),
+            Some(value) if allowed.contains(&value.as_str()) => Ok(Some(value)),
+            Some(value) => Err(format!(
+                "{name}: invalid `{key}` '{value}' (allowed: {})",
+                allowed.join(", ")
+            )),
+        }
+    };
+    Ok(HubBotAction::WebSearch {
+        query,
+        limit,
+        topic: enum_arg("topic", &WEB_SEARCH_TOPICS)?,
+        provider: enum_arg("provider", &WEB_SEARCH_PROVIDERS)?,
+    })
+}
+
 /// Parse one LLM tool call into a typed action. Unknown tools and missing
 /// required fields fail closed with a plain validation error.
 pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String> {
@@ -2579,6 +2664,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             compact: opt_bool(args, "compact"),
             limit: opt_usize(args, "limit").map(|value| value.clamp(1, 100)),
         }),
+        "web_search" => parse_web_search(args, name),
         "todo_write" => {
             let steps_value = args.get("steps").cloned().unwrap_or_else(|| json!([]));
             let steps: Vec<WorkingPlanStep> = serde_json::from_value(steps_value)
@@ -3120,6 +3206,22 @@ fn valid_routine_shape(
 fn action_shape_valid(action: &HubBotAction) -> bool {
     match action {
         HubBotAction::SearchMessages { query, .. } => nonblank(query),
+        HubBotAction::WebSearch {
+            query,
+            limit,
+            topic,
+            provider,
+        } => {
+            nonblank(query)
+                && query.chars().count() <= WEB_SEARCH_QUERY_MAX_CHARS
+                && limit.is_none_or(|value| (1..=WEB_SEARCH_MAX_LIMIT).contains(&value))
+                && topic
+                    .as_deref()
+                    .is_none_or(|value| WEB_SEARCH_TOPICS.contains(&value))
+                && provider
+                    .as_deref()
+                    .is_none_or(|value| WEB_SEARCH_PROVIDERS.contains(&value))
+        }
         HubBotAction::SearchLedger { scope, limit, .. } => {
             scope.as_deref().is_none_or(valid_ledger_search_scope)
                 && limit.is_none_or(|value| (1..=100).contains(&value))
@@ -4442,6 +4544,9 @@ fn action_summary_plain(
                 });
             format!("통합 원장에서 '{}'을(를) 검색합니다", target)
         }
+        HubBotAction::WebSearch { query, .. } => {
+            format!("웹에서 '{}'을(를) 검색합니다", clip_chars(query, 40))
+        }
         HubBotAction::FleetHealthAudit => "호스트·봇 인프라 건강을 감사합니다".to_owned(),
         HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
         HubBotAction::ListBotSchedules { .. } => {
@@ -5072,6 +5177,23 @@ fn action_preview_lines_plain(
             lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
             lines.push(format!("확인 주제: {}", clip_chars(topic, 80)));
             lines.push(format!("확인 질문: {}", clip_chars(question, 120)));
+        }
+        HubBotAction::WebSearch {
+            query,
+            limit,
+            topic,
+            provider,
+        } => {
+            lines.push(format!("검색어: {}", clip_chars(query, 80)));
+            if let Some(topic) = topic {
+                lines.push(format!("주제: {topic}"));
+            }
+            if let Some(provider) = provider {
+                lines.push(format!("공급자: {provider}"));
+            }
+            if let Some(limit) = limit {
+                lines.push(format!("최대 건수: {limit}"));
+            }
         }
         HubBotAction::SearchLedger {
             scope,
@@ -7586,6 +7708,31 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("통합 원장 검색", error),
             }
         }
+        HubBotAction::WebSearch {
+            query,
+            limit,
+            topic,
+            provider,
+        } => match broker
+            .web_search(query, *limit, topic.as_deref(), provider.as_deref())
+            .await
+        {
+            Ok(value) => {
+                let count = value
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let used = value
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("broker");
+                ActionExecutionResult::success(
+                    format!("웹 검색 결과 {count}건을 찾았습니다 ({used})."),
+                    value,
+                )
+            }
+            Err(error) => broker_error("웹 검색", error),
+        },
         HubBotAction::ListTasks {
             bot_id,
             status,
@@ -9709,6 +9856,7 @@ async fn execute_diagnose_stuck_task(
 pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
     match name {
         "search_messages" => json!({"query": "q"}),
+        "web_search" => json!({"query": "openhubbot release notes"}),
         "todo_write" => json!({"goal": "g", "phase": "active", "steps": [], "facts": []}),
         "read_spill" => json!({"spill_id": "spill-1"}),
         "notify_user_progress" => json!({"message": "m"}),

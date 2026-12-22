@@ -5880,11 +5880,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_67_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_68_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        67,
-        "TOOL_REGISTRY must cover exactly 67 tools"
+        68,
+        "TOOL_REGISTRY must cover exactly 68 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -5898,8 +5898,8 @@ fn tool_registry_covers_exactly_67_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        67,
-        "tool definitions must expose 67 tools"
+        68,
+        "tool definitions must expose 68 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -5938,7 +5938,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 36, "ACTION_READ must cover exactly 36");
+    assert_eq!(count(ACTION_READ), 37, "ACTION_READ must cover exactly 37");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -5953,7 +5953,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 18, "exactly 18 read-only inspections");
+    assert_eq!(inspections, 19, "exactly 19 read-only inspections");
 }
 
 #[test]
@@ -5981,12 +5981,13 @@ fn tool_registry_routine_allowlists_are_exact() {
         "create_decision_card",
         "list_watchers",
         "list_skills",
+        "web_search",
     ]
     .into_iter()
     .collect();
     assert_eq!(
         base, expected_base,
-        "routine base allowlist must be exact 21"
+        "routine base allowlist must be exact 22"
     );
     assert!(!base.contains("list_background_jobs"));
     assert!(!base.contains("list_host_capabilities"));
@@ -6408,12 +6409,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_41_core_and_67_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_42_core_and_68_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        41,
-        "hubbot_core_tool_definitions must expose exactly 41 Core tools"
+        42,
+        "hubbot_core_tool_definitions must expose exactly 42 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -6434,6 +6435,7 @@ fn core_and_chat_tool_definitions_expose_exact_41_core_and_67_total_surfaces() {
         "read_room_messages",
         "search_messages",
         "search_ledger",
+        "web_search",
         "list_tasks",
         "list_bot_schedules",
         "list_shared_states",
@@ -6482,7 +6484,7 @@ fn core_and_chat_tool_definitions_expose_exact_41_core_and_67_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 41);
+    assert_eq!(chat_default.len(), 42);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -6499,7 +6501,7 @@ fn core_and_chat_tool_definitions_expose_exact_41_core_and_67_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 67);
+    assert_eq!(chat_extended.len(), 68);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -6873,4 +6875,133 @@ async fn update_routine_forwards_report_room_id_including_clearing_with_empty_st
     let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
     assert!(body.get("report_room_id").is_none());
     assert_eq!(body["enabled"], false);
+}
+
+#[test]
+fn web_search_parses_valid_args_and_normalizes_optionals() {
+    let action = parse_tool_call(
+        "web_search",
+        &json!({
+            "query": "  openhubbot release notes  ",
+            "limit": 25,
+            "topic": "NEWS",
+            "provider": "Tavily"
+        }),
+    )
+    .expect("valid web_search args");
+    assert_eq!(
+        action,
+        HubBotAction::WebSearch {
+            query: "openhubbot release notes".to_owned(),
+            limit: Some(10),
+            topic: Some("news".to_owned()),
+            provider: Some("tavily".to_owned()),
+        }
+    );
+    assert_eq!(action.tool_name(), "web_search");
+
+    let clamped_low = parse_tool_call("web_search", &json!({"query": "q", "limit": 0}))
+        .expect("limit below range is clamped");
+    assert!(matches!(
+        clamped_low,
+        HubBotAction::WebSearch { limit: Some(1), .. }
+    ));
+
+    let minimal = parse_tool_call("web_search", &minimal_valid_tool_args("web_search"))
+        .expect("minimal web_search args");
+    assert_eq!(
+        minimal,
+        HubBotAction::WebSearch {
+            query: "openhubbot release notes".to_owned(),
+            limit: None,
+            topic: None,
+            provider: None,
+        }
+    );
+}
+
+#[test]
+fn web_search_rejects_empty_long_query_and_invalid_enums() {
+    for args in [
+        json!({}),
+        json!({"query": ""}),
+        json!({"query": "   "}),
+        json!({"query": "a".repeat(501)}),
+        json!({"query": "q", "limit": "many"}),
+        json!({"query": "q", "topic": "sports"}),
+        json!({"query": "q", "provider": "google"}),
+    ] {
+        assert!(
+            parse_tool_call("web_search", &args).is_err(),
+            "web_search must reject {args}"
+        );
+    }
+    let topic_error = parse_tool_call("web_search", &json!({"query": "q", "topic": "sports"}))
+        .expect_err("invalid topic");
+    assert!(topic_error.contains("`topic`"), "{topic_error}");
+    let provider_error =
+        parse_tool_call("web_search", &json!({"query": "q", "provider": "google"}))
+            .expect_err("invalid provider");
+    assert!(provider_error.contains("`provider`"), "{provider_error}");
+    assert!(parse_tool_call("web_search", &json!({"query": "a".repeat(500)})).is_ok());
+}
+
+#[test]
+fn web_search_is_core_read_only_and_routine_base_allowed() {
+    let spec = tool_spec("web_search").expect("web_search registered");
+    assert_eq!(spec.action_kind, ACTION_READ);
+    assert!(spec.routine_base_allowed);
+    assert!(!spec.routine_outreach_opt_in);
+    assert!(spec.is_read_only_inspection);
+    assert_eq!(spec.surface, ToolSurface::Core);
+    assert!(is_read_only_inspection_tool("web_search"));
+    assert!(routine_base_tool_names().contains(&"web_search"));
+    assert!(
+        hubbot_core_tool_definitions()
+            .iter()
+            .any(|def| def.name == "web_search")
+    );
+    let action = parse_tool_call("web_search", &json!({"query": "q"})).expect("parse");
+    assert_eq!(action.action_kind(), ACTION_READ);
+}
+
+#[tokio::test]
+async fn executes_web_search_through_broker_proxy() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({
+                "ok": true,
+                "provider": "tavily",
+                "fallback_used": true,
+                "query": "openhubbot",
+                "answer": null,
+                "results": [
+                    {"title": "a", "url": "https://example.com/a", "snippet": "x"},
+                    {"title": "b", "url": "https://example.com/b", "snippet": "y"}
+                ]
+            }),
+        )
+    })
+    .await;
+    let action = HubBotAction::WebSearch {
+        query: "openhubbot".to_owned(),
+        limit: Some(2),
+        topic: Some("general".to_owned()),
+        provider: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("2건"), "{}", result.message);
+    assert!(result.message.contains("tavily"), "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/hubbot/search");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("search body");
+    assert_eq!(
+        body,
+        json!({"query": "openhubbot", "limit": 2, "topic": "general"})
+    );
 }
