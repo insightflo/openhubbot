@@ -552,7 +552,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : ''
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -936,6 +936,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  table.replaceChildren();
  const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
  const sorted = sortBoardTasks(visibleTasks, boardListSort.key, boardListSort.dir, linkedById);
+ const paged = typeof paginateBoardList === 'function' ? paginateBoardList(sorted) : sorted;
  const thead = document.createElement('thead');
  const hr = document.createElement('tr');
  const thCb = document.createElement('th');
@@ -943,13 +944,13 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  const allCb = document.createElement('input');
  allCb.type = 'checkbox';
  allCb.className = 'task-select-cb';
- allCb.setAttribute('aria-label', t('표시된 업무 모두 선택', 'Select all visible tasks'));
- const allVisibleSelected = sorted.length > 0 && sorted.every(tk => selectedTaskIds.has(tk.id));
+ allCb.setAttribute('aria-label', t('이 페이지의 업무 모두 선택', 'Select all tasks on this page'));
+ const allVisibleSelected = paged.length > 0 && paged.every(tk => selectedTaskIds.has(tk.id));
  allCb.checked = allVisibleSelected;
  allCb.addEventListener('click', ev => ev.stopPropagation());
  allCb.addEventListener('change', () => {
-  if (allCb.checked) selectedTaskIds.selectAll(sorted.map(x => x.id));
-  else for (const tk of sorted) selectedTaskIds.setSelected(tk.id, false);
+  if (allCb.checked) selectedTaskIds.selectAll(paged.map(x => x.id));
+  else for (const tk of paged) selectedTaskIds.setSelected(tk.id, false);
   renderBoard();
  });
  thCb.append(allCb);
@@ -981,7 +982,8 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  table.append(thead);
 
  const tbody = document.createElement('tbody');
- if (!sorted.length) {
+ if (!paged.length) {
+  if (typeof renderBoardListPager === 'function') renderBoardListPager({ totalItems: 0 });
   const tr = document.createElement('tr');
   const td = document.createElement('td');
   td.colSpan = 7;
@@ -1002,10 +1004,11 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  }
 
  const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['검토', 'Review'], done: ['완료', 'Done'] };
- for (const tk of sorted) {
+ for (const tk of paged) {
   const isSel = selectedTaskIds.has(tk.id);
   const tr = document.createElement('tr');
   tr.dataset.taskId = String(tk.id);
+  tr.classList.add('board-list-row');
   if (isSel) tr.classList.add('is-selected');
   tr.addEventListener('click', ev => {
    if (ev.target.closest('input, select, button, label, a')) return;
@@ -1108,6 +1111,7 @@ function focusBoardTask(taskId, pushUrl = true) {
  const tk = Number.isInteger(tid) && tid > 0 ? boardTasks().find(x => Number(x.id) === tid) : null;
  if (tk) {
   if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();
+  if (typeof syncBoardListPageForTask === 'function') syncBoardListPageForTask(tid);
   boardMobileStatus = tk.status || 'in_progress';
   boardMobilePicked = true;
  }
@@ -1314,6 +1318,7 @@ function renderBoard() {
  }
  if (swimWrap) swimWrap.hidden = !isSwimlaneMode;
  if (listWrap) listWrap.hidden = !isListMode;
+ if (typeof renderBoardListPager === 'function' && !isListMode) renderBoardListPager(null);
  if (timelineWrap) timelineWrap.hidden = !isTimelineMode;
 
  const grouped = {queued:[], in_progress:[], review:[], done:[]};
