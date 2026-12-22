@@ -42,15 +42,17 @@ use crate::llm::{
 use crate::redact::SecretRedactor;
 use crate::skills::{CustomSkillPrompt, render_active_skills_with_custom};
 use crate::tools::{
-    ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
-    ProgressNotificationContext, ToolSpec, action_live_preflight_error,
-    action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
-    denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
-    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_broker_error_result,
-    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_internal_agent_peer,
-    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
-    routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
+    ActionExecutionResult, CUSTOM_SKILL_CONFIRMATION_MAX_CHARS,
+    CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE, CUSTOM_SKILL_VOICE_REJECTION_MESSAGE, HUBBOT_ID,
+    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ProgressNotificationContext,
+    ToolSpec, action_live_preflight_error, action_preview_lines_with_context,
+    action_summary_with_context, action_trace_enrichment, denial_message, evaluate_action,
+    execute_broker_action_with_jobs, format_iso_in_user_tz, hubbot_chat_tool_definitions,
+    hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
+    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
+    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
+    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
+    tool_spec, unknown_peer_target,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -1583,6 +1585,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::SearchMessages { .. }
             | HubBotAction::SearchLedger { .. }
             | HubBotAction::WebSearch { .. }
+            | HubBotAction::WebFetch { .. }
             | HubBotAction::FleetHealthAudit
             | HubBotAction::OpsSelfAudit
             | HubBotAction::ListTasks { .. }
@@ -1595,8 +1598,15 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListHostCapabilities { .. }
             | HubBotAction::ListMissions
             | HubBotAction::DiagnoseStuckTask { .. }
-            | HubBotAction::ListSkills
+            | HubBotAction::ListSkills { .. }
             | HubBotAction::ReadOperatorManual { .. }
+    )
+}
+
+fn is_custom_skill_authoring(action: &HubBotAction) -> bool {
+    matches!(
+        action,
+        HubBotAction::CreateCustomSkill { .. } | HubBotAction::UpdateCustomSkill { .. }
     )
 }
 
@@ -1620,13 +1630,22 @@ pub(crate) fn enabled_custom_skill_prompts(rows: &[Value]) -> Vec<CustomSkillPro
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned)
             };
+            let slug = text("slug")?;
             let name = text("name")?;
-            let prompt = text("prompt")?;
+            // Enabled skills stay visible even when the broker preview prompt
+            // is empty or byte-pressure truncated; detailed guidance is read
+            // on demand through list_skills(slug).
+            let prompt = text("prompt").unwrap_or_default();
             let id = match row.get("id") {
                 Some(Value::Number(number)) => number.to_string(),
-                _ => text("id").or_else(|| text("slug")).unwrap_or_default(),
+                _ => text("id").unwrap_or_else(|| slug.clone()),
             };
-            Some(CustomSkillPrompt { id, name, prompt })
+            Some(CustomSkillPrompt {
+                id,
+                slug,
+                name,
+                prompt,
+            })
         })
         .collect()
 }
@@ -8435,8 +8454,41 @@ impl HubBotEngine {
             let denied_before_round = denied_count;
             let mut round_read_executed = 0_usize;
             let mut round_had_todo_write = false;
+            let round_custom_skill_actions = grouped_actions
+                .iter()
+                .filter(|(_, action)| is_custom_skill_authoring(action))
+                .map(|(_, action)| action.clone())
+                .collect::<Vec<_>>();
+            let round_custom_card_overflow = if round_custom_skill_actions.is_empty() {
+                false
+            } else {
+                let mut candidate = pending_confirmation.clone();
+                candidate.extend(round_custom_skill_actions.iter().cloned());
+                render_confirmation_preview(&candidate, &peers, Some(context), 0, 0)
+                    .chars()
+                    .count()
+                    > CUSTOM_SKILL_CONFIRMATION_MAX_CHARS
+            };
 
             for (group_calls, action) in grouped_actions {
+                // Voice turns can never approve custom skill authoring blind:
+                // full-text review requires a text chat confirmation card.
+                if request.voice_call && is_custom_skill_authoring(&action) {
+                    let guidance = CUSTOM_SKILL_VOICE_REJECTION_MESSAGE;
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(guidance.to_owned());
+                    executed_tool_details.push(guidance.to_owned());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: guidance.to_owned(),
+                            is_error: true,
+                        });
+                    }
+                    continue;
+                }
                 // Deterministic guard: an unsolicited decide_approval on a
                 // turn that never asked for an approval decision (e.g. a
                 // status question like "전체 상황 확인해") must not be staged
@@ -8879,6 +8931,22 @@ impl HubBotEngine {
                         }
                     }
                     DECISION_REQUIRE_CONFIRMATION => {
+                        if is_custom_skill_authoring(&action) && round_custom_card_overflow {
+                            non_duplicate_non_confirm_count =
+                                non_duplicate_non_confirm_count.saturating_add(1);
+                            let message = CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE;
+                            executed_tool_summaries.push(message.to_owned());
+                            executed_tool_details.push(message.to_owned());
+                            for (index, call) in group_calls {
+                                results_by_index[index] = Some(LlmToolResult {
+                                    call_id: call.id,
+                                    tool_name: call.name,
+                                    content: message.to_owned(),
+                                    is_error: true,
+                                });
+                            }
+                            continue;
+                        }
                         if !pending_confirmation
                             .iter()
                             .any(|existing| action_identity(existing) == action_identity(&action))
@@ -9129,6 +9197,26 @@ impl HubBotEngine {
             if pending_confirmation.len() > max {
                 overflow_count = pending_confirmation.len() - max;
                 pending_confirmation.truncate(max);
+            }
+            let actions_contain_custom_skill =
+                pending_confirmation.iter().any(is_custom_skill_authoring);
+            if actions_contain_custom_skill {
+                let preview = render_confirmation_preview(
+                    &pending_confirmation,
+                    &peers,
+                    Some(&*context),
+                    denied_count,
+                    overflow_count,
+                );
+                if preview.chars().count() > CUSTOM_SKILL_CONFIRMATION_MAX_CHARS {
+                    return Ok(TurnExecutionOutput {
+                        text: CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE.to_owned(),
+                        staged: false,
+                        action_id: None,
+                        job_id: None,
+                        trace: None,
+                    });
+                }
             }
             let output = self.stage_pending_batch(
                 &request.sender_id,
@@ -9712,7 +9800,9 @@ impl HubBotEngine {
                 false,
             );
             let spec = registry_spec_for(action);
-            let (ok, message) = if let Err(denial) = budget_ledger.can_afford(spec) {
+            let (ok, message) = if request.voice_call && is_custom_skill_authoring(action) {
+                (false, CUSTOM_SKILL_VOICE_REJECTION_MESSAGE.to_owned())
+            } else if let Err(denial) = budget_ledger.can_afford(spec) {
                 (false, budget_denial_tool_content(&denial))
             } else if let Some(refusal) =
                 action_live_preflight_error(action, &context, &self.broker, &batch.sender_id).await

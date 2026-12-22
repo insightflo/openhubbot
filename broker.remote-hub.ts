@@ -29,6 +29,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import { RequestValidationError, assertPublicHttpUrl, fetchOgPreview, inspectLinkSafety } from "./broker/link_preview";
+import { WebFetchError, fetchWebPage } from "./broker/web_fetch";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInspectorModule, sanitizeTracePayload } from "./broker/inspector";
@@ -114,6 +115,7 @@ import {
   HubBotSkillsError,
   HubBotSkillsManager,
   ensureHubBotSkillsSchema,
+  type HubBotCustomSkill,
   type HubBotDreamCycleResult,
   type HubBotStuckDiagnosis,
 } from "./hubbot_skills";
@@ -1166,7 +1168,11 @@ ensureHubBotOpsSchema(db);
 ensureHubBotManualSchema(db);
 ensureHubBotSkillsSchema(db);
 const hubBotOps = new HubBotOps(db, hubBotOpsHost);
-const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore, { hubVersion: HUB_VERSION });
+const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore, {
+  hubVersion: HUB_VERSION,
+  getRuntimeSecrets: () => hubBotRustSecretValues(),
+  redactFn: redactSecrets,
+});
 const hubbotManualNotesStore = new HubBotManualNotesStore(db, {
   hubVersion: HUB_VERSION,
   getRuntimeSecrets: () => hubBotRustSecretValues(),
@@ -2153,6 +2159,7 @@ const HUBBOT_INTERNAL_CONTEXT_MEMORY_RULE_MAX_CHARS = 200;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINE_PROMPT_MAX_CHARS = 300;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINE_SUMMARY_MAX_CHARS = 180;
 const HUBBOT_INTERNAL_CONTEXT_EMERGENCY_TASK_DESCRIPTION_MAX_CHARS = 80;
+const HUBBOT_INTERNAL_CONTEXT_CUSTOM_SKILL_PROMPT_PREVIEW_MAX_CHARS = 200;
 
 function internalContextJsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
@@ -2334,6 +2341,20 @@ function enforceHubBotInternalContextByteBudget(
   popTailWhileOver("recent_messages", 6);
   popTailWhileOver("pending_approvals", 0);
   popTailWhileOver("routines", 0);
+  if (overBudget()) {
+    const customSkills = arrayAt("custom_skills");
+    if (customSkills) {
+      for (const item of customSkills) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const skill = item as Record<string, unknown>;
+        if (skill.prompt !== "" || skill.prompt_truncated !== true) {
+          skill.prompt = "";
+          skill.prompt_truncated = true;
+          mutated = true;
+        }
+      }
+    }
+  }
   popTailWhileOver("custom_skills", 0);
   popTailWhileOver("dossiers", 0);
   popTailWhileOver("memories", 0);
@@ -3010,6 +3031,32 @@ function buildHubCapabilities(): Record<string, unknown> {
 const HUB_PEER_DIRECT_ROUTES = ["GET /guide?format=md", "GET/POST /shared-states", "GET/POST /schedules", "PATCH /schedules/:id", "GET /bundle/peers_client.py"];
 const HUB_MCP_TOOLS = ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "list_schedules", "request_approval"];
 
+function slimInternalContextCustomSkill(skill: HubBotCustomSkill): Record<string, unknown> {
+  const fullPrompt = typeof skill.prompt === "string" ? skill.prompt : "";
+  const fullLen = Array.from(fullPrompt).length;
+  const singleLine = fullPrompt
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const preview = Array.from(singleLine)
+    .slice(0, HUBBOT_INTERNAL_CONTEXT_CUSTOM_SKILL_PROMPT_PREVIEW_MAX_CHARS)
+    .join("");
+  return {
+    id: skill.id,
+    slug: skill.slug,
+    name: skill.name,
+    category: skill.category,
+    prompt: preview,
+    prompt_chars: fullLen,
+    prompt_truncated: fullLen > HUBBOT_INTERNAL_CONTEXT_CUSTOM_SKILL_PROMPT_PREVIEW_MAX_CHARS,
+    enabled: skill.enabled,
+    version: skill.version,
+    created_by: skill.created_by,
+    created_at: skill.created_at,
+    updated_at: skill.updated_at,
+  };
+}
+
 function buildHubBotInternalContext(): Record<string, unknown> {
   const config = loadHubBotConfig(hubBotSettingStore);
   // Dossier rows (dossier/fact) are serialized exactly once, under `dossiers` —
@@ -3057,7 +3104,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     direct_rooms: directRooms,
     memories,
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
-    custom_skills: hubBotSkills.listCustomSkills(),
+    custom_skills: hubBotSkills.listCustomSkills().map(slimInternalContextCustomSkill),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     briefing: hubBotOps.computeBriefing(),
@@ -3759,6 +3806,12 @@ async function handleHubBotRoute(req: Request, url: URL, path: string, method: s
         { status: error.status },
       );
     }
+    if (error instanceof WebFetchError) {
+      return Response.json(
+        { ok: false, error: error.code, message: error.message },
+        { status: error.status },
+      );
+    }
     throw error;
   }
 }
@@ -3802,6 +3855,17 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   }
   if (method === "GET" && sub === "/internal/context") {
     return Response.json(buildHubBotInternalContext(), { headers: { "Cache-Control": "no-store" } });
+  }
+  if (method === "POST" && sub === "/internal/web-fetch") {
+    const body = await readJsonObject(req);
+    const config = loadHubBotConfig(hubBotSettingStore);
+    const keys = hubBotWebSearchKeys(config);
+    const result = await fetchWebPage(body, {
+      firecrawlApiKey: keys.firecrawl,
+      getRuntimeSecrets: () => hubBotRustSecretValues(),
+      redactFn: redactSecrets,
+    });
+    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "POST" && sub === "/internal/post") {
     const body = await readJsonObject(req, { allowEmpty: true });
@@ -5382,12 +5446,16 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
 async function handleHubBotSkillsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
   if (sub === "/skills") {
     if (method === "GET") {
+      const slugFilter = (url.searchParams.get("slug") ?? "").trim().toLowerCase();
+      const customSkills = hubBotSkills.listCustomSkills();
       return Response.json(
         {
           ok: true,
           skills: hubBotSkills.listSkills(),
           enabled_skills: hubBotSkills.getEnabledSkillIds(),
-          custom_skills: hubBotSkills.listCustomSkills(),
+          custom_skills: slugFilter
+            ? customSkills.filter((skill) => skill.slug === slugFilter)
+            : customSkills,
         },
         { headers: { "Cache-Control": "no-store" } },
       );
@@ -22601,6 +22669,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     ((method === "GET" || method === "POST") && path === "/hubbot/jobs") ||
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
+    (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/report-defect") ||
     (method === "GET" && path === "/hubbot/defects") ||
