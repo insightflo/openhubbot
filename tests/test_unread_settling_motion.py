@@ -248,14 +248,84 @@ function effectiveBg(el) {
   if (acc[3] < 0.999) acc = over([255, 255, 255, 1], acc);
   return [Math.round(acc[0] * 1000) / 1000, Math.round(acc[1] * 1000) / 1000, Math.round(acc[2] * 1000) / 1000, 1];
 }
-function measurePillContrast(rid) {
+function blend(c, b, a) {
+  return [c[0] * a + b[0] * (1 - a), c[1] * a + b[1] * (1 - a), c[2] * a + b[2] * (1 - a), 1];
+}
+// Opaque backdrop behind the settling row: composite ancestor backgrounds
+// starting at the row's parent (the row itself renders inside the opacity group).
+function backdropBehind(item) {
+  let acc = null, node = item.parentElement;
+  while (node && node.nodeType === 1) {
+    const bg = parseColor(getComputedStyle(node).backgroundColor);
+    if (bg && bg[3] > 0) acc = acc ? over(bg, acc) : bg;
+    if (acc && acc[3] >= 0.999) break;
+    node = node.parentElement;
+  }
+  if (!acc) acc = [255, 255, 255, 1];
+  if (acc[3] < 0.999) acc = over([255, 255, 255, 1], acc);
+  return acc;
+}
+// Product of opacity from the element up through the settling row, plus any
+// ancestors above the row (e.g. a dimmed wrapper).
+function groupOpacity(el, item) {
+  let op = 1, node = el;
+  while (node && node.nodeType === 1) {
+    op *= parseFloat(getComputedStyle(node).opacity) || 1;
+    if (node === item) break;
+    node = node.parentElement;
+  }
+  let anc = item.parentElement;
+  while (anc && anc.nodeType === 1) {
+    op *= parseFloat(getComputedStyle(anc).opacity) || 1;
+    anc = anc.parentElement;
+  }
+  return op;
+}
+// Background stack from the settling row down to the element, composited over
+// the opaque backdrop inside the opacity group.
+function innerBackground(el, item, backdrop) {
+  const chain = [];
+  let node = el;
+  while (node && node.nodeType === 1) {
+    chain.push(node);
+    if (node === item) break;
+    node = node.parentElement;
+  }
+  let bg = backdrop;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const c = parseColor(getComputedStyle(chain[i]).backgroundColor);
+    if (c && c[3] > 0) bg = over(c, bg);
+  }
+  return bg;
+}
+// Effective contrast with ancestor opacity composited: the opacity group (text
+// over its own background stack) is blended onto the backdrop, and the
+// effective background is the same blend of the inner background stack.
+function measureElementContrast(el, item) {
+  if (!el) return null;
+  const backdrop = backdropBehind(item);
+  const op = groupOpacity(el, item);
+  const innerBg = innerBackground(el, item, backdrop);
+  const effBg = blend(innerBg, backdrop, op);
+  const fg = parseColor(getComputedStyle(el).color);
+  const innerFg = over(fg, innerBg);
+  const effFg = blend(innerFg, backdrop, op);
+  const round3 = a => a.map(v => Math.round(v * 1000) / 1000);
+  return {
+    fg: round3(effFg),
+    bg: round3(effBg),
+    opacity: Math.round(op * 1000) / 1000,
+    ratio: Math.round(contrastRatio(effFg, effBg) * 1000) / 1000,
+  };
+}
+function measureSettlingContrast(rid) {
   const item = roomItem(rid);
-  const pill = item && item.querySelector('.ktm-read-settle-pill');
-  if (!pill) return null;
-  const fg = parseColor(getComputedStyle(pill).color);
-  const bg = effectiveBg(pill);
-  const fgR = [Math.round(fg[0]), Math.round(fg[1]), Math.round(fg[2])];
-  return { fg: fgR, bg: bg, ratio: Math.round(contrastRatio(fgR, bg) * 1000) / 1000 };
+  if (!item) return null;
+  return {
+    pill: measureElementContrast(item.querySelector('.ktm-read-settle-pill'), item),
+    time: measureElementContrast(item.querySelector('.ktm-room-time'), item),
+    prev: measureElementContrast(item.querySelector('.ktm-room-prev'), item),
+  };
 }
 function setDisplayedMessages(mutator) {
   const msgs = $W.displayed.recent_messages.slice();
@@ -302,10 +372,12 @@ _STAGE1_ALL_JS = _PREAMBLE_JS + r"""
   await sleep(220);
   out.after = settleSnapshot(rid);
   out.stateEntry = $W.ktmRoomSettleState.size;
-  // WCAG AA contrast for the pill, dark (default) then light theme, on the live DOM.
-  out.contrastDark = measurePillContrast(rid);
+  // WCAG AA effective contrast (ancestor opacity composited) for pill, time and
+  // preview, dark (default) then light theme, on the live DOM.
+  delete document.documentElement.dataset.theme;
+  out.contrastDark = measureSettlingContrast(rid);
   document.documentElement.dataset.theme = 'light';
-  out.contrastLight = measurePillContrast(rid);
+  out.contrastLight = measureSettlingContrast(rid);
   delete document.documentElement.dataset.theme;
   // Let the settle clock advance so the re-applied bar provably carries a negative
   // animation-delay (ktmApplyRoomSettleDom only sets it when elapsed > 0).
@@ -342,9 +414,10 @@ _STAGE1_UNREAD_JS = _PREAMBLE_JS + r"""
   out.rowsInUnreadOnlyView = Array.from(document.querySelectorAll('#ktmRoomList .ktm-room-item')).map(b => b.dataset.roomId);
   $W.ktmRoomSettleBegin(rid);
   out.after = settleSnapshot(rid);
-  out.contrastDark = measurePillContrast(rid);
+  delete document.documentElement.dataset.theme;
+  out.contrastDark = measureSettlingContrast(rid);
   document.documentElement.dataset.theme = 'light';
-  out.contrastLight = measurePillContrast(rid);
+  out.contrastLight = measureSettlingContrast(rid);
   delete document.documentElement.dataset.theme;
   // Non-force re-render while still unread, inside the 'unread' filter view.
   setDisplayedMessages(msgs => msgs.unshift({
@@ -642,6 +715,17 @@ class UnreadSettlingStaticHygieneTests(unittest.TestCase):
         # Stage 1: pill + 1800ms scaleX(1->0) bar, 4s timeout cleanup, regrowth guard.
         self.assertIn(".ktm-room-item.is-read-settling{opacity:.75}", self.w7_css)
         self.assertIn(".ktm-read-settle-pill{", self.w7_css)
+        # Light-theme contrast hardening keeps opacity .75 while darkening the
+        # settling text/pill foregrounds.
+        self.assertIn(
+            ':root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-time,\n'
+            ':root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-prev{color:var(--text)}',
+            self.w7_css,
+        )
+        self.assertIn(
+            ':root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:color-mix(in srgb,var(--ktm-tab-accent-teal,var(--teal)) 65%,var(--text))}',
+            self.w7_css,
+        )
         self.assertIn(".ktm-read-settle-bar{", self.w7_css)
         self.assertIn("animation:ktmReadSettleBar 1800ms linear forwards", self.w7_css)
         self.assertIn("@keyframes ktmReadSettleBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}", self.w7_css)
@@ -763,18 +847,35 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
         self.assertEqual(snap["dotDisplay"], "none", f"{label}: .unread-dot must be display:none while settling")
 
     def _assert_stage1_contrast(self, measured: dict, label: str) -> None:
-        self.assertIsNotNone(measured, f"{label}: pill contrast was not measured")
-        self.assertGreaterEqual(
-            measured["ratio"],
-            4.5,
-            f"{label}: pill WCAG AA contrast {measured['ratio']} < 4.5 (fg={measured['fg']} bg={measured['bg']})",
-        )
-        recomputed = self._contrast_from_rgb(measured["fg"], measured["bg"])
-        self.assertGreaterEqual(
-            round(recomputed, 3),
-            4.5,
-            f"{label}: recomputed pill contrast {recomputed:.3f} < 4.5 (fg={measured['fg']} bg={measured['bg']})",
-        )
+        self.assertIsNotNone(measured, f"{label}: contrast was not measured")
+        for key, name in (
+            ("pill", ".ktm-read-settle-pill"),
+            ("time", ".ktm-room-time"),
+            ("prev", ".ktm-room-prev"),
+        ):
+            entry = measured.get(key) if isinstance(measured, dict) else None
+            self.assertIsNotNone(entry, f"{label}: {name} contrast was not measured")
+            # The measurement must include the settling row's ancestor opacity
+            # (0.75), otherwise it overstates contrast.
+            self.assertAlmostEqual(
+                entry["opacity"],
+                0.75,
+                places=3,
+                msg=f"{label}: {name} effective opacity must composite the settling row's 0.75",
+            )
+            self.assertGreaterEqual(
+                entry["ratio"],
+                4.5,
+                f"{label}: {name} effective WCAG AA contrast {entry['ratio']} < 4.5 "
+                f"(fg={entry['fg']} bg={entry['bg']} opacity={entry['opacity']})",
+            )
+            recomputed = self._contrast_from_rgb(entry["fg"], entry["bg"])
+            self.assertGreaterEqual(
+                round(recomputed, 3),
+                4.5,
+                f"{label}: recomputed {name} contrast {recomputed:.3f} < 4.5 "
+                f"(fg={entry['fg']} bg={entry['bg']})",
+            )
 
     # ----- tests -----
 
