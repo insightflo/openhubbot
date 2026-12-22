@@ -322,11 +322,14 @@ if ($('globalSearchFilters')) {
  });
 }
 if ($('globalSearchInput')) {
- $('globalSearchInput').addEventListener('input', () => {
+ const globalSearchDebounce = createDebouncedInputHandler(() => {
   globalSearchActiveIdx = 0;
   renderGlobalSearch();
- });
+ }, 120);
+ $('globalSearchInput').addEventListener('input', () => globalSearchDebounce.trigger(!$('globalSearchInput').value));
  $('globalSearchInput').addEventListener('keydown', event => {
+  if (event.key === 'Escape') globalSearchDebounce.cancel();
+  else if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') globalSearchDebounce.flush();
   if (event.key === 'ArrowDown') {
    event.preventDefault();
    if (globalSearchHits.length) { globalSearchActiveIdx = (globalSearchActiveIdx + 1) % globalSearchHits.length; syncGlobalSearchActiveDom(); }

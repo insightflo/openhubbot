@@ -1186,10 +1186,17 @@ function wireScheduleDashboard() {
   });
  }
  if ($('schedSearchInput')) {
-  $('schedSearchInput').addEventListener('input', () => {
-   cancelSchedulePointerGesture();
+  const applySchedSearch = () => {
    st.searchQuery = $('schedSearchInput').value || '';
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
+  };
+  const schedSearchDebounce = typeof createDebouncedInputHandler === 'function' ? createDebouncedInputHandler(applySchedSearch, 120) : { trigger: applySchedSearch, flush() {}, cancel() {} };
+  $('schedSearchInput').addEventListener('input', () => {
+   cancelSchedulePointerGesture();
+   schedSearchDebounce.trigger(!$('schedSearchInput').value);
+  });
+  $('schedSearchInput').addEventListener('keydown', event => {
+   if (event.key === 'Enter' || event.key === 'Escape') schedSearchDebounce.flush();
   });
  }
  st.mobileFilterToggle = wireScheduleMobileFilterToggle($('scheduleSpace'), $('schedMobileFilterBtn'), st);

@@ -7248,11 +7248,12 @@ function filterBoardTasks(tasks, opts = {}) {
   return true;
  });
 }
-function createDraftStore(storage, storageKey = 'peers_bridge.drafts') {
+function createDraftStore(storage, storageKey = 'peers_bridge.drafts', options = {}) {
+ const hasStorage = Boolean(storage && typeof storage.getItem === 'function');
  const readMap = () => {
   const out = Object.create(null);
   try {
-   if (!storage || typeof storage.getItem !== 'function') return out;
+   if (!hasStorage) return out;
    const parsed = JSON.parse(storage.getItem(storageKey) || '{}');
    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     for (const [k, v] of Object.entries(parsed)) {
@@ -7272,38 +7273,75 @@ function createDraftStore(storage, storageKey = 'peers_bridge.drafts') {
    storage.setItem(storageKey, JSON.stringify(clean));
   } catch {}
  };
+ const debounceMs = Number(options && options.debounceMs) || 0;
+ let cache = readMap();
+ let dirty = Object.create(null);
+ let timer = null;
+ const persistDirty = () => {
+  if (timer != null) { clearTimeout(timer); timer = null; }
+  const pending = Object.keys(dirty);
+  if (!pending.length) return;
+  const merged = hasStorage ? readMap() : Object.assign(Object.create(null), cache);
+  for (const k of pending) {
+   const v = dirty[k];
+   if (typeof v === 'string' && v.trim()) merged[k] = v;
+   else delete merged[k];
+  }
+  dirty = Object.create(null);
+  writeMap(merged);
+  cache = merged;
+ };
+ const schedule = () => {
+  if (debounceMs <= 0 || typeof setTimeout !== 'function') { persistDirty(); return; }
+  if (timer == null) timer = setTimeout(persistDirty, debounceMs);
+ };
  return {
   get(roomId) {
    if (!roomId) return '';
-   const map = readMap();
-   return typeof map[roomId] === 'string' ? map[roomId] : '';
+   return typeof cache[roomId] === 'string' ? cache[roomId] : '';
   },
   set(roomId, value) {
    if (!roomId || roomId === 'history') return false;
-   const map = readMap();
    const next = String(value == null ? '' : value);
-   const had = Boolean(map[roomId]);
-   if (next.trim()) map[roomId] = next;
-   else delete map[roomId];
-   writeMap(map);
-   return had !== Boolean(map[roomId]);
+   const had = Boolean(cache[roomId]);
+   if (next.trim()) cache[roomId] = next;
+   else delete cache[roomId];
+   dirty[roomId] = next.trim() ? next : null;
+   schedule();
+   return had !== Boolean(cache[roomId]);
   },
   remove(roomId) {
    if (!roomId) return false;
-   const map = readMap();
-   if (!(roomId in map)) return false;
-   delete map[roomId];
-   writeMap(map);
-   return true;
+   const existed = roomId in cache;
+   delete cache[roomId];
+   dirty[roomId] = null;
+   persistDirty();
+   return existed;
   },
   has(roomId) {
    if (!roomId) return false;
-   const map = readMap();
-   return Boolean(map[roomId] && map[roomId].trim());
+   return Boolean(cache[roomId] && cache[roomId].trim());
   },
   keys() {
-   return Object.keys(readMap()).sort();
+   return Object.keys(cache).sort();
   },
+  flush() {
+   persistDirty();
+  },
+ };
+}
+function createDebouncedInputHandler(fn, delayMs = 120) {
+ let timer = null;
+ const cancel = () => { if (timer != null) { clearTimeout(timer); timer = null; } };
+ const run = () => { timer = null; fn(); };
+ return {
+  trigger(immediate) {
+   cancel();
+   if (immediate || !(delayMs > 0) || typeof setTimeout !== 'function') run();
+   else timer = setTimeout(run, delayMs);
+  },
+  flush() { if (timer != null) { cancel(); run(); } },
+  cancel,
  };
 }
 function computeFirstUnreadMessageId(rawMessages, meId, isDeliveredFn, endpointFn) {
@@ -20497,7 +20535,11 @@ function firstUnreadRoomId() {
  }
  return '';
 }
-const draftStore = createDraftStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.drafts');
+const draftStore = createDraftStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.drafts', { debounceMs: 250 });
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+ window.addEventListener('pagehide', () => draftStore.flush());
+ window.addEventListener('beforeunload', () => draftStore.flush());
+}
 let ktmDraftRoomId = '';
 let ktmSidebarQuery = '';
 let ktmSidebarFilter = 'all';
@@ -20518,6 +20560,7 @@ function syncRoomDraftOnSwitch(nextRoomId) {
  if (ktmDraftRoomId && ktmDraftRoomId !== 'history') {
   draftStore.set(ktmDraftRoomId, input.value);
  }
+ draftStore.flush();
  ktmDraftRoomId = nextRoomId || '';
  input.value = (ktmDraftRoomId && ktmDraftRoomId !== 'history') ? draftStore.get(ktmDraftRoomId) : '';
  updateKtmTargetSummary();
@@ -24905,18 +24948,22 @@ if ($('ktmRoomSearchToggle')) {
  });
 }
 if ($('ktmRoomSearchInput')) {
- $('ktmRoomSearchInput').addEventListener('input', () => {
+ const ktmRoomSearchDebounce = createDebouncedInputHandler(() => {
+  if (!ktmRoomSearchState.open) return;
   ktmRoomSearchState.query = $('ktmRoomSearchInput').value;
   ktmRoomSearchState.index = 0;
   syncKtmRoomSearchHighlights(true);
- });
+ }, 120);
+ $('ktmRoomSearchInput').addEventListener('input', () => ktmRoomSearchDebounce.trigger(!$('ktmRoomSearchInput').value));
  $('ktmRoomSearchInput').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.isComposing) {
    event.preventDefault();
+   ktmRoomSearchDebounce.flush();
    stepKtmRoomSearch(event.shiftKey ? -1 : 1);
   } else if (event.key === 'Escape') {
    event.preventDefault();
    event.stopPropagation();
+   ktmRoomSearchDebounce.cancel();
    closeKtmRoomSearch(true);
   }
  });
@@ -27597,6 +27644,7 @@ function syncKtmTargetPopoverTargets(targetIds) {
  const btn = currentKtmTargetMoreBtn();
  if (btn) btn.setAttribute('aria-expanded', pop && !pop.hidden ? 'true' : 'false');
 }
+var lastKtmTargetSummaryKey = '';
 function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
  if (!cfg) return;
  if (cfg.type === 'history') { closeKtmTargetPopover(false); return; }
@@ -27604,15 +27652,18 @@ function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
  const targetIds = Array.isArray(res.targets) ? res.targets.slice() : [];
  const targetNames = targetIds.map(id => displayName(id));
  const targetBar = $('ktmTargetSummary');
- targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
  const objectNoteOnly = cfg.type === 'object_thread' && !targetIds.length;
+ const isDirectMuted = !objectNoteOnly && !targetNames.length && cfg.type === 'direct' && cfg.members.length === 1 && isMuted(peers().find(p => p.id === cfg.members[0]));
+ const nextKey = [cfg.id, cfg.type, Boolean(res.mentioned), Boolean(res.replyScoped), objectNoteOnly, targetIds.join(','), targetNames.join(','), Boolean(isDirectMuted), lang].join('|');
+ if (lastKtmTargetSummaryKey === nextKey && targetBar.childNodes && targetBar.childNodes.length > 0) return;
+ lastKtmTargetSummaryKey = nextKey;
+ targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
  if (res.mentioned) targetBar.append(el('span','ktm-mention-pill',t('@멘션 지정','@mention')));
  else if (res.replyScoped) targetBar.append(el('span','ktm-reply-pill',t('↩ 답글 대상만','↩ Reply target only')));
  if (objectNoteOnly) {
   targetBar.append(el('span','ktm-object-note-pill',t('객체 메모','Object note')));
   targetBar.append(el('strong','',t('봇 깨우기 없음','No bot wake-up')));
  } else if (!targetNames.length) {
-  const isDirectMuted = cfg.type === 'direct' && cfg.members.length === 1 && isMuted(peers().find(p => p.id === cfg.members[0]));
   targetBar.append(el('strong','',isDirectMuted ? t('일시정지됨 (재개 후 전송 가능)','Paused (resume to send)') : t('없음 (온라인 봇이 없습니다)','None (no online bots)')));
  }
  else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));
@@ -27839,8 +27890,9 @@ let slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
 let ktmComposing = false;
 let ktmMdPreviewOpen = false;
 function closeSlashMenu() {
- slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
  const menu = $('ktmSlashMenu');
+ if (!slashState.open && (!menu || menu.hidden)) return;
+ slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
  if (menu) { menu.hidden = true; menu.replaceChildren(); }
  const input = $('ktmInput');
  if (input && (input.getAttribute('aria-activedescendant') || '').startsWith('ktm-slash-opt-')) {
@@ -27860,6 +27912,12 @@ function syncKtmInputHeight() {
  input.style.height = nextH;
  return nextH;
 }
+let ktmHeightRafId = 0;
+function scheduleKtmInputHeightSync() {
+ if (typeof requestAnimationFrame !== 'function') { syncKtmInputHeight(); return; }
+ if (ktmHeightRafId) return;
+ ktmHeightRafId = requestAnimationFrame(() => { ktmHeightRafId = 0; syncKtmInputHeight(); });
+}
 function syncKtmTaskToggleIndicator() {
  const taskBtn = $('ktmTaskToggle'), fmtBtn = $('ktmFmtToggleBtn');
  const active = Boolean(taskBtn && taskBtn.getAttribute('aria-pressed') === 'true');
@@ -27876,10 +27934,11 @@ function syncKtmTaskToggleIndicator() {
  }
  return active;
 }
-function syncKtmComposerMeta() {
+function syncKtmComposerMeta(options = {}) {
  const input = $('ktmInput'), counter = $('ktmCharCounter'), previewBox = $('ktmMarkdownPreview'), previewBody = $('ktmMarkdownPreviewBody');
  if (!input) return;
- syncKtmInputHeight();
+ if (options && options.deferHeight) scheduleKtmInputHeightSync();
+ else syncKtmInputHeight();
  const val = input.value || '';
  if (counter) {
   const show = val.length > 200;
@@ -28025,8 +28084,10 @@ function syncSlashFromInput(forceOpen = false) {
  renderSlashMenu();
 }
 function closeMentionMenu() {
+ const menu = $('ktmMentionMenu');
+ if (!mentionState.open && (!menu || menu.hidden)) return;
  mentionState = {open:false,start:0,end:0,items:[],index:0};
- const menu = $('ktmMentionMenu'); if (menu) { menu.hidden = true; menu.replaceChildren(); }
+ if (menu) { menu.hidden = true; menu.replaceChildren(); }
 }
 function insertMentionItem(item) {
  const input = $('ktmInput'); if (!input || !item) return;
@@ -28076,12 +28137,13 @@ function syncMentionFromInput() {
  renderMentionMenu();
 }
 $('ktmInput').addEventListener('compositionstart', () => { ktmComposing = true; closeSlashMenu(); });
-$('ktmInput').addEventListener('compositionend', () => { ktmComposing = false; syncSlashFromInput(false); });
+$('ktmInput').addEventListener('compositionend', () => { ktmComposing = false; syncMentionFromInput(); syncSlashFromInput(false); });
 $('ktmInput').addEventListener('input', event => {
- syncMentionFromInput();
- if (!mentionState.open && !(event && event.isComposing) && !ktmComposing) syncSlashFromInput(false);
+ const composing = Boolean(event && event.isComposing) || ktmComposing;
+ if (!composing || mentionState.open || lastKtmTargetSummaryKey === '' || String($('ktmInput').value || '').includes('@')) syncMentionFromInput();
+ if (!mentionState.open && !composing) syncSlashFromInput(false);
  else if (mentionState.open) closeSlashMenu();
- syncKtmComposerMeta();
+ syncKtmComposerMeta({ deferHeight: true });
  const roomId = activeRoomId;
  if (roomId && roomId !== 'history') {
   ktmDraftRoomId = roomId;
@@ -30254,7 +30316,8 @@ $('ktmTaskToggle').addEventListener('click',() => {
 });
 $('boardBackBtn').addEventListener('click',() => setBoardMode(false));
 $('boardNewBtn').addEventListener('click',() => openTaskDialog(null));
-$('boardSearch').addEventListener('input',() => { boardSearchQuery = $('boardSearch').value; writeWorkspaceRouteHash('board'); renderBoard(); });
+const boardSearchDebounce = createDebouncedInputHandler(() => { boardSearchQuery = $('boardSearch').value; writeWorkspaceRouteHash('board'); renderBoard(); }, 120);
+$('boardSearch').addEventListener('input',() => boardSearchDebounce.trigger(!$('boardSearch').value)); $('boardSearch').addEventListener('keydown',e => { if (e.key === 'Enter' || e.key === 'Escape') boardSearchDebounce.flush(); });
 if ($('boardQuickAddPriority')) {
  $('boardQuickAddPriority').addEventListener('click', () => {
   boardQuickAddHigh = !boardQuickAddHigh;
@@ -34094,11 +34157,14 @@ if ($('globalSearchFilters')) {
  });
 }
 if ($('globalSearchInput')) {
- $('globalSearchInput').addEventListener('input', () => {
+ const globalSearchDebounce = createDebouncedInputHandler(() => {
   globalSearchActiveIdx = 0;
   renderGlobalSearch();
- });
+ }, 120);
+ $('globalSearchInput').addEventListener('input', () => globalSearchDebounce.trigger(!$('globalSearchInput').value));
  $('globalSearchInput').addEventListener('keydown', event => {
+  if (event.key === 'Escape') globalSearchDebounce.cancel();
+  else if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') globalSearchDebounce.flush();
   if (event.key === 'ArrowDown') {
    event.preventDefault();
    if (globalSearchHits.length) { globalSearchActiveIdx = (globalSearchActiveIdx + 1) % globalSearchHits.length; syncGlobalSearchActiveDom(); }
@@ -48616,10 +48682,17 @@ function wireScheduleDashboard() {
   });
  }
  if ($('schedSearchInput')) {
-  $('schedSearchInput').addEventListener('input', () => {
-   cancelSchedulePointerGesture();
+  const applySchedSearch = () => {
    st.searchQuery = $('schedSearchInput').value || '';
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
+  };
+  const schedSearchDebounce = typeof createDebouncedInputHandler === 'function' ? createDebouncedInputHandler(applySchedSearch, 120) : { trigger: applySchedSearch, flush() {}, cancel() {} };
+  $('schedSearchInput').addEventListener('input', () => {
+   cancelSchedulePointerGesture();
+   schedSearchDebounce.trigger(!$('schedSearchInput').value);
+  });
+  $('schedSearchInput').addEventListener('keydown', event => {
+   if (event.key === 'Enter' || event.key === 'Escape') schedSearchDebounce.flush();
   });
  }
  st.mobileFilterToggle = wireScheduleMobileFilterToggle($('scheduleSpace'), $('schedMobileFilterBtn'), st);

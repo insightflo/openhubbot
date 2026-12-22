@@ -1049,6 +1049,134 @@ console.log(JSON.stringify({
         self.assertEqual(res["afterClear"], "")
         self.assertEqual(res["finalStyleHeight"], "")
 
+    def test_issue226_target_summary_cache_and_closed_menu_noops(self) -> None:
+        sum_start = self.html.index("var lastKtmTargetSummaryKey = '';")
+        sum_end = self.html.index("if ($('ktmTargetSummary')) {", sum_start)
+        slash_start = self.html.index("function closeSlashMenu()")
+        slash_end = self.html.index("function syncKtmInputHeight()", slash_start)
+        mention_start = self.html.index("function closeMentionMenu()")
+        mention_end = self.html.index("function insertMentionItem(", mention_start)
+        height_end = self.html.index("function syncKtmTaskToggleIndicator()", slash_end)
+        src = (
+            self.html[sum_start:sum_end]
+            + "\n"
+            + self.html[slash_start:height_end]
+            + "\n"
+            + self.html[mention_start:mention_end]
+        )
+        res = _run_node_json(
+            r"""
+function makeNode(extra = {}) {
+ const attrs = {};
+ return Object.assign({
+  hidden: false, value: '', style: {}, scrollHeight: 60, disabled: false,
+  childNodes: [], replaceCalls: 0,
+  replaceChildren(...nodes) { this.replaceCalls += 1; this.childNodes = nodes; },
+  append(...nodes) { this.childNodes.push(...nodes); },
+  setAttribute(k, v) { attrs[k] = String(v); },
+  getAttribute(k) { return k in attrs ? attrs[k] : null; },
+  removeAttribute(k) { delete attrs[k]; },
+ }, extra);
+}
+const nodes = {
+ ktmInput: makeNode({ value: 'hello' }),
+ ktmTargetSummary: makeNode(),
+ ktmSend: makeNode(),
+ ktmSlashMenu: makeNode({ hidden: true }),
+ ktmMentionMenu: makeNode({ hidden: true }),
+};
+const $ = id => nodes[id] || null;
+const document = { createTextNode: txt => ({ txt }) };
+let lang = 'en';
+const t = (ko, en) => (lang === 'ko' ? ko : en);
+const el = (tag, cls, txt) => makeNode({ tag, cls, txt });
+let activeRoomId = 'grp:a';
+let targets = ['bot1'];
+const cfgA = { id: 'grp:a', type: 'group', members: ['bot1', 'bot2'] };
+function roomConfig() { return cfgA; }
+function resolveEffectiveTargets(val) { return { targets: targets.slice(), mentioned: val.includes('@'), replyScoped: false }; }
+function displayName(id) { return 'Name-' + id; }
+function isMuted() { return false; }
+function peers() { return []; }
+let popoverSyncs = 0;
+function syncKtmTargetPopoverTargets() { popoverSyncs += 1; }
+function closeKtmTargetPopover() {}
+function isMobileViewport() { return false; }
+let mentionState = { open: false, start: 0, end: 0, items: [], index: 0 };
+let slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
+"""
+            + src
+            + r"""
+const bar = nodes.ktmTargetSummary;
+updateKtmTargetSummary(cfgA);
+const first = bar.replaceCalls;
+nodes.ktmInput.value = 'hello world';
+updateKtmTargetSummary(cfgA);
+updateKtmTargetSummary(cfgA);
+const unchanged = bar.replaceCalls;
+targets = ['bot1', 'bot2'];
+updateKtmTargetSummary(cfgA);
+const targetsChanged = bar.replaceCalls;
+nodes.ktmInput.value = 'hi @bot';
+updateKtmTargetSummary(cfgA);
+const mentionChanged = bar.replaceCalls;
+lang = 'ko';
+updateKtmTargetSummary(cfgA);
+const langChanged = bar.replaceCalls;
+bar.childNodes = [];
+updateKtmTargetSummary(cfgA);
+const emptiedRebuilt = bar.replaceCalls;
+
+closeSlashMenu(); closeMentionMenu();
+const closedNoop = { slash: nodes.ktmSlashMenu.replaceCalls, mention: nodes.ktmMentionMenu.replaceCalls };
+slashState = { open: true, start: 0, end: 1, items: [{}], index: 0 };
+nodes.ktmSlashMenu.hidden = false;
+mentionState = { open: true, start: 0, end: 1, items: [{}], index: 0 };
+nodes.ktmMentionMenu.hidden = false;
+closeSlashMenu(); closeMentionMenu();
+const openClosed = {
+ slash: nodes.ktmSlashMenu.replaceCalls, mention: nodes.ktmMentionMenu.replaceCalls,
+ slashHidden: nodes.ktmSlashMenu.hidden, mentionHidden: nodes.ktmMentionMenu.hidden,
+ slashOpen: slashState.open, mentionOpen: mentionState.open,
+};
+closeSlashMenu(); closeMentionMenu();
+const secondClose = { slash: nodes.ktmSlashMenu.replaceCalls, mention: nodes.ktmMentionMenu.replaceCalls };
+
+let rafQueue = [];
+globalThis.requestAnimationFrame = fn => { rafQueue.push(fn); return rafQueue.length; };
+nodes.ktmInput.style.height = '';
+scheduleKtmInputHeightSync();
+scheduleKtmInputHeightSync();
+const queuedFrames = rafQueue.length;
+const heightBeforeFrame = nodes.ktmInput.style.height;
+rafQueue.splice(0).forEach(fn => fn());
+const heightAfterFrame = nodes.ktmInput.style.height;
+console.log(JSON.stringify({ first, unchanged, targetsChanged, mentionChanged, langChanged, emptiedRebuilt, closedNoop, openClosed, secondClose, queuedFrames, heightBeforeFrame, heightAfterFrame, sendDisabled: nodes.ktmSend.disabled }));
+"""
+        )
+        self.assertEqual(res["first"], 1)
+        self.assertEqual(res["unchanged"], 1)
+        self.assertEqual(res["targetsChanged"], 2)
+        self.assertEqual(res["mentionChanged"], 3)
+        self.assertEqual(res["langChanged"], 4)
+        self.assertEqual(res["emptiedRebuilt"], 5)
+        self.assertFalse(res["sendDisabled"])
+        self.assertEqual(res["closedNoop"], {"slash": 0, "mention": 0})
+        self.assertEqual(
+            res["openClosed"],
+            {"slash": 1, "mention": 1, "slashHidden": True, "mentionHidden": True, "slashOpen": False, "mentionOpen": False},
+        )
+        self.assertEqual(res["secondClose"], {"slash": 1, "mention": 1})
+        self.assertEqual(res["queuedFrames"], 1)
+        self.assertEqual(res["heightBeforeFrame"], "")
+        self.assertEqual(res["heightAfterFrame"], "60px")
+
+        listener_start = self.html.index("$('ktmInput').addEventListener('compositionend',")
+        listener_end = self.html.index("$('ktmInput').addEventListener('click',", listener_start)
+        listener_src = self.html[listener_start:listener_end]
+        self.assertIn("syncMentionFromInput(); syncSlashFromInput(false);", listener_src)
+        self.assertIn("syncKtmComposerMeta({ deferHeight: true });", listener_src)
+
 
 if __name__ == "__main__":
     unittest.main()

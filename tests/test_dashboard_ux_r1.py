@@ -644,6 +644,88 @@ draftStore.set('all', 'existing all-room draft');
         self.assertEqual(res["remainingRooms"], [])
         self.assertEqual(len(res["apiCalls"]), 2)
 
+    def test_issue226_debounced_draft_store_coalesces_and_merges_tabs(self) -> None:
+        res = _run_node_json(
+            self.helpers
+            + r"""
+const mem = new Map();
+let getCalls = 0, setCalls = 0;
+const fakeStorage = {
+ getItem: k => { getCalls += 1; return mem.has(k) ? mem.get(k) : null; },
+ setItem: (k, v) => { setCalls += 1; mem.set(k, String(v)); },
+};
+const timers = [];
+globalThis.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+globalThis.clearTimeout = id => { if (timers[id - 1]) timers[id - 1].fn = null; };
+const runTimers = () => { for (const t of timers.splice(0)) if (t.fn) t.fn(); };
+mem.set('peers_bridge.drafts', JSON.stringify({ 'grp:old': 'kept draft' }));
+const store = createDraftStore(fakeStorage, 'peers_bridge.drafts', { debounceMs: 250 });
+const getAfterInit = getCalls;
+const c1 = store.set('direct:bot1', 'h');
+const c2 = store.set('direct:bot1', 'he');
+const c3 = store.set('direct:bot1', 'hello');
+const duringTyping = { getCalls: getCalls - getAfterInit, setCalls, timers: timers.length, timerMs: timers[0] && timers[0].ms, get: store.get('direct:bot1'), has: store.has('direct:bot1'), keys: store.keys() };
+// Another tab writes a different room before this tab flushes.
+const other = JSON.parse(mem.get('peers_bridge.drafts'));
+other['grp:tabB'] = 'tab B draft';
+mem.set('peers_bridge.drafts', JSON.stringify(other));
+runTimers();
+const afterDebounce = { setCalls, persisted: JSON.parse(mem.get('peers_bridge.drafts')), keys: store.keys() };
+store.set('grp:old', 'edited');
+const flushBefore = setCalls;
+store.flush();
+const flushWrote = setCalls - flushBefore;
+const flushNoop = (() => { const b = setCalls; store.flush(); return setCalls - b; })();
+store.set('direct:bot1', 'pending edit');
+const removeBefore = setCalls;
+const removed = store.remove('grp:tabB');
+const afterRemove = { wrote: setCalls - removeBefore, removed, persisted: JSON.parse(mem.get('peers_bridge.drafts')) };
+
+const calls = [];
+const deb = createDebouncedInputHandler(() => calls.push('run'), 120);
+deb.trigger(false); deb.trigger(false); deb.trigger(false);
+const pendingRuns = calls.length;
+const pendingTimers = timers.filter(t => t.fn).length;
+deb.flush();
+const afterFlush = calls.length;
+deb.trigger(false); deb.cancel(); runTimers();
+const afterCancel = calls.length;
+deb.trigger(true);
+const afterImmediate = calls.length;
+console.log(JSON.stringify({ c1, c2, c3, duringTyping, afterDebounce, flushWrote, flushNoop, afterRemove, pendingRuns, pendingTimers, afterFlush, afterCancel, afterImmediate }));
+"""
+        )
+        self.assertTrue(res["c1"])
+        self.assertFalse(res["c2"])
+        self.assertFalse(res["c3"])
+        typing = res["duringTyping"]
+        self.assertEqual(typing["getCalls"], 0)
+        self.assertEqual(typing["setCalls"], 0)
+        self.assertEqual(typing["timers"], 1)
+        self.assertEqual(typing["timerMs"], 250)
+        self.assertEqual(typing["get"], "hello")
+        self.assertTrue(typing["has"])
+        self.assertEqual(typing["keys"], ["direct:bot1", "grp:old"])
+        self.assertEqual(res["afterDebounce"]["setCalls"], 1)
+        self.assertEqual(
+            res["afterDebounce"]["persisted"],
+            {"grp:old": "kept draft", "grp:tabB": "tab B draft", "direct:bot1": "hello"},
+        )
+        self.assertEqual(res["afterDebounce"]["keys"], ["direct:bot1", "grp:old", "grp:tabB"])
+        self.assertEqual(res["flushWrote"], 1)
+        self.assertEqual(res["flushNoop"], 0)
+        self.assertEqual(res["afterRemove"]["wrote"], 1)
+        self.assertTrue(res["afterRemove"]["removed"])
+        self.assertEqual(
+            res["afterRemove"]["persisted"],
+            {"grp:old": "edited", "direct:bot1": "pending edit"},
+        )
+        self.assertEqual(res["pendingRuns"], 0)
+        self.assertEqual(res["pendingTimers"], 1)
+        self.assertEqual(res["afterFlush"], 1)
+        self.assertEqual(res["afterCancel"], 1)
+        self.assertEqual(res["afterImmediate"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

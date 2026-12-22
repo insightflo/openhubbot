@@ -1743,7 +1743,11 @@ function firstUnreadRoomId() {
  }
  return '';
 }
-const draftStore = createDraftStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.drafts');
+const draftStore = createDraftStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.drafts', { debounceMs: 250 });
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+ window.addEventListener('pagehide', () => draftStore.flush());
+ window.addEventListener('beforeunload', () => draftStore.flush());
+}
 let ktmDraftRoomId = '';
 let ktmSidebarQuery = '';
 let ktmSidebarFilter = 'all';
@@ -1764,6 +1768,7 @@ function syncRoomDraftOnSwitch(nextRoomId) {
  if (ktmDraftRoomId && ktmDraftRoomId !== 'history') {
   draftStore.set(ktmDraftRoomId, input.value);
  }
+ draftStore.flush();
  ktmDraftRoomId = nextRoomId || '';
  input.value = (ktmDraftRoomId && ktmDraftRoomId !== 'history') ? draftStore.get(ktmDraftRoomId) : '';
  updateKtmTargetSummary();

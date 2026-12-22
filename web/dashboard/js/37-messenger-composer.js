@@ -917,6 +917,7 @@ function syncKtmTargetPopoverTargets(targetIds) {
  const btn = currentKtmTargetMoreBtn();
  if (btn) btn.setAttribute('aria-expanded', pop && !pop.hidden ? 'true' : 'false');
 }
+var lastKtmTargetSummaryKey = '';
 function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
  if (!cfg) return;
  if (cfg.type === 'history') { closeKtmTargetPopover(false); return; }
@@ -924,15 +925,18 @@ function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
  const targetIds = Array.isArray(res.targets) ? res.targets.slice() : [];
  const targetNames = targetIds.map(id => displayName(id));
  const targetBar = $('ktmTargetSummary');
- targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
  const objectNoteOnly = cfg.type === 'object_thread' && !targetIds.length;
+ const isDirectMuted = !objectNoteOnly && !targetNames.length && cfg.type === 'direct' && cfg.members.length === 1 && isMuted(peers().find(p => p.id === cfg.members[0]));
+ const nextKey = [cfg.id, cfg.type, Boolean(res.mentioned), Boolean(res.replyScoped), objectNoteOnly, targetIds.join(','), targetNames.join(','), Boolean(isDirectMuted), lang].join('|');
+ if (lastKtmTargetSummaryKey === nextKey && targetBar.childNodes && targetBar.childNodes.length > 0) return;
+ lastKtmTargetSummaryKey = nextKey;
+ targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
  if (res.mentioned) targetBar.append(el('span','ktm-mention-pill',t('@멘션 지정','@mention')));
  else if (res.replyScoped) targetBar.append(el('span','ktm-reply-pill',t('↩ 답글 대상만','↩ Reply target only')));
  if (objectNoteOnly) {
   targetBar.append(el('span','ktm-object-note-pill',t('객체 메모','Object note')));
   targetBar.append(el('strong','',t('봇 깨우기 없음','No bot wake-up')));
  } else if (!targetNames.length) {
-  const isDirectMuted = cfg.type === 'direct' && cfg.members.length === 1 && isMuted(peers().find(p => p.id === cfg.members[0]));
   targetBar.append(el('strong','',isDirectMuted ? t('일시정지됨 (재개 후 전송 가능)','Paused (resume to send)') : t('없음 (온라인 봇이 없습니다)','None (no online bots)')));
  }
  else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));
@@ -1159,8 +1163,9 @@ let slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
 let ktmComposing = false;
 let ktmMdPreviewOpen = false;
 function closeSlashMenu() {
- slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
  const menu = $('ktmSlashMenu');
+ if (!slashState.open && (!menu || menu.hidden)) return;
+ slashState = { open: false, start: 0, end: 0, items: [], index: 0 };
  if (menu) { menu.hidden = true; menu.replaceChildren(); }
  const input = $('ktmInput');
  if (input && (input.getAttribute('aria-activedescendant') || '').startsWith('ktm-slash-opt-')) {
@@ -1180,6 +1185,12 @@ function syncKtmInputHeight() {
  input.style.height = nextH;
  return nextH;
 }
+let ktmHeightRafId = 0;
+function scheduleKtmInputHeightSync() {
+ if (typeof requestAnimationFrame !== 'function') { syncKtmInputHeight(); return; }
+ if (ktmHeightRafId) return;
+ ktmHeightRafId = requestAnimationFrame(() => { ktmHeightRafId = 0; syncKtmInputHeight(); });
+}
 function syncKtmTaskToggleIndicator() {
  const taskBtn = $('ktmTaskToggle'), fmtBtn = $('ktmFmtToggleBtn');
  const active = Boolean(taskBtn && taskBtn.getAttribute('aria-pressed') === 'true');
@@ -1196,10 +1207,11 @@ function syncKtmTaskToggleIndicator() {
  }
  return active;
 }
-function syncKtmComposerMeta() {
+function syncKtmComposerMeta(options = {}) {
  const input = $('ktmInput'), counter = $('ktmCharCounter'), previewBox = $('ktmMarkdownPreview'), previewBody = $('ktmMarkdownPreviewBody');
  if (!input) return;
- syncKtmInputHeight();
+ if (options && options.deferHeight) scheduleKtmInputHeightSync();
+ else syncKtmInputHeight();
  const val = input.value || '';
  if (counter) {
   const show = val.length > 200;
@@ -1345,8 +1357,10 @@ function syncSlashFromInput(forceOpen = false) {
  renderSlashMenu();
 }
 function closeMentionMenu() {
+ const menu = $('ktmMentionMenu');
+ if (!mentionState.open && (!menu || menu.hidden)) return;
  mentionState = {open:false,start:0,end:0,items:[],index:0};
- const menu = $('ktmMentionMenu'); if (menu) { menu.hidden = true; menu.replaceChildren(); }
+ if (menu) { menu.hidden = true; menu.replaceChildren(); }
 }
 function insertMentionItem(item) {
  const input = $('ktmInput'); if (!input || !item) return;
@@ -1396,12 +1410,13 @@ function syncMentionFromInput() {
  renderMentionMenu();
 }
 $('ktmInput').addEventListener('compositionstart', () => { ktmComposing = true; closeSlashMenu(); });
-$('ktmInput').addEventListener('compositionend', () => { ktmComposing = false; syncSlashFromInput(false); });
+$('ktmInput').addEventListener('compositionend', () => { ktmComposing = false; syncMentionFromInput(); syncSlashFromInput(false); });
 $('ktmInput').addEventListener('input', event => {
- syncMentionFromInput();
- if (!mentionState.open && !(event && event.isComposing) && !ktmComposing) syncSlashFromInput(false);
+ const composing = Boolean(event && event.isComposing) || ktmComposing;
+ if (!composing || mentionState.open || lastKtmTargetSummaryKey === '' || String($('ktmInput').value || '').includes('@')) syncMentionFromInput();
+ if (!mentionState.open && !composing) syncSlashFromInput(false);
  else if (mentionState.open) closeSlashMenu();
- syncKtmComposerMeta();
+ syncKtmComposerMeta({ deferHeight: true });
  const roomId = activeRoomId;
  if (roomId && roomId !== 'history') {
   ktmDraftRoomId = roomId;

@@ -73,18 +73,22 @@ if ($('ktmRoomSearchToggle')) {
  });
 }
 if ($('ktmRoomSearchInput')) {
- $('ktmRoomSearchInput').addEventListener('input', () => {
+ const ktmRoomSearchDebounce = createDebouncedInputHandler(() => {
+  if (!ktmRoomSearchState.open) return;
   ktmRoomSearchState.query = $('ktmRoomSearchInput').value;
   ktmRoomSearchState.index = 0;
   syncKtmRoomSearchHighlights(true);
- });
+ }, 120);
+ $('ktmRoomSearchInput').addEventListener('input', () => ktmRoomSearchDebounce.trigger(!$('ktmRoomSearchInput').value));
  $('ktmRoomSearchInput').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.isComposing) {
    event.preventDefault();
+   ktmRoomSearchDebounce.flush();
    stepKtmRoomSearch(event.shiftKey ? -1 : 1);
   } else if (event.key === 'Escape') {
    event.preventDefault();
    event.stopPropagation();
+   ktmRoomSearchDebounce.cancel();
    closeKtmRoomSearch(true);
   }
  });
