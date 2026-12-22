@@ -19,6 +19,26 @@ GO_SOURCES = [ROOT / "cmd/peers/main.go"] + [
     for path in sorted(directory.rglob("*.go"))
 ]
 
+SERVICE_ONLY_FLAGS = {"system-prompt"}
+TOOLS_PATH = ROOT / "services/hubbot-rust/crates/hubbot-rig/src/tools.rs"
+
+KNOWN_NON_TOOL_IDENTIFIERS = {
+    "env_and_state",
+    "auto_approve",
+    "host_name",
+    "host_summary",
+    "openbot_host",
+}
+REQUIRED_REFERENCED_TOOLS = {
+    "list_peers",
+    "fleet_health_audit",
+    "list_host_capabilities",
+    "register_host_agent",
+    "add_host_cli_bot",
+    "read_operator_manual",
+    "update_operator_manual_note",
+}
+
 EXPECTED_TOPICS = [
     "overview",
     "herdr",
@@ -45,6 +65,79 @@ class HubBotOperatorManualTests(unittest.TestCase):
         cls.manual = MANUAL_PATH.read_text(encoding="utf-8")
         cls.go_text = "\n".join(path.read_text(encoding="utf-8") for path in GO_SOURCES)
         cls.manual_ts = (ROOT / "hubbot_manual.ts").read_text(encoding="utf-8")
+        cls.tools_src = TOOLS_PATH.read_text(encoding="utf-8")
+
+    def _constant(self, name: str) -> str:
+        match = re.search(
+            rf"const\s+{name}\s*:\s*&str\s*=\s*r#\"(.*?)\"#;",
+            self.manual,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, f"{name} constant missing from operator_manual.rs")
+        assert match is not None
+        return match.group(1)
+
+    def test_service_only_flags_are_absent_from_cli_manual(self) -> None:
+        cli_text = self._constant("CLI")
+        for flag in SERVICE_ONLY_FLAGS:
+            self.assertNotIn(
+                f"--{flag}",
+                cli_text,
+                f"service-only flag --{flag} leaked into the CLI manual",
+            )
+
+    def test_service_manual_documents_chat_completions_endpoint_and_api_key(self) -> None:
+        service_text = self._constant("SERVICE")
+        self.assertIn("/v1/chat/completions", service_text)
+        self.assertIn("--api-key", service_text)
+        self.assertRegex(
+            service_text,
+            r"--api-key[^\n]*(CLI\s*플래그|CLI flag)",
+        )
+
+    def test_referenced_tool_names_exist_in_rust_tool_registry(self) -> None:
+        registry_match = re.search(
+            r"pub\s+const\s+TOOL_REGISTRY\s*:\s*&\[ToolSpec\]\s*=\s*&\[(.*?)\n\];",
+            self.tools_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(registry_match, "TOOL_REGISTRY declaration missing")
+        assert registry_match is not None
+        registry = set(re.findall(r'"([a-z][a-z0-9_]*)"', registry_match.group(1)))
+        self.assertIn("list_peers", registry)
+
+        manual_text = "\n".join(
+            re.findall(r'r#"(.*?)"#', self.manual, re.DOTALL)
+        )
+        referenced = set(
+            re.findall(
+                r"(?<![A-Za-z0-9_])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9_])",
+                manual_text,
+            )
+        ) - KNOWN_NON_TOOL_IDENTIFIERS
+
+        missing = sorted(name for name in referenced if name not in registry)
+        self.assertEqual(
+            missing,
+            [],
+            f"operator_manual.rs references tools absent from TOOL_REGISTRY: {missing}",
+        )
+        self.assertTrue(
+            REQUIRED_REFERENCED_TOOLS.issubset(registry),
+            f"required tools missing from TOOL_REGISTRY: {sorted(REQUIRED_REFERENCED_TOOLS - registry)}",
+        )
+        self.assertTrue(
+            REQUIRED_REFERENCED_TOOLS.issubset(referenced | self._code_tool_names()),
+            f"required tools not referenced by operator_manual.rs: {sorted(REQUIRED_REFERENCED_TOOLS - (referenced | self._code_tool_names()))}",
+        )
+
+    def _code_tool_names(self) -> set[str]:
+        return set(
+            re.findall(
+                r'"(list_peers|fleet_health_audit|list_host_capabilities|register_host_agent|add_host_cli_bot|read_operator_manual|update_operator_manual_note)"',
+                self.manual,
+            )
+        )
 
     def test_manual_declares_all_eight_topics(self) -> None:
         match = re.search(
@@ -57,7 +150,8 @@ class HubBotOperatorManualTests(unittest.TestCase):
         self.assertEqual(topics, EXPECTED_TOPICS)
 
     def test_every_mentioned_cli_flag_exists_in_go_cli_sources(self) -> None:
-        flags = sorted(set(re.findall(r"--([a-z][a-z0-9-]*)", self.manual)))
+        manual_text = "\n".join(re.findall(r'r#"(.*?)"#', self.manual, re.DOTALL))
+        flags = sorted(set(re.findall(r"--([a-z][a-z0-9-]*)", manual_text)))
         self.assertTrue(flags, "manual should mention real CLI flags")
         missing = [flag for flag in flags if f'"{flag}"' not in self.go_text]
         self.assertEqual(

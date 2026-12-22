@@ -150,7 +150,7 @@ class ManualNotesCrudTests(HubBotManualNotesTestCase):
     def test_evidence_normalized_and_bounded(self) -> None:
         status, payload = self.put_note("acp", "uses acp transport", evidence="short")
         self.assertEqual(status, 400, payload)
-        status, payload = self.put_note("acp", "uses acp transport", evidence="  too   short  ")
+        status, payload = self.put_note("acp", "uses acp transport", evidence="  a   b  ")
         self.assertEqual(status, 400, payload)
 
     def test_codepoint_length_counts_emoji(self) -> None:
@@ -224,6 +224,7 @@ class ManualNotesCasTests(HubBotManualNotesTestCase):
         status, payload = self.put_note("cli", "keep this until cleared")
         self.assertEqual(status, 200, payload)
         rev = payload["note"]["revision_ms"]
+        note_id = payload["note"]["id"]
 
         status, payload = self.request(
             "DELETE", f"{MANUAL_PATH}?topic=cli&expected_revision_ms=abc"
@@ -246,7 +247,7 @@ class ManualNotesCasTests(HubBotManualNotesTestCase):
         self.assertEqual(self.list_notes("cli")["notes"], [])
         row = self.sqlite_one(
             "SELECT active FROM hubbot_manual_notes WHERE id = ?",
-            (payload["note"]["id"],),
+            (note_id,),
         )
         self.assertEqual(row[0], 0)
 

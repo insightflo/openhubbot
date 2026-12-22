@@ -11774,7 +11774,7 @@ async fn foreground_and_background_turns_advertise_43_core_by_default_and_69_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 43_usize), (true, 69_usize)] {
+    for (extended, expected_count) in [(false, 44_usize), (true, 70_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();

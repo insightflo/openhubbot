@@ -521,10 +521,7 @@ impl BrokerClient {
     /// A `404` from an older broker is a clean "no note" result; transport,
     /// 5xx, and malformed response bodies surface as errors so callers can
     /// choose fail-quiet (read path) or fail-closed (write preflight).
-    pub async fn get_manual_note(
-        &self,
-        topic: &str,
-    ) -> Result<ManualNoteFetchResult, BrokerError> {
+    pub async fn get_manual_note(&self, topic: &str) -> Result<ManualNoteFetchResult, BrokerError> {
         let encoded = percent_encode_path_segment(topic);
         let path = format!("/api/hubbot/internal/manual-notes?topic={encoded}");
         let response = self
@@ -602,9 +599,10 @@ impl BrokerClient {
             .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
         match status {
             200 => {
-                let decoded: ManualNotePutResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                    BrokerError::Decode("manual_note_response_malformed".to_owned())
-                })?;
+                let decoded: ManualNotePutResponse =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        BrokerError::Decode("manual_note_response_malformed".to_owned())
+                    })?;
                 Ok(ManualNoteWriteOutcome::Ok(decoded.note))
             }
             409 => {

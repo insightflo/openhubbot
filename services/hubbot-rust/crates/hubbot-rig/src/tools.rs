@@ -2469,16 +2469,6 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
-            "read_operator_manual",
-            "OpenHubBot 자사 설정·연결·운영 방법을 담은 내장 매뉴얼을 조회합니다. 사용자가 Herdr·CLI/헤드리스·OpenBot·ACP·서비스·env/state-dir·진단(peers doctor) 방법을 물으면 먼저 이 도구로 해당 주제를 읽으세요.",
-            schema_object(
-                json!({
-                    "topic": opt_str_schema("매뉴얼 주제 slug: overview, herdr, cli, openbot, acp, service, env_and_state, troubleshooting (생략 시 overview)"),
-                }),
-                &[],
-            ),
-        ),
-        tool_def(
             "update_operator_manual_note",
             "검증된 비밀 없는 현장 운영 발견을 해당 주제의 살아있는 매뉴얼 보강 노트로 저장·갱신·삭제합니다. 먼저 read_operator_manual로 기존 노트와 revision_ms를 확인하고 expected_revision_ms를 넘겨 병합하세요. 기준 내장 매뉴얼이 항상 우선이며(충돌 시 기준 우선), 대표님 확인 후에만 실행되고 무인 루틴에서는 사용할 수 없습니다.",
             schema_object(
@@ -2490,6 +2480,16 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "clear": bool_schema("true면 정확히 일치하는 기존 노트를 삭제(비활성화)합니다(기본 false)"),
                 }),
                 &["topic", "note"],
+            ),
+        ),
+        tool_def(
+            "read_operator_manual",
+            "OpenHubBot 자사 설정·연결·운영 방법을 담은 내장 매뉴얼을 조회합니다. 사용자가 Herdr·CLI/헤드리스·OpenBot·ACP·서비스·env/state-dir·진단(peers doctor) 방법을 물으면 먼저 이 도구로 해당 주제를 읽으세요.",
+            schema_object(
+                json!({
+                    "topic": opt_str_schema("매뉴얼 주제 slug: overview, herdr, cli, openbot, acp, service, env_and_state, troubleshooting (생략 시 overview)"),
+                }),
+                &[],
             ),
         ),
     ]
@@ -3120,12 +3120,16 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             let evidence = opt_string(args, "evidence").map(|raw| normalize_manual_note_text(&raw));
             let note_len = note.chars().count();
             if !(1..=600).contains(&note_len) {
-                return Err(format!("{name}: `note` must be 1..600 characters after normalization"));
+                return Err(format!(
+                    "{name}: `note` must be 1..600 characters after normalization"
+                ));
             }
             let expected_revision_ms = opt_i64(args, "expected_revision_ms");
             if clear {
                 let Some(expected_revision_ms) = expected_revision_ms else {
-                    return Err(format!("{name}: clear=true requires `expected_revision_ms`"));
+                    return Err(format!(
+                        "{name}: clear=true requires `expected_revision_ms`"
+                    ));
                 };
                 return Ok(HubBotAction::UpdateOperatorManualNote {
                     topic: topic.to_owned(),
@@ -3135,9 +3139,9 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                     clear: true,
                 });
             }
-            let evidence = evidence.filter(|value| !value.is_empty()).ok_or_else(|| {
-                format!("{name}: `evidence` is required (8..500 characters)")
-            })?;
+            let evidence = evidence
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{name}: `evidence` is required (8..500 characters)"))?;
             let evidence_len = evidence.chars().count();
             if !(8..=500).contains(&evidence_len) {
                 return Err(format!("{name}: `evidence` must be 8..500 characters"));

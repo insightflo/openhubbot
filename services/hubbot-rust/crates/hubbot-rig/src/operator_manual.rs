@@ -236,8 +236,7 @@ pub fn normalize_manual_note_text(raw: &str) -> String {
         let is_bidi = ('\u{202A}'..='\u{202E}').contains(&ch)
             || ('\u{2066}'..='\u{2069}').contains(&ch)
             || matches!(ch, '\u{200E}' | '\u{200F}' | '\u{061C}');
-        let is_zero_width =
-            ('\u{200B}'..='\u{200D}').contains(&ch) || ch == '\u{FEFF}';
+        let is_zero_width = ('\u{200B}'..='\u{200D}').contains(&ch) || ch == '\u{FEFF}';
         if ch.is_control() || is_bidi || is_zero_width {
             continue;
         }
@@ -328,7 +327,9 @@ fn run_matches_phone(run: &str) -> bool {
     }
     let first = groups[0];
     let korean_prefix = first == "02"
-        || (first.len() == 3 && first.starts_with("01") && matches!(first.as_bytes()[2], b'0' | b'1' | b'6' | b'7' | b'8' | b'9'));
+        || (first.len() == 3
+            && first.starts_with("01")
+            && matches!(first.as_bytes()[2], b'0' | b'1' | b'6' | b'7' | b'8' | b'9'));
     korean_prefix && (3..=4).contains(&groups[1].len()) && groups[2].len() == 4
 }
 
@@ -348,8 +349,8 @@ fn contains_strict_phone_number(text: &str) -> bool {
             {
                 end += 1;
             }
-            let next_boundary = end == bytes.len()
-                || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'-');
+            let next_boundary =
+                end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'-');
             if next_boundary {
                 let run = &text[index..end];
                 if run_matches_phone(run.trim_matches('-')) {
@@ -399,8 +400,8 @@ pub fn detect_manual_note_secret_or_pii(text: &str) -> Option<&'static str> {
     }
     // Known token prefixes
     for prefix in [
-        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
-        "xoxs-", "AIza",
+        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+        "AIza",
     ] {
         let mut search = 0;
         while let Some(relative) = text[search..].find(prefix) {
@@ -470,7 +471,10 @@ pub fn detect_manual_note_secret_or_pii(text: &str) -> Option<&'static str> {
         } else {
             while value_end < bytes.len()
                 && !bytes[value_end].is_ascii_whitespace()
-                && !matches!(bytes[value_end], b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']')
+                && !matches!(
+                    bytes[value_end],
+                    b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
+                )
             {
                 value_end += 1;
             }
@@ -494,10 +498,7 @@ pub fn detect_manual_note_secret_or_pii(text: &str) -> Option<&'static str> {
                 continue;
             }
             let after = position + flag.len();
-            if after < bytes.len()
-                && !bytes[after].is_ascii_whitespace()
-                && bytes[after] != b'='
-            {
+            if after < bytes.len() && !bytes[after].is_ascii_whitespace() && bytes[after] != b'=' {
                 continue;
             }
             let mut value_start = after;
@@ -528,7 +529,10 @@ pub fn detect_manual_note_secret_or_pii(text: &str) -> Option<&'static str> {
             } else {
                 while value_end < bytes.len()
                     && !bytes[value_end].is_ascii_whitespace()
-                    && !matches!(bytes[value_end], b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']')
+                    && !matches!(
+                        bytes[value_end],
+                        b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
+                    )
                 {
                     value_end += 1;
                 }

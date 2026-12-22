@@ -6610,12 +6610,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_43_core_and_69_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_44_core_and_70_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        43,
-        "hubbot_core_tool_definitions must expose exactly 43 Core tools"
+        44,
+        "hubbot_core_tool_definitions must expose exactly 44 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
