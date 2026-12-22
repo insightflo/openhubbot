@@ -780,15 +780,20 @@ pub struct BotReportInput {
     pub report_message_id: Option<i64>,
     #[serde(default)]
     pub room_id: Option<String>,
-    /// Engine-resolved origin room (Issue #209): when this report answers a
-    /// pending outreach, `handle_bot_report` records the room where the CEO
-    /// directive that triggered the outreach was issued (`task:42`,
-    /// `grp:alpha`, or `direct:hubbot`) so the digested answer is delivered
-    /// back to the conversation that asked for it. The broker never sets
-    /// this field; it is attached internally after the pending-outreach
-    /// cancellation resolves the origin.
+    /// Owner-facing origin room recovered for this report (Issue #209/#239):
+    /// the room where the CEO directive that triggered the outreach was
+    /// issued (`task:42`, `grp:alpha`, or `direct:hubbot`) so the digested
+    /// answer is delivered back to the conversation that asked for it.
+    /// The broker sets this from durable outreach provenance on the parent
+    /// message (or the single latest valid outreach when unquoted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_room_id: Option<String>,
+    /// True when the broker already resolved `origin_room_id` (possibly to
+    /// `None`). In that case the engine still cancels matching pending
+    /// outreach follow-ups but must never resurrect an older ledger room when
+    /// the resolved origin is absent (Issue #239).
+    #[serde(default)]
+    pub origin_room_resolved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -5093,7 +5098,9 @@ pub struct HubBotEngine {
     pending_batches: Arc<Mutex<HashMap<String, PendingBatch>>>,
     recent_executed_outreach: Arc<Mutex<HashMap<String, HashMap<String, ExecutedOutreachEntry>>>>,
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
-    bot_report_coalesce: Arc<Mutex<HashMap<String, BotReportCoalesce>>>,
+    /// Coalescing buffers partitioned by (bot_id, origin_room_id) so reports
+    /// from the same bot for different rooms never merge (Issue #239).
+    bot_report_coalesce: Arc<Mutex<HashMap<(String, Option<String>), BotReportCoalesce>>>,
     report_coalesce_ms: u64,
     /// Bounded auto-wakeup wait for unanswered outreach
     /// (`HUBBOT_OUTREACH_FOLLOWUP_MS`, default 120s, `0` disables).
@@ -6065,13 +6072,22 @@ impl HubBotEngine {
         // the origin room where the CEO directive was issued (Issue #209):
         // even if HubBot asked the bot via the bot's own DM, the digested
         // answer must return to the conversation that asked for it.
-        let origin_room_id =
+        let ledger_origin_room_id =
             self.cancel_pending_outreach_followups(&input.bot_id, input.report_message_id);
-        if let Some(origin_room_id) = origin_room_id
+        // Issue #239: when the broker already resolved the origin (even to
+        // `None`), the durable provenance on the report wins over the older
+        // pending-outreach ledger. Still cancel matched followups above, but
+        // never resurrect a stale room on a resolved-but-roomless reply.
+        if !input.origin_room_resolved
             && input.origin_room_id.is_none()
+            && let Some(origin_room_id) = ledger_origin_room_id
         {
             input.origin_room_id = Some(origin_room_id);
         }
+        input.origin_room_id = input
+            .origin_room_id
+            .map(|room| room.trim().to_owned())
+            .filter(|room| !room.is_empty());
         // Issue #212: the reporting bot just answered, so the prior outreach
         // to this canonical target is closed. Clear the dedup window so a
         // brand-new follow-up directive to the same bot is never falsely
@@ -6107,17 +6123,19 @@ impl HubBotEngine {
         } else {
             input.bot_id.trim().to_owned()
         };
+        let origin_room_key = input.origin_room_id.clone();
+        let coalesce_key = (bot_id.clone(), origin_room_key.clone());
         let (digested, spawn_timer) = {
             let mut buffers = lock_mutex(&self.bot_report_coalesce);
             let at_per_bot_capacity = buffers
-                .get(&bot_id)
+                .get(&coalesce_key)
                 .is_some_and(|state| state.reports.len() >= MAX_BUFFERED_PER_BOT);
             let at_global_capacity =
-                !buffers.contains_key(&bot_id) && buffers.len() >= MAX_COALESCE_BOTS;
+                !buffers.contains_key(&coalesce_key) && buffers.len() >= MAX_COALESCE_BOTS;
             if at_per_bot_capacity || at_global_capacity {
                 (false, false)
             } else {
-                let state = buffers.entry(bot_id.clone()).or_default();
+                let state = buffers.entry(coalesce_key.clone()).or_default();
                 state.reports.push(input);
                 if state.timer_active {
                     (true, false)
@@ -6131,11 +6149,14 @@ impl HubBotEngine {
         if spawn_timer {
             let engine = self.clone();
             let timer_bot_id = bot_id;
+            let timer_origin_room_id = origin_room_key;
             tokio::spawn(async move {
                 if engine.report_coalesce_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(engine.report_coalesce_ms)).await;
                 }
-                engine.flush_bot_reports(&timer_bot_id).await;
+                engine
+                    .flush_bot_reports(&timer_bot_id, timer_origin_room_id.as_deref())
+                    .await;
             });
         }
 
@@ -6151,15 +6172,16 @@ impl HubBotEngine {
     /// earlier claims inside one background job. When no LLM configuration is
     /// available at flush time the buffer is dropped silently instead of
     /// failing a job.
-    async fn flush_bot_reports(&self, bot_id: &str) {
+    async fn flush_bot_reports(&self, bot_id: &str, origin_room_id: Option<&str>) {
+        let key = (bot_id.to_owned(), origin_room_id.map(str::to_owned));
         let reports = {
             let mut buffers = lock_mutex(&self.bot_report_coalesce);
-            let Some(state) = buffers.get_mut(bot_id) else {
+            let Some(state) = buffers.get_mut(&key) else {
                 return;
             };
             state.timer_active = false;
             let drained = std::mem::take(&mut state.reports);
-            buffers.remove(bot_id);
+            buffers.remove(&key);
             drained
         };
         if reports.is_empty() {
@@ -6485,11 +6507,12 @@ impl HubBotEngine {
         let loop_result = tokio::time::timeout(budget, async {
             let deadline = Instant::now() + budget;
             let context_timeout = ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT.min(budget);
-            let context = tokio::time::timeout(context_timeout, self.broker.fetch_context())
+            let mut context = tokio::time::timeout(context_timeout, self.broker.fetch_context())
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+            context.turn_room_id = Some(report_room_id.clone());
             let peers = parse_peer_infos(&context.peers);
             let routine_tools = routine_tool_definitions(meta.allow_bot_outreach);
             let checkpoint = self.capture_scope_checkpoint(
@@ -7675,7 +7698,7 @@ impl HubBotEngine {
 
     async fn load_context(&self, request: &HubBotTurnRequest) -> BrokerContext {
         self.record_turn_config(&request.config);
-        match self.broker.fetch_context().await {
+        let mut context = match self.broker.fetch_context().await {
             Ok(mut context) => {
                 if request.config.canonical_provider() == "none"
                     && context.config.canonical_provider() == "none"
@@ -7711,7 +7734,11 @@ impl HubBotEngine {
                     ..BrokerContext::default()
                 }
             }
-        }
+        };
+        // Trusted active-turn room drives durable outbound `source_room_id`
+        // provenance and decision-card placement (Issue #239).
+        context.turn_room_id = Some(request.reply_room_id().to_owned());
+        context
     }
 
     /// Re-fetch live broker state for an in-task handoff. This is fail-open:
@@ -7737,6 +7764,7 @@ impl HubBotEngine {
                 if !request.history.is_empty() {
                     fresh.recent_messages = request.history.clone();
                 }
+                fresh.turn_room_id = Some(request.reply_room_id().to_owned());
                 fresh
             }
             Err(error) => {
@@ -10459,6 +10487,7 @@ async fn refresh_background_context_for_handoff(
             if fresh.config.canonical_provider() != "none" {
                 fresh.config = fresh.config.overlay_cached_credentials(&runtime.config);
             }
+            fresh.turn_room_id = current.turn_room_id.clone();
             fresh
         }
         Err(error) => {
@@ -10499,6 +10528,16 @@ async fn run_background_job_inner(
             ..BrokerContext::default()
         },
     };
+    // Background jobs inherit provenance from the room the job originated in,
+    // falling back to the HubBot operations room when the job has no source.
+    context.turn_room_id = Some(
+        job.source_room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|room| !room.is_empty())
+            .unwrap_or(HUBBOT_ROOM_ID)
+            .to_owned(),
+    );
     let mut peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
         Ok(client) => client,

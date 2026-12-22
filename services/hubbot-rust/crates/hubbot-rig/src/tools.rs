@@ -8324,7 +8324,20 @@ pub async fn execute_broker_action_with_jobs(
             );
             payload.insert("title".to_owned(), json!(title));
             put_opt_string(&mut payload, "summary", summary.as_ref());
-            put_opt_string(&mut payload, "source_room_id", room_id.as_ref());
+            // Issue #239: the active turn's trusted task/group room outranks
+            // any model-supplied room so decision cards stay in the room the
+            // human is actually looking at.
+            let turn_room_id = ctx.turn_room_id.as_deref().map(str::trim);
+            let preferred_room_id: Option<&String> = match turn_room_id {
+                Some(room)
+                    if (room.starts_with("task:") || room.starts_with("grp:"))
+                        && !room.is_empty() =>
+                {
+                    ctx.turn_room_id.as_ref()
+                }
+                _ => room_id.as_ref(),
+            };
+            put_opt_string(&mut payload, "source_room_id", preferred_room_id);
             match broker.create_approval(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60)),
@@ -8350,7 +8363,10 @@ pub async fn execute_broker_action_with_jobs(
                 topic.trim(),
                 question.trim()
             );
-            match broker.send_message(&target, &outbound, None).await {
+            match broker
+                .send_message(&target, &outbound, None, ctx.turn_room_id.as_deref())
+                .await
+            {
                 Ok(response) => {
                     let message_id = message_id_from_response(&response);
                     ActionExecutionResult::success(
@@ -8378,7 +8394,10 @@ pub async fn execute_broker_action_with_jobs(
             {
                 return skip_result;
             }
-            match broker.send_message(&target, text, None).await {
+            match broker
+                .send_message(&target, text, None, ctx.turn_room_id.as_deref())
+                .await
+            {
                 Ok(response) => {
                     let message_id = message_id_from_response(&response);
                     ActionExecutionResult::success(
@@ -8401,7 +8420,10 @@ pub async fn execute_broker_action_with_jobs(
                 // `resolveRecipient('all')` 404s on the broker, so the room
                 // broadcast goes to the dashboard recipient scoped to the
                 // `all` public room instead of a nonexistent `all` peer.
-                return match broker.send_message("dashboard", text, Some("all")).await {
+                return match broker
+                    .send_message("dashboard", text, Some("all"), ctx.turn_room_id.as_deref())
+                    .await
+                {
                     Ok(response) => {
                         let message_id = message_id_from_response(&response);
                         ActionExecutionResult::success(
@@ -8421,7 +8443,10 @@ pub async fn execute_broker_action_with_jobs(
             let mut deliveries = Vec::new();
             let mut failures = Vec::new();
             for recipient in &recipients {
-                match broker.send_message(recipient, text, None).await {
+                match broker
+                    .send_message(recipient, text, None, ctx.turn_room_id.as_deref())
+                    .await
+                {
                     Ok(response) => deliveries.push(json!({
                         "to_id": recipient,
                         "message_id": message_id_from_response(&response),

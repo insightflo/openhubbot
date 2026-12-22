@@ -92,6 +92,13 @@ pub struct BrokerContext {
     pub hub_version: Option<String>,
     #[serde(default)]
     pub hub_capabilities: Option<Value>,
+    /// Trusted room id of the active turn/job (e.g. `task:187`, `grp:alpha`,
+    /// or `direct:hubbot`). Populated by the engine on every execution path
+    /// (foreground chat, confirmed execution, routine, background) and used
+    /// as durable `source_room_id` provenance on HubBot outbound messages
+    /// and decision cards (Issue #239).
+    #[serde(default)]
+    pub turn_room_id: Option<String>,
 }
 
 /// Deserialization shadow capturing the nested `config.user_timezone` /
@@ -122,6 +129,7 @@ struct RawBrokerContext {
     resolved_timezone: String,
     hub_version: Option<String>,
     hub_capabilities: Option<Value>,
+    turn_room_id: Option<String>,
 }
 
 fn config_timezone(config: &Value, key: &str) -> Option<String> {
@@ -174,6 +182,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             resolved_timezone,
             hub_version: raw.hub_version,
             hub_capabilities: raw.hub_capabilities,
+            turn_room_id: raw.turn_room_id,
         })
     }
 }
@@ -203,6 +212,7 @@ impl Default for BrokerContext {
             resolved_timezone: String::new(),
             hub_version: None,
             hub_capabilities: None,
+            turn_room_id: None,
         }
     }
 }
@@ -556,11 +566,16 @@ impl BrokerClient {
     /// Send a HubBot-authored message to any peer using the broker's general
     /// message endpoint. Unlike [`Self::post_hubbot_message`], this is for
     /// bot-to-bot work traffic rather than user-facing HubBot replies.
+    ///
+    /// `room_id` controls the message's destination room (kept `None` for
+    /// outreach so it lands in `direct:<bot>`); `source_room_id` is durable
+    /// provenance for the conversation that initiated the outreach (Issue #239).
     pub async fn send_message(
         &self,
         to_id: &str,
         text: &str,
         room_id: Option<&str>,
+        source_room_id: Option<&str>,
     ) -> Result<Value, BrokerError> {
         let mut body = serde_json::json!({
             "from_id": "hubbot",
@@ -569,6 +584,9 @@ impl BrokerClient {
         });
         if let Some(room_id) = room_id.filter(|value| !value.trim().is_empty()) {
             body["room_id"] = Value::String(room_id.to_owned());
+        }
+        if let Some(source_room_id) = source_room_id.filter(|value| !value.trim().is_empty()) {
+            body["source_room_id"] = Value::String(source_room_id.to_owned());
         }
         self.post_serialized("/api/messages", &body).await
     }
