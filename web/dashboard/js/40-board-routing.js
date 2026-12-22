@@ -1808,7 +1808,8 @@ $('ktmTaskToggle').addEventListener('click',() => {
 });
 $('boardBackBtn').addEventListener('click',() => setBoardMode(false));
 $('boardNewBtn').addEventListener('click',() => openTaskDialog(null));
-$('boardSearch').addEventListener('input',() => { boardSearchQuery = $('boardSearch').value; writeWorkspaceRouteHash('board'); renderBoard(); });
+const boardSearchDebounce = createDebouncedInputHandler(() => { boardSearchQuery = $('boardSearch').value; writeWorkspaceRouteHash('board'); renderBoard(); }, 120);
+$('boardSearch').addEventListener('input',() => boardSearchDebounce.trigger(!$('boardSearch').value)); $('boardSearch').addEventListener('keydown',e => { if (e.key === 'Enter' || e.key === 'Escape') boardSearchDebounce.flush(); });
 if ($('boardQuickAddPriority')) {
  $('boardQuickAddPriority').addEventListener('click', () => {
   boardQuickAddHigh = !boardQuickAddHigh;

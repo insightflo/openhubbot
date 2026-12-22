@@ -813,11 +813,12 @@ function filterBoardTasks(tasks, opts = {}) {
   return true;
  });
 }
-function createDraftStore(storage, storageKey = 'peers_bridge.drafts') {
+function createDraftStore(storage, storageKey = 'peers_bridge.drafts', options = {}) {
+ const hasStorage = Boolean(storage && typeof storage.getItem === 'function');
  const readMap = () => {
   const out = Object.create(null);
   try {
-   if (!storage || typeof storage.getItem !== 'function') return out;
+   if (!hasStorage) return out;
    const parsed = JSON.parse(storage.getItem(storageKey) || '{}');
    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     for (const [k, v] of Object.entries(parsed)) {
@@ -837,38 +838,75 @@ function createDraftStore(storage, storageKey = 'peers_bridge.drafts') {
    storage.setItem(storageKey, JSON.stringify(clean));
   } catch {}
  };
+ const debounceMs = Number(options && options.debounceMs) || 0;
+ let cache = readMap();
+ let dirty = Object.create(null);
+ let timer = null;
+ const persistDirty = () => {
+  if (timer != null) { clearTimeout(timer); timer = null; }
+  const pending = Object.keys(dirty);
+  if (!pending.length) return;
+  const merged = hasStorage ? readMap() : Object.assign(Object.create(null), cache);
+  for (const k of pending) {
+   const v = dirty[k];
+   if (typeof v === 'string' && v.trim()) merged[k] = v;
+   else delete merged[k];
+  }
+  dirty = Object.create(null);
+  writeMap(merged);
+  cache = merged;
+ };
+ const schedule = () => {
+  if (debounceMs <= 0 || typeof setTimeout !== 'function') { persistDirty(); return; }
+  if (timer == null) timer = setTimeout(persistDirty, debounceMs);
+ };
  return {
   get(roomId) {
    if (!roomId) return '';
-   const map = readMap();
-   return typeof map[roomId] === 'string' ? map[roomId] : '';
+   return typeof cache[roomId] === 'string' ? cache[roomId] : '';
   },
   set(roomId, value) {
    if (!roomId || roomId === 'history') return false;
-   const map = readMap();
    const next = String(value == null ? '' : value);
-   const had = Boolean(map[roomId]);
-   if (next.trim()) map[roomId] = next;
-   else delete map[roomId];
-   writeMap(map);
-   return had !== Boolean(map[roomId]);
+   const had = Boolean(cache[roomId]);
+   if (next.trim()) cache[roomId] = next;
+   else delete cache[roomId];
+   dirty[roomId] = next.trim() ? next : null;
+   schedule();
+   return had !== Boolean(cache[roomId]);
   },
   remove(roomId) {
    if (!roomId) return false;
-   const map = readMap();
-   if (!(roomId in map)) return false;
-   delete map[roomId];
-   writeMap(map);
-   return true;
+   const existed = roomId in cache;
+   delete cache[roomId];
+   dirty[roomId] = null;
+   persistDirty();
+   return existed;
   },
   has(roomId) {
    if (!roomId) return false;
-   const map = readMap();
-   return Boolean(map[roomId] && map[roomId].trim());
+   return Boolean(cache[roomId] && cache[roomId].trim());
   },
   keys() {
-   return Object.keys(readMap()).sort();
+   return Object.keys(cache).sort();
   },
+  flush() {
+   persistDirty();
+  },
+ };
+}
+function createDebouncedInputHandler(fn, delayMs = 120) {
+ let timer = null;
+ const cancel = () => { if (timer != null) { clearTimeout(timer); timer = null; } };
+ const run = () => { timer = null; fn(); };
+ return {
+  trigger(immediate) {
+   cancel();
+   if (immediate || !(delayMs > 0) || typeof setTimeout !== 'function') run();
+   else timer = setTimeout(run, delayMs);
+  },
+  flush() { if (timer != null) { cancel(); run(); } },
+  cancel,
  };
 }
 function computeFirstUnreadMessageId(rawMessages, meId, isDeliveredFn, endpointFn) {
