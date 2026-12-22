@@ -105,6 +105,7 @@ class MockModelsServer:
 
 class LiveBrokerTestCase(unittest.TestCase):
     allow_private_models = True
+    extra_env: dict[str, str] = {}
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -135,6 +136,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         )
         for name in ("HUBBOT_PROVIDER", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY"):
             env.pop(name, None)
+        env.update(getattr(cls, "extra_env", {}) or {})
         if cls.allow_private_models:
             env["CLAUDE_PEERS_ALLOW_PRIVATE_HUBBOT_MODELS"] = "1"
         else:
@@ -220,6 +222,21 @@ class LiveBrokerTestCase(unittest.TestCase):
 
     def _provider(self, payload: dict, provider_id: str) -> dict:
         return next(item for item in payload["providers"] if item["id"] == provider_id)
+
+    def _raw_hubbot_config(self) -> tuple[str, dict]:
+        conn = sqlite3.connect(str(self.root / "peers.db"))
+        try:
+            row = conn.execute(
+                "SELECT value FROM hub_settings WHERE key = 'hubbot_config'"
+            ).fetchone()
+        finally:
+            conn.close()
+        raw = row[0] if row else ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        return raw, parsed
 
 
 class CredentialEndpointTests(LiveBrokerTestCase):
@@ -344,6 +361,78 @@ class CredentialEndpointTests(LiveBrokerTestCase):
         providers = {p["id"]: p for p in deleted["providers"]}
         self.assertFalse(providers["anthropic"]["connected"])
         self.assertEqual(deleted["config"]["provider"], "openai")
+
+    def test_base_url_and_key_change_updates_primary_and_inherit_frontier_slot(self) -> None:
+        old_base = "https://compat-a.example.com/v1"
+        new_base = "https://compat-b.example.com/v1"
+        old_key = "sk-compat-old-key-1111"
+        new_key = "sk-compat-new-key-9999"
+        self._put_config(
+            {
+                "provider": "openai-compat",
+                "auth_type": "api_key",
+                "model": "compat-model-a",
+                "base_url": old_base,
+                "api_key": old_key,
+                "frontier_provider": "openai-compat",
+                "frontier_model": "compat-model-a",
+                "frontier_base_url": old_base,
+                "frontier_credential_mode": "inherit",
+            }
+        )
+        status, before, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, before)
+        self.assertEqual(before["config"]["base_url"], old_base)
+        self.assertTrue(before["config"]["api_key_hint"].endswith(old_key[-4:]))
+        self.assertEqual(before["config"]["frontier_base_url"], old_base)
+        self.assertEqual(before["config"]["frontier_credential_mode"], "inherit")
+        self.assertTrue(before["config"]["frontier_api_key_hint"].endswith(old_key[-4:]))
+
+        status, payload, raw = self._request(
+            "PUT",
+            "/api/hubbot/providers/openai-compat/credential",
+            {"base_url": new_base, "api_key": new_key},
+        )
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(new_key, raw)
+        config = payload["config"]
+        self.assertEqual(config["provider"], "openai-compat")
+        self.assertEqual(config["base_url"], new_base)
+        self.assertTrue(config["has_api_key"])
+        self.assertTrue(config["api_key_hint"].endswith(new_key[-4:]))
+        self.assertEqual(config["frontier_provider"], "openai-compat")
+        self.assertEqual(config["frontier_base_url"], new_base)
+        self.assertEqual(config["frontier_credential_mode"], "inherit")
+        self.assertTrue(config["has_frontier_api_key"])
+        self.assertTrue(config["frontier_api_key_hint"].endswith(new_key[-4:]))
+
+        # A later "apply as primary" config save must keep the new endpoint/key
+        # instead of reverting the vault to the old key.
+        self._put_config(
+            {
+                "provider": "openai-compat",
+                "auth_type": "api_key",
+                "model": "compat-model-a",
+                "base_url": new_base,
+            }
+        )
+        status, after, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after)
+        cfg = after["config"]
+        self.assertEqual(cfg["base_url"], new_base)
+        self.assertTrue(cfg["has_api_key"])
+        self.assertTrue(cfg["api_key_hint"].endswith(new_key[-4:]))
+        self.assertFalse(cfg["api_key_hint"].endswith(old_key[-4:]))
+        self.assertEqual(cfg["frontier_base_url"], new_base)
+        self.assertEqual(cfg["frontier_credential_mode"], "inherit")
+        self.assertTrue(cfg["has_frontier_api_key"])
+        self.assertTrue(cfg["frontier_api_key_hint"].endswith(new_key[-4:]))
+        _, stored = self._raw_hubbot_config()
+        self.assertEqual(stored.get("api_key"), new_key)
+        self.assertEqual(
+            (stored.get("provider_credentials") or {}).get("openai-compat", {}).get("api_key"),
+            new_key,
+        )
 
     def test_compat_base_url_change_requires_explicit_api_key(self) -> None:
         status, payload, _ = self._request(
@@ -472,6 +561,43 @@ class CredentialModeTests(LiveBrokerTestCase):
         )
         status, payload, _ = self._request("GET", "/api/hubbot/config")
         self.assertFalse(payload["config"]["has_decision_api_key"])
+
+
+class EnvOnlyConfigTests(LiveBrokerTestCase):
+    extra_env = {
+        "HUBBOT_PROVIDER": "openai",
+        "HUBBOT_MODEL": "gpt-4o-mini",
+        "HUBBOT_API_KEY": "sk-env-only-1234567890",
+    }
+
+    def test_unrelated_save_preserves_env_provider_model_key_without_persisting_env_key(self) -> None:
+        status, before, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, before)
+        self.assertEqual(before["config"]["provider"], "openai")
+        self.assertEqual(before["config"]["model"], "gpt-4o-mini")
+        self.assertTrue(before["config"]["has_api_key"])
+
+        self._put_config({"auto_welcome": False})
+
+        status, after, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, after)
+        cfg = after["config"]
+        self.assertEqual(cfg["provider"], "openai")
+        self.assertEqual(cfg["model"], "gpt-4o-mini")
+        self.assertTrue(cfg["has_api_key"])
+        self.assertTrue(cfg["api_key_hint"].endswith("7890"))
+        self.assertFalse(cfg["auto_welcome"])
+
+        raw_db, stored = self._raw_hubbot_config()
+        self.assertNotIn("sk-env-only-1234567890", raw_db)
+        self.assertNotEqual(stored.get("provider"), "none")
+        self.assertNotIn("provider", stored)
+        self.assertNotIn("model", stored)
+        self.assertNotIn("api_key", stored)
+        creds = stored.get("provider_credentials") or {}
+        for entry in creds.values():
+            if isinstance(entry, dict):
+                self.assertNotIn("api_key", entry)
 
 
 class ModelsEndpointTests(LiveBrokerTestCase):

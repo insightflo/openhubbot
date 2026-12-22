@@ -714,27 +714,26 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     return (status: 'disconnected', hint: '');
   }
 
-  /// `true` when the provider has a saved credential (active or vaulted).
+  /// `true` when THIS provider has a saved credential (active or vaulted).
+  /// Never inferred from another primary provider's key: a global
+  /// `has_api_key` on the 주 모델 must not mark every API-key provider saved.
   bool _providerKeySaved(String id, AppStrings s) {
     if (_savedCredentialProviders.contains(id)) return true;
-    final cfg = _controller.hubBotConfig;
-    if (cfg.apiKeySet || cfg.apiKeyHint.trim().isNotEmpty) {
-      if (_normalizeProviderId(cfg.provider) == id ||
-          _isApiKeyProvider(id)) {
+    for (final spec in _providers) {
+      if (_normalizeProviderId(spec.id) != id) continue;
+      if (spec.connectionHint.trim().isNotEmpty) return true;
+      if (_isApiKeyProvider(id) && spec.connectionStatus == 'connected') {
         return true;
       }
     }
-    for (final spec in _providers) {
-      if (_normalizeProviderId(spec.id) == id &&
-          spec.connectionReported &&
-          spec.connectionStatus == 'connected') {
-        return true;
-      }
+    final cfg = _controller.hubBotConfig;
+    if (_normalizeProviderId(cfg.provider) == id && cfg.apiKeySet) {
+      return true;
     }
     return _connectionOf(id, s).status == 'connected';
   }
 
-  /// Masked hint for a provider's saved key, safe to show.
+  /// Masked hint for THIS provider's saved key, safe to show.
   String _providerKeyHint(String id) {
     for (final spec in _providers) {
       if (_normalizeProviderId(spec.id) == id &&
@@ -745,7 +744,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     final cfg = _controller.hubBotConfig;
     final hint = cfg.apiKeyHint.trim();
     if (hint.isNotEmpty &&
-        (_normalizeProviderId(cfg.provider) == id || _isApiKeyProvider(id))) {
+        _normalizeProviderId(cfg.provider) == id &&
+        cfg.apiKeySet) {
       return hint;
     }
     return '';

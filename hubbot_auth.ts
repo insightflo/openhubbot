@@ -1625,8 +1625,42 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   fallback_models?: HubBotFallbackModelPatch[];
 }): HubBotConfig {
   // RAW stored config only: never hydrate vault/env keys into stored fields.
-  const current = loadHubBotConfigInternal(host, { applyEnv: false, hydrate: false });
   const storedRaw = readStoredConfig(host);
+  const currentRaw = loadHubBotConfigInternal(host, { applyEnv: false, hydrate: false });
+  const patchedPrimaryProvider = typeof patch.provider === "string";
+  const patchedPrimaryAuthType = typeof patch.auth_type === "string";
+  const patchedPrimaryModel = typeof patch.model === "string";
+  const patchedPrimaryBaseUrl = typeof patch.base_url === "string";
+  const storedProviderPresent = asTrimmedString(storedRaw.provider) !== "";
+  const storedAuthTypePresent = normalizeAuthType(storedRaw.auth_type) !== null;
+  const storedModelPresent = asTrimmedString(storedRaw.model) !== "";
+  const storedBaseUrlPresent = normalizeHubBotBaseUrl(asTrimmedString(storedRaw.base_url)) !== "";
+  // Env-only primary hub: seed the working config with the env-resolved
+  // provider/model/base_url so an unrelated save never materializes
+  // `provider: "none"` / `model: ""`. The env API key is NEVER copied into
+  // the working config, the primary api_key, or any slot.
+  let envInheritedFromEnv = false;
+  let current = currentRaw;
+  if (!storedProviderPresent && !patchedPrimaryProvider) {
+    const envResolved = loadHubBotConfigInternal(host, { applyEnv: true, hydrate: false });
+    if (envResolved.provider !== "none") {
+      envInheritedFromEnv = true;
+      current = {
+        ...currentRaw,
+        provider: envResolved.provider,
+        auth_type: envResolved.auth_type,
+        model: envResolved.model,
+        base_url: envResolved.base_url,
+      };
+    }
+  }
+  // Only persist primary fields this save can claim: previously stored, or
+  // explicitly part of the patch. An unrelated save on an env-only hub writes
+  // neither provider/auth_type nor model/base_url into storage.
+  const persistPrimaryProvider = patchedPrimaryProvider || storedProviderPresent;
+  const persistPrimaryAuthType = persistPrimaryProvider || patchedPrimaryAuthType || storedAuthTypePresent;
+  const persistPrimaryModel = persistPrimaryProvider || patchedPrimaryModel || storedModelPresent;
+  const persistPrimaryBaseUrl = persistPrimaryProvider || patchedPrimaryBaseUrl || storedBaseUrlPresent;
   const vault = normalizeStoredProviderCredentials(storedRaw.provider_credentials);
   // First-save migration: seed the legacy single-provider key into the vault
   // before any mutation so switching away and back never loses it.
@@ -2023,7 +2057,9 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     // (even within the same provider) drops the in-flight key unless supplied
     // again. The vault entry is never rebound or deleted by this boundary.
     if (!explicitPrimaryKey && primaryEndpointChanged) next.api_key = "";
-    // Vault resolution runs after the boundary drop-check.
+    // Vault resolution runs after the boundary drop-check. An env-inherited
+    // primary never pulls env secrets through this path; only explicit stored
+    // vault rows can be matched below.
     if (!next.api_key && !patch.clear_api_key) {
       next.api_key = hubBotVaultApiKeyFor(vault, next.provider, next.base_url);
     }
@@ -2088,7 +2124,8 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       explicitFallbackKey,
     );
   }
-  if (next.provider !== "none") {
+  const skipEnvPrimaryVaultWrite = envInheritedFromEnv && !explicitPrimaryKey && !patch.clear_api_key;
+  if (next.provider !== "none" && !skipEnvPrimaryVaultWrite) {
     if (patch.clear_api_key) {
       persistHubBotVaultCredential(vault, next.provider, next.base_url, next.model, "", true);
     } else if (explicitPrimaryKey || !primaryEndpointChanged) {
@@ -2102,7 +2139,17 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     }
   }
   const store = hubBotCredentialStoreFor(host);
-  if (next.auth_type === "subscription") {
+  const skipEnvPrimaryAuthMutation = envInheritedFromEnv
+    && !patchedPrimaryProvider
+    && !patch.clear_oauth_token
+    && !(typeof patch.oauth_token === "string" && patch.oauth_token.trim())
+    && !(typeof patch.oauth_refresh_token === "string" && patch.oauth_refresh_token.trim());
+  if (skipEnvPrimaryAuthMutation) {
+    // Leave env-inherited primary OAuth storage untouched on unrelated saves.
+    next.oauth_token = current.oauth_token;
+    next.oauth_refresh_token = current.oauth_refresh_token;
+    next.oauth_refresh_url = current.oauth_refresh_url;
+  } else if (next.auth_type === "subscription") {
     const existing = store.getProvider(next.provider);
     const oauthToken = patch.clear_oauth_token
       ? ""
@@ -2130,11 +2177,13 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.oauth_refresh_url = "";
   }
   const stored: StoredHubBotConfig = {
-    provider: next.provider,
-    auth_type: next.auth_type,
-    model: next.model,
-    base_url: next.base_url,
-    ...(next.auth_type === "api_key" && next.api_key ? { api_key: next.api_key } : {}),
+    ...(persistPrimaryProvider ? { provider: next.provider } : {}),
+    ...(persistPrimaryAuthType ? { auth_type: next.auth_type } : {}),
+    ...(persistPrimaryModel ? { model: next.model } : {}),
+    ...(persistPrimaryBaseUrl ? { base_url: next.base_url } : {}),
+    ...(next.auth_type === "api_key" && next.api_key && (persistPrimaryProvider || explicitPrimaryKey)
+      ? { api_key: next.api_key }
+      : {}),
     oauth_refresh_url: next.oauth_refresh_url,
     confirm_before_action: next.confirm_before_action,
     auto_welcome: next.auto_welcome,
@@ -4074,50 +4123,58 @@ function providerSlotMatchesVaultEndpoint(
 function propagateVaultKeyMutation(
   stored: StoredHubBotConfig,
   targetProvider: string,
-  targetBaseUrl: string,
+  matchBaseUrl: string,
   prevVaultKey: string,
   operation: "put" | "delete",
+  rebindBaseUrl = "",
 ): void {
   const nextMode: HubBotCredentialMode = operation === "put" ? "inherit" : "none";
+  // A slot follows the vault mutation when it explicitly inherits, or when it
+  // still carries a stale copy of the previous vault key. Distinct `own` keys
+  // are always preserved.
   const staleCopyMatches = (key: unknown, rawMode: unknown): boolean =>
-    (Boolean(prevVaultKey) && asTrimmedString(key) === prevVaultKey)
-    || (operation === "delete" && legacyHubBotCredentialMode(rawMode, key) === "inherit");
+    legacyHubBotCredentialMode(rawMode, key) === "inherit"
+    || (Boolean(prevVaultKey) && asTrimmedString(key) === prevVaultKey);
   // Frontier slot.
   if (
-    providerSlotMatchesVaultEndpoint(stored.frontier_provider, stored.frontier_base_url, targetProvider, targetBaseUrl)
+    providerSlotMatchesVaultEndpoint(stored.frontier_provider, stored.frontier_base_url, targetProvider, matchBaseUrl)
     && staleCopyMatches(stored.frontier_api_key, stored.frontier_credential_mode)
   ) {
     delete stored.frontier_api_key;
     stored.frontier_credential_mode = nextMode;
+    if (operation === "put" && rebindBaseUrl) stored.frontier_base_url = rebindBaseUrl;
   }
   // Flat fallback slot.
   if (
-    providerSlotMatchesVaultEndpoint(stored.fallback_provider, stored.fallback_base_url, targetProvider, targetBaseUrl)
+    providerSlotMatchesVaultEndpoint(stored.fallback_provider, stored.fallback_base_url, targetProvider, matchBaseUrl)
     && staleCopyMatches(stored.fallback_api_key, stored.fallback_credential_mode)
   ) {
     delete stored.fallback_api_key;
     stored.fallback_credential_mode = nextMode;
+    if (operation === "put" && rebindBaseUrl) stored.fallback_base_url = rebindBaseUrl;
   }
   // Ordered chain entries.
   if (Array.isArray(stored.fallback_models)) {
     for (const entry of stored.fallback_models) {
       if (
         entry
-        && providerSlotMatchesVaultEndpoint(entry.provider, entry.base_url, targetProvider, targetBaseUrl)
+        && providerSlotMatchesVaultEndpoint(entry.provider, entry.base_url, targetProvider, matchBaseUrl)
         && staleCopyMatches(entry.api_key, entry.credential_mode)
       ) {
         delete entry.api_key;
         entry.credential_mode = nextMode;
+        if (operation === "put" && rebindBaseUrl) entry.base_url = rebindBaseUrl;
       }
     }
   }
   // Decision slot (mapped provider semantics).
   if (
-    decisionSlotMatchesVaultProvider(stored, targetProvider, targetBaseUrl)
+    decisionSlotMatchesVaultProvider(stored, targetProvider, matchBaseUrl)
     && staleCopyMatches(stored.decision_api_key, stored.decision_credential_mode)
   ) {
     delete stored.decision_api_key;
     stored.decision_credential_mode = nextMode;
+    if (operation === "put" && rebindBaseUrl) stored.decision_base_url = rebindBaseUrl;
   }
 }
 
@@ -4157,6 +4214,9 @@ export function putHubBotProviderCredential(
   const prevVaultKey = asTrimmedString(existing.api_key);
   const storedPrimarySame = normalizeHubBotProviderId(asTrimmedString(stored.provider)) === id;
   const storedPrimaryBase = storedPrimarySame ? normalizeHubBotBaseUrl(asTrimmedString(stored.base_url)) : "";
+  const prevEffectiveBase = existingBase
+    || storedPrimaryBase
+    || normalizeHubBotBaseUrl(spec.default_base_url ?? "");
   const nextBase = requestedBase
     || existingBase
     || storedPrimaryBase
@@ -4172,16 +4232,31 @@ export function putHubBotProviderCredential(
   if (Object.keys(nextEntry).length) vault[id] = nextEntry;
   else delete vault[id];
 
-  // Update primary stored credential when it targets the same effective endpoint.
-  const targetBase = nextBase;
-  if (normalizeHubBotProviderId(asTrimmedString(stored.provider)) === id) {
-    if (providerSlotMatchesVaultEndpoint(stored.provider, stored.base_url, id, targetBase)) {
+  // Update primary stored credential when it targeted the PREVIOUS effective
+  // endpoint (or had an empty base_url). Matching against the previous URL is
+  // what lets a provider base_url + key change keep the primary in sync
+  // instead of silently leaving it bound to the old endpoint/key.
+  if (storedPrimarySame) {
+    const primaryMatchesPrevious = providerSlotMatchesVaultEndpoint(
+      stored.provider,
+      stored.base_url,
+      id,
+      prevEffectiveBase,
+    ) || !asTrimmedString(stored.base_url);
+    if (primaryMatchesPrevious) {
       if (nextKey) stored.api_key = nextKey;
       else delete stored.api_key;
-      if (requestedBase) stored.base_url = requestedBase;
+      if (requestedBase) stored.base_url = nextBase;
     }
   }
-  propagateVaultKeyMutation(stored, id, targetBase, prevVaultKey, "put");
+  propagateVaultKeyMutation(
+    stored,
+    id,
+    prevEffectiveBase,
+    prevVaultKey,
+    "put",
+    requestedBase ? nextBase : "",
+  );
   stored.provider_credentials = Object.keys(vault).length ? vault : undefined;
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
   void invalidateHubBotModelsCacheFor(id);
@@ -4204,17 +4279,22 @@ export function deleteHubBotProviderCredential(
   const existingBase = normalizeHubBotBaseUrl(asTrimmedString(existing.base_url));
   const storedPrimarySame = normalizeHubBotProviderId(asTrimmedString(stored.provider)) === id;
   const storedPrimaryBase = storedPrimarySame ? normalizeHubBotBaseUrl(asTrimmedString(stored.base_url)) : "";
-  const targetBase = existingBase || storedPrimaryBase || normalizeHubBotBaseUrl(spec.default_base_url ?? "");
+  const prevEffectiveBase = existingBase
+    || storedPrimaryBase
+    || normalizeHubBotBaseUrl(spec.default_base_url ?? "");
   const nextEntry: StoredHubBotProviderCredential = { ...existing };
   delete nextEntry.api_key;
   if (Object.keys(nextEntry).length) vault[id] = nextEntry;
   else delete vault[id];
-  if (normalizeHubBotProviderId(asTrimmedString(stored.provider)) === id) {
-    if (providerSlotMatchesVaultEndpoint(stored.provider, stored.base_url, id, targetBase)) {
+  if (storedPrimarySame) {
+    if (
+      providerSlotMatchesVaultEndpoint(stored.provider, stored.base_url, id, prevEffectiveBase)
+      || !asTrimmedString(stored.base_url)
+    ) {
       delete stored.api_key;
     }
   }
-  propagateVaultKeyMutation(stored, id, targetBase, prevVaultKey, "delete");
+  propagateVaultKeyMutation(stored, id, prevEffectiveBase, prevVaultKey, "delete");
   stored.provider_credentials = Object.keys(vault).length ? vault : undefined;
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
   void invalidateHubBotModelsCacheFor(id);

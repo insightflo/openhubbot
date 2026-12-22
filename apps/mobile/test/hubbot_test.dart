@@ -1932,7 +1932,8 @@ void main() {
         'POST /hubbot/test', (tester) async {
       final fake = _FakeHub(
         configPayload: <String, dynamic>{
-          ..._configPayload(),
+          ..._configPayload(provider: 'openai'),
+          'auth_type': 'api_key',
           'api_key_set': true,
           'api_key_hint': '••••1',
         },
@@ -2529,7 +2530,8 @@ void main() {
         (tester) async {
       final fake = _FakeHub(
         configPayload: {
-          ..._configPayload(),
+          ..._configPayload(provider: 'openai'),
+          'auth_type': 'api_key',
           'api_key_set': true,
           'api_key_hint': '••••7c31',
         },

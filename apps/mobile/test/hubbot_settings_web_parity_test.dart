@@ -104,6 +104,7 @@ Map<String, dynamic> _providerEntry(
   String authType = 'api_key',
   bool? connected,
   String connectionStatus = 'disconnected',
+  String connectionHint = '',
 }) {
   final entry = <String, dynamic>{
     'id': id,
@@ -113,6 +114,9 @@ Map<String, dynamic> _providerEntry(
   if (connected != null) {
     entry['connected'] = connected;
     entry['connection_status'] = connectionStatus;
+  }
+  if (connectionHint.isNotEmpty) {
+    entry['connection_hint'] = connectionHint;
   }
   return entry;
 }
@@ -1488,6 +1492,63 @@ void main() {
       expect(
         find.byKey(const ValueKey('hubbot-provider-save-key-btn')),
         findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('disconnected API provider never inherits the primary key '
+        'hint and stays on step 1', (tester) async {
+      final fake = _FakeHub(
+        configPayload: <String, dynamic>{
+          ..._configPayload(
+            provider: 'openai',
+            model: 'gpt-5.2',
+            providers: <Map<String, dynamic>>[
+              _providerEntry(
+                'openai',
+                'OpenAI',
+                connected: true,
+                connectionStatus: 'connected',
+                connectionHint: 'sk-••••1234',
+              ),
+              _providerEntry(
+                'anthropic',
+                'Anthropic',
+                connected: false,
+                connectionStatus: 'disconnected',
+              ),
+            ],
+          ),
+          'api_key_set': true,
+          'api_key_hint': 'sk-••••1234',
+        },
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _openProviderDetail(tester, 'anthropic');
+
+      // The primary OpenAI key hint must not leak into Anthropic's panel.
+      expect(find.textContaining('sk-••••1234'), findsNothing);
+      expect(find.textContaining('1234'), findsNothing);
+
+      // Step 1 UI is shown: key field + save-key button, no model picker or
+      // delete-key action.
+      expect(find.byKey(const ValueKey('hubbot-api-key-field')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-base-url-field')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-save-key-btn')),
+        findsOneWidget,
+      );
+      expect(find.text('키 저장 · 모델 불러오기'), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-delete-key-btn')),
+        findsNothing,
       );
       expect(tester.takeException(), isNull);
     });
