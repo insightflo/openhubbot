@@ -566,7 +566,7 @@
   <div id="hubbotPanelSub" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabSub" tabindex="0">
    <p class="hubbot-card-note" id="hubbotSubIntro">이미 로그인한 공식 CLI가 있으면 재로그인 없이 그대로 연결됩니다. 설치 여부를 자동으로 감지합니다.</p>
    <div id="hubbotSubCards" class="hubbot-card-grid"></div>
-   <div class="hubbot-card">
+   <div id="hubbotOauthCard" class="hubbot-card">
     <div class="hubbot-card-head"><span class="hubbot-card-title">OAuth / 구독 토큰 직접 연결</span><span class="hubbot-card-state" id="hubbotOauthState">선택 사항</span></div>
     <p class="hubbot-card-note">이미 발급받은 구독 토큰과 엔드포인트를 직접 입력해 연결합니다.</p>
     <div class="hubbot-field-grid">
@@ -944,12 +944,14 @@
    <div id="hubbotJobsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div id="hubbotJobList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
   </section>
-  <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
-  <div class="svc-guide-foot">
-   <button type="button" id="hubbotTestBtn"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결 테스트</span></button>
-   <button type="button" id="hubbotResetBtn">기본 모드로 초기화</button>
-   <button type="button" id="hubbotCloseBtn">닫기</button>
-   <button type="submit" id="hubbotSaveBtn" class="primary">저장</button>
+  <div class="hubbot-sticky-foot">
+   <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
+   <div class="svc-guide-foot">
+    <button type="button" id="hubbotTestBtn"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결 테스트</span></button>
+    <button type="button" id="hubbotResetBtn">기본 모드로 초기화</button>
+    <button type="button" id="hubbotCloseBtn">닫기</button>
+    <button type="submit" id="hubbotSaveBtn" class="primary">저장</button>
+   </div>
   </div>
  </form>
 </dialog>

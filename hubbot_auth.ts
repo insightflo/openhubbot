@@ -1366,6 +1366,12 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.base_url = "";
     next.api_key = "";
   } else {
+    // Provider switch: previous provider's credentials/base_url must never
+    // follow the new provider unless the caller explicitly supplied new ones.
+    if (next.provider !== current.provider) {
+      next.api_key = "";
+      if (!(typeof patch.base_url === "string" && patch.base_url.trim())) next.base_url = "";
+    }
     next.auth_type = spec.auth_type;
     if (!next.model) next.model = spec.default_model;
     if (!next.base_url) next.base_url = spec.default_base_url;
@@ -1391,7 +1397,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       ? ""
       : (typeof patch.oauth_refresh_token === "string" && patch.oauth_refresh_token.trim()
         ? patch.oauth_refresh_token.trim()
-        : existing.oauth_refresh_token ?? current.oauth_refresh_token);
+        : existing.oauth_refresh_token ?? (next.provider !== current.provider ? "" : current.oauth_refresh_token));
     if (oauthToken || refreshToken) {
       store.setProvider(next.provider, {
         oauth_token: oauthToken,
@@ -2638,6 +2644,16 @@ export async function testHubBotConnection(
   // without credentials they still report stage 1 without any network call.
   if (spec && !config.base_url && (spec.free_tier || spec.api_key_optional_for_free)) {
     config.base_url = spec.default_base_url;
+  }
+  if (config.provider !== loaded.provider) {
+    const cred = hubBotCredentialStoreFor(host).read().providers[config.provider] ?? {};
+    config.api_key = override.api_key ?? asTrimmedString(process.env.HUBBOT_API_KEY);
+    config.oauth_token = override.oauth_token ?? asTrimmedString(
+      cred.oauth_token ?? (config.provider === "oauth-bearer" ? process.env.HUBBOT_OAUTH_TOKEN : ""),
+    );
+    config.oauth_refresh_token = "";
+    config.base_url = normalizeHubBotBaseUrl(override.base_url ?? spec?.default_base_url ?? "");
+    config.model = override.model ?? spec?.default_model ?? "";
   }
   const mode = deriveHubBotMode(config);
   const started = Date.now();

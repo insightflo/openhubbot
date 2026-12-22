@@ -613,6 +613,7 @@ function applyHubBotProviderDefaults() {
  if (model) model.value = def.model;
 }
 function applyHubBotProviderPreset(providerId) {
+ if (typeof markHubBotOauthDirty === 'function') markHubBotOauthDirty();
  const def = hubBotProviderDefaultsFor(hubBotConfigCache, providerId);
  if (!def) return;
  if ($('hubbotOauthBaseUrl')) $('hubbotOauthBaseUrl').value = def.baseUrl;
@@ -631,9 +632,10 @@ if ($('hubbotSettingsCloseX')) $('hubbotSettingsCloseX').addEventListener('click
 if ($('hubbotCloseBtn')) $('hubbotCloseBtn').addEventListener('click', closeHubBotSettingsDialog);
 if ($('hubbotSettingsDialog')) {
  $('hubbotSettingsDialog').addEventListener('click', event => { if (event.target === $('hubbotSettingsDialog')) closeHubBotSettingsDialog(); });
- $('hubbotSettingsDialog').addEventListener('cancel', () => { stopHubBotAuthPolling(); });
+ $('hubbotSettingsDialog').addEventListener('cancel', () => { stopHubBotAuthPolling(); if (typeof hubBotOnProviderDialogClosed === 'function') hubBotOnProviderDialogClosed(); });
  $('hubbotSettingsDialog').addEventListener('close', () => {
   stopHubBotAuthPolling();
+  if (typeof hubBotOnProviderDialogClosed === 'function') hubBotOnProviderDialogClosed();
   hubBotAuthFlow = null;
   setHubBotAuthStatus('', 'success');
   const focusTarget = hubBotSettingsReturnFocus;

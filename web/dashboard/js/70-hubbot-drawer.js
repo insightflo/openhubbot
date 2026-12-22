@@ -227,12 +227,10 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
  const oauthModel = text(v.oauthModel).trim();
  const oauthRefreshUrl = text(v.oauthRefreshUrl).trim();
  const oauthRefreshToken = text(v.oauthRefreshToken).trim();
- // Canonical broker contract: any OAuth material means provider=oauth-bearer + auth_type=subscription.
- const isOauth = Boolean(oauthToken || oauthBaseUrl || oauthRefreshUrl);
+ const saveIntent = text(v.saveIntent).trim().toLowerCase();
+ const legacyOauth = Boolean(oauthToken || oauthBaseUrl || oauthRefreshUrl);
+ const isOauth = saveIntent === 'oauth' || ((saveIntent !== 'api' && saveIntent !== 'preserve') && legacyOauth);
  const payload = {
-  provider: isOauth ? 'oauth-bearer' : provider,
-  base_url: isOauth ? (oauthBaseUrl || baseUrl) : baseUrl,
-  model: isOauth ? (oauthModel || model) : model,
   confirm_before_action: v.confirmBeforeAction !== false,
   auto_welcome: v.autoWelcome !== false,
   proactive_watchdog: v.proactiveWatchdog !== false,
@@ -240,6 +238,15 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
   system_prompt_extra: text(v.systemPromptExtra).trim(),
   user_timezone: text(v.userTimezone).trim(),
  };
+ if (saveIntent === 'preserve') {
+  // Preserve mode never touches provider/model/base/auth or OAuth fields.
+  payload.reasoning_effort = hubBotNormalizeReasoningEffort(v.reasoningEffort, hubBotReasoningLevelsFor(ex, text(ex.provider).trim(), text(ex.model).trim()));
+  return payload;
+ }
+ payload.provider = isOauth ? 'oauth-bearer' : provider;
+ const oauthCanBorrowApi = saveIntent !== 'oauth';
+ payload.base_url = isOauth ? (oauthBaseUrl || (oauthCanBorrowApi ? baseUrl : '')) : baseUrl;
+ payload.model = isOauth ? (oauthModel || (oauthCanBorrowApi ? model : '')) : model;
  if (isOauth) {
   payload.auth_type = 'subscription';
   if (oauthToken) payload.oauth_token = oauthToken;
@@ -1038,6 +1045,7 @@ function setHubBotSettingsStatus(message, kind = 'error') {
  node.hidden = !msg.trim();
  node.classList.toggle('error', kind === 'error');
  node.classList.toggle('success', kind === 'success');
+ if (typeof syncHubBotProviderDetailStatus === 'function') syncHubBotProviderDetailStatus();
 }
 function setHubBotAuthStatus(message, kind = 'error') {
  const node = $('hubbotAuthStatus');
@@ -1047,6 +1055,7 @@ function setHubBotAuthStatus(message, kind = 'error') {
  node.hidden = !msg.trim();
  node.classList.toggle('error', kind === 'error');
  node.classList.toggle('success', kind === 'success');
+ if (typeof syncHubBotProviderDetailStatus === 'function') syncHubBotProviderDetailStatus();
 }
 function createHubBotStartButton(extraClass = '') {
  const hb = hubBotSnapshot();
@@ -1116,6 +1125,8 @@ function syncHubBotUi() {
 }
 function activateHubBotTab(tabId, moveFocus = false) {
  const target = HUBBOT_TAB_IDS.includes(tabId) ? tabId : HUBBOT_TAB_IDS[0];
+ const dlg = $('hubbotSettingsDialog'); if (dlg) dlg.scrollTop = 0;
+ if (typeof hubBotHandleProviderTabSwitch === 'function') hubBotHandleProviderTabSwitch(target);
  const idx = HUBBOT_TAB_IDS.indexOf(target);
  for (const id of HUBBOT_TAB_IDS) {
   const tab = $(id);
@@ -1144,6 +1155,7 @@ async function loadHubBotConfig(force = false) {
  return hubBotConfigCache;
 }
 function syncHubBotDialog() {
+ if (typeof hubBotOnProviderConfigSynced === 'function') hubBotOnProviderConfigSynced();
  const hb = hubBotSnapshot();
  const cfg = hubBotConfigCache && typeof hubBotConfigCache === 'object' ? hubBotConfigCache : {};
  const summary = $('hubbotSettingsSummary');
@@ -1188,32 +1200,7 @@ function syncHubBotDialog() {
  renderHubBotJobs();
 }
 function renderHubBotSubCards() {
- const host = $('hubbotSubCards');
- if (!host) return;
- host.replaceChildren();
- for (const p of HUBBOT_AUTH_PROVIDERS) {
-  const card = el('div', 'hubbot-card');
-  const head = el('div', 'hubbot-card-head');
-  head.append(el('span', 'hubbot-card-title', t(p.titleKo, p.titleEn)));
-  const status = hubBotProviderStatus(hubBotConfigCache, p.id);
-  const state = el('span', 'hubbot-card-state ' + status.tone, status.label);
-  head.append(state);
-  card.append(head, el('p', 'hubbot-card-note', t(p.descKo, p.descEn)));
-  const btn = el('button', 'primary hubbot-sub-connect');
-  btn.type = 'button';
-  btn.dataset.provider = p.id;
-  if (p.preset) {
-   btn.setAttribute('aria-label', t(p.titleKo + ' 기본값 불러오기', 'Fill ' + p.titleEn + ' defaults'));
-   btn.append(createKubaiIcon('key', { size: 'sm' }), el('span', 'kub-lbl', t('게이트웨이 설정 불러오기', 'Fill gateway defaults')));
-   btn.addEventListener('click', () => applyHubBotProviderPreset(p.id));
-  } else {
-   btn.setAttribute('aria-label', t(p.titleKo + ' 구독 연결 시작', 'Start ' + p.titleEn + ' subscription auth'));
-   btn.append(createKubaiIcon('key', { size: 'sm' }), el('span', 'kub-lbl', t('구독 연결 시작', 'Start subscription sign-in')));
-   btn.addEventListener('click', () => { void startHubBotAuth(p.id); });
-  }
-  card.append(btn);
-  host.append(card);
- }
+ if (typeof renderHubBotProviderUi === 'function') renderHubBotProviderUi();
 }
 function renderHubBotAuthCard() {
  const card = $('hubbotAuthCard');
@@ -1259,6 +1246,7 @@ function renderHubBotAuthCard() {
  setHubBotAuthStatus(statusText, hubBotIsTerminalAuthStatus(flow.status) && text(flow.status).toLowerCase() !== 'succeeded' ? 'error' : 'success');
  const signOutBtn = $('hubbotAuthSignOutBtn');
  if (signOutBtn) signOutBtn.dataset.provider = text(flow.provider).trim();
+ if (typeof hubBotApplyProviderDetailVisibility === 'function') hubBotApplyProviderDetailVisibility();
 }
 async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') {
  const dlg = $('hubbotSettingsDialog');
@@ -1267,8 +1255,10 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  hubBotSettingsReturnFocus = trigger || document.activeElement;
  setHubBotSettingsStatus('', 'success');
  setHubBotAuthStatus('', 'success');
+ if (typeof hubBotResetProviderDetail === 'function') hubBotResetProviderDetail({ restoreSnapshot: true });
  activateHubBotTab(tabId, false);
  if (!dlg.open) dlg.showModal();
+ dlg.scrollTop = 0;
  renderHubBotSubCards();
  renderHubBotAuthCard();
  renderHubBotMemories();
@@ -1292,6 +1282,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
 function closeHubBotSettingsDialog() {
  const dlg = $('hubbotSettingsDialog');
  stopHubBotAuthPolling();
+ if (typeof hubBotOnProviderDialogClosed === 'function') hubBotOnProviderDialogClosed();
  if (dlg && dlg.open) dlg.close();
 }
 function startHubBotAuthPolling() {
@@ -1327,6 +1318,7 @@ function startHubBotAuthPolling() {
 }
 async function startHubBotAuth(provider) {
  stopHubBotAuthPolling();
+ const dlg = $('hubbotSettingsDialog'); if (dlg) dlg.scrollTop = 0;
  setHubBotSettingsStatus('', 'success');
  setHubBotAuthStatus(t('연결을 준비하는 중…', 'Preparing sign-in…'), 'success');
  try {
@@ -1405,6 +1397,7 @@ function collectHubBotConfigFormValues() {
   systemPromptExtra: $('hubbotSystemPromptExtra') ? $('hubbotSystemPromptExtra').value : '',
   userTimezone: $('hubbotUserTimezone') ? $('hubbotUserTimezone').value : '',
   reasoningEffort: hubBotReasoningEffort,
+  saveIntent: typeof hubBotProviderSaveIntent === 'function' ? hubBotProviderSaveIntent() : undefined,
  };
 }
 async function saveHubBotConfig() {
@@ -2301,6 +2294,7 @@ function hubBotChooseOpenCode(sel, label) {
  sel.value = HUBBOT_OPENCODE_ID;
 }
 function applyHubBotOpenCodeDefaults() {
+ if (typeof markHubBotApiDirty === 'function') markHubBotApiDirty();
  const llm = hubBotOpenCodeLlmDefaults();
  const decision = hubBotOpenCodeDecisionDefaults();
  const label = 'OpenCode Zen (무료 모델)';

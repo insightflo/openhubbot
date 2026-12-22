@@ -371,3 +371,72 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .hbr-inline-cta{font-size:11px;font-weight:700;color:var(--teal)}
 @media(max-width:560px){.hbr-drawer{width:100%}.hbr-drawer-tools{padding:8px}.hbr-viewer-body{padding:14px}.hbr-viewer-head{padding:12px 14px 10px}.hbr-viewer-summary{margin:10px 14px 0}.hbr-inline-title{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}}
 .board-list-table tbody tr.board-focus-highlight,.btl-row.board-focus-highlight{background:color-mix(in srgb,var(--teal) 15%,transparent);box-shadow:inset 3px 0 0 var(--teal);transition:background-color .14s ease-out,box-shadow .14s ease-out}
+
+/* --- HubBot provider picker, per-service icons & master-detail view --- */
+.hubbot-prov-master{display:grid;gap:12px;margin-top:2px;min-width:0}
+.hubbot-prov-default{display:flex;align-items:center;gap:10px;border:1px solid color-mix(in srgb,var(--teal) 45%,var(--border));border-radius:12px;background:var(--panel-card-head);padding:11px 12px;min-width:0}
+.hubbot-prov-default .hubbot-prov-ico{color:var(--teal)}
+.hubbot-prov-default-main{display:grid;gap:1px;min-width:0}
+.hubbot-prov-default-title{font-size:13px;font-weight:750;color:var(--text);overflow-wrap:anywhere}
+.hubbot-prov-default-sub{font-size:11px;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hubbot-prov-ico{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;flex:0 0 auto;border:1px solid var(--border-subtle);border-radius:10px;background:var(--input-bg);color:var(--text)}
+.hubbot-prov-svg{display:block;width:18px;height:18px;flex:0 0 auto}
+.hubbot-prov-section{display:grid;gap:7px;min-width:0}
+.hubbot-prov-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.hubbot-prov-section-title{font-size:11px;font-weight:750;letter-spacing:.04em;text-transform:uppercase;color:var(--soft)}
+.hubbot-prov-search{width:auto;flex:1 1 150px;max-width:190px;min-height:32px;padding:6px 9px;font-size:11.5px;border-radius:999px}
+.hubbot-prov-search:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.hubbot-prov-group{display:grid;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);overflow:hidden}
+.hubbot-prov-group[hidden]{display:none!important}
+.hubbot-prov-row{display:flex;align-items:center;gap:10px;width:100%;min-height:54px;padding:9px 11px;border:0;border-radius:0;background:transparent;color:var(--text);text-align:left;cursor:pointer;transition:background-color .14s ease,color .14s ease}
+.hubbot-prov-row+.hubbot-prov-row{border-top:1px solid var(--border-subtle)}
+.hubbot-prov-row[hidden]{display:none!important}
+.hubbot-prov-row:hover{background:var(--btn-active-bg);border-color:transparent;color:var(--text)}
+.hubbot-prov-row:active{transform:none}
+.hubbot-prov-row:focus-visible{outline:2px solid var(--teal);outline-offset:-2px}
+.hubbot-prov-row .hubbot-prov-ico{width:30px;height:30px;border-radius:9px;color:var(--soft)}
+.hubbot-prov-row-main{display:grid;gap:1px;min-width:0;flex:1 1 auto}
+.hubbot-prov-row-title{font-size:12.5px;font-weight:700;line-height:1.35;color:var(--text);overflow-wrap:anywhere}
+.hubbot-prov-row-sub{font-size:10.5px;line-height:1.4;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hubbot-prov-row-pill{display:inline-flex;align-items:center;flex:0 0 auto;padding:2px 8px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--soft);font-size:10px;font-weight:700;white-space:nowrap}
+.hubbot-prov-row-pill.is-ok{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
+.hubbot-prov-row-pill.is-warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
+.hubbot-prov-row-chev{flex:0 0 auto;font-size:15px;line-height:1;color:var(--soft)}
+.hubbot-prov-empty{margin:0;padding:9px 10px;border:1px dashed var(--border);border-radius:10px;background:var(--input-bg);color:var(--soft);font-size:11px;line-height:1.45;text-align:center}
+.hubbot-prov-empty[hidden]{display:none!important}
+.hubbot-prov-detail-head{display:grid;gap:7px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:10px 11px;min-width:0}
+.hubbot-prov-detail-head[hidden]{display:none!important}
+.hubbot-prov-detail-top{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.hubbot-prov-back{flex:0 0 auto;min-height:30px;padding:4px 9px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--soft);font-size:11px;font-weight:700;white-space:nowrap}
+.hubbot-prov-back:hover{border-color:var(--teal);color:var(--text)}
+.hubbot-prov-back:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.hubbot-prov-detail-head .hubbot-prov-ico{width:30px;height:30px;border-radius:9px;color:var(--teal)}
+.hubbot-prov-detail-title{flex:1 1 120px;min-width:0;font-size:13px;font-weight:750;color:var(--text);overflow-wrap:anywhere}
+.hubbot-prov-detail-status{margin:0;padding:7px 9px;border:1px solid var(--border);border-radius:9px;background:var(--input-bg);color:var(--soft);font-size:11px;line-height:1.45;overflow-wrap:anywhere}
+.hubbot-prov-detail-status[hidden]{display:none!important}
+.hubbot-prov-detail-status.is-error{border-color:var(--danger-border);background:var(--error-bg);color:var(--error-text)}
+.hubbot-prov-detail-status.is-success{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
+#hubbotPanelSub.is-provider-detail #hubbotProviderMasterShell,
+#hubbotPanelSub.is-provider-detail #hubbotSubIntro{display:none!important}
+#hubbotPanelKey.is-provider-detail label[for="hubbotApiProvider"],
+#hubbotPanelKey.is-provider-detail #hubbotApiProvider,
+#hubbotPanelKey.is-provider-detail #hubbotApiProviderHint,
+#hubbotPanelKey.is-provider-detail #hubbotKeyIntro,
+#hubbotPanelKey.is-provider-detail #hubbotWebSearchSection{display:none!important}
+#hubbotPanelSub.is-provider-detail,
+#hubbotPanelKey.is-provider-detail{gap:9px}
+#hubbotPanelSub.is-provider-detail .hubbot-card,
+#hubbotPanelKey.is-provider-detail .hubbot-card{padding:11px}
+.hubbot-sticky-foot{position:sticky;bottom:0;z-index:6;display:grid;gap:8px;margin:12px -2px -4px;padding:10px 2px 4px;background:var(--dialog-bg);border-top:1px solid var(--border)}
+.hubbot-sticky-foot .svc-guide-foot{margin:0;padding-top:0;border-top:0;justify-content:flex-end}
+.hubbot-sticky-foot #hubbotSettingsStatus{margin:0}
+@media(max-width:760px){
+ .hubbot-prov-search{width:100%;max-width:none;flex:1 1 100%}
+ .hubbot-prov-row{padding:9px 10px;gap:8px}
+ .hubbot-prov-row-sub{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+ .hubbot-prov-detail-top{gap:6px}
+ .hubbot-prov-detail-title{flex:1 1 100%;order:3}
+ .hubbot-sticky-foot{padding:9px 0 2px}
+ #hubbotSettingsDialog .hubbot-sticky-foot .svc-guide-foot button{flex:1 1 40%!important;min-height:40px}
+}
+@media(prefers-reduced-motion:reduce){.hubbot-prov-row{transition:none!important}}
