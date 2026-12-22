@@ -627,16 +627,35 @@
      <option value="anthropic-compat">Custom Anthropic 호환</option>
     </select>
     <span id="hubbotApiProviderHint" class="hubbot-key-hint">선택하면 기본 Base URL과 추천 모델이 자동으로 채워집니다.</span>
-    <label for="hubbotApiBaseUrl">Base URL</label>
-    <input id="hubbotApiBaseUrl" name="base_url" type="url" autocomplete="off" placeholder="https://api.openai.com/v1" aria-describedby="hubbotApiBaseHint">
-    <span id="hubbotApiBaseHint" class="hubbot-key-hint">Ollama는 기본적으로 http://localhost:11434/v1 을 사용합니다.</span>
-    <label for="hubbotApiModel">Model</label>
-    <input id="hubbotApiModel" name="model" type="text" autocomplete="off" placeholder="gpt-4o-mini" aria-describedby="hubbotApiModelHint">
-    <span id="hubbotApiModelHint" class="hubbot-key-hint">모델 이름을 직접 입력하거나 추천값을 그대로 사용하세요.</span>
+    <div id="hubbotApiBaseUrlWrap" class="hubbot-field-grid">
+     <label for="hubbotApiBaseUrl">Base URL</label>
+     <input id="hubbotApiBaseUrl" name="base_url" type="url" autocomplete="off" placeholder="https://api.openai.com/v1" aria-describedby="hubbotApiBaseHint">
+     <span id="hubbotApiBaseHint" class="hubbot-key-hint">Ollama는 기본적으로 http://localhost:11434/v1 을 사용합니다.</span>
+    </div>
     <label for="hubbotApiKey">API Key</label>
     <input id="hubbotApiKey" name="api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotApiKeyHint">
     <span id="hubbotApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-    <label class="hubbot-toggle-row" for="hubbotApiKeyClear"><span><strong id="hubbotApiKeyClearLabel">저장된 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotApiKeyClear" name="clear_api_key" type="checkbox"></label>
+    <div class="hubbot-ops-actions">
+     <button type="button" id="hubbotApiSaveKeyBtn" class="primary">키 저장 · 모델 불러오기</button>
+     <span id="hubbotApiCredentialStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+    </div>
+    <label class="hubbot-toggle-row" for="hubbotApiKeyClear" hidden><span><strong id="hubbotApiKeyClearLabel">저장된 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotApiKeyClear" name="clear_api_key" type="checkbox"></label>
+    <div id="hubbotApiModelBlock" class="hubbot-field-grid" hidden>
+     <label for="hubbotApiModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotApiModelSelect" name="model_select" aria-describedby="hubbotApiModelHint" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotApiModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotApiModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
+      <label for="hubbotApiModel">모델</label>
+      <input id="hubbotApiModel" name="model" type="text" autocomplete="off" placeholder="gpt-4o-mini" aria-describedby="hubbotApiModelHint">
+     </div>
+     <span id="hubbotApiModelHint" class="hubbot-key-hint">모델 목록에서 고르거나 직접 입력하세요.</span>
+     <div class="hubbot-ops-actions">
+      <button type="button" id="hubbotApiApplyModelBtn" class="primary">기본 모델로 적용</button>
+      <button type="button" id="hubbotApiDeleteKeyBtn" class="danger">저장된 키 삭제</button>
+     </div>
+    </div>
    </div>
    <section id="hubbotWebSearchSection" class="hubbot-decision" role="group" aria-labelledby="hubbotWebSearchTitle">
     <div class="hubbot-card-head"><strong id="hubbotWebSearchTitle" class="hubbot-card-title">웹 검색 (Firecrawl / Tavily)</strong></div>
@@ -688,13 +707,25 @@
        <option value="custom-openai">직접 입력 (OpenAI 호환)</option>
       </select>
       <span id="hubbotDecisionProviderHint" class="hubbot-key-hint">선택하면 기본 모델과 Base URL이 자동으로 채워집니다.</span>
-      <label for="hubbotDecisionModel">모델</label>
-      <input id="hubbotDecisionModel" name="decision_model" type="text" autocomplete="off" placeholder="typesafe/jev-1.14">
-      <label for="hubbotDecisionBaseUrl">Base URL</label>
-      <input id="hubbotDecisionBaseUrl" name="decision_base_url" type="url" autocomplete="off" placeholder="https://openrouter.ai/api/v1">
-      <label for="hubbotDecisionApiKey">API Key (선택)</label>
-      <input id="hubbotDecisionApiKey" name="decision_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotDecisionApiKeyHint">
-      <span id="hubbotDecisionApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+      <p id="hubbotDecisionVaultNote" class="hubbot-model-note" hidden>제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
+      <label for="hubbotDecisionModelSelect">모델 선택</label>
+      <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+       <select id="hubbotDecisionModelSelect" name="decision_model_select" style="flex:1 1 180px;min-width:0"></select>
+       <button type="button" id="hubbotDecisionModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+      </div>
+      <div id="hubbotDecisionModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
+       <label for="hubbotDecisionModel">모델</label>
+       <input id="hubbotDecisionModel" name="decision_model" type="text" autocomplete="off" placeholder="typesafe/jev-1.14">
+      </div>
+      <div id="hubbotDecisionBaseUrlWrap" class="hubbot-field-grid">
+       <label for="hubbotDecisionBaseUrl">Base URL</label>
+       <input id="hubbotDecisionBaseUrl" name="decision_base_url" type="url" autocomplete="off" placeholder="https://openrouter.ai/api/v1">
+      </div>
+      <div id="hubbotDecisionApiKeyWrap" class="hubbot-field-grid">
+       <label for="hubbotDecisionApiKey">API Key (선택)</label>
+       <input id="hubbotDecisionApiKey" name="decision_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotDecisionApiKeyHint">
+       <span id="hubbotDecisionApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+      </div>
       <label for="hubbotDecisionThreshold">신뢰 임계값</label>
       <input id="hubbotDecisionThreshold" name="decision_confidence_threshold" type="number" min="0.40" max="0.95" step="0.05" value="0.70" inputmode="decimal" aria-describedby="hubbotDecisionThresholdHint">
       <span id="hubbotDecisionThresholdHint" class="hubbot-key-hint">확신이 이 값보다 낮으면 기존 모델이 그대로 답합니다. 기본값은 0.70입니다.</span>
@@ -958,8 +989,15 @@
      <label for="hubbotPrimaryModelProvider">제공자</label>
      <select id="hubbotPrimaryModelProvider" name="primary_model_provider" aria-describedby="hubbotPrimaryModelProviderHint"></select>
      <span id="hubbotPrimaryModelProviderHint" class="hubbot-key-hint">연결된 제공자만 표시됩니다. 새 제공자는 제공자 관리에서 API 키를 저장하세요.</span>
-     <label for="hubbotPrimaryModelInput">모델</label>
-     <input id="hubbotPrimaryModelInput" name="primary_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5" aria-describedby="hubbotPrimaryModelHint">
+     <label for="hubbotPrimaryModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotPrimaryModelSelect" name="primary_model_select" aria-describedby="hubbotPrimaryModelHint" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotPrimaryModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotPrimaryModelCustomWrap" class="hubbot-model-fields" data-model-custom-wrap>
+      <label for="hubbotPrimaryModelInput">모델</label>
+      <input id="hubbotPrimaryModelInput" name="primary_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5" aria-describedby="hubbotPrimaryModelHint">
+     </div>
      <span id="hubbotPrimaryModelHint" class="hubbot-key-hint" role="note"></span>
     </div>
     <p class="hubbot-model-note" id="hubbotFastModelNote">일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.</p>
@@ -984,39 +1022,43 @@
      <select id="hubbotFrontierProvider" name="frontier_provider" aria-describedby="hubbotFrontierProviderHint"></select>
      <span id="hubbotFrontierProviderHint" class="hubbot-key-hint">어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.</span>
     </div>
+    <p class="hubbot-model-note" id="hubbotFrontierCredentialNote">제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
+    <span id="hubbotFrontierLegacyCredentialBadge" class="hubbot-decision-badge" hidden>기존 개별 인증 유지 중</span>
     <div id="hubbotFrontierFields" class="hubbot-model-fields" hidden>
-     <label for="hubbotFrontierModel">모델</label>
-     <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+     <label for="hubbotFrontierModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotFrontierModelSelect" name="frontier_model_select" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotFrontierModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotFrontierModelCustomWrap" class="hubbot-model-fields" data-model-custom-wrap>
+      <label for="hubbotFrontierModel">모델</label>
+      <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+     </div>
      <span id="hubbotFrontierReasoningLabel" class="hubbot-field-label">심화 추론 수준</span>
      <div id="hubbotFrontierReasoningGroup" class="hubbot-decision-fields" role="group" aria-label="심화 추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
       <button type="button" data-frontier-effort="low" aria-pressed="false">낮음</button>
       <button type="button" data-frontier-effort="medium" aria-pressed="false">보통</button>
       <button type="button" data-frontier-effort="high" aria-pressed="true">높음</button>
      </div>
-     <div id="hubbotFrontierBaseUrlWrap" class="hubbot-model-fields" hidden>
-      <label for="hubbotFrontierBaseUrl">Base URL</label>
-      <input id="hubbotFrontierBaseUrl" name="frontier_base_url" type="url" autocomplete="off" placeholder="https://your-gateway.example/v1">
-     </div>
-     <label for="hubbotFrontierApiKey">API Key (선택)</label>
-     <input id="hubbotFrontierApiKey" name="frontier_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFrontierApiKeyHint">
-     <span id="hubbotFrontierApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-     <label class="hubbot-toggle-row" for="hubbotFrontierApiKeyClear"><span><strong id="hubbotFrontierApiKeyClearLabel">저장된 심화 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 심화 키만 지웁니다.</span></span><input id="hubbotFrontierApiKeyClear" name="clear_frontier_api_key" type="checkbox"></label>
     </div>
    </section>
    <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
     <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (장애 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
     <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
     <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
-    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
+    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 저장된 모델을 불러옵니다.</span>
     <div class="hubbot-field-grid">
-     <label for="hubbotFallbackModel">Model</label>
-     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
-     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
-     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
-     <label for="hubbotFallbackApiKey">API Key (선택)</label>
-     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
-     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
+     <label for="hubbotFallbackModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotFallbackModelSelect" name="fallback_model_select" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotFallbackModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotFallbackModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
+      <label for="hubbotFallbackModel">Model</label>
+      <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
+     </div>
+     <p class="hubbot-model-note" id="hubbotFallbackCredentialNote">제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
+     <span id="hubbotFallbackLegacyCredentialBadge" class="hubbot-decision-badge" hidden>기존 개별 인증 유지 중</span>
     </div>
    </section>
   </div>

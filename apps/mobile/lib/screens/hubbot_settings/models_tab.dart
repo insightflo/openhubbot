@@ -183,20 +183,19 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
             ),
           ),
           const SizedBox(height: 4),
-          TextField(
-            key: const ValueKey('hubbot-model-field'),
+          ModelPickerField(
+            fieldKey: const ValueKey('hubbot-model-field'),
             controller: _modelCtrl,
+            hubController: _controller,
+            providerId: selected,
+            slot: 'primary',
+            labelText: s.t('모델', 'Model'),
+            hintText: modelHint.trim().isEmpty ? 'gpt-5.2' : modelHint,
             enabled: !_busy,
-            scrollPadding: const EdgeInsets.only(bottom: 72),
             onChanged: (_) => _setSheetState(() {
               _markModelsDirty();
               _primaryModelDirty = true;
             }),
-            decoration: InputDecoration(
-              labelText: s.t('모델', 'Model'),
-              hintText: modelHint.trim().isEmpty ? 'gpt-5.2' : modelHint,
-              isDense: true,
-            ),
           ),
           const SizedBox(height: 12),
           _buildReasoningSection(s, cs, isDark),
@@ -216,27 +215,19 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
     return kHubBotFrontierReasoningLevels.contains(value) ? value : 'high';
   }
 
-  /// `true` when the hub holds a key for the frontier provider still picked.
-  /// The hub wipes the key when the provider changes, so a new pick never
-  /// claims the old key.
-  bool get _frontierKeySaved {
-    final cfg = _controller.hubBotConfig;
-    return cfg.hasFrontierApiKey &&
-        cfg.frontierProvider.trim() == _frontierProvider;
-  }
-
-  /// Frontier slot fragment of the save body. CLI subscriptions sign in
-  /// through their own login, so they never send a base URL or key.
+  /// Frontier slot fragment of the save body. Credentials live in the
+  /// provider tab; only provider/model/effort and credential mode ship.
   Map<String, dynamic> _frontierUpdateBody() {
+    final cfg = _controller.hubBotConfig;
     final provider = _frontierProvider;
-    final usesKey = _isApiKeyProvider(provider);
-    return _controller.hubBotConfig.toFrontierUpdateJson(
+    final previous = cfg.frontierProvider.trim().isEmpty
+        ? 'none'
+        : cfg.frontierProvider.trim();
+    final providerChanged = provider != previous;
+    return cfg.toFrontierUpdateJson(
       provider: provider,
       model: _frontierModelCtrl.text,
-      baseUrl: usesKey ? _frontierBaseUrlCtrl.text : '',
-      includeBaseUrl: usesKey && _frontierBaseUrlTouched,
-      apiKey: usesKey ? _frontierApiKeyCtrl.text : '',
-      clearApiKey: usesKey && _frontierKeySaved && _frontierClearKey,
+      credentialMode: providerChanged ? 'inherit' : cfg.frontierCredentialMode,
       reasoningEffort: _frontierReasoningEffort,
     );
   }
@@ -247,14 +238,10 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
     _setSheetState(() {
       _frontierProvider = id;
       _modelsDirty = true;
-      _frontierBaseUrlTouched = false;
-      _frontierClearKey = false;
-      _frontierApiKeyCtrl.clear();
       // Returning to the saved provider restores its saved values; any other
       // pick starts blank and shows the provider defaults as hints.
       final saved = cfg.frontierProvider.trim() == id;
       _frontierModelCtrl.text = saved ? cfg.frontierModel : '';
-      _frontierBaseUrlCtrl.text = saved ? cfg.frontierBaseUrl : '';
     });
   }
 
@@ -285,15 +272,16 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
         : s.t('비활성', 'Off');
     final accent = isDark ? AppColors.teal : AppColors.lightTeal;
     final labelAccent = isDark ? AppColors.primaryText : AppColors.lightTeal;
-    final usesKey = active && _isApiKeyProvider(selected);
-    final spec = usesKey ? _apiProviderSpec(selected) : null;
+    final spec = active && _isApiKeyProvider(selected)
+        ? _apiProviderSpec(selected)
+        : null;
     final modelHint = spec != null
         ? spec.defaultModel
         : (selected == 'ocx-proxy'
               ? _kOcxProxyDefaultModel
               : _serverDefaultModel(selected));
-    final keySaved = usesKey && _frontierKeySaved;
-    final keyHint = _controller.hubBotConfig.frontierApiKeyHint.trim();
+    final credentialOwn =
+        _controller.hubBotConfig.frontierCredentialMode == 'own';
     return Container(
       key: const ValueKey('hubbot-frontier-card'),
       width: double.infinity,
@@ -389,19 +377,44 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
           ),
           if (active) ...[
             const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('hubbot-frontier-model-field'),
+            ModelPickerField(
+              fieldKey: const ValueKey('hubbot-frontier-model-field'),
               controller: _frontierModelCtrl,
+              hubController: _controller,
+              providerId: selected,
+              slot: 'frontier',
+              labelText: s.t('모델', 'Model'),
+              hintText: modelHint.trim().isEmpty
+                  ? s.t('모델 이름 입력', 'Enter a model name')
+                  : modelHint,
               enabled: !_busy,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
               onChanged: (_) => _setSheetState(_markModelsDirty),
-              decoration: InputDecoration(
-                labelText: s.t('모델', 'Model'),
-                hintText: modelHint.trim().isEmpty
-                    ? s.t('모델 이름 입력', 'Enter a model name')
-                    : modelHint,
-                isDense: true,
-              ),
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  s.t(
+                    '제공자 탭에 저장된 인증·주소를 자동 사용합니다.',
+                    'Uses the credential and endpoint saved in the provider tab.',
+                  ),
+                  key: const ValueKey('hubbot-frontier-vault-helper'),
+                  style: _noteStyle(cs),
+                ),
+                if (credentialOwn)
+                  Text(
+                    s.t('개별 인증 유지 중', 'Separate credential kept'),
+                    key: const ValueKey('hubbot-frontier-credential-own-badge'),
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface.withValues(alpha: 0.72),
+                    ),
+                  ),
+              ],
             ),
             const SizedBox(height: 10),
             Text(
@@ -456,81 +469,6 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
                   ),
               ],
             ),
-          ],
-          if (usesKey) ...[
-            const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('hubbot-frontier-base-url-field'),
-              controller: _frontierBaseUrlCtrl,
-              enabled: !_busy,
-              keyboardType: TextInputType.url,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
-              onChanged: (_) {
-                _frontierBaseUrlTouched = true;
-                _markModelsDirty();
-              },
-              decoration: InputDecoration(
-                labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
-                hintText: spec!.baseUrl.trim().isEmpty
-                    ? 'https://api.openai.com/v1'
-                    : spec.baseUrl,
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('hubbot-frontier-api-key-field'),
-              controller: _frontierApiKeyCtrl,
-              enabled: !_busy,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
-              onChanged: (_) => _markModelsDirty(),
-              decoration: InputDecoration(
-                labelText: s.t('API Key (선택)', 'API key (optional)'),
-                hintText: keySaved
-                    ? (keyHint.isNotEmpty
-                          ? s.t('저장됨: $keyHint', 'Saved: $keyHint')
-                          : s.t(
-                              '비우면 기존 키 유지',
-                              'Leave empty to keep the key',
-                            ))
-                    : s.t('새 API 키 입력', 'Enter a new API key'),
-                isDense: true,
-              ),
-            ),
-            if (keySaved) ...[
-              const SizedBox(height: 6),
-              _buildKeyStatusRow(
-                key: const ValueKey('hubbot-frontier-api-key-status'),
-                s: s,
-                isDark: isDark,
-                saved: true,
-                hint: keyHint,
-              ),
-              CheckboxListTile(
-                key: const ValueKey('hubbot-frontier-api-key-clear'),
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                visualDensity: VisualDensity.compact,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: Text(
-                  s.t('저장된 심화 모델 API 키 삭제', 'Delete the saved frontier API key'),
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                value: _frontierClearKey,
-                onChanged: _busy
-                    ? null
-                    : (value) => _setSheetState(() {
-                        _frontierClearKey = value == true;
-                        _markModelsDirty();
-                      }),
-              ),
-            ],
           ],
         ],
       ),
@@ -905,12 +843,7 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
           _fallbackProviderSpec(option.id),
       if (!connected.any((option) => option.id == preset.id)) preset,
     ];
-    // A stored key only belongs to the provider it was saved for.
-    final keySaved =
-        previous != null &&
-        previous.provider.trim() == preset.id &&
-        previous.keySaved;
-    final keyHint = keySaved ? previous.apiKeyHint.trim() : '';
+    final credentialOwn = previous?.credentialMode == 'own';
     return Container(
       key: _fallbackEditorKey,
       width: double.infinity,
@@ -974,87 +907,44 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
             ],
           ),
           const SizedBox(height: 8),
-          TextField(
-            key: const ValueKey('hubbot-fallback-model-input'),
+          ModelPickerField(
+            fieldKey: const ValueKey('hubbot-fallback-model-input'),
             controller: _fallbackModelCtrl,
+            hubController: _controller,
+            providerId: _fallbackEditorProvider,
+            slot: 'fallback',
+            labelText: s.t('모델', 'Model'),
+            hintText: preset.model.trim().isEmpty
+                ? s.t('모델 이름 입력', 'Enter a model name')
+                : preset.model,
             enabled: !_busy,
-            scrollPadding: const EdgeInsets.only(bottom: 72),
-            decoration: InputDecoration(
-              labelText: s.t('모델', 'Model'),
-              hintText: preset.model.trim().isEmpty
-                  ? s.t('모델 이름 입력', 'Enter a model name')
-                  : preset.model,
-              isDense: true,
-            ),
           ),
-          const SizedBox(height: 8),
-          TextField(
-            key: const ValueKey('hubbot-fallback-base-url-input'),
-            controller: _fallbackBaseUrlCtrl,
-            enabled: !_busy,
-            keyboardType: TextInputType.url,
-            scrollPadding: const EdgeInsets.only(bottom: 72),
-            decoration: InputDecoration(
-              labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
-              hintText: preset.baseUrl.trim().isEmpty
-                  ? 'https://api.openai.com/v1'
-                  : preset.baseUrl,
-              isDense: true,
-            ),
-          ),
-          if (preset.needsKey) ...[
-            const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('hubbot-fallback-api-key-input'),
-              controller: _fallbackApiKeyCtrl,
-              enabled: !_busy,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
-              decoration: InputDecoration(
-                labelText: s.t('API Key (선택)', 'API key (optional)'),
-                // "비우면 기존 키 유지" is only truthful when a key is saved.
-                hintText: keySaved
-                    ? (keyHint.isNotEmpty
-                          ? s.t('저장됨: $keyHint', 'Saved: $keyHint')
-                          : s.t(
-                              '비우면 기존 키 유지',
-                              'Leave empty to keep the key',
-                            ))
-                    : s.t('새 API 키 입력', 'Enter a new API key'),
-                isDense: true,
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                s.t(
+                  '제공자 탭에 저장된 인증·주소를 자동 사용합니다.',
+                  'Uses the credential and endpoint saved in the provider tab.',
+                ),
+                key: const ValueKey('hubbot-fallback-vault-helper'),
+                style: _noteStyle(cs),
               ),
-            ),
-            const SizedBox(height: 6),
-            _buildKeyStatusRow(
-              key: const ValueKey('hubbot-fallback-api-key-status'),
-              s: s,
-              isDark: isDark,
-              saved: keySaved,
-              hint: keyHint,
-            ),
-            if (keySaved)
-              CheckboxListTile(
-                key: const ValueKey('hubbot-fallback-api-key-clear'),
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                visualDensity: VisualDensity.compact,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: Text(
-                  s.t('저장된 백업 API 키 삭제', 'Delete the saved backup API key'),
-                  style: const TextStyle(
-                    fontSize: 12.5,
+              if (credentialOwn)
+                Text(
+                  s.t('개별 인증 유지 중', 'Separate credential kept'),
+                  key: const ValueKey('hubbot-fallback-credential-own-badge'),
+                  style: TextStyle(
+                    fontSize: 10.5,
                     fontWeight: FontWeight.w600,
+                    color: cs.onSurface.withValues(alpha: 0.72),
                   ),
                 ),
-                value: _fallbackEditorClearKey,
-                onChanged: _busy
-                    ? null
-                    : (value) =>
-                          _setSheetState(() => _fallbackEditorClearKey = value == true),
-              ),
-          ],
+            ],
+          ),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -1118,10 +1008,7 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
     _setSheetState(() {
       _fallbackEditorIndex = editing == null ? -1 : index;
       _fallbackEditorProvider = provider;
-      _fallbackEditorClearKey = editing?.clearApiKey ?? false;
       _fallbackModelCtrl.text = editing?.model ?? preset.model;
-      _fallbackBaseUrlCtrl.text = editing?.baseUrl ?? preset.baseUrl;
-      _fallbackApiKeyCtrl.text = editing?.apiKey ?? '';
     });
     _revealAfterFrame(_fallbackEditorKey);
   }
@@ -1131,10 +1018,7 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
   void _resetFallbackEditor() {
     _fallbackEditorIndex = null;
     _fallbackEditorProvider = _kOpenCodeProviderId;
-    _fallbackEditorClearKey = false;
     _fallbackModelCtrl.clear();
-    _fallbackBaseUrlCtrl.clear();
-    _fallbackApiKeyCtrl.clear();
   }
 
   /// Applies a provider chip pick in the editor and swaps in that provider's
@@ -1145,9 +1029,6 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
     _setSheetState(() {
       _fallbackEditorProvider = entry.id;
       _fallbackModelCtrl.text = entry.model;
-      _fallbackBaseUrlCtrl.text = entry.baseUrl;
-      _fallbackApiKeyCtrl.clear();
-      _fallbackEditorClearKey = false;
     });
   }
 
@@ -1177,12 +1058,12 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
     final entry = HubBotFallbackEntry(
       provider: preset.id,
       model: model,
-      baseUrl: _fallbackBaseUrlCtrl.text.trim(),
-      // A stored key never follows an entry onto another provider.
+      baseUrl: sameProvider ? previous.baseUrl : '',
       hasApiKey: sameProvider && previous.hasApiKey,
       apiKeyHint: sameProvider ? previous.apiKeyHint : '',
-      apiKey: preset.needsKey ? _fallbackApiKeyCtrl.text.trim() : '',
-      clearApiKey: sameProvider && _fallbackEditorClearKey,
+      // New/changed providers inherit the provider tab credential; an
+      // existing entry keeps the server's credential mode on unrelated saves.
+      credentialMode: sameProvider ? previous.credentialMode : 'inherit',
     );
     _setSheetState(() {
       final next = List<HubBotFallbackEntry>.of(_fallbackEntries);
@@ -1230,7 +1111,7 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
         HubBotFallbackEntry(
           provider: preset.id,
           model: preset.model,
-          baseUrl: preset.baseUrl,
+          credentialMode: 'inherit',
         ),
       ];
       _markModelsDirty();

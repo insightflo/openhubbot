@@ -345,25 +345,23 @@ void main() {
       expect(decision.frontierReasoningEffort, 'medium');
     });
 
-    test('toFrontierUpdateJson emits the R1 wire shape', () {
+    test('toFrontierUpdateJson omits credentials and keeps the credential mode', () {
       const cfg = HubBotConfig.empty();
       expect(
         cfg.toFrontierUpdateJson(
           provider: ' openai ',
           model: ' gpt-5.2-pro ',
-          baseUrl: ' https://api.openai.com/v1 ',
-          apiKey: ' sk-new ',
+          credentialMode: ' inherit ',
           reasoningEffort: 'HIGH',
         ),
         <String, dynamic>{
           'frontier_provider': 'openai',
           'frontier_model': 'gpt-5.2-pro',
-          'frontier_base_url': 'https://api.openai.com/v1',
           'frontier_reasoning_effort': 'high',
-          'frontier_api_key': 'sk-new',
+          'frontier_credential_mode': 'inherit',
         },
       );
-      // Write-only key fields are omitted unless set; garbage effort -> ''.
+      // Credential fields are never sent; garbage effort -> ''.
       expect(
         cfg.toFrontierUpdateJson(
           provider: 'claude-sub',
@@ -373,7 +371,6 @@ void main() {
         <String, dynamic>{
           'frontier_provider': 'claude-sub',
           'frontier_model': 'claude-opus-4-1',
-          'frontier_base_url': '',
           'frontier_reasoning_effort': '',
         },
       );
@@ -381,23 +378,20 @@ void main() {
         cfg.toFrontierUpdateJson(
           provider: 'openai',
           model: 'gpt-5.2-pro',
-          apiKey: '   ',
-          clearApiKey: true,
+          credentialMode: 'none',
           reasoningEffort: 'low',
         ),
         <String, dynamic>{
           'frontier_provider': 'openai',
           'frontier_model': 'gpt-5.2-pro',
-          'frontier_base_url': '',
           'frontier_reasoning_effort': 'low',
-          'clear_frontier_api_key': true,
+          'frontier_credential_mode': 'none',
         },
       );
       // `none` / empty resets the whole slot.
       const reset = <String, dynamic>{
         'frontier_provider': 'none',
         'frontier_model': '',
-        'frontier_base_url': '',
         'frontier_reasoning_effort': '',
       };
       for (final provider in ['none', '', '  ']) {
@@ -405,8 +399,6 @@ void main() {
           cfg.toFrontierUpdateJson(
             provider: provider,
             model: 'leftover',
-            baseUrl: 'https://x.test',
-            apiKey: 'sk-x',
             reasoningEffort: 'high',
           ),
           reset,
@@ -484,6 +476,10 @@ void main() {
       expect(_chipSelected(tester, 'high'), isTrue, reason: 'defaults high');
       expect(
         find.byKey(const ValueKey('hubbot-frontier-api-key-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-vault-helper')),
         findsOneWidget,
       );
 
@@ -510,11 +506,12 @@ void main() {
       expect(body.containsKey('frontier_base_url'), isFalse);
       expect(body.containsKey('frontier_api_key'), isFalse);
       expect(body.containsKey('clear_frontier_api_key'), isFalse);
+      expect(body['frontier_credential_mode'], 'inherit');
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('saved key shows the masked hint + clear toggle, a new key '
-        'ships write-only, and 사용 안 함 resets the slot', (tester) async {
+    testWidgets('saved credential reuses the provider vault, preserves mode '
+        'and 사용 안 함 resets the slot', (tester) async {
       _useSmallPhone(tester);
       final fake = _FakeHub(configPayload: _savedFrontierPayload());
       final controller = await _createController(fake);
@@ -529,40 +526,32 @@ void main() {
       expect(_chipSelected(tester, 'medium'), isTrue);
       expect(
         find.byKey(const ValueKey('hubbot-frontier-base-url-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-api-key-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-api-key-status')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-api-key-clear')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-vault-helper')),
         findsOneWidget,
       );
-      final status = tester.widget<Text>(
-        find.byKey(const ValueKey('hubbot-frontier-api-key-status')),
-      );
-      expect(status.data, contains('sk-…7c1d'));
-      final keyField = tester.widget<TextField>(
-        find.byKey(const ValueKey('hubbot-frontier-api-key-field')),
-      );
-      expect(keyField.obscureText, isTrue);
-      expect(keyField.controller!.text, isEmpty);
 
-      await _tapVisible(
-        tester,
-        const ValueKey('hubbot-frontier-api-key-clear'),
-      );
       await _save(tester);
       var body = fake.configPuts.last;
       expect(body['frontier_provider'], 'openai');
       expect(body['frontier_model'], 'gpt-5.2-pro');
       expect(body['frontier_reasoning_effort'], 'medium');
       expect(body.containsKey('frontier_base_url'), isFalse);
-      expect(body['clear_frontier_api_key'], isTrue);
       expect(body.containsKey('frontier_api_key'), isFalse);
-
-      final keyFinder = find.byKey(
-        const ValueKey('hubbot-frontier-api-key-field'),
-      );
-      await tester.ensureVisible(keyFinder);
-      await tester.enterText(keyFinder, 'sk-fresh');
-      await tester.pump();
-      await _save(tester);
-      body = fake.configPuts.last;
-      expect(body['frontier_api_key'], 'sk-fresh');
       expect(body.containsKey('clear_frontier_api_key'), isFalse);
 
       await _pickFrontier(tester, '사용 안 함', scrollDelta: -48);
@@ -576,7 +565,7 @@ void main() {
       body = fake.configPuts.last;
       expect(body['frontier_provider'], 'none');
       expect(body['frontier_model'], '');
-      expect(body['frontier_base_url'], '');
+      expect(body.containsKey('frontier_base_url'), isFalse);
       expect(body['frontier_reasoning_effort'], '');
       expect(body.containsKey('frontier_api_key'), isFalse);
       expect(tester.takeException(), isNull);
@@ -608,10 +597,7 @@ void main() {
           'hubbot-frontier-provider-dropdown',
           'hubbot-frontier-model-field',
           'hubbot-frontier-reasoning-chip-high',
-          'hubbot-frontier-base-url-field',
-          'hubbot-frontier-api-key-field',
-          'hubbot-frontier-api-key-status',
-          'hubbot-frontier-api-key-clear',
+          'hubbot-frontier-vault-helper',
           'hubbot-fallback-card',
         ]) {
           await tester.ensureVisible(find.byKey(ValueKey(key)));

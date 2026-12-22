@@ -17,10 +17,15 @@
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { randomBytes } from "node:crypto";
-import { RequestValidationError } from "./broker/link_preview";
+import http from "node:http";
+import https from "node:https";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { RequestValidationError, isPrivateIp, parseIpv6Words, resolvePublicHttpTarget } from "./broker/link_preview";
+import { createPinnedLookup } from "./broker/web_fetch";
 
 export type HubBotAuthType = "none" | "api_key" | "subscription";
+export type HubBotCredentialMode = "inherit" | "own" | "none";
 export type HubBotMode = "autonomous" | "builtin_stage1";
 export type HubBotApiStyle = "openai" | "anthropic" | "gemini" | "cli" | "none";
 
@@ -295,6 +300,8 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
 const PROVIDER_BY_ID = new Map(HUBBOT_PROVIDERS.map((p) => [p.id, p]));
 /** Hidden vault bridge keyed by loaded HubBotConfig identity (never serialized). */
 const HUBBOT_CONFIG_VAULT = new WeakMap<object, Record<string, StoredHubBotProviderCredential>>();
+/** Last-seen stored secrets so shallow `{...config}` copies still redact safely. */
+const HUBBOT_CONFIG_KNOWN_SECRETS = new Set<string>();
 
 /**
  * Canonical provider ID resolution (opencodex-inspired alias table).
@@ -404,12 +411,24 @@ export function normalizeHubBotWebSearchProvider(value: unknown): HubBotWebSearc
 /** Upper bound for the ordered automatic-failover chain (`fallback_models`). */
 export const HUBBOT_FALLBACK_MODELS_MAX = 6;
 
+/** Per-slot credential policy: inherit vault, keep an own copy, or explicit none. */
+export function normalizeHubBotCredentialMode(value: unknown): HubBotCredentialMode | null {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return raw === "inherit" || raw === "own" || raw === "none" ? raw : null;
+}
+
+/** Legacy stored configs without an explicit mode derive it from the slot key. */
+function legacyHubBotCredentialMode(rawMode: unknown, rawKey: unknown): HubBotCredentialMode {
+  return normalizeHubBotCredentialMode(rawMode) ?? (asTrimmedString(rawKey) ? "own" : "none");
+}
+
 /** One ordered failover tier. `api_key` stays server-side only. */
 export interface HubBotFallbackModelConfig {
   provider: string;
   model: string;
   base_url: string;
   api_key: string;
+  credential_mode?: HubBotCredentialMode;
 }
 
 /** Masked public view of one failover tier (never carries the raw key). */
@@ -419,6 +438,7 @@ export interface HubBotPublicFallbackModel {
   base_url: string;
   has_api_key: boolean;
   api_key_hint: string;
+  credential_mode: HubBotCredentialMode;
 }
 
 /**
@@ -431,6 +451,7 @@ export interface HubBotFallbackModelPatch {
   base_url?: unknown;
   api_key?: unknown;
   clear_api_key?: unknown;
+  credential_mode?: unknown;
 }
 
 /**
@@ -443,11 +464,13 @@ function normalizeHubBotFallbackModel(raw: unknown): HubBotFallbackModelConfig |
   const provider = normalizeHubBotFallbackProvider(entry.provider);
   const model = asTrimmedString(entry.model).slice(0, 120);
   if (provider === "none" || !model) return null;
+  const mode = normalizeHubBotCredentialMode(entry.credential_mode);
   return {
     provider,
     model,
     base_url: normalizeHubBotBaseUrl(asTrimmedString(entry.base_url)),
     api_key: asTrimmedString(entry.api_key),
+    ...(mode ? { credential_mode: mode } : {}),
   };
 }
 
@@ -474,16 +497,10 @@ function normalizeHubBotFallbackModels(raw: unknown): HubBotFallbackModelConfig[
 function applyHubBotFallbackModelsPatch(
   current: readonly HubBotFallbackModelConfig[],
   patch: readonly HubBotFallbackModelPatch[],
-  resolveVaultKey?: (provider: string, baseUrl: string) => string,
   resolveVaultBaseUrl?: (provider: string) => string,
   persistVaultKey?: (provider: string, baseUrl: string, model: string, apiKey: string) => void,
 ): HubBotFallbackModelConfig[] {
   const out: HubBotFallbackModelConfig[] = [];
-  // Endpoint resolution for chain entries: explicit -> stored tier (catalog
-  // default if blank) -> vault when no stored tier matches -> catalog default.
-  // An already-stored blank endpoint must never inherit another tier's custom
-  // vault endpoint; vault[provider].base_url is used only for a genuinely new
-  // (unmatched) chain entry that omits base_url.
   const canonicalBaseUrl = (provider: string, rawBaseUrl: string): string =>
     normalizeHubBotBaseUrl(asTrimmedString(rawBaseUrl))
     || normalizeHubBotBaseUrl(getHubBotProvider(provider)?.default_base_url ?? "");
@@ -491,53 +508,63 @@ function applyHubBotFallbackModelsPatch(
     if (out.length >= HUBBOT_FALLBACK_MODELS_MAX) return;
     const entry = normalizeHubBotFallbackModel({ ...(raw ?? {}), api_key: "" });
     if (!entry) return;
+    const explicitMode = normalizeHubBotCredentialMode(raw?.credential_mode);
+    if (raw?.credential_mode !== undefined && raw?.credential_mode !== null && raw?.credential_mode !== "" && !explicitMode) {
+      throw new RequestValidationError("credential_mode must be one of inherit, own, none");
+    }
     const sameSlot = current[index];
     const sameProviderSlot = sameSlot?.provider === entry.provider ? sameSlot : undefined;
-    // Match the stored counterpart by (provider, model) identity first so
-    // reordering or removing unrelated tiers never borrows another slot's key
-    // or endpoint; the old index slot is only a last-resort fallback.
     const previous =
       (sameProviderSlot?.model === entry.model ? sameProviderSlot : undefined)
       ?? current.find((c) => c.provider === entry.provider && c.model === entry.model)
       ?? sameProviderSlot;
+    const previousMode = previous
+      ? legacyHubBotCredentialMode(previous.credential_mode, previous.api_key)
+      : "none";
     const explicitBaseUrl = normalizeHubBotBaseUrl(asTrimmedString(entry.base_url));
     if (explicitBaseUrl) {
       entry.base_url = explicitBaseUrl;
     } else if (previous) {
-      // An existing tier keeps its stored endpoint (catalog default if blank);
-      // vault[provider].base_url must never overwrite it on a reorder/edit.
       entry.base_url = canonicalBaseUrl(previous.provider, previous.base_url);
-    } else if (typeof resolveVaultBaseUrl === "function") {
+    } else if (typeof resolveVaultBaseUrl === "function" && (explicitMode === "inherit" || explicitMode === undefined)) {
       entry.base_url = normalizeHubBotBaseUrl(asTrimmedString(resolveVaultBaseUrl(entry.provider)))
         || canonicalBaseUrl(entry.provider, "");
     } else {
       entry.base_url = canonicalBaseUrl(entry.provider, "");
     }
+    // Explicit mode `inherit` with an omitted endpoint follows the vault endpoint.
+    if (!explicitBaseUrl && explicitMode === "inherit" && typeof resolveVaultBaseUrl === "function") {
+      const vaultBase = normalizeHubBotBaseUrl(asTrimmedString(resolveVaultBaseUrl(entry.provider)));
+      if (vaultBase) entry.base_url = vaultBase;
+    }
     const suppliedKey = asTrimmedString(raw?.api_key);
+    const previousBaseUrl = previous
+      ? comparableHubBotBaseUrl(canonicalBaseUrl(previous.provider, previous.base_url))
+      : "";
+    const nextBaseUrl = comparableHubBotBaseUrl(entry.base_url);
+    const sameEndpoint = Boolean(previous) && previousBaseUrl === nextBaseUrl;
     if (raw?.clear_api_key === true) {
       entry.api_key = "";
+      entry.credential_mode = "none";
     } else if (suppliedKey) {
       entry.api_key = suppliedKey;
-      // A key typed for this chain entry is also recorded per provider so
-      // switching tiers back never loses it (never overwrites another entry:
-      // it only runs when a NEW key was supplied).
+      entry.credential_mode = "own";
       if (typeof persistVaultKey === "function") {
         persistVaultKey(entry.provider, entry.base_url, entry.model, suppliedKey);
       }
-    } else {
-      const previousBaseUrl = previous
-        ? comparableHubBotBaseUrl(canonicalBaseUrl(previous.provider, previous.base_url))
-        : "";
-      const nextBaseUrl = comparableHubBotBaseUrl(entry.base_url);
-      const slotSwitched = !previous || previousBaseUrl !== nextBaseUrl;
-      entry.api_key = previous && previousBaseUrl === nextBaseUrl
-        ? previous.api_key
-        : "";
-      // Vault restore is scoped to an explicit provider/endpoint switch so a
-      // cleared key never resurrects on an unrelated chain edit.
-      if (!entry.api_key && slotSwitched && typeof resolveVaultKey === "function") {
-        entry.api_key = resolveVaultKey(entry.provider, entry.base_url);
+    } else if (explicitMode) {
+      entry.credential_mode = explicitMode;
+      if (explicitMode === "inherit") {
+        // Inherited keys are hydrated at read/use time; never store a copy.
+        entry.api_key = "";
+      } else if (explicitMode === "none") {
+        entry.api_key = "";
+      } else {
+        entry.api_key = sameEndpoint ? (previous?.api_key ?? "") : "";
       }
+    } else {
+      entry.credential_mode = previousMode;
+      entry.api_key = sameEndpoint ? (previous?.api_key ?? "") : "";
     }
     out.push(entry);
   });
@@ -551,6 +578,7 @@ function publicHubBotFallbackModels(models: readonly HubBotFallbackModelConfig[]
     base_url: entry.base_url,
     has_api_key: Boolean(entry.api_key),
     api_key_hint: maskSecret(entry.api_key),
+    credential_mode: legacyHubBotCredentialMode(entry.credential_mode, entry.api_key),
   }));
 }
 
@@ -622,6 +650,7 @@ export interface HubBotConfig {
   decision_model: string;
   decision_base_url: string;
   decision_api_key: string;
+  decision_credential_mode: HubBotCredentialMode;
   decision_confidence_threshold: number;
   /** Optional automatic LLM failover tier (additive; `none` disables it). */
   fallback_provider: string;
@@ -629,6 +658,7 @@ export interface HubBotConfig {
   fallback_base_url: string;
   /** Never echoed back through the public config surface. */
   fallback_api_key: string;
+  fallback_credential_mode: HubBotCredentialMode;
   /** Ordered failover chain; entry [0] always mirrors the flat `fallback_*` fields. */
   fallback_models: HubBotFallbackModelConfig[];
   /** Optional Frontier (심화) model slot (additive; `none` disables it). */
@@ -637,6 +667,7 @@ export interface HubBotConfig {
   frontier_base_url: string;
   /** Write-only: never echoed back through the public config surface. */
   frontier_api_key: string;
+  frontier_credential_mode: HubBotCredentialMode;
   frontier_reasoning_effort: HubBotFrontierReasoningEffort;
   /** Built-in web search provider tried first (`firecrawl` by default). */
   web_search_provider: HubBotWebSearchProvider;
@@ -675,6 +706,7 @@ export interface HubBotPublicConfig {
   decision_provider: string;
   decision_model: string;
   decision_base_url: string;
+  decision_credential_mode: HubBotCredentialMode;
   has_decision_api_key: boolean;
   /** Additive boolean mirror of `has_decision_api_key` (client `저장됨` wording). */
   decision_api_key_configured: boolean;
@@ -684,6 +716,7 @@ export interface HubBotPublicConfig {
   fallback_provider: string;
   fallback_model: string;
   fallback_base_url: string;
+  fallback_credential_mode: HubBotCredentialMode;
   has_fallback_api_key: boolean;
   fallback_api_key_hint: string;
   /** Masked ordered failover chain (additive; flat fields mirror entry [0]). */
@@ -692,6 +725,7 @@ export interface HubBotPublicConfig {
   frontier_provider: string;
   frontier_model: string;
   frontier_base_url: string;
+  frontier_credential_mode: HubBotCredentialMode;
   has_frontier_api_key: boolean;
   frontier_api_key_hint: string;
   frontier_reasoning_effort: HubBotFrontierReasoningEffort;
@@ -728,16 +762,19 @@ interface StoredHubBotConfig {
   decision_model?: string;
   decision_base_url?: string;
   decision_api_key?: string;
+  decision_credential_mode?: string;
   decision_confidence_threshold?: number;
   fallback_provider?: string;
   fallback_model?: string;
   fallback_base_url?: string;
   fallback_api_key?: string;
+  fallback_credential_mode?: string;
   fallback_models?: Array<Partial<HubBotFallbackModelConfig>>;
   frontier_provider?: string;
   frontier_model?: string;
   frontier_base_url?: string;
   frontier_api_key?: string;
+  frontier_credential_mode?: string;
   frontier_reasoning_effort?: string;
   web_search_provider?: string;
   firecrawl_api_key?: string;
@@ -932,6 +969,12 @@ function normalizeStoredProviderCredentials(raw: unknown): Record<string, Stored
   return out;
 }
 
+function effectiveHubBotProviderBaseUrl(provider: string, baseUrl: string): string {
+  const id = normalizeHubBotProviderId(provider);
+  return normalizeHubBotBaseUrl(asTrimmedString(baseUrl))
+    || normalizeHubBotBaseUrl(getHubBotProvider(id)?.default_base_url ?? "");
+}
+
 function hubBotVaultCredentialMatches(
   entry: StoredHubBotProviderCredential | undefined,
   provider: string,
@@ -940,16 +983,18 @@ function hubBotVaultCredentialMatches(
   if (!entry || !asTrimmedString(entry.api_key)) return false;
   const targetProvider = normalizeHubBotProviderId(provider);
   if (!targetProvider || targetProvider === "none") return false;
-  const targetUrl = comparableHubBotBaseUrl(baseUrl);
-  if (targetProvider === "openai-compat") {
-    const entryUrl = comparableHubBotBaseUrl(entry.base_url ?? "");
+  const targetUrl = comparableHubBotBaseUrl(effectiveHubBotProviderBaseUrl(targetProvider, baseUrl));
+  const rawEntryUrl = normalizeHubBotBaseUrl(asTrimmedString(entry.base_url));
+  if (targetProvider === "openai-compat" || targetProvider === "anthropic-compat") {
+    // Custom compatible providers require a STRICT non-empty endpoint match:
+    // a legacy vault row without base_url must never match a custom URL.
+    const entryUrl = comparableHubBotBaseUrl(rawEntryUrl);
     return Boolean(entryUrl) && entryUrl === targetUrl;
   }
-  const entryUrl = comparableHubBotBaseUrl(entry.base_url ?? "");
-  // Keys never cross endpoints; when the vault entry recorded an endpoint it
-  // must resolve to the same comparable URL. Legacy entries without an endpoint
-  // still match by canonical provider id.
-  return !entryUrl || entryUrl === targetUrl;
+  const entryUrl = comparableHubBotBaseUrl(
+    effectiveHubBotProviderBaseUrl(targetProvider, rawEntryUrl),
+  );
+  return Boolean(targetUrl) && entryUrl === targetUrl;
 }
 
 function hubBotVaultEntryFor(
@@ -967,6 +1012,93 @@ function hubBotVaultApiKeyFor(
 ): string {
   const entry = hubBotVaultEntryFor(vault, provider);
   return hubBotVaultCredentialMatches(entry, provider, baseUrl) ? asTrimmedString(entry?.api_key) : "";
+}
+
+/** Explicit decision-provider id -> credential vault provider id. */
+function hubBotDecisionVaultProvider(decisionProvider: string): string {
+  switch (normalizeDecisionProviderSlug(decisionProvider)) {
+    case "openai-nano":
+    case "openai":
+      return "openai";
+    case "anthropic-haiku":
+    case "anthropic":
+      return "anthropic";
+    case "google-flash-lite":
+    case "google-decision":
+    case "gemini":
+      return "gemini";
+    case "zai-flash":
+      return "zai";
+    case "local-ollama":
+    case "ollama":
+      return "ollama";
+    case "custom-openai":
+    case "openai-compat":
+      return "openai-compat";
+    case "opencode":
+      return "opencode";
+    case "ocx-proxy":
+      return "ocx-proxy";
+    default:
+      return "";
+  }
+}
+
+function isGeminiDecisionProvider(decisionProvider: string): boolean {
+  const slug = normalizeDecisionProviderSlug(decisionProvider);
+  return slug === "google-flash-lite" || slug === "google-decision" || slug === "gemini";
+}
+
+/** Returns a vault entry when a decision slot inherits from its mapped provider. */
+function hubBotDecisionVaultEntry(
+  vault: Record<string, StoredHubBotProviderCredential>,
+  decisionProvider: string,
+  decisionBaseUrl: string,
+  decisionDefaultBaseUrl: string,
+): StoredHubBotProviderCredential | undefined {
+  const vaultProvider = hubBotDecisionVaultProvider(decisionProvider);
+  if (!vaultProvider) return undefined;
+  const entry = hubBotVaultEntryFor(vault, vaultProvider);
+  if (!entry || !asTrimmedString(entry.api_key)) return undefined;
+  const slotBase = normalizeHubBotBaseUrl(decisionBaseUrl);
+  const entryBase = normalizeHubBotBaseUrl(asTrimmedString(entry.base_url));
+  if (isGeminiDecisionProvider(decisionProvider) && vaultProvider === "gemini") {
+    const slotRoot = geminiApiRoot(slotBase || decisionDefaultBaseUrl || "https://generativelanguage.googleapis.com");
+    const entryRoot = geminiApiRoot(entryBase || "https://generativelanguage.googleapis.com");
+    // Empty decision base inherits the gemini vault entry directly.
+    return !slotBase || comparableHubBotBaseUrl(slotRoot) === comparableHubBotBaseUrl(entryRoot)
+      ? entry
+      : undefined;
+  }
+  const slotEffective = normalizeHubBotBaseUrl(slotBase)
+    || normalizeHubBotBaseUrl(decisionDefaultBaseUrl);
+  if (!slotBase && !slotEffective) return entry;
+  if (
+    (vaultProvider === "openai-compat" || vaultProvider === "anthropic-compat")
+    && !entryBase
+  ) {
+    return undefined;
+  }
+  const entryEffective = entryBase || normalizeHubBotBaseUrl(getHubBotProvider(vaultProvider)?.default_base_url ?? "");
+  return comparableHubBotBaseUrl(slotEffective) === comparableHubBotBaseUrl(entryEffective)
+    ? entry
+    : undefined;
+}
+
+/** Hydrates one inherit-mode provider slot from the vault (never mutates vault). */
+function hydrateHubBotInheritSlot(
+  vault: Record<string, StoredHubBotProviderCredential>,
+  provider: string,
+  baseUrl: string,
+): { baseUrl: string; apiKey: string } | null {
+  const entry = hubBotVaultEntryFor(vault, provider);
+  if (!hubBotVaultCredentialMatches(entry, provider, baseUrl)) return null;
+  const vaultBase = normalizeHubBotBaseUrl(asTrimmedString(entry?.base_url));
+  const slotBase = normalizeHubBotBaseUrl(baseUrl);
+  return {
+    baseUrl: slotBase || vaultBase || effectiveHubBotProviderBaseUrl(provider, ""),
+    apiKey: asTrimmedString(entry?.api_key),
+  };
 }
 
 /**
@@ -1301,9 +1433,14 @@ export function hubBotReasoningCapabilitiesFor(provider: string, model: string):
   return { ...entry, by_provider };
 }
 
-export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
-  const env = process.env;
+function loadHubBotConfigInternal(
+  host: HubBotSettingStore,
+  opts: { applyEnv: boolean; hydrate: boolean },
+): HubBotConfig {
+  const env: Record<string, string | undefined> = opts.applyEnv ? process.env : {};
   const stored = readStoredConfig(host);
+  for (const secret of storedHubBotSecretValues(stored)) HUBBOT_CONFIG_KNOWN_SECRETS.add(secret);
+  const vault = normalizeStoredProviderCredentials(stored.provider_credentials);
   const storedCreds = hubBotCredentialStoreFor(host).read().providers;
   const provider = normalizeHubBotProviderId(
     asTrimmedString(stored.provider ?? env.HUBBOT_PROVIDER, "none") || "none",
@@ -1327,18 +1464,28 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     model: asTrimmedString(stored.fallback_model).slice(0, 120),
     base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.fallback_base_url)),
     api_key: asTrimmedString(stored.fallback_api_key),
+    credential_mode: legacyHubBotCredentialMode(stored.fallback_credential_mode, stored.fallback_api_key),
   };
   // Bidirectional compatibility: a stored chain backfills empty flat fields,
   // and a legacy flat-only tier is surfaced as a 1-entry chain.
-  let fallbackModels = normalizeHubBotFallbackModels(stored.fallback_models);
+  let fallbackModels = normalizeHubBotFallbackModels(stored.fallback_models).map((entry) => ({
+    ...entry,
+    credential_mode: legacyHubBotCredentialMode(entry.credential_mode, entry.api_key),
+  }));
   if (fallbackModels.length) {
     if (flatFallback.provider === "none") flatFallback = { ...fallbackModels[0] };
   } else if (flatFallback.provider !== "none") {
-    fallbackModels = normalizeHubBotFallbackModels([flatFallback]);
+    fallbackModels = normalizeHubBotFallbackModels([flatFallback]).map((entry) => ({
+      ...entry,
+      credential_mode: legacyHubBotCredentialMode(entry.credential_mode, entry.api_key),
+    }));
   }
   // A disabled Frontier slot never surfaces stale model/base/key material.
   const frontierProvider = normalizeHubBotFallbackProvider(stored.frontier_provider);
   const frontierEnabled = frontierProvider !== "none";
+  const frontierMode: HubBotCredentialMode = frontierEnabled
+    ? legacyHubBotCredentialMode(stored.frontier_credential_mode, stored.frontier_api_key)
+    : "none";
   const baseUrl = normalizeHubBotBaseUrl(asTrimmedString(stored.base_url ?? env.HUBBOT_BASE_URL, defaultBase));
   const envBaseUrl = normalizeHubBotBaseUrl(asTrimmedString(env.HUBBOT_BASE_URL));
   const envProviderPresent = asTrimmedString(env.HUBBOT_PROVIDER) !== "";
@@ -1355,6 +1502,11 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     );
   const storedApiKey = asTrimmedString(stored.api_key);
   const apiKey = storedApiKey || (envApiKeyApplies ? asTrimmedString(env.HUBBOT_API_KEY) : "");
+  const decisionProvider = normalizeDecisionProviderSlug(stored.decision_provider);
+  const decisionBaseUrl = normalizeHubBotBaseUrl(asTrimmedString(stored.decision_base_url));
+  const decisionMode: HubBotCredentialMode = decisionProvider !== "none"
+    ? legacyHubBotCredentialMode(stored.decision_credential_mode, stored.decision_api_key)
+    : "none";
   const loaded: HubBotConfig = {
     provider,
     auth_type: provider === "none" ? "none" : authType,
@@ -1375,20 +1527,23 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     reasoning_effort:
       normalizeHubBotReasoningEffort(stored.reasoning_effort ?? env.HUBBOT_REASONING_EFFORT) ?? "auto",
     decision_mode: normalizeDecisionMode(stored.decision_mode),
-    decision_provider: normalizeDecisionProviderSlug(stored.decision_provider),
+    decision_provider: decisionProvider,
     decision_model: asTrimmedString(stored.decision_model).slice(0, 120),
-    decision_base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.decision_base_url)),
+    decision_base_url: decisionBaseUrl,
     decision_api_key: asTrimmedString(stored.decision_api_key),
+    decision_credential_mode: decisionMode,
     decision_confidence_threshold: clampDecisionConfidenceThreshold(stored.decision_confidence_threshold),
     fallback_provider: flatFallback.provider,
     fallback_model: flatFallback.model,
     fallback_base_url: flatFallback.base_url,
     fallback_api_key: flatFallback.api_key,
+    fallback_credential_mode: flatFallback.credential_mode ?? "none",
     fallback_models: fallbackModels,
     frontier_provider: frontierProvider,
     frontier_model: frontierEnabled ? asTrimmedString(stored.frontier_model).slice(0, 120) : "",
     frontier_base_url: frontierEnabled ? normalizeHubBotBaseUrl(asTrimmedString(stored.frontier_base_url)) : "",
     frontier_api_key: frontierEnabled ? asTrimmedString(stored.frontier_api_key) : "",
+    frontier_credential_mode: frontierMode,
     frontier_reasoning_effort: frontierEnabled
       ? normalizeHubBotFrontierReasoningEffort(stored.frontier_reasoning_effort) ?? ""
       : "",
@@ -1396,8 +1551,66 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
     firecrawl_api_key: asTrimmedString(stored.firecrawl_api_key),
     tavily_api_key: asTrimmedString(stored.tavily_api_key),
   };
-  HUBBOT_CONFIG_VAULT.set(loaded, normalizeStoredProviderCredentials(stored.provider_credentials));
+
+  if (opts.hydrate) {
+    // Read/use-time vault hydration: ONLY explicit inherit slots with an empty
+    // stored key inherit the vault endpoint + key. Legacy slots default to
+    // own/none, which guarantees zero cleared-key resurrection.
+    if (frontierEnabled && loaded.frontier_credential_mode === "inherit" && !loaded.frontier_api_key) {
+      const hydrated = hydrateHubBotInheritSlot(vault, frontierProvider, loaded.frontier_base_url);
+      if (hydrated) {
+        loaded.frontier_base_url = hydrated.baseUrl;
+        loaded.frontier_api_key = hydrated.apiKey;
+      }
+    }
+    if (loaded.fallback_provider !== "none" && loaded.fallback_credential_mode === "inherit" && !loaded.fallback_api_key) {
+      const hydrated = hydrateHubBotInheritSlot(vault, loaded.fallback_provider, loaded.fallback_base_url);
+      if (hydrated) {
+        loaded.fallback_base_url = hydrated.baseUrl;
+        loaded.fallback_api_key = hydrated.apiKey;
+      }
+    }
+    loaded.fallback_models = loaded.fallback_models.map((entry) => {
+      const mode = legacyHubBotCredentialMode(entry.credential_mode, entry.api_key);
+      if (mode !== "inherit" || entry.api_key) return { ...entry, credential_mode: mode };
+      const hydrated = hydrateHubBotInheritSlot(vault, entry.provider, entry.base_url);
+      if (!hydrated) return { ...entry, credential_mode: mode };
+      return { ...entry, credential_mode: mode, base_url: hydrated.baseUrl, api_key: hydrated.apiKey };
+    });
+    // Flat fallback mirrors the hydrated chain head when both target the same slot.
+    const head = loaded.fallback_models[0];
+    if (
+      head
+      && loaded.fallback_provider === head.provider
+      && loaded.fallback_model === head.model
+      && loaded.fallback_credential_mode === "inherit"
+      && !loaded.fallback_api_key
+      && head.api_key
+    ) {
+      loaded.fallback_base_url = head.base_url;
+      loaded.fallback_api_key = head.api_key;
+    }
+    if (loaded.decision_provider !== "none" && loaded.decision_credential_mode === "inherit" && !loaded.decision_api_key) {
+      const decisionSpec = getHubBotDecisionProvider(loaded.decision_provider);
+      const entry = hubBotDecisionVaultEntry(
+        vault,
+        loaded.decision_provider,
+        loaded.decision_base_url,
+        decisionSpec?.default_base_url ?? "",
+      );
+      if (entry) {
+        loaded.decision_api_key = asTrimmedString(entry.api_key);
+        const vaultBase = normalizeHubBotBaseUrl(asTrimmedString(entry.base_url));
+        if (!loaded.decision_base_url && vaultBase) loaded.decision_base_url = vaultBase;
+      }
+    }
+  }
+  HUBBOT_CONFIG_VAULT.set(loaded, vault);
   return loaded;
+}
+
+export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
+  return loadHubBotConfigInternal(host, { applyEnv: true, hydrate: true });
 }
 
 export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<HubBotConfig>, "fallback_models"> & {
@@ -1411,8 +1624,60 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   /** When supplied, replaces the whole ordered chain (flat fields mirror entry [0]). */
   fallback_models?: HubBotFallbackModelPatch[];
 }): HubBotConfig {
-  const current = loadHubBotConfig(host);
+  // RAW stored config only: never hydrate vault/env keys into stored fields.
   const storedRaw = readStoredConfig(host);
+  const currentRaw = loadHubBotConfigInternal(host, { applyEnv: false, hydrate: false });
+  const patchedPrimaryProvider = typeof patch.provider === "string";
+  const patchedPrimaryAuthType = typeof patch.auth_type === "string";
+  const patchedPrimaryModel = typeof patch.model === "string";
+  const patchedPrimaryBaseUrl = typeof patch.base_url === "string";
+  const storedProviderPresent = asTrimmedString(storedRaw.provider) !== "";
+  const storedAuthTypePresent = normalizeAuthType(storedRaw.auth_type) !== null;
+  const storedModelPresent = asTrimmedString(storedRaw.model) !== "";
+  const storedBaseUrlPresent = normalizeHubBotBaseUrl(asTrimmedString(storedRaw.base_url)) !== "";
+  // Env-only primary hub: seed the working config with the env-resolved
+  // provider/model/base_url so an unrelated save never materializes
+  // `provider: "none"` / `model: ""`. The env API key is NEVER copied into
+  // the working config, the primary api_key, or any slot.
+  let envInheritedFromEnv = false;
+  let current = currentRaw;
+  const envResolved = loadHubBotConfigInternal(host, { applyEnv: true, hydrate: false });
+  if (!storedProviderPresent && !patchedPrimaryProvider) {
+    if (envResolved.provider !== "none") {
+      envInheritedFromEnv = true;
+      current = {
+        ...currentRaw,
+        provider: envResolved.provider,
+        auth_type: envResolved.auth_type,
+        model: envResolved.model,
+        base_url: envResolved.base_url,
+      };
+    }
+  }
+  // Non-secret env-backed defaults stay effective on the working/returned
+  // config even on an unrelated save. They are only persisted when already
+  // stored or explicitly patched below (env API keys are never copied).
+  current = {
+    ...current,
+    stall_threshold_minutes: envResolved.stall_threshold_minutes,
+    user_timezone: envResolved.user_timezone,
+    reasoning_effort: envResolved.reasoning_effort,
+  };
+  // Only persist primary fields this save can claim: previously stored, or
+  // explicitly part of the patch. An unrelated save on an env-only hub writes
+  // neither provider/auth_type nor model/base_url into storage.
+  const persistPrimaryProvider = patchedPrimaryProvider || storedProviderPresent;
+  const persistPrimaryAuthType = persistPrimaryProvider || patchedPrimaryAuthType || storedAuthTypePresent;
+  const persistPrimaryModel = persistPrimaryProvider || patchedPrimaryModel || storedModelPresent;
+  const persistPrimaryBaseUrl = persistPrimaryProvider || patchedPrimaryBaseUrl || storedBaseUrlPresent;
+  // Env-backed knobs follow the same claim rule: an unrelated save must not
+  // materialize env/default values that would shadow the env on later loads.
+  const persistStallThreshold = patch.stall_threshold_minutes !== undefined
+    || storedRaw.stall_threshold_minutes !== undefined;
+  const persistUserTimezone = typeof patch.user_timezone === "string"
+    || storedRaw.user_timezone !== undefined;
+  const persistReasoningEffort = typeof patch.reasoning_effort === "string"
+    || asTrimmedString(storedRaw.reasoning_effort) !== "";
   const vault = normalizeStoredProviderCredentials(storedRaw.provider_credentials);
   // First-save migration: seed the legacy single-provider key into the vault
   // before any mutation so switching away and back never loses it.
@@ -1435,6 +1700,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     "frontier_model",
     "frontier_base_url",
     "frontier_api_key",
+    "frontier_credential_mode",
     "clear_frontier_api_key",
     "frontier_reasoning_effort",
   ].some((key) => patchRecord[key] !== undefined);
@@ -1443,9 +1709,19 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     "fallback_model",
     "fallback_base_url",
     "fallback_api_key",
+    "fallback_credential_mode",
     "clear_fallback_api_key",
     "fallback_models",
   ].some((key) => patchRecord[key] !== undefined);
+  const readCredentialMode = (field: string, raw: unknown): HubBotCredentialMode | undefined => {
+    if (raw === undefined) return undefined;
+    const mode = normalizeHubBotCredentialMode(raw);
+    if (!mode) throw new RequestValidationError(`${field} must be one of inherit, own, none`);
+    return mode;
+  };
+  const requestedFrontierMode = readCredentialMode("frontier_credential_mode", patchRecord.frontier_credential_mode);
+  const requestedFallbackMode = readCredentialMode("fallback_credential_mode", patchRecord.fallback_credential_mode);
+  const requestedDecisionMode = readCredentialMode("decision_credential_mode", patchRecord.decision_credential_mode);
   const next: HubBotConfig = {
     ...current,
     ...(typeof patch.provider === "string" ? { provider: normalizeHubBotProviderId(patch.provider) } : {}),
@@ -1517,6 +1793,12 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   // omitted, so a legacy blank stored slot never inherits another tier's URL.
   const slotBaseUrl = (provider: string, candidate: string, useVaultBaseUrl = false): string =>
     canonicalHubBotSlotBaseUrl(vault, provider, candidate, useVaultBaseUrl);
+  const inheritVaultBaseFor = (provider: string): string => {
+    const entry = hubBotVaultEntryFor(vault, provider);
+    if (!entry || !asTrimmedString(entry.api_key)) return "";
+    return normalizeHubBotBaseUrl(asTrimmedString(entry.base_url))
+      || normalizeHubBotBaseUrl(getHubBotProvider(normalizeHubBotProviderId(provider))?.default_base_url ?? "");
+  };
   // Web search keys are write-only: a blank value keeps the stored key, and only
   // the explicit clear flag wipes it.
   if (typeof patch.firecrawl_api_key === "string" && patch.firecrawl_api_key.trim()) {
@@ -1527,58 +1809,107 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.tavily_api_key = patch.tavily_api_key.trim();
   }
   if (patch.clear_tavily_api_key) next.tavily_api_key = "";
-  if (typeof patch.decision_api_key === "string" && patch.decision_api_key.trim()) {
-    next.decision_api_key = patch.decision_api_key.trim();
-  }
-  if (patch.clear_decision_api_key) next.decision_api_key = "";
-  // Switching decision providers must never forward the previous provider's key
-  // (a stale cloud key sent to a local endpoint would be a credential leak).
+  const explicitDecisionKey = typeof patch.decision_api_key === "string" ? patch.decision_api_key.trim() : "";
   const requestedDecisionProvider = typeof patch.decision_provider === "string"
     ? normalizeDecisionProviderSlug(patch.decision_provider)
     : "";
-  if (
-    requestedDecisionProvider
-    && requestedDecisionProvider !== current.decision_provider
-    && !(typeof patch.decision_api_key === "string" && patch.decision_api_key.trim())
-  ) {
-    next.decision_api_key = "";
-  }
-  // A key is bound to the decision endpoint it was saved for: changing
-  // decision_base_url rebinds (drops) the stored key unless a new one is supplied.
-  if (
-    comparableHubBotBaseUrl(next.decision_base_url) !== comparableHubBotBaseUrl(current.decision_base_url)
-    && !(typeof patch.decision_api_key === "string" && patch.decision_api_key.trim())
-  ) {
-    next.decision_api_key = "";
-  }
+  const decisionProviderChanged = Boolean(requestedDecisionProvider)
+    && requestedDecisionProvider !== current.decision_provider;
+  const decisionBaseUrlProvided = typeof patch.decision_base_url === "string";
   if (next.decision_provider === "none") {
     // A disabled decision tier keeps no stale model/base/key material.
     next.decision_provider = "none";
     next.decision_model = "";
     next.decision_base_url = "";
     next.decision_api_key = "";
+    next.decision_credential_mode = "none";
+  } else {
+    let decisionMode = current.decision_credential_mode;
+    // Backward compatibility: enabling a previously disabled slot without an
+    // explicit mode follows the provider vault (legacy UI behavior).
+    if (
+      decisionProviderChanged
+      && current.decision_provider === "none"
+      && requestedDecisionMode === undefined
+      && !explicitDecisionKey
+      && !patch.clear_decision_api_key
+      && !decisionBaseUrlProvided
+    ) {
+      decisionMode = "inherit";
+    }
+    if (explicitDecisionKey) {
+      next.decision_api_key = explicitDecisionKey;
+      decisionMode = "own";
+    } else if (patch.clear_decision_api_key) {
+      next.decision_api_key = "";
+      decisionMode = "none";
+    } else if (requestedDecisionMode !== undefined) {
+      decisionMode = requestedDecisionMode;
+    }
+    if (decisionMode === "inherit" && !explicitDecisionKey) next.decision_api_key = "";
+    if (decisionMode === "none" && !explicitDecisionKey) next.decision_api_key = "";
+    // Switching provider/endpoint never forwards the previous key.
+    if (!explicitDecisionKey) {
+      if (decisionProviderChanged) next.decision_api_key = "";
+      if (
+        comparableHubBotBaseUrl(next.decision_base_url) !== comparableHubBotBaseUrl(current.decision_base_url)
+      ) {
+        next.decision_api_key = "";
+      }
+    }
+    if (decisionMode === "inherit" && !decisionBaseUrlProvided) {
+      const changedToInherit = requestedDecisionMode === "inherit"
+        || decisionProviderChanged
+        || !current.decision_base_url;
+      if (changedToInherit) {
+        const vaultProvider = hubBotDecisionVaultProvider(next.decision_provider);
+        const vaultBase = vaultProvider ? inheritVaultBaseFor(vaultProvider) : "";
+        if (vaultBase) next.decision_base_url = vaultBase;
+      }
+    }
+    next.decision_credential_mode = decisionMode;
   }
   const explicitFallbackKey = typeof patch.fallback_api_key === "string" ? patch.fallback_api_key.trim() : "";
-  if (explicitFallbackKey) next.fallback_api_key = explicitFallbackKey;
-  if (patch.clear_fallback_api_key) next.fallback_api_key = "";
-  // Switching fallback providers must never forward the previous provider's
-  // key (a stale cloud key sent to a local endpoint would be a credential leak).
   const requestedFallbackProvider = patch.fallback_provider !== undefined
     ? normalizeHubBotFallbackProvider(patch.fallback_provider)
     : "";
   const fallbackProviderChanged = Boolean(requestedFallbackProvider)
     && requestedFallbackProvider !== current.fallback_provider;
-  if (fallbackProviderChanged && !explicitFallbackKey) next.fallback_api_key = "";
+  const fallbackBaseUrlProvided = typeof patch.fallback_base_url === "string";
   if (next.fallback_provider === "none") {
     // A disabled fallback tier keeps no stale model/base/key material.
     next.fallback_provider = "none";
     next.fallback_model = "";
     next.fallback_base_url = "";
     next.fallback_api_key = "";
+    next.fallback_credential_mode = "none";
   } else {
+    let fallbackMode = current.fallback_credential_mode;
+    if (
+      fallbackProviderChanged
+      && current.fallback_provider === "none"
+      && requestedFallbackMode === undefined
+      && !explicitFallbackKey
+      && !patch.clear_fallback_api_key
+      && !fallbackBaseUrlProvided
+    ) {
+      fallbackMode = "inherit";
+    }
+    if (explicitFallbackKey) {
+      next.fallback_api_key = explicitFallbackKey;
+      fallbackMode = "own";
+    } else if (patch.clear_fallback_api_key) {
+      next.fallback_api_key = "";
+      fallbackMode = "none";
+    } else if (requestedFallbackMode !== undefined) {
+      fallbackMode = requestedFallbackMode;
+    }
+    if (fallbackMode === "inherit" && !explicitFallbackKey) next.fallback_api_key = "";
+    if (fallbackMode === "none" && !explicitFallbackKey) next.fallback_api_key = "";
+    if (fallbackProviderChanged && !explicitFallbackKey) next.fallback_api_key = "";
     // Switching provider without an explicit endpoint drops the previous
     // provider's endpoint so the vault/default of the NEW provider wins.
-    if (fallbackProviderChanged && !(typeof patch.fallback_base_url === "string" && patch.fallback_base_url.trim())) {
+    if (fallbackProviderChanged && !(fallbackBaseUrlProvided && patch.fallback_base_url.trim())) {
       next.fallback_base_url = "";
     }
     const previousFallbackBaseUrl = slotBaseUrl(current.fallback_provider, current.fallback_base_url);
@@ -1586,43 +1917,62 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.fallback_base_url = slotBaseUrl(next.fallback_provider, next.fallback_base_url, fallbackVaultBaseAllowed);
     const fallbackEndpointChanged = comparableHubBotBaseUrl(next.fallback_base_url)
       !== comparableHubBotBaseUrl(previousFallbackBaseUrl);
-    // A key is bound to the fallback endpoint it was saved for: changing
-    // fallback_base_url drops the in-flight key even when fallback_provider was
-    // not part of this patch. The vault entry keeps the old key bound to the
-    // old endpoint instead of being rebound or deleted.
     if (!explicitFallbackKey && fallbackEndpointChanged) {
       next.fallback_api_key = "";
     }
-    // Restore from the vault only on an explicit provider/endpoint switch so a
-    // cleared fallback key never resurrects on a subsequent unrelated save.
-    if (
-      !next.fallback_api_key
-      && !patch.clear_fallback_api_key
-      && (fallbackProviderChanged || fallbackEndpointChanged)
-    ) {
-      next.fallback_api_key = hubBotVaultApiKeyFor(vault, next.fallback_provider, next.fallback_base_url);
+    if (fallbackMode === "inherit" && !fallbackBaseUrlProvided) {
+      const changedToInherit = requestedFallbackMode === "inherit"
+        || fallbackProviderChanged
+        || !current.fallback_base_url;
+      if (changedToInherit) {
+        const vaultBase = inheritVaultBaseFor(next.fallback_provider);
+        if (vaultBase) next.fallback_base_url = vaultBase;
+      }
     }
+    next.fallback_credential_mode = fallbackMode;
   }
   // Frontier key scoping: a key is bound to the provider AND the endpoint it
   // was saved for, so switching either drops the in-flight key unless a new key
   // is supplied (the vault entry keeps the old key bound to the old endpoint).
   const newFrontierKey = typeof patch.frontier_api_key === "string" ? patch.frontier_api_key.trim() : "";
-  if (newFrontierKey) next.frontier_api_key = newFrontierKey;
-  if (patch.clear_frontier_api_key) next.frontier_api_key = "";
+  const frontierBaseUrlProvided = typeof patch.frontier_base_url === "string";
   if (next.frontier_provider === "none") {
     // A disabled Frontier slot keeps no stale model/base/key/effort material.
     next.frontier_provider = "none";
     next.frontier_model = "";
     next.frontier_base_url = "";
     next.frontier_api_key = "";
+    next.frontier_credential_mode = "none";
     next.frontier_reasoning_effort = "";
   } else {
     const frontierProviderChanged = next.frontier_provider !== current.frontier_provider;
+    let frontierMode = current.frontier_credential_mode;
+    if (
+      frontierProviderChanged
+      && current.frontier_provider === "none"
+      && requestedFrontierMode === undefined
+      && !newFrontierKey
+      && !patch.clear_frontier_api_key
+      && !frontierBaseUrlProvided
+    ) {
+      frontierMode = "inherit";
+    }
+    if (newFrontierKey) {
+      next.frontier_api_key = newFrontierKey;
+      frontierMode = "own";
+    } else if (patch.clear_frontier_api_key) {
+      next.frontier_api_key = "";
+      frontierMode = "none";
+    } else if (requestedFrontierMode !== undefined) {
+      frontierMode = requestedFrontierMode;
+    }
+    if (frontierMode === "inherit" && !newFrontierKey) next.frontier_api_key = "";
+    if (frontierMode === "none" && !newFrontierKey) next.frontier_api_key = "";
     if (frontierProviderChanged) {
       // Previous provider's key/endpoint never follow the new provider, even
       // when the caller passes the same base_url for the new provider.
       if (!newFrontierKey) next.frontier_api_key = "";
-      if (!(typeof patch.frontier_base_url === "string" && patch.frontier_base_url.trim())) {
+      if (!(frontierBaseUrlProvided && patch.frontier_base_url.trim())) {
         next.frontier_base_url = "";
       }
     }
@@ -1634,23 +1984,23 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     if (!newFrontierKey && frontierEndpointChanged) {
       next.frontier_api_key = "";
     }
-    // Restore from the vault only on an explicit provider/endpoint switch so a
-    // cleared frontier key never resurrects on a subsequent unrelated save.
-    if (
-      !next.frontier_api_key
-      && !patch.clear_frontier_api_key
-      && (frontierProviderChanged || frontierEndpointChanged)
-    ) {
-      next.frontier_api_key = hubBotVaultApiKeyFor(vault, next.frontier_provider, next.frontier_base_url);
+    if (frontierMode === "inherit" && !frontierBaseUrlProvided) {
+      const changedToInherit = requestedFrontierMode === "inherit"
+        || frontierProviderChanged
+        || !current.frontier_base_url;
+      if (changedToInherit) {
+        const vaultBase = inheritVaultBaseFor(next.frontier_provider);
+        if (vaultBase) next.frontier_base_url = vaultBase;
+      }
     }
+    next.frontier_credential_mode = frontierMode;
   }
   if (Array.isArray(patch.fallback_models)) {
     // The chain is authoritative: flat fields become a mirror of entry [0].
     next.fallback_models = applyHubBotFallbackModelsPatch(
       current.fallback_models,
       patch.fallback_models,
-      (provider, baseUrl) => hubBotVaultApiKeyFor(vault, provider, baseUrl),
-      (provider) => asTrimmedString(hubBotVaultEntryFor(vault, provider)?.base_url),
+      (provider) => inheritVaultBaseFor(provider),
       (provider, baseUrl, model, apiKey) => persistHubBotVaultCredential(vault, provider, baseUrl, model, apiKey),
     );
     const head = next.fallback_models[0];
@@ -1658,6 +2008,9 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.fallback_model = head?.model ?? "";
     next.fallback_base_url = head?.base_url ?? "";
     next.fallback_api_key = head?.api_key ?? "";
+    next.fallback_credential_mode = head
+      ? legacyHubBotCredentialMode(head.credential_mode, head.api_key)
+      : "none";
   } else if (next.fallback_provider === "none") {
     next.fallback_models = [];
   } else {
@@ -1669,6 +2022,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       model: next.fallback_model,
       base_url: next.fallback_base_url,
       api_key: next.fallback_api_key,
+      credential_mode: next.fallback_credential_mode,
     });
     const tail = current.fallback_models.slice(1).map((entry) => ({
       ...entry,
@@ -1720,7 +2074,9 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     // (even within the same provider) drops the in-flight key unless supplied
     // again. The vault entry is never rebound or deleted by this boundary.
     if (!explicitPrimaryKey && primaryEndpointChanged) next.api_key = "";
-    // Vault resolution runs after the boundary drop-check.
+    // Vault resolution runs after the boundary drop-check. An env-inherited
+    // primary never pulls env secrets through this path; only explicit stored
+    // vault rows can be matched below.
     if (!next.api_key && !patch.clear_api_key) {
       next.api_key = hubBotVaultApiKeyFor(vault, next.provider, next.base_url);
     }
@@ -1785,7 +2141,8 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       explicitFallbackKey,
     );
   }
-  if (next.provider !== "none") {
+  const skipEnvPrimaryVaultWrite = envInheritedFromEnv && !explicitPrimaryKey && !patch.clear_api_key;
+  if (next.provider !== "none" && !skipEnvPrimaryVaultWrite) {
     if (patch.clear_api_key) {
       persistHubBotVaultCredential(vault, next.provider, next.base_url, next.model, "", true);
     } else if (explicitPrimaryKey || !primaryEndpointChanged) {
@@ -1799,7 +2156,17 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     }
   }
   const store = hubBotCredentialStoreFor(host);
-  if (next.auth_type === "subscription") {
+  const skipEnvPrimaryAuthMutation = envInheritedFromEnv
+    && !patchedPrimaryProvider
+    && !patch.clear_oauth_token
+    && !(typeof patch.oauth_token === "string" && patch.oauth_token.trim())
+    && !(typeof patch.oauth_refresh_token === "string" && patch.oauth_refresh_token.trim());
+  if (skipEnvPrimaryAuthMutation) {
+    // Leave env-inherited primary OAuth storage untouched on unrelated saves.
+    next.oauth_token = current.oauth_token;
+    next.oauth_refresh_token = current.oauth_refresh_token;
+    next.oauth_refresh_url = current.oauth_refresh_url;
+  } else if (next.auth_type === "subscription") {
     const existing = store.getProvider(next.provider);
     const oauthToken = patch.clear_oauth_token
       ? ""
@@ -1827,35 +2194,42 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.oauth_refresh_url = "";
   }
   const stored: StoredHubBotConfig = {
-    provider: next.provider,
-    auth_type: next.auth_type,
-    model: next.model,
-    base_url: next.base_url,
-    ...(next.auth_type === "api_key" && next.api_key ? { api_key: next.api_key } : {}),
+    ...(persistPrimaryProvider ? { provider: next.provider } : {}),
+    ...(persistPrimaryAuthType ? { auth_type: next.auth_type } : {}),
+    ...(persistPrimaryModel ? { model: next.model } : {}),
+    ...(persistPrimaryBaseUrl ? { base_url: next.base_url } : {}),
+    ...(next.auth_type === "api_key" && next.api_key && (persistPrimaryProvider || explicitPrimaryKey)
+      ? { api_key: next.api_key }
+      : {}),
     oauth_refresh_url: next.oauth_refresh_url,
     confirm_before_action: next.confirm_before_action,
     auto_welcome: next.auto_welcome,
     proactive_watchdog: next.proactive_watchdog,
-    stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes),
+    ...(persistStallThreshold ? { stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes) } : {}),
     system_prompt_extra: next.system_prompt_extra,
-    ...(next.user_timezone ? { user_timezone: next.user_timezone } : {}),
-    reasoning_effort: normalizeHubBotReasoningEffort(next.reasoning_effort) ?? "auto",
+    ...(persistUserTimezone ? { user_timezone: next.user_timezone } : {}),
+    ...(persistReasoningEffort
+      ? { reasoning_effort: normalizeHubBotReasoningEffort(next.reasoning_effort) ?? "auto" }
+      : {}),
     decision_mode: normalizeDecisionMode(next.decision_mode),
     decision_provider: normalizeDecisionProviderSlug(next.decision_provider),
     decision_model: next.decision_model,
     decision_base_url: normalizeHubBotBaseUrl(next.decision_base_url),
     ...(next.decision_api_key ? { decision_api_key: next.decision_api_key } : {}),
+    decision_credential_mode: next.decision_credential_mode,
     decision_confidence_threshold: clampDecisionConfidenceThreshold(next.decision_confidence_threshold),
     fallback_provider: normalizeHubBotFallbackProvider(next.fallback_provider),
     fallback_model: next.fallback_model,
     fallback_base_url: normalizeHubBotBaseUrl(next.fallback_base_url),
     ...(next.fallback_api_key ? { fallback_api_key: next.fallback_api_key } : {}),
+    fallback_credential_mode: next.fallback_credential_mode,
     ...(next.fallback_models.length
       ? {
         fallback_models: next.fallback_models.map((entry) => ({
           provider: entry.provider,
           model: entry.model,
           base_url: entry.base_url,
+          credential_mode: legacyHubBotCredentialMode(entry.credential_mode, entry.api_key),
           ...(entry.api_key ? { api_key: entry.api_key } : {}),
         })),
       }
@@ -1863,6 +2237,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     frontier_provider: normalizeHubBotFallbackProvider(next.frontier_provider),
     frontier_model: next.frontier_model,
     frontier_base_url: normalizeHubBotBaseUrl(next.frontier_base_url),
+    frontier_credential_mode: next.frontier_credential_mode,
     frontier_reasoning_effort: next.frontier_reasoning_effort,
     ...(next.frontier_api_key ? { frontier_api_key: next.frontier_api_key } : {}),
     web_search_provider: normalizeHubBotWebSearchProvider(next.web_search_provider),
@@ -1871,6 +2246,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     ...(Object.keys(vault).length ? { provider_credentials: vault } : {}),
   };
   host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
+  clearHubBotProviderModelsCache();
   return next;
 }
 
@@ -1882,6 +2258,7 @@ export function deleteHubBotConfig(host: HubBotSettingStore): void {
   const store = hubBotCredentialStoreFor(host);
   if (current.provider && current.provider !== "none") store.deleteProvider(current.provider);
   store.deleteProvider("oauth-bearer");
+  clearHubBotProviderModelsCache();
 }
 
 export function deriveHubBotMode(config: HubBotConfig): HubBotMode {
@@ -1907,8 +2284,7 @@ export function deriveHubBotMode(config: HubBotConfig): HubBotMode {
   return "builtin_stage1";
 }
 
-export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig {
-  const config = loadHubBotConfig(host);
+export function toPublicHubBotConfig(config: HubBotConfig): HubBotPublicConfig {
   const mode = deriveHubBotMode(config);
   // `configured` must mean "actually usable right now". An auto-populated
   // default base_url is NOT a credential (e.g. zai without an api_key).
@@ -1939,6 +2315,7 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     decision_provider: config.decision_provider,
     decision_model: config.decision_model,
     decision_base_url: config.decision_base_url,
+    decision_credential_mode: legacyHubBotCredentialMode(config.decision_credential_mode, config.decision_api_key),
     has_decision_api_key: Boolean(config.decision_api_key),
     decision_api_key_configured: Boolean(config.decision_api_key),
     decision_api_key_hint: maskSecret(config.decision_api_key),
@@ -1946,12 +2323,14 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     fallback_provider: config.fallback_provider,
     fallback_model: config.fallback_model,
     fallback_base_url: config.fallback_base_url,
+    fallback_credential_mode: legacyHubBotCredentialMode(config.fallback_credential_mode, config.fallback_api_key),
     has_fallback_api_key: Boolean(config.fallback_api_key),
     fallback_api_key_hint: maskSecret(config.fallback_api_key),
     fallback_models: publicHubBotFallbackModels(config.fallback_models),
     frontier_provider: config.frontier_provider,
     frontier_model: config.frontier_model,
     frontier_base_url: config.frontier_base_url,
+    frontier_credential_mode: legacyHubBotCredentialMode(config.frontier_credential_mode, config.frontier_api_key),
     has_frontier_api_key: Boolean(config.frontier_api_key),
     frontier_api_key_hint: maskSecret(config.frontier_api_key),
     frontier_reasoning_effort: config.frontier_reasoning_effort,
@@ -1961,6 +2340,10 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     has_tavily_api_key: Boolean(config.tavily_api_key),
     tavily_api_key_hint: maskSecret(config.tavily_api_key),
   };
+}
+
+export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig {
+  return toPublicHubBotConfig(loadHubBotConfig(host));
 }
 
 export type HubBotProviderConnectionStatus = "connected" | "installed" | "disconnected";
@@ -2805,8 +3188,61 @@ export const HUBBOT_LLM_TIMEOUT_DEFAULT_MS = 120_000;
 // still bounding a truly stalled generation.
 export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 90_000;
 
-function configSecrets(config: HubBotConfig): string[] {
-  return [config.api_key, config.oauth_token, config.oauth_refresh_token, config.fallback_api_key].filter(Boolean);
+function storedHubBotSecretValues(stored: StoredHubBotConfig): string[] {
+  const out = new Set<string>();
+  const add = (value: unknown) => {
+    const trimmed = asTrimmedString(value);
+    if (trimmed) out.add(trimmed);
+  };
+  add(stored.api_key);
+  add(stored.decision_api_key);
+  add(stored.fallback_api_key);
+  add(stored.frontier_api_key);
+  add(stored.firecrawl_api_key);
+  add(stored.tavily_api_key);
+  for (const entry of stored.fallback_models ?? []) add(entry?.api_key);
+  for (const entry of Object.values(stored.provider_credentials ?? {})) add(entry?.api_key);
+  return Array.from(out);
+}
+
+export function configSecrets(config: HubBotConfig, host?: HubBotSettingStore): string[] {
+  const out = new Set<string>();
+  const add = (value: unknown) => {
+    const trimmed = asTrimmedString(value);
+    if (trimmed) out.add(trimmed);
+  };
+  add(config.api_key);
+  add(config.oauth_token);
+  add(config.oauth_refresh_token);
+  add(config.decision_api_key);
+  add(config.fallback_api_key);
+  add(config.frontier_api_key);
+  add(config.firecrawl_api_key);
+  add(config.tavily_api_key);
+  for (const entry of config.fallback_models ?? []) add(entry.api_key);
+  const vault = HUBBOT_CONFIG_VAULT.get(config);
+  if (vault) {
+    for (const entry of Object.values(vault)) add(entry?.api_key);
+  }
+  if (host) {
+    for (const secret of storedHubBotSecretValues(readStoredConfig(host))) out.add(secret);
+  }
+  for (const secret of HUBBOT_CONFIG_KNOWN_SECRETS) out.add(secret);
+  return Array.from(out);
+}
+
+/**
+ * All secret values used to redact HubBot errors/logs. Reads the RAW stored
+ * config vault directly so `{...config}` copies never lose WeakMap secrets.
+ */
+export function hubBotRustSecretValues(
+  config?: HubBotConfig | null,
+  host?: HubBotSettingStore | null,
+): string[] {
+  const out = new Set<string>();
+  if (config) for (const secret of configSecrets(config)) out.add(secret);
+  if (host) for (const secret of storedHubBotSecretValues(readStoredConfig(host))) out.add(secret);
+  return Array.from(out);
 }
 
 async function fetchWithTimeout(
@@ -3653,4 +4089,765 @@ export async function testHubBotDecisionConnection(
   }
   const message = `연결 실패: ${lastError ?? "unknown error"}`;
   return finish(false, message, { status, error: message });
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated credential-only provider vault mutations
+// ---------------------------------------------------------------------------
+
+export interface HubBotProviderCredentialMutationFailure {
+  ok: false;
+  status: number;
+  error: string;
+  message?: string;
+}
+
+async function invalidateHubBotModelsCacheFor(provider: string): Promise<void> {
+  clearHubBotProviderModelsCache(provider);
+}
+
+function decisionSlotMatchesVaultProvider(
+  stored: StoredHubBotConfig,
+  targetProvider: string,
+  targetBaseUrl: string,
+): boolean {
+  const decisionProvider = normalizeDecisionProviderSlug(stored.decision_provider);
+  if (!decisionProvider || decisionProvider === "none") return false;
+  if (hubBotDecisionVaultProvider(decisionProvider) !== targetProvider) return false;
+  const decisionSpec = getHubBotDecisionProvider(decisionProvider);
+  const syntheticVault: Record<string, StoredHubBotProviderCredential> = {
+    [targetProvider]: { api_key: "probe", base_url: targetBaseUrl },
+  };
+  return Boolean(hubBotDecisionVaultEntry(
+    syntheticVault,
+    decisionProvider,
+    asTrimmedString(stored.decision_base_url),
+    decisionSpec?.default_base_url ?? "",
+  ));
+}
+
+function providerSlotMatchesVaultEndpoint(
+  slotProviderRaw: unknown,
+  slotBaseRaw: unknown,
+  targetProvider: string,
+  targetBaseUrl: string,
+): boolean {
+  const slotProvider = normalizeHubBotFallbackProvider(slotProviderRaw);
+  if (slotProvider !== targetProvider) return false;
+  const slotEffective = comparableHubBotBaseUrl(effectiveHubBotProviderBaseUrl(slotProvider, asTrimmedString(slotBaseRaw)));
+  const targetEffective = comparableHubBotBaseUrl(effectiveHubBotProviderBaseUrl(targetProvider, targetBaseUrl));
+  return Boolean(slotEffective) && slotEffective === targetEffective;
+}
+
+function propagateVaultKeyMutation(
+  stored: StoredHubBotConfig,
+  targetProvider: string,
+  matchBaseUrl: string,
+  prevVaultKey: string,
+  operation: "put" | "delete",
+  rebindBaseUrl = "",
+): void {
+  const nextMode: HubBotCredentialMode = operation === "put" ? "inherit" : "none";
+  // A slot follows the vault mutation when it explicitly inherits, or when it
+  // still carries a stale copy of the previous vault key. Distinct `own` keys
+  // are always preserved.
+  const staleCopyMatches = (key: unknown, rawMode: unknown): boolean =>
+    legacyHubBotCredentialMode(rawMode, key) === "inherit"
+    || (Boolean(prevVaultKey) && asTrimmedString(key) === prevVaultKey);
+  // Frontier slot.
+  if (
+    providerSlotMatchesVaultEndpoint(stored.frontier_provider, stored.frontier_base_url, targetProvider, matchBaseUrl)
+    && staleCopyMatches(stored.frontier_api_key, stored.frontier_credential_mode)
+  ) {
+    delete stored.frontier_api_key;
+    stored.frontier_credential_mode = nextMode;
+    if (operation === "put" && rebindBaseUrl) stored.frontier_base_url = rebindBaseUrl;
+  }
+  // Flat fallback slot.
+  if (
+    providerSlotMatchesVaultEndpoint(stored.fallback_provider, stored.fallback_base_url, targetProvider, matchBaseUrl)
+    && staleCopyMatches(stored.fallback_api_key, stored.fallback_credential_mode)
+  ) {
+    delete stored.fallback_api_key;
+    stored.fallback_credential_mode = nextMode;
+    if (operation === "put" && rebindBaseUrl) stored.fallback_base_url = rebindBaseUrl;
+  }
+  // Ordered chain entries.
+  if (Array.isArray(stored.fallback_models)) {
+    for (const entry of stored.fallback_models) {
+      if (
+        entry
+        && providerSlotMatchesVaultEndpoint(entry.provider, entry.base_url, targetProvider, matchBaseUrl)
+        && staleCopyMatches(entry.api_key, entry.credential_mode)
+      ) {
+        delete entry.api_key;
+        entry.credential_mode = nextMode;
+        if (operation === "put" && rebindBaseUrl) entry.base_url = rebindBaseUrl;
+      }
+    }
+  }
+  // Decision slot (mapped provider semantics).
+  if (
+    decisionSlotMatchesVaultProvider(stored, targetProvider, matchBaseUrl)
+    && staleCopyMatches(stored.decision_api_key, stored.decision_credential_mode)
+  ) {
+    delete stored.decision_api_key;
+    stored.decision_credential_mode = nextMode;
+    if (operation === "put" && rebindBaseUrl) stored.decision_base_url = rebindBaseUrl;
+  }
+}
+
+export function putHubBotProviderCredential(
+  host: HubBotSettingStore,
+  providerRaw: string,
+  input: { api_key?: unknown; base_url?: unknown },
+): { ok: true } | HubBotProviderCredentialMutationFailure {
+  const id = normalizeHubBotProviderId(providerRaw);
+  const spec = getHubBotProvider(id);
+  if (!spec || !HUBBOT_PROVIDERS.some((entry) => entry.id === id)) {
+    return { ok: false, status: 400, error: "invalid_request", message: "unknown HubBot provider" };
+  }
+  const stored = readStoredConfig(host);
+  const vault = normalizeStoredProviderCredentials(stored.provider_credentials);
+  const existing = vault[id] ?? {};
+  const existingBase = normalizeHubBotBaseUrl(asTrimmedString(existing.base_url));
+  const rawBaseInput = typeof input.base_url === "string" ? input.base_url.trim() : "";
+  let requestedBase = "";
+  if (rawBaseInput) {
+    const validation = validateHubBotUrl(rawBaseInput, { provider: id });
+    if (!validation.ok) {
+      return { ok: false, status: 400, error: "invalid_request", message: `base_url rejected: ${validation.error}` };
+    }
+    requestedBase = normalizeHubBotBaseUrl(validation.url ?? rawBaseInput);
+  }
+  const keyInput = asTrimmedString(input.api_key);
+  const existingEffective = comparableHubBotBaseUrl(effectiveHubBotProviderBaseUrl(id, existingBase));
+  const requestedEffective = requestedBase
+    ? comparableHubBotBaseUrl(requestedBase)
+    : existingEffective;
+  const baseChanged = Boolean(requestedBase) && requestedEffective !== existingEffective;
+  const isCompat = id === "openai-compat" || id === "anthropic-compat";
+  if (isCompat && baseChanged && !keyInput) {
+    return { ok: false, status: 400, error: "api_key_required_for_base_url_change" };
+  }
+  const prevVaultKey = asTrimmedString(existing.api_key);
+  const storedPrimarySame = normalizeHubBotProviderId(asTrimmedString(stored.provider)) === id;
+  const storedPrimaryBase = storedPrimarySame ? normalizeHubBotBaseUrl(asTrimmedString(stored.base_url)) : "";
+  const prevEffectiveBase = existingBase
+    || storedPrimaryBase
+    || normalizeHubBotBaseUrl(spec.default_base_url ?? "");
+  const nextBase = requestedBase
+    || existingBase
+    || storedPrimaryBase
+    || normalizeHubBotBaseUrl(spec.default_base_url ?? "");
+  let nextKey = keyInput || existing.api_key || "";
+  if (baseChanged && !keyInput && !isCompat) nextKey = "";
+  const nextEntry: StoredHubBotProviderCredential = {
+    ...existing,
+    ...(nextBase ? { base_url: nextBase } : {}),
+  };
+  if (nextKey) nextEntry.api_key = nextKey;
+  else delete nextEntry.api_key;
+  if (Object.keys(nextEntry).length) vault[id] = nextEntry;
+  else delete vault[id];
+
+  // Update primary stored credential when it targeted the PREVIOUS effective
+  // endpoint (or had an empty base_url). Matching against the previous URL is
+  // what lets a provider base_url + key change keep the primary in sync
+  // instead of silently leaving it bound to the old endpoint/key.
+  if (storedPrimarySame) {
+    const primaryMatchesPrevious = providerSlotMatchesVaultEndpoint(
+      stored.provider,
+      stored.base_url,
+      id,
+      prevEffectiveBase,
+    ) || !asTrimmedString(stored.base_url);
+    if (primaryMatchesPrevious) {
+      if (nextKey) stored.api_key = nextKey;
+      else delete stored.api_key;
+      if (requestedBase) stored.base_url = nextBase;
+    }
+  }
+  propagateVaultKeyMutation(
+    stored,
+    id,
+    prevEffectiveBase,
+    prevVaultKey,
+    "put",
+    requestedBase ? nextBase : "",
+  );
+  stored.provider_credentials = Object.keys(vault).length ? vault : undefined;
+  host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
+  void invalidateHubBotModelsCacheFor(id);
+  return { ok: true };
+}
+
+export function deleteHubBotProviderCredential(
+  host: HubBotSettingStore,
+  providerRaw: string,
+): { ok: true } | HubBotProviderCredentialMutationFailure {
+  const id = normalizeHubBotProviderId(providerRaw);
+  const spec = getHubBotProvider(id);
+  if (!spec || !HUBBOT_PROVIDERS.some((entry) => entry.id === id)) {
+    return { ok: false, status: 400, error: "invalid_request", message: "unknown HubBot provider" };
+  }
+  const stored = readStoredConfig(host);
+  const vault = normalizeStoredProviderCredentials(stored.provider_credentials);
+  const existing = vault[id] ?? {};
+  const prevVaultKey = asTrimmedString(existing.api_key);
+  const existingBase = normalizeHubBotBaseUrl(asTrimmedString(existing.base_url));
+  const storedPrimarySame = normalizeHubBotProviderId(asTrimmedString(stored.provider)) === id;
+  const storedPrimaryBase = storedPrimarySame ? normalizeHubBotBaseUrl(asTrimmedString(stored.base_url)) : "";
+  const prevEffectiveBase = existingBase
+    || storedPrimaryBase
+    || normalizeHubBotBaseUrl(spec.default_base_url ?? "");
+  const nextEntry: StoredHubBotProviderCredential = { ...existing };
+  delete nextEntry.api_key;
+  if (Object.keys(nextEntry).length) vault[id] = nextEntry;
+  else delete vault[id];
+  if (storedPrimarySame) {
+    if (
+      providerSlotMatchesVaultEndpoint(stored.provider, stored.base_url, id, prevEffectiveBase)
+      || !asTrimmedString(stored.base_url)
+    ) {
+      delete stored.api_key;
+    }
+  }
+  propagateVaultKeyMutation(stored, id, prevEffectiveBase, prevVaultKey, "delete");
+  stored.provider_credentials = Object.keys(vault).length ? vault : undefined;
+  host.setSetting(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify(stored));
+  void invalidateHubBotModelsCacheFor(id);
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Hardened provider model discovery (`GET /api/hubbot/models`)
+// ---------------------------------------------------------------------------
+
+const HUBBOT_MODELS_CACHE_TTL_MS = 5 * 60_000;
+const HUBBOT_MODELS_TIMEOUT_MS = 6_000;
+const HUBBOT_MODELS_MAX_BODY_BYTES = 512 * 1024;
+const HUBBOT_MODELS_MAX_ITEMS = 200;
+export type HubBotModelsLiveError =
+  | "timeout"
+  | "http_error"
+  | "redirect_blocked"
+  | "ssrf_blocked"
+  | "invalid_json"
+  | "network_error"
+  | "response_too_large";
+export interface HubBotModelOption {
+  id: string;
+  label: string;
+}
+export interface HubBotProviderModelsResult {
+  ok: true;
+  provider: string;
+  source: "live" | "catalog";
+  models: HubBotModelOption[];
+  live_error?: HubBotModelsLiveError;
+}
+
+const hubBotModelsCache = new Map<string, {
+  expiresAt: number;
+  provider: string;
+  models: HubBotModelOption[];
+  source: "live" | "catalog";
+  live_error?: HubBotModelsLiveError;
+}>();
+
+export function clearHubBotProviderModelsCache(provider?: string): void {
+  if (!provider) {
+    hubBotModelsCache.clear();
+    return;
+  }
+  const normalized = normalizeHubBotProviderId(provider);
+  for (const [key, entry] of hubBotModelsCache) {
+    if (entry.provider === normalized || key.startsWith(`${normalized}\u0000`)) {
+      hubBotModelsCache.delete(key);
+    }
+  }
+}
+
+function modelsApiKeyHash(apiKey: string): string {
+  if (!apiKey) return "none";
+  return createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+}
+
+function modelIdLabel(id: string): HubBotModelOption {
+  return { id, label: id };
+}
+
+function curatedHubBotModels(spec: HubBotProviderSpec): HubBotModelOption[] {
+  const ids = new Set<string>();
+  if (spec.default_model) ids.add(spec.default_model);
+  for (const model of spec.models ?? []) if (model) ids.add(model);
+  return Array.from(ids).map(modelIdLabel);
+}
+
+function mergeHubBotModels(
+  saved: readonly string[],
+  defaults: readonly HubBotModelOption[],
+  live: readonly HubBotModelOption[],
+): HubBotModelOption[] {
+  const out: HubBotModelOption[] = [];
+  const seen = new Set<string>();
+  const add = (item: HubBotModelOption) => {
+    const id = asTrimmedString(item.id);
+    if (!id || seen.has(id) || out.length >= HUBBOT_MODELS_MAX_ITEMS) return;
+    seen.add(id);
+    out.push({ id, label: asTrimmedString(item.label) || id });
+  };
+  for (const id of saved) if (asTrimmedString(id)) add(modelIdLabel(asTrimmedString(id)));
+  for (const item of defaults) add(item);
+  for (const item of live) add(item);
+  return out;
+}
+
+class HubBotModelsBlockedError extends Error {}
+
+function isBlockedMetadataHostOrIp(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host) return true;
+  if (host === "metadata" || host === "metadata.google.internal") return true;
+  if (host === "0.0.0.0" || host === "::") return true;
+  if (host === "fd00:ec2::254") return true;
+  if (host === "192.0.0.192") return true;
+  if (/^fe80:/.test(host)) return true;
+  if (/^169\.254\./.test(host)) return true;
+  if (/^192\.0\.0\./.test(host)) return true;
+  // IPv4-mapped IPv6 metadata/link-local forms (`::ffff:169.254.169.254`,
+  // `[::ffff:a9fe:a9fe]`).
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+  if (mapped) return isBlockedMetadataHostOrIp(mapped[1]);
+  if (host.includes(":")) {
+    const words = parseIpv6Words(host);
+    if (words) {
+      if (words.every((word, index) => index >= 6 || word === 0) && (words[5] === 0xffff || words[5] === 0)) {
+        const a = (words[6] >> 8) & 0xff;
+        const b = words[6] & 0xff;
+        const c = (words[7] >> 8) & 0xff;
+        const d = words[7] & 0xff;
+        const dotted = `${a}.${b}.${c}.${d}`;
+        if (isBlockedMetadataHostOrIp(dotted)) return true;
+      }
+      if (words[0] === 0xfe80 || (words[0] & 0xffc0) === 0xfe80) return true;
+      if (
+        words[0] === 0xfd00 && words[1] === 0x0ec2
+        && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0 && words[6] === 0 && words[7] === 0x0254
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function resolveHubBotModelsTarget(
+  rawUrl: string,
+  opts: { allowPrivateNetwork: boolean },
+): Promise<{ url: URL; address: string; family: 4 | 6 }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new HubBotModelsBlockedError("invalid_url");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new HubBotModelsBlockedError("invalid_scheme");
+  }
+  if (parsed.username || parsed.password) throw new HubBotModelsBlockedError("credentials_in_url");
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host || isBlockedMetadataHostOrIp(host)) throw new HubBotModelsBlockedError("metadata_or_link_local");
+  const isLiteral = /^[\d.]+$/.test(host) || host.includes(":");
+  if (isLiteral) {
+    if (isBlockedMetadataHostOrIp(host)) throw new HubBotModelsBlockedError("metadata_or_link_local");
+    if (!opts.allowPrivateNetwork && isPrivateIp(host)) throw new HubBotModelsBlockedError("private");
+    const family: 4 | 6 = host.includes(":") ? 6 : 4;
+    return { url: parsed, address: host, family };
+  }
+  const addrs = await dnsLookup(host, { all: true }).catch(() => []);
+  if (!addrs.length) throw new HubBotModelsBlockedError("unknown_host");
+  if (addrs.some((entry) => isBlockedMetadataHostOrIp(entry.address))) {
+    throw new HubBotModelsBlockedError("metadata_or_link_local");
+  }
+  if (!opts.allowPrivateNetwork && addrs.some((entry) => isPrivateIp(entry.address))) {
+    throw new HubBotModelsBlockedError("private");
+  }
+  const entry = addrs[0];
+  return { url: parsed, address: entry.address, family: entry.family === 6 ? 6 : 4 };
+}
+
+function hubBotModelsEndpoint(provider: string, spec: HubBotProviderSpec, baseUrl: string): {
+  url: string;
+  headers: Record<string, string>;
+  style: "openai" | "anthropic" | "gemini" | "ollama";
+  fallbackUrl?: string;
+} {
+  const base = normalizeHubBotBaseUrl(baseUrl);
+  if (provider === "ollama") {
+    const root = base.replace(/\/v1(?:\/.*)?$/i, "").replace(/\/+$/, "");
+    return { url: joinUrl(root, "api/tags"), headers: {}, style: "ollama", fallbackUrl: joinUrl(root || base, "v1/models") };
+  }
+  if (spec.api_style === "gemini" || provider === "gemini") {
+    const root = geminiApiRoot(base);
+    return { url: joinUrl(root, "v1beta/models"), headers: {}, style: "gemini" };
+  }
+  if (spec.api_style === "anthropic") {
+    const root = base.replace(/\/(?:v1\/messages|messages|v1)$/i, "").replace(/\/+$/, "");
+    return { url: joinUrl(root, "v1/models"), headers: { "anthropic-version": "2023-06-01" }, style: "anthropic" };
+  }
+  return { url: joinUrl(base, "models"), headers: {}, style: "openai" };
+}
+
+function hubBotModelsRequestHeaders(
+  style: "openai" | "anthropic" | "gemini" | "ollama",
+  provider: string,
+  apiKey: string,
+): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (style === "openai") {
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  } else if (style === "anthropic") {
+    if (apiKey) headers["x-api-key"] = apiKey;
+  } else if (style === "gemini") {
+    if (apiKey) headers["x-goog-api-key"] = apiKey;
+  } else if (style === "ollama") {
+    if (apiKey && provider !== "ollama") headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+async function fetchHubBotModelsOnce(
+  rawUrl: string,
+  headers: Record<string, string>,
+  opts: { allowPrivateNetwork: boolean },
+): Promise<{ status: number; body: string } | { error: HubBotModelsLiveError }> {
+  let target: { url: URL; address: string; family: 4 | 6 };
+  try {
+    target = await resolveHubBotModelsTarget(rawUrl, opts);
+  } catch (error) {
+    if (error instanceof HubBotModelsBlockedError) return { error: "ssrf_blocked" };
+    return { error: "network_error" };
+  }
+  return await new Promise((resolve) => {
+    const isHttps = target.url.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const hostname = target.url.hostname.replace(/^\[|\]$/g, "");
+    const port = target.url.port ? Number(target.url.port) : (isHttps ? 443 : 80);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (result: { status: number; body: string } | { error: HubBotModelsLiveError }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    let req: http.ClientRequest;
+    timer = setTimeout(() => {
+      try { req?.destroy(); } catch { /* ignore */ }
+      finish({ error: "timeout" });
+    }, HUBBOT_MODELS_TIMEOUT_MS);
+    try {
+      req = mod.request(
+        {
+          method: "GET",
+          hostname,
+          port,
+          path: target.url.pathname + target.url.search,
+          headers: { ...headers, Host: target.url.host, "Accept-Encoding": "identity" },
+          lookup: createPinnedLookup(target.address, target.family) as any,
+          ...(isHttps ? { servername: hostname } : {}),
+        },
+        (res) => {
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
+            res.resume();
+            finish({ error: "redirect_blocked" });
+            try { req.destroy(); } catch { /* ignore */ }
+            return;
+          }
+          if (status < 200 || status >= 300) {
+            res.resume();
+            finish({ error: "http_error" });
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          let tooLarge = false;
+          res.on("data", (chunk: Buffer | string) => {
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            total += buf.length;
+            if (total > HUBBOT_MODELS_MAX_BODY_BYTES) {
+              tooLarge = true;
+              res.destroy();
+              finish({ error: "response_too_large" });
+              return;
+            }
+            chunks.push(buf);
+          });
+          res.on("end", () => {
+            if (tooLarge) return;
+            finish({ status, body: Buffer.concat(chunks).toString("utf-8") });
+          });
+          res.on("error", () => finish({ error: "network_error" }));
+        },
+      );
+      req.on("error", () => finish({ error: "network_error" }));
+      req.end();
+    } catch {
+      finish({ error: "network_error" });
+    }
+  });
+}
+
+function parseHubBotModelsResponse(
+  style: "openai" | "anthropic" | "gemini" | "ollama",
+  rawBody: string,
+): HubBotModelOption[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return null;
+  }
+  const body = parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : {};
+  const out: HubBotModelOption[] = [];
+  const push = (id: unknown) => {
+    const value = asTrimmedString(id);
+    if (value) out.push(modelIdLabel(value));
+  };
+  if (style === "gemini") {
+    const models = Array.isArray(body.models) ? body.models : [];
+    for (const item of models) {
+      if (!item || typeof item !== "object") continue;
+      const entry = item as Record<string, unknown>;
+      const methods = entry.supportedGenerationMethods;
+      if (Array.isArray(methods) && !methods.includes("generateContent")) continue;
+      const name = asTrimmedString(entry.name).replace(/^models\//, "");
+      push(name);
+    }
+    return out;
+  }
+  if (style === "ollama") {
+    const models = Array.isArray(body.models) ? body.models : [];
+    for (const item of models) {
+      if (item && typeof item === "object") push((item as Record<string, unknown>).name);
+    }
+    return out;
+  }
+  if (Array.isArray(body.data)) {
+    for (const item of body.data) {
+      if (item && typeof item === "object") {
+        const entry = item as Record<string, unknown>;
+        push(entry.id ?? entry.name);
+      } else if (typeof item === "string") {
+        push(item);
+      }
+    }
+    return out;
+  }
+  if (Array.isArray(body.models)) {
+    for (const item of body.models) {
+      if (item && typeof item === "object") {
+        const entry = item as Record<string, unknown>;
+        push(entry.id ?? entry.name);
+      } else if (typeof item === "string") {
+        push(item);
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+function hubBotModelsSlotConfig(
+  config: HubBotConfig,
+  slot: string,
+  provider: string,
+): { provider: string; baseUrl: string; apiKey: string; savedModels: string[] } | null {
+  const normalizedSlot = slot.trim().toLowerCase();
+  if (normalizedSlot === "frontier" && config.frontier_provider === provider) {
+    return {
+      provider,
+      baseUrl: config.frontier_base_url,
+      apiKey: config.frontier_api_key,
+      savedModels: [config.frontier_model].filter(Boolean),
+    };
+  }
+  if (normalizedSlot === "fallback" && config.fallback_provider === provider) {
+    return {
+      provider,
+      baseUrl: config.fallback_base_url,
+      apiKey: config.fallback_api_key,
+      savedModels: [
+        config.fallback_model,
+        ...config.fallback_models.filter((entry) => entry.provider === provider).map((entry) => entry.model),
+      ].filter(Boolean),
+    };
+  }
+  if (normalizedSlot === "decision" && hubBotDecisionVaultProvider(config.decision_provider) === provider) {
+    return {
+      provider,
+      baseUrl: config.decision_base_url,
+      apiKey: config.decision_api_key,
+      savedModels: [config.decision_model].filter(Boolean),
+    };
+  }
+  if ((normalizedSlot === "primary" || !normalizedSlot) && config.provider === provider) {
+    return {
+      provider,
+      baseUrl: config.base_url,
+      apiKey: config.api_key,
+      savedModels: [config.model].filter(Boolean),
+    };
+  }
+  return null;
+}
+
+export async function listHubBotProviderModels(
+  host: HubBotSettingStore,
+  providerRaw: string,
+  opts: { slot?: string; refresh?: boolean } = {},
+): Promise<HubBotProviderModelsResult> {
+  const provider = normalizeHubBotProviderId(providerRaw);
+  const spec = getHubBotProvider(provider);
+  if (!spec || !HUBBOT_PROVIDERS.some((entry) => entry.id === provider)) {
+    throw new RequestValidationError("unknown HubBot provider");
+  }
+  const config = loadHubBotConfig(host);
+  const stored = readStoredConfig(host);
+  const vault = normalizeStoredProviderCredentials(stored.provider_credentials);
+  const vaultEntry = hubBotVaultEntryFor(vault, provider);
+  const defaults = curatedHubBotModels(spec);
+  const slot = opts.slot ?? "";
+  const slotConfig = slot ? hubBotModelsSlotConfig(config, slot, provider) : null;
+
+  let savedModels: string[] = [];
+  if (slotConfig) {
+    savedModels = slotConfig.savedModels;
+  } else {
+    if (config.provider === provider) savedModels.push(config.model);
+    if (config.frontier_provider === provider) savedModels.push(config.frontier_model);
+    if (config.fallback_provider === provider) savedModels.push(config.fallback_model);
+    for (const entry of config.fallback_models) {
+      if (entry.provider === provider) savedModels.push(entry.model);
+    }
+    if (hubBotDecisionVaultProvider(config.decision_provider) === provider) savedModels.push(config.decision_model);
+    const savedVaultModel = asTrimmedString(vaultEntry?.model);
+    if (savedVaultModel) savedModels.push(savedVaultModel);
+  }
+  savedModels = savedModels.map((item) => asTrimmedString(item)).filter(Boolean);
+
+  let baseUrl = "";
+  let apiKey = "";
+  if (slotConfig) {
+    baseUrl = normalizeHubBotBaseUrl(slotConfig.baseUrl);
+    apiKey = asTrimmedString(slotConfig.apiKey);
+  }
+  if (!baseUrl) {
+    baseUrl = normalizeHubBotBaseUrl(asTrimmedString(vaultEntry?.base_url));
+  }
+  if (!baseUrl) baseUrl = normalizeHubBotBaseUrl(spec.default_base_url ?? "");
+  if (!apiKey) {
+    apiKey = hubBotVaultApiKeyFor(vault, provider, baseUrl);
+  }
+  if (!apiKey && config.provider === provider && config.base_url && comparableHubBotBaseUrl(config.base_url) === comparableHubBotBaseUrl(baseUrl)) {
+    apiKey = config.api_key;
+  }
+
+  // CLI/subscription OAuth providers never ship their token to external URLs.
+  if (spec.api_style === "cli" || spec.auth_type === "subscription" && spec.api_style !== "openai") {
+    return {
+      ok: true,
+      provider,
+      source: "catalog",
+      models: mergeHubBotModels(savedModels, defaults, []),
+    };
+  }
+  if (provider === "oauth-bearer") {
+    return {
+      ok: true,
+      provider,
+      source: "catalog",
+      models: mergeHubBotModels(savedModels, defaults, []),
+    };
+  }
+  if (!baseUrl) {
+    return { ok: true, provider, source: "catalog", models: mergeHubBotModels(savedModels, defaults, []) };
+  }
+  if (!apiKey && spec.requires_api_key) {
+    return { ok: true, provider, source: "catalog", models: mergeHubBotModels(savedModels, defaults, []) };
+  }
+
+  const cacheKey = `${provider}\u0000${comparableHubBotBaseUrl(baseUrl)}\u0000${modelsApiKeyHash(apiKey)}`;
+  const cached = hubBotModelsCache.get(cacheKey);
+  if (!opts.refresh && cached && cached.expiresAt > Date.now()) {
+    return {
+      ok: true,
+      provider,
+      source: cached.source,
+      models: cached.models.map((item) => ({ ...item })),
+      ...(cached.live_error ? { live_error: cached.live_error } : {}),
+    };
+  }
+
+  const endpoint = hubBotModelsEndpoint(provider, spec, baseUrl);
+  const headers = {
+    ...endpoint.headers,
+    ...hubBotModelsRequestHeaders(endpoint.style, provider, apiKey),
+  };
+  const allowPrivateNetwork = provider === "ollama"
+    || provider === "ocx-proxy"
+    || process.env.CLAUDE_PEERS_ALLOW_PRIVATE_HUBBOT_MODELS === "1";
+  let response = await fetchHubBotModelsOnce(endpoint.url, headers, { allowPrivateNetwork });
+  if ("error" in response && provider === "ollama" && endpoint.fallbackUrl) {
+    const fallback = await fetchHubBotModelsOnce(endpoint.fallbackUrl, headers, { allowPrivateNetwork });
+    if (!("error" in fallback) || fallback.error !== "redirect_blocked") response = fallback;
+  }
+  let result: HubBotProviderModelsResult;
+  if ("error" in response) {
+    result = {
+      ok: true,
+      provider,
+      source: "catalog",
+      models: mergeHubBotModels(savedModels, defaults, []),
+      live_error: response.error,
+    };
+  } else if ("status" in response) {
+    const parsed = parseHubBotModelsResponse(endpoint.style, response.body);
+    if (parsed === null) {
+      result = {
+        ok: true,
+        provider,
+        source: "catalog",
+        models: mergeHubBotModels(savedModels, defaults, []),
+        live_error: "invalid_json",
+      };
+    } else {
+      result = {
+        ok: true,
+        provider,
+        source: "live",
+        models: mergeHubBotModels(savedModels, defaults, parsed),
+      };
+    }
+  } else {
+    result = {
+      ok: true,
+      provider,
+      source: "catalog",
+      models: mergeHubBotModels(savedModels, defaults, []),
+      live_error: "network_error",
+    };
+  }
+  hubBotModelsCache.set(cacheKey, {
+    expiresAt: Date.now() + HUBBOT_MODELS_CACHE_TTL_MS,
+    provider,
+    models: result.models,
+    source: result.source,
+    ...(result.live_error ? { live_error: result.live_error } : {}),
+  });
+  return result;
 }

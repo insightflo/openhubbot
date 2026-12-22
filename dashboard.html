@@ -5511,16 +5511,35 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <option value="anthropic-compat">Custom Anthropic 호환</option>
     </select>
     <span id="hubbotApiProviderHint" class="hubbot-key-hint">선택하면 기본 Base URL과 추천 모델이 자동으로 채워집니다.</span>
-    <label for="hubbotApiBaseUrl">Base URL</label>
-    <input id="hubbotApiBaseUrl" name="base_url" type="url" autocomplete="off" placeholder="https://api.openai.com/v1" aria-describedby="hubbotApiBaseHint">
-    <span id="hubbotApiBaseHint" class="hubbot-key-hint">Ollama는 기본적으로 http://localhost:11434/v1 을 사용합니다.</span>
-    <label for="hubbotApiModel">Model</label>
-    <input id="hubbotApiModel" name="model" type="text" autocomplete="off" placeholder="gpt-4o-mini" aria-describedby="hubbotApiModelHint">
-    <span id="hubbotApiModelHint" class="hubbot-key-hint">모델 이름을 직접 입력하거나 추천값을 그대로 사용하세요.</span>
+    <div id="hubbotApiBaseUrlWrap" class="hubbot-field-grid">
+     <label for="hubbotApiBaseUrl">Base URL</label>
+     <input id="hubbotApiBaseUrl" name="base_url" type="url" autocomplete="off" placeholder="https://api.openai.com/v1" aria-describedby="hubbotApiBaseHint">
+     <span id="hubbotApiBaseHint" class="hubbot-key-hint">Ollama는 기본적으로 http://localhost:11434/v1 을 사용합니다.</span>
+    </div>
     <label for="hubbotApiKey">API Key</label>
     <input id="hubbotApiKey" name="api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotApiKeyHint">
     <span id="hubbotApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-    <label class="hubbot-toggle-row" for="hubbotApiKeyClear"><span><strong id="hubbotApiKeyClearLabel">저장된 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotApiKeyClear" name="clear_api_key" type="checkbox"></label>
+    <div class="hubbot-ops-actions">
+     <button type="button" id="hubbotApiSaveKeyBtn" class="primary">키 저장 · 모델 불러오기</button>
+     <span id="hubbotApiCredentialStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+    </div>
+    <label class="hubbot-toggle-row" for="hubbotApiKeyClear" hidden><span><strong id="hubbotApiKeyClearLabel">저장된 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotApiKeyClear" name="clear_api_key" type="checkbox"></label>
+    <div id="hubbotApiModelBlock" class="hubbot-field-grid" hidden>
+     <label for="hubbotApiModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotApiModelSelect" name="model_select" aria-describedby="hubbotApiModelHint" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotApiModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotApiModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
+      <label for="hubbotApiModel">모델</label>
+      <input id="hubbotApiModel" name="model" type="text" autocomplete="off" placeholder="gpt-4o-mini" aria-describedby="hubbotApiModelHint">
+     </div>
+     <span id="hubbotApiModelHint" class="hubbot-key-hint">모델 목록에서 고르거나 직접 입력하세요.</span>
+     <div class="hubbot-ops-actions">
+      <button type="button" id="hubbotApiApplyModelBtn" class="primary">기본 모델로 적용</button>
+      <button type="button" id="hubbotApiDeleteKeyBtn" class="danger">저장된 키 삭제</button>
+     </div>
+    </div>
    </div>
    <section id="hubbotWebSearchSection" class="hubbot-decision" role="group" aria-labelledby="hubbotWebSearchTitle">
     <div class="hubbot-card-head"><strong id="hubbotWebSearchTitle" class="hubbot-card-title">웹 검색 (Firecrawl / Tavily)</strong></div>
@@ -5572,13 +5591,25 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
        <option value="custom-openai">직접 입력 (OpenAI 호환)</option>
       </select>
       <span id="hubbotDecisionProviderHint" class="hubbot-key-hint">선택하면 기본 모델과 Base URL이 자동으로 채워집니다.</span>
-      <label for="hubbotDecisionModel">모델</label>
-      <input id="hubbotDecisionModel" name="decision_model" type="text" autocomplete="off" placeholder="typesafe/jev-1.14">
-      <label for="hubbotDecisionBaseUrl">Base URL</label>
-      <input id="hubbotDecisionBaseUrl" name="decision_base_url" type="url" autocomplete="off" placeholder="https://openrouter.ai/api/v1">
-      <label for="hubbotDecisionApiKey">API Key (선택)</label>
-      <input id="hubbotDecisionApiKey" name="decision_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotDecisionApiKeyHint">
-      <span id="hubbotDecisionApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+      <p id="hubbotDecisionVaultNote" class="hubbot-model-note" hidden>제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
+      <label for="hubbotDecisionModelSelect">모델 선택</label>
+      <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+       <select id="hubbotDecisionModelSelect" name="decision_model_select" style="flex:1 1 180px;min-width:0"></select>
+       <button type="button" id="hubbotDecisionModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+      </div>
+      <div id="hubbotDecisionModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
+       <label for="hubbotDecisionModel">모델</label>
+       <input id="hubbotDecisionModel" name="decision_model" type="text" autocomplete="off" placeholder="typesafe/jev-1.14">
+      </div>
+      <div id="hubbotDecisionBaseUrlWrap" class="hubbot-field-grid">
+       <label for="hubbotDecisionBaseUrl">Base URL</label>
+       <input id="hubbotDecisionBaseUrl" name="decision_base_url" type="url" autocomplete="off" placeholder="https://openrouter.ai/api/v1">
+      </div>
+      <div id="hubbotDecisionApiKeyWrap" class="hubbot-field-grid">
+       <label for="hubbotDecisionApiKey">API Key (선택)</label>
+       <input id="hubbotDecisionApiKey" name="decision_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotDecisionApiKeyHint">
+       <span id="hubbotDecisionApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+      </div>
       <label for="hubbotDecisionThreshold">신뢰 임계값</label>
       <input id="hubbotDecisionThreshold" name="decision_confidence_threshold" type="number" min="0.40" max="0.95" step="0.05" value="0.70" inputmode="decimal" aria-describedby="hubbotDecisionThresholdHint">
       <span id="hubbotDecisionThresholdHint" class="hubbot-key-hint">확신이 이 값보다 낮으면 기존 모델이 그대로 답합니다. 기본값은 0.70입니다.</span>
@@ -5842,8 +5873,15 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <label for="hubbotPrimaryModelProvider">제공자</label>
      <select id="hubbotPrimaryModelProvider" name="primary_model_provider" aria-describedby="hubbotPrimaryModelProviderHint"></select>
      <span id="hubbotPrimaryModelProviderHint" class="hubbot-key-hint">연결된 제공자만 표시됩니다. 새 제공자는 제공자 관리에서 API 키를 저장하세요.</span>
-     <label for="hubbotPrimaryModelInput">모델</label>
-     <input id="hubbotPrimaryModelInput" name="primary_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5" aria-describedby="hubbotPrimaryModelHint">
+     <label for="hubbotPrimaryModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotPrimaryModelSelect" name="primary_model_select" aria-describedby="hubbotPrimaryModelHint" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotPrimaryModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotPrimaryModelCustomWrap" class="hubbot-model-fields" data-model-custom-wrap>
+      <label for="hubbotPrimaryModelInput">모델</label>
+      <input id="hubbotPrimaryModelInput" name="primary_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5" aria-describedby="hubbotPrimaryModelHint">
+     </div>
      <span id="hubbotPrimaryModelHint" class="hubbot-key-hint" role="note"></span>
     </div>
     <p class="hubbot-model-note" id="hubbotFastModelNote">일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.</p>
@@ -5868,39 +5906,43 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <select id="hubbotFrontierProvider" name="frontier_provider" aria-describedby="hubbotFrontierProviderHint"></select>
      <span id="hubbotFrontierProviderHint" class="hubbot-key-hint">어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.</span>
     </div>
+    <p class="hubbot-model-note" id="hubbotFrontierCredentialNote">제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
+    <span id="hubbotFrontierLegacyCredentialBadge" class="hubbot-decision-badge" hidden>기존 개별 인증 유지 중</span>
     <div id="hubbotFrontierFields" class="hubbot-model-fields" hidden>
-     <label for="hubbotFrontierModel">모델</label>
-     <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+     <label for="hubbotFrontierModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotFrontierModelSelect" name="frontier_model_select" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotFrontierModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotFrontierModelCustomWrap" class="hubbot-model-fields" data-model-custom-wrap>
+      <label for="hubbotFrontierModel">모델</label>
+      <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+     </div>
      <span id="hubbotFrontierReasoningLabel" class="hubbot-field-label">심화 추론 수준</span>
      <div id="hubbotFrontierReasoningGroup" class="hubbot-decision-fields" role="group" aria-label="심화 추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
       <button type="button" data-frontier-effort="low" aria-pressed="false">낮음</button>
       <button type="button" data-frontier-effort="medium" aria-pressed="false">보통</button>
       <button type="button" data-frontier-effort="high" aria-pressed="true">높음</button>
      </div>
-     <div id="hubbotFrontierBaseUrlWrap" class="hubbot-model-fields" hidden>
-      <label for="hubbotFrontierBaseUrl">Base URL</label>
-      <input id="hubbotFrontierBaseUrl" name="frontier_base_url" type="url" autocomplete="off" placeholder="https://your-gateway.example/v1">
-     </div>
-     <label for="hubbotFrontierApiKey">API Key (선택)</label>
-     <input id="hubbotFrontierApiKey" name="frontier_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFrontierApiKeyHint">
-     <span id="hubbotFrontierApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-     <label class="hubbot-toggle-row" for="hubbotFrontierApiKeyClear"><span><strong id="hubbotFrontierApiKeyClearLabel">저장된 심화 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 심화 키만 지웁니다.</span></span><input id="hubbotFrontierApiKeyClear" name="clear_frontier_api_key" type="checkbox"></label>
     </div>
    </section>
    <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
     <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (장애 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
     <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
     <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
-    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
+    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 저장된 모델을 불러옵니다.</span>
     <div class="hubbot-field-grid">
-     <label for="hubbotFallbackModel">Model</label>
-     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
-     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
-     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
-     <label for="hubbotFallbackApiKey">API Key (선택)</label>
-     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
-     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
+     <label for="hubbotFallbackModelSelect">모델 선택</label>
+     <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <select id="hubbotFallbackModelSelect" name="fallback_model_select" style="flex:1 1 180px;min-width:0"></select>
+      <button type="button" id="hubbotFallbackModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+     </div>
+     <div id="hubbotFallbackModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
+      <label for="hubbotFallbackModel">Model</label>
+      <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
+     </div>
+     <p class="hubbot-model-note" id="hubbotFallbackCredentialNote">제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
+     <span id="hubbotFallbackLegacyCredentialBadge" class="hubbot-decision-badge" hidden>기존 개별 인증 유지 중</span>
     </div>
    </section>
   </div>
@@ -17885,12 +17927,22 @@ function applyStaticLang() {
  setTxt('#hubbotFrontierIntro', "빠른 판단 모델이 '적용' 상태일 때 복잡한 계획·검증 업무를 자동으로 이 모델로 승격해 5분간 유지합니다.", 'When the fast decision model is applied, complex planning and verification are auto-promoted to this model for five minutes.');
  setTxt('label[for="hubbotFrontierProvider"]', '심화 모델 제공자', 'Frontier provider');
  setTxt('#hubbotFrontierProviderHint', '어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.', 'Only hard plans and verification are promoted here. A model you already trust keeps normal replies fast.');
+ setTxt('label[for="hubbotFrontierModelSelect"]', '모델 선택', 'Model');
  setTxt('label[for="hubbotFrontierModel"]', '모델', 'Model');
+ setTxt('#hubbotFrontierModelRefreshBtn', '새로고침', 'Refresh');
+ setTxt('#hubbotFrontierCredentialNote', '제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
+ setTxt('#hubbotFrontierLegacyCredentialBadge', '기존 개별 인증 유지 중', 'Keeping legacy per-slot credential');
  setTxt('#hubbotFrontierReasoningLabel', '심화 추론 수준', 'Frontier reasoning effort');
- setTxt('label[for="hubbotFrontierBaseUrl"]', 'Base URL', 'Base URL');
- setTxt('label[for="hubbotFrontierApiKey"]', 'API Key (선택)', 'API Key (optional)');
- setTxt('#hubbotFrontierApiKeyHint', '저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
- setTxt('#hubbotFrontierApiKeyClearLabel', '저장된 심화 키 삭제', 'Delete saved frontier key');
+ setTxt('label[for="hubbotFallbackModelSelect"]', '모델 선택', 'Model');
+ setTxt('label[for="hubbotFallbackModel"]', 'Model', 'Model');
+ setTxt('#hubbotFallbackModelRefreshBtn', '새로고침', 'Refresh');
+ setTxt('#hubbotFallbackProviderHint', '제공자를 고르면 저장된 모델을 불러옵니다.', 'Choosing a provider loads the saved model.');
+ setTxt('#hubbotFallbackCredentialNote', '제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
+ setTxt('#hubbotFallbackLegacyCredentialBadge', '기존 개별 인증 유지 중', 'Keeping legacy per-slot credential');
+ setTxt('label[for="hubbotDecisionModelSelect"]', '모델 선택', 'Model');
+ setTxt('#hubbotDecisionModelRefreshBtn', '새로고침', 'Refresh');
+ setTxt('#hubbotDecisionVaultNote', '제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
+ setTxt('#hubbotPrimaryModelRefreshBtn', '새로고침', 'Refresh');
  setTxt('#hubbotMemNewBtn .kub-lbl', '+ 새 규칙', '+ New rule');
  setTxt('#hubbotMissionNewBtn .kub-lbl', '+ 새 미션', '+ New mission');
  setTxt('#hubbotRoutineNewBtn .kub-lbl', '+ 새 루틴', '+ New routine');
@@ -17996,8 +18048,13 @@ function applyStaticLang() {
  setTxt('#hubbotApiProviderHint', '선택하면 기본 Base URL과 추천 모델이 자동으로 채워집니다.', 'Selecting a provider fills the default base URL and a recommended model.');
  setTxt('label[for="hubbotApiBaseUrl"]', 'Base URL', 'Base URL');
  setTxt('#hubbotApiBaseHint', 'Ollama는 기본적으로 http://localhost:11434/v1 을 사용합니다.', 'Ollama defaults to http://localhost:11434/v1.');
+ setTxt('label[for="hubbotApiModelSelect"]', '모델 선택', 'Model');
  setTxt('label[for="hubbotApiModel"]', 'Model', 'Model');
- setTxt('#hubbotApiModelHint', '모델 이름을 직접 입력하거나 추천값을 그대로 사용하세요.', 'Type a model name or keep the recommended one.');
+ setTxt('#hubbotApiModelRefreshBtn', '새로고침', 'Refresh');
+ setTxt('#hubbotApiModelHint', '모델 목록에서 고르거나 직접 입력하세요.', 'Choose from the model list or enter one manually.');
+ setTxt('#hubbotApiSaveKeyBtn', '키 저장 · 모델 불러오기', 'Save key · load models');
+ setTxt('#hubbotApiApplyModelBtn', '기본 모델로 적용', 'Apply as primary');
+ setTxt('#hubbotApiDeleteKeyBtn', '저장된 키 삭제', 'Delete saved key');
  setTxt('label[for="hubbotApiKey"]', 'API Key', 'API Key');
  setTxt('#hubbotApiKeyHint', '저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
  setTxt('#hubbotApiKeyClearLabel', '저장된 API 키 삭제', 'Delete saved API key');
@@ -40071,17 +40128,22 @@ function hubBotDecisionLocalModelInstalled(raw, model, providerId) {
 function buildHubBotDecisionPayload(values = {}) {
  const v = hubBotPlainObject(values) || {};
  const mode = hubBotDecisionMode(v.mode, v.enabled === true);
+ const provider = text(v.provider).trim() || 'none';
  const payload = {
   decision_mode: mode,
   decision_enabled: mode !== 'off',
-  decision_provider: text(v.provider).trim() || 'none',
+  decision_provider: provider,
   decision_model: text(v.model).trim(),
-  decision_base_url: text(v.baseUrl).trim(),
   decision_confidence_threshold: hubBotDecisionThreshold(v.threshold),
  };
- const apiKey = text(v.apiKey).trim();
- if (apiKey) payload.decision_api_key = apiKey;
- if (v.clearApiKey === true) payload.clear_decision_api_key = true;
+ if (typeof hubBotDecisionCredentialPayloadFields === 'function') {
+  hubBotDecisionCredentialPayloadFields(payload, v, provider);
+ } else {
+  payload.decision_base_url = text(v.baseUrl).trim();
+  const apiKey = text(v.apiKey).trim();
+  if (apiKey) payload.decision_api_key = apiKey;
+  if (v.clearApiKey === true) payload.clear_decision_api_key = true;
+ }
  return payload;
 }
 // --- HubBot fallback LLM (main-model error auto switch) ---
@@ -40100,24 +40162,27 @@ function collectHubBotFallbackFormValues() {
  return {
   provider: hubBotFallbackProvider,
   model: $('hubbotFallbackModel') ? $('hubbotFallbackModel').value : '',
-  baseUrl: $('hubbotFallbackBaseUrl') ? $('hubbotFallbackBaseUrl').value : '',
-  apiKey: $('hubbotFallbackApiKey') ? $('hubbotFallbackApiKey').value : '',
-  clearApiKey: Boolean($('hubbotFallbackApiKeyClear') && $('hubbotFallbackApiKeyClear').checked),
  };
 }
+// Vault-safe: credentials and base URLs live in the Providers tab, so model
+// settings saves never echo fallback_base_url / fallback_api_key.
 function buildHubBotFallbackPayload(values = {}) {
  const v = hubBotPlainObject(values) || {};
+ const src = typeof hubBotConfigCache !== 'undefined' ? (hubBotPlainObject(hubBotConfigCache) || {}) : {};
+ const provider = hubBotFallbackProviderFor(v.provider, src);
  const payload = {
-  fallback_provider: hubBotFallbackProviderFor(v.provider).id,
+  fallback_provider: provider.id,
   fallback_model: text(v.model).trim(),
-  fallback_base_url: text(v.baseUrl).trim(),
  };
- const apiKey = text(v.apiKey).trim();
- if (apiKey) payload.fallback_api_key = apiKey;
- if (v.clearApiKey === true) payload.clear_fallback_api_key = true;
+ const chain = Array.isArray(src.fallback_models) ? src.fallback_models : [];
+ const storedProvider = text(src.fallback_provider || (chain[0] && chain[0].provider)).trim() || 'none';
+ const switching = provider.id !== storedProvider;
+ const storedMode = typeof hubBotSlotCredentialMode === 'function' ? hubBotSlotCredentialMode(src, 'fallback') : text(src.fallback_credential_mode).trim();
+ if (switching && provider.id !== 'none') payload.fallback_credential_mode = 'inherit';
+ else if (storedMode === 'inherit' || storedMode === 'own' || storedMode === 'none') payload.fallback_credential_mode = storedMode;
  return payload;
 }
-// Refreshes the pressed chips, badge, key-input gate and saved-credential note.
+// Refreshes the pressed chips, badge and saved-credential note.
 function syncHubBotFallbackChips() {
  const cfg = hubBotPlainObject(typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {}) || {};
  const spec = hubBotFallbackProviderFor(hubBotFallbackProvider, cfg);
@@ -40129,16 +40194,13 @@ function syncHubBotFallbackChips() {
  }
  const badge = $('hubbotFallbackProviderBadge');
  if (badge) badge.textContent = t(spec.labelKo, spec.labelEn);
- const keyInput = $('hubbotFallbackApiKey');
- if (keyInput) keyInput.disabled = false;
  const hint = $('hubbotFallbackProviderHint');
  if (hint) {
   hint.textContent = hubBotFallbackProvider === 'none'
-   ? t('제공자를 고르면 모델과 Base URL이 자동으로 채워집니다.', 'Choosing a provider fills the model and Base URL.')
-   : (spec.saved
-    ? t('제공자에 저장된 키를 사용합니다. 다른 키를 쓰려면 아래 API Key에 입력하세요.', 'Uses the key saved in Providers. Enter a different key below to override.')
-    : t('연결된 제공자만 표시됩니다. 선택하면 모델과 Base URL이 채워집니다.', 'Only connected providers are listed. Choosing one fills the model and Base URL.'));
+   ? t('제공자를 고르면 저장된 모델을 불러옵니다.', 'Choosing a provider loads the saved model.')
+   : t('제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
  }
+ if (typeof hubBotSyncSlotCredentialModeUi === 'function') hubBotSyncSlotCredentialModeUi('fallback');
 }
 function renderHubBotFallbackSection() {
  const section = $('hubbotFallbackSection');
@@ -40157,7 +40219,7 @@ function renderHubBotFallbackSection() {
     hubBotFallbackProvider = btn.dataset.fallbackProvider;
     const def = hubBotFallbackSwitchValues(hubBotFallbackProvider, currentCfg);
     if ($('hubbotFallbackModel')) $('hubbotFallbackModel').value = text(def.model);
-    if ($('hubbotFallbackBaseUrl')) $('hubbotFallbackBaseUrl').value = text(def.baseUrl);
+    if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFallbackModelSelect', input: 'hubbotFallbackModel', providerId: hubBotFallbackProvider === 'none' ? '' : hubBotFallbackProvider, slot: 'fallback', currentValue: text(def.model) });
     syncHubBotFallbackChips();
    });
   }
@@ -40172,14 +40234,7 @@ function renderHubBotFallbackSection() {
   }
  }
  if ($('hubbotFallbackModel')) $('hubbotFallbackModel').value = text(cfg.fallback_model);
- if ($('hubbotFallbackBaseUrl')) $('hubbotFallbackBaseUrl').value = text(cfg.fallback_base_url);
- if ($('hubbotFallbackApiKey')) $('hubbotFallbackApiKey').value = '';
- if ($('hubbotFallbackApiKeyClear')) $('hubbotFallbackApiKeyClear').checked = false;
- const keySaved = hubBotFallbackKeySaved(cfg);
- const keyInput = $('hubbotFallbackApiKey');
- if (keyInput) keyInput.placeholder = hubBotKeyPlaceholder(keySaved);
- const keyHint = $('hubbotFallbackApiKeyHint');
- if (keyHint) keyHint.textContent = hubBotKeyStatusText(keySaved, cfg.fallback_api_key_hint);
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFallbackModelSelect', input: 'hubbotFallbackModel', providerId: hubBotFallbackProvider === 'none' ? '' : hubBotFallbackProvider, slot: 'fallback', currentValue: text(cfg.fallback_model) });
  syncHubBotFallbackChips();
 }
 // --- HubBot ops helpers (briefing / shared rules / missions) ---
@@ -41120,6 +41175,12 @@ function applyHubBotDecisionProviderDefaults() {
  const hint = $('hubbotDecisionApiKeyHint');
  if (hint) hint.textContent = hubBotDecisionKeyStatusText(hubBotConfigCache, needsKey);
  if (isHubBotLocalDecisionProvider(provider)) void loadHubBotDecisionLocalStatus(provider, false);
+ if (typeof hubBotSyncDecisionCredentialUi === 'function') hubBotSyncDecisionCredentialUi(provider, hubBotConfigCache);
+ if (typeof hubBotHydrateTierModelPicker === 'function') {
+  const modelVal = $('hubbotDecisionModel') ? $('hubbotDecisionModel').value : def.model;
+  const lookup = typeof hubBotDecisionModelProvider === 'function' ? hubBotDecisionModelProvider(provider) : provider;
+  hubBotHydrateTierModelPicker({ select: 'hubbotDecisionModelSelect', input: 'hubbotDecisionModel', providerId: lookup === 'none' ? '' : lookup, slot: 'decision', currentValue: modelVal });
+ }
  syncHubBotDecisionModeUi();
 }
 // --- HubBot reasoning effort (provider + model aware) ---
@@ -41287,6 +41348,12 @@ function renderHubBotDecisionSection() {
  if (hint) hint.textContent = hubBotDecisionKeyStatusText(cfg, needsKey);
  const decisionKeyInput = $('hubbotDecisionApiKey');
  if (decisionKeyInput) decisionKeyInput.placeholder = needsKey ? hubBotKeyPlaceholder(hubBotDecisionKeySaved(cfg)) : '';
+ if (typeof hubBotSyncDecisionCredentialUi === 'function') hubBotSyncDecisionCredentialUi(provider, cfg);
+ if (typeof hubBotHydrateTierModelPicker === 'function') {
+  const modelVal = $('hubbotDecisionModel') ? $('hubbotDecisionModel').value : text(cfg.decision_model).trim() || def.model;
+  const lookup = typeof hubBotDecisionModelProvider === 'function' ? hubBotDecisionModelProvider(provider) : provider;
+  hubBotHydrateTierModelPicker({ select: 'hubbotDecisionModelSelect', input: 'hubbotDecisionModel', providerId: lookup === 'none' ? '' : lookup, slot: 'decision', currentValue: modelVal });
+ }
  renderHubBotDecisionStats();
  syncHubBotDecisionModeUi();
  if (isHubBotLocalDecisionProvider(provider) && (!hubBotDecisionLocalStatusCache || hubBotDecisionLocalStatusCache.provider !== hubBotDecisionLocalProviderId(provider))) void loadHubBotDecisionLocalStatus(provider, false);
@@ -43849,6 +43916,7 @@ function renderHubBotPrimaryModelCard(cfg) {
  }
  const modelInput = $('hubbotPrimaryModelInput');
  if (modelInput) modelInput.value = text(src.model).trim();
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotPrimaryModelSelect', input: 'hubbotPrimaryModelInput', providerId: savedProvider === 'none' ? '' : savedProvider, slot: 'primary', currentValue: text(src.model).trim() });
  syncHubBotPrimaryModelSummary(savedProvider, src.model);
 }
 function onHubBotPrimaryModelProviderChange() {
@@ -43863,6 +43931,7 @@ function onHubBotPrimaryModelProviderChange() {
  else if (provider === original) model = text(src.model).trim();
  else if (entry) model = text(entry.savedModel || entry.model).trim();
  if ($('hubbotPrimaryModelInput')) $('hubbotPrimaryModelInput').value = model;
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotPrimaryModelSelect', input: 'hubbotPrimaryModelInput', providerId: provider === 'none' ? '' : provider, slot: 'primary', currentValue: model });
  syncHubBotPrimaryModelSummary(provider, model);
 }
 function onHubBotPrimaryModelInputChange() {
@@ -43906,7 +43975,7 @@ function syncHubBotFrontierProviderHint(cfg) {
  if (provider === 'none') {
   hint.textContent = t('어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.', 'Only hard plans and verification are promoted here. A model you already trust keeps normal replies fast.');
  } else if (spec.saved) {
-  hint.textContent = t('제공자에 저장된 키를 사용합니다. 다른 키를 쓰려면 아래 API Key에 입력하세요.', 'Uses the key saved in Providers. Enter a different key below to override.');
+  hint.textContent = t('제공자 탭에 저장된 인증·주소를 자동 사용합니다.', 'Uses the credentials and endpoint saved in Providers.');
  } else {
   hint.textContent = t('연결된 제공자만 표시됩니다. 이 모델은 어려운 계획·검증에만 사용됩니다.', 'Only connected providers are listed. This model runs only for hard plans and verification.');
  }
@@ -43917,14 +43986,12 @@ function syncHubBotFrontierVisibility() {
  const fields = $('hubbotFrontierFields');
  if (fields) fields.hidden = provider === 'none';
  const cfg = typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {};
- const spec = hubBotFrontierProviderFor(provider, cfg);
- const baseWrap = $('hubbotFrontierBaseUrlWrap');
- if (baseWrap) baseWrap.hidden = !spec.needsBaseUrl;
  const state = $('hubbotFrontierState');
  if (state) {
   state.textContent = provider === 'none' ? t('사용 안 함', 'Off') : t('활성', 'Enabled');
   state.className = 'hubbot-card-state ' + (provider === 'none' ? '' : 'is-ok');
  }
+ if (typeof hubBotSyncSlotCredentialModeUi === 'function') hubBotSyncSlotCredentialModeUi('frontier');
  syncHubBotFrontierProviderHint(cfg);
  syncHubBotFrontierEffortUi();
 }
@@ -43933,8 +44000,9 @@ function onHubBotFrontierProviderChange() {
  const provider = sel ? text(sel.value).trim() || 'none' : 'none';
  const cfg = typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {};
  const values = hubBotTierSavedOrDefaults(cfg, 'frontier', provider);
- if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = provider === 'none' ? '' : text(values.model);
- if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = provider === 'none' ? '' : text(values.baseUrl);
+ const model = provider === 'none' ? '' : text(values.model);
+ if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = model;
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFrontierModelSelect', input: 'hubbotFrontierModel', providerId: provider === 'none' ? '' : provider, slot: 'frontier', currentValue: model });
  syncHubBotFrontierVisibility();
 }
 function renderHubBotFrontierSection(cfg) {
@@ -43944,7 +44012,6 @@ function renderHubBotFrontierSection(cfg) {
  const sel = $('hubbotFrontierProvider');
  if (!sel) return;
  const storedProvider = text(src.frontier_provider).trim() || 'none';
- const storedBaseUrl = text(src.frontier_base_url).trim();
  sel.replaceChildren();
  const choices = hubBotTierProviderChoices(src, 'frontier');
  for (const entry of choices) {
@@ -43964,20 +44031,6 @@ function renderHubBotFrontierSection(cfg) {
  sel.value = storedProvider;
  const spec = hubBotFrontierProviderFor(storedProvider, src);
  if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = text(src.frontier_model).trim() || spec.model;
- // Keep the stored base URL verbatim (including blank): backfilling the
- // provider default here would make an unchanged provider look edited and
- // wipe the saved frontier API key on the next save.
- if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = storedBaseUrl;
- if ($('hubbotFrontierApiKey')) $('hubbotFrontierApiKey').value = '';
- if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = false;
- const keySaved = hubBotKeySavedFlag(src.has_frontier_api_key) || Boolean(text(src.frontier_api_key_hint).trim());
- const keyInput = $('hubbotFrontierApiKey');
- if (keyInput) {
-  keyInput.placeholder = hubBotKeyPlaceholder(keySaved);
-  keyInput.disabled = false;
- }
- const keyHint = $('hubbotFrontierApiKeyHint');
- if (keyHint) keyHint.textContent = hubBotKeyStatusText(keySaved, src.frontier_api_key_hint);
  const group = $('hubbotFrontierReasoningGroup');
  if (group) {
   const effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
@@ -43985,8 +44038,9 @@ function renderHubBotFrontierSection(cfg) {
  }
  renderHubBotFrontierSection._hydrated = true;
  renderHubBotFrontierSection._hydratedProvider = storedProvider;
- renderHubBotFrontierSection._storedBaseUrl = storedBaseUrl;
  renderHubBotFrontierSection._storedModel = text(src.frontier_model).trim();
+ const currentModel = $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : text(src.frontier_model).trim() || spec.model;
+ if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFrontierModelSelect', input: 'hubbotFrontierModel', providerId: storedProvider === 'none' ? '' : storedProvider, slot: 'frontier', currentValue: currentModel });
  syncHubBotFrontierVisibility();
 }
 function collectHubBotFrontierFormValues() {
@@ -43995,45 +44049,29 @@ function collectHubBotFrontierFormValues() {
  return {
   provider: sel ? text(sel.value).trim() || 'none' : 'none',
   model: $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : '',
-  baseUrl: $('hubbotFrontierBaseUrl') ? $('hubbotFrontierBaseUrl').value : '',
-  apiKey: $('hubbotFrontierApiKey') ? $('hubbotFrontierApiKey').value : '',
-  clearApiKey: Boolean($('hubbotFrontierApiKeyClear') && $('hubbotFrontierApiKeyClear').checked),
   effort: group ? text(group.dataset.effort).trim() || 'high' : 'high',
  };
 }
 // Early saves (before the models tab was ever rendered) must not blank the
 // stored frontier config, so an unhydrated form returns an empty payload.
+// Vault-safe: credentials and base URLs live in the Providers tab, so model
+// settings saves never echo frontier_base_url / frontier_api_key.
 function buildHubBotFrontierPayload(cfg) {
  if (!renderHubBotFrontierSection._hydrated) return {};
  const src = hubBotPlainObject(cfg) || {};
  const v = collectHubBotFrontierFormValues();
  const spec = hubBotFrontierProviderFor(v.provider, src);
- const switching = text(v.provider).trim() !== text(renderHubBotFrontierSection._hydratedProvider).trim();
- const typedBaseUrl = text(v.baseUrl).trim();
- // Same provider: keep whatever is in the field (which may be the stored
- // value). Switched provider: the change handler already refilled the field, so
- // the only way an old endpoint could survive is if it still equals the value
- // that was stored for the previous provider. Never echo that one.
- const storedBase = text(renderHubBotFrontierSection._storedBaseUrl).trim();
- const previousDefault = text(hubBotFrontierProviderFor(renderHubBotFrontierSection._hydratedProvider, src).baseUrl).trim();
- const echoesOldProvider = switching && ((storedBase && typedBaseUrl === storedBase) || (!storedBase && typedBaseUrl && typedBaseUrl === previousDefault));
- const baseHidden = Boolean($('hubbotFrontierBaseUrlWrap') && $('hubbotFrontierBaseUrlWrap').hidden);
- // Unchanged provider: never replace a blank stored base URL with the
- // provider default (the server treats any base_url change as a credential
- // boundary and clears the saved frontier API key).
- const unchangedBlank = !switching && !storedBase && (typedBaseUrl === '' || typedBaseUrl === text(spec.baseUrl).trim());
- const baseUrl = !switching && (baseHidden || unchangedBlank)
-  ? storedBase
-  : (echoesOldProvider ? (spec.needsBaseUrl ? text(spec.baseUrl) : '') : typedBaseUrl);
+ const hydratedProvider = text(renderHubBotFrontierSection._hydratedProvider).trim() || 'none';
+ const provider = spec.id;
+ const switching = provider !== hydratedProvider;
  const payload = {
-  frontier_provider: spec.id,
+  frontier_provider: provider,
   frontier_model: text(v.model).trim() || spec.model,
-  frontier_base_url: baseUrl,
   frontier_reasoning_effort: ['low', 'medium', 'high'].indexOf(text(v.effort).trim()) >= 0 ? text(v.effort).trim() : 'high',
  };
- const apiKey = text(v.apiKey).trim();
- if (apiKey) payload.frontier_api_key = apiKey;
- if (v.clearApiKey === true) payload.clear_frontier_api_key = true;
+ const storedMode = typeof hubBotSlotCredentialMode === 'function' ? hubBotSlotCredentialMode(src, 'frontier') : text(src.frontier_credential_mode).trim();
+ if (switching && provider !== 'none') payload.frontier_credential_mode = 'inherit';
+ else if (storedMode === 'inherit' || storedMode === 'own' || storedMode === 'none') payload.frontier_credential_mode = storedMode;
  return payload;
 }
 function renderHubBotDefaultGuidelines() {
@@ -46848,6 +46886,7 @@ function hubBotApplyProviderDetailVisibility() {
  const keyDetail = Boolean(detail && detail.panel === 'hubbotPanelKey');
  const webSearchDetail = Boolean(detail && detail.kind === 'websearch');
  const decisionDetail = Boolean(detail && detail.kind === 'decision');
+ if (typeof hubBotSyncApiDetailStep === 'function') hubBotSyncApiDetailStep();
  if (subPanel) subPanel.classList.toggle('is-provider-detail', subDetail);
  if (keyPanel) {
   keyPanel.classList.toggle('is-provider-detail', keyDetail);
@@ -47131,22 +47170,19 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
  if (fallback) {
   hubBotFallbackProvider = text(fallback.provider) || 'none';
   setVal('hubbotFallbackModel', fallback.model || '');
-  setVal('hubbotFallbackBaseUrl', fallback.baseUrl || '');
-  setVal('hubbotFallbackApiKey', fallback.apiKey || '');
-  if ($('hubbotFallbackApiKeyClear')) $('hubbotFallbackApiKeyClear').checked = fallback.clearApiKey === true;
   if (typeof syncHubBotFallbackChips === 'function') syncHubBotFallbackChips();
+  if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFallbackModelSelect', input: 'hubbotFallbackModel', providerId: hubBotFallbackProvider === 'none' ? '' : hubBotFallbackProvider, slot: 'fallback', currentValue: fallback.model || '' });
  }
  const frontier = snapshot.frontier && typeof snapshot.frontier === 'object' ? snapshot.frontier : null;
  if (frontier) {
   const frontierSel = $('hubbotFrontierProvider');
-  if (frontierSel) frontierSel.value = text(frontier.provider) || 'none';
+  const frontierProvider = text(frontier.provider) || 'none';
+  if (frontierSel) frontierSel.value = frontierProvider;
   setVal('hubbotFrontierModel', frontier.model || '');
-  setVal('hubbotFrontierBaseUrl', frontier.baseUrl || '');
-  setVal('hubbotFrontierApiKey', frontier.apiKey || '');
-  if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = frontier.clearApiKey === true;
   const effortGroup = $('hubbotFrontierReasoningGroup');
   if (effortGroup) effortGroup.dataset.effort = text(frontier.effort) || 'high';
   if (typeof syncHubBotFrontierVisibility === 'function') syncHubBotFrontierVisibility();
+  if (typeof hubBotHydrateTierModelPicker === 'function') hubBotHydrateTierModelPicker({ select: 'hubbotFrontierModelSelect', input: 'hubbotFrontierModel', providerId: frontierProvider === 'none' ? '' : frontierProvider, slot: 'frontier', currentValue: frontier.model || '' });
  }
  if (typeof hubBotReasoningEffort !== 'undefined') hubBotReasoningEffort = snapshot.reasoningEffort || 'auto';
  hubBotApiDirtyAt = Number(snapshot.apiDirtyAt) || 0;
@@ -47279,9 +47315,12 @@ function hubBotEnterProviderDetail(kind, providerId) {
   kind,
   providerId,
   panel: panelId,
+  apiConnected: kind === 'api' && typeof hubBotProviderIsConnected === 'function' ? hubBotProviderIsConnected(cfg, providerId) : false,
  };
  if (kind === 'api') {
   const sameSaved = text(cfg.provider).trim() === providerId && text(cfg.auth_type).trim() === 'api_key';
+  const connMap = hubBotProviderConnections(cfg);
+  const conn = connMap.get(providerId) || null;
   const sel = hubBotEnsureApiProviderOption(providerId);
   if (sel) sel.value = providerId;
   if (sameSaved) {
@@ -47290,8 +47329,8 @@ function hubBotEnterProviderDetail(kind, providerId) {
    hubBotClearApiKeyInputs();
   } else {
    const def = hubBotProviderDefaultsFor(cfg, providerId) || { baseUrl: '', model: '' };
-   if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = text(def.baseUrl);
-   if ($('hubbotApiModel')) $('hubbotApiModel').value = text(def.model);
+   if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = text((conn && conn.saved_base_url) || def.baseUrl);
+   if ($('hubbotApiModel')) $('hubbotApiModel').value = text((conn && conn.saved_model) || def.model);
    hubBotClearApiKeyInputs();
   }
   hubBotShowPanel('hubbotTabKey');
@@ -47433,9 +47472,493 @@ function hubBotWireProviderUi() {
  }
 }
 
+// --- HubBot OpenBot 2-step credentials, provider model picker & vault-safe helpers (start) ---
+// Model IDs and labels come from GET /api/hubbot/models and are rendered ONLY
+// through document.createElement('option') + value/textContent. Never inject
+// fetched model text as markup.
+function hubBotModelCacheStore() {
+ const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : {});
+ const cache = root.__hubBotProviderModelCache || (root.__hubBotProviderModelCache = Object.create(null));
+ return cache;
+}
+function hubBotProviderModelCacheKey(providerId, slot) {
+ return text(providerId).trim() + '|' + (text(slot).trim().toLowerCase() || 'primary');
+}
+function hubBotInvalidateProviderModels(providerId, slot) {
+ const cache = hubBotModelCacheStore();
+ const pid = text(providerId).trim();
+ const sl = text(slot).trim().toLowerCase();
+ if (!pid) {
+  for (const key of Object.keys(cache)) delete cache[key];
+  return;
+ }
+ for (const key of Object.keys(cache)) {
+  if (key.indexOf(pid + '|') !== 0) continue;
+  if (sl && key !== pid + '|' + sl) continue;
+  delete cache[key];
+ }
+}
+function hubBotModelsRequest(path, options) {
+ if (typeof api === 'function') return api(path, options || { method: 'GET' });
+ if (typeof apiFetch === 'function') return apiFetch(path, options || { method: 'GET' });
+ if (typeof fetch === 'function') return fetch(path, Object.assign({ credentials: 'same-origin', cache: 'no-store' }, options || { method: 'GET' }));
+ return Promise.reject(new Error('No API helper available'));
+}
+function hubBotNormalizeModelList(raw) {
+ const obj = hubBotPlainObject(raw) || {};
+ const rawList = Array.isArray(raw) ? raw : (Array.isArray(obj.models) ? obj.models : []);
+ const out = [];
+ const seen = Object.create(null);
+ for (const entry of rawList) {
+  const modelObj = typeof entry === 'string' ? { id: entry } : (hubBotPlainObject(entry) || {});
+  const id = text(modelObj.id || modelObj.model || modelObj.value || (typeof entry === 'string' ? entry : '')).trim();
+  if (!id || seen[id]) continue;
+  seen[id] = true;
+  const label = text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id;
+  out.push({ id, label });
+ }
+ out.models = out;
+ try {
+  out.source = text(obj.source).trim();
+  out.provider = text(obj.provider).trim();
+  if (obj.live_error) out.live_error = text(obj.live_error).trim();
+ } catch {}
+ return out;
+}
+function hubBotLoadProviderModels(providerId, slot, refresh) {
+ const pid = text(providerId).trim();
+ const sl = text(slot).trim().toLowerCase() || 'primary';
+ if (!pid || pid === 'none') return Promise.resolve(hubBotNormalizeModelList({ provider: pid, models: [] }));
+ const key = hubBotProviderModelCacheKey(pid, sl);
+ const cache = hubBotModelCacheStore();
+ if (refresh !== true && cache[key]) return Promise.resolve(cache[key]);
+ if (refresh === true) delete cache[key];
+ const query = '?provider=' + encodeURIComponent(pid) + '&slot=' + encodeURIComponent(sl) + '&refresh=' + (refresh === true ? '1' : '0');
+ return Promise.resolve()
+  .then(() => hubBotModelsRequest('/api/hubbot/models' + query, { method: 'GET' }))
+  .then(raw => {
+   const result = hubBotNormalizeModelList(raw);
+   if (!result.provider) result.provider = pid;
+   cache[key] = result;
+   return result;
+  })
+  .catch(error => {
+   const empty = hubBotNormalizeModelList({ provider: pid, models: [] });
+   try { if (error && error.message) empty.live_error = text(error.message); } catch {}
+   return empty;
+  });
+}
+function hubBotSetCustomModelInputVisible(inputEl, visible) {
+ if (!inputEl) return;
+ inputEl.hidden = !visible;
+ let wrap = null;
+ try {
+  wrap = typeof inputEl.closest === 'function' ? inputEl.closest('[data-model-custom-wrap]') : null;
+ } catch {}
+ if (!wrap && inputEl.parentElement && typeof inputEl.parentElement.hasAttribute === 'function' && inputEl.parentElement.hasAttribute('data-model-custom-wrap')) {
+  wrap = inputEl.parentElement;
+ }
+ if (wrap) wrap.hidden = !visible;
+}
+function hubBotPopulateModelSelect(selectEl, customInputEl, models, currentValue) {
+ if (!selectEl) return [];
+ const list = Array.isArray(models) ? models : (models && Array.isArray(models.models) ? models.models : []);
+ const current = text(currentValue).trim();
+ const normalized = [];
+ const seen = Object.create(null);
+ for (const entry of list) {
+  const modelObj = typeof entry === 'string' ? { id: entry } : (hubBotPlainObject(entry) || {});
+  const id = text(modelObj.id || modelObj.model || modelObj.value || '').trim();
+  if (!id || seen[id]) continue;
+  seen[id] = true;
+  normalized.push({ id, label: text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id });
+ }
+ const optionData = normalized.map(item => ({ value: item.id, label: item.label }));
+ if (current && !seen[current]) {
+  seen[current] = true;
+  optionData.push({ value: current, label: current });
+ }
+ optionData.push({ value: '__custom__', label: t('직접 입력...', 'Enter manually...') });
+ if (typeof selectEl.replaceChildren === 'function') selectEl.replaceChildren();
+ else {
+  if (Array.isArray(selectEl.children)) selectEl.children.length = 0;
+  if (selectEl.options && Array.isArray(selectEl.options)) selectEl.options.length = 0;
+ }
+ const doc = selectEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+ for (const item of optionData) {
+  const option = doc && typeof doc.createElement === 'function' ? doc.createElement('option') : null;
+  if (!option) continue;
+  option.value = item.value;
+  option.textContent = item.label;
+  if (typeof selectEl.appendChild === 'function') selectEl.appendChild(option);
+ }
+ let picked = '';
+ if (current) picked = current;
+ else if (normalized.length) picked = normalized[0].id;
+ else picked = '__custom__';
+ selectEl.value = picked;
+ if (customInputEl) {
+  if (picked !== '__custom__') customInputEl.value = picked;
+  hubBotSetCustomModelInputVisible(customInputEl, picked === '__custom__');
+  selectEl._hubBotModelInputEl = customInputEl;
+ }
+ if (typeof selectEl.addEventListener === 'function' && !selectEl._hubBotModelWired) {
+  selectEl._hubBotModelWired = true;
+  selectEl.addEventListener('change', () => {
+   const input = selectEl._hubBotModelInputEl || null;
+   const value = text(selectEl.value);
+   if (value === '__custom__') {
+    hubBotSetCustomModelInputVisible(input, true);
+    if (input) {
+     input.value = '';
+     if (typeof input.focus === 'function') input.focus();
+     if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return;
+   }
+   hubBotSetCustomModelInputVisible(input, false);
+   if (input) {
+    input.value = value;
+    if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
+   }
+  });
+ }
+ return optionData;
+}
+function hubBotHydrateTierModelPicker(opts) {
+ const o = hubBotPlainObject(opts) || {};
+ const selectEl = typeof o.select === 'string' ? $(o.select) : o.select;
+ const inputEl = typeof o.input === 'string' ? $(o.input) : o.input;
+ const providerId = text(o.providerId).trim();
+ const slot = text(o.slot).trim().toLowerCase() || 'primary';
+ const refresh = o.refresh === true;
+ const initial = o.currentValue !== undefined ? text(o.currentValue).trim() : text(inputEl && inputEl.value).trim();
+ if (!selectEl) return Promise.resolve([]);
+ const seq = (Number(selectEl._hubBotModelRequestSeq) || 0) + 1;
+ selectEl._hubBotModelRequestSeq = seq;
+ if (selectEl.dataset) {
+  selectEl.dataset.modelProvider = providerId;
+  selectEl.dataset.modelSlot = slot;
+ }
+ if (!providerId || providerId === 'none') {
+  hubBotPopulateModelSelect(selectEl, inputEl, [], initial);
+  return Promise.resolve([]);
+ }
+ hubBotPopulateModelSelect(selectEl, inputEl, [], initial);
+ if (refresh) hubBotInvalidateProviderModels(providerId, slot);
+ return hubBotLoadProviderModels(providerId, slot, refresh).then(models => {
+  if (Number(selectEl._hubBotModelRequestSeq) !== seq) return models;
+  if (selectEl.dataset && text(selectEl.dataset.modelProvider) !== providerId) return models;
+  const current = text(inputEl && inputEl.value).trim() || initial;
+  hubBotPopulateModelSelect(selectEl, inputEl, models, current);
+  return models;
+ });
+}
+function hubBotDecisionVaultProviderId(providerId) {
+ const id = text(providerId).trim().toLowerCase();
+ if (id === 'openai-nano') return 'openai';
+ if (id === 'anthropic-haiku') return 'anthropic';
+ if (id === 'google-flash-lite') return 'gemini';
+ if (id === 'zai-flash') return 'zai';
+ if (id === 'local-ollama') return 'ollama';
+ if (id === 'custom-openai') return 'openai-compat';
+ return '';
+}
+function hubBotDecisionModelProvider(providerId) {
+ const mapped = hubBotDecisionVaultProviderId(providerId);
+ return mapped || text(providerId).trim();
+}
+function hubBotProviderIsConnected(cfg, providerId) {
+ const src = hubBotPlainObject(cfg) || {};
+ const id = text(providerId).trim();
+ if (!id || id === 'none') return false;
+ const connMap = typeof hubBotProviderConnections === 'function' ? hubBotProviderConnections(src) : new Map();
+ const conn = connMap.get(id);
+ if (conn && (conn.connected === true || conn.connection_status === 'connected')) return true;
+ if (conn && text(conn.connection_hint).indexOf('••••') >= 0) return true;
+ if (typeof hubBotActiveProviderId === 'function' && hubBotActiveProviderId(src) === id) {
+  if (src.has_api_key === true || text(src.api_key_hint).trim()) return true;
+ }
+ return false;
+}
+function hubBotDecisionUsesVaultCredentials(cfg, providerId) {
+ const mapped = hubBotDecisionVaultProviderId(providerId);
+ return Boolean(mapped && hubBotProviderIsConnected(cfg, mapped));
+}
+function hubBotSlotCredentialMode(cfg, slot) {
+ const src = hubBotPlainObject(cfg) || {};
+ const sl = text(slot).trim().toLowerCase();
+ let mode = '';
+ if (sl === 'frontier') mode = text(src.frontier_credential_mode).trim();
+ else if (sl === 'fallback') {
+  mode = text(src.fallback_credential_mode).trim();
+  if (!mode && Array.isArray(src.fallback_models) && src.fallback_models[0] && typeof src.fallback_models[0] === 'object') {
+   mode = text(src.fallback_models[0].credential_mode).trim();
+  }
+ } else if (sl === 'decision') mode = text(src.decision_credential_mode).trim();
+ else mode = text(src.primary_credential_mode).trim();
+ mode = mode.toLowerCase();
+ return mode === 'inherit' || mode === 'own' || mode === 'none' ? mode : '';
+}
+function hubBotDecisionCredentialPayloadFields(payload, values, providerId, cfgOverride) {
+ const v = hubBotPlainObject(values) || {};
+ const src = hubBotPlainObject(cfgOverride) || hubBotPlainObject(v.config) || hubBotPlainObject(typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {}) || {};
+ const pid = text(providerId).trim() || 'none';
+ const mapped = hubBotDecisionVaultProviderId(pid);
+ const usesVault = Boolean(mapped && hubBotProviderIsConnected(src, mapped));
+ const storedProvider = text(src.decision_provider).trim() || 'none';
+ const storedMode = hubBotSlotCredentialMode(src, 'decision');
+ const changed = pid !== storedProvider;
+ if (usesVault) {
+  if (changed) payload.decision_credential_mode = 'inherit';
+  else if (storedMode) payload.decision_credential_mode = storedMode;
+  return payload;
+ }
+ payload.decision_base_url = text(v.baseUrl).trim();
+ const apiKey = text(v.apiKey).trim();
+ if (apiKey) payload.decision_api_key = apiKey;
+ if (v.clearApiKey === true) payload.clear_decision_api_key = true;
+ if (pid === 'none') {
+  if (changed) payload.decision_credential_mode = 'none';
+  else if (storedMode) payload.decision_credential_mode = storedMode;
+ } else if (changed) {
+  payload.decision_credential_mode = 'own';
+ } else if (storedMode) {
+  payload.decision_credential_mode = storedMode;
+ }
+ return payload;
+}
+function hubBotSyncSlotCredentialModeUi(slot) {
+ const sl = text(slot).trim().toLowerCase();
+ const cfg = hubBotPlainObject(typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {}) || {};
+ const mode = hubBotSlotCredentialMode(cfg, sl);
+ const badge = sl === 'frontier' ? $('hubbotFrontierLegacyCredentialBadge') : (sl === 'fallback' ? $('hubbotFallbackLegacyCredentialBadge') : null);
+ if (badge) badge.hidden = mode !== 'own';
+}
+function hubBotSyncDecisionCredentialUi(providerId, cfgOverride) {
+ const id = text(providerId).trim();
+ const cfg = hubBotPlainObject(cfgOverride) || hubBotPlainObject(typeof hubBotConfigCache !== 'undefined' ? hubBotConfigCache : {}) || {};
+ const usesVault = hubBotDecisionUsesVaultCredentials(cfg, id);
+ const baseWrap = $('hubbotDecisionBaseUrlWrap');
+ if (baseWrap) baseWrap.hidden = usesVault;
+ const keyWrap = $('hubbotDecisionApiKeyWrap');
+ if (keyWrap) keyWrap.hidden = usesVault;
+ const note = $('hubbotDecisionVaultNote');
+ if (note) note.hidden = !usesVault;
+ const baseInput = $('hubbotDecisionBaseUrl');
+ if (baseInput) baseInput.disabled = usesVault;
+ const keyInput = $('hubbotDecisionApiKey');
+ if (keyInput) {
+  const needsKey = typeof hubBotDecisionProviderNeedsKey === 'function' ? hubBotDecisionProviderNeedsKey(cfg, id) : true;
+  keyInput.disabled = usesVault || !needsKey;
+  if (!needsKey || usesVault) keyInput.value = '';
+ }
+ const hint = $('hubbotDecisionApiKeyHint');
+ if (hint && !usesVault && typeof hubBotDecisionKeyStatusText === 'function') hint.textContent = hubBotDecisionKeyStatusText(cfg, typeof hubBotDecisionProviderNeedsKey === 'function' ? hubBotDecisionProviderNeedsKey(cfg, id) : true);
+}
+function hubBotApiProviderNeedsBaseUrl(providerId) {
+ const id = text(providerId).trim().toLowerCase();
+ return id === 'openai-compat' || id === 'anthropic-compat' || id === 'ollama' || id === 'ocx-proxy';
+}
+function hubBotSyncApiDetailStep() {
+ const detail = hubBotProviderDetail;
+ const modelBlock = $('hubbotApiModelBlock');
+ if (!detail || detail.kind !== 'api') {
+  if (modelBlock) modelBlock.hidden = true;
+  return;
+ }
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const pid = text(detail.providerId).trim();
+ if (detail.apiConnected !== true && hubBotProviderIsConnected(cfg, pid)) detail.apiConnected = true;
+ const baseWrap = $('hubbotApiBaseUrlWrap');
+ if (baseWrap) baseWrap.hidden = !hubBotApiProviderNeedsBaseUrl(pid);
+ const connected = detail.apiConnected === true;
+ if (modelBlock) modelBlock.hidden = !connected;
+ if (!connected || !pid) return;
+ const inputEl = $('hubbotApiModel');
+ const current = inputEl ? text(inputEl.value).trim() : '';
+ hubBotHydrateTierModelPicker({ select: 'hubbotApiModelSelect', input: 'hubbotApiModel', providerId: pid, slot: 'primary', currentValue: current });
+}
+function hubBotApplyProviderCredentialMutation(res, providerId) {
+ const src = hubBotPlainObject(res) || {};
+ const prev = hubBotPlainObject(hubBotConfigCache) || {};
+ let next = Object.assign({}, prev);
+ const cfgObj = hubBotPlainObject(src.config);
+ if (cfgObj) next = Object.assign(next, cfgObj);
+ if (Array.isArray(src.providers)) next.providers = src.providers;
+ else if (cfgObj && Array.isArray(cfgObj.providers)) next.providers = cfgObj.providers;
+ hubBotConfigCache = next;
+ const pid = text(providerId).trim();
+ if (pid) hubBotInvalidateProviderModels(pid);
+ return next;
+}
+function hubBotSetCredentialStatus(id, message, kind) {
+ const node = $(id);
+ if (node) {
+  node.textContent = text(message);
+  node.hidden = !text(message).trim();
+  if (node.classList && typeof node.classList.toggle === 'function') {
+   node.classList.toggle('is-error', kind === 'error');
+   node.classList.toggle('is-success', kind === 'success');
+  }
+ }
+ if (typeof setHubBotSettingsStatus === 'function') setHubBotSettingsStatus(text(message), kind || 'success');
+}
+async function hubBotSaveProviderCredentialFromDetail() {
+ const detail = hubBotProviderDetail;
+ if (!detail || detail.kind !== 'api') return;
+ const id = text(detail.providerId).trim();
+ if (!id) return;
+ const keyInput = $('hubbotApiKey');
+ const baseInput = $('hubbotApiBaseUrl');
+ const apiKey = text(keyInput && keyInput.value).trim();
+ const payload = {};
+ if (apiKey) payload.api_key = apiKey;
+ if (hubBotApiProviderNeedsBaseUrl(id)) {
+  const baseUrl = text(baseInput && baseInput.value).trim();
+  if (baseUrl) payload.base_url = baseUrl;
+ }
+ if (!payload.api_key && !payload.base_url) {
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('API 키를 입력해 주세요.', 'Enter an API key.'), 'error');
+  return;
+ }
+ const btn = $('hubbotApiSaveKeyBtn');
+ if (btn) btn.disabled = true;
+ hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('키를 저장하는 중…', 'Saving key…'), 'success');
+ try {
+  const res = await hubBotModelsRequest('/api/hubbot/providers/' + encodeURIComponent(id) + '/credential', { method: 'PUT', body: JSON.stringify(payload) });
+  hubBotApplyProviderCredentialMutation(res, id);
+  if (keyInput) keyInput.value = '';
+  if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+  detail.apiConnected = true;
+  renderHubBotProviderUi();
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('키를 저장했습니다. 모델 목록을 불러옵니다.', 'Key saved. Loading the model list.'), 'success');
+ } catch (error) {
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', error && error.message ? error.message : t('키를 저장하지 못했습니다.', 'Could not save the key.'), 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+}
+async function hubBotDeleteProviderCredentialFromDetail() {
+ const detail = hubBotProviderDetail;
+ if (!detail || detail.kind !== 'api') return;
+ const id = text(detail.providerId).trim();
+ if (!id) return;
+ const btn = $('hubbotApiDeleteKeyBtn');
+ if (btn) btn.disabled = true;
+ hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('저장된 키를 삭제하는 중…', 'Deleting saved key…'), 'success');
+ try {
+  const res = await hubBotModelsRequest('/api/hubbot/providers/' + encodeURIComponent(id) + '/credential', { method: 'DELETE' });
+  hubBotApplyProviderCredentialMutation(res, id);
+  detail.apiConnected = false;
+  if ($('hubbotApiKey')) $('hubbotApiKey').value = '';
+  if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+  renderHubBotProviderUi();
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('저장된 키를 삭제했습니다.', 'Saved key deleted.'), 'success');
+ } catch (error) {
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', error && error.message ? error.message : t('키를 삭제하지 못했습니다.', 'Could not delete the key.'), 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+}
+async function hubBotApplyApiModelAsPrimary() {
+ const detail = hubBotProviderDetail;
+ if (!detail || detail.kind !== 'api') return;
+ const id = text(detail.providerId).trim();
+ if (!id) return;
+ const inputEl = $('hubbotApiModel');
+ const model = text(inputEl && inputEl.value).trim();
+ if (!model) {
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('모델을 선택하거나 입력해 주세요.', 'Choose or enter a model.'), 'error');
+  return;
+ }
+ const btn = $('hubbotApiApplyModelBtn');
+ if (btn) btn.disabled = true;
+ hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('기본 모델로 적용하는 중…', 'Applying as primary…'), 'success');
+ try {
+  const res = await hubBotModelsRequest('/api/hubbot/config', { method: 'PUT', body: JSON.stringify({ provider: id, model }) });
+  const src = hubBotPlainObject(res) || {};
+  const prev = hubBotPlainObject(hubBotConfigCache) || {};
+  let next = Object.assign({}, prev);
+  const cfgObj = hubBotPlainObject(src.config);
+  if (cfgObj) next = Object.assign(next, cfgObj);
+  if (Array.isArray(src.providers)) next.providers = src.providers;
+  else if (cfgObj && Array.isArray(cfgObj.providers)) next.providers = cfgObj.providers;
+  if (!cfgObj || !text(cfgObj.provider).trim()) {
+   next.provider = id;
+   next.model = model;
+   next.auth_type = 'api_key';
+  }
+  hubBotConfigCache = next;
+  hubBotApiDirtyAt = 0;
+  renderHubBotProviderUi();
+  if (typeof renderHubBotPrimaryModelCard === 'function') renderHubBotPrimaryModelCard(next);
+  const summary = $('hubbotSettingsSummary');
+  if (summary && typeof hubBotSettingsSummaryText === 'function') summary.textContent = hubBotSettingsSummaryText(next, typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null);
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', t('기본 모델로 적용했습니다.', 'Applied as the primary model.'), 'success');
+ } catch (error) {
+  hubBotSetCredentialStatus('hubbotApiCredentialStatus', error && error.message ? error.message : t('기본 모델로 적용하지 못했습니다.', 'Could not apply as primary.'), 'error');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+}
+function hubBotRefreshModelPickerFor(slot) {
+ const sl = text(slot).trim().toLowerCase();
+ const inputValue = id => text($(id) && $(id).value).trim();
+ if (sl === 'primary') {
+  const providerSel = $('hubbotPrimaryModelProvider');
+  return hubBotHydrateTierModelPicker({ select: 'hubbotPrimaryModelSelect', input: 'hubbotPrimaryModelInput', providerId: providerSel ? text(providerSel.value) : '', slot: 'primary', currentValue: inputValue('hubbotPrimaryModelInput'), refresh: true });
+ }
+ if (sl === 'frontier') {
+  const providerSel = $('hubbotFrontierProvider');
+  const providerId = providerSel ? text(providerSel.value).trim() : 'none';
+  return hubBotHydrateTierModelPicker({ select: 'hubbotFrontierModelSelect', input: 'hubbotFrontierModel', providerId: providerId === 'none' ? '' : providerId, slot: 'frontier', currentValue: inputValue('hubbotFrontierModel'), refresh: true });
+ }
+ if (sl === 'fallback') {
+  const providerId = typeof hubBotFallbackProvider !== 'undefined' ? text(hubBotFallbackProvider).trim() : 'none';
+  return hubBotHydrateTierModelPicker({ select: 'hubbotFallbackModelSelect', input: 'hubbotFallbackModel', providerId: providerId === 'none' ? '' : providerId, slot: 'fallback', currentValue: inputValue('hubbotFallbackModel'), refresh: true });
+ }
+ if (sl === 'decision') {
+  const providerSel = $('hubbotDecisionProvider');
+  const providerId = providerSel ? text(providerSel.value).trim() : '';
+  const lookup = typeof hubBotDecisionModelProvider === 'function' ? hubBotDecisionModelProvider(providerId) : providerId;
+  return hubBotHydrateTierModelPicker({ select: 'hubbotDecisionModelSelect', input: 'hubbotDecisionModel', providerId: lookup === 'none' ? '' : lookup, slot: 'decision', currentValue: inputValue('hubbotDecisionModel'), refresh: true });
+ }
+ if (sl === 'api') {
+  const detail = hubBotProviderDetail;
+  const providerId = detail && detail.kind === 'api' ? text(detail.providerId) : '';
+  return hubBotHydrateTierModelPicker({ select: 'hubbotApiModelSelect', input: 'hubbotApiModel', providerId, slot: 'primary', currentValue: inputValue('hubbotApiModel'), refresh: true });
+ }
+ return Promise.resolve([]);
+}
+function hubBotWireModelPickerControls() {
+ const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : {});
+ if (root.__hubBotModelPickersWired) return;
+ root.__hubBotModelPickersWired = true;
+ for (const pair of [
+  ['hubbotPrimaryModelRefreshBtn', 'primary'],
+  ['hubbotFrontierModelRefreshBtn', 'frontier'],
+  ['hubbotFallbackModelRefreshBtn', 'fallback'],
+  ['hubbotDecisionModelRefreshBtn', 'decision'],
+  ['hubbotApiModelRefreshBtn', 'api'],
+ ]) {
+  const btn = $(pair[0]);
+  if (!btn) continue;
+  btn.addEventListener('click', () => { void hubBotRefreshModelPickerFor(pair[1]); });
+ }
+ const saveBtn = $('hubbotApiSaveKeyBtn');
+ if (saveBtn) saveBtn.addEventListener('click', () => { void hubBotSaveProviderCredentialFromDetail(); });
+ const deleteBtn = $('hubbotApiDeleteKeyBtn');
+ if (deleteBtn) deleteBtn.addEventListener('click', () => { void hubBotDeleteProviderCredentialFromDetail(); });
+ const applyBtn = $('hubbotApiApplyModelBtn');
+ if (applyBtn) applyBtn.addEventListener('click', () => { void hubBotApplyApiModelAsPrimary(); });
+}
+// --- HubBot OpenBot 2-step credentials, provider model picker & vault-safe helpers (end) ---
+
 hubBotEnsureProviderMasterShell();
 hubBotEnsureProviderDetailHeads();
 hubBotWireProviderUi();
+hubBotWireModelPickerControls();
 // --- HubBot provider list, icon set & master-detail settings UI (end) ---
 // --- Bot Schedule Timeline Dashboard (start) ---
 function packScheduleLanes(items, opts) {

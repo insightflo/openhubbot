@@ -73,6 +73,107 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
     }
   }
 
+  Future<void> _saveProviderCredentialAndLoadModels(String id) async {
+    final s = AppStrings.of(context, _controller);
+    final normalized = _normalizeProviderId(id);
+    _setSheetState(() {
+      _saving = true;
+      _feedback = null;
+    });
+    try {
+      final cfg = await _controller.saveHubBotProviderCredential(
+        hubBotWireProviderId(normalized),
+        apiKey: _apiKeyCtrl.text.trim(),
+        baseUrl: _baseUrlCtrl.text.trim(),
+      );
+      if (!mounted) return;
+      _setSheetState(() {
+        _savedCredentialProviders.add(normalized);
+        _dirtyScopes.remove('providerDetail:$id');
+        _apiKeyCtrl.clear();
+        if (cfg.providers.isNotEmpty ||
+            cfg.configured ||
+            cfg.provider.trim().isNotEmpty) {
+          _applyConfig(cfg);
+        }
+      });
+      _setFeedback(
+        s.t(
+          '키를 저장하고 모델 목록을 불러옵니다.',
+          'Saved the key and loading models.',
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _setFeedback(e.toString(), isError: true);
+    } finally {
+      if (mounted) _setSheetState(() => _saving = false);
+    }
+  }
+
+  Future<void> _deleteProviderCredential(String id) async {
+    final s = AppStrings.of(context, _controller);
+    final normalized = _normalizeProviderId(id);
+    _setSheetState(() {
+      _saving = true;
+      _feedback = null;
+    });
+    try {
+      final cfg = await _controller.deleteHubBotProviderCredential(
+        hubBotWireProviderId(normalized),
+      );
+      if (!mounted) return;
+      _setSheetState(() {
+        _savedCredentialProviders.remove(normalized);
+        _dirtyScopes.remove('providerDetail:$id');
+        _apiKeyCtrl.clear();
+        if (cfg.providers.isNotEmpty ||
+            cfg.configured ||
+            cfg.provider.trim().isNotEmpty) {
+          _applyConfig(cfg);
+        }
+      });
+      _setFeedback(
+        s.t('저장된 키를 삭제했습니다.', 'Deleted the saved key.'),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _setFeedback(e.toString(), isError: true);
+    } finally {
+      if (mounted) _setSheetState(() => _saving = false);
+    }
+  }
+
+  /// Decision detail save payload. Vault-mapped providers never resend
+  /// credential fields, and only a provider switch sends `inherit`.
+  Map<String, dynamic> _decisionUpdateBody() {
+    final cfg = _controller.hubBotConfig;
+    final provider = _effectiveDecisionProvider();
+    final previous = cfg.decisionProvider.trim().isEmpty
+        ? 'none'
+        : cfg.decisionProvider.trim();
+    final providerChanged = provider != previous || previous == 'none';
+    final mapped = _decisionVaultProviderFor(provider) != null;
+    final body = <String, dynamic>{
+      'decision_mode': _decisionMode,
+      'decision_enabled': _decisionMode != 'off',
+      'decision_provider': provider,
+      'decision_model': _decisionModelCtrl.text.trim(),
+      'decision_confidence_threshold': _decisionConfidenceThreshold,
+    };
+    if (!mapped) {
+      body['decision_base_url'] = _decisionBaseUrlCtrl.text.trim();
+      final decisionKey = _decisionApiKeyCtrl.text.trim();
+      if (decisionKey.isNotEmpty) body['decision_api_key'] = decisionKey;
+    }
+    if (providerChanged) {
+      body['decision_credential_mode'] = 'inherit';
+    } else if (cfg.decisionCredentialMode != null) {
+      body['decision_credential_mode'] = cfg.decisionCredentialMode;
+    }
+    return body;
+  }
+
   /// One-step drill-down inside the 제공자 tab: top bar + back button + the
   /// provider's own form / panel. System back returns to the list via PopScope.
   Widget _buildProviderDetailView(
@@ -122,29 +223,105 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
     } else if (isDecision) {
       body = _buildDecisionCard(s, cs, context);
     } else {
-      body = Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildProviderPanel(normalized, s, cs, isDark),
-          if (_isApiKeyProvider(normalized) ||
-              normalized == 'ocx-proxy' ||
-              normalized == 'oauth-bearer') ...[
+      final isApiKey = _isApiKeyProvider(normalized);
+      final keySaved = isApiKey && _providerKeySaved(normalized, s);
+      final spec = _apiProviderSpec(normalized);
+      if (isApiKey && !keySaved) {
+        body = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildProviderPanel(normalized, s, cs, isDark),
             const SizedBox(height: 10),
-            TextField(
-              key: const ValueKey('hubbot-model-field'),
-              controller: _detailModelCtrl,
-              enabled: !_busy,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
-              onChanged: (_) => _markDetailDirty(normalized),
-              decoration: InputDecoration(
-                labelText: s.t('모델', 'Model'),
-                hintText: _apiProviderSpec(normalized).defaultModel,
-                isDense: true,
+            FilledButton.icon(
+              key: const ValueKey('hubbot-provider-save-key-btn'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _busy
+                  ? null
+                  : () => _saveProviderCredentialAndLoadModels(normalized),
+              icon: const Icon(Icons.key_rounded, size: 17),
+              label: Text(
+                s.t('키 저장 · 모델 불러오기', 'Save key · load models'),
               ),
             ),
           ],
-        ],
-      );
+        );
+      } else if (isApiKey) {
+        body = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildProviderPanel(normalized, s, cs, isDark),
+            const SizedBox(height: 10),
+            ModelPickerField(
+              fieldKey: const ValueKey('hubbot-model-field'),
+              controller: _detailModelCtrl,
+              hubController: _controller,
+              providerId: normalized,
+              slot: 'primary',
+              labelText: s.t('모델', 'Model'),
+              hintText: spec.defaultModel,
+              enabled: !_busy,
+              onChanged: (_) => _markDetailDirty(normalized),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilledButton.icon(
+                  key: const ValueKey('hubbot-provider-apply-btn'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: _busy
+                      ? null
+                      : () => _saveProviderDetail(normalized),
+                  icon: const Icon(Icons.check_rounded, size: 17),
+                  label: Text(s.t('기본 모델로 적용', 'Apply as primary')),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey('hubbot-provider-delete-key-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: _busy
+                      ? null
+                      : () => _deleteProviderCredential(normalized),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 17),
+                  label: Text(s.t('저장된 키 삭제', 'Delete saved key')),
+                ),
+              ],
+            ),
+          ],
+        );
+      } else {
+        body = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildProviderPanel(normalized, s, cs, isDark),
+            if (normalized == 'ocx-proxy' ||
+                normalized == 'oauth-bearer') ...[
+              const SizedBox(height: 10),
+              ModelPickerField(
+                fieldKey: const ValueKey('hubbot-model-field'),
+                controller: _detailModelCtrl,
+                hubController: _controller,
+                providerId: normalized,
+                slot: 'primary',
+                labelText: s.t('모델', 'Model'),
+                hintText: spec.defaultModel,
+                enabled: !_busy,
+                onChanged: (_) => _markDetailDirty(normalized),
+              ),
+            ],
+          ],
+        );
+      }
     }
 
     final statusBadge = Container(
@@ -560,69 +737,79 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
               ),
             ),
             const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('hubbot-decision-model-field'),
+            ModelPickerField(
+              fieldKey: const ValueKey('hubbot-decision-model-field'),
               controller: _decisionModelCtrl,
+              hubController: _controller,
+              providerId: providerId,
+              slot: 'decision',
+              labelText: s.t('모델', 'Model'),
+              hintText: spec.defaultModel.trim().isEmpty
+                  ? 'typesafe/jev-1.14'
+                  : spec.defaultModel,
               enabled: !_busy,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
               onChanged: (_) => _markDetailDirty('decision'),
-              decoration: InputDecoration(
-                labelText: s.t('모델', 'Model'),
-                hintText: spec.defaultModel.trim().isEmpty
-                    ? 'typesafe/jev-1.14'
-                    : spec.defaultModel,
-                isDense: true,
-              ),
             ),
             const SizedBox(height: 8),
-            TextField(
-              key: const ValueKey('hubbot-decision-base-url-field'),
-              controller: _decisionBaseUrlCtrl,
-              enabled: !_busy,
-              keyboardType: TextInputType.url,
-              scrollPadding: const EdgeInsets.only(bottom: 72),
-              onChanged: (_) => _markDetailDirty('decision'),
-              decoration: InputDecoration(
-                labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
-                hintText: spec.defaultBaseUrl.trim().isEmpty
-                    ? 'https://api.openai.com/v1'
-                    : spec.defaultBaseUrl,
-                isDense: true,
-              ),
-            ),
-            if (spec.requiresApiKey) ...[
-              const SizedBox(height: 8),
+            if (_decisionVaultProviderFor(providerId) != null)
+              Text(
+                s.t(
+                  '제공자 탭에 저장된 인증·주소를 자동 사용합니다.',
+                  'Uses the credential and endpoint saved in the provider tab.',
+                ),
+                key: const ValueKey('hubbot-decision-vault-helper'),
+                style: _noteStyle(cs),
+              )
+            else ...[
               TextField(
-                key: const ValueKey('hubbot-decision-api-key-field'),
-                controller: _decisionApiKeyCtrl,
+                key: const ValueKey('hubbot-decision-base-url-field'),
+                controller: _decisionBaseUrlCtrl,
                 enabled: !_busy,
-                obscureText: true,
-                autocorrect: false,
-                enableSuggestions: false,
+                keyboardType: TextInputType.url,
                 scrollPadding: const EdgeInsets.only(bottom: 72),
                 onChanged: (_) => _markDetailDirty('decision'),
                 decoration: InputDecoration(
-                  labelText: s.t('디시전 API 키', 'Decision API key'),
-                  // "비우면 기존 키 유지" is only truthful when a key is saved.
-                  hintText: hasDecisionKey
-                      ? (decisionKeyHint.isNotEmpty
-                            ? s.t(
-                                '저장됨: $decisionKeyHint',
-                                'Saved: $decisionKeyHint',
-                              )
-                            : s.t('비우면 기존 키 유지', 'Leave empty to keep the key'))
-                      : s.t('새 API 키 입력', 'Enter a new API key'),
+                  labelText: s.t('Base URL (선택)', 'Base URL (optional)'),
+                  hintText: spec.defaultBaseUrl.trim().isEmpty
+                      ? 'https://api.openai.com/v1'
+                      : spec.defaultBaseUrl,
                   isDense: true,
                 ),
               ),
-              const SizedBox(height: 6),
-              _buildKeyStatusRow(
-                key: const ValueKey('hubbot-decision-api-key-status'),
-                s: s,
-                isDark: isDark,
-                saved: hasDecisionKey,
-                hint: decisionKeyHint,
-              ),
+              if (spec.requiresApiKey) ...[
+                const SizedBox(height: 8),
+                TextField(
+                  key: const ValueKey('hubbot-decision-api-key-field'),
+                  controller: _decisionApiKeyCtrl,
+                  enabled: !_busy,
+                  obscureText: true,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  scrollPadding: const EdgeInsets.only(bottom: 72),
+                  onChanged: (_) => _markDetailDirty('decision'),
+                  decoration: InputDecoration(
+                    labelText: s.t('디시전 API 키', 'Decision API key'),
+                    // "비우면 기존 키 유지" is only truthful when a key is saved.
+                    hintText: hasDecisionKey
+                        ? (decisionKeyHint.isNotEmpty
+                              ? s.t(
+                                  '저장됨: $decisionKeyHint',
+                                  'Saved: $decisionKeyHint',
+                                )
+                              : s.t('비우면 기존 키 유지', 'Leave empty to keep the key'))
+                        : s.t('새 API 키 입력', 'Enter a new API key'),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                _buildKeyStatusRow(
+                  key: const ValueKey('hubbot-decision-api-key-status'),
+                  s: s,
+                  isDark: isDark,
+                  saved: hasDecisionKey,
+                  hint: decisionKeyHint,
+                ),
+              ],
             ],
             const SizedBox(height: 8),
             Wrap(

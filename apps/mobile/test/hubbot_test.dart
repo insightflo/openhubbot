@@ -1559,7 +1559,12 @@ void main() {
         findsOneWidget,
       );
       expect(find.byKey(const ValueKey('hubbot-api-key-field')), findsOneWidget);
-      expect(find.byKey(const ValueKey('hubbot-model-field')), findsOneWidget);
+      // Step 1 hides the model picker until a key is saved.
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-save-key-btn')),
+        findsOneWidget,
+      );
       // The 모델 설정 dropdown belongs to its own tab, never to a detail view.
       expect(
         find.byKey(const ValueKey('hubbot-api-provider-dropdown')),
@@ -1790,12 +1795,10 @@ void main() {
             .text,
         'https://api.z.ai/api/coding/paas/v4',
       );
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
       expect(
-        tester
-            .widget<TextField>(find.byKey(const ValueKey('hubbot-model-field')))
-            .controller!
-            .text,
-        'glm-5.3',
+        find.byKey(const ValueKey('hubbot-provider-save-key-btn')),
+        findsOneWidget,
       );
       expect(tester.takeException(), isNull);
     });
@@ -1927,7 +1930,14 @@ void main() {
 
     testWidgets('연결 테스트 sends unsaved API-key form values to '
         'POST /hubbot/test', (tester) async {
-      final fake = _FakeHub();
+      final fake = _FakeHub(
+        configPayload: <String, dynamic>{
+          ..._configPayload(provider: 'openai'),
+          'auth_type': 'api_key',
+          'api_key_set': true,
+          'api_key_hint': '••••1',
+        },
+      );
       final controller = await _createController(fake);
       addTearDown(() async {
         controller.dispose();
@@ -2520,7 +2530,8 @@ void main() {
         (tester) async {
       final fake = _FakeHub(
         configPayload: {
-          ..._configPayload(),
+          ..._configPayload(provider: 'openai'),
+          'auth_type': 'api_key',
           'api_key_set': true,
           'api_key_hint': '••••7c31',
         },
