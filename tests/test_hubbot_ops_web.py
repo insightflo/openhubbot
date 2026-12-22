@@ -115,13 +115,16 @@ class HubBotOpsStaticTests(unittest.TestCase):
         for token in (
             'id="hubbotTabSub"',
             'id="hubbotTabKey"',
+            'id="hubbotTabModels"',
             'id="hubbotTabOps"',
             'id="hubbotTabMemories"',
             'id="hubbotTabMissions"',
             'id="hubbotPanelMemories"',
             'id="hubbotPanelMissions"',
+            'id="hubbotPanelModels"',
             'aria-controls="hubbotPanelMemories"',
             'aria-controls="hubbotPanelMissions"',
+            'aria-controls="hubbotPanelModels"',
         ):
             with self.subTest(token=token):
                 self.assertIn(token, self.html)
@@ -133,9 +136,16 @@ class HubBotOpsStaticTests(unittest.TestCase):
             "const HUBBOT_PANEL_IDS = ['hubbotPanelSub', 'hubbotPanelKey', 'hubbotPanelOps', 'hubbotPanelMemories', 'hubbotPanelMissions'];",
             self.html,
         )
-        # Arrow / Home / End navigation iterates all 5 tabs.
+        # The model tiers tab is appended after the jobs tab (panel follows it).
+        self.assertIn("HUBBOT_TAB_IDS.push('hubbotTabJobs');", self.html)
+        self.assertLess(
+            self.html.index("HUBBOT_TAB_IDS.push('hubbotTabJobs');"),
+            self.html.index("HUBBOT_TAB_IDS.push('hubbotTabModels');"),
+        )
+        # Arrow / Home / End navigation walks the visible tabs in DOM order.
         self.assertIn("['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)", self.html)
-        self.assertIn("hubBotNextTabIndex(idx, event.key, HUBBOT_TAB_IDS.length)", self.html)
+        self.assertIn("hubBotNextTabIndex(current < 0 ? 0 : current, event.key, tabs.length)", self.html)
+        self.assertIn("function hubBotRovableTabs()", self.html)
         self.assertIn("function activateHubBotTab(tabId, moveFocus = false)", self.html)
 
     def test_operations_tab_watchdog_fields(self) -> None:
@@ -174,7 +184,7 @@ class HubBotOpsStaticTests(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, self.html)
-        panel = _extract_between(self.html, 'id="hubbotPanelOps"', 'id="hubbotDecisionSection"')
+        panel = _extract_between(self.html, 'id="hubbotPanelOps"', 'id="hubbotPanelMemories"')
         self.assertIn('id="hubbotStallMinutesHint"', panel)
         self.assertIn('id="hubbotUserTimezone"', panel)
         self.assertIn('id="hubbotDetectTimezoneBtn"', panel)
@@ -182,9 +192,15 @@ class HubBotOpsStaticTests(unittest.TestCase):
             self.html.index('id="hubbotStallMinutesHint"'),
             self.html.index('id="hubbotUserTimezone"'),
         )
+        # The decision model section moved into the unified provider panel, right
+        # after the web-search section; the ops panel no longer carries it.
         self.assertLess(
-            self.html.index('id="hubbotUserTimezone"'),
+            self.html.index('id="hubbotWebSearchSection"'),
             self.html.index('id="hubbotDecisionSection"'),
+        )
+        self.assertLess(
+            self.html.index('id="hubbotDecisionSection"'),
+            self.html.index('id="hubbotPanelOps"'),
         )
         # Zero innerHTML/eval anywhere in the document.
         for forbidden in FORBIDDEN_HTML_WRITERS + FORBIDDEN_EVAL:

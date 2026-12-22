@@ -633,7 +633,10 @@ class HubBotDecisionWebTests(unittest.TestCase):
         # The section stays inside the HubBot settings dialog, never in the chat header.
         section = self.html.index(DECISION_SECTION_TOKEN)
         self.assertGreater(section, self.html.index('id="hubbotSettingsDialog"'))
-        self.assertGreater(section, self.html.index('id="hubbotPanelOps"'))
+        # The decision tier lives in the unified provider panel (right after the
+        # web-search section) so the 빠른 판단 row can drill into it.
+        self.assertGreater(section, self.html.index('id="hubbotWebSearchSection"'))
+        self.assertLess(section, self.html.index('id="hubbotPanelOps"'))
         self.assertLess(section, self.html.index('id="hubbotPanelMemories"'))
         self.assertLess(section, self.html.index('id="ktmHubBotSettingsBtn"'))
         block = self.html[section : self.html.index("</section>", section)]

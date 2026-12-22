@@ -57,6 +57,93 @@ async function seedHubBotDefaultGuidelines() {
   if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
  }
 }
+// Shared list <-> form switcher for the three ops tabs. Each tab keeps its
+// list view mounted and only toggles `hidden` so state and scroll survive.
+function hubBotSetSubview(listId, formId, showForm) {
+ const list = $(listId), form = $(formId);
+ if (list) list.hidden = showForm === true;
+ if (form) form.hidden = showForm !== true;
+}
+function hubBotSetSubviewTitle(id, textValue) {
+ const node = $(id);
+ if (node) node.textContent = textValue;
+}
+function hubBotSetButtonLabel(id, labelText) {
+ const btn = $(id);
+ if (!btn) return;
+ const lbl = btn.querySelector('.kub-lbl');
+ if (lbl) lbl.textContent = labelText;
+ else btn.textContent = labelText;
+}
+
+let hubBotMemoryEditingId = '';
+let hubBotRoutineEditingId = '';
+let hubBotRoutineEditingTimezone = '';
+
+// A rule may carry a scope outside the three presets (for example an older
+// version's custom scope). Re-adding it as a temporary option keeps the PATCH
+// lossless instead of silently downgrading the rule to `global`.
+function hubBotApplyMemoryScope(scope) {
+ const sel = $('hubbotMemScope');
+ if (!sel) return;
+ const wanted = text(scope).trim();
+ for (const opt of Array.from(sel.options)) {
+  if (HUBBOT_MEMORY_SCOPES.indexOf(opt.value) < 0) opt.remove();
+ }
+ if (wanted && !HUBBOT_MEMORY_SCOPES.includes(wanted)) {
+  const opt = document.createElement('option');
+  opt.value = wanted;
+  opt.textContent = wanted;
+  opt.dataset.tempScope = '1';
+  sel.append(opt);
+ }
+ sel.value = wanted && Array.from(sel.options).some(o => o.value === wanted) ? wanted : 'global';
+}
+function openHubBotMemForm(mem) {
+ const m = mem && typeof mem === 'object' ? mem : null;
+ hubBotMemoryEditingId = m && m.id ? text(m.id).trim() : '';
+ const titleEl = $('hubbotMemTitle'), ruleEl = $('hubbotMemRule');
+ if (titleEl) titleEl.value = m ? text(m.title) : '';
+ if (ruleEl) ruleEl.value = m ? text(m.rule) : '';
+ hubBotApplyMemoryScope(m ? m.scope : 'global');
+ hubBotSetSubviewTitle('hubbotMemFormTitle', hubBotMemoryEditingId ? t('공유 규칙 수정', 'Edit shared rule') : t('새 공유 규칙', 'New shared rule'));
+ hubBotSetButtonLabel('hubbotMemAddBtn', hubBotMemoryEditingId ? t('규칙 저장', 'Save rule') : t('규칙 추가', 'Add rule'));
+ status('hubbotMemStatus', '', 'success');
+ hubBotSetSubview('hubbotMemListView', 'hubbotMemFormView', true);
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (titleEl && typeof titleEl.focus === 'function') titleEl.focus({ preventScroll: true });
+}
+function closeHubBotMemForm() {
+ hubBotMemoryEditingId = '';
+ const titleEl = $('hubbotMemTitle'), ruleEl = $('hubbotMemRule');
+ if (titleEl) titleEl.value = '';
+ if (ruleEl) ruleEl.value = '';
+ hubBotApplyMemoryScope('global');
+ hubBotSetSubviewTitle('hubbotMemFormTitle', t('새 공유 규칙', 'New shared rule'));
+ hubBotSetButtonLabel('hubbotMemAddBtn', t('규칙 추가', 'Add rule'));
+ hubBotSetSubview('hubbotMemListView', 'hubbotMemFormView', false);
+}
+function openHubBotMissionForm() {
+ const goalEl = $('hubbotMissionGoal');
+ if (goalEl) goalEl.value = '';
+ status('hubbotMissionStatus', '', 'success');
+ hubBotSetSubviewTitle('hubbotMissionFormTitle', t('새 미션 계획', 'New mission plan'));
+ hubBotSetSubview('hubbotMissionListView', 'hubbotMissionFormView', true);
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (goalEl && typeof goalEl.focus === 'function') goalEl.focus({ preventScroll: true });
+}
+function closeHubBotMissionForm() {
+ const goalEl = $('hubbotMissionGoal');
+ if (goalEl) goalEl.value = '';
+ hubBotSetSubview('hubbotMissionListView', 'hubbotMissionFormView', false);
+}
+function resetHubBotOpsSubViews() {
+ if (typeof closeHubBotMemForm === 'function') closeHubBotMemForm();
+ if (typeof closeHubBotMissionForm === 'function') closeHubBotMissionForm();
+ if (typeof closeHubBotRoutineForm === 'function') closeHubBotRoutineForm();
+}
 function renderHubBotMemories() {
  const host = $('hubbotMemList');
  if (!host) return;
@@ -71,7 +158,7 @@ function renderHubBotMemories() {
    host.append(el('p', 'hubbot-ops-empty', t('공용 기본 운영 지침 ' + defaults.length + '개가 이미 자동 적용 중입니다. 개별 규칙을 직접 켜고 끄거나 수정하려면 \'기본 지침 불러오기\'를 눌러 주세요.', defaults.length + ' built-in operating guidelines are already active. Press "Load Default Guidelines" to manage them individually.')));
    return;
   }
-  host.append(el('p', 'hubbot-ops-empty', t('아직 공유 규칙이 없습니다. 위에서 첫 규칙을 추가해 보세요.', 'No shared rules yet. Add the first rule above.')));
+  host.append(el('p', 'hubbot-ops-empty', t('아직 공유 규칙이 없습니다. 오른쪽 위 + 새 규칙으로 첫 규칙을 추가해 보세요.', 'No shared rules yet. Use + New rule above to add the first one.')));
   return;
  }
  for (const mem of hubBotMemoriesCache) {
@@ -85,6 +172,12 @@ function renderHubBotMemories() {
   item.append(head);
   if (mem.rule) item.append(el('p', 'hubbot-ops-rule', mem.rule));
   const acts = el('div', 'hubbot-ops-acts');
+  const edit = el('button', 'hubbot-ops-edit');
+  edit.type = 'button';
+  edit.setAttribute('aria-label', t((mem.title || '규칙') + ' 수정', 'Edit ' + (mem.title || 'rule')));
+  edit.append(createKubaiIcon('edit', { size: 'sm' }), el('span', 'kub-lbl', t('수정', 'Edit')));
+  edit.addEventListener('click', () => openHubBotMemForm(mem));
+  acts.append(edit);
   const toggle = el('button', 'hubbot-ops-badge ' + (mem.active ? 'is-active' : 'is-muted'), mem.active ? t('사용 중', 'Active') : t('꺼짐', 'Off'));
   toggle.type = 'button';
   toggle.setAttribute('aria-pressed', String(mem.active));
@@ -704,7 +797,65 @@ function hubBotRoutineSelectedDays() {
  }
  return picked;
 }
+function openHubBotRoutineForm(routine) {
+ const r = routine && typeof routine === 'object' ? routine : null;
+ hubBotRoutineEditingId = r && r.id ? text(r.id).trim() : '';
+ // Keeps the routine's own timezone on edit: never rewrite a stored zone with
+ // the current browser/UI default just because the form was reopened.
+ hubBotRoutineEditingTimezone = r ? text(r.timezone).trim() : '';
+ const titleEl = $('hubbotRoutineTitle'), promptEl = $('hubbotRoutinePrompt');
+ if (titleEl) titleEl.value = r ? text(r.title) : '';
+ if (promptEl) promptEl.value = r ? text(r.prompt) : '';
+ const kindEl = $('hubbotRoutineKind');
+ if (kindEl) kindEl.value = r ? text(r.schedule_kind).trim() || 'interval' : 'interval';
+ const intervalEl = $('hubbotRoutineInterval');
+ if (intervalEl) intervalEl.value = String(r ? hubBotClampRoutineInterval(r.interval_minutes) : HUBBOT_ROUTINE_DEFAULT_INTERVAL);
+ const timeEl = $('hubbotRoutineTime');
+ if (timeEl) timeEl.value = r ? hubBotRoutineTimeValue(r.time_of_day) : '09:00';
+ const notifyEl = $('hubbotRoutineNotify');
+ if (notifyEl) notifyEl.value = r && HUBBOT_ROUTINE_NOTIFY_POLICIES.includes(r.notify_policy) ? r.notify_policy : 'changes_only';
+ const outreachEl = $('hubbotRoutineOutreach');
+ if (outreachEl) outreachEl.checked = r ? r.allow_bot_outreach !== false : true;
+ // Empty quiet hours must clear the time inputs: a leftover `00:00` would
+ // silently introduce a quiet window that was never configured.
+ const quietStartEl = $('hubbotRoutineQuietStart'), quietEndEl = $('hubbotRoutineQuietEnd');
+ if (quietStartEl) quietStartEl.value = r ? text(r.quiet_hours_start).trim() : '';
+ if (quietEndEl) quietEndEl.value = r ? text(r.quiet_hours_end).trim() : '';
+ const days = r && Array.isArray(r.days_of_week) ? r.days_of_week.map(Number) : [];
+ const host = $('hubbotRoutineDays');
+ if (host && typeof host.querySelectorAll === 'function') {
+  for (const input of host.querySelectorAll('input[type="checkbox"]')) {
+   input.checked = days.indexOf(Number(input.value)) >= 0;
+  }
+ }
+ syncHubBotRoutineKindUi();
+ hubBotSetSubviewTitle('hubbotRoutineFormTitle', hubBotRoutineEditingId ? t('루틴 수정', 'Edit routine') : t('새 루틴', 'New routine'));
+ hubBotSetButtonLabel('hubbotRoutineCreateBtn', hubBotRoutineEditingId ? t('루틴 저장', 'Save routine') : t('루틴 추가', 'Add routine'));
+ status('hubbotRoutineStatus', '', 'success');
+ hubBotSetSubview('hubbotRoutineListView', 'hubbotRoutineFormView', true);
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (titleEl && typeof titleEl.focus === 'function') titleEl.focus({ preventScroll: true });
+}
+function closeHubBotRoutineForm() {
+ hubBotRoutineEditingId = '';
+ hubBotRoutineEditingTimezone = '';
+ const titleEl = $('hubbotRoutineTitle'), promptEl = $('hubbotRoutinePrompt');
+ if (titleEl) titleEl.value = '';
+ if (promptEl) promptEl.value = '';
+ const quietStartEl = $('hubbotRoutineQuietStart'), quietEndEl = $('hubbotRoutineQuietEnd');
+ if (quietStartEl) quietStartEl.value = '';
+ if (quietEndEl) quietEndEl.value = '';
+ const host = $('hubbotRoutineDays');
+ if (host && typeof host.querySelectorAll === 'function') {
+  for (const input of host.querySelectorAll('input[type="checkbox"]')) input.checked = false;
+ }
+ hubBotSetSubviewTitle('hubbotRoutineFormTitle', t('새 루틴', 'New routine'));
+ hubBotSetButtonLabel('hubbotRoutineCreateBtn', t('루틴 추가', 'Add routine'));
+ hubBotSetSubview('hubbotRoutineListView', 'hubbotRoutineFormView', false);
+}
 function focusHubBotRoutineTitle() {
+ openHubBotRoutineForm(null);
  const input = $('hubbotRoutineTitle');
  if (input && typeof input.focus === 'function') input.focus();
 }
@@ -748,6 +899,7 @@ async function createHubBotRoutine() {
   return;
  }
  const notifyRaw = notifyEl ? text(notifyEl.value).trim().toLowerCase() : 'changes_only';
+ const editingId = hubBotRoutineEditingId;
  const payload = {
   title: title || clipText(prompt, 40),
   prompt,
@@ -755,27 +907,36 @@ async function createHubBotRoutine() {
   interval_minutes: hubBotClampRoutineInterval(intervalEl ? intervalEl.value : HUBBOT_ROUTINE_DEFAULT_INTERVAL),
   time_of_day: hubBotRoutineTimeValue(timeEl ? timeEl.value : ''),
   days_of_week: kind === 'weekly' ? days : [],
-  timezone: hubBotRoutineTimezoneValue(),
+  timezone: (editingId ? hubBotRoutineEditingTimezone : '') || hubBotRoutineTimezoneValue(),
   notify_policy: HUBBOT_ROUTINE_NOTIFY_POLICIES.indexOf(notifyRaw) >= 0 ? notifyRaw : 'changes_only',
   allow_bot_outreach: outreachEl ? outreachEl.checked !== false : true,
   quiet_hours_start: quietStartEl ? text(quietStartEl.value).trim() : '',
   quiet_hours_end: quietEndEl ? text(quietEndEl.value).trim() : '',
-  enabled: true,
  };
+ // Editing never sends `enabled`, so a paused routine stays paused.
+ if (!editingId) payload.enabled = true;
  const btn = $('hubbotRoutineCreateBtn');
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
- status('hubbotRoutineStatus', t('루틴을 만드는 중…', 'Creating the routine…'), 'success');
+ status('hubbotRoutineStatus', editingId ? t('루틴을 저장하는 중…', 'Saving the routine…') : t('루틴을 만드는 중…', 'Creating the routine…'), 'success');
  try {
-  const res = await api('/api/hubbot/routines', { method: 'POST', body: JSON.stringify(payload) });
+  const res = editingId
+   ? await api('/api/hubbot/routines/' + encodeURIComponent(editingId), { method: 'PATCH', body: JSON.stringify(payload) })
+   : await api('/api/hubbot/routines', { method: 'POST', body: JSON.stringify(payload) });
   const created = hubBotRoutineFromResponse(res);
   if (created) hubBotRoutinesCache = [created].concat(hubBotRoutinesCache.filter(r => r.id !== created.id));
-  if (titleEl) titleEl.value = '';
-  if (promptEl) promptEl.value = '';
   hubBotRoutinesAvailable = true;
-  renderHubBotRoutines();
+  if (editingId) {
+   hubBotRoutinesCache = [];
+   closeHubBotRoutineForm();
+   await loadHubBotRoutines(true);
+  } else {
+   if (titleEl) titleEl.value = '';
+   if (promptEl) promptEl.value = '';
+   renderHubBotRoutines();
+   status('hubbotRoutineStatus', t('루틴을 추가했습니다.', 'Routine added.'), 'success');
+   focusHubBotRoutineTitle();
+  }
   renderHubBotNeedsYouBar();
-  status('hubbotRoutineStatus', t('루틴을 추가했습니다.', 'Routine added.'), 'success');
-  focusHubBotRoutineTitle();
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {
    hubBotRoutinesAvailable = false;
@@ -905,6 +1066,12 @@ function renderHubBotRoutines() {
   const receiptText = latestReceipt ? formatUsageReceiptBadge(latestReceipt, lang !== 'en') : '';
   if (receiptText) item.append(el('p', 'hubbot-usage-receipt', receiptText));
   const acts = el('div', 'hubbot-ops-acts');
+  const editBtn = el('button', 'hubbot-ops-edit');
+  editBtn.type = 'button';
+  editBtn.setAttribute('aria-label', t((routine.title || '루틴') + ' 수정', 'Edit ' + (routine.title || 'routine')));
+  editBtn.append(createKubaiIcon('edit', { size: 'sm' }), el('span', 'kub-lbl', t('수정', 'Edit')));
+  editBtn.addEventListener('click', () => openHubBotRoutineForm(routine));
+  acts.append(editBtn);
   const runBtn = el('button', 'primary');
   runBtn.type = 'button';
   runBtn.disabled = statusKey === 'running';

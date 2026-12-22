@@ -28,7 +28,7 @@
 ::view-transition-group(root){animation:none;width:100%;height:100%}
 ::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal;width:100%;height:100%;object-fit:cover}
 .theme-switching,.theme-switching *{transition:none!important}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 var(--font-sans)}button,input,textarea,select{font:inherit}button,summary{cursor:pointer}button{color:var(--soft);background:var(--btn-bg);border:1px solid var(--border);border-radius:8px;padding:7px 11px;transition:border-color .15s,background .15s,transform .15s ease-out}button:hover{border-color:var(--accent);color:var(--text)}button:not(:disabled):active{transform:scale(.96)}button:disabled{opacity:.45;cursor:wait}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.primary{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}.primary:hover{background:var(--primary-hover);border-color:var(--teal);color:var(--primary-text)}.danger{color:var(--rose);border-color:var(--danger-border)}.active,button[aria-selected=true],button[aria-pressed=true]{color:var(--btn-active-text);background:var(--btn-active-bg);border-color:var(--btn-active-border)}.theme-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 11px 7px 9px}.lang-btn{display:inline-flex;align-items:center;gap:4px;padding:7px 10px;font-weight:600;letter-spacing:.2px}.theme-icon{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}.theme-btn .theme-moon{display:none}:root[data-theme="light"] .theme-btn .theme-sun{display:none}:root[data-theme="light"] .theme-btn .theme-moon{display:block}.app{height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr)}.chrome{background:var(--chrome-bg);border-bottom:1px solid var(--border);box-shadow:var(--klic-shadow-sm);z-index:2}.topline{min-height:65px;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:12px 24px}.brand{display:flex;align-items:center;gap:12px}.brandmark{width:29px;height:29px;color:var(--teal)}.brand b{font-size:17px;letter-spacing:-.4px}.brand small{display:block;color:var(--muted);font-size:10px;letter-spacing:1.7px;text-transform:uppercase}.dot{display:inline-block;width:7px;height:7px;background:var(--teal);border-radius:50%;box-shadow:0 0 10px var(--dot-glow);flex-shrink:0}.dot.off{background:var(--muted);box-shadow:none}.dot.warn{background:var(--amber);box-shadow:0 0 9px var(--dot-warn-glow)}.dot.working{background:var(--cyan);box-shadow:0 0 10px var(--cyan);animation:workDot 1.3s ease-in-out infinite}.light.working{border-color:var(--work-stroke);color:var(--work-text)}.group{display:flex;align-items:center;gap:7px}.pills{border:1px solid var(--border);padding:3px;border-radius:10px;background:var(--pills-bg)}.pills button{background:transparent;border-color:transparent;padding:5px 13px}.pills button[aria-pressed=true]{background:var(--pills-active-bg);border-color:var(--pills-active-border);color:var(--pills-active-text);box-shadow:var(--pills-active-shadow)}.pills button[aria-pressed=true]:hover{color:var(--pills-active-text)}.instruments{display:flex;align-items:center;gap:23px;padding:10px 24px;border-top:1px solid var(--border-subtle);min-height:77px}.chrome.instruments-collapsed .instruments{display:none!important}.lights{display:flex;gap:8px}.light,.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:5px;padding:4px 7px;font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:.4px;color:var(--soft)}.light strong{font-size:15px;margin-left:4px;color:var(--text)}.light .light-total{font-size:11px;font-weight:500;color:var(--muted);margin-left:1px}.light.online{border-color:var(--online-border)}.light.warn,.badge.warn{border-color:var(--warn-border);color:var(--amber)}.badge.ok{color:var(--teal);border-color:var(--ok-border)}.badge.unanswered-pill{color:var(--wait-text);border-color:var(--wait-stroke);background:var(--wait-bg)}.dial{display:flex;align-items:center;gap:9px;border-left:1px solid var(--border);padding-left:20px}.dial svg{width:65px;height:49px}.metric-label{font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted)}.eyebrow{font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:0;text-transform:none;color:var(--muted)}.dial strong{font:20px ui-monospace,SFMono-Regular,monospace}.delivery{min-width:125px}.delivery strong{font:17px ui-monospace,SFMono-Regular,monospace;color:var(--teal)}.fuel{height:5px;background:var(--border);border-radius:3px;overflow:hidden;margin-top:7px}.fuel span{display:block;height:100%;width:0;background:var(--teal);transition:width .4s}.clients{white-space:nowrap;color:var(--soft);font:11px ui-monospace,SFMono-Regular,monospace}.switches{margin-left:auto;display:flex;gap:12px}.switches .pills button{font-size:10px;padding:4px 8px}.switch-label{font-size:9px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:3px}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 6px var(--inspector-width,380px);min-height:0}.workspace.inspector-collapsed{grid-template-columns:minmax(0,1fr)!important}.workspace.inspector-collapsed .splitter,.workspace.inspector-collapsed .inspector{display:none!important}.inspector-close{padding:2px 8px;font-size:14px;line-height:1.2}.canvas{position:relative;overflow:auto;min-height:0;display:flex;flex-direction:column;background:radial-gradient(ellipse at 50% 48%,var(--canvas-glow),transparent 57%),radial-gradient(var(--canvas-dot) .8px,transparent .8px);background-size:auto,22px 22px}.canvas-head{display:flex;justify-content:space-between;gap:12px;padding:18px 24px 12px;flex-shrink:0}.canvas-head h1{font-size:20px;font-weight:500;letter-spacing:-.6px;margin:5px 0}.canvas-head p{margin:0;color:var(--muted);font-size:11px}.canvas-status{display:flex;flex-direction:column;align-items:flex-end;gap:7px}.camera-controls{display:flex;align-items:center;gap:5px}.camera-controls button{padding:4px 8px;font-size:11px}.camera-controls span{min-width:44px;text-align:center;font:10px ui-monospace,SFMono-Regular,monospace;color:var(--soft)}.live-label{color:var(--teal);font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:1px}.topology{display:block;width:100%;flex:1 1 auto;min-height:420px;cursor:grab;touch-action:none}.topology:focus{outline:none}.topology:focus-visible{outline:2px solid var(--cyan);outline-offset:-2px}.topology.panning{cursor:grabbing}.topology.zoomed-out .peer-node .sub{display:none}.topology.zoomed-out .peer-node:hover .sub{display:inline}.topology.zoomed-out .peer-node .title{font-weight:700}.hit-path{fill:none;cursor:help}.orbit-ring{stroke:var(--orbit-ring);stroke-width:1.2}.hub-inner{stroke:var(--hub-inner-stroke);stroke-width:1.2}.queue-pill-bg{fill:var(--queue-pill-bg);stroke:var(--queue-pill-stroke)}.queue-pill-text{fill:var(--queue-pill-text);font-size:10px;font-weight:600}.packet-dot{fill:var(--packet-dot)}.canvas-foot{display:flex;justify-content:space-between;gap:10px;padding:8px 24px 12px;flex-shrink:0;color:var(--muted);font:10px ui-monospace,SFMono-Regular,monospace}.legend{display:flex;gap:15px}.legend span{display:flex;align-items:center;gap:5px}.legend .grad{display:inline-block;width:34px;height:8px;border-radius:4px;background:linear-gradient(90deg,var(--amber),var(--cyan))}.wire{stroke-width:1.8;vector-effect:non-scaling-stroke}.wire.offline{stroke-dasharray:4 6}.wire.traffic{stroke-width:2.4}.peer-node{cursor:pointer;outline:none;transition:opacity .15s}.peer-node .card-shell{fill:var(--node-shell-bg);stroke:var(--node-shell-stroke);stroke-width:1.35;vector-effect:non-scaling-stroke;filter:var(--node-shadow)}.peer-node:hover .card-shell,.peer-node:focus-visible .card-shell{stroke:var(--cyan);stroke-width:1.8}.peer-node.selected .card-shell{stroke:var(--teal);stroke-width:2.2}.peer-node.offline{opacity:.54}.peer-node.offline:hover,.peer-node.offline:focus-visible,.peer-node.offline.selected{opacity:.94}.peer-node.offline .card-shell{fill:var(--node-offline-bg);stroke:var(--node-offline-stroke);stroke-dasharray:4 3;filter:none}.peer-node.offline .title{fill:var(--muted)!important}.peer-node.offline .peer-accent{fill:var(--muted)!important;fill-opacity:.5!important}.peer-node text{font-family:inherit;font-size:14px}.peer-node .title{font-weight:600}.peer-node .status-dot.online{fill:var(--live-dot)}.peer-node .status-dot.offline{fill:none;stroke:var(--dead-dot);stroke-width:1.6}.peer-node .sub{fill:var(--node-sub);font-size:11px}.state-pill-bg.online{fill:var(--live-pill-bg);stroke:var(--live-pill-stroke);stroke-width:1}.state-pill-text.online{fill:var(--live-pill-text);font:700 9px ui-monospace,SFMono-Regular,monospace;letter-spacing:.5px}.state-pill-bg.offline{fill:var(--dead-pill-bg);stroke:var(--dead-pill-stroke);stroke-width:1}.state-pill-text.offline{fill:var(--dead-pill-text);font:700 9px ui-monospace,SFMono-Regular,monospace;letter-spacing:.5px}.state-pill-bg.working{fill:var(--work-bg);stroke:var(--work-stroke);stroke-width:1}.state-pill-text.working{fill:var(--work-text);font:700 8.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:.2px}.state-pill-bg.waiting{fill:var(--wait-bg);stroke:var(--wait-stroke);stroke-width:1}.state-pill-text.waiting{fill:var(--wait-text);font:700 8.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:.2px}.peer-node.working .card-shell{stroke:var(--cyan);stroke-width:2.1;animation:workPulse 1.8s ease-in-out infinite}.peer-node.waiting .card-shell{stroke:var(--amber);stroke-width:2.1;animation:workPulse 1.5s ease-in-out infinite}.status-ping{fill:none;stroke-width:1.6;pointer-events:none;animation:dotPing 1.6s ease-out infinite}.status-ping.working{stroke:var(--cyan)}.status-ping.waiting{stroke:var(--amber)}.hub-ring{fill:none;stroke:var(--teal);stroke-width:1.2;opacity:.28}.hub-ring.live{animation:breathe 3s ease-in-out infinite}.hub-shell{fill:var(--hub-shell-bg);stroke:var(--hub-shell-stroke);stroke-width:2;filter:var(--hub-shadow)}.hub-title{fill:var(--text);font-size:18px;font-weight:700}.hub-sub{fill:var(--soft);font:600 10.5px ui-monospace,monospace}.hub-count{fill:var(--teal);font:700 25px ui-monospace,monospace}.signal{fill:none;stroke:var(--teal);stroke-width:3;stroke-linecap:round;stroke-dasharray:8 30;filter:drop-shadow(0 0 3px var(--signal-glow));animation:packet 1.2s linear infinite}.signal.pulse{stroke-width:5;stroke-dasharray:35 140;opacity:.65;animation-duration:1.8s}.paused *{animation-play-state:paused!important}.live-flows{position:absolute;left:24px;right:24px;bottom:34px;z-index:3;margin:0;border:1px solid var(--live-flows-border);border-radius:9px;background:var(--live-flows-bg);backdrop-filter:blur(8px);padding:8px 11px;max-height:118px;overflow:hidden;pointer-events:none}.live-flows-title{font:9px ui-monospace,SFMono-Regular,monospace;letter-spacing:1.2px;text-transform:uppercase;color:var(--muted);margin-bottom:4px}.live-flows ol{list-style:none;margin:0;padding:0}.live-flows li{display:flex;align-items:baseline;gap:8px;color:var(--soft);font:10px ui-monospace,SFMono-Regular,monospace;padding:2px 0;transition:opacity 1s linear}.live-flows time{color:var(--muted);flex-shrink:0}.live-flow-label{color:var(--live-flow-label);white-space:nowrap}.live-flow-preview{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.flow-arc{stroke-width:2;vector-effect:non-scaling-stroke}.flow-label text{font-size:11px;paint-order:stroke;stroke:var(--svg-halo);stroke-width:4px}.flow-label .route-label{fill:var(--flow-route-label)}.flow-label .sub{fill:var(--muted);font-size:10px}.pair-link{stroke-linecap:round;vector-effect:non-scaling-stroke}.pair-link.fresh{opacity:1}.pair-link.recent{opacity:.82}.pair-link.old{opacity:.55}.link-badge text{font:600 10.5px ui-monospace,SFMono-Regular,monospace;paint-order:stroke;stroke:var(--svg-halo);stroke-width:3.5px}.link-badge.time text{fill:var(--soft);opacity:.92}.message-bubble{cursor:pointer;outline:none}.message-bubble rect{stroke-width:2;vector-effect:non-scaling-stroke}.message-bubble .bubble-shell{fill:var(--bubble-bg)}.message-bubble:hover,.message-bubble:focus-visible{filter:brightness(1.08)}.message-bubble .bubble-title{font-size:10px}.message-bubble .bubble-text{fill:var(--bubble-text);font-size:12px}.wire.hovered,.pair-link.hovered,.wire.related,.pair-link.related{opacity:1;filter:brightness(1.15)}.wire.dimmed,.wire.offline.dimmed,.wire.traffic.dimmed{opacity:.35}.pair-link.fresh.dimmed{opacity:.3325}.pair-link.recent.dimmed{opacity:.21}.pair-link.old.dimmed{opacity:.098}.notice{margin:12px 24px;padding:9px 12px;border:1px solid var(--warn-border);border-radius:8px;color:var(--notice-text);background:var(--notice-bg);font-size:12px}.error{color:var(--error-text);border-color:var(--danger-border);background:var(--error-bg);white-space:pre-wrap;overflow-wrap:anywhere}.success{color:var(--success-text);border-color:var(--ok-border);background:var(--success-bg)}.inspector{border-left:1px solid var(--border);background:var(--inspector-bg);min-height:0;display:flex;flex-direction:column}.inspector-title{display:flex;justify-content:space-between;align-items:center;padding:22px 20px 16px}.inspector-title strong{font-size:13px;font-weight:600}.tabs{display:flex;border-bottom:1px solid var(--border);padding:0 14px;gap:6px}.tabs button{border-radius:7px 7px 0 0;border-color:transparent;background:transparent;flex:1;padding:10px 5px;font-size:11px}.tabs button[aria-selected=true]{background:var(--tab-active-bg);border-color:var(--tab-active-border);border-bottom-color:var(--accent)}.tab-panel{overflow:auto;overscroll-behavior:contain;padding:18px;flex:1;min-height:0}.tab-panel[hidden],[hidden]{display:none!important}.section-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.section-title h2{margin:0;font-size:13px}.section-title small{color:var(--muted);font-size:10px}.form{display:grid;grid-template-columns:minmax(0,1fr);gap:11px;margin:12px 0;min-width:0}.form>*,.form label{min-width:0;max-width:100%}.form label{display:grid;grid-template-columns:minmax(0,1fr);gap:5px;font-size:11px;color:var(--soft)}input,select,textarea{width:100%;max-width:100%;border:1px solid var(--border);border-radius:7px;background:var(--input-bg);color:var(--text);padding:9px;min-width:0}textarea{resize:vertical;min-height:72px}.form .group>*{flex:1;min-width:0}details{border:1px solid var(--border);border-radius:9px;padding:10px 12px;margin-bottom:18px;min-width:0;max-width:100%}summary{font-size:12px;color:var(--cyan)}.peer-card{padding:12px;border:1px solid var(--card-border);border-radius:10px;background:var(--card-grad);margin:9px 0;overflow-wrap:anywhere}.peer-card.selected{border-color:var(--card-selected-border);background:var(--card-selected-bg)}.peer-card .select-peer{display:block;width:100%;padding:0;border:0;text-align:left;background:transparent;color:var(--text)}.peer-card .select-peer:active{transform:none}.peer-card header{display:flex;align-items:center;justify-content:space-between;gap:8px}.peer-name{font-weight:600}.peer-id{font:10px ui-monospace,monospace;color:var(--muted);margin:3px 0 9px}.peer-card p{color:var(--soft);font-size:11px;margin:9px 0}.peer-card footer{display:flex;gap:5px;align-items:center;flex-wrap:wrap}.peer-card small{display:block;color:var(--muted);font-size:10px;margin-top:8px}.editor{border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:18px}.editor h3{font-size:13px;margin:0}.form-note{font-size:11px;color:var(--muted);margin:0}.inline-status{padding:8px 10px;border-radius:7px;white-space:pre-wrap;overflow-wrap:anywhere;margin:9px 0;font-size:11px;border:1px solid var(--border)}.check{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--soft);margin:12px 0}.check input{width:auto;accent-color:var(--teal)}.flow-filters{position:sticky;top:-18px;background:var(--inspector-bg);padding:2px 0 9px;z-index:1}.flow-item{border-left:2px solid var(--flow-item-accent);background:var(--flow-item-bg);border-radius:0 8px 8px 0;margin:10px 0;padding:12px;overflow-wrap:anywhere}.flow-item.queued{border-color:var(--amber)}.flow-item header{font-size:11px;color:var(--text);font-weight:600;margin-bottom:8px}.flow-item p{font-size:12px;color:var(--soft);white-space:pre-wrap;margin:8px 0}.flow-item footer{display:flex;align-items:center;gap:6px}.flow-item time{margin-left:auto;color:var(--muted);font-size:10px}.empty{padding:28px 10px;text-align:center;color:var(--muted);font-size:12px}.send-hint{padding:14px;background:var(--send-hint-bg);border:1px solid var(--border);border-radius:8px;font-size:11px;color:var(--soft)}dialog{width:min(420px,calc(100% - 32px));border:1px solid var(--dialog-border);border-radius:15px;background:var(--dialog-bg);color:var(--text);padding:26px;box-shadow:var(--klic-shadow),var(--dialog-shadow)}dialog::backdrop{background:var(--dialog-backdrop);backdrop-filter:blur(5px)}dialog h2{font-size:20px;margin:0 0 8px}dialog p{color:var(--soft);font-size:12px}dialog .group{margin-top:14px}dialog .group button{flex:1}@keyframes packet{to{stroke-dashoffset:-76}}@keyframes breathe{50%{opacity:.65;stroke-width:2}}@keyframes workPulse{0%,100%{stroke-opacity:.5;stroke-width:2}50%{stroke-opacity:1;stroke-width:3.2}}@keyframes dotPing{0%{r:4;opacity:.85}100%{r:11;opacity:0}}@keyframes workDot{0%,100%{opacity:.35}50%{opacity:1}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 var(--font-sans)}button,input,textarea,select{font:inherit}button,summary{cursor:pointer}button{color:var(--soft);background:var(--btn-bg);border:1px solid var(--border);border-radius:8px;padding:7px 11px;transition:border-color .15s,background .15s,transform .15s ease-out}button:hover{border-color:var(--accent);color:var(--text)}button:not(:disabled):active{transform:scale(.96)}button:disabled{opacity:.45;cursor:wait}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.primary{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}.primary:hover{background:var(--primary-hover);border-color:var(--teal);color:var(--primary-text)}.danger{color:var(--rose);border-color:var(--danger-border)}.active,button[aria-selected=true],button[aria-pressed=true]{color:var(--btn-active-text);background:var(--btn-active-bg);border-color:var(--btn-active-border)}.theme-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 11px 7px 9px}.lang-btn{display:inline-flex;align-items:center;gap:4px;padding:7px 10px;font-weight:600;letter-spacing:.2px}.theme-icon{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}.theme-btn .theme-moon{display:none}:root[data-theme="light"] .theme-btn .theme-sun{display:none}:root[data-theme="light"] .theme-btn .theme-moon{display:block}.app{height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr)}.chrome{background:var(--chrome-bg);border-bottom:1px solid var(--border);box-shadow:var(--klic-shadow-sm);z-index:2}.topline{min-height:65px;display:flex;align-items:center;justify-content:space-between;gap:20px;padding:12px 24px}.brand{display:flex;align-items:center;gap:12px}.brandmark{width:29px;height:29px;color:var(--teal)}.brand b{font-size:17px;letter-spacing:-.4px}.brand small{display:block;color:var(--muted);font-size:10px;letter-spacing:1.7px;text-transform:uppercase}.dot{display:inline-block;width:7px;height:7px;background:var(--teal);border-radius:50%;box-shadow:0 0 10px var(--dot-glow);flex-shrink:0}.dot.off{background:var(--muted);box-shadow:none}.dot.warn{background:var(--amber);box-shadow:0 0 9px var(--dot-warn-glow)}.dot.working{background:var(--cyan);box-shadow:0 0 10px var(--cyan);animation:workDot 1.3s ease-in-out infinite}.light.working{border-color:var(--work-stroke);color:var(--work-text)}.group{display:flex;align-items:center;gap:7px}.pills{border:1px solid var(--border);padding:3px;border-radius:10px;background:var(--pills-bg)}.pills button{background:transparent;border-color:transparent;padding:5px 13px}.pills button[aria-pressed=true]{background:var(--pills-active-bg);border-color:var(--pills-active-border);color:var(--pills-active-text);box-shadow:var(--pills-active-shadow)}.pills button[aria-pressed=true]:hover{color:var(--pills-active-text)}.instruments{display:flex;align-items:center;gap:23px;padding:10px 24px;border-top:1px solid var(--border-subtle);min-height:77px}.chrome.instruments-collapsed .instruments{display:none!important}.lights{display:flex;gap:8px}.light,.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:5px;padding:4px 7px;font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:.4px;color:var(--soft)}.light strong{font-size:15px;margin-left:4px;color:var(--text)}.light .light-total{font-size:11px;font-weight:500;color:var(--muted);margin-left:1px}.light.online{border-color:var(--online-border)}.light.warn,.badge.warn{border-color:var(--warn-border);color:var(--amber)}.badge.ok{color:var(--teal);border-color:var(--ok-border)}.badge.unanswered-pill{color:var(--wait-text);border-color:var(--wait-stroke);background:var(--wait-bg)}.dial{display:flex;align-items:center;gap:9px;border-left:1px solid var(--border);padding-left:20px}.dial svg{width:65px;height:49px}.metric-label{font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted)}.eyebrow{font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:0;text-transform:none;color:var(--muted)}.dial strong{font:20px ui-monospace,SFMono-Regular,monospace}.delivery{min-width:125px}.delivery strong{font:17px ui-monospace,SFMono-Regular,monospace;color:var(--teal)}.fuel{height:5px;background:var(--border);border-radius:3px;overflow:hidden;margin-top:7px}.fuel span{display:block;height:100%;width:0;background:var(--teal);transition:width .4s}.clients{white-space:nowrap;color:var(--soft);font:11px ui-monospace,SFMono-Regular,monospace}.switches{margin-left:auto;display:flex;gap:12px}.switches .pills button{font-size:10px;padding:4px 8px}.switch-label{font-size:9px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:3px}.workspace{display:grid;grid-template-columns:minmax(0,1fr) 6px var(--inspector-width,380px);min-height:0}.workspace.inspector-collapsed{grid-template-columns:minmax(0,1fr)!important}.workspace.inspector-collapsed .splitter,.workspace.inspector-collapsed .inspector{display:none!important}.inspector-close{padding:2px 8px;font-size:14px;line-height:1.2}.canvas{position:relative;overflow:auto;min-height:0;display:flex;flex-direction:column;background:radial-gradient(ellipse at 50% 48%,var(--canvas-glow),transparent 57%),radial-gradient(var(--canvas-dot) .8px,transparent .8px);background-size:auto,22px 22px}.canvas-head{display:flex;justify-content:space-between;gap:12px;padding:18px 24px 12px;flex-shrink:0}.canvas-head h1{font-size:20px;font-weight:500;letter-spacing:-.6px;margin:5px 0}.canvas-head p{margin:0;color:var(--muted);font-size:11px}.canvas-status{display:flex;flex-direction:column;align-items:flex-end;gap:7px}.camera-controls{display:flex;align-items:center;gap:5px}.camera-controls button{padding:4px 8px;font-size:11px}.camera-controls span{min-width:44px;text-align:center;font:10px ui-monospace,SFMono-Regular,monospace;color:var(--soft)}.live-label{color:var(--teal);font:10px ui-monospace,SFMono-Regular,monospace;letter-spacing:1px}.topology{display:block;width:100%;flex:1 1 auto;min-height:420px;cursor:grab;touch-action:none}.topology:focus{outline:none}.topology:focus-visible{outline:2px solid var(--cyan);outline-offset:-2px}.topology.panning{cursor:grabbing}.topology.zoomed-out .peer-node .sub{display:none}.topology.zoomed-out .peer-node:hover .sub{display:inline}.topology.zoomed-out .peer-node .title{font-weight:700}.hit-path{fill:none;cursor:help}.orbit-ring{stroke:var(--orbit-ring);stroke-width:1.2}.hub-inner{stroke:var(--hub-inner-stroke);stroke-width:1.2}.queue-pill-bg{fill:var(--queue-pill-bg);stroke:var(--queue-pill-stroke)}.queue-pill-text{fill:var(--queue-pill-text);font-size:10px;font-weight:600}.packet-dot{fill:var(--packet-dot)}.canvas-foot{display:flex;justify-content:space-between;gap:10px;padding:8px 24px 12px;flex-shrink:0;color:var(--muted);font:10px ui-monospace,SFMono-Regular,monospace}.legend{display:flex;gap:15px}.legend span{display:flex;align-items:center;gap:5px}.legend .grad{display:inline-block;width:34px;height:8px;border-radius:4px;background:linear-gradient(90deg,var(--amber),var(--cyan))}.wire{stroke-width:1.8;vector-effect:non-scaling-stroke}.wire.offline{stroke-dasharray:4 6}.wire.traffic{stroke-width:2.4}.peer-node{cursor:pointer;outline:none;transition:opacity .15s}.peer-node .card-shell{fill:var(--node-shell-bg);stroke:var(--node-shell-stroke);stroke-width:1.35;vector-effect:non-scaling-stroke;filter:var(--node-shadow)}.peer-node:hover .card-shell,.peer-node:focus-visible .card-shell{stroke:var(--cyan);stroke-width:1.8}.peer-node.selected .card-shell{stroke:var(--teal);stroke-width:2.2}.peer-node.offline{opacity:.54}.peer-node.offline:hover,.peer-node.offline:focus-visible,.peer-node.offline.selected{opacity:.94}.peer-node.offline .card-shell{fill:var(--node-offline-bg);stroke:var(--node-offline-stroke);stroke-dasharray:4 3;filter:none}.peer-node.offline .title{fill:var(--muted)!important}.peer-node.offline .peer-accent{fill:var(--muted)!important;fill-opacity:.5!important}.peer-node text{font-family:inherit;font-size:14px}.peer-node .title{font-weight:600}.peer-node .status-dot.online{fill:var(--live-dot)}.peer-node .status-dot.offline{fill:none;stroke:var(--dead-dot);stroke-width:1.6}.peer-node .sub{fill:var(--node-sub);font-size:11px}.state-pill-bg.online{fill:var(--live-pill-bg);stroke:var(--live-pill-stroke);stroke-width:1}.state-pill-text.online{fill:var(--live-pill-text);font:700 9px ui-monospace,SFMono-Regular,monospace;letter-spacing:.5px}.state-pill-bg.offline{fill:var(--dead-pill-bg);stroke:var(--dead-pill-stroke);stroke-width:1}.state-pill-text.offline{fill:var(--dead-pill-text);font:700 9px ui-monospace,SFMono-Regular,monospace;letter-spacing:.5px}.state-pill-bg.working{fill:var(--work-bg);stroke:var(--work-stroke);stroke-width:1}.state-pill-text.working{fill:var(--work-text);font:700 8.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:.2px}.state-pill-bg.waiting{fill:var(--wait-bg);stroke:var(--wait-stroke);stroke-width:1}.state-pill-text.waiting{fill:var(--wait-text);font:700 8.5px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:.2px}.peer-node.working .card-shell{stroke:var(--cyan);stroke-width:2.1;animation:workPulse 1.8s ease-in-out infinite}.peer-node.waiting .card-shell{stroke:var(--amber);stroke-width:2.1;animation:workPulse 1.5s ease-in-out infinite}.status-ping{fill:none;stroke-width:1.6;pointer-events:none;animation:dotPing 1.6s ease-out infinite}.status-ping.working{stroke:var(--cyan)}.status-ping.waiting{stroke:var(--amber)}.hub-ring{fill:none;stroke:var(--teal);stroke-width:1.2;opacity:.28}.hub-ring.live{animation:breathe 3s ease-in-out infinite}.hub-shell{fill:var(--hub-shell-bg);stroke:var(--hub-shell-stroke);stroke-width:2;filter:var(--hub-shadow)}.hub-title{fill:var(--text);font-size:18px;font-weight:700}.hub-sub{fill:var(--soft);font:600 10.5px ui-monospace,monospace}.hub-count{fill:var(--teal);font:700 25px ui-monospace,monospace}.signal{fill:none;stroke:var(--teal);stroke-width:3;stroke-linecap:round;stroke-dasharray:8 30;filter:drop-shadow(0 0 3px var(--signal-glow));animation:packet 1.2s linear infinite}.signal.pulse{stroke-width:5;stroke-dasharray:35 140;opacity:.65;animation-duration:1.8s}.paused *{animation-play-state:paused!important}.live-flows{position:absolute;left:24px;right:24px;bottom:34px;z-index:3;margin:0;border:1px solid var(--live-flows-border);border-radius:9px;background:var(--live-flows-bg);backdrop-filter:blur(8px);padding:8px 11px;max-height:118px;overflow:hidden;pointer-events:none}.live-flows-title{font:9px ui-monospace,SFMono-Regular,monospace;letter-spacing:1.2px;text-transform:uppercase;color:var(--muted);margin-bottom:4px}.live-flows ol{list-style:none;margin:0;padding:0}.live-flows li{display:flex;align-items:baseline;gap:8px;color:var(--soft);font:10px ui-monospace,SFMono-Regular,monospace;padding:2px 0;transition:opacity 1s linear}.live-flows time{color:var(--muted);flex-shrink:0}.live-flow-label{color:var(--live-flow-label);white-space:nowrap}.live-flow-preview{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.flow-arc{stroke-width:2;vector-effect:non-scaling-stroke}.flow-label text{font-size:11px;paint-order:stroke;stroke:var(--svg-halo);stroke-width:4px}.flow-label .route-label{fill:var(--flow-route-label)}.flow-label .sub{fill:var(--muted);font-size:10px}.pair-link{stroke-linecap:round;vector-effect:non-scaling-stroke}.pair-link.fresh{opacity:1}.pair-link.recent{opacity:.82}.pair-link.old{opacity:.55}.link-badge text{font:600 10.5px ui-monospace,SFMono-Regular,monospace;paint-order:stroke;stroke:var(--svg-halo);stroke-width:3.5px}.link-badge.time text{fill:var(--soft);opacity:.92}.message-bubble{cursor:pointer;outline:none}.message-bubble rect{stroke-width:2;vector-effect:non-scaling-stroke}.message-bubble .bubble-shell{fill:var(--bubble-bg)}.message-bubble:hover,.message-bubble:focus-visible{filter:brightness(1.08)}.message-bubble .bubble-title{font-size:10px}.message-bubble .bubble-text{fill:var(--bubble-text);font-size:12px}.wire.hovered,.pair-link.hovered,.wire.related,.pair-link.related{opacity:1;filter:brightness(1.15)}.wire.dimmed,.wire.offline.dimmed,.wire.traffic.dimmed{opacity:.35}.pair-link.fresh.dimmed{opacity:.3325}.pair-link.recent.dimmed{opacity:.21}.pair-link.old.dimmed{opacity:.098}.notice{margin:12px 24px;padding:9px 12px;border:1px solid var(--warn-border);border-radius:8px;color:var(--notice-text);background:var(--notice-bg);font-size:12px}.error{color:var(--error-text);border-color:var(--danger-border);background:var(--error-bg);white-space:pre-wrap;overflow-wrap:anywhere}.success{color:var(--success-text);border-color:var(--ok-border);background:var(--success-bg)}.inspector{border-left:1px solid var(--border);background:var(--inspector-bg);min-height:0;display:flex;flex-direction:column}.inspector-title{display:flex;justify-content:space-between;align-items:center;padding:22px 20px 16px}.inspector-title strong{font-size:13px;font-weight:600}.tabs{display:flex;border-bottom:1px solid var(--border);padding:0 14px;gap:6px}.tabs button{border-radius:7px 7px 0 0;border-color:transparent;background:transparent;flex:1;padding:10px 5px;font-size:11px}.tabs button[aria-selected=true]{background:var(--tab-active-bg);border-color:var(--tab-active-border);border-bottom-color:var(--accent)}.tab-panel{overflow:auto;overscroll-behavior:contain;padding:18px;flex:1;min-height:0}.tab-panel[hidden],[hidden]{display:none!important}.section-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.section-title h2{margin:0;font-size:13px}.section-title small{color:var(--muted);font-size:10px}.form{display:grid;grid-template-columns:minmax(0,1fr);gap:11px;margin:12px 0;min-width:0}.form>*,.form label{min-width:0;max-width:100%}.form label:not(.check):not(.hubbot-toggle-row):not(.hubbot-routine-day):not(.mobile-pair-toggle):not(.ktm-relay-opt):not(.telephony-switch):not(.telephony-toggle-row){display:grid;grid-template-columns:minmax(0,1fr);gap:5px;font-size:11px;color:var(--soft)}input,select,textarea{width:100%;max-width:100%;border:1px solid var(--border);border-radius:7px;background:var(--input-bg);color:var(--text);padding:9px;min-width:0}textarea{resize:vertical;min-height:72px}.form .group>*{flex:1;min-width:0}details{border:1px solid var(--border);border-radius:9px;padding:10px 12px;margin-bottom:18px;min-width:0;max-width:100%}summary{font-size:12px;color:var(--cyan)}.peer-card{padding:12px;border:1px solid var(--card-border);border-radius:10px;background:var(--card-grad);margin:9px 0;overflow-wrap:anywhere}.peer-card.selected{border-color:var(--card-selected-border);background:var(--card-selected-bg)}.peer-card .select-peer{display:block;width:100%;padding:0;border:0;text-align:left;background:transparent;color:var(--text)}.peer-card .select-peer:active{transform:none}.peer-card header{display:flex;align-items:center;justify-content:space-between;gap:8px}.peer-name{font-weight:600}.peer-id{font:10px ui-monospace,monospace;color:var(--muted);margin:3px 0 9px}.peer-card p{color:var(--soft);font-size:11px;margin:9px 0}.peer-card footer{display:flex;gap:5px;align-items:center;flex-wrap:wrap}.peer-card small{display:block;color:var(--muted);font-size:10px;margin-top:8px}.editor{border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:18px}.editor h3{font-size:13px;margin:0}.form-note{font-size:11px;color:var(--muted);margin:0}.inline-status{padding:8px 10px;border-radius:7px;white-space:pre-wrap;overflow-wrap:anywhere;margin:9px 0;font-size:11px;border:1px solid var(--border)}.check{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--soft);margin:12px 0}.check input{width:auto;accent-color:var(--teal)}.flow-filters{position:sticky;top:-18px;background:var(--inspector-bg);padding:2px 0 9px;z-index:1}.flow-item{border-left:2px solid var(--flow-item-accent);background:var(--flow-item-bg);border-radius:0 8px 8px 0;margin:10px 0;padding:12px;overflow-wrap:anywhere}.flow-item.queued{border-color:var(--amber)}.flow-item header{font-size:11px;color:var(--text);font-weight:600;margin-bottom:8px}.flow-item p{font-size:12px;color:var(--soft);white-space:pre-wrap;margin:8px 0}.flow-item footer{display:flex;align-items:center;gap:6px}.flow-item time{margin-left:auto;color:var(--muted);font-size:10px}.empty{padding:28px 10px;text-align:center;color:var(--muted);font-size:12px}.send-hint{padding:14px;background:var(--send-hint-bg);border:1px solid var(--border);border-radius:8px;font-size:11px;color:var(--soft)}dialog{width:min(420px,calc(100% - 32px));border:1px solid var(--dialog-border);border-radius:15px;background:var(--dialog-bg);color:var(--text);padding:26px;box-shadow:var(--klic-shadow),var(--dialog-shadow)}dialog::backdrop{background:var(--dialog-backdrop);backdrop-filter:blur(5px)}dialog h2{font-size:20px;margin:0 0 8px}dialog p{color:var(--soft);font-size:12px}dialog .group{margin-top:14px}dialog .group button{flex:1}@keyframes packet{to{stroke-dashoffset:-76}}@keyframes breathe{50%{opacity:.65;stroke-width:2}}@keyframes workPulse{0%,100%{stroke-opacity:.5;stroke-width:2}50%{stroke-opacity:1;stroke-width:3.2}}@keyframes dotPing{0%{r:4;opacity:.85}100%{r:11;opacity:0}}@keyframes workDot{0%,100%{opacity:.35}50%{opacity:1}}
 .badge.host{color:var(--cyan);border-color:var(--host-border)}.badge.openbot{color:var(--openbot-text);border-color:var(--openbot-border)}.badge.service{color:var(--teal);border-color:var(--ok-border);background:var(--success-bg)}.badge.off{color:var(--dead-pill-text);border-color:var(--dead-pill-stroke);background:var(--dead-pill-bg)}.badge.update{color:var(--amber);border-color:var(--warn-border);background:var(--notice-bg);font-weight:600}.badge.notify-muted-badge{border-color:var(--warn-border);background:var(--notice-bg);color:var(--amber);padding:2px 6px;font-size:10.5px;line-height:1.2}button.badge.update{padding:3px 7px;border-radius:5px;cursor:pointer;transition:border-color .15s,background .15s,color .15s}button.badge.update:hover{border-color:var(--amber);color:var(--notice-text);background:color-mix(in srgb,var(--amber) 18%,var(--notice-bg))}.peer-update-btn{padding:3px 8px;font-size:10.5px;line-height:1.3;border-radius:6px;border-color:var(--warn-border);background:var(--notice-bg);color:var(--amber);font-weight:600}.peer-update-btn:hover{border-color:var(--amber);color:var(--notice-text);background:color-mix(in srgb,var(--amber) 18%,var(--notice-bg))}.peer-update-btn.copied,button.badge.update.copied{color:var(--teal);border-color:var(--ok-border);background:var(--success-bg)}.toast-notice{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9998;max-width:min(560px,calc(100vw - 24px));padding:9px 14px;border-radius:10px;border:1px solid var(--ok-border);background:var(--success-bg);color:var(--success-text);box-shadow:0 10px 30px rgba(0,0,0,.38);font:12px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere;user-select:text}.toast-notice.warn{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}.peer-card.offline{opacity:.44;filter:grayscale(.6);transition:opacity .16s,filter .16s}.peer-card.offline:hover,.peer-card.offline.selected{opacity:.88;filter:grayscale(.1)}.peer-card.child{margin-left:18px}.agent-id{font:10px ui-monospace,monospace;color:var(--muted)}
 #openbotFields,#serviceFields,#editServiceFields{display:grid;grid-template-columns:minmax(0,1fr);gap:11px;min-width:0}.svc-box{border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--panel-card-head);display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin:8px 0;min-width:0;max-width:100%}.svc-box>*{min-width:0;max-width:100%}.svc-box-title{font-size:11px;font-weight:700;color:var(--cyan);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px}.peer-add-cta{width:100%;padding:10px 14px;font-size:12.5px;font-weight:700;margin-bottom:12px;display:flex;align-items:center;justify-content:center;gap:6px}
 .manage-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--border)}
@@ -70,7 +70,7 @@ dialog.svc-guide-dialog .pills.group button{flex:0 1 auto;padding:5px 10px;font-
 .svc-guide-foot{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}dialog.svc-guide-dialog .svc-guide-foot .group{margin-top:0;flex:0 0 auto;flex-wrap:wrap}dialog.svc-guide-dialog .svc-guide-foot button,dialog.svc-guide-dialog .svc-guide-foot a{flex:0 0 auto!important;white-space:nowrap}.topline button{white-space:nowrap}
 .ktm-svc-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:9px 14px;border-bottom:1px solid var(--warn-border);background:var(--notice-bg);color:var(--notice-text);font-size:11.5px;flex-shrink:0}
 .ktm-svc-banner .group{gap:6px}
-.ktm-svc-banner button,.ktm-svc-banner a{padding:4px 9px;font-size:11px}.form .check{display:flex}.form-note button{font-size:10px;padding:3px 8px;margin-left:6px}.field-label{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--soft)}.field-label button{font-size:10px;padding:3px 8px}.agent-list{display:grid;gap:2px;max-height:190px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:7px;padding:6px}.agent-list .check{margin:2px 0}.agent-list .empty{padding:12px 6px}.agent-name{flex:1}
+.ktm-svc-banner button,.ktm-svc-banner a{padding:4px 9px;font-size:11px}.form .check{display:flex;align-items:center;gap:7px}.form-note button{font-size:10px;padding:3px 8px;margin-left:6px}.field-label{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--soft)}.field-label button{font-size:10px;padding:3px 8px}.agent-list{display:grid;gap:2px;max-height:190px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:7px;padding:6px}.agent-list .check{margin:2px 0}.agent-list .empty{padding:12px 6px}.agent-name{flex:1}
 .attachments{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0}.attachment{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:7px;padding:4px 8px;font-size:11px;color:var(--cyan);text-decoration:none;overflow-wrap:anywhere}.attachment:hover{border-color:var(--cyan)}.attachment img{width:38px;height:38px;object-fit:cover;border-radius:5px;display:block;flex-shrink:0;outline:1px solid var(--img-outline);outline-offset:-1px}
 .install h3{font-size:12px;margin:8px 0 4px}.install-option{border:1px solid var(--install-opt-border);border-radius:8px;padding:10px;margin:8px 0 12px;background:var(--install-opt-bg)}.install-option.recommended{border-color:var(--teal);box-shadow:0 0 0 1px var(--install-rec-ring)}.install-option h3{display:flex;align-items:center;gap:7px;margin-top:2px}.install code{font:11px ui-monospace,monospace;color:var(--cyan)}.steps{margin:8px 0 0;padding-left:20px;display:grid;gap:12px}.steps li strong{display:block;margin-bottom:4px}.steps li .form-note{margin:6px 0}.code{position:relative;margin:6px 0;min-width:0;max-width:100%}.code pre{margin:0;padding:10px 72px 10px 10px;background:var(--input-bg);border:1px solid var(--border);border-radius:7px;overflow-x:auto;max-width:100%;font:11px/1.45 ui-monospace,SFMono-Regular,monospace;white-space:pre;color:var(--text)}.code .copy{position:absolute;top:5px;right:5px;font-size:10px;padding:3px 8px}.code .copy.done{color:var(--teal);border-color:var(--ok-border)}.install details.sub{margin:10px 0 0}
 .wiz-stepper{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:0 0 12px}
@@ -1033,6 +1033,22 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 #hubbotSettingsDialog::backdrop{overflow:hidden;overscroll-behavior:contain}
 .hubbot-summary{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--border);border-radius:10px;background:var(--panel-card-head);padding:9px 11px;font-size:12px;color:var(--text)}
 .hubbot-summary[hidden]{display:none!important}
+#hubbotSettingsSummary:empty{display:none!important}
+/* Footer modes: ops shows only 닫기+저장, other tabs only 닫기 so the
+   in-panel "규칙 추가"/"루틴 저장" controls never compete with dialog 저장. */
+#hubbotSettingsDialog[data-footer-mode="ops"] #hubbotTestBtn,
+#hubbotSettingsDialog[data-footer-mode="ops"] #hubbotResetBtn,
+#hubbotSettingsDialog[data-footer-mode="other"] #hubbotTestBtn,
+#hubbotSettingsDialog[data-footer-mode="other"] #hubbotResetBtn,
+#hubbotSettingsDialog[data-footer-mode="other"] #hubbotSaveBtn{display:none!important}
+/* The summary banner is redundant on the Providers tab, whose hero card
+   already repeats the active provider/model state. */
+#hubbotSettingsDialog[data-footer-mode="master"] #hubbotSettingsSummary,
+#hubbotSettingsDialog[data-footer-mode="detail-sub"] #hubbotSettingsSummary,
+#hubbotSettingsDialog[data-footer-mode="detail-edit"] #hubbotSettingsSummary,
+#hubbotSettingsDialog.is-provider-detail #hubbotSettingsSummary,
+#hubbotSettingsDialog.is-websearch-detail #hubbotSettingsSummary,
+#hubbotSettingsDialog.is-decision-detail #hubbotSettingsSummary{display:none!important}
 .hubbot-tabs{display:flex;gap:4px;margin-top:12px;padding:3px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);overflow-x:auto}
 .hubbot-tab{flex:1 1 auto;min-height:36px;padding:7px 11px;border:0;border-radius:8px;background:transparent;color:var(--soft);font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer}
 .hubbot-tab[aria-selected="true"],.hubbot-tab.is-active{background:var(--panel-card-head);color:var(--text);box-shadow:inset 0 0 0 1px var(--border);font-weight:700}
@@ -1056,12 +1072,26 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-auth-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .hubbot-auth-actions button{flex:0 1 auto}
 .hubbot-field-grid{display:grid;gap:8px}
-.form label.hubbot-toggle-row,.hubbot-toggle-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:10px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:8px 11px;cursor:pointer}
-.hubbot-toggle-row>span{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0;flex:1 1 auto}
-.hubbot-toggle-row>span>br{display:none}
-.hubbot-toggle-row label{display:flex;align-items:center;gap:9px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer}
-.hubbot-toggle-row input{margin-top:0;width:16px;height:16px;accent-color:var(--teal);flex:0 0 auto}
+.form label.hubbot-toggle-row,.hubbot-toggle-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px 12px;cursor:pointer}
+.form label.hubbot-toggle-row>span,.hubbot-toggle-row>span{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0;flex:1 1 auto;font-size:12px;line-height:1.45;color:var(--text)}
+.form label.hubbot-toggle-row>span>br,.hubbot-toggle-row>span>br{display:none}
+.hubbot-toggle-row>label{display:flex;align-items:center;gap:9px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer}
+.hubbot-toggle-row input{margin-top:0;flex:0 0 auto}
 .hubbot-key-hint{font-size:11px;color:var(--soft);overflow-wrap:anywhere}
+/* Pure-CSS pill toggle switch: upgrades every HubBot checkbox (skills, ops
+   toggles, key-delete rows, routine outreach) without the legacy 16px box. */
+.form label.hubbot-toggle-row input[type="checkbox"],.hubbot-toggle-row input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;width:38px;min-width:38px;height:22px;min-height:22px;padding:0;margin:0;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);flex:0 0 auto;cursor:pointer;transition:background-color 120ms ease-out,border-color 120ms ease-out}
+.form label.hubbot-toggle-row input[type="checkbox"]::after,.hubbot-toggle-row input[type="checkbox"]::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--soft);transition:transform 120ms ease-out,background-color 120ms ease-out}
+.form label.hubbot-toggle-row input[type="checkbox"]:checked,.hubbot-toggle-row input[type="checkbox"]:checked{background:var(--teal);border-color:var(--teal)}
+.form label.hubbot-toggle-row input[type="checkbox"]:checked::after,.hubbot-toggle-row input[type="checkbox"]:checked::after{transform:translateX(16px);background:#fff}
+.form label.hubbot-toggle-row input[type="checkbox"]:focus-visible,.hubbot-toggle-row input[type="checkbox"]:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.form label.hubbot-toggle-row input[type="checkbox"][hidden],.hubbot-toggle-row input[type="checkbox"][hidden]{display:none!important}
+/* Inline value rows (stall minutes, timezone): a real 36px field, never a
+   16px circle. They stack only at <=520px; checkbox rows never stack. */
+.form label.hubbot-toggle-row input[type="number"],.form label.hubbot-toggle-row .hubbot-stall-input{width:96px;min-width:84px;height:36px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel-card-head);color:var(--text);font-size:13px;text-align:right;font-variant-numeric:tabular-nums;flex:0 0 auto;margin:0}
+.form label.hubbot-toggle-row input[type="text"]{width:min(220px,46%);min-width:160px;height:36px;padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel-card-head);color:var(--text);font-size:12.5px;flex:0 1 220px;margin:0}
+@media(prefers-reduced-motion:reduce){.form label.hubbot-toggle-row input[type="checkbox"],.hubbot-toggle-row input[type="checkbox"],.form label.hubbot-toggle-row input[type="checkbox"]::after,.hubbot-toggle-row input[type="checkbox"]::after{transition:none}}
+@media(max-width:520px){.form label.hubbot-inline-field-row{flex-direction:column;align-items:stretch;gap:8px}.form label.hubbot-inline-field-row input,.form label.hubbot-inline-field-row input[type="number"],.form label.hubbot-inline-field-row input[type="text"]{width:100%;min-width:0;text-align:left;flex:1 1 auto}}
 /* --- HubBot decision model (3-stage off/shadow/on + telemetry) --- */
 .hubbot-decision{display:grid;gap:9px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
 .hubbot-decision[hidden]{display:none!important}
@@ -1144,7 +1174,7 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-routine-next{padding:1px 8px;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);color:var(--text);font-size:10px;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
 .hubbot-routine-last{margin:0;font-size:11px;line-height:1.5;color:var(--soft);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .hubbot-routine-days{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.hubbot-routine-day{display:inline-flex;align-items:center;gap:5px;min-height:30px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:11.5px;font-weight:700;cursor:pointer}
+.form label.hubbot-routine-day,.hubbot-routine-day{display:inline-flex;flex-direction:row;align-items:center;gap:5px;min-height:30px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:11.5px;font-weight:700;cursor:pointer}
 .hubbot-routine-day input{width:14px;height:14px;margin:0;accent-color:var(--teal)}
 .hubbot-routine-day:focus-within{outline:2px solid var(--cyan);outline-offset:2px}
 .hubbot-ops-badge.st-active{border-color:var(--ok-border);color:var(--success-text)}
@@ -1481,6 +1511,49 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
  #hubbotSettingsDialog .hubbot-sticky-foot .svc-guide-foot button{flex:1 1 40%!important;min-height:40px}
 }
 @media(prefers-reduced-motion:reduce){.hubbot-prov-row{transition:none!important}}
+
+/* --- HubBot brain settings overhaul: 5-section providers, decision drill-down,
+   model tiers tab and list-first -> form drill-down for rules/missions/routines --- */
+/* Every provider/settings section owns exactly one group + empty hint; the
+   search header lives inside the FIRST visible section so it never disappears. */
+.hubbot-prov-section[hidden],.hubbot-prov-group[hidden],.hubbot-prov-empty[hidden]{display:none!important}
+/* Decision drills down into #hubbotPanelKey: ONLY the detail head plus the
+   decision section stay visible, so the API-key form never leaks through. */
+#hubbotPanelKey.is-decision-detail > :not(.hubbot-prov-detail-head):not(#hubbotDecisionSection){display:none!important}
+#hubbotPanelKey:not(.is-decision-detail) #hubbotDecisionSection{display:none!important}
+#hubbotPanelKey.is-decision-detail #hubbotDecisionSection > .hubbot-decision-head{display:none!important}
+/* Duplicate inner card heads are redundant once the detail head is showing the
+   same provider title + status pill. #hubbotOauthCard keeps its head on the
+   ocx-proxy preset because that card carries extra gateway copy. */
+#hubbotSettingsDialog.is-provider-detail #hubbotSubCards .hubbot-card-head,
+#hubbotSettingsDialog.is-websearch-detail #hubbotWebSearchSection > .hubbot-card-head{display:none!important}
+#hubbotSettingsDialog.is-provider-detail[data-detail-id="oauth-direct"] #hubbotOauthCard > .hubbot-card-head{display:none!important}
+/* Model tiers tab cards */
+.hubbot-model-card{display:grid;gap:9px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
+.hubbot-model-card[hidden]{display:none!important}
+.hubbot-model-summary{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;border:1px solid var(--border-subtle);border-radius:10px;background:var(--input-bg);padding:9px 10px}
+.hubbot-model-summary .hubbot-prov-ico{width:30px;height:30px;border-radius:9px;color:var(--teal)}
+.hubbot-model-summary-main{display:grid;gap:1px;min-width:0;flex:1 1 140px}
+.hubbot-model-summary-title{font-size:12.5px;font-weight:700;color:var(--text);overflow-wrap:anywhere}
+.hubbot-model-summary-sub{font-size:10.5px;line-height:1.4;color:var(--soft);overflow-wrap:anywhere}
+.hubbot-model-summary .hubbot-prov-row-pill{margin-left:auto}
+.hubbot-model-edit{flex:0 0 auto;min-height:30px;padding:4px 10px;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);color:var(--soft);font-size:11px;font-weight:700;white-space:nowrap}
+.hubbot-model-edit:hover{border-color:var(--teal);color:var(--text)}
+.hubbot-model-edit:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.hubbot-model-fields{display:grid;gap:8px;min-width:0}
+.hubbot-model-fields[hidden]{display:none!important}
+.hubbot-model-note{margin:0;font-size:11px;line-height:1.5;color:var(--soft);overflow-wrap:anywhere}
+/* List-first -> 1-step-deeper create/edit drill-down for the three ops tabs. */
+.hubbot-view-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.hubbot-view-bar[hidden],.hubbot-subview[hidden]{display:none!important}
+.hubbot-view-title{flex:1 1 140px;min-width:0;font-size:13px;font-weight:750;color:var(--text);overflow-wrap:anywhere}
+.hubbot-view-bar .primary{margin-left:auto;flex:0 0 auto}
+.hubbot-form-back{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:9px 11px}
+.hubbot-form-back .hubbot-prov-back{min-height:30px}
+.hubbot-form-back-title{flex:1 1 120px;min-width:0;font-size:12.5px;font-weight:750;color:var(--text);overflow-wrap:anywhere}
+.hubbot-ops-acts button.hubbot-ops-edit{padding:5px 10px;font-size:11px;min-height:28px}
+@media(max-width:520px){.hubbot-view-bar .primary{width:100%;margin-left:0}}
+@media(prefers-reduced-motion:reduce){.hubbot-model-edit{transition:none!important}}
 /* --- R1 UX Polish: W1 Command Palette & Shortcuts, W2 Triage Sidebar, W3 Board Quick-Add, W4 Search/Divider/Code-Copy, W5 Optimistic/Empty/Toast --- */
 .unread-dot,.board-col-cnt,.ktm-room-cnt,.ktm-room-search-count,.ktm-room-sec-triage{font-variant-numeric:tabular-nums}
 .toast-notice{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center}
@@ -5280,6 +5353,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  <div class="hubbot-tabs" role="tablist" aria-label="허브봇 AI 두뇌 설정 탭">
   <button type="button" id="hubbotTabSub" class="hubbot-tab" role="tab" aria-selected="true" tabindex="0" aria-controls="hubbotPanelSub">제공자</button>
   <button type="button" id="hubbotTabKey" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-hidden="true" aria-controls="hubbotPanelKey">LLM API 키</button>
+  <button type="button" id="hubbotTabModels" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelModels"><span class="hubbot-tab-lbl">모델 설정</span></button>
   <button type="button" id="hubbotTabOps" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelOps">운영 동작</button>
   <button type="button" id="hubbotTabMemories" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMemories">공유 규칙</button>
   <button type="button" id="hubbotTabMissions" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMissions">미션</button>
@@ -5328,7 +5402,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   </div>
   <div id="hubbotPanelKey" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabSub" tabindex="0" hidden>
    <p class="hubbot-card-note" id="hubbotKeyIntro">API 키를 직접 입력해 OpenAI · Anthropic · Gemini · OpenRouter · Ollama 호환 모델을 연결합니다.</p>
-   <div class="hubbot-field-grid">
+   <div id="hubbotApiFieldGrid" class="hubbot-field-grid">
     <label for="hubbotApiProvider">Provider</label>
     <select id="hubbotApiProvider" name="provider" aria-describedby="hubbotApiProviderHint">
      <option value="openai">OpenAI</option>
@@ -5345,7 +5419,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <option value="groq">Groq</option>
      <option value="cerebras">Cerebras</option>
      <option value="openrouter">OpenRouter</option>
-     <option value="ollama">Ollama / Custom OpenAI 호환</option>
+     <option value="ollama">Ollama (로컬)</option>
+     <option value="openai-compat">Custom OpenAI 호환</option>
      <option value="anthropic-compat">Custom Anthropic 호환</option>
     </select>
     <span id="hubbotApiProviderHint" class="hubbot-key-hint">선택하면 기본 Base URL과 추천 모델이 자동으로 채워집니다.</span>
@@ -5379,44 +5454,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <label class="hubbot-toggle-row" for="hubbotTavilyApiKeyClear"><span><strong id="hubbotTavilyApiKeyClearLabel">저장된 Tavily 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotTavilyApiKeyClear" name="clear_tavily_api_key" type="checkbox"></label>
     </div>
     <p class="hubbot-card-note" id="hubbotWebSearchNote">두 키를 모두 등록하면 기본 검색 실패 시 자동으로 다른 검색으로 전환됩니다.</p>
-   </section>
-  </div>
-  <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
-   <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
-   <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
-   <details id="hubbotDefaultGuidelinesDetails" class="hubbot-guidelines-box hidden" hidden>
-    <summary><span id="hubbotDefaultGuidelinesTitle">기본 탑재 운영 지침 (공용 · 항상 적용)</span><span id="hubbotDefaultGuidelinesCount" class="hubbot-card-state">0개</span></summary>
-    <p class="hubbot-card-note" id="hubbotDefaultGuidelinesHint">모든 허브봇에 공통으로 적용되는 공용 지침입니다. 아래 목록은 읽기 전용이며 언제나 자동 적용됩니다.</p>
-    <ul id="hubbotDefaultGuidelinesList" class="hubbot-guidelines-list" aria-live="polite"></ul>
-   </details>
-   <label class="hubbot-toggle-row" for="hubbotSystemPromptExtra"><span><strong id="hubbotSystemPromptExtraLabel">추가 지시사항 (선택)</strong><br><span class="hubbot-key-hint">팀 이름 규칙, 우선순위, 말투 등 허브봇이 항상 기억할 내용을 적어두세요.</span></span></label>
-   <textarea id="hubbotSystemPromptExtra" name="system_prompt_extra" rows="4" aria-describedby="hubbotSystemPromptHint" placeholder="예: 팀은 '운영 · 리서치 · 빌드' 세 이름으로 부르고, 긴급 업무는 먼저 확인을 받아 주세요."></textarea>
-   <span id="hubbotSystemPromptHint" class="hubbot-key-hint">위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.</span>
-   <label class="hubbot-toggle-row" for="hubbotProactiveWatchdog"><span><strong id="hubbotProactiveWatchdogLabel">능동 멈춤·장애 감지</strong><br><span class="hubbot-key-hint">허브봇이 스스로 멈춘 업무와 끊긴 봇을 찾아 대화방에 알립니다.</span></span><input id="hubbotProactiveWatchdog" name="proactive_watchdog" type="checkbox" checked></label>
-   <label class="hubbot-toggle-row" for="hubbotStallMinutes"><span><strong id="hubbotStallMinutesLabel">멈춤 감지 기준 (분)</strong><br><span class="hubbot-key-hint">이 시간 동안 진짜 변화가 없으면 멈춘 업무로 판단합니다. 5~240분 사이로 설정하세요.</span></span><input id="hubbotStallMinutes" class="hubbot-stall-input" name="stall_threshold_minutes" type="number" min="5" max="240" step="5" value="15" inputmode="numeric" aria-describedby="hubbotStallMinutesHint"></label>
-   <span id="hubbotStallMinutesHint" class="hubbot-key-hint">기본값은 15분입니다.</span>
-   <label class="hubbot-toggle-row" for="hubbotUserTimezone"><span><strong id="hubbotUserTimezoneLabel">사용자 시간대 (IANA)</strong><br><span class="hubbot-key-hint">허브봇 보고·마감 계산 기준 시간대입니다. 비우면 자동(브라우저/허브 기본)으로 맞춥니다.</span></span><input id="hubbotUserTimezone" name="user_timezone" type="text" list="hubbotTimezoneOptions" autocomplete="off" placeholder="자동 (브라우저/허브 기본)"></label>
-   <datalist id="hubbotTimezoneOptions">
-     <option value="Asia/Seoul"></option>
-     <option value="Asia/Tokyo"></option>
-     <option value="America/Los_Angeles"></option>
-     <option value="America/New_York"></option>
-     <option value="Europe/London"></option>
-     <option value="Europe/Berlin"></option>
-     <option value="UTC"></option>
-   </datalist>
-   <button type="button" id="hubbotDetectTimezoneBtn" class="ghost sm">내 시간대 감지</button>
-   <section id="hubbotReasoningSection" class="hubbot-decision" role="group" aria-labelledby="hubbotReasoningTitle">
-    <div class="hubbot-card-head"><strong id="hubbotReasoningTitle" class="hubbot-card-title">추론 수준 (Reasoning Effort)</strong><span id="hubbotReasoningState" class="hubbot-decision-badge">자동</span></div>
-    <p class="hubbot-card-note" id="hubbotReasoningIntro">모델이 답을 생각하는 깊이를 조절합니다. 현재 선택한 모델이 지원하는 수준만 표시됩니다.</p>
-    <div id="hubbotReasoningEffortGroup" class="hubbot-decision-fields" role="group" aria-label="추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
-     <button type="button" data-effort="auto" aria-pressed="true">자동</button>
-     <button type="button" data-effort="off" aria-pressed="false">끄기</button>
-     <button type="button" data-effort="low" aria-pressed="false">낮음</button>
-     <button type="button" data-effort="medium" aria-pressed="false">보통</button>
-     <button type="button" data-effort="high" aria-pressed="false">높음</button>
-    </div>
-    <span id="hubbotReasoningNote" class="hubbot-key-hint" role="note" hidden></span>
    </section>
    <section id="hubbotDecisionSection" class="hubbot-decision" role="group" aria-labelledby="hubbotDecisionTitle">
     <div class="hubbot-decision-head"><strong id="hubbotDecisionTitle" class="hubbot-card-title">빠른 판단(디시전) 모델 (선택)</strong><span id="hubbotDecisionProviderBadge" class="hubbot-decision-badge">출력 토큰 0 · 네이티브 디시전</span></div>
@@ -5472,22 +5509,32 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <span id="hubbotDecisionLocalStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
     </div>
    </section>
-   <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
-    <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (메인 LLM 오류 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
-    <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
-    <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
-    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
-    <div class="hubbot-field-grid">
-     <label for="hubbotFallbackModel">Model</label>
-     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
-     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
-     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
-     <label for="hubbotFallbackApiKey">API Key (선택)</label>
-     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
-     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
-    </div>
-   </section>
+  </div>
+  <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
+   <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
+   <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
+   <details id="hubbotDefaultGuidelinesDetails" class="hubbot-guidelines-box hidden" hidden>
+    <summary><span id="hubbotDefaultGuidelinesTitle">기본 탑재 운영 지침 (공용 · 항상 적용)</span><span id="hubbotDefaultGuidelinesCount" class="hubbot-card-state">0개</span></summary>
+    <p class="hubbot-card-note" id="hubbotDefaultGuidelinesHint">모든 허브봇에 공통으로 적용되는 공용 지침입니다. 아래 목록은 읽기 전용이며 언제나 자동 적용됩니다.</p>
+    <ul id="hubbotDefaultGuidelinesList" class="hubbot-guidelines-list" aria-live="polite"></ul>
+   </details>
+   <label class="hubbot-toggle-row" for="hubbotSystemPromptExtra"><span><strong id="hubbotSystemPromptExtraLabel">추가 지시사항 (선택)</strong><br><span class="hubbot-key-hint">팀 이름 규칙, 우선순위, 말투 등 허브봇이 항상 기억할 내용을 적어두세요.</span></span></label>
+   <textarea id="hubbotSystemPromptExtra" name="system_prompt_extra" rows="4" aria-describedby="hubbotSystemPromptHint" placeholder="예: 팀은 '운영 · 리서치 · 빌드' 세 이름으로 부르고, 긴급 업무는 먼저 확인을 받아 주세요."></textarea>
+   <span id="hubbotSystemPromptHint" class="hubbot-key-hint">위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.</span>
+   <label class="hubbot-toggle-row" for="hubbotProactiveWatchdog"><span><strong id="hubbotProactiveWatchdogLabel">능동 멈춤·장애 감지</strong><br><span class="hubbot-key-hint">허브봇이 스스로 멈춘 업무와 끊긴 봇을 찾아 대화방에 알립니다.</span></span><input id="hubbotProactiveWatchdog" name="proactive_watchdog" type="checkbox" checked></label>
+   <label class="hubbot-toggle-row hubbot-inline-field-row" for="hubbotStallMinutes"><span><strong id="hubbotStallMinutesLabel">멈춤 감지 기준 (분)</strong><br><span class="hubbot-key-hint">이 시간 동안 진짜 변화가 없으면 멈춘 업무로 판단합니다. 5~240분 사이로 설정하세요.</span></span><input id="hubbotStallMinutes" class="hubbot-stall-input" name="stall_threshold_minutes" type="number" min="5" max="240" step="5" value="15" inputmode="numeric" aria-describedby="hubbotStallMinutesHint"></label>
+   <span id="hubbotStallMinutesHint" class="hubbot-key-hint">기본값은 15분입니다.</span>
+   <label class="hubbot-toggle-row hubbot-inline-field-row" for="hubbotUserTimezone"><span><strong id="hubbotUserTimezoneLabel">사용자 시간대 (IANA)</strong><br><span class="hubbot-key-hint">허브봇 보고·마감 계산 기준 시간대입니다. 비우면 자동(브라우저/허브 기본)으로 맞춥니다.</span></span><input id="hubbotUserTimezone" name="user_timezone" type="text" list="hubbotTimezoneOptions" autocomplete="off" placeholder="자동 (브라우저/허브 기본)"></label>
+   <datalist id="hubbotTimezoneOptions">
+     <option value="Asia/Seoul"></option>
+     <option value="Asia/Tokyo"></option>
+     <option value="America/Los_Angeles"></option>
+     <option value="America/New_York"></option>
+     <option value="Europe/London"></option>
+     <option value="Europe/Berlin"></option>
+     <option value="UTC"></option>
+   </datalist>
+   <button type="button" id="hubbotDetectTimezoneBtn" class="ghost sm">내 시간대 감지</button>
    <div id="hubbotSkillsSection" class="hubbot-ops-form" hidden>
     <div class="hubbot-card-head"><strong id="hubbotSkillsTitle" class="hubbot-card-title">기본 탑재 스킬</strong><span id="hubbotSkillsCount" class="hubbot-card-state">0/0</span></div>
     <p class="hubbot-card-note" id="hubbotSkillsHint">허브봇이 항상 따르는 내장 운영 스킬입니다. 필요한 스킬만 켜 두세요.</p>
@@ -5547,7 +5594,11 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    </section>
   </div>
   <div id="hubbotPanelMemories" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabMemories" tabindex="0" hidden>
-   <p class="hubbot-card-note" id="hubbotMemIntro">여기에 저장한 공유 규칙은 봇 제조사와 상관없이 모든 봇·업무 배분 요청에 자동으로 주입됩니다.</p>
+   <div id="hubbotMemListView" class="hubbot-subview">
+    <div class="hubbot-view-bar">
+     <p class="hubbot-card-note" id="hubbotMemIntro">여기에 저장한 공유 규칙은 봇 제조사와 상관없이 모든 봇·업무 배분 요청에 자동으로 주입됩니다.</p>
+     <button type="button" id="hubbotMemNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 규칙</span></button>
+    </div>
    <div class="hubbot-ops-actions" id="hubbotSeedDefaultGuidelinesBar">
     <button type="button" id="hubbotSeedDefaultGuidelinesBtn" class="hidden" hidden><span class="kub-ico-slot" data-kub-ico="download" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">기본 지침 불러오기</span></button>
     <span id="hubbotSeedDefaultGuidelinesStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
@@ -5560,6 +5611,16 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <button type="button" id="hubbotDryRunDreamBtn">미리보기</button>
     </div>
    </div>
+   <div id="hubbotMemList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   <div id="hubbotEvolutionsSection" class="hubbot-ops-form" hidden>
+    <div class="hubbot-card-head"><strong id="hubbotEvolutionsTitle" class="hubbot-card-title">RRSI 자기진화 제안</strong><span id="hubbotEvolutionsCount" class="hubbot-card-state">0</span></div>
+    <p class="hubbot-card-note" id="hubbotEvolutionsHint">제안을 승인하면 기억에 반영되고, 거절하거나 정리하면 목록에서 상태가 바뀝니다.</p>
+    <div id="hubbotEvolutionsList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+    <span id="hubbotEvolutionsStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+   </div>
+   </div>
+   <div id="hubbotMemFormView" class="hubbot-subview" hidden>
+    <div class="hubbot-form-back"><button type="button" id="hubbotMemFormBackBtn" class="hubbot-prov-back">← 목록으로</button><strong id="hubbotMemFormTitle" class="hubbot-form-back-title">새 공유 규칙</strong></div>
    <div class="hubbot-ops-form">
     <label for="hubbotMemTitle"><span id="hubbotMemTitleLabel">제목</span></label>
     <input id="hubbotMemTitle" name="mem_title" type="text" maxlength="120" autocomplete="off" placeholder="예: 배포 전 승인 규칙" aria-describedby="hubbotMemTitleHint">
@@ -5575,25 +5636,35 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <span id="hubbotMemScopeHint" class="hubbot-key-hint">전체는 모든 업무에, 업무·봇은 해당 디스패치에만 적용됩니다.</span>
     <div class="hubbot-ops-actions"><button type="button" id="hubbotMemAddBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">규칙 추가</span></button><span id="hubbotMemStatus" class="inline-status" role="status" aria-live="polite" hidden></span></div>
    </div>
-   <div id="hubbotMemList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
-   <div id="hubbotEvolutionsSection" class="hubbot-ops-form" hidden>
-    <div class="hubbot-card-head"><strong id="hubbotEvolutionsTitle" class="hubbot-card-title">RRSI 자기진화 제안</strong><span id="hubbotEvolutionsCount" class="hubbot-card-state">0</span></div>
-    <p class="hubbot-card-note" id="hubbotEvolutionsHint">제안을 승인하면 기억에 반영되고, 거절하거나 정리하면 목록에서 상태가 바뀝니다.</p>
-    <div id="hubbotEvolutionsList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
-    <span id="hubbotEvolutionsStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
    </div>
   </div>
   <div id="hubbotPanelMissions" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabMissions" tabindex="0" hidden>
-   <p class="hubbot-card-note" id="hubbotMissionIntro">목표를 입력하면 허브봇이 실행 단계와 담당 봇을 포함한 미션 계획을 만듭니다.</p>
+   <div id="hubbotMissionListView" class="hubbot-subview">
+    <div class="hubbot-view-bar">
+     <p class="hubbot-card-note" id="hubbotMissionIntro">목표를 입력하면 허브봇이 실행 단계와 담당 봇을 포함한 미션 계획을 만듭니다.</p>
+     <button type="button" id="hubbotMissionNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 미션</span></button>
+    </div>
+    <div id="hubbotMissionList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
+   <div id="hubbotMissionFormView" class="hubbot-subview" hidden>
+    <div class="hubbot-form-back"><button type="button" id="hubbotMissionFormBackBtn" class="hubbot-prov-back">← 목록으로</button><strong id="hubbotMissionFormTitle" class="hubbot-form-back-title">새 미션 계획</strong></div>
    <div class="hubbot-ops-form">
     <label for="hubbotMissionGoal"><span id="hubbotMissionGoalLabel">목표</span></label>
     <input id="hubbotMissionGoal" name="mission_goal" type="text" maxlength="200" autocomplete="off" placeholder="예: 이번 주 랜딩 페이지 리뉴얼 배포까지 끝내기">
     <div class="hubbot-ops-actions"><button type="button" id="hubbotMissionPlanBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="rocket" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">미션 계획 만들기</span></button><span id="hubbotMissionStatus" class="inline-status" role="status" aria-live="polite" hidden></span></div>
    </div>
-   <div id="hubbotMissionList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
   </div>
   <div id="hubbotPanelRoutines" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabRoutines" tabindex="0" hidden>
-   <p class="hubbot-card-note" id="hubbotRoutineIntro">정해진 주기마다 허브봇이 스스로 점검하고, 바뀐 점과 막힌 일만 알려 주는 루틴을 만들 수 있습니다.</p>
+   <div id="hubbotRoutineListView" class="hubbot-subview">
+    <div class="hubbot-view-bar">
+     <p class="hubbot-card-note" id="hubbotRoutineIntro">정해진 주기마다 허브봇이 스스로 점검하고, 바뀐 점과 막힌 일만 알려 주는 루틴을 만들 수 있습니다.</p>
+     <button type="button" id="hubbotRoutineNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 루틴</span></button>
+    </div>
+    <div id="hubbotRoutineList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
+   <div id="hubbotRoutineFormView" class="hubbot-subview" hidden>
+    <div class="hubbot-form-back"><button type="button" id="hubbotRoutineFormBackBtn" class="hubbot-prov-back">← 목록으로</button><strong id="hubbotRoutineFormTitle" class="hubbot-form-back-title">새 루틴</strong></div>
    <div class="hubbot-ops-form">
     <label for="hubbotRoutineTitle"><span id="hubbotRoutineTitleLabel">제목</span></label>
     <input id="hubbotRoutineTitle" name="routine_title" type="text" maxlength="120" autocomplete="off" placeholder="예: 해커톤 진행 감시·완주 루틴" aria-describedby="hubbotRoutineTitleHint">
@@ -5648,7 +5719,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <span id="hubbotRoutineStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
     </div>
    </div>
-   <div id="hubbotRoutineList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
   </div>
   <section id="hubbotPanelJobs" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabJobs" tabindex="0" hidden>
    <p class="hubbot-card-note" id="hubbotJobsIntro">허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.</p>
@@ -5668,6 +5739,73 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div id="hubbotJobsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div id="hubbotJobList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
   </section>
+  <div id="hubbotPanelModels" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabModels" tabindex="0" hidden>
+   <section id="hubbotFastModelCard" class="hubbot-model-card" role="group" aria-labelledby="hubbotFastModelTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFastModelTitle" class="hubbot-card-title">단순·일반 작업용 모델 (기본 모델)</strong><span id="hubbotFastModelState" class="hubbot-card-state">현재 모델</span></div>
+    <div id="hubbotFastModelSummary" class="hubbot-model-summary" role="group" aria-label="현재 기본 모델">
+     <span id="hubbotFastModelIcon" class="hubbot-prov-ico" aria-hidden="true"></span>
+     <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">기본 모드</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
+     <span id="hubbotFastModelPill" class="hubbot-prov-row-pill is-off">미연결</span>
+     <button type="button" id="hubbotModelsEditPrimaryBtn" class="hubbot-model-edit">제공자에서 변경</button>
+    </div>
+    <p class="hubbot-model-note" id="hubbotFastModelNote">일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.</p>
+   <section id="hubbotReasoningSection" class="hubbot-decision" role="group" aria-labelledby="hubbotReasoningTitle">
+    <div class="hubbot-card-head"><strong id="hubbotReasoningTitle" class="hubbot-card-title">추론 수준 (Reasoning Effort)</strong><span id="hubbotReasoningState" class="hubbot-decision-badge">자동</span></div>
+    <p class="hubbot-card-note" id="hubbotReasoningIntro">모델이 답을 생각하는 깊이를 조절합니다. 현재 선택한 모델이 지원하는 수준만 표시됩니다.</p>
+    <div id="hubbotReasoningEffortGroup" class="hubbot-decision-fields" role="group" aria-label="추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
+     <button type="button" data-effort="auto" aria-pressed="true">자동</button>
+     <button type="button" data-effort="off" aria-pressed="false">끄기</button>
+     <button type="button" data-effort="low" aria-pressed="false">낮음</button>
+     <button type="button" data-effort="medium" aria-pressed="false">보통</button>
+     <button type="button" data-effort="high" aria-pressed="false">높음</button>
+    </div>
+    <span id="hubbotReasoningNote" class="hubbot-key-hint" role="note" hidden></span>
+   </section>
+   </section>
+   <section id="hubbotFrontierSection" class="hubbot-model-card" role="group" aria-labelledby="hubbotFrontierTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFrontierTitle" class="hubbot-card-title">어려운 작업용 모델 (심화 모델 · 자동 승격)</strong><span id="hubbotFrontierState" class="hubbot-card-state">사용 안 함</span></div>
+    <p class="hubbot-card-note" id="hubbotFrontierIntro">빠른 판단 모델이 '적용' 상태일 때 복잡한 계획·검증 업무를 자동으로 이 모델로 승격해 5분간 유지합니다.</p>
+    <div class="hubbot-model-fields">
+     <label for="hubbotFrontierProvider">심화 모델 제공자</label>
+     <select id="hubbotFrontierProvider" name="frontier_provider" aria-describedby="hubbotFrontierProviderHint"></select>
+     <span id="hubbotFrontierProviderHint" class="hubbot-key-hint">어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.</span>
+    </div>
+    <div id="hubbotFrontierFields" class="hubbot-model-fields" hidden>
+     <label for="hubbotFrontierModel">모델</label>
+     <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+     <span id="hubbotFrontierReasoningLabel" class="hubbot-field-label">심화 추론 수준</span>
+     <div id="hubbotFrontierReasoningGroup" class="hubbot-decision-fields" role="group" aria-label="심화 추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
+      <button type="button" data-frontier-effort="low" aria-pressed="false">낮음</button>
+      <button type="button" data-frontier-effort="medium" aria-pressed="false">보통</button>
+      <button type="button" data-frontier-effort="high" aria-pressed="true">높음</button>
+     </div>
+     <div id="hubbotFrontierBaseUrlWrap" class="hubbot-model-fields" hidden>
+      <label for="hubbotFrontierBaseUrl">Base URL</label>
+      <input id="hubbotFrontierBaseUrl" name="frontier_base_url" type="url" autocomplete="off" placeholder="https://your-gateway.example/v1">
+     </div>
+     <label for="hubbotFrontierApiKey">API Key (선택)</label>
+     <input id="hubbotFrontierApiKey" name="frontier_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFrontierApiKeyHint">
+     <span id="hubbotFrontierApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFrontierApiKeyClear"><span><strong id="hubbotFrontierApiKeyClearLabel">저장된 심화 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 심화 키만 지웁니다.</span></span><input id="hubbotFrontierApiKeyClear" name="clear_frontier_api_key" type="checkbox"></label>
+    </div>
+   </section>
+   <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (장애 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
+    <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
+    <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
+    <div class="hubbot-field-grid">
+     <label for="hubbotFallbackModel">Model</label>
+     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
+     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
+     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
+     <label for="hubbotFallbackApiKey">API Key (선택)</label>
+     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
+     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
+    </div>
+   </section>
+  </div>
   <div class="hubbot-sticky-foot">
    <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div class="svc-guide-foot">
@@ -17377,6 +17515,29 @@ function applyStaticLang() {
  setTxt('#hubbotTabSub', '제공자', 'Providers');
  setTxt('#hubbotTabKey', 'LLM API 키', 'LLM API Key');
  setTxt('#hubbotTabOps', '운영 동작', 'Operations');
+ setTxt('#hubbotTabModels .hubbot-tab-lbl', '모델 설정', 'Models');
+ setTxt('#hubbotFastModelTitle', '단순·일반 작업용 모델 (기본 모델)', 'Everyday model (primary)');
+ setTxt('#hubbotFastModelNote', '일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.', 'Chat, summaries and routing run on this model.');
+ setTxt('#hubbotModelsEditPrimaryBtn', '제공자에서 변경', 'Change in providers');
+ setTxt('#hubbotFrontierTitle', '어려운 작업용 모델 (심화 모델 · 자동 승격)', 'Hard-task model (frontier, auto-promoted)');
+ setTxt('#hubbotFrontierIntro', "빠른 판단 모델이 '적용' 상태일 때 복잡한 계획·검증 업무를 자동으로 이 모델로 승격해 5분간 유지합니다.", 'When the fast decision model is applied, complex planning and verification are auto-promoted to this model for five minutes.');
+ setTxt('label[for="hubbotFrontierProvider"]', '심화 모델 제공자', 'Frontier provider');
+ setTxt('#hubbotFrontierProviderHint', '어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.', 'Only hard plans and verification are promoted here. A model you already trust keeps normal replies fast.');
+ setTxt('label[for="hubbotFrontierModel"]', '모델', 'Model');
+ setTxt('#hubbotFrontierReasoningLabel', '심화 추론 수준', 'Frontier reasoning effort');
+ setTxt('label[for="hubbotFrontierBaseUrl"]', 'Base URL', 'Base URL');
+ setTxt('label[for="hubbotFrontierApiKey"]', 'API Key (선택)', 'API Key (optional)');
+ setTxt('#hubbotFrontierApiKeyHint', '저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
+ setTxt('#hubbotFrontierApiKeyClearLabel', '저장된 심화 키 삭제', 'Delete saved frontier key');
+ setTxt('#hubbotMemNewBtn .kub-lbl', '+ 새 규칙', '+ New rule');
+ setTxt('#hubbotMissionNewBtn .kub-lbl', '+ 새 미션', '+ New mission');
+ setTxt('#hubbotRoutineNewBtn .kub-lbl', '+ 새 루틴', '+ New routine');
+ setTxt('#hubbotMemFormBackBtn', '← 목록으로', '← Back to list');
+ setTxt('#hubbotMissionFormBackBtn', '← 목록으로', '← Back to list');
+ setTxt('#hubbotRoutineFormBackBtn', '← 목록으로', '← Back to list');
+ if (!(typeof hubBotMemoryEditingId !== 'undefined' && hubBotMemoryEditingId)) setTxt('#hubbotMemFormTitle', '새 공유 규칙', 'New shared rule');
+ setTxt('#hubbotMissionFormTitle', '새 미션 계획', 'New mission plan');
+ if (!(typeof hubBotRoutineEditingId !== 'undefined' && hubBotRoutineEditingId)) setTxt('#hubbotRoutineFormTitle', '새 루틴', 'New routine');
  setTxt('#hubbotTabMemories', '공유 규칙', 'Shared Rules');
  setTxt('#hubbotTabMissions', '미션', 'Missions');
  setTxt('#hubbotTabRoutines', '루틴', 'Routines');
@@ -38735,6 +38896,7 @@ const HUBBOT_PROVIDER_DEFAULTS = Object.freeze({
  openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4.1-mini' },
  opencode: { baseUrl: 'https://opencode.ai/zen/v1', model: 'deepseek-v4.1-flash-free' },
  ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.1' },
+ 'openai-compat': { baseUrl: '', model: '' },
  'anthropic-compat': { baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
  'ocx-proxy': { baseUrl: 'http://127.0.0.1:8080/v1', model: 'glm-zcode/glm-5.3' },
 });
@@ -38754,7 +38916,8 @@ const HUBBOT_API_PROVIDER_FALLBACK = Object.freeze([
  { id: 'cerebras', label: 'Cerebras' },
  { id: 'openrouter', label: 'OpenRouter' },
  { id: 'opencode', label: 'OpenCode Zen (무료 모델)' },
- { id: 'ollama', label: 'Ollama / Custom OpenAI 호환' },
+ { id: 'ollama', label: 'Ollama (로컬)' },
+ { id: 'openai-compat', label: 'Custom OpenAI 호환' },
  { id: 'anthropic-compat', label: 'Custom Anthropic 호환' },
 ]);
 const HUBBOT_AUTH_PROVIDERS = Object.freeze([
@@ -39681,9 +39844,11 @@ let hubBotWelcomeAttempted = false;
 const HUBBOT_TAB_IDS = ['hubbotTabSub', 'hubbotTabKey', 'hubbotTabOps', 'hubbotTabMemories', 'hubbotTabMissions'];
 HUBBOT_TAB_IDS.push('hubbotTabRoutines');
 HUBBOT_TAB_IDS.push('hubbotTabJobs');
+HUBBOT_TAB_IDS.push('hubbotTabModels');
 const HUBBOT_PANEL_IDS = ['hubbotPanelSub', 'hubbotPanelKey', 'hubbotPanelOps', 'hubbotPanelMemories', 'hubbotPanelMissions'];
 HUBBOT_PANEL_IDS.push('hubbotPanelRoutines');
 HUBBOT_PANEL_IDS.push('hubbotPanelJobs');
+HUBBOT_PANEL_IDS.push('hubbotPanelModels');
 
 function hubBotSnapshot() {
  const fromDisplayed = displayed && displayed.hubbot ? displayed.hubbot : null;
@@ -39843,6 +40008,9 @@ function syncHubBotUi() {
 }
 function activateHubBotTab(tabId, moveFocus = false) {
  const target = HUBBOT_TAB_IDS.includes(tabId) ? tabId : HUBBOT_TAB_IDS[0];
+ // Every entry into an ops tab starts on its list view; the create/edit form
+ // is one deliberate step deeper.
+ if (typeof resetHubBotOpsSubViews === 'function') resetHubBotOpsSubViews();
  // #hubbotTabKey stays in the DOM for panel wiring but is hidden; panelKey
  // details keep the visible "제공자" tab selected so tabs never appear to jump.
  const visualTab = target === 'hubbotTabKey' ? 'hubbotTabSub' : target;
@@ -39869,6 +40037,11 @@ function activateHubBotTab(tabId, moveFocus = false) {
  if (target === 'hubbotTabOps') void loadHubBotSkills();
  if (target === 'hubbotTabMemories') { void loadHubBotDreamHistory(); void loadHubBotEvolutions(); }
  if (target === 'hubbotTabRoutines') void loadHubBotRoutines();
+ if (target === 'hubbotTabModels') {
+  const cfg = hubBotConfigCache && typeof hubBotConfigCache === 'object' ? hubBotConfigCache : {};
+  if (typeof renderHubBotPrimaryModelCard === 'function') renderHubBotPrimaryModelCard(cfg);
+  if (typeof renderHubBotFrontierSection === 'function') renderHubBotFrontierSection(cfg);
+ }
  if (target === 'hubbotTabJobs') void loadHubBotJobs(true);
 }
 async function loadHubBotConfig(force = false) {
@@ -39887,6 +40060,8 @@ function syncHubBotDialog() {
  renderHubBotDecisionSection();
  renderHubBotFallbackSection();
  renderHubBotOpenCodeCard();
+ if (typeof renderHubBotPrimaryModelCard === 'function') renderHubBotPrimaryModelCard(cfg);
+ if (typeof renderHubBotFrontierSection === 'function') renderHubBotFrontierSection(cfg);
  const providerSel = $('hubbotApiProvider');
  const provider = text(cfg.provider).trim();
  if (providerSel && provider && Array.from(providerSel.options).some(o => o.value === provider)) providerSel.value = provider;
@@ -39979,6 +40154,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  setHubBotSettingsStatus('', 'success');
  setHubBotAuthStatus('', 'success');
  if (typeof hubBotResetProviderDetail === 'function') hubBotResetProviderDetail({ restoreSnapshot: true });
+ if (typeof resetHubBotOpsSubViews === 'function') resetHubBotOpsSubViews();
  activateHubBotTab(tabId, false);
  if (!dlg.open) dlg.showModal();
  dlg.scrollTop = 0;
@@ -40123,8 +40299,21 @@ function collectHubBotConfigFormValues() {
   saveIntent: typeof hubBotProviderSaveIntent === 'function' ? hubBotProviderSaveIntent() : undefined,
  };
 }
+// A custom OpenAI-compatible endpoint is only usable once both the address and
+// the model name are filled in; the same guard covers save and connection test.
+function hubBotCustomCompatIncomplete() {
+ const sel = $('hubbotApiProvider');
+ if (!sel || text(sel.value).trim() !== 'openai-compat') return false;
+ const intent = typeof hubBotProviderSaveIntent === 'function' ? hubBotProviderSaveIntent() : 'api';
+ if (intent === 'preserve') return false;
+ return !text($('hubbotApiBaseUrl') && $('hubbotApiBaseUrl').value).trim() || !text($('hubbotApiModel') && $('hubbotApiModel').value).trim();
+}
 async function saveHubBotConfig() {
  const btn = $('hubbotSaveBtn');
+ if (hubBotCustomCompatIncomplete()) {
+  setHubBotSettingsStatus(t('Custom OpenAI 호환은 Base URL과 모델을 모두 입력해야 저장됩니다.', 'A custom OpenAI-compatible provider needs both a base URL and a model.'), 'error');
+  return;
+ }
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  setHubBotSettingsStatus(t('저장 중…', 'Saving…'), 'success');
  try {
@@ -40132,6 +40321,7 @@ async function saveHubBotConfig() {
   Object.assign(payload, buildHubBotDecisionPayload(collectHubBotDecisionFormValues()));
   Object.assign(payload, buildHubBotFallbackPayload(collectHubBotFallbackFormValues()));
   Object.assign(payload, typeof buildHubBotWebSearchPayload === 'function' ? buildHubBotWebSearchPayload() : {});
+  Object.assign(payload, typeof buildHubBotFrontierPayload === 'function' ? buildHubBotFrontierPayload(hubBotConfigCache || {}) : {});
   const res = await api('/api/hubbot/config', { method: 'PUT', body: JSON.stringify(payload) });
   hubBotConfigCache = hubBotConfigFromResponse(res);
   syncHubBotDialog();
@@ -40145,6 +40335,10 @@ async function saveHubBotConfig() {
 }
 async function testHubBotConnection() {
  const btn = $('hubbotTestBtn');
+ if (hubBotCustomCompatIncomplete()) {
+  setHubBotSettingsStatus(t('Custom OpenAI 호환은 Base URL과 모델을 먼저 입력해 주세요.', 'Enter the base URL and model for the custom OpenAI-compatible provider first.'), 'error');
+  return;
+ }
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  setHubBotSettingsStatus(t('연결을 확인하는 중…', 'Testing connection…'), 'success');
  try {
@@ -40897,6 +41091,7 @@ async function loadHubBotMemories(force = false) {
 }
 async function addHubBotMemory() {
  const titleEl = $('hubbotMemTitle'), ruleEl = $('hubbotMemRule'), scopeEl = $('hubbotMemScope');
+ const editingId = typeof hubBotMemoryEditingId === 'string' ? hubBotMemoryEditingId : '';
  const title = titleEl ? titleEl.value.trim() : '';
  const rule = ruleEl ? ruleEl.value.trim() : '';
  const scope = scopeEl ? text(scopeEl.value).trim() || 'global' : 'global';
@@ -40908,13 +41103,20 @@ async function addHubBotMemory() {
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  status('hubbotMemStatus', '', 'success');
  try {
-  await api('/api/hubbot/memories', { method: 'POST', body: JSON.stringify({ title: title || rule.slice(0, 40), rule, scope, active: true }) });
+  if (editingId) {
+   // Editing omits `active` on purpose so a paused rule stays paused, and the
+   // scope keeps whatever value the card carried even outside the 3 presets.
+   await api('/api/hubbot/memories/' + encodeURIComponent(editingId), { method: 'PATCH', body: JSON.stringify({ title: title || rule.slice(0, 40), rule, scope }) });
+  } else {
+   await api('/api/hubbot/memories', { method: 'POST', body: JSON.stringify({ title: title || rule.slice(0, 40), rule, scope, active: true }) });
+  }
+  if (typeof closeHubBotMemForm === 'function') closeHubBotMemForm();
   if (titleEl) titleEl.value = '';
   if (ruleEl) ruleEl.value = '';
   if (scopeEl) scopeEl.value = 'global';
   hubBotMemoriesCache = [];
   await loadHubBotMemories(true);
-  status('hubbotMemStatus', t('규칙을 추가했습니다.', 'Rule added.'), 'success');
+  status('hubbotMemStatus', editingId ? t('규칙을 수정했습니다.', 'Rule updated.') : t('규칙을 추가했습니다.', 'Rule added.'), 'success');
   if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {
@@ -42663,6 +42865,190 @@ function buildHubBotWebSearchPayload(values) {
  if (v.clearTavilyApiKey === true) payload.clear_tavily_api_key = true;
  return payload;
 }
+
+// --- HubBot model tiers: fast/default card + frontier (auto-promote) card ---
+// The 모델 설정 tab owns three cards: the saved primary model, the optional
+// frontier model used for hard plans/verification, and the error fallback.
+// Everything here is a top-level function declaration on purpose: this module
+// must not introduce top-level `let`/`const` state (the module-count and
+// line-cap gates depend on it), so hydration flags live on function objects.
+function hubBotFrontierProviderCatalog() {
+ return [
+  { id: 'none', labelKo: '사용 안 함 (기본 모델만 사용)', labelEn: 'Off (primary model only)', baseUrl: '', model: '', needsBaseUrl: false, needsKey: false },
+  { id: 'anthropic', labelKo: 'Anthropic (Claude)', labelEn: 'Anthropic (Claude)', baseUrl: 'https://api.anthropic.com', model: 'claude-opus-4-1', needsBaseUrl: false, needsKey: true },
+  { id: 'openai', labelKo: 'OpenAI', labelEn: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5.1', needsBaseUrl: false, needsKey: true },
+  { id: 'google', labelKo: 'Google Gemini', labelEn: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-pro', needsBaseUrl: false, needsKey: true },
+  { id: 'zai', labelKo: 'Z.AI · GLM', labelEn: 'Z.AI · GLM', baseUrl: 'https://api.z.ai/api/coding/paas/v4', model: 'glm-5.3', needsBaseUrl: false, needsKey: true },
+  { id: 'openrouter', labelKo: 'OpenRouter', labelEn: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-5.1', needsBaseUrl: false, needsKey: true },
+  { id: 'opencode', labelKo: 'OpenCode Zen', labelEn: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', model: 'deepseek-v4.1-flash-free', needsBaseUrl: false, needsKey: false },
+  { id: 'ocx-proxy', labelKo: 'OpenCodex 게이트웨이 (ocx)', labelEn: 'OpenCodex gateway (ocx)', baseUrl: 'http://127.0.0.1:8080/v1', model: 'glm-zcode/glm-5.3', needsBaseUrl: true, needsKey: false },
+  { id: 'ollama', labelKo: 'Ollama (로컬)', labelEn: 'Ollama (local)', baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.1', needsBaseUrl: true, needsKey: false },
+  { id: 'openai-compat', labelKo: 'Custom OpenAI 호환', labelEn: 'Custom OpenAI-compatible', baseUrl: '', model: '', needsBaseUrl: true, needsKey: true },
+  { id: 'anthropic-compat', labelKo: 'Custom Anthropic 호환', labelEn: 'Custom Anthropic-compatible', baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5', needsBaseUrl: true, needsKey: true },
+ ];
+}
+function hubBotFrontierProviderFor(id) {
+ const wanted = text(id).trim() || 'none';
+ const catalog = hubBotFrontierProviderCatalog();
+ return catalog.find(entry => entry.id === wanted) || catalog[0];
+}
+function hubBotFrontierProviderKnown(id) {
+ const wanted = text(id).trim();
+ if (!wanted) return false;
+ return hubBotFrontierProviderCatalog().some(entry => entry.id === wanted);
+}
+// Renders the current primary model summary (icon + provider/model + status +
+// the jump button that sends the user back to the provider list).
+function renderHubBotPrimaryModelCard(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ const card = $('hubbotFastModelCard');
+ if (!card) return;
+ const activeId = typeof hubBotActiveProviderId === 'function' ? hubBotActiveProviderId(src) : text(src.provider).trim();
+ const iconHost = $('hubbotFastModelIcon');
+ if (iconHost) {
+  iconHost.replaceChildren(typeof hubBotProviderIconSvg === 'function' ? hubBotProviderIconSvg(activeId || '') : document.createTextNode(''));
+ }
+ const provider = text(src.provider).trim();
+ const model = text(src.model).trim();
+ const connected = Boolean(provider) && provider !== 'none';
+ const name = $('hubbotFastModelName');
+ if (name) name.textContent = connected ? (model || provider) : t('기본 모드', 'Basic mode');
+ const meta = $('hubbotFastModelMeta');
+ if (meta) meta.textContent = connected ? provider + (model ? ' · ' + model : '') : t('연결된 제공자가 없습니다.', 'No connected provider yet.');
+ const pill = $('hubbotFastModelPill');
+ if (pill) {
+  pill.className = 'hubbot-prov-row-pill ' + (connected ? 'is-ok' : 'is-off');
+  pill.textContent = connected ? t('연결됨', 'Connected') : t('미연결', 'Not connected');
+ }
+ const state = $('hubbotFastModelState');
+ if (state) state.textContent = connected ? t('현재 모델', 'Active model') : t('기본 모드', 'Basic mode');
+ const jump = $('hubbotModelsEditPrimaryBtn');
+ if (jump) {
+  jump.dataset.primaryProvider = connected ? activeId : '';
+  jump.textContent = connected ? t('제공자에서 변경', 'Change in providers') : t('제공자 연결', 'Connect a provider');
+ }
+}
+function syncHubBotFrontierEffortUi() {
+ const group = $('hubbotFrontierReasoningGroup');
+ if (!group) return;
+ const picked = text(group.dataset.effort).trim() || 'high';
+ for (const btn of group.querySelectorAll('button[data-frontier-effort]')) {
+  btn.setAttribute('aria-pressed', btn.dataset.frontierEffort === picked ? 'true' : 'false');
+ }
+}
+function syncHubBotFrontierVisibility() {
+ const sel = $('hubbotFrontierProvider');
+ const provider = sel ? text(sel.value).trim() || 'none' : 'none';
+ const fields = $('hubbotFrontierFields');
+ if (fields) fields.hidden = provider === 'none';
+ const spec = hubBotFrontierProviderFor(provider);
+ const baseWrap = $('hubbotFrontierBaseUrlWrap');
+ if (baseWrap) baseWrap.hidden = !spec.needsBaseUrl;
+ const state = $('hubbotFrontierState');
+ if (state) {
+  state.textContent = provider === 'none' ? t('사용 안 함', 'Off') : t('활성', 'Enabled');
+  state.className = 'hubbot-card-state ' + (provider === 'none' ? '' : 'is-ok');
+ }
+ syncHubBotFrontierEffortUi();
+}
+function onHubBotFrontierProviderChange() {
+ const sel = $('hubbotFrontierProvider');
+ const spec = hubBotFrontierProviderFor(sel ? sel.value : 'none');
+ const modelEl = $('hubbotFrontierModel');
+ // Never inherit the previous provider's model or endpoint on a switch: put
+ // the new provider's defaults (or empty for a custom endpoint) in place.
+ if (modelEl) modelEl.value = text(spec.model);
+ const baseEl = $('hubbotFrontierBaseUrl');
+ if (baseEl) baseEl.value = text(spec.baseUrl);
+ syncHubBotFrontierVisibility();
+}
+function renderHubBotFrontierSection(cfg) {
+ const section = $('hubbotFrontierSection');
+ if (!section) return;
+ const src = hubBotPlainObject(cfg) || {};
+ const sel = $('hubbotFrontierProvider');
+ if (!sel) return;
+ const storedProvider = text(src.frontier_provider).trim() || 'none';
+ const storedBaseUrl = text(src.frontier_base_url).trim();
+ sel.replaceChildren();
+ for (const entry of hubBotFrontierProviderCatalog()) {
+  const option = document.createElement('option');
+  option.value = entry.id;
+  option.textContent = t(entry.labelKo, entry.labelEn);
+  sel.append(option);
+ }
+ // An unknown stored provider id is preserved as its own option instead of
+ // being silently rewritten to `none` on the next save.
+ if (!hubBotFrontierProviderKnown(storedProvider)) {
+  const option = document.createElement('option');
+  option.value = storedProvider;
+  option.textContent = storedProvider;
+  sel.append(option);
+ }
+ sel.value = storedProvider;
+ const spec = hubBotFrontierProviderFor(storedProvider);
+ if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = text(src.frontier_model).trim() || spec.model;
+ if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = storedBaseUrl || spec.baseUrl;
+ if ($('hubbotFrontierApiKey')) $('hubbotFrontierApiKey').value = '';
+ if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = false;
+ const keySaved = hubBotKeySavedFlag(src.has_frontier_api_key) || Boolean(text(src.frontier_api_key_hint).trim());
+ const keyInput = $('hubbotFrontierApiKey');
+ if (keyInput) {
+  keyInput.placeholder = hubBotKeyPlaceholder(keySaved);
+  keyInput.disabled = !spec.needsKey;
+ }
+ const keyHint = $('hubbotFrontierApiKeyHint');
+ if (keyHint) keyHint.textContent = hubBotKeyStatusText(keySaved, src.frontier_api_key_hint);
+ const group = $('hubbotFrontierReasoningGroup');
+ if (group) {
+  const effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
+  group.dataset.effort = ['low', 'medium', 'high'].indexOf(effort) >= 0 ? effort : 'high';
+ }
+ renderHubBotFrontierSection._hydrated = true;
+ renderHubBotFrontierSection._hydratedProvider = storedProvider;
+ renderHubBotFrontierSection._storedBaseUrl = storedBaseUrl;
+ syncHubBotFrontierVisibility();
+}
+function collectHubBotFrontierFormValues() {
+ const sel = $('hubbotFrontierProvider');
+ const group = $('hubbotFrontierReasoningGroup');
+ return {
+  provider: sel ? text(sel.value).trim() || 'none' : 'none',
+  model: $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : '',
+  baseUrl: $('hubbotFrontierBaseUrl') ? $('hubbotFrontierBaseUrl').value : '',
+  apiKey: $('hubbotFrontierApiKey') ? $('hubbotFrontierApiKey').value : '',
+  clearApiKey: Boolean($('hubbotFrontierApiKeyClear') && $('hubbotFrontierApiKeyClear').checked),
+  effort: group ? text(group.dataset.effort).trim() || 'high' : 'high',
+ };
+}
+// Early saves (before the models tab was ever rendered) must not blank the
+// stored frontier config, so an unhydrated form returns an empty payload.
+function buildHubBotFrontierPayload(cfg) {
+ if (!renderHubBotFrontierSection._hydrated) return {};
+ const src = hubBotPlainObject(cfg) || {};
+ const v = collectHubBotFrontierFormValues();
+ const spec = hubBotFrontierProviderFor(v.provider);
+ const switching = text(v.provider).trim() !== text(renderHubBotFrontierSection._hydratedProvider).trim();
+ const typedBaseUrl = text(v.baseUrl).trim();
+ // Same provider: keep whatever is in the field (which may be the stored
+ // value). Switched provider: the change handler already refilled the field, so
+ // the only way an old endpoint could survive is if it still equals the value
+ // that was stored for the previous provider. Never echo that one.
+ const storedBase = text(renderHubBotFrontierSection._storedBaseUrl).trim();
+ const previousDefault = text(hubBotFrontierProviderFor(renderHubBotFrontierSection._hydratedProvider).baseUrl).trim();
+ const echoesOldProvider = switching && ((storedBase && typedBaseUrl === storedBase) || (!storedBase && typedBaseUrl && typedBaseUrl === previousDefault));
+ const baseUrl = echoesOldProvider ? (spec.needsBaseUrl ? text(spec.baseUrl) : '') : typedBaseUrl;
+ const payload = {
+  frontier_provider: spec.id,
+  frontier_model: text(v.model).trim() || spec.model,
+  frontier_base_url: baseUrl,
+  frontier_reasoning_effort: ['low', 'medium', 'high'].indexOf(text(v.effort).trim()) >= 0 ? text(v.effort).trim() : 'high',
+ };
+ const apiKey = text(v.apiKey).trim();
+ if (apiKey) payload.frontier_api_key = apiKey;
+ if (v.clearApiKey === true) payload.clear_frontier_api_key = true;
+ return payload;
+}
 function renderHubBotDefaultGuidelines() {
  const card = $('hubbotDefaultGuidelinesDetails');
  const cfg = hubBotConfigCache && typeof hubBotConfigCache === 'object' ? hubBotConfigCache : {};
@@ -42722,6 +43108,93 @@ async function seedHubBotDefaultGuidelines() {
   if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
  }
 }
+// Shared list <-> form switcher for the three ops tabs. Each tab keeps its
+// list view mounted and only toggles `hidden` so state and scroll survive.
+function hubBotSetSubview(listId, formId, showForm) {
+ const list = $(listId), form = $(formId);
+ if (list) list.hidden = showForm === true;
+ if (form) form.hidden = showForm !== true;
+}
+function hubBotSetSubviewTitle(id, textValue) {
+ const node = $(id);
+ if (node) node.textContent = textValue;
+}
+function hubBotSetButtonLabel(id, labelText) {
+ const btn = $(id);
+ if (!btn) return;
+ const lbl = btn.querySelector('.kub-lbl');
+ if (lbl) lbl.textContent = labelText;
+ else btn.textContent = labelText;
+}
+
+let hubBotMemoryEditingId = '';
+let hubBotRoutineEditingId = '';
+let hubBotRoutineEditingTimezone = '';
+
+// A rule may carry a scope outside the three presets (for example an older
+// version's custom scope). Re-adding it as a temporary option keeps the PATCH
+// lossless instead of silently downgrading the rule to `global`.
+function hubBotApplyMemoryScope(scope) {
+ const sel = $('hubbotMemScope');
+ if (!sel) return;
+ const wanted = text(scope).trim();
+ for (const opt of Array.from(sel.options)) {
+  if (HUBBOT_MEMORY_SCOPES.indexOf(opt.value) < 0) opt.remove();
+ }
+ if (wanted && !HUBBOT_MEMORY_SCOPES.includes(wanted)) {
+  const opt = document.createElement('option');
+  opt.value = wanted;
+  opt.textContent = wanted;
+  opt.dataset.tempScope = '1';
+  sel.append(opt);
+ }
+ sel.value = wanted && Array.from(sel.options).some(o => o.value === wanted) ? wanted : 'global';
+}
+function openHubBotMemForm(mem) {
+ const m = mem && typeof mem === 'object' ? mem : null;
+ hubBotMemoryEditingId = m && m.id ? text(m.id).trim() : '';
+ const titleEl = $('hubbotMemTitle'), ruleEl = $('hubbotMemRule');
+ if (titleEl) titleEl.value = m ? text(m.title) : '';
+ if (ruleEl) ruleEl.value = m ? text(m.rule) : '';
+ hubBotApplyMemoryScope(m ? m.scope : 'global');
+ hubBotSetSubviewTitle('hubbotMemFormTitle', hubBotMemoryEditingId ? t('공유 규칙 수정', 'Edit shared rule') : t('새 공유 규칙', 'New shared rule'));
+ hubBotSetButtonLabel('hubbotMemAddBtn', hubBotMemoryEditingId ? t('규칙 저장', 'Save rule') : t('규칙 추가', 'Add rule'));
+ status('hubbotMemStatus', '', 'success');
+ hubBotSetSubview('hubbotMemListView', 'hubbotMemFormView', true);
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (titleEl && typeof titleEl.focus === 'function') titleEl.focus({ preventScroll: true });
+}
+function closeHubBotMemForm() {
+ hubBotMemoryEditingId = '';
+ const titleEl = $('hubbotMemTitle'), ruleEl = $('hubbotMemRule');
+ if (titleEl) titleEl.value = '';
+ if (ruleEl) ruleEl.value = '';
+ hubBotApplyMemoryScope('global');
+ hubBotSetSubviewTitle('hubbotMemFormTitle', t('새 공유 규칙', 'New shared rule'));
+ hubBotSetButtonLabel('hubbotMemAddBtn', t('규칙 추가', 'Add rule'));
+ hubBotSetSubview('hubbotMemListView', 'hubbotMemFormView', false);
+}
+function openHubBotMissionForm() {
+ const goalEl = $('hubbotMissionGoal');
+ if (goalEl) goalEl.value = '';
+ status('hubbotMissionStatus', '', 'success');
+ hubBotSetSubviewTitle('hubbotMissionFormTitle', t('새 미션 계획', 'New mission plan'));
+ hubBotSetSubview('hubbotMissionListView', 'hubbotMissionFormView', true);
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (goalEl && typeof goalEl.focus === 'function') goalEl.focus({ preventScroll: true });
+}
+function closeHubBotMissionForm() {
+ const goalEl = $('hubbotMissionGoal');
+ if (goalEl) goalEl.value = '';
+ hubBotSetSubview('hubbotMissionListView', 'hubbotMissionFormView', false);
+}
+function resetHubBotOpsSubViews() {
+ if (typeof closeHubBotMemForm === 'function') closeHubBotMemForm();
+ if (typeof closeHubBotMissionForm === 'function') closeHubBotMissionForm();
+ if (typeof closeHubBotRoutineForm === 'function') closeHubBotRoutineForm();
+}
 function renderHubBotMemories() {
  const host = $('hubbotMemList');
  if (!host) return;
@@ -42736,7 +43209,7 @@ function renderHubBotMemories() {
    host.append(el('p', 'hubbot-ops-empty', t('공용 기본 운영 지침 ' + defaults.length + '개가 이미 자동 적용 중입니다. 개별 규칙을 직접 켜고 끄거나 수정하려면 \'기본 지침 불러오기\'를 눌러 주세요.', defaults.length + ' built-in operating guidelines are already active. Press "Load Default Guidelines" to manage them individually.')));
    return;
   }
-  host.append(el('p', 'hubbot-ops-empty', t('아직 공유 규칙이 없습니다. 위에서 첫 규칙을 추가해 보세요.', 'No shared rules yet. Add the first rule above.')));
+  host.append(el('p', 'hubbot-ops-empty', t('아직 공유 규칙이 없습니다. 오른쪽 위 + 새 규칙으로 첫 규칙을 추가해 보세요.', 'No shared rules yet. Use + New rule above to add the first one.')));
   return;
  }
  for (const mem of hubBotMemoriesCache) {
@@ -42750,6 +43223,12 @@ function renderHubBotMemories() {
   item.append(head);
   if (mem.rule) item.append(el('p', 'hubbot-ops-rule', mem.rule));
   const acts = el('div', 'hubbot-ops-acts');
+  const edit = el('button', 'hubbot-ops-edit');
+  edit.type = 'button';
+  edit.setAttribute('aria-label', t((mem.title || '규칙') + ' 수정', 'Edit ' + (mem.title || 'rule')));
+  edit.append(createKubaiIcon('edit', { size: 'sm' }), el('span', 'kub-lbl', t('수정', 'Edit')));
+  edit.addEventListener('click', () => openHubBotMemForm(mem));
+  acts.append(edit);
   const toggle = el('button', 'hubbot-ops-badge ' + (mem.active ? 'is-active' : 'is-muted'), mem.active ? t('사용 중', 'Active') : t('꺼짐', 'Off'));
   toggle.type = 'button';
   toggle.setAttribute('aria-pressed', String(mem.active));
@@ -43369,7 +43848,65 @@ function hubBotRoutineSelectedDays() {
  }
  return picked;
 }
+function openHubBotRoutineForm(routine) {
+ const r = routine && typeof routine === 'object' ? routine : null;
+ hubBotRoutineEditingId = r && r.id ? text(r.id).trim() : '';
+ // Keeps the routine's own timezone on edit: never rewrite a stored zone with
+ // the current browser/UI default just because the form was reopened.
+ hubBotRoutineEditingTimezone = r ? text(r.timezone).trim() : '';
+ const titleEl = $('hubbotRoutineTitle'), promptEl = $('hubbotRoutinePrompt');
+ if (titleEl) titleEl.value = r ? text(r.title) : '';
+ if (promptEl) promptEl.value = r ? text(r.prompt) : '';
+ const kindEl = $('hubbotRoutineKind');
+ if (kindEl) kindEl.value = r ? text(r.schedule_kind).trim() || 'interval' : 'interval';
+ const intervalEl = $('hubbotRoutineInterval');
+ if (intervalEl) intervalEl.value = String(r ? hubBotClampRoutineInterval(r.interval_minutes) : HUBBOT_ROUTINE_DEFAULT_INTERVAL);
+ const timeEl = $('hubbotRoutineTime');
+ if (timeEl) timeEl.value = r ? hubBotRoutineTimeValue(r.time_of_day) : '09:00';
+ const notifyEl = $('hubbotRoutineNotify');
+ if (notifyEl) notifyEl.value = r && HUBBOT_ROUTINE_NOTIFY_POLICIES.includes(r.notify_policy) ? r.notify_policy : 'changes_only';
+ const outreachEl = $('hubbotRoutineOutreach');
+ if (outreachEl) outreachEl.checked = r ? r.allow_bot_outreach !== false : true;
+ // Empty quiet hours must clear the time inputs: a leftover `00:00` would
+ // silently introduce a quiet window that was never configured.
+ const quietStartEl = $('hubbotRoutineQuietStart'), quietEndEl = $('hubbotRoutineQuietEnd');
+ if (quietStartEl) quietStartEl.value = r ? text(r.quiet_hours_start).trim() : '';
+ if (quietEndEl) quietEndEl.value = r ? text(r.quiet_hours_end).trim() : '';
+ const days = r && Array.isArray(r.days_of_week) ? r.days_of_week.map(Number) : [];
+ const host = $('hubbotRoutineDays');
+ if (host && typeof host.querySelectorAll === 'function') {
+  for (const input of host.querySelectorAll('input[type="checkbox"]')) {
+   input.checked = days.indexOf(Number(input.value)) >= 0;
+  }
+ }
+ syncHubBotRoutineKindUi();
+ hubBotSetSubviewTitle('hubbotRoutineFormTitle', hubBotRoutineEditingId ? t('루틴 수정', 'Edit routine') : t('새 루틴', 'New routine'));
+ hubBotSetButtonLabel('hubbotRoutineCreateBtn', hubBotRoutineEditingId ? t('루틴 저장', 'Save routine') : t('루틴 추가', 'Add routine'));
+ status('hubbotRoutineStatus', '', 'success');
+ hubBotSetSubview('hubbotRoutineListView', 'hubbotRoutineFormView', true);
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (titleEl && typeof titleEl.focus === 'function') titleEl.focus({ preventScroll: true });
+}
+function closeHubBotRoutineForm() {
+ hubBotRoutineEditingId = '';
+ hubBotRoutineEditingTimezone = '';
+ const titleEl = $('hubbotRoutineTitle'), promptEl = $('hubbotRoutinePrompt');
+ if (titleEl) titleEl.value = '';
+ if (promptEl) promptEl.value = '';
+ const quietStartEl = $('hubbotRoutineQuietStart'), quietEndEl = $('hubbotRoutineQuietEnd');
+ if (quietStartEl) quietStartEl.value = '';
+ if (quietEndEl) quietEndEl.value = '';
+ const host = $('hubbotRoutineDays');
+ if (host && typeof host.querySelectorAll === 'function') {
+  for (const input of host.querySelectorAll('input[type="checkbox"]')) input.checked = false;
+ }
+ hubBotSetSubviewTitle('hubbotRoutineFormTitle', t('새 루틴', 'New routine'));
+ hubBotSetButtonLabel('hubbotRoutineCreateBtn', t('루틴 추가', 'Add routine'));
+ hubBotSetSubview('hubbotRoutineListView', 'hubbotRoutineFormView', false);
+}
 function focusHubBotRoutineTitle() {
+ openHubBotRoutineForm(null);
  const input = $('hubbotRoutineTitle');
  if (input && typeof input.focus === 'function') input.focus();
 }
@@ -43413,6 +43950,7 @@ async function createHubBotRoutine() {
   return;
  }
  const notifyRaw = notifyEl ? text(notifyEl.value).trim().toLowerCase() : 'changes_only';
+ const editingId = hubBotRoutineEditingId;
  const payload = {
   title: title || clipText(prompt, 40),
   prompt,
@@ -43420,27 +43958,36 @@ async function createHubBotRoutine() {
   interval_minutes: hubBotClampRoutineInterval(intervalEl ? intervalEl.value : HUBBOT_ROUTINE_DEFAULT_INTERVAL),
   time_of_day: hubBotRoutineTimeValue(timeEl ? timeEl.value : ''),
   days_of_week: kind === 'weekly' ? days : [],
-  timezone: hubBotRoutineTimezoneValue(),
+  timezone: (editingId ? hubBotRoutineEditingTimezone : '') || hubBotRoutineTimezoneValue(),
   notify_policy: HUBBOT_ROUTINE_NOTIFY_POLICIES.indexOf(notifyRaw) >= 0 ? notifyRaw : 'changes_only',
   allow_bot_outreach: outreachEl ? outreachEl.checked !== false : true,
   quiet_hours_start: quietStartEl ? text(quietStartEl.value).trim() : '',
   quiet_hours_end: quietEndEl ? text(quietEndEl.value).trim() : '',
-  enabled: true,
  };
+ // Editing never sends `enabled`, so a paused routine stays paused.
+ if (!editingId) payload.enabled = true;
  const btn = $('hubbotRoutineCreateBtn');
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
- status('hubbotRoutineStatus', t('루틴을 만드는 중…', 'Creating the routine…'), 'success');
+ status('hubbotRoutineStatus', editingId ? t('루틴을 저장하는 중…', 'Saving the routine…') : t('루틴을 만드는 중…', 'Creating the routine…'), 'success');
  try {
-  const res = await api('/api/hubbot/routines', { method: 'POST', body: JSON.stringify(payload) });
+  const res = editingId
+   ? await api('/api/hubbot/routines/' + encodeURIComponent(editingId), { method: 'PATCH', body: JSON.stringify(payload) })
+   : await api('/api/hubbot/routines', { method: 'POST', body: JSON.stringify(payload) });
   const created = hubBotRoutineFromResponse(res);
   if (created) hubBotRoutinesCache = [created].concat(hubBotRoutinesCache.filter(r => r.id !== created.id));
-  if (titleEl) titleEl.value = '';
-  if (promptEl) promptEl.value = '';
   hubBotRoutinesAvailable = true;
-  renderHubBotRoutines();
+  if (editingId) {
+   hubBotRoutinesCache = [];
+   closeHubBotRoutineForm();
+   await loadHubBotRoutines(true);
+  } else {
+   if (titleEl) titleEl.value = '';
+   if (promptEl) promptEl.value = '';
+   renderHubBotRoutines();
+   status('hubbotRoutineStatus', t('루틴을 추가했습니다.', 'Routine added.'), 'success');
+   focusHubBotRoutineTitle();
+  }
   renderHubBotNeedsYouBar();
-  status('hubbotRoutineStatus', t('루틴을 추가했습니다.', 'Routine added.'), 'success');
-  focusHubBotRoutineTitle();
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {
    hubBotRoutinesAvailable = false;
@@ -43570,6 +44117,12 @@ function renderHubBotRoutines() {
   const receiptText = latestReceipt ? formatUsageReceiptBadge(latestReceipt, lang !== 'en') : '';
   if (receiptText) item.append(el('p', 'hubbot-usage-receipt', receiptText));
   const acts = el('div', 'hubbot-ops-acts');
+  const editBtn = el('button', 'hubbot-ops-edit');
+  editBtn.type = 'button';
+  editBtn.setAttribute('aria-label', t((routine.title || '루틴') + ' 수정', 'Edit ' + (routine.title || 'routine')));
+  editBtn.append(createKubaiIcon('edit', { size: 'sm' }), el('span', 'kub-lbl', t('수정', 'Edit')));
+  editBtn.addEventListener('click', () => openHubBotRoutineForm(routine));
+  acts.append(editBtn);
   const runBtn = el('button', 'primary');
   runBtn.type = 'button';
   runBtn.disabled = statusKey === 'running';
@@ -44240,6 +44793,17 @@ if ($('hubbotSettingsDialog')) {
   if (focusTarget && typeof focusTarget.focus === 'function' && document.contains(focusTarget)) focusTarget.focus();
  });
 }
+// Roving focus walks the visible [role=tab] buttons in DOM order. The hidden
+// #hubbotTabKey stays in the DOM for panel wiring but is never a stop, so
+// Left/Right step 제공자 -> 모델 설정 -> 운영 동작 -> ...
+function hubBotRovableTabs() {
+ const list = Array.from(document.querySelectorAll('.hubbot-tabs [role="tab"]'));
+ return list.filter(tab => {
+  if (tab.hidden) return false;
+  if (tab.getAttribute('aria-hidden') === 'true') return false;
+  return tab.getClientRects().length > 0;
+ });
+}
 for (const id of HUBBOT_TAB_IDS) {
  const tab = $(id);
  if (!tab) continue;
@@ -44247,14 +44811,12 @@ for (const id of HUBBOT_TAB_IDS) {
  tab.addEventListener('keydown', event => {
   if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
-  const idx = HUBBOT_TAB_IDS.indexOf(id);
-  let nextIdx = hubBotNextTabIndex(idx, event.key, HUBBOT_TAB_IDS.length);
-  // #hubbotTabKey is hidden, so keyboard navigation must step over it.
-  if (HUBBOT_TAB_IDS[nextIdx] === 'hubbotTabKey') {
-   const dir = (event.key === 'ArrowLeft' || event.key === 'ArrowUp' || event.key === 'End') ? -1 : 1;
-   nextIdx = (nextIdx + dir + HUBBOT_TAB_IDS.length) % HUBBOT_TAB_IDS.length;
-  }
-  activateHubBotTab(HUBBOT_TAB_IDS[nextIdx], true);
+  const tabs = hubBotRovableTabs();
+  if (!tabs.length) return;
+  const current = tabs.indexOf(tab);
+  const nextIdx = hubBotNextTabIndex(current < 0 ? 0 : current, event.key, tabs.length);
+  const next = tabs[nextIdx];
+  if (next && next.id) activateHubBotTab(next.id, true);
  });
 }
 if ($('hubbotSettingsForm')) $('hubbotSettingsForm').addEventListener('submit', event => {
@@ -44356,6 +44918,12 @@ document.addEventListener('keydown', event => {
  closeHubBotStalledPopover(true);
 }, true);
 if ($('hubbotMemAddBtn')) $('hubbotMemAddBtn').addEventListener('click', () => { void addHubBotMemory(); });
+if ($('hubbotMemNewBtn')) $('hubbotMemNewBtn').addEventListener('click', () => openHubBotMemForm(null));
+if ($('hubbotMemFormBackBtn')) $('hubbotMemFormBackBtn').addEventListener('click', () => closeHubBotMemForm());
+if ($('hubbotMissionNewBtn')) $('hubbotMissionNewBtn').addEventListener('click', () => openHubBotMissionForm());
+if ($('hubbotMissionFormBackBtn')) $('hubbotMissionFormBackBtn').addEventListener('click', () => closeHubBotMissionForm());
+if ($('hubbotRoutineNewBtn')) $('hubbotRoutineNewBtn').addEventListener('click', () => openHubBotRoutineForm(null));
+if ($('hubbotRoutineFormBackBtn')) $('hubbotRoutineFormBackBtn').addEventListener('click', () => closeHubBotRoutineForm());
 if ($('hubbotSeedDefaultGuidelinesBtn')) $('hubbotSeedDefaultGuidelinesBtn').addEventListener('click', () => { void seedHubBotDefaultGuidelines(); });
 if ($('hubbotRunDreamBtn')) $('hubbotRunDreamBtn').addEventListener('click', () => { void runHubBotDream(false); });
 if ($('hubbotDryRunDreamBtn')) $('hubbotDryRunDreamBtn').addEventListener('click', () => { void runHubBotDream(true); });
@@ -44371,6 +44939,31 @@ if ($('hubbotMissionGoal')) $('hubbotMissionGoal').addEventListener('keydown', e
  void planHubBotMission();
 });
 if ($('hubbotRoutineKind')) $('hubbotRoutineKind').addEventListener('change', syncHubBotRoutineKindUi);
+if ($('hubbotModelsEditPrimaryBtn')) $('hubbotModelsEditPrimaryBtn').addEventListener('click', () => {
+ // Jump back to the provider list, and land directly in the saved provider's
+ // detail when one is connected so the model can be changed in one step.
+ const btn = $('hubbotModelsEditPrimaryBtn');
+ const providerId = text(btn && btn.dataset ? btn.dataset.primaryProvider : '').trim();
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ activateHubBotTab('hubbotTabSub', false);
+ if (!providerId) return;
+ const rows = typeof hubBotProviderRows === 'function' ? hubBotProviderRows(cfg) : [];
+ const row = rows.find(entry => entry.id === providerId);
+ if (row && typeof hubBotEnterProviderDetail === 'function') hubBotEnterProviderDetail(row.mode, row.id);
+});
+if ($('hubbotFrontierProvider')) $('hubbotFrontierProvider').addEventListener('change', () => {
+ if (typeof onHubBotFrontierProviderChange === 'function') onHubBotFrontierProviderChange();
+});
+if ($('hubbotFrontierReasoningGroup')) {
+ $('hubbotFrontierReasoningGroup').addEventListener('click', event => {
+  const target = event.target;
+  const btn = target && typeof target.closest === 'function' ? target.closest('button[data-frontier-effort]') : null;
+  if (!btn) return;
+  const group = $('hubbotFrontierReasoningGroup');
+  if (group) group.dataset.effort = btn.dataset.frontierEffort;
+  if (typeof syncHubBotFrontierEffortUi === 'function') syncHubBotFrontierEffortUi();
+ });
+}
 if ($('hubbotRoutineCreateBtn')) $('hubbotRoutineCreateBtn').addEventListener('click', () => { void createHubBotRoutine(); });
 if ($('hubbotRoutineTitle')) $('hubbotRoutineTitle').addEventListener('keydown', event => {
  if (event.key !== 'Enter') return;
@@ -44695,6 +45288,7 @@ function hubBotProviderIconSvg(providerId) {
   'anthropic-compat': 'anthropic',
   'grok-sub': 'xai',
   'gemini-sub': 'gemini',
+  'google': 'gemini',
   'kimi-coding': 'moonshot',
   'zhipu-bigmodel': 'zai',
  };
@@ -44796,6 +45390,16 @@ function hubBotProviderIconSvg(providerId) {
    add('circle', { cx: '7.5', cy: '8.2', r: '.6', fill: 'currentColor', stroke: 'none' });
    add('circle', { cx: '10.5', cy: '8.2', r: '.6', fill: 'currentColor', stroke: 'none' });
    break;
+  case 'openai-compat':
+   // Generic OpenAI-compatible endpoint: the OpenAI-style outline plus a plug pin.
+   path('M9 2.6 14 5.4v5.2L9 13.4 4 10.6V5.4z');
+   add('circle', { cx: '9', cy: '8.4', r: '1.5' });
+   path('M9 6.9V4.4');
+   break;
+  case 'decision':
+   // Fast decision tier: a bolt beside a compass needle.
+   path('M9 2.4 4.6 9.6h3.1l-1.3 6 4.9-7.6H8.3z', { fill: 'currentColor', stroke: 'none' });
+   break;
   case 'oauth-direct':
    add('circle', { cx: '6', cy: '9', r: '2.6' });
    path('M8.6 9h6.4');
@@ -44866,25 +45470,31 @@ function hubBotWebSearchKeyConfigured(cfg, flagKey, hintKey) {
  return flag === true || flag === 'true' || Boolean(text(src[hintKey]).trim());
 }
 
+// `kind` decides which section of the master list a row belongs to;
+// `mode` decides what its detail view does (sub/oauth/api/websearch/decision).
+// Splitting them keeps the 5-section grouping independent of detail routing.
 function hubBotProviderRows(cfg) {
  const rows = [];
  for (const p of HUBBOT_AUTH_PROVIDERS) {
   rows.push({
    id: p.id,
-   kind: p.preset ? 'oauth' : 'sub',
+   kind: 'subscription',
+   mode: p.preset ? 'oauth' : 'sub',
    title: t(p.titleKo, p.titleEn),
    desc: t(p.descKo, p.descEn),
   });
  }
  rows.push({
   id: HUBBOT_PROVIDER_OAUTH_DIRECT_ID,
-  kind: 'oauth',
+  kind: 'subscription',
+  mode: 'oauth',
   title: t('OAuth / 구독 토큰 직접 연결', 'OAuth / Direct subscription token'),
   desc: t('발급받은 구독 토큰과 엔드포인트를 직접 입력합니다.', 'Paste an issued subscription token and endpoint.'),
  });
  rows.push({
   id: 'web-search',
   kind: 'websearch',
+  mode: 'websearch',
   title: t('웹 검색 (Firecrawl / Tavily)', 'Web Search (Firecrawl / Tavily)'),
   desc: t('Firecrawl 또는 Tavily 키로 웹 검색을 연결합니다.', 'Connect web search with a Firecrawl or Tavily key.'),
  });
@@ -44892,27 +45502,57 @@ function hubBotProviderRows(cfg) {
   rows.push({
    id: entry.id,
    kind: 'api',
+   mode: 'api',
    title: entry.label || entry.id,
    desc: entry.model ? t('기본 모델 ', 'Default model ') + entry.model : entry.id,
    baseUrl: entry.baseUrl,
    model: entry.model,
   });
  }
- if (!rows.some(row => row.id === 'opencode')) {
-  const def = HUBBOT_PROVIDER_DEFAULTS.opencode || { baseUrl: '', model: '' };
+ const pushApiIfMissing = (id, labelKo, labelEn) => {
+  if (rows.some(row => row.id === id)) return;
+  const def = HUBBOT_PROVIDER_DEFAULTS[id] || { baseUrl: '', model: '' };
   rows.push({
-   id: 'opencode',
+   id,
    kind: 'api',
-   title: t('OpenCode Zen (무료 모델)', 'OpenCode Zen (free models)'),
-   desc: def.model ? t('기본 모델 ', 'Default model ') + def.model : 'opencode',
+   mode: 'api',
+   title: t(labelKo, labelEn),
+   desc: def.model ? t('기본 모델 ', 'Default model ') + def.model : t('직접 설정', 'Custom setup'),
    baseUrl: def.baseUrl,
    model: def.model,
   });
- }
+ };
+ pushApiIfMissing('opencode', 'OpenCode Zen (무료 모델)', 'OpenCode Zen (free models)');
+ pushApiIfMissing('openai-compat', 'Custom OpenAI 호환', 'Custom OpenAI-compatible');
+ // The decision tier is a single pseudo-provider row: it never replaces the
+ // main LLM provider, it only classifies short requests with a fast model.
+ rows.push({
+  id: 'decision',
+  kind: 'decision',
+  mode: 'decision',
+  title: t('빠른 판단(디시전) 모델', 'Fast decision model'),
+  desc: t('짧은 분류를 빠른 모델로 처리', 'Classify short requests with a fast model'),
+ });
  return rows;
 }
-
+// The decision row reports its own 3-stage state (on/shadow/off) instead of a
+// connection status, so it never gets mixed up with LLM provider health.
+function hubBotDecisionRowState(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ const mode = hubBotDecisionModeFromConfig(src);
+ const provider = text(src.decision_provider).trim();
+ const model = text(src.decision_model).trim();
+ const summary = [provider && provider !== 'none' ? provider : '', model].filter(Boolean).join(' · ');
+ if (mode === 'on') {
+  return { connected: true, tone: 'is-ok', label: t('적용 중', 'Applied'), hint: summary || t('짧은 분류를 빠른 모델로 처리', 'Classify short requests with a fast model') };
+ }
+ if (mode === 'shadow') {
+  return { connected: false, tone: 'is-warn', label: t('관찰 모드', 'Shadow'), hint: summary || t('실제 응답은 그대로, 속도·절감만 측정', 'Keeps answers unchanged, measures savings only') };
+ }
+ return { connected: false, tone: 'is-off', label: t('끄기', 'Off'), hint: summary || t('짧은 분류를 빠른 모델로 처리', 'Classify short requests with a fast model') };
+}
 function hubBotProviderRowState(cfg, row, connMap) {
+ if (row.kind === 'decision') return hubBotDecisionRowState(cfg);
  if (row.kind === 'websearch') {
   const firecrawl = hubBotWebSearchKeyConfigured(cfg, 'has_firecrawl_api_key', 'firecrawl_api_key_hint');
   const tavily = hubBotWebSearchKeyConfigured(cfg, 'has_tavily_api_key', 'tavily_api_key_hint');
@@ -44934,7 +45574,7 @@ function hubBotProviderRowState(cfg, row, connMap) {
   }
   return { connected: false, tone: 'is-off', label: t('미연결', 'Not connected'), hint: info.connection_hint || row.desc };
  }
- if (row.kind === 'sub') {
+ if (row.mode === 'sub') {
   const st = hubBotProviderStatus(cfg, row.id);
   const connected = st.tone === 'is-ok' || st.loggedIn === true;
   if (connected) return { connected: true, tone: 'is-ok', label: st.label || t('연결됨', 'Connected'), hint: row.desc };
@@ -44949,6 +45589,18 @@ function hubBotProviderRowState(cfg, row, connMap) {
  return { connected: false, tone: 'is-off', label: t('미연결', 'Not connected'), hint: row.desc };
 }
 
+// The master list is split into 5 sections. `search: true` marks the section
+// that owns the search header: it stays mounted even with zero connected rows
+// so the query box never disappears mid-typing.
+function hubBotProviderSectionSpecs() {
+ return [
+  { sectionId: 'hubbotProviderConnectedSection', groupId: 'hubbotProviderConnectedGroup', labelId: 'hubbotProviderConnectedLabel', emptyId: 'hubbotProviderConnectedEmpty', titleKo: '연결됨', titleEn: 'Connected', emptyKo: '아직 연결된 제공자가 없습니다.', emptyEn: 'No connected providers yet.', search: true },
+  { sectionId: 'hubbotProviderSubSection', groupId: 'hubbotProviderSubGroup', labelId: 'hubbotProviderSubLabel', emptyId: 'hubbotProviderSubEmpty', titleKo: '구독 인증', titleEn: 'Subscription auth', emptyKo: '연결할 구독이 없습니다.', emptyEn: 'No subscriptions to connect.', search: false },
+  { sectionId: 'hubbotProviderApiSection', groupId: 'hubbotProviderApiGroup', labelId: 'hubbotProviderApiLabel', emptyId: 'hubbotProviderApiEmpty', titleKo: 'API 제공자', titleEn: 'API providers', emptyKo: '연결할 API 제공자가 없습니다.', emptyEn: 'No API providers to connect.', search: false },
+  { sectionId: 'hubbotProviderWebSearchSection', groupId: 'hubbotProviderWebSearchGroup', labelId: 'hubbotProviderWebSearchLabel', emptyId: 'hubbotProviderWebSearchEmpty', titleKo: '웹 검색', titleEn: 'Web search', emptyKo: '연결할 웹 검색 제공자가 없습니다.', emptyEn: 'No web search providers to connect.', search: false },
+  { sectionId: 'hubbotProviderDecisionSection', groupId: 'hubbotProviderDecisionGroup', labelId: 'hubbotProviderDecisionLabel', emptyId: 'hubbotProviderDecisionEmpty', titleKo: '빠른 판단(디시전) 모델', titleEn: 'Fast decision model', emptyKo: '빠른 판단 모델을 불러오지 못했습니다.', emptyEn: 'Could not load the fast decision model.', search: false },
+ ];
+}
 function hubBotEnsureProviderMasterShell() {
  const panel = $('hubbotPanelSub');
  if (!panel) return null;
@@ -44968,55 +45620,48 @@ function hubBotEnsureProviderMasterShell() {
  defSub.id = 'hubbotProviderDefaultSub';
  defMain.append(defTitle, defSub);
  def.append(defIco, defMain);
-
- const head1 = el('div', 'hubbot-prov-section-head');
- const lbl1 = el('span', 'hubbot-prov-section-title', t('연결됨', 'Connected'));
- lbl1.id = 'hubbotProviderConnectedLabel';
- const search = document.createElement('input');
- search.id = 'hubbotProviderSearch';
- search.type = 'search';
- search.className = 'hubbot-prov-search';
- search.placeholder = t('제공자 검색', 'Search providers');
- search.setAttribute('aria-label', t('제공자 검색', 'Search providers'));
- search.setAttribute('autocomplete', 'off');
- search.addEventListener('keydown', event => {
-  if (event.key === 'Enter') {
-   event.preventDefault();
-   event.stopPropagation();
+ shell.append(def);
+ for (const spec of hubBotProviderSectionSpecs()) {
+  const section = el('div', 'hubbot-prov-section');
+  section.id = spec.sectionId;
+  const head = el('div', 'hubbot-prov-section-head');
+  const label = el('span', 'hubbot-prov-section-title', t(spec.titleKo, spec.titleEn));
+  label.id = spec.labelId;
+  head.append(label);
+  if (spec.search) {
+   const search = document.createElement('input');
+   search.id = 'hubbotProviderSearch';
+   search.type = 'search';
+   search.className = 'hubbot-prov-search';
+   search.placeholder = t('제공자 검색', 'Search providers');
+   search.setAttribute('aria-label', t('제공자 검색', 'Search providers'));
+   search.setAttribute('autocomplete', 'off');
+   search.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+     event.preventDefault();
+     event.stopPropagation();
+    }
+   });
+   search.addEventListener('input', () => applyHubBotProviderSearchFilter());
+   search.addEventListener('search', () => applyHubBotProviderSearchFilter());
+   head.append(search);
   }
- });
- search.addEventListener('input', () => applyHubBotProviderSearchFilter());
- search.addEventListener('search', () => applyHubBotProviderSearchFilter());
- head1.append(lbl1, search);
- const connGroup = el('div', 'hubbot-prov-group');
- connGroup.id = 'hubbotProviderConnectedGroup';
- connGroup.setAttribute('role', 'group');
- connGroup.setAttribute('aria-labelledby', 'hubbotProviderConnectedLabel');
- connGroup.hidden = true;
- const connEmpty = el('p', 'hubbot-prov-empty', t('아직 연결된 제공자가 없습니다.', 'No connected providers yet.'));
- connEmpty.id = 'hubbotProviderConnectedEmpty';
- connEmpty.hidden = true;
- const sec1 = el('div', 'hubbot-prov-section');
- sec1.append(head1, connGroup, connEmpty);
-
- const head2 = el('div', 'hubbot-prov-section-head');
- const lbl2 = el('span', 'hubbot-prov-section-title', t('다른 제공자', 'Other providers'));
- lbl2.id = 'hubbotProviderOtherLabel';
- head2.append(lbl2);
- const otherGroup = el('div', 'hubbot-prov-group');
- otherGroup.id = 'hubbotProviderOtherGroup';
- otherGroup.setAttribute('role', 'group');
- otherGroup.setAttribute('aria-labelledby', 'hubbotProviderOtherLabel');
- const otherEmpty = el('p', 'hubbot-prov-empty', t('조건에 맞는 제공자가 없습니다.', 'No matching providers.'));
- otherEmpty.id = 'hubbotProviderOtherEmpty';
- otherEmpty.hidden = true;
- const sec2 = el('div', 'hubbot-prov-section');
- sec2.append(head2, otherGroup, otherEmpty);
-
+  const group = el('div', 'hubbot-prov-group');
+  group.id = spec.groupId;
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-labelledby', spec.labelId);
+  group.hidden = true;
+  const empty = el('p', 'hubbot-prov-empty', t(spec.emptyKo, spec.emptyEn));
+  empty.id = spec.emptyId;
+  empty.hidden = true;
+  section.append(head, group, empty);
+  if (!spec.search) section.hidden = true;
+  shell.append(section);
+ }
  const searchEmpty = el('p', 'hubbot-prov-empty', t('검색 결과가 없습니다.', 'No matching providers.'));
  searchEmpty.id = 'hubbotProviderSearchEmpty';
  searchEmpty.hidden = true;
- shell.append(def, sec1, sec2, searchEmpty);
+ shell.append(searchEmpty);
  const intro = $('hubbotSubIntro');
  if (intro && intro.parentElement === panel) panel.insertBefore(shell, intro);
  else panel.insertBefore(shell, panel.firstChild);
@@ -45056,8 +45701,11 @@ function hubBotProviderRowButton(row, state) {
  const btn = el('button', 'hubbot-prov-row');
  btn.type = 'button';
  btn.dataset.providerId = row.id;
+ // `kind` is the section bucket, `mode` is the detail routing.
  btn.dataset.providerKind = row.kind;
- btn.dataset.providerSearch = [row.id, row.title, row.desc, state.label, state.hint].join(' ').toLowerCase();
+ btn.dataset.providerMode = row.mode;
+ const keywords = row.kind === 'decision' ? '디시전 판단 decision jev fast' : '';
+ btn.dataset.providerSearch = [row.id, row.title, row.desc, state.label, state.hint, keywords].join(' ').toLowerCase();
  const ico = el('span', 'hubbot-prov-ico');
  ico.setAttribute('aria-hidden', 'true');
  ico.append(hubBotProviderIconSvg(row.id));
@@ -45069,7 +45717,7 @@ function hubBotProviderRowButton(row, state) {
  const chev = el('span', 'hubbot-prov-row-chev', '›');
  chev.setAttribute('aria-hidden', 'true');
  btn.append(ico, main, pill, chev);
- btn.addEventListener('click', () => hubBotEnterProviderDetail(row.kind, row.id));
+ btn.addEventListener('click', () => hubBotEnterProviderDetail(row.mode, row.id));
  return btn;
 }
 
@@ -45079,8 +45727,8 @@ function applyHubBotProviderSearchFilter() {
  const input = $('hubbotProviderSearch');
  const query = text(input && input.value).trim().toLowerCase();
  let total = 0;
- for (const gid of ['hubbotProviderConnectedGroup', 'hubbotProviderOtherGroup']) {
-  const group = $(gid);
+ for (const spec of hubBotProviderSectionSpecs()) {
+  const group = $(spec.groupId);
   if (!group) continue;
   let visible = 0;
   for (const rowEl of group.querySelectorAll('.hubbot-prov-row')) {
@@ -45089,8 +45737,11 @@ function applyHubBotProviderSearchFilter() {
    if (match) visible += 1;
   }
   group.hidden = visible === 0;
-  const empty = $(gid === 'hubbotProviderConnectedGroup' ? 'hubbotProviderConnectedEmpty' : 'hubbotProviderOtherEmpty');
+  const empty = $(spec.emptyId);
   if (empty) empty.hidden = !(visible === 0 && !query);
+  // The search header lives in the Connected section and must stay visible.
+  const section = $(spec.sectionId);
+  if (section && !spec.search) section.hidden = visible === 0;
   total += visible;
  }
  const searchEmpty = $('hubbotProviderSearchEmpty');
@@ -45117,22 +45768,30 @@ function renderHubBotProviderMaster(cfg, connMap, rows) {
   defSub.textContent = hubBotSettingsSummaryText(cfg, hb);
  }
  const decorated = rows.map(row => ({ row, state: hubBotProviderRowState(cfg, row, connMap) }));
- const connectedRows = decorated.filter(item => item.state.connected);
- const otherRows = decorated.filter(item => !item.state.connected);
+ const connectedRows = decorated.filter(item => item.row.kind !== 'decision' && item.state.connected);
+ const unconnectedOf = kind => decorated.filter(item => item.row.kind === kind && !item.state.connected);
+ const buckets = [
+  ['hubbotProviderConnectedGroup', connectedRows],
+  ['hubbotProviderSubGroup', unconnectedOf('subscription')],
+  ['hubbotProviderApiGroup', unconnectedOf('api')],
+  ['hubbotProviderWebSearchGroup', unconnectedOf('websearch')],
+  ['hubbotProviderDecisionGroup', decorated.filter(item => item.row.kind === 'decision')],
+ ];
  const connEntries = Array.from(connMap.entries()).map(([id, rec]) => [id, rec.connected, rec.connection_status, rec.connection_hint]);
  const sig = JSON.stringify([
   text(cfg && cfg.provider), text(cfg && cfg.auth_type), text(cfg && cfg.model), text(cfg && cfg.base_url),
   cfg && cfg.has_api_key === true, cfg && cfg.has_oauth_token === true,
   cfg && cfg.has_firecrawl_api_key === true, cfg && cfg.has_tavily_api_key === true,
   text(cfg && cfg.firecrawl_api_key_hint), text(cfg && cfg.tavily_api_key_hint), text(cfg && cfg.web_search_provider),
+  text(cfg && cfg.decision_mode), text(cfg && cfg.decision_enabled), text(cfg && cfg.decision_provider), text(cfg && cfg.decision_model),
   connEntries,
-  decorated.map(item => [item.row.id, item.row.kind, item.row.title, item.row.desc, item.state.connected, item.state.tone, item.state.label, item.state.hint]),
+  decorated.map(item => [item.row.id, item.row.kind, item.row.mode, item.row.title, item.row.desc, item.state.connected, item.state.tone, item.state.label, item.state.hint]),
  ]);
  if (sig !== hubBotProviderMasterSig) {
-  const connGroup = $('hubbotProviderConnectedGroup');
-  if (connGroup) connGroup.replaceChildren(...connectedRows.map(item => hubBotProviderRowButton(item.row, item.state)));
-  const otherGroup = $('hubbotProviderOtherGroup');
-  if (otherGroup) otherGroup.replaceChildren(...otherRows.map(item => hubBotProviderRowButton(item.row, item.state)));
+  for (const [groupId, items] of buckets) {
+   const group = $(groupId);
+   if (group) group.replaceChildren(...items.map(item => hubBotProviderRowButton(item.row, item.state)));
+  }
   hubBotProviderMasterSig = sig;
  }
  applyHubBotProviderSearchFilter();
@@ -45180,10 +45839,22 @@ function hubBotApplyProviderDetailVisibility() {
  const subDetail = Boolean(detail && detail.panel === 'hubbotPanelSub');
  const keyDetail = Boolean(detail && detail.panel === 'hubbotPanelKey');
  const webSearchDetail = Boolean(detail && detail.kind === 'websearch');
+ const decisionDetail = Boolean(detail && detail.kind === 'decision');
  if (subPanel) subPanel.classList.toggle('is-provider-detail', subDetail);
  if (keyPanel) {
   keyPanel.classList.toggle('is-provider-detail', keyDetail);
   keyPanel.classList.toggle('is-websearch-detail', webSearchDetail);
+  keyPanel.classList.toggle('is-decision-detail', decisionDetail);
+ }
+ // The dialog carries the detail context so CSS can drop the duplicate inner
+ // card heads (subscription / web search / oauth-direct) instead of stacking
+ // two identical titles in one view.
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) {
+  dlg.classList.toggle('is-provider-detail', subDetail);
+  dlg.classList.toggle('is-websearch-detail', webSearchDetail);
+  if (detail && detail.providerId) dlg.dataset.detailId = text(detail.providerId).trim();
+  else dlg.removeAttribute('data-detail-id');
  }
  const master = $('hubbotProviderMasterShell');
  if (master) master.hidden = Boolean(detail);
@@ -45239,7 +45910,13 @@ function hubBotApplyProviderDetailVisibility() {
  if (oauthCard) oauthCard.hidden = true;
  if (authCard) authCard.hidden = true;
  if (keyIntro) keyIntro.hidden = true;
- if (detail.kind === 'websearch') {
+ if (detail.kind === 'decision') {
+  // Decision detail reuses the Key panel; CSS leaves only the detail head and
+  // #hubbotDecisionSection visible, so the API form stays out of reach.
+  if (webSearch) webSearch.hidden = true;
+  if (opencodeCard) opencodeCard.hidden = true;
+  if (directGrid) directGrid.hidden = true;
+ } else if (detail.kind === 'websearch') {
   if (webSearch) webSearch.hidden = false;
   if (opencodeCard) opencodeCard.hidden = true;
   if (directGrid) directGrid.hidden = true;
@@ -45349,22 +46026,27 @@ function hubBotSyncFooterMode() {
   }
  } else if (keyPanel && !keyPanel.hidden) {
   if (detail && detail.kind === 'websearch') mode = 'detail-websearch';
+  else if (detail && detail.kind === 'decision') mode = 'detail-decision';
   else if (detail && detail.panel === 'hubbotPanelKey') mode = 'detail-edit';
   else mode = 'master';
  } else {
   const selected = HUBBOT_TAB_IDS.find(id => $(id) && $(id).getAttribute('aria-selected') === 'true') || '';
-  mode = selected === 'hubbotTabOps' ? 'ops' : 'other';
+  mode = selected === 'hubbotTabOps' ? 'ops' : (selected === 'hubbotTabModels' ? 'models' : 'other');
  }
  dlg.dataset.footerMode = mode;
  const subActive = mode === 'detail-sub' && hubBotSubscriptionProviderConnected(detail && detail.providerId);
- const showTest = mode === 'ops' || mode === 'detail-edit' || (mode === 'detail-sub' && subActive);
- const showReset = mode === 'ops' || (mode === 'detail-sub' && subActive);
- const showSave = mode === 'ops' || mode === 'detail-edit' || mode === 'detail-websearch';
- const showAll = mode === 'other';
- hubBotSetFooterButton('hubbotTestBtn', showAll || showTest);
- hubBotSetFooterButton('hubbotResetBtn', showAll || showReset);
- hubBotSetFooterButton('hubbotSaveBtn', showAll || showSave);
+ // ops shows only 닫기+저장 (matching the models tab); the list/form tabs
+ // (공유 규칙/미션/루틴/작업) show only 닫기 so in-panel 저장 controls are
+ // never confused with the dialog-level save button.
+ const showTest = mode === 'detail-edit' || (mode === 'detail-sub' && subActive);
+ const showReset = mode === 'detail-sub' && subActive;
+ const showSave = mode === 'ops' || mode === 'models' || mode === 'detail-edit' || mode === 'detail-websearch' || mode === 'detail-decision';
+ hubBotSetFooterButton('hubbotTestBtn', showTest);
+ hubBotSetFooterButton('hubbotResetBtn', showReset);
+ hubBotSetFooterButton('hubbotSaveBtn', showSave);
  hubBotSetFooterButton('hubbotCloseBtn', true);
+ const summary = $('hubbotSettingsSummary');
+ if (summary) summary.hidden = mode === 'master' || mode.indexOf('detail-') === 0;
  return mode;
 }
 
@@ -45403,6 +46085,7 @@ function hubBotTakeProviderFormSnapshot() {
   oauthRefreshToken: val('hubbotOauthRefreshToken'),
   decisionProvider: val('hubbotDecisionProvider'),
   decisionModel: val('hubbotDecisionModel'),
+  frontier: typeof collectHubBotFrontierFormValues === 'function' ? collectHubBotFrontierFormValues() : null,
   reasoningEffort: typeof hubBotReasoningEffort !== 'undefined' ? hubBotReasoningEffort : 'auto',
   activeTab: selectedTab,
   apiDirtyAt: hubBotApiDirtyAt,
@@ -45431,6 +46114,18 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
  setVal('hubbotOauthRefreshToken', snapshot.oauthRefreshToken);
  setVal('hubbotDecisionProvider', snapshot.decisionProvider);
  setVal('hubbotDecisionModel', snapshot.decisionModel);
+ const frontier = snapshot.frontier && typeof snapshot.frontier === 'object' ? snapshot.frontier : null;
+ if (frontier) {
+  const frontierSel = $('hubbotFrontierProvider');
+  if (frontierSel) frontierSel.value = text(frontier.provider) || 'none';
+  setVal('hubbotFrontierModel', frontier.model || '');
+  setVal('hubbotFrontierBaseUrl', frontier.baseUrl || '');
+  setVal('hubbotFrontierApiKey', frontier.apiKey || '');
+  if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = frontier.clearApiKey === true;
+  const effortGroup = $('hubbotFrontierReasoningGroup');
+  if (effortGroup) effortGroup.dataset.effort = text(frontier.effort) || 'high';
+  if (typeof syncHubBotFrontierVisibility === 'function') syncHubBotFrontierVisibility();
+ }
  if (typeof hubBotReasoningEffort !== 'undefined') hubBotReasoningEffort = snapshot.reasoningEffort || 'auto';
  hubBotApiDirtyAt = Number(snapshot.apiDirtyAt) || 0;
  hubBotOauthDirtyAt = Number(snapshot.oauthDirtyAt) || 0;
@@ -45440,6 +46135,9 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
 
 function hubBotProviderSaveIntent() {
  const detail = hubBotProviderDetail;
+ // The decision tier is not the main LLM provider: never let a decision save
+ // overwrite #hubbotApiProvider, its base URL, or its model.
+ if (detail && detail.kind === 'decision') return 'preserve';
  if (detail && detail.kind === 'websearch') return 'preserve';
  if (detail) {
   if (detail.panel === 'hubbotPanelKey') return 'api';
@@ -45504,7 +46202,7 @@ function hubBotBrowseSnapshotFromConfig(cfg, activeTab) {
 function hubBotReapplyProviderDetailAfterSync(browseTab) {
  const detail = hubBotProviderDetail;
  if (!detail) return;
- if (detail.kind === 'websearch') return;
+ if (detail.kind === 'websearch' || detail.kind === 'decision') return;
  if (detail.kind !== 'api' && detail.panel !== 'hubbotPanelKey') return;
  const savedCfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotBrowseSnapshotFromConfig(savedCfg, browseTab);
@@ -45546,6 +46244,7 @@ function hubBotDiscardProviderDraft() {
  hubBotOauthDirtyAt = 0;
  if (typeof syncHubBotWebSearchUi === 'function') syncHubBotWebSearchUi(cfg);
  if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ if (typeof renderHubBotDecisionSection === 'function') renderHubBotDecisionSection();
  if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
 }
 
@@ -45553,7 +46252,7 @@ function hubBotEnterProviderDetail(kind, providerId) {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotTakeProviderFormSnapshot();
  hubBotProviderLastFocusId = providerId;
- const panelId = kind === 'api' || kind === 'websearch' ? 'hubbotPanelKey' : 'hubbotPanelSub';
+ const panelId = kind === 'api' || kind === 'websearch' || kind === 'decision' ? 'hubbotPanelKey' : 'hubbotPanelSub';
  hubBotProviderDetail = {
   kind,
   providerId,
@@ -45578,6 +46277,10 @@ function hubBotEnterProviderDetail(kind, providerId) {
  } else if (kind === 'websearch') {
   // Web search reuses #hubbotPanelKey's section without touching the saved
   // LLM API provider selection; the CSS/visibility helpers swap the grids.
+  hubBotShowPanel('hubbotTabKey');
+ } else if (kind === 'decision') {
+  // The decision tier drills into the same panel but only the detail head and
+  // #hubbotDecisionSection survive the is-decision-detail CSS gate.
   hubBotShowPanel('hubbotTabKey');
  } else {
   hubBotShowPanel('hubbotTabSub');

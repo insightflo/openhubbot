@@ -556,6 +556,7 @@
  <div class="hubbot-tabs" role="tablist" aria-label="허브봇 AI 두뇌 설정 탭">
   <button type="button" id="hubbotTabSub" class="hubbot-tab" role="tab" aria-selected="true" tabindex="0" aria-controls="hubbotPanelSub">제공자</button>
   <button type="button" id="hubbotTabKey" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-hidden="true" aria-controls="hubbotPanelKey">LLM API 키</button>
+  <button type="button" id="hubbotTabModels" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelModels"><span class="hubbot-tab-lbl">모델 설정</span></button>
   <button type="button" id="hubbotTabOps" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelOps">운영 동작</button>
   <button type="button" id="hubbotTabMemories" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMemories">공유 규칙</button>
   <button type="button" id="hubbotTabMissions" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMissions">미션</button>
@@ -604,7 +605,7 @@
   </div>
   <div id="hubbotPanelKey" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabSub" tabindex="0" hidden>
    <p class="hubbot-card-note" id="hubbotKeyIntro">API 키를 직접 입력해 OpenAI · Anthropic · Gemini · OpenRouter · Ollama 호환 모델을 연결합니다.</p>
-   <div class="hubbot-field-grid">
+   <div id="hubbotApiFieldGrid" class="hubbot-field-grid">
     <label for="hubbotApiProvider">Provider</label>
     <select id="hubbotApiProvider" name="provider" aria-describedby="hubbotApiProviderHint">
      <option value="openai">OpenAI</option>
@@ -621,7 +622,8 @@
      <option value="groq">Groq</option>
      <option value="cerebras">Cerebras</option>
      <option value="openrouter">OpenRouter</option>
-     <option value="ollama">Ollama / Custom OpenAI 호환</option>
+     <option value="ollama">Ollama (로컬)</option>
+     <option value="openai-compat">Custom OpenAI 호환</option>
      <option value="anthropic-compat">Custom Anthropic 호환</option>
     </select>
     <span id="hubbotApiProviderHint" class="hubbot-key-hint">선택하면 기본 Base URL과 추천 모델이 자동으로 채워집니다.</span>
@@ -655,44 +657,6 @@
      <label class="hubbot-toggle-row" for="hubbotTavilyApiKeyClear"><span><strong id="hubbotTavilyApiKeyClearLabel">저장된 Tavily 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotTavilyApiKeyClear" name="clear_tavily_api_key" type="checkbox"></label>
     </div>
     <p class="hubbot-card-note" id="hubbotWebSearchNote">두 키를 모두 등록하면 기본 검색 실패 시 자동으로 다른 검색으로 전환됩니다.</p>
-   </section>
-  </div>
-  <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
-   <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
-   <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
-   <details id="hubbotDefaultGuidelinesDetails" class="hubbot-guidelines-box hidden" hidden>
-    <summary><span id="hubbotDefaultGuidelinesTitle">기본 탑재 운영 지침 (공용 · 항상 적용)</span><span id="hubbotDefaultGuidelinesCount" class="hubbot-card-state">0개</span></summary>
-    <p class="hubbot-card-note" id="hubbotDefaultGuidelinesHint">모든 허브봇에 공통으로 적용되는 공용 지침입니다. 아래 목록은 읽기 전용이며 언제나 자동 적용됩니다.</p>
-    <ul id="hubbotDefaultGuidelinesList" class="hubbot-guidelines-list" aria-live="polite"></ul>
-   </details>
-   <label class="hubbot-toggle-row" for="hubbotSystemPromptExtra"><span><strong id="hubbotSystemPromptExtraLabel">추가 지시사항 (선택)</strong><br><span class="hubbot-key-hint">팀 이름 규칙, 우선순위, 말투 등 허브봇이 항상 기억할 내용을 적어두세요.</span></span></label>
-   <textarea id="hubbotSystemPromptExtra" name="system_prompt_extra" rows="4" aria-describedby="hubbotSystemPromptHint" placeholder="예: 팀은 '운영 · 리서치 · 빌드' 세 이름으로 부르고, 긴급 업무는 먼저 확인을 받아 주세요."></textarea>
-   <span id="hubbotSystemPromptHint" class="hubbot-key-hint">위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.</span>
-   <label class="hubbot-toggle-row" for="hubbotProactiveWatchdog"><span><strong id="hubbotProactiveWatchdogLabel">능동 멈춤·장애 감지</strong><br><span class="hubbot-key-hint">허브봇이 스스로 멈춘 업무와 끊긴 봇을 찾아 대화방에 알립니다.</span></span><input id="hubbotProactiveWatchdog" name="proactive_watchdog" type="checkbox" checked></label>
-   <label class="hubbot-toggle-row" for="hubbotStallMinutes"><span><strong id="hubbotStallMinutesLabel">멈춤 감지 기준 (분)</strong><br><span class="hubbot-key-hint">이 시간 동안 진짜 변화가 없으면 멈춘 업무로 판단합니다. 5~240분 사이로 설정하세요.</span></span><input id="hubbotStallMinutes" class="hubbot-stall-input" name="stall_threshold_minutes" type="number" min="5" max="240" step="5" value="15" inputmode="numeric" aria-describedby="hubbotStallMinutesHint"></label>
-   <span id="hubbotStallMinutesHint" class="hubbot-key-hint">기본값은 15분입니다.</span>
-   <label class="hubbot-toggle-row" for="hubbotUserTimezone"><span><strong id="hubbotUserTimezoneLabel">사용자 시간대 (IANA)</strong><br><span class="hubbot-key-hint">허브봇 보고·마감 계산 기준 시간대입니다. 비우면 자동(브라우저/허브 기본)으로 맞춥니다.</span></span><input id="hubbotUserTimezone" name="user_timezone" type="text" list="hubbotTimezoneOptions" autocomplete="off" placeholder="자동 (브라우저/허브 기본)"></label>
-   <datalist id="hubbotTimezoneOptions">
-     <option value="Asia/Seoul"></option>
-     <option value="Asia/Tokyo"></option>
-     <option value="America/Los_Angeles"></option>
-     <option value="America/New_York"></option>
-     <option value="Europe/London"></option>
-     <option value="Europe/Berlin"></option>
-     <option value="UTC"></option>
-   </datalist>
-   <button type="button" id="hubbotDetectTimezoneBtn" class="ghost sm">내 시간대 감지</button>
-   <section id="hubbotReasoningSection" class="hubbot-decision" role="group" aria-labelledby="hubbotReasoningTitle">
-    <div class="hubbot-card-head"><strong id="hubbotReasoningTitle" class="hubbot-card-title">추론 수준 (Reasoning Effort)</strong><span id="hubbotReasoningState" class="hubbot-decision-badge">자동</span></div>
-    <p class="hubbot-card-note" id="hubbotReasoningIntro">모델이 답을 생각하는 깊이를 조절합니다. 현재 선택한 모델이 지원하는 수준만 표시됩니다.</p>
-    <div id="hubbotReasoningEffortGroup" class="hubbot-decision-fields" role="group" aria-label="추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
-     <button type="button" data-effort="auto" aria-pressed="true">자동</button>
-     <button type="button" data-effort="off" aria-pressed="false">끄기</button>
-     <button type="button" data-effort="low" aria-pressed="false">낮음</button>
-     <button type="button" data-effort="medium" aria-pressed="false">보통</button>
-     <button type="button" data-effort="high" aria-pressed="false">높음</button>
-    </div>
-    <span id="hubbotReasoningNote" class="hubbot-key-hint" role="note" hidden></span>
    </section>
    <section id="hubbotDecisionSection" class="hubbot-decision" role="group" aria-labelledby="hubbotDecisionTitle">
     <div class="hubbot-decision-head"><strong id="hubbotDecisionTitle" class="hubbot-card-title">빠른 판단(디시전) 모델 (선택)</strong><span id="hubbotDecisionProviderBadge" class="hubbot-decision-badge">출력 토큰 0 · 네이티브 디시전</span></div>
@@ -748,22 +712,32 @@
      <span id="hubbotDecisionLocalStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
     </div>
    </section>
-   <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
-    <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (메인 LLM 오류 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
-    <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
-    <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
-    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
-    <div class="hubbot-field-grid">
-     <label for="hubbotFallbackModel">Model</label>
-     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
-     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
-     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
-     <label for="hubbotFallbackApiKey">API Key (선택)</label>
-     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
-     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
-     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
-    </div>
-   </section>
+  </div>
+  <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
+   <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
+   <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
+   <details id="hubbotDefaultGuidelinesDetails" class="hubbot-guidelines-box hidden" hidden>
+    <summary><span id="hubbotDefaultGuidelinesTitle">기본 탑재 운영 지침 (공용 · 항상 적용)</span><span id="hubbotDefaultGuidelinesCount" class="hubbot-card-state">0개</span></summary>
+    <p class="hubbot-card-note" id="hubbotDefaultGuidelinesHint">모든 허브봇에 공통으로 적용되는 공용 지침입니다. 아래 목록은 읽기 전용이며 언제나 자동 적용됩니다.</p>
+    <ul id="hubbotDefaultGuidelinesList" class="hubbot-guidelines-list" aria-live="polite"></ul>
+   </details>
+   <label class="hubbot-toggle-row" for="hubbotSystemPromptExtra"><span><strong id="hubbotSystemPromptExtraLabel">추가 지시사항 (선택)</strong><br><span class="hubbot-key-hint">팀 이름 규칙, 우선순위, 말투 등 허브봇이 항상 기억할 내용을 적어두세요.</span></span></label>
+   <textarea id="hubbotSystemPromptExtra" name="system_prompt_extra" rows="4" aria-describedby="hubbotSystemPromptHint" placeholder="예: 팀은 '운영 · 리서치 · 빌드' 세 이름으로 부르고, 긴급 업무는 먼저 확인을 받아 주세요."></textarea>
+   <span id="hubbotSystemPromptHint" class="hubbot-key-hint">위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.</span>
+   <label class="hubbot-toggle-row" for="hubbotProactiveWatchdog"><span><strong id="hubbotProactiveWatchdogLabel">능동 멈춤·장애 감지</strong><br><span class="hubbot-key-hint">허브봇이 스스로 멈춘 업무와 끊긴 봇을 찾아 대화방에 알립니다.</span></span><input id="hubbotProactiveWatchdog" name="proactive_watchdog" type="checkbox" checked></label>
+   <label class="hubbot-toggle-row hubbot-inline-field-row" for="hubbotStallMinutes"><span><strong id="hubbotStallMinutesLabel">멈춤 감지 기준 (분)</strong><br><span class="hubbot-key-hint">이 시간 동안 진짜 변화가 없으면 멈춘 업무로 판단합니다. 5~240분 사이로 설정하세요.</span></span><input id="hubbotStallMinutes" class="hubbot-stall-input" name="stall_threshold_minutes" type="number" min="5" max="240" step="5" value="15" inputmode="numeric" aria-describedby="hubbotStallMinutesHint"></label>
+   <span id="hubbotStallMinutesHint" class="hubbot-key-hint">기본값은 15분입니다.</span>
+   <label class="hubbot-toggle-row hubbot-inline-field-row" for="hubbotUserTimezone"><span><strong id="hubbotUserTimezoneLabel">사용자 시간대 (IANA)</strong><br><span class="hubbot-key-hint">허브봇 보고·마감 계산 기준 시간대입니다. 비우면 자동(브라우저/허브 기본)으로 맞춥니다.</span></span><input id="hubbotUserTimezone" name="user_timezone" type="text" list="hubbotTimezoneOptions" autocomplete="off" placeholder="자동 (브라우저/허브 기본)"></label>
+   <datalist id="hubbotTimezoneOptions">
+     <option value="Asia/Seoul"></option>
+     <option value="Asia/Tokyo"></option>
+     <option value="America/Los_Angeles"></option>
+     <option value="America/New_York"></option>
+     <option value="Europe/London"></option>
+     <option value="Europe/Berlin"></option>
+     <option value="UTC"></option>
+   </datalist>
+   <button type="button" id="hubbotDetectTimezoneBtn" class="ghost sm">내 시간대 감지</button>
    <div id="hubbotSkillsSection" class="hubbot-ops-form" hidden>
     <div class="hubbot-card-head"><strong id="hubbotSkillsTitle" class="hubbot-card-title">기본 탑재 스킬</strong><span id="hubbotSkillsCount" class="hubbot-card-state">0/0</span></div>
     <p class="hubbot-card-note" id="hubbotSkillsHint">허브봇이 항상 따르는 내장 운영 스킬입니다. 필요한 스킬만 켜 두세요.</p>
@@ -823,7 +797,11 @@
    </section>
   </div>
   <div id="hubbotPanelMemories" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabMemories" tabindex="0" hidden>
-   <p class="hubbot-card-note" id="hubbotMemIntro">여기에 저장한 공유 규칙은 봇 제조사와 상관없이 모든 봇·업무 배분 요청에 자동으로 주입됩니다.</p>
+   <div id="hubbotMemListView" class="hubbot-subview">
+    <div class="hubbot-view-bar">
+     <p class="hubbot-card-note" id="hubbotMemIntro">여기에 저장한 공유 규칙은 봇 제조사와 상관없이 모든 봇·업무 배분 요청에 자동으로 주입됩니다.</p>
+     <button type="button" id="hubbotMemNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 규칙</span></button>
+    </div>
    <div class="hubbot-ops-actions" id="hubbotSeedDefaultGuidelinesBar">
     <button type="button" id="hubbotSeedDefaultGuidelinesBtn" class="hidden" hidden><span class="kub-ico-slot" data-kub-ico="download" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">기본 지침 불러오기</span></button>
     <span id="hubbotSeedDefaultGuidelinesStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
@@ -836,6 +814,16 @@
      <button type="button" id="hubbotDryRunDreamBtn">미리보기</button>
     </div>
    </div>
+   <div id="hubbotMemList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   <div id="hubbotEvolutionsSection" class="hubbot-ops-form" hidden>
+    <div class="hubbot-card-head"><strong id="hubbotEvolutionsTitle" class="hubbot-card-title">RRSI 자기진화 제안</strong><span id="hubbotEvolutionsCount" class="hubbot-card-state">0</span></div>
+    <p class="hubbot-card-note" id="hubbotEvolutionsHint">제안을 승인하면 기억에 반영되고, 거절하거나 정리하면 목록에서 상태가 바뀝니다.</p>
+    <div id="hubbotEvolutionsList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+    <span id="hubbotEvolutionsStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
+   </div>
+   </div>
+   <div id="hubbotMemFormView" class="hubbot-subview" hidden>
+    <div class="hubbot-form-back"><button type="button" id="hubbotMemFormBackBtn" class="hubbot-prov-back">← 목록으로</button><strong id="hubbotMemFormTitle" class="hubbot-form-back-title">새 공유 규칙</strong></div>
    <div class="hubbot-ops-form">
     <label for="hubbotMemTitle"><span id="hubbotMemTitleLabel">제목</span></label>
     <input id="hubbotMemTitle" name="mem_title" type="text" maxlength="120" autocomplete="off" placeholder="예: 배포 전 승인 규칙" aria-describedby="hubbotMemTitleHint">
@@ -851,25 +839,35 @@
     <span id="hubbotMemScopeHint" class="hubbot-key-hint">전체는 모든 업무에, 업무·봇은 해당 디스패치에만 적용됩니다.</span>
     <div class="hubbot-ops-actions"><button type="button" id="hubbotMemAddBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">규칙 추가</span></button><span id="hubbotMemStatus" class="inline-status" role="status" aria-live="polite" hidden></span></div>
    </div>
-   <div id="hubbotMemList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
-   <div id="hubbotEvolutionsSection" class="hubbot-ops-form" hidden>
-    <div class="hubbot-card-head"><strong id="hubbotEvolutionsTitle" class="hubbot-card-title">RRSI 자기진화 제안</strong><span id="hubbotEvolutionsCount" class="hubbot-card-state">0</span></div>
-    <p class="hubbot-card-note" id="hubbotEvolutionsHint">제안을 승인하면 기억에 반영되고, 거절하거나 정리하면 목록에서 상태가 바뀝니다.</p>
-    <div id="hubbotEvolutionsList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
-    <span id="hubbotEvolutionsStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
    </div>
   </div>
   <div id="hubbotPanelMissions" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabMissions" tabindex="0" hidden>
-   <p class="hubbot-card-note" id="hubbotMissionIntro">목표를 입력하면 허브봇이 실행 단계와 담당 봇을 포함한 미션 계획을 만듭니다.</p>
+   <div id="hubbotMissionListView" class="hubbot-subview">
+    <div class="hubbot-view-bar">
+     <p class="hubbot-card-note" id="hubbotMissionIntro">목표를 입력하면 허브봇이 실행 단계와 담당 봇을 포함한 미션 계획을 만듭니다.</p>
+     <button type="button" id="hubbotMissionNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 미션</span></button>
+    </div>
+    <div id="hubbotMissionList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
+   <div id="hubbotMissionFormView" class="hubbot-subview" hidden>
+    <div class="hubbot-form-back"><button type="button" id="hubbotMissionFormBackBtn" class="hubbot-prov-back">← 목록으로</button><strong id="hubbotMissionFormTitle" class="hubbot-form-back-title">새 미션 계획</strong></div>
    <div class="hubbot-ops-form">
     <label for="hubbotMissionGoal"><span id="hubbotMissionGoalLabel">목표</span></label>
     <input id="hubbotMissionGoal" name="mission_goal" type="text" maxlength="200" autocomplete="off" placeholder="예: 이번 주 랜딩 페이지 리뉴얼 배포까지 끝내기">
     <div class="hubbot-ops-actions"><button type="button" id="hubbotMissionPlanBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="rocket" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">미션 계획 만들기</span></button><span id="hubbotMissionStatus" class="inline-status" role="status" aria-live="polite" hidden></span></div>
    </div>
-   <div id="hubbotMissionList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
   </div>
   <div id="hubbotPanelRoutines" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabRoutines" tabindex="0" hidden>
-   <p class="hubbot-card-note" id="hubbotRoutineIntro">정해진 주기마다 허브봇이 스스로 점검하고, 바뀐 점과 막힌 일만 알려 주는 루틴을 만들 수 있습니다.</p>
+   <div id="hubbotRoutineListView" class="hubbot-subview">
+    <div class="hubbot-view-bar">
+     <p class="hubbot-card-note" id="hubbotRoutineIntro">정해진 주기마다 허브봇이 스스로 점검하고, 바뀐 점과 막힌 일만 알려 주는 루틴을 만들 수 있습니다.</p>
+     <button type="button" id="hubbotRoutineNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 루틴</span></button>
+    </div>
+    <div id="hubbotRoutineList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
+   <div id="hubbotRoutineFormView" class="hubbot-subview" hidden>
+    <div class="hubbot-form-back"><button type="button" id="hubbotRoutineFormBackBtn" class="hubbot-prov-back">← 목록으로</button><strong id="hubbotRoutineFormTitle" class="hubbot-form-back-title">새 루틴</strong></div>
    <div class="hubbot-ops-form">
     <label for="hubbotRoutineTitle"><span id="hubbotRoutineTitleLabel">제목</span></label>
     <input id="hubbotRoutineTitle" name="routine_title" type="text" maxlength="120" autocomplete="off" placeholder="예: 해커톤 진행 감시·완주 루틴" aria-describedby="hubbotRoutineTitleHint">
@@ -924,7 +922,7 @@
      <span id="hubbotRoutineStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
     </div>
    </div>
-   <div id="hubbotRoutineList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+   </div>
   </div>
   <section id="hubbotPanelJobs" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabJobs" tabindex="0" hidden>
    <p class="hubbot-card-note" id="hubbotJobsIntro">허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.</p>
@@ -944,6 +942,73 @@
    <div id="hubbotJobsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div id="hubbotJobList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
   </section>
+  <div id="hubbotPanelModels" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabModels" tabindex="0" hidden>
+   <section id="hubbotFastModelCard" class="hubbot-model-card" role="group" aria-labelledby="hubbotFastModelTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFastModelTitle" class="hubbot-card-title">단순·일반 작업용 모델 (기본 모델)</strong><span id="hubbotFastModelState" class="hubbot-card-state">현재 모델</span></div>
+    <div id="hubbotFastModelSummary" class="hubbot-model-summary" role="group" aria-label="현재 기본 모델">
+     <span id="hubbotFastModelIcon" class="hubbot-prov-ico" aria-hidden="true"></span>
+     <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">기본 모드</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
+     <span id="hubbotFastModelPill" class="hubbot-prov-row-pill is-off">미연결</span>
+     <button type="button" id="hubbotModelsEditPrimaryBtn" class="hubbot-model-edit">제공자에서 변경</button>
+    </div>
+    <p class="hubbot-model-note" id="hubbotFastModelNote">일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.</p>
+   <section id="hubbotReasoningSection" class="hubbot-decision" role="group" aria-labelledby="hubbotReasoningTitle">
+    <div class="hubbot-card-head"><strong id="hubbotReasoningTitle" class="hubbot-card-title">추론 수준 (Reasoning Effort)</strong><span id="hubbotReasoningState" class="hubbot-decision-badge">자동</span></div>
+    <p class="hubbot-card-note" id="hubbotReasoningIntro">모델이 답을 생각하는 깊이를 조절합니다. 현재 선택한 모델이 지원하는 수준만 표시됩니다.</p>
+    <div id="hubbotReasoningEffortGroup" class="hubbot-decision-fields" role="group" aria-label="추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
+     <button type="button" data-effort="auto" aria-pressed="true">자동</button>
+     <button type="button" data-effort="off" aria-pressed="false">끄기</button>
+     <button type="button" data-effort="low" aria-pressed="false">낮음</button>
+     <button type="button" data-effort="medium" aria-pressed="false">보통</button>
+     <button type="button" data-effort="high" aria-pressed="false">높음</button>
+    </div>
+    <span id="hubbotReasoningNote" class="hubbot-key-hint" role="note" hidden></span>
+   </section>
+   </section>
+   <section id="hubbotFrontierSection" class="hubbot-model-card" role="group" aria-labelledby="hubbotFrontierTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFrontierTitle" class="hubbot-card-title">어려운 작업용 모델 (심화 모델 · 자동 승격)</strong><span id="hubbotFrontierState" class="hubbot-card-state">사용 안 함</span></div>
+    <p class="hubbot-card-note" id="hubbotFrontierIntro">빠른 판단 모델이 '적용' 상태일 때 복잡한 계획·검증 업무를 자동으로 이 모델로 승격해 5분간 유지합니다.</p>
+    <div class="hubbot-model-fields">
+     <label for="hubbotFrontierProvider">심화 모델 제공자</label>
+     <select id="hubbotFrontierProvider" name="frontier_provider" aria-describedby="hubbotFrontierProviderHint"></select>
+     <span id="hubbotFrontierProviderHint" class="hubbot-key-hint">어려운 계획·검증만 이 모델로 승격합니다. 자주 쓰는 모델을 고르면 평소 응답은 그대로 빠릅니다.</span>
+    </div>
+    <div id="hubbotFrontierFields" class="hubbot-model-fields" hidden>
+     <label for="hubbotFrontierModel">모델</label>
+     <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+     <span id="hubbotFrontierReasoningLabel" class="hubbot-field-label">심화 추론 수준</span>
+     <div id="hubbotFrontierReasoningGroup" class="hubbot-decision-fields" role="group" aria-label="심화 추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
+      <button type="button" data-frontier-effort="low" aria-pressed="false">낮음</button>
+      <button type="button" data-frontier-effort="medium" aria-pressed="false">보통</button>
+      <button type="button" data-frontier-effort="high" aria-pressed="true">높음</button>
+     </div>
+     <div id="hubbotFrontierBaseUrlWrap" class="hubbot-model-fields" hidden>
+      <label for="hubbotFrontierBaseUrl">Base URL</label>
+      <input id="hubbotFrontierBaseUrl" name="frontier_base_url" type="url" autocomplete="off" placeholder="https://your-gateway.example/v1">
+     </div>
+     <label for="hubbotFrontierApiKey">API Key (선택)</label>
+     <input id="hubbotFrontierApiKey" name="frontier_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFrontierApiKeyHint">
+     <span id="hubbotFrontierApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFrontierApiKeyClear"><span><strong id="hubbotFrontierApiKeyClearLabel">저장된 심화 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 심화 키만 지웁니다.</span></span><input id="hubbotFrontierApiKeyClear" name="clear_frontier_api_key" type="checkbox"></label>
+    </div>
+   </section>
+   <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
+    <div class="hubbot-card-head"><strong id="hubbotFallbackTitle" class="hubbot-card-title">대체 모델 (장애 시 자동 전환)</strong><span id="hubbotFallbackProviderBadge" class="hubbot-decision-badge">미사용</span></div>
+    <p class="hubbot-card-note" id="hubbotFallbackIntro">메인 LLM 호출이 실패하면 아래 대체 모델로 자동 전환합니다. 미사용을 선택하면 전환하지 않습니다.</p>
+    <div id="hubbotFallbackProviderGroup" class="hubbot-decision-fields" role="group" aria-label="대체 모델 제공자 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+    <span id="hubbotFallbackProviderHint" class="hubbot-key-hint">제공자를 고르면 비어 있을 때 기본 모델과 Base URL이 채워집니다.</span>
+    <div class="hubbot-field-grid">
+     <label for="hubbotFallbackModel">Model</label>
+     <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
+     <label for="hubbotFallbackBaseUrl">Base URL (선택)</label>
+     <input id="hubbotFallbackBaseUrl" name="fallback_base_url" type="url" autocomplete="off" placeholder="https://opencode.ai/zen/v1">
+     <label for="hubbotFallbackApiKey">API Key (선택)</label>
+     <input id="hubbotFallbackApiKey" name="fallback_api_key" type="password" autocomplete="new-password" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFallbackApiKeyHint">
+     <span id="hubbotFallbackApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFallbackApiKeyClear"><span><strong id="hubbotFallbackApiKeyClearLabel">저장된 대체 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 대체 키만 지웁니다.</span></span><input id="hubbotFallbackApiKeyClear" name="clear_fallback_api_key" type="checkbox"></label>
+    </div>
+   </section>
+  </div>
   <div class="hubbot-sticky-foot">
    <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div class="svc-guide-foot">

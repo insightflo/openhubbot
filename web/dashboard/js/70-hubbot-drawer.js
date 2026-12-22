@@ -17,6 +17,7 @@ const HUBBOT_PROVIDER_DEFAULTS = Object.freeze({
  openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4.1-mini' },
  opencode: { baseUrl: 'https://opencode.ai/zen/v1', model: 'deepseek-v4.1-flash-free' },
  ollama: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama3.1' },
+ 'openai-compat': { baseUrl: '', model: '' },
  'anthropic-compat': { baseUrl: 'https://api.anthropic.com', model: 'claude-sonnet-4-5' },
  'ocx-proxy': { baseUrl: 'http://127.0.0.1:8080/v1', model: 'glm-zcode/glm-5.3' },
 });
@@ -36,7 +37,8 @@ const HUBBOT_API_PROVIDER_FALLBACK = Object.freeze([
  { id: 'cerebras', label: 'Cerebras' },
  { id: 'openrouter', label: 'OpenRouter' },
  { id: 'opencode', label: 'OpenCode Zen (무료 모델)' },
- { id: 'ollama', label: 'Ollama / Custom OpenAI 호환' },
+ { id: 'ollama', label: 'Ollama (로컬)' },
+ { id: 'openai-compat', label: 'Custom OpenAI 호환' },
  { id: 'anthropic-compat', label: 'Custom Anthropic 호환' },
 ]);
 const HUBBOT_AUTH_PROVIDERS = Object.freeze([
@@ -963,9 +965,11 @@ let hubBotWelcomeAttempted = false;
 const HUBBOT_TAB_IDS = ['hubbotTabSub', 'hubbotTabKey', 'hubbotTabOps', 'hubbotTabMemories', 'hubbotTabMissions'];
 HUBBOT_TAB_IDS.push('hubbotTabRoutines');
 HUBBOT_TAB_IDS.push('hubbotTabJobs');
+HUBBOT_TAB_IDS.push('hubbotTabModels');
 const HUBBOT_PANEL_IDS = ['hubbotPanelSub', 'hubbotPanelKey', 'hubbotPanelOps', 'hubbotPanelMemories', 'hubbotPanelMissions'];
 HUBBOT_PANEL_IDS.push('hubbotPanelRoutines');
 HUBBOT_PANEL_IDS.push('hubbotPanelJobs');
+HUBBOT_PANEL_IDS.push('hubbotPanelModels');
 
 function hubBotSnapshot() {
  const fromDisplayed = displayed && displayed.hubbot ? displayed.hubbot : null;
@@ -1125,6 +1129,9 @@ function syncHubBotUi() {
 }
 function activateHubBotTab(tabId, moveFocus = false) {
  const target = HUBBOT_TAB_IDS.includes(tabId) ? tabId : HUBBOT_TAB_IDS[0];
+ // Every entry into an ops tab starts on its list view; the create/edit form
+ // is one deliberate step deeper.
+ if (typeof resetHubBotOpsSubViews === 'function') resetHubBotOpsSubViews();
  // #hubbotTabKey stays in the DOM for panel wiring but is hidden; panelKey
  // details keep the visible "제공자" tab selected so tabs never appear to jump.
  const visualTab = target === 'hubbotTabKey' ? 'hubbotTabSub' : target;
@@ -1151,6 +1158,11 @@ function activateHubBotTab(tabId, moveFocus = false) {
  if (target === 'hubbotTabOps') void loadHubBotSkills();
  if (target === 'hubbotTabMemories') { void loadHubBotDreamHistory(); void loadHubBotEvolutions(); }
  if (target === 'hubbotTabRoutines') void loadHubBotRoutines();
+ if (target === 'hubbotTabModels') {
+  const cfg = hubBotConfigCache && typeof hubBotConfigCache === 'object' ? hubBotConfigCache : {};
+  if (typeof renderHubBotPrimaryModelCard === 'function') renderHubBotPrimaryModelCard(cfg);
+  if (typeof renderHubBotFrontierSection === 'function') renderHubBotFrontierSection(cfg);
+ }
  if (target === 'hubbotTabJobs') void loadHubBotJobs(true);
 }
 async function loadHubBotConfig(force = false) {
@@ -1169,6 +1181,8 @@ function syncHubBotDialog() {
  renderHubBotDecisionSection();
  renderHubBotFallbackSection();
  renderHubBotOpenCodeCard();
+ if (typeof renderHubBotPrimaryModelCard === 'function') renderHubBotPrimaryModelCard(cfg);
+ if (typeof renderHubBotFrontierSection === 'function') renderHubBotFrontierSection(cfg);
  const providerSel = $('hubbotApiProvider');
  const provider = text(cfg.provider).trim();
  if (providerSel && provider && Array.from(providerSel.options).some(o => o.value === provider)) providerSel.value = provider;
@@ -1261,6 +1275,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  setHubBotSettingsStatus('', 'success');
  setHubBotAuthStatus('', 'success');
  if (typeof hubBotResetProviderDetail === 'function') hubBotResetProviderDetail({ restoreSnapshot: true });
+ if (typeof resetHubBotOpsSubViews === 'function') resetHubBotOpsSubViews();
  activateHubBotTab(tabId, false);
  if (!dlg.open) dlg.showModal();
  dlg.scrollTop = 0;
@@ -1405,8 +1420,21 @@ function collectHubBotConfigFormValues() {
   saveIntent: typeof hubBotProviderSaveIntent === 'function' ? hubBotProviderSaveIntent() : undefined,
  };
 }
+// A custom OpenAI-compatible endpoint is only usable once both the address and
+// the model name are filled in; the same guard covers save and connection test.
+function hubBotCustomCompatIncomplete() {
+ const sel = $('hubbotApiProvider');
+ if (!sel || text(sel.value).trim() !== 'openai-compat') return false;
+ const intent = typeof hubBotProviderSaveIntent === 'function' ? hubBotProviderSaveIntent() : 'api';
+ if (intent === 'preserve') return false;
+ return !text($('hubbotApiBaseUrl') && $('hubbotApiBaseUrl').value).trim() || !text($('hubbotApiModel') && $('hubbotApiModel').value).trim();
+}
 async function saveHubBotConfig() {
  const btn = $('hubbotSaveBtn');
+ if (hubBotCustomCompatIncomplete()) {
+  setHubBotSettingsStatus(t('Custom OpenAI 호환은 Base URL과 모델을 모두 입력해야 저장됩니다.', 'A custom OpenAI-compatible provider needs both a base URL and a model.'), 'error');
+  return;
+ }
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  setHubBotSettingsStatus(t('저장 중…', 'Saving…'), 'success');
  try {
@@ -1414,6 +1442,7 @@ async function saveHubBotConfig() {
   Object.assign(payload, buildHubBotDecisionPayload(collectHubBotDecisionFormValues()));
   Object.assign(payload, buildHubBotFallbackPayload(collectHubBotFallbackFormValues()));
   Object.assign(payload, typeof buildHubBotWebSearchPayload === 'function' ? buildHubBotWebSearchPayload() : {});
+  Object.assign(payload, typeof buildHubBotFrontierPayload === 'function' ? buildHubBotFrontierPayload(hubBotConfigCache || {}) : {});
   const res = await api('/api/hubbot/config', { method: 'PUT', body: JSON.stringify(payload) });
   hubBotConfigCache = hubBotConfigFromResponse(res);
   syncHubBotDialog();
@@ -1427,6 +1456,10 @@ async function saveHubBotConfig() {
 }
 async function testHubBotConnection() {
  const btn = $('hubbotTestBtn');
+ if (hubBotCustomCompatIncomplete()) {
+  setHubBotSettingsStatus(t('Custom OpenAI 호환은 Base URL과 모델을 먼저 입력해 주세요.', 'Enter the base URL and model for the custom OpenAI-compatible provider first.'), 'error');
+  return;
+ }
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  setHubBotSettingsStatus(t('연결을 확인하는 중…', 'Testing connection…'), 'success');
  try {
@@ -2179,6 +2212,7 @@ async function loadHubBotMemories(force = false) {
 }
 async function addHubBotMemory() {
  const titleEl = $('hubbotMemTitle'), ruleEl = $('hubbotMemRule'), scopeEl = $('hubbotMemScope');
+ const editingId = typeof hubBotMemoryEditingId === 'string' ? hubBotMemoryEditingId : '';
  const title = titleEl ? titleEl.value.trim() : '';
  const rule = ruleEl ? ruleEl.value.trim() : '';
  const scope = scopeEl ? text(scopeEl.value).trim() || 'global' : 'global';
@@ -2190,13 +2224,20 @@ async function addHubBotMemory() {
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  status('hubbotMemStatus', '', 'success');
  try {
-  await api('/api/hubbot/memories', { method: 'POST', body: JSON.stringify({ title: title || rule.slice(0, 40), rule, scope, active: true }) });
+  if (editingId) {
+   // Editing omits `active` on purpose so a paused rule stays paused, and the
+   // scope keeps whatever value the card carried even outside the 3 presets.
+   await api('/api/hubbot/memories/' + encodeURIComponent(editingId), { method: 'PATCH', body: JSON.stringify({ title: title || rule.slice(0, 40), rule, scope }) });
+  } else {
+   await api('/api/hubbot/memories', { method: 'POST', body: JSON.stringify({ title: title || rule.slice(0, 40), rule, scope, active: true }) });
+  }
+  if (typeof closeHubBotMemForm === 'function') closeHubBotMemForm();
   if (titleEl) titleEl.value = '';
   if (ruleEl) ruleEl.value = '';
   if (scopeEl) scopeEl.value = 'global';
   hubBotMemoriesCache = [];
   await loadHubBotMemories(true);
-  status('hubbotMemStatus', t('규칙을 추가했습니다.', 'Rule added.'), 'success');
+  status('hubbotMemStatus', editingId ? t('규칙을 수정했습니다.', 'Rule updated.') : t('규칙을 추가했습니다.', 'Rule added.'), 'success');
   if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {

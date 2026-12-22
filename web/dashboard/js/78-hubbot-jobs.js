@@ -643,6 +643,17 @@ if ($('hubbotSettingsDialog')) {
   if (focusTarget && typeof focusTarget.focus === 'function' && document.contains(focusTarget)) focusTarget.focus();
  });
 }
+// Roving focus walks the visible [role=tab] buttons in DOM order. The hidden
+// #hubbotTabKey stays in the DOM for panel wiring but is never a stop, so
+// Left/Right step 제공자 -> 모델 설정 -> 운영 동작 -> ...
+function hubBotRovableTabs() {
+ const list = Array.from(document.querySelectorAll('.hubbot-tabs [role="tab"]'));
+ return list.filter(tab => {
+  if (tab.hidden) return false;
+  if (tab.getAttribute('aria-hidden') === 'true') return false;
+  return tab.getClientRects().length > 0;
+ });
+}
 for (const id of HUBBOT_TAB_IDS) {
  const tab = $(id);
  if (!tab) continue;
@@ -650,14 +661,12 @@ for (const id of HUBBOT_TAB_IDS) {
  tab.addEventListener('keydown', event => {
   if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
-  const idx = HUBBOT_TAB_IDS.indexOf(id);
-  let nextIdx = hubBotNextTabIndex(idx, event.key, HUBBOT_TAB_IDS.length);
-  // #hubbotTabKey is hidden, so keyboard navigation must step over it.
-  if (HUBBOT_TAB_IDS[nextIdx] === 'hubbotTabKey') {
-   const dir = (event.key === 'ArrowLeft' || event.key === 'ArrowUp' || event.key === 'End') ? -1 : 1;
-   nextIdx = (nextIdx + dir + HUBBOT_TAB_IDS.length) % HUBBOT_TAB_IDS.length;
-  }
-  activateHubBotTab(HUBBOT_TAB_IDS[nextIdx], true);
+  const tabs = hubBotRovableTabs();
+  if (!tabs.length) return;
+  const current = tabs.indexOf(tab);
+  const nextIdx = hubBotNextTabIndex(current < 0 ? 0 : current, event.key, tabs.length);
+  const next = tabs[nextIdx];
+  if (next && next.id) activateHubBotTab(next.id, true);
  });
 }
 if ($('hubbotSettingsForm')) $('hubbotSettingsForm').addEventListener('submit', event => {
@@ -759,6 +768,12 @@ document.addEventListener('keydown', event => {
  closeHubBotStalledPopover(true);
 }, true);
 if ($('hubbotMemAddBtn')) $('hubbotMemAddBtn').addEventListener('click', () => { void addHubBotMemory(); });
+if ($('hubbotMemNewBtn')) $('hubbotMemNewBtn').addEventListener('click', () => openHubBotMemForm(null));
+if ($('hubbotMemFormBackBtn')) $('hubbotMemFormBackBtn').addEventListener('click', () => closeHubBotMemForm());
+if ($('hubbotMissionNewBtn')) $('hubbotMissionNewBtn').addEventListener('click', () => openHubBotMissionForm());
+if ($('hubbotMissionFormBackBtn')) $('hubbotMissionFormBackBtn').addEventListener('click', () => closeHubBotMissionForm());
+if ($('hubbotRoutineNewBtn')) $('hubbotRoutineNewBtn').addEventListener('click', () => openHubBotRoutineForm(null));
+if ($('hubbotRoutineFormBackBtn')) $('hubbotRoutineFormBackBtn').addEventListener('click', () => closeHubBotRoutineForm());
 if ($('hubbotSeedDefaultGuidelinesBtn')) $('hubbotSeedDefaultGuidelinesBtn').addEventListener('click', () => { void seedHubBotDefaultGuidelines(); });
 if ($('hubbotRunDreamBtn')) $('hubbotRunDreamBtn').addEventListener('click', () => { void runHubBotDream(false); });
 if ($('hubbotDryRunDreamBtn')) $('hubbotDryRunDreamBtn').addEventListener('click', () => { void runHubBotDream(true); });
@@ -774,6 +789,31 @@ if ($('hubbotMissionGoal')) $('hubbotMissionGoal').addEventListener('keydown', e
  void planHubBotMission();
 });
 if ($('hubbotRoutineKind')) $('hubbotRoutineKind').addEventListener('change', syncHubBotRoutineKindUi);
+if ($('hubbotModelsEditPrimaryBtn')) $('hubbotModelsEditPrimaryBtn').addEventListener('click', () => {
+ // Jump back to the provider list, and land directly in the saved provider's
+ // detail when one is connected so the model can be changed in one step.
+ const btn = $('hubbotModelsEditPrimaryBtn');
+ const providerId = text(btn && btn.dataset ? btn.dataset.primaryProvider : '').trim();
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ activateHubBotTab('hubbotTabSub', false);
+ if (!providerId) return;
+ const rows = typeof hubBotProviderRows === 'function' ? hubBotProviderRows(cfg) : [];
+ const row = rows.find(entry => entry.id === providerId);
+ if (row && typeof hubBotEnterProviderDetail === 'function') hubBotEnterProviderDetail(row.mode, row.id);
+});
+if ($('hubbotFrontierProvider')) $('hubbotFrontierProvider').addEventListener('change', () => {
+ if (typeof onHubBotFrontierProviderChange === 'function') onHubBotFrontierProviderChange();
+});
+if ($('hubbotFrontierReasoningGroup')) {
+ $('hubbotFrontierReasoningGroup').addEventListener('click', event => {
+  const target = event.target;
+  const btn = target && typeof target.closest === 'function' ? target.closest('button[data-frontier-effort]') : null;
+  if (!btn) return;
+  const group = $('hubbotFrontierReasoningGroup');
+  if (group) group.dataset.effort = btn.dataset.frontierEffort;
+  if (typeof syncHubBotFrontierEffortUi === 'function') syncHubBotFrontierEffortUi();
+ });
+}
 if ($('hubbotRoutineCreateBtn')) $('hubbotRoutineCreateBtn').addEventListener('click', () => { void createHubBotRoutine(); });
 if ($('hubbotRoutineTitle')) $('hubbotRoutineTitle').addEventListener('keydown', event => {
  if (event.key !== 'Enter') return;
