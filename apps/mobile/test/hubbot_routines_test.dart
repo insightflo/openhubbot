@@ -564,9 +564,8 @@ void main() {
     ) async {
       _setViewport(tester, _tallSize);
       final controller = await _createController(
-        factory: (profile) => DemoHubApiClient(
-          replyDelay: const Duration(milliseconds: 1),
-        ),
+        factory: (profile) =>
+            DemoHubApiClient(replyDelay: const Duration(milliseconds: 1)),
       );
       addTearDown(controller.dispose);
 
@@ -584,19 +583,31 @@ void main() {
         find.byKey(const ValueKey('hubbot-ops-pane-routines')),
         findsOneWidget,
       );
+      // List-first: no inline create form until + 새 루틴 is tapped.
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-routine-new-btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-empty')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+
+      await _tapKey(tester, 'hubbot-ops-routine-new-btn');
       expect(
         find.byKey(const ValueKey('hubbot-routine-create-card')),
         findsOneWidget,
       );
-      expect(find.byKey(const ValueKey('hubbot-routine-empty')), findsOneWidget);
-      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('hubbot-routine-empty')), findsNothing);
 
       // Empty validation is inline next to the action.
       await _tapKey(tester, 'hubbot-routine-create-btn');
-      expect(
-        find.text('루틴 이름과 지시 내용을 모두 입력해 주세요.'),
-        findsOneWidget,
-      );
+      expect(find.text('루틴 이름과 지시 내용을 모두 입력해 주세요.'), findsOneWidget);
       expect(controller.hubBotRoutines, isEmpty);
 
       await tester.enterText(
@@ -626,6 +637,12 @@ void main() {
         findsOneWidget,
       );
       expect(find.byKey(const ValueKey('hubbot-routine-empty')), findsNothing);
+      // Returned to list-first with the confirmation banner at the top.
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // Run now: summary lands on the card.
@@ -667,15 +684,15 @@ void main() {
     ) async {
       _setViewport(tester, _tallSize);
       final controller = await _createController(
-        factory: (profile) => DemoHubApiClient(
-          replyDelay: const Duration(milliseconds: 1),
-        ),
+        factory: (profile) =>
+            DemoHubApiClient(replyDelay: const Duration(milliseconds: 1)),
       );
       addTearDown(controller.dispose);
 
       await tester.pumpWidget(_sheetApp(controller: controller));
       await _settle(tester);
       await _openRoutinesTab(tester);
+      await _tapKey(tester, 'hubbot-ops-routine-new-btn');
 
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-routine-title-field')),
@@ -690,6 +707,7 @@ void main() {
 
       expect(controller.hubBotRoutines.single.scheduleLabel(true), '매일 09:00');
 
+      await _tapKey(tester, 'hubbot-ops-routine-new-btn');
       await _tapKey(tester, 'hubbot-routine-kind-weekly');
       // Weekday chips are all reachable at 360x640 @ 1.3x.
       await _tapKey(tester, 'hubbot-routine-day-0');
@@ -712,74 +730,180 @@ void main() {
 
     for (final dark in <bool>[false, true]) {
       for (final language in <AppLanguage>[AppLanguage.ko, AppLanguage.en]) {
-        testWidgets(
-          '0 RenderFlex overflow at 360x640 @ 1.3x '
-          '(${dark ? 'dark' : 'light'} / ${language.name})',
-          (tester) async {
-            _setViewport(tester, _phoneSize);
-            final controller = await _createController(
-              language: language,
-              factory: (profile) => DemoHubApiClient(
-                korean: language != AppLanguage.en,
-                replyDelay: const Duration(milliseconds: 1),
-              ),
-            );
-            addTearDown(controller.dispose);
-            await controller.createHubBotRoutine(<String, dynamic>{
-              'title': language == AppLanguage.en
-                  ? 'Hackathon progress check'
-                  : '해커톤 진행 상황 점검',
-              'prompt': 'Report progress and line up the next targets.',
-              'schedule_kind': 'weekly',
-              'time_of_day': '09:00',
-              'days_of_week': <int>[1, 3, 5],
-              'notify_policy': 'on_blocker',
-              'allow_bot_outreach': true,
-            });
+        testWidgets('0 RenderFlex overflow at 360x640 @ 1.3x '
+            '(${dark ? 'dark' : 'light'} / ${language.name})', (tester) async {
+          _setViewport(tester, _phoneSize);
+          final controller = await _createController(
+            language: language,
+            factory: (profile) => DemoHubApiClient(
+              korean: language != AppLanguage.en,
+              replyDelay: const Duration(milliseconds: 1),
+            ),
+          );
+          addTearDown(controller.dispose);
+          await controller.createHubBotRoutine(<String, dynamic>{
+            'title': language == AppLanguage.en
+                ? 'Hackathon progress check'
+                : '해커톤 진행 상황 점검',
+            'prompt': 'Report progress and line up the next targets.',
+            'schedule_kind': 'weekly',
+            'time_of_day': '09:00',
+            'days_of_week': <int>[1, 3, 5],
+            'notify_policy': 'on_blocker',
+            'allow_bot_outreach': true,
+          });
 
-            await tester.pumpWidget(
-              _sheetApp(
-                controller: controller,
-                dark: dark,
-                size: _phoneSize,
-              ),
-            );
+          await tester.pumpWidget(
+            _sheetApp(controller: controller, dark: dark, size: _phoneSize),
+          );
+          await _settle(tester);
+          await _openRoutinesTab(tester);
+
+          expect(
+            find.byKey(const ValueKey('hubbot-ops-pane-routines')),
+            findsOneWidget,
+          );
+          // List-first: the create form is a 1-step drill-down.
+          expect(
+            find.byKey(const ValueKey('hubbot-routine-create-card')),
+            findsNothing,
+          );
+          expect(
+            find.byKey(const ValueKey('hubbot-ops-routine-new-btn')),
+            findsOneWidget,
+          );
+          expect(tester.takeException(), isNull);
+
+          // Scroll the list view to prove nothing overflows below the fold.
+          await tester.drag(
+            find.byKey(const ValueKey('hubbot-ops-scroll')),
+            const Offset(0, -600),
+          );
+          await _settle(tester);
+          expect(tester.takeException(), isNull);
+
+          // Drill into the form and scroll it too.
+          await _tapKey(tester, 'hubbot-ops-routine-new-btn');
+          expect(
+            find.byKey(const ValueKey('hubbot-routine-create-card')),
+            findsOneWidget,
+          );
+          await tester.drag(
+            find.byKey(const ValueKey('hubbot-ops-scroll')),
+            const Offset(0, -600),
+          );
+          await _settle(tester);
+          expect(tester.takeException(), isNull);
+          await _tapKey(tester, 'hubbot-ops-drill-back');
+          expect(
+            find.byKey(const ValueKey('hubbot-routine-create-card')),
+            findsNothing,
+          );
+          expect(tester.takeException(), isNull);
+
+          // And every other tab still renders at this scale.
+          for (final tabKey in <String>[
+            'hubbot-ops-tab-needs-you',
+            'hubbot-ops-tab-memories',
+            'hubbot-ops-tab-missions',
+          ]) {
+            await tester.ensureVisible(find.byKey(ValueKey(tabKey)));
+            await tester.tap(find.byKey(ValueKey(tabKey)));
             await _settle(tester);
-            await _openRoutinesTab(tester);
-
-            expect(
-              find.byKey(const ValueKey('hubbot-ops-pane-routines')),
-              findsOneWidget,
-            );
-            expect(
-              find.byKey(const ValueKey('hubbot-routine-create-card')),
-              findsOneWidget,
-            );
             expect(tester.takeException(), isNull);
-
-            // Scroll the whole sheet to prove nothing overflows below the fold.
-            await tester.drag(
-              find.byKey(const ValueKey('hubbot-ops-scroll')),
-              const Offset(0, -600),
-            );
-            await _settle(tester);
-            expect(tester.takeException(), isNull);
-
-            // And every other tab still renders at this scale.
-            for (final tabKey in <String>[
-              'hubbot-ops-tab-needs-you',
-              'hubbot-ops-tab-memories',
-              'hubbot-ops-tab-missions',
-            ]) {
-              await tester.ensureVisible(find.byKey(ValueKey(tabKey)));
-              await tester.tap(find.byKey(ValueKey(tabKey)));
-              await _settle(tester);
-              expect(tester.takeException(), isNull);
-            }
-          },
-        );
+          }
+        });
       }
     }
+
+    testWidgets('edit on an existing routine drills down and saves', (
+      tester,
+    ) async {
+      _setViewport(tester, _tallSize);
+      final controller = await _createController(
+        factory: (profile) =>
+            DemoHubApiClient(replyDelay: const Duration(milliseconds: 1)),
+      );
+      addTearDown(controller.dispose);
+      await controller.createHubBotRoutine(<String, dynamic>{
+        'title': '해커톤 점검',
+        'prompt': '진행 상황을 요약해 줘.',
+        'schedule_kind': 'daily',
+        'time_of_day': '09:00',
+        'notify_policy': 'changes_only',
+        'allow_bot_outreach': true,
+      });
+      final routine = controller.hubBotRoutines.single;
+
+      await tester.pumpWidget(_sheetApp(controller: controller));
+      await _settle(tester);
+      await _openRoutinesTab(tester);
+
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsNothing,
+      );
+      await _tapKey(tester, 'hubbot-routine-edit-${routine.id}');
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsOneWidget,
+      );
+      final titleField = find.byKey(
+        const ValueKey('hubbot-routine-title-field'),
+      );
+      expect(tester.widget<TextField>(titleField).controller?.text, '해커톤 점검');
+
+      await tester.enterText(titleField, '해커톤 점검 수정');
+      await tester.pump();
+      await _tapKey(tester, 'hubbot-routine-create-btn');
+
+      expect(controller.hubBotRoutines.single.title, '해커톤 점검 수정');
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-create-card')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'empty-state compose CTA opens the routine drill-down and focuses '
+      'the title input',
+      (tester) async {
+        _setViewport(tester, _tallSize);
+        final controller = await _createController(
+          factory: (profile) =>
+              DemoHubApiClient(replyDelay: const Duration(milliseconds: 1)),
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(_sheetApp(controller: controller));
+        await _settle(tester);
+        await _openRoutinesTab(tester);
+
+        expect(
+          find.byKey(const ValueKey('hubbot-routine-empty')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('hubbot-routine-create-card')),
+          findsNothing,
+        );
+
+        await _tapKey(tester, 'hubbot-routine-empty-cta');
+        expect(
+          find.byKey(const ValueKey('hubbot-routine-create-card')),
+          findsOneWidget,
+        );
+        final titleField = find.byKey(
+          const ValueKey('hubbot-routine-title-field'),
+        );
+        expect(titleField, findsOneWidget);
+        final field = tester.widget<TextField>(titleField);
+        expect(field.focusNode?.hasFocus, isTrue);
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('EN locale keeps the tab strip labels in English', (
       tester,

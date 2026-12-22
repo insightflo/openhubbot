@@ -47,6 +47,12 @@ class HubBotOpsSheet extends StatefulWidget {
 class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   String _tab = 'needs_you';
 
+  /// Active 1-step drill-down view on a management tab (`memory`, `routine`,
+  /// or `mission`). `null` renders the list-first view for every tab.
+  String? _drillView;
+  int? _editingMemoryId;
+  int? _editingRoutineId;
+
   late final TextEditingController _memoryTitleCtrl;
   late final TextEditingController _memoryContentCtrl;
   late final TextEditingController _missionGoalCtrl;
@@ -187,6 +193,41 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     });
   }
 
+  /// Switches tabs and always returns that tab to its list-first view. Used by
+  /// both tab chips and the 확인 필요 mission jump so it lands on the list.
+  void _switchTab(String value) {
+    setState(() {
+      _tab = value;
+      _drillView = null;
+      _editingMemoryId = null;
+      _editingRoutineId = null;
+    });
+  }
+
+  /// Leaves an open create/edit view without closing the sheet itself.
+  void _returnToList() {
+    if (_drillView == null &&
+        _editingMemoryId == null &&
+        _editingRoutineId == null) {
+      return;
+    }
+    setState(() {
+      _drillView = null;
+      _editingMemoryId = null;
+      _editingRoutineId = null;
+    });
+  }
+
+  void _openMemoryForm({HubBotMemory? memory}) {
+    setState(() {
+      _drillView = 'memory';
+      _editingMemoryId = memory?.id;
+      _memoryTitleCtrl.text = memory?.title ?? '';
+      _memoryContentCtrl.text = memory?.content ?? '';
+      _feedback = null;
+    });
+  }
+
   Future<void> _runScan() async {
     if (_scanning) return;
     setState(() {
@@ -222,20 +263,36 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       );
       return;
     }
+    final editingId = _editingMemoryId;
     setState(() {
       _memoryBusy = true;
       _feedback = null;
     });
     try {
-      await _controller.createHubBotMemory(
-        title: title.isEmpty ? content : title,
-        content: content.isEmpty ? title : content,
-      );
+      if (editingId == null) {
+        await _controller.createHubBotMemory(
+          title: title.isEmpty ? content : title,
+          content: content.isEmpty ? title : content,
+        );
+      } else {
+        await _controller.updateHubBotMemory(
+          editingId,
+          title: title.isEmpty ? content : title,
+          content: content.isEmpty ? title : content,
+        );
+      }
       if (!mounted) return;
-      _memoryTitleCtrl.clear();
-      _memoryContentCtrl.clear();
-      setState(() {});
-      _setFeedback(s.t('공유 규칙을 추가했습니다.', 'Shared rule added.'));
+      setState(() {
+        _memoryTitleCtrl.clear();
+        _memoryContentCtrl.clear();
+        _drillView = null;
+        _editingMemoryId = null;
+      });
+      _setFeedback(
+        editingId == null
+            ? s.t('공유 규칙을 추가했습니다.', 'Shared rule added.')
+            : s.t('공유 규칙을 수정했습니다.', 'Shared rule updated.'),
+      );
     } catch (e) {
       if (!mounted) return;
       _setFeedback(e.toString(), isError: true);
@@ -336,8 +393,10 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     try {
       await _controller.createHubBotMission(goal);
       if (!mounted) return;
-      _missionGoalCtrl.clear();
-      setState(() {});
+      setState(() {
+        _missionGoalCtrl.clear();
+        _drillView = null;
+      });
       _setFeedback(s.t('미션 계획을 만들었습니다.', 'Mission planned.'));
     } catch (e) {
       if (!mounted) return;
@@ -383,52 +442,87 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     final s = AppStrings.of(context, _controller);
     final cs = Theme.of(context).colorScheme;
 
-    return AppSheetSafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.92,
-        ),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isCompact = constraints.maxHeight <= 420;
-            final body = switch (_tab) {
-              'memories' => _buildMemoriesTab(s, cs, isDark),
-              'routines' => _buildRoutinesTab(s, cs, isDark),
-              'missions' => _buildMissionsTab(s, cs, isDark),
-              'jobs' => _buildJobsTab(s, cs, isDark),
-              _ => _buildNeedsYouTab(s, cs, isDark),
-            };
-            final feedback = <Widget>[
-              if (_feedback != null && _feedback!.trim().isNotEmpty) ...[
-                const SizedBox(height: 6),
-                Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    _feedback!,
-                    key: const ValueKey('hubbot-ops-feedback'),
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: _feedbackIsError
-                          ? (isDark ? AppColors.rose : AppColors.roseLightText)
-                          : (isDark
-                                ? AppColors.primaryText
-                                : AppColors.emeraldLightText),
+    // System back inside a drill-down returns to the tab list instead of
+    // dismissing the whole sheet.
+    return PopScope(
+      canPop: _drillView == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _drillView != null) _returnToList();
+      },
+      child: AppSheetSafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.92,
+          ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final isCompact = constraints.maxHeight <= 420;
+              final body = switch (_tab) {
+                'memories' => _buildMemoriesTab(s, cs, isDark),
+                'routines' => _buildRoutinesTab(s, cs, isDark),
+                'missions' => _buildMissionsTab(s, cs, isDark),
+                'jobs' => _buildJobsTab(s, cs, isDark),
+                _ => _buildNeedsYouTab(s, cs, isDark),
+              };
+              // Management tabs render their own list-level status banner at the
+              // top of the pane, so keep the shared bottom feedback for others.
+              final inlineFeedbackTab =
+                  _tab == 'memories' ||
+                  _tab == 'routines' ||
+                  _tab == 'missions';
+              final feedback = <Widget>[
+                if (!inlineFeedbackTab &&
+                    _feedback != null &&
+                    _feedback!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      _feedback!,
+                      key: const ValueKey('hubbot-ops-feedback'),
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: _feedbackIsError
+                            ? (isDark
+                                  ? AppColors.rose
+                                  : AppColors.roseLightText)
+                            : (isDark
+                                  ? AppColors.primaryText
+                                  : AppColors.emeraldLightText),
+                      ),
                     ),
                   ),
-                ),
-              ],
-            ];
+                ],
+              ];
 
-            // Compact / landscape / split-screen: the whole sheet scrolls so
-            // TextFields never collapse to 0px above the soft keyboard.
-            if (isCompact) {
-              return SingleChildScrollView(
-                key: const ValueKey('hubbot-ops-scroll'),
-                keyboardDismissBehavior:
-                    ScrollViewKeyboardDismissBehavior.onDrag,
+              // Compact / landscape / split-screen: the whole sheet scrolls so
+              // TextFields never collapse to 0px above the soft keyboard.
+              if (isCompact) {
+                return SingleChildScrollView(
+                  key: const ValueKey('hubbot-ops-scroll'),
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
+                  padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
+                  child: Column(
+                    key: const ValueKey('hubbot-ops-sheet'),
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildHeader(s, cs),
+                      const SizedBox(height: 6),
+                      _buildTabs(s),
+                      const SizedBox(height: 8),
+                      body,
+                      ...feedback,
+                    ],
+                  ),
+                );
+              }
+
+              return Padding(
                 padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
                 child: Column(
                   key: const ValueKey('hubbot-ops-sheet'),
@@ -439,38 +533,21 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                     const SizedBox(height: 6),
                     _buildTabs(s),
                     const SizedBox(height: 8),
-                    body,
+                    Flexible(
+                      child: SingleChildScrollView(
+                        key: const ValueKey('hubbot-ops-scroll'),
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: body,
+                      ),
+                    ),
                     ...feedback,
                   ],
                 ),
               );
-            }
-
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
-              child: Column(
-                key: const ValueKey('hubbot-ops-sheet'),
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _buildHeader(s, cs),
-                  const SizedBox(height: 6),
-                  _buildTabs(s),
-                  const SizedBox(height: 8),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      key: const ValueKey('hubbot-ops-scroll'),
-                      keyboardDismissBehavior:
-                          ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: body,
-                    ),
-                  ),
-                  ...feedback,
-                ],
-              ),
-            );
-          },
+            },
+          ),
         ),
       ),
     );
@@ -622,7 +699,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
             materialTapTargetSize: MaterialTapTargetSize.padded,
             visualDensity: VisualDensity.compact,
             labelPadding: const EdgeInsets.symmetric(horizontal: 6),
-            onSelected: (_) => setState(() => _tab = value),
+            onSelected: (_) => _switchTab(value),
           ),
       ],
     );
@@ -721,7 +798,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                 minimumSize: const Size(48, 48),
                 tapTargetSize: MaterialTapTargetSize.padded,
               ),
-              onPressed: () => setState(() => _tab = 'missions'),
+              onPressed: () => _switchTab('missions'),
               icon: const Icon(Icons.flag_outlined, size: 17),
               label: Text(s.t('규칙·미션', 'Rules & missions')),
             ),
@@ -1079,91 +1156,127 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   // 공유 규칙 (shared memory)
   // ---------------------------------------------------------------------------
 
+  Widget _buildDrillBackBar(AppStrings s) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          key: const ValueKey('hubbot-ops-drill-back'),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+          ),
+          onPressed: _returnToList,
+          icon: const Icon(Icons.arrow_back_rounded, size: 17),
+          label: Text(s.t('목록으로', 'Back to list')),
+        ),
+      ),
+    );
+  }
+
+  /// Visible status/confirmation banner rendered at the top of a management
+  /// list or drill-down form.
+  Widget _buildStatusBanner(AppStrings s, ColorScheme cs, bool isDark) {
+    final message = _feedback?.trim() ?? '';
+    if (message.isEmpty) return const SizedBox.shrink();
+    final color = _feedbackIsError
+        ? (isDark ? AppColors.rose : AppColors.roseLightText)
+        : (isDark ? AppColors.primaryText : AppColors.emeraldLightText);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: isDark ? 0.16 : 0.10),
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          border: Border.all(color: color.withValues(alpha: 0.35), width: 0.8),
+        ),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            message,
+            key: const ValueKey('hubbot-ops-feedback'),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: color,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildMemoriesTab(AppStrings s, ColorScheme cs, bool isDark) {
-    final memories = _controller.hubBotMemories;
     return Column(
       key: const ValueKey('hubbot-ops-pane-memories'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildDreamCard(s, cs, isDark),
-        const SizedBox(height: 10),
-        TextField(
-          key: const ValueKey('hubbot-ops-memory-title'),
-          controller: _memoryTitleCtrl,
-          enabled: !_busy,
-          textInputAction: TextInputAction.next,
-          scrollPadding: const EdgeInsets.only(bottom: 72),
-          decoration: InputDecoration(
-            labelText: s.t('규칙 제목', 'Rule title'),
-            hintText: s.t('예: 승인 기준', 'e.g. Approval policy'),
-            isDense: true,
-          ),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          key: const ValueKey('hubbot-ops-memory-content'),
-          controller: _memoryContentCtrl,
-          enabled: !_busy,
-          minLines: 2,
-          maxLines: 4,
-          scrollPadding: const EdgeInsets.only(bottom: 72),
-          decoration: InputDecoration(
-            labelText: s.t('규칙 내용', 'Rule content'),
-            hintText: s.t(
-              '10만원 이상 결제는 사람이 승인한다.',
-              'Payments over 100k KRW need human approval.',
+        if (_drillView == 'memory')
+          _buildMemoryFormView(s, cs, isDark)
+        else
+          _buildMemoryListView(s, cs, isDark),
+      ],
+    );
+  }
+
+  Widget _buildMemoryListView(AppStrings s, ColorScheme cs, bool isDark) {
+    final memories = _controller.hubBotMemories;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            FilledButton(
+              key: const ValueKey('hubbot-ops-memory-new-btn'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _busy ? null : () => _openMemoryForm(),
+              child: Text(s.t('+ 새 규칙', '+ New rule')),
             ),
-            alignLabelWithHint: true,
-            isDense: true,
-          ),
+            OutlinedButton.icon(
+              key: const ValueKey('hubbot-seed-guidelines-btn'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: _busy ? null : _seedDefaultGuidelines,
+              icon: _memoryBusy
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.auto_awesome_outlined, size: 17),
+              label: Text(
+                s.t('기본 지침 불러오기', 'Import default guidelines'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 8),
-        FilledButton.icon(
-          key: const ValueKey('hubbot-ops-memory-add-btn'),
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(48, 48),
-            tapTargetSize: MaterialTapTargetSize.padded,
-          ),
-          onPressed: _busy ? null : _addMemory,
-          icon: _memoryBusy
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.add_rounded, size: 17),
-          label: Text(s.t('규칙 추가', 'Add rule')),
-        ),
-        const SizedBox(height: 8),
-        OutlinedButton.icon(
-          key: const ValueKey('hubbot-seed-guidelines-btn'),
-          style: OutlinedButton.styleFrom(
-            minimumSize: const Size(48, 48),
-            tapTargetSize: MaterialTapTargetSize.padded,
-          ),
-          onPressed: _busy ? null : _seedDefaultGuidelines,
-          icon: _memoryBusy
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.auto_awesome_outlined, size: 17),
-          label: Text(
-            s.t('기본 지침 불러오기', 'Import default guidelines'),
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
+        _buildStatusBanner(s, cs, isDark),
+        _buildDreamCard(s, cs, isDark),
         const SizedBox(height: 10),
         if (memories.isEmpty)
           Text(
             s.t(
               '아직 공유 규칙이 없습니다. 공용 기본 운영 지침은 자동으로 적용 중이며, '
-              '위 버튼으로 편집 가능한 규칙으로 불러올 수 있습니다.',
+                  '위 버튼으로 편집 가능한 규칙으로 불러올 수 있습니다.',
               'No shared rules yet. Public default operating guidelines are '
-              'already active automatically, and you can import them as editable '
-              'rules with the button above.',
+                  'already active automatically, and you can import them as editable '
+                  'rules with the button above.',
             ),
             style: TextStyle(
               fontSize: 12,
@@ -1178,9 +1291,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
             margin: const EdgeInsets.only(bottom: 8),
             padding: const EdgeInsets.fromLTRB(12, 10, 4, 6),
             decoration: BoxDecoration(
-              color: isDark
-                  ? AppColors.darkCard
-                  : cs.surfaceContainerLowest,
+              color: isDark ? AppColors.darkCard : cs.surfaceContainerLowest,
               // Concentric: outer = inner (AppRadius.md actions) + padding + border.
               borderRadius: BorderRadius.circular(
                 AppRadius.concentric(AppRadius.md, padding: 12),
@@ -1228,10 +1339,11 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                       child: Row(
                         children: [
                           Switch(
-                            key: ValueKey('hubbot-ops-memory-toggle-${memory.id}'),
+                            key: ValueKey(
+                              'hubbot-ops-memory-toggle-${memory.id}',
+                            ),
                             value: memory.active,
-                            materialTapTargetSize:
-                                MaterialTapTargetSize.padded,
+                            materialTapTargetSize: MaterialTapTargetSize.padded,
                             onChanged: _busy
                                 ? null
                                 : (value) => _toggleMemory(memory, value),
@@ -1253,6 +1365,18 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                       ),
                     ),
                     IconButton(
+                      key: ValueKey('hubbot-ops-memory-edit-${memory.id}'),
+                      tooltip: s.t('규칙 수정', 'Edit rule'),
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
+                      onPressed: _busy
+                          ? null
+                          : () => _openMemoryForm(memory: memory),
+                      icon: const Icon(Icons.edit_outlined, size: 19),
+                    ),
+                    IconButton(
                       key: ValueKey('hubbot-ops-memory-delete-${memory.id}'),
                       tooltip: s.t('규칙 삭제', 'Delete rule'),
                       constraints: const BoxConstraints(
@@ -1271,6 +1395,74 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           const SizedBox(height: 12),
           _buildEvolutionsSection(s, cs, isDark),
         ],
+      ],
+    );
+  }
+
+  Widget _buildMemoryFormView(AppStrings s, ColorScheme cs, bool isDark) {
+    final isEditing = _editingMemoryId != null;
+    return Column(
+      key: const ValueKey('hubbot-ops-memory-form'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildDrillBackBar(s),
+        _buildStatusBanner(s, cs, isDark),
+        Text(
+          isEditing ? s.t('규칙 수정', 'Edit rule') : s.t('새 규칙', 'New rule'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-ops-memory-title'),
+          controller: _memoryTitleCtrl,
+          enabled: !_busy,
+          textInputAction: TextInputAction.next,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          decoration: InputDecoration(
+            labelText: s.t('규칙 제목', 'Rule title'),
+            hintText: s.t('예: 승인 기준', 'e.g. Approval policy'),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('hubbot-ops-memory-content'),
+          controller: _memoryContentCtrl,
+          enabled: !_busy,
+          minLines: 2,
+          maxLines: 4,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          decoration: InputDecoration(
+            labelText: s.t('규칙 내용', 'Rule content'),
+            hintText: s.t(
+              '10만원 이상 결제는 사람이 승인한다.',
+              'Payments over 100k KRW need human approval.',
+            ),
+            alignLabelWithHint: true,
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        FilledButton.icon(
+          key: const ValueKey('hubbot-ops-memory-add-btn'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: _busy ? null : _addMemory,
+          icon: _memoryBusy
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.add_rounded, size: 17),
+          label: Text(
+            isEditing ? s.t('변경 저장', 'Save changes') : s.t('규칙 추가', 'Add rule'),
+          ),
+        ),
       ],
     );
   }
@@ -1622,6 +1814,61 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     };
   }
 
+  /// Resets routine form fields to the defaults for a brand-new routine.
+  /// Callers must already be inside `setState`.
+  void _resetRoutineForm() {
+    _routineTitleCtrl.clear();
+    _routinePromptCtrl.clear();
+    _routineKind = 'interval';
+    _routineIntervalMinutes = 120;
+    _routineTimeOfDay = '09:00';
+    _routineDays
+      ..clear()
+      ..addAll(<int>[1, 2, 3, 4, 5]);
+    _routineNotifyPolicy = 'changes_only';
+    _routineAllowOutreach = true;
+  }
+
+  /// Opens the routine create/edit drill-down. When [focusTitle] is set the
+  /// title field receives focus on the next frame (empty-state compose CTA).
+  void _openRoutineForm({HubBotRoutine? routine, bool focusTitle = false}) {
+    setState(() {
+      _drillView = 'routine';
+      _editingRoutineId = routine?.id;
+      _feedback = null;
+      if (routine == null) {
+        _resetRoutineForm();
+      } else {
+        _routineTitleCtrl.text = routine.title;
+        _routinePromptCtrl.text = routine.prompt;
+        _routineKind = routine.isWeekly
+            ? 'weekly'
+            : (routine.isDaily ? 'daily' : 'interval');
+        _routineIntervalMinutes = routine.intervalMinutes <= 0
+            ? 120
+            : routine.intervalMinutes;
+        _routineTimeOfDay = routine.timeOfDay.trim().isEmpty
+            ? '09:00'
+            : routine.timeOfDay.trim();
+        _routineDays
+          ..clear()
+          ..addAll(routine.daysOfWeek.where((d) => d >= 0 && d <= 6));
+        if (routine.isWeekly && _routineDays.isEmpty) {
+          _routineDays.addAll(const <int>[1, 2, 3, 4, 5]);
+        }
+        _routineNotifyPolicy = routine.notifyPolicy.trim().isEmpty
+            ? 'changes_only'
+            : routine.notifyPolicy.trim();
+        _routineAllowOutreach = routine.allowBotOutreach;
+      }
+    });
+    if (focusTitle) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _routineTitleFocus.requestFocus();
+      });
+    }
+  }
+
   Future<void> _createRoutine() async {
     final s = AppStrings.of(context, _controller);
     final title = _routineTitleCtrl.text.trim();
@@ -1636,17 +1883,29 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       );
       return;
     }
+    final editingId = _editingRoutineId;
     setState(() {
       _routineBusy = true;
       _feedback = null;
     });
     try {
-      await _controller.createHubBotRoutine(_routinePayload(title, prompt));
+      final payload = _routinePayload(title, prompt);
+      if (editingId == null) {
+        await _controller.createHubBotRoutine(payload);
+      } else {
+        await _controller.updateHubBotRoutine(editingId, payload);
+      }
       if (!mounted) return;
-      _routineTitleCtrl.clear();
-      _routinePromptCtrl.clear();
-      setState(() {});
-      _setFeedback(s.t('루틴을 만들었습니다.', 'Routine created.'));
+      setState(() {
+        _resetRoutineForm();
+        _drillView = null;
+        _editingRoutineId = null;
+      });
+      _setFeedback(
+        editingId == null
+            ? s.t('루틴을 만들었습니다.', 'Routine created.')
+            : s.t('루틴을 수정했습니다.', 'Routine updated.'),
+      );
     } catch (e) {
       if (!mounted) return;
       _setFeedback(e.toString(), isError: true);
@@ -1751,10 +2010,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       hour: int.tryParse(parts.first) ?? 9,
       minute: parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0,
     );
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: initial,
-    );
+    final picked = await showTimePicker(context: context, initialTime: initial);
     if (picked == null || !mounted) return;
     setState(() {
       _routineTimeOfDay =
@@ -1776,13 +2032,34 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   }
 
   Widget _buildRoutinesTab(AppStrings s, ColorScheme cs, bool isDark) {
-    final routines = _controller.hubBotRoutines;
     return Column(
       key: const ValueKey('hubbot-ops-pane-routines'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildRoutineCreateCard(s, cs, isDark),
-        const SizedBox(height: 10),
+        if (_drillView == 'routine')
+          _buildRoutineFormView(s, cs, isDark)
+        else
+          _buildRoutineListView(s, cs, isDark),
+      ],
+    );
+  }
+
+  Widget _buildRoutineListView(AppStrings s, ColorScheme cs, bool isDark) {
+    final routines = _controller.hubBotRoutines;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        FilledButton(
+          key: const ValueKey('hubbot-ops-routine-new-btn'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: _busy ? null : () => _openRoutineForm(),
+          child: Text(s.t('+ 새 루틴', '+ New routine')),
+        ),
+        const SizedBox(height: 8),
+        _buildStatusBanner(s, cs, isDark),
         if (routines.isEmpty)
           _buildRoutineEmptyState(s, cs)
         else
@@ -1792,11 +2069,19 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     );
   }
 
-  Widget _buildRoutineCreateCard(
-    AppStrings s,
-    ColorScheme cs,
-    bool isDark,
-  ) {
+  Widget _buildRoutineFormView(AppStrings s, ColorScheme cs, bool isDark) {
+    return Column(
+      key: const ValueKey('hubbot-ops-routine-form'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildDrillBackBar(s),
+        _buildStatusBanner(s, cs, isDark),
+        _buildRoutineCreateCard(s, cs, isDark),
+      ],
+    );
+  }
+
+  Widget _buildRoutineCreateCard(AppStrings s, ColorScheme cs, bool isDark) {
     final isKo = !s.isEnglish;
     return Container(
       key: const ValueKey('hubbot-routine-create-card'),
@@ -1817,7 +2102,9 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            s.t('새 루틴', 'New routine'),
+            _editingRoutineId != null
+                ? s.t('루틴 수정', 'Edit routine')
+                : s.t('새 루틴', 'New routine'),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
@@ -1870,7 +2157,11 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               ])
                 ChoiceChip(
                   key: ValueKey(key),
-                  label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  label: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   selected: _routineKind == value,
                   showCheckmark: false,
                   materialTapTargetSize: MaterialTapTargetSize.padded,
@@ -1969,7 +2260,11 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               ])
                 ChoiceChip(
                   key: ValueKey('hubbot-routine-notify-$value'),
-                  label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  label: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   selected: _routineNotifyPolicy == value,
                   showCheckmark: false,
                   materialTapTargetSize: MaterialTapTargetSize.padded,
@@ -2020,7 +2315,11 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.add_rounded, size: 17),
-            label: Text(s.t('+ 루틴 추가', '+ Add routine')),
+            label: Text(
+              _editingRoutineId != null
+                  ? s.t('변경 저장', 'Save changes')
+                  : s.t('+ 루틴 추가', '+ Add routine'),
+            ),
           ),
         ],
       ),
@@ -2034,9 +2333,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           key: const ValueKey('hubbot-routine-interval-minus'),
           tooltip: s.t('간격 줄이기', 'Shorter interval'),
           constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          onPressed: _busy
-              ? null
-              : () => _stepRoutineInterval(-1),
+          onPressed: _busy ? null : () => _stepRoutineInterval(-1),
           icon: const Icon(Icons.remove_rounded, size: 18),
         ),
         Expanded(
@@ -2058,9 +2355,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           key: const ValueKey('hubbot-routine-interval-plus'),
           tooltip: s.t('간격 늘리기', 'Longer interval'),
           constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          onPressed: _busy
-              ? null
-              : () => _stepRoutineInterval(1),
+          onPressed: _busy ? null : () => _stepRoutineInterval(1),
           icon: const Icon(Icons.add_rounded, size: 18),
         ),
       ],
@@ -2090,7 +2385,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
             minimumSize: const Size(48, 48),
             tapTargetSize: MaterialTapTargetSize.padded,
           ),
-          onPressed: () => _routineTitleFocus.requestFocus(),
+          onPressed: () => _openRoutineForm(focusTitle: true),
           icon: const Icon(Icons.edit_outlined, size: 16),
           label: Text(s.t('루틴 만들기', 'Create a routine')),
         ),
@@ -2198,9 +2493,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               const SizedBox(width: 4),
               Expanded(
                 child: Text(
-                  routine.enabled
-                      ? s.t('켜짐', 'On')
-                      : s.t('꺼짐', 'Off'),
+                  routine.enabled ? s.t('켜짐', 'On') : s.t('꺼짐', 'Off'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -2234,6 +2527,15 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                 label: Text(s.t('지금 실행', 'Run now')),
               ),
               IconButton(
+                key: ValueKey('hubbot-routine-edit-${routine.id}'),
+                tooltip: s.t('루틴 수정', 'Edit routine'),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                onPressed: _busy || rowBusy
+                    ? null
+                    : () => _openRoutineForm(routine: routine),
+                icon: const Icon(Icons.edit_outlined, size: 19),
+              ),
+              IconButton(
                 key: ValueKey('hubbot-routine-delete-${routine.id}'),
                 tooltip: s.t('루틴 삭제', 'Delete routine'),
                 constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
@@ -2253,12 +2555,75 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   // 미션 (missions)
   // ---------------------------------------------------------------------------
 
+  void _openMissionForm() {
+    setState(() {
+      _drillView = 'mission';
+      _missionGoalCtrl.clear();
+      _feedback = null;
+    });
+  }
+
   Widget _buildMissionsTab(AppStrings s, ColorScheme cs, bool isDark) {
-    final missions = _controller.hubBotMissions;
     return Column(
       key: const ValueKey('hubbot-ops-pane-missions'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (_drillView == 'mission')
+          _buildMissionFormView(s, cs, isDark)
+        else
+          _buildMissionListView(s, cs, isDark),
+      ],
+    );
+  }
+
+  Widget _buildMissionListView(AppStrings s, ColorScheme cs, bool isDark) {
+    final missions = _controller.hubBotMissions;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        FilledButton(
+          key: const ValueKey('hubbot-ops-mission-new-btn'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: _busy ? null : _openMissionForm,
+          child: Text(s.t('+ 새 미션', '+ New mission')),
+        ),
+        const SizedBox(height: 8),
+        _buildStatusBanner(s, cs, isDark),
+        if (missions.isEmpty)
+          Text(
+            s.t(
+              '아직 미션이 없습니다. 목표를 적으면 허브봇이 단계를 계획합니다.',
+              'No missions yet. Describe a goal and HubBot will plan steps.',
+            ),
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.35,
+              color: cs.onSurface.withValues(alpha: 0.66),
+            ),
+          ),
+        for (final mission in missions)
+          _buildMissionCard(s, cs, isDark, mission),
+      ],
+    );
+  }
+
+  Widget _buildMissionFormView(AppStrings s, ColorScheme cs, bool isDark) {
+    return Column(
+      key: const ValueKey('hubbot-ops-mission-form'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildDrillBackBar(s),
+        _buildStatusBanner(s, cs, isDark),
+        Text(
+          s.t('새 미션', 'New mission'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 8),
         TextField(
           key: const ValueKey('hubbot-ops-mission-goal'),
           controller: _missionGoalCtrl,
@@ -2267,10 +2632,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           scrollPadding: const EdgeInsets.only(bottom: 72),
           decoration: InputDecoration(
             labelText: s.t('미션 목표', 'Mission goal'),
-            hintText: s.t(
-              '예: 이번 주 알림 정리',
-              'e.g. Tidy alerts this week',
-            ),
+            hintText: s.t('예: 이번 주 알림 정리', 'e.g. Tidy alerts this week'),
             isDense: true,
           ),
         ),
@@ -2291,21 +2653,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               : const Icon(Icons.auto_awesome_rounded, size: 17),
           label: Text(s.t('미션 계획', 'Plan mission')),
         ),
-        const SizedBox(height: 10),
-        if (missions.isEmpty)
-          Text(
-            s.t(
-              '아직 미션이 없습니다. 목표를 적으면 허브봇이 단계를 계획합니다.',
-              'No missions yet. Describe a goal and HubBot will plan steps.',
-            ),
-            style: TextStyle(
-              fontSize: 12,
-              height: 1.35,
-              color: cs.onSurface.withValues(alpha: 0.66),
-            ),
-          ),
-        for (final mission in missions)
-          _buildMissionCard(s, cs, isDark, mission),
       ],
     );
   }
