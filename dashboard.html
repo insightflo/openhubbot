@@ -5642,6 +5642,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   </div>
   <div id="hubbotPanelMissions" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabMissions" tabindex="0" hidden>
    <div id="hubbotMissionListView" class="hubbot-subview">
+    <span id="hubbotMissionListStatus" class="inline-status" role="status" aria-live="polite" hidden></span>
     <div class="hubbot-view-bar">
      <p class="hubbot-card-note" id="hubbotMissionIntro">목표를 입력하면 허브봇이 실행 단계와 담당 봇을 포함한 미션 계획을 만듭니다.</p>
      <button type="button" id="hubbotMissionNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">+ 새 미션</span></button>
@@ -41149,10 +41150,10 @@ async function toggleHubBotMemory(mem, btn, item) {
    btn.textContent = next ? t('사용 중', 'Active') : t('꺼짐', 'Off');
   }
   if (item) item.classList.toggle('is-inactive', !next);
-  status('hubbotMemStatus', '', 'success');
+  status('hubbotMemListStatus', next ? t('규칙을 켰습니다.', 'Rule enabled.') : t('규칙을 껐습니다.', 'Rule disabled.'), 'success');
   renderHubBotNeedsYouBar();
  } catch (error) {
-  status('hubbotMemStatus', error && error.message ? error.message : t('규칙을 바꾸지 못했습니다.', 'Could not update the rule.'), 'error');
+  status('hubbotMemListStatus', error && error.message ? error.message : t('규칙을 바꾸지 못했습니다.', 'Could not update the rule.'), 'error');
  } finally {
   if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
  }
@@ -41164,9 +41165,9 @@ async function deleteHubBotMemory(mem) {
   hubBotMemoriesCache = hubBotMemoriesCache.filter(m => m.id !== mem.id);
   renderHubBotMemories();
   renderHubBotNeedsYouBar();
-  status('hubbotMemStatus', t('규칙을 삭제했습니다.', 'Rule deleted.'), 'success');
+  status('hubbotMemListStatus', t('규칙을 삭제했습니다.', 'Rule deleted.'), 'success');
  } catch (error) {
-  status('hubbotMemStatus', error && error.message ? error.message : t('규칙을 삭제하지 못했습니다.', 'Could not delete the rule.'), 'error');
+  status('hubbotMemListStatus', error && error.message ? error.message : t('규칙을 삭제하지 못했습니다.', 'Could not delete the rule.'), 'error');
  }
 }
 // --- OpenCode Zen free defaults & signup link (start) ---
@@ -43567,7 +43568,9 @@ async function planHubBotMission() {
   if (goalEl) goalEl.value = '';
   hubBotMissionsCache = [];
   await loadHubBotMissions(true);
-  status('hubbotMissionStatus', t('미션 계획을 만들었습니다.', 'Mission plan created.'), 'success');
+  closeHubBotMissionForm();
+  status('hubbotMissionStatus', '', 'success');
+  status('hubbotMissionListStatus', t('미션 계획을 만들었습니다.', 'Mission plan created.'), 'success');
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {
    hubBotMissionsAvailable = false;
@@ -43587,9 +43590,9 @@ async function runHubBotMissionAction(mem, action) {
   await api(path, { method: 'POST', body: '{}' });
   hubBotMissionsCache = [];
   await loadHubBotMissions(true);
-  status('hubbotMissionStatus', action === 'launch' ? t('미션을 실행했습니다.', 'Mission launched.') : t('미션을 취소했습니다.', 'Mission cancelled.'), 'success');
+  status('hubbotMissionListStatus', action === 'launch' ? t('미션을 실행했습니다.', 'Mission launched.') : t('미션을 취소했습니다.', 'Mission cancelled.'), 'success');
  } catch (error) {
-  status('hubbotMissionStatus', error && error.message ? error.message : t('미션을 바꾸지 못했습니다.', 'Could not update the mission.'), 'error');
+  status('hubbotMissionListStatus', error && error.message ? error.message : t('미션을 바꾸지 못했습니다.', 'Could not update the mission.'), 'error');
  }
 }
 function renderHubBotMissions() {
@@ -44023,7 +44026,7 @@ async function createHubBotRoutine() {
 }
 async function runHubBotRoutine(routine, btn) {
  if (!routine || !routine.id) return;
- status('hubbotRoutineStatus', t('루틴을 실행하는 중…', 'Running the routine…'), 'success');
+ status('hubbotRoutineListStatus', t('루틴을 실행하는 중…', 'Running the routine…'), 'success');
  try {
   const res = await api('/api/hubbot/routines/' + encodeURIComponent(routine.id) + '/run', { method: 'POST', body: JSON.stringify({}) });
   const updated = hubBotRoutineFromResponse(res);
@@ -44039,15 +44042,15 @@ async function runHubBotRoutine(routine, btn) {
    target.recent_runs = [run].concat(priorRuns.filter(entry => entry && entry.id !== run.id)).slice(0, 20);
   }
   renderHubBotRoutines();
-  status('hubbotRoutineStatus', t('루틴을 실행했습니다.', 'Routine ran.'), 'success');
+  status('hubbotRoutineListStatus', t('루틴을 실행했습니다.', 'Routine ran.'), 'success');
  } catch (error) {
   if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
   if (isHubBotEndpointMissing(error)) {
    hubBotRoutinesAvailable = false;
    renderHubBotRoutines();
-   status('hubbotRoutineStatus', t('이 허브는 루틴 실행을 지원하지 않습니다.', 'This hub does not support running routines.'), 'error');
+   status('hubbotRoutineListStatus', t('이 허브는 루틴 실행을 지원하지 않습니다.', 'This hub does not support running routines.'), 'error');
   } else {
-   status('hubbotRoutineStatus', error && error.message ? error.message : t('루틴을 실행하지 못했습니다.', 'Could not run the routine.'), 'error');
+   status('hubbotRoutineListStatus', error && error.message ? error.message : t('루틴을 실행하지 못했습니다.', 'Could not run the routine.'), 'error');
   }
  }
 }
@@ -44064,15 +44067,15 @@ async function toggleHubBotRoutine(routine, btn) {
    else hubBotRoutinesCache[idx].enabled = next;
   }
   renderHubBotRoutines();
-  status('hubbotRoutineStatus', next ? t('루틴을 다시 켰습니다.', 'Routine resumed.') : t('루틴을 일시정지했습니다.', 'Routine paused.'), 'success');
+  status('hubbotRoutineListStatus', next ? t('루틴을 다시 켰습니다.', 'Routine resumed.') : t('루틴을 일시정지했습니다.', 'Routine paused.'), 'success');
  } catch (error) {
   if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
   if (isHubBotEndpointMissing(error)) {
    hubBotRoutinesAvailable = false;
    renderHubBotRoutines();
-   status('hubbotRoutineStatus', t('이 허브는 루틴을 지원하지 않습니다.', 'This hub does not support routines.'), 'error');
+   status('hubbotRoutineListStatus', t('이 허브는 루틴을 지원하지 않습니다.', 'This hub does not support routines.'), 'error');
   } else {
-   status('hubbotRoutineStatus', error && error.message ? error.message : t('루틴 상태를 바꾸지 못했습니다.', 'Could not update the routine.'), 'error');
+   status('hubbotRoutineListStatus', error && error.message ? error.message : t('루틴 상태를 바꾸지 못했습니다.', 'Could not update the routine.'), 'error');
   }
  }
 }
@@ -44086,9 +44089,9 @@ async function deleteHubBotRoutine(routine) {
   hubBotRoutinesCache = hubBotRoutinesCache.filter(r => r.id !== routine.id);
   renderHubBotRoutines();
   renderHubBotNeedsYouBar();
-  status('hubbotRoutineStatus', t('루틴을 삭제했습니다.', 'Routine deleted.'), 'success');
+  status('hubbotRoutineListStatus', t('루틴을 삭제했습니다.', 'Routine deleted.'), 'success');
  } catch (error) {
-  status('hubbotRoutineStatus', error && error.message ? error.message : t('루틴을 삭제하지 못했습니다.', 'Could not delete the routine.'), 'error');
+  status('hubbotRoutineListStatus', error && error.message ? error.message : t('루틴을 삭제하지 못했습니다.', 'Could not delete the routine.'), 'error');
  }
 }
 function renderHubBotRoutines() {

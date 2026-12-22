@@ -2267,10 +2267,10 @@ async function toggleHubBotMemory(mem, btn, item) {
    btn.textContent = next ? t('사용 중', 'Active') : t('꺼짐', 'Off');
   }
   if (item) item.classList.toggle('is-inactive', !next);
-  status('hubbotMemStatus', '', 'success');
+  status('hubbotMemListStatus', next ? t('규칙을 켰습니다.', 'Rule enabled.') : t('규칙을 껐습니다.', 'Rule disabled.'), 'success');
   renderHubBotNeedsYouBar();
  } catch (error) {
-  status('hubbotMemStatus', error && error.message ? error.message : t('규칙을 바꾸지 못했습니다.', 'Could not update the rule.'), 'error');
+  status('hubbotMemListStatus', error && error.message ? error.message : t('규칙을 바꾸지 못했습니다.', 'Could not update the rule.'), 'error');
  } finally {
   if (btn) { btn.disabled = false; btn.removeAttribute('aria-busy'); }
  }
@@ -2282,9 +2282,9 @@ async function deleteHubBotMemory(mem) {
   hubBotMemoriesCache = hubBotMemoriesCache.filter(m => m.id !== mem.id);
   renderHubBotMemories();
   renderHubBotNeedsYouBar();
-  status('hubbotMemStatus', t('규칙을 삭제했습니다.', 'Rule deleted.'), 'success');
+  status('hubbotMemListStatus', t('규칙을 삭제했습니다.', 'Rule deleted.'), 'success');
  } catch (error) {
-  status('hubbotMemStatus', error && error.message ? error.message : t('규칙을 삭제하지 못했습니다.', 'Could not delete the rule.'), 'error');
+  status('hubbotMemListStatus', error && error.message ? error.message : t('규칙을 삭제하지 못했습니다.', 'Could not delete the rule.'), 'error');
  }
 }
 // --- OpenCode Zen free defaults & signup link (start) ---

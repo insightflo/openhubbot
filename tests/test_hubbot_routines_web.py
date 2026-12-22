@@ -271,6 +271,49 @@ class HubBotRoutinesStaticTests(unittest.TestCase):
             with self.subTest(payload_key=payload_key):
                 self.assertIn(payload_key, self.routines_block)
 
+    @staticmethod
+    def _function_body(source: str, name: str) -> str:
+        marker = f"async function {name}("
+        if marker not in source:
+            marker = f"function {name}("
+        start = source.index(marker)
+        nxt = re.search(r"\n(?:async )?function ", source[start + 1 :])
+        return source[start : start + 1 + nxt.start()] if nxt else source[start:]
+
+    def test_list_view_action_feedback_targets_visible_list_statuses(self) -> None:
+        # List banners are siblings inside list views, before the hidden form views.
+        for list_id, form_id, status_id in (
+            ("hubbotMemListView", "hubbotMemFormView", "hubbotMemListStatus"),
+            ("hubbotMissionListView", "hubbotMissionFormView", "hubbotMissionListStatus"),
+            ("hubbotRoutineListView", "hubbotRoutineFormView", "hubbotRoutineListStatus"),
+        ):
+            with self.subTest(list=list_id, status=status_id):
+                list_start = self.html.index(f'id="{list_id}"')
+                form_start = self.html.index(f'id="{form_id}"', list_start)
+                list_block = self.html[list_start:form_start]
+                self.assertIn(f'id="{status_id}"', list_block)
+                self.assertEqual(self.html.count(f'id="{status_id}"'), 1)
+
+        # List-view actions must never write into the hidden form statuses.
+        for fn_name, list_status, form_status in (
+            ("toggleHubBotMemory", "hubbotMemListStatus", "hubbotMemStatus"),
+            ("deleteHubBotMemory", "hubbotMemListStatus", "hubbotMemStatus"),
+            ("runHubBotRoutine", "hubbotRoutineListStatus", "hubbotRoutineStatus"),
+            ("toggleHubBotRoutine", "hubbotRoutineListStatus", "hubbotRoutineStatus"),
+            ("deleteHubBotRoutine", "hubbotRoutineListStatus", "hubbotRoutineStatus"),
+            ("runHubBotMissionAction", "hubbotMissionListStatus", "hubbotMissionStatus"),
+        ):
+            with self.subTest(fn=fn_name):
+                body = self._function_body(self.html, fn_name)
+                self.assertIn(f"status('{list_status}'", body)
+                self.assertNotIn(f"status('{form_status}'", body)
+
+        # Mission plan confirmation lands on the list after the form closes,
+        # while validation/planning feedback stays on the form status.
+        plan_body = self._function_body(self.html, "planHubBotMission")
+        self.assertIn("status('hubbotMissionStatus', t('목표를 입력해 주세요.', 'Enter a goal.'), 'error');", plan_body)
+        self.assertLess(plan_body.index("closeHubBotMissionForm();"), plan_body.index("status('hubbotMissionListStatus', t('미션 계획을 만들었습니다.', 'Mission plan created.'), 'success');"))
+
     def test_destructive_delete_requires_confirmation(self) -> None:
         delete_start = self.routines_block.index("async function deleteHubBotRoutine(")
         delete_end = self.routines_block.index("function renderHubBotRoutines()", delete_start)
