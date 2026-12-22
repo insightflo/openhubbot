@@ -31,6 +31,7 @@ import {
   type SharedMemoryCard,
 } from "./hubbot_ops";
 import { DEFAULT_HUB_ID } from "./tenant_context";
+import { detectSecretOrPii } from "./hubbot_manual";
 
 // ---------------------------------------------------------------------------
 // Built-in registry
@@ -387,6 +388,10 @@ export function ensureHubBotSkillsSchema(db: Database): void {
 const PREFLIGHT_MAX_CHARS = 1200;
 /** Budget for the `[활성 운영 스킬]` block: all 17 built-in skills fit with headroom. */
 export const PROMPT_SECTION_MAX_CHARS = 3600;
+/** Budget for the separate `[등록된 커스텀 스킬 ...]` section (built-ins keep 3600). */
+export const CUSTOM_SKILLS_PROMPT_MAX_CHARS = 2400;
+export const CUSTOM_SKILLS_SECTION_HEADER = "[등록된 커스텀 스킬 — 상세 지침은 list_skills(slug)로 조회]";
+export const CUSTOM_SKILL_PROMPT_MAX = 2000;
 const EDIT_BUDGET_PER_ROUND = 2;
 const STALE_RULE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -599,8 +604,6 @@ const CUSTOM_SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 const CUSTOM_SKILL_MAX_COUNT = 20;
 const CUSTOM_SKILL_NAME_MAX = 80;
 const CUSTOM_SKILL_CATEGORY_MAX = 32;
-const CUSTOM_SKILL_PROMPT_MAX = 400;
-
 function rowToCustomSkill(row: Record<string, unknown>): HubBotCustomSkill {
   return {
     id: Number(row.id),
@@ -616,15 +619,55 @@ function rowToCustomSkill(row: Record<string, unknown>): HubBotCustomSkill {
   };
 }
 
+function customSkillHasForbiddenChar(text: string, allowNewlineTab: boolean): boolean {
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (allowNewlineTab && (cp === 0x0a || cp === 0x09)) continue;
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return true;
+    if (cp === 0x2028 || cp === 0x2029) return true;
+    if (cp >= 0x202a && cp <= 0x202e) return true;
+    if (cp >= 0x2066 && cp <= 0x2069) return true;
+    if (cp === 0x200e || cp === 0x200f || cp === 0x061c) return true;
+    if (cp >= 0x200b && cp <= 0x200d) return true;
+    if (cp === 0xfeff) return true;
+    if (cp >= 0xe0000 && cp <= 0xe007f) return true;
+  }
+  return false;
+}
+
+function customSkillCodepointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+function customSkillCodepointSlice(text: string, max: number): string {
+  return Array.from(text).slice(0, max).join("");
+}
+
+function customSkillSingleLine(text: string): string {
+  return String(text ?? "").replace(/[\r\n\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
 /** Trimmed bounded text field; `undefined` means "absent" so callers can apply defaults. */
-function customSkillText(value: unknown, field: string, max: number): string | undefined {
+function customSkillText(
+  value: unknown,
+  field: string,
+  max: number,
+  allowNewlineTab = false,
+): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== "string") {
     throw new HubBotSkillsError(`${field} must be a string`, 400, "invalid_custom_skill");
   }
   const text = value.trim();
-  if (!text || text.length > max) {
+  if (!text || customSkillCodepointLength(text) > max) {
     throw new HubBotSkillsError(`${field} must be 1..${max} characters`, 400, "invalid_custom_skill");
+  }
+  if (customSkillHasForbiddenChar(text, allowNewlineTab)) {
+    throw new HubBotSkillsError(
+      `${field} contains disallowed invisible or control characters`,
+      400,
+      "invalid_custom_skill",
+    );
   }
   return text;
 }
@@ -695,13 +738,23 @@ export class HubBotSkillsManager {
   private statsCache: HubBotSkillsSnapshotStats | null = null;
   private explicitSettingsCache: boolean | null = null;
   private readonly hubVersion: string;
+  private readonly getRuntimeSecrets: () => string[];
+  private readonly redactFn: (text: string, extra?: string[]) => string;
 
   constructor(
     private readonly db: Database,
     private readonly store: HubBotSettingStore,
-    options: { hubVersion?: string } = {},
+    options: {
+      hubVersion?: string;
+      getRuntimeSecrets?: () => string[];
+      redactFn?: (text: string, extra?: string[]) => string;
+    } = {},
   ) {
     this.hubVersion = typeof options?.hubVersion === "string" ? options.hubVersion.trim() : "";
+    this.getRuntimeSecrets = typeof options?.getRuntimeSecrets === "function"
+      ? options.getRuntimeSecrets
+      : () => [];
+    this.redactFn = typeof options?.redactFn === "function" ? options.redactFn : (text) => text;
   }
 
   // -- registry & toggles -------------------------------------------------
@@ -816,20 +869,53 @@ export class HubBotSkillsManager {
       custom = [];
     }
     if (!enabled.size && !custom.length) return "";
-    // Built-in lines first so they always win the budget; custom lines fill
-    // whatever remains and stop at the first line that would overflow.
-    const candidates = [
-      ...HUBBOT_BUILTIN_SKILLS.filter((skill) => enabled.has(skill.id)).map((skill) => `- ${skill.prompt}`),
-      ...custom.map((skill) => `- [${skill.name}] ${skill.prompt}`),
-    ];
     const lines = ["[활성 운영 스킬]"];
     let used = lines[0].length + 1;
-    for (const line of candidates) {
+    for (const skill of HUBBOT_BUILTIN_SKILLS) {
+      if (!enabled.has(skill.id)) continue;
+      const line = `- ${skill.prompt}`;
       if (used + line.length + 1 > PROMPT_SECTION_MAX_CHARS) break;
       lines.push(line);
       used += line.length + 1;
     }
-    return lines.length > 1 ? lines.join("\n") : "";
+    const builtinSection = lines.length > 1 ? lines.join("\n") : "";
+    const customSection = this.buildCustomSkillPromptSection(custom);
+    if (!builtinSection) return customSection;
+    if (!customSection) return builtinSection;
+    return `${builtinSection}\n${customSection}`;
+  }
+
+  private buildCustomSkillPromptSection(custom: HubBotCustomSkill[]): string {
+    if (!custom.length) return "";
+    const header = CUSTOM_SKILLS_SECTION_HEADER;
+    const reserved = custom.map((skill) => {
+      const cleanName = customSkillCodepointSlice(
+        customSkillSingleLine(skill.name),
+        36,
+      );
+      const slug = customSkillSingleLine(skill.slug);
+      return { skill, line: `- [${cleanName}] (${slug})` };
+    });
+    const baseLines = [header, ...reserved.map((entry) => entry.line)];
+    const baseCost = baseLines.reduce((sum, line) => sum + Array.from(line).length, 0) + (baseLines.length - 1);
+    let remaining = Math.max(0, CUSTOM_SKILLS_PROMPT_MAX_CHARS - baseCost);
+    const previews = reserved.map((entry) => customSkillSingleLine(entry.skill.prompt));
+    const previewCount = previews.filter((preview) => preview.length > 0).length;
+    const suffixOverhead = previewCount * 2;
+    const perPreview = previewCount > 0
+      ? Math.max(0, Math.floor((remaining - suffixOverhead) / previewCount))
+      : 0;
+    const out = [header];
+    for (let index = 0; index < reserved.length; index += 1) {
+      const preview = previews[index];
+      let line = reserved[index].line;
+      if (preview && perPreview > 0) {
+        const clippedPreview = customSkillCodepointSlice(preview, perPreview);
+        line = `${line}: ${clippedPreview}`;
+      }
+      out.push(line);
+    }
+    return out.join("\n");
   }
 
   // -- custom skills ------------------------------------------------------
@@ -858,6 +944,17 @@ export class HubBotSkillsManager {
     if (criticNote) {
       throw new HubBotSkillsError(`critic rejected: ${criticNote}`, 400, "critic_rejected");
     }
+    const secrets = this.getRuntimeSecrets();
+    if (
+      detectSecretOrPii(name, secrets, this.redactFn) ||
+      detectSecretOrPii(prompt, secrets, this.redactFn)
+    ) {
+      throw new HubBotSkillsError(
+        "critic rejected: secret or PII detected in custom skill",
+        400,
+        "critic_rejected",
+      );
+    }
   }
 
   createCustomSkill(input: HubBotCustomSkillInput): HubBotCustomSkill {
@@ -873,7 +970,7 @@ export class HubBotSkillsManager {
       );
     }
     const name = customSkillText(input.name, "name", CUSTOM_SKILL_NAME_MAX);
-    const prompt = customSkillText(input.prompt, "prompt", CUSTOM_SKILL_PROMPT_MAX);
+    const prompt = customSkillText(input.prompt, "prompt", CUSTOM_SKILL_PROMPT_MAX, true);
     if (name === undefined) throw new HubBotSkillsError("name is required", 400, "invalid_custom_skill");
     if (prompt === undefined) throw new HubBotSkillsError("prompt is required", 400, "invalid_custom_skill");
     const category = customSkillText(input.category, "category", CUSTOM_SKILL_CATEGORY_MAX) ?? "custom";
@@ -906,10 +1003,11 @@ export class HubBotSkillsManager {
   updateCustomSkill(idOrSlug: string | number, patch: HubBotCustomSkillPatch): HubBotCustomSkill {
     const existing = this.requireCustomSkill(idOrSlug);
     const name = customSkillText(patch.name, "name", CUSTOM_SKILL_NAME_MAX) ?? existing.name;
-    const prompt = customSkillText(patch.prompt, "prompt", CUSTOM_SKILL_PROMPT_MAX) ?? existing.prompt;
+    const prompt = customSkillText(patch.prompt, "prompt", CUSTOM_SKILL_PROMPT_MAX, true) ?? existing.prompt;
     const category = customSkillText(patch.category, "category", CUSTOM_SKILL_CATEGORY_MAX) ?? existing.category;
     const enabled = customSkillEnabled(patch.enabled) ?? existing.enabled;
-    this.screenCustomSkill(existing.slug, name, prompt);
+    const disableOnly = patch.enabled === false && patch.name === undefined && patch.prompt === undefined;
+    if (!disableOnly) this.screenCustomSkill(existing.slug, name, prompt);
     const version = name !== existing.name || prompt !== existing.prompt ? existing.version + 1 : existing.version;
     this.db.run(
       `UPDATE hubbot_custom_skills

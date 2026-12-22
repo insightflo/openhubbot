@@ -30,27 +30,166 @@ const OG_TIMEOUT_MS = 4500;
 const ogCache = new Map<string, { expiresAt: number; value: OgPreview }>();
 const ogInFlight = new Map<string, Promise<OgPreview>>();
 
-function isPrivateIp(ip: string): boolean {
-  const lower = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!lower) return true;
-  if (lower === "::1" || lower === "::" || lower.startsWith("fc") || lower.startsWith("fd") || /^fe[89ab]/.test(lower) || lower.startsWith("ff")) {
-    return true;
-  }
-  const v4 = lower.startsWith("::ffff:") ? lower.slice(7) : lower;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4);
-  if (!m) {
-    // Allow standard global unicast IPv6 (2000::/3, e.g., 2001:, 2404:, 2606:, 2a00:); reject all other non-IPv4 addresses.
-    if (/^[23][0-9a-f]{0,3}:[0-9a-f:]+$/.test(lower)) return false;
-    return true;
-  }
-  const [a, b] = [Number(m[1]), Number(m[2])];
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as [number, number, number, number];
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function isPrivateIpv4(octets: [number, number, number, number]): boolean {
+  const [a, b, c] = octets;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
-  if (a >= 224) return true;
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (Oracle Cloud metadata)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a >= 224) return true; // multicast / reserved / broadcast
   return false;
+}
+
+/** Parse an IPv6 literal into 8 x 16-bit words (supports `::` and trailing IPv4). */
+export function parseIpv6Words(raw: string): number[] | null {
+  let ip = String(raw ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!ip) return null;
+  const zoneIndex = ip.indexOf("%");
+  if (zoneIndex >= 0) ip = ip.slice(0, zoneIndex);
+  if (!ip.includes(":")) return null;
+  const doubleColonCount = ip.split("::").length - 1;
+  if (doubleColonCount > 1) return null;
+  const parts = ip.split("::");
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+
+  const expandLastIpv4 = (tokens: string[]): string[] | null => {
+    if (!tokens.length) return tokens;
+    const last = tokens[tokens.length - 1];
+    if (!last.includes(".")) return tokens;
+    const octets = parseIpv4Octets(last);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    return [...tokens.slice(0, -1), hi, lo];
+  };
+
+  let headTokens: string[];
+  let tailTokens: string[];
+  if (parts.length === 2) {
+    const expandedTail = expandLastIpv4(tail);
+    if (!expandedTail) return null;
+    headTokens = head;
+    tailTokens = expandedTail;
+  } else {
+    const expandedHead = expandLastIpv4(head);
+    if (!expandedHead) return null;
+    headTokens = expandedHead;
+    tailTokens = [];
+  }
+
+  const parseWord = (token: string): number | null => {
+    if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+    return parseInt(token, 16);
+  };
+  const headWords: number[] = [];
+  for (const token of headTokens) {
+    const word = parseWord(token);
+    if (word === null) return null;
+    headWords.push(word);
+  }
+  const tailWords: number[] = [];
+  for (const token of tailTokens) {
+    const word = parseWord(token);
+    if (word === null) return null;
+    tailWords.push(word);
+  }
+
+  if (parts.length === 1) {
+    return headWords.length === 8 ? headWords : null;
+  }
+  if (headWords.length + tailWords.length > 7) return null;
+  const missing = 8 - headWords.length - tailWords.length;
+  return [...headWords, ...new Array<number>(missing).fill(0), ...tailWords];
+}
+
+export function isPrivateIp(ip: string): boolean {
+  const lower = String(ip ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!lower) return true;
+  if (!lower.includes(":")) {
+    const octets = parseIpv4Octets(lower);
+    return octets ? isPrivateIpv4(octets) : true;
+  }
+  const words = parseIpv6Words(lower);
+  if (!words) return true;
+  // IPv4-mapped IPv6 (`::ffff:a.b.c.d`) follows IPv4 private rules.
+  if (words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0 && words[5] === 0xffff) {
+    const a = (words[6] >> 8) & 0xff;
+    const b = words[6] & 0xff;
+    const c = (words[7] >> 8) & 0xff;
+    const d = words[7] & 0xff;
+    return isPrivateIpv4([a, b, c, d]);
+  }
+  // Strict global-unicast allowlist: only 2000::/3. This automatically rejects
+  // `::`, `::1`, `64:ff9b::/96`, `100::/64`, `fc00::/7`, `fe80::/10`,
+  // `fec0::/10`, `ff00::/8`, and every other non-global prefix.
+  if ((words[0] & 0xe000) !== 0x2000) return true;
+  // Inside 2000::/3, reject special-purpose / non-routable prefixes.
+  if (words[0] === 0x2001 && words[1] === 0x0000) return true; // 2001::/32 Teredo
+  if (words[0] === 0x2001 && words[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (words[0] === 0x2002) return true; // 2002::/16 6to4
+  return false;
+}
+
+export async function resolvePublicHttpTarget(
+  rawUrl: string,
+  opts: { allowPrivate?: boolean; allowedPorts?: number[] } = {},
+): Promise<{ url: URL; address: string; family: 4 | 6 }> {
+  const allowPrivate = opts?.allowPrivate === true;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new RequestValidationError("Invalid URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new RequestValidationError("Only http and https URLs are allowed");
+  }
+  if (parsed.username || parsed.password) {
+    throw new RequestValidationError("Credentials in URL are not allowed");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const hostNoBrackets = host.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (
+    !host ||
+    hostNoBrackets === "localhost" ||
+    hostNoBrackets.endsWith(".localhost") ||
+    hostNoBrackets.endsWith(".local") ||
+    hostNoBrackets.endsWith(".internal")
+  ) {
+    throw new RequestValidationError("Private hosts are not allowed");
+  }
+  if (opts?.allowedPorts) {
+    const port = parsed.port ? Number(parsed.port) : (parsed.protocol === "https:" ? 443 : 80);
+    if (!opts.allowedPorts.includes(port)) {
+      throw new RequestValidationError("Port is not allowed");
+    }
+  }
+  const isIpLiteral = /^[\d.]+$/.test(hostNoBrackets) || hostNoBrackets.includes(":");
+  if (isIpLiteral) {
+    if (!allowPrivate && isPrivateIp(hostNoBrackets)) {
+      throw new RequestValidationError("Private IP not allowed");
+    }
+    const family: 4 | 6 = hostNoBrackets.includes(":") ? 6 : 4;
+    return { url: parsed, address: hostNoBrackets, family };
+  }
+  const addrs = await dnsLookup(hostNoBrackets, { all: true }).catch(() => []);
+  if (!addrs.length || (!allowPrivate && addrs.some((entry) => isPrivateIp(entry.address)))) {
+    throw new RequestValidationError("Host resolved to private or unknown address");
+  }
+  const entry = addrs[0];
+  return { url: parsed, address: entry.address, family: entry.family === 6 ? 6 : 4 };
 }
 
 export async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
