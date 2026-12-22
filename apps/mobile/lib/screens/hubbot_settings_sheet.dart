@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/hubbot_provider_icon.dart';
 import 'hubbot_ops_sheet.dart';
+import 'hubbot_settings/model_picker_field.dart';
 
 part 'hubbot_settings/providers_tab.dart';
 part 'hubbot_settings/provider_detail_view.dart';
@@ -305,11 +306,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   late final TextEditingController _decisionBaseUrlCtrl;
   late final TextEditingController _decisionApiKeyCtrl;
   late final TextEditingController _fallbackModelCtrl;
-  late final TextEditingController _fallbackBaseUrlCtrl;
-  late final TextEditingController _fallbackApiKeyCtrl;
   late final TextEditingController _frontierModelCtrl;
-  late final TextEditingController _frontierBaseUrlCtrl;
-  late final TextEditingController _frontierApiKeyCtrl;
   late final TextEditingController _firecrawlApiKeyCtrl;
   late final TextEditingController _tavilyApiKeyCtrl;
   late final TextEditingController _telegramTokenCtrl;
@@ -355,7 +352,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   String _fallbackEditorProvider = _kOpenCodeProviderId;
 
   /// Set when the user asks to wipe the edited entry's stored key.
-  bool _fallbackEditorClearKey = false;
 
   /// Optional 심화 모델 (frontier) provider id; `none` disables the slot.
   String _frontierProvider = 'none';
@@ -364,7 +360,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   String _frontierReasoningEffort = 'high';
 
   /// Set when the user asks to wipe the saved frontier API key.
-  bool _frontierClearKey = false;
 
   /// Default web search provider: `firecrawl` (default) | `tavily`.
   String _webSearchProvider = 'firecrawl';
@@ -390,6 +385,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   bool _opsDirty = false;
   final Set<String> _dirtyScopes = <String>{};
 
+  /// Providers whose vault credential was saved in this sheet session.
+  final Set<String> _savedCredentialProviders = <String>{};
+
   /// Active top-level tab: `providers` | `models` | `ops`.
   String _tab = 'models';
 
@@ -400,7 +398,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   String? _detailDraftProviderId;
 
   /// Guardrail 2: frontier base URL ships only after an explicit edit/clear.
-  bool _frontierBaseUrlTouched = false;
 
   /// Provider whose login / credential panel is open in the 제공자 card.
   String? _expandedProvider;
@@ -494,11 +491,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionBaseUrlCtrl = TextEditingController();
     _decisionApiKeyCtrl = TextEditingController();
     _fallbackModelCtrl = TextEditingController();
-    _fallbackBaseUrlCtrl = TextEditingController();
-    _fallbackApiKeyCtrl = TextEditingController();
     _frontierModelCtrl = TextEditingController();
-    _frontierBaseUrlCtrl = TextEditingController();
-    _frontierApiKeyCtrl = TextEditingController();
     _firecrawlApiKeyCtrl = TextEditingController();
     _tavilyApiKeyCtrl = TextEditingController();
     _telegramTokenCtrl = TextEditingController();
@@ -537,11 +530,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _decisionBaseUrlCtrl.dispose();
     _decisionApiKeyCtrl.dispose();
     _fallbackModelCtrl.dispose();
-    _fallbackBaseUrlCtrl.dispose();
-    _fallbackApiKeyCtrl.dispose();
     _frontierModelCtrl.dispose();
-    _frontierBaseUrlCtrl.dispose();
-    _frontierApiKeyCtrl.dispose();
     _firecrawlApiKeyCtrl.dispose();
     _tavilyApiKeyCtrl.dispose();
     _telegramTokenCtrl.dispose();
@@ -674,6 +663,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// authorized login flow, the saved primary provider, detected CLIs and
   /// the saved backup chain. Never returns a raw secret.
   ({String status, String hint}) _connectionOf(String id, AppStrings s) {
+    if (_savedCredentialProviders.contains(id)) {
+      return (status: 'connected', hint: s.t('키 저장됨', 'Key saved'));
+    }
     for (final spec in _providers) {
       if (_normalizeProviderId(spec.id) == id && spec.connectionReported) {
         return (status: spec.connectionStatus, hint: spec.connectionHint);
@@ -721,6 +713,56 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     }
     return (status: 'disconnected', hint: '');
   }
+
+  /// `true` when the provider has a saved credential (active or vaulted).
+  bool _providerKeySaved(String id, AppStrings s) {
+    if (_savedCredentialProviders.contains(id)) return true;
+    final cfg = _controller.hubBotConfig;
+    if (cfg.apiKeySet || cfg.apiKeyHint.trim().isNotEmpty) {
+      if (_normalizeProviderId(cfg.provider) == id ||
+          _isApiKeyProvider(id)) {
+        return true;
+      }
+    }
+    for (final spec in _providers) {
+      if (_normalizeProviderId(spec.id) == id &&
+          spec.connectionReported &&
+          spec.connectionStatus == 'connected') {
+        return true;
+      }
+    }
+    return _connectionOf(id, s).status == 'connected';
+  }
+
+  /// Masked hint for a provider's saved key, safe to show.
+  String _providerKeyHint(String id) {
+    for (final spec in _providers) {
+      if (_normalizeProviderId(spec.id) == id &&
+          spec.connectionHint.trim().isNotEmpty) {
+        return spec.connectionHint.trim();
+      }
+    }
+    final cfg = _controller.hubBotConfig;
+    final hint = cfg.apiKeyHint.trim();
+    if (hint.isNotEmpty &&
+        (_normalizeProviderId(cfg.provider) == id || _isApiKeyProvider(id))) {
+      return hint;
+    }
+    return '';
+  }
+
+  /// Decision providers that reuse the provider tab's vault credential.
+  static const Map<String, String> _kDecisionVaultProvider = <String, String>{
+    'openai-nano': 'openai',
+    'anthropic-haiku': 'anthropic',
+    'google-flash-lite': 'gemini',
+    'zai-flash': 'zai',
+    'local-ollama': 'ollama',
+    'custom-openai': 'openai-compat',
+  };
+
+  String? _decisionVaultProviderFor(String id) =>
+      _kDecisionVaultProvider[id.trim()];
 
   /// Provider row that hosts the auth flow card: the flow's own provider when
   /// it is listed, otherwise the provider whose login was started last.
@@ -1010,10 +1052,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     };
     final model = _decisionModelCtrl.text.trim();
     if (model.isNotEmpty) override['decision_model'] = model;
-    final baseUrl = _decisionBaseUrlCtrl.text.trim();
-    if (baseUrl.isNotEmpty) override['decision_base_url'] = baseUrl;
-    final key = _decisionApiKeyCtrl.text.trim();
-    if (key.isNotEmpty) override['decision_api_key'] = key;
+    if (_decisionVaultProviderFor(_effectiveDecisionProvider()) == null) {
+      final baseUrl = _decisionBaseUrlCtrl.text.trim();
+      if (baseUrl.isNotEmpty) override['decision_base_url'] = baseUrl;
+      final key = _decisionApiKeyCtrl.text.trim();
+      if (key.isNotEmpty) override['decision_api_key'] = key;
+    }
     return override;
   }
 
@@ -1246,10 +1290,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           ? cfg.frontierProvider.trim()
           : 'none';
       _frontierModelCtrl.text = cfg.frontierModel;
-      _frontierBaseUrlCtrl.text = cfg.frontierBaseUrl;
-      _frontierBaseUrlTouched = false;
-      _frontierApiKeyCtrl.clear();
-      _frontierClearKey = false;
       _frontierReasoningEffort = _normalizedFrontierEffort(
         cfg.frontierReasoningEffort,
       );
@@ -1731,16 +1771,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       body = _webSearchUpdateBody();
     } else if (id == 'decision') {
       // Guardrail 6: decision detail NEVER sends `provider`.
-      body = <String, dynamic>{
-        'decision_mode': _decisionMode,
-        'decision_enabled': _decisionMode != 'off',
-        'decision_provider': _effectiveDecisionProvider(),
-        'decision_model': _decisionModelCtrl.text.trim(),
-        'decision_base_url': _decisionBaseUrlCtrl.text.trim(),
-        'decision_confidence_threshold': _decisionConfidenceThreshold,
-      };
-      final decisionKey = _decisionApiKeyCtrl.text.trim();
-      if (decisionKey.isNotEmpty) body['decision_api_key'] = decisionKey;
+      body = _decisionUpdateBody();
     } else {
       // Guardrail 7: only the provider detail guards blank custom endpoint /
       // model; the 모델 설정 tab never enforces this.
@@ -1790,6 +1821,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       _feedback = null;
     });
     try {
+      final cfg = _controller.hubBotConfig;
       final body = <String, dynamic>{
         'reasoning_effort': _reasoningEffortForSave,
         ..._frontierUpdateBody(),
@@ -1798,15 +1830,29 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         body['provider'] = hubBotWireProviderId(_primaryProvider);
         body['model'] = _modelCtrl.text.trim();
       }
+      final firstActive = _fallbackEntries.any((entry) => entry.isActive)
+          ? _fallbackEntries.firstWhere((entry) => entry.isActive)
+          : null;
+      final previousFirst = cfg.fallbackModels.isNotEmpty
+          ? cfg.fallbackModels.first.provider.trim()
+          : cfg.fallbackProvider.trim();
+      final normalizedPrevious = previousFirst.isEmpty
+          ? 'none'
+          : previousFirst;
+      final firstChanged =
+          (firstActive?.provider.trim() ?? 'none') != normalizedPrevious;
       body.addAll(
-        _controller.hubBotConfig.toFallbackChainUpdateJson(_fallbackEntries),
+        cfg.toFallbackChainUpdateJson(
+          _fallbackEntries,
+          firstChanged ? 'inherit' : cfg.fallbackCredentialMode,
+        ),
       );
-      final cfg = await _controller.saveHubBotConfig(body);
+      final savedCfg = await _controller.saveHubBotConfig(body);
       if (!mounted) return;
       setState(() {
         _modelsDirty = false;
         _primaryModelDirty = false;
-        _applyConfig(cfg);
+        _applyConfig(savedCfg);
       });
       _setFeedback(s.t('허브봇 설정을 저장했습니다.', 'HubBot settings saved.'));
     } catch (e) {

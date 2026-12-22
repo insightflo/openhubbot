@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/hubbot_provider_logic.dart';
 import '../services/app_update_service.dart';
 import '../services/background_alert_service.dart';
 import '../services/demo_hub_client.dart';
@@ -2818,6 +2819,68 @@ class HubController extends ChangeNotifier {
     _hubBotWelcomeRequested = false;
     notifyListeners();
     await refreshSnapshot();
+    return cfg;
+  }
+
+  /// Fetches the provider-scoped model list (`GET /hubbot/models`).
+  Future<HubBotProviderModelsResponse> fetchHubBotProviderModels(
+    String provider, {
+    String? slot,
+    bool refresh = false,
+  }) async {
+    final c = _client;
+    if (c == null) {
+      final spec = hubBotFallbackProvider(provider);
+      final defaultModel = spec?.defaultModel.trim() ?? '';
+      return HubBotProviderModelsResponse.catalog(
+        provider: provider.trim(),
+        models: defaultModel.isEmpty
+            ? const <HubBotProviderModelOption>[]
+            : <HubBotProviderModelOption>[
+                HubBotProviderModelOption(
+                  id: defaultModel,
+                  label: defaultModel,
+                ),
+              ],
+      );
+    }
+    return c.fetchHubBotProviderModels(
+      provider,
+      slot: slot,
+      refresh: refresh,
+    );
+  }
+
+  /// Saves a provider credential into the vault without changing the active
+  /// primary provider (`PUT /hubbot/providers/:id/credential`).
+  Future<HubBotConfig> saveHubBotProviderCredential(
+    String provider, {
+    String? apiKey,
+    String? baseUrl,
+  }) async {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException('연결된 허브가 없습니다.');
+    }
+    final cfg = await c.saveHubBotProviderCredential(
+      provider,
+      apiKey: apiKey,
+      baseUrl: baseUrl,
+    );
+    _hubBotConfig = cfg;
+    notifyListeners();
+    return cfg;
+  }
+
+  /// Deletes a provider credential from the vault (active or inactive).
+  Future<HubBotConfig> deleteHubBotProviderCredential(String provider) async {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException('연결된 허브가 없습니다.');
+    }
+    final cfg = await c.deleteHubBotProviderCredential(provider);
+    _hubBotConfig = cfg;
+    notifyListeners();
     return cfg;
   }
 

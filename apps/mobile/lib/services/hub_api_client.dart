@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
 import '../models/hub_models.dart';
+import '../models/hubbot_provider_logic.dart';
 
 class HubApiException implements Exception {
   HubApiException(
@@ -861,6 +862,96 @@ class HubApiClient {
   /// Resets HubBot back to the keyless built-in mode (`DELETE /hubbot/config`).
   Future<HubBotConfig> resetHubBotConfig() async {
     final data = await _requestHubBot('DELETE', '/hubbot/config');
+    return HubBotConfig.fromJson(data);
+  }
+
+  /// Fetches the model list for one provider
+  /// (`GET /hubbot/models?provider=...&slot=...`).
+  ///
+  /// Older hubs without the route fail soft to the static provider catalog
+  /// instead of surfacing an error or hiding the editable model field.
+  Future<HubBotProviderModelsResponse> fetchHubBotProviderModels(
+    String provider, {
+    String? slot,
+    bool refresh = false,
+  }) async {
+    final normalized = provider.trim();
+    if (normalized.isEmpty || normalized == 'none') {
+      return HubBotProviderModelsResponse(
+        provider: normalized,
+        source: 'catalog',
+        models: const <HubBotProviderModelOption>[],
+      );
+    }
+    final query = <String, String>{
+      'provider': normalized,
+      if (slot != null && slot.trim().isNotEmpty) 'slot': slot.trim(),
+      'refresh': refresh ? '1' : '0',
+    };
+    try {
+      final data = await _requestHubBot(
+        'GET',
+        '/hubbot/models',
+        query: query,
+      );
+      return HubBotProviderModelsResponse.fromJson(
+        data,
+        provider: normalized,
+      );
+    } catch (e) {
+      return HubBotProviderModelsResponse.catalog(
+        provider: normalized,
+        models: _catalogModelsFor(normalized),
+        liveError: e.toString(),
+      );
+    }
+  }
+
+  List<HubBotProviderModelOption> _catalogModelsFor(String provider) {
+    final spec = hubBotFallbackProvider(provider);
+    final out = <HubBotProviderModelOption>[];
+    void add(String raw) {
+      final id = raw.trim();
+      if (id.isEmpty) return;
+      if (out.any((m) => m.id == id)) return;
+      out.add(HubBotProviderModelOption(id: id, label: id));
+    }
+
+    if (spec != null) add(spec.defaultModel);
+    if (provider == 'openai') add('gpt-5.2');
+    return List<HubBotProviderModelOption>.unmodifiable(out);
+  }
+
+  /// Saves a vault API key / base URL for one provider without changing the
+  /// active primary provider or requiring a model
+  /// (`PUT /hubbot/providers/:id/credential`).
+  Future<HubBotConfig> saveHubBotProviderCredential(
+    String provider, {
+    String? apiKey,
+    String? baseUrl,
+  }) async {
+    final id = provider.trim();
+    final body = <String, dynamic>{};
+    final key = apiKey?.trim() ?? '';
+    final base = baseUrl?.trim() ?? '';
+    if (key.isNotEmpty) body['api_key'] = key;
+    if (base.isNotEmpty) body['base_url'] = base;
+    final data = await _requestHubBot(
+      'PUT',
+      '/hubbot/providers/${Uri.encodeComponent(id)}/credential',
+      body: body,
+    );
+    return HubBotConfig.fromJson(data);
+  }
+
+  /// Deletes a provider's vault credential (active or inactive)
+  /// (`DELETE /hubbot/providers/:id/credential`).
+  Future<HubBotConfig> deleteHubBotProviderCredential(String provider) async {
+    final id = provider.trim();
+    final data = await _requestHubBot(
+      'DELETE',
+      '/hubbot/providers/${Uri.encodeComponent(id)}/credential',
+    );
     return HubBotConfig.fromJson(data);
   }
 

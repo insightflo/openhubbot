@@ -357,40 +357,31 @@ void main() {
       expect(base.fallbackModel, 'deepseek-v4.1-flash-free');
     });
 
-    test('toFallbackUpdateJson emits the exact wire shape', () {
+    test('toFallbackUpdateJson omits credential fields and keeps mode', () {
       final cfg = HubBotConfig.fromJson(<String, dynamic>{
         'fallback_provider': 'opencode',
         'fallback_model': 'deepseek-v4.1-flash-free',
         'fallback_base_url': 'https://opencode.ai/zen/v1',
       });
-      // Provider defaults: no key fields ever leak into the payload.
       expect(cfg.toFallbackUpdateJson(), <String, dynamic>{
         'fallback_provider': 'opencode',
         'fallback_model': 'deepseek-v4.1-flash-free',
-        'fallback_base_url': 'https://opencode.ai/zen/v1',
       });
-      // Live overrides + write-only key and clear flag.
       expect(
         cfg.toFallbackUpdateJson(
           provider: 'anthropic',
           model: 'claude-sonnet-4-5',
-          baseUrl: 'https://api.anthropic.com',
-          apiKey: ' sk-new ',
-          clearApiKey: true,
+          credentialMode: 'inherit',
         ),
         <String, dynamic>{
           'fallback_provider': 'anthropic',
           'fallback_model': 'claude-sonnet-4-5',
-          'fallback_base_url': 'https://api.anthropic.com',
-          'fallback_api_key': 'sk-new',
-          'clear_fallback_api_key': true,
+          'fallback_credential_mode': 'inherit',
         },
       );
-      // Empty provider normalizes to `none`; blank key stays write-only.
       expect(HubBotConfig.empty().toFallbackUpdateJson(), <String, dynamic>{
         'fallback_provider': 'none',
         'fallback_model': '',
-        'fallback_base_url': '',
       });
     });
   });
@@ -482,14 +473,14 @@ void main() {
           hasApiKey: true,
           apiKeyHint: 'sk-ab12',
           apiKey: ' sk-new ',
-          clearApiKey: false,
+          credentialMode: 'inherit',
         ),
         HubBotFallbackEntry(provider: 'none', model: 'skip-me'),
         HubBotFallbackEntry(
           provider: 'opencode',
           model: 'deepseek-v4.1-flash-free',
           baseUrl: 'https://opencode.ai/zen/v1',
-          clearApiKey: true,
+          credentialMode: 'none',
         ),
       ];
       expect(
@@ -499,23 +490,18 @@ void main() {
             {
               'provider': 'anthropic',
               'model': 'claude-sonnet-4-5',
-              'base_url': 'https://api.anthropic.com',
-              'api_key': 'sk-new',
+              'credential_mode': 'inherit',
             },
             {
               'provider': 'opencode',
               'model': 'deepseek-v4.1-flash-free',
-              'base_url': 'https://opencode.ai/zen/v1',
-              'clear_api_key': true,
+              'credential_mode': 'none',
             },
           ],
           'fallback_provider': 'anthropic',
           'fallback_model': 'claude-sonnet-4-5',
-          'fallback_base_url': 'https://api.anthropic.com',
-          'fallback_api_key': 'sk-new',
         },
       );
-      // An empty chain disables the legacy single fallback as well.
       expect(
         const HubBotConfig.empty().toFallbackChainUpdateJson(
           const <HubBotFallbackEntry>[],
@@ -524,17 +510,20 @@ void main() {
           'fallback_models': <Map<String, dynamic>>[],
           'fallback_provider': 'none',
           'fallback_model': '',
-          'fallback_base_url': '',
         },
       );
-      // Without an argument the parsed chain is re-emitted (no keys leak).
       final parsed = HubBotConfig.fromJson(<String, dynamic>{
         'fallback_models': _chainPayload(),
       });
-      final wire = parsed.toFallbackChainUpdateJson();
+      final wire = parsed.toFallbackChainUpdateJson(
+        parsed.fallbackModels,
+        'inherit',
+      );
       expect((wire['fallback_models'] as List), hasLength(3));
-      expect(wire.toString(), isNot(contains('api_key\'')));
+      expect(wire.toString(), isNot(contains('api_key')));
+      expect(wire.toString(), isNot(contains('base_url')));
       expect(wire['fallback_provider'], 'opencode');
+      expect(wire['fallback_credential_mode'], 'inherit');
     });
   });
 
@@ -612,8 +601,8 @@ void main() {
       findsNothing,
     );
 
-    // 백업 모델 추가 opens the inline editor; a keyed provider shows the key
-    // field with the not-saved badge and no clear action.
+    // 백업 모델 추가 opens the inline editor; credential inputs are gone and
+    // the provider-tab helper is shown instead.
     await _tapVisible(tester, const ValueKey('hubbot-fallback-add-btn'));
     _expectFallbackChips(tester);
     await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-anthropic'));
@@ -622,34 +611,25 @@ void main() {
       'claude-sonnet-4-5',
     );
     expect(
-      _fieldText(tester, const ValueKey('hubbot-fallback-base-url-input')),
-      'https://api.anthropic.com',
+      find.byKey(const ValueKey('hubbot-fallback-base-url-input')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-api-key-input')),
+      findsNothing,
     );
     expect(
       find.byKey(const ValueKey('hubbot-fallback-api-key-status')),
-      findsOneWidget,
+      findsNothing,
     );
     expect(
       find.byKey(const ValueKey('hubbot-fallback-api-key-clear')),
       findsNothing,
     );
-    final keyField = find.byKey(
-      const ValueKey('hubbot-fallback-api-key-input'),
-    );
-    await tester.ensureVisible(keyField);
-    await tester.enterText(keyField, 'sk-anthropic-fallback');
-    await tester.pump();
-
-    // Switching to the keyless OpenCode chip hides the key field.
-    await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-opencode'));
     expect(
-      find.byKey(const ValueKey('hubbot-fallback-api-key-input')),
-      findsNothing,
+      find.byKey(const ValueKey('hubbot-fallback-vault-helper')),
+      findsOneWidget,
     );
-    await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-anthropic'));
-    await tester.ensureVisible(keyField);
-    await tester.enterText(keyField, 'sk-anthropic-fallback');
-    await tester.pump();
     await _tapVisible(tester, const ValueKey('hubbot-fallback-editor-apply'));
 
     expect(find.byKey(const ValueKey('hubbot-fallback-editor')), findsNothing);
@@ -679,20 +659,20 @@ void main() {
       {
         'provider': 'opencode',
         'model': 'deepseek-v4.1-flash-free',
-        'base_url': 'https://opencode.ai/zen/v1',
+        'credential_mode': 'inherit',
       },
       {
         'provider': 'anthropic',
         'model': 'claude-sonnet-4-5',
-        'base_url': 'https://api.anthropic.com',
-        'api_key': 'sk-anthropic-fallback',
+        'credential_mode': 'inherit',
       },
     ]);
     // Legacy flat fields mirror entry [0] for older hubs.
     expect(body['fallback_provider'], 'opencode');
     expect(body['fallback_model'], 'deepseek-v4.1-flash-free');
-    expect(body['fallback_base_url'], 'https://opencode.ai/zen/v1');
+    expect(body.containsKey('fallback_base_url'), isFalse);
     expect(body.containsKey('fallback_api_key'), isFalse);
+    expect(body['fallback_credential_mode'], 'inherit');
     // Untouched primary provider/model are omitted: an unconfigured hub must
     // never be silently written with `provider: 'openai'`, and the vault
     // fields stay out of the models save intent.
@@ -786,25 +766,18 @@ void main() {
     expect(fake.configPuts, hasLength(1));
     final body = fake.configPuts.single;
     expect(body['fallback_models'], <Map<String, dynamic>>[
-      {
-        'provider': 'anthropic',
-        'model': 'claude-sonnet-4-5',
-        'base_url': 'https://api.anthropic.com',
-      },
-      {
-        'provider': 'opencode',
-        'model': 'deepseek-v4.1-flash-free',
-        'base_url': 'https://opencode.ai/zen/v1',
-      },
+      {'provider': 'anthropic', 'model': 'claude-sonnet-4-5'},
+      {'provider': 'opencode', 'model': 'deepseek-v4.1-flash-free'},
     ]);
     expect(body['fallback_provider'], 'anthropic');
     expect(body['fallback_model'], 'claude-sonnet-4-5');
-    // The stored anthropic key is kept server side, never echoed.
+    expect(body.containsKey('fallback_base_url'), isFalse);
     expect(body.containsKey('fallback_api_key'), isFalse);
+    expect(body['fallback_credential_mode'], 'inherit');
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('saved key shows the badge + clear action and wipes on save', (
+  testWidgets('saved credential keeps own mode without key inputs', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(360, 640);
@@ -812,15 +785,25 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    // Older hub: only the flat single-tier fields, synthesized into backup #1.
     final fake = _FakeHub(
       configPayload: <String, dynamic>{
         ..._configPayload(),
         'fallback_provider': 'openai',
         'fallback_model': 'gpt-4o-mini',
         'fallback_base_url': 'https://api.openai.com/v1',
+        'fallback_credential_mode': 'own',
         'has_fallback_api_key': true,
         'fallback_api_key_hint': 'sk-ab12',
+        'fallback_models': <Map<String, dynamic>>[
+          {
+            'provider': 'openai',
+            'model': 'gpt-4o-mini',
+            'base_url': 'https://api.openai.com/v1',
+            'has_api_key': true,
+            'api_key_hint': 'sk-ab12',
+            'credential_mode': 'own',
+          },
+        ],
       },
     );
     final controller = await _createController(fake);
@@ -835,8 +818,26 @@ void main() {
 
     await _tapVisible(tester, const ValueKey('hubbot-fallback-edit-0'));
     _expectFallbackChips(tester);
-    expect(find.textContaining('키 저장됨 (sk-ab12)'), findsOneWidget);
-    await _tapVisible(tester, const ValueKey('hubbot-fallback-api-key-clear'));
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-credential-own-badge')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-base-url-input')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-api-key-input')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-api-key-status')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('hubbot-fallback-api-key-clear')),
+      findsNothing,
+    );
     await _tapVisible(tester, const ValueKey('hubbot-fallback-editor-apply'));
 
     await _save(tester);
@@ -846,13 +847,14 @@ void main() {
       {
         'provider': 'openai',
         'model': 'gpt-4o-mini',
-        'base_url': 'https://api.openai.com/v1',
-        'clear_api_key': true,
+        'credential_mode': 'own',
       },
     ]);
     expect(body['fallback_provider'], 'openai');
-    expect(body['clear_fallback_api_key'], isTrue);
+    expect(body['fallback_credential_mode'], 'own');
+    expect(body.containsKey('fallback_base_url'), isFalse);
     expect(body.containsKey('fallback_api_key'), isFalse);
+    expect(body.containsKey('clear_fallback_api_key'), isFalse);
     expect(tester.takeException(), isNull);
   });
 
@@ -1046,7 +1048,7 @@ void main() {
       await _tapVisible(tester, const ValueKey('hubbot-fallback-edit-1'));
       for (final key in <String>[
         'hubbot-fallback-delete-2',
-        'hubbot-fallback-api-key-clear',
+        'hubbot-fallback-vault-helper',
         'hubbot-fallback-editor-apply',
       ]) {
         await tester.ensureVisible(find.byKey(ValueKey(key)));

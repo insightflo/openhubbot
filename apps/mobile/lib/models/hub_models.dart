@@ -2712,6 +2712,7 @@ class HubBotFallbackEntry {
     this.apiKeyHint = '',
     this.apiKey = '',
     this.clearApiKey = false,
+    this.credentialMode,
   });
 
   final String provider;
@@ -2719,6 +2720,10 @@ class HubBotFallbackEntry {
   final String baseUrl;
   final bool hasApiKey;
   final String apiKeyHint;
+
+  /// Credential mode reported by the hub (`inherit` | `own` | `none`).
+  /// `null` when an older hub omits the field.
+  final String? credentialMode;
 
   /// Write-only replacement key for this entry; empty keeps the stored key.
   final String apiKey;
@@ -2743,6 +2748,7 @@ class HubBotFallbackEntry {
     String? apiKeyHint,
     String? apiKey,
     bool? clearApiKey,
+    String? credentialMode,
   }) {
     return HubBotFallbackEntry(
       provider: provider ?? this.provider,
@@ -2752,6 +2758,7 @@ class HubBotFallbackEntry {
       apiKeyHint: apiKeyHint ?? this.apiKeyHint,
       apiKey: apiKey ?? this.apiKey,
       clearApiKey: clearApiKey ?? this.clearApiKey,
+      credentialMode: credentialMode ?? this.credentialMode,
     );
   }
 
@@ -2762,17 +2769,18 @@ class HubBotFallbackEntry {
       baseUrl: _stringOrNull(json['base_url']) ?? '',
       hasApiKey: json['has_api_key'] == true,
       apiKeyHint: _stringOrNull(json['api_key_hint']) ?? '',
+      credentialMode: _stringOrNull(json['credential_mode']),
     );
   }
 
-  /// Save payload for one chain entry: `api_key` ships only when typed and
-  /// `clear_api_key` only when requested, so stored keys are never echoed.
+  /// Save payload for one chain entry. Credential fields (`base_url`,
+  /// `api_key`, `clear_api_key`) are intentionally omitted: the provider tab
+  /// owns the vault credential, and only the credential mode is preserved.
   Map<String, dynamic> toUpdateJson() => <String, dynamic>{
     'provider': provider.trim(),
     'model': model.trim(),
-    'base_url': baseUrl.trim(),
-    if (apiKey.trim().isNotEmpty) 'api_key': apiKey.trim(),
-    if (clearApiKey) 'clear_api_key': true,
+    if (credentialMode != null && credentialMode!.trim().isNotEmpty)
+      'credential_mode': credentialMode!.trim(),
   };
 
   /// Parses a `fallback_models` array defensively: non-map items and
@@ -2845,6 +2853,9 @@ class HubBotConfig {
     this.hasFrontierApiKey = false,
     this.frontierApiKeyHint = '',
     this.frontierReasoningEffort = '',
+    this.frontierCredentialMode,
+    this.fallbackCredentialMode,
+    this.decisionCredentialMode,
     this.webSearchProvider = 'firecrawl',
     this.hasFirecrawlApiKey = false,
     this.firecrawlApiKeyHint = '',
@@ -2993,6 +3004,19 @@ class HubBotConfig {
   /// default) | `low` | `medium` | `high`.
   final String frontierReasoningEffort;
 
+  /// Optional credential routing mode for the frontier slot
+  /// (`frontier_credential_mode`): `inherit` | `own` | `none`. `null` when an
+  /// older hub omits the field.
+  final String? frontierCredentialMode;
+
+  /// Optional credential routing mode for the fallback slot
+  /// (`fallback_credential_mode`): `inherit` | `own` | `none`.
+  final String? fallbackCredentialMode;
+
+  /// Optional credential routing mode for the decision slot
+  /// (`decision_credential_mode`): `inherit` | `own` | `none`.
+  final String? decisionCredentialMode;
+
   /// Default web search provider (`web_search_provider`): `firecrawl` |
   /// `tavily`. Older hubs omit it and this stays `firecrawl`.
   final String webSearchProvider;
@@ -3026,6 +3050,12 @@ class HubBotConfig {
   /// wire shape from one place.
   Map<String, dynamic> toUpdateJson() => <String, dynamic>{
     'reasoning_effort': normalizedReasoningEffort,
+    if (frontierCredentialMode != null)
+      'frontier_credential_mode': frontierCredentialMode,
+    if (fallbackCredentialMode != null)
+      'fallback_credential_mode': fallbackCredentialMode,
+    if (decisionCredentialMode != null)
+      'decision_credential_mode': decisionCredentialMode,
   };
 
   /// Additive update fragment for the fallback LLM fields. Lives next to
@@ -3038,17 +3068,15 @@ class HubBotConfig {
   Map<String, dynamic> toFallbackUpdateJson({
     String? provider,
     String? model,
-    String? baseUrl,
-    String apiKey = '',
-    bool clearApiKey = false,
+    String? credentialMode,
   }) {
     final resolvedProvider = (provider ?? fallbackProvider).trim();
+    final mode = credentialMode ?? fallbackCredentialMode;
     return <String, dynamic>{
       'fallback_provider': resolvedProvider.isEmpty ? 'none' : resolvedProvider,
       'fallback_model': (model ?? fallbackModel).trim(),
-      'fallback_base_url': (baseUrl ?? fallbackBaseUrl).trim(),
-      if (apiKey.trim().isNotEmpty) 'fallback_api_key': apiKey.trim(),
-      if (clearApiKey) 'clear_fallback_api_key': true,
+      if (mode != null && mode.trim().isNotEmpty)
+        'fallback_credential_mode': mode.trim(),
     };
   }
 
@@ -3059,6 +3087,7 @@ class HubBotConfig {
   /// first backup and an empty chain disables the fallback (`none`).
   Map<String, dynamic> toFallbackChainUpdateJson([
     List<HubBotFallbackEntry>? entries,
+    String? credentialMode,
   ]) {
     final chain = (entries ?? fallbackModels)
         .where((entry) => entry.isActive)
@@ -3072,9 +3101,7 @@ class HubBotConfig {
       ...toFallbackUpdateJson(
         provider: first?.provider ?? 'none',
         model: first?.model ?? '',
-        baseUrl: first?.baseUrl ?? '',
-        apiKey: first?.apiKey ?? '',
-        clearApiKey: first?.clearApiKey ?? false,
+        credentialMode: credentialMode,
       ),
     };
   }
@@ -3089,18 +3116,18 @@ class HubBotConfig {
   Map<String, dynamic> toFrontierUpdateJson({
     required String provider,
     required String model,
-    String baseUrl = '',
-    bool includeBaseUrl = true,
-    String apiKey = '',
-    bool clearApiKey = false,
+    String? credentialMode,
     String reasoningEffort = '',
   }) {
     final id = provider.trim();
+    final mode = credentialMode ?? frontierCredentialMode;
+    final modeEntry = (mode != null && mode.trim().isNotEmpty)
+        ? <String, dynamic>{'frontier_credential_mode': mode.trim()}
+        : const <String, dynamic>{};
     if (id.isEmpty || id == 'none') {
       return const <String, dynamic>{
         'frontier_provider': 'none',
         'frontier_model': '',
-        'frontier_base_url': '',
         'frontier_reasoning_effort': '',
       };
     }
@@ -3108,14 +3135,9 @@ class HubBotConfig {
     return <String, dynamic>{
       'frontier_provider': id,
       'frontier_model': model.trim(),
-      // Guardrail 2: an untouched base URL omits the key so a stored
-      // endpoint is preserved server side; only an explicit user edit or
-      // clear ships frontier_base_url (including an empty string).
-      if (includeBaseUrl) 'frontier_base_url': baseUrl.trim(),
       'frontier_reasoning_effort':
           kHubBotFrontierReasoningLevels.contains(effort) ? effort : '',
-      if (apiKey.trim().isNotEmpty) 'frontier_api_key': apiKey.trim(),
-      if (clearApiKey) 'clear_frontier_api_key': true,
+      ...modeEntry,
     };
   }
 
@@ -3162,6 +3184,9 @@ class HubBotConfig {
     bool? hasFrontierApiKey,
     String? frontierApiKeyHint,
     String? frontierReasoningEffort,
+    String? frontierCredentialMode,
+    String? fallbackCredentialMode,
+    String? decisionCredentialMode,
     String? webSearchProvider,
     bool? hasFirecrawlApiKey,
     String? firecrawlApiKeyHint,
@@ -3220,6 +3245,12 @@ class HubBotConfig {
       frontierApiKeyHint: frontierApiKeyHint ?? this.frontierApiKeyHint,
       frontierReasoningEffort:
           frontierReasoningEffort ?? this.frontierReasoningEffort,
+      frontierCredentialMode:
+          frontierCredentialMode ?? this.frontierCredentialMode,
+      fallbackCredentialMode:
+          fallbackCredentialMode ?? this.fallbackCredentialMode,
+      decisionCredentialMode:
+          decisionCredentialMode ?? this.decisionCredentialMode,
       webSearchProvider: webSearchProvider ?? this.webSearchProvider,
       hasFirecrawlApiKey: hasFirecrawlApiKey ?? this.hasFirecrawlApiKey,
       firecrawlApiKeyHint: firecrawlApiKeyHint ?? this.firecrawlApiKeyHint,
@@ -3285,6 +3316,9 @@ class HubBotConfig {
       hasFrontierApiKey: hasFrontierApiKey,
       frontierApiKeyHint: frontierApiKeyHint,
       frontierReasoningEffort: frontierReasoningEffort,
+      frontierCredentialMode: frontierCredentialMode,
+      fallbackCredentialMode: fallbackCredentialMode,
+      decisionCredentialMode: decisionCredentialMode,
       webSearchProvider: webSearchProvider,
       hasFirecrawlApiKey: hasFirecrawlApiKey,
       firecrawlApiKeyHint: firecrawlApiKeyHint,
@@ -3368,6 +3402,9 @@ class HubBotConfig {
           raw['fallback_api_key_hint'] ?? json['fallback_api_key_hint'],
         ) ??
         '';
+    final fallbackCredentialMode = _stringOrNull(
+      raw['fallback_credential_mode'] ?? json['fallback_credential_mode'],
+    );
     // Newer hubs send the ordered `fallback_models` chain; older hubs only
     // know the flat single-tier fields, which become a 1-entry chain.
     final rawFallbackModels = raw['fallback_models'] ?? json['fallback_models'];
@@ -3509,6 +3546,13 @@ class HubBotConfig {
                 json['frontier_reasoning_effort'],
           ) ??
           '',
+      frontierCredentialMode: _stringOrNull(
+        raw['frontier_credential_mode'] ?? json['frontier_credential_mode'],
+      ),
+      fallbackCredentialMode: fallbackCredentialMode,
+      decisionCredentialMode: _stringOrNull(
+        raw['decision_credential_mode'] ?? json['decision_credential_mode'],
+      ),
       webSearchProvider: normalizeHubBotWebSearchProvider(
         raw['web_search_provider'] ?? json['web_search_provider'],
       ),
@@ -3562,6 +3606,77 @@ String _normalizeDecisionMode(dynamic raw, {dynamic legacyEnabled}) {
   if (value == 'off' || value == 'shadow' || value == 'on') return value!;
   if (legacyEnabled == true) return 'on';
   return 'off';
+}
+
+/// One selectable model returned by `GET /api/hubbot/models`.
+class HubBotProviderModelOption {
+  const HubBotProviderModelOption({this.id = '', this.label = ''});
+
+  final String id;
+  final String label;
+
+  String get displayLabel => label.trim().isNotEmpty ? label.trim() : id.trim();
+
+  factory HubBotProviderModelOption.fromJson(Map<String, dynamic> json) {
+    final id = _stringOrNull(json['id']) ?? _stringOrNull(json['model']) ?? '';
+    final label = _stringOrNull(json['label']) ?? _stringOrNull(json['name']);
+    return HubBotProviderModelOption(
+      id: id.trim(),
+      label: (label ?? id).trim(),
+    );
+  }
+}
+
+/// Response for `GET /api/hubbot/models?provider=<id>&slot=<slot>`.
+class HubBotProviderModelsResponse {
+  const HubBotProviderModelsResponse({
+    this.provider = '',
+    this.source = '',
+    this.models = const <HubBotProviderModelOption>[],
+    this.liveError = '',
+  });
+
+  const HubBotProviderModelsResponse.catalog({
+    this.provider = '',
+    this.models = const <HubBotProviderModelOption>[],
+    this.liveError = '',
+  }) : source = 'catalog';
+
+  final String provider;
+  final String source;
+  final List<HubBotProviderModelOption> models;
+  final String liveError;
+
+  bool get isLive => source.trim().toLowerCase() == 'live';
+
+  factory HubBotProviderModelsResponse.fromJson(
+    Map<String, dynamic> json, {
+    String provider = '',
+  }) {
+    final rawModels = json['models'];
+    final models = <HubBotProviderModelOption>[];
+    if (rawModels is List) {
+      for (final item in rawModels) {
+        if (item is String && item.trim().isNotEmpty) {
+          models.add(HubBotProviderModelOption(id: item.trim(), label: item.trim()));
+        } else if (item is Map) {
+          final parsed = HubBotProviderModelOption.fromJson(
+            Map<String, dynamic>.from(item),
+          );
+          if (parsed.id.trim().isNotEmpty) models.add(parsed);
+        }
+      }
+    }
+    return HubBotProviderModelsResponse(
+      provider:
+          (_stringOrNull(json['provider']) ?? provider).trim().isEmpty
+          ? provider.trim()
+          : (_stringOrNull(json['provider']) ?? provider).trim(),
+      source: (_stringOrNull(json['source']) ?? '').trim(),
+      models: List<HubBotProviderModelOption>.unmodifiable(models),
+      liveError: _stringOrNull(json['live_error']) ?? '',
+    );
+  }
 }
 
 /// Result of `POST /hubbot/test`.

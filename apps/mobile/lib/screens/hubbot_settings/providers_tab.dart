@@ -321,6 +321,11 @@ extension _HubBotSettingsProvidersPart on _HubBotSettingsSheetState {
                     '로그인을 마치면 이 제공자가 주 모델로 전환됩니다.',
                     'Finishing sign-in makes this provider the primary model.',
                   )
+                : _isApiKeyProvider(id) && !_providerKeySaved(id, s)
+                ? s.t(
+                    '키를 저장하면 이 제공자의 모델 목록을 불러옵니다.',
+                    'Saving the key loads this provider model list.',
+                  )
                 : s.t(
                     '저장하면 이 제공자가 주 모델로 연결됩니다.',
                     'Saving makes this provider the primary model.',
@@ -390,11 +395,10 @@ extension _HubBotSettingsProvidersPart on _HubBotSettingsSheetState {
     ColorScheme cs,
     bool isDark,
   ) {
-    final cfg = _controller.hubBotConfig;
-    // The hub keeps one primary key and only replaces it when a new key is
-    // typed, so the saved status reflects exactly what the next save keeps.
-    final apiKeyHint = cfg.apiKeyHint.trim();
-    final hasApiKey = cfg.apiKeySet || apiKeyHint.isNotEmpty;
+    // Saved status is provider-scoped: vault credentials saved from this
+    // sheet, the primary key, or hub-reported connection status.
+    final apiKeyHint = _providerKeyHint(id);
+    final hasApiKey = _providerKeySaved(id, s);
     final spec = _apiProviderSpec(id);
     return Column(
       key: const ValueKey('hubbot-api-key-panel'),
