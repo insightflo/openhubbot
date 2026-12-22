@@ -499,6 +499,7 @@ fn unattended_routine_allows_reads_decision_cards_and_only_preapproved_outreach(
             room_id: Some("grp:ops".to_owned()),
             peer: None,
             limit: Some(5),
+            since_id: None,
         },
         HubBotAction::CreateDecisionCard {
             title: "승인이 필요합니다".to_owned(),
@@ -667,6 +668,17 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 room_id: Some("grp:ops".to_owned()),
                 peer: None,
                 limit: Some(12),
+                since_id: None,
+            },
+        ),
+        (
+            "read_room_messages",
+            json!({"room_id": "peer:bot-1:bot-2", "since_id": 41, "limit": 10}),
+            HubBotAction::ReadRoomMessages {
+                room_id: Some("peer:bot-1:bot-2".to_owned()),
+                peer: None,
+                limit: Some(10),
+                since_id: Some(41),
             },
         ),
         (
@@ -945,6 +957,7 @@ async fn executes_read_room_messages_through_broker_and_resolves_room_targets() 
             room_id: Some("grp:ops".to_owned()),
             peer: None,
             limit: Some(7),
+            since_id: None,
         },
         &client,
         &ctx,
@@ -966,6 +979,7 @@ async fn executes_read_room_messages_through_broker_and_resolves_room_targets() 
             room_id: None,
             peer: Some("헌터".to_owned()),
             limit: None,
+            since_id: None,
         },
         &client,
         &ctx,
@@ -983,6 +997,45 @@ async fn executes_read_room_messages_through_broker_and_resolves_room_targets() 
         requests[1].path,
         "/api/rooms/direct%3Abot-1/messages?limit=15"
     );
+}
+
+#[tokio::test]
+async fn executes_read_room_messages_since_id_and_returns_next_cursor() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(
+            request.path,
+            "/api/rooms/peer%3Abot-1%3Abot-2/messages?limit=15&since_id=41"
+        );
+        (
+            200,
+            json!({
+                "messages": [{"id": 42, "room_id": "peer:bot-1:bot-2", "text": "새 메시지"}],
+                "has_more": false,
+                "next_before_id": null,
+                "next_since_id": 42,
+                "latest_id": 50
+            }),
+        )
+    })
+    .await;
+
+    let result = execute_broker_action(
+        &HubBotAction::ReadRoomMessages {
+            room_id: Some("peer:bot-1:bot-2".to_owned()),
+            peer: None,
+            limit: Some(15),
+            since_id: Some(41),
+        },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["next_since_id"], 42);
+    assert_eq!(result.data["latest_id"], 50);
+    assert_eq!(result.data["messages"][0]["id"], 42);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]

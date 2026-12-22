@@ -83,6 +83,7 @@ import {
   classifyHubBotPeerCategory,
   hostAssignmentRejectionMessage,
   isAssignableWorkerBot,
+  isRawPeerCode,
   normalizeHubBotDueAt,
   peerLabel,
   resolvePeerLabel,
@@ -1917,6 +1918,23 @@ async function callRustHubBot<T>(method: string, path: string, body?: unknown, o
   }
 }
 
+/**
+ * Fail-quiet fire-and-forget: when a non-human bot sends a message to a human
+ * in its 1:1 `direct:<bot>` room, tell the Rust engine to clear the recent
+ * outreach dedup window for that bot target. Short timeout; never blocks send.
+ */
+function notifyRustOutreachCleared(targetPeerId: string): void {
+  if (hubBotRuntime() !== "rust") return;
+  const targetId = (targetPeerId ?? "").trim();
+  if (!targetId) return;
+  void callRustHubBot<unknown>(
+    "POST",
+    "/internal/outreach/clear",
+    { target_id: targetId },
+    { timeoutMs: 1_000 },
+  ).catch(() => {});
+}
+
 const HUBBOT_HISTORY_NOISE_PREFIXES = [
   "✅ 백그라운드 작업 #",
   "⚠️ 백그라운드 작업 #",
@@ -2077,6 +2095,12 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
 const HUBBOT_INTERNAL_CONTEXT_TOTAL_MAX_BYTES = 56_000;
 const HUBBOT_INTERNAL_CONTEXT_TASKS_MAX_BYTES = 14_000;
 const HUBBOT_INTERNAL_CONTEXT_RECENT_MESSAGES_MAX_BYTES = 7_000;
+const HUBBOT_INTERNAL_CONTEXT_CROSS_ROOM_MAX_BYTES = 4_500;
+const HUBBOT_CROSS_ROOM_ACTIVITY_WINDOW_MS = 2 * 60 * 60 * 1_000;
+const HUBBOT_CROSS_ROOM_ACTIVITY_LIMIT = 20;
+const HUBBOT_CROSS_ROOM_ACTIVITY_PER_ROOM_LIMIT = 3;
+const HUBBOT_CROSS_ROOM_ACTIVITY_SNIPPET_MAX_CHARS = 140;
+const HUBBOT_CROSS_ROOM_UNKNOWN_LABEL = "알 수 없는 봇";
 const HUBBOT_INTERNAL_CONTEXT_MEMORIES_MAX_BYTES = 6_000;
 const HUBBOT_INTERNAL_CONTEXT_DOSSIERS_MAX_BYTES = 4_000;
 const HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES = 12_000;
@@ -2293,6 +2317,9 @@ function enforceHubBotInternalContextByteBudget(
     }
   }
 
+  // Cross-room reference rows are the most expendable detail: drop them
+  // before shrinking the active direct-room conversation.
+  popTailWhileOver("recent_cross_room_activity", 0);
   popTailWhileOver("recent_messages", 6);
   popTailWhileOver("pending_approvals", 0);
   popTailWhileOver("routines", 0);
@@ -2437,6 +2464,151 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
     if (row.reply_to_id !== null && row.reply_to_id !== undefined) entry.reply_to_id = row.reply_to_id;
     return entry;
   });
+}
+
+/**
+ * Compact, single-line cross-room activity digest for HubBot's real-time
+ * context ("미리 알기"). It covers human↔bot `direct:<bot>` rooms (excluding
+ * `direct:hubbot`) and bot↔bot `peer:*` rooms, plus legacy unscoped rows, from
+ * the last two hours. Newest-first with a per-room fairness cap; one chatty
+ * room must never crowd out the rest. Every item carries display labels only
+ * (no raw peer ids/UUID codes in rendered text) and its text is secret-redacted
+ * BEFORE the 140-char clip.
+ */
+function recentCrossRoomActivity(): Array<Record<string, unknown>> {
+  const cutoff = new Date(Date.now() - HUBBOT_CROSS_ROOM_ACTIVITY_WINDOW_MS).toISOString();
+  type Row = {
+    id: number;
+    from_id: string;
+    to_id: string;
+    room_id: string | null;
+    text: string;
+    sent_at: string;
+    effective_room: string;
+  };
+  // Transient filler markers are excluded BEFORE the per-room ranking so a
+  // chatty room full of "still working" fillers can never consume its three
+  // real-activity slots. `from_id <> 'hubbot'` already makes history-noise
+  // filtering moot here; blank text is excluded by the TRIM check.
+  const fillerFilters = HUBBOT_TRANSIENT_FILLER_MARKERS.map(
+    () => "AND INSTR(COALESCE(m.text, ''), ?) = 0",
+  ).join("\n         ");
+  const rows = db.query(
+    `WITH humans(id) AS (
+       SELECT 'dashboard'
+       UNION
+       SELECT id FROM peers WHERE LOWER(role) = 'human'
+     ),
+     recent AS (
+       SELECT m.id, m.from_id, m.to_id, m.room_id, m.text, m.sent_at,
+         CASE
+           WHEN m.room_id LIKE 'direct:%' AND m.room_id <> 'direct:hubbot' THEN m.room_id
+           WHEN m.room_id LIKE 'peer:%' THEN m.room_id
+           WHEN (m.room_id IS NULL OR m.room_id = '') AND (
+             m.from_id IN (SELECT id FROM humans) OR m.to_id IN (SELECT id FROM humans)
+           ) THEN
+             CASE
+               WHEN m.from_id IN (SELECT id FROM humans) THEN 'direct:' || m.to_id
+               ELSE 'direct:' || m.from_id
+             END
+           ELSE
+             'peer:' || CASE
+               WHEN m.from_id < m.to_id THEN m.from_id || ':' || m.to_id
+               ELSE m.to_id || ':' || m.from_id
+             END
+         END AS effective_room
+       FROM messages m
+       WHERE m.sent_at >= ?
+         AND m.from_id <> 'hubbot'
+         AND TRIM(COALESCE(m.text, '')) <> ''
+         ${fillerFilters}
+         AND (
+           (m.room_id LIKE 'direct:%' AND m.room_id <> 'direct:hubbot')
+           OR m.room_id LIKE 'peer:%'
+           OR (
+             (m.room_id IS NULL OR m.room_id = '')
+             AND (
+               (m.from_id IN (SELECT id FROM humans) AND m.to_id NOT IN (SELECT id FROM humans) AND m.to_id <> 'hubbot')
+               OR (m.to_id IN (SELECT id FROM humans) AND m.from_id NOT IN (SELECT id FROM humans) AND m.from_id <> 'hubbot')
+               OR (
+                 m.from_id NOT IN (SELECT id FROM humans)
+                 AND m.to_id NOT IN (SELECT id FROM humans)
+                 AND m.from_id <> 'hubbot'
+                 AND m.to_id <> 'hubbot'
+                 AND m.from_id <> m.to_id
+               )
+             )
+           )
+         )
+     ),
+     ranked AS (
+       SELECT *, ROW_NUMBER() OVER (PARTITION BY effective_room ORDER BY id DESC) AS room_rank
+       FROM recent
+     )
+     SELECT id, from_id, to_id, room_id, text, sent_at, effective_room
+     FROM ranked
+     WHERE room_rank <= ?
+     ORDER BY id DESC
+     LIMIT ?`,
+  ).all(cutoff, ...HUBBOT_TRANSIENT_FILLER_MARKERS, HUBBOT_CROSS_ROOM_ACTIVITY_PER_ROOM_LIMIT, HUBBOT_CROSS_ROOM_ACTIVITY_LIMIT) as Row[];
+
+  const secrets = hubBotRustSecretValues();
+  const labelById = hubBotPeerLabelMap();
+  const safeLabel = (label: string | undefined, id: string): string => {
+    const trimmed = (label ?? "").trim();
+    if (!trimmed) return "";
+    if (trimmed === id.trim()) return "";
+    if (isRawPeerCode(trimmed)) return "";
+    if (trimmed.startsWith("direct:") || trimmed.startsWith("peer:")) return "";
+    return trimmed;
+  };
+  const labelFor = (id: string): string => {
+    const target = (id ?? "").trim();
+    const direct = safeLabel(labelById.get(target), target);
+    if (direct) return direct;
+    if (target === "dashboard") {
+      const primaryId = resolvePrimaryHumanRecipient().id;
+      const primary = safeLabel(labelById.get(primaryId), primaryId);
+      if (primary) return primary;
+    }
+    return HUBBOT_CROSS_ROOM_UNKNOWN_LABEL;
+  };
+  const roomLabel = (effectiveRoom: string): string => {
+    if (effectiveRoom.startsWith("direct:")) {
+      const peerId = effectiveRoom.slice("direct:".length).trim();
+      return labelFor(peerId);
+    }
+    if (effectiveRoom.startsWith("peer:")) {
+      const parts = effectiveRoom
+        .slice("peer:".length)
+        .split(":")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length === 2) return `${labelFor(parts[0])} ↔ ${labelFor(parts[1])}`;
+    }
+    return HUBBOT_CROSS_ROOM_UNKNOWN_LABEL;
+  };
+
+  return rows
+    .filter((row) => {
+      const raw = row.text ?? "";
+      if (!raw.trim()) return false;
+      if (isHubBotHistoryNoise(row.from_id, raw)) return false;
+      if (isHubBotTransientFillerText(raw)) return false;
+      return true;
+    })
+    .map((row) => {
+      const redacted = redactSecrets(row.text ?? "", secrets);
+      const snippet = clipTaskSnippet(redacted, HUBBOT_CROSS_ROOM_ACTIVITY_SNIPPET_MAX_CHARS);
+      return {
+        id: row.id,
+        room_id: row.effective_room,
+        room_label: roomLabel(row.effective_room),
+        from_label: labelFor(row.from_id),
+        text: snippet,
+        sent_at: row.sent_at,
+      };
+    });
 }
 
 /**
@@ -2878,6 +3050,10 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     briefing: hubBotOps.computeBriefing(),
+    recent_cross_room_activity: capInternalContextArrayByBytes(
+      recentCrossRoomActivity(),
+      HUBBOT_INTERNAL_CONTEXT_CROSS_ROOM_MAX_BYTES,
+    ),
     recent_messages: capInternalContextArrayByBytes(
       recentDirectHubBotMessages(),
       HUBBOT_INTERNAL_CONTEXT_RECENT_MESSAGES_MAX_BYTES,
@@ -5427,6 +5603,7 @@ const unansweredIdxRow = db.query(
 if (unansweredIdxRow && (!unansweredIdxRow.sql || !unansweredIdxRow.sql.includes("unanswered_cleared_at"))) {
   db.run("DROP INDEX IF EXISTS idx_messages_unanswered");
 }
+db.run("CREATE INDEX IF NOT EXISTS idx_messages_sent ON messages(sent_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_messages_unanswered ON messages(to_id, sent_at) WHERE delivered = 1 AND replied_at IS NULL AND unanswered_cleared_at IS NULL");
 db.run("UPDATE messages SET delivered = 1 WHERE delivered = 0 AND replied_at IS NOT NULL");
 
@@ -6275,10 +6452,68 @@ function listDirectRooms(q?: string, limit = 100): ChatRoomPublic[] {
   return rooms;
 }
 
+/**
+ * Hub-only discovery for bot↔bot `peer:*` rooms (kind="peer"). Mirrors the
+ * direct-room scan window and label precedence; it is deliberately separate
+ * from `listChatRooms`/`filterChatRooms` so kind=all and no-kind room lists
+ * stay byte-identical to the existing UI contract.
+ */
+function listPeerRooms(q?: string, limit = 100): ChatRoomPublic[] {
+  const boundedLimit = Number.isInteger(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 100;
+  const needle = typeof q === "string" ? q.trim().toLowerCase() : "";
+  const scanLimit = needle ? 200 : boundedLimit;
+  const rows = db.query(
+    `SELECT room_id, MIN(sent_at) AS created_at, MAX(sent_at) AS updated_at, MAX(id) AS last_id
+       FROM messages
+      WHERE id > (SELECT COALESCE(MAX(id), 0) - 5000 FROM messages)
+        AND room_id LIKE 'peer:%'
+      GROUP BY room_id
+      ORDER BY last_id DESC
+      LIMIT ?`,
+  ).all(scanLimit) as Array<{ room_id: string; created_at: string | null; updated_at: string | null; last_id: number }>;
+  const candidates: Array<{ row: (typeof rows)[number]; roomId: string; peerA: string; peerB: string }> = [];
+  for (const row of rows) {
+    const roomId = (row.room_id ?? "").trim();
+    if (!roomId.startsWith("peer:")) continue;
+    const parts = roomId.slice("peer:".length).split(":").map((part) => part.trim()).filter(Boolean);
+    if (parts.length !== 2) continue;
+    candidates.push({ row, roomId, peerA: parts[0], peerB: parts[1] });
+  }
+  if (candidates.length === 0) return [];
+  const peerIds = Array.from(new Set(candidates.flatMap((candidate) => [candidate.peerA, candidate.peerB])));
+  const labels = resolveDirectPeerLabels(peerIds);
+  const fallback = new Date().toISOString();
+  const rooms: ChatRoomPublic[] = [];
+  for (const candidate of candidates) {
+    const { row, roomId, peerA, peerB } = candidate;
+    const labelA = labels.get(peerA) ?? peerA;
+    const labelB = labels.get(peerB) ?? peerB;
+    const name = `${labelA} ↔ ${labelB}`;
+    if (needle
+      && !roomId.toLowerCase().includes(needle)
+      && !peerA.toLowerCase().includes(needle)
+      && !peerB.toLowerCase().includes(needle)
+      && !name.toLowerCase().includes(needle)) continue;
+    rooms.push({
+      id: roomId,
+      name,
+      members: [peerA, peerB],
+      bot_relay: false,
+      created_at: row.created_at ?? row.updated_at ?? fallback,
+      updated_at: row.updated_at ?? row.created_at ?? fallback,
+    });
+    if (rooms.length >= boundedLimit) break;
+  }
+  return rooms;
+}
+
 /** Hub-only `/api/rooms` filter: peer-facing MCP/RPC callers never use this. */
 function listRoomsForApi(kind?: unknown, q?: unknown): ChatRoomPublic[] {
   if (typeof kind === "string" && kind.trim().toLowerCase() === "direct") {
     return listDirectRooms(typeof q === "string" ? q : undefined);
+  }
+  if (typeof kind === "string" && kind.trim().toLowerCase() === "peer") {
+    return listPeerRooms(typeof q === "string" ? q : undefined);
   }
   return filterChatRooms(listChatRooms(), kind, q);
 }
@@ -17303,6 +17538,15 @@ function handleSendMessage(
   });
   roomId = botRoomGuard.roomId;
   replyToId = botRoomGuard.replyToId;
+  // Clear the Rust outreach dedup window for this bot as soon as it replies to
+  // the human in its own `direct:<bot>` room. Evaluated BEFORE any task-room
+  // rewrite so a split-task reply still closes the direct outreach loop.
+  // System notes (scheduler/split-task annotations) are not real replies, so
+  // they must not close the loop and silently suppress the next outreach.
+  const shouldClearRecentOutreach = Boolean(
+    !isSystemNote && sender && senderRole !== "human" && targetIsHuman &&
+      roomId === `direct:${sender.id}`,
+  );
   // A bot answering a message that was split into `task:N` must reply there,
   // not back into the room the in-flight turn originally belonged to.
   const preRouteRoomId = roomId;
@@ -17314,6 +17558,7 @@ function handleSendMessage(
   assertPeerRoomParticipant(roomId, body.from_id, sender);
   const id = insertMessageRow(body.from_id, target.id, body.text, sender?.alias ?? null,
     sender ? "peer" : "system", attachments, roomId, replyToId, null, null, body.trace ?? undefined);
+  if (shouldClearRecentOutreach && sender) notifyRustOutreachCleared(sender.id);
   // A bot posting into a not-yet-registered `grp:*` room registers it on the fly so
   // the new group is immediately visible in the app and web dashboard.
   if (roomId && roomId.startsWith("grp:")) {
@@ -22747,8 +22992,19 @@ async function route(req: Request, url: URL): Promise<Response> {
         const requested = Number(url.searchParams.get("limit") ?? "200");
         const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 1000) : 200;
         const rawBefore = url.searchParams.get("before_id");
+        const rawSince = url.searchParams.get("since_id");
+        if (rawBefore !== null && rawSince !== null) {
+          throw new RequestValidationError("before_id and since_id cannot be combined");
+        }
         const parsedBefore = rawBefore !== null && rawBefore.trim() !== "" ? Number(rawBefore) : null;
         const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
+        if (rawSince !== null) {
+          const trimmedSince = rawSince.trim();
+          if (!/^\d+$/.test(trimmedSince)) throw new RequestValidationError("since_id must be a non-negative integer");
+          const parsedSince = Number(trimmedSince);
+          if (!Number.isSafeInteger(parsedSince) || parsedSince < 0) throw new RequestValidationError("since_id must be a non-negative integer");
+          return queryRoomMessagesForwardResponse(decodedRoom, limit, parsedSince);
+        }
         return queryRoomMessagesResponse(decodedRoom, limit, beforeId);
       }
       // Read-only Bot Inspector ("hubbot" or any registered peer id/alias). The
@@ -23604,6 +23860,14 @@ async function route(req: Request, url: URL): Promise<Response> {
                 ? hubBotOps.injectIntoText(body.text, memoryTargetPeer)
                 : body.text;
               const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, targetRoomId, targetReplyToId, null, hubBotProvenance, bodyTrace);
+              if (
+                apiSenderPeer
+                && (apiSenderPeer.role ?? "").toLowerCase() !== "human"
+                && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard")
+                && targetRoomId === `direct:${apiSenderPeer.id}`
+              ) {
+                notifyRustOutreachCleared(apiSenderPeer.id);
+              }
               notifyMessage(target.id, id);
               sent.push({
                 id,
@@ -23760,6 +24024,14 @@ async function route(req: Request, url: URL): Promise<Response> {
           });
           roomId = botRoomGuard.roomId;
           const effectiveReplyToId = botRoomGuard.replyToId;
+          // Checked BEFORE split-task rewrite: a bot→human direct reply clears
+          // the Rust engine outreach dedup window for that bot.
+          const shouldClearRecentOutreach = Boolean(
+            singleSenderPeer
+              && (singleSenderPeer.role ?? "").toLowerCase() !== "human"
+              && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard")
+              && roomId === `direct:${singleSenderPeer.id}`,
+          );
           // Split-task replies from a bot land in `task:N` instead of the room the
           // split was carved out of (see resolveSplitTaskReplyRoom).
           const preRouteRoomId = roomId;
@@ -23772,6 +24044,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             : null;
           const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text, memoryTargetPeer) : body.text;
           const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, hubBotProvenance, bodyTrace);
+          if (shouldClearRecentOutreach && singleSenderPeer) notifyRustOutreachCleared(singleSenderPeer.id);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).
           const mirrorTaskId = parseTaskRoomId(effectiveRoomId);

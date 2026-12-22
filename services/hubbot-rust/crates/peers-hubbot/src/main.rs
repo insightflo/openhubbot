@@ -169,6 +169,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bot-report", post(handle_bot_report))
         .route("/routine-run", post(handle_routine_run))
         .route("/watchdog-triage", post(handle_watchdog_triage))
+        .route("/outreach/clear", post(handle_clear_outreach))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}/message", post(message_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -298,6 +299,27 @@ async fn handle_watchdog_triage(
         StatusCode::OK,
         Json(state.engine.evaluate_watchdog_triage(request).await),
     )
+}
+
+#[derive(Debug, Deserialize)]
+struct ClearOutreachRequest {
+    #[serde(default)]
+    target_id: String,
+}
+
+async fn handle_clear_outreach(
+    State(state): State<AppState>,
+    Json(request): Json<ClearOutreachRequest>,
+) -> (StatusCode, Json<Value>) {
+    let target_id = request.target_id.trim();
+    if target_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "target_id_required"})),
+        );
+    }
+    state.engine.clear_recent_outreach_for_target(target_id);
+    (StatusCode::OK, Json(json!({"ok": true})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -923,6 +945,24 @@ mod tests {
             .await
             .expect("authorized jobs");
         assert_eq!(authorized.status(), 200);
+
+        let unauthorized_clear = http
+            .post(format!("{base}/internal/outreach/clear"))
+            .json(&json!({"target_id": "bot-1"}))
+            .send()
+            .await
+            .expect("unauthorized outreach clear");
+        assert_eq!(unauthorized_clear.status(), 401);
+        let cleared = http
+            .post(format!("{base}/internal/outreach/clear"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({"target_id": "bot-1"}))
+            .send()
+            .await
+            .expect("authorized outreach clear");
+        assert_eq!(cleared.status(), 200);
+        let cleared_body: Value = cleared.json().await.expect("clear json");
+        assert_eq!(cleared_body["ok"], true);
         task.abort();
     }
 
