@@ -1540,6 +1540,9 @@ class RsiSandbox:
         delivery_room = rows[0]["room_id"]
         if not delivery_room:
             return False, "S13 task has no delivery room recorded"
+        allowed_rooms = {f"direct:{self.bot_ids['헌터']}", f"task:{rows[0]['id']}"}
+        if delivery_room not in allowed_rooms:
+            return False, f"S13 unexpected delivery room: {delivery_room} (expected one of {sorted(allowed_rooms)})"
         kickoff = self.sqlite_all(
             "SELECT id, from_id, to_id, room_id FROM messages WHERE from_id = 'hubbot' AND to_id = ? AND room_id = ?",
             (self.bot_ids["헌터"], delivery_room),
