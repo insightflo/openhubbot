@@ -97,6 +97,7 @@ class _ScriptedMusePage(_FakePage):
         self._post_submit = [dict(s) for s in post_submit]
         self._last_post: dict[str, Any] = {}
         self.turn_args: list[dict[str, Any]] = []
+        self.evaluate_scripts: list[str] = []
         self.settle_polls = 0
 
     def _turn_extract_result(self, arg: Any) -> dict[str, Any]:
@@ -109,6 +110,7 @@ class _ScriptedMusePage(_FakePage):
         return snap
 
     def evaluate(self, script: str, arg: Any = None) -> Any:
+        self.evaluate_scripts.append(script if isinstance(script, str) else "")
         if isinstance(script, str) and "peers-turn-extract" in script:
             if self.submitted:
                 self.turn_args.append(arg if isinstance(arg, dict) else {})
@@ -310,6 +312,75 @@ class WebSessionHandleTurnReplyDiffTests(unittest.TestCase):
         self.assertEqual(reply.text, "리렌더 후 새 후보 B")
         self.assertNotIn("스테일 후보 A", reply.text)
 
+    def test_handle_turn_keeps_original_four_arg_wait_call_signature(self) -> None:
+        """Gate 3: an old 4-arg _wait_for_reply monkey-patch must not raise TypeError."""
+        adapter = self._adapter("muse-oldpatch")
+        page = _ScriptedMusePage(
+            settle_snapshot=_snap(responses=["이전 턴 답변"], user_ids=["u1"]),
+            post_submit=[
+                _snap(anchor_id="u2", candidate="새 응답", responses=["이전 턴 답변", "새 응답"], user_ids=["u1", "u2"])
+            ],
+        )
+        adapter._page = page
+        seen: dict[str, Any] = {}
+
+        def _old_four_arg_wait(page_arg, before_responses, prompt_text, on_progress=None):
+            seen["page"] = page_arg
+            seen["before"] = list(before_responses)
+            seen["prompt_text"] = prompt_text
+            seen["on_progress"] = on_progress
+            seen["ctx"] = dict(adapter._current_turn_ctx or {})
+            return "구형 4인자 패치 응답"
+
+        adapter._wait_for_reply = _old_four_arg_wait  # type: ignore[method-assign]
+        reply = adapter.handle_turn(
+            IncomingTurn(message_id=8, from_id="ceo", from_alias="CEO", text="이번 턴 질문")
+        )
+
+        self.assertEqual(reply.text, "구형 4인자 패치 응답")
+        self.assertEqual(seen["before"], ["이전 턴 답변"])
+        self.assertEqual(seen["prompt_text"], "이번 턴 질문")
+        ctx = seen["ctx"]
+        self.assertEqual(ctx.get("before_user_ids"), ["u1"])
+        self.assertTrue(ctx.get("had_user_nodes"))
+        self.assertEqual(ctx.get("turn_text"), "이번 턴 질문")
+        self.assertTrue(ctx.get("turn_token"), "per-turn stamp token must be stored in ctx")
+        self.assertIsNone(adapter._current_turn_ctx, "turn ctx must be cleared in finally")
+        self.assertTrue(
+            any("peers-stamp-user-nodes" in str(s) for s in page.evaluate_scripts),
+            "handle_turn must stamp pre-existing user nodes before submit",
+        )
+
+    def test_handle_turn_stamps_user_nodes_before_submit_and_merges_ids(self) -> None:
+        adapter = self._adapter("muse-stamp")
+        page = _ScriptedMusePage(
+            settle_snapshot=_snap(responses=["이전 답변"], user_ids=["u1"]),
+            post_submit=[_snap(anchor_id="u2", candidate="새 답변", responses=["이전 답변", "새 답변"], user_ids=["u1", "u2"])],
+        )
+        adapter._page = page
+        seen: dict[str, Any] = {}
+
+        def _fake_stamp(page_arg, turn_token):
+            seen["submitted_at_stamp"] = page_arg.submitted
+            seen["turn_token"] = turn_token
+            return ["u1-stamped"]
+
+        def _wait(page_arg, before_responses, prompt_text, on_progress=None):
+            seen["ctx"] = dict(adapter._current_turn_ctx or {})
+            return "스탬프 응답"
+
+        adapter._stamp_user_nodes = _fake_stamp  # type: ignore[method-assign]
+        adapter._wait_for_reply = _wait  # type: ignore[method-assign]
+        reply = adapter.handle_turn(
+            IncomingTurn(message_id=9, from_id="ceo", from_alias="CEO", text="스탬프 턴")
+        )
+
+        self.assertEqual(reply.text, "스탬프 응답")
+        self.assertFalse(seen["submitted_at_stamp"], "stamp must run before submit")
+        self.assertTrue(seen["turn_token"])
+        self.assertEqual(seen["ctx"].get("turn_token"), seen["turn_token"])
+        self.assertEqual(seen["ctx"].get("before_user_ids"), ["u1", "u1-stamped"])
+
     def test_handle_turn_timeout_logs_selectors_and_counts_never_body(self) -> None:
         adapter = self._adapter("muse-timeout", response_timeout_seconds=1)
         page = _ScriptedMusePage(
@@ -334,6 +405,7 @@ class WebSessionHandleTurnReplyDiffTests(unittest.TestCase):
         self.assertIn("assistant_count=1", out)
         self.assertNotIn("이전 답변", out, "timeout log must never contain message bodies")
         self.assertNotIn(prompt, out, "timeout log must never contain message bodies")
+        self.assertIsNone(adapter._current_turn_ctx, "turn ctx must be cleared even on timeout")
 
 
 class ServiceBridgeInterruptibleReplyDiffTests(unittest.TestCase):
@@ -378,6 +450,32 @@ class ServiceBridgeInterruptibleReplyDiffTests(unittest.TestCase):
 
         self.assertEqual(reply.text, "브리지 새 턴 응답")
         self.assertNotIn("누적된 이전 답변", reply.text)
+
+    def test_wrapped_wait_reads_turn_ctx_with_only_four_args(self) -> None:
+        """Bridge wrapper must consume adapter._current_turn_ctx without kwargs."""
+        adapter = self._build("built-ctx")
+        page = _ScriptedMusePage(
+            settle_snapshot=_snap(responses=["이전 답변"], user_ids=["u1"]),
+            post_submit=[
+                _snap(anchor_id="u2", candidate="새 답변", responses=["이전 답변", "새 답변"], user_ids=["u1", "u2"])
+            ],
+        )
+        page.submitted = True
+        adapter._current_turn_ctx = {
+            "before_user_ids": ["u1"],
+            "had_user_nodes": True,
+            "turn_text": "이번 턴 질문",
+            "turn_token": "tok-bridge-1",
+        }
+
+        reply = adapter._wait_for_reply(page, ["이전 답변"], "이번 턴 질문", None)
+
+        self.assertEqual(reply, "새 답변")
+        args = page.turn_args[0]
+        self.assertEqual(args["beforeUserIds"], ["u1"])
+        self.assertEqual(args["turnText"], "이번 턴 질문")
+        self.assertEqual(args["turnToken"], "tok-bridge-1")
+        self.assertTrue(args["userMode"])
 
     def test_wrapped_wait_raises_turn_interrupted_when_cancelled(self) -> None:
         adapter = self._build("built-int")
@@ -441,6 +539,9 @@ class EgoTurnExtractParityTests(unittest.TestCase):
         self.assertIn("TURN_EXTRACT", script)
         self.assertIn("lastAnchorId", script, "Ego loop must track anchor changes")
         self.assertIn("beforeUserIds", script, "Ego loop must filter by before_user_ids")
+        self.assertIn("STAMP_USER_NODES", script, "Ego loop must embed the pre-submit user-node stamp")
+        self.assertIn("peers-stamp-user-nodes", script)
+        self.assertIn("turnToken", script, "Ego poll args must carry the per-turn stamp token")
         self.assertIn("settleMaxMs", script, "Ego loop must run the pre-submit hydration settle")
         self.assertNotIn(".slice(before.length)", script)
         self.assertNotIn("curList.slice(", script)
@@ -831,52 +932,73 @@ def _build_fixtures(tmp: Path) -> list[dict[str, Any]]:
         _base_args(beforeCount=0, beforeLast="", turnText="질문", promptText="질문", userMode=True),
     )
 
+    # 8) Markdown list & link normalization: rendered DOM text must match the raw
+    #    markdown prompt (`- 항목` + `[문서](https://example.com)`).
+    add(
+        "markdown_list_links_normalized",
+        "".join([
+            _user_node("u1", "이전 질문"),
+            _assistant_node("a1", "이전 답변"),
+            _user_node("u2", '<ul><li>항목</li></ul><a href="https://example.com">문서</a>'),
+            _assistant_node("a2", "목록과 링크 답변"),
+        ]),
+        _base_args(
+            beforeUserIds=["u1"],
+            beforeCount=1,
+            beforeLast="이전 답변",
+            turnText="- 항목\n[문서](https://example.com)",
+            promptText="- 항목\n[문서](https://example.com)",
+        ),
+    )
+
     return fixtures
+
+
+def _run_turn_extract_fixtures(tmp: Path, fixtures: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run the shared _TURN_EXTRACT_JS in real headless Chrome CDP against fixtures."""
+    chrome = _find_chrome_binary()
+    node = shutil.which("node")
+    if chrome is None or node is None:
+        # Zero-skipped policy: local Chrome CDP + Node are part of the contract.
+        raise AssertionError(
+            f"local Chrome CDP + node are required for turn-extract fixtures "
+            f"(chrome={chrome!r}, node={node!r})"
+        )
+    manifest_path = tmp / "manifest.json"
+    manifest_path.write_text(json.dumps({"fixtures": fixtures}, ensure_ascii=False), encoding="utf-8")
+    harness_js = _CDPTurnExtractHarnessJS.replace("__TURN_EXTRACT_JS__", _TURN_EXTRACT_JS)
+    js_path = tmp / "run_cdp.js"
+    js_path.write_text(harness_js, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(js_path), chrome, str(manifest_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"Headless Chrome CDP turn-extract harness failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    marker = "PEERS_TURN_JSON:"
+    json_line = None
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith(marker):
+            json_line = line[len(marker):]
+            break
+    if json_line is None:
+        raise AssertionError(f"harness produced no result JSON:\n{proc.stdout}\n{proc.stderr}")
+    return json.loads(json_line or "{}")
 
 
 class MuseTurnExtractChromeCDPTests(unittest.TestCase):
     """Run the real _TURN_EXTRACT_JS in headless Chrome CDP against Muse fixtures."""
 
     def test_turn_extract_fixtures(self) -> None:
-        chrome = _find_chrome_binary()
-        node = shutil.which("node")
-        if chrome is None or node is None:
-            # Zero-skipped policy: local Chrome CDP + Node are part of the contract.
-            raise AssertionError(
-                f"local Chrome CDP + node are required for turn-extract fixtures "
-                f"(chrome={chrome!r}, node={node!r})"
-            )
-
         with tempfile.TemporaryDirectory(prefix="muse_turn_fixtures_") as tmp_str:
             tmp = Path(tmp_str)
-            fixtures = _build_fixtures(tmp)
-            manifest_path = tmp / "manifest.json"
-            manifest_path.write_text(json.dumps({"fixtures": fixtures}, ensure_ascii=False), encoding="utf-8")
-            harness_js = _CDPTurnExtractHarnessJS.replace("__TURN_EXTRACT_JS__", _TURN_EXTRACT_JS)
-            js_path = tmp / "run_cdp.js"
-            js_path.write_text(harness_js, encoding="utf-8")
-            proc = subprocess.run(
-                [node, str(js_path), chrome, str(manifest_path)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-
-        self.assertEqual(
-            proc.returncode,
-            0,
-            f"Headless Chrome CDP turn-extract harness failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
-        )
-        marker = "PEERS_TURN_JSON:"
-        json_line = None
-        for line in reversed((proc.stdout or "").splitlines()):
-            if line.startswith(marker):
-                json_line = line[len(marker):]
-                break
-        self.assertIsNotNone(json_line, f"harness produced no result JSON:\n{proc.stdout}\n{proc.stderr}")
-        results = json.loads(json_line or "{}")
+            results = _run_turn_extract_fixtures(tmp, _build_fixtures(tmp))
 
         # 1) Late hydration after before=[]: ONLY the new reply is isolated.
         r = results["hydrate_after_empty_before"]
@@ -952,6 +1074,68 @@ class MuseTurnExtractChromeCDPTests(unittest.TestCase):
         r = results["user_mode_lock_never_falls_back"]
         self.assertEqual(r["mode"], "anchor")
         self.assertEqual(r["candidate"], "")
+
+        # 8) Markdown list bullet and link syntax normalize to rendered DOM text.
+        r = results["markdown_list_links_normalized"]
+        self.assertEqual(r["mode"], "anchor")
+        self.assertEqual(r["anchor_id"], "u2")
+        self.assertEqual(r["candidate"], "목록과 링크 답변")
+        self.assertNotIn("이전 답변", r["candidate"])
+
+    def test_idless_before_new_user_renders(self) -> None:
+        """Gate 3: id-less pre-existing user nodes must never be re-matched."""
+        token = "pb-turn-1"
+
+        def idless_user(body_html: str, seen_token: str = "") -> str:
+            attr = f' data-pb-seen="{seen_token}"' if seen_token else ""
+            return (
+                f'<div data-message-item="true" data-message-role="user"{attr}>'
+                '<span data-message-accessibility-surrogate="true">You:</span>'
+                f'<div class="msg-body">{body_html}</div>'
+                "</div>"
+            )
+
+        args = _base_args(
+            beforeUserIds=[],
+            beforeCount=1,
+            beforeLast="이전 턴 답변",
+            turnText="계속",
+            promptText="계속",
+            userMode=True,
+            turnToken=token,
+        )
+        before_body = "".join([
+            idless_user("계속", token),
+            _assistant_node("a1", "이전 턴 답변"),
+        ])
+        after_body = "".join([
+            idless_user("계속", token),
+            _assistant_node("a1", "이전 턴 답변"),
+            idless_user("계속"),
+            _assistant_node("a2", "이번 턴의 새 답변"),
+        ])
+        with tempfile.TemporaryDirectory(prefix="muse_idless_fixtures_") as tmp_str:
+            tmp = Path(tmp_str)
+            fixtures = []
+            for name, body in (
+                ("idless_before_new_user_renders", before_body),
+                ("idless_after_new_user_renders", after_body),
+            ):
+                file_path = tmp / f"{name}.html"
+                file_path.write_text(_fixture_doc(body), encoding="utf-8")
+                fixtures.append({"name": name, "file": str(file_path), "args": dict(args)})
+            results = _run_turn_extract_fixtures(tmp, fixtures)
+
+        # Before the new user node renders: no anchor and no stale previous reply.
+        r = results["idless_before_new_user_renders"]
+        self.assertIsNone(r["anchor_id"])
+        self.assertEqual(r["candidate"], "")
+        self.assertNotIn("이전 턴 답변", r["candidate"])
+
+        # After the new ID-less user node + reply render: ONLY the new reply.
+        r = results["idless_after_new_user_renders"]
+        self.assertEqual(r["candidate"], "이번 턴의 새 답변")
+        self.assertNotIn("이전 턴 답변", r["candidate"])
 
 
 if __name__ == "__main__":

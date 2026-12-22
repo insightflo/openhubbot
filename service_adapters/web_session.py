@@ -71,6 +71,7 @@ _TURN_EXTRACT_JS = r"""(a) => {
   const beforeLast = args.beforeLast === null || args.beforeLast === undefined ? "" : String(args.beforeLast);
   const promptText = args.promptText === null || args.promptText === undefined ? "" : String(args.promptText);
   const turnText = args.turnText === null || args.turnText === undefined ? "" : String(args.turnText);
+  const turnToken = args.turnToken === null || args.turnToken === undefined ? "" : String(args.turnToken);
   const userModeLocked = !!args.userMode;
 
   const IGNORE_BTN = /^(?:예약된 작업 보기|업그레이드|upgrade|복사|copy|다시 시도|retry|공유|share|좋아요|싫어요|like|dislike|더 보기|more|닫기|close|취소|cancel|편집|edit|삭제|delete|작업 중지|stop)$/i;
@@ -128,7 +129,14 @@ _TURN_EXTRACT_JS = r"""(a) => {
     return body;
   };
 
-  const stripMarkdown = (s) => String(s === null || s === undefined ? "" : s).replace(/[*_`#>]+/g, " ");
+  // Normalize markdown prompt text to match its rendered DOM text: [label](url) -> label,
+  // strip leading list bullet/number markers per line, then drop remaining punctuation.
+  const stripMarkdown = (s) => String(s === null || s === undefined ? "" : s)
+    .replace(/\[([^\]]*)\]\(([^)]*)\)/g, "$1")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:[-*+]|\d+\.)\s+/, ""))
+    .join(" ")
+    .replace(/[*_`#>]+/g, " ");
   const normText = (s) => stripMarkdown(s).replace(/\s+/g, " ").trim();
   const normKey = (s) => normText(s).toLowerCase();
 
@@ -218,7 +226,21 @@ _TURN_EXTRACT_JS = r"""(a) => {
   if (userNodes.length > 0) {
     // Primary path: user nodes matched — NEVER falls back to the non-user path.
     result.mode = "anchor";
-    const newNodes = userNodes.filter((el) => !beforeUserIds.has(nodeStamp(el)));
+    // Pre-existing nodes are rejected either by their data-message-id or by the
+    // per-turn data-pb-seen stamp (id-less user nodes have no stable message id).
+    const isPreexisting = (el) => {
+      let mid = "";
+      let seen = "";
+      try {
+        mid = String(el.getAttribute("data-message-id") || "");
+        seen = String(el.getAttribute("data-pb-seen") || "");
+      } catch (err) {}
+      if (turnToken && seen && seen === turnToken) return true;
+      if (mid && beforeUserIds.has(mid)) return true;
+      if (seen && beforeUserIds.has(seen)) return true;
+      return false;
+    };
+    const newNodes = userNodes.filter((el) => !isPreexisting(el));
     const matches = [];
     for (const el of newNodes) {
       const text = userNodeText(el);
@@ -275,6 +297,31 @@ _TURN_EXTRACT_JS = r"""(a) => {
   return result;
 }"""
 
+# Stamps every currently matched user node with data-pb-seen=<turn_token> right before
+# submit so id-less pre-existing user nodes can be excluded during anchor matching.
+_STAMP_USER_NODES_JS = r"""(a) => {
+  /* peers-stamp-user-nodes */
+  const args = (a && typeof a === "object") ? a : {};
+  const selectors = Array.isArray(args.userSelectors) ? args.userSelectors.map(String) : [];
+  const token = args.turnToken === null || args.turnToken === undefined ? "" : String(args.turnToken);
+  let nodes = [];
+  for (const sel of selectors) {
+    try {
+      const found = Array.from(document.querySelectorAll(sel));
+      if (found.length) { nodes = found; break; }
+    } catch (err) {}
+  }
+  const ids = [];
+  for (const el of nodes) {
+    try {
+      if (token) el.setAttribute("data-pb-seen", token);
+      const id = el.getAttribute("data-message-id");
+      if (id) ids.push(String(id));
+    } catch (err) {}
+  }
+  return { stamped: nodes.length, user_ids: ids };
+}"""
+
 
 def _log_turn_timeout_diag(name: str, diag: dict[str, Any], timeout_sec: int, driver: str = "playwright") -> None:
     """Log matched selectors + node counts on reply timeout. NEVER logs message bodies."""
@@ -302,6 +349,7 @@ def _poll_turn_candidate(
     turn_text: str = "",
     prompt_text: str = "",
     user_mode: bool = False,
+    turn_token: str = "",
 ) -> dict[str, Any]:
     """One shared DOM poll for the latest turn reply (used by Playwright, Ego and service_bridge).
 
@@ -319,6 +367,7 @@ def _poll_turn_candidate(
         "turnText": str(turn_text or prompt_text or ""),
         "promptText": str(prompt_text or ""),
         "userMode": bool(user_mode),
+        "turnToken": str(turn_token or ""),
     }
     try:
         result = page.evaluate(_TURN_EXTRACT_JS, args)
@@ -587,6 +636,10 @@ class WebSessionAdapter(ServiceAdapter):
         self._page: Any = None
         self._pool: SharedPlaywrightBrowserPool | None = None
         self._pool_context_key: str | None = None
+        # Per-turn baseline state read by _wait_for_reply and by service_bridge's
+        # interruptible wrapper. Kept out of the call signature so older 4-arg
+        # monkey-patches of _wait_for_reply stay compatible.
+        self._current_turn_ctx: dict[str, Any] | None = None
 
     def _login_reason(self, reason: str) -> str:
         if self.account_id and self.account_id not in reason:
@@ -778,6 +831,7 @@ console.log("PEERS_EGO_JSON:" + JSON.stringify({{ spaceId: task.spaceId, url: CF
         script = f"""
 const CFG = {cfg_json};
 const TURN_EXTRACT = {_TURN_EXTRACT_JS};
+const STAMP_USER_NODES = {_STAMP_USER_NODES_JS};
 const spaces = await listTaskSpaces();
 const entry = CFG.spaceId === null ? spaces.find((s) => s.name === CFG.spaceName) : spaces.find((s) => s.id === CFG.spaceId);
 const task = !entry
@@ -867,6 +921,19 @@ if (gate) {{
   }}
   const beforeResponses = Array.isArray(snap.responses) ? snap.responses : [];
   const beforeUserIds = Array.isArray(snap.user_ids) ? snap.user_ids.filter(Boolean) : [];
+  const turnToken = "pb-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+  // Stamp pre-existing user nodes (including id-less ones) before submit so the
+  // anchor matcher can exclude them via data-pb-seen=<turnToken>.
+  const stampRes = await page.evaluate(STAMP_USER_NODES, {{
+    userSelectors: CFG.userSelectors,
+    turnToken: turnToken,
+  }});
+  if (stampRes && Array.isArray(stampRes.user_ids)) {{
+    for (const id of stampRes.user_ids) {{
+      const sid = (id === null || id === undefined) ? "" : String(id);
+      if (sid && beforeUserIds.indexOf(sid) === -1) beforeUserIds.push(sid);
+    }}
+  }}
   const pollArgs = {{
     userSelectors: CFG.userSelectors,
     assistantSelectors: CFG.responseSelectors,
@@ -876,6 +943,7 @@ if (gate) {{
     turnText: CFG.turnText,
     promptText: CFG.prompt,
     userMode: (snap.user_count || 0) > 0,
+    turnToken: turnToken,
   }};
   const composerSel = await page.evaluate((sels) => {{
     for (const s of sels) {{
@@ -1253,6 +1321,25 @@ if (gate) {{
         had_user_nodes = int(snapshot.get("user_count") or 0) > 0
         return before_responses, before_user_ids, had_user_nodes
 
+    def _stamp_user_nodes(self, page: Any, turn_token: str) -> list[str]:
+        """Stamp matched user nodes with data-pb-seen=<turn_token> before submit.
+
+        Returns the stamped nodes' data-message-id values (if any) so the caller can
+        merge them into the pre-submit baseline. Never raises on evaluate failures.
+        """
+        if not turn_token:
+            return []
+        try:
+            result = page.evaluate(
+                _STAMP_USER_NODES_JS,
+                {"userSelectors": list(self.user_selectors), "turnToken": turn_token},
+            )
+        except Exception:
+            return []
+        if not isinstance(result, dict):
+            return []
+        return [str(x) for x in (result.get("user_ids") or []) if x]
+
     def _wait_for_reply(
         self,
         page: Any,
@@ -1261,9 +1348,21 @@ if (gate) {{
         on_progress: ProgressCallback | None = None,
         *,
         before_user_ids: list[str] | None = None,
-        had_user_nodes: bool = False,
-        turn_text: str = "",
+        had_user_nodes: bool | None = None,
+        turn_text: str | None = None,
+        turn_token: str | None = None,
     ) -> str:
+        # Baseline state lives on the adapter so handle_turn can keep calling this with
+        # the original 4 arguments (older service_bridge monkey-patches lack kwargs).
+        ctx = self._current_turn_ctx if isinstance(getattr(self, "_current_turn_ctx", None), dict) else {}
+        if before_user_ids is None:
+            before_user_ids = ctx.get("before_user_ids") or []
+        if had_user_nodes is None:
+            had_user_nodes = bool(ctx.get("had_user_nodes"))
+        if turn_text is None:
+            turn_text = str(ctx.get("turn_text") or "")
+        if turn_token is None:
+            turn_token = str(ctx.get("turn_token") or "")
         deadline = time.monotonic() + self.response_timeout_sec
         stable_sec = self.stable_ms / 1000.0
         last_candidate = ""
@@ -1287,6 +1386,7 @@ if (gate) {{
                 turn_text=turn_text,
                 prompt_text=prompt_text,
                 user_mode=user_mode,
+                turn_token=turn_token,
             )
             if result:
                 user_mode = user_mode or int(result.get("user_count") or 0) > 0
@@ -1319,9 +1419,18 @@ if (gate) {{
         turn: IncomingTurn,
         on_progress: ProgressCallback | None = None,
     ) -> AdapterReply:
-        if self.driver == "ego":
-            return self._ego_handle_turn(turn, on_progress=on_progress)
+        try:
+            if self.driver == "ego":
+                return self._ego_handle_turn(turn, on_progress=on_progress)
+            return self._playwright_handle_turn(turn, on_progress=on_progress)
+        finally:
+            self._current_turn_ctx = None
 
+    def _playwright_handle_turn(
+        self,
+        turn: IncomingTurn,
+        on_progress: ProgressCallback | None = None,
+    ) -> AdapterReply:
         page = self._ensure_browser(headless=self.headless)
         if not str(page.url or "").startswith(self.url.rstrip("/")):
             page.goto(self.url, wait_until="domcontentloaded", timeout=30_000)
@@ -1347,6 +1456,13 @@ if (gate) {{
             # history is never mistaken for new replies.
             before, before_user_ids, had_user_nodes = self._settle_before_state(page)
         prompt_text = self._format_prompt(turn)
+        turn_token = f"pb-{int(time.time() * 1000)}-{os.urandom(6).hex()}"
+        self._current_turn_ctx = {
+            "before_user_ids": before_user_ids,
+            "had_user_nodes": had_user_nodes,
+            "turn_text": turn.text,
+            "turn_token": turn_token,
+        }
 
         local_files = [
             str(att.get("local_path"))
@@ -1375,6 +1491,12 @@ if (gate) {{
         except Exception:
             page.keyboard.insert_text(prompt_text)
 
+        # Stamp every currently matched user node (id-less included) before submit so
+        # old turns can be excluded from anchor matching via data-pb-seen=<turn_token>.
+        for uid in self._stamp_user_nodes(page, turn_token):
+            if uid and uid not in before_user_ids:
+                before_user_ids.append(uid)
+
         send_btn = self._first_visible(page, self.send_button_selectors)
         if send_btn is not None:
             try:
@@ -1392,15 +1514,7 @@ if (gate) {{
         if on_progress:
             on_progress(f"{self.name} 응답 대기 중…")
 
-        reply_text = self._wait_for_reply(
-            page,
-            before,
-            prompt_text,
-            on_progress=on_progress,
-            before_user_ids=before_user_ids,
-            had_user_nodes=had_user_nodes,
-            turn_text=turn.text,
-        )
+        reply_text = self._wait_for_reply(page, before, prompt_text, on_progress=on_progress)
         self._persist_storage_state()
         self._save_session_meta("ok", "replied")
         return AdapterReply(text=reply_text)

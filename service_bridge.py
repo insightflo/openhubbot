@@ -143,9 +143,21 @@ def ensure_adapter_interrupt(adapter: Any) -> Any:
             cancel_ev: threading.Event = adapter.cancel_event
             user_selectors = [str(s) for s in (getattr(adapter, "user_selectors", None) or [])]
             assistant_selectors = [str(s) for s in (getattr(adapter, "response_selectors", None) or [])]
-            before_user_ids = [str(x) for x in (kwargs.get("before_user_ids") or []) if x]
-            had_user_nodes = bool(kwargs.get("had_user_nodes"))
-            turn_text = str(kwargs.get("turn_text") or "")
+            # Baseline state is stored on the adapter by handle_turn so the 4-arg
+            # _wait_for_reply signature stays compatible; kwargs remain a fallback
+            # for direct unit-test calls.
+            ctx = getattr(adapter, "_current_turn_ctx", None)
+            ctx = ctx if isinstance(ctx, dict) else {}
+            raw_before_ids = kwargs.get("before_user_ids")
+            if raw_before_ids is None:
+                raw_before_ids = ctx.get("before_user_ids") or []
+            before_user_ids = [str(x) for x in raw_before_ids if x]
+            raw_had_users = kwargs.get("had_user_nodes")
+            had_user_nodes = bool(ctx.get("had_user_nodes")) if raw_had_users is None else bool(raw_had_users)
+            raw_turn_text = kwargs.get("turn_text")
+            turn_text = str(ctx.get("turn_text") or "") if raw_turn_text is None else str(raw_turn_text or "")
+            raw_turn_token = kwargs.get("turn_token")
+            turn_token = str(ctx.get("turn_token") or "") if raw_turn_token is None else str(raw_turn_token or "")
             last_candidate = ""
             last_anchor_id: str | None = None
             user_mode = had_user_nodes
@@ -173,6 +185,7 @@ def ensure_adapter_interrupt(adapter: Any) -> Any:
                     turn_text=turn_text,
                     prompt_text=prompt_text,
                     user_mode=user_mode,
+                    turn_token=turn_token,
                 )
                 if result:
                     user_mode = user_mode or int(result.get("user_count") or 0) > 0
