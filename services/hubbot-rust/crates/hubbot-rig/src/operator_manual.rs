@@ -28,6 +28,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 핵심 도구:
 - list_peers, fleet_health_audit는 기본 Core 도구로 항상 사용할 수 있습니다.
 - update_operator_manual_note는 검증된 현장 보강 노트를 저장하는 Core 도구입니다(기준 매뉴얼과 충돌 시 기준 우선, 사람 확인 필요).
+- 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 Extended 도구이며 기본 비활성입니다. 도구가 활성화된 경우(HUBBOT_EXTENDED_TOOLS=1) 또는 대시보드에서 확인·등록하세요.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
 

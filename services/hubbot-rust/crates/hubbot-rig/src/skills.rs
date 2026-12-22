@@ -9,6 +9,14 @@ use std::collections::HashSet;
 /// Character budget for the `[활성 운영 스킬]` prompt section.
 pub const PROMPT_SECTION_MAX_CHARS: usize = 3600;
 
+/// Character budget for the separate enabled custom-skills prompt section
+/// (`[등록된 커스텀 스킬 — 상세 지침은 list_skills(slug)로 조회]`).
+pub const CUSTOM_SKILLS_PROMPT_MAX_CHARS: usize = 2400;
+
+/// Header rendered once before every enabled hub-authored custom skill entry.
+pub const CUSTOM_SKILLS_SECTION_HEADER: &str =
+    "[등록된 커스텀 스킬 — 상세 지침은 list_skills(slug)로 조회]";
+
 /// One built-in operating skill exposed to the HubBot system prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HubBotBuiltinSkill {
@@ -184,6 +192,7 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomSkillPrompt {
     pub id: String,
+    pub slug: String,
     pub name: String,
     pub prompt: String,
 }
@@ -209,13 +218,14 @@ pub fn render_active_skills_section(enabled_ids: &[String]) -> String {
     render_active_skills_with_custom(enabled_ids, &[])
 }
 
-/// Render enabled built-in skills first, then enabled custom skills as
-/// `- [name] prompt`, all within [`PROMPT_SECTION_MAX_CHARS`].
+/// Render enabled built-in skills first, then enabled custom skills in a
+/// separate, independently capped `[등록된 커스텀 스킬 ...]` section.
 ///
-/// Built-ins keep priority: custom skills only use the budget left after
-/// them, and the first custom line that would overflow ends the section so
-/// the cap is never exceeded and no line is cut mid-sentence. Callers pass
-/// only enabled custom skills with a non-empty name and prompt.
+/// Enabled custom skills with an empty prompt are kept alive: pass 1 reserves
+/// a single-line `- [<name>] (<slug>)` entry for every enabled skill with a
+/// non-empty slug and name, then pass 2 distributes the remaining section
+/// budget evenly across single-line prompt previews. Detailed prompts stay
+/// behind `list_skills(slug)` so the system prompt never drops a skill.
 pub fn render_active_skills_with_custom(
     enabled_ids: &[String],
     custom_skills: &[CustomSkillPrompt],
@@ -228,11 +238,7 @@ pub fn render_active_skills_with_custom(
         .iter()
         .filter(|skill| enabled.contains(skill.id))
         .map(|skill| format!("- {}", skill.prompt));
-    let custom_lines = custom_skills
-        .iter()
-        .filter(|skill| !skill.name.trim().is_empty() && !skill.prompt.trim().is_empty())
-        .map(|skill| format!("- [{}] {}", skill.name.trim(), skill.prompt.trim()));
-    for line in builtin_lines.chain(custom_lines) {
+    for line in builtin_lines {
         let line_chars = line.chars().count() + 1;
         if used + line_chars > PROMPT_SECTION_MAX_CHARS {
             break;
@@ -240,11 +246,85 @@ pub fn render_active_skills_with_custom(
         lines.push(line);
         used += line_chars;
     }
-    if lines.len() > 1 {
+    let builtin_section = if lines.len() > 1 {
         lines.join("\n")
     } else {
         String::new()
+    };
+
+    let custom_section = render_custom_skills_section(custom_skills);
+    match (builtin_section.is_empty(), custom_section.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => custom_section,
+        (false, true) => builtin_section,
+        (false, false) => format!("{builtin_section}\n\n{custom_section}"),
     }
+}
+
+fn single_line_skill_text(text: &str, max_chars: usize) -> String {
+    let normalized = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>()
+        + "…"
+}
+
+fn render_custom_skills_section(custom_skills: &[CustomSkillPrompt]) -> String {
+    let enabled_custom = custom_skills
+        .iter()
+        .filter(|skill| {
+            !skill.name.trim().is_empty()
+                && !skill.slug.trim().is_empty()
+        })
+        .collect::<Vec<_>>();
+    if enabled_custom.is_empty() {
+        return String::new();
+    }
+    let mut used = CUSTOM_SKILLS_SECTION_HEADER.chars().count() + 1;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for skill in &enabled_custom {
+        let name = single_line_skill_text(skill.name.trim(), 36);
+        let slug = single_line_skill_text(skill.slug.trim(), 48);
+        let line = format!("- [{name}] ({slug})");
+        let line_chars = line.chars().count() + 1;
+        if used + line_chars > CUSTOM_SKILLS_PROMPT_MAX_CHARS {
+            break;
+        }
+        used += line_chars;
+        entries.push((line, single_line_skill_text(skill.prompt.trim(), usize::MAX)));
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let remaining = CUSTOM_SKILLS_PROMPT_MAX_CHARS.saturating_sub(used);
+    let per_entry = remaining / entries.len();
+    let mut out = vec![CUSTOM_SKILLS_SECTION_HEADER.to_owned()];
+    for (line, preview_source) in entries {
+        let mut rendered = line;
+        if per_entry > 2 && !preview_source.is_empty() {
+            let preview = single_line_skill_text(&preview_source, per_entry - 2);
+            if !preview.is_empty() {
+                let added = 2 + preview.chars().count();
+                if used + added <= CUSTOM_SKILLS_PROMPT_MAX_CHARS {
+                    rendered.push_str(": ");
+                    rendered.push_str(&preview);
+                    used += added;
+                }
+            }
+        }
+        out.push(rendered);
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -434,11 +514,13 @@ mod tests {
         let custom = vec![
             CustomSkillPrompt {
                 id: "1".to_owned(),
+                slug: "weekly-report".to_owned(),
                 name: "주간 보고 정리".to_owned(),
                 prompt: "금요일 보고는 완료·지연·다음 주 계획 3칸으로 묶는다.".to_owned(),
             },
             CustomSkillPrompt {
                 id: "2".to_owned(),
+                slug: "nameless".to_owned(),
                 name: "  ".to_owned(),
                 prompt: "이름 없는 스킬은 렌더링하지 않는다.".to_owned(),
             },
@@ -447,11 +529,8 @@ mod tests {
         let lines = rendered.lines().collect::<Vec<_>>();
         assert_eq!(lines[0], "[활성 운영 스킬]");
         assert!(lines[1].contains("list_rooms"));
-        assert_eq!(
-            lines[2],
-            "- [주간 보고 정리] 금요일 보고는 완료·지연·다음 주 계획 3칸으로 묶는다."
-        );
-        assert_eq!(lines.len(), 3);
+        assert!(rendered.contains(CUSTOM_SKILLS_SECTION_HEADER));
+        assert!(rendered.contains("- [주간 보고 정리] (weekly-report): 금요일 보고는 완료·지연·다음 주 계획 3칸으로 묶는다."));
         assert!(!rendered.contains("이름 없는 스킬"));
     }
 
@@ -459,13 +538,14 @@ mod tests {
     fn custom_skills_render_even_when_no_builtin_is_enabled() {
         let custom = vec![CustomSkillPrompt {
             id: "release-check".to_owned(),
+            slug: "release-check".to_owned(),
             name: "릴리스 점검".to_owned(),
             prompt: "배포 전 변경 목록과 롤백 경로를 먼저 확인한다.".to_owned(),
         }];
         let rendered = render_active_skills_with_custom(&["unknown".to_owned()], &custom);
         assert_eq!(
             rendered,
-            "[활성 운영 스킬]\n- [릴리스 점검] 배포 전 변경 목록과 롤백 경로를 먼저 확인한다."
+            "[등록된 커스텀 스킬 — 상세 지침은 list_skills(slug)로 조회]\n- [릴리스 점검] (release-check): 배포 전 변경 목록과 롤백 경로를 먼저 확인한다."
         );
         assert_eq!(
             render_active_skills_with_custom(&["unknown".to_owned()], &[]),
@@ -474,41 +554,55 @@ mod tests {
     }
 
     #[test]
-    fn custom_skills_truncate_cleanly_at_the_section_budget() {
+    fn custom_skills_fit_twenty_max_length_entries_within_custom_budget() {
         let custom = (0..20)
             .map(|index| CustomSkillPrompt {
                 id: index.to_string(),
-                name: format!("커스텀 {index}"),
-                prompt: "가".repeat(400),
+                slug: format!("skill-{index:02}-{}", "a".repeat(40)),
+                name: format!("{index:02}-{}", "가".repeat(77)),
+                prompt: "나".repeat(2000),
             })
             .collect::<Vec<_>>();
         let rendered = render_active_skills_with_custom(&[], &custom);
-        assert!(rendered.chars().count() <= PROMPT_SECTION_MAX_CHARS);
+        assert!(rendered.contains("[활성 운영 스킬]"));
         for skill in HUBBOT_BUILTIN_SKILLS {
             assert!(
                 rendered.contains(skill.prompt),
-                "built-in {} must keep priority over custom skills",
+                "built-in {} must keep its full prompt",
                 skill.id
             );
         }
-        let custom_lines = rendered
-            .lines()
-            .filter(|line| line.starts_with("- [커스텀 "))
-            .collect::<Vec<_>>();
+        let custom_section = &rendered[rendered
+            .find(CUSTOM_SKILLS_SECTION_HEADER)
+            .expect("custom section header")..];
         assert!(
-            !custom_lines.is_empty(),
-            "remaining budget must fit one custom skill"
+            custom_section.chars().count() <= CUSTOM_SKILLS_PROMPT_MAX_CHARS,
+            "custom section must stay <= {CUSTOM_SKILLS_PROMPT_MAX_CHARS}, got {}",
+            custom_section.chars().count()
         );
-        assert!(
-            custom_lines.len() < custom.len(),
-            "excess custom skills must be dropped"
-        );
-        for line in custom_lines {
+        for skill in &custom {
             assert!(
-                line.ends_with(&"가".repeat(400)),
-                "custom lines are never cut mid-prompt"
+                custom_section.contains(&format!("({})", skill.slug)),
+                "missing custom skill slug {}",
+                skill.slug
             );
         }
+    }
+
+    #[test]
+    fn custom_skills_with_empty_prompt_stay_alive_in_the_prompt_section() {
+        let custom = vec![CustomSkillPrompt {
+            id: "9".to_owned(),
+            slug: "empty-preview".to_owned(),
+            name: "미리보기 없음".to_owned(),
+            prompt: String::new(),
+        }];
+        let rendered = render_active_skills_with_custom(&[], &custom);
+        assert!(rendered.contains("- [미리보기 없음] (empty-preview)"));
+        let custom_section = &rendered[rendered
+            .find(CUSTOM_SKILLS_SECTION_HEADER)
+            .expect("custom section header")..];
+        assert!(custom_section.chars().count() <= CUSTOM_SKILLS_PROMPT_MAX_CHARS);
     }
 
     #[test]

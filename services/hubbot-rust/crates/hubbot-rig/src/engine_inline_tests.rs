@@ -4754,7 +4754,7 @@ fn read_only_tool_names_match_action_set() {
             bot_id: None,
             query: None,
         },
-        HubBotAction::ListSkills,
+        HubBotAction::ListSkills { slug: None },
         HubBotAction::ReadOperatorManual { topic: None },
     ];
     for action in &read_actions {
@@ -14217,7 +14217,7 @@ fn frontier_sticky_hold_is_per_room_and_expires_after_idle_window() {
 #[test]
 fn skill_authoring_tools_parse_with_expected_shape_and_policy_class() {
     let listed = parse_tool_call("list_skills", &json!({})).expect("list_skills parses");
-    assert_eq!(listed, HubBotAction::ListSkills);
+    assert_eq!(listed, HubBotAction::ListSkills { slug: None });
     assert_eq!(listed.action_kind(), ACTION_READ);
     assert!(is_read_only_action(&listed));
 
@@ -14452,11 +14452,13 @@ fn prompt_skill_section_includes_enabled_custom_skills_only() {
         vec![
             crate::skills::CustomSkillPrompt {
                 id: "1".to_owned(),
+                slug: "weekly-wrap".to_owned(),
                 name: "주간 정리".to_owned(),
                 prompt: "금요일 정리 절차".to_owned(),
             },
             crate::skills::CustomSkillPrompt {
                 id: "default-on".to_owned(),
+                slug: "default-on".to_owned(),
                 name: "기본 활성".to_owned(),
                 prompt: "enabled 생략 시 활성".to_owned(),
             },
