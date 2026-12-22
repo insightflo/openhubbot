@@ -247,8 +247,8 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         self.assertEqual(attrs.get("type"), "button")
         self.assertIn("ktm-side-compact-btn", attrs.get("class", "").split())
         self.assertEqual(attrs.get("aria-pressed"), "false")
-        self.assertEqual(attrs.get("aria-label"), "대화방 목록 간결하게 보기")
-        self.assertEqual(attrs.get("title"), "대화방 목록 간결하게 보기")
+        self.assertEqual(attrs.get("aria-label"), "대화방 목록 좁게 보기")
+        self.assertEqual(attrs.get("title"), "대화방 목록 좁게 보기")
 
         markup = (ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html").read_text(encoding="utf-8")
         head_start = markup.index('<header class="ktm-side-head">')
@@ -256,7 +256,17 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         head_block = markup[head_start:head_end]
         self.assertIn('id="ktmSidebarCompactBtn"', head_block)
         self.assertLess(head_block.index('id="ktmNewGroup"'), head_block.index('id="ktmSidebarCompactBtn"'))
-        self.assertIn('<span class="kub-lbl">간결</span>', head_block)
+        # W6: icon-only toggle. The visible text label span is gone; an inline
+        # 14x14 SVG (16x16 viewBox) carries the glyph, ARIA carries the state.
+        btn_start = head_block.index('id="ktmSidebarCompactBtn"')
+        btn_end = head_block.index("</button>", btn_start)
+        btn_html = head_block[btn_start:btn_end]
+        self.assertIn('<svg class="ktm-ico" aria-hidden="true" viewBox="0 0 16 16"', btn_html)
+        self.assertIn('width="14" height="14"', btn_html)
+        self.assertIn('aria-pressed="false"', btn_html)
+        self.assertIn('aria-label="대화방 목록 좁게 보기"', btn_html)
+        self.assertNotIn("kub-lbl", btn_html)
+        self.assertNotIn("간결", btn_html)
 
     def test_compact_room_list_sidebar_css_scoped_to_desktop(self) -> None:
         hybrid_css = (ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css").read_text(encoding="utf-8")
@@ -284,6 +294,12 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         self.assertIn('.ktm-side-compact-btn[aria-pressed="true"]', hybrid_css)
         self.assertIn("color:var(--teal)", hybrid_css[hybrid_css.index('.ktm-side-compact-btn[aria-pressed="true"]'):])
         self.assertIn("@media (max-width:760px){\n #ktmSidebarCompactBtn{display:none}\n}", hybrid_css)
+        # W6: 28x28 icon-only square (scoped under .ktm-side-head so padding:0
+        # beats the generic ".ktm-side-head button" pad) and a compact-mode
+        # padding guard against ".is-side-compact .ktm-side-head button".
+        self.assertIn(".ktm-side-head .ktm-side-compact-btn{width:28px;height:28px;padding:0;display:inline-flex", hybrid_css)
+        self.assertIn(".ktm-side-compact-btn .ktm-ico{width:14px;height:14px", hybrid_css)
+        self.assertIn(".is-side-compact .ktm-side-head .ktm-side-compact-btn{padding:0}", joined)
         # No compact rule leaks outside the desktop-only blocks.
         outside = hybrid_css
         for block in compact_blocks:
@@ -298,6 +314,17 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         self.assertIn("localStorage.setItem(KTM_SIDEBAR_COMPACT_KEY, compact ? '1' : '0')", js)
         self.assertIn("classList.toggle('is-side-compact', compact)", js)
         self.assertIn("btn.setAttribute('aria-pressed', String(compact))", js)
+        # W6: icon-only toggle syncs aria-label/title only; zero textContent wipe
+        # (a textContent write would destroy the inline SVG icon).
+        self.assertIn("btn.setAttribute('aria-label', label)", js)
+        self.assertIn("btn.title = label", js)
+        self.assertIn("대화방 목록 넓게 보기", js)
+        self.assertIn("대화방 목록 좁게 보기", js)
+        fn_start = js.index("function applyKtmSidebarCompact")
+        fn_end = js.index("if ($('ktmSidebarCompactBtn'))", fn_start)
+        fn_body = js[fn_start:fn_end]
+        self.assertNotIn("textContent", fn_body)
+        self.assertNotIn(".kub-lbl", fn_body)
         # DOM-safe wiring: no banned sinks anywhere in the module.
         for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
             self.assertNotIn(forbidden, js)
