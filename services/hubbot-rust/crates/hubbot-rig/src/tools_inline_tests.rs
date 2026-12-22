@@ -6053,11 +6053,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_69_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_70_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        69,
-        "TOOL_REGISTRY must cover exactly 69 tools"
+        70,
+        "TOOL_REGISTRY must cover exactly 70 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6071,8 +6071,8 @@ fn tool_registry_covers_exactly_69_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        69,
-        "tool definitions must expose 69 tools"
+        70,
+        "tool definitions must expose 70 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6083,8 +6083,9 @@ fn tool_registry_covers_exactly_69_unique_tools_matching_definitions() {
 }
 
 #[tokio::test]
-async fn read_operator_manual_executes_without_broker_http_and_returns_minimal_data() {
-    // Unroutable broker URL proves zero HTTP roundtrips for the embedded manual.
+async fn read_operator_manual_fails_quiet_to_baseline_when_broker_unavailable() {
+    // Unroutable broker URL proves the read path fails quiet to the shipped
+    // baseline instead of failing the tool call.
     let client = BrokerClient::new("http://127.0.0.1:9", "test-token").expect("broker client");
     let ctx = BrokerContext::default();
     for (topic, expected) in [(None, "overview"), (Some("herdr"), "herdr")] {
@@ -6094,7 +6095,15 @@ async fn read_operator_manual_executes_without_broker_http_and_returns_minimal_d
         let result =
             execute_broker_action_with_jobs(&action, &client, &ctx, "human", None, None).await;
         assert!(result.ok, "{}", result.message);
-        assert_eq!(result.data, json!({"ok": true, "topic": expected}));
+        assert_eq!(
+            result.data,
+            json!({
+                "ok": true,
+                "topic": expected,
+                "notes_source": "unavailable",
+                "field_note": null,
+            })
+        );
         assert!(!result.message.trim().is_empty());
     }
 }
@@ -6132,7 +6141,7 @@ fn tool_registry_exact_policy_class_counts() {
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
-    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 17);
+    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 18);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
         count(hubbot_policy_core::ACTION_DESTRUCTIVE),
@@ -6669,8 +6678,9 @@ fn core_and_chat_tool_definitions_expose_exact_43_core_and_69_total_surfaces() {
         "list_skills",
         "create_custom_skill",
         "update_custom_skill",
-        // Embedded self-operator manual inspection (1)
+        // Embedded self-operator manual + living field note updates (2)
         "read_operator_manual",
+        "update_operator_manual_note",
     ]
     .into_iter()
     .collect();
@@ -6678,7 +6688,7 @@ fn core_and_chat_tool_definitions_expose_exact_43_core_and_69_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 43);
+    assert_eq!(chat_default.len(), 44);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -6695,7 +6705,7 @@ fn core_and_chat_tool_definitions_expose_exact_43_core_and_69_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 69);
+    assert_eq!(chat_extended.len(), 70);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
