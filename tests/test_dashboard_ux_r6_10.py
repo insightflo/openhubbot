@@ -336,6 +336,56 @@ class DashboardUxR6To10CapstoneStaticTests(unittest.TestCase):
                 ratio = _contrast(fg, bg)
                 self.assertGreaterEqual(ratio, 4.5, f"{sel} contrast {ratio:.2f}:1 < 4.5:1")
 
+    def test_issue_227_today_dialog_header_buttons_and_two_line_rows(self) -> None:
+        # #227 header .group must not stretch across the dialog (override dialog .group button{flex:1})
+        self.assertEqual(_extract_css_decl(self.html, ".today-head .group", "margin-top"), "0")
+        self.assertEqual(_extract_css_decl(self.html, ".today-head .group", "flex-shrink"), "0")
+        self.assertEqual(_extract_css_decl(self.html, ".today-head .group", "gap"), "8px")
+        self.assertEqual(_extract_css_decl(self.html, ".today-head .group", "align-items"), "center")
+        self.assertEqual(_extract_css_decl(self.html, ".today-head .group button", "flex"), "0 0 auto")
+        self.assertEqual(_extract_css_decl(self.html, ".today-head .group button", "white-space"), "nowrap")
+        # #227 compact icon-only close button
+        self.assertEqual(_extract_css_decl(self.html, "#todayOverviewCloseBtn", "min-width"), "34px")
+        self.assertEqual(_extract_css_decl(self.html, "#todayOverviewCloseBtn", "height"), "34px")
+        self.assertEqual(_extract_css_decl(self.html, "#todayOverviewCloseBtn", "padding"), "0")
+        self.assertEqual(_extract_css_decl(self.html, "#todayOverviewCloseBtn", "display"), "inline-flex")
+        # #227 clean 2-line rows: title + concise context preview with ellipsis, no vertical squish
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-main", "display"), "grid")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-main", "min-width"), "0")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-title", "overflow"), "hidden")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-title", "text-overflow"), "ellipsis")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-title", "white-space"), "nowrap")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-sub", "overflow"), "hidden")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-sub", "text-overflow"), "ellipsis")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-sub", "white-space"), "nowrap")
+        self.assertEqual(_extract_css_decl(self.html, ".today-item-sub", "font-size"), "11px")
+        for sel in (".today-item-title", ".today-item-sub"):
+            with self.subTest(selector=sel):
+                fg = _parse_hex(_extract_css_decl(self.html, sel, "color"))
+                bg = _parse_hex(_extract_css_decl(self.html, ".today-jump-row", "background"))
+                self.assertGreaterEqual(_contrast(fg, bg), 4.5, f"{sel} subtitle contrast below AA")
+
+    def test_issue_227_today_overview_localized_badges_and_previews(self) -> None:
+        fn_start = self.html.index("function renderTodayOverview(")
+        fn_end = self.html.index("function openTodayOverviewDialog(", fn_start)
+        fn_src = self.html[fn_start:fn_end]
+        # localized badges via taskStatusLabel / t()
+        self.assertIn("taskStatusLabel(item.status)", fn_src)
+        self.assertIn("안 읽음 ", fn_src)
+        self.assertIn("승인 대기", fn_src)
+        # display names for raw direct:<peerId> titles
+        self.assertIn("roomConfig", fn_src)
+        self.assertIn("displayName", fn_src)
+        self.assertIn("startsWith('direct:')", fn_src)
+        # optional 1-line context subtitle + chip badge
+        self.assertIn("today-item-sub", fn_src)
+        self.assertIn("today-item-title", fn_src)
+        # aria-label joins the localized title and badge with a middle dot, never an em dash
+        self.assertIn("row.setAttribute('aria-label', title + ' · ' + badge)", fn_src)
+        loop_src = fn_src[fn_src.index("for (const item of brief.jumpItems)") :]
+        self.assertNotIn("\u2014", loop_src)
+        self.assertNotIn("item.title + ' \u2014 ' + item.meta", fn_src)
+
 
 class DashboardUxR6To10PureHelperTests(unittest.TestCase):
     @classmethod
@@ -597,6 +647,54 @@ console.log(JSON.stringify({
             res["hl"],
             [{"text": "Open ", "match": False}, {"text": "Task", "match": True}, {"text": " Board", "match": False}],
         )
+    def test_issue_227_today_brief_display_names_and_structured_fields(self) -> None:
+        res = _run_node_json(
+            self.helpers_js
+            + r"""
+const brief = buildTodayExecutiveBrief({
+ rooms: [
+  { id: 'direct:hubbot', cfg: { name: 'Alpha' }, unreadCnt: 5, subtitle: '  latest message text  ' },
+  { id: 'direct:mgjqq5rv', unreadCnt: 2, preview: 'x'.repeat(120) },
+ ],
+ approvals: [{ id: 2, title: 'Approve deploy', status: 'pending', requester_name: 'Kim', summary: 'prod rollout plan' }],
+ tasks: [{ id: 10, title: 'Urgent fix', status: 'in_progress', priority: 'high', assignee: 'hubbot' }],
+ bots: [],
+});
+const rooms = brief.jumpItems.filter(j => j.kind === 'room');
+const task = brief.jumpItems.find(j => j.kind === 'task');
+const approval = brief.jumpItems.find(j => j.kind === 'approval');
+const md = buildExecutiveBriefingMarkdown({
+ rooms: [{ id: 'direct:hubbot', cfg: { name: 'Alpha' }, unreadCnt: 5 }],
+ approvals: [],
+ tasks: [],
+ bots: [],
+});
+console.log(JSON.stringify({
+ kpis: brief.kpis,
+ room0: { title: rooms[0].title, unread: rooms[0].unread, preview: rooms[0].preview, meta: rooms[0].meta },
+ room1: { title: rooms[1].title, previewLen: rooms[1].preview.length },
+ task: { status: task.status, assignee: task.assignee, priority: task.priority, meta: task.meta },
+ approval: { kind: approval.kind, summary: approval.summary, requester: approval.requester, meta: approval.meta },
+ mdUsesDisplayName: md.includes('Alpha') && !md.includes('direct:hubbot'),
+}));
+"""
+        )
+        self.assertEqual(res["kpis"], {"needsYouRooms": 2, "pendingApprovals": 1, "highTasks": 1, "onlineBots": 0})
+        self.assertEqual(res["room0"]["title"], "Alpha")
+        self.assertEqual(res["room0"]["unread"], 5)
+        self.assertEqual(res["room0"]["preview"], "latest message text")
+        self.assertEqual(res["room0"]["meta"], "5 unread")
+        self.assertEqual(res["room1"]["title"], "direct:mgjqq5rv")
+        self.assertEqual(res["room1"]["previewLen"], 80)
+        self.assertEqual(
+            res["task"],
+            {"status": "in_progress", "assignee": "hubbot", "priority": "high", "meta": "in_progress"},
+        )
+        self.assertEqual(
+            res["approval"],
+            {"kind": "approval", "summary": "prod rollout plan", "requester": "Kim", "meta": "Pending Approval"},
+        )
+        self.assertTrue(res["mdUsesDisplayName"])
 
 
 if __name__ == "__main__":
