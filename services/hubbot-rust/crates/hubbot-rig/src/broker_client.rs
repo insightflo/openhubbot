@@ -105,6 +105,76 @@ pub struct BrokerContext {
     pub turn_room_id: Option<String>,
 }
 
+/// One persisted, HubBot-authored living-manual field note.
+///
+/// Field notes are additive to the shipped baseline manual: they are stored
+/// per canonical topic slug and guarded by optimistic concurrency
+/// (`revision_ms`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualFieldNote {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub hub_version: String,
+    #[serde(default)]
+    pub revision_ms: i64,
+    #[serde(default, deserialize_with = "null_string_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "null_string_default")]
+    pub updated_at: String,
+}
+
+/// Live fetch result for one topic: broker hub version plus optional note.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManualNoteFetchResult {
+    pub hub_version: String,
+    pub note: Option<ManualFieldNote>,
+}
+
+/// Outcome of one manual-note write/delete call.
+///
+/// `Conflict` and `Rejected` are expected model-retry outcomes rather than
+/// broker errors, so they map to `Ok(...)` and never trigger defect telemetry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualNoteWriteOutcome {
+    Ok(ManualFieldNote),
+    Conflict(Option<ManualFieldNote>),
+    Rejected(String),
+    Deactivated,
+}
+
+fn null_string_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct ManualNotesGetResponse {
+    #[serde(default)]
+    hub_version: String,
+    #[serde(default)]
+    notes: Vec<ManualFieldNote>,
+}
+
+#[derive(Deserialize)]
+struct ManualNotePutResponse {
+    note: ManualFieldNote,
+}
+
+#[derive(Deserialize)]
+struct ManualNoteConflictResponse {
+    #[serde(default)]
+    existing: Option<ManualFieldNote>,
+}
+
 /// Deserialization shadow capturing the nested `config.user_timezone` /
 /// `config.resolved_timezone` strings before the config object is typed.
 #[derive(Default, Deserialize)]
@@ -444,6 +514,156 @@ impl BrokerClient {
     pub async fn fetch_context(&self) -> Result<BrokerContext, BrokerError> {
         self.send_json::<BrokerContext>(self.request(Method::GET, "/api/hubbot/internal/context"))
             .await
+    }
+
+    /// Fetch the live field note for one canonical manual topic.
+    ///
+    /// A `404` from an older broker is a clean "no note" result; transport,
+    /// 5xx, and malformed response bodies surface as errors so callers can
+    /// choose fail-quiet (read path) or fail-closed (write preflight).
+    pub async fn get_manual_note(
+        &self,
+        topic: &str,
+    ) -> Result<ManualNoteFetchResult, BrokerError> {
+        let encoded = percent_encode_path_segment(topic);
+        let path = format!("/api/hubbot/internal/manual-notes?topic={encoded}");
+        let response = self
+            .request(Method::GET, &path)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        if status == 404 {
+            return Ok(ManualNoteFetchResult {
+                hub_version: String::new(),
+                note: None,
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(BrokerError::Status {
+                status,
+                body: "manual_note_request_failed".to_owned(),
+            });
+        }
+        let decoded: ManualNotesGetResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| BrokerError::Decode("manual_note_response_malformed".to_owned()))?;
+        let mut matched = None;
+        let mut fallback = None;
+        for candidate in decoded.notes {
+            if candidate.topic.eq_ignore_ascii_case(topic.trim()) {
+                matched = Some(candidate);
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
+            }
+        }
+        Ok(ManualNoteFetchResult {
+            hub_version: decoded.hub_version,
+            note: matched.or(fallback),
+        })
+    }
+
+    /// Upsert one topic's field note with optional optimistic concurrency.
+    ///
+    /// Error strings never include the raw request/response note text.
+    pub async fn put_manual_note(
+        &self,
+        topic: &str,
+        note: &str,
+        evidence: &str,
+        expected_revision_ms: Option<i64>,
+    ) -> Result<ManualNoteWriteOutcome, BrokerError> {
+        let mut body = serde_json::Map::new();
+        body.insert("topic".to_owned(), Value::String(topic.to_owned()));
+        body.insert("note".to_owned(), Value::String(note.to_owned()));
+        body.insert("evidence".to_owned(), Value::String(evidence.to_owned()));
+        if let Some(expected_revision_ms) = expected_revision_ms {
+            body.insert(
+                "expected_revision_ms".to_owned(),
+                Value::Number(serde_json::Number::from(expected_revision_ms)),
+            );
+        }
+        let response = self
+            .request(Method::PUT, "/api/hubbot/internal/manual-notes")
+            .json(&Value::Object(body))
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        match status {
+            200 => {
+                let decoded: ManualNotePutResponse = serde_json::from_slice(&bytes).map_err(|_| {
+                    BrokerError::Decode("manual_note_response_malformed".to_owned())
+                })?;
+                Ok(ManualNoteWriteOutcome::Ok(decoded.note))
+            }
+            409 => {
+                let existing = serde_json::from_slice::<ManualNoteConflictResponse>(&bytes)
+                    .ok()
+                    .and_then(|response| response.existing);
+                Ok(ManualNoteWriteOutcome::Conflict(existing))
+            }
+            422 => Ok(ManualNoteWriteOutcome::Rejected(
+                "note_contains_secret_or_pii".to_owned(),
+            )),
+            400 => Err(BrokerError::Status {
+                status,
+                body: "manual_note_invalid_request".to_owned(),
+            }),
+            _ => Err(BrokerError::Status {
+                status,
+                body: "manual_note_request_failed".to_owned(),
+            }),
+        }
+    }
+
+    /// Deactivate one topic's field note, guarded by its exact revision.
+    pub async fn delete_manual_note(
+        &self,
+        topic: &str,
+        expected_revision_ms: i64,
+    ) -> Result<ManualNoteWriteOutcome, BrokerError> {
+        let encoded = percent_encode_path_segment(topic);
+        let path = format!(
+            "/api/hubbot/internal/manual-notes?topic={encoded}&expected_revision_ms={expected_revision_ms}"
+        );
+        let response = self
+            .request(Method::DELETE, &path)
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        match status {
+            200 => Ok(ManualNoteWriteOutcome::Deactivated),
+            409 => {
+                let existing = serde_json::from_slice::<ManualNoteConflictResponse>(&bytes)
+                    .ok()
+                    .and_then(|response| response.existing);
+                Ok(ManualNoteWriteOutcome::Conflict(existing))
+            }
+            400 => Err(BrokerError::Status {
+                status,
+                body: "manual_note_invalid_request".to_owned(),
+            }),
+            _ => Err(BrokerError::Status {
+                status,
+                body: "manual_note_request_failed".to_owned(),
+            }),
+        }
     }
 
     /// Post a HubBot-authored user-facing message. When `trace` is supplied
