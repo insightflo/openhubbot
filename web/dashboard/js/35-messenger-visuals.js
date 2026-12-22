@@ -1850,3 +1850,38 @@ function buildChatVisualCard(kind, source) {
 }
 // --- Chat visual card: sanitized SVG · chart · Mermaid renderer (end) ---
 
+// --- W4: persisted compact room list sidebar (#ktmSidebarCompactBtn / .is-side-compact) ---
+// Toggles the desktop sidebar between the full 276px list and the 188px
+// compact rail. The state persists in localStorage ('1'/'0') and is
+// re-applied on load; aria-pressed and the label/tooltip stay in sync.
+const KTM_SIDEBAR_COMPACT_KEY = 'peers_bridge.ktmSidebarCompact';
+function ktmSidebarCompactStored() {
+ try { return localStorage.getItem(KTM_SIDEBAR_COMPACT_KEY) === '1'; } catch (e) { return false; }
+}
+function applyKtmSidebarCompact(compact, opts) {
+ const persist = !opts || opts.persist !== false;
+ const dlg = $('messengerDialog'), btn = $('ktmSidebarCompactBtn');
+ if (!dlg) return;
+ dlg.classList.toggle('is-side-compact', compact);
+ if (btn) {
+  const label = compact
+   ? t('대화방 목록 자세히 보기', 'Show the full room list')
+   : t('대화방 목록 간결하게 보기', 'Show the compact room list');
+  btn.setAttribute('aria-pressed', String(compact));
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+  const lbl = btn.querySelector('.kub-lbl');
+  if (lbl) lbl.textContent = compact ? t('자세히', 'Details') : t('간결', 'Compact');
+ }
+ if (persist) {
+  try { localStorage.setItem(KTM_SIDEBAR_COMPACT_KEY, compact ? '1' : '0'); } catch (e) {}
+ }
+}
+if ($('ktmSidebarCompactBtn')) {
+ $('ktmSidebarCompactBtn').addEventListener('click', () => {
+  const dlg = $('messengerDialog');
+  applyKtmSidebarCompact(!(dlg && dlg.classList.contains('is-side-compact')));
+ });
+}
+applyKtmSidebarCompact(ktmSidebarCompactStored(), { persist: false });
+

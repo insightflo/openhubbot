@@ -383,6 +383,10 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
   .ktm-head .ktm-head-acts button{padding:4px 6px 5px}
   .ktm-head .ktm-head-acts button.ktm-icon-tab{padding:4px 6px 5px;min-width:28px}
  }
+ @container ktm-main (min-width: 981px){
+  .ktm-head{padding-right:48px}
+  .ktm-title-row #ktmClose{position:absolute;top:50%;right:10px;transform:translateY(-50%);margin-left:0}
+ }
 }
 .ktm-work-bar{flex-shrink:0;border-top:1px solid rgba(45,212,191,.3);background:linear-gradient(90deg,rgba(45,212,191,.11),rgba(56,189,248,.06));color:var(--text);font-size:11.5px;transition:background .18s ease,border-color .18s ease}
 .ktm-work-bar.waiting{border-top-color:rgba(245,158,11,.38);background:linear-gradient(90deg,rgba(245,158,11,.15),rgba(245,158,11,.05))}

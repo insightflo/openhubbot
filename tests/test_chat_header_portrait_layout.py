@@ -52,6 +52,24 @@ def _extract_balanced_block(css: str, header_pattern: str) -> str:
     raise AssertionError(f"Unbalanced braces for CSS block matching {header_pattern!r}")
 
 
+def _extract_all_balanced_blocks(css: str, header_pattern: str) -> list[str]:
+    """Every balanced CSS block whose header matches the pattern (not just the first)."""
+    blocks: list[str] = []
+    for m in re.finditer(header_pattern, css):
+        brace_start = css.index("{", m.start())
+        depth = 0
+        for i in range(brace_start, len(css)):
+            ch = css[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append(css[m.start() : i + 1])
+                    break
+    return blocks
+
+
 def _find_chrome_binary() -> str | None:
     env_bin = os.environ.get("CHROME_BIN") or os.environ.get("CHROMIUM_BIN")
     if env_bin and Path(env_bin).is_file():
@@ -205,6 +223,84 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         self.assertIn('min-width:24px;min-height:24px', self.css)
         hover_media = re.search(r'@media \(hover: hover\)\{[\s\S]*?\.ktm-title-row \.ktm-hubbot-settings-btn:hover', self.css)
         self.assertIsNotNone(hover_media)
+
+    def test_wide_container_query_pins_close_button_to_right_edge(self) -> None:
+        # Issue #228: on the single wide row (> 981px main), .ktm-head reserves a
+        # 48px right gutter and #ktmClose is pinned to the far right edge.
+        cq_981_block = _extract_balanced_block(
+            self.desktop_media_block,
+            r"@container\s+ktm-main\s*\(\s*min-width\s*:\s*981px\s*\)\s*\{",
+        )
+        self.assertIn(".ktm-head{padding-right:48px}", cq_981_block)
+        self.assertIn(
+            ".ktm-title-row #ktmClose{position:absolute;top:50%;right:10px;transform:translateY(-50%);margin-left:0}",
+            cq_981_block,
+        )
+        # The pin lives only inside @media (min-width: 761px): the 2-row
+        # (@container max-width: 980px) and mobile paths keep the static,
+        # margin-left:auto close of the base .ktm-title-row rule.
+        css_without_desktop = self.css.replace(self.desktop_media_block, "", 1)
+        self.assertNotIn("(min-width: 981px)", css_without_desktop)
+
+    def test_compact_room_list_sidebar_button_markup(self) -> None:
+        attrs = self.dialog_attrs["ktmSidebarCompactBtn"]
+        self.assertEqual(attrs.get("type"), "button")
+        self.assertIn("ktm-side-compact-btn", attrs.get("class", "").split())
+        self.assertEqual(attrs.get("aria-pressed"), "false")
+        self.assertEqual(attrs.get("aria-label"), "대화방 목록 간결하게 보기")
+        self.assertEqual(attrs.get("title"), "대화방 목록 간결하게 보기")
+
+        markup = (ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html").read_text(encoding="utf-8")
+        head_start = markup.index('<header class="ktm-side-head">')
+        head_end = markup.index("</header>", head_start)
+        head_block = markup[head_start:head_end]
+        self.assertIn('id="ktmSidebarCompactBtn"', head_block)
+        self.assertLess(head_block.index('id="ktmNewGroup"'), head_block.index('id="ktmSidebarCompactBtn"'))
+        self.assertIn('<span class="kub-lbl">간결</span>', head_block)
+
+    def test_compact_room_list_sidebar_css_scoped_to_desktop(self) -> None:
+        hybrid_css = (ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css").read_text(encoding="utf-8")
+        desktop_blocks = _extract_all_balanced_blocks(
+            hybrid_css, r"@media\s*\(\s*min-width\s*:\s*761px\s*\)\s*\{"
+        )
+        compact_blocks = [b for b in desktop_blocks if "is-side-compact" in b]
+        self.assertTrue(compact_blocks, "no @media (min-width:761px) block carries .is-side-compact rules")
+        joined = "\n".join(compact_blocks)
+        self.assertIn(
+            "dialog.kt-messenger.is-side-compact[open]{grid-template-columns:188px minmax(0,1fr)}",
+            joined,
+        )
+        self.assertIn(".is-side-compact .ktm-room-item{padding:5px 8px", joined)
+        self.assertIn(".is-side-compact .ktm-room-av{width:24px;height:24px", joined)
+        # Single-line rows hide the timestamp and preview, never .ktm-room-sub
+        # itself, because the .unread-dot badge lives inside it.
+        self.assertIn(".is-side-compact .ktm-room-time,.is-side-compact .ktm-room-prev", joined)
+        self.assertIn("display:none", joined)
+        for block in compact_blocks:
+            self.assertNotIn(".ktm-room-sub{display:none", block)
+        self.assertIn(".is-side-compact .ktm-room-sub .unread-dot{", joined)
+        self.assertIn(".is-side-compact .ktm-room-info{display:flex", joined)
+        # Single teal accent while pressed + mobile toggle stays hidden.
+        self.assertIn('.ktm-side-compact-btn[aria-pressed="true"]', hybrid_css)
+        self.assertIn("color:var(--teal)", hybrid_css[hybrid_css.index('.ktm-side-compact-btn[aria-pressed="true"]'):])
+        self.assertIn("@media (max-width:760px){\n #ktmSidebarCompactBtn{display:none}\n}", hybrid_css)
+        # No compact rule leaks outside the desktop-only blocks.
+        outside = hybrid_css
+        for block in compact_blocks:
+            outside = outside.replace(block, "", 1)
+        self.assertNotIn("grid-template-columns:188px", outside)
+        self.assertNotIn("is-side-compact .ktm-room-item", outside)
+
+    def test_compact_room_list_sidebar_persistence_js(self) -> None:
+        js = (ROOT / "web" / "dashboard" / "js" / "35-messenger-visuals.js").read_text(encoding="utf-8")
+        self.assertIn("const KTM_SIDEBAR_COMPACT_KEY = 'peers_bridge.ktmSidebarCompact';", js)
+        self.assertIn("localStorage.getItem(KTM_SIDEBAR_COMPACT_KEY) === '1'", js)
+        self.assertIn("localStorage.setItem(KTM_SIDEBAR_COMPACT_KEY, compact ? '1' : '0')", js)
+        self.assertIn("classList.toggle('is-side-compact', compact)", js)
+        self.assertIn("btn.setAttribute('aria-pressed', String(compact))", js)
+        # DOM-safe wiring: no banned sinks anywhere in the module.
+        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
+            self.assertNotIn(forbidden, js)
 
     def test_existing_literal_css_preserved_hover_guard_and_script_security(self) -> None:
         # Original desktop CSS lines remain untouched
@@ -722,6 +818,27 @@ class ChatHeaderPortraitBrowserGeometryTests(unittest.TestCase):
         self.assertEqual(r["styles"]["actsOverflowX"], "visible")
         self.assertNotEqual(r["styles"]["activeFilletDisplay"], "none")
         self.assertEqual(r["styles"]["activeFilletOpacity"], "1")
+        # Issue #228: on the single wide row, #ktmClose is pinned to the far
+        # right edge of .ktm-head (absolute, in the 48px reserved gutter),
+        # fully clear of the .ktm-head-acts tab strip on its left.
+        self.assertEqual(
+            r["styles"]["closePosition"],
+            "absolute",
+            f"wide desktop #ktmClose should be absolutely pinned: {r['styles']}",
+        )
+        self.assertGreaterEqual(
+            r["closeBtn"]["left"],
+            r["acts"]["right"] - 2.0,
+            f"wide desktop #ktmClose should sit right of .ktm-head-acts: close={r['closeBtn']} acts={r['acts']}",
+        )
+        self.assertGreaterEqual(
+            r["closeBtn"]["right"],
+            r["head"]["right"] - 12.0,
+            f"wide desktop #ktmClose should hug the header right edge: close={r['closeBtn']} head={r['head']}",
+        )
+        self.assertLessEqual(r["closeBtn"]["right"], r["head"]["right"] + 1.0)
+        self.assertGreaterEqual(r["closeBtn"]["top"], r["head"]["top"] - 1.0)
+        self.assertLessEqual(r["closeBtn"]["bottom"], r["head"]["bottom"] + 1.0)
 
     def test_5_mobile_390x844_zero_desktop_leakage(self) -> None:
         r = self.results["mobile_390x844"]
