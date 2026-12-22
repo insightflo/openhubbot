@@ -4037,7 +4037,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
       <div id="mtmTitleView" class="mtm-title">화면 · 집중</div>
       <div class="mtm-grid">
        <button type="button" id="toggleInstruments" class="mob-secondary ui-adv-only" aria-pressed="true" aria-expanded="true" aria-controls="instrumentsBar" aria-label="상단 지표 바 접기" title="상단 지표 바 접기"><span class="kub-ico-slot" data-kub-ico="metrics" aria-hidden="true"></span><span class="btn-lbl kub-lbl">지표 ▴</span></button>
-       <button type="button" id="toggleInspector" class="mob-secondary ui-adv-only" aria-pressed="false" aria-label="우측 봇 관리 패널 열기" title="우측 봇 관리 패널 열기"><span class="kub-ico-slot" data-kub-ico="inspector" aria-hidden="true"></span><span class="btn-lbl kub-lbl">봇 관리</span></button>
        <button type="button" id="zenModeBtn" class="mob-secondary ui-adv-only" aria-pressed="false" aria-label="집중 모드 전환 (⌘\)" title="집중 모드 (⌘\ / Ctrl+\)" data-tip-ko="집중 모드" data-tip-en="Zen Mode"><span class="kub-ico-slot" data-kub-ico="zen" aria-hidden="true"></span><span id="zenModeBtnLabel" class="btn-lbl kub-lbl">집중</span></button>
        <button type="button" id="pause" class="mob-secondary ui-adv-only" aria-pressed="false" aria-label="화면 자동 새로고침 일시정지"><span class="kub-ico-slot" data-kub-ico="pause" aria-hidden="true"></span><span class="btn-lbl kub-lbl">Pause</span></button>
        <button type="button" id="quietHoursBtn" class="quiet-hours-btn mob-secondary ui-adv-only" aria-pressed="false" aria-label="방해 금지 시간 전환" title="방해 금지 시간 (22:00–07:00 알림음 끄기)" data-tip-ko="방해 금지" data-tip-en="Quiet Hours"><span class="kub-ico-slot" data-kub-ico="moon" aria-hidden="true"></span><span id="quietHoursBtnLabel" class="btn-lbl kub-lbl">방해금지</span></button>
@@ -4047,6 +4046,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
       <div id="mtmTitleConnect" class="mtm-title">연동 · 알림</div>
       <div class="mtm-grid">
        <button type="button" id="pushToggle" class="mob-primary" aria-pressed="false" aria-label="푸시 알림 설정" title="모바일·브라우저 푸시 알림 켜기" data-tip-ko="푸시 알림" data-tip-en="Push Alerts"><span class="kub-ico-slot btn-ico" data-kub-ico="bell" aria-hidden="true"></span><span id="pushToggleLabel" class="btn-lbl kub-lbl">알림</span></button>
+       <button type="button" id="toggleInspector" class="mob-secondary" aria-pressed="false" aria-label="우측 봇 관리 패널 열기" title="우측 봇 관리 패널 열기"><span class="kub-ico-slot" data-kub-ico="inspector" aria-hidden="true"></span><span class="btn-lbl kub-lbl">봇 관리</span></button>
        <button type="button" id="telephonyAppBtn" class="mob-secondary ui-adv-only" aria-label="전화·문자(010) 연동 설정" title="전화·문자(010) 연동 설정" data-tip-ko="전화·문자" data-tip-en="Phone · SMS"><span class="kub-ico-slot" data-kub-ico="phone" aria-hidden="true"></span><span id="telephonyAppBtnLabel" class="btn-lbl kub-lbl">전화·문자</span><span id="telephonyActiveDot" class="unread-dot" hidden></span></button>
        <button type="button" id="installAppBtn" class="mob-secondary" aria-label="스마트폰·PC 앱 설치" title="스마트폰·PC에 앱처럼 설치하기"><span class="kub-ico-slot" data-kub-ico="mobile-install" aria-hidden="true"></span><span class="btn-lbl kub-lbl">앱 설치</span></button>
        <button type="button" id="updateAppBtn" class="mob-secondary ui-adv-only" aria-label="앱·서버 버전 확인 및 업데이트" title="서버·모바일 앱 버전 확인 및 업데이트"><span class="kub-ico-slot" data-kub-ico="update-arrow" aria-hidden="true"></span><span id="updateAppBtnLabel" class="btn-lbl kub-lbl">버전</span><span id="updateAppBadge" class="unread-dot" hidden>!</span></button>
@@ -5211,6 +5211,26 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <span id="hubbotApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
     <label class="hubbot-toggle-row" for="hubbotApiKeyClear"><span><strong id="hubbotApiKeyClearLabel">저장된 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotApiKeyClear" name="clear_api_key" type="checkbox"></label>
    </div>
+   <section id="hubbotWebSearchSection" class="hubbot-decision" role="group" aria-labelledby="hubbotWebSearchTitle">
+    <div class="hubbot-card-head"><strong id="hubbotWebSearchTitle" class="hubbot-card-title">웹 검색 (Firecrawl / Tavily)</strong></div>
+    <div class="hubbot-field-grid">
+     <label for="hubbotWebSearchProvider">기본 검색 제공자</label>
+     <select id="hubbotWebSearchProvider" name="web_search_provider" aria-describedby="hubbotWebSearchProviderHint">
+      <option value="firecrawl">Firecrawl (기본)</option>
+      <option value="tavily">Tavily</option>
+     </select>
+     <span id="hubbotWebSearchProviderHint" class="hubbot-key-hint">허브봇이 웹 검색에 먼저 사용할 제공자입니다.</span>
+     <label for="hubbotFirecrawlApiKey">Firecrawl API Key</label>
+     <input id="hubbotFirecrawlApiKey" name="firecrawl_api_key" type="password" autocomplete="off" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFirecrawlApiKeyHint">
+     <span id="hubbotFirecrawlApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFirecrawlApiKeyClear"><span><strong id="hubbotFirecrawlApiKeyClearLabel">저장된 Firecrawl 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotFirecrawlApiKeyClear" name="clear_firecrawl_api_key" type="checkbox"></label>
+     <label for="hubbotTavilyApiKey">Tavily API Key</label>
+     <input id="hubbotTavilyApiKey" name="tavily_api_key" type="password" autocomplete="off" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotTavilyApiKeyHint">
+     <span id="hubbotTavilyApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotTavilyApiKeyClear"><span><strong id="hubbotTavilyApiKeyClearLabel">저장된 Tavily 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotTavilyApiKeyClear" name="clear_tavily_api_key" type="checkbox"></label>
+    </div>
+    <p class="hubbot-card-note" id="hubbotWebSearchNote">두 키를 모두 등록하면 기본 검색 실패 시 자동으로 다른 검색으로 전환됩니다.</p>
+   </section>
   </div>
   <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
    <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
@@ -39402,7 +39422,7 @@ function ensureHubBotMenuButton() {
  if (btn) return btn;
  const grid = $('telephonyAppBtn') ? $('telephonyAppBtn').parentElement : null;
  if (!grid) return null;
- btn = el('button', 'mob-secondary');
+ btn = el('button', 'mob-secondary ui-adv-only');
  btn.type = 'button';
  btn.id = 'hubbotSettingsMenuBtn';
  btn.hidden = true;
@@ -39477,6 +39497,7 @@ function syncHubBotDialog() {
  if ($('hubbotApiModel')) $('hubbotApiModel').value = text(cfg.model);
  if ($('hubbotApiKey')) $('hubbotApiKey').value = '';
  if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+ if (typeof syncHubBotWebSearchUi === 'function') syncHubBotWebSearchUi(cfg);
  const oauthBound = cfg.auth_type === 'oauth_bearer' || cfg.auth_type === 'subscription' || text(cfg.provider) === 'oauth-bearer';
  if ($('hubbotOauthBaseUrl')) $('hubbotOauthBaseUrl').value = text(cfg.oauth_base_url || (oauthBound ? cfg.base_url : ''));
  if ($('hubbotOauthModel')) $('hubbotOauthModel').value = text(cfg.oauth_model || (oauthBound ? cfg.model : ''));
@@ -39732,6 +39753,7 @@ async function saveHubBotConfig() {
   const payload = buildHubBotConfigPayload(collectHubBotConfigFormValues(), hubBotConfigCache || {});
   Object.assign(payload, buildHubBotDecisionPayload(collectHubBotDecisionFormValues()));
   Object.assign(payload, buildHubBotFallbackPayload(collectHubBotFallbackFormValues()));
+  Object.assign(payload, typeof buildHubBotWebSearchPayload === 'function' ? buildHubBotWebSearchPayload() : {});
   const res = await api('/api/hubbot/config', { method: 'PUT', body: JSON.stringify(payload) });
   hubBotConfigCache = hubBotConfigFromResponse(res);
   syncHubBotDialog();
@@ -42210,6 +42232,57 @@ function htwBindPanelActivation() {
 htwBindPanelActivation();
 if (document.readyState === 'loading') {
  document.addEventListener('DOMContentLoaded', () => htwBindPanelActivation(), { once: true });
+}
+// --- HubBot Web Search settings card (W2 web UI): Firecrawl / Tavily ---
+// Sync + payload helpers for the #hubbotWebSearchSection card at the end of
+// the Key (API 키) panel in the HubBot settings dialog. The card is static
+// markup in markup/10-dialogs-core.html; this module only reads and writes
+// form values (value/checked/textContent), never raw HTML string injection,
+// and reuses the shared key-status helpers from 70-hubbot-drawer.js.
+// Contract (PUT /api/hubbot/config): web_search_provider is always sent and
+// normalizes to firecrawl | tavily; firecrawl_api_key / tavily_api_key are
+// only sent when a new key was typed; clear_* flags are only sent when the
+// matching delete checkbox is checked. GET replies expose
+// has_firecrawl_api_key / firecrawl_api_key_hint (and the tavily pair), so
+// saved keys are shown masked and never round-tripped to the client.
+function hubBotWebSearchKeySaved(src, flagKey, hintKey) {
+ return hubBotKeySavedFlag(src[flagKey]) || Boolean(text(src[hintKey]).trim());
+}
+function hubBotWebSearchProvider(value) {
+ return text(value).trim().toLowerCase() === 'tavily' ? 'tavily' : 'firecrawl';
+}
+function syncHubBotWebSearchUi(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ const providerSel = $('hubbotWebSearchProvider');
+ if (providerSel) providerSel.value = hubBotWebSearchProvider(src.web_search_provider);
+ if ($('hubbotFirecrawlApiKey')) $('hubbotFirecrawlApiKey').value = '';
+ if ($('hubbotFirecrawlApiKeyClear')) $('hubbotFirecrawlApiKeyClear').checked = false;
+ if ($('hubbotTavilyApiKey')) $('hubbotTavilyApiKey').value = '';
+ if ($('hubbotTavilyApiKeyClear')) $('hubbotTavilyApiKeyClear').checked = false;
+ const firecrawlHint = $('hubbotFirecrawlApiKeyHint');
+ if (firecrawlHint) firecrawlHint.textContent = hubBotKeyStatusText(hubBotWebSearchKeySaved(src, 'has_firecrawl_api_key', 'firecrawl_api_key_hint'), src.firecrawl_api_key_hint);
+ const tavilyHint = $('hubbotTavilyApiKeyHint');
+ if (tavilyHint) tavilyHint.textContent = hubBotKeyStatusText(hubBotWebSearchKeySaved(src, 'has_tavily_api_key', 'tavily_api_key_hint'), src.tavily_api_key_hint);
+}
+function collectHubBotWebSearchFormValues() {
+ return {
+  provider: $('hubbotWebSearchProvider') ? $('hubbotWebSearchProvider').value : 'firecrawl',
+  firecrawlApiKey: $('hubbotFirecrawlApiKey') ? $('hubbotFirecrawlApiKey').value : '',
+  clearFirecrawlApiKey: Boolean($('hubbotFirecrawlApiKeyClear') && $('hubbotFirecrawlApiKeyClear').checked),
+  tavilyApiKey: $('hubbotTavilyApiKey') ? $('hubbotTavilyApiKey').value : '',
+  clearTavilyApiKey: Boolean($('hubbotTavilyApiKeyClear') && $('hubbotTavilyApiKeyClear').checked),
+ };
+}
+function buildHubBotWebSearchPayload(values) {
+ const v = hubBotPlainObject(values) || collectHubBotWebSearchFormValues();
+ const payload = { web_search_provider: hubBotWebSearchProvider(v.provider) };
+ const firecrawlKey = text(v.firecrawlApiKey).trim();
+ if (firecrawlKey) payload.firecrawl_api_key = firecrawlKey;
+ if (v.clearFirecrawlApiKey === true) payload.clear_firecrawl_api_key = true;
+ const tavilyKey = text(v.tavilyApiKey).trim();
+ if (tavilyKey) payload.tavily_api_key = tavilyKey;
+ if (v.clearTavilyApiKey === true) payload.clear_tavily_api_key = true;
+ return payload;
 }
 function renderHubBotDefaultGuidelines() {
  const card = $('hubbotDefaultGuidelinesDetails');

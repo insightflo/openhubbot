@@ -40,13 +40,13 @@ MOVED_SECTION_BUTTON_IDS = {
     ],
     "mtmTitleView": [
         "toggleInstruments",
-        "toggleInspector",
         "zenModeBtn",
         "pause",
         "quietHoursBtn",
     ],
     "mtmTitleConnect": [
         "pushToggle",
+        "toggleInspector",
         "telephonyAppBtn",
         "installAppBtn",
         "updateAppBtn",
@@ -67,6 +67,7 @@ SIMPLE_MORE_TOOLS_IDS = [
     "getStartedBtn",
     "openCeoInboxBtn",
     "pushToggle",
+    "toggleInspector",
     "installAppBtn",
     "themeToggle",
     "langToggle",
@@ -79,7 +80,6 @@ ADV_ONLY_MORE_TOOLS_IDS = [
     "openOnboardingBtn",
     "openSharedStatesBtn",
     "toggleInstruments",
-    "toggleInspector",
     "zenModeBtn",
     "pause",
     "quietHoursBtn",
@@ -493,12 +493,13 @@ class DashboardHeaderFocusTests(unittest.TestCase):
         top_adv = [b.get("id", "") for b in self.parsed.top_bar_buttons if "ui-adv-only" in b.get("class", "").split()]
         self.assertEqual(top_adv, ADV_ONLY_TOP_ACTION_IDS)
 
-        # 3. #moreToolsMenu .ui-adv-only tagging: exact 15 operator + 8 simple = 23 total
+        # 3. #moreToolsMenu .ui-adv-only tagging: exact 14 operator + 9 simple = 23 total
+        # (#toggleInspector moved to the always-visible 연동 · 알림 section)
         menu_adv = [b.get("id", "") for b in self.parsed.menu_buttons if "ui-adv-only" in b.get("class", "").split()]
         menu_simple = [b.get("id", "") for b in self.parsed.menu_buttons if "ui-adv-only" not in b.get("class", "").split()]
-        self.assertEqual(len(menu_adv), 15)
+        self.assertEqual(len(menu_adv), 14)
         self.assertEqual(menu_adv, ADV_ONLY_MORE_TOOLS_IDS)
-        self.assertEqual(len(menu_simple), 8)
+        self.assertEqual(len(menu_simple), 9)
         self.assertEqual(menu_simple, SIMPLE_MORE_TOOLS_IDS)
         self.assertRegex(
             self.html,

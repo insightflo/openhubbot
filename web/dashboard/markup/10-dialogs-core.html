@@ -636,6 +636,26 @@
     <span id="hubbotApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
     <label class="hubbot-toggle-row" for="hubbotApiKeyClear"><span><strong id="hubbotApiKeyClearLabel">저장된 API 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotApiKeyClear" name="clear_api_key" type="checkbox"></label>
    </div>
+   <section id="hubbotWebSearchSection" class="hubbot-decision" role="group" aria-labelledby="hubbotWebSearchTitle">
+    <div class="hubbot-card-head"><strong id="hubbotWebSearchTitle" class="hubbot-card-title">웹 검색 (Firecrawl / Tavily)</strong></div>
+    <div class="hubbot-field-grid">
+     <label for="hubbotWebSearchProvider">기본 검색 제공자</label>
+     <select id="hubbotWebSearchProvider" name="web_search_provider" aria-describedby="hubbotWebSearchProviderHint">
+      <option value="firecrawl">Firecrawl (기본)</option>
+      <option value="tavily">Tavily</option>
+     </select>
+     <span id="hubbotWebSearchProviderHint" class="hubbot-key-hint">허브봇이 웹 검색에 먼저 사용할 제공자입니다.</span>
+     <label for="hubbotFirecrawlApiKey">Firecrawl API Key</label>
+     <input id="hubbotFirecrawlApiKey" name="firecrawl_api_key" type="password" autocomplete="off" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotFirecrawlApiKeyHint">
+     <span id="hubbotFirecrawlApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotFirecrawlApiKeyClear"><span><strong id="hubbotFirecrawlApiKeyClearLabel">저장된 Firecrawl 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotFirecrawlApiKeyClear" name="clear_firecrawl_api_key" type="checkbox"></label>
+     <label for="hubbotTavilyApiKey">Tavily API Key</label>
+     <input id="hubbotTavilyApiKey" name="tavily_api_key" type="password" autocomplete="off" placeholder="저장된 키를 유지하려면 비워두세요" aria-describedby="hubbotTavilyApiKeyHint">
+     <span id="hubbotTavilyApiKeyHint" class="hubbot-key-hint">저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.</span>
+     <label class="hubbot-toggle-row" for="hubbotTavilyApiKeyClear"><span><strong id="hubbotTavilyApiKeyClearLabel">저장된 Tavily 키 삭제</strong><br><span class="hubbot-key-hint">체크하고 저장하면 저장된 키만 지웁니다.</span></span><input id="hubbotTavilyApiKeyClear" name="clear_tavily_api_key" type="checkbox"></label>
+    </div>
+    <p class="hubbot-card-note" id="hubbotWebSearchNote">두 키를 모두 등록하면 기본 검색 실패 시 자동으로 다른 검색으로 전환됩니다.</p>
+   </section>
   </div>
   <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
    <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
