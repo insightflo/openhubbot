@@ -1107,15 +1107,7 @@ function focusBoardTask(taskId, pushUrl = true) {
  const tid = Number(taskId);
  const tk = Number.isInteger(tid) && tid > 0 ? boardTasks().find(x => Number(x.id) === tid) : null;
  if (tk) {
-  if (boardAssigneeFilter && !(tk.assignees || []).includes(boardAssigneeFilter)) boardAssigneeFilter = '';
-  if (boardHighOnly && tk.priority !== 'high') boardHighOnly = false;
-  if (boardUnassignedOnly && Array.isArray(tk.assignees) && tk.assignees.length) boardUnassignedOnly = false;
-  if (boardHideDone && tk.status === 'done') boardHideDone = false;
-  if (boardStatusFilter && tk.status !== boardStatusFilter) boardStatusFilter = '';
-  if (boardSearchQuery) {
-   boardSearchQuery = '';
-   if ($('boardSearch')) $('boardSearch').value = '';
-  }
+  if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();
   boardMobileStatus = tk.status || 'in_progress';
   boardMobilePicked = true;
  }
@@ -1125,8 +1117,12 @@ function focusBoardTask(taskId, pushUrl = true) {
    const activeBoardContainer = (typeof boardGroupBy !== 'undefined' && boardGroupBy !== 'status' && $('boardSwimlanes'))
     ? $('boardSwimlanes')
     : $('boardColumns');
-   const target = (boardViewMode === 'list' && $('boardListTable'))
-    ? $('boardListTable').querySelector('tr[data-task-id="' + tid + '"]')
+   const listTable = boardViewMode === 'list' ? $('boardListTable') : null;
+   const timelineWrap = boardViewMode === 'timeline' ? $('boardTimelineWrap') : null;
+   const target = listTable
+    ? listTable.querySelector('tr[data-task-id="' + tid + '"]')
+    : timelineWrap
+    ? timelineWrap.querySelector('.btl-row[data-task-id="' + tid + '"]')
     : (activeBoardContainer && activeBoardContainer.querySelector('.task-card[data-task-id="' + tid + '"]'));
    if (target) {
     target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });

@@ -370,3 +370,4 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .hbr-inline-title{font-size:12.5px;font-weight:750;line-height:1.35;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hbr-inline-cta{font-size:11px;font-weight:700;color:var(--teal)}
 @media(max-width:560px){.hbr-drawer{width:100%}.hbr-drawer-tools{padding:8px}.hbr-viewer-body{padding:14px}.hbr-viewer-head{padding:12px 14px 10px}.hbr-viewer-summary{margin:10px 14px 0}.hbr-inline-title{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}}
+.board-list-table tbody tr.board-focus-highlight,.btl-row.board-focus-highlight{background:color-mix(in srgb,var(--teal) 15%,transparent);box-shadow:inset 3px 0 0 var(--teal);transition:background-color .14s ease-out,box-shadow .14s ease-out}

@@ -1314,5 +1314,344 @@ function snapshot() {
         self.assertTrue(res["confirmAutoHideRun"]["after"]["confirmHidden"])
 
 
+class DashboardTaskRoomBoardDeepLinkTests(unittest.TestCase):
+    """Issue #229: task-room direct confirm button parity + board deep-link focus/inspector."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.css = _extract_style_css(cls.html)
+
+    def test_show_confirm_uses_task_id_without_snapshot_task(self) -> None:
+        helpers_src = _slice(
+            self.html,
+            "// --- Task Room Review Controls",
+            "// --- End Task Room Review Controls ---",
+        )
+        self.assertIn("const showConfirm = Boolean(isTask && taskId && !isDoneTask);", helpers_src)
+        self.assertNotIn("Boolean(isTask && taskId && task && !isDoneTask)", self.html)
+
+        res = _run_node_json(
+            r"""
+function makeNode(tag) {
+ const attrs = {};
+ const classes = new Set();
+ const children = [];
+ let txt = '';
+ const node = {
+  tagName: tag.toUpperCase(),
+  children,
+  parentNode: null,
+  hidden: false,
+  disabled: false,
+  title: '',
+  dataset: {},
+  setAttribute(k, v) {
+   attrs[k] = String(v);
+   if (k === 'class') {
+    classes.clear();
+    String(v).split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+   }
+  },
+  getAttribute(k) { return k in attrs ? attrs[k] : null; },
+  removeAttribute(k) { delete attrs[k]; },
+  classList: {
+   add(c) { classes.add(c); },
+   remove(c) { classes.delete(c); },
+   contains(c) { return classes.has(c); },
+   toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+  },
+  get className() { return [...classes].join(' '); },
+  set className(v) { attrs.class = String(v); classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+  get textContent() { return txt; },
+  set textContent(v) { txt = String(v); },
+  append(...ns) { for (const n of ns) { n.parentNode = node; children.push(n); } },
+  remove() {
+   if (node.parentNode) {
+    const i = node.parentNode.children.indexOf(node);
+    if (i >= 0) node.parentNode.children.splice(i, 1);
+    node.parentNode = null;
+   }
+  },
+  querySelector(sel) {
+   const matches = n => {
+    if (sel.startsWith('.')) return n.classList.contains(sel.slice(1));
+    const m = /^\[([a-z-]+)="([^"]*)"\]$/.exec(sel);
+    if (m) return n.getAttribute(m[1]) === m[2];
+    return false;
+   };
+   const walk = arr => {
+    for (const c of arr) {
+     if (matches(c)) return c;
+     const found = walk(c.children || []);
+     if (found) return found;
+    }
+    return null;
+   };
+   return walk(children);
+  },
+ };
+ return node;
+}
+
+const ROOMS = {
+ 'task:11': { id: 'task:11', type: 'group', isTaskRoom: true, taskId: 11, task: null },
+ 'task:12': { id: 'task:12', type: 'group', isTaskRoom: true, task: null },
+ 'task:13': { id: 'task:13', type: 'group', isTaskRoom: true, taskId: 13, task: { id: 13, status: 'done' } },
+ 'grp:1': { id: 'grp:1', type: 'group', isTaskRoom: false },
+};
+const roomConfig = rid => ROOMS[rid] || { id: rid, type: 'group', isTaskRoom: false };
+const isTaskRoomId = rid => typeof rid === 'string' && rid.startsWith('task:');
+const taskIdFromRoomId = rid => {
+ if (!isTaskRoomId(rid)) return null;
+ const id = Number(rid.slice(5));
+ return Number.isInteger(id) && id > 0 ? id : null;
+};
+const taskForRoomId = rid => { const c = ROOMS[rid]; return (c && c.task) || null; };
+const text = v => (v == null ? '' : String(v));
+let lang = 'ko';
+const t = (ko, en) => (lang === 'ko' ? ko : en);
+const setKtmBtnLabel = (btn, label) => { if (!btn) return; const lbl = btn.querySelector('.ktm-btn-lbl'); if (lbl) lbl.textContent = label; };
+const chips = makeNode('div');
+const confirmBtn = makeNode('button');
+const confirmLbl = makeNode('span');
+confirmLbl.className = 'ktm-btn-lbl';
+confirmBtn.append(confirmLbl);
+const byId = { ktmChips: chips, ktmConfirmTaskDoneBtn: confirmBtn };
+const document = { createElement: tag => makeNode(tag) };
+const $ = id => byId[id] || null;
+const syncKtmChipsVisibility = () => {};
+"""
+            + "\n"
+            + helpers_src
+            + r"""
+const out = {};
+const snapshot = () => {
+ const chip = chips.querySelector('[data-task-status-chip="1"]');
+ return {
+  confirmHidden: confirmBtn.hidden,
+  confirmTaskId: confirmBtn.dataset.taskId,
+  confirmAria: confirmBtn.getAttribute('aria-label'),
+  chipCount: chips.children.length,
+ };
+};
+syncTaskHeaderReviewControls('task:11');
+out.offSnapshotCfgTaskId = snapshot();
+syncTaskHeaderReviewControls('task:12');
+out.offSnapshotRoomDerivedId = snapshot();
+syncTaskHeaderReviewControls('task:13');
+out.doneTask = snapshot();
+syncTaskHeaderReviewControls('grp:1');
+out.nonTask = snapshot();
+console.log(JSON.stringify(out));
+"""
+        )
+
+        # task outside the 120-task snapshot slice: confirm stays visible via taskId alone
+        self.assertFalse(res["offSnapshotCfgTaskId"]["confirmHidden"])
+        self.assertEqual(res["offSnapshotCfgTaskId"]["confirmTaskId"], "11")
+        self.assertEqual(res["offSnapshotCfgTaskId"]["confirmAria"], "업무 #11 완료 확인")
+        self.assertEqual(res["offSnapshotCfgTaskId"]["chipCount"], 0)
+
+        # taskId derived from the room id alone still shows the button
+        self.assertFalse(res["offSnapshotRoomDerivedId"]["confirmHidden"])
+        self.assertEqual(res["offSnapshotRoomDerivedId"]["confirmTaskId"], "12")
+        self.assertEqual(res["offSnapshotRoomDerivedId"]["chipCount"], 0)
+
+        # done task rooms and non task rooms keep the button hidden
+        self.assertTrue(res["doneTask"]["confirmHidden"])
+        self.assertTrue(res["nonTask"]["confirmHidden"])
+
+    def test_task_board_button_deep_links_to_board_inspector_in_node(self) -> None:
+        open_fn_src = _slice(self.html, "async function openTaskOnBoard(taskId) {", "\n}\n")
+        wiring_src = _slice_until(
+            self.html, "$('ktmTaskBoardBtn').addEventListener('click'", "if ($('ktmHideTaskRoomBtn'))"
+        )
+        focus_src = _slice_until(
+            self.html, "function focusBoardTask(taskId, pushUrl = true) {", "function setBoardMode(open, pushUrl = true) {"
+        )
+
+        # Wiring swaps the direct focus call for the deep-link helper
+        self.assertIn("openTaskOnBoard(tid);", wiring_src)
+        self.assertNotIn("focusBoardTask(tid);", wiring_src)
+
+        # focusBoardTask resets filters through the route reset helper (guarded for isolated harnesses)
+        # and looks up list rows, timeline rows, and cards.
+        self.assertIn("if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();", focus_src)
+        self.assertIn("tr[data-task-id=\"' + tid + '\"]", focus_src)
+        self.assertIn(".btl-row[data-task-id=\"' + tid + '\"]", focus_src)
+        self.assertIn(".task-card[data-task-id=\"' + tid + '\"]", focus_src)
+        for legacy_reset in (
+            "if (boardAssigneeFilter &&",
+            "if (boardHighOnly &&",
+            "if (boardUnassignedOnly &&",
+            "if (boardHideDone &&",
+            "if (boardStatusFilter &&",
+            "if (boardSearchQuery) {",
+        ):
+            with self.subTest(legacy_reset=legacy_reset):
+                self.assertNotIn(legacy_reset, focus_src)
+
+        res = _run_node_json(
+            r"""
+const calls = { api: [], toast: [], cancel: 0, closeNav: 0, upsert: [], resetFilters: 0, focus: [], inspector: [], raf: 0 };
+const ROOMS = { 'task:42': { id: 'task:42', type: 'group', isTaskRoom: true, taskId: 42, task: null } };
+const roomConfig = rid => ROOMS[rid] || { id: rid, type: 'group', isTaskRoom: false };
+let activeRoomId = 'task:42';
+const cancelInlineRename = () => { calls.cancel += 1; };
+const closeMessengerIfOpenForNav = () => { calls.closeNav += 1; };
+let snapshotTasks = [];
+function boardTasks() { return snapshotTasks; }
+let displayed = { tasks: [] };
+let inspectorTaskId = null;
+let ceoInboxPinnedTask = null;
+let taskReply = null;
+let failTask = false;
+async function api(path) {
+ calls.api.push(path);
+ if (failTask) throw new Error('missing');
+ return { ok: true, task: taskReply };
+}
+function upsertDisplayedTaskForRoute(task) { calls.upsert.push(Number(task.id)); }
+function resetBoardFiltersForRoute() { calls.resetFilters += 1; }
+function focusBoardTask(id) { calls.focus.push(Number(id)); }
+function openTaskInspector(id, triggerEl) { calls.inspector.push({ id: Number(id), triggerEl: triggerEl === null ? null : String(triggerEl) }); }
+function showToast(message, kind) { calls.toast.push({ message, kind }); }
+const t = (ko, en) => ko;
+globalThis.requestAnimationFrame = cb => { calls.raf += 1; cb(); return calls.raf; };
+const handlers = {};
+const boardBtn = { addEventListener: (type, fn) => { handlers[type] = fn; } };
+const $ = id => (id === 'ktmTaskBoardBtn' ? boardBtn : null);
+"""
+            + "\n"
+            + open_fn_src
+            + "\n"
+            + wiring_src
+            + r"""
+const out = {};
+const drain = () => new Promise(resolve => setTimeout(resolve, 0));
+(async () => {
+ // Off-snapshot task room: click fetches the task, resets filters, focuses, opens inspector
+ taskReply = { id: 42, title: 'off snapshot task', status: 'in_progress', assignees: ['bot-a'] };
+ handlers.click();
+ await drain();
+ out.clickDeepLink = {
+  cancel: calls.cancel, closeNav: calls.closeNav, api: [...calls.api], upsert: [...calls.upsert],
+  resetFilters: calls.resetFilters, focus: [...calls.focus], inspector: [...calls.inspector],
+  pinned: ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id), raf: calls.raf,
+ };
+
+ // In-snapshot task: no extra fetch, still resets filters and focuses + inspector
+ calls.api.length = 0; calls.upsert.length = 0; calls.resetFilters = 0; calls.focus.length = 0; calls.inspector.length = 0;
+ snapshotTasks = [{ id: 42, title: 'off snapshot task', status: 'in_progress', assignees: ['bot-a'] }];
+ await openTaskOnBoard(42);
+ out.inSnapshot = { api: [...calls.api], upsert: [...calls.upsert], resetFilters: calls.resetFilters, focus: [...calls.focus], inspector: [...calls.inspector] };
+
+ // Unavailable task: warn toast, no board focus or inspector
+ calls.api.length = 0; calls.toast.length = 0; calls.resetFilters = 0; calls.focus.length = 0; calls.inspector.length = 0;
+ failTask = true;
+ await openTaskOnBoard(77);
+ out.unavailable = { api: [...calls.api], toasts: [...calls.toast], resetFilters: calls.resetFilters, focus: [...calls.focus], inspector: [...calls.inspector] };
+
+ console.log(JSON.stringify(out));
+})();
+"""
+        )
+
+        deep = res["clickDeepLink"]
+        self.assertEqual(deep["cancel"], 1)
+        self.assertEqual(deep["closeNav"], 1)
+        self.assertEqual(deep["api"], ["/api/tasks/42"])
+        self.assertEqual(deep["upsert"], [42])
+        self.assertEqual(deep["resetFilters"], 1)
+        self.assertEqual(deep["focus"], [42])
+        self.assertEqual(deep["inspector"], [{"id": 42, "triggerEl": None}])
+        self.assertEqual(deep["pinned"], 42)
+        self.assertEqual(deep["raf"], 1)
+
+        snap = res["inSnapshot"]
+        self.assertEqual(snap["api"], [])
+        self.assertEqual(snap["upsert"], [])
+        self.assertEqual(snap["resetFilters"], 1)
+        self.assertEqual(snap["focus"], [42])
+        self.assertEqual(snap["inspector"], [{"id": 42, "triggerEl": None}])
+
+        missing = res["unavailable"]
+        self.assertEqual(missing["api"], ["/api/tasks/77"])
+        self.assertEqual(len(missing["toasts"]), 1)
+        self.assertEqual(missing["toasts"][0]["kind"], "warn")
+        self.assertEqual(missing["resetFilters"], 0)
+        self.assertEqual(missing["focus"], [])
+        self.assertEqual(missing["inspector"], [])
+
+    def test_focus_board_task_resets_route_filters_guarded_in_node(self) -> None:
+        focus_src = _slice_until(
+            self.html, "function focusBoardTask(taskId, pushUrl = true) {", "function setBoardMode(open, pushUrl = true) {"
+        )
+        prefix = r"""
+let boardTasksList = [{ id: 42, title: 'target task', status: 'in_progress' }];
+function boardTasks() { return boardTasksList; }
+let boardModeCalls = [];
+function setBoardMode(open) { boardModeCalls.push(Boolean(open)); }
+let boardMobileStatus = '';
+let boardMobilePicked = false;
+let boardGroupBy = 'status';
+let boardViewMode = 'board';
+const $ = () => null;
+globalThis.requestAnimationFrame = cb => { cb(); return 1; };
+"""
+
+        with_helper = _run_node_json(
+            prefix
+            + "\nlet resetCalls = 0;\nfunction resetBoardFiltersForRoute() { resetCalls += 1; }\n"
+            + "\n"
+            + focus_src
+            + r"""
+focusBoardTask(42);
+console.log(JSON.stringify({ resetCalls, boardModeCalls, mobilePicked: boardMobilePicked, mobileStatus: boardMobileStatus }));
+"""
+        )
+        self.assertEqual(with_helper["resetCalls"], 1)
+        self.assertEqual(with_helper["boardModeCalls"], [True])
+        self.assertTrue(with_helper["mobilePicked"])
+        self.assertEqual(with_helper["mobileStatus"], "in_progress")
+
+        # Isolated harness without resetBoardFiltersForRoute must not hit ReferenceError
+        without_helper = _run_node_json(
+            prefix
+            + "\n"
+            + focus_src
+            + r"""
+focusBoardTask(42);
+console.log(JSON.stringify({ boardModeCalls, mobilePicked: boardMobilePicked }));
+"""
+        )
+        self.assertEqual(without_helper["boardModeCalls"], [True])
+        self.assertTrue(without_helper["mobilePicked"])
+
+    def test_board_focus_highlight_css_teal_accent_and_short_transitions(self) -> None:
+        rule = None
+        for line in self.css.splitlines():
+            if "board-focus-highlight" in line and "task-card" not in line:
+                rule = line.strip()
+                break
+        self.assertIsNotNone(rule, "missing list/timeline board-focus-highlight CSS rule")
+        self.assertIn("tr.board-focus-highlight", rule)
+        self.assertIn(".btl-row.board-focus-highlight", rule)
+        self.assertIn("var(--teal)", rule)
+        self.assertIn("transition", rule)
+        durations = [
+            float(m.group(1)) * (1000.0 if m.group(2) == "s" else 1.0)
+            for m in re.finditer(r"(\d*\.?\d+)(ms|s)\b", rule)
+        ]
+        self.assertTrue(durations, "no transition durations found in highlight rule")
+        for ms in durations:
+            with self.subTest(duration_ms=ms):
+                self.assertLessEqual(ms, 150.0)
+
+        # Card highlight parity anchor from the token stylesheet stays intact
+        self.assertIn(".task-card.board-focus-highlight{border-color:var(--teal)", self.css)
+
+
 if __name__ == "__main__":
     unittest.main()

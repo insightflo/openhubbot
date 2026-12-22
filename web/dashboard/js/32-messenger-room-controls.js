@@ -24,7 +24,7 @@ function syncTaskHeaderReviewControls(roomId) {
  const isDoneTask = status === 'done' || status === 'completed';
  const confirmBtn = $('ktmConfirmTaskDoneBtn');
  if (confirmBtn) {
-  const showConfirm = Boolean(isTask && taskId && task && !isDoneTask);
+  const showConfirm = Boolean(isTask && taskId && !isDoneTask);
   confirmBtn.hidden = !showConfirm;
   confirmBtn.dataset.taskId = showConfirm ? String(taskId) : '';
   confirmBtn.classList.toggle('is-review', showConfirm && status === 'review');
