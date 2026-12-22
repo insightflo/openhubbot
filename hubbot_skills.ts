@@ -30,6 +30,7 @@ import {
   type MemoryDeliveryFilterOptions,
   type SharedMemoryCard,
 } from "./hubbot_ops";
+import { DEFAULT_HUB_ID } from "./tenant_context";
 
 // ---------------------------------------------------------------------------
 // Built-in registry
@@ -666,6 +667,10 @@ export interface HubBotDreamCycleResult {
   contradictions: Array<{ left_id: number; right_id: number; scope: string; reason: string }>;
   patterns: Array<{ signature: string; count: number }>;
   last_dream_at: number;
+  /** Additive: stale manual notes flagged (never auto-deactivated). */
+  manual_notes_stale?: Array<{ id: number; topic: string; hub_version: string; updated_at: number }>;
+  /** Additive: version-mismatched manual notes flagged (never auto-deactivated). */
+  manual_notes_version_mismatch?: Array<{ id: number; topic: string; hub_version: string; updated_at: number }>;
 }
 
 export interface HubBotStuckDiagnosis {
@@ -689,8 +694,15 @@ export class HubBotSkillsManager {
   private enabledCache: string[] | null = null;
   private statsCache: HubBotSkillsSnapshotStats | null = null;
   private explicitSettingsCache: boolean | null = null;
+  private readonly hubVersion: string;
 
-  constructor(private readonly db: Database, private readonly store: HubBotSettingStore) {}
+  constructor(
+    private readonly db: Database,
+    private readonly store: HubBotSettingStore,
+    options: { hubVersion?: string } = {},
+  ) {
+    this.hubVersion = typeof options?.hubVersion === "string" ? options.hubVersion.trim() : "";
+  }
 
   // -- registry & toggles -------------------------------------------------
 
@@ -1153,6 +1165,27 @@ export class HubBotSkillsManager {
       (memory) => !memory.verified && memory.updated_at > 0 && now - memory.updated_at > STALE_RULE_MS,
     );
 
+    // Living Operator Manual audit: FLAG ONLY — never auto-deactivate any row.
+    // `safeAll` swallows the missing-table error on legacy databases.
+    const manualNoteRows = this.safeAll(
+      `SELECT id, topic, hub_version, updated_at FROM hubbot_manual_notes
+        WHERE hub_id = ? AND active = 1
+        ORDER BY updated_at DESC, id DESC`,
+      [DEFAULT_HUB_ID],
+    ) as Array<Record<string, unknown>>;
+    const manualNotes = manualNoteRows.map((row) => ({
+      id: Number(row.id ?? 0),
+      topic: String(row.topic ?? ""),
+      hub_version: String(row.hub_version ?? ""),
+      updated_at: Number(row.updated_at ?? 0),
+    }));
+    const manualNotesStale = manualNotes.filter(
+      (note) => now - note.updated_at >= STALE_RULE_MS,
+    );
+    const manualNotesVersionMismatch = manualNotes.filter(
+      (note) => this.hubVersion !== "" && note.hub_version !== "" && note.hub_version !== this.hubVersion,
+    );
+
     const patterns = this.detectPatterns(messages, tasks, approvals);
     const mergedCount = dryRun ? 0 : duplicates.reduce((sum, item) => sum + item.duplicate_ids.length, 0);
     if (!dryRun) {
@@ -1170,17 +1203,27 @@ export class HubBotSkillsManager {
       apply();
     }
 
-    const summary = [
+    const summaryParts = [
       `스캔: 메시지 ${messages.length} · 업무 ${tasks.length} · 승인 ${approvals.length} · 기억 ${memories.length}`,
       `중복 ${duplicates.length}${dryRun ? " (예정)" : ` (${mergedCount}건 병합)`}`,
       `모순 ${contradictions.length} · 노후/미검증 ${stale.length} · 반복 실패 패턴 ${patterns.length}`,
-    ].join(" · ");
+    ];
+    if (manualNotesStale.length > 0 || manualNotesVersionMismatch.length > 0) {
+      summaryParts.push(
+        `매뉴얼 점검 필요: 노후 ${manualNotesStale.length} · 버전 불일치 ${manualNotesVersionMismatch.length} (자동 변경 없음)`,
+      );
+    }
+    const summary = summaryParts.join(" · ");
     const details = {
       duplicates,
       contradictions,
       stale: stale.map((memory) => ({ id: memory.id, title: memory.title, scope: memory.scope, updated_at: memory.updated_at })),
       patterns,
       scanned_approvals: approvals.length,
+      manual_notes_stale: manualNotesStale,
+      manual_notes_version_mismatch: manualNotesVersionMismatch,
+      manual_notes_stale_count: manualNotesStale.length,
+      manual_notes_version_mismatch_count: manualNotesVersionMismatch.length,
     };
     const result = this.db.run(
       `INSERT INTO hubbot_dream_runs
@@ -1220,6 +1263,8 @@ export class HubBotSkillsManager {
       contradictions,
       patterns,
       last_dream_at: now,
+      manual_notes_stale: manualNotesStale,
+      manual_notes_version_mismatch: manualNotesVersionMismatch,
     };
   }
 
@@ -1257,9 +1302,9 @@ export class HubBotSkillsManager {
     return out;
   }
 
-  private safeAll(sql: string): unknown[] {
+  private safeAll(sql: string, params: Array<string | number | null> = []): unknown[] {
     try {
-      return this.db.query(sql).all() as unknown[];
+      return this.db.query(sql).all(...params) as unknown[];
     } catch {
       return [];
     }
