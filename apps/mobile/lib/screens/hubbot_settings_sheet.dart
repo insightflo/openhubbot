@@ -161,7 +161,7 @@ const _kFallbackApiProviders = <HubBotProviderSpec>[
   ),
   HubBotProviderSpec(
     id: 'ollama',
-    label: 'Ollama / Custom',
+    label: 'Ollama (로컬)',
     authType: 'api_key',
     baseUrl: 'http://127.0.0.1:11434/v1',
     defaultModel: 'llama3.1',
@@ -173,6 +173,14 @@ const _kFallbackApiProviders = <HubBotProviderSpec>[
     authType: 'api_key',
     baseUrl: 'https://api.anthropic.com/v1',
     defaultModel: 'claude-sonnet-4.6',
+    requiresBaseUrl: true,
+  ),
+  HubBotProviderSpec(
+    id: 'openai-compat',
+    label: 'Custom OpenAI 호환',
+    authType: 'api_key',
+    baseUrl: '',
+    defaultModel: '',
     requiresBaseUrl: true,
   ),
 ];
@@ -200,7 +208,9 @@ const List<String> _kTimezonePresets = <String>[
 
 String _normalizeProviderId(String id) {
   final trimmed = id.trim();
-  return trimmed == 'openai-compat' ? 'ollama' : trimmed;
+  // `custom-openai` is an alias for the dedicated `openai-compat` provider;
+  // it no longer collapses into Ollama.
+  return trimmed.toLowerCase() == 'custom-openai' ? 'openai-compat' : trimmed;
 }
 
 /// Backup model provider presets offered by the inline backup editor

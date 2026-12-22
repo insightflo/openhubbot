@@ -419,9 +419,56 @@ fn option_is_blank(value: &Option<String>) -> bool {
     value.as_deref().unwrap_or_default().trim().is_empty()
 }
 
+/// URIs-normalized endpoint key used for `(provider, base_url)` credential
+/// scoping: trim whitespace, strip trailing `/`, lowercase scheme + host.
+fn normalize_endpoint_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(index) = trimmed.find("://") {
+        let scheme = trimmed[..index].to_ascii_lowercase();
+        let rest = &trimmed[index + 3..];
+        let (authority, path) = match rest.find('/') {
+            Some(slash) => (&rest[..slash], &rest[slash..]),
+            None => (rest, ""),
+        };
+        return format!(
+            "{}://{}{}",
+            scheme,
+            authority.to_ascii_lowercase(),
+            path.trim_end_matches('/')
+        );
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Whether a credential saved for `(src_provider, src_base_url)` may be reused
+/// for `(dst_provider, dst_base_url)`. Canonical provider ids must match; for
+/// `openai-compat` both base URLs must additionally be non-empty and equal
+/// after normalization, so a saved key never crosses custom endpoints.
+pub fn credentials_match_target(
+    src_provider: &str,
+    src_base_url: &str,
+    dst_provider: &str,
+    dst_base_url: &str,
+) -> bool {
+    let src = canonical_provider_id(src_provider);
+    let dst = canonical_provider_id(dst_provider);
+    if src != dst {
+        return false;
+    }
+    if src != "openai-compat" {
+        return true;
+    }
+    let src_url = normalize_endpoint_base_url(src_base_url);
+    let dst_url = normalize_endpoint_base_url(dst_base_url);
+    !src_url.is_empty() && src_url == dst_url
+}
+
 /// Fill blank `api_key`s on `entries` from `donors`, only across the same
-/// canonical provider (an exact model match is preferred), so a key never
-/// leaks to a different provider.
+/// canonical provider and compatible endpoint (an exact model match is
+/// preferred), so a key never leaks to a different provider or custom URL.
 fn inherit_fallback_entry_keys(
     entries: &mut [HubBotFallbackEntry],
     donors: &[HubBotFallbackEntry],
@@ -431,8 +478,15 @@ fn inherit_fallback_entry_keys(
         .filter(|entry| option_is_blank(&entry.api_key))
     {
         let provider = canonical_provider_id(&entry.provider);
+        let entry_base_url = entry.base_url.clone().unwrap_or_default();
         let same_provider = |donor: &&HubBotFallbackEntry| {
-            !option_is_blank(&donor.api_key) && canonical_provider_id(&donor.provider) == provider
+            !option_is_blank(&donor.api_key)
+                && credentials_match_target(
+                    &donor.provider,
+                    donor.base_url.as_deref().unwrap_or_default(),
+                    &provider,
+                    &entry_base_url,
+                )
         };
         let donor = donors
             .iter()
@@ -1001,9 +1055,12 @@ impl HubBotConfig {
             &mut self.fallback_base_url,
             source.fallback_base_url.as_deref(),
         );
-        let same_fallback_provider = self
-            .effective_fallback_provider()
-            .eq_ignore_ascii_case(&source.effective_fallback_provider());
+        let same_fallback_provider = credentials_match_target(
+            &self.effective_fallback_provider(),
+            self.fallback_base_url.as_deref().unwrap_or_default(),
+            &source.effective_fallback_provider(),
+            source.fallback_base_url.as_deref().unwrap_or_default(),
+        );
         if same_fallback_provider
             && self
                 .fallback_api_key
@@ -1113,6 +1170,20 @@ impl HubBotConfig {
         let fast_provider = self.canonical_provider();
         let same_provider = canonical_provider_id(&provider) == fast_provider;
         let explicit_key = non_blank(&self.frontier_api_key);
+        let frontier_base_url = match non_blank(&self.frontier_base_url) {
+            Some(url) => url,
+            None if same_provider => self.base_url.clone(),
+            None => String::new(),
+        };
+        // The primary credential may only flow into the frontier slot when the
+        // frontier target is the same provider AND, for `openai-compat`, the
+        // same endpoint.
+        let credentials_inherit = credentials_match_target(
+            &self.provider,
+            &self.base_url,
+            &provider,
+            &frontier_base_url,
+        );
 
         let fast_credential = self.primary_credential();
         let fast_entry = HubBotFallbackEntry {
@@ -1138,16 +1209,12 @@ impl HubBotConfig {
         }
 
         let mut frontier = self.clone();
-        frontier.base_url = match non_blank(&self.frontier_base_url) {
-            Some(url) => url,
-            None if same_provider => self.base_url.clone(),
-            None => String::new(),
-        };
+        frontier.base_url = frontier_base_url;
         frontier.provider = provider;
         frontier.model = model;
         frontier.reasoning_effort =
             Some(non_blank(&self.frontier_reasoning_effort).unwrap_or_else(|| "high".to_owned()));
-        if explicit_key.is_some() || !same_provider {
+        if explicit_key.is_some() || !credentials_inherit {
             frontier.auth_type = "api_key".to_owned();
             frontier.api_key = explicit_key.unwrap_or_default();
             frontier.oauth_token = String::new();
@@ -1191,7 +1258,12 @@ impl HubBotConfig {
         if let (Some(target), Some(origin)) = (
             self.effective_frontier_provider(),
             source.effective_frontier_provider(),
-        ) && canonical_provider_id(target) == canonical_provider_id(origin)
+        ) && credentials_match_target(
+            target,
+            self.frontier_base_url.as_deref().unwrap_or_default(),
+            origin,
+            source.frontier_base_url.as_deref().unwrap_or_default(),
+        )
             && option_is_blank(&self.frontier_api_key)
             && !option_is_blank(&source.frontier_api_key)
         {
@@ -1279,15 +1351,28 @@ impl HubBotConfig {
         if self_provider == "none" || self_provider != cached.canonical_provider() {
             return self.clone();
         }
+        // Cached main credentials are reused only when provider AND endpoint
+        // match, so changing an `openai-compat` base_url never resurrects the
+        // old endpoint's key or OAuth token.
+        let credentials_match = credentials_match_target(
+            &self.provider,
+            &self.base_url,
+            &cached.provider,
+            &cached.base_url,
+        );
 
         let mut merged = self.clone();
-        if merged.api_key.trim().is_empty() && !cached.api_key.trim().is_empty() {
+        if credentials_match && merged.api_key.trim().is_empty() && !cached.api_key.trim().is_empty() {
             merged.api_key = cached.api_key.clone();
         }
-        if merged.oauth_token.trim().is_empty() && !cached.oauth_token.trim().is_empty() {
+        if credentials_match
+            && merged.oauth_token.trim().is_empty()
+            && !cached.oauth_token.trim().is_empty()
+        {
             merged.oauth_token = cached.oauth_token.clone();
         }
-        if merged.oauth_refresh_token.trim().is_empty()
+        if credentials_match
+            && merged.oauth_refresh_token.trim().is_empty()
             && !cached.oauth_refresh_token.trim().is_empty()
         {
             merged.oauth_refresh_token = cached.oauth_refresh_token.clone();
@@ -1306,9 +1391,8 @@ impl HubBotConfig {
 pub fn canonical_provider_id(id: &str) -> String {
     let lower = id.trim().to_ascii_lowercase();
     let aliased = match lower.as_str() {
-        "openai-compat" | "ollama-compat" | "custom" | "custom-openai" | "litellm" | "vllm" => {
-            "ollama"
-        }
+        "openai-compat" | "custom-openai" => "openai-compat",
+        "ollama-compat" | "custom" | "litellm" | "vllm" => "ollama",
         "custom-anthropic" => "anthropic-compat",
         "z.ai" | "glm" | "glm-coding" => "zai",
         "grok" => "xai",
@@ -2811,5 +2895,215 @@ mod tests {
 
         let rendered = format!("{traveling:?}");
         assert!(!rendered.contains("anthropic-secret"), "{rendered}");
+    }
+
+    #[test]
+    fn openai_compat_provider_alias_is_distinct_from_ollama() {
+        assert_eq!(canonical_provider_id("openai-compat"), "openai-compat");
+        assert_eq!(canonical_provider_id("custom-openai"), "openai-compat");
+        assert_eq!(canonical_provider_id(" Openai-Compat "), "openai-compat");
+        for alias in ["ollama-compat", "custom", "litellm", "vllm", "ollama"] {
+            assert_eq!(canonical_provider_id(alias), "ollama", "alias={alias}");
+        }
+        // Legacy provider ids stay backward compatible.
+        assert_eq!(canonical_provider_id("custom-anthropic"), "anthropic-compat");
+    }
+
+    #[test]
+    fn credentials_match_target_requires_endpoint_equality_for_openai_compat() {
+        assert!(credentials_match_target(
+            "openai-compat",
+            "  HTTP://Api.Example.test:8080/v1/ ",
+            "custom-openai",
+            "http://api.example.test:8080/v1",
+        ));
+        assert!(!credentials_match_target(
+            "openai-compat",
+            "http://api.example.test:8080/v1",
+            "openai-compat",
+            "http://api.example.test:8080/v2",
+        ));
+        assert!(!credentials_match_target(
+            "openai-compat",
+            "",
+            "openai-compat",
+            "",
+        ));
+        assert!(!credentials_match_target(
+            "openai-compat",
+            "http://127.0.0.1:8000/v1",
+            "openai",
+            "http://127.0.0.1:8000/v1",
+        ));
+        // Non-custom providers keep provider-only matching.
+        assert!(credentials_match_target(
+            "zai",
+            "https://api.z.ai/a",
+            "z.ai",
+            "https://api.z.ai/b",
+        ));
+    }
+
+    #[test]
+    fn overlay_cached_credentials_never_restores_openai_compat_credentials_across_base_urls()
+    {
+        let cached = HubBotConfig {
+            provider: "openai-compat".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "local-model".to_owned(),
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            api_key: "old-endpoint-key".to_owned(),
+            oauth_token: "old-endpoint-oauth".to_owned(),
+            fallback_provider: Some("openai-compat".to_owned()),
+            fallback_model: Some("fallback-model".to_owned()),
+            fallback_base_url: Some("http://127.0.0.1:8000/v1".to_owned()),
+            fallback_api_key: Some("old-fallback-key".to_owned()),
+            frontier_provider: Some("openai-compat".to_owned()),
+            frontier_model: Some("frontier-model".to_owned()),
+            frontier_base_url: Some("http://127.0.0.1:8000/v1".to_owned()),
+            frontier_api_key: Some("old-frontier-key".to_owned()),
+            ..HubBotConfig::default()
+        };
+        let fresh = HubBotConfig {
+            provider: "openai-compat".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "local-model".to_owned(),
+            base_url: "http://127.0.0.1:9000/v1".to_owned(),
+            fallback_provider: Some("openai-compat".to_owned()),
+            fallback_model: Some("fallback-model".to_owned()),
+            fallback_base_url: Some("http://127.0.0.1:9000/v1".to_owned()),
+            frontier_provider: Some("openai-compat".to_owned()),
+            frontier_model: Some("frontier-model".to_owned()),
+            frontier_base_url: Some("http://127.0.0.1:9000/v1".to_owned()),
+            ..HubBotConfig::default()
+        };
+        let overlaid = fresh.overlay_cached_credentials(&cached);
+        assert!(
+            overlaid.api_key.is_empty(),
+            "stale custom endpoint key leaked: {}",
+            overlaid.api_key
+        );
+        assert!(overlaid.oauth_token.is_empty());
+        assert!(
+            overlaid
+                .fallback_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert!(
+            overlaid
+                .frontier_api_key
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        );
+
+        // Same endpoint (scheme case / trailing slash insensitive) restores keys.
+        let same_endpoint = HubBotConfig {
+            base_url: "HTTP://127.0.0.1:8000/v1/".to_owned(),
+            fallback_base_url: Some("http://127.0.0.1:8000/v1/".to_owned()),
+            frontier_base_url: Some("http://127.0.0.1:8000/v1/".to_owned()),
+            ..fresh
+        };
+        let restored = same_endpoint.overlay_cached_credentials(&cached);
+        assert_eq!(restored.api_key, "old-endpoint-key");
+        assert_eq!(restored.oauth_token, "old-endpoint-oauth");
+        assert_eq!(
+            restored.fallback_api_key.as_deref(),
+            Some("old-fallback-key")
+        );
+        assert_eq!(
+            restored.frontier_api_key.as_deref(),
+            Some("old-frontier-key")
+        );
+    }
+
+    #[test]
+    fn effective_frontier_config_requires_same_base_url_for_openai_compat_key() {
+        let config = HubBotConfig {
+            provider: "openai-compat".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "fast-model".to_owned(),
+            base_url: "http://127.0.0.1:9100/v1".to_owned(),
+            api_key: "primary-custom-key".to_owned(),
+            frontier_provider: Some("openai-compat".to_owned()),
+            frontier_model: Some("frontier-model".to_owned()),
+            frontier_base_url: Some("http://127.0.0.1:9101/v1".to_owned()),
+            ..HubBotConfig::default()
+        };
+        let frontier = config.effective_frontier_config().expect("frontier slot");
+        assert_eq!(frontier.base_url, "http://127.0.0.1:9101/v1");
+        assert!(
+            frontier.api_key.is_empty(),
+            "primary key must not leak to a different openai-compat endpoint"
+        );
+        assert!(frontier.oauth_token.is_empty());
+
+        let same_url = HubBotConfig {
+            frontier_base_url: Some("http://127.0.0.1:9100/v1/".to_owned()),
+            ..config.clone()
+        };
+        let frontier = same_url.effective_frontier_config().expect("frontier slot");
+        assert_eq!(frontier.api_key, "primary-custom-key");
+    }
+
+    #[test]
+    fn fallback_entry_keys_never_cross_openai_compat_base_urls() {
+        let stored = HubBotConfig {
+            provider: "openai-compat".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "fast-model".to_owned(),
+            base_url: "http://127.0.0.1:9200/v1".to_owned(),
+            api_key: "primary-key".to_owned(),
+            fallback_models: vec![HubBotFallbackEntry {
+                provider: "openai-compat".to_owned(),
+                model: "shared-model".to_owned(),
+                base_url: Some("http://127.0.0.1:9201/v1".to_owned()),
+                api_key: None,
+            }],
+            ..HubBotConfig::default()
+        };
+        let traveling = HubBotConfig {
+            fallback_models: vec![HubBotFallbackEntry {
+                provider: "openai-compat".to_owned(),
+                model: "shared-model".to_owned(),
+                base_url: Some("http://127.0.0.1:9200/v1".to_owned()),
+                api_key: Some("same-endpoint-key".to_owned()),
+            }],
+            ..stored.clone()
+        };
+        // Different base_url: the donor key must not land on the stored entry.
+        let merged = stored.merge_authenticated(&traveling);
+        assert!(
+            merged.fallback_models[0].api_key.is_none(),
+            "fallback entry key leaked across base_url: {:?}",
+            merged.fallback_models[0].api_key
+        );
+
+        // Same endpoint (normalized): the donor key is inherited as before.
+        let same_endpoint = HubBotConfig {
+            fallback_models: vec![HubBotFallbackEntry {
+                provider: "openai-compat".to_owned(),
+                model: "shared-model".to_owned(),
+                base_url: Some("HTTP://127.0.0.1:9201/v1/".to_owned()),
+                api_key: None,
+            }],
+            ..stored.clone()
+        };
+        let traveling_same = HubBotConfig {
+            fallback_models: vec![HubBotFallbackEntry {
+                provider: "custom-openai".to_owned(),
+                model: "shared-model".to_owned(),
+                base_url: Some("http://127.0.0.1:9201/v1".to_owned()),
+                api_key: Some("same-endpoint-key".to_owned()),
+            }],
+            ..same_endpoint.clone()
+        };
+        let merged = same_endpoint.merge_authenticated(&traveling_same);
+        assert_eq!(
+            merged.fallback_models[0].api_key.as_deref(),
+            Some("same-endpoint-key")
+        );
     }
 }
