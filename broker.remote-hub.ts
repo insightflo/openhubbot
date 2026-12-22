@@ -3079,9 +3079,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         // Issue #224: the current user message is already stored and is sent
         // as `text`; keeping its row in history makes the LLM see the same
         // user turn twice (merged by provider adapters, e.g. "1" -> "11").
-        history: recentHubBotHistory(24, roomId).filter(
+        history: recentHubBotHistory(25, roomId).filter(
           (row) => !(typeof input.userMessageId === "number" && input.userMessageId > 0 && row.id === input.userMessageId),
-        ),
+        ).slice(-24),
         scope_room_id: roomId,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;

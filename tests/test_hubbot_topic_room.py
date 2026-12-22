@@ -501,13 +501,16 @@ class LiveBrokerHubBotTopicRoomTests(unittest.TestCase):
         self.assertEqual(turn.get("sender_id"), human_id)
         self.assertEqual(turn.get("text"), "@허브봇 이번 스프린트 상황 요약해줘")
         self.assertEqual(turn.get("message_id"), user_message_id)
+        self.assertEqual(turn.get("scope_room_id"), room_id)
         history = list(turn.get("history") or [])
+        # Issue #224: the current turn is carried by `text`/`message_id` and
+        # must not be duplicated inside history.
+        self.assertNotIn(user_message_id, [entry.get("id") for entry in history], history)
+        # Scoped history may only carry rows stored in this topic room.
+        room_row_ids = {int(m["id"]) for m in room_messages}
         self.assertTrue(
-            any(
-                entry.get("role") == "user" and entry.get("content") == "@허브봇 이번 스프린트 상황 요약해줘"
-                for entry in history
-            ),
-            f"scoped history missing the topic-room message: {history}",
+            all(entry.get("id") in room_row_ids for entry in history),
+            f"scoped history leaked non-topic-room messages: {history}",
         )
 
         # HubBot's reply lands in the same topic room.

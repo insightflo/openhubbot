@@ -93,6 +93,7 @@ INTERNAL_CONTEXT_KEYS = {
     "shared_states",
     "hub_version",
     "hub_capabilities",
+    "custom_skills",
 }
 
 
