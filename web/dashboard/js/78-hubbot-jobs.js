@@ -789,9 +789,15 @@ if ($('hubbotMissionGoal')) $('hubbotMissionGoal').addEventListener('keydown', e
  void planHubBotMission();
 });
 if ($('hubbotRoutineKind')) $('hubbotRoutineKind').addEventListener('change', syncHubBotRoutineKindUi);
+if ($('hubbotPrimaryModelProvider')) $('hubbotPrimaryModelProvider').addEventListener('change', () => {
+ if (typeof onHubBotPrimaryModelProviderChange === 'function') onHubBotPrimaryModelProviderChange();
+});
+if ($('hubbotPrimaryModelInput')) $('hubbotPrimaryModelInput').addEventListener('input', () => {
+ if (typeof onHubBotPrimaryModelInputChange === 'function') onHubBotPrimaryModelInputChange();
+});
 if ($('hubbotModelsEditPrimaryBtn')) $('hubbotModelsEditPrimaryBtn').addEventListener('click', () => {
- // Jump back to the provider list, and land directly in the saved provider's
- // detail when one is connected so the model can be changed in one step.
+ // Secondary link: open the provider list and land directly on the saved
+ // provider's detail so API keys and credentials can be managed.
  const btn = $('hubbotModelsEditPrimaryBtn');
  const providerId = text(btn && btn.dataset ? btn.dataset.primaryProvider : '').trim();
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};

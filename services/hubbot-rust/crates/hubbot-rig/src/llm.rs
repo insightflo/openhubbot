@@ -40,6 +40,33 @@ const ANTHROPIC_THINKING_HEADROOM_TOKENS: u64 = 12_288;
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 
+/// Canonical endpoint table for OpenAI-compatible providers. Every base URL
+/// matches the Bun provider catalog (`hubbot_auth.ts`) byte for byte so both
+/// runtimes route to the same upstream when a config omits `base_url`.
+const OPENAI_COMPAT_DEFAULT_BASE_URLS: &[(&str, &str)] = &[
+    ("openai", "https://api.openai.com/v1"),
+    ("zai", "https://api.z.ai/api/coding/paas/v4"),
+    ("zhipu-bigmodel", "https://open.bigmodel.cn/api/coding/paas/v4"),
+    ("xai", "https://api.x.ai/v1"),
+    ("deepseek", "https://api.deepseek.com"),
+    ("moonshot", "https://api.moonshot.ai/v1"),
+    ("kimi-coding", "https://api.kimi.com/coding/v1"),
+    (
+        "qwen-cloud",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    ),
+    ("minimax", "https://api.minimax.io/v1"),
+    ("groq", "https://api.groq.com/openai/v1"),
+    ("cerebras", "https://api.cerebras.ai/v1"),
+    ("openrouter", "https://openrouter.ai/api/v1"),
+];
+
+fn openai_compat_default_base_url(provider: &str) -> Option<&'static str> {
+    OPENAI_COMPAT_DEFAULT_BASE_URLS
+        .iter()
+        .find_map(|(id, base_url)| (*id == provider).then_some(*base_url))
+}
+
 /// Role of one chat message passed into a completion turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -999,7 +1026,9 @@ impl HubBotLlmClient {
     ) -> Result<Self, LlmError> {
         let provider = canonical_provider_id(provider.as_ref());
         let kind = match provider.as_str() {
-            "openai" | "zai" | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode"
+            "openai" | "zai" | "zhipu-bigmodel" | "xai" | "deepseek" | "moonshot"
+            | "kimi-coding" | "qwen-cloud" | "minimax" | "groq" | "cerebras" | "openrouter"
+            | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode"
             | "openai-compat" => ProviderKind::OpenAiCompatible,
             "anthropic" | "anthropic-compat" => ProviderKind::Anthropic,
             "gemini" => ProviderKind::Gemini,
@@ -1026,10 +1055,30 @@ impl HubBotLlmClient {
         if base_url.is_empty() && provider == "opencode" {
             base_url = OPENCODE_DEFAULT_BASE_URL.to_owned();
         }
+        if base_url.is_empty() {
+            if let Some(default_base_url) = openai_compat_default_base_url(&provider) {
+                base_url = default_base_url.to_owned();
+            }
+        }
         let credential = credential.into();
         let requires_credential = matches!(
             provider.as_str(),
-            "openai" | "zai" | "anthropic" | "gemini" | "codex-oauth" | "oauth-bearer"
+            "openai"
+                | "zai"
+                | "zhipu-bigmodel"
+                | "xai"
+                | "deepseek"
+                | "moonshot"
+                | "kimi-coding"
+                | "qwen-cloud"
+                | "minimax"
+                | "groq"
+                | "cerebras"
+                | "openrouter"
+                | "anthropic"
+                | "gemini"
+                | "codex-oauth"
+                | "oauth-bearer"
         ) || (provider == "anthropic-compat"
             && !credential.trim().is_empty())
             || (provider == "opencode" && !is_opencode_free_model(&model));
@@ -7035,5 +7084,53 @@ mod tests {
             body.get("reasoning_effort").is_none(),
             "frontier default high effort must never be emitted on openai-compat: {body}"
         );
+    }
+
+    #[test]
+    fn new_openai_compatible_providers_route_with_canonical_defaults_and_require_keys() {
+        let expected = [
+            ("openrouter", "https://openrouter.ai/api/v1"),
+            ("xai", "https://api.x.ai/v1"),
+            ("deepseek", "https://api.deepseek.com"),
+            ("moonshot", "https://api.moonshot.ai/v1"),
+            ("kimi-coding", "https://api.kimi.com/coding/v1"),
+            (
+                "qwen-cloud",
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            ),
+            ("minimax", "https://api.minimax.io/v1"),
+            ("groq", "https://api.groq.com/openai/v1"),
+            ("cerebras", "https://api.cerebras.ai/v1"),
+            ("zhipu-bigmodel", "https://open.bigmodel.cn/api/coding/paas/v4"),
+        ];
+        for (provider, expected_base) in expected {
+            let client = HubBotLlmClient::new(
+                provider,
+                "test-model",
+                "",
+                API_SECRET,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|error| panic!("{provider} client: {error:?}"));
+            assert_eq!(client.provider(), provider, "provider={provider}");
+            assert_eq!(client.kind, ProviderKind::OpenAiCompatible, "provider={provider}");
+            assert_eq!(client.base_url(), expected_base, "provider={provider}");
+
+            let missing_key = HubBotLlmClient::new(
+                provider,
+                "test-model",
+                "",
+                "",
+                Duration::from_secs(5),
+            );
+            match missing_key {
+                Ok(_) => panic!("{provider} must reject a missing key"),
+                Err(LlmError::InvalidConfig(ref message)) => assert!(
+                    message.contains("requires a nonempty API key or OAuth token"),
+                    "{provider} unexpected message: {message}"
+                ),
+                Err(other) => panic!("{provider} unexpected error: {other:?}"),
+            }
+        }
     }
 }

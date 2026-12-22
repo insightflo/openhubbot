@@ -1476,7 +1476,7 @@ function applyStaticLang() {
  setTxt('#hubbotTabModels .hubbot-tab-lbl', '모델 설정', 'Models');
  setTxt('#hubbotFastModelTitle', '단순·일반 작업용 모델 (기본 모델)', 'Everyday model (primary)');
  setTxt('#hubbotFastModelNote', '일상 대화·요약·배분처럼 자주 도는 작업은 이 모델이 처리합니다.', 'Chat, summaries and routing run on this model.');
- setTxt('#hubbotModelsEditPrimaryBtn', '제공자에서 변경', 'Change in providers');
+ setTxt('#hubbotModelsEditPrimaryBtn', '제공자 관리', 'Manage providers');
  setTxt('#hubbotFrontierTitle', '어려운 작업용 모델 (심화 모델 · 자동 승격)', 'Hard-task model (frontier, auto-promoted)');
  setTxt('#hubbotFrontierIntro', "빠른 판단 모델이 '적용' 상태일 때 복잡한 계획·검증 업무를 자동으로 이 모델로 승격해 5분간 유지합니다.", 'When the fast decision model is applied, complex planning and verification are auto-promoted to this model for five minutes.');
  setTxt('label[for="hubbotFrontierProvider"]', '심화 모델 제공자', 'Frontier provider');

@@ -197,6 +197,13 @@ function hubBotProviderConnections(cfg) {
    connection_status: status,
    connection_hint: text(entry.connection_hint).trim(),
    base_url: text(entry.base_url).trim(),
+   auth_type: text(entry.auth_type).trim(),
+   api_style: text(entry.api_style).trim(),
+   default_base_url: text(entry.default_base_url).trim(),
+   default_model: text(entry.default_model).trim(),
+   requires_api_key: entry.requires_api_key !== false,
+   saved_model: text(entry.saved_model).trim(),
+   saved_base_url: text(entry.saved_base_url).trim(),
   };
   if (id === 'oauth-bearer') {
    const base = record.base_url || (text(src.provider).trim() === 'oauth-bearer' ? text(src.base_url).trim() : '');
@@ -830,6 +837,9 @@ function hubBotTakeProviderFormSnapshot() {
   oauthRefreshToken: val('hubbotOauthRefreshToken'),
   decisionProvider: val('hubbotDecisionProvider'),
   decisionModel: val('hubbotDecisionModel'),
+  primaryModelProvider: val('hubbotPrimaryModelProvider'),
+  primaryModel: val('hubbotPrimaryModelInput'),
+  fallback: typeof collectHubBotFallbackFormValues === 'function' ? collectHubBotFallbackFormValues() : null,
   frontier: typeof collectHubBotFrontierFormValues === 'function' ? collectHubBotFrontierFormValues() : null,
   reasoningEffort: typeof hubBotReasoningEffort !== 'undefined' ? hubBotReasoningEffort : 'auto',
   activeTab: selectedTab,
@@ -859,6 +869,17 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
  setVal('hubbotOauthRefreshToken', snapshot.oauthRefreshToken);
  setVal('hubbotDecisionProvider', snapshot.decisionProvider);
  setVal('hubbotDecisionModel', snapshot.decisionModel);
+ setVal('hubbotPrimaryModelProvider', snapshot.primaryModelProvider || 'none');
+ setVal('hubbotPrimaryModelInput', snapshot.primaryModel || '');
+ const fallback = snapshot.fallback && typeof snapshot.fallback === 'object' ? snapshot.fallback : null;
+ if (fallback) {
+  hubBotFallbackProvider = text(fallback.provider) || 'none';
+  setVal('hubbotFallbackModel', fallback.model || '');
+  setVal('hubbotFallbackBaseUrl', fallback.baseUrl || '');
+  setVal('hubbotFallbackApiKey', fallback.apiKey || '');
+  if ($('hubbotFallbackApiKeyClear')) $('hubbotFallbackApiKeyClear').checked = fallback.clearApiKey === true;
+  if (typeof syncHubBotFallbackChips === 'function') syncHubBotFallbackChips();
+ }
  const frontier = snapshot.frontier && typeof snapshot.frontier === 'object' ? snapshot.frontier : null;
  if (frontier) {
   const frontierSel = $('hubbotFrontierProvider');

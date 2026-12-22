@@ -1505,6 +1505,63 @@ exit 1
         self.assertEqual(config["config"]["provider"], "claude-sub")
         self.assertEqual(config["config"]["auth_type"], "subscription")
 
+    def test_cli_login_preserves_vault_and_other_settings(self) -> None:
+        script = """#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex 9.9.9"; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo '{"logged_in":false}'; exit 0; fi
+if [ "$1" = "login" ] && [ "$2" = "--device-auth" ]; then
+  echo "Open https://auth.openai.com/device"
+  echo "Enter code: KEEP-1234"
+  sleep 1
+  exit 0
+fi
+exit 1
+"""
+        bin_dir = self._install_mock_cli("codex", script)
+        self._env_for_mock_cli(bin_dir)
+        status, payload = self.request(
+            "PUT",
+            "/api/hubbot/config",
+            {
+                "provider": "openai",
+                "model": "gpt-4.1-mini",
+                "api_key": "sk-openai-hostset-vault-1234",
+                "decision_mode": "shadow",
+                "decision_provider": "openai-nano",
+                "decision_model": "gpt-5-nano",
+                "frontier_provider": "anthropic",
+                "frontier_model": "claude-opus-4-1",
+                "fallback_provider": "openai",
+                "fallback_model": "gpt-4.1-mini",
+                "web_search_provider": "tavily",
+                "tavily_api_key": "tvly-hostset-key-12345",
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        status, start = self.request("POST", "/api/hubbot/auth/start", {"provider": "chatgpt-sub"})
+        self.assertEqual(status, 200, start)
+        flow_id = start["flow"]["flow_id"]
+        _wait_for(
+            lambda: self.request("GET", f"/api/hubbot/auth/status?flow_id={flow_id}")[1]["flow"]["phase"] == "succeeded",
+            timeout=6.0,
+            description="device auth success with preserved settings",
+        )
+        status, config = self.request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, config)
+        cfg = config["config"]
+        self.assertEqual(cfg["provider"], "chatgpt-sub")
+        self.assertEqual(cfg["decision_mode"], "shadow")
+        self.assertEqual(cfg["decision_provider"], "openai-nano")
+        self.assertEqual(cfg["frontier_provider"], "anthropic")
+        self.assertEqual(cfg["frontier_model"], "claude-opus-4-1")
+        self.assertEqual(cfg["fallback_provider"], "openai")
+        self.assertEqual(cfg["web_search_provider"], "tavily")
+        providers = {p["id"]: p for p in config["providers"]}
+        self.assertTrue(providers["openai"]["connected"], "CLI login must preserve provider vault")
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        self.assertNotIn("provider_credentials", json.dumps(context))
+
     def test_cancel_and_signout_subscription_flow(self) -> None:
         script = """#!/bin/sh
 if [ "$1" = "--version" ]; then echo "codex 9.9.9"; exit 0; fi
@@ -1707,10 +1764,14 @@ import { join } from "node:path";
 import { RequestValidationError } from "./broker/link_preview.ts";
 import {
   HUBBOT_CONFIG_SETTING_KEY,
+  deleteHubBotConfig,
   deriveHubBotMode,
   getHubBotProvider,
+  hubBotProviderConnection,
   loadHubBotConfig,
   normalizeHubBotProviderId,
+  publicHubBotConfig,
+  publicHubBotProviders,
   saveHubBotConfig,
   testHubBotConnection,
   testHubBotDecisionConnection,
@@ -1814,7 +1875,17 @@ eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "http://127.
   eq(loadHubBotConfig(host).api_key, "sk-key-a", "same URL save preserves key");
   saveHubBotConfig(host, { base_url: urlB });
   eq(loadHubBotConfig(host).api_key, "", "base_url change drops stored key");
-  assert(!String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "").includes("sk-key-a"), "dropped key must not remain in stored config");
+  const storedAfterMove = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}"));
+  assert(storedAfterMove.api_key === undefined, "dropped key must not remain in the active stored config");
+  // The per-provider vault keeps the old key bound to the OLD endpoint (so
+  // switching back restores it) but must never rebind it to the new endpoint
+  // when the user did not supply a new key.
+  const keptVaultEntry = storedAfterMove.provider_credentials?.["openai-compat"];
+  eq(keptVaultEntry?.api_key, "sk-key-a", "endpoint move keeps the old key in the vault");
+  assert(
+    !String(keptVaultEntry?.base_url ?? "").includes("9200"),
+    "vault entry must not be rebound to the new endpoint without a new key",
+  );
   saveHubBotConfig(host, { api_key: "sk-key-b" });
   eq(loadHubBotConfig(host).api_key, "sk-key-b", "explicit key saved for URL B");
   saveHubBotConfig(host, { base_url: urlA, api_key: "sk-key-a2" });
@@ -1980,6 +2051,421 @@ eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "http://127.
     serverA.stop(true);
     serverB.stop(true);
   }
+}
+
+// --- 9. Per-provider credential vault --------------------------------------
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-openai-vault-key" });
+  saveHubBotConfig(host, { provider: "anthropic", model: "claude-sonnet-4-5", api_key: "sk-ant-vault-key-1234" });
+  eq(loadHubBotConfig(host).provider, "anthropic", "primary switched to anthropic");
+  eq(loadHubBotConfig(host).api_key, "sk-ant-vault-key-1234", "anthropic primary key loaded");
+  const providers = publicHubBotProviders({ config: loadHubBotConfig(host) });
+  const byId = new Map(providers.map((entry) => [String(entry.id), entry]));
+  eq(byId.get("openai")?.connected, true, "openai stays connected via vault");
+  eq(byId.get("anthropic")?.connected, true, "anthropic is connected via vault");
+  eq(byId.get("openai")?.saved_model, "gpt-4.1-mini", "openai saved_model exposed");
+  eq(byId.get("openai")?.saved_base_url, "https://api.openai.com/v1", "openai saved_base_url exposed");
+  assert(String(byId.get("openai")?.connection_hint).includes("••••"), "vault key hint masked");
+
+  // Switching the primary back resolves the vaulted key + endpoint.
+  saveHubBotConfig(host, { provider: "openai" });
+  eq(loadHubBotConfig(host).provider, "openai", "primary switched back to openai");
+  eq(loadHubBotConfig(host).api_key, "sk-openai-vault-key", "openai vault key restored");
+  eq(loadHubBotConfig(host).base_url, "https://api.openai.com/v1", "openai endpoint restored");
+
+  // Frontier/fallback slots resolve the vaulted key for their provider.
+  saveHubBotConfig(host, { frontier_provider: "anthropic", frontier_model: "claude-opus-4-1" });
+  eq(loadHubBotConfig(host).frontier_api_key, "sk-ant-vault-key-1234", "frontier resolved anthropic key from vault");
+  saveHubBotConfig(host, { fallback_provider: "anthropic", fallback_model: "claude-sonnet-4-5" });
+  eq(loadHubBotConfig(host).fallback_api_key, "sk-ant-vault-key-1234", "fallback resolved anthropic key from vault");
+
+  // Vault never leaks through public config surfaces.
+  const pub = publicHubBotConfig(host) as unknown as Record<string, unknown>;
+  assert(!("provider_credentials" in pub), "publicHubBotConfig must not expose provider_credentials");
+  const loaded = loadHubBotConfig(host) as unknown as Record<string, unknown>;
+  assert(!("provider_credentials" in loaded), "HubBotConfig must not carry provider_credentials");
+  const providersJson = JSON.stringify(providers);
+  assert(!providersJson.includes("sk-openai-vault-key"), "vault raw key never leaves server");
+
+  // testHubBotConnection uses vault key for a non-primary registered provider.
+  const seen: Array<{ url: string; auth: string | null; apiKey: string | null }> = [];
+  const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    seen.push({ url: String(input), auth: headers.get("authorization"), apiKey: headers.get("x-api-key") });
+    return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const probe = await testHubBotConnection(host, { overrideConfig: { provider: "anthropic" }, fetchImpl: fetchImpl as typeof fetch });
+  assert(probe.ok, "vault probe ok: " + probe.message);
+  eq(seen[seen.length - 1].apiKey, "sk-ant-vault-key-1234", "probe used anthropic vault key");
+  eq(seen[seen.length - 1].auth, null, "anthropic probe does not forward Bearer");
+  assert(seen[seen.length - 1].url.startsWith("https://api.anthropic.com"), "probe used anthropic endpoint");
+
+  // clear_api_key clears only the vaulted key for the primary provider.
+  saveHubBotConfig(host, { clear_api_key: true });
+  eq(loadHubBotConfig(host).api_key, "", "clear_api_key wipes primary key");
+  const afterClear = publicHubBotProviders({ config: loadHubBotConfig(host) });
+  const openaiAfterClear = afterClear.find((entry) => entry.id === "openai");
+  eq(openaiAfterClear?.connected, false, "cleared provider disconnected in vault");
+  const anthropicAfterClear = afterClear.find((entry) => entry.id === "anthropic");
+  eq(anthropicAfterClear?.connected, true, "other provider vault key survives clear_api_key");
+
+  // deleteHubBotConfig clears the whole vault.
+  deleteHubBotConfig(host);
+  eq(host.getSetting(HUBBOT_CONFIG_SETTING_KEY), null, "deleteHubBotConfig removes stored blob/vault");
+  const resetProviders = publicHubBotProviders({ config: loadHubBotConfig(host) });
+  eq(resetProviders.find((entry) => entry.id === "anthropic")?.connected, false, "delete clears anthropic vault");
+}
+
+// First-save legacy migration preserves a pre-vault key across a switch.
+{
+  const host = makeHost();
+  const settings = (host as unknown as { settings: Map<string, string> }).settings;
+  settings.set(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify({
+    provider: "openai",
+    auth_type: "api_key",
+    model: "gpt-4.1-mini",
+    base_url: "https://api.openai.com/v1",
+    api_key: "sk-legacy-vault-key",
+  }));
+  saveHubBotConfig(host, { provider: "anthropic", model: "claude-sonnet-4-5", api_key: "sk-ant-new-key-9999" });
+  eq(loadHubBotConfig(host).api_key, "sk-ant-new-key-9999", "anthropic key saved after legacy migration");
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini" });
+  eq(loadHubBotConfig(host).api_key, "sk-legacy-vault-key", "legacy key survived first-save migration");
+}
+
+// P0 regression: an UNRELATED save must never wipe the stored frontier/fallback
+// keys of a legacy record whose endpoints are blank. The incoming side backfills
+// the catalog default base_url, which used to read as an "endpoint change" and
+// drop every endpoint-bound key it did not just receive.
+{
+  const host = makeHost();
+  const settings = (host as unknown as { settings: Map<string, string> }).settings;
+  settings.set(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify({
+    provider: "openai",
+    auth_type: "api_key",
+    model: "gpt-4.1-mini",
+    base_url: "",
+    api_key: "sk-legacy-primary-key",
+    auto_welcome: true,
+    frontier_provider: "anthropic",
+    frontier_model: "claude-opus-4-1",
+    frontier_base_url: "",
+    frontier_api_key: "sk-legacy-frontier-key",
+    fallback_provider: "gemini",
+    fallback_model: "gemini-2.5-pro",
+    fallback_base_url: "",
+    fallback_api_key: "sk-legacy-fallback-key",
+    fallback_models: [{ provider: "gemini", model: "gemini-2.5-pro", base_url: "", api_key: "sk-legacy-fallback-key" }],
+  }));
+  saveHubBotConfig(host, { auto_welcome: false });
+  const after = loadHubBotConfig(host);
+  eq(after.auto_welcome, false, "unrelated save applied the toggle");
+  eq(after.api_key, "sk-legacy-primary-key", "unrelated save keeps the primary key");
+  eq(after.frontier_api_key, "sk-legacy-frontier-key", "unrelated save keeps the frontier key");
+  eq(after.fallback_api_key, "sk-legacy-fallback-key", "unrelated save keeps the fallback key");
+  eq(after.fallback_models[0]?.api_key, "sk-legacy-fallback-key", "unrelated save keeps the fallback chain key");
+  const storedBlob = String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "");
+  assert(storedBlob.includes("sk-legacy-frontier-key"), "frontier key still persisted");
+  assert(storedBlob.includes("sk-legacy-fallback-key"), "fallback key still persisted");
+}
+
+// P1 regression: switching provider from `모델 설정` (no base_url / no api_key in
+// the patch) must restore the custom endpoint + key saved for that provider
+// instead of falling back to the catalog default and deleting the vault row.
+{
+  const host = makeHost();
+  const customBase = "https://gw.example.com/v1";
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", base_url: customBase, api_key: "sk-openai-gw-key" });
+  eq(loadHubBotConfig(host).base_url, customBase, "custom openai endpoint saved");
+  saveHubBotConfig(host, { provider: "anthropic", model: "claude-sonnet-4-5", api_key: "sk-ant-switch-key" });
+  eq(loadHubBotConfig(host).provider, "anthropic", "switched to anthropic");
+  eq(loadHubBotConfig(host).base_url, "https://api.anthropic.com", "anthropic default endpoint applied");
+  eq(loadHubBotConfig(host).api_key, "sk-ant-switch-key", "anthropic key applied");
+
+  saveHubBotConfig(host, { provider: "openai" });
+  const back = loadHubBotConfig(host);
+  eq(back.provider, "openai", "switched back to openai");
+  eq(back.base_url, customBase, "custom endpoint restored from the vault, not the catalog default");
+  eq(back.api_key, "sk-openai-gw-key", "openai key restored from the vault");
+  const vault = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}")).provider_credentials ?? {};
+  eq(vault["openai"]?.api_key, "sk-openai-gw-key", "openai vault row preserved");
+  eq(vault["openai"]?.base_url, customBase, "openai vault endpoint not rebound");
+  eq(vault["anthropic"]?.api_key, "sk-ant-switch-key", "anthropic vault row preserved");
+}
+
+// Spec 2d regression: a frontier/fallback key typed in one save is also stored
+// in the per-provider vault, so promoting or switching that provider never loses
+// it (and a save without a new key never overwrites another provider's row).
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-key" });
+  saveHubBotConfig(host, { frontier_provider: "deepseek", frontier_model: "deepseek-chat", frontier_api_key: "sk-frontier-ds" });
+  eq(loadHubBotConfig(host).frontier_api_key, "sk-frontier-ds", "frontier key saved on provider change");
+  const vault = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}")).provider_credentials ?? {};
+  eq(vault["deepseek"]?.api_key, "sk-frontier-ds", "frontier key mirrored into the vault");
+  eq(vault["openai"]?.api_key, "sk-primary-key", "unrelated frontier save keeps the primary vault row");
+  saveHubBotConfig(host, { provider: "deepseek" });
+  eq(loadHubBotConfig(host).api_key, "sk-frontier-ds", "frontier key reused when promoted to primary");
+  saveHubBotConfig(host, { fallback_provider: "moonshot", fallback_model: "kimi-k2", fallback_api_key: "sk-fb-moonshot" });
+  const vaultAfterFallback = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}"));
+  eq(vaultAfterFallback.provider_credentials?.["moonshot"]?.api_key, "sk-fb-moonshot", "fallback key mirrored into the vault");
+  eq(vaultAfterFallback.provider_credentials?.["deepseek"]?.api_key, "sk-frontier-ds", "fallback save keeps the frontier vault row");
+}
+
+// Gate 3 Round 2 P0-1: after a base_url change without a new key, unrelated
+// saves must never rebind the existing vault key to the new endpoint.
+{
+  const host = makeHost();
+  const urlA = "https://proxy-a.example.com/v1";
+  const urlB = "https://proxy-b.example.com/v1";
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", base_url: urlA, api_key: "sk-key-a" });
+  saveHubBotConfig(host, { base_url: urlB });
+  saveHubBotConfig(host, { auto_welcome: false });
+  saveHubBotConfig(host, { auto_welcome: true });
+  const after = loadHubBotConfig(host);
+  const blob = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}"));
+  const vaultEntry = blob.provider_credentials?.["openai"] ?? {};
+  eq(vaultEntry.api_key, "sk-key-a", "P0-1 vault key preserved");
+  eq(vaultEntry.base_url, urlA, "P0-1 vault endpoint stays A");
+  eq(after.base_url, urlB, "P0-1 active base_url stays B");
+  eq(after.api_key, "", "P0-1 active config does not bind the old key to B");
+  assert(blob.api_key === undefined, "P0-1 stored active key stays absent after the endpoint move");
+}
+
+// Gate 3 Round 2 P0-2: a legacy blank stored endpoint resolves to the catalog
+// default, never to another tier's custom vault endpoint.
+{
+  const host = makeHost();
+  const settings = (host as unknown as { settings: Map<string, string> }).settings;
+  const primaryProxy = "https://proxy.example.com/v1";
+  const openaiDefault = "https://api.openai.com/v1";
+  settings.set(HUBBOT_CONFIG_SETTING_KEY, JSON.stringify({
+    provider: "openai",
+    auth_type: "api_key",
+    model: "gpt-4.1-mini",
+    base_url: primaryProxy,
+    api_key: "sk-proxy-key",
+    auto_welcome: true,
+    frontier_provider: "openai",
+    frontier_model: "gpt-4.1",
+    frontier_base_url: "",
+    frontier_api_key: "sk-real-frontier",
+    fallback_provider: "openai",
+    fallback_model: "gpt-4.1-mini",
+    fallback_base_url: "",
+    fallback_api_key: "sk-real-fallback",
+    fallback_models: [
+      { provider: "openai", model: "gpt-4.1-mini", base_url: "", api_key: "sk-real-fallback" },
+      { provider: "openai", model: "o4-mini", base_url: "", api_key: "sk-real-chain-tail" },
+    ],
+    provider_credentials: {
+      openai: { api_key: "sk-proxy-key", base_url: primaryProxy, model: "gpt-4.1-mini" },
+    },
+  }));
+  saveHubBotConfig(host, { auto_welcome: false });
+  const after = loadHubBotConfig(host);
+  eq(after.base_url, primaryProxy, "P0-2 primary custom endpoint kept");
+  eq(after.api_key, "sk-proxy-key", "P0-2 primary proxy key kept");
+  eq(after.frontier_base_url, openaiDefault, "P0-2 frontier blank endpoint uses catalog default");
+  eq(after.frontier_api_key, "sk-real-frontier", "P0-2 frontier key preserved");
+  eq(after.fallback_base_url, openaiDefault, "P0-2 fallback blank endpoint uses catalog default");
+  eq(after.fallback_api_key, "sk-real-fallback", "P0-2 fallback key preserved");
+  eq(after.fallback_models[0]?.base_url, openaiDefault, "P0-2 chain head blank endpoint uses catalog default");
+  eq(after.fallback_models[0]?.api_key, "sk-real-fallback", "P0-2 chain head key preserved");
+  eq(after.fallback_models[1]?.base_url, openaiDefault, "P0-2 chain tail blank endpoint uses catalog default");
+  eq(after.fallback_models[1]?.api_key, "sk-real-chain-tail", "P0-2 chain tail key preserved");
+  assert(!after.frontier_base_url.includes("proxy"), "P0-2 frontier endpoint never inherits vault custom URL");
+}
+
+// Gate 3 Round 2 P0-3: a frontier key on another endpoint must never overwrite
+// the vault row or leak into the primary slot on the next save.
+{
+  const host = makeHost();
+  const urlA = "https://primary-a.example.com/v1";
+  const urlB = "https://frontier-b.example.com/v1";
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", base_url: urlA });
+  saveHubBotConfig(host, {
+    frontier_provider: "openai",
+    frontier_model: "gpt-4.1",
+    frontier_base_url: urlB,
+    frontier_api_key: "sk-frontier-key",
+  });
+  saveHubBotConfig(host, { auto_welcome: false });
+  const after = loadHubBotConfig(host);
+  const blob = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}"));
+  const vaultEntry = blob.provider_credentials?.["openai"] ?? {};
+  eq(vaultEntry.api_key, "sk-frontier-key", "P0-3 vault keeps the frontier key");
+  eq(vaultEntry.base_url, urlB, "P0-3 vault endpoint stays B");
+  eq(after.base_url, urlA, "P0-3 primary endpoint stays A");
+  eq(after.api_key, "", "P0-3 primary at A does not receive the frontier key");
+  eq(after.frontier_base_url, urlB, "P0-3 frontier endpoint stays B");
+  eq(after.frontier_api_key, "sk-frontier-key", "P0-3 frontier key preserved");
+}
+
+// Gate 3 Round 2 P1: explicitly cleared frontier/fallback keys must not
+// resurrect from provider_credentials on later unrelated saves.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-key" });
+  saveHubBotConfig(host, { frontier_provider: "openai", frontier_model: "gpt-4.1", frontier_api_key: "sk-frontier-key" });
+  saveHubBotConfig(host, { fallback_provider: "openai", fallback_model: "gpt-4.1-mini", fallback_api_key: "sk-fallback-key" });
+  saveHubBotConfig(host, { clear_frontier_api_key: true });
+  saveHubBotConfig(host, { clear_fallback_api_key: true });
+  eq(loadHubBotConfig(host).frontier_api_key, "", "P1 frontier key cleared");
+  eq(loadHubBotConfig(host).fallback_api_key, "", "P1 fallback key cleared");
+  saveHubBotConfig(host, { auto_welcome: false });
+  const after = loadHubBotConfig(host);
+  eq(after.frontier_api_key, "", "P1 frontier key stays cleared after unrelated save");
+  eq(after.fallback_api_key, "", "P1 fallback key stays cleared after unrelated save");
+  eq(after.fallback_models[0]?.api_key, "", "P1 fallback chain key stays cleared");
+}
+
+// Gate 3 Round 2 P2: a frontier provider switch must drop the previous
+// provider's key even when the caller passes the same explicit base_url.
+{
+  const host = makeHost();
+  const sharedUrl = "https://shared-gateway.example.com/v1";
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-key" });
+  saveHubBotConfig(host, {
+    frontier_provider: "openai",
+    frontier_model: "gpt-4.1",
+    frontier_base_url: sharedUrl,
+    frontier_api_key: "sk-old-frontier-key",
+  });
+  eq(loadHubBotConfig(host).frontier_api_key, "sk-old-frontier-key", "P2 old frontier key saved");
+  saveHubBotConfig(host, {
+    frontier_provider: "deepseek",
+    frontier_model: "deepseek-chat",
+    frontier_base_url: sharedUrl,
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.frontier_provider, "deepseek", "P2 frontier provider switched");
+  eq(after.frontier_base_url, sharedUrl, "P2 explicit same base_url applied");
+  eq(after.frontier_api_key, "", "P2 previous provider key cleared on switch with same base_url");
+}
+
+// Gate 3 Round 3 P1 (identity matching): removing an unrelated chain tier must
+// not resurrect a cleared key by borrowing the removed tier's index slot.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-r3" });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro", api_key: "sk-gemini-r3" },
+      { provider: "anthropic", model: "claude-sonnet-4-5", api_key: "sk-anthropic-r3" },
+    ],
+  });
+  eq(loadHubBotConfig(host).fallback_models[1]?.api_key, "sk-anthropic-r3", "R3 case1 chain B key saved");
+  const vaultBefore = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}")).provider_credentials ?? {};
+  eq(vaultBefore["anthropic"]?.api_key, "sk-anthropic-r3", "R3 case1 B key present in vault");
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro" },
+      { provider: "anthropic", model: "claude-sonnet-4-5", clear_api_key: true },
+    ],
+  });
+  eq(loadHubBotConfig(host).fallback_models[1]?.api_key, "", "R3 case1 B key cleared");
+  saveHubBotConfig(host, {
+    fallback_models: [{ provider: "anthropic", model: "claude-sonnet-4-5" }],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models.length, 1, "R3 case1 only B remains");
+  eq(after.fallback_models[0]?.provider, "anthropic", "R3 case1 B provider kept");
+  eq(after.fallback_models[0]?.api_key, "", "R3 case1 removing A keeps B key cleared");
+}
+
+// Gate 3 Round 3 P1 (identity matching): reordering [A, B] -> [B, A] with B's
+// base_url omitted must keep B's stored endpoint and cleared key, never the
+// provider's different vault/frontier URL or key.
+{
+  const host = makeHost();
+  const vaultUrl = "https://frontier-vault.example.com/v1";
+  const openaiDefault = "https://api.openai.com/v1";
+  saveHubBotConfig(host, {
+    provider: "openai",
+    model: "gpt-4.1-mini",
+    base_url: vaultUrl,
+    api_key: "sk-vault-openai-r3",
+  });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro", api_key: "sk-gemini-r3" },
+      { provider: "openai", model: "gpt-4.1-mini", base_url: openaiDefault, clear_api_key: true },
+    ],
+  });
+  const before = loadHubBotConfig(host);
+  eq(before.fallback_models[1]?.base_url, openaiDefault, "R3 case2 B stored endpoint");
+  eq(before.fallback_models[1]?.api_key, "", "R3 case2 B key cleared");
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "openai", model: "gpt-4.1-mini" },
+      { provider: "gemini", model: "gemini-2.5-pro" },
+    ],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models[0]?.provider, "openai", "R3 case2 reordered B first");
+  eq(after.fallback_models[0]?.api_key, "", "R3 case2 omitted base_url keeps B key cleared");
+  eq(after.fallback_models[0]?.base_url, openaiDefault, "R3 case2 omitted base_url keeps B endpoint, not vault URL");
+  eq(after.fallback_models[1]?.api_key, "sk-gemini-r3", "R3 case2 A key preserved through reorder");
+}
+
+// Gate 3 Round 3 P1 (identity matching): reordering with an explicit base_url
+// on B matching its stored endpoint must still keep B's key cleared.
+{
+  const host = makeHost();
+  const vaultUrl = "https://frontier-vault.example.com/v1";
+  const openaiDefault = "https://api.openai.com/v1";
+  saveHubBotConfig(host, {
+    provider: "openai",
+    model: "gpt-4.1-mini",
+    base_url: vaultUrl,
+    api_key: "sk-vault-openai-r3",
+  });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "gemini", model: "gemini-2.5-pro", api_key: "sk-gemini-r3" },
+      { provider: "openai", model: "gpt-4.1-mini", base_url: openaiDefault, clear_api_key: true },
+    ],
+  });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "openai", model: "gpt-4.1-mini", base_url: openaiDefault },
+      { provider: "gemini", model: "gemini-2.5-pro" },
+    ],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models[0]?.api_key, "", "R3 case2b explicit base_url keeps B key cleared");
+  eq(after.fallback_models[0]?.base_url, openaiDefault, "R3 case2b explicit base_url keeps B endpoint");
+  eq(after.fallback_models[1]?.api_key, "sk-gemini-r3", "R3 case2b A key preserved");
+}
+
+// Gate 3 Round 3 P1 (identity matching): same-provider [m1, m2] where m1 is
+// removed must not hand m1's key to the remaining cleared m2.
+{
+  const host = makeHost();
+  saveHubBotConfig(host, { provider: "openai", model: "gpt-4.1-mini", api_key: "sk-primary-r3" });
+  saveHubBotConfig(host, {
+    fallback_models: [
+      { provider: "moonshot", model: "kimi-k2", api_key: "sk-m1-r3" },
+      { provider: "moonshot", model: "kimi-k2-thinking", clear_api_key: true },
+    ],
+  });
+  const before = loadHubBotConfig(host);
+  eq(before.fallback_models[0]?.api_key, "sk-m1-r3", "R3 case3 m1 key saved");
+  eq(before.fallback_models[1]?.api_key, "", "R3 case3 m2 key cleared");
+  const vaultBefore = JSON.parse(String(host.getSetting(HUBBOT_CONFIG_SETTING_KEY) ?? "{}")).provider_credentials ?? {};
+  eq(vaultBefore["moonshot"]?.api_key, "sk-m1-r3", "R3 case3 m1 key present in vault");
+  saveHubBotConfig(host, {
+    fallback_models: [{ provider: "moonshot", model: "kimi-k2-thinking" }],
+  });
+  const after = loadHubBotConfig(host);
+  eq(after.fallback_models.length, 1, "R3 case3 only m2 remains");
+  eq(after.fallback_models[0]?.model, "kimi-k2-thinking", "R3 case3 m2 model kept");
+  eq(after.fallback_models[0]?.api_key, "", "R3 case3 m2 does not inherit m1 key");
 }
 
 console.log("OPENAI_COMPAT_OK");
