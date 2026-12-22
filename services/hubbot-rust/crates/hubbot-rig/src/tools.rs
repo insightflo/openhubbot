@@ -869,6 +869,10 @@ pub enum HubBotAction {
         id: i64,
     },
     ListSkills,
+    ReadOperatorManual {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
+    },
     CreateCustomSkill {
         slug: String,
         name: String,
@@ -961,6 +965,7 @@ impl HubBotAction {
             Self::DeleteWatcher { .. } => "delete_watcher",
             Self::CheckWatcherNow { .. } => "check_watcher_now",
             Self::ListSkills => "list_skills",
+            Self::ReadOperatorManual { .. } => "read_operator_manual",
             Self::CreateCustomSkill { .. } => "create_custom_skill",
             Self::UpdateCustomSkill { .. } => "update_custom_skill",
         }
@@ -1005,7 +1010,8 @@ impl HubBotAction {
             | Self::NotifyUserProgress { .. }
             | Self::PlanMission { .. }
             | Self::ListWatchers { .. }
-            | Self::ListSkills => ACTION_READ,
+            | Self::ListSkills
+            | Self::ReadOperatorManual { .. } => ACTION_READ,
             Self::AskBotStatus { .. }
             | Self::SendMessageToBot { .. }
             | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
@@ -1495,6 +1501,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
+    inspection("read_operator_manual", ToolSurface::Core, false),
 ];
 
 /// Static metadata for one exact tool name.
@@ -1537,7 +1544,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 41-tool Core surface, preserving
+/// LLM tool definitions for the default 43-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1547,7 +1554,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 42-tool Core surface when `extended_tools` is `false`, or all 68 tools
+/// the 43-tool Core surface when `extended_tools` is `false`, or all 69 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2436,6 +2443,16 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 &["id_or_slug"],
             ),
         ),
+        tool_def(
+            "read_operator_manual",
+            "OpenHubBot 자사 설정·연결·운영 방법을 담은 내장 매뉴얼을 조회합니다. 사용자가 Herdr·CLI/헤드리스·OpenBot·ACP·서비스·env/state-dir·진단(peers doctor) 방법을 물으면 먼저 이 도구로 해당 주제를 읽으세요.",
+            schema_object(
+                json!({
+                    "topic": opt_str_schema("매뉴얼 주제 slug: overview, herdr, cli, openbot, acp, service, env_and_state, troubleshooting (생략 시 overview)"),
+                }),
+                &[],
+            ),
+        ),
     ]
 }
 
@@ -3046,6 +3063,9 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             id: req_i64(args, "id", name)?,
         }),
         "list_skills" => Ok(HubBotAction::ListSkills),
+        "read_operator_manual" => Ok(HubBotAction::ReadOperatorManual {
+            topic: opt_string(args, "topic"),
+        }),
         "create_custom_skill" => Ok(HubBotAction::CreateCustomSkill {
             slug: req_string(args, "slug", name)?.to_ascii_lowercase(),
             name: req_string(args, "name", name)?,
@@ -4853,6 +4873,10 @@ fn action_summary_plain(
             format!("워처 #{id}을(를) 지금 즉시 검사합니다")
         }
         HubBotAction::ListSkills => "운영 스킬과 커스텀 스킬 목록을 조회합니다".to_owned(),
+        HubBotAction::ReadOperatorManual { topic } => match topic {
+            Some(topic) => format!("운영 매뉴얼 '{}' 주제를 조회합니다", clip_chars(topic, 40)),
+            None => "운영 매뉴얼 개요를 조회합니다".to_owned(),
+        },
         HubBotAction::CreateCustomSkill { name, slug, .. } => {
             format!(
                 "커스텀 스킬 '{}'({})을(를) 등록합니다",
@@ -5476,6 +5500,7 @@ fn action_preview_lines_plain(
             lines.push(format!("워처 #{id}을(를) 다음 간격 없이 즉시 검사합니다"));
         }
         HubBotAction::ListSkills => {}
+        HubBotAction::ReadOperatorManual { .. } => {}
         HubBotAction::CreateCustomSkill {
             slug,
             name,
@@ -9060,6 +9085,11 @@ pub async fn execute_broker_action_with_jobs(
             ),
             Err(error) => broker_error("워처 즉시 검사", error),
         },
+        HubBotAction::ReadOperatorManual { topic } => {
+            let (resolved, message) =
+                crate::operator_manual::lookup_operator_manual(topic.as_deref());
+            ActionExecutionResult::success(message, json!({"ok": true, "topic": resolved}))
+        }
         HubBotAction::ListSkills => match broker.list_hubbot_skills().await {
             Ok(value) => {
                 let count =
