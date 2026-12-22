@@ -1056,9 +1056,11 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-auth-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .hubbot-auth-actions button{flex:0 1 auto}
 .hubbot-field-grid{display:grid;gap:8px}
-.hubbot-toggle-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px 11px}
-.hubbot-toggle-row label{display:flex;align-items:flex-start;gap:9px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer}
-.hubbot-toggle-row input{margin-top:2px;width:16px;height:16px;accent-color:var(--teal);flex:0 0 auto}
+.form label.hubbot-toggle-row,.hubbot-toggle-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:10px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:8px 11px;cursor:pointer}
+.hubbot-toggle-row>span{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0;flex:1 1 auto}
+.hubbot-toggle-row>span>br{display:none}
+.hubbot-toggle-row label{display:flex;align-items:center;gap:9px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer}
+.hubbot-toggle-row input{margin-top:0;width:16px;height:16px;accent-color:var(--teal);flex:0 0 auto}
 .hubbot-key-hint{font-size:11px;color:var(--soft);overflow-wrap:anywhere}
 /* --- HubBot decision model (3-stage off/shadow/on + telemetry) --- */
 .hubbot-decision{display:grid;gap:9px;border:1px solid var(--border);border-radius:12px;background:var(--panel-card-head);padding:12px}
@@ -1082,7 +1084,7 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .ktm-room-working-dot[hidden]{display:none!important}
 @keyframes hubbotWorkingPulse{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1.1)}}
 @media(prefers-reduced-motion:reduce){.ktm-room-working-dot{animation:none}}
-@media(max-width:760px){#hubbotSettingsDialog{width:100vw;max-width:100vw;border-radius:0;padding:16px 14px}.hubbot-tabs{flex-wrap:nowrap}.hubbot-tab{flex:1 1 20%;min-height:42px;padding:7px 8px}.hubbot-toggle-row{flex-direction:column}.hubbot-auth-actions button{flex:1 1 40%;min-height:40px}}
+@media(max-width:760px){#hubbotSettingsDialog{width:100vw;max-width:100vw;border-radius:0;padding:16px 14px}.hubbot-tabs{flex-wrap:nowrap}.hubbot-tab{flex:1 1 20%;min-height:42px;padding:7px 8px}.hubbot-auth-actions button{flex:1 1 40%;min-height:40px}}
 /* --- HubBot ops: needs-you strip, shared rules & missions --- */
 .hubbot-needs-bar{flex-shrink:0;display:grid;gap:6px;padding:9px 12px;border-bottom:1px solid var(--border);background:var(--panel-card-head);color:var(--text)}
 .hubbot-needs-bar[hidden]{display:none!important}

@@ -1695,6 +1695,53 @@ _SCENARIO_AUTH_MATCHING = r"""
 })()
 """
 
+_SCENARIO_TOGGLE_ROW = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig();
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+
+ const measure = (id) => {
+  const input = $(id);
+  const row = input.closest('.hubbot-toggle-row');
+  const textSpan = row.querySelector(':scope > span');
+  const brNode = row.querySelector(':scope > span > br');
+  const cs = getComputedStyle(row);
+  const inputCs = getComputedStyle(input);
+  return {
+   display: cs.display,
+   flexDirection: cs.flexDirection,
+   alignItems: cs.alignItems,
+   row: __rect(row),
+   input: __rect(input),
+   text: __rect(textSpan),
+   brDisplay: brNode ? getComputedStyle(brNode).display : null,
+   inputMarginTop: inputCs.marginTop,
+   inputWidth: inputCs.width,
+   inputHeight: inputCs.height,
+  };
+ };
+
+ document.querySelector('.hubbot-prov-row[data-provider-id="openai"]').click();
+ const api = measure('hubbotApiKeyClear');
+ document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
+
+ document.querySelector('.hubbot-prov-row[data-provider-id="web-search"]').click();
+ const websearch = measure('hubbotFirecrawlApiKeyClear');
+ const webRow = $('hubbotFirecrawlApiKeyClear').closest('.hubbot-toggle-row');
+ webRow.scrollIntoView({ block: 'center' });
+ const websearchScrolled = measure('hubbotFirecrawlApiKeyClear');
+ return {
+  api,
+  websearch,
+  websearchScrolled,
+  viewport: { width: window.innerWidth, height: window.innerHeight },
+  detail: hubBotProviderDetail && { kind: hubBotProviderDetail.kind, provider: hubBotProviderDetail.providerId },
+ };
+})()
+"""
+
 _SCENARIOS = [
     {
         "name": "browse_icons_groups_filter_and_enter",
@@ -1753,6 +1800,15 @@ _SCENARIOS = [
         "mobile": False,
         "theme": "dark",
         "script": _SCENARIO_GEOMETRY,
+    },
+    {
+        "name": "toggle_row_geometry",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_TOGGLE_ROW,
+        "screenshot": "/tmp/toggle-row-after.png",
     },
     {
         "name": "save_api_edit_switch_tab",
@@ -2099,6 +2155,11 @@ async function pressEnter(cdp, sessionId) {
         await evaluate(cdp, sessionId, 'document.documentElement.setAttribute("data-theme", ' + JSON.stringify(sc.theme) + '); true');
       }
       const first = await evaluate(cdp, sessionId, sc.script);
+      if (sc.screenshot) {
+        await new Promise(r => setTimeout(r, 120));
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+        fs.writeFileSync(sc.screenshot, Buffer.from(shot.data, 'base64'));
+      }
       let after = null;
       if (sc.pressEnter || sc.focusSelector) {
         if (sc.focusSelector) {
@@ -2874,6 +2935,33 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertNotIn("is-websearch-detail", back["panelKeyClass"])
         self.assertEqual(back["footerMode"], "master")
         self.assertEqual(back["apiProvider"], "anthropic")
+
+    def test_toggle_row_compact_horizontal_geometry_and_screenshot(self) -> None:
+        r = self.results["toggle_row_geometry"]["first"]
+        for label, key in (("api", "api"), ("websearch", "websearch"), ("websearch_scrolled", "websearchScrolled")):
+            info = r[key]
+            with self.subTest(target=label):
+                self.assertEqual(info["display"], "flex")
+                self.assertEqual(info["flexDirection"], "row")
+                self.assertEqual(info["alignItems"], "center")
+                self.assertGreater(info["input"]["left"], info["text"]["left"])
+                self.assertGreaterEqual(info["text"]["top"], info["row"]["top"] - 2)
+                self.assertLessEqual(info["text"]["bottom"], info["row"]["bottom"] + 2)
+                self.assertLessEqual(info["row"]["height"], 46)
+                self.assertEqual(info["brDisplay"], "none")
+                self.assertEqual(info["inputMarginTop"], "0px")
+                self.assertEqual(info["inputWidth"], "16px")
+                self.assertEqual(info["inputHeight"], "16px")
+                row = info["row"]
+                inp = info["input"]
+                self.assertGreaterEqual(inp["top"], row["top"])
+                self.assertLessEqual(inp["bottom"], row["bottom"])
+                input_mid = (inp["top"] + inp["bottom"]) / 2
+                row_mid = (row["top"] + row["bottom"]) / 2
+                self.assertLessEqual(abs(input_mid - row_mid), 4)
+        shot = Path("/tmp/toggle-row-after.png")
+        self.assertTrue(shot.is_file(), "headless Chrome screenshot missing at /tmp/toggle-row-after.png")
+        self.assertGreater(shot.stat().st_size, 4096)
 
     def test_websearch_delete_checkbox_resets_on_back(self) -> None:
         r = self.results["websearch_delete_reset_on_back"]["first"]
