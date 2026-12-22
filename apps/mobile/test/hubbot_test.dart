@@ -516,6 +516,27 @@ Future<void> _tapVisible(WidgetTester tester, Key key) async {
   await tester.tap(finder);
 }
 
+/// Switches to one of the three top-level tabs (`providers` / `models` / `ops`).
+Future<void> _openTab(WidgetTester tester, String id) async {
+  final tab = find.byKey(ValueKey('hubbot-settings-tab-$id'));
+  await tester.ensureVisible(tab);
+  await tester.pump();
+  await tester.tap(tab);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 60));
+}
+
+/// Opens the 제공자 tab and drills into [id]'s one-step detail view.
+Future<void> _openProviderDetail(WidgetTester tester, String id) async {
+  await _openTab(tester, 'providers');
+  final row = find.byKey(ValueKey('hubbot-provider-row-$id'));
+  await tester.ensureVisible(row);
+  await tester.pump();
+  await tester.tap(row);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 60));
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -1408,23 +1429,35 @@ void main() {
 
       await pumpSheet();
 
-      expect(find.byKey(const ValueKey('hubbot-settings-sheet')), findsOneWidget);
-      // Unified single scroll: no 구독 인증 | API 키 | 운영 옵션 tab strip.
+      expect(
+        find.byKey(const ValueKey('hubbot-settings-sheet')),
+        findsOneWidget,
+      );
+      // 3-tab web-parity layout; the retired split strip is gone.
+      for (final id in <String>['providers', 'models', 'ops']) {
+        expect(
+          find.byKey(ValueKey('hubbot-settings-tab-$id')),
+          findsOneWidget,
+          reason: 'missing tab: $id',
+        );
+      }
       expect(find.byKey(const ValueKey('hubbot-tab-subscription')), findsNothing);
       expect(find.byKey(const ValueKey('hubbot-tab-api-key')), findsNothing);
       expect(find.byKey(const ValueKey('hubbot-tab-options')), findsNothing);
+      // 모델 설정 is the default tab.
       expect(find.byKey(const ValueKey('hubbot-primary-card')), findsOneWidget);
       expect(find.byKey(const ValueKey('hubbot-fallback-card')), findsOneWidget);
-      expect(find.byKey(const ValueKey('hubbot-providers-card')), findsOneWidget);
+      await _openTab(tester, 'providers');
+      expect(find.byKey(const ValueKey('hubbot-providers-tab')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // 연결됨: the saved primary (chatgpt-sub) and the logged-in Claude CLI.
-      // 연결 안 됨: Grok has no detected CLI.
+      // 구독 인증: Grok has no detected CLI yet, so it needs its login first.
       final connectedGroup = find.byKey(
-        const ValueKey('hubbot-providers-connected'),
+        const ValueKey('hubbot-providers-section-connected'),
       );
-      final disconnectedGroup = find.byKey(
-        const ValueKey('hubbot-providers-disconnected'),
+      final subscriptionGroup = find.byKey(
+        const ValueKey('hubbot-providers-section-subscription'),
       );
       for (final id in ['chatgpt-sub', 'claude-sub']) {
         expect(
@@ -1438,7 +1471,7 @@ void main() {
       }
       expect(
         find.descendant(
-          of: disconnectedGroup,
+          of: subscriptionGroup,
           matching: find.byKey(const ValueKey('hubbot-provider-row-grok-sub')),
         ),
         findsOneWidget,
@@ -1449,17 +1482,19 @@ void main() {
               find.byKey(const ValueKey('hubbot-provider-status-grok-sub')),
             )
             .data,
-        '연결 안 됨',
+        '미연결',
       );
 
-      // Tapping a disconnected subscription starts its device-code login at
-      // once, and the URL + user code land inside the visible viewport.
-      final grokRow = find.byKey(const ValueKey('hubbot-provider-row-grok-sub'));
-      await tester.ensureVisible(grokRow);
-      await tester.pump();
-      await tester.tap(grokRow);
+      // Tap-to-login: a disconnected subscription opens its detail view and
+      // starts the device-code login, and the URL + user code land inside the
+      // visible viewport.
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-grok-sub'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-detail')),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('hubbot-provider-panel-grok-sub')),
         findsOneWidget,
@@ -1482,16 +1517,9 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      // Paste-code flow for Claude: a connected subscription opens its panel
-      // and re-login is one explicit tap away.
-      final claudeRow = find.byKey(
-        const ValueKey('hubbot-provider-row-claude-sub'),
-      );
-      await tester.ensureVisible(claudeRow);
-      await tester.pump();
-      await tester.tap(claudeRow);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      // Paste-code flow for Claude: a connected subscription opens its detail
+      // view and re-login is one explicit tap away.
+      await _openProviderDetail(tester, 'claude-sub');
       final claudeLogin = find.byKey(
         const ValueKey('hubbot-provider-login-claude-sub'),
       );
@@ -1523,26 +1551,27 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
       expect(find.byKey(const ValueKey('hubbot-feedback')), findsOneWidget);
 
-      // API-key providers open their key panel inline from the same list.
-      final openAiRow = find.byKey(const ValueKey('hubbot-provider-row-openai'));
-      await tester.ensureVisible(openAiRow);
-      await tester.pump();
-      await tester.tap(openAiRow);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      // API-key providers open their credential panel from the drill-down.
+      await _openProviderDetail(tester, 'openai');
       expect(find.byKey(const ValueKey('hubbot-api-key-panel')), findsOneWidget);
-      expect(find.byKey(const ValueKey('hubbot-api-provider-dropdown')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-detail')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('hubbot-api-key-field')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsOneWidget);
+      // The 모델 설정 dropdown belongs to its own tab, never to a detail view.
+      expect(
+        find.byKey(const ValueKey('hubbot-api-provider-dropdown')),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
 
-      // 운영 옵션 card.
-      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
-      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
-        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
-        await tester.ensureVisible(optionsToggle);
-        await tester.pump();
-        await tester.tap(optionsToggle);
-      }
+      // 운영 동작 tab (the 옵션 toggle is the tab's own inner key).
+      final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
+      await tester.ensureVisible(optionsToggle);
+      await tester.pump();
+      await tester.tap(optionsToggle);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(find.byKey(const ValueKey('hubbot-pane-options')), findsOneWidget);
@@ -1554,9 +1583,8 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('saves system_prompt_extra and oauth-bearer fields via PUT', (
-      tester,
-    ) async {
+    testWidgets('saves oauth-bearer fields in the provider detail and '
+        'system_prompt_extra in the 운영 동작 tab', (tester) async {
       final fake = _FakeHub();
       final controller = await _createController(fake);
       addTearDown(() async {
@@ -1573,14 +1601,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      final oauthChip = find.byKey(
-        const ValueKey('hubbot-provider-row-oauth-bearer'),
-      );
-      await tester.ensureVisible(oauthChip);
-      await tester.pump();
-      await tester.tap(oauthChip);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      await _openProviderDetail(tester, 'oauth-bearer');
       expect(
         find.byKey(const ValueKey('hubbot-oauth-bearer-form')),
         findsOneWidget,
@@ -1613,8 +1634,6 @@ void main() {
 
       expect(fake.configPuts, hasLength(1));
       final put = fake.configPuts.single;
-      expect(put['system_prompt_extra'], isNotNull);
-      expect(put.containsKey('system_prompt'), isFalse);
       expect(put['mode'], 'autonomous');
       expect(put['provider'], 'oauth-bearer');
       expect(put['auth_type'], 'subscription');
@@ -1622,6 +1641,44 @@ void main() {
       expect(put['oauth_refresh_url'], 'https://oauth.example.test/token');
       expect(put['base_url'], 'https://api.example.test/v1');
       expect(put['model'], 'gpt-5.2-oauth');
+      // A provider detail save never carries the 운영 동작 payload.
+      expect(put.containsKey('system_prompt_extra'), isFalse);
+      expect(put.containsKey('system_prompt'), isFalse);
+      expect(put.containsKey('confirm_before_action'), isFalse);
+
+      // 운영 동작 owns system_prompt_extra and still never sends the legacy
+      // `system_prompt` key the hub ignores.
+      await _openTab(tester, 'ops');
+      final promptField = find.byKey(
+        const ValueKey('hubbot-system-prompt-field'),
+      );
+      await tester.ensureVisible(promptField);
+      await tester.pump();
+      await tester.enterText(promptField, '항상 한국어로 간결하게 안내합니다.');
+      await tester.pump();
+
+      final opsSaveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
+      await tester.ensureVisible(opsSaveBtn);
+      await tester.pump();
+      await tester.tap(opsSaveBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      expect(fake.configPuts, hasLength(2));
+      final opsPut = fake.configPuts.last;
+      expect(opsPut['system_prompt_extra'], '항상 한국어로 간결하게 안내합니다.');
+      expect(opsPut.containsKey('system_prompt'), isFalse);
+      // The ops save intent never re-sends provider/model/vault fields.
+      for (final key in <String>[
+        'provider',
+        'model',
+        'auth_type',
+        'base_url',
+        'api_key',
+        'oauth_token',
+      ]) {
+        expect(opsPut.containsKey(key), isFalse, reason: 'ops save sent $key');
+      }
       expect(tester.takeException(), isNull);
     });
 
@@ -1710,8 +1767,13 @@ void main() {
       await tester.tap(find.text('Z.AI · GLM Coding Plan').last);
       await tester.pumpAndSettle();
 
-      // The base URL lives in the provider's inline panel: 연결하기 opens it.
+      // The base URL lives in the provider's drill-down: 제공자 관리 switches
+      // to the 제공자 tab, then the row opens its detail view.
       await _tapVisible(tester, const ValueKey('hubbot-primary-connect-btn'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.byKey(const ValueKey('hubbot-providers-tab')), findsOneWidget);
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-zai'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(
@@ -1818,14 +1880,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      final chip = find.byKey(
-        const ValueKey('hubbot-provider-row-ocx-proxy'),
-      );
-      await tester.ensureVisible(chip);
-      await tester.pump();
-      await tester.tap(chip);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      await _openProviderDetail(tester, 'ocx-proxy');
       expect(
         find.byKey(const ValueKey('hubbot-ocx-proxy-form')),
         findsOneWidget,
@@ -1888,7 +1943,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
+      await _openProviderDetail(tester, 'openai');
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
       expect(find.byKey(const ValueKey('hubbot-api-key-panel')), findsOneWidget);
@@ -1992,13 +2047,14 @@ void main() {
       );
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
-      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
-      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
-        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
-        await tester.ensureVisible(optionsToggle);
-        await tester.pump();
-        await tester.tap(optionsToggle);
-      }
+      // The 빠른 판단(디시전) card lives in the 제공자 tab decision drill-down.
+      await _openTab(tester, 'providers');
+      final decisionRow = find.byKey(
+        const ValueKey('hubbot-provider-row-decision'),
+      );
+      await tester.ensureVisible(decisionRow);
+      await tester.pump();
+      await tester.tap(decisionRow);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
     }
@@ -2014,7 +2070,10 @@ void main() {
 
       await pumpSheet(tester, controller);
 
-      expect(find.byKey(const ValueKey('hubbot-pane-options')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-detail')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('hubbot-decision-card')), findsOneWidget);
       expect(
         find.byKey(const ValueKey('hubbot-decision-mode-selector')),
@@ -2432,8 +2491,7 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
-      await tester.pump();
+      await _openProviderDetail(tester, 'openai');
       await tester.pump(const Duration(milliseconds: 60));
 
       expect(
@@ -2474,8 +2532,7 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
-      await tester.pump();
+      await _openProviderDetail(tester, 'openai');
       await tester.pump(const Duration(milliseconds: 60));
 
       expect(
@@ -2502,15 +2559,7 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
-      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
-        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
-        await tester.ensureVisible(optionsToggle);
-        await tester.pump();
-        await tester.tap(optionsToggle);
-      }
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      await _openProviderDetail(tester, 'decision');
 
       // decision_mode == shadow reveals the provider form immediately.
       expect(
@@ -2539,15 +2588,7 @@ void main() {
       });
 
       await pumpSheet(tester, controller);
-      // 운영 옵션 is a collapsible card at the bottom of the single scroll.
-      if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
-        final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
-        await tester.ensureVisible(optionsToggle);
-        await tester.pump();
-        await tester.tap(optionsToggle);
-      }
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 60));
+      await _openProviderDetail(tester, 'decision');
 
       // Older hubs default to off; reveal the provider form first.
       final shadowChip = find.byKey(

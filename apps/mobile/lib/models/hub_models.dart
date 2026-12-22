@@ -2151,6 +2151,10 @@ class HubBotProviderSpec {
     this.authType = '',
     this.defaultModel = '',
     this.baseUrl = '',
+    this.defaultBaseUrl = '',
+    this.savedModel = '',
+    this.savedBaseUrl = '',
+    this.apiStyle = '',
     this.requiresBaseUrl = false,
     this.connected = false,
     this.connectionStatus = 'disconnected',
@@ -2163,6 +2167,15 @@ class HubBotProviderSpec {
   final String authType;
   final String defaultModel;
   final String baseUrl;
+
+  /// Catalog default endpoint (`default_base_url`) reported by newer hubs.
+  final String defaultBaseUrl;
+
+  /// Persisted model / endpoint / transport style reported by newer hubs
+  /// (`saved_model`, `saved_base_url`, `api_style`). Older hubs omit them.
+  final String savedModel;
+  final String savedBaseUrl;
+  final String apiStyle;
   final bool requiresBaseUrl;
 
   /// `true` when the hub reports this provider as usable right now
@@ -2206,6 +2219,10 @@ class HubBotProviderSpec {
       authType: _stringOrNull(json['auth_type']) ?? '',
       defaultModel: _stringOrNull(json['default_model']) ?? '',
       baseUrl: _stringOrNull(json['base_url']) ?? '',
+      defaultBaseUrl: _stringOrNull(json['default_base_url']) ?? '',
+      savedModel: _stringOrNull(json['saved_model']) ?? '',
+      savedBaseUrl: _stringOrNull(json['saved_base_url']) ?? '',
+      apiStyle: _stringOrNull(json['api_style']) ?? '',
       requiresBaseUrl: json['requires_base_url'] == true,
       connected: json['connected'] == true || status == 'connected',
       connectionStatus: status,
@@ -3073,6 +3090,7 @@ class HubBotConfig {
     required String provider,
     required String model,
     String baseUrl = '',
+    bool includeBaseUrl = true,
     String apiKey = '',
     bool clearApiKey = false,
     String reasoningEffort = '',
@@ -3090,10 +3108,12 @@ class HubBotConfig {
     return <String, dynamic>{
       'frontier_provider': id,
       'frontier_model': model.trim(),
-      'frontier_base_url': baseUrl.trim(),
-      'frontier_reasoning_effort': kHubBotFrontierReasoningLevels.contains(effort)
-          ? effort
-          : '',
+      // Guardrail 2: an untouched base URL omits the key so a stored
+      // endpoint is preserved server side; only an explicit user edit or
+      // clear ships frontier_base_url (including an empty string).
+      if (includeBaseUrl) 'frontier_base_url': baseUrl.trim(),
+      'frontier_reasoning_effort':
+          kHubBotFrontierReasoningLevels.contains(effort) ? effort : '',
       if (apiKey.trim().isNotEmpty) 'frontier_api_key': apiKey.trim(),
       if (clearApiKey) 'clear_frontier_api_key': true,
     };
@@ -3409,7 +3429,7 @@ class HubBotConfig {
       stallThresholdMinutes: _intOr(
         raw['stall_threshold_minutes'] ?? json['stall_threshold_minutes'],
         15,
-      ),
+      ).clamp(5, 240),
       defaultGuidelines: defaultGuidelines,
       defaultSystemPrompt: defaultSystemPrompt,
       decisionMode: decisionMode,
@@ -3464,12 +3484,16 @@ class HubBotConfig {
       fallbackApiKeyHint: fallbackApiKeyHint,
       fallbackModels: fallbackModels,
       frontierProvider:
-          _stringOrNull(raw['frontier_provider'] ?? json['frontier_provider']) ??
+          _stringOrNull(
+            raw['frontier_provider'] ?? json['frontier_provider'],
+          ) ??
           'none',
       frontierModel:
           _stringOrNull(raw['frontier_model'] ?? json['frontier_model']) ?? '',
       frontierBaseUrl:
-          _stringOrNull(raw['frontier_base_url'] ?? json['frontier_base_url']) ??
+          _stringOrNull(
+            raw['frontier_base_url'] ?? json['frontier_base_url'],
+          ) ??
           '',
       hasFrontierApiKey:
           raw['has_frontier_api_key'] == true ||

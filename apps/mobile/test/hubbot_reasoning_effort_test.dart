@@ -216,15 +216,19 @@ Future<void> _pumpOptionsTab(
   await tester.pumpWidget(_sheetApp(controller, dark: dark));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 80));
-  // 운영 옵션 is a collapsible card at the bottom of the single scroll.
-  if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isEmpty) {
-    final optionsToggle = find.byKey(const ValueKey('hubbot-options-toggle'));
-    await tester.ensureVisible(optionsToggle);
+  await tester.pumpAndSettle();
+  // The reasoning card lives in the 모델 설정 tab (default), so make sure
+  // that tab is active before assertions.
+  if (find.byKey(const ValueKey('hubbot-reasoning-card')).evaluate().isEmpty) {
+    final modelsTab = find.byKey(
+      const ValueKey('hubbot-settings-tab-models'),
+    );
+    await tester.ensureVisible(modelsTab);
     await tester.pump();
-    await tester.tap(optionsToggle);
+    await tester.tap(modelsTab);
+    await tester.pump();
+    await tester.pumpAndSettle();
   }
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 80));
 }
 
 /// WCAG relative luminance of [color] (linearized sRGB, 0..1 channels).
