@@ -3761,7 +3761,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .topic-chip-dot{display:inline-block;width:8px;height:8px;border-radius:999px;background:var(--topic-bar-color,var(--sched-accent));flex:0 0 auto}
 .topic-chip-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .topic-chip--compact{font-size:10px;gap:4px;padding:1px 6px;min-height:24px}
-.topic-chip--inline{margin-left:5px;vertical-align:middle}
 .topic-status-pill{display:inline-flex;align-items:center;min-height:24px;padding:1px 7px;border:1px solid transparent;border-radius:999px;font-size:10px;font-weight:750;line-height:1.2;white-space:nowrap}
 .topic-status-pill[data-status="queued"]{background:var(--sched-status-hold-bg);border-color:var(--sched-status-hold-border);color:var(--sched-status-hold-ink)}
 .topic-status-pill[data-status="in_progress"]{background:var(--sched-status-pending-bg);border-color:var(--sched-status-pending-border);color:var(--sched-status-pending-ink)}
@@ -3770,12 +3769,15 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .task-card[data-topic-color]{position:relative;padding-left:14px}
 .task-card[data-topic-color]::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal));z-index:1}
 .task-card[data-topic-color] .topic-chip{flex:0 0 auto}
-.board-list-table tbody tr[data-topic-color] td:first-child{position:relative;padding-left:14px}
-.board-list-table tbody tr[data-topic-color] td:first-child::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal))}
+.board-list-table tbody tr[data-topic-color] td:first-child{position:relative;padding-left:16px}
+.board-list-table tbody tr[data-topic-color] td:first-child::before{content:"";position:absolute;left:4px;top:6px;bottom:6px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal));pointer-events:none}
+.board-list-meta.has-topic-chip{display:flex;align-items:center;overflow:visible;text-overflow:clip}
 .board-list-table tbody tr[data-topic-color] .bl-st-pill{min-height:24px}
 .btl-row[data-topic-color]{position:relative;padding-left:16px}
 .btl-row[data-topic-color]::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--teal));z-index:1}
-.sched-card[data-topic-color] .sched-card-move-grip{background:var(--topic-bar-color,var(--sched-card-accent,var(--sched-accent)));opacity:1}
+.sched-card[data-topic-color]{padding-left:14px}
+.sched-card[data-topic-color] .sched-card-move-grip{left:4px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--sched-card-accent,var(--sched-accent)));opacity:1}
+.sched-card[data-topic-color] .sched-card-move-grip::after{content:"";position:absolute;left:-4px;right:-4px;top:0;bottom:0}
 .sched-agenda-card[data-topic-color]::before{content:"";position:absolute;left:4px;top:8px;bottom:8px;width:4px;border-radius:999px;background:var(--topic-bar-color,var(--sched-accent));z-index:1}
 .sched-card[data-topic-color] .sched-card-theme[data-topic-swatch-trigger],.sched-agenda-card[data-topic-color] .sched-agenda-theme[data-topic-swatch-trigger],.sched-topic-chip{display:inline-flex;align-items:center;gap:4px;min-height:22px;padding:1px 6px;border:1px solid color-mix(in srgb,var(--topic-bar-color,var(--border)) 55%,var(--border));border-radius:999px;background:var(--topic-bg-color,var(--sched-surface-soft));color:var(--topic-text-color,var(--sched-text));font-size:10.5px;font-weight:700;cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
 .sched-card[data-topic-color] .sched-card-theme[data-topic-swatch-trigger]::before,.sched-agenda-card[data-topic-color] .sched-agenda-theme[data-topic-swatch-trigger]::before,.sched-topic-chip::before{content:"";display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--topic-bar-color,var(--sched-accent));flex:0 0 auto}
@@ -50595,6 +50597,8 @@ function clearTopicDecoration(el) {
  delete el.dataset.topicKey;
  applyTopicCssVars(el, null);
  for (const n of el.querySelectorAll('[data-topic-dynamic="1"]')) n.remove();
+ const listMeta = el.querySelector('.board-list-meta');
+ if (listMeta) listMeta.classList.remove('has-topic-chip');
 }
 
 function decorateBoardTaskTopic(el, task) {
@@ -50619,8 +50623,14 @@ function decorateBoardTaskTopic(el, task) {
   return;
  }
  if (el.classList.contains('board-list-row')) {
+  // The colored pill replaces the plain topic text in list rows so the topic
+  // name is never rendered twice (plain span + pill) side by side.
   const meta = el.querySelector('.board-list-meta');
-  if (meta) meta.appendChild(buildTopicChipElement(ident, 'topic-chip--compact topic-chip--inline'));
+  if (meta) {
+   meta.textContent = '';
+   meta.classList.add('has-topic-chip');
+   meta.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+  }
   return;
  }
  const main = el.querySelector('.btl-main');

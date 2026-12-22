@@ -1489,6 +1489,8 @@ function clearTopicDecoration(el) {
  delete el.dataset.topicKey;
  applyTopicCssVars(el, null);
  for (const n of el.querySelectorAll('[data-topic-dynamic="1"]')) n.remove();
+ const listMeta = el.querySelector('.board-list-meta');
+ if (listMeta) listMeta.classList.remove('has-topic-chip');
 }
 
 function decorateBoardTaskTopic(el, task) {
@@ -1513,8 +1515,14 @@ function decorateBoardTaskTopic(el, task) {
   return;
  }
  if (el.classList.contains('board-list-row')) {
+  // The colored pill replaces the plain topic text in list rows so the topic
+  // name is never rendered twice (plain span + pill) side by side.
   const meta = el.querySelector('.board-list-meta');
-  if (meta) meta.appendChild(buildTopicChipElement(ident, 'topic-chip--compact topic-chip--inline'));
+  if (meta) {
+   meta.textContent = '';
+   meta.classList.add('has-topic-chip');
+   meta.appendChild(buildTopicChipElement(ident, 'topic-chip--compact'));
+  }
   return;
  }
  const main = el.querySelector('.btl-main');
