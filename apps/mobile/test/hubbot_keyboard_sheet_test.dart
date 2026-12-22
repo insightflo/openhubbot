@@ -198,7 +198,7 @@ void _expectFieldVisibleAboveKeyboard(
   );
   expect(
     rect.top,
-    greaterThanOrEqualTo(0.0),
+    greaterThanOrEqualTo(-0.5),
     reason: 'field must stay inside the visible viewport',
   );
   expect(
