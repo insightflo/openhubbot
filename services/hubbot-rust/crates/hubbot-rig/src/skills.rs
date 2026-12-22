@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 /// Character budget for the `[활성 운영 스킬]` prompt section.
-pub const PROMPT_SECTION_MAX_CHARS: usize = 2400;
+pub const PROMPT_SECTION_MAX_CHARS: usize = 3600;
 
 /// One built-in operating skill exposed to the HubBot system prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,8 +21,9 @@ pub struct HubBotBuiltinSkill {
     pub prompt: &'static str,
 }
 
-/// The thirteen built-in skills (eight COO skills plus five executive
-/// secretary skills) in stable registry order.
+/// The seventeen built-in skills (eight COO skills, five executive
+/// secretary skills, and four self-care operating skills) in stable registry
+/// order.
 pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
     HubBotBuiltinSkill {
         id: "pstack",
@@ -141,7 +142,51 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         summary: "갭 정의, 하늘(사실)·비(해석)·우산(행동) 분리, n Whys + MECE 트리, 영향도×난이도 2×2 우선순위, 피라미드 결론으로 문제를 구조적으로 풀고 긴 분석은 단일 스크롤 시각 HTML 보고서로 발행합니다.",
         prompt: "problem_solving: 갭 정의로 시작(현황 vs 목표를 수치·기준시점으로 고정), 하늘(사실)/비(해석)/우산(행동)으로 분리하고 하늘 칸에 추측·해석·당위 표현 금지, n Whys+MECE 트리로 원인·선택지를 중복·누락 없이 분해, 영향도×난이도 2×2 매트릭스로 Quick Win 선정, 결론·권고를 맨 앞에 두고 근거·다음 행동으로 닫기.",
     },
+    HubBotBuiltinSkill {
+        id: "routine_hygiene",
+        name: "Routine Hygiene (반복 루틴 위생 점검)",
+        category: "operations",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "자가 감사의 루틴 위생 지표로 너무 잦은 실행, 소리 없는 실행 누적, 오래 멈춘 루틴, 겹치는 지시를 찾아 정리안을 제안합니다.",
+        prompt: "routine_hygiene: 반복 루틴은 self-audit의 routine_hygiene 지표로 과다 빈도(60분 미만)·침묵 실행 과다·장기 일시정지·중복 지시를 점검하고 삭제·통합·간격 완화·활성화를 1줄 근거와 제안한다(자동 변경 금지, 확인 후 반영).",
+    },
+    HubBotBuiltinSkill {
+        id: "friction_harvest",
+        name: "Friction Harvest (반복 마찰 수집·개선 제안)",
+        category: "operations",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "대화 속 반복 교정과 재요청을 모아 커스텀 스킬, 봇 지침, 루틴 가운데 알맞은 개선안을 근거와 함께 제안합니다.",
+        prompt: "friction_harvest: 최근 direct/task 대화에서 반복 교정·재요청·오해 패턴을 search_messages/read_room_messages로 모아 커스텀 스킬 생성·개선, 봇 지침, 루틴 중 적합한 안을 1줄 근거와 제안한다(단순 사실은 공유 메모리, 반복 절차·우회법만 스킬화, 기존 스킬 결함은 수정 우선, 선택 전 자동 생성 금지).",
+    },
+    HubBotBuiltinSkill {
+        id: "persona_designer",
+        name: "Persona Designer (봇 역할 설계)",
+        category: "orchestration",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "실제 반복 업무가 있을 때만 봇 역할을 만들거나 바꾸고, 책임 범위와 호출 조건을 정리한 뒤 반영 결과를 다시 확인합니다.",
+        prompt: "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다.",
+    },
+    HubBotBuiltinSkill {
+        id: "hubbot_onboarding",
+        name: "HubBot Onboarding (초기 운영 기준 수립)",
+        category: "operations",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "운영 기준이 비어 있는 허브에서 시간대, 호칭과 말투, 점검 주기를 하나씩 물어 공유 메모리에 남깁니다.",
+        prompt: "hubbot_onboarding: 초기 운영 기준이 비어 있으면 한 번에 한 가지씩(시간대·호칭과 말투·정기 점검 주기) 질문해 save_shared_memory로 저장하고, 일시정지된 점검 루틴은 동의 후에만 활성화한다.",
+    },
 ];
+
+/// One enabled hub-authored custom skill rendered after the built-ins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomSkillPrompt {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+}
 
 fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
     if enabled_ids.is_empty() {
@@ -159,20 +204,35 @@ fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
 
 /// Render the compact active-skills prompt section within its hard character
 /// budget. An empty `enabled_ids` slice means the deployment never stored an
-/// explicit selection, so all thirteen built-ins are enabled by default.
+/// explicit selection, so all seventeen built-ins are enabled by default.
 pub fn render_active_skills_section(enabled_ids: &[String]) -> String {
+    render_active_skills_with_custom(enabled_ids, &[])
+}
+
+/// Render enabled built-in skills first, then enabled custom skills as
+/// `- [name] prompt`, all within [`PROMPT_SECTION_MAX_CHARS`].
+///
+/// Built-ins keep priority: custom skills only use the budget left after
+/// them, and the first custom line that would overflow ends the section so
+/// the cap is never exceeded and no line is cut mid-sentence. Callers pass
+/// only enabled custom skills with a non-empty name and prompt.
+pub fn render_active_skills_with_custom(
+    enabled_ids: &[String],
+    custom_skills: &[CustomSkillPrompt],
+) -> String {
     let enabled = skill_ids_default_or_requested(enabled_ids);
-    if enabled.is_empty() {
-        return String::new();
-    }
     let header = "[활성 운영 스킬]";
     let mut lines = vec![header.to_owned()];
     let mut used = header.chars().count() + 1;
-    for skill in HUBBOT_BUILTIN_SKILLS {
-        if !enabled.contains(skill.id) {
-            continue;
-        }
-        let line = format!("- {}", skill.prompt);
+    let builtin_lines = HUBBOT_BUILTIN_SKILLS
+        .iter()
+        .filter(|skill| enabled.contains(skill.id))
+        .map(|skill| format!("- {}", skill.prompt));
+    let custom_lines = custom_skills
+        .iter()
+        .filter(|skill| !skill.name.trim().is_empty() && !skill.prompt.trim().is_empty())
+        .map(|skill| format!("- [{}] {}", skill.name.trim(), skill.prompt.trim()));
+    for line in builtin_lines.chain(custom_lines) {
         let line_chars = line.chars().count() + 1;
         if used + line_chars > PROMPT_SECTION_MAX_CHARS {
             break;
@@ -192,8 +252,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_contains_exactly_the_thirteen_builtin_skills() {
-        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 13);
+    fn registry_contains_exactly_the_seventeen_builtin_skills() {
+        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 17);
         let ids = HUBBOT_BUILTIN_SKILLS
             .iter()
             .map(|skill| skill.id)
@@ -213,7 +273,11 @@ mod tests {
                 "delegation_boundary",
                 "proactive_followthrough",
                 "proactive_synthesis",
-                "problem_solving"
+                "problem_solving",
+                "routine_hygiene",
+                "friction_harvest",
+                "persona_designer",
+                "hubbot_onboarding"
             ]
         );
         let executive = HUBBOT_BUILTIN_SKILLS
@@ -301,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_enabled_list_defaults_to_all_thirteen_within_budget() {
+    fn empty_enabled_list_defaults_to_all_seventeen_within_budget() {
         let rendered = render_active_skills_section(&[]);
         assert!(rendered.starts_with("[활성 운영 스킬]"));
         assert!(rendered.chars().count() <= PROMPT_SECTION_MAX_CHARS);
@@ -310,6 +374,139 @@ mod tests {
                 rendered.contains(skill.prompt),
                 "missing skill {}",
                 skill.id
+            );
+        }
+    }
+
+    #[test]
+    fn self_care_skills_match_the_shared_broker_prompts_byte_for_byte() {
+        let expected = [
+            (
+                "routine_hygiene",
+                "operations",
+                "routine_hygiene: 반복 루틴은 self-audit의 routine_hygiene 지표로 과다 빈도(60분 미만)·침묵 실행 과다·장기 일시정지·중복 지시를 점검하고 삭제·통합·간격 완화·활성화를 1줄 근거와 제안한다(자동 변경 금지, 확인 후 반영).",
+            ),
+            (
+                "friction_harvest",
+                "operations",
+                "friction_harvest: 최근 direct/task 대화에서 반복 교정·재요청·오해 패턴을 search_messages/read_room_messages로 모아 커스텀 스킬 생성·개선, 봇 지침, 루틴 중 적합한 안을 1줄 근거와 제안한다(단순 사실은 공유 메모리, 반복 절차·우회법만 스킬화, 기존 스킬 결함은 수정 우선, 선택 전 자동 생성 금지).",
+            ),
+            (
+                "persona_designer",
+                "orchestration",
+                "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다.",
+            ),
+            (
+                "hubbot_onboarding",
+                "operations",
+                "hubbot_onboarding: 초기 운영 기준이 비어 있으면 한 번에 한 가지씩(시간대·호칭과 말투·정기 점검 주기) 질문해 save_shared_memory로 저장하고, 일시정지된 점검 루틴은 동의 후에만 활성화한다.",
+            ),
+        ];
+        for (id, category, prompt) in expected {
+            let skill = HUBBOT_BUILTIN_SKILLS
+                .iter()
+                .find(|skill| skill.id == id)
+                .unwrap_or_else(|| panic!("missing skill {id}"));
+            assert_eq!(skill.category, category, "{id} category");
+            assert_eq!(skill.prompt, prompt, "{id} prompt drifted from broker");
+            assert_eq!(skill.license, "Apache-2.0");
+            assert_eq!(
+                skill.source_url,
+                "https://github.com/insightflo/peers-bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn full_default_section_keeps_fifteen_percent_budget_headroom() {
+        assert_eq!(PROMPT_SECTION_MAX_CHARS, 3600);
+        let rendered = render_active_skills_section(&[]);
+        let used = rendered.chars().count();
+        assert!(
+            used * 100 <= PROMPT_SECTION_MAX_CHARS * 85,
+            "all seventeen built-ins must leave at least 15% budget headroom, used {used}"
+        );
+        assert_eq!(rendered.lines().count(), 1 + 17 + 2);
+    }
+
+    #[test]
+    fn custom_skills_render_after_builtins_in_bracketed_name_form() {
+        let custom = vec![
+            CustomSkillPrompt {
+                id: "1".to_owned(),
+                name: "주간 보고 정리".to_owned(),
+                prompt: "금요일 보고는 완료·지연·다음 주 계획 3칸으로 묶는다.".to_owned(),
+            },
+            CustomSkillPrompt {
+                id: "2".to_owned(),
+                name: "  ".to_owned(),
+                prompt: "이름 없는 스킬은 렌더링하지 않는다.".to_owned(),
+            },
+        ];
+        let rendered = render_active_skills_with_custom(&["room_intel".to_owned()], &custom);
+        let lines = rendered.lines().collect::<Vec<_>>();
+        assert_eq!(lines[0], "[활성 운영 스킬]");
+        assert!(lines[1].contains("list_rooms"));
+        assert_eq!(
+            lines[2],
+            "- [주간 보고 정리] 금요일 보고는 완료·지연·다음 주 계획 3칸으로 묶는다."
+        );
+        assert_eq!(lines.len(), 3);
+        assert!(!rendered.contains("이름 없는 스킬"));
+    }
+
+    #[test]
+    fn custom_skills_render_even_when_no_builtin_is_enabled() {
+        let custom = vec![CustomSkillPrompt {
+            id: "release-check".to_owned(),
+            name: "릴리스 점검".to_owned(),
+            prompt: "배포 전 변경 목록과 롤백 경로를 먼저 확인한다.".to_owned(),
+        }];
+        let rendered = render_active_skills_with_custom(&["unknown".to_owned()], &custom);
+        assert_eq!(
+            rendered,
+            "[활성 운영 스킬]\n- [릴리스 점검] 배포 전 변경 목록과 롤백 경로를 먼저 확인한다."
+        );
+        assert_eq!(
+            render_active_skills_with_custom(&["unknown".to_owned()], &[]),
+            ""
+        );
+    }
+
+    #[test]
+    fn custom_skills_truncate_cleanly_at_the_section_budget() {
+        let custom = (0..20)
+            .map(|index| CustomSkillPrompt {
+                id: index.to_string(),
+                name: format!("커스텀 {index}"),
+                prompt: "가".repeat(400),
+            })
+            .collect::<Vec<_>>();
+        let rendered = render_active_skills_with_custom(&[], &custom);
+        assert!(rendered.chars().count() <= PROMPT_SECTION_MAX_CHARS);
+        for skill in HUBBOT_BUILTIN_SKILLS {
+            assert!(
+                rendered.contains(skill.prompt),
+                "built-in {} must keep priority over custom skills",
+                skill.id
+            );
+        }
+        let custom_lines = rendered
+            .lines()
+            .filter(|line| line.starts_with("- [커스텀 "))
+            .collect::<Vec<_>>();
+        assert!(
+            !custom_lines.is_empty(),
+            "remaining budget must fit one custom skill"
+        );
+        assert!(
+            custom_lines.len() < custom.len(),
+            "excess custom skills must be dropped"
+        );
+        for line in custom_lines {
+            assert!(
+                line.ends_with(&"가".repeat(400)),
+                "custom lines are never cut mid-prompt"
             );
         }
     }

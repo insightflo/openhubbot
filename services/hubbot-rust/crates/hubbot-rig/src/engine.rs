@@ -40,7 +40,7 @@ use crate::llm::{
     record_shared_llm_response, record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::redact::SecretRedactor;
-use crate::skills::render_active_skills_section;
+use crate::skills::{CustomSkillPrompt, render_active_skills_with_custom};
 use crate::tools::{
     ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
     ProgressNotificationContext, ToolSpec, action_live_preflight_error,
@@ -1526,7 +1526,39 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListHostCapabilities { .. }
             | HubBotAction::ListMissions
             | HubBotAction::DiagnoseStuckTask { .. }
+            | HubBotAction::ListSkills
     )
+}
+
+/// Enabled hub-authored custom skills from `BrokerContext.custom_skills`.
+///
+/// A row is skipped only when it is explicitly disabled (`false` or `0`, the
+/// SQLite integer form) or lacks a non-empty `name`/`prompt`; a missing
+/// `enabled` flag counts as enabled, matching the built-in skill rows.
+pub(crate) fn enabled_custom_skill_prompts(rows: &[Value]) -> Vec<CustomSkillPrompt> {
+    rows.iter()
+        .filter(|row| match row.get("enabled") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::Number(number)) => number.as_i64() != Some(0),
+            _ => true,
+        })
+        .filter_map(|row| {
+            let text = |key: &str| {
+                row.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            };
+            let name = text("name")?;
+            let prompt = text("prompt")?;
+            let id = match row.get("id") {
+                Some(Value::Number(number)) => number.to_string(),
+                _ => text("id").or_else(|| text("slug")).unwrap_or_default(),
+            };
+            Some(CustomSkillPrompt { id, name, prompt })
+        })
+        .collect()
 }
 
 /// Whether the CURRENT user turn explicitly requests an approval/decision
@@ -9327,7 +9359,10 @@ impl HubBotEngine {
                 String::new()
             },
             skill_section: if include_long_context_details {
-                render_active_skills_section(&skill_ids)
+                render_active_skills_with_custom(
+                    &skill_ids,
+                    &enabled_custom_skill_prompts(&context.custom_skills),
+                )
             } else {
                 String::new()
             },

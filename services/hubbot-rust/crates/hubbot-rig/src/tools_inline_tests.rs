@@ -5880,11 +5880,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_64_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_67_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        64,
-        "TOOL_REGISTRY must cover exactly 64 tools"
+        67,
+        "TOOL_REGISTRY must cover exactly 67 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -5898,8 +5898,8 @@ fn tool_registry_covers_exactly_64_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        64,
-        "tool definitions must expose 64 tools"
+        67,
+        "tool definitions must expose 67 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -5938,11 +5938,11 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 35, "ACTION_READ must cover exactly 35");
+    assert_eq!(count(ACTION_READ), 36, "ACTION_READ must cover exactly 36");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
-    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 15);
+    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 17);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
         count(hubbot_policy_core::ACTION_DESTRUCTIVE),
@@ -5953,7 +5953,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 17, "exactly 17 read-only inspections");
+    assert_eq!(inspections, 18, "exactly 18 read-only inspections");
 }
 
 #[test]
@@ -5980,12 +5980,13 @@ fn tool_registry_routine_allowlists_are_exact() {
         "diagnose_stuck_task",
         "create_decision_card",
         "list_watchers",
+        "list_skills",
     ]
     .into_iter()
     .collect();
     assert_eq!(
         base, expected_base,
-        "routine base allowlist must be exact 20"
+        "routine base allowlist must be exact 21"
     );
     assert!(!base.contains("list_background_jobs"));
     assert!(!base.contains("list_host_capabilities"));
@@ -6407,12 +6408,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_38_core_and_64_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_41_core_and_67_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        38,
-        "hubbot_core_tool_definitions must expose exactly 38 Core tools"
+        41,
+        "hubbot_core_tool_definitions must expose exactly 41 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -6470,6 +6471,10 @@ fn core_and_chat_tool_definitions_expose_exact_38_core_and_64_total_surfaces() {
         "update_room",
         "create_routine",
         "update_routine",
+        // Skill inspection and authoring (3)
+        "list_skills",
+        "create_custom_skill",
+        "update_custom_skill",
     ]
     .into_iter()
     .collect();
@@ -6477,7 +6482,7 @@ fn core_and_chat_tool_definitions_expose_exact_38_core_and_64_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 38);
+    assert_eq!(chat_default.len(), 41);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -6494,7 +6499,7 @@ fn core_and_chat_tool_definitions_expose_exact_38_core_and_64_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 64);
+    assert_eq!(chat_extended.len(), 67);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [

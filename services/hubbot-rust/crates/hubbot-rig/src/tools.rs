@@ -851,6 +851,27 @@ pub enum HubBotAction {
     CheckWatcherNow {
         id: i64,
     },
+    ListSkills,
+    CreateCustomSkill {
+        slug: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    UpdateCustomSkill {
+        id_or_slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
 }
 
 impl HubBotAction {
@@ -921,6 +942,9 @@ impl HubBotAction {
             Self::ToggleWatcher { .. } => "toggle_watcher",
             Self::DeleteWatcher { .. } => "delete_watcher",
             Self::CheckWatcherNow { .. } => "check_watcher_now",
+            Self::ListSkills => "list_skills",
+            Self::CreateCustomSkill { .. } => "create_custom_skill",
+            Self::UpdateCustomSkill { .. } => "update_custom_skill",
         }
     }
 
@@ -961,7 +985,8 @@ impl HubBotAction {
             | Self::ReadSpill { .. }
             | Self::NotifyUserProgress { .. }
             | Self::PlanMission { .. }
-            | Self::ListWatchers { .. } => ACTION_READ,
+            | Self::ListWatchers { .. }
+            | Self::ListSkills => ACTION_READ,
             Self::AskBotStatus { .. }
             | Self::SendMessageToBot { .. }
             | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
@@ -989,7 +1014,9 @@ impl HubBotAction {
             | Self::CreateWatcher { .. }
             | Self::ToggleWatcher { .. }
             | Self::DeleteWatcher { .. }
-            | Self::CheckWatcherNow { .. } => ACTION_ROOM_OR_ROUTINE,
+            | Self::CheckWatcherNow { .. }
+            | Self::CreateCustomSkill { .. }
+            | Self::UpdateCustomSkill { .. } => ACTION_ROOM_OR_ROUTINE,
             Self::DecideApproval { .. } => ACTION_APPROVAL,
         }
     }
@@ -1052,8 +1079,8 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (34) are advertised by default on foreground chat and
-/// background turns. `Extended` tools (30) remain fully registered for
+/// `Core` tools (41) are advertised by default on foreground chat and
+/// background turns. `Extended` tools (26) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1185,7 +1212,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 64-tool HubBot surface, in the same order as
+/// The complete 67-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1426,6 +1453,19 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
+    inspection("list_skills", ToolSurface::Core, true),
+    mutation(
+        "create_custom_skill",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "update_custom_skill",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
 ];
 
 /// Static metadata for one exact tool name.
@@ -1433,7 +1473,7 @@ pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_REGISTRY.iter().find(|spec| spec.name == name)
 }
 
-/// Routine base allowlist derived from the registry: the twenty read and
+/// Routine base allowlist derived from the registry: the twenty-one read and
 /// draft/inspection tools available even when bot outreach is disabled.
 pub fn routine_base_tool_names() -> Vec<&'static str> {
     TOOL_REGISTRY
@@ -1468,7 +1508,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 38-tool Core surface, preserving
+/// LLM tool definitions for the default 41-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1478,7 +1518,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 38-tool Core surface when `extended_tools` is `false`, or all 64 tools
+/// the 41-tool Core surface when `extended_tools` is `false`, or all 67 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2305,6 +2345,39 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 &["id"],
             ),
         ),
+        tool_def(
+            "list_skills",
+            "내장 운영 스킬과 허브에서 만든 커스텀 스킬(활성 여부·버전 포함)을 조회합니다. 새 커스텀 스킬을 제안하기 전에 겹치는 스킬이 있는지 먼저 확인하세요.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "create_custom_skill",
+            "반복되는 여러 단계 절차를 커스텀 스킬로 등록합니다. 단순 사실은 save_shared_memory로 저장하고, list_skills에 비슷한 스킬이 있으면 update_custom_skill로 고치세요. 대표님 확인 후에만 실행되며 무인 루틴에서는 사용할 수 없습니다.",
+            schema_object(
+                json!({
+                    "slug": str_schema("영문 소문자·숫자로 시작하는 식별자(2~48자, a-z 0-9 _ -). 내장 스킬 id와 겹치면 안 됩니다"),
+                    "name": str_schema("스킬 표시 이름(1~80자)"),
+                    "category": opt_str_schema("분류(1~32자, 생략 시 custom)"),
+                    "prompt": str_schema("발동 조건과 절차를 담은 스킬 지침(1~400자)"),
+                    "enabled": bool_schema("바로 활성화할지 여부(생략 시 활성)"),
+                }),
+                &["slug", "name", "prompt"],
+            ),
+        ),
+        tool_def(
+            "update_custom_skill",
+            "기존 커스텀 스킬을 고칩니다. 발동하지 않거나 엉뚱하게 발동하거나 예외 상황에서 실패한 스킬은 새로 만들지 말고 이 도구로 다듬으세요(이름·지침 변경 시 버전 자동 증가). 대표님 확인 후에만 실행되며 무인 루틴에서는 사용할 수 없습니다.",
+            schema_object(
+                json!({
+                    "id_or_slug": str_schema("수정할 커스텀 스킬의 숫자 ID 또는 slug"),
+                    "name": opt_str_schema("새 표시 이름(1~80자)"),
+                    "category": opt_str_schema("새 분류(1~32자)"),
+                    "prompt": opt_str_schema("새 스킬 지침(1~400자)"),
+                    "enabled": bool_schema("활성(true) 또는 비활성(false)"),
+                }),
+                &["id_or_slug"],
+            ),
+        ),
     ]
 }
 
@@ -2872,6 +2945,38 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "check_watcher_now" => Ok(HubBotAction::CheckWatcherNow {
             id: req_i64(args, "id", name)?,
         }),
+        "list_skills" => Ok(HubBotAction::ListSkills),
+        "create_custom_skill" => Ok(HubBotAction::CreateCustomSkill {
+            slug: req_string(args, "slug", name)?.to_ascii_lowercase(),
+            name: req_string(args, "name", name)?,
+            category: opt_string(args, "category"),
+            prompt: req_string(args, "prompt", name)?,
+            enabled: opt_bool(args, "enabled"),
+        }),
+        "update_custom_skill" => {
+            let action = HubBotAction::UpdateCustomSkill {
+                id_or_slug: opt_string_any(args, &["id_or_slug", "slug", "id"])
+                    .ok_or_else(|| format!("{name}: missing or empty `id_or_slug`"))?
+                    .to_ascii_lowercase(),
+                name: opt_string(args, "name"),
+                category: opt_string(args, "category"),
+                prompt: opt_string(args, "prompt"),
+                enabled: opt_bool(args, "enabled"),
+            };
+            if let HubBotAction::UpdateCustomSkill {
+                name: None,
+                category: None,
+                prompt: None,
+                enabled: None,
+                ..
+            } = action
+            {
+                return Err(format!(
+                    "{name}: at least one of `name`, `category`, `prompt`, `enabled` is required"
+                ));
+            }
+            Ok(action)
+        }
         _ => Err(format!("unknown HubBot tool: {name}")),
     }
 }
@@ -2972,6 +3077,26 @@ fn valid_agent_id_format(raw: &str) -> bool {
 fn reserved_peer_alias(alias: &str) -> bool {
     let lowered = alias.trim().to_ascii_lowercase();
     lowered == "hubbot" || lowered == "허브봇"
+}
+
+/// Broker custom-skill slug contract: `^[a-z0-9][a-z0-9_-]{1,47}$`.
+fn valid_custom_skill_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    (2..=48).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+/// A custom skill reference is either a positive numeric id or a valid slug,
+/// so LLM-supplied identifiers can never carry path separators or dots.
+fn valid_custom_skill_ref(value: &str) -> bool {
+    value.parse::<i64>().is_ok_and(positive_id) || valid_custom_skill_slug(value)
+}
+
+fn custom_skill_text_len_ok(value: &str, max_chars: usize) -> bool {
+    (1..=max_chars).contains(&value.trim().chars().count())
 }
 
 fn nonblank(value: &str) -> bool {
@@ -3307,6 +3432,39 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::ToggleWatcher { id, .. } => positive_id(*id),
         HubBotAction::DeleteWatcher { id } => positive_id(*id),
         HubBotAction::CheckWatcherNow { id } => positive_id(*id),
+        HubBotAction::CreateCustomSkill {
+            slug,
+            name,
+            category,
+            prompt,
+            ..
+        } => {
+            valid_custom_skill_slug(slug)
+                && custom_skill_text_len_ok(name, 80)
+                && category
+                    .as_deref()
+                    .is_none_or(|value| custom_skill_text_len_ok(value, 32))
+                && custom_skill_text_len_ok(prompt, 400)
+        }
+        HubBotAction::UpdateCustomSkill {
+            id_or_slug,
+            name,
+            category,
+            prompt,
+            enabled,
+        } => {
+            valid_custom_skill_ref(id_or_slug)
+                && (name.is_some() || category.is_some() || prompt.is_some() || enabled.is_some())
+                && name
+                    .as_deref()
+                    .is_none_or(|value| custom_skill_text_len_ok(value, 80))
+                && category
+                    .as_deref()
+                    .is_none_or(|value| custom_skill_text_len_ok(value, 32))
+                && prompt
+                    .as_deref()
+                    .is_none_or(|value| custom_skill_text_len_ok(value, 400))
+        }
         _ => true,
     }
 }
@@ -4205,6 +4363,18 @@ pub(crate) fn action_trace_enrichment(
             subtask_title = action_trace_text(name, 140);
             reason = action_trace_text(url, 140);
         }
+        HubBotAction::CreateCustomSkill { name, prompt, .. } => {
+            subtask_title = action_trace_text(name, 140);
+            reason = action_trace_text(prompt, 140);
+        }
+        HubBotAction::UpdateCustomSkill {
+            id_or_slug, prompt, ..
+        } => {
+            subtask_title = action_trace_text(id_or_slug, 140);
+            reason = prompt
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140));
+        }
         HubBotAction::UpsertDossier { summary, .. } => {
             reason = action_trace_text(summary, 140);
         }
@@ -4562,6 +4732,20 @@ fn action_summary_plain(
         }
         HubBotAction::CheckWatcherNow { id } => {
             format!("워처 #{id}을(를) 지금 즉시 검사합니다")
+        }
+        HubBotAction::ListSkills => "운영 스킬과 커스텀 스킬 목록을 조회합니다".to_owned(),
+        HubBotAction::CreateCustomSkill { name, slug, .. } => {
+            format!(
+                "커스텀 스킬 '{}'({})을(를) 등록합니다",
+                clip_chars(name, 40),
+                clip_chars(slug, 48)
+            )
+        }
+        HubBotAction::UpdateCustomSkill { id_or_slug, .. } => {
+            format!(
+                "커스텀 스킬 '{}'을(를) 수정합니다",
+                clip_chars(id_or_slug, 48)
+            )
         }
         HubBotAction::TodoWrite { goal, clear, .. } => {
             if *clear {
@@ -5154,6 +5338,51 @@ fn action_preview_lines_plain(
         }
         HubBotAction::CheckWatcherNow { id } => {
             lines.push(format!("워처 #{id}을(를) 다음 간격 없이 즉시 검사합니다"));
+        }
+        HubBotAction::ListSkills => {}
+        HubBotAction::CreateCustomSkill {
+            slug,
+            name,
+            category,
+            prompt,
+            enabled,
+        } => {
+            lines.push(format!("이름: {}", clip_chars(name, 80)));
+            lines.push(format!("slug: {}", clip_chars(slug, 48)));
+            lines.push(format!(
+                "분류: {}",
+                category.as_deref().map_or("custom", str::trim)
+            ));
+            lines.push(format!("지침: {}", clip_chars(prompt, 200)));
+            if *enabled == Some(false) {
+                lines.push("비활성 상태로 등록합니다".to_owned());
+            }
+        }
+        HubBotAction::UpdateCustomSkill {
+            id_or_slug,
+            name,
+            category,
+            prompt,
+            enabled,
+        } => {
+            lines.push(format!("대상: {}", clip_chars(id_or_slug, 48)));
+            if let Some(name) = name {
+                lines.push(format!("새 이름: {}", clip_chars(name, 80)));
+            }
+            if let Some(category) = category {
+                lines.push(format!("새 분류: {}", clip_chars(category, 32)));
+            }
+            if let Some(prompt) = prompt {
+                lines.push(format!("새 지침: {}", clip_chars(prompt, 200)));
+            }
+            match enabled {
+                Some(true) => lines.push("스킬을 활성화합니다".to_owned()),
+                Some(false) => lines.push("스킬을 비활성화합니다".to_owned()),
+                None => {}
+            }
+            if name.is_some() || prompt.is_some() {
+                lines.push("이름·지침이 바뀌면 버전이 자동으로 올라갑니다".to_owned());
+            }
         }
         HubBotAction::DecideApproval { .. } => {}
         HubBotAction::ListBotSchedules {
@@ -8622,6 +8851,74 @@ pub async fn execute_broker_action_with_jobs(
             ),
             Err(error) => broker_error("워처 즉시 검사", error),
         },
+        HubBotAction::ListSkills => match broker.list_hubbot_skills().await {
+            Ok(value) => {
+                let count =
+                    |key: &str| value.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+                ActionExecutionResult::success(
+                    format!(
+                        "운영 스킬 {}건, 커스텀 스킬 {}건을 확인했습니다.",
+                        count("skills"),
+                        count("custom_skills")
+                    ),
+                    value,
+                )
+            }
+            Err(error) => broker_error("스킬 목록 조회", error),
+        },
+        HubBotAction::CreateCustomSkill {
+            slug,
+            name,
+            category,
+            prompt,
+            enabled,
+        } => match broker
+            .create_custom_skill(slug, name, category.as_deref(), prompt, *enabled)
+            .await
+        {
+            Ok(value) => ActionExecutionResult::success(
+                format!("커스텀 스킬 '{}'을(를) 등록했습니다.", clip_chars(name, 60)),
+                value,
+            ),
+            Err(error) => broker_error("커스텀 스킬 등록", error),
+        },
+        HubBotAction::UpdateCustomSkill {
+            id_or_slug,
+            name,
+            category,
+            prompt,
+            enabled,
+        } => match broker
+            .update_custom_skill(
+                id_or_slug,
+                name.as_deref(),
+                category.as_deref(),
+                prompt.as_deref(),
+                *enabled,
+            )
+            .await
+        {
+            Ok(value) => {
+                let version = value
+                    .get("skill")
+                    .and_then(|skill| skill.get("version"))
+                    .and_then(Value::as_i64);
+                ActionExecutionResult::success(
+                    match version {
+                        Some(version) => format!(
+                            "커스텀 스킬 '{}'을(를) 수정했습니다(버전 {version}).",
+                            clip_chars(id_or_slug, 60)
+                        ),
+                        None => format!(
+                            "커스텀 스킬 '{}'을(를) 수정했습니다.",
+                            clip_chars(id_or_slug, 60)
+                        ),
+                    },
+                    value,
+                )
+            }
+            Err(error) => broker_error("커스텀 스킬 수정", error),
+        },
         HubBotAction::CreateRoutine {
             title,
             prompt,
@@ -9462,6 +9759,8 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "toggle_watcher" => json!({"id": 1, "enabled": true}),
         "delete_watcher" => json!({"id": 1}),
         "check_watcher_now" => json!({"id": 1}),
+        "create_custom_skill" => json!({"slug": "weekly-wrap", "name": "n", "prompt": "p"}),
+        "update_custom_skill" => json!({"id_or_slug": "weekly-wrap", "prompt": "p"}),
         _ => json!({}),
     }
 }
