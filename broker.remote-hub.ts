@@ -49,9 +49,11 @@ import {
   HUBBOT_OPENCODE_DEFAULTS,
   HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS,
   HUBBOT_REASONING_EFFORT_LEVELS,
+  listHubBotProviderModels,
   loadHubBotConfig,
   maskSecret,
   normalizeHubBotBaseUrl,
+  normalizeHubBotCredentialMode,
   normalizeHubBotFrontierReasoningEffort,
   normalizeHubBotProviderId,
   normalizeHubBotReasoningEffort,
@@ -59,7 +61,11 @@ import {
   normalizeOptionalIanaTimeZone,
   publicHubBotConfig,
   publicHubBotDecisionProviders,
+  toPublicHubBotConfig,
   publicHubBotProviders,
+  putHubBotProviderCredential,
+  deleteHubBotProviderCredential,
+  hubBotRustSecretValues as hubBotAuthSecretValues,
   redactSecrets,
   resolveHubBotUserTimeZone,
   saveHubBotConfig,
@@ -1874,8 +1880,9 @@ function hubBotRustSecretValues(): string[] {
       config.firecrawl_api_key,
       config.tavily_api_key,
     );
+    secrets.push(...hubBotAuthSecretValues(config, hubBotSettingStore));
   } catch { }
-  return secrets;
+  return secrets.filter(Boolean);
 }
 
 function redactHubBotRustError(input: unknown): string {
@@ -3818,6 +3825,58 @@ async function handleHubBotRoute(req: Request, url: URL, path: string, method: s
 
 async function handleHubBotRouteInner(req: Request, url: URL, path: string, method: string): Promise<Response> {
   const sub = path.slice("/api/hubbot".length);
+  if (method === "GET" && sub === "/models") {
+    const providerRaw = (url.searchParams.get("provider") ?? "").trim();
+    if (!providerRaw) {
+      return Response.json({ ok: false, error: "invalid_request", message: "provider is required" }, { status: 400 });
+    }
+    if (url.searchParams.has("api_key")) {
+      return Response.json(
+        { ok: false, error: "invalid_request", message: "api_key must not be passed in query parameters" },
+        { status: 400 },
+      );
+    }
+    const slot = (url.searchParams.get("slot") ?? "").trim();
+    if (slot && !["primary", "frontier", "fallback", "decision"].includes(slot.toLowerCase())) {
+      return Response.json({ ok: false, error: "invalid_request", message: "invalid slot" }, { status: 400 });
+    }
+    const refresh = (url.searchParams.get("refresh") ?? "") === "1";
+    const result = await listHubBotProviderModels(hubBotSettingStore, providerRaw, {
+      ...(slot ? { slot } : {}),
+      refresh,
+    });
+    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  }
+  const credentialMatch = /^\/providers\/([^/]+)\/credential$/.exec(sub);
+  if (credentialMatch && (method === "PUT" || method === "DELETE")) {
+    const providerId = decodeURIComponent(credentialMatch[1] ?? "");
+    let result: { ok: true } | { ok: false; status: number; error: string; message?: string };
+    if (method === "PUT") {
+      const body = await readJsonObject(req, { allowEmpty: true });
+      result = putHubBotProviderCredential(hubBotSettingStore, providerId, {
+        api_key: body.api_key,
+        base_url: body.base_url,
+      });
+    } else {
+      result = deleteHubBotProviderCredential(hubBotSettingStore, providerId);
+    }
+    if (!result.ok) {
+      if (result.error === "api_key_required_for_base_url_change") {
+        return Response.json({ ok: false, error: result.error }, { status: result.status });
+      }
+      return Response.json(
+        { ok: false, error: result.error, ...(result.message ? { message: result.message } : {}) },
+        { status: result.status },
+      );
+    }
+    broadcastSnapshot();
+    const config = loadHubBotConfig(hubBotSettingStore);
+    return Response.json({
+      ok: true,
+      config: toPublicHubBotConfig(config),
+      providers: publicHubBotProviders({ config }),
+    });
+  }
   // Telegram Bot API bridge routes (broker/telegram.ts). All four share the
   // standard hub auth (401 earlier in route()) and never echo bot_token back.
   if (sub === "/telegram/config") {
@@ -4136,6 +4195,16 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     if (patch.web_search_provider !== undefined && !isHubBotWebSearchProviderSpelling(patch.web_search_provider)) {
       throw new RequestValidationError("web_search_provider must be one of firecrawl, tavily");
     }
+    // Explicit per-slot credential mode allowlist (`inherit|own|none`).
+    const credentialModeField = (field: string, raw: unknown): string | undefined => {
+      if (raw === undefined) return undefined;
+      const mode = normalizeHubBotCredentialMode(raw);
+      if (!mode) throw new RequestValidationError(`${field} must be one of inherit, own, none`);
+      return mode;
+    };
+    const frontierCredentialMode = credentialModeField("frontier_credential_mode", patch.frontier_credential_mode);
+    const fallbackCredentialMode = credentialModeField("fallback_credential_mode", patch.fallback_credential_mode);
+    const decisionCredentialMode = credentialModeField("decision_credential_mode", patch.decision_credential_mode);
     // 2-tier decision-model fields: `decision_mode` is canonical, while a bare
     // `decision_enabled` boolean (older clients / mobile settings sheet) still
     // maps onto on/off. Unknown `decision_provider` ids stay allowed (custom
@@ -4227,12 +4296,17 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
             throw new RequestValidationError(`fallback_models[${index}].base_url rejected: ${entryValidation.error}`);
           }
         }
+        const entryCredentialMode = credentialModeField(
+          `fallback_models[${index}].credential_mode`,
+          entry.credential_mode,
+        );
         return {
           provider: entryProvider,
           model: typeof entry.model === "string" ? entry.model : "",
           base_url: entryBaseUrl,
           ...(typeof entry.api_key === "string" && entry.api_key.trim() ? { api_key: entry.api_key.trim() } : {}),
           ...(entry.clear_api_key === true ? { clear_api_key: true } : {}),
+          ...(entryCredentialMode ? { credential_mode: entryCredentialMode } : {}),
         };
       });
     }
@@ -4263,6 +4337,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.decision_api_key === "string" && patch.decision_api_key.trim()
         ? { decision_api_key: patch.decision_api_key.trim() }
         : {}),
+      ...(decisionCredentialMode ? { decision_credential_mode: decisionCredentialMode } : {}),
       ...(patch.clear_decision_api_key === true ? { clear_decision_api_key: true } : {}),
       ...(typeof patch.fallback_provider === "string" && patch.fallback_provider.trim()
         ? { fallback_provider: patch.fallback_provider }
@@ -4272,6 +4347,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim()
         ? { fallback_api_key: patch.fallback_api_key.trim() }
         : {}),
+      ...(fallbackCredentialMode ? { fallback_credential_mode: fallbackCredentialMode } : {}),
       ...(patch.clear_fallback_api_key === true ? { clear_fallback_api_key: true } : {}),
       ...(fallbackModels ? { fallback_models: fallbackModels } : {}),
       // An explicit "" or "none" provider resets the whole Frontier slot.
@@ -4281,6 +4357,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.frontier_api_key === "string" && patch.frontier_api_key.trim()
         ? { frontier_api_key: patch.frontier_api_key.trim() }
         : {}),
+      ...(frontierCredentialMode ? { frontier_credential_mode: frontierCredentialMode } : {}),
       ...(patch.clear_frontier_api_key === true ? { clear_frontier_api_key: true } : {}),
       ...(frontierReasoningEffort !== undefined ? { frontier_reasoning_effort: frontierReasoningEffort } : {}),
       ...(patch.web_search_provider !== undefined
@@ -22664,6 +22741,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/ack-messages") ||
     (method === "POST" && path === "/messages/clear-unanswered") ||
     ((method === "GET" || method === "PUT" || method === "DELETE") && path === "/hubbot/config") ||
+    (method === "GET" && path === "/hubbot/models") ||
+    ((method === "PUT" || method === "DELETE") && /^\/hubbot\/providers\/[^/]+\/credential$/.test(path)) ||
     (method === "GET" && path === "/hubbot/runtime") ||
     (method === "POST" && path === "/hubbot/search") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/jobs") ||
