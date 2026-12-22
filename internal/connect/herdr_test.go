@@ -2236,3 +2236,560 @@ func TestHerdrBgWatchRebindsTurnCursorAtMarkerLineOnReprobedTimeout(t *testing.T
 		t.Fatalf("unexpected hub messages: %+v", sent)
 	}
 }
+
+const testClaudeNBSP = "\u00a0"
+
+func testClaudeBoxScreen(body string) string {
+	return body +
+		"────────────────────────────────────────────────────────────────\n" +
+		"❯" + testClaudeNBSP + "/\n" +
+		"────────────────────────────────────────────────────────────────\n" +
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 6 agents\n"
+}
+
+type stagedScreenRunner struct {
+	mu           sync.Mutex
+	terminal     HcTerminal
+	activeReads  int
+	activeScreen string
+	finalScreen  string
+	readCalls    int
+	waitDelay    time.Duration
+	waitErr      error
+}
+
+func (r *stagedScreenRunner) Find(context.Context, string) (HcTerminal, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.terminal, nil
+}
+
+func (r *stagedScreenRunner) Read(context.Context, string, int) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.readCalls++
+	if r.activeReads > 0 {
+		r.activeReads--
+		return r.activeScreen, nil
+	}
+	return r.finalScreen, nil
+}
+
+func (r *stagedScreenRunner) Send(context.Context, string, string) error { return nil }
+
+func (r *stagedScreenRunner) Wait(ctx context.Context, _ string, _ time.Duration) error {
+	if r.waitDelay <= 0 {
+		return r.waitErr
+	}
+	timer := time.NewTimer(r.waitDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return r.waitErr
+	}
+}
+
+func (r *stagedScreenRunner) reads() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readCalls
+}
+
+type beforeAfterReadRunner struct {
+	mu         sync.Mutex
+	terminal   HcTerminal
+	beforeText string
+	afterText  string
+	reads      int
+}
+
+func (r *beforeAfterReadRunner) Find(context.Context, string) (HcTerminal, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.terminal, nil
+}
+
+func (r *beforeAfterReadRunner) Read(context.Context, string, int) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reads++
+	if r.reads == 1 {
+		return r.beforeText, nil
+	}
+	return r.afterText, nil
+}
+
+func (r *beforeAfterReadRunner) Send(context.Context, string, string) error { return nil }
+
+type liveListRunner struct {
+	terminals []HcTerminal
+}
+
+func (r *liveListRunner) List(context.Context) ([]HcTerminal, error) { return r.terminals, nil }
+
+func (r *liveListRunner) Find(_ context.Context, terminal string) (HcTerminal, error) {
+	for _, t := range r.terminals {
+		if strings.EqualFold(strings.TrimSpace(t.Address), strings.TrimSpace(terminal)) {
+			return t, nil
+		}
+	}
+	return HcTerminal{}, fmt.Errorf("terminal %q not found", terminal)
+}
+
+func (r *liveListRunner) Read(context.Context, string, int) (string, error) { return "", nil }
+
+func (r *liveListRunner) Send(context.Context, string, string) error { return nil }
+
+type lockCheckingActivitySender struct {
+	agent *HerdrAgent
+
+	mu               sync.Mutex
+	idleCalls        int
+	lockedDuringIdle bool
+}
+
+func (s *lockCheckingActivitySender) SetActivityAs(_ context.Context, _, state, _ string) (map[string]any, error) {
+	if state == activityStateIdle {
+		locked := s.agent != nil && s.agent.mu.TryLock()
+		if locked {
+			s.agent.mu.Unlock()
+		}
+		s.mu.Lock()
+		s.idleCalls++
+		if s.agent != nil && !locked {
+			s.lockedDuringIdle = true
+		}
+		s.mu.Unlock()
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func (s *lockCheckingActivitySender) snapshot() (idleCalls int, lockedDuringIdle bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.idleCalls, s.lockedDuringIdle
+}
+
+type dummyAgyRunner struct{}
+
+func (dummyAgyRunner) RunResume(context.Context, string, string, string) (string, error) {
+	return "", nil
+}
+
+func TestWaitForLiveReplyClaudeSpinnerWaitsAndTimeoutReturnsStillWorking(t *testing.T) {
+	busyScreen := testClaudeBoxScreen("> [peers-bridge · CEO] 테스트 실행해줘\n" +
+		"먼저 코드를 확인하겠습니다.\n" +
+		"✳ Running tests… (4s)\n" +
+		"  ⎿  Tip: Use /status to inspect the current session.\n" +
+		"    deeper-indented continuation line\n" +
+		"  … +3 pending\n")
+	runner := &staticReadRunner{
+		terminal: HcTerminal{Address: "t155", Status: "running", State: "live", Agent: "claude"},
+		readText: busyScreen,
+	}
+	ag := &HerdrAgent{
+		Runner:            runner,
+		Terminal:          "t155",
+		CLI:               "claude",
+		ReplyWait:         40 * time.Millisecond,
+		ReplyPollInterval: 5 * time.Millisecond,
+		ReplyRefiner:      transcripts.ExtractRefinedHcReply,
+		ScreenActivityFn:  transcripts.ScreenHasForegroundActivity,
+		LiveStatusFn:      transcripts.ExtractHcLiveStatus,
+	}
+	out, err := ag.waitForLiveReply(context.Background(), "t155", "", "prompt", "[peers-bridge · CEO]", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.reply) != "" {
+		t.Fatalf("intermediate prose must not be emitted while spinner is active: %q", out.reply)
+	}
+	if !out.stillWorking || !out.timedOut {
+		t.Fatalf("expected timed-out still-working outcome, got %+v", out)
+	}
+}
+
+func TestWaitForLiveReplyCompletedClaudeTurnEmitsFinalReplyImmediately(t *testing.T) {
+	doneScreen := testClaudeBoxScreen("> [peers-bridge · CEO] 테스트 실행해줘\n" +
+		"완료했습니다.\n" +
+		"✻ Baked for 14s\n" +
+		"  ⎿  Tip: Use /status to inspect the current session.\n")
+	runner := &staticReadRunner{
+		terminal: HcTerminal{Address: "t155", Status: "idle", State: "live", Agent: "claude"},
+		readText: doneScreen,
+	}
+	ag := &HerdrAgent{
+		Runner:            runner,
+		Terminal:          "t155",
+		CLI:               "claude",
+		ReplyWait:         500 * time.Millisecond,
+		ReplyPollInterval: 5 * time.Millisecond,
+		ReplyRefiner:      transcripts.ExtractRefinedHcReply,
+		ScreenActivityFn:  transcripts.ScreenHasForegroundActivity,
+		LiveStatusFn:      transcripts.ExtractHcLiveStatus,
+	}
+	start := time.Now()
+	out, err := ag.waitForLiveReply(context.Background(), "t155", "", "prompt", "[peers-bridge · CEO]", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.timedOut || out.stillWorking {
+		t.Fatalf("completed turn must not time out: %+v", out)
+	}
+	if out.reply != "완료했습니다." {
+		t.Fatalf("reply = %q, want 완료했습니다.", out.reply)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("completed turn was not emitted promptly: %s", elapsed)
+	}
+}
+
+func TestWaitForLiveReplyEarlyWaitWhileSpinnerActiveSettlesFinalAnswer(t *testing.T) {
+	activeScreen := testClaudeBoxScreen("> [peers-bridge · CEO] 테스트 실행해줘\n" +
+		"먼저 코드를 확인하겠습니다.\n" +
+		"✽ Working… (1s)\n" +
+		"  ⎿  Tip: still running\n")
+	finalScreen := testClaudeBoxScreen("> [peers-bridge · CEO] 테스트 실행해줘\n" +
+		"최종 답변입니다.\n" +
+		"✻ Baked for 14s\n" +
+		"  ⎿  Tip: done\n")
+	runner := &stagedScreenRunner{
+		terminal:     HcTerminal{Address: "t155", Status: "running", State: "live", Agent: "claude"},
+		activeReads:  1,
+		activeScreen: activeScreen,
+		finalScreen:  finalScreen,
+	}
+	ag := &HerdrAgent{
+		Runner:            runner,
+		Terminal:          "t155",
+		CLI:               "claude",
+		ReplyWait:         500 * time.Millisecond,
+		ReplyPollInterval: 5 * time.Millisecond,
+		ReplyRefiner:      transcripts.ExtractRefinedHcReply,
+		ScreenActivityFn:  transcripts.ScreenHasForegroundActivity,
+		LiveStatusFn:      transcripts.ExtractHcLiveStatus,
+	}
+	out, err := ag.waitForLiveReply(context.Background(), "t155", "", "prompt", "[peers-bridge · CEO]", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.reply != "최종 답변입니다." {
+		t.Fatalf("reply = %q, want 최종 답변입니다.", out.reply)
+	}
+	if out.timedOut {
+		t.Fatalf("settled answer must not be reported as timeout: %+v", out)
+	}
+	if runner.reads() < 3 {
+		t.Fatalf("expected post-wait settle reads, got %d", runner.reads())
+	}
+}
+
+func TestWaitForLiveReplyWaitTimeoutWhileSpinnerActiveDoesNotEmitPartialProse(t *testing.T) {
+	activeScreen := testClaudeBoxScreen("> [peers-bridge · CEO] 테스트 실행해줘\n" +
+		"먼저 코드를 확인하겠습니다.\n" +
+		"✳ Running tests… (4s)\n" +
+		"  ⎿  Tip: still running\n")
+	runner := &stagedScreenRunner{
+		terminal:     HcTerminal{Address: "t155", Status: "running", State: "live", Agent: "claude"},
+		activeReads:  100,
+		activeScreen: activeScreen,
+		finalScreen:  activeScreen,
+		waitErr:      context.DeadlineExceeded,
+	}
+	ag := &HerdrAgent{
+		Runner:            runner,
+		Terminal:          "t155",
+		CLI:               "claude",
+		ReplyWait:         500 * time.Millisecond,
+		ReplyPollInterval: 5 * time.Millisecond,
+		ReplyRefiner:      transcripts.ExtractRefinedHcReply,
+		ScreenActivityFn:  transcripts.ScreenHasForegroundActivity,
+		LiveStatusFn:      transcripts.ExtractHcLiveStatus,
+	}
+	out, err := ag.waitForLiveReply(context.Background(), "t155", "", "prompt", "[peers-bridge · CEO]", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.reply) != "" {
+		t.Fatalf("wait timeout with active spinner emitted partial prose: %q", out.reply)
+	}
+	if !out.timedOut || !out.stillWorking {
+		t.Fatalf("expected timed-out still-working outcome, got %+v", out)
+	}
+}
+
+func TestHerdrResolveAgentCLIExactMapAndDiscovery(t *testing.T) {
+	cases := map[string]string{
+		"claude":                     "claude",
+		"/usr/local/bin/claude-code": "claude",
+		"claude.exe":                 "claude",
+		"Claude-CLI.BAT":             "claude",
+		"codex":                      "codex",
+		"openai-codex":               "codex",
+		`C:\tools\codex.cmd`:         "codex",
+		"gemini-cli":                 "gemini",
+		"antigravity":                "agy",
+		"antigravity-cli":            "agy",
+		"pi-coding-agent":            "pi",
+		"devin":                      "devin",
+		"devin-cli":                  "devin",
+		"grok-cli":                   "grok",
+		"opencode":                   "opencode",
+		"claude-sonnet":              "",
+		"ping":                       "",
+		"pip":                        "",
+		"pico":                       "",
+		"zsh":                        "",
+		"bash":                       "",
+		"fish":                       "",
+		"pwsh":                       "",
+		"powershell":                 "",
+		"cmd.exe":                    "",
+		"":                           "",
+	}
+	for raw, want := range cases {
+		if got := HerdrResolveAgentCLI(raw); got != want {
+			t.Fatalf("HerdrResolveAgentCLI(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	live := func(agent string) HcTerminal {
+		return HcTerminal{Address: "t1", State: "live", Agent: agent}
+	}
+	for _, agent := range []string{"claude", "claude-code", "claude.exe", "antigravity", "devin", "codex"} {
+		if !IsDiscoverableHerdrTerminal(live(agent)) {
+			t.Fatalf("expected %q to be discoverable", agent)
+		}
+	}
+	for _, agent := range []string{"zsh", "ping", "pico", "grok", "claude-sonnet", ""} {
+		if IsDiscoverableHerdrTerminal(live(agent)) {
+			t.Fatalf("expected %q NOT to be discoverable", agent)
+		}
+	}
+	if IsDiscoverableHerdrTerminal(HcTerminal{Address: "t1", State: "closed", Agent: "claude"}) {
+		t.Fatal("closed terminal must not be discoverable")
+	}
+	if IsDiscoverableHerdrTerminal(HcTerminal{Address: "t1", State: "live", Agent: "claude", Parent: "t0"}) {
+		t.Fatal("child terminal must not be discoverable")
+	}
+	for _, key := range []string{"antigravity", "agy", "claude", "codex", "pi", "gemini", "devin", "opencode"} {
+		if _, ok := herdrDiscoverableAIAgents[key]; !ok {
+			t.Fatalf("allowlist lost %q", key)
+		}
+	}
+	if len(herdrDiscoverableAIAgents) != 8 {
+		t.Fatalf("discoverable allowlist size = %d, want 8", len(herdrDiscoverableAIAgents))
+	}
+}
+
+func TestHerdrLiveCLISyncDoesNotResetMatchingAndDispatchSwitchClearsState(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Matching sync must not reset CLI/ConversationID/watch.
+	recHub := newBgRecordingHub(t)
+	matchAgent := &HerdrAgent{
+		Hub:            recHub.client,
+		Terminal:       "t155",
+		Alias:          "ClaudeBot",
+		CLI:            "agy",
+		ConversationID: "cid-agy",
+		Cwd:            "/proj",
+	}
+	matchAgent.mu.Lock()
+	matchAgent.bgWatch = &herdrBgWatch{
+		fromID: "ceo", fromKind: "human", roomID: "room-1",
+		cursor: "c1", cursorPath: "/tmp/old-watch.jsonl",
+		expiresAt: time.Now().Add(time.Hour), relaysLeft: 1,
+	}
+	matchAgent.mu.Unlock()
+	children := []*herdrManagedChild{{
+		sess:   HerdrHostSessionConfig{Alias: "ClaudeBot", Terminal: "t155"},
+		agent:  matchAgent,
+		client: recHub.client,
+	}}
+	runner := &liveListRunner{terminals: []HcTerminal{{Address: "t155", State: "live", Agent: "agy"}}}
+	if _, ok := syncHerdrSessionStatuses(ctx, runner, nil, children); !ok {
+		t.Fatal("syncHerdrSessionStatuses returned no list")
+	}
+	if matchAgent.liveCLI != "" || matchAgent.effectiveCLI() != "agy" {
+		t.Fatalf("matching sync reset CLI: liveCLI=%q effective=%q", matchAgent.liveCLI, matchAgent.effectiveCLI())
+	}
+	if matchAgent.effectiveConversationID() != "cid-agy" {
+		t.Fatalf("matching sync dropped ConversationID: %q", matchAgent.effectiveConversationID())
+	}
+	if !matchAgent.HasBackgroundWatch() {
+		t.Fatal("matching sync must not clear armed bgWatch")
+	}
+
+	// 1b) Real sync switch agy -> claude reconciles live CLI, clears the old
+	// conversation/watch, and releases bg activity outside a.mu.
+	matchSender := &lockCheckingActivitySender{agent: matchAgent}
+	matchAgent.Activity = NewActivityStreamer(ActivityStreamerConfig{Sender: matchSender})
+	matchPeer := matchAgent.activityPeerID()
+	matchAgent.Activity.HoldBackground(ctx, matchPeer, "old phase", time.Now().Add(time.Minute))
+	runner.terminals = []HcTerminal{{Address: "t155", State: "live", Agent: "claude"}}
+	if _, ok := syncHerdrSessionStatuses(ctx, runner, nil, children); !ok {
+		t.Fatal("syncHerdrSessionStatuses returned no list on switch")
+	}
+	if matchAgent.effectiveCLI() != "claude" {
+		t.Fatalf("sync switch effectiveCLI = %q, want claude", matchAgent.effectiveCLI())
+	}
+	if matchAgent.effectiveConversationID() != "" {
+		t.Fatalf("sync switch kept old ConversationID: %q", matchAgent.effectiveConversationID())
+	}
+	if matchAgent.HasBackgroundWatch() {
+		t.Fatal("sync switch must clear old bgWatch")
+	}
+	matchAgent.Activity.mu.Lock()
+	matchBGHeld := matchAgent.Activity.peers[matchPeer] != nil && matchAgent.Activity.peers[matchPeer].bgHeld
+	matchAgent.Activity.mu.Unlock()
+	if matchBGHeld {
+		t.Fatal("sync switch did not release bg activity hold")
+	}
+	if calls, locked := matchSender.snapshot(); calls == 0 || locked {
+		t.Fatalf("sync switch release invalid: idleCalls=%d lockedDuringIdle=%v", calls, locked)
+	}
+
+	// 2) Real switch inside dispatchLiveHC: clears watch before capture, uses
+	// cliHint=claude + empty cid, releases activity outside a.mu, disables agy fallback.
+	recHub2 := newBgRecordingHub(t)
+	readRunner := &beforeAfterReadRunner{
+		terminal:   HcTerminal{Address: "t155", Status: "idle", State: "live", Agent: "claude", Cwd: "/proj"},
+		beforeText: "시작\n",
+		afterText:  "시작\n클로드 최종 답변입니다.",
+	}
+	tracker := &waitFlushTracker{}
+	agent := &HerdrAgent{
+		Hub:               recHub2.client,
+		Runner:            readRunner,
+		Terminal:          "t155",
+		Alias:             "ClaudeBot",
+		CLI:               "agy",
+		ConversationID:    "cid-agy",
+		Cwd:               "/proj",
+		ReplyWait:         300 * time.Millisecond,
+		ReplyPollInterval: 5 * time.Millisecond,
+		Transcripts:       tracker,
+		ReplyRefiner:      transcripts.ExtractRefinedHcReply,
+		ScreenActivityFn:  func(string) bool { return false },
+		LiveStatusFn:      func(string) string { return "" },
+		AgyRunner:         dummyAgyRunner{},
+	}
+	sender := &lockCheckingActivitySender{agent: agent}
+	agent.Activity = NewActivityStreamer(ActivityStreamerConfig{Sender: sender})
+	peerID := agent.activityPeerID()
+	agent.Activity.HoldBackground(ctx, peerID, "old background work", time.Now().Add(time.Minute))
+	agent.mu.Lock()
+	agent.bgWatch = &herdrBgWatch{
+		fromID: "ceo", fromKind: "human", roomID: "room-1",
+		cursor: "c1", cursorPath: "/tmp/old-watch.jsonl",
+		expiresAt: time.Now().Add(time.Hour), relaysLeft: 1,
+	}
+	agent.mu.Unlock()
+
+	botMsg := hub.Message{ID: 9, FromID: "bot1", FromKind: "agent", FromRole: "agent", RoomID: "room-1", Text: "리뷰"}
+	term := HcTerminal{Address: "t155", Status: "idle", State: "live", Agent: "claude", Cwd: "/proj"}
+	if err := agent.dispatchLiveHC(ctx, botMsg, term, "prompt", "[peers-bridge · bot1]", false); err != nil {
+		t.Fatal(err)
+	}
+	if agent.liveCLI != "claude" || agent.effectiveCLI() != "claude" {
+		t.Fatalf("live CLI not reconciled: liveCLI=%q effective=%q", agent.liveCLI, agent.effectiveCLI())
+	}
+	if agent.effectiveConversationID() != "" {
+		t.Fatalf("switched CLI must not reuse old ConversationID: %q", agent.effectiveConversationID())
+	}
+	if agent.canUseAgyFallback() {
+		t.Fatal("switched claude CLI must disable agy fallback")
+	}
+	if agent.HasBackgroundWatch() {
+		t.Fatal("old agy bgWatch must not be restored after CLI switch")
+	}
+	tracker.mu.Lock()
+	snapshots := append([]herdrSnapshotCall(nil), tracker.snapshots...)
+	tracker.mu.Unlock()
+	if len(snapshots) != 1 {
+		t.Fatalf("transcript SnapshotCursor calls = %d, want 1", len(snapshots))
+	}
+	if snapshots[0].cli != "claude" || snapshots[0].cid != "" {
+		t.Fatalf("snapshot args = %+v, want cli=claude cid=\"\"", snapshots[0])
+	}
+	agent.Activity.mu.Lock()
+	bgHeld := agent.Activity.peers[peerID] != nil && agent.Activity.peers[peerID].bgHeld
+	agent.Activity.mu.Unlock()
+	if bgHeld {
+		t.Fatal("releaseBgWatchActivity was not called; bg activity hold still pinned")
+	}
+	idleCalls, locked := sender.snapshot()
+	if idleCalls == 0 {
+		t.Fatal("expected activity idle release after CLI switch")
+	}
+	if locked {
+		t.Fatal("releaseBgWatchActivity must be called outside a.mu (activity emit observed lock held)")
+	}
+	sent := recHub2.messages()
+	foundReply := false
+	for _, m := range sent {
+		if strings.Contains(m.Text, "클로드 최종 답변입니다.") {
+			foundReply = true
+		}
+	}
+	if !foundReply {
+		t.Fatalf("expected final screen reply sent, got %+v", sent)
+	}
+}
+
+func TestHerdrUnsupportedLiveCLISkipsTranscriptDiscovery(t *testing.T) {
+	for _, cli := range []string{"devin", "grok"} {
+		t.Run(cli, func(t *testing.T) {
+			recHub := newBgRecordingHub(t)
+			tracker := &waitFlushTracker{}
+			runner := &beforeAfterReadRunner{
+				terminal:   HcTerminal{Address: "t-unsupported", Status: "idle", State: "live", Agent: cli},
+				beforeText: "이전 화면\n",
+				afterText:  "이전 화면\n화면 캡처 최종 답변입니다.",
+			}
+			ag := &HerdrAgent{
+				Hub:               recHub.client,
+				Runner:            runner,
+				Terminal:          "t-unsupported",
+				Alias:             "UnsupportedBot",
+				CLI:               cli,
+				ConversationID:    "other-session-cid",
+				Cwd:               "/proj",
+				ReplyWait:         200 * time.Millisecond,
+				ReplyPollInterval: 5 * time.Millisecond,
+				Transcripts:       tracker,
+				ReplyRefiner:      transcripts.ExtractRefinedHcReply,
+				ScreenActivityFn:  func(string) bool { return false },
+				LiveStatusFn:      func(string) string { return "" },
+			}
+			msg := hub.Message{ID: 1, FromID: "ceo", FromRole: "human", RoomID: "room-1", Text: "안녕"}
+			term := HcTerminal{Address: "t-unsupported", Status: "idle", State: "live", Agent: cli}
+			if err := ag.dispatchLiveHC(context.Background(), msg, term, "prompt", "[peers-bridge · CEO]", false); err != nil {
+				t.Fatal(err)
+			}
+			tracker.mu.Lock()
+			snapshots := len(tracker.snapshots)
+			polls := tracker.polls
+			tracker.mu.Unlock()
+			if snapshots != 0 || polls != 0 {
+				t.Fatalf("unsupported CLI %q touched transcripts: snapshots=%d polls=%d", cli, snapshots, polls)
+			}
+			sent := recHub.messages()
+			found := false
+			for _, m := range sent {
+				if strings.Contains(m.Text, "other-session-cid") {
+					t.Fatalf("cross-session bleed detected: %+v", sent)
+				}
+				if strings.Contains(m.Text, "화면 캡처 최종 답변입니다.") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("expected screen-capture reply for %q, got %+v", cli, sent)
+			}
+		})
+	}
+}

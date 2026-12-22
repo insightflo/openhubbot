@@ -323,6 +323,43 @@ var herdrDiscoverableAIAgents = map[string]struct{}{
 	"opencode":    {},
 }
 
+// HerdrResolveAgentCLI resolves a live terminal agent/binary name to a canonical
+// CLI identifier using an exact allowlist only (no prefix or wildcard matching).
+// Shells and unknown binaries return "".
+func HerdrResolveAgentCLI(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(s, "\\", "/")))
+	for _, suffix := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(base, suffix) {
+			base = strings.TrimSuffix(base, suffix)
+			break
+		}
+	}
+	switch base {
+	case "claude", "claude-code", "claude-cli":
+		return "claude"
+	case "codex", "codex-cli", "openai-codex":
+		return "codex"
+	case "gemini", "gemini-cli":
+		return "gemini"
+	case "agy", "antigravity", "antigravity-cli":
+		return "agy"
+	case "pi", "pi-coding-agent":
+		return "pi"
+	case "devin", "devin-cli":
+		return "devin"
+	case "grok", "grok-cli":
+		return "grok"
+	case "opencode":
+		return "opencode"
+	default:
+		return ""
+	}
+}
+
 // IsDiscoverableHerdrTerminal reports whether t is a live, local, top-level
 // interactive AI CLI terminal eligible for dynamic host discovery.
 func IsDiscoverableHerdrTerminal(t HcTerminal) bool {
@@ -336,7 +373,11 @@ func IsDiscoverableHerdrTerminal(t HcTerminal) bool {
 	if strings.TrimSpace(t.Parent) != "" {
 		return false
 	}
-	_, ok := herdrDiscoverableAIAgents[strings.ToLower(strings.TrimSpace(t.Agent))]
+	agent := strings.ToLower(strings.TrimSpace(t.Agent))
+	if canonical := HerdrResolveAgentCLI(agent); canonical != "" {
+		agent = canonical
+	}
+	_, ok := herdrDiscoverableAIAgents[agent]
 	return ok
 }
 
@@ -869,6 +910,7 @@ type HerdrAgent struct {
 	lastActivityDetail      string
 	confirmedTranscriptPath string
 	confirmedTranscriptCLI  string
+	liveCLI                 string
 }
 
 func (a *HerdrAgent) effectiveAlias() string {
@@ -923,8 +965,48 @@ func (a *HerdrAgent) postWaitSettleGrace(pollInterval time.Duration) time.Durati
 	return window
 }
 
+// configuredCLI resolves the immutable configured a.CLI. Exact allowlist names
+// canonicalize; unknown non-empty values keep their trimmed/lowercased form so
+// legacy configured prefixes (e.g. "claude-*") retain their historical behavior.
+// An empty configured CLI defaults to "agy".
+func (a *HerdrAgent) configuredCLI() string {
+	raw := strings.TrimSpace(a.CLI)
+	if raw == "" {
+		return "agy"
+	}
+	if resolved := HerdrResolveAgentCLI(raw); resolved != "" {
+		return resolved
+	}
+	return strings.ToLower(raw)
+}
+
+func (a *HerdrAgent) effectiveCLILocked() string {
+	if a.liveCLI != "" {
+		return a.liveCLI
+	}
+	return a.configuredCLI()
+}
+
+func (a *HerdrAgent) effectiveCLI() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.effectiveCLILocked()
+}
+
+// effectiveConversationID returns the configured conversation id only while the
+// live CLI still matches the configured CLI. After a live CLI switch the old
+// conversation id belongs to a different CLI session and must not be reused.
+func (a *HerdrAgent) effectiveConversationID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.effectiveCLILocked() != a.configuredCLI() {
+		return ""
+	}
+	return a.ConversationID
+}
+
 func (a *HerdrAgent) resolvedCLI() string {
-	raw := strings.ToLower(strings.TrimSpace(a.CLI))
+	raw := strings.ToLower(strings.TrimSpace(a.effectiveCLI()))
 	if raw == "" {
 		return ""
 	}
@@ -948,7 +1030,7 @@ func (a *HerdrAgent) resolvedCLI() string {
 }
 
 func (a *HerdrAgent) confirmedTranscriptPathFor(cli string) string {
-	if strings.TrimSpace(a.ConversationID) != "" {
+	if strings.TrimSpace(a.effectiveConversationID()) != "" {
 		return ""
 	}
 	wantCLI := HerdrNormalizeCLIKind(cli)
@@ -967,7 +1049,7 @@ func (a *HerdrAgent) confirmedTranscriptPathFor(cli string) string {
 }
 
 func (a *HerdrAgent) rememberConfirmedTranscript(cli, path string) {
-	if strings.TrimSpace(a.ConversationID) != "" {
+	if strings.TrimSpace(a.effectiveConversationID()) != "" {
 		return
 	}
 	path = strings.TrimSpace(path)
@@ -984,11 +1066,32 @@ func (a *HerdrAgent) rememberConfirmedTranscript(cli, path string) {
 	a.mu.Unlock()
 }
 
-func (a *HerdrAgent) clearConfirmedTranscript() {
-	a.mu.Lock()
+func (a *HerdrAgent) clearConfirmedTranscriptLocked() {
 	a.confirmedTranscriptPath = ""
 	a.confirmedTranscriptCLI = ""
+}
+
+func (a *HerdrAgent) clearConfirmedTranscript() {
+	a.mu.Lock()
+	a.clearConfirmedTranscriptLocked()
 	a.mu.Unlock()
+}
+
+// reconcileLiveCLILocked aligns the agent's runtime CLI with the live terminal
+// agent. Callers must hold a.mu and only reconcile while not dispatching. It
+// clears the stale confirmed transcript, drops any armed background watch from
+// the previous CLI, and reports whether the caller must release the peer's
+// background activity pin after unlocking.
+func (a *HerdrAgent) reconcileLiveCLILocked(liveAgent string) (switched bool, releaseActivity bool) {
+	next := HerdrResolveAgentCLI(liveAgent)
+	if next == "" || next == a.effectiveCLILocked() {
+		return false, false
+	}
+	a.liveCLI = next
+	a.clearConfirmedTranscriptLocked()
+	hadWatch := a.bgWatch != nil
+	a.bgWatch = nil
+	return true, hadWatch
 }
 
 func isSupportedBgWatchProvider(provider string) bool {
@@ -1061,8 +1164,7 @@ func (a *HerdrAgent) canUseAgyFallback() bool {
 	if a.AgyRunner == nil {
 		return false
 	}
-	cli := strings.TrimSpace(a.CLI)
-	return cli == "" || strings.EqualFold(cli, "agy")
+	return a.effectiveCLI() == "agy"
 }
 
 func (a *HerdrAgent) log(msg string) {
@@ -1749,10 +1851,17 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 		return a.interruptGen != turnGen
 	}
 
+	// Unsupported live CLIs (e.g. devin/grok) have no transcript reader: never
+	// pass a cursor (or an empty CLI hint) into transcript polling, otherwise
+	// another session's transcript can bleed into this conversation.
+	if eff := a.effectiveCLI(); eff != "" && HerdrNormalizeCLIKind(eff) == "" {
+		txCursor = nil
+	}
+
 	provider := ""
 	sawLocalInput := false
 	unconfirmedLocalSeen := false
-	cursorConfirmed := strings.TrimSpace(a.ConversationID) != ""
+	cursorConfirmed := strings.TrimSpace(a.effectiveConversationID()) != ""
 	sawTurnStarted := false
 	markerLineIdx := 0
 	hasMarkerLine := false
@@ -2038,10 +2147,23 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				after, readErr := a.Runner.Read(ctx, terminal, 300)
 				if readErr == nil {
 					lastScreen = after
-					raw := a.refineReply(before, after, marker)
-					reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...)
-					if strings.TrimSpace(reply) != "" {
-						return decorateOutcome(herdrWaitOutcome{reply: reply, silent: silent, lastScreen: after, nextCursor: txCursor}), nil
+					screenActive := a.ScreenActivityFn != nil && a.ScreenActivityFn(after)
+					if screenActive && waitErr == nil && !waitTimedOut {
+						// Clean early `hc wait` while a foreground spinner is still active:
+						// settle before accepting any intermediate prose.
+						waitDone = nil
+						postWaitMode = true
+						postWaitTranscriptPolls = 0
+						postWaitSawTurnStarted = hasLastTx && lastTx.TurnStarted
+						notePostWaitActive()
+						continue
+					}
+					if !screenActive {
+						raw := a.refineReply(before, after, marker)
+						reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...)
+						if strings.TrimSpace(reply) != "" {
+							return decorateOutcome(herdrWaitOutcome{reply: reply, silent: silent, lastScreen: after, nextCursor: txCursor}), nil
+						}
 					}
 				}
 				stillWorking := (hasLastTx && lastTx.IsWorking) || (a.ScreenActivityFn != nil && a.ScreenActivityFn(lastScreen))
@@ -2809,7 +2931,7 @@ func (a *HerdrAgent) restoreSupersededBackgroundWatch(superseded *herdrBgWatch, 
 			a.resolvedCLI(),
 		)
 		if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
-			snap := snapper.SnapshotCursorForPath(cliHint, strings.TrimSpace(effectiveCWD), strings.TrimSpace(a.ConversationID), pinnedPath)
+			snap := snapper.SnapshotCursorForPath(cliHint, strings.TrimSpace(effectiveCWD), strings.TrimSpace(a.effectiveConversationID()), pinnedPath)
 			if snap != nil {
 				if snapPath := HerdrTranscriptCursorPath(snap); snapPath == "" || snapPath == pinnedPath {
 					watchCursor = snap
@@ -2870,8 +2992,14 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 
 	// Every live dispatch — including a forced !! dispatch that deliberately
 	// bypasses dispatchMu — gets a new sequence number and supersedes any armed
-	// background watch before the prompt is sent to the terminal.
+	// background watch before the prompt is sent to the terminal. Reconcile the
+	// live CLI BEFORE capturing superseded so a CLI switch drops the previous
+	// CLI's watch and it can never be resurrected by restoreSupersededBackgroundWatch.
 	a.mu.Lock()
+	var switchedLiveCLI, releaseLiveActivity bool
+	if !a.dispatching {
+		switchedLiveCLI, releaseLiveActivity = a.reconcileLiveCLILocked(t.Agent)
+	}
 	a.dispatchSeq++
 	mySeq := a.dispatchSeq
 	turnGen := a.interruptGen
@@ -2880,6 +3008,13 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 	superseded := a.bgWatch
 	a.bgWatch = nil
 	a.mu.Unlock()
+	if switchedLiveCLI {
+		a.log(fmt.Sprintf("[herdr:%s] reconciled live CLI to %s", a.effectiveAlias(), t.Agent))
+	}
+	if releaseLiveActivity {
+		a.logBgWatchCleared("cli_switch")
+		a.releaseBgWatchActivity(ctx)
+	}
 	senderLabel := firstNonEmptyString(strings.TrimSpace(m.FromAlias), strings.TrimSpace(m.FromID), "user")
 	var activityLease *ActivityLease
 	if a.Activity != nil {
@@ -2925,17 +3060,21 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 
 	var txCursor any
 	if a.Transcripts != nil {
-		cliHint := firstNonEmptyString(strings.TrimSpace(a.CLI), strings.TrimSpace(t.Agent))
-		cid := strings.TrimSpace(a.ConversationID)
-		if cid == "" {
-			if pref := a.confirmedTranscriptPathFor(cliHint); pref != "" {
-				if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
-					txCursor = snapper.SnapshotCursorForPath(cliHint, effectiveCWD, "", pref)
+		cliHint := a.effectiveCLI()
+		// Unsupported live CLIs (devin/grok, etc.) must skip transcript discovery
+		// completely and fall back to screen capture only.
+		if cliHint == "" || HerdrNormalizeCLIKind(cliHint) != "" {
+			cid := strings.TrimSpace(a.effectiveConversationID())
+			if cid == "" {
+				if pref := a.confirmedTranscriptPathFor(cliHint); pref != "" {
+					if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
+						txCursor = snapper.SnapshotCursorForPath(cliHint, effectiveCWD, "", pref)
+					}
 				}
 			}
-		}
-		if txCursor == nil && (cliHint != "" || effectiveCWD != "" || cid != "") {
-			txCursor = a.Transcripts.SnapshotCursor(cliHint, effectiveCWD, cid)
+			if txCursor == nil && (cliHint != "" || effectiveCWD != "" || cid != "") {
+				txCursor = a.Transcripts.SnapshotCursor(cliHint, effectiveCWD, cid)
+			}
 		}
 	}
 
@@ -3090,7 +3229,7 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 						a.resolvedCLI(),
 					)
 					if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
-						if snap := snapper.SnapshotCursorForPath(cliHint, effectiveCWD, strings.TrimSpace(a.ConversationID), pinnedPath); snap != nil {
+						if snap := snapper.SnapshotCursorForPath(cliHint, effectiveCWD, strings.TrimSpace(a.effectiveConversationID()), pinnedPath); snap != nil {
 							if snapPath := HerdrTranscriptCursorPath(snap); snapPath == "" || snapPath == pinnedPath {
 								armOutcome.nextCursor = snap
 								armOutcome.cursorPath = pinnedPath
@@ -3153,7 +3292,7 @@ func (a *HerdrAgent) dispatchClosedAgy(ctx context.Context, m hub.Message, promp
 		a.safeSetActivity(ctx, "working", fmt.Sprintf("%s 요청 처리 중 (자동 재개)…", senderLabel), true)
 	}
 
-	reply, runErr := a.AgyRunner.RunResume(ctx, a.Cwd, a.ConversationID, prompt)
+	reply, runErr := a.AgyRunner.RunResume(ctx, a.Cwd, a.effectiveConversationID(), prompt)
 	a.markDelivered(ctx, m)
 
 	isFallback := false
@@ -3970,6 +4109,21 @@ func syncHerdrSessionStatuses(ctx context.Context, runner HcRunnerInterface, sto
 		}
 		live := found && IsLiveTerminal(entry)
 		working := found && IsBusyTerminal(entry)
+		if found && live {
+			ch.agent.mu.Lock()
+			var switchedCLI, releaseCLIActivity bool
+			if !ch.agent.dispatching {
+				switchedCLI, releaseCLIActivity = ch.agent.reconcileLiveCLILocked(entry.Agent)
+			}
+			ch.agent.mu.Unlock()
+			if switchedCLI {
+				ch.agent.log(fmt.Sprintf("[herdr:%s] reconciled live CLI to %s", ch.agent.effectiveAlias(), entry.Agent))
+			}
+			if releaseCLIActivity {
+				ch.agent.logBgWatchCleared("cli_switch")
+				ch.agent.releaseBgWatchActivity(ctx)
+			}
+		}
 		ch.agent.safeSetSummary(ctx, live)
 		ch.agent.PollBackgroundFollowup(ctx)
 

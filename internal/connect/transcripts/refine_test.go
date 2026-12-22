@@ -248,3 +248,153 @@ func TestNormalDirectoryTreeNotTreatedAsTipChrome(t *testing.T) {
 		t.Fatal("tipChromeRe must not match plain box-drawing directory trees")
 	}
 }
+
+const claudeNBSP = "\u00a0"
+
+func claudeBottomBox(extraFooter ...string) string {
+	box := "────────────────────────────────────────────────────────────────\n" +
+		"❯" + claudeNBSP + "/\n" +
+		"────────────────────────────────────────────────────────────────\n"
+	footer := "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 6 agents\n"
+	if len(extraFooter) > 0 {
+		footer = strings.Join(extraFooter, "\n") + "\n"
+	}
+	return box + footer
+}
+
+func TestClaudeCLINBSPFooterIncidentNeverLeaksAsReply(t *testing.T) {
+	// Real t155 incident shape: NBSP input box, box-drawing rules, status emoji,
+	// bypass-permissions footer with "esc to interrupt · ← 6 agents".
+	before := "> [peers-bridge · CEO] 상태 확인\n\n" +
+		"  이전 답변입니다.\n" +
+		"────────────────────────────────────────────────────────────────\n" +
+		"❯" + claudeNBSP + "/\n" +
+		"────────────────────────────────────────────────────────────────\n" +
+		"  🤖 Claude Opus\n" +
+		"  🧠 high effort\n" +
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 6 agents\n"
+	after := "> [peers-bridge · CEO] 상태 확인\n\n" +
+		"  이전 답변입니다.\n\n" +
+		"  새 답변입니다.\n" +
+		"────────────────────────────────────────────────────────────────\n" +
+		"❯" + claudeNBSP + "/\n" +
+		"────────────────────────────────────────────────────────────────\n" +
+		"  🤖 Claude Opus\n" +
+		"  🧠 high effort\n" +
+		"  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 6 agents\n"
+
+	got := ExtractRefinedHcReply(before, after, "[peers-bridge · CEO]")
+	if got != "새 답변입니다." {
+		t.Fatalf("ExtractRefinedHcReply = %q, want %q", got, "새 답변입니다.")
+	}
+	for _, leaked := range []string{
+		"────────────────", "❯", "⏵⏵", "bypass permissions", "esc to interrupt",
+		"← 6 agents", "🤖", "🧠",
+	} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("reply leaked TUI footer %q: %q", leaked, got)
+		}
+	}
+
+	// Only the footer/box present: nothing remains after bounded cut + chrome strip.
+	onlyFooter := "✻ Churned for 3s\n" +
+		"  ⎿  Tip: Use /status to inspect the current session.\n" +
+		claudeBottomBox()
+	if got := ExtractRefinedHcReply("", onlyFooter, ""); got != "" {
+		t.Fatalf("footer-only screen leaked reply: %q", got)
+	}
+
+	// StripTUIFooter drops from the top rule through the end of the screen.
+	if got := StripTUIFooter("본문입니다.\n" + claudeBottomBox()); got != "본문입니다." {
+		t.Fatalf("StripTUIFooter = %q, want 본문입니다.", got)
+	}
+
+	// barePromptRe accepts NBSP, col0UserPromptRe stays ordinary-space only.
+	if !barePromptRe.MatchString("❯" + claudeNBSP + " ") {
+		t.Fatal("barePromptRe must accept NBSP prompt line")
+	}
+	if col0UserPromptRe.MatchString("❯" + claudeNBSP + "/") {
+		t.Fatal("col0UserPromptRe must not match NBSP input-box line")
+	}
+}
+
+func TestBottomInputBoxTruncationEdgeCases(t *testing.T) {
+	// Non-empty typed input.
+	typed := "본문입니다.\n" +
+		"────────────────────────\n" +
+		"❯ 빌드 로그 확인해줘\n" +
+		"────────────────────────\n" +
+		"  ⏵⏵ bypass permissions · ← 6 agents\n"
+	if got := StripTUIFooter(typed); got != "본문입니다." {
+		t.Fatalf("typed input box StripTUIFooter = %q", got)
+	}
+
+	// Multi-line wrapped input: only the first line starts with the prompt glyph.
+	wrapped := "본문입니다.\n" +
+		"────────────────────────\n" +
+		"❯ 첫 줄 입력\n" +
+		"  이어지는 두 번째 줄\n" +
+		"  세 번째 줄\n" +
+		"────────────────────────\n" +
+		"  ⏵⏵ bypass permissions · ← 6 agents\n"
+	if got := StripTUIFooter(wrapped); got != "본문입니다." {
+		t.Fatalf("wrapped input box StripTUIFooter = %q", got)
+	}
+
+	// Labeled top rule.
+	labeled := "본문입니다.\n" +
+		"─── input ───\n" +
+		"❯ /\n" +
+		"────────────────────────\n" +
+		"  ⏵⏵ bypass permissions · ← 6 agents\n"
+	if got := StripTUIFooter(labeled); got != "본문입니다." {
+		t.Fatalf("labeled top rule StripTUIFooter = %q", got)
+	}
+
+	// Markdown horizontal rules and blockquote must be preserved untouched.
+	markdown := "본문입니다.\n---\n> 인용문입니다.\n---"
+	if got := StripTUIFooter(markdown); got != markdown {
+		t.Fatalf("markdown was truncated: %q", got)
+	}
+	if got := StripTUIChrome(markdown); got != markdown {
+		t.Fatalf("StripTUIChrome mangled markdown: %q", got)
+	}
+}
+
+func TestClaudeSpinnerAndSubOutputActivityDetection(t *testing.T) {
+	// Intermediate prose + active multi-word spinner + ⎿ sub-output block.
+	busy := "> [peers-bridge · CEO] 테스트해줘\n" +
+		"먼저 코드를 확인하겠습니다.\n" +
+		"✳ Running tests… (4s)\n" +
+		"  ⎿  Tip: Use /status to inspect the current session.\n" +
+		"    deeper-indented continuation line\n" +
+		"  … +3 pending\n" +
+		claudeBottomBox()
+	if !ScreenHasForegroundActivity(busy) {
+		t.Fatal("active Claude spinner with intermediate prose must be detected as foreground activity")
+	}
+
+	// A bare ⎿ tip/continuation block with no spinner must NOT be foreground activity.
+	tipOnly := "> [peers-bridge · CEO] 테스트해줘\n" +
+		"완료했습니다.\n" +
+		"  ⎿  Tip: Use /status to inspect the current session.\n" +
+		"    deeper-indented continuation line\n" +
+		"  … +3 pending\n" +
+		claudeBottomBox()
+	if ScreenHasForegroundActivity(tipOnly) {
+		t.Fatal("⎿ sub-output lines must never be flagged as foreground activity")
+	}
+
+	// Completed turn + ⎿ tip + footer is idle.
+	done := "> [peers-bridge · CEO] 테스트해줘\n" +
+		"완료했습니다.\n" +
+		"✻ Baked for 14s\n" +
+		"  ⎿  Tip: Use /status to inspect the current session.\n" +
+		claudeBottomBox()
+	if ScreenHasForegroundActivity(done) {
+		t.Fatal("completed turn (timing summary + ⎿ tip + footer) must be idle")
+	}
+	if got := ExtractRefinedHcReply("", done, ""); got != "완료했습니다." {
+		t.Fatalf("ExtractRefinedHcReply(completed) = %q, want 완료했습니다.", got)
+	}
+}
