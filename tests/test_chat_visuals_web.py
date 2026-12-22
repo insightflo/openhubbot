@@ -345,7 +345,7 @@ class ChatVisualsStaticTests(unittest.TestCase):
     def test_skills_prompt_is_byte_for_byte_parity(self) -> None:
         skills = SKILLS_PATH.read_text(encoding="utf-8")
         self.assertIn('prompt: "' + EXPECTED_EXEC_PROMPT + '",', skills)
-        self.assertIn('export const PROMPT_SECTION_MAX_CHARS = 2400;', skills)
+        self.assertIn('export const PROMPT_SECTION_MAX_CHARS = 3600;', skills)
 
     def test_engine_prompt_has_chat_mode_visual_instruction(self) -> None:
         engine = ENGINE_PATH.read_text(encoding="utf-8")

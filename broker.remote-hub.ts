@@ -2150,6 +2150,7 @@ function enforceHubBotInternalContextByteBudget(
   popTailWhileOver("recent_messages", 6);
   popTailWhileOver("pending_approvals", 0);
   popTailWhileOver("routines", 0);
+  popTailWhileOver("custom_skills", 0);
   popTailWhileOver("dossiers", 0);
   popTailWhileOver("memories", 0);
 
@@ -2727,6 +2728,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     direct_rooms: directRooms,
     memories,
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
+    custom_skills: hubBotSkills.listCustomSkills(),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     briefing: hubBotOps.computeBriefing(),
@@ -2772,6 +2774,86 @@ function hideAllCompletedTaskRooms(): { hidden_room_ids: string[]; added_count: 
   return { hidden_room_ids: next.hidden_room_ids, added_count: next.added_count };
 }
 
+const HUBBOT_ROUTINE_OVER_FREQUENT_MINUTES = 60;
+const HUBBOT_ROUTINE_NOISY_MIN_RUNS = 3;
+const HUBBOT_ROUTINE_NOISY_SILENT_RATIO = 0.7;
+const HUBBOT_ROUTINE_STALE_PAUSED_MS = 14 * 86_400_000;
+
+/**
+ * Read-only routine hygiene summary for the self-audit snapshot. Run counts
+ * come from one `GROUP BY routine_id` aggregate over the retained run history
+ * (no per-routine queries); everything else derives from the routine list the
+ * caller already loaded. Findings are suggestions only; nothing is changed.
+ */
+function computeHubBotRoutineHygiene(
+  routines: Array<{
+    id: number;
+    title: string;
+    prompt: string;
+    enabled: boolean;
+    schedule_kind: string;
+    interval_minutes: number;
+    updated_at: number;
+  }>,
+  nowMs: number,
+): Record<string, unknown> {
+  const runStats = new Map<number, { total: number; silent: number }>();
+  const rows = db.query(
+    `SELECT routine_id, COUNT(*) AS total_runs,
+            SUM(CASE WHEN status = 'silent' THEN 1 ELSE 0 END) AS silent_runs
+       FROM hubbot_routine_runs
+      GROUP BY routine_id`,
+  ).all() as Array<{ routine_id: number; total_runs: number; silent_runs: number | null }>;
+  for (const row of rows) {
+    runStats.set(Number(row.routine_id), { total: Number(row.total_runs) || 0, silent: Number(row.silent_runs) || 0 });
+  }
+  const overFrequent = routines
+    .filter((routine) => routine.enabled && routine.schedule_kind === "interval"
+      && routine.interval_minutes > 0 && routine.interval_minutes < HUBBOT_ROUTINE_OVER_FREQUENT_MINUTES)
+    .map((routine) => ({ id: routine.id, title: routine.title, interval_minutes: routine.interval_minutes }));
+  const noisySilent = routines.flatMap((routine) => {
+    const stats = runStats.get(routine.id);
+    if (!stats || stats.total < HUBBOT_ROUTINE_NOISY_MIN_RUNS) return [];
+    const ratio = stats.silent / stats.total;
+    if (ratio < HUBBOT_ROUTINE_NOISY_SILENT_RATIO) return [];
+    return [{
+      id: routine.id,
+      title: routine.title,
+      silent_runs: stats.silent,
+      total_runs: stats.total,
+      silent_ratio: Math.round(ratio * 100) / 100,
+    }];
+  });
+  const stalePaused = routines
+    .filter((routine) => !routine.enabled && nowMs - (Number(routine.updated_at) || 0) > HUBBOT_ROUTINE_STALE_PAUSED_MS)
+    .map((routine) => ({ id: routine.id, title: routine.title, updated_at: routine.updated_at }));
+  const byPrompt = new Map<string, typeof routines>();
+  for (const routine of routines) {
+    const key = String(routine.prompt ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+    if (!key) continue;
+    const group = byPrompt.get(key);
+    if (group) group.push(routine);
+    else byPrompt.set(key, [routine]);
+  }
+  const duplicatePrompts = [...byPrompt.entries()]
+    .filter(([, group]) => group.length >= 2)
+    .map(([key, group]) => ({
+      prompt_prefix: clipTaskSnippet(key, 80),
+      routine_ids: group.map((routine) => routine.id),
+      titles: group.map((routine) => routine.title),
+    }));
+  const active = routines.filter((routine) => routine.enabled).length;
+  return {
+    total_routines: routines.length,
+    active_routines: active,
+    paused_routines: routines.length - active,
+    over_frequent: overFrequent,
+    noisy_silent: noisySilent,
+    stale_paused: stalePaused,
+    duplicate_prompts: duplicatePrompts,
+  };
+}
+
 /**
  * `GET /api/hubbot/internal/self-audit`: one durable ops-health snapshot for
  * the mighty-ops loop. Purely additive keys; nothing here mutates state.
@@ -2800,8 +2882,8 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
     .filter((peer) => (peer.status ?? "online") === "offline")
     .map((peer) => ({ id: peer.id, name: hostLabel(peer) }))
     .sort((a, b) => a.name.localeCompare(b.name));
-  const routineFailures = hubBotRoutines
-    .listRoutines({ includeRuns: false })
+  const routines = hubBotRoutines.listRoutines({ includeRuns: false });
+  const routineFailures = routines
     .filter((routine) => (Number(routine.consecutive_failures) || 0) > 0 || routine.last_status === "error")
     .map((routine) => ({
       id: routine.id,
@@ -2813,6 +2895,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
   const hiddenRoomIds = new Set(readHiddenTaskRoomPrefs().hidden_room_ids);
   const hideableCompletedRooms = doneTaskRoomIds().filter((roomId) => !hiddenRoomIds.has(roomId)).length;
   const memoryHygiene = hubBotOps.getMemoryHygiene();
+  const routineHygiene = computeHubBotRoutineHygiene(routines, Date.now());
   return Response.json(
     {
       ok: true,
@@ -2823,6 +2906,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
       stale_hosts: staleHosts,
       disconnected_hosts: disconnectedHosts,
       routine_failures: routineFailures,
+      routine_hygiene: routineHygiene,
       active_suppressions: memoryHygiene.suppression_count,
       memory_hygiene: memoryHygiene,
       pending_approvals_count: countPendingApprovals(),
@@ -3677,6 +3761,8 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   }
   if (
     sub === "/skills" ||
+    sub === "/skills/custom" ||
+    /^\/skills\/custom\/[^/]+$/.test(sub) ||
     sub === "/dream" ||
     sub === "/dream/history" ||
     sub === "/neverstuck/diagnose" ||
@@ -4711,7 +4797,12 @@ async function handleHubBotSkillsRoute(req: Request, url: URL, sub: string, meth
   if (sub === "/skills") {
     if (method === "GET") {
       return Response.json(
-        { ok: true, skills: hubBotSkills.listSkills(), enabled_skills: hubBotSkills.getEnabledSkillIds() },
+        {
+          ok: true,
+          skills: hubBotSkills.listSkills(),
+          enabled_skills: hubBotSkills.getEnabledSkillIds(),
+          custom_skills: hubBotSkills.listCustomSkills(),
+        },
         { headers: { "Cache-Control": "no-store" } },
       );
     }
@@ -4727,6 +4818,38 @@ async function handleHubBotSkillsRoute(req: Request, url: URL, sub: string, meth
       broadcastSnapshot();
       return Response.json({ ok: true, skills: hubBotSkills.listSkills(), enabled_skills: ids });
     }
+  }
+  if (sub === "/skills/custom") {
+    if (method === "GET") {
+      return Response.json(
+        { ok: true, custom_skills: hubBotSkills.listCustomSkills() },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (method === "POST") {
+      const body = await readJsonObject(req, { allowEmpty: true });
+      const skill = hubBotSkills.createCustomSkill(body);
+      broadcastSnapshot();
+      return Response.json({ ok: true, skill }, { status: 201 });
+    }
+  }
+  const customRoute = /^\/skills\/custom\/([^/]+)$/.exec(sub);
+  if (customRoute && (method === "PUT" || method === "DELETE")) {
+    let key: string;
+    try {
+      key = decodeURIComponent(customRoute[1]);
+    } catch {
+      throw new HubBotSkillsError("invalid custom skill id", 400, "invalid_custom_skill");
+    }
+    if (method === "PUT") {
+      const body = await readJsonObject(req, { allowEmpty: true });
+      const skill = hubBotSkills.updateCustomSkill(key, body);
+      broadcastSnapshot();
+      return Response.json({ ok: true, skill });
+    }
+    const result = hubBotSkills.deleteCustomSkill(key);
+    broadcastSnapshot();
+    return Response.json({ ok: true, ...result });
   }
   if (method === "POST" && sub === "/dream") {
     const body = await readOptionalJsonObject(req);
@@ -21373,6 +21496,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && /^\/hubbot\/routines\/\d+$/.test(path)) ||
     (method === "POST" && /^\/hubbot\/routines\/\d+\/run$/.test(path)) ||
     ((method === "GET" || method === "PUT") && path === "/hubbot/skills") ||
+    ((method === "GET" || method === "POST") && path === "/hubbot/skills/custom") ||
+    ((method === "PUT" || method === "DELETE") && /^\/hubbot\/skills\/custom\/[^/]+$/.test(path)) ||
     (method === "POST" && (path === "/hubbot/dream" || path === "/hubbot/neverstuck/diagnose")) ||
     (method === "GET" && path === "/hubbot/dream/history") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/evolutions") ||

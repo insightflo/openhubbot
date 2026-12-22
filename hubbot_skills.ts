@@ -11,6 +11,8 @@
  *   - RRSI (정규화 자기진화 하네스)        — Apache-2.0 google-research/rrsi
  *   - Dreaming (유휴 기억 통합·패턴 정제)  — clean-room offline consolidation
  *   - Room Intel / Fleet Guard / Deadline & Decision Loop — clean-room COO pack
+ *   - Routine Hygiene / Friction Harvest / Persona Designer / HubBot Onboarding:
+ *     clean-room operator self-care pack (no upstream text reused)
  *
  * Licensed under AGPL-3.0 (see LICENSE); the design-derived portions remain
  * available under their upstream licenses as described in THIRD_PARTY_LICENSES.md.
@@ -49,7 +51,11 @@ export interface HubBotBuiltinSkill {
     | "delegation_boundary"
     | "proactive_followthrough"
     | "proactive_synthesis"
-    | "problem_solving";
+    | "problem_solving"
+    | "routine_hygiene"
+    | "friction_harvest"
+    | "persona_designer"
+    | "hubbot_onboarding";
   name: string;
   category:
     | "execution"
@@ -58,7 +64,8 @@ export interface HubBotBuiltinSkill {
     | "governance"
     | "coordination"
     | "operations"
-    | "executive";
+    | "executive"
+    | "orchestration";
   /** Whether a fresh hub (or a future skill unknown to stored overrides) starts enabled. */
   defaultEnabled: boolean;
   license: string;
@@ -218,6 +225,46 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
       "피라미드 결론: 결론·권고를 맨 앞에 두고 근거·다음 행동으로 닫고, 긴 분석은 단일 스크롤 시각 HTML 보고서로 발행한다. / Lead with the conclusion, close with evidence and next actions; publish long analyses as a single-scroll visual HTML report.",
     ],
   },
+  {
+    id: "routine_hygiene",
+    name: "Routine Hygiene (예약 루틴 정리·간격 점검)",
+    category: "operations",
+    defaultEnabled: true,
+    license: "Clean-room (AGPL-3.0)",
+    source_url: "https://github.com/insightflo/peers-bridge",
+    summary: "self-audit의 routine_hygiene 지표로 너무 잦은 간격, 대부분 조용히 끝나는 실행, 오래 멈춘 루틴, 같은 지시 반복을 찾아 정리안을 제안하고 확인 후에만 반영합니다.",
+    prompt: "routine_hygiene: 반복 루틴은 self-audit의 routine_hygiene 지표로 과다 빈도(60분 미만)·침묵 실행 과다·장기 일시정지·중복 지시를 점검하고 삭제·통합·간격 완화·활성화를 1줄 근거와 제안한다(자동 변경 금지, 확인 후 반영).",
+  },
+  {
+    id: "friction_harvest",
+    name: "Friction Harvest (반복 교정 수집·스킬화 제안)",
+    category: "operations",
+    defaultEnabled: true,
+    license: "Clean-room (AGPL-3.0)",
+    source_url: "https://github.com/insightflo/peers-bridge",
+    summary: "최근 대화에서 사용자가 거듭 바로잡거나 다시 요청한 지점을 모아, 커스텀 스킬·봇 지침·루틴 가운데 맞는 개선안을 근거와 함께 고르게 합니다.",
+    prompt: "friction_harvest: 최근 direct/task 대화에서 반복 교정·재요청·오해 패턴을 search_messages/read_room_messages로 모아 커스텀 스킬 생성·개선, 봇 지침, 루틴 중 적합한 안을 1줄 근거와 제안한다(단순 사실은 공유 메모리, 반복 절차·우회법만 스킬화, 기존 스킬 결함은 수정 우선, 선택 전 자동 생성 금지).",
+  },
+  {
+    id: "persona_designer",
+    name: "Persona Designer (봇 역할 설계·반영 확인)",
+    category: "orchestration",
+    defaultEnabled: true,
+    license: "Clean-room (AGPL-3.0)",
+    source_url: "https://github.com/insightflo/peers-bridge",
+    summary: "실제로 반복되는 업무가 있을 때만 새 봇이나 역할 변경을 설계하고, 책임 범위·제외 범위·말투·부르는 조건을 정리한 뒤 봇 목록에서 반영 여부를 다시 확인합니다.",
+    prompt: "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다.",
+  },
+  {
+    id: "hubbot_onboarding",
+    name: "HubBot Onboarding (초기 운영 기준 문답)",
+    category: "operations",
+    defaultEnabled: true,
+    license: "Clean-room (AGPL-3.0)",
+    source_url: "https://github.com/insightflo/peers-bridge",
+    summary: "시간대·호칭과 말투·정기 점검 주기 같은 기본 운영 기준이 비어 있으면 하나씩 물어 공유 메모리에 남기고, 멈춰 둔 점검 루틴은 동의를 받은 뒤에만 켭니다.",
+    prompt: "hubbot_onboarding: 초기 운영 기준이 비어 있으면 한 번에 한 가지씩(시간대·호칭과 말투·정기 점검 주기) 질문해 save_shared_memory로 저장하고, 일시정지된 점검 루틴은 동의 후에만 활성화한다.",
+  },
 ] as const;
 
 const BUILTIN_SKILL_IDS = HUBBOT_BUILTIN_SKILLS.map((skill) => skill.id) as string[];
@@ -225,10 +272,16 @@ const SKILL_SETTINGS_SCHEMA_VERSION = 2;
 // Skills that already existed when settings were stored as a bare enabled-id
 // array. Absence in that legacy format means "disabled" for these skills, but
 // it cannot mean "explicitly disabled" for skills added later
-// (proactive_synthesis, problem_solving).
-const LEGACY_ARRAY_SKILL_IDS = new Set(
-  BUILTIN_SKILL_IDS.filter((id) => id !== "proactive_synthesis" && id !== "problem_solving"),
-);
+// (proactive_synthesis, problem_solving, and the operator self-care pack).
+const POST_LEGACY_SKILL_IDS: ReadonlySet<string> = new Set([
+  "proactive_synthesis",
+  "problem_solving",
+  "routine_hygiene",
+  "friction_harvest",
+  "persona_designer",
+  "hubbot_onboarding",
+]);
+const LEGACY_ARRAY_SKILL_IDS = new Set(BUILTIN_SKILL_IDS.filter((id) => !POST_LEGACY_SKILL_IDS.has(id)));
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -298,6 +351,20 @@ export function ensureHubBotSkillsSchema(db: Database): void {
     )
   `);
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_dream_runs_created ON hubbot_dream_runs(created_at)");
+  db.run(`
+    CREATE TABLE IF NOT EXISTS hubbot_custom_skills (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'custom',
+      prompt TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT NOT NULL DEFAULT 'hubbot',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `);
   for (const [column, definition] of [
     ["kind", "TEXT NOT NULL DEFAULT 'rule'"],
     ["evidence", "TEXT NOT NULL DEFAULT ''"],
@@ -317,8 +384,8 @@ export function ensureHubBotSkillsSchema(db: Database): void {
 // ---------------------------------------------------------------------------
 
 const PREFLIGHT_MAX_CHARS = 1200;
-/** Budget for the `[활성 운영 스킬]` block: all 13 built-in skills fit with headroom. */
-export const PROMPT_SECTION_MAX_CHARS = 2400;
+/** Budget for the `[활성 운영 스킬]` block: all 17 built-in skills fit with headroom. */
+export const PROMPT_SECTION_MAX_CHARS = 3600;
 const EDIT_BUDGET_PER_ROUND = 2;
 const STALE_RULE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -499,6 +566,76 @@ function criticScreen(component: string, hypothesis: string, diffSummary: string
   return hits.join(" / ");
 }
 
+// ---------------------------------------------------------------------------
+// Custom skills (operator/HubBot-authored prompt fragments)
+// ---------------------------------------------------------------------------
+
+export interface HubBotCustomSkill {
+  id: number;
+  slug: string;
+  name: string;
+  category: string;
+  prompt: string;
+  enabled: boolean;
+  version: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HubBotCustomSkillInput {
+  slug?: unknown;
+  name?: unknown;
+  category?: unknown;
+  prompt?: unknown;
+  enabled?: unknown;
+  created_by?: unknown;
+}
+
+export type HubBotCustomSkillPatch = Omit<HubBotCustomSkillInput, "slug" | "created_by">;
+
+const CUSTOM_SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+const CUSTOM_SKILL_MAX_COUNT = 20;
+const CUSTOM_SKILL_NAME_MAX = 80;
+const CUSTOM_SKILL_CATEGORY_MAX = 32;
+const CUSTOM_SKILL_PROMPT_MAX = 400;
+
+function rowToCustomSkill(row: Record<string, unknown>): HubBotCustomSkill {
+  return {
+    id: Number(row.id),
+    slug: String(row.slug ?? ""),
+    name: String(row.name ?? ""),
+    category: String(row.category ?? "custom"),
+    prompt: String(row.prompt ?? ""),
+    enabled: Number(row.enabled ?? 1) !== 0,
+    version: Number(row.version ?? 1),
+    created_by: String(row.created_by ?? "hubbot"),
+    created_at: String(row.created_at ?? ""),
+    updated_at: String(row.updated_at ?? ""),
+  };
+}
+
+/** Trimmed bounded text field; `undefined` means "absent" so callers can apply defaults. */
+function customSkillText(value: unknown, field: string, max: number): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new HubBotSkillsError(`${field} must be a string`, 400, "invalid_custom_skill");
+  }
+  const text = value.trim();
+  if (!text || text.length > max) {
+    throw new HubBotSkillsError(`${field} must be 1..${max} characters`, 400, "invalid_custom_skill");
+  }
+  return text;
+}
+
+function customSkillEnabled(value: unknown): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "boolean") {
+    throw new HubBotSkillsError("enabled must be a boolean", 400, "invalid_custom_skill");
+  }
+  return value;
+}
+
 function normalizeHypothesis(value: string): string {
   return normalizeText(value).slice(0, 600);
 }
@@ -659,17 +796,122 @@ export class HubBotSkillsManager {
 
   buildActiveSkillPromptSection(): string {
     const enabled = new Set(this.getEnabledSkillIds());
-    if (!enabled.size) return "";
+    let custom: HubBotCustomSkill[] = [];
+    try {
+      custom = this.listCustomSkills().filter((skill) => skill.enabled);
+    } catch {
+      // Isolated managers (unit scripts) may run without the custom table.
+      custom = [];
+    }
+    if (!enabled.size && !custom.length) return "";
+    // Built-in lines first so they always win the budget; custom lines fill
+    // whatever remains and stop at the first line that would overflow.
+    const candidates = [
+      ...HUBBOT_BUILTIN_SKILLS.filter((skill) => enabled.has(skill.id)).map((skill) => `- ${skill.prompt}`),
+      ...custom.map((skill) => `- [${skill.name}] ${skill.prompt}`),
+    ];
     const lines = ["[활성 운영 스킬]"];
     let used = lines[0].length + 1;
-    for (const skill of HUBBOT_BUILTIN_SKILLS) {
-      if (!enabled.has(skill.id)) continue;
-      const line = `- ${skill.prompt}`;
+    for (const line of candidates) {
       if (used + line.length + 1 > PROMPT_SECTION_MAX_CHARS) break;
       lines.push(line);
       used += line.length + 1;
     }
     return lines.length > 1 ? lines.join("\n") : "";
+  }
+
+  // -- custom skills ------------------------------------------------------
+
+  listCustomSkills(): HubBotCustomSkill[] {
+    const rows = this.db.query("SELECT * FROM hubbot_custom_skills ORDER BY id ASC").all() as Array<Record<string, unknown>>;
+    return rows.map(rowToCustomSkill);
+  }
+
+  private findCustomSkill(idOrSlug: string | number): HubBotCustomSkill | null {
+    const key = typeof idOrSlug === "number" ? String(idOrSlug) : String(idOrSlug ?? "").trim();
+    const row = /^\d+$/.test(key)
+      ? this.db.query("SELECT * FROM hubbot_custom_skills WHERE id = ?").get(Number(key))
+      : this.db.query("SELECT * FROM hubbot_custom_skills WHERE slug = ?").get(key.toLowerCase());
+    return row ? rowToCustomSkill(row as Record<string, unknown>) : null;
+  }
+
+  private requireCustomSkill(idOrSlug: string | number): HubBotCustomSkill {
+    const skill = this.findCustomSkill(idOrSlug);
+    if (!skill) throw new HubBotSkillsError(`custom skill ${idOrSlug} not found`, 404, "not_found");
+    return skill;
+  }
+
+  private screenCustomSkill(slug: string, name: string, prompt: string): void {
+    const criticNote = criticScreen(slug, name, prompt, "");
+    if (criticNote) {
+      throw new HubBotSkillsError(`critic rejected: ${criticNote}`, 400, "critic_rejected");
+    }
+  }
+
+  createCustomSkill(input: HubBotCustomSkillInput): HubBotCustomSkill {
+    if (typeof input.slug !== "string") {
+      throw new HubBotSkillsError("slug must be a string", 400, "invalid_custom_skill");
+    }
+    const slug = input.slug.trim().toLowerCase();
+    if (!CUSTOM_SKILL_SLUG_RE.test(slug)) {
+      throw new HubBotSkillsError(
+        "slug must be 2..48 lowercase letters, digits, '_' or '-' starting with a letter or digit",
+        400,
+        "invalid_custom_skill",
+      );
+    }
+    const name = customSkillText(input.name, "name", CUSTOM_SKILL_NAME_MAX);
+    const prompt = customSkillText(input.prompt, "prompt", CUSTOM_SKILL_PROMPT_MAX);
+    if (name === undefined) throw new HubBotSkillsError("name is required", 400, "invalid_custom_skill");
+    if (prompt === undefined) throw new HubBotSkillsError("prompt is required", 400, "invalid_custom_skill");
+    const category = customSkillText(input.category, "category", CUSTOM_SKILL_CATEGORY_MAX) ?? "custom";
+    const enabled = customSkillEnabled(input.enabled) ?? true;
+    const createdBy = asString(input.created_by, 120) || "hubbot";
+    if (BUILTIN_SKILL_IDS.includes(slug) || this.findCustomSkill(slug)) {
+      throw new HubBotSkillsError(`skill slug already exists: ${slug}`, 409, "duplicate_skill_slug");
+    }
+    const count = Number(
+      (this.db.query("SELECT COUNT(*) AS n FROM hubbot_custom_skills").get() as { n: number } | null)?.n ?? 0,
+    );
+    if (count >= CUSTOM_SKILL_MAX_COUNT) {
+      throw new HubBotSkillsError(
+        `custom skill limit reached (${CUSTOM_SKILL_MAX_COUNT})`,
+        400,
+        "custom_skill_limit",
+      );
+    }
+    this.screenCustomSkill(slug, name, prompt);
+    const now = new Date().toISOString();
+    const result = this.db.run(
+      `INSERT INTO hubbot_custom_skills
+        (slug, name, category, prompt, enabled, version, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      [slug, name, category, prompt, enabled ? 1 : 0, createdBy, now, now],
+    );
+    return this.requireCustomSkill(Number(result.lastInsertRowid ?? 0));
+  }
+
+  updateCustomSkill(idOrSlug: string | number, patch: HubBotCustomSkillPatch): HubBotCustomSkill {
+    const existing = this.requireCustomSkill(idOrSlug);
+    const name = customSkillText(patch.name, "name", CUSTOM_SKILL_NAME_MAX) ?? existing.name;
+    const prompt = customSkillText(patch.prompt, "prompt", CUSTOM_SKILL_PROMPT_MAX) ?? existing.prompt;
+    const category = customSkillText(patch.category, "category", CUSTOM_SKILL_CATEGORY_MAX) ?? existing.category;
+    const enabled = customSkillEnabled(patch.enabled) ?? existing.enabled;
+    this.screenCustomSkill(existing.slug, name, prompt);
+    const version = name !== existing.name || prompt !== existing.prompt ? existing.version + 1 : existing.version;
+    this.db.run(
+      `UPDATE hubbot_custom_skills
+         SET name = ?, category = ?, prompt = ?, enabled = ?, version = ?, updated_at = ?
+       WHERE id = ?`,
+      [name, category, prompt, enabled ? 1 : 0, version, new Date().toISOString(), existing.id],
+    );
+    return this.requireCustomSkill(existing.id);
+  }
+
+  deleteCustomSkill(idOrSlug: string | number): { deleted: boolean; id: number; slug: string } {
+    const existing = this.requireCustomSkill(idOrSlug);
+    this.db.run("DELETE FROM hubbot_custom_skills WHERE id = ?", [existing.id]);
+    return { deleted: true, id: existing.id, slug: existing.slug };
   }
 
   // -- MISTOLOGY ----------------------------------------------------------
