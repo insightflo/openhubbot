@@ -1596,6 +1596,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListMissions
             | HubBotAction::DiagnoseStuckTask { .. }
             | HubBotAction::ListSkills
+            | HubBotAction::ReadOperatorManual { .. }
     )
 }
 

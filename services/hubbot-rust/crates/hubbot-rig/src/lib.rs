@@ -17,6 +17,7 @@ pub mod handoff;
 pub mod jobs;
 pub mod llm;
 pub mod mention_boundary;
+pub mod operator_manual;
 pub mod redact;
 pub mod skills;
 pub mod task_watch;

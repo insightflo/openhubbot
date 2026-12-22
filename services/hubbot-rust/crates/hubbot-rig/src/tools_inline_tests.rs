@@ -6053,11 +6053,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_68_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_69_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        68,
-        "TOOL_REGISTRY must cover exactly 68 tools"
+        69,
+        "TOOL_REGISTRY must cover exactly 69 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6071,8 +6071,8 @@ fn tool_registry_covers_exactly_68_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        68,
-        "tool definitions must expose 68 tools"
+        69,
+        "tool definitions must expose 69 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6080,6 +6080,23 @@ fn tool_registry_covers_exactly_68_unique_tools_matching_definitions() {
         def_names, registry_names,
         "registry and hubbot_tool_definitions drifted"
     );
+}
+
+#[tokio::test]
+async fn read_operator_manual_executes_without_broker_http_and_returns_minimal_data() {
+    // Unroutable broker URL proves zero HTTP roundtrips for the embedded manual.
+    let client = BrokerClient::new("http://127.0.0.1:9", "test-token").expect("broker client");
+    let ctx = BrokerContext::default();
+    for (topic, expected) in [(None, "overview"), (Some("herdr"), "herdr")] {
+        let action = HubBotAction::ReadOperatorManual {
+            topic: topic.map(str::to_owned),
+        };
+        let result =
+            execute_broker_action_with_jobs(&action, &client, &ctx, "human", None, None).await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data, json!({"ok": true, "topic": expected}));
+        assert!(!result.message.trim().is_empty());
+    }
 }
 
 #[test]
@@ -6111,7 +6128,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 37, "ACTION_READ must cover exactly 37");
+    assert_eq!(count(ACTION_READ), 38, "ACTION_READ must cover exactly 38");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -6126,7 +6143,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 19, "exactly 19 read-only inspections");
+    assert_eq!(inspections, 20, "exactly 20 read-only inspections");
 }
 
 #[test]
@@ -6584,12 +6601,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_42_core_and_68_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_43_core_and_69_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        42,
-        "hubbot_core_tool_definitions must expose exactly 42 Core tools"
+        43,
+        "hubbot_core_tool_definitions must expose exactly 43 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -6652,6 +6669,8 @@ fn core_and_chat_tool_definitions_expose_exact_42_core_and_68_total_surfaces() {
         "list_skills",
         "create_custom_skill",
         "update_custom_skill",
+        // Embedded self-operator manual inspection (1)
+        "read_operator_manual",
     ]
     .into_iter()
     .collect();
@@ -6659,7 +6678,7 @@ fn core_and_chat_tool_definitions_expose_exact_42_core_and_68_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 42);
+    assert_eq!(chat_default.len(), 43);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -6676,7 +6695,7 @@ fn core_and_chat_tool_definitions_expose_exact_42_core_and_68_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 68);
+    assert_eq!(chat_extended.len(), 69);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
