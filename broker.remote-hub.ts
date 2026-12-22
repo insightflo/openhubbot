@@ -1714,19 +1714,28 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
  *
  * With `replyToId`, only a matching non-system HubBot -> this-bot outreach
  * parent is accepted; a foreign/quote-mismatched parent yields `null` and
- * never falls through to a latest-outreach lookup. Without `replyToId`, only
- * the single most recent non-system outreach sent after the bot's last reply
- * within the 2h lookback is inspected: if THAT message carries no valid
- * `source_room_id`, return `null` rather than walking back to an older
- * `task:*` outreach.
+ * never falls through to a latest-outreach lookup. Without `replyToId`, the
+ * single latest non-system outreach in `direct:<bot>` within the 2h lookback
+ * is inspected: if THAT message carries no valid `source_room_id`, return
+ * `null` rather than walking back to an older `task:*` outreach.
+ *
+ * Unquoted replies follow the 2-reply outreach contract: a bot may inherit
+ * the outreach origin for its first two replies even after the first reply
+ * has been persisted. A newer schedule wake (system message inserted into
+ * `direct:<bot>` after the outreach) takes over the turn and returns `null`
+ * so schedule reply correlation keeps working without a stale `task:*` tag.
  */
-function recoverHubBotOriginRoomId(botId: string, replyToId: number | null): string | null {
+function recoverHubBotOriginRoomId(
+  botId: string,
+  replyToId: number | null,
+  replyMsgId: number | null = null,
+): string | null {
   const directRoom = `direct:${botId}`;
-  type OriginRow = { source_room_id: string | null };
+  type OriginRow = { id: number; source_room_id: string | null };
   let outreach: OriginRow | null = null;
   if (replyToId != null) {
     outreach = db.query(
-      `SELECT source_room_id FROM messages
+      `SELECT id, source_room_id FROM messages
        WHERE id = ?
          AND from_id = ?
          AND COALESCE(from_kind, '') != 'system'
@@ -1734,22 +1743,44 @@ function recoverHubBotOriginRoomId(botId: string, replyToId: number | null): str
     ).get(replyToId, HUBBOT_ID, botId, directRoom) as OriginRow | null;
     if (!outreach) return null;
   } else {
-    const lastReply = db.query(
-      `SELECT id, sent_at FROM messages
-       WHERE from_id = ? AND to_id = ?
-       ORDER BY id DESC LIMIT 1`,
-    ).get(botId, HUBBOT_ID) as { id: number; sent_at: string } | null;
     const cutoff = new Date(Date.now() - HUBBOT_BOT_ORIGIN_LOOKBACK_MS).toISOString();
     outreach = db.query(
-      `SELECT source_room_id FROM messages
+      `SELECT id, source_room_id FROM messages
        WHERE from_id = ?
          AND COALESCE(from_kind, '') != 'system'
          AND (to_id = ? OR room_id = ?)
          AND sent_at >= ?
-         AND id > ?
        ORDER BY id DESC LIMIT 1`,
-    ).get(HUBBOT_ID, botId, directRoom, cutoff, lastReply?.id ?? 0) as OriginRow | null;
+    ).get(HUBBOT_ID, botId, directRoom, cutoff) as OriginRow | null;
     if (!outreach) return null;
+
+    // A newer schedule wake (or any newer system wake in direct:<bot>) owns
+    // the bot's latest turn; never tag that reply with an older task origin.
+    const wakeFilter = replyMsgId != null ? "AND id < ?" : "";
+    const wakeParams: Array<string | number> = [HUBBOT_ID, botId, directRoom, outreach.id];
+    if (replyMsgId != null) wakeParams.push(replyMsgId);
+    const newerWake = db.query(
+      `SELECT id FROM messages
+       WHERE from_id = ?
+         AND COALESCE(from_kind, '') = 'system'
+         AND (to_id = ? OR room_id = ?)
+         AND id > ?
+         ${wakeFilter}
+       ORDER BY id DESC LIMIT 1`,
+    ).get(...wakeParams) as { id: number } | null;
+    if (newerWake) return null;
+
+    // Count only replies that belong to this outreach (id > outreach.id) and
+    // remain at the two-reply limit enforced by resolveHubBotOutreach.
+    const replyFilter = replyMsgId != null ? "AND id < ?" : "";
+    const replyParams: Array<string | number> = [botId, HUBBOT_ID, directRoom, outreach.id];
+    if (replyMsgId != null) replyParams.push(replyMsgId);
+    const priorReplies = db.query(
+      `SELECT COUNT(*) AS n FROM messages
+       WHERE from_id = ? AND to_id = ? AND room_id = ? AND id > ?
+         ${replyFilter}`,
+    ).get(...replyParams) as { n: number } | null;
+    if ((Number(priorReplies?.n ?? 0) || 0) >= HUBBOT_BOT_REPLY_MAX_PER_OUTREACH) return null;
   }
   const rawOrigin = typeof outreach.source_room_id === "string" ? outreach.source_room_id.trim() : "";
   if (!rawOrigin) return null;

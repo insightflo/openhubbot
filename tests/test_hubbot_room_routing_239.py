@@ -716,5 +716,152 @@ class HubBotRoomRouting239Tests(unittest.TestCase):
         self.assertIn(int(reply["id"]), [int(m["id"]) for m in direct_msgs])
 
 
+    # (h) Two unquoted replies inherit the outreach origin; the third does not
+    def test_h_two_unquoted_replies_inherit_task_origin_and_third_does_not(self) -> None:
+        human_id = self._create_human("TwoReplyHuman")
+        bot_id = self._create_bot("TwoReplyBot", pid=6112)
+        _task_id, task_room = self._make_task(bot_id, human_id, "두 번 답장 업무")
+        outreach_id = self._seed_message(
+            from_id="hubbot",
+            to_id=bot_id,
+            room_id=f"direct:{bot_id}",
+            text="두 번까지 답장해 주세요",
+            source_room_id=task_room,
+            delivered=0,
+        )
+
+        status, first = self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": "확인하겠습니다"},
+        )
+        self.assertEqual(status, 201, first)
+        self.assertEqual(first.get("accepted_as"), "bot_report", first)
+        first_row = self._sql(
+            "SELECT source_room_id, reply_to_id, reply_to_inferred FROM messages WHERE id = ?",
+            (int(first["id"]),),
+        )[0]
+        self.assertEqual(first_row[0], task_room)
+        self.assertEqual(int(first_row[1]), outreach_id)
+        self.assertEqual(int(first_row[2]), 1)
+
+        # Second unquoted reply must still recover the same outreach origin
+        # even though the first bot reply row now exists with a higher id.
+        status, second = self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": "최종 결과입니다"},
+        )
+        self.assertEqual(status, 201, second)
+        self.assertEqual(second.get("accepted_as"), "bot_report", second)
+        second_row = self._sql(
+            "SELECT source_room_id, reply_to_id, reply_to_inferred FROM messages WHERE id = ?",
+            (int(second["id"]),),
+        )[0]
+        self.assertEqual(second_row[0], task_room)
+        self.assertEqual(int(second_row[1]), outreach_id)
+        self.assertEqual(int(second_row[2]), 1)
+
+        # Third unquoted message after two replies must not inherit task:N.
+        third_text = "세 번째 메시지는 출처를 물려받지 않습니다"
+        status, third = self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": third_text},
+        )
+        if status == 201:
+            third_row = self._sql(
+                "SELECT source_room_id FROM messages WHERE id = ?",
+                (int(third["id"]),),
+            )[0]
+            self.assertIsNone(third_row[0])
+            self.assertNotEqual(third_row[0], task_room)
+        else:
+            self.assertGreaterEqual(status, 400, third)
+            rows = self._sql(
+                "SELECT COUNT(*) FROM messages WHERE from_id = ? AND text = ?",
+                (bot_id, third_text),
+            )
+            self.assertEqual(int(rows[0][0]), 0)
+        inheriting = self._sql(
+            "SELECT COUNT(*) FROM messages WHERE from_id = ? AND source_room_id = ? AND id > ?",
+            (bot_id, task_room, int(second["id"])),
+        )
+        self.assertEqual(int(inheriting[0][0]), 0)
+
+    # (i) A newer schedule wake takes over so the reply is not tagged task:N
+    def test_i_newer_schedule_wake_after_task_outreach_blocks_task_origin_and_correlates_reply(self) -> None:
+        human_id = self._create_human("WakeOverrideHuman")
+        bot_id = self._create_bot("WakeOverrideBot", pid=6113)
+        _task_id, task_room = self._make_task(bot_id, human_id, "일정 깨우기 우선 업무")
+        outreach_id = self._seed_message(
+            from_id="hubbot",
+            to_id=bot_id,
+            room_id=f"direct:{bot_id}",
+            text="업무 출처 아웃리치",
+            source_room_id=task_room,
+        )
+
+        now = datetime.now(timezone.utc)
+        status, sched = self._req(
+            "POST",
+            "/api/schedules",
+            {
+                "bot_id": bot_id,
+                "theme": "일정 깨우기 우선 주제",
+                "title": "일정 깨우기 응답 검증",
+                "why": "새 일정 깨우기가 오래된 업무 출처를 덮어쓰는지 확인",
+                "details": "상세",
+                "scheduled_at": _iso(now - timedelta(minutes=5)),
+                "duration_min": 60,
+            },
+        )
+        self.assertEqual(status, 201, sched)
+        schedule_id = int(sched["schedule"]["id"])
+
+        status, sweep = self._req("POST", "/api/schedules/wakeup-sweep", {"now": _iso(now)})
+        self.assertEqual(status, 200, sweep)
+        wake = next((w for w in sweep.get("woken") or [] if int(w["schedule_id"]) == schedule_id), None)
+        self.assertIsNotNone(wake, sweep)
+        wake_id = int(wake["message_id"])
+        self.assertGreater(wake_id, outreach_id)
+        wake_row = self._sql(
+            "SELECT from_id, to_id, room_id, from_kind FROM messages WHERE id = ?",
+            (wake_id,),
+        )[0]
+        self.assertEqual(wake_row[0], "hubbot")
+        self.assertEqual(wake_row[1], bot_id)
+        self.assertEqual(wake_row[2], f"direct:{bot_id}")
+        self.assertEqual(wake_row[3], "system")
+
+        status, reply = self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": "일정 깨우기 확인했습니다"},
+        )
+        self.assertEqual(status, 201, reply)
+        self.assertEqual(reply.get("accepted_as"), "bot_report", reply)
+        reply_row = self._sql(
+            "SELECT source_room_id, reply_to_id, reply_to_inferred FROM messages WHERE id = ?",
+            (int(reply["id"]),),
+        )[0]
+        self.assertIsNone(reply_row[0])
+        self.assertEqual(int(reply_row[1]), wake_id)
+        self.assertEqual(int(reply_row[2]), 1)
+
+        # Next sweep correlates the unquoted reply to the schedule wake.
+        status, sweep2 = self._req(
+            "POST",
+            "/api/schedules/wakeup-sweep",
+            {"now": _iso(datetime.now(timezone.utc))},
+        )
+        self.assertEqual(status, 200, sweep2)
+        sched_row = self._sql(
+            "SELECT last_wakeup_reply_message_id FROM bot_schedules WHERE id = ?",
+            (schedule_id,),
+        )
+        self.assertTrue(sched_row and sched_row[0][0] is not None, sched_row)
+        self.assertEqual(int(sched_row[0][0]), int(reply["id"]))
+
 if __name__ == "__main__":
     unittest.main()
