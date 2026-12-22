@@ -232,14 +232,23 @@ Future<void> _pumpSheet(
 
 /// Expands the collapsible 운영 옵션 card at the bottom of the unified
 /// scroll. Idempotent: an already open card stays open.
+/// Opens the 빠른 판단(디시전) detail inside the 제공자 tab.
 Future<void> _openOptions(WidgetTester tester) async {
-  if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isNotEmpty) {
+  if (find.byKey(const ValueKey('hubbot-decision-card')).evaluate().isNotEmpty) {
     return;
   }
-  final toggle = find.byKey(const ValueKey('hubbot-options-toggle'));
-  await tester.ensureVisible(toggle);
+  final providersTab = find.byKey(
+    const ValueKey('hubbot-settings-tab-providers'),
+  );
+  await tester.ensureVisible(providersTab);
   await tester.pump();
-  await tester.tap(toggle);
+  await tester.tap(providersTab);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 80));
+  final row = find.byKey(const ValueKey('hubbot-provider-row-decision'));
+  await tester.ensureVisible(row);
+  await tester.pump();
+  await tester.tap(row);
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 80));
 }
@@ -307,10 +316,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 80));
 
     expect(
-      _fieldText(tester, const ValueKey('hubbot-base-url-field')),
-      'https://opencode.ai/zen/v1',
-    );
-    expect(
       _fieldText(tester, const ValueKey('hubbot-model-field')),
       'deepseek-v4.1-flash-free',
     );
@@ -321,8 +326,8 @@ void main() {
       'opencode',
     );
 
-    // Saving sends the OpenCode free preset for both the LLM and the decision
-    // model (decision provider persists even while its mode is still off).
+    // Guardrail 8: the 모델 설정 save sends provider/model/reasoning and
+    // strictly omits primary base_url / api_key / auth_type and decision fields.
     final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
     await tester.ensureVisible(saveBtn);
     await tester.pump();
@@ -333,12 +338,31 @@ void main() {
     expect(fake.configPuts, hasLength(1));
     final body = fake.configPuts.single;
     expect(body['provider'], 'opencode');
-    expect(body['base_url'], 'https://opencode.ai/zen/v1');
     expect(body['model'], 'deepseek-v4.1-flash-free');
-    expect(body['auth_type'], 'api_key');
-    expect(body['decision_provider'], 'opencode');
-    expect(body['decision_model'], 'jev-1.13-free');
-    expect(body['decision_base_url'], 'https://opencode.ai/zen/v1');
+    expect(body.containsKey('base_url'), isFalse);
+    expect(body.containsKey('api_key'), isFalse);
+    expect(body.containsKey('auth_type'), isFalse);
+    expect(body.containsKey('decision_provider'), isFalse);
+    expect(body.containsKey('decision_model'), isFalse);
+
+    // The provider detail still offers the OpenCode free base URL default.
+    await tester.tap(
+      find.byKey(const ValueKey('hubbot-settings-tab-providers')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final opencodeRow = find.byKey(
+      const ValueKey('hubbot-provider-row-opencode'),
+    );
+    await tester.ensureVisible(opencodeRow);
+    await tester.pump();
+    await tester.tap(opencodeRow);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(
+      _fieldText(tester, const ValueKey('hubbot-base-url-field')),
+      'https://opencode.ai/zen/v1',
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -447,6 +471,19 @@ void main() {
 
     for (final dark in [false, true]) {
       await _pumpSheet(tester, controller, dark: dark);
+      if (find
+          .byKey(const ValueKey('hubbot-opencode-guide-card'))
+          .evaluate()
+          .isEmpty) {
+        final modelsTab = find.byKey(
+          const ValueKey('hubbot-settings-tab-models'),
+        );
+        await tester.ensureVisible(modelsTab);
+        await tester.pump();
+        await tester.tap(modelsTab);
+        await tester.pump();
+        await tester.pumpAndSettle();
+      }
 
       expect(
         find.byKey(const ValueKey('hubbot-opencode-guide-card')),

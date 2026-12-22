@@ -219,12 +219,14 @@ Future<void> _tapVisible(WidgetTester tester, Key key) async {
   await tester.pump(const Duration(milliseconds: 80));
 }
 
-/// Expands the collapsible 운영 옵션 card (idempotent).
-Future<void> _openOptions(WidgetTester tester) async {
-  if (find.byKey(const ValueKey('hubbot-pane-options')).evaluate().isNotEmpty) {
-    return;
-  }
-  await _tapVisible(tester, const ValueKey('hubbot-options-toggle'));
+/// Switches to one of the three top-level tabs (`providers` / `models` / `ops`).
+Future<void> _openTab(WidgetTester tester, String id) async {
+  final tab = find.byKey(ValueKey('hubbot-settings-tab-$id'));
+  await tester.ensureVisible(tab);
+  await tester.pump();
+  await tester.tap(tab);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 80));
 }
 
 Future<void> _save(WidgetTester tester) =>
@@ -249,13 +251,10 @@ String _fieldText(WidgetTester tester, Key key) =>
 
 void _expectFallbackChips(WidgetTester tester) {
   expect(find.byKey(const ValueKey('hubbot-fallback-editor')), findsOneWidget);
-  for (final id in <String>[
-    'opencode',
-    'anthropic',
-    'openai',
-    'google',
-    'custom',
-  ]) {
+  // The editor offers the connected non-CLI LLM providers. `google` is
+  // display-mapped to `gemini`, so the connected chip carries the `gemini`
+  // id (Guardrail 4 keeps the stored string only for what is saved).
+  for (final id in <String>['opencode', 'anthropic', 'openai', 'gemini']) {
     expect(
       find.byKey(ValueKey('hubbot-fallback-chip-$id')),
       findsOneWidget,
@@ -264,6 +263,12 @@ void _expectFallbackChips(WidgetTester tester) {
   }
   // The chain itself is the on/off switch now: no `none` chip.
   expect(find.byKey(const ValueKey('hubbot-fallback-chip-none')), findsNothing);
+  // `custom` only appears while it is the edited value, never as a catalog
+  // entry, so a stale hand-entered id can not be re-picked by accident.
+  expect(
+    find.byKey(const ValueKey('hubbot-fallback-chip-custom')),
+    findsNothing,
+  );
 }
 
 /// Three-entry ordered chain as a newer hub reports it.
@@ -688,8 +693,14 @@ void main() {
     expect(body['fallback_model'], 'deepseek-v4.1-flash-free');
     expect(body['fallback_base_url'], 'https://opencode.ai/zen/v1');
     expect(body.containsKey('fallback_api_key'), isFalse);
-    // Untouched primary model: no provider block is re-sent.
+    // Untouched primary provider/model are omitted: an unconfigured hub must
+    // never be silently written with `provider: 'openai'`, and the vault
+    // fields stay out of the models save intent.
     expect(body.containsKey('provider'), isFalse);
+    expect(body.containsKey('model'), isFalse);
+    expect(body.containsKey('base_url'), isFalse);
+    expect(body.containsKey('api_key'), isFalse);
+    expect(body.containsKey('auth_type'), isFalse);
     expect(tester.takeException(), isNull);
   });
 
@@ -910,18 +921,37 @@ void main() {
     expect(fake.configPuts, hasLength(1));
     final body = fake.configPuts.single;
     expect(body['provider'], 'claude-sub');
-    expect(body['auth_type'], 'subscription');
-    expect(body['mode'], 'autonomous');
     expect(body['model'], 'claude-sonnet-4-5');
     expect(body['reasoning_effort'], 'high');
-    // CLI subscriptions authenticate through their login, never a key.
-    expect(body.containsKey('api_key'), isFalse);
-    expect(body.containsKey('base_url'), isFalse);
+    // Guardrail 8: the models save intent omits the primary vault fields and
+    // every decision / web-search / ops field.
+    for (final key in <String>[
+      'auth_type',
+      'mode',
+      'base_url',
+      'api_key',
+      'decision_mode',
+      'decision_provider',
+      'decision_model',
+      'decision_base_url',
+      'decision_api_key',
+      'web_search_provider',
+      'firecrawl_api_key',
+      'tavily_api_key',
+      'confirm_before_action',
+      'auto_welcome',
+      'proactive_watchdog',
+      'stall_threshold_minutes',
+      'system_prompt_extra',
+      'user_timezone',
+    ]) {
+      expect(body.containsKey(key), isFalse, reason: 'models save sent $key');
+    }
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('unified sheet: no tabs, 연결됨 / 연결 안 됨 groups and zero '
-      'overflow at 360x640 @ 1.3x in both themes', (tester) async {
+  testWidgets('tabbed sheet: 5 제공자 sections, drill-down and zero overflow '
+      'at 360x640 @ 1.3x in both themes', (tester) async {
     tester.view.physicalSize = const Size(360, 640);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -981,48 +1011,121 @@ void main() {
 
     for (final dark in [false, true]) {
       await _pumpSheet(tester, controller, dark: dark);
-      for (final key in [
+      await _openTab(tester, 'models');
+
+      // Exactly the three web-parity tabs, none of the retired split strip.
+      for (final id in <String>['providers', 'models', 'ops']) {
+        expect(
+          find.byKey(ValueKey('hubbot-settings-tab-$id')),
+          findsOneWidget,
+          reason: 'missing tab: $id',
+        );
+      }
+      for (final key in <String>[
         'hubbot-tab-subscription',
         'hubbot-tab-api-key',
         'hubbot-tab-options',
+        'hubbot-providers-card',
+        'hubbot-providers-connected',
+        'hubbot-providers-disconnected',
       ]) {
-        expect(find.byKey(ValueKey(key)), findsNothing);
+        expect(find.byKey(ValueKey(key)), findsNothing, reason: key);
       }
-      expect(find.text('구독 인증'), findsNothing);
 
-      final connected = find.byKey(
-        const ValueKey('hubbot-providers-connected'),
+      // 모델 설정 is the default tab and owns the three slot cards.
+      expect(find.byKey(const ValueKey('hubbot-primary-card')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-fallback-card')),
+        findsOneWidget,
       );
-      final disconnected = find.byKey(
-        const ValueKey('hubbot-providers-disconnected'),
+      expect(find.byKey(const ValueKey('hubbot-frontier-card')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // The inline backup editor renders its saved-key badge and the row
+      // actions without overflowing at 1.3x.
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-edit-1'));
+      for (final key in <String>[
+        'hubbot-fallback-delete-2',
+        'hubbot-fallback-api-key-clear',
+        'hubbot-fallback-editor-apply',
+      ]) {
+        await tester.ensureVisible(find.byKey(ValueKey(key)));
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: key);
+      }
+      final cardRect = tester.getRect(
+        find.byKey(const ValueKey('hubbot-fallback-card')),
       );
-      for (final id in ['openai', 'opencode']) {
+      expect(cardRect.width, lessThanOrEqualTo(360.0));
+      await _tapVisible(
+        tester,
+        const ValueKey('hubbot-fallback-editor-cancel'),
+      );
+
+      // 제공자: search field + the five web-parity sections.
+      await _openTab(tester, 'providers');
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-search')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('hubbot-providers-tab')), findsOneWidget);
+      expect(find.text('구독 인증'), findsOneWidget);
+      for (final section in <String>[
+        'connected',
+        'subscription',
+        'api',
+        'websearch',
+        'decision',
+      ]) {
+        expect(
+          find.byKey(ValueKey('hubbot-providers-section-$section')),
+          findsOneWidget,
+          reason: 'missing section: $section',
+        );
+      }
+
+      final connectedSection = find.byKey(
+        const ValueKey('hubbot-providers-section-connected'),
+      );
+      for (final id in <String>['openai', 'opencode']) {
         expect(
           find.descendant(
-            of: connected,
+            of: connectedSection,
             matching: find.byKey(ValueKey('hubbot-provider-row-$id')),
           ),
           findsOneWidget,
           reason: '$id is connected',
         );
       }
-      for (final id in ['chatgpt-sub', 'anthropic']) {
+      for (final section in <String>['subscription', 'api']) {
+        final group = find.byKey(ValueKey('hubbot-providers-section-$section'));
+        final id = section == 'subscription' ? 'chatgpt-sub' : 'anthropic';
         expect(
           find.descendant(
-            of: disconnected,
+            of: group,
             matching: find.byKey(ValueKey('hubbot-provider-row-$id')),
           ),
           findsOneWidget,
-          reason: '$id is not connected',
+          reason: '$id belongs to $section',
         );
       }
+      // A reported-but-not-connected provider still tells the truth: the pill
+      // says 미연결 while the hint keeps the detected CLI note.
       expect(
         tester
             .widget<Text>(
               find.byKey(const ValueKey('hubbot-provider-status-chatgpt-sub')),
             )
             .data,
-        '설치됨',
+        '미연결',
+      );
+      expect(
+        tester
+            .widget<Text>(
+              find.byKey(const ValueKey('hubbot-provider-hint-chatgpt-sub')),
+            )
+            .data,
+        'CLI 설치됨',
       );
       expect(
         tester
@@ -1032,41 +1135,74 @@ void main() {
             .data,
         'sk-9f2a',
       );
+      // Guardrail 11: the master list carries NO footer action buttons.
+      for (final key in <String>[
+        'hubbot-save-btn',
+        'hubbot-test-btn',
+        'hubbot-reset-btn',
+      ]) {
+        expect(find.byKey(ValueKey(key)), findsNothing, reason: key);
+      }
+      expect(tester.takeException(), isNull);
 
-      // Open the backup editor, a provider panel and 운영 옵션 at once and
-      // walk the whole scroll: nothing may overflow in either theme.
-      await _tapVisible(tester, const ValueKey('hubbot-fallback-edit-1'));
-      await _tapVisible(
-        tester,
-        const ValueKey('hubbot-provider-row-anthropic'),
+      // Drill-down: provider detail owns the credential form + footer.
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-anthropic'));
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-detail')),
+        findsOneWidget,
       );
-      await _openOptions(tester);
-      for (final key in [
-        'hubbot-primary-card',
-        'hubbot-fallback-delete-2',
-        'hubbot-fallback-api-key-clear',
-        'hubbot-api-key-field',
-        'hubbot-decision-card',
-        'hubbot-opencode-decision-row',
+      expect(find.byKey(const ValueKey('hubbot-api-key-field')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-base-url-field')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('hubbot-save-btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-test-btn')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Guardrail 12: system back returns to the 제공자 list, not out of the
+      // sheet.
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(find.byKey(const ValueKey('hubbot-provider-detail')), findsNothing);
+      expect(find.byKey(const ValueKey('hubbot-providers-tab')), findsOneWidget);
+
+      // The decision + web search detail views render their cards.
+      for (final entry in <String, String>{
+        'decision': 'hubbot-decision-card',
+        'web-search': 'hubbot-web-search-card',
+      }.entries) {
+        await _tapVisible(
+          tester,
+          ValueKey('hubbot-provider-row-${entry.key}'),
+        );
+        expect(
+          find.byKey(ValueKey(entry.value)),
+          findsOneWidget,
+          reason: entry.key,
+        );
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('hubbot-save-btn')),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: entry.key);
+        await _tapVisible(tester, const ValueKey('hubbot-provider-back'));
+      }
+
+      // 운영 동작 tab: ops copy + the two mandatory switches survive 1.3x.
+      await _openTab(tester, 'ops');
+      expect(find.byKey(const ValueKey('hubbot-pane-options')), findsOneWidget);
+      for (final key in <String>[
         'hubbot-system-prompt-field',
+        'hubbot-confirm-before-action-switch',
+        'hubbot-auto-welcome-switch',
+        'hubbot-reset-btn',
       ]) {
         await tester.ensureVisible(find.byKey(ValueKey(key)));
         await tester.pump();
         expect(tester.takeException(), isNull, reason: key);
       }
-      final rect = tester.getRect(
-        find.byKey(const ValueKey('hubbot-fallback-card')),
-      );
-      expect(rect.width, lessThanOrEqualTo(360.0));
-      // Reset the open panels for the next theme pass.
-      await _tapVisible(
-        tester,
-        const ValueKey('hubbot-fallback-editor-cancel'),
-      );
-      await _tapVisible(
-        tester,
-        const ValueKey('hubbot-provider-row-anthropic'),
-      );
     }
   });
 }

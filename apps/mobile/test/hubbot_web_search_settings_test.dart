@@ -229,7 +229,9 @@ Future<void> _save(WidgetTester tester) =>
     _tapVisible(tester, const ValueKey('hubbot-save-btn'));
 
 Future<void> _openOptions(WidgetTester tester) async {
-  await _tapVisible(tester, const ValueKey('hubbot-options-toggle'));
+  await _tapVisible(tester, const ValueKey('hubbot-settings-tab-providers'));
+  await tester.pumpAndSettle();
+  await _tapVisible(tester, const ValueKey('hubbot-provider-row-web-search'));
   await tester.pumpAndSettle();
 }
 

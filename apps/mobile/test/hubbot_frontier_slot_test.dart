@@ -245,18 +245,31 @@ Future<void> _pickFrontier(
   await tester.pump();
   await tester.tap(find.byKey(_frontierDropdown));
   await tester.pumpAndSettle();
-  final item = find.descendant(
-    of: find.byType(DropdownMenuItem<String>),
-    matching: find.text(label),
+  for (var attempt = 0; attempt < 24; attempt++) {
+    final hit = find.text(label).hitTestable();
+    if (hit.evaluate().isNotEmpty) {
+      await tester.tap(hit.last);
+      await tester.pumpAndSettle();
+      return;
+    }
+    final popupScrollable = find.byType(Scrollable).last;
+    await tester.drag(
+      popupScrollable,
+      Offset(0, -scrollDelta),
+    );
+    await tester.pumpAndSettle();
+  }
+  fail('Dropdown item $label was not found');
+}
+
+List<String?> _frontierValues(WidgetTester tester) {
+  final button = tester.widget<DropdownButton<String>>(
+    find.descendant(
+      of: find.byKey(_frontierDropdown),
+      matching: find.byType(DropdownButton<String>),
+    ),
   );
-  await tester.scrollUntilVisible(
-    item,
-    scrollDelta,
-    scrollable: find.byType(Scrollable).last,
-  );
-  await tester.pumpAndSettle();
-  await tester.tap(item.last);
-  await tester.pumpAndSettle();
+  return [for (final item in button.items!) item.value];
 }
 
 String? _selectedFrontier(WidgetTester tester) => tester
@@ -443,8 +456,21 @@ void main() {
         findsNothing,
       );
 
-      await _pickFrontier(tester, 'Claude 구독');
-      expect(_selectedFrontier(tester), 'claude-sub');
+      // Guardrail: frontier/fallback slots strictly exclude CLI-only
+      // subscriptions; connected API providers remain available.
+      expect(
+        _frontierValues(tester),
+        isNot(containsAll(<String>['claude-sub', 'chatgpt-sub', 'gemini-sub'])),
+      );
+      expect(_frontierValues(tester), contains('openai'));
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-api-key-field')),
+        findsNothing,
+        reason: 'inactive slot hides key fields',
+      );
+
+      await _pickFrontier(tester, 'OpenAI');
+      expect(_selectedFrontier(tester), 'openai');
       expect(
         find.byKey(const ValueKey('hubbot-frontier-model-field')),
         findsOneWidget,
@@ -456,19 +482,18 @@ void main() {
         );
       }
       expect(_chipSelected(tester, 'high'), isTrue, reason: 'defaults high');
-      // CLI subscriptions sign in through their login: no URL / key fields.
       expect(
         find.byKey(const ValueKey('hubbot-frontier-api-key-field')),
-        findsNothing,
+        findsOneWidget,
       );
 
       final modelField = find.byKey(
         const ValueKey('hubbot-frontier-model-field'),
       );
       await tester.ensureVisible(modelField);
-      await tester.enterText(modelField, 'claude-opus-4-1');
+      await tester.enterText(modelField, 'gpt-5.2-pro');
       await tester.pump();
-      expect(_badge(tester), 'Claude 구독 · claude-opus-4-1');
+      expect(_badge(tester), 'OpenAI · gpt-5.2-pro');
       await _tapVisible(
         tester,
         const ValueKey('hubbot-frontier-reasoning-chip-medium'),
@@ -478,10 +503,11 @@ void main() {
       await _save(tester);
       expect(fake.configPuts, hasLength(1));
       final body = fake.configPuts.single;
-      expect(body['frontier_provider'], 'claude-sub');
-      expect(body['frontier_model'], 'claude-opus-4-1');
+      expect(body['frontier_provider'], 'openai');
+      expect(body['frontier_model'], 'gpt-5.2-pro');
       expect(body['frontier_reasoning_effort'], 'medium');
-      expect(body['frontier_base_url'], '');
+      // Untouched base URL on a provider switch is omitted from the wire.
+      expect(body.containsKey('frontier_base_url'), isFalse);
       expect(body.containsKey('frontier_api_key'), isFalse);
       expect(body.containsKey('clear_frontier_api_key'), isFalse);
       expect(tester.takeException(), isNull);
@@ -524,6 +550,7 @@ void main() {
       expect(body['frontier_provider'], 'openai');
       expect(body['frontier_model'], 'gpt-5.2-pro');
       expect(body['frontier_reasoning_effort'], 'medium');
+      expect(body.containsKey('frontier_base_url'), isFalse);
       expect(body['clear_frontier_api_key'], isTrue);
       expect(body.containsKey('frontier_api_key'), isFalse);
 

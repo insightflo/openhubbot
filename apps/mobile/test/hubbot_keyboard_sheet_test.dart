@@ -222,10 +222,22 @@ void _expectScrollAlive(WidgetTester tester, Key scrollKey) {
 /// Opens a provider's inline credential panel from the 제공자 card of the
 /// unified HubBot settings scroll.
 Future<void> _openProviderPanel(WidgetTester tester, String provider) async {
+  final providersTab = find.byKey(
+    const ValueKey('hubbot-settings-tab-providers'),
+  );
+  if (find.byKey(const ValueKey('hubbot-providers-tab')).evaluate().isEmpty) {
+    await tester.ensureVisible(providersTab);
+    await tester.pump();
+    await tester.tap(providersTab);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+  }
   final row = find.byKey(ValueKey('hubbot-provider-row-$provider'));
   await tester.ensureVisible(row);
   await tester.pump();
   await tester.tap(row);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 80));
 }
 
 void main() {
