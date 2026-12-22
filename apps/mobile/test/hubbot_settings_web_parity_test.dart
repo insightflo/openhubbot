@@ -603,8 +603,10 @@ void main() {
 
       expect(fake.configPuts, hasLength(1));
       var body = fake.configPuts.single;
-      expect(body['provider'], 'openai');
-      expect(body['model'], 'gpt-5.2');
+      // Primary provider/model were not edited, so they are omitted and the
+      // hub keeps its stored primary untouched.
+      expect(body.containsKey('provider'), isFalse);
+      expect(body.containsKey('model'), isFalse);
       expect(body['frontier_provider'], 'anthropic');
       expect(body['frontier_model'], 'claude-sonnet-4-5');
       expect(body['frontier_reasoning_effort'], 'medium');
@@ -651,6 +653,212 @@ void main() {
       await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
       expect(fake.configPuts, hasLength(3));
       expect(fake.configPuts.last['frontier_base_url'], '');
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('primary model dirty isolation (Gate 3 P1)', () {
+    testWidgets('a providers-tab primary save survives a models-tab fallback '
+        'save without sending the old primary', (tester) async {
+      final fake = _FakeHub(
+        configPayload: _configPayload(
+          provider: 'openai',
+          model: 'gpt-5.2',
+          providers: <Map<String, dynamic>>[
+            _providerEntry('openai', 'OpenAI', connected: true, connectionStatus: 'connected'),
+            _providerEntry('anthropic', 'Anthropic', connected: true, connectionStatus: 'connected'),
+          ],
+        ),
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+
+      // Unsaved fallback edit in the Models tab (does not touch primary).
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-add-opencode'));
+      expect(find.byKey(const ValueKey('hubbot-fallback-row-0')), findsOneWidget);
+
+      // Providers tab: save Anthropic as the primary.
+      await _openProviderDetail(tester, 'anthropic');
+      expect(find.byKey(const ValueKey('hubbot-provider-detail')), findsOneWidget);
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+      expect(fake.configPuts, hasLength(1));
+      expect(fake.configPuts.single['provider'], 'anthropic');
+
+      // Back in Models: primary refreshed from server, fallback draft kept.
+      await _openTab(tester, 'models');
+      expect(
+        _dropdownInitialValue(tester, 'hubbot-api-provider-dropdown'),
+        'anthropic',
+      );
+      expect(find.byKey(const ValueKey('hubbot-fallback-row-0')), findsOneWidget);
+
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+      expect(fake.configPuts, hasLength(2));
+      final body = fake.configPuts.last;
+      expect(body.containsKey('provider'), isFalse);
+      expect(body.containsKey('model'), isFalse);
+      expect(body['provider'], isNot('openai'));
+      expect(fake.configPayload['provider'], 'anthropic');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('an unconfigured hub omits provider when only fallback is '
+        'edited in the Models tab', (tester) async {
+      final fake = _FakeHub(
+        configPayload: <String, dynamic>{
+          ..._configPayload(provider: '', authType: 'none', model: ''),
+          'configured': false,
+          'mode': 'builtin_stage1',
+        },
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-add-opencode'));
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+
+      expect(fake.configPuts, hasLength(1));
+      final body = fake.configPuts.single;
+      expect(body.containsKey('provider'), isFalse);
+      expect(body.containsKey('model'), isFalse);
+      expect(body['fallback_models'], isNotEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('provider detail base URL prefill (Gate 3 P2-c)', () {
+    testWidgets('active primary prefills the live config baseUrl before the '
+        'catalog default', (tester) async {
+      final fake = _FakeHub(
+        configPayload: _configPayload(
+          provider: 'openai',
+          model: 'gpt-5.2',
+          baseUrl: 'https://custom.openai.example.test/v1',
+          providers: <Map<String, dynamic>>[
+            <String, dynamic>{
+              ..._providerEntry('openai', 'OpenAI', connected: true, connectionStatus: 'connected'),
+              'default_base_url': 'https://api.openai.com/v1',
+              'default_model': 'gpt-5.2',
+            },
+          ],
+        ),
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _openProviderDetail(tester, 'openai');
+      expect(
+        _fieldText(tester, 'hubbot-base-url-field'),
+        'https://custom.openai.example.test/v1',
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Opencode free defaults context isolation (Gate 3 P2-b)', () {
+    testWidgets('detail view applies to the visible draft, not the hidden '
+        'models tab controller', (tester) async {
+      final fake = _FakeHub(
+        configPayload: _configPayload(
+          provider: 'openai',
+          model: 'gpt-5.2',
+          providers: <Map<String, dynamic>>[
+            _providerEntry('openai', 'OpenAI', connected: true, connectionStatus: 'connected'),
+            _providerEntry('opencode', 'OpenCode Zen (무료)', connected: true, connectionStatus: 'connected'),
+          ],
+        ),
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _openProviderDetail(tester, 'opencode');
+      expect(
+        find.byKey(const ValueKey('hubbot-opencode-guide-card')),
+        findsOneWidget,
+      );
+      await _tapVisible(tester, const ValueKey('hubbot-opencode-apply-btn'));
+      expect(
+        _fieldText(tester, 'hubbot-model-field'),
+        'deepseek-v4.1-flash-free',
+      );
+
+      await _openTab(tester, 'models');
+      expect(_fieldText(tester, 'hubbot-model-field'), 'gpt-5.2');
+      expect(
+        _dropdownInitialValue(tester, 'hubbot-api-provider-dropdown'),
+        'openai',
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('header close button in provider detail (Gate 3 P2-a)', () {
+    testWidgets('header close X closes the sheet instead of returning to the '
+        'providers list', (tester) async {
+      final fake = _FakeHub(
+        configPayload: _configPayload(
+          provider: 'openai',
+          model: 'gpt-5.2',
+          providers: <Map<String, dynamic>>[
+            _providerEntry('openai', 'OpenAI', connected: true, connectionStatus: 'connected'),
+          ],
+        ),
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Center(
+                child: ElevatedButton(
+                  key: const ValueKey('open-sheet'),
+                  onPressed: () => showModalBottomSheet<void>(
+                    context: context,
+                    isScrollControlled: true,
+                    builder: (_) => HubBotSettingsSheet(controller: controller),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('open-sheet')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+
+      await _openTab(tester, 'providers');
+      await _tapVisible(tester, const ValueKey('hubbot-provider-row-openai'));
+      expect(find.byKey(const ValueKey('hubbot-provider-detail')), findsOneWidget);
+
+      await _tapVisible(tester, const ValueKey('hubbot-settings-close-btn'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('hubbot-settings-sheet')), findsNothing);
+      expect(find.byKey(const ValueKey('open-sheet')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });
@@ -881,11 +1089,18 @@ void main() {
       );
       expect(find.text('저장된 제공자'), findsOneWidget);
 
-      // Saving without touching the provider round-trips the same id.
+      // Editing the primary model marks only the primary dirty; the stored
+      // wire id still round-trips untouched.
       await _openTab(tester, 'models');
+      await tester.enterText(
+        find.byKey(const ValueKey('hubbot-model-field')),
+        'acme-2',
+      );
+      await tester.pump();
       await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
       expect(fake.configPuts, hasLength(1));
       expect(fake.configPuts.single['provider'], 'acme-private-llm');
+      expect(fake.configPuts.single['model'], 'acme-2');
       expect(tester.takeException(), isNull);
     });
 
@@ -914,10 +1129,16 @@ void main() {
         'google',
       );
 
+      await tester.enterText(
+        find.byKey(const ValueKey('hubbot-model-field')),
+        'gemini-2.5-flash-preview',
+      );
+      await tester.pump();
       await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
       expect(fake.configPuts, hasLength(1));
       // Display/filter key is `gemini`; the stored wire id is never rewritten.
       expect(fake.configPuts.single['provider'], 'google');
+      expect(fake.configPuts.single['model'], 'gemini-2.5-flash-preview');
       expect(tester.takeException(), isNull);
     });
   });

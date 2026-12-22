@@ -172,7 +172,10 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
             controller: _modelCtrl,
             enabled: !_busy,
             scrollPadding: const EdgeInsets.only(bottom: 72),
-            onChanged: (_) => _setSheetState(_markModelsDirty),
+            onChanged: (_) => _setSheetState(() {
+              _markModelsDirty();
+              _primaryModelDirty = true;
+            }),
             decoration: InputDecoration(
               labelText: s.t('모델', 'Model'),
               hintText: modelHint.trim().isEmpty ? 'gpt-5.2' : modelHint,

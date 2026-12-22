@@ -27,9 +27,9 @@ extension _HubBotSettingsProviderDetailViewPart on _HubBotSettingsSheetState {
     final cfgBase = isPrimary ? cfg.baseUrl.trim() : '';
     _baseUrlCtrl.text = savedBase.isNotEmpty
         ? savedBase
-        : (defaultBase.isNotEmpty
-              ? defaultBase
-              : (cfgBase.isNotEmpty ? cfgBase : catalogBase));
+        : (cfgBase.isNotEmpty
+              ? cfgBase
+              : (defaultBase.isNotEmpty ? defaultBase : catalogBase));
 
     final savedModel = spec?.savedModel.trim() ?? '';
     final cfgModel = isPrimary ? cfg.model.trim() : '';

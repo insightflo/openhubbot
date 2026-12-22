@@ -693,9 +693,11 @@ void main() {
     expect(body['fallback_model'], 'deepseek-v4.1-flash-free');
     expect(body['fallback_base_url'], 'https://opencode.ai/zen/v1');
     expect(body.containsKey('fallback_api_key'), isFalse);
-    // The models save intent applies the primary provider explicitly and
-    // never carries its vault fields (base_url / api_key / auth_type).
-    expect(body['provider'], 'openai');
+    // Untouched primary provider/model are omitted: an unconfigured hub must
+    // never be silently written with `provider: 'openai'`, and the vault
+    // fields stay out of the models save intent.
+    expect(body.containsKey('provider'), isFalse);
+    expect(body.containsKey('model'), isFalse);
     expect(body.containsKey('base_url'), isFalse);
     expect(body.containsKey('api_key'), isFalse);
     expect(body.containsKey('auth_type'), isFalse);

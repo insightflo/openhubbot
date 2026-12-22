@@ -2767,20 +2767,27 @@ class HubController extends ChangeNotifier {
   ///
   /// Older hubs that do not implement `/hubbot/config` fail open to the
   /// empty/built-in configuration instead of breaking the settings sheet.
-  Future<void> refreshHubBotConfig() async {
+  /// Fetches the HubBot config and returns whether the fetch succeeded.
+  ///
+  /// A failed fetch still clears local state so stale credentials never linger,
+  /// but callers that gate destructive writes on load (the settings sheet)
+  /// need the boolean to keep saving blocked.
+  Future<bool> refreshHubBotConfig() async {
     final c = _client;
-    if (c == null) return;
+    if (c == null) return false;
     final epoch = _connectionEpoch;
     try {
       final cfg = await c.fetchHubBotConfig();
-      if (epoch != _connectionEpoch) return;
+      if (epoch != _connectionEpoch) return false;
       _hubBotConfig = cfg;
       _hubBotAuthFlow = cfg.authFlow ?? _hubBotAuthFlow;
       notifyListeners();
+      return true;
     } catch (_) {
-      if (epoch != _connectionEpoch) return;
+      if (epoch != _connectionEpoch) return false;
       _hubBotConfig = const HubBotConfig.empty();
       notifyListeners();
+      return false;
     }
   }
 

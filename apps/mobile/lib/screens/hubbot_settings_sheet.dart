@@ -381,6 +381,12 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// Guardrail 9: dirty tracking split per scope so saving one tab/detail never
   /// lets `_applyConfig` clobber unsaved edits in another scope.
   bool _modelsDirty = false;
+
+  /// Tracks explicit edits to the primary provider/model only. Kept separate
+  /// from [_modelsDirty] so saving fallback/frontier/reasoning never re-sends
+  /// primary `provider` / `model` and silently overwrites what another tab
+  /// just applied.
+  bool _primaryModelDirty = false;
   bool _opsDirty = false;
   final Set<String> _dirtyScopes = <String>{};
 
@@ -736,6 +742,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       final changed = _primaryProvider != id;
       _primaryProvider = id;
       _modelsDirty = true;
+      if (changed) _primaryModelDirty = true;
       if (!changed) return;
       if (_expandedProvider != null && _expandedProvider != id) {
         _expandedProvider = null;
@@ -837,24 +844,48 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// explicit via the footer 저장 button.
   void _applyOpenCodeDefaults({bool llm = true, bool decision = true}) {
     final s = AppStrings.of(context, _controller);
-    final llmApplied =
-        llm && _apiProviderOptions.any((spec) => spec.id == _kOpenCodeProviderId);
+    final detailId = _tab == 'providers' ? _detailProviderId : null;
+    var llmApplied = false;
     setState(() {
-      if (llmApplied) {
+      if (detailId != null) {
+        // Provider drill-down: only touch the visible detail draft. The
+        // Models-tab controllers and decision fields stay untouched.
+        final normalized = _normalizeProviderId(detailId);
+        if (normalized == 'decision') {
+          if (decision &&
+              _decisionProviderOptions.any(
+                (spec) => spec.id == _kOpenCodeProviderId,
+              )) {
+            _decisionProvider = _kOpenCodeProviderId;
+            final spec = _decisionProviderSpec(_kOpenCodeProviderId);
+            _decisionModelCtrl.text = spec.defaultModel;
+            _decisionBaseUrlCtrl.text = spec.defaultBaseUrl;
+            _markDetailDirty('decision');
+          }
+        } else if (normalized == _kOpenCodeProviderId && llm) {
+          final spec = _apiProviderSpec(_kOpenCodeProviderId);
+          _baseUrlCtrl.text = spec.baseUrl;
+          _detailModelCtrl.text = spec.defaultModel;
+          _markDetailDirty(normalized);
+          llmApplied = true;
+        }
+        return;
+      }
+      // Models tab: apply only the fields `_saveModels` persists.
+      if (llm &&
+          _apiProviderOptions.any(
+            (spec) => spec.id == _kOpenCodeProviderId,
+          )) {
+        final spec = _apiProviderSpec(_kOpenCodeProviderId);
+        final changed =
+            _primaryProvider != _kOpenCodeProviderId ||
+            _modelCtrl.text.trim() != spec.defaultModel;
         _primaryProvider = _kOpenCodeProviderId;
         _modelsDirty = true;
+        if (changed) _primaryModelDirty = true;
         _expandedProvider = _kOpenCodeProviderId;
-        final spec = _apiProviderSpec(_kOpenCodeProviderId);
-        _baseUrlCtrl.text = spec.baseUrl;
         _modelCtrl.text = spec.defaultModel;
-      }
-      if (decision &&
-          _decisionProviderOptions
-          .any((spec) => spec.id == _kOpenCodeProviderId)) {
-        _decisionProvider = _kOpenCodeProviderId;
-        final spec = _decisionProviderSpec(_kOpenCodeProviderId);
-        _decisionModelCtrl.text = spec.defaultModel;
-        _decisionBaseUrlCtrl.text = spec.defaultBaseUrl;
+        llmApplied = true;
       }
     });
     if (llmApplied) _revealAfterFrame(_providerPanelKey);
@@ -1127,6 +1158,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   void _clearAllDirty() {
     _modelsDirty = false;
+    _primaryModelDirty = false;
     _opsDirty = false;
     _dirtyScopes.clear();
   }
@@ -1172,6 +1204,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     final webDirty =
         !force && _dirtyScopes.contains('providerDetail:web-search');
     final modelsDirty = !force && _modelsDirty;
+    final primaryDirty = !force && _primaryModelDirty;
     final draftId = _detailDraftProviderId;
     final draftDirty =
         draftId != null && _dirtyScopes.contains('providerDetail:$draftId');
@@ -1207,18 +1240,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     }
     if (!modelsDirty) {
       _reasoningEffort = cfg.normalizedReasoningEffort;
-      final stored = cfg.provider.trim();
-      if (stored.isNotEmpty && stored.toLowerCase() != 'none') {
-        // Guardrail 4: never overwrite a stored/unknown provider id with the
-        // first API provider. `google` stays `google`; only display/filter
-        // maps it to `gemini`.
-        _primaryProvider = _normalizeProviderId(stored);
-      } else if (_primaryProvider.trim().isEmpty ||
-          _primaryProvider == 'none') {
-        final apiOptions = _apiProviderOptions;
-        _primaryProvider = apiOptions.isEmpty ? 'openai' : apiOptions.first.id;
-      }
-      _modelCtrl.text = cfg.model;
       _fallbackEntries = List<HubBotFallbackEntry>.of(cfg.fallbackModels);
       _resetFallbackEditor();
       _frontierProvider = cfg.isFrontierActive
@@ -1232,6 +1253,23 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       _frontierReasoningEffort = _normalizedFrontierEffort(
         cfg.frontierReasoningEffort,
       );
+    }
+    // Primary provider/model hydration is independent from the other Models-tab
+    // fields: a provider-detail save or reload always refreshes it unless the
+    // user has an explicit unsaved primary edit.
+    if (!primaryDirty) {
+      final stored = cfg.provider.trim();
+      if (stored.isNotEmpty && stored.toLowerCase() != 'none') {
+        // Guardrail 4: never overwrite a stored/unknown provider id with the
+        // first API provider. `google` stays `google`; only display/filter
+        // maps it to `gemini`.
+        _primaryProvider = _normalizeProviderId(stored);
+      } else if (_primaryProvider.trim().isEmpty ||
+          _primaryProvider == 'none') {
+        final apiOptions = _apiProviderOptions;
+        _primaryProvider = apiOptions.isEmpty ? 'openai' : apiOptions.first.id;
+      }
+      _modelCtrl.text = cfg.model;
     }
 
     if (draftId != null && !draftDirty) {
@@ -1254,17 +1292,18 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       if (mounted) setState(() => _configLoaded = false);
       return;
     }
+    bool loaded;
     try {
-      // Probe first so a failed initial load leaves saving blocked instead of
-      // letting the controller's fail-open empty config look loadable.
-      await client.fetchHubBotConfig();
+      // Only a successful config fetch may unlock saving. Auxiliary status or
+      // auth checks must never make the sheet look loadable.
+      loaded = await _controller.refreshHubBotConfig();
     } catch (_) {
+      loaded = false;
+    }
+    if (!loaded) {
       if (mounted) setState(() => _configLoaded = false);
       return;
     }
-    try {
-      await _controller.refreshHubBotConfig();
-    } catch (_) {}
     if (!mounted) return;
     setState(() {
       _configLoaded = true;
@@ -1752,11 +1791,13 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     });
     try {
       final body = <String, dynamic>{
-        'provider': hubBotWireProviderId(_primaryProvider),
-        'model': _modelCtrl.text.trim(),
         'reasoning_effort': _reasoningEffortForSave,
         ..._frontierUpdateBody(),
       };
+      if (_primaryModelDirty) {
+        body['provider'] = hubBotWireProviderId(_primaryProvider);
+        body['model'] = _modelCtrl.text.trim();
+      }
       body.addAll(
         _controller.hubBotConfig.toFallbackChainUpdateJson(_fallbackEntries),
       );
@@ -1764,6 +1805,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       if (!mounted) return;
       setState(() {
         _modelsDirty = false;
+        _primaryModelDirty = false;
         _applyConfig(cfg);
       });
       _setFeedback(s.t('허브봇 설정을 저장했습니다.', 'HubBot settings saved.'));
@@ -2057,7 +2099,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           key: const ValueKey('hubbot-settings-close-btn'),
           tooltip: s.t('닫기', 'Close'),
           constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-          onPressed: () => Navigator.of(context).maybePop(),
+          onPressed: () => Navigator.of(context).pop(),
           icon: const Icon(Icons.close_rounded, size: 20),
         ),
       ],
