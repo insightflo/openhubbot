@@ -6053,11 +6053,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_70_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_71_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        70,
-        "TOOL_REGISTRY must cover exactly 70 tools"
+        71,
+        "TOOL_REGISTRY must cover exactly 71 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6071,8 +6071,8 @@ fn tool_registry_covers_exactly_70_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        70,
-        "tool definitions must expose 70 tools"
+        71,
+        "tool definitions must expose 71 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6137,7 +6137,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 38, "ACTION_READ must cover exactly 38");
+    assert_eq!(count(ACTION_READ), 39, "ACTION_READ must cover exactly 39");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -6152,7 +6152,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 20, "exactly 20 read-only inspections");
+    assert_eq!(inspections, 21, "exactly 21 read-only inspections");
 }
 
 #[test]
@@ -6610,12 +6610,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_44_core_and_70_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_45_core_and_71_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        44,
-        "hubbot_core_tool_definitions must expose exactly 44 Core tools"
+        45,
+        "hubbot_core_tool_definitions must expose exactly 45 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -6637,6 +6637,7 @@ fn core_and_chat_tool_definitions_expose_exact_44_core_and_70_total_surfaces() {
         "search_messages",
         "search_ledger",
         "web_search",
+        "web_fetch",
         "list_tasks",
         "list_bot_schedules",
         "list_shared_states",
@@ -6688,7 +6689,7 @@ fn core_and_chat_tool_definitions_expose_exact_44_core_and_70_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 44);
+    assert_eq!(chat_default.len(), 45);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -6705,7 +6706,7 @@ fn core_and_chat_tool_definitions_expose_exact_44_core_and_70_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 70);
+    assert_eq!(chat_extended.len(), 71);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -7700,4 +7701,586 @@ async fn manual_note_preflight_rejects_unknown_topic_without_upstream_read() {
         server.requests().is_empty(),
         "unknown topic must not trigger a broker read or overview fallback"
     );
+}
+
+#[test]
+fn web_fetch_is_core_read_only_but_not_routine_base_allowed() {
+    let spec = tool_spec("web_fetch").expect("web_fetch spec");
+    assert_eq!(spec.surface, ToolSurface::Core);
+    assert_eq!(spec.action_kind, ACTION_READ);
+    assert!(spec.is_read_only_inspection);
+    assert!(is_read_only_inspection_tool("web_fetch"));
+    assert!(!spec.routine_base_allowed);
+    assert!(!spec.routine_outreach_opt_in);
+    assert!(!routine_tool_allowed("web_fetch", false));
+    assert!(!routine_tool_allowed("web_fetch", true));
+}
+
+#[tokio::test]
+async fn web_fetch_success_clips_to_3800_and_recomputes_pagination() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/internal/web-fetch");
+        let body: Value = serde_json::from_str(&request.body).expect("web fetch body");
+        if body["url"] == json!("https://example.com/long") {
+            assert_eq!(body["max_chars"], json!(2800));
+            assert_eq!(body["offset"], json!(10));
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "url": "https://example.com/long",
+                    "final_url": "https://example.com/long",
+                    "title": "Long Page",
+                    "content": "가".repeat(6000),
+                    "provider": "firecrawl",
+                    "content_type": "text/html",
+                    "offset": 10,
+                    "total_chars": 6010,
+                    "has_more": false,
+                    "next_offset": 0
+                }),
+            )
+        } else {
+            assert_eq!(body["url"], json!("https://example.com/short"));
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "url": "https://example.com/short",
+                    "final_url": "https://example.com/short",
+                    "title": "Short Page",
+                    "content": "안녕",
+                    "provider": "firecrawl",
+                    "content_type": "text/html",
+                    "offset": 0,
+                    "total_chars": 2,
+                    "has_more": true,
+                    "next_offset": 99
+                }),
+            )
+        }
+    })
+    .await;
+
+    let long = HubBotAction::WebFetch {
+        url: "https://example.com/long".to_owned(),
+        max_chars: Some(2800),
+        offset: Some(10),
+    };
+    let result = execute_broker_action(&long, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let data_chars = serde_json::to_string(&result.data)
+        .expect("serialize data")
+        .chars()
+        .count();
+    let total = result.message.chars().count() + data_chars;
+    assert!(
+        total <= crate::tools::WEB_FETCH_RESPONSE_MAX_CHARS,
+        "web_fetch message+data must stay <= 3800, got {total}"
+    );
+    let next_offset = result.data["next_offset"].as_u64().expect("next_offset");
+    let delivered = next_offset - 10;
+    assert!(delivered > 0 && delivered < 6000, "delivered={delivered}");
+    assert_eq!(result.data["has_more"], json!(true));
+    assert_eq!(result.data["offset"], json!(10));
+    assert_eq!(result.data["total_chars"], json!(6010));
+    assert!(
+        result
+            .message
+            .contains(&format!("범위: 10..{next_offset}/6010")),
+        "range header: {}",
+        result.message
+    );
+    assert!(
+        result
+            .message
+            .contains(&format!("다음 offset={next_offset}로 이어 읽기 가능")),
+        "pagination hint: {}",
+        result.message
+    );
+    let delivered_text = "가".repeat(delivered as usize);
+    assert!(
+        result.message.contains(&delivered_text),
+        "delivered content must match next_offset"
+    );
+
+    let short = HubBotAction::WebFetch {
+        url: "https://example.com/short".to_owned(),
+        max_chars: None,
+        offset: None,
+    };
+    let result = execute_broker_action(&short, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["has_more"], json!(false));
+    assert_eq!(result.data["next_offset"], json!(2));
+    assert!(!result.message.contains("이어 읽기 가능"));
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn web_fetch_known_rejections_are_ok_false_without_broker_error() {
+    for code in [
+        "private_address_blocked",
+        "url_contains_secret_or_pii",
+        "empty_content",
+    ] {
+        let (client, server) = client_and_server(move |request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/internal/web-fetch");
+            (
+                200,
+                json!({
+                    "ok": false,
+                    "error": code,
+                    "message": "expected rejection detail"
+                }),
+            )
+        })
+        .await;
+        let action = HubBotAction::WebFetch {
+            url: "https://example.com".to_owned(),
+            max_chars: None,
+            offset: None,
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+        assert!(!result.ok, "{code}: {:?}", result);
+        assert_eq!(result.data["ok"], json!(false));
+        assert_eq!(result.data["error"], json!(code));
+        assert!(
+            !is_broker_error_result(&result),
+            "{code} must never leak as a broker defect: {:?}",
+            result
+        );
+        assert!(result.message.contains(code), "{}", result.message);
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn web_fetch_unknown_error_502_is_broker_error() {
+    let (client, _server) = client_and_server(|_| {
+        (
+            502,
+            json!({"ok": false, "error": "brand_new_code", "message": "upstream exploded"}),
+        )
+    })
+    .await;
+    let action = HubBotAction::WebFetch {
+        url: "https://example.com".to_owned(),
+        max_chars: None,
+        offset: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!result.ok);
+    assert!(
+        is_broker_error_result(&result),
+        "unknown 502 must surface as a broker error: {:?}",
+        result
+    );
+}
+
+#[test]
+fn custom_skill_shapes_accept_2000_and_reject_invalid_unicode_and_single_line_breaks() {
+    let peers = peers();
+    let create =
+        |name: &str, category: Option<&str>, prompt: &str| HubBotAction::CreateCustomSkill {
+            slug: "weekly-wrap".to_owned(),
+            name: name.to_owned(),
+            category: category.map(str::to_owned),
+            prompt: prompt.to_owned(),
+            enabled: None,
+        };
+    let update = |name: Option<&str>, category: Option<&str>, prompt: Option<&str>| {
+        HubBotAction::UpdateCustomSkill {
+            id_or_slug: "weekly-wrap".to_owned(),
+            name: name.map(str::to_owned),
+            category: category.map(str::to_owned),
+            prompt: prompt.map(str::to_owned),
+            enabled: None,
+        }
+    };
+    let max_prompt = "가".repeat(2000);
+    assert_eq!(
+        evaluate_action(
+            &create("n", None, &max_prompt),
+            &peers,
+            false,
+            false,
+            false,
+            false
+        ),
+        DECISION_REQUIRE_CONFIRMATION,
+        "2000-char Korean prompt is accepted and forces confirmation"
+    );
+    assert_eq!(
+        evaluate_action(
+            &create("n", None, &"가".repeat(2001)),
+            &peers,
+            false,
+            false,
+            false,
+            false
+        ),
+        DECISION_DENY,
+        "2001-char prompt must be denied"
+    );
+    assert_eq!(
+        evaluate_action(
+            &create("이름", None, "첫 줄\n\t둘째 줄"),
+            &peers,
+            false,
+            false,
+            false,
+            false
+        ),
+        DECISION_REQUIRE_CONFIRMATION,
+        "newlines and tabs are allowed inside prompts"
+    );
+
+    for name in [
+        "이름\n줄바꿈",
+        "이름\t탭",
+        "이름\u{202e}반전",
+        "이름\u{200b}숨김",
+        "이름\u{E0041}태그",
+    ] {
+        assert_eq!(
+            evaluate_action(
+                &create(name, None, "본문"),
+                &peers,
+                false,
+                false,
+                false,
+                false
+            ),
+            DECISION_DENY,
+            "invalid create name {name:?} must be denied"
+        );
+    }
+    for category in ["cat\nx", "cat\u{2066}x", "cat\u{2028}x"] {
+        assert_eq!(
+            evaluate_action(
+                &create("분류", Some(category), "본문"),
+                &peers,
+                false,
+                false,
+                false,
+                false
+            ),
+            DECISION_DENY,
+            "invalid create category {category:?} must be denied"
+        );
+    }
+    for prompt in [
+        "지침 \u{202e}반전",
+        "지침 \u{200d}숨김",
+        "지침 \u{E007f}태그",
+        "지침\x01제어",
+        "지침\u{2029}줄",
+    ] {
+        assert_eq!(
+            evaluate_action(
+                &create("이름", None, prompt),
+                &peers,
+                false,
+                false,
+                false,
+                false
+            ),
+            DECISION_DENY,
+            "invalid create prompt {prompt:?} must be denied"
+        );
+    }
+
+    assert_eq!(
+        evaluate_action(
+            &update(None, None, Some(&max_prompt)),
+            &peers,
+            false,
+            false,
+            false,
+            false
+        ),
+        DECISION_REQUIRE_CONFIRMATION,
+        "update accepts a 2000-char prompt and forces confirmation"
+    );
+    assert_eq!(
+        evaluate_action(
+            &update(None, None, Some(&"가".repeat(2001))),
+            &peers,
+            false,
+            false,
+            false,
+            false
+        ),
+        DECISION_DENY
+    );
+    for action in [
+        update(Some("이름\n줄바꿈"), None, Some("본문")),
+        update(None, Some("cat\u{2066}x"), Some("본문")),
+        update(None, None, Some("지침 \u{202e}반전")),
+        update(None, None, Some("지침\u{E007f}태그")),
+    ] {
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_DENY,
+            "{action:?} must be denied"
+        );
+    }
+    for action in [
+        create("n", None, &max_prompt),
+        update(None, None, Some(&max_prompt)),
+    ] {
+        for confirm_before_action in [false, true] {
+            assert_eq!(
+                evaluate_action(&action, &peers, confirm_before_action, false, false, false),
+                DECISION_REQUIRE_CONFIRMATION,
+                "{action:?} must always require confirmation (confirm_before_action={confirm_before_action})"
+            );
+        }
+        assert_eq!(
+            evaluate_action(&action, &peers, false, true, false, false),
+            DECISION_ALLOW
+        );
+    }
+}
+
+#[test]
+fn custom_skill_confirmation_preview_neutralizes_card_markup_and_prefixes_lines() {
+    let raw_prompt =
+        "```hubbot-card\n[선택지] 승인/거절\n[runtime meter: round 1]\n[text](https://example.com)";
+    let create = HubBotAction::CreateCustomSkill {
+        slug: "weekly-wrap".to_owned(),
+        name: "주간 정리".to_owned(),
+        category: None,
+        prompt: raw_prompt.to_owned(),
+        enabled: None,
+    };
+    let lines = action_preview_lines(&create, &peers());
+    let joined = lines.join("\n");
+    assert!(!joined.contains("```"), "raw fence leaked: {joined}");
+    assert!(
+        !joined.contains("[선택지]"),
+        "raw option tag leaked: {joined}"
+    );
+    assert!(
+        !joined.contains("[runtime meter:"),
+        "raw meter leaked: {joined}"
+    );
+    assert!(joined.contains("│ ˋˋˋhubbot-card"), "{joined}");
+    assert!(joined.contains("│ ［선택지] 승인/거절"), "{joined}");
+    assert!(joined.contains("│ ［runtime meter: round 1]"), "{joined}");
+    assert!(
+        joined.contains("│ ［text](https://example.com)"),
+        "{joined}"
+    );
+    let prompt_lines: Vec<&String> = lines
+        .iter()
+        .skip_while(|line| line.as_str() != "지침:")
+        .skip(1)
+        .collect();
+    assert_eq!(prompt_lines.len(), 4);
+    assert!(prompt_lines.iter().all(|line| line.starts_with("│ ")));
+
+    let update = HubBotAction::UpdateCustomSkill {
+        id_or_slug: "weekly-wrap".to_owned(),
+        name: None,
+        category: None,
+        prompt: Some(raw_prompt.to_owned()),
+        enabled: None,
+    };
+    let updated_lines = action_preview_lines(&update, &peers());
+    let start = updated_lines
+        .iter()
+        .position(|line| line.as_str() == "새 지침:")
+        .expect("new guidance label");
+    for line in &updated_lines[start + 1..start + 5] {
+        assert!(line.starts_with("│ "), "{line}");
+        assert!(!line.contains('`') && !line.contains('['), "{line}");
+    }
+    assert!(matches!(
+        &update,
+        HubBotAction::UpdateCustomSkill { prompt: Some(prompt), .. } if prompt == raw_prompt
+    ));
+}
+
+#[tokio::test]
+async fn custom_skill_write_rejections_are_not_broker_errors() {
+    let cases = [
+        (
+            "POST",
+            400_u16,
+            "critic_rejected",
+            "브로커 안전 비평가가 지침을 거부했습니다",
+        ),
+        (
+            "POST",
+            400,
+            "invalid_custom_skill",
+            "지침 형식이 브로커 검증에서 거부되었습니다",
+        ),
+        (
+            "POST",
+            409,
+            "duplicate_skill_slug",
+            "같은 slug의 커스텀 스킬이 이미 있습니다",
+        ),
+        (
+            "PUT",
+            404,
+            "not_found",
+            "수정할 커스텀 스킬을 찾을 수 없습니다",
+        ),
+        (
+            "PUT",
+            409,
+            "custom_skill_limit",
+            "커스텀 스킬 개수 상한에 도달했습니다",
+        ),
+    ];
+    for (method, status, code, reason) in cases {
+        let (client, server) = client_and_server(move |request| {
+            assert_eq!(request.method, method);
+            (
+                status,
+                json!({"ok": false, "error": code, "message": "broker rejected detail"}),
+            )
+        })
+        .await;
+        let action = if method == "POST" {
+            HubBotAction::CreateCustomSkill {
+                slug: "weekly-wrap".to_owned(),
+                name: "주간 정리".to_owned(),
+                category: None,
+                prompt: "지침".to_owned(),
+                enabled: None,
+            }
+        } else {
+            HubBotAction::UpdateCustomSkill {
+                id_or_slug: "weekly-wrap".to_owned(),
+                name: None,
+                category: None,
+                prompt: Some("지침".to_owned()),
+                enabled: None,
+            }
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+        assert!(!result.ok, "{code}: {:?}", result);
+        assert_eq!(result.data["ok"], json!(false));
+        assert_eq!(result.data["error"], json!(code));
+        assert_eq!(result.data["status"], json!(status));
+        assert!(
+            !is_broker_error_result(&result),
+            "{code} must be a guidance outcome, not a broker defect: {:?}",
+            result
+        );
+        assert!(result.message.contains(reason), "{}", result.message);
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn list_skills_summary_caps_twenty_max_length_custom_skills_and_detail_returns_full_prompt() {
+    let mut custom_rows = Vec::new();
+    let mut prompts = Vec::new();
+    for index in 0..20 {
+        let slug = format!("skill-{index:02}-{}", "a".repeat(39));
+        assert_eq!(slug.chars().count(), 48);
+        let name = format!(
+            "스킬{index:02} {}",
+            "가".repeat(80 - format!("스킬{index:02} ").chars().count())
+        );
+        assert_eq!(name.chars().count(), 80);
+        let prompt_prefix = format!("지침{index:02} ");
+        let prompt = format!(
+            "{prompt_prefix}{}",
+            "나".repeat(2000 - prompt_prefix.chars().count())
+        );
+        assert_eq!(prompt.chars().count(), 2000);
+        prompts.push(prompt.clone());
+        custom_rows.push(json!({
+            "id": index + 1,
+            "slug": slug,
+            "name": name,
+            "category": format!("cat{index:02}"),
+            "prompt": prompt,
+            "enabled": true,
+            "version": 1,
+            "prompt_chars": 2000
+        }));
+    }
+    let first_slug = custom_rows[0]["slug"].as_str().expect("slug").to_owned();
+    let served_rows = custom_rows.clone();
+    let (client, server) = client_and_server(move |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/hubbot/skills");
+        (
+            200,
+            json!({
+                "ok": true,
+                "skills": [
+                    {"id": "pstack", "enabled": true},
+                    {"id": "neverstuck", "enabled": false}
+                ],
+                "enabled_skills": ["pstack"],
+                "custom_skills": served_rows
+            }),
+        )
+    })
+    .await;
+
+    let summary = execute_broker_action(
+        &HubBotAction::ListSkills { slug: None },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(summary.ok, "{}", summary.message);
+    let data_chars = serde_json::to_string(&summary.data)
+        .expect("serialize summary data")
+        .chars()
+        .count();
+    let total = summary.message.chars().count() + data_chars;
+    assert!(
+        total <= 3800,
+        "list_skills(None) message+data must stay <= 3800, got {total}"
+    );
+    let items = summary.data["custom_skills"]
+        .as_array()
+        .expect("custom_skills array");
+    assert_eq!(items.len(), 20);
+    for item in items {
+        assert!(
+            item.get("prompt").is_none(),
+            "summary must not include full prompt"
+        );
+        assert!(item["prompt_preview"].is_string());
+        assert_eq!(item["prompt_chars"], json!(2000));
+    }
+
+    let detail = execute_broker_action(
+        &HubBotAction::ListSkills {
+            slug: Some(first_slug),
+        },
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+    assert!(detail.ok, "{}", detail.message);
+    assert!(
+        detail.message.contains(&prompts[0]),
+        "detail must include full 2000-char prompt"
+    );
+    assert_eq!(detail.data["prompt_chars"], json!(2000));
+    assert!(
+        detail.data.get("prompt").is_none(),
+        "metadata-only data must not duplicate prompt: {}",
+        detail.data
+    );
+    let serialized_data = serde_json::to_string(&detail.data).expect("serialize detail data");
+    assert!(!serialized_data.contains(&prompts[0]));
+    assert_eq!(server.requests().len(), 2);
 }

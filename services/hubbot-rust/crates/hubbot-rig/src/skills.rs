@@ -282,10 +282,7 @@ fn single_line_skill_text(text: &str, max_chars: usize) -> String {
 fn render_custom_skills_section(custom_skills: &[CustomSkillPrompt]) -> String {
     let enabled_custom = custom_skills
         .iter()
-        .filter(|skill| {
-            !skill.name.trim().is_empty()
-                && !skill.slug.trim().is_empty()
-        })
+        .filter(|skill| !skill.name.trim().is_empty() && !skill.slug.trim().is_empty())
         .collect::<Vec<_>>();
     if enabled_custom.is_empty() {
         return String::new();
@@ -294,32 +291,39 @@ fn render_custom_skills_section(custom_skills: &[CustomSkillPrompt]) -> String {
     let mut entries: Vec<(String, String)> = Vec::new();
     for skill in &enabled_custom {
         let name = single_line_skill_text(skill.name.trim(), 36);
-        let slug = single_line_skill_text(skill.slug.trim(), 48);
+        let slug = single_line_skill_text(skill.slug.trim(), usize::MAX);
         let line = format!("- [{name}] ({slug})");
         let line_chars = line.chars().count() + 1;
         if used + line_chars > CUSTOM_SKILLS_PROMPT_MAX_CHARS {
             break;
         }
         used += line_chars;
-        entries.push((line, single_line_skill_text(skill.prompt.trim(), usize::MAX)));
+        entries.push((
+            line,
+            single_line_skill_text(skill.prompt.trim(), usize::MAX),
+        ));
     }
     if entries.is_empty() {
         return String::new();
     }
     let remaining = CUSTOM_SKILLS_PROMPT_MAX_CHARS.saturating_sub(used);
-    let per_entry = remaining / entries.len();
+    let preview_count = entries
+        .iter()
+        .filter(|(_, preview_source)| !preview_source.is_empty())
+        .count();
+    let suffix_overhead = preview_count * 2;
+    let per_preview = remaining
+        .saturating_sub(suffix_overhead)
+        .checked_div(preview_count)
+        .unwrap_or(0);
     let mut out = vec![CUSTOM_SKILLS_SECTION_HEADER.to_owned()];
     for (line, preview_source) in entries {
         let mut rendered = line;
-        if per_entry > 2 && !preview_source.is_empty() {
-            let preview = single_line_skill_text(&preview_source, per_entry - 2);
+        if per_preview > 0 && !preview_source.is_empty() {
+            let preview = single_line_skill_text(&preview_source, per_preview);
             if !preview.is_empty() {
-                let added = 2 + preview.chars().count();
-                if used + added <= CUSTOM_SKILLS_PROMPT_MAX_CHARS {
-                    rendered.push_str(": ");
-                    rendered.push_str(&preview);
-                    used += added;
-                }
+                rendered.push_str(": ");
+                rendered.push_str(&preview);
             }
         }
         out.push(rendered);

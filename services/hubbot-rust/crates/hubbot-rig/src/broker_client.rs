@@ -880,9 +880,7 @@ impl BrokerClient {
         let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         if let Some(value) = parsed.as_ref() {
             let ok_false = value.get("ok").and_then(Value::as_bool) == Some(false);
-            if ok_false
-                && let Some(code) = value.get("error").and_then(Value::as_str)
-            {
+            if ok_false && let Some(code) = value.get("error").and_then(Value::as_str) {
                 if WEB_FETCH_ERROR_CODES.contains(&code) {
                     let message = value
                         .get("message")
@@ -910,7 +908,8 @@ impl BrokerClient {
                 body: "web_fetch_request_failed".to_owned(),
             });
         }
-        let value = parsed.ok_or_else(|| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
+        let value =
+            parsed.ok_or_else(|| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
         let result: WebFetchResult = serde_json::from_value(value)
             .map_err(|_| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
         Ok(WebFetchOutcome::Ok(result))
@@ -1695,10 +1694,8 @@ impl BrokerClient {
             "/api/hubbot/skills/custom/{}",
             percent_encode_path_segment(id_or_slug)
         );
-        self.send_custom_skill_write(
-            self.request(Method::PUT, &path).json(&Value::Object(body)),
-        )
-        .await
+        self.send_custom_skill_write(self.request(Method::PUT, &path).json(&Value::Object(body)))
+            .await
     }
 
     async fn send_custom_skill_write(
@@ -3946,5 +3943,162 @@ mod tests {
 
         let empty = BrokerClient::new("http://127.0.0.1:1", "   ").expect("client");
         assert!(!empty.contains_runtime_secret("anything"));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_maps_every_known_rejection_code_and_marks_message() {
+        for code in WEB_FETCH_ERROR_CODES {
+            let expected_code = code.to_owned();
+            let server_code = expected_code.clone();
+            let (client, server) = client_and_server(move |request| {
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.path, "/api/hubbot/internal/web-fetch");
+                (
+                    422,
+                    json!({
+                        "ok": false,
+                        "error": server_code.clone(),
+                        "message": format!("blocked https://example.com/private?token=abc with token {TOKEN}"),
+                    }),
+                )
+            })
+            .await;
+            let url = "https://example.com/private?token=abc";
+            let outcome = client.web_fetch(url, None, None).await.expect("outcome");
+            match outcome {
+                WebFetchOutcome::Rejected { code: got, message } => {
+                    assert!(
+                        expected_code == got,
+                        "code mismatch: {expected_code} vs {got}"
+                    );
+                    assert!(!message.contains(url), "raw URL leaked: {message}");
+                    assert!(!message.contains(TOKEN), "token leaked: {message}");
+                    assert!(
+                        message.contains("[URL]"),
+                        "sanitized marker missing: {message}"
+                    );
+                }
+                other => panic!("expected rejection, got {other:?}"),
+            }
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_fetch_unknown_code_and_http_502_return_broker_error() {
+        let (client, _server) = client_and_server(|_| {
+            (
+                502,
+                json!({"ok": false, "error": "some_new_code", "message": "defect"}),
+            )
+        })
+        .await;
+        let error = client
+            .web_fetch("https://example.com", None, None)
+            .await
+            .expect_err("unknown code with 502 is a broker error");
+        assert!(
+            matches!(error, BrokerError::Status { status: 502, .. }),
+            "{error}"
+        );
+
+        let (client, _server) = client_and_server(|_| {
+            (
+                200,
+                json!({"ok": false, "error": "some_new_code", "message": "defect"}),
+            )
+        })
+        .await;
+        let error = client
+            .web_fetch("https://example.com", None, None)
+            .await
+            .expect_err("unknown code with 200 is a decode error");
+        assert!(matches!(error, BrokerError::Decode(_)), "{error}");
+
+        let (client, _server) = client_and_server(|_| (502, json!("not an object"))).await;
+        let error = client
+            .web_fetch("https://example.com", None, None)
+            .await
+            .expect_err("non-object 502 is a broker error");
+        assert!(
+            matches!(error, BrokerError::Status { status: 502, .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_non_json_502_returns_broker_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw server");
+        let addr = listener.local_addr().expect("raw server addr");
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = "bad gateway";
+            let response = format!(
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        let client = BrokerClient::new(format!("http://{addr}"), TOKEN).expect("client");
+        let error = client
+            .web_fetch("https://example.com", None, None)
+            .await
+            .expect_err("non-JSON 502 is a broker error");
+        assert!(
+            matches!(error, BrokerError::Status { status: 502, .. }),
+            "{error}"
+        );
+        task.await.expect("raw server task");
+    }
+
+    #[tokio::test]
+    async fn custom_skill_write_rejects_known_errors_without_broker_error() {
+        for (status, code) in [
+            (400_u16, "invalid_custom_skill"),
+            (400, "critic_rejected"),
+            (404, "not_found"),
+            (409, "duplicate_skill_slug"),
+            (409, "custom_skill_limit"),
+        ] {
+            let (client, server) = client_and_server(move |_| {
+                (
+                    status,
+                    json!({"ok": false, "error": code, "message": "broker said no"}),
+                )
+            })
+            .await;
+            let created = client
+                .create_custom_skill("weekly-wrap", "주간 정리", None, "지침", None)
+                .await
+                .expect("create outcome");
+            match created {
+                CustomSkillWriteOutcome::Rejected {
+                    status: got_status,
+                    code: got_code,
+                    message,
+                } => {
+                    assert_eq!(got_status, status);
+                    assert_eq!(got_code, code);
+                    assert_eq!(message, "broker said no");
+                }
+                other => panic!("expected rejection for {code}, got {other:?}"),
+            }
+            let updated = client
+                .update_custom_skill("weekly-wrap", None, None, Some("지침"), None)
+                .await
+                .expect("update outcome");
+            match updated {
+                CustomSkillWriteOutcome::Rejected { code: got_code, .. } => {
+                    assert_eq!(got_code, code)
+                }
+                other => panic!("expected update rejection for {code}, got {other:?}"),
+            }
+            assert_eq!(server.requests().len(), 2);
+        }
     }
 }
