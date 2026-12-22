@@ -1664,6 +1664,7 @@ function applyStaticLang() {
  setTxt('#boardViewListBtn .kub-lbl', '리스트', 'List');
  setAria('boardSavedViewsBar', '저장된 뷰', 'Saved views');
  setAria('boardListTable', '업무 목록 표', 'Task list table');
+ setAria('boardListPager', '업무 목록 페이지', 'Task list pagination');
  setAria('boardBulkBar', '선택된 업무 일괄 작업', 'Bulk task actions');
  setTxt('#bulkMoveQueued .kub-lbl', '대기', 'Queued');
  setTxt('#bulkMoveProgress .kub-lbl', '진행 중', 'In Progress');
