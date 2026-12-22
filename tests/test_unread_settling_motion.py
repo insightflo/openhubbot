@@ -97,7 +97,7 @@ def _make_fixture_data() -> dict:
 # (same let bindings, same function objects) on window.__w7Test so the CDP scenarios
 # can read/mutate the real state and call the real render/settle functions. It is
 # appended to the served bytes only and never lands in the repository build.
-_W7_TEST_BRIDGE_JS = """/* W7 CDP test bridge — injected into the test-gateway copy only, never in the repo build. */
+_W7_TEST_BRIDGE_JS = """/* W7 CDP test bridge - injected into the test-gateway copy only, never in the repo build. */
 (function () {
  if (globalThis.__w7Test) return;
  Object.defineProperty(globalThis, '__w7Test', { value: {}, configurable: false, enumerable: false, writable: false });
@@ -327,6 +327,50 @@ function measureSettlingContrast(rid) {
     prev: measureElementContrast(item.querySelector('.ktm-room-prev'), item),
   };
 }
+function setTheme(theme) {
+  if (theme === 'dark') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+}
+// Toggle each theme and wait out the 120ms .ktm-room-item background transition
+// (250ms) before sampling the default .has-unread row and the .active row.
+async function measureSettlingContrasts(rid) {
+  const item = roomItem(rid);
+  const out = { dark: {}, light: {} };
+  if (!item) return out;
+  for (const theme of ['dark', 'light']) {
+    setTheme(theme);
+    item.classList.remove('active');
+    await sleep(250);
+    out[theme].hasUnread = measureSettlingContrast(rid);
+    item.classList.add('active');
+    await sleep(250);
+    out[theme].active = measureSettlingContrast(rid);
+  }
+  item.classList.remove('active');
+  setTheme('dark');
+  await sleep(250);
+  return out;
+}
+// Hover variant: the CDP harness keeps the real pointer over the row, so the
+// :hover background is live while theme and active states are sampled.
+async function measureSettlingHoverContrasts(rid) {
+  const item = roomItem(rid);
+  const out = { dark: {}, light: {} };
+  if (!item) return out;
+  for (const theme of ['dark', 'light']) {
+    setTheme(theme);
+    item.classList.remove('active');
+    await sleep(250);
+    out[theme].hasUnreadHover = measureSettlingContrast(rid);
+    item.classList.add('active');
+    await sleep(250);
+    out[theme].activeHover = measureSettlingContrast(rid);
+  }
+  item.classList.remove('active');
+  setTheme('dark');
+  await sleep(250);
+  return out;
+}
 function setDisplayedMessages(mutator) {
   const msgs = $W.displayed.recent_messages.slice();
   const next = mutator(msgs);
@@ -373,12 +417,9 @@ _STAGE1_ALL_JS = _PREAMBLE_JS + r"""
   out.after = settleSnapshot(rid);
   out.stateEntry = $W.ktmRoomSettleState.size;
   // WCAG AA effective contrast (ancestor opacity composited) for pill, time and
-  // preview, dark (default) then light theme, on the live DOM.
-  delete document.documentElement.dataset.theme;
-  out.contrastDark = measureSettlingContrast(rid);
-  document.documentElement.dataset.theme = 'light';
-  out.contrastLight = measureSettlingContrast(rid);
-  delete document.documentElement.dataset.theme;
+  // preview on the default .has-unread row and the .active row, in dark then
+  // light theme, after the 120ms background transition settles.
+  out.contrasts = await measureSettlingContrasts(rid);
   // Let the settle clock advance so the re-applied bar provably carries a negative
   // animation-delay (ktmApplyRoomSettleDom only sets it when elapsed > 0).
   await sleep(30);
@@ -414,11 +455,7 @@ _STAGE1_UNREAD_JS = _PREAMBLE_JS + r"""
   out.rowsInUnreadOnlyView = Array.from(document.querySelectorAll('#ktmRoomList .ktm-room-item')).map(b => b.dataset.roomId);
   $W.ktmRoomSettleBegin(rid);
   out.after = settleSnapshot(rid);
-  delete document.documentElement.dataset.theme;
-  out.contrastDark = measureSettlingContrast(rid);
-  document.documentElement.dataset.theme = 'light';
-  out.contrastLight = measureSettlingContrast(rid);
-  delete document.documentElement.dataset.theme;
+  out.contrasts = await measureSettlingContrasts(rid);
   // Non-force re-render while still unread, inside the 'unread' filter view.
   setDisplayedMessages(msgs => msgs.unshift({
     id: 9002, from_id: 'me', to_id: 'w7botc', text: 'delivered re-render probe unread view',
@@ -430,6 +467,35 @@ _STAGE1_UNREAD_JS = _PREAMBLE_JS + r"""
   await Promise.resolve();
   await sleep(220);
   out.survive = settleSnapshot(rid);
+  return out;
+})()
+"""
+
+_SETTLING_HOVER_SETUP_JS = _PREAMBLE_JS + r"""
+(async () => {
+  openDialogAndRender('all');
+  const rid = '""" + ROOM_A + r"""';
+  $W.ktmRoomSettleBegin(rid);
+  // Let the 150ms opacity transition finish before the pointer hovers the row.
+  await sleep(220);
+  const item = roomItem(rid);
+  const setup = {
+    settling: item.classList.contains('is-read-settling'),
+    opacity: getComputedStyle(item).opacity,
+  };
+  globalThis.__w7HoverSetup = setup;
+  return setup;
+})()
+"""
+
+_SETTLING_HOVER_SAMPLE_JS = _PREAMBLE_JS + r"""
+(async () => {
+  const out = {};
+  const rid = '""" + ROOM_A + r"""';
+  out.setup = globalThis.__w7HoverSetup || null;
+  out.hoverActiveBefore = roomItem(rid).matches(':hover');
+  out.contrasts = await measureSettlingHoverContrasts(rid);
+  out.hoverActiveAfter = roomItem(rid).matches(':hover');
   return out;
 })()
 """
@@ -646,15 +712,37 @@ const BOOT_EXPR = `document.readyState === 'complete' && !!window.__w7Test && ty
         await new Promise(r => setTimeout(r, 50));
       }
       if (!booted) throw new Error('Scenario ' + sc.name + ': dashboard never booted');
-      const evalRes = await cdp.send('Runtime.evaluate', {
-        expression: sc.expr,
-        awaitPromise: true,
-        returnByValue: true,
-      }, sessionId);
-      if (evalRes.exceptionDetails) {
-        throw new Error('Scenario ' + sc.name + ' failed: ' + JSON.stringify(evalRes.exceptionDetails));
+      const steps = sc.steps || [{ eval: sc.expr }];
+      let lastValue;
+      for (const step of steps) {
+        if (step.hover) {
+          const selJson = JSON.stringify(step.hover);
+          const coordRes = await cdp.send('Runtime.evaluate', {
+            expression: `(() => { const el = document.querySelector(${selJson}); if (!el) return null; el.scrollIntoView({ block: 'center' }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+            returnByValue: true,
+          }, sessionId);
+          if (coordRes.exceptionDetails) {
+            throw new Error('Scenario ' + sc.name + ' hover failed: ' + JSON.stringify(coordRes.exceptionDetails));
+          }
+          const coords = coordRes.result && coordRes.result.value;
+          if (!coords) throw new Error('Scenario ' + sc.name + ': hover target not found: ' + step.hover);
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: coords.x, y: coords.y, button: 'none', pointerType: 'mouse' }, sessionId);
+          await new Promise(r => setTimeout(r, step.waitMs || 250));
+          continue;
+        }
+        const evalRes = await cdp.send('Runtime.evaluate', {
+          // Direct eval gives each step its own lexical scope so shared `const`
+          // helpers in the preamble do not collide across multi-step scenarios.
+          expression: '(function () { return eval(' + JSON.stringify(step.eval) + '); })()',
+          awaitPromise: true,
+          returnByValue: true,
+        }, sessionId);
+        if (evalRes.exceptionDetails) {
+          throw new Error('Scenario ' + sc.name + ' failed: ' + JSON.stringify(evalRes.exceptionDetails));
+        }
+        lastValue = evalRes.result.value;
       }
-      results[sc.name] = evalRes.result.value;
+      results[sc.name] = lastValue;
     }
 
     ws.close();
@@ -723,7 +811,12 @@ class UnreadSettlingStaticHygieneTests(unittest.TestCase):
             self.w7_css,
         )
         self.assertIn(
-            ':root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:color-mix(in srgb,var(--ktm-tab-accent-teal,var(--teal)) 65%,var(--text))}',
+            ':root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:var(--text)}',
+            self.w7_css,
+        )
+        self.assertIn(
+            '.ktm-room-item.is-read-settling.active .ktm-room-time,\n'
+            '.ktm-room-item.is-read-settling.active .ktm-room-prev{color:var(--text)}',
             self.w7_css,
         )
         self.assertIn(".ktm-read-settle-bar{", self.w7_css)
@@ -792,6 +885,11 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
             {"name": "regrowth", "expr": _REGROWTH_JS},
             {"name": "flip", "expr": _FLIP_JS},
             {"name": "reduced_motion", "expr": _REDUCED_MOTION_JS},
+            {"name": "settling_hover", "steps": [
+                {"eval": _SETTLING_HOVER_SETUP_JS},
+                {"hover": f'#ktmRoomList .ktm-room-item[data-room-id="{ROOM_A}"]', "waitMs": 250},
+                {"eval": _SETTLING_HOVER_SAMPLE_JS},
+            ]},
         ]
 
         with tempfile.TemporaryDirectory(prefix="ktm_w7_") as tmp:
@@ -888,8 +986,9 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
         self._assert_stage1_visuals(r["after"], "all/dark")
         self.assertEqual(r["stateEntry"], 1, "one settle entry must be tracked")
         self.assertEqual(r["after"]["dotText"], "2", "dot text is untouched while hidden")
-        self._assert_stage1_contrast(r["contrastDark"], "all/dark")
-        self._assert_stage1_contrast(r["contrastLight"], "all/light")
+        for theme in ("dark", "light"):
+            for state in ("hasUnread", "active"):
+                self._assert_stage1_contrast(r["contrasts"][theme][state], f"all/{theme}/{state}")
         # Stage 1 visuals survive a non-force re-render while still unread ('all' view).
         self._assert_stage1_visuals(r["survive"], "all/survive")
         self.assertEqual(r["survive"]["stateSize"], 1, "settle entry must survive the re-render")
@@ -910,8 +1009,9 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
             "unread filter view must list only the three unread rooms",
         )
         self._assert_stage1_visuals(r["after"], "unread/dark")
-        self._assert_stage1_contrast(r["contrastDark"], "unread/dark")
-        self._assert_stage1_contrast(r["contrastLight"], "unread/light")
+        for theme in ("dark", "light"):
+            for state in ("hasUnread", "active"):
+                self._assert_stage1_contrast(r["contrasts"][theme][state], f"unread/{theme}/{state}")
         # Survival inside the 'unread' filter view.
         self._assert_stage1_visuals(r["survive"], "unread/survive")
         self.assertEqual(r["survive"]["stateSize"], 1)
@@ -986,6 +1086,21 @@ class UnreadSettlingMotionBrowserTests(unittest.TestCase):
             self.assertIsNotNone(m3, f"late transform must be identity or none, got {late['transform']!r}")
             vals = [float(v) for v in m3.group(1).split(",")]
             self.assertEqual(vals, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], f"late transform must be the identity matrix, got {late['transform']!r}")
+
+    def test_6_settling_hover_contrast_all_states(self) -> None:
+        r = self.results["settling_hover"]
+        setup = r["setup"]
+        self.assertIsNotNone(setup, "hover scenario setup was not recorded")
+        self.assertTrue(setup["settling"], "hover scenario row must stay settling")
+        self.assertEqual(setup["opacity"], "0.75", "hover scenario row must carry opacity 0.75")
+        self.assertTrue(r["hoverActiveBefore"], "pointer must hover the settling row for :hover sampling")
+        self.assertTrue(r["hoverActiveAfter"], "hover must remain while theme and active states settle")
+        for theme in ("dark", "light"):
+            for state in ("hasUnreadHover", "activeHover"):
+                self._assert_stage1_contrast(
+                    r["contrasts"][theme][state],
+                    f"hover/{theme}/{state}",
+                )
 
     def test_5_reduced_motion_is_a_full_noop(self) -> None:
         r = self.results["reduced_motion"]

@@ -287,7 +287,9 @@
    foregrounds so the effective (0.75-opacity) contrast stays >= 4.5:1. */
 :root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-time,
 :root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-room-prev{color:var(--text)}
-:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:color-mix(in srgb,var(--ktm-tab-accent-teal,var(--teal)) 65%,var(--text))}
+:root[data-theme="light"] .ktm-room-item.is-read-settling .ktm-read-settle-pill{color:var(--text)}
+.ktm-room-item.is-read-settling.active .ktm-room-time,
+.ktm-room-item.is-read-settling.active .ktm-room-prev{color:var(--text)}
 .ktm-read-settle-bar{position:absolute;left:12px;right:12px;bottom:1px;height:2px;border-radius:1px;background:var(--teal);transform-origin:left center;transform:scaleX(1);animation:ktmReadSettleBar 1800ms linear forwards;pointer-events:none}
 @keyframes ktmReadSettleBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}
 .ktm-room-row-wrap.ktm-flip-settling{transition:transform 220ms cubic-bezier(.22,1,.36,1);z-index:1}
