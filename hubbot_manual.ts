@@ -140,7 +140,7 @@ export function ensureHubBotManualSchema(db: Database): void {
 // ---------------------------------------------------------------------------
 
 const LINE_SEPARATOR_RE = /[\r\n\t\v\f\u0085\u2028\u2029]/g;
-const STRIP_CHARS_RE = /[\x00-\x1f\x7f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u200B-\u200D\uFEFF]/g;
+const STRIP_CHARS_RE = /[\x00-\x1f\x7f\u0080-\u009f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u200B-\u200D\uFEFF]/g;
 
 /**
  * Collapses any text into one safe single line (matches the Rust helper's
@@ -164,7 +164,8 @@ export function codepointLength(s: string): number {
 }
 
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
-const BEARER_TOKEN_RE = /\bBearer\s+(?!<[^>]+>)[A-Za-z0-9._\-~+/=]{8,}/i;
+const BEARER_PREFIX_RE = /\bBearer\s+([^\s"'`]+)/gi;
+const BEARER_CREDENTIAL_PUNCT_RE = /[._\-+/=]/;
 const SENSITIVE_ENV_ASSIGNMENT_RE =
   /\b([A-Za-z0-9_]*(?:TOKEN|SECRET|AUTH|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|ACCESS_KEY)[A-Za-z0-9_]*)\s*=\s*("[^"]*"|'[^']*'|[^\s]+)/gi;
 const SENSITIVE_CLI_FLAG_RE =
@@ -172,6 +173,8 @@ const SENSITIVE_CLI_FLAG_RE =
 const KNOWN_TOKEN_PATTERNS: readonly RegExp[] = [
   /sk-[A-Za-z0-9_-]{12,}/,
   /gh[pousr]_[A-Za-z0-9]{16,}/,
+  /github_pat_[A-Za-z0-9_]{20,}/,
+  /AKIA[0-9A-Z]{16}/,
   /xox[baprs]-[A-Za-z0-9-]{10,}/,
   /AIza[0-9A-Za-z_-]{20,}/,
 ];
@@ -214,6 +217,39 @@ function hasSensitiveEnvAssignment(text: string): boolean {
   return false;
 }
 
+function bearerTokenLooksLikeCredential(token: string): boolean {
+  if (!token || isPlaceholderValue(token) || token.startsWith("$")) return false;
+  return (
+    codepointLength(token) >= 20 ||
+    /[0-9]/.test(token) ||
+    BEARER_CREDENTIAL_PUNCT_RE.test(token)
+  );
+}
+
+function hasBearerCredential(text: string): boolean {
+  const re = new RegExp(BEARER_PREFIX_RE.source, "gi");
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const token = unquoteValue(match[1] ?? "");
+    if (bearerTokenLooksLikeCredential(token)) return true;
+  }
+  return false;
+}
+
+/**
+ * Replace plain English `Bearer <word>` phrases with a benign one-letter word
+ * so the host redactor's broad Bearer regex does not misclassify phrases like
+ * `Bearer authentication` or `Bearer authorization`. Credential-shaped tokens
+ * are left untouched so the redactor still flags them.
+ */
+function maskPlainEnglishBearerTokens(text: string): string {
+  return text.replace(BEARER_PREFIX_RE, (whole: string, rawToken: string) => {
+    const token = unquoteValue(rawToken ?? "");
+    if (bearerTokenLooksLikeCredential(token)) return whole;
+    return whole.replace(rawToken, "x");
+  });
+}
+
 function hasSensitiveCliFlag(text: string): boolean {
   const re = new RegExp(SENSITIVE_CLI_FLAG_RE.source, "gi");
   let match: RegExpExecArray | null;
@@ -237,10 +273,18 @@ export function detectSecretOrPii(
   const value = typeof text === "string" ? text : "";
   if (!value) return null;
 
-  // 1. Live runtime secrets (hub token, configured provider keys) and the
-  //    host redactor's standard API-key/Bearer formats.
+  // 1. Live runtime secrets (hub token, configured provider keys): direct
+  //    substring match on the original text, before any Bearer masking.
+  for (const secret of runtimeSecrets ?? []) {
+    const trimmed = typeof secret === "string" ? secret.trim() : "";
+    if (trimmed.length >= 4 && value.includes(trimmed)) return "secret_detected";
+  }
+
+  // 1b. The host redactor's standard API-key/Bearer formats, with plain
+  //     English Bearer phrases masked so they are not false-positived.
+  const bearerMasked = maskPlainEnglishBearerTokens(value);
   try {
-    if (redactFn(value, runtimeSecrets) !== value) return "secret_detected";
+    if (redactFn(bearerMasked, runtimeSecrets) !== bearerMasked) return "secret_detected";
   } catch {
     /* Fall through to the pattern checks below. */
   }
@@ -248,8 +292,9 @@ export function detectSecretOrPii(
   // 2. Private key headers.
   if (PRIVATE_KEY_RE.test(value)) return "secret_detected";
 
-  // 3. Non-placeholder Bearer tokens.
-  if (BEARER_TOKEN_RE.test(value)) return "secret_detected";
+  // 3. Non-placeholder Bearer tokens that look like real credentials
+  //    (plain English like "Bearer authentication" is allowed).
+  if (hasBearerCredential(value)) return "secret_detected";
 
   // 4. Sensitive KEY=value assignments and --api-key/--token/--password flags.
   if (hasSensitiveEnvAssignment(value)) return "secret_detected";

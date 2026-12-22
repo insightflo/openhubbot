@@ -7455,11 +7455,24 @@ pub async fn action_live_preflight_error(
     if let HubBotAction::UpdateOperatorManualNote {
         topic,
         note,
+        evidence,
         expected_revision_ms,
         clear,
-        ..
     } = action
     {
+        // Runtime hub auth token must be rejected BEFORE a confirmation card
+        // is staged. `clear: true` is a delete path guarded by exact note and
+        // revision matching, so the secret check is skipped there.
+        if !*clear {
+            let evidence_text = evidence.as_deref().unwrap_or_default();
+            if broker.contains_runtime_secret(note) || broker.contains_runtime_secret(evidence_text)
+            {
+                return Some(
+                    "⛔ 노트 또는 근거에 허브 런타임 비밀값이 포함되어 저장할 수 없습니다. 비밀값을 제거한 뒤 다시 시도해 주세요."
+                        .to_owned(),
+                );
+            }
+        }
         return manual_note_live_preflight_error(
             topic,
             note,

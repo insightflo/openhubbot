@@ -126,6 +126,7 @@ class ManualNotesCrudTests(HubBotManualNotesTestCase):
 
     def test_normalization_single_line(self) -> None:
         raw = "alpha\nbeta\r\n\tgamma\u2028delta\u2029epsilon\x00\x07\x7f" \
+              "\u0080\u0085\u0098\u009f" \
               "\u202eflipped\u2066isolated\u2069\u200e\u200f\u061c\u200b\u200c\u200d\ufeff end"
         status, payload = self.put_note("herdr", raw)
         self.assertEqual(status, 200, payload)
@@ -137,6 +138,8 @@ class ManualNotesCrudTests(HubBotManualNotesTestCase):
         self.assertNotIn("\u2066", normalized)
         self.assertNotIn("\u200b", normalized)
         self.assertNotIn("\ufeff", normalized)
+        for c1 in ("\u0080", "\u0085", "\u0098", "\u009f"):
+            self.assertNotIn(c1, normalized)
         # Whitespace separators become a space instead of fusing words.
         self.assertTrue(normalized.startswith("alpha beta gamma delta epsilon"))
         self.assertTrue(normalized.endswith("flippedisolated end"))
@@ -295,8 +298,12 @@ class ManualNotesSecretPiiTests(HubBotManualNotesTestCase):
             ("Authorization: Bearer abcdefgh12345678", "abcdefgh12345678"),
             ("-----BEGIN RSA PRIVATE KEY-----", "PRIVATE KEY"),
             ("API_KEY=realval12345", "realval12345"),
+            ("API_KEY = realval123", "realval123"),
+            ("TOKEN = secret123", "secret123"),
             ("run --api-key realval123", "realval123"),
             ("ghp_abcdefghijklmnopqrstuvwxyz012345", "ghp_abcdefghijklmnopqrstuvwxyz012345"),
+            ("github_pat_1234567890abcdefghij", "github_pat_1234567890abcdefghij"),
+            ("AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
         ]
         for note, secret in cases:
             with self.subTest(note=note):
@@ -316,6 +323,7 @@ class ManualNotesSecretPiiTests(HubBotManualNotesTestCase):
             ("herdr", "auth via CLAUDE_PEERS_BROKER_AUTH=<token>"),
             ("cli", 'run with --api-key "$SERVICE_API_KEY"'),
             ("openbot", "release 2026-12-22 version 0.8.65 / 1.97.1 on 127.0.0.1"),
+            ("acp", "Bearer authentication and Bearer authorization are plain English"),
         ]
         for topic, note in safe_notes:
             with self.subTest(note=note):
