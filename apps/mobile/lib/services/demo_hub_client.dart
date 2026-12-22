@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../models/hub_models.dart';
+import '../models/hubbot_provider_logic.dart';
 import '../widgets/link_safety_sheet.dart';
 import 'hub_api_client.dart';
 
@@ -2477,6 +2478,39 @@ class DemoHubApiClient extends HubApiClient {
 
   @override
   Future<HubBotConfig> fetchHubBotConfig() async => _hubBotConfig;
+
+  @override
+  Future<HubBotProviderModelsResponse> fetchHubBotProviderModels(
+    String provider, {
+    String? slot,
+    bool refresh = false,
+  }) async {
+    final normalized = provider.trim();
+    final spec = hubBotFallbackProvider(normalized);
+    final defaultModel = spec?.defaultModel.trim() ?? '';
+    return HubBotProviderModelsResponse.catalog(
+      provider: normalized,
+      models: defaultModel.isEmpty
+          ? const <HubBotProviderModelOption>[]
+          : <HubBotProviderModelOption>[
+              HubBotProviderModelOption(id: defaultModel, label: defaultModel),
+            ],
+    );
+  }
+
+  @override
+  Future<HubBotConfig> saveHubBotProviderCredential(
+    String provider, {
+    String? apiKey,
+    String? baseUrl,
+  }) async {
+    return _hubBotConfig;
+  }
+
+  @override
+  Future<HubBotConfig> deleteHubBotProviderCredential(String provider) async {
+    return _hubBotConfig;
+  }
 
   @override
   Future<HubBotConfig> saveHubBotConfig(Map<String, dynamic> body) async {

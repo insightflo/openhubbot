@@ -133,6 +133,27 @@ class _FakeHub {
 
   final List<StreamController<List<int>>> _sse = [];
   final List<Map<String, dynamic>> configPuts = [];
+  final List<http.Request> requests = [];
+  final List<Map<String, dynamic>> credentialPuts = [];
+  final List<String> credentialDeletes = [];
+
+  void _setProviderConnected(String id, bool connected) {
+    final raw = configPayload['providers'];
+    if (raw is! List) return;
+    configPayload['providers'] = <dynamic>[
+      for (final item in raw)
+        if (item is Map &&
+            (item['id']?.toString() == id ||
+                item['provider']?.toString() == id))
+          <String, dynamic>{
+            ...Map<String, dynamic>.from(item),
+            'connected': connected,
+            'connection_status': connected ? 'connected' : 'disconnected',
+          }
+        else
+          item,
+    ];
+  }
 
   http.StreamedResponse _json(Object data, [int status = 200]) {
     return http.StreamedResponse(
@@ -152,6 +173,7 @@ class _FakeHub {
           if (decoded is Map<String, dynamic>) body = decoded;
         } catch (_) {}
       }
+      requests.add(http.Request(req.method, req.url)..body = rawBody);
       final p = req.url.path;
 
       if (p == '/api/stream') {
@@ -202,6 +224,43 @@ class _FakeHub {
             model: '',
           );
           return _json(configPayload);
+        }
+      }
+
+      if (p == '/hubbot/models' && req.method == 'GET') {
+        final provider = req.url.queryParameters['provider'] ?? '';
+        return _json({
+          'ok': true,
+          'provider': provider,
+          'source': 'live',
+          'models': const [
+            {'id': 'gpt-5.2-live', 'label': 'GPT-5.2 Live'},
+            {'id': 'gpt-5.2-mini', 'label': 'GPT-5.2 Mini'},
+          ],
+        });
+      }
+
+      if (p.startsWith('/hubbot/providers/') &&
+          p.endsWith('/credential')) {
+        final parts = p.split('/');
+        final id = parts.length >= 5 ? parts[3] : '';
+        if (req.method == 'PUT') {
+          credentialPuts.add(<String, dynamic>{'provider': id, ...body});
+          _setProviderConnected(id, true);
+          return _json(<String, dynamic>{
+            'ok': true,
+            'config': configPayload,
+            'providers': configPayload['providers'],
+          });
+        }
+        if (req.method == 'DELETE') {
+          credentialDeletes.add(id);
+          _setProviderConnected(id, false);
+          return _json(<String, dynamic>{
+            'ok': true,
+            'config': configPayload,
+            'providers': configPayload['providers'],
+          });
         }
       }
 
@@ -547,8 +606,9 @@ void main() {
   });
 
   group('models save intent (Guardrail 8)', () {
-    testWidgets("'models' omits primary vault fields and drops "
-        'frontier_base_url until it is edited', (tester) async {
+    testWidgets("'models' omits all vault fields and provider-tab inputs", (
+      tester,
+    ) async {
       final fake = _FakeHub(
         configPayload: _configPayload(
           provider: 'openai',
@@ -634,25 +694,30 @@ void main() {
         expect(body.containsKey(key), isFalse, reason: 'models save sent $key');
       }
 
-      // An explicit edit ships the value (including an explicitly cleared "").
-      final frontierBase = find.byKey(
-        const ValueKey('hubbot-frontier-base-url-field'),
+      // The frontier slot never renders credential inputs; the provider tab
+      // helper is shown instead.
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-base-url-field')),
+        findsNothing,
       );
-      await tester.ensureVisible(frontierBase);
-      await tester.enterText(frontierBase, 'https://anthropic.example.test/v1');
-      await tester.pump();
-      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
-
-      expect(fake.configPuts, hasLength(2));
-      body = fake.configPuts.last;
-      expect(body['frontier_base_url'], 'https://anthropic.example.test/v1');
-
-      // Clearing the field explicitly ships the empty string.
-      await tester.enterText(frontierBase, '');
-      await tester.pump();
-      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
-      expect(fake.configPuts, hasLength(3));
-      expect(fake.configPuts.last['frontier_base_url'], '');
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-api-key-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-frontier-vault-helper')),
+        findsOneWidget,
+      );
+      for (final key in <String>[
+        'frontier_base_url',
+        'frontier_api_key',
+        'clear_frontier_api_key',
+        'fallback_base_url',
+        'fallback_api_key',
+        'clear_fallback_api_key',
+      ]) {
+        expect(body.containsKey(key), isFalse, reason: 'models save sent $key');
+      }
       expect(tester.takeException(), isNull);
     });
   });
@@ -1334,6 +1399,272 @@ void main() {
     });
   });
 
+  group('OpenBot 2-step provider credential flow', () {
+    testWidgets('disconnected hides model -> saves key via credential API -> '
+        'fetches models -> picker + apply/delete', (tester) async {
+      final fake = _FakeHub(
+        configPayload: _configPayload(
+          provider: 'chatgpt-sub',
+          authType: 'subscription',
+          model: 'gpt-5.2',
+          providers: <Map<String, dynamic>>[
+            _providerEntry(
+              'chatgpt-sub',
+              'ChatGPT 구독',
+              authType: 'subscription',
+              connected: true,
+              connectionStatus: 'connected',
+            ),
+            _providerEntry('openai', 'OpenAI', connected: false),
+            _providerEntry('anthropic', 'Anthropic', connected: false),
+          ],
+        ),
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _openProviderDetail(tester, 'openai');
+
+      // Step 1: disconnected provider hides the model picker.
+      expect(find.byKey(const ValueKey('hubbot-api-key-field')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-base-url-field')), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
+      expect(find.text('키 저장 · 모델 불러오기'), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('hubbot-api-key-field')),
+        'sk-live-step1',
+      );
+      await _tapVisible(tester, const ValueKey('hubbot-provider-save-key-btn'));
+      await tester.pump(const Duration(milliseconds: 80));
+      await tester.pump(const Duration(milliseconds: 80));
+
+      expect(fake.credentialPuts, hasLength(1));
+      expect(fake.credentialPuts.single['provider'], 'openai');
+      expect(fake.credentialPuts.single['api_key'], 'sk-live-step1');
+      final modelReqs = fake.requests.where(
+        (r) => r.method == 'GET' && r.url.path.endsWith('/hubbot/models'),
+      ).toList();
+      expect(modelReqs, isNotEmpty);
+      expect(modelReqs.last.url.queryParameters['provider'], 'openai');
+      expect(modelReqs.last.url.queryParameters['slot'], 'primary');
+
+      // Step 2: model picker is visible and populated, with apply/delete.
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('hubbot-model-picker-dropdown-primary')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('제공자 목록 2개'), findsOneWidget);
+      expect(find.text('기본 모델로 적용'), findsOneWidget);
+      expect(find.text('저장된 키 삭제'), findsOneWidget);
+      expect(
+        find.byTooltip('모델 목록 새로고침'),
+        findsWidgets,
+      );
+
+      final picker = find.byKey(
+        const ValueKey('hubbot-model-picker-dropdown-primary'),
+      );
+      await tester.ensureVisible(picker);
+      await tester.pump();
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('GPT-5.2 Live').last);
+      await tester.pumpAndSettle();
+      expect(_fieldText(tester, 'hubbot-model-field'), 'gpt-5.2-live');
+
+      await _tapVisible(
+        tester,
+        const ValueKey('hubbot-provider-delete-key-btn'),
+      );
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(fake.credentialDeletes, <String>['openai']);
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('hubbot-provider-save-key-btn')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('credential mode save contract', () {
+    testWidgets('unrelated models save preserves server modes, provider '
+        'switch sends inherit, new backup entry inherits', (tester) async {
+      final fake = _FakeHub(
+        configPayload: <String, dynamic>{
+          ..._configPayload(
+            provider: 'openai',
+            providers: <Map<String, dynamic>>[
+              _providerEntry('openai', 'OpenAI', connected: true, connectionStatus: 'connected'),
+              _providerEntry('anthropic', 'Anthropic', connected: true, connectionStatus: 'connected'),
+              _providerEntry('opencode', 'OpenCode Zen (무료)', connected: true, connectionStatus: 'connected'),
+            ],
+          ),
+          'frontier_provider': 'openai',
+          'frontier_model': 'gpt-5.2-pro',
+          'frontier_reasoning_effort': 'high',
+          'frontier_credential_mode': 'none',
+          'fallback_provider': 'opencode',
+          'fallback_model': 'deepseek-v4.1-flash-free',
+          'fallback_credential_mode': 'none',
+          'fallback_models': <Map<String, dynamic>>[
+            {
+              'provider': 'opencode',
+              'model': 'deepseek-v4.1-flash-free',
+              'credential_mode': 'none',
+            },
+          ],
+        },
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+
+      expect(fake.configPuts, hasLength(1));
+      var body = fake.configPuts.single;
+      expect(body['frontier_credential_mode'], 'none');
+      expect(body['fallback_credential_mode'], 'none');
+      expect(body['fallback_models'], <Map<String, dynamic>>[
+        {
+          'provider': 'opencode',
+          'model': 'deepseek-v4.1-flash-free',
+          'credential_mode': 'none',
+        },
+      ]);
+      for (final key in <String>[
+        'frontier_base_url',
+        'frontier_api_key',
+        'clear_frontier_api_key',
+        'fallback_base_url',
+        'fallback_api_key',
+        'clear_fallback_api_key',
+      ]) {
+        expect(body.containsKey(key), isFalse, reason: key);
+      }
+
+      // Switching the frontier provider sends inherit.
+      final frontierDropdown = find.byKey(
+        const ValueKey('hubbot-frontier-provider-dropdown'),
+      );
+      await tester.ensureVisible(frontierDropdown);
+      await tester.pump();
+      await tester.tap(frontierDropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Anthropic').last);
+      await tester.pumpAndSettle();
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+      body = fake.configPuts.last;
+      expect(body['frontier_provider'], 'anthropic');
+      expect(body['frontier_credential_mode'], 'inherit');
+      expect(body.containsKey('frontier_base_url'), isFalse);
+      expect(body.containsKey('frontier_api_key'), isFalse);
+
+      // A new backup entry inherits while the existing entry keeps its mode.
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-add-btn'));
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-chip-anthropic'));
+      await _tapVisible(tester, const ValueKey('hubbot-fallback-editor-apply'));
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+      body = fake.configPuts.last;
+      expect(body['fallback_credential_mode'], 'none');
+      expect(body['fallback_models'], <Map<String, dynamic>>[
+        {
+          'provider': 'opencode',
+          'model': 'deepseek-v4.1-flash-free',
+          'credential_mode': 'none',
+        },
+        {
+          'provider': 'anthropic',
+          'model': 'claude-sonnet-4-5',
+          'credential_mode': 'inherit',
+        },
+      ]);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('vault-mapped decision provider hides inputs, preserves mode '
+        'on unrelated save and sends inherit on provider switch',
+        (tester) async {
+      final fake = _FakeHub(
+        configPayload: <String, dynamic>{
+          ..._configPayload(
+            provider: 'openai',
+            decisionMode: 'on',
+            providers: <Map<String, dynamic>>[
+              _providerEntry('openai', 'OpenAI', connected: true, connectionStatus: 'connected'),
+              _providerEntry('anthropic', 'Anthropic', connected: true, connectionStatus: 'connected'),
+            ],
+          ),
+          'decision_provider': 'openai-nano',
+          'decision_model': 'gpt-5-nano',
+          'decision_base_url': 'https://api.openai.com/v1',
+          'decision_credential_mode': 'none',
+        },
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await _pumpSheet(tester, controller);
+      await _openProviderDetail(tester, 'decision');
+
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-model-field')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-base-url-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-api-key-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-vault-helper')),
+        findsOneWidget,
+      );
+
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+      expect(fake.configPuts, hasLength(1));
+      var body = fake.configPuts.single;
+      expect(body['decision_provider'], 'openai-nano');
+      expect(body['decision_credential_mode'], 'none');
+      expect(body.containsKey('decision_base_url'), isFalse);
+      expect(body.containsKey('decision_api_key'), isFalse);
+      expect(body.containsKey('clear_decision_api_key'), isFalse);
+
+      final dropdown = find.byKey(
+        const ValueKey('hubbot-decision-provider-dropdown'),
+      );
+      await tester.ensureVisible(dropdown);
+      await tester.pump();
+      await tester.tap(dropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Anthropic Haiku').last);
+      await tester.pumpAndSettle();
+      await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+      body = fake.configPuts.last;
+      expect(body['decision_provider'], 'anthropic-haiku');
+      expect(body['decision_credential_mode'], 'inherit');
+      expect(body.containsKey('decision_base_url'), isFalse);
+      expect(body.containsKey('decision_api_key'), isFalse);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   group('360x640 zero overflow', () {
     testWidgets('all three tabs stay overflow-free at 360x640 @ 1.3x in dark '
         'and light', (tester) async {
@@ -1394,6 +1725,33 @@ void main() {
           await tester.pump();
           expect(tester.takeException(), isNull, reason: key);
         }
+
+        // Provider detail: Step 2 (connected) and Step 1 (disconnected) both
+        // stay overflow-free at 360x640 @ 1.3x.
+        await _openProviderDetail(tester, 'openai');
+        for (final key in <String>[
+          'hubbot-provider-detail',
+          'hubbot-model-field',
+          'hubbot-provider-apply-btn',
+          'hubbot-provider-delete-key-btn',
+        ]) {
+          await tester.ensureVisible(find.byKey(ValueKey(key)));
+          await tester.pump();
+          expect(tester.takeException(), isNull, reason: key);
+        }
+        await _tapVisible(tester, const ValueKey('hubbot-provider-back'));
+        await _tapVisible(tester, const ValueKey('hubbot-provider-row-anthropic'));
+        for (final key in <String>[
+          'hubbot-provider-detail',
+          'hubbot-api-key-field',
+          'hubbot-base-url-field',
+          'hubbot-provider-save-key-btn',
+        ]) {
+          await tester.ensureVisible(find.byKey(ValueKey(key)));
+          await tester.pump();
+          expect(tester.takeException(), isNull, reason: key);
+        }
+        await _tapVisible(tester, const ValueKey('hubbot-provider-back'));
 
         // 운영 동작.
         await _openTab(tester, 'ops');
