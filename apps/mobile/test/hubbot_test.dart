@@ -1738,16 +1738,21 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('legacy openai-compat normalizes to ollama without a '
-        'DropdownButtonFormField assertion', (tester) async {
+    testWidgets('openai-compat stays openai-compat and custom-openai dedupes '
+        'into it without a DropdownButtonFormField assertion', (tester) async {
       final fake = _FakeHub(
         configPayload: _catalogConfigPayload(
           provider: 'openai-compat',
           providers: [
-            {'id': 'ollama', 'label': 'Ollama / Custom', 'auth_type': 'api_key'},
+            {'id': 'ollama', 'label': 'Ollama (로컬)', 'auth_type': 'api_key'},
             {
               'id': 'openai-compat',
-              'label': 'Ollama / vLLM / LiteLLM (OpenAI 호환)',
+              'label': 'Custom OpenAI 호환',
+              'auth_type': 'api_key',
+            },
+            {
+              'id': 'custom-openai',
+              'label': 'Custom OpenAI 호환',
               'auth_type': 'api_key',
             },
             {'id': 'openai', 'label': 'OpenAI', 'auth_type': 'api_key'},
@@ -1785,9 +1790,13 @@ void main() {
         tester
             .widget<DropdownButtonFormField<String>>(dropdownFinder)
             .initialValue,
-        'ollama',
+        'openai-compat',
       );
-      expect(find.text('Ollama / vLLM / LiteLLM (OpenAI 호환)'), findsWidgets);
+      expect(find.text('Custom OpenAI 호환'), findsWidgets);
+      await tester.tap(dropdownFinder);
+      await tester.pumpAndSettle();
+      expect(find.text('Ollama (로컬)'), findsWidgets);
+      expect(find.text('OpenAI'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
 

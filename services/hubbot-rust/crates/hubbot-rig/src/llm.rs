@@ -1,6 +1,6 @@
 use crate::config::{
     HubBotConfig, OPENCODE_DEFAULT_BASE_URL, OPENCODE_DEFAULT_FREE_LLM_MODEL, ReasoningEffort,
-    canonical_provider_id, is_opencode_free_model,
+    canonical_provider_id, credentials_match_target, is_opencode_free_model,
 };
 use crate::redact::SecretRedactor;
 use futures::StreamExt;
@@ -999,9 +999,8 @@ impl HubBotLlmClient {
     ) -> Result<Self, LlmError> {
         let provider = canonical_provider_id(provider.as_ref());
         let kind = match provider.as_str() {
-            "openai" | "zai" | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode" => {
-                ProviderKind::OpenAiCompatible
-            }
+            "openai" | "zai" | "ocx-proxy" | "codex-oauth" | "oauth-bearer" | "opencode"
+            | "openai-compat" => ProviderKind::OpenAiCompatible,
             "anthropic" | "anthropic-compat" => ProviderKind::Anthropic,
             "gemini" => ProviderKind::Gemini,
             "ollama" => ProviderKind::Ollama,
@@ -1042,6 +1041,13 @@ impl HubBotLlmClient {
         if provider == "codex-oauth" && base_url.is_empty() {
             return Err(LlmError::InvalidConfig(
                 "codex-oauth requires an explicit custom base_url".to_owned(),
+            ));
+        }
+        // `openai-compat` has no default endpoint: never silently fall back to
+        // OpenAI's public API when the custom base_url is missing/blank.
+        if provider == "openai-compat" && base_url.is_empty() {
+            return Err(LlmError::InvalidConfig(
+                "openai-compat requires an explicit custom base_url".to_owned(),
             ));
         }
         let redactor = Arc::new(SecretRedactor::new([credential.clone()]));
@@ -1119,17 +1125,22 @@ impl HubBotLlmClient {
             if seen.contains(&pair) {
                 continue;
             }
-            let credential = match entry.api_key {
-                Some(key) => key,
-                None if fallback_provider == primary.provider => primary.credential.clone(),
-                None => String::new(),
-            };
             let base_url = entry
                 .base_url
                 .as_deref()
                 .unwrap_or_default()
                 .trim_end_matches('/')
                 .to_owned();
+            let credential = match entry.api_key {
+                Some(key) => key,
+                None if credentials_match_target(
+                    &primary.provider,
+                    &primary.base_url,
+                    &fallback_provider,
+                    &base_url,
+                ) => primary.credential.clone(),
+                None => String::new(),
+            };
             match Self::new(
                 fallback_provider.clone(),
                 entry.model.clone(),
@@ -1488,9 +1499,13 @@ impl HubBotLlmClient {
                     }
                 }
                 // rig speaks the OpenAI chat-completions wire for both kinds,
-                // so both take the same `reasoning_effort` field.
+                // so both take the same `reasoning_effort` field. Custom
+                // `openai-compat` gateways have an unknown wire, so the field
+                // is never emitted for them.
                 ProviderKind::OpenAiCompatible | ProviderKind::Ollama => {
-                    if let Some(effort) = self.reasoning.openai_reasoning_effort() {
+                    if self.provider != "openai-compat"
+                        && let Some(effort) = self.reasoning.openai_reasoning_effort()
+                    {
                         reasoning_params.insert("reasoning_effort".to_owned(), json!(effort));
                     }
                 }
@@ -1525,10 +1540,10 @@ impl HubBotLlmClient {
                     &OPENAI
                 };
                 let mut config = OpenAIConfig::with_key(dialect, self.credential.clone());
-                if self.provider == "opencode" {
-                    // Free-tier OpenCode models run with an optional key: the
-                    // Bearer header is sent only when one is configured,
-                    // never as an empty header.
+                if self.provider == "opencode" || self.provider == "openai-compat" {
+                    // Free-tier OpenCode models and keyless custom endpoints run
+                    // with an optional key: the Bearer header is sent only when
+                    // one is configured, never as an empty header.
                     config = config.with_auth(Auth::OptionalBearer);
                 }
                 if !self.base_url.is_empty() {
@@ -1640,10 +1655,10 @@ impl HubBotLlmClient {
                     &OPENAI
                 };
                 let mut config = OpenAIConfig::with_key(dialect, self.credential.clone());
-                if self.provider == "opencode" {
-                    // Free-tier OpenCode models run with an optional key: the
-                    // Bearer header is sent only when one is configured,
-                    // never as an empty header.
+                if self.provider == "opencode" || self.provider == "openai-compat" {
+                    // Free-tier OpenCode models and keyless custom endpoints run
+                    // with an optional key: the Bearer header is sent only when
+                    // one is configured, never as an empty header.
                     config = config.with_auth(Auth::OptionalBearer);
                 }
                 if !self.base_url.is_empty() {
@@ -6744,5 +6759,281 @@ mod tests {
         assert_eq!(wire["model"], json!("glm-5.3"));
         let parsed: TurnTrace = serde_json::from_value(wire).expect("round trip");
         assert_eq!(parsed, rich);
+    }
+
+    async fn start_recording_sse_server() -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&captured);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0_u8; 8192];
+                    let mut header_end = None;
+                    for _ in 0..64 {
+                        let read = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => read,
+                        };
+                        raw.extend_from_slice(&buf[..read]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos);
+                            let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                            let len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= pos + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(pos) = header_end {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                        let body_start = (pos + 4).min(raw.len());
+                        let body = String::from_utf8_lossy(&raw[body_start..]).to_string();
+                        seen.lock()
+                            .expect("capture lock")
+                            .push(format!("{head}\n\n{body}"));
+                    }
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk = sse_chunk("스트림 정상", Value::String("stop".to_owned()));
+                    let _ = socket
+                        .write_all(format!("data: {chunk}\n\n").as_bytes())
+                        .await;
+                    let _ = socket.write_all(b"data: [DONE]\n\n").await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), captured, task)
+    }
+
+    #[test]
+    fn openai_compat_alias_and_empty_base_url_rejected() {
+        let compat = HubBotLlmClient::new(
+            "custom-openai",
+            "local-model",
+            "http://127.0.0.1:9999/v1",
+            "",
+            Duration::from_secs(5),
+        )
+        .expect("openai-compat client");
+        assert_eq!(compat.provider(), "openai-compat");
+        assert_eq!(compat.kind, ProviderKind::OpenAiCompatible);
+
+        // Legacy aliases still resolve to the local Ollama kind.
+        for alias in ["vllm", "litellm", "custom", "ollama-compat"] {
+            let ollama = HubBotLlmClient::new(alias, "llama3.1", "", "", Duration::from_secs(5))
+                .expect("ollama client");
+            assert_eq!(ollama.provider(), "ollama", "alias={alias}");
+            assert_eq!(ollama.kind, ProviderKind::Ollama, "alias={alias}");
+            assert_eq!(ollama.base_url(), OLLAMA_DEFAULT_BASE_URL);
+        }
+
+        // Blank base_url must never fall back to OpenAI's default endpoint.
+        let error = match HubBotLlmClient::new(
+            "openai-compat",
+            "local-model",
+            "   ",
+            "",
+            Duration::from_secs(5),
+        ) {
+            Ok(_) => panic!("blank base_url must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, LlmError::InvalidConfig(ref message) if message.contains("base_url")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compat_keyless_non_streaming_omits_authorization_and_reasoning_effort() {
+        let server = MockHttpServer::start(|_| (200, openai_reply("compat ok"))).await;
+        let client = HubBotLlmClient::new(
+            "openai-compat",
+            "local-model",
+            server.url("/v1"),
+            "",
+            Duration::from_secs(5),
+        )
+        .expect("client")
+        .with_reasoning_effort(ReasoningEffort::High);
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("completion");
+        assert_eq!(response.text, "compat ok");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].headers.contains_key("authorization"),
+            "keyless openai-compat must not send Authorization: {:?}",
+            requests[0].headers
+        );
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "openai-compat must never emit reasoning_effort: {body}"
+        );
+        assert_eq!(body["model"], "local-model");
+    }
+
+    #[tokio::test]
+    async fn openai_compat_keyless_streaming_omits_authorization_and_reasoning_effort() {
+        let (base_url, captured, task) = start_recording_sse_server().await;
+        let client = HubBotLlmClient::new(
+            "openai-compat",
+            "local-model",
+            base_url,
+            "",
+            Duration::from_secs(10),
+        )
+        .expect("client")
+        .with_streaming(true)
+        .with_reasoning_effort(ReasoningEffort::High);
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("stream completion");
+        assert_eq!(response.text, "스트림 정상");
+        let recorded = captured.lock().expect("capture lock").clone();
+        assert_eq!(recorded.len(), 1);
+        let (head, body) = recorded[0]
+            .split_once("\n\n")
+            .expect("request head and body");
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .lines()
+                .any(|line| line.trim_start().starts_with("authorization:")),
+            "keyless streaming openai-compat must not send Authorization: {head}"
+        );
+        let body: Value = serde_json::from_str(body).expect("json body");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "streaming openai-compat must never emit reasoning_effort: {body}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn openai_compat_fallback_with_different_base_url_gets_no_authorization() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let fallback =
+            MockHttpServer::start(|_| (200, openai_reply("compat fallback reply"))).await;
+        let config = HubBotConfig {
+            provider: "openai-compat".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "local-model".to_owned(),
+            base_url: primary.url("/v1"),
+            api_key: API_SECRET.to_owned(),
+            fallback_provider: Some("openai-compat".to_owned()),
+            fallback_model: Some("fallback-model".to_owned()),
+            fallback_base_url: Some(fallback.url("/v1")),
+            ..HubBotConfig::default()
+        };
+        let client = HubBotLlmClient::from_config(&config).expect("client");
+        let fallback_client = client.fallbacks.first().expect("fallback client");
+        assert!(
+            fallback_client.credential.is_empty(),
+            "primary key must not be inherited by a different openai-compat fallback endpoint"
+        );
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("failover completion");
+        assert_eq!(response.text, "compat fallback reply");
+        let fallback_requests = fallback.requests();
+        assert_eq!(fallback_requests.len(), 1);
+        assert!(
+            !fallback_requests[0].headers.contains_key("authorization"),
+            "different-endpoint fallback must not send Authorization: {:?}",
+            fallback_requests[0].headers
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_compat_frontier_with_different_base_url_gets_no_authorization_or_reasoning()
+    {
+        let fast = MockHttpServer::start(|_| (200, openai_reply("fast ok"))).await;
+        let frontier = MockHttpServer::start(|_| (200, openai_reply("frontier ok"))).await;
+        let config = HubBotConfig {
+            provider: "openai-compat".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "fast-model".to_owned(),
+            base_url: fast.url("/v1"),
+            api_key: API_SECRET.to_owned(),
+            frontier_provider: Some("openai-compat".to_owned()),
+            frontier_model: Some("frontier-model".to_owned()),
+            frontier_base_url: Some(frontier.url("/v1")),
+            ..HubBotConfig::default()
+        };
+        let frontier_config = config.effective_frontier_config().expect("frontier slot");
+        let client = HubBotLlmClient::from_config(&frontier_config).expect("frontier client");
+        assert_eq!(client.provider(), "openai-compat");
+        assert_eq!(client.model, "frontier-model");
+        assert!(
+            client.credential.is_empty(),
+            "primary key must not leak into a different openai-compat frontier endpoint"
+        );
+        assert_eq!(client.reasoning, ReasoningEffort::High);
+        let response = client
+            .complete(
+                &[LlmMessage::user("ping")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("frontier completion");
+        assert_eq!(response.text, "frontier ok");
+        let requests = frontier.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].headers.contains_key("authorization"),
+            "different-endpoint frontier must not send Authorization: {:?}",
+            requests[0].headers
+        );
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "frontier default high effort must never be emitted on openai-compat: {body}"
+        );
     }
 }

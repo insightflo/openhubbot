@@ -18,6 +18,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { RequestValidationError } from "./broker/link_preview";
 
 export type HubBotAuthType = "none" | "api_key" | "subscription";
 export type HubBotMode = "autonomous" | "builtin_stage1";
@@ -192,7 +193,7 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
   },
   {
     id: "ollama",
-    label: "Ollama / Custom OpenAI 호환",
+    label: "Ollama (로컬)",
     auth_type: "api_key",
     api_style: "openai",
     default_base_url: "http://127.0.0.1:11434/v1",
@@ -207,6 +208,16 @@ export const HUBBOT_PROVIDERS: readonly HubBotProviderSpec[] = [
     api_style: "anthropic",
     default_base_url: "https://api.anthropic.com",
     default_model: "claude-sonnet-4-5",
+    requires_api_key: false,
+    allow_private_http: true,
+  },
+  {
+    id: "openai-compat",
+    label: "Custom OpenAI 호환",
+    auth_type: "api_key",
+    api_style: "openai",
+    default_base_url: "",
+    default_model: "",
     requires_api_key: false,
     allow_private_http: true,
   },
@@ -289,10 +300,9 @@ const PROVIDER_BY_ID = new Map(HUBBOT_PROVIDERS.map((p) => [p.id, p]));
  * every one of them must resolve to a single canonical catalog entry.
  */
 export const HUBBOT_PROVIDER_ALIASES: Readonly<Record<string, string>> = Object.freeze({
-  "openai-compat": "ollama",
   "ollama-compat": "ollama",
   custom: "ollama",
-  "custom-openai": "ollama",
+  "custom-openai": "openai-compat",
   litellm: "ollama",
   vllm: "ollama",
   "custom-anthropic": "anthropic-compat",
@@ -359,7 +369,10 @@ export function normalizeDecisionProviderSlug(value: unknown): string {
 /** Persistence-level slug for a fallback provider id (blank -> `none`). */
 function normalizeHubBotFallbackProvider(value: unknown): string {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
-  return raw || "none";
+  if (!raw) return "none";
+  // `custom-openai` and `openai-compat` are the same custom OpenAI-compatible
+  // provider; the frontier/fallback slots persist the canonical id.
+  return raw === "custom-openai" ? "openai-compat" : raw;
 }
 
 /** Allowed reasoning effort levels for the optional Frontier (심화) slot ("" = provider default). */
@@ -1009,6 +1022,7 @@ function reasoningFamilyForProvider(providerId: string): string | null {
     case "ocx-proxy":
       return "codex";
     case "ollama":
+    case "openai-compat":
       return "custom";
     case "openai":
     case "zai":
@@ -1140,12 +1154,28 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
   // A disabled Frontier slot never surfaces stale model/base/key material.
   const frontierProvider = normalizeHubBotFallbackProvider(stored.frontier_provider);
   const frontierEnabled = frontierProvider !== "none";
+  const baseUrl = normalizeHubBotBaseUrl(asTrimmedString(stored.base_url ?? env.HUBBOT_BASE_URL, defaultBase));
+  const envBaseUrl = normalizeHubBotBaseUrl(asTrimmedString(env.HUBBOT_BASE_URL));
+  const envProviderPresent = asTrimmedString(env.HUBBOT_PROVIDER) !== "";
+  const envProvider = envProviderPresent ? normalizeHubBotProviderId(env.HUBBOT_PROVIDER) : "";
+  // env.HUBBOT_API_KEY is a credential for the endpoint env.HUBBOT_BASE_URL
+  // names. For a custom `openai-compat` endpoint, never backfill that key
+  // into a different (or cleared) base_url.
+  const envApiKeyApplies = provider !== "openai-compat"
+    ? true
+    : Boolean(
+      envBaseUrl
+      && comparableHubBotBaseUrl(baseUrl) === comparableHubBotBaseUrl(envBaseUrl)
+      && (!envProviderPresent || envProvider === "openai-compat")
+    );
+  const storedApiKey = asTrimmedString(stored.api_key);
+  const apiKey = storedApiKey || (envApiKeyApplies ? asTrimmedString(env.HUBBOT_API_KEY) : "");
   return {
     provider,
     auth_type: provider === "none" ? "none" : authType,
     model: asTrimmedString(stored.model ?? env.HUBBOT_MODEL, defaultModel),
-    base_url: normalizeHubBotBaseUrl(asTrimmedString(stored.base_url ?? env.HUBBOT_BASE_URL, defaultBase)),
-    api_key: asTrimmedString(stored.api_key ?? env.HUBBOT_API_KEY),
+    base_url: baseUrl,
+    api_key: apiKey,
     oauth_token: oauthToken,
     oauth_refresh_token: oauthRefreshToken,
     oauth_refresh_url: asTrimmedString(stored.oauth_refresh_url ?? cred.oauth_refresh_url),
@@ -1195,6 +1225,23 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   fallback_models?: HubBotFallbackModelPatch[];
 }): HubBotConfig {
   const current = loadHubBotConfig(host);
+  const patchRecord = patch as Record<string, unknown>;
+  const touchesFrontierSlot = [
+    "frontier_provider",
+    "frontier_model",
+    "frontier_base_url",
+    "frontier_api_key",
+    "clear_frontier_api_key",
+    "frontier_reasoning_effort",
+  ].some((key) => patchRecord[key] !== undefined);
+  const touchesFallbackSlot = [
+    "fallback_provider",
+    "fallback_model",
+    "fallback_base_url",
+    "fallback_api_key",
+    "clear_fallback_api_key",
+    "fallback_models",
+  ].some((key) => patchRecord[key] !== undefined);
   const next: HubBotConfig = {
     ...current,
     ...(typeof patch.provider === "string" ? { provider: normalizeHubBotProviderId(patch.provider) } : {}),
@@ -1286,6 +1333,14 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   ) {
     next.decision_api_key = "";
   }
+  // A key is bound to the decision endpoint it was saved for: changing
+  // decision_base_url rebinds (drops) the stored key unless a new one is supplied.
+  if (
+    comparableHubBotBaseUrl(next.decision_base_url) !== comparableHubBotBaseUrl(current.decision_base_url)
+    && !(typeof patch.decision_api_key === "string" && patch.decision_api_key.trim())
+  ) {
+    next.decision_api_key = "";
+  }
   if (next.decision_provider === "none") {
     // A disabled decision tier keeps no stale model/base/key material.
     next.decision_provider = "none";
@@ -1305,6 +1360,15 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
   if (
     requestedFallbackProvider
     && requestedFallbackProvider !== current.fallback_provider
+    && !(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim())
+  ) {
+    next.fallback_api_key = "";
+  }
+  // A key is bound to the fallback endpoint it was saved for: changing
+  // fallback_base_url rebinds (drops) the stored key even when fallback_provider
+  // was not part of this patch.
+  if (
+    comparableHubBotBaseUrl(next.fallback_base_url) !== comparableHubBotBaseUrl(current.fallback_base_url)
     && !(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim())
   ) {
     next.fallback_api_key = "";
@@ -1371,6 +1435,11 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     if (next.provider !== current.provider) {
       next.api_key = "";
       if (!(typeof patch.base_url === "string" && patch.base_url.trim())) next.base_url = "";
+      // Switching TO `openai-compat` accepts only an explicit patch.model;
+      // the previous provider's model must never be inherited as a stale model.
+      if (next.provider === "openai-compat") {
+        next.model = typeof patch.model === "string" ? patch.model.trim() : "";
+      }
     }
     next.auth_type = spec.auth_type;
     if (!next.model) next.model = spec.default_model;
@@ -1380,6 +1449,42 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       next.api_key = patch.api_key.trim();
     }
     if (patch.clear_api_key) next.api_key = "";
+    // A key is bound to the endpoint it was saved for: changing base_url
+    // (even within the same provider) drops the stored key unless supplied again.
+    if (
+      comparableHubBotBaseUrl(next.base_url) !== comparableHubBotBaseUrl(current.base_url)
+      && !(typeof patch.api_key === "string" && patch.api_key.trim())
+    ) {
+      next.api_key = "";
+    }
+  }
+  // `openai-compat` has no default endpoint/model: an unusable primary config
+  // must be rejected with HTTP 400 BEFORE any auth store or settings mutation.
+  if (next.provider === "openai-compat") {
+    if (!next.base_url.trim()) {
+      throw new RequestValidationError("openai-compat requires a non-empty base_url");
+    }
+    if (!next.model.trim()) {
+      throw new RequestValidationError("openai-compat requires a non-empty model");
+    }
+  }
+  // Frontier/fallback `openai-compat` slots are validated only when the incoming
+  // patch touches those slots, so legacy/partial records never block config
+  // loads or unrelated saves.
+  if (touchesFrontierSlot && next.frontier_provider === "openai-compat" && !next.frontier_base_url.trim()) {
+    throw new RequestValidationError("frontier_base_url is required for openai-compat");
+  }
+  if (touchesFallbackSlot) {
+    if (next.fallback_provider === "openai-compat" && !next.fallback_base_url.trim()) {
+      throw new RequestValidationError("fallback_base_url is required for openai-compat");
+    }
+    if (patch.fallback_models !== undefined) {
+      for (const entry of next.fallback_models) {
+        if (entry.provider === "openai-compat" && !entry.base_url.trim()) {
+          throw new RequestValidationError("fallback_models entry base_url is required for openai-compat");
+        }
+      }
+    }
   }
   if (next.auth_type !== "subscription") {
     // API-key providers still keep their key in hub_settings, but never stale OAuth material.
@@ -1483,6 +1588,11 @@ export function deriveHubBotMode(config: HubBotConfig): HubBotMode {
   }
   if (spec.auth_type === "api_key") {
     if (spec.requires_api_key) return config.api_key ? "autonomous" : "builtin_stage1";
+    // Custom OpenAI-compatible endpoints have no default endpoint/model: both
+    // an explicit base_url AND model are required before autonomous mode.
+    if (spec.id === "openai-compat") {
+      return config.base_url.trim() && config.model.trim() ? "autonomous" : "builtin_stage1";
+    }
     return config.api_key || config.base_url ? "autonomous" : "builtin_stage1";
   }
   return "builtin_stage1";
@@ -1682,6 +1792,39 @@ export function normalizeHubBotBaseUrl(raw: string): string {
   value = value.replace(/\/(chat\/completions|messages)$/i, "");
   value = value.replace(/\/+$/, "");
   return value;
+}
+
+/**
+ * Comparable endpoint key for credential scoping: case-insensitive scheme+host
+ * (WHATWG URL lowercases both), trailing-slash-free path, and query/hash kept
+ * verbatim. Two base URLs that normalize to the same key are the same endpoint.
+ */
+export function comparableHubBotBaseUrl(raw: string): string {
+  const normalized = normalizeHubBotBaseUrl(raw);
+  if (!normalized) return "";
+  try {
+    const parsed = new URL(normalized);
+    const path = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.protocol}//${parsed.host}${path}${parsed.search}${parsed.hash}`;
+  } catch {
+    return normalized;
+  }
+}
+
+/**
+ * Whether `env.HUBBOT_API_KEY` belongs to `(provider, baseUrl)` during a
+ * connectivity probe. For a custom `openai-compat` endpoint the env key is
+ * forwarded ONLY when `env.HUBBOT_PROVIDER` normalizes to `openai-compat` and
+ * the normalized base URLs match; otherwise no key crosses endpoints.
+ */
+function hubBotEnvApiKeyForEndpoint(provider: string, baseUrl: string): string {
+  const raw = asTrimmedString(process.env.HUBBOT_API_KEY);
+  if (!raw) return "";
+  if (provider !== "openai-compat") return raw;
+  const envProvider = normalizeHubBotProviderId(asTrimmedString(process.env.HUBBOT_PROVIDER));
+  const envUrl = comparableHubBotBaseUrl(asTrimmedString(process.env.HUBBOT_BASE_URL));
+  const target = comparableHubBotBaseUrl(baseUrl);
+  return envProvider === "openai-compat" && envUrl !== "" && envUrl === target ? raw : "";
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -2647,13 +2790,36 @@ export async function testHubBotConnection(
   }
   if (config.provider !== loaded.provider) {
     const cred = hubBotCredentialStoreFor(host).read().providers[config.provider] ?? {};
-    config.api_key = override.api_key ?? asTrimmedString(process.env.HUBBOT_API_KEY);
+    config.base_url = normalizeHubBotBaseUrl(override.base_url ?? spec?.default_base_url ?? "");
+    config.model = override.model ?? spec?.default_model ?? "";
+    config.api_key = override.api_key ?? hubBotEnvApiKeyForEndpoint(config.provider, config.base_url);
     config.oauth_token = override.oauth_token ?? asTrimmedString(
       cred.oauth_token ?? (config.provider === "oauth-bearer" ? process.env.HUBBOT_OAUTH_TOKEN : ""),
     );
     config.oauth_refresh_token = "";
-    config.base_url = normalizeHubBotBaseUrl(override.base_url ?? spec?.default_base_url ?? "");
-    config.model = override.model ?? spec?.default_model ?? "";
+  } else {
+    // A key/OAuth token is bound to the endpoint it was saved for: overriding
+    // base_url while the provider stayed the same must drop stored credentials.
+    if (comparableHubBotBaseUrl(config.base_url) !== comparableHubBotBaseUrl(loaded.base_url)) {
+      if (!(typeof override.api_key === "string" && override.api_key.trim())) config.api_key = "";
+      if (!(typeof override.oauth_token === "string" && override.oauth_token.trim())) config.oauth_token = "";
+    }
+  }
+  if (config.provider === "openai-compat") {
+    const missing: string[] = [];
+    if (!config.base_url.trim()) missing.push("base_url");
+    if (!config.model.trim()) missing.push("model");
+    if (missing.length) {
+      return {
+        ok: false,
+        mode: "builtin_stage1",
+        provider: config.provider,
+        auth_type: config.auth_type,
+        model: config.model,
+        latency_ms: 0,
+        message: `연결 실패: openai-compat requires a non-empty ${missing.join(" and ")}`,
+      };
+    }
   }
   const mode = deriveHubBotMode(config);
   const started = Date.now();
@@ -2990,9 +3156,14 @@ export async function testHubBotDecisionConnection(
       : (loaded.decision_base_url || spec.default_base_url),
   );
   const overrideKey = typeof override.api_key === "string" ? override.api_key.trim() : "";
-  // The stored key belongs to the stored provider: never forward it to a
-  // different endpoint just because the caller overrode `provider`.
-  const storedKeyApplies = !overrideProviderGiven || provider === loaded.decision_provider;
+  // The stored key belongs to the stored provider AND endpoint: never forward
+  // it to a different endpoint just because the caller overrode provider/base_url.
+  const storedDecisionSpec = getHubBotDecisionProvider(loaded.decision_provider);
+  const storedDecisionBaseUrl = normalizeHubBotBaseUrl(
+    loaded.decision_base_url || storedDecisionSpec?.default_base_url || "",
+  );
+  const storedKeyApplies = (!overrideProviderGiven || provider === loaded.decision_provider)
+    && comparableHubBotBaseUrl(baseUrl) === comparableHubBotBaseUrl(storedDecisionBaseUrl);
   const googleDecisionTier = provider === "google-decision" ||
     (provider === "gemini" && model.toLowerCase().startsWith("gemini-decision-"));
   const envKey = googleDecisionTier ? (process.env.GEMINI_DECISION_API_KEY ?? "").trim() : "";

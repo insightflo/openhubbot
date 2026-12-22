@@ -450,7 +450,7 @@ class DemoHubApiClient extends HubApiClient {
         ),
         HubBotProviderSpec(
           id: 'ollama',
-          label: 'Ollama / Custom',
+          label: 'Ollama (로컬)',
           authType: 'api_key',
           baseUrl: 'http://localhost:11434/v1',
           defaultModel: 'llama3.1',
@@ -462,6 +462,14 @@ class DemoHubApiClient extends HubApiClient {
           authType: 'api_key',
           baseUrl: 'https://api.anthropic.com/v1',
           defaultModel: 'claude-sonnet-4.6',
+          requiresBaseUrl: true,
+        ),
+        HubBotProviderSpec(
+          id: 'openai-compat',
+          label: 'Custom OpenAI 호환',
+          authType: 'api_key',
+          baseUrl: '',
+          defaultModel: '',
           requiresBaseUrl: true,
         ),
       ],
