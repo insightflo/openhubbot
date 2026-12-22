@@ -5475,7 +5475,7 @@ mod tests {
         .await;
         let client = deferred_client(base_url, false);
         let all_tools = crate::tools::hubbot_tool_definitions();
-        assert_eq!(all_tools.len(), 67);
+        assert_eq!(all_tools.len(), 68);
         let first = client
             .complete(
                 &[

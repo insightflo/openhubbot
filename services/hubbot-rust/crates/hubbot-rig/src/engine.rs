@@ -1514,6 +1514,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ReadRoomMessages { .. }
             | HubBotAction::SearchMessages { .. }
             | HubBotAction::SearchLedger { .. }
+            | HubBotAction::WebSearch { .. }
             | HubBotAction::FleetHealthAudit
             | HubBotAction::OpsSelfAudit
             | HubBotAction::ListTasks { .. }

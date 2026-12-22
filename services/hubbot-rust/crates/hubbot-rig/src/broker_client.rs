@@ -721,6 +721,36 @@ impl BrokerClient {
         .await
     }
 
+    /// Search the public web through the broker proxy
+    /// (`POST /api/hubbot/search`). The broker owns the provider keys
+    /// (Firecrawl by default, Tavily as secondary/fallback), so HubBot only
+    /// forwards the query shape and never sees raw API keys. Optional fields
+    /// are omitted from the JSON body when unset.
+    pub async fn web_search(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        topic: Option<&str>,
+        provider: Option<&str>,
+    ) -> Result<Value, BrokerError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("query".to_owned(), Value::String(query.trim().to_owned()));
+        if let Some(limit) = limit {
+            payload.insert("limit".to_owned(), Value::from(limit));
+        }
+        for (key, value) in [("topic", topic), ("provider", provider)] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                payload.insert(key.to_owned(), Value::String(value.to_owned()));
+            }
+        }
+        let payload = Value::Object(payload);
+        self.send_json(
+            self.request(Method::POST, "/api/hubbot/search")
+                .json(&payload),
+        )
+        .await
+    }
+
     /// Ask the broker to update/reconnect one peer installation.
     pub async fn update_peer(&self, peer_id: &str) -> Result<Value, BrokerError> {
         self.post_empty(&format!(
@@ -1737,6 +1767,46 @@ mod tests {
         ] {
             assert!(path.contains(needle), "query missing {needle}: {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn web_search_posts_query_shape_and_omits_unset_fields() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/search");
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "provider": "firecrawl",
+                    "fallback_used": false,
+                    "query": "openhubbot",
+                    "results": [{"title": "t", "url": "https://example.com", "snippet": "s"}]
+                }),
+            )
+        })
+        .await;
+
+        let value = client
+            .web_search(" openhubbot ", Some(3), Some("news"), Some("tavily"))
+            .await
+            .expect("web search");
+        assert_eq!(value["provider"], "firecrawl");
+        let minimal = client
+            .web_search("openhubbot", None, None, None)
+            .await
+            .expect("minimal web search");
+        assert_eq!(minimal["ok"], true);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let full: Value = serde_json::from_str(&requests[0].body).expect("full body");
+        assert_eq!(
+            full,
+            json!({"query": "openhubbot", "limit": 3, "topic": "news", "provider": "tavily"})
+        );
+        let bare: Value = serde_json::from_str(&requests[1].body).expect("bare body");
+        assert_eq!(bare, json!({"query": "openhubbot"}));
     }
 
     #[tokio::test]

@@ -4534,6 +4534,12 @@ fn read_only_tool_names_match_action_set() {
             compact: None,
             limit: None,
         },
+        HubBotAction::WebSearch {
+            query: "openhubbot release notes".to_owned(),
+            limit: None,
+            topic: None,
+            provider: None,
+        },
         HubBotAction::ListRoutines,
         HubBotAction::ListMemories,
         HubBotAction::ListPendingApprovals,
@@ -8769,7 +8775,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 67);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 68);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -8802,10 +8808,10 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "67-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "68-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
-    assert_eq!(base.len(), 21, "routine base is exactly 21 tools");
+    assert_eq!(base.len(), 22, "routine base is exactly 22 tools");
     let opt_in: HashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
     assert_eq!(
         opt_in.len(),
@@ -11544,7 +11550,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_41_core_by_default_and_67_when_extended() {
+async fn foreground_and_background_turns_advertise_42_core_by_default_and_68_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -11560,7 +11566,7 @@ async fn foreground_and_background_turns_advertise_41_core_by_default_and_67_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 41_usize), (true, 67_usize)] {
+    for (extended, expected_count) in [(false, 42_usize), (true, 68_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
