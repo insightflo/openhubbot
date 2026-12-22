@@ -552,7 +552,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : ''
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : '', typeof boardTopicColorSig === 'function' ? boardTopicColorSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -1102,7 +1102,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   tdUpdated.append(el('span', 'board-list-time', typeof relative === 'function' ? relative(updatedStamp) : text(updatedStamp)));
 
   tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdSched, tdUpdated);
-  tbody.append(tr);
+  if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(tr, tk); tbody.append(tr);
  }
  table.append(tbody);
 }
@@ -1677,7 +1677,7 @@ function renderBoard() {
    if (focusedFollowup && focusedFollowup.taskId === tk.id) fInput.value = focusedFollowup.val;
    card.append(fForm);
   }
-  return card;
+  if (typeof decorateBoardTaskTopic === 'function') decorateBoardTaskTopic(card, tk); return card;
  };
 
  if (isSwimlaneMode && typeof renderBoardSwimlanes === 'function') {

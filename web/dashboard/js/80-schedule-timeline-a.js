@@ -424,6 +424,7 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  titleSpan.className = 'sched-card-title';
  titleSpan.textContent = titleText || '—';
  btn.appendChild(titleSpan);
+ if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
  btn.addEventListener('click', event => {
   if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
   if (typeof onSelect === 'function') onSelect(item, btn);
@@ -1908,6 +1909,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
    whyEl.textContent = whyText;
    btn.appendChild(whyEl);
   }
+  if (typeof decorateScheduleTopicElement === 'function') decorateScheduleTopicElement(btn, item);
   btn.addEventListener('click', event => {
    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
    if (typeof cb.onSelect === 'function') cb.onSelect(item, btn);

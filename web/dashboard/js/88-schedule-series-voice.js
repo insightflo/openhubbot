@@ -1041,6 +1041,13 @@ function setScheduleMode(open, pushUrl = true) {
 
 function onScheduleSnapshotUpdate(snap) {
  const st = getScheduleState();
+ if (typeof boardTopicColorSig === 'function') {
+  const csig = boardTopicColorSig();
+  if (csig !== st.lastTopicColorSig) {
+   st.lastTopicColorSig = csig;
+   if (scheduleOpen) renderScheduleView();
+  }
+ }
  const summary = snap && snap.schedules_summary && typeof snap.schedules_summary === 'object' ? snap.schedules_summary : null;
  if (!summary) return;
  updateSchedulePendingBadge(summary.pending);
