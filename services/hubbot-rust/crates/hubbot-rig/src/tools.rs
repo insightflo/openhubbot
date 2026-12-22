@@ -5188,9 +5188,9 @@ fn action_summary_plain(
             };
             format!(
                 "커스텀 스킬 '{}'({}, 분류: {}, 활성: {})을(를) 등록합니다",
-                name.trim(),
+                neutralize_custom_skill_inline(name.trim()),
                 slug.trim(),
-                category_label,
+                neutralize_custom_skill_inline(category_label),
                 enabled_label
             )
         }
@@ -5237,6 +5237,10 @@ pub(crate) fn neutralized_custom_skill_preview_lines(prompt: &str) -> Vec<String
         .collect()
 }
 
+fn neutralize_custom_skill_inline(value: &str) -> String {
+    value.replace('`', "ˋ").replace('[', "［")
+}
+
 fn custom_skill_confirmation_preview(
     action: &HubBotAction,
     peers: &[PeerInfo],
@@ -5261,9 +5265,15 @@ fn custom_skill_confirmation_preview(
                 "예"
             };
             let mut lines = vec![action_summary_with_context(action, peers, ctx)];
-            lines.push(format!("이름: {}", name.trim()));
+            lines.push(format!(
+                "이름: {}",
+                neutralize_custom_skill_inline(name.trim())
+            ));
             lines.push(format!("slug: {}", slug.trim()));
-            lines.push(format!("분류: {category_label}"));
+            lines.push(format!(
+                "분류: {}",
+                neutralize_custom_skill_inline(category_label)
+            ));
             lines.push(format!("활성: {enabled_label}"));
             lines.push("지침:".to_owned());
             lines.extend(neutralized_custom_skill_preview_lines(prompt));
@@ -5279,10 +5289,16 @@ fn custom_skill_confirmation_preview(
             let mut lines = vec![action_summary_with_context(action, peers, ctx)];
             lines.push(format!("대상: {}", id_or_slug.trim()));
             if let Some(name) = name {
-                lines.push(format!("새 이름: {}", name.trim()));
+                lines.push(format!(
+                    "새 이름: {}",
+                    neutralize_custom_skill_inline(name.trim())
+                ));
             }
             if let Some(category) = category {
-                lines.push(format!("새 분류: {}", category.trim()));
+                lines.push(format!(
+                    "새 분류: {}",
+                    neutralize_custom_skill_inline(category.trim())
+                ));
             }
             if let Some(enabled) = enabled {
                 lines.push(format!("활성: {}", if *enabled { "예" } else { "아니오" }));

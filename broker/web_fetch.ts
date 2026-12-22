@@ -52,6 +52,12 @@ export interface WebFetchDeps {
   firecrawlApiKey?: string;
   getRuntimeSecrets: () => string[];
   redactFn: (text: string, extra?: string[]) => string;
+  resolveTargetFn?: (
+    rawUrl: string,
+    opts: { allowPrivate?: boolean; allowedPorts?: number[] },
+  ) => Promise<PublicTarget>;
+  /** Total time budget in milliseconds (defaults to TOTAL_DEADLINE_MS). */
+  deadlineMs?: number;
 }
 
 export interface WebFetchResult {
@@ -76,7 +82,7 @@ const MAX_BODY_BYTES = 512 * 1024;
 const MAX_REDIRECTS = 5;
 const TOTAL_DEADLINE_MS = 17_000;
 
-type PublicTarget = { url: URL; address: string; family: 4 | 6 };
+export type PublicTarget = { url: URL; address: string; family: 4 | 6 };
 
 function cpLength(text: string): number {
   return Array.from(text).length;
@@ -84,6 +90,13 @@ function cpLength(text: string): number {
 
 function cpSlice(text: string, max: number): string {
   return Array.from(text).slice(0, max).join("");
+}
+
+function isValidCodePoint(cp: number): boolean {
+  if (!Number.isFinite(cp)) return false;
+  if (cp === 0 || cp > 0x10ffff) return false;
+  if (cp >= 0xd800 && cp <= 0xdfff) return false;
+  return true;
 }
 
 function decodeHtmlEntitiesSafe(input: string): string {
@@ -113,10 +126,18 @@ function decodeHtmlEntitiesSafe(input: string): string {
     else if (entity === "nbsp") decoded = " ";
     else if (/^#x[0-9a-f]+$/i.test(entity)) {
       const cp = parseInt(entity.slice(2), 16);
-      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) decoded = String.fromCodePoint(cp);
+      if (Number.isFinite(cp) && isValidCodePoint(cp)) {
+        decoded = String.fromCodePoint(cp);
+      } else {
+        decoded = "\uFFFD";
+      }
     } else if (/^#\d+$/.test(entity)) {
       const cp = parseInt(entity.slice(1), 10);
-      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) decoded = String.fromCodePoint(cp);
+      if (Number.isFinite(cp) && isValidCodePoint(cp)) {
+        decoded = String.fromCodePoint(cp);
+      } else {
+        decoded = "\uFFFD";
+      }
     }
     if (decoded === null) {
       out += `&${entity};`;
@@ -329,12 +350,13 @@ function assertNoUrlExfiltration(
   rawUrl: string,
   deps: WebFetchDeps,
 ): void {
-  let decoded = rawUrl;
-  try {
-    decoded = decodeURIComponent(rawUrl);
-  } catch {
-    /* Malformed or non-UTF-8 percent encoding: keep the raw string. */
-  }
+  // Decode each valid percent-run independently so one malformed/non-UTF-8
+  // sequence (e.g. `%ff` or a trailing `%`) cannot disable detection for the
+  // rest of the URL (fail-open bug).
+  const decoded = rawUrl.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    const bytes = run.match(/[0-9a-f]{2}/gi)!.map((h) => parseInt(h, 16));
+    return new TextDecoder("utf-8", { fatal: false }).decode(Uint8Array.from(bytes));
+  });
   const secrets = deps.getRuntimeSecrets();
   const found =
     detectSecretOrPii(decoded, secrets, deps.redactFn) ??
@@ -386,6 +408,38 @@ interface DirectFetchResult {
   body: Buffer;
 }
 
+export async function resolvePublicHttpTargetWithDeadline(
+  rawUrl: string,
+  opts: { allowPrivate?: boolean; allowedPorts?: number[] },
+  deadlineMs: number,
+  resolveFn: (
+    rawUrl: string,
+    opts: { allowPrivate?: boolean; allowedPorts?: number[] },
+  ) => Promise<PublicTarget> = resolvePublicHttpTarget,
+): Promise<PublicTarget> {
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    throw new WebFetchError(504, "upstream_timeout", "요청 시간이 초과되었습니다.");
+  }
+  const lookupPromise = Promise.resolve().then(() => resolveFn(rawUrl, opts));
+  // Swallow any late rejection if the deadline wins the race so it can never
+  // surface as an unhandled promise rejection.
+  lookupPromise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      lookupPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new WebFetchError(504, "upstream_timeout", "요청 시간이 초과되었습니다."));
+        }, Math.max(1, remaining));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function directFetchWithPinnedDns(
   initialTarget: PublicTarget,
   deadlineMs: number,
@@ -395,6 +449,7 @@ async function directFetchWithPinnedDns(
 ): Promise<DirectFetchResult> {
   let current = initialTarget;
   let redirects = 0;
+  const resolveTargetFn = deps.resolveTargetFn ?? resolvePublicHttpTarget;
 
   while (true) {
     const remaining = deadlineMs - Date.now();
@@ -518,7 +573,12 @@ async function directFetchWithPinnedDns(
       }
       assertNoUrlExfiltration(nextUrl, deps);
       try {
-        current = await resolvePublicHttpTarget(nextUrl, { allowPrivate, allowedPorts });
+        current = await resolvePublicHttpTargetWithDeadline(
+          nextUrl,
+          { allowPrivate, allowedPorts },
+          deadlineMs,
+          resolveTargetFn,
+        );
       } catch (error) {
         mapValidationError(error);
       }
@@ -601,7 +661,7 @@ export async function fetchWebPage(
   input: WebFetchInput,
   deps: WebFetchDeps,
 ): Promise<WebFetchResult> {
-  const deadlineMs = Date.now() + TOTAL_DEADLINE_MS;
+  const deadlineMs = Date.now() + (deps.deadlineMs ?? TOTAL_DEADLINE_MS);
   const rawUrl = typeof input?.url === "string" ? input.url.trim() : "";
   if (!rawUrl || rawUrl.length > MAX_URL_LENGTH) {
     throw new WebFetchError(422, "invalid_url", "요청 URL이 올바르지 않습니다.");
@@ -619,9 +679,15 @@ export async function fetchWebPage(
 
   const allowPrivate = process.env.CLAUDE_PEERS_ALLOW_PRIVATE_WEB_FETCH === "1";
   const allowedPorts = allowPrivate ? undefined : [80, 443];
+  const resolveTargetFn = deps.resolveTargetFn ?? resolvePublicHttpTarget;
   let target: PublicTarget;
   try {
-    target = await resolvePublicHttpTarget(rawUrl, { allowPrivate, allowedPorts });
+    target = await resolvePublicHttpTargetWithDeadline(
+      rawUrl,
+      { allowPrivate, allowedPorts },
+      deadlineMs,
+      resolveTargetFn,
+    );
   } catch (error) {
     mapValidationError(error);
   }
@@ -696,6 +762,12 @@ export async function fetchWebPage(
       "페이지 본문이 비어 있습니다(JS 렌더링 전용 페이지일 수 있음).",
     );
   }
+
+  // Rust serde_json rejects lone UTF-16 surrogates. Repair any unpaired
+  // surrogates in all returned string fields (direct and Firecrawl paths).
+  title = title.toWellFormed();
+  fullContent = fullContent.toWellFormed();
+  finalUrl = finalUrl.toWellFormed();
 
   const chars = Array.from(fullContent);
   const totalChars = chars.length;

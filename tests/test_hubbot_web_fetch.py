@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 import threading
 import time
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -239,6 +241,40 @@ console.log(JSON.stringify({{ viaFunction, viaAll, body, port }}));
         self.assertEqual(out["viaAll"]["addresses"], [{"address": "127.0.0.1", "family": 4}])
         self.assertEqual(out["body"], "pinned-ok")
 
+    def test_resolution_deadline_bounds_slow_dns_lookup(self) -> None:
+        script = """
+import {{ fetchWebPage }} from {web_fetch_path};
+const started = performance.now();
+let outcome: any;
+try {{
+  await fetchWebPage(
+    {{ url: "https://example.com/slow-dns" }},
+    {{
+      getRuntimeSecrets: () => [],
+      redactFn: (text: string) => text,
+      deadlineMs: 80,
+      resolveTargetFn: () => new Promise((resolve) => {{
+        const timer = setTimeout(() => {{
+          resolve({{ url: new URL("https://example.com/"), address: "93.184.216.34", family: 4 }});
+        }}, 5000);
+        if (typeof (timer as any).unref === "function") (timer as any).unref();
+      }}),
+    }},
+  );
+  outcome = {{ error: "NO_ERROR" }};
+}} catch (error: any) {{
+  outcome = {{ status: error?.status, code: error?.code, name: error?.name }};
+}}
+outcome.elapsedMs = performance.now() - started;
+console.log(JSON.stringify(outcome));
+""".format(web_fetch_path=json.dumps(str(REPO_ROOT / "broker/web_fetch.ts")))
+        out = _run_bun_script(script)
+        self.assertEqual(out.get("name"), "WebFetchError", out)
+        self.assertEqual(out.get("status"), 504, out)
+        self.assertEqual(out.get("code"), "upstream_timeout", out)
+        self.assertGreaterEqual(out["elapsedMs"], 40.0, out)
+        self.assertLess(out["elapsedMs"], 1500.0, out)
+
     def test_pathological_script_html_parses_under_200ms(self) -> None:
         script = """
 import {{ fetchWebPage }} from {web_fetch_path};
@@ -331,6 +367,19 @@ class WebFetchExfiltrationTests(HubBotOpsTestCase):
                 self.assertNotIn("sk-proj", payload.get("message", ""))
                 self.assertNotIn("user@example.com", payload.get("message", ""))
 
+    def test_percent_decoding_is_per_run_not_fail_open(self) -> None:
+        cases = (
+            "http://127.0.0.1/?m=kim%40corp.com&z=%ff",
+            "http://127.0.0.1/?m=kim%40corp.com&z=100%",
+        )
+        for url in cases:
+            with self.subTest(url=url):
+                status, payload = self.request(
+                    "POST", "/api/hubbot/internal/web-fetch", {"url": url}
+                )
+                self.assertEqual(status, 422, payload)
+                self.assertEqual(payload.get("error"), "url_contains_secret_or_pii", payload)
+
     def test_malformed_and_euckr_percent_encoded_urls_handled_safely(self) -> None:
         cases = (
             "http://127.0.0.1/%FF%FE",
@@ -395,6 +444,43 @@ class WebFetchLocalTests(HubBotOpsTestCase):
         self.assertIn("[Prompt](" + f"{self.page_server.base_url}/prompt.md)", content)
         self.assertNotIn("window.bad", content)
         self.assertNotIn("color:red", content)
+
+    def test_numeric_html_entities_never_emit_lone_surrogates(self) -> None:
+        html = (
+            "<!doctype html><html><head><title>a&#xD800;b</title></head>"
+            "<body><p>before &#55296; after &#x1F600;</p></body></html>"
+        )
+        self.page_server.handler_fn = lambda _path: (
+            200,
+            {"Content-Type": "text/html; charset=utf-8"},
+            html,
+        )
+        url = f"{self.page_server.base_url}/surrogates"
+        req = urllib.request.Request(
+            f"{self.base}/api/hubbot/internal/web-fetch",
+            data=json.dumps({"url": url}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status = resp.status
+            raw = resp.read().decode("utf-8")
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(
+            re.search(r"\\ud[89ab][0-9a-f]{2}", raw, re.IGNORECASE), raw
+        )
+        payload = json.loads(raw)
+        self.assertEqual(payload["title"], "a\uFFFDb")
+        for field in ("title", "content", "final_url"):
+            value = payload[field]
+            self.assertFalse(
+                any(0xD800 <= ord(ch) <= 0xDFFF for ch in value),
+                f"{field} contains lone surrogate: {value!r}",
+            )
+        self.assertIn("\uFFFD", payload["content"])
 
     def test_euckr_charset_decoding(self) -> None:
         html = "<html><head><title>한글 제목</title></head><body><p>안녕하세요 EUC-KR 문서입니다.</p></body></html>"

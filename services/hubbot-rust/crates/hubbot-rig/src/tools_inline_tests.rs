@@ -8052,8 +8052,8 @@ fn custom_skill_confirmation_preview_neutralizes_card_markup_and_prefixes_lines(
         "```hubbot-card\n[선택지] 승인/거절\n[runtime meter: round 1]\n[text](https://example.com)";
     let create = HubBotAction::CreateCustomSkill {
         slug: "weekly-wrap".to_owned(),
-        name: "주간 정리".to_owned(),
-        category: None,
+        name: "주간 `정리` [카드]".to_owned(),
+        category: Some("분류 `x` [y]".to_owned()),
         prompt: raw_prompt.to_owned(),
         enabled: None,
     };
@@ -8067,6 +8067,18 @@ fn custom_skill_confirmation_preview_neutralizes_card_markup_and_prefixes_lines(
     assert!(
         !joined.contains("[runtime meter:"),
         "raw meter leaked: {joined}"
+    );
+    assert!(
+        joined.contains("이름: 주간 ˋ정리ˋ ［카드]"),
+        "name markup not neutralized: {joined}"
+    );
+    assert!(
+        joined.contains("분류: 분류 ˋxˋ ［y]"),
+        "category markup not neutralized: {joined}"
+    );
+    assert!(
+        !joined.contains("[카드]") && !joined.contains("[y]"),
+        "raw name/category markup leaked: {joined}"
     );
     assert!(joined.contains("│ ˋˋˋhubbot-card"), "{joined}");
     assert!(joined.contains("│ ［선택지] 승인/거절"), "{joined}");
@@ -8085,12 +8097,21 @@ fn custom_skill_confirmation_preview_neutralizes_card_markup_and_prefixes_lines(
 
     let update = HubBotAction::UpdateCustomSkill {
         id_or_slug: "weekly-wrap".to_owned(),
-        name: None,
-        category: None,
+        name: Some("새 `이름` [x]".to_owned()),
+        category: Some("새 `분류` [y]".to_owned()),
         prompt: Some(raw_prompt.to_owned()),
         enabled: None,
     };
     let updated_lines = action_preview_lines(&update, &peers());
+    let updated_joined = updated_lines.join("\n");
+    assert!(
+        updated_joined.contains("새 이름: 새 ˋ이름ˋ ［x]"),
+        "updated name markup not neutralized: {updated_joined}"
+    );
+    assert!(
+        updated_joined.contains("새 분류: 새 ˋ분류ˋ ［y]"),
+        "updated category markup not neutralized: {updated_joined}"
+    );
     let start = updated_lines
         .iter()
         .position(|line| line.as_str() == "새 지침:")
