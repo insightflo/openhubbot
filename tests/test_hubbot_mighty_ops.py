@@ -48,6 +48,7 @@ SELF_AUDIT_KEYS = {
     "stale_hosts",
     "disconnected_hosts",
     "routine_failures",
+    "routine_hygiene",
     "active_suppressions",
     "memory_hygiene",
     "pending_approvals_count",
@@ -1695,6 +1696,66 @@ class SelfAuditAndSettingsTests(MightyOpsTestCase):
             with self.subTest(path=path):
                 status, payload = self.request("GET", path, token=None)
                 self.assertEqual(status, 401, payload)
+
+    def test_self_audit_routine_hygiene_findings(self) -> None:
+        def create_routine(title: str, prompt: str, interval: int, enabled: bool = True) -> int:
+            status, body = self.request(
+                "POST",
+                "/api/hubbot/routines",
+                {
+                    "title": title,
+                    "prompt": prompt,
+                    "schedule_kind": "interval",
+                    "interval_minutes": interval,
+                    "enabled": enabled,
+                },
+            )
+            self.assertEqual(status, 201, body)
+            return int(body["routine"]["id"])
+
+        fast = create_routine("Fast probe", "Check server status", 15)
+        slow = create_routine("Slow probe", "  check   SERVER status ", 120)
+        stale = create_routine("Old paused", "Summarize weekly metrics", 240, enabled=False)
+        fresh = create_routine("Fresh paused", "Collect release notes", 240, enabled=False)
+        now_ms = int(time.time() * 1000)
+        self.sqlite_exec(
+            "UPDATE hubbot_routines SET updated_at = ? WHERE id = ?",
+            (now_ms - 20 * 86_400_000, stale),
+        )
+        runs = (
+            [(slow, "silent")] * 3 + [(slow, "ok")]
+            + [(fast, "silent")] * 2 + [(fast, "ok")]
+            + [(fresh, "silent")] * 2
+        )
+        self.sqlite_many(
+            "INSERT INTO hubbot_routine_runs (routine_id, trigger, status, started_at, finished_at) "
+            "VALUES (?, 'schedule', ?, ?, ?)",
+            [(routine_id, run_status, now_ms, now_ms) for routine_id, run_status in runs],
+        )
+
+        for path in ("/api/hubbot/internal/self-audit", "/hubbot/internal/self-audit"):
+            with self.subTest(path=path):
+                status, audit = self.request("GET", path)
+                self.assertEqual(status, 200, audit)
+                hygiene = audit["routine_hygiene"]
+                self.assertEqual(hygiene["total_routines"], 4)
+                self.assertEqual(hygiene["active_routines"], 2)
+                self.assertEqual(hygiene["paused_routines"], 2)
+                self.assertEqual(
+                    hygiene["over_frequent"],
+                    [{"id": fast, "title": "Fast probe", "interval_minutes": 15}],
+                )
+                self.assertEqual(
+                    hygiene["noisy_silent"],
+                    [{"id": slow, "title": "Slow probe", "silent_runs": 3, "total_runs": 4, "silent_ratio": 0.75}],
+                )
+                self.assertEqual([item["id"] for item in hygiene["stale_paused"]], [stale])
+                self.assertEqual(hygiene["stale_paused"][0]["title"], "Old paused")
+                self.assertEqual(len(hygiene["duplicate_prompts"]), 1)
+                duplicate = hygiene["duplicate_prompts"][0]
+                self.assertEqual(sorted(duplicate["routine_ids"]), sorted([fast, slow]))
+                self.assertEqual(sorted(duplicate["titles"]), ["Fast probe", "Slow probe"])
+                self.assertEqual(duplicate["prompt_prefix"], "check server status")
 
     def test_settings_update_hide_completed_and_validation(self) -> None:
         bot = self.create_peer("WorkerBot")
