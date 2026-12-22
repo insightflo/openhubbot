@@ -197,6 +197,8 @@ class HubBotRoutinesStaticTests(unittest.TestCase):
         self.assertIn("루틴 추가", create_btn.group(1))
         # Inline error/status line lives next to the action.
         self.assertIn('id="hubbotRoutineStatus" class="inline-status" role="status" aria-live="polite" hidden', panel)
+        # Save confirmations live in the list view, since create/edit closes the form.
+        self.assertIn('id="hubbotRoutineListStatus" class="inline-status" role="status" aria-live="polite" hidden', panel)
 
     def test_needs_you_pill_deep_links_to_the_routines_tab(self) -> None:
         self.assertIn('id="hubbotNeedsYouRoutineBtn"', self.html)
@@ -236,6 +238,13 @@ class HubBotRoutinesStaticTests(unittest.TestCase):
         self.assertIn("setAttribute('aria-label'", self.routines_block)
 
     def test_routine_api_contract_is_wired(self) -> None:
+        create_start = self.routines_block.index("async function createHubBotRoutine(")
+        create_end = self.routines_block.index("async function runHubBotRoutine(", create_start)
+        create_fn = self.routines_block[create_start:create_end]
+        self.assertIn("status('hubbotRoutineListStatus', savedMessage, 'success');", create_fn)
+        self.assertIn("t('루틴을 추가했습니다.', 'Routine added.')", create_fn)
+        self.assertIn("t('루틴을 수정했습니다.', 'Routine updated.')", create_fn)
+        self.assertNotIn("focusHubBotRoutineTitle();", create_fn)
         for token in (
             "hubBotOptionalGet('/api/hubbot/routines')",
             "api('/api/hubbot/routines', { method: 'POST', body: JSON.stringify(payload) })",

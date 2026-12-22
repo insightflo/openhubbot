@@ -109,6 +109,7 @@ function openHubBotMemForm(mem) {
  hubBotSetSubviewTitle('hubbotMemFormTitle', hubBotMemoryEditingId ? t('공유 규칙 수정', 'Edit shared rule') : t('새 공유 규칙', 'New shared rule'));
  hubBotSetButtonLabel('hubbotMemAddBtn', hubBotMemoryEditingId ? t('규칙 저장', 'Save rule') : t('규칙 추가', 'Add rule'));
  status('hubbotMemStatus', '', 'success');
+ status('hubbotMemListStatus', '', 'success');
  hubBotSetSubview('hubbotMemListView', 'hubbotMemFormView', true);
  const dlg = $('hubbotSettingsDialog');
  if (dlg) dlg.scrollTop = 0;
@@ -832,6 +833,7 @@ function openHubBotRoutineForm(routine) {
  hubBotSetSubviewTitle('hubbotRoutineFormTitle', hubBotRoutineEditingId ? t('루틴 수정', 'Edit routine') : t('새 루틴', 'New routine'));
  hubBotSetButtonLabel('hubbotRoutineCreateBtn', hubBotRoutineEditingId ? t('루틴 저장', 'Save routine') : t('루틴 추가', 'Add routine'));
  status('hubbotRoutineStatus', '', 'success');
+ status('hubbotRoutineListStatus', '', 'success');
  hubBotSetSubview('hubbotRoutineListView', 'hubbotRoutineFormView', true);
  const dlg = $('hubbotSettingsDialog');
  if (dlg) dlg.scrollTop = 0;
@@ -925,6 +927,7 @@ async function createHubBotRoutine() {
   const created = hubBotRoutineFromResponse(res);
   if (created) hubBotRoutinesCache = [created].concat(hubBotRoutinesCache.filter(r => r.id !== created.id));
   hubBotRoutinesAvailable = true;
+  const savedMessage = editingId ? t('루틴을 수정했습니다.', 'Routine updated.') : t('루틴을 추가했습니다.', 'Routine added.');
   if (editingId) {
    hubBotRoutinesCache = [];
    closeHubBotRoutineForm();
@@ -933,9 +936,12 @@ async function createHubBotRoutine() {
    if (titleEl) titleEl.value = '';
    if (promptEl) promptEl.value = '';
    renderHubBotRoutines();
-   status('hubbotRoutineStatus', t('루틴을 추가했습니다.', 'Routine added.'), 'success');
-   focusHubBotRoutineTitle();
+   closeHubBotRoutineForm();
   }
+  // Both create and edit return to list view; show the confirmation there so
+  // re-opening the form cannot wipe it.
+  status('hubbotRoutineStatus', '', 'success');
+  status('hubbotRoutineListStatus', savedMessage, 'success');
   renderHubBotNeedsYouBar();
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {

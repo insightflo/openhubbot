@@ -172,7 +172,10 @@ function renderHubBotFrontierSection(cfg) {
  sel.value = storedProvider;
  const spec = hubBotFrontierProviderFor(storedProvider);
  if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = text(src.frontier_model).trim() || spec.model;
- if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = storedBaseUrl || spec.baseUrl;
+ // Keep the stored base URL verbatim (including blank): backfilling the
+ // provider default here would make an unchanged provider look edited and
+ // wipe the saved frontier API key on the next save.
+ if ($('hubbotFrontierBaseUrl')) $('hubbotFrontierBaseUrl').value = storedBaseUrl;
  if ($('hubbotFrontierApiKey')) $('hubbotFrontierApiKey').value = '';
  if ($('hubbotFrontierApiKeyClear')) $('hubbotFrontierApiKeyClear').checked = false;
  const keySaved = hubBotKeySavedFlag(src.has_frontier_api_key) || Boolean(text(src.frontier_api_key_hint).trim());
@@ -221,7 +224,14 @@ function buildHubBotFrontierPayload(cfg) {
  const storedBase = text(renderHubBotFrontierSection._storedBaseUrl).trim();
  const previousDefault = text(hubBotFrontierProviderFor(renderHubBotFrontierSection._hydratedProvider).baseUrl).trim();
  const echoesOldProvider = switching && ((storedBase && typedBaseUrl === storedBase) || (!storedBase && typedBaseUrl && typedBaseUrl === previousDefault));
- const baseUrl = echoesOldProvider ? (spec.needsBaseUrl ? text(spec.baseUrl) : '') : typedBaseUrl;
+ const baseHidden = Boolean($('hubbotFrontierBaseUrlWrap') && $('hubbotFrontierBaseUrlWrap').hidden);
+ // Unchanged provider: never replace a blank stored base URL with the
+ // provider default (the server treats any base_url change as a credential
+ // boundary and clears the saved frontier API key).
+ const unchangedBlank = !switching && !storedBase && (typedBaseUrl === '' || typedBaseUrl === text(spec.baseUrl).trim());
+ const baseUrl = !switching && (baseHidden || unchangedBlank)
+  ? storedBase
+  : (echoesOldProvider ? (spec.needsBaseUrl ? text(spec.baseUrl) : '') : typedBaseUrl);
  const payload = {
   frontier_provider: spec.id,
   frontier_model: text(v.model).trim() || spec.model,

@@ -53,7 +53,8 @@
 .form label.hubbot-toggle-row input[type="checkbox"],.hubbot-toggle-row input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;width:38px;min-width:38px;height:22px;min-height:22px;padding:0;margin:0;border:1px solid var(--border);border-radius:999px;background:var(--panel-card-head);flex:0 0 auto;cursor:pointer;transition:background-color 120ms ease-out,border-color 120ms ease-out}
 .form label.hubbot-toggle-row input[type="checkbox"]::after,.hubbot-toggle-row input[type="checkbox"]::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--soft);transition:transform 120ms ease-out,background-color 120ms ease-out}
 .form label.hubbot-toggle-row input[type="checkbox"]:checked,.hubbot-toggle-row input[type="checkbox"]:checked{background:var(--teal);border-color:var(--teal)}
-.form label.hubbot-toggle-row input[type="checkbox"]:checked::after,.hubbot-toggle-row input[type="checkbox"]:checked::after{transform:translateX(16px);background:#fff}
+.form label.hubbot-toggle-row input[type="checkbox"]:checked::after,.hubbot-toggle-row input[type="checkbox"]:checked::after{transform:translateX(16px);background:var(--bg)}
+:root[data-theme="light"] .form label.hubbot-toggle-row input[type="checkbox"]:checked::after,:root[data-theme="light"] .hubbot-toggle-row input[type="checkbox"]:checked::after{background:#ffffff}
 .form label.hubbot-toggle-row input[type="checkbox"]:focus-visible,.hubbot-toggle-row input[type="checkbox"]:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 .form label.hubbot-toggle-row input[type="checkbox"][hidden],.hubbot-toggle-row input[type="checkbox"][hidden]{display:none!important}
 /* Inline value rows (stall minutes, timezone): a real 36px field, never a

@@ -2237,8 +2237,10 @@ async function addHubBotMemory() {
   if (scopeEl) scopeEl.value = 'global';
   hubBotMemoriesCache = [];
   await loadHubBotMemories(true);
-  status('hubbotMemStatus', editingId ? t('규칙을 수정했습니다.', 'Rule updated.') : t('규칙을 추가했습니다.', 'Rule added.'), 'success');
-  if (titleEl && typeof titleEl.focus === 'function') titleEl.focus();
+  // The form is closed at this point, so the save confirmation must live in
+  // the now-visible list view; the form status element stays for validation.
+  status('hubbotMemListStatus', editingId ? t('공유 규칙을 수정했습니다.', 'Shared rule updated.') : t('공유 규칙을 추가했습니다.', 'Shared rule added.'), 'success');
+  status('hubbotMemStatus', '', 'success');
  } catch (error) {
   if (isHubBotEndpointMissing(error)) {
    hubBotMemoriesAvailable = false;

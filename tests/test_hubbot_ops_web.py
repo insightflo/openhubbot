@@ -223,6 +223,10 @@ class HubBotOpsStaticTests(unittest.TestCase):
             "function renderHubBotMemories()",
             "{ method: 'PATCH'",
             "{ method: 'DELETE' }",
+            'id="hubbotMemListStatus" class="inline-status" role="status" aria-live="polite" hidden',
+            "status('hubbotMemListStatus'",
+            "t('공유 규칙을 추가했습니다.', 'Shared rule added.')",
+            "t('공유 규칙을 수정했습니다.', 'Shared rule updated.')",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, self.html)

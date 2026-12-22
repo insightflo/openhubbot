@@ -2070,6 +2070,16 @@ _SCENARIO_MODELS_TAB = r"""
  onHubBotFrontierProviderChange();
  const switchedPayload = buildHubBotFrontierPayload(hubBotConfigCache);
 
+ // Blank stored base URL: an unchanged provider must round-trip "" verbatim
+ // instead of the UI backfilling the provider default (which would look like
+ // a base_url change and clear the saved frontier API key).
+ hubBotConfigCache = __hubBotTestConfig({ frontier_provider: 'anthropic', frontier_model: 'claude-opus-4-1', frontier_base_url: '', frontier_reasoning_effort: 'medium' });
+ renderHubBotFrontierSection(hubBotConfigCache);
+ const blankStored = {
+  base: $('hubbotFrontierBaseUrl').value,
+  payloadBaseUrl: buildHubBotFrontierPayload(hubBotConfigCache).frontier_base_url,
+ };
+
  return {
   preHydration,
   base,
@@ -2078,6 +2088,7 @@ _SCENARIO_MODELS_TAB = r"""
   customPayload,
   storedRender,
   switchedPayload,
+  blankStored,
  };
 })()
 """
@@ -3757,6 +3768,8 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(switched["frontier_provider"], "openai")
         self.assertNotEqual(switched["frontier_base_url"], "https://anthropic.example/v1")
         self.assertEqual(switched["frontier_model"], "gpt-5.1")
+        self.assertEqual(r["blankStored"]["base"], "", "blank stored base URL must not be backfilled")
+        self.assertEqual(r["blankStored"]["payloadBaseUrl"], "", "blank stored base URL must round-trip as blank")
 
     def test_duplicate_inner_card_heads_hidden_in_detail_views(self) -> None:
         r = self.results["detail_heads"]["first"]
