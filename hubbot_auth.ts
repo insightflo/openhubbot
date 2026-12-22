@@ -474,32 +474,44 @@ function applyHubBotFallbackModelsPatch(
   patch: readonly HubBotFallbackModelPatch[],
   resolveVaultKey?: (provider: string, baseUrl: string) => string,
   resolveVaultBaseUrl?: (provider: string) => string,
+  persistVaultKey?: (provider: string, baseUrl: string, model: string, apiKey: string) => void,
 ): HubBotFallbackModelConfig[] {
   const out: HubBotFallbackModelConfig[] = [];
+  // Same precedence as the flat slots: explicit -> vault -> catalog default.
+  // Applying it to the stored side too keeps a legacy blank endpoint from
+  // reading as an endpoint change (which would wipe the entry's key).
+  const canonicalBaseUrl = (provider: string, rawBaseUrl: string): string =>
+    normalizeHubBotBaseUrl(asTrimmedString(rawBaseUrl))
+    || (typeof resolveVaultBaseUrl === "function"
+      ? normalizeHubBotBaseUrl(asTrimmedString(resolveVaultBaseUrl(provider)))
+      : "")
+    || normalizeHubBotBaseUrl(getHubBotProvider(provider)?.default_base_url ?? "");
   patch.forEach((raw, index) => {
     if (out.length >= HUBBOT_FALLBACK_MODELS_MAX) return;
     const entry = normalizeHubBotFallbackModel({ ...(raw ?? {}), api_key: "" });
     if (!entry) return;
-    // Backfill a blank provider endpoint with the catalog default before the
-    // credential boundary check so the boundary compares real endpoints.
-    if (!entry.base_url) {
-      entry.base_url = normalizeHubBotBaseUrl(getHubBotProvider(entry.provider)?.default_base_url ?? "");
-    }
-    // Vault base_url resolution runs after default backfill / boundary checks.
-    if (!entry.base_url && typeof resolveVaultBaseUrl === "function") {
-      entry.base_url = normalizeHubBotBaseUrl(resolveVaultBaseUrl(entry.provider));
-    }
+    // Resolve the entry endpoint BEFORE the credential boundary check so the
+    // boundary always compares two real endpoints.
+    entry.base_url = canonicalBaseUrl(entry.provider, entry.base_url);
     const suppliedKey = asTrimmedString(raw?.api_key);
     if (raw?.clear_api_key === true) {
       entry.api_key = "";
     } else if (suppliedKey) {
       entry.api_key = suppliedKey;
+      // A key typed for this chain entry is also recorded per provider so
+      // switching tiers back never loses it (never overwrites another entry:
+      // it only runs when a NEW key was supplied).
+      if (typeof persistVaultKey === "function") {
+        persistVaultKey(entry.provider, entry.base_url, entry.model, suppliedKey);
+      }
     } else {
       const sameSlot = current[index];
       const previous = sameSlot && sameSlot.provider === entry.provider
         ? sameSlot
         : current.find((c) => c.provider === entry.provider && c.model === entry.model);
-      entry.api_key = previous && previous.base_url === entry.base_url ? previous.api_key : "";
+      entry.api_key = previous && canonicalBaseUrl(previous.provider, previous.base_url) === entry.base_url
+        ? previous.api_key
+        : "";
       if (!entry.api_key && typeof resolveVaultKey === "function") {
         entry.api_key = resolveVaultKey(entry.provider, entry.base_url);
       }
@@ -934,6 +946,36 @@ function hubBotVaultApiKeyFor(
   return hubBotVaultCredentialMatches(entry, provider, baseUrl) ? asTrimmedString(entry?.api_key) : "";
 }
 
+/**
+ * Canonical endpoint of ONE credential slot (primary / frontier / fallback /
+ * chain entry), resolved in a single precedence order:
+ *   explicit value -> saved per-provider vault entry -> catalog default.
+ *
+ * Both the stored (`previous`) and the incoming (`next`) side of a save run
+ * through this helper, which is what keeps a legacy record with a BLANK
+ * endpoint from looking "changed" against the catalog default the incoming
+ * side backfills (a false endpoint change would wipe an endpoint-bound key).
+ * The vault is consulted BEFORE the catalog default so a provider switch that
+ * omits `base_url` (the `모델 설정` tab) restores the custom endpoint the key
+ * was saved for instead of silently rebinding/losing it.
+ */
+function canonicalHubBotSlotBaseUrl(
+  vault: Record<string, StoredHubBotProviderCredential>,
+  provider: string,
+  candidate: string,
+): string {
+  const direct = normalizeHubBotBaseUrl(asTrimmedString(candidate));
+  if (direct) return direct;
+  const fromVault = normalizeHubBotBaseUrl(asTrimmedString(hubBotVaultEntryFor(vault, provider)?.base_url));
+  if (fromVault) return fromVault;
+  return normalizeHubBotBaseUrl(getHubBotProvider(provider)?.default_base_url ?? "");
+}
+
+/**
+ * Writes one per-provider credential row. `clearKey` is the ONLY path that
+ * removes a stored key, and only an explicit user `clear_api_key` may ask for
+ * it; unrelated saves and endpoint changes never delete a vault entry.
+ */
 function persistHubBotVaultCredential(
   vault: Record<string, StoredHubBotProviderCredential>,
   provider: string,
@@ -1429,13 +1471,13 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       ? { web_search_provider: normalizeHubBotWebSearchProvider(patch.web_search_provider) }
       : {}),
   };
-  // Catalog default endpoint backfill happens BEFORE credential-boundary checks.
-  if (next.fallback_provider !== "none" && !next.fallback_base_url) {
-    next.fallback_base_url = normalizeHubBotBaseUrl(getHubBotProvider(next.fallback_provider)?.default_base_url ?? "");
-  }
-  if (next.frontier_provider !== "none" && !next.frontier_base_url) {
-    next.frontier_base_url = normalizeHubBotBaseUrl(getHubBotProvider(next.frontier_provider)?.default_base_url ?? "");
-  }
+  // Every credential slot resolves its endpoint through ONE precedence on BOTH
+  // sides of a comparison: explicit -> saved vault entry -> catalog default.
+  // Doing it symmetrically is what stops a canonical-default backfill (or a
+  // provider switch that omits `base_url`) from reading as an endpoint change
+  // and wiping a still-valid stored key.
+  const slotBaseUrl = (provider: string, candidate: string): string =>
+    canonicalHubBotSlotBaseUrl(vault, provider, candidate);
   // Web search keys are write-only: a blank value keeps the stored key, and only
   // the explicit clear flag wipes it.
   if (typeof patch.firecrawl_api_key === "string" && patch.firecrawl_api_key.trim()) {
@@ -1477,31 +1519,17 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.decision_base_url = "";
     next.decision_api_key = "";
   }
-  if (typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim()) {
-    next.fallback_api_key = patch.fallback_api_key.trim();
-  }
+  const explicitFallbackKey = typeof patch.fallback_api_key === "string" ? patch.fallback_api_key.trim() : "";
+  if (explicitFallbackKey) next.fallback_api_key = explicitFallbackKey;
   if (patch.clear_fallback_api_key) next.fallback_api_key = "";
   // Switching fallback providers must never forward the previous provider's
   // key (a stale cloud key sent to a local endpoint would be a credential leak).
   const requestedFallbackProvider = patch.fallback_provider !== undefined
     ? normalizeHubBotFallbackProvider(patch.fallback_provider)
     : "";
-  if (
-    requestedFallbackProvider
-    && requestedFallbackProvider !== current.fallback_provider
-    && !(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim())
-  ) {
-    next.fallback_api_key = "";
-  }
-  // A key is bound to the fallback endpoint it was saved for: changing
-  // fallback_base_url rebinds (drops) the stored key even when fallback_provider
-  // was not part of this patch.
-  if (
-    comparableHubBotBaseUrl(next.fallback_base_url) !== comparableHubBotBaseUrl(current.fallback_base_url)
-    && !(typeof patch.fallback_api_key === "string" && patch.fallback_api_key.trim())
-  ) {
-    next.fallback_api_key = "";
-  }
+  const fallbackProviderChanged = Boolean(requestedFallbackProvider)
+    && requestedFallbackProvider !== current.fallback_provider;
+  if (fallbackProviderChanged && !explicitFallbackKey) next.fallback_api_key = "";
   if (next.fallback_provider === "none") {
     // A disabled fallback tier keeps no stale model/base/key material.
     next.fallback_provider = "none";
@@ -1509,24 +1537,32 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.fallback_base_url = "";
     next.fallback_api_key = "";
   } else {
-    if (!next.fallback_base_url) {
-      next.fallback_base_url = normalizeHubBotBaseUrl(asTrimmedString(hubBotVaultEntryFor(vault, next.fallback_provider)?.base_url));
+    // Switching provider without an explicit endpoint drops the previous
+    // provider's endpoint so the vault/default of the NEW provider wins.
+    if (fallbackProviderChanged && !(typeof patch.fallback_base_url === "string" && patch.fallback_base_url.trim())) {
+      next.fallback_base_url = "";
+    }
+    const previousFallbackBaseUrl = slotBaseUrl(current.fallback_provider, current.fallback_base_url);
+    next.fallback_base_url = slotBaseUrl(next.fallback_provider, next.fallback_base_url);
+    // A key is bound to the fallback endpoint it was saved for: changing
+    // fallback_base_url drops the in-flight key even when fallback_provider was
+    // not part of this patch. The vault entry keeps the old key bound to the
+    // old endpoint instead of being rebound or deleted.
+    if (
+      !explicitFallbackKey
+      && comparableHubBotBaseUrl(next.fallback_base_url) !== comparableHubBotBaseUrl(previousFallbackBaseUrl)
+    ) {
+      next.fallback_api_key = "";
     }
     if (!next.fallback_api_key && !patch.clear_fallback_api_key) {
       next.fallback_api_key = hubBotVaultApiKeyFor(vault, next.fallback_provider, next.fallback_base_url);
     }
   }
-  // Frontier key scoping: a key is bound to the provider AND base_url it was
-  // saved for, so switching either drops it unless a new key is supplied.
+  // Frontier key scoping: a key is bound to the provider AND the endpoint it
+  // was saved for, so switching either drops the in-flight key unless a new key
+  // is supplied (the vault entry keeps the old key bound to the old endpoint).
   const newFrontierKey = typeof patch.frontier_api_key === "string" ? patch.frontier_api_key.trim() : "";
-  if (newFrontierKey) {
-    next.frontier_api_key = newFrontierKey;
-  } else if (
-    next.frontier_provider !== current.frontier_provider
-    || next.frontier_base_url !== current.frontier_base_url
-  ) {
-    next.frontier_api_key = "";
-  }
+  if (newFrontierKey) next.frontier_api_key = newFrontierKey;
   if (patch.clear_frontier_api_key) next.frontier_api_key = "";
   if (next.frontier_provider === "none") {
     // A disabled Frontier slot keeps no stale model/base/key/effort material.
@@ -1536,8 +1572,19 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.frontier_api_key = "";
     next.frontier_reasoning_effort = "";
   } else {
-    if (!next.frontier_base_url) {
-      next.frontier_base_url = normalizeHubBotBaseUrl(asTrimmedString(hubBotVaultEntryFor(vault, next.frontier_provider)?.base_url));
+    const frontierProviderChanged = next.frontier_provider !== current.frontier_provider;
+    if (
+      frontierProviderChanged
+      && !(typeof patch.frontier_base_url === "string" && patch.frontier_base_url.trim())
+    ) {
+      // Previous provider's key/endpoint never follow the new provider.
+      if (!newFrontierKey) next.frontier_api_key = "";
+      next.frontier_base_url = "";
+    }
+    const previousFrontierBaseUrl = slotBaseUrl(current.frontier_provider, current.frontier_base_url);
+    next.frontier_base_url = slotBaseUrl(next.frontier_provider, next.frontier_base_url);
+    if (!newFrontierKey && comparableHubBotBaseUrl(next.frontier_base_url) !== comparableHubBotBaseUrl(previousFrontierBaseUrl)) {
+      next.frontier_api_key = "";
     }
     if (!next.frontier_api_key && !patch.clear_frontier_api_key) {
       next.frontier_api_key = hubBotVaultApiKeyFor(vault, next.frontier_provider, next.frontier_base_url);
@@ -1550,6 +1597,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       patch.fallback_models,
       (provider, baseUrl) => hubBotVaultApiKeyFor(vault, provider, baseUrl),
       (provider) => asTrimmedString(hubBotVaultEntryFor(vault, provider)?.base_url),
+      (provider, baseUrl, model, apiKey) => persistHubBotVaultCredential(vault, provider, baseUrl, model, apiKey),
     );
     const head = next.fallback_models[0];
     next.fallback_provider = head?.provider ?? "none";
@@ -1571,6 +1619,10 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       .slice(0, HUBBOT_FALLBACK_MODELS_MAX);
   }
   const spec = getHubBotProvider(next.provider);
+  // Feeds the vault write below: an endpoint change without a new key must leave
+  // the stored vault row alone instead of rebinding the old key to the new URL.
+  let primaryEndpointChanged = false;
+  let explicitPrimaryKey = "";
   if (!spec || next.provider === "none") {
     next.provider = "none";
     next.auth_type = "none";
@@ -1578,11 +1630,13 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.base_url = "";
     next.api_key = "";
   } else {
+    explicitPrimaryKey = typeof patch.api_key === "string" ? patch.api_key.trim() : "";
+    const explicitPrimaryBaseUrl = typeof patch.base_url === "string" ? normalizeHubBotBaseUrl(patch.base_url) : "";
     // Provider switch: previous provider's credentials/base_url must never
     // follow the new provider unless the caller explicitly supplied new ones.
     if (next.provider !== current.provider) {
       next.api_key = "";
-      if (!(typeof patch.base_url === "string" && patch.base_url.trim())) next.base_url = "";
+      if (!explicitPrimaryBaseUrl) next.base_url = "";
       // Switching TO `openai-compat` accepts only an explicit patch.model;
       // the previous provider's model must never be inherited as a stale model.
       if (next.provider === "openai-compat") {
@@ -1592,24 +1646,20 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     next.auth_type = spec.auth_type;
     if (next.auth_type !== "api_key") next.api_key = "";
     if (!next.model) next.model = spec.default_model;
-    if (!next.base_url) next.base_url = spec.default_base_url;
-    next.base_url = normalizeHubBotBaseUrl(next.base_url);
-    if (typeof patch.api_key === "string" && patch.api_key.trim()) {
-      next.api_key = patch.api_key.trim();
-    }
+    // Endpoint resolution on BOTH sides with one precedence
+    // (explicit -> saved vault entry -> catalog default). Resolving the vault
+    // BEFORE the catalog default is what lets a `모델 설정` provider switch that
+    // omits `base_url` restore the custom endpoint its key was saved for.
+    const previousBaseUrl = slotBaseUrl(current.provider, current.base_url);
+    next.base_url = slotBaseUrl(next.provider, next.base_url);
+    primaryEndpointChanged = comparableHubBotBaseUrl(next.base_url) !== comparableHubBotBaseUrl(previousBaseUrl);
+    if (explicitPrimaryKey) next.api_key = explicitPrimaryKey;
     if (patch.clear_api_key) next.api_key = "";
     // A key is bound to the endpoint it was saved for: changing base_url
-    // (even within the same provider) drops the stored key unless supplied again.
-    if (
-      comparableHubBotBaseUrl(next.base_url) !== comparableHubBotBaseUrl(current.base_url)
-      && !(typeof patch.api_key === "string" && patch.api_key.trim())
-    ) {
-      next.api_key = "";
-    }
-    // Vault resolution runs after default backfill and boundary drop-checks.
-    if (!next.base_url) {
-      next.base_url = normalizeHubBotBaseUrl(asTrimmedString(hubBotVaultEntryFor(vault, next.provider)?.base_url));
-    }
+    // (even within the same provider) drops the in-flight key unless supplied
+    // again. The vault entry is never rebound or deleted by this boundary.
+    if (!explicitPrimaryKey && primaryEndpointChanged) next.api_key = "";
+    // Vault resolution runs after the boundary drop-check.
     if (!next.api_key && !patch.clear_api_key) {
       next.api_key = hubBotVaultApiKeyFor(vault, next.provider, next.base_url);
     }
@@ -1646,17 +1696,46 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     // API-key providers still keep their key in hub_settings, but never stale OAuth material.
     if (patch.clear_oauth_token) next.oauth_token = "";
   }
-  // Persist the saved provider's credential row (and any explicitly supplied
-  // frontier/fallback keys) into the per-provider vault.
-  if (next.provider !== "none") {
+  // Persist the saved credential rows into the per-provider vault.
+  //
+  // The vault is a per-provider, per-endpoint store, so:
+  // - a row is ONLY removed by an explicit `clear_api_key` (or
+  //   `deleteHubBotConfig`) — an unrelated save never drops a provider key;
+  // - an endpoint change WITHOUT a new key leaves the row untouched (writing
+  //   the new endpoint while keeping the old key would mis-bind that key);
+  // - a frontier/fallback key typed in THIS save is recorded for its provider
+  //   so switching tiers back never loses it. Those run first so the active
+  //   primary row always wins when one provider fills several slots.
+  if (newFrontierKey && next.frontier_provider !== "none") {
     persistHubBotVaultCredential(
       vault,
-      next.provider,
-      next.base_url,
-      next.model,
-      next.auth_type === "api_key" ? next.api_key : "",
-      Boolean(patch.clear_api_key) || (next.auth_type === "api_key" && !next.api_key),
+      next.frontier_provider,
+      next.frontier_base_url,
+      next.frontier_model,
+      newFrontierKey,
     );
+  }
+  if (explicitFallbackKey && next.fallback_provider !== "none") {
+    persistHubBotVaultCredential(
+      vault,
+      next.fallback_provider,
+      next.fallback_base_url,
+      next.fallback_model,
+      explicitFallbackKey,
+    );
+  }
+  if (next.provider !== "none") {
+    if (patch.clear_api_key) {
+      persistHubBotVaultCredential(vault, next.provider, next.base_url, next.model, "", true);
+    } else if (explicitPrimaryKey || !primaryEndpointChanged) {
+      persistHubBotVaultCredential(
+        vault,
+        next.provider,
+        next.base_url,
+        next.model,
+        next.auth_type === "api_key" ? next.api_key : "",
+      );
+    }
   }
   const store = hubBotCredentialStoreFor(host);
   if (next.auth_type === "subscription") {
