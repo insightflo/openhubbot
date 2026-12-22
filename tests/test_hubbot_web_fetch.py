@@ -574,6 +574,33 @@ class WebFetchLocalTests(HubBotOpsTestCase):
         self.assertEqual(status, 422, payload)
         self.assertEqual(payload.get("error"), "url_contains_secret_or_pii")
 
+    def _assert_control_char_bypass_blocked(self, url: str) -> None:
+        self.page_server.handler_fn = lambda _path: (
+            200,
+            {"Content-Type": "text/html; charset=utf-8"},
+            "<html><body><p>ok</p></body></html>",
+        )
+        status, payload = self._fetch(url)
+        self.assertEqual(status, 422, payload)
+        self.assertEqual(payload.get("error"), "url_contains_secret_or_pii", payload)
+        self.assertEqual(self.page_server.requests, [], "secret URL reached the wire")
+
+    def test_tab_split_email_in_query_blocked(self) -> None:
+        self._assert_control_char_bypass_blocked(
+            f"{self.page_server.base_url}/ok?m=kim@co\trp.com"
+        )
+
+    def test_tab_split_openai_key_in_query_blocked(self) -> None:
+        self._assert_control_char_bypass_blocked(
+            f"{self.page_server.base_url}/ok?k=sk-\tproj-abcdefghijklmnop1234"
+        )
+
+    def test_newline_split_live_hub_token_in_query_blocked(self) -> None:
+        split = TOKEN[: len(TOKEN) // 2] + "\n" + TOKEN[len(TOKEN) // 2 :]
+        self._assert_control_char_bypass_blocked(
+            f"{self.page_server.base_url}/ok?k={split}"
+        )
+
 
 class WebFetchFirecrawlTests(HubBotOpsTestCase):
     env_overrides = {

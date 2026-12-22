@@ -346,27 +346,43 @@ function mapValidationError(error: unknown): never {
   throw new WebFetchError(422, "invalid_url", "요청 URL이 올바르지 않습니다.");
 }
 
+function decodePercentRuns(rawUrl: string): string {
+  // Decode each valid percent-run independently so one malformed/non-UTF-8
+  // sequence (e.g. `%ff` or a trailing `%`) cannot disable detection for the
+  // rest of the URL (fail-open bug).
+  return rawUrl.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    const bytes = run.match(/[0-9a-f]{2}/gi)!.map((h) => parseInt(h, 16));
+    return new TextDecoder("utf-8", { fatal: false }).decode(Uint8Array.from(bytes));
+  });
+}
+
 function assertNoUrlExfiltration(
   rawUrl: string,
   deps: WebFetchDeps,
 ): void {
-  // Decode each valid percent-run independently so one malformed/non-UTF-8
-  // sequence (e.g. `%ff` or a trailing `%`) cannot disable detection for the
-  // rest of the URL (fail-open bug).
-  const decoded = rawUrl.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
-    const bytes = run.match(/[0-9a-f]{2}/gi)!.map((h) => parseInt(h, 16));
-    return new TextDecoder("utf-8", { fatal: false }).decode(Uint8Array.from(bytes));
-  });
+  // WHATWG `new URL()` strips embedded ASCII tab/CR/LF characters, so a secret
+  // split by those control characters bypasses a raw-string scan yet is still
+  // sent intact (canonicalized) on the wire. Scan both the raw input and the
+  // canonical href, each in raw and percent-decoded form.
+  const candidates = [rawUrl];
+  try {
+    const canonical = new URL(rawUrl).href;
+    if (canonical !== rawUrl) candidates.push(canonical);
+  } catch {
+    // resolver will reject invalid URLs
+  }
   const secrets = deps.getRuntimeSecrets();
-  const found =
-    detectSecretOrPii(decoded, secrets, deps.redactFn) ??
-    detectSecretOrPii(rawUrl, secrets, deps.redactFn);
-  if (found) {
-    throw new WebFetchError(
-      422,
-      "url_contains_secret_or_pii",
-      "URL에 비밀값 또는 개인정보가 포함되어 요청을 거부했습니다.",
-    );
+  for (const candidate of candidates) {
+    if (
+      detectSecretOrPii(candidate, secrets, deps.redactFn) !== null ||
+      detectSecretOrPii(decodePercentRuns(candidate), secrets, deps.redactFn) !== null
+    ) {
+      throw new WebFetchError(
+        422,
+        "url_contains_secret_or_pii",
+        "URL에 비밀값 또는 개인정보가 포함되어 요청을 거부했습니다.",
+      );
+    }
   }
 }
 
@@ -565,9 +581,11 @@ async function directFetchWithPinnedDns(
       if (redirects >= MAX_REDIRECTS) {
         throw new WebFetchError(502, "too_many_redirects", "리다이렉트가 너무 많습니다.");
       }
+      const rawLocation = String(location);
+      assertNoUrlExfiltration(rawLocation, deps);
       let nextUrl: string;
       try {
-        nextUrl = new URL(String(location), current.url).toString();
+        nextUrl = new URL(rawLocation, current.url).toString();
       } catch {
         throw new WebFetchError(422, "invalid_url", "리다이렉트 URL이 올바르지 않습니다.");
       }
