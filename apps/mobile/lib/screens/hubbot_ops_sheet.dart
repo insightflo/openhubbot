@@ -84,6 +84,15 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   String? _feedback;
   bool _feedbackIsError = false;
 
+  /// Scroll controller for `hubbot-ops-scroll`; reset to 0 when switching
+  /// between list and compose/edit views or between tabs.
+  final ScrollController _opsScrollCtrl = ScrollController();
+
+  /// Anchors the status banner so compact (whole-sheet scrolling) layouts can
+  /// bring newly set feedback into view.
+  final GlobalKey _statusBannerKey = GlobalKey();
+  bool _compactLayout = false;
+
   HubController get _controller => widget.controller;
 
   bool get _busy =>
@@ -108,6 +117,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     _routineTitleCtrl.dispose();
     _routinePromptCtrl.dispose();
     _routineTitleFocus.dispose();
+    _opsScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -191,6 +201,23 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       _feedback = message;
       _feedbackIsError = isError;
     });
+    // In compact/landscape mode the whole sheet scrolls, so bring the banner
+    // into view whenever a new status message is set.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_compactLayout) return;
+      final bannerContext = _statusBannerKey.currentContext;
+      if (bannerContext == null) return;
+      Scrollable.ensureVisible(bannerContext, duration: Duration.zero);
+    });
+  }
+
+  /// Returns the ops scroll view to the top after a view/tab switch so an
+  /// edit opened from the bottom of a long list shows its header/inputs.
+  void _resetOpsScroll() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_opsScrollCtrl.hasClients) return;
+      _opsScrollCtrl.jumpTo(0.0);
+    });
   }
 
   /// Switches tabs and always returns that tab to its list-first view. Used by
@@ -202,6 +229,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       _editingMemoryId = null;
       _editingRoutineId = null;
     });
+    _resetOpsScroll();
   }
 
   /// Leaves an open create/edit view without closing the sheet itself.
@@ -215,7 +243,14 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       _drillView = null;
       _editingMemoryId = null;
       _editingRoutineId = null;
+      // Validation errors belong to the form we are leaving; drop them so the
+      // list does not show a stale error banner.
+      if (_feedbackIsError) {
+        _feedback = null;
+        _feedbackIsError = false;
+      }
     });
+    _resetOpsScroll();
   }
 
   void _openMemoryForm({HubBotMemory? memory}) {
@@ -226,6 +261,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       _memoryContentCtrl.text = memory?.content ?? '';
       _feedback = null;
     });
+    _resetOpsScroll();
   }
 
   Future<void> _runScan() async {
@@ -288,6 +324,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         _drillView = null;
         _editingMemoryId = null;
       });
+      _resetOpsScroll();
       _setFeedback(
         editingId == null
             ? s.t('공유 규칙을 추가했습니다.', 'Shared rule added.')
@@ -397,6 +434,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         _missionGoalCtrl.clear();
         _drillView = null;
       });
+      _resetOpsScroll();
       _setFeedback(s.t('미션 계획을 만들었습니다.', 'Mission planned.'));
     } catch (e) {
       if (!mounted) return;
@@ -464,45 +502,23 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                 'jobs' => _buildJobsTab(s, cs, isDark),
                 _ => _buildNeedsYouTab(s, cs, isDark),
               };
-              // Management tabs render their own list-level status banner at the
-              // top of the pane, so keep the shared bottom feedback for others.
-              final inlineFeedbackTab =
-                  _tab == 'memories' ||
-                  _tab == 'routines' ||
-                  _tab == 'missions';
-              final feedback = <Widget>[
-                if (!inlineFeedbackTab &&
-                    _feedback != null &&
-                    _feedback!.trim().isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Semantics(
-                    liveRegion: true,
-                    child: Text(
-                      _feedback!,
-                      key: const ValueKey('hubbot-ops-feedback'),
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: _feedbackIsError
-                            ? (isDark
-                                  ? AppColors.rose
-                                  : AppColors.roseLightText)
-                            : (isDark
-                                  ? AppColors.primaryText
-                                  : AppColors.emeraldLightText),
-                      ),
-                    ),
-                  ),
-                ],
-              ];
+              _compactLayout = isCompact;
+              // Single pinned status banner shared by every tab so save
+              // confirmations, validation errors and row feedback stay visible
+              // regardless of the list/form scroll position.
+              final banner = KeyedSubtree(
+                key: _statusBannerKey,
+                child: _buildStatusBanner(s, cs, isDark),
+              );
 
               // Compact / landscape / split-screen: the whole sheet scrolls so
-              // TextFields never collapse to 0px above the soft keyboard.
+              // TextFields never collapse to 0px above the soft keyboard. The
+              // banner still sits right below the tab strip and is scrolled into
+              // view by `_setFeedback` via `_statusBannerKey`.
               if (isCompact) {
                 return SingleChildScrollView(
                   key: const ValueKey('hubbot-ops-scroll'),
+                  controller: _opsScrollCtrl,
                   keyboardDismissBehavior:
                       ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: const EdgeInsets.fromLTRB(18, 14, 18, 12),
@@ -515,8 +531,8 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                       const SizedBox(height: 6),
                       _buildTabs(s),
                       const SizedBox(height: 8),
+                      banner,
                       body,
-                      ...feedback,
                     ],
                   ),
                 );
@@ -533,16 +549,17 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                     const SizedBox(height: 6),
                     _buildTabs(s),
                     const SizedBox(height: 8),
+                    banner,
                     Flexible(
                       child: SingleChildScrollView(
                         key: const ValueKey('hubbot-ops-scroll'),
+                        controller: _opsScrollCtrl,
                         keyboardDismissBehavior:
                             ScrollViewKeyboardDismissBehavior.onDrag,
                         padding: const EdgeInsets.only(bottom: 8),
                         child: body,
                       ),
                     ),
-                    ...feedback,
                   ],
                 ),
               );
@@ -1176,8 +1193,8 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     );
   }
 
-  /// Visible status/confirmation banner rendered at the top of a management
-  /// list or drill-down form.
+  /// Visible status/confirmation banner pinned below the tab strip (above the
+  /// scrollable body in normal layouts) so feedback never scrolls away.
   Widget _buildStatusBanner(AppStrings s, ColorScheme cs, bool isDark) {
     final message = _feedback?.trim() ?? '';
     if (message.isEmpty) return const SizedBox.shrink();
@@ -1266,7 +1283,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           ],
         ),
         const SizedBox(height: 8),
-        _buildStatusBanner(s, cs, isDark),
         _buildDreamCard(s, cs, isDark),
         const SizedBox(height: 10),
         if (memories.isEmpty)
@@ -1406,7 +1422,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildDrillBackBar(s),
-        _buildStatusBanner(s, cs, isDark),
         Text(
           isEditing ? s.t('규칙 수정', 'Edit rule') : s.t('새 규칙', 'New rule'),
           maxLines: 1,
@@ -1792,10 +1807,13 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   }
 
   Map<String, dynamic> _routinePayload(String title, String prompt) {
+    final isCreating = _editingRoutineId == null;
     final cfg = _controller.hubBotConfig;
-    final tz = cfg.userTimezone.trim().isNotEmpty
-        ? cfg.userTimezone.trim()
-        : cfg.resolvedTimezone.trim();
+    final tz = isCreating
+        ? (cfg.userTimezone.trim().isNotEmpty
+              ? cfg.userTimezone.trim()
+              : cfg.resolvedTimezone.trim())
+        : '';
     final days = _routineDays.toList()..sort();
     return <String, dynamic>{
       'title': title,
@@ -1808,9 +1826,10 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       if (_routineKind == 'weekly') 'days_of_week': days,
       'notify_policy': _routineNotifyPolicy,
       'allow_bot_outreach': _routineAllowOutreach,
-      // New routines inherit the user's saved timezone when set; otherwise
-      // the hub keeps its own default (legacy behavior preserved).
-      if (tz.isNotEmpty) 'timezone': tz,
+      // Only new routines inherit the user's saved timezone. Editing an
+      // existing routine must omit `timezone` so its saved value (e.g.
+      // Asia/Tokyo) is not silently overwritten by the hub default.
+      if (isCreating && tz.isNotEmpty) 'timezone': tz,
     };
   }
 
@@ -1862,6 +1881,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         _routineAllowOutreach = routine.allowBotOutreach;
       }
     });
+    _resetOpsScroll();
     if (focusTitle) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _routineTitleFocus.requestFocus();
@@ -1901,6 +1921,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         _drillView = null;
         _editingRoutineId = null;
       });
+      _resetOpsScroll();
       _setFeedback(
         editingId == null
             ? s.t('루틴을 만들었습니다.', 'Routine created.')
@@ -2059,7 +2080,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           child: Text(s.t('+ 새 루틴', '+ New routine')),
         ),
         const SizedBox(height: 8),
-        _buildStatusBanner(s, cs, isDark),
         if (routines.isEmpty)
           _buildRoutineEmptyState(s, cs)
         else
@@ -2075,7 +2095,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildDrillBackBar(s),
-        _buildStatusBanner(s, cs, isDark),
         _buildRoutineCreateCard(s, cs, isDark),
       ],
     );
@@ -2561,6 +2580,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       _missionGoalCtrl.clear();
       _feedback = null;
     });
+    _resetOpsScroll();
   }
 
   Widget _buildMissionsTab(AppStrings s, ColorScheme cs, bool isDark) {
@@ -2591,7 +2611,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           child: Text(s.t('+ 새 미션', '+ New mission')),
         ),
         const SizedBox(height: 8),
-        _buildStatusBanner(s, cs, isDark),
         if (missions.isEmpty)
           Text(
             s.t(
@@ -2616,7 +2635,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildDrillBackBar(s),
-        _buildStatusBanner(s, cs, isDark),
         Text(
           s.t('새 미션', 'New mission'),
           maxLines: 1,

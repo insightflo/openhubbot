@@ -1043,6 +1043,97 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets(
+      'long rules list resets scroll into edit and keeps the saved status '
+      'banner pinned outside the scroll view',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final fake = _FakeHub();
+        fake.memories
+          ..clear()
+          ..addAll(
+            List<Map<String, dynamic>>.generate(
+              14,
+              (i) => <String, dynamic>{
+                'id': i + 1,
+                'title': '규칙 ${i + 1}',
+                'content': '내용 ${i + 1}',
+                'active': true,
+              },
+            ),
+          );
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+        await tester.pumpWidget(
+          _scaledApp(HubBotOpsSheet(controller: controller)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        await tapKey(tester, 'hubbot-ops-tab-memories');
+        final scrollFinder = find.byKey(const ValueKey('hubbot-ops-scroll'));
+        final scrollController = tester
+            .widget<SingleChildScrollView>(scrollFinder)
+            .controller!;
+        await tester.drag(scrollFinder, const Offset(0, -2000));
+        await tester.pump();
+        expect(scrollController.offset, greaterThan(0));
+
+        // Tapping edit at the bottom jumps back to the top of the form so the
+        // back header and title input are visible.
+        await tapKey(tester, 'hubbot-ops-memory-edit-14');
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-form')),
+          findsOneWidget,
+        );
+        expect(scrollController.offset, 0.0);
+
+        // Saving returns to the list with the confirmation banner pinned
+        // outside the scroll view and on-screen.
+        await tapKey(tester, 'hubbot-ops-memory-add-btn');
+        expect(
+          find.byKey(const ValueKey('hubbot-ops-memory-form')),
+          findsNothing,
+        );
+        final feedback = find.byKey(const ValueKey('hubbot-ops-feedback'));
+        expect(feedback, findsOneWidget);
+        expect(
+          find.descendant(of: scrollFinder, matching: feedback),
+          findsNothing,
+        );
+        final feedbackRect = tester.getRect(feedback);
+        expect(feedbackRect.top, greaterThanOrEqualTo(0));
+        expect(feedbackRect.bottom, lessThanOrEqualTo(640));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('returning from a form clears stale validation errors', (
+      tester,
+    ) async {
+      await openAtPhone(tester);
+      await tapKey(tester, 'hubbot-ops-tab-memories');
+      await tapKey(tester, 'hubbot-ops-memory-new-btn');
+      await tapKey(tester, 'hubbot-ops-memory-add-btn');
+      expect(find.text('제목이나 규칙 내용을 입력해 주세요.'), findsOneWidget);
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
+
+      await tapKey(tester, 'hubbot-ops-drill-back');
+      expect(
+        find.byKey(const ValueKey('hubbot-ops-memory-form')),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsNothing);
+      expect(find.text('제목이나 규칙 내용을 입력해 주세요.'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('확인 필요 mission jump lands on the missions list view', (
       tester,
     ) async {

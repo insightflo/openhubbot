@@ -30,6 +30,7 @@ Map<String, dynamic> _routinePayload({
   String lastSummary = '',
   int nextRunAt = 1765000000000,
   int runCount = 0,
+  String timezone = 'Asia/Seoul',
   List<Map<String, dynamic>> recentRuns = const <Map<String, dynamic>>[],
 }) => <String, dynamic>{
   'id': id,
@@ -39,7 +40,7 @@ Map<String, dynamic> _routinePayload({
   'interval_minutes': intervalMinutes,
   'time_of_day': timeOfDay,
   'days_of_week': daysOfWeek,
-  'timezone': 'Asia/Seoul',
+  'timezone': timezone,
   'notify_policy': 'changes_only',
   'allow_bot_outreach': true,
   'quiet_hours_start': '',
@@ -865,6 +866,201 @@ void main() {
       expect(find.byKey(const ValueKey('hubbot-ops-feedback')), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('editing a routine omits timezone from the PATCH body', (
+      tester,
+    ) async {
+      _setViewport(tester, _tallSize);
+      Map<String, dynamic>? patchBody;
+      final controller = await _createController(
+        factory: (profile) => _mockClient((req) async {
+          final path = req.url.path;
+          if (path == '/hubbot/routines' && req.method == 'GET') {
+            return _json(<String, dynamic>{
+              'ok': true,
+              'routines': <Map<String, dynamic>>[
+                _routinePayload(id: 7, title: '도쿄 루틴', timezone: 'Asia/Tokyo'),
+              ],
+            });
+          }
+          if (path == '/hubbot/routines/7' && req.method == 'PATCH') {
+            patchBody = jsonDecode(req.body) as Map<String, dynamic>;
+            return _json(<String, dynamic>{
+              'ok': true,
+              'routine': _routinePayload(
+                id: 7,
+                title: patchBody!['title']?.toString() ?? '도쿄 루틴',
+                timezone: 'Asia/Tokyo',
+              ),
+            });
+          }
+          if (path == '/hubbot/config' && req.method == 'GET') {
+            return _json(<String, dynamic>{
+              'configured': true,
+              'mode': 'autonomous',
+              // Non-empty hub timezone would previously overwrite the
+              // routine's custom Asia/Tokyo timezone on edit.
+              'user_timezone': 'Asia/Seoul',
+              'resolved_timezone': 'Asia/Seoul',
+            });
+          }
+          return _json(<String, dynamic>{'error': 'not found'}, 404);
+        }),
+      );
+      addTearDown(controller.dispose);
+      await controller.refreshHubBotConfig();
+      expect(controller.hubBotConfig.userTimezone, 'Asia/Seoul');
+
+      await tester.pumpWidget(_sheetApp(controller: controller));
+      await _settle(tester);
+      await _openRoutinesTab(tester);
+      expect(
+        find.byKey(const ValueKey('hubbot-routine-card-7')),
+        findsOneWidget,
+      );
+
+      await _tapKey(tester, 'hubbot-routine-edit-7');
+      final titleField = find.byKey(
+        const ValueKey('hubbot-routine-title-field'),
+      );
+      expect(tester.widget<TextField>(titleField).controller?.text, '도쿄 루틴');
+      await tester.enterText(titleField, '도쿄 루틴 수정');
+      await tester.pump();
+      await _tapKey(tester, 'hubbot-routine-create-btn');
+
+      expect(patchBody, isNotNull);
+      expect(patchBody!['title'], '도쿄 루틴 수정');
+      expect(patchBody!.containsKey('timezone'), isFalse);
+      expect(controller.hubBotRoutines.single.timezone, 'Asia/Tokyo');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'long routines list keeps the status banner pinned and resets scroll '
+      'into compose',
+      (tester) async {
+        _setViewport(tester, _phoneSize);
+        final controller = await _createController(
+          factory: (profile) =>
+              DemoHubApiClient(replyDelay: const Duration(milliseconds: 1)),
+        );
+        addTearDown(controller.dispose);
+        for (var i = 0; i < 12; i++) {
+          await controller.createHubBotRoutine(<String, dynamic>{
+            'title': '루틴 $i',
+            'prompt': '요약 $i',
+            'schedule_kind': 'interval',
+            'interval_minutes': 120,
+            'notify_policy': 'changes_only',
+            'allow_bot_outreach': true,
+          });
+        }
+        final bottom = controller.hubBotRoutines.last;
+
+        await tester.pumpWidget(
+          _sheetApp(controller: controller, size: _phoneSize),
+        );
+        await _settle(tester);
+        await _openRoutinesTab(tester);
+
+        final scrollFinder = find.byKey(const ValueKey('hubbot-ops-scroll'));
+        final scrollController = tester
+            .widget<SingleChildScrollView>(scrollFinder)
+            .controller!;
+        await tester.drag(scrollFinder, const Offset(0, -2400));
+        await _settle(tester);
+        expect(scrollController.offset, greaterThan(0));
+
+        // Toggling from the bottom of the long list keeps the feedback banner
+        // pinned outside the scroll view and on-screen.
+        await _tapKey(tester, 'hubbot-routine-toggle-${bottom.id}');
+        expect(
+          controller.hubBotRoutines
+              .firstWhere((r) => r.id == bottom.id)
+              .enabled,
+          isFalse,
+        );
+        expect(scrollController.offset, greaterThan(0));
+        final feedback = find.byKey(const ValueKey('hubbot-ops-feedback'));
+        expect(feedback, findsOneWidget);
+        expect(
+          find.descendant(of: scrollFinder, matching: feedback),
+          findsNothing,
+        );
+        final feedbackRect = tester.getRect(feedback);
+        expect(feedbackRect.top, greaterThanOrEqualTo(0));
+        expect(feedbackRect.bottom, lessThanOrEqualTo(_phoneSize.height));
+
+        // Opening edit from the bottom jumps the scroll view back to the top
+        // so the back header and title input are immediately visible.
+        await _tapKey(tester, 'hubbot-routine-edit-${bottom.id}');
+        expect(
+          find.byKey(const ValueKey('hubbot-routine-create-card')),
+          findsOneWidget,
+        );
+        expect(scrollController.offset, 0.0);
+        final back = find.byKey(const ValueKey('hubbot-ops-drill-back'));
+        expect(tester.getRect(back).top, greaterThanOrEqualTo(0));
+        expect(
+          tester.getRect(back).bottom,
+          lessThanOrEqualTo(_phoneSize.height),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'compact layout scrolls the status banner into view when feedback is '
+      'set',
+      (tester) async {
+        const compactSize = Size(360, 320);
+        _setViewport(tester, compactSize);
+        final controller = await _createController(
+          factory: (profile) =>
+              DemoHubApiClient(replyDelay: const Duration(milliseconds: 1)),
+        );
+        addTearDown(controller.dispose);
+        for (var i = 0; i < 8; i++) {
+          await controller.createHubBotRoutine(<String, dynamic>{
+            'title': '컴팩트 루틴 $i',
+            'prompt': '요약 $i',
+            'schedule_kind': 'interval',
+            'interval_minutes': 120,
+            'notify_policy': 'changes_only',
+            'allow_bot_outreach': true,
+          });
+        }
+        final bottom = controller.hubBotRoutines.last;
+
+        await tester.pumpWidget(
+          _sheetApp(controller: controller, size: compactSize),
+        );
+        await _settle(tester);
+        await _openRoutinesTab(tester);
+
+        final scrollFinder = find.byKey(const ValueKey('hubbot-ops-scroll'));
+        final scrollController = tester
+            .widget<SingleChildScrollView>(scrollFinder)
+            .controller!;
+        final toggleFinder = find.byKey(
+          ValueKey('hubbot-routine-toggle-${bottom.id}'),
+        );
+        await tester.ensureVisible(toggleFinder);
+        await _settle(tester);
+        final offsetAtBottom = scrollController.offset;
+        expect(offsetAtBottom, greaterThan(0));
+
+        await tester.tap(toggleFinder);
+        await _settle(tester);
+        final feedback = find.byKey(const ValueKey('hubbot-ops-feedback'));
+        expect(feedback, findsOneWidget);
+        final feedbackRect = tester.getRect(feedback);
+        expect(feedbackRect.top, greaterThanOrEqualTo(0));
+        expect(feedbackRect.bottom, lessThanOrEqualTo(compactSize.height));
+        expect(scrollController.offset, lessThan(offsetAtBottom));
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
       'empty-state compose CTA opens the routine drill-down and focuses '
