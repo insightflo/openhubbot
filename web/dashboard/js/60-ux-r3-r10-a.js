@@ -2207,6 +2207,176 @@ function syncR5StaticLang() {
  renderActivityFeedIfOpen();
 }
 
+// --- Task Board List Pagination Controller ---
+// State is declared with var so 40-board-routing.js can safely probe helpers before 60 executes.
+var BOARD_LIST_PAGE_SIZE_STORAGE_KEY = 'peers_bridge.boardListPageSize';
+function readBoardListPageSizePref() {
+ try { return localStorage.getItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY); } catch { return null; }
+}
+function persistBoardListPageSizePref(size) {
+ try { localStorage.setItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY, String(size)); } catch {}
+}
+var boardListPage = 1;
+var boardListPageSize = normalizeBoardListPageSize(readBoardListPageSizePref());
+var boardListLastFilterKey = '';
+function boardListFilterKey() {
+ const query = typeof boardSearchQuery !== 'undefined' ? String(boardSearchQuery || '') : '';
+ const filter = typeof boardFilter !== 'undefined' ? String(boardFilter || '') : '';
+ const assignee = typeof boardAssigneeFilter !== 'undefined' ? String(boardAssigneeFilter || '') : '';
+ const status = typeof boardStatusFilter !== 'undefined' ? String(boardStatusFilter || '') : '';
+ const flags = [typeof boardHighOnly !== 'undefined' && boardHighOnly ? '1' : '0', typeof boardUnassignedOnly !== 'undefined' && boardUnassignedOnly ? '1' : '0', typeof boardHideDone !== 'undefined' && boardHideDone ? '1' : '0'].join('');
+ const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? JSON.stringify(boardMultiFilterCriteria) : '';
+ const sort = typeof boardListSort !== 'undefined' && boardListSort ? String(boardListSort.key || '') + '.' + String(boardListSort.dir || '') : '';
+ const view = typeof boardViewMode !== 'undefined' ? String(boardViewMode) : '';
+ const sortBy = typeof boardSortBy !== 'undefined' ? String(boardSortBy || '') : '';
+ return [query, filter, assignee, status, flags, multi, sort, view, sortBy].join('|');
+}
+// Called from computeBoardContentSig before renderBoard compares signatures, so filter changes reset to page 1.
+function boardListPageSig() {
+ const key = boardListFilterKey();
+ if (key !== boardListLastFilterKey) {
+  boardListLastFilterKey = key;
+  boardListPage = 1;
+ }
+ return String(boardListPage || 1) + ':' + String(normalizeBoardListPageSize(boardListPageSize));
+}
+function setBoardListPage(page) {
+ boardListPage = Math.max(1, Math.floor(Number(page) || 1));
+ boardListLastFilterKey = boardListFilterKey();
+ const wrap = $('boardListWrap');
+ if (wrap) wrap.scrollTop = 0;
+ renderBoard();
+}
+function setBoardListPageSize(size) {
+ boardListPageSize = normalizeBoardListPageSize(size);
+ persistBoardListPageSizePref(boardListPageSize);
+ boardListPage = 1;
+ boardListLastFilterKey = boardListFilterKey();
+ const wrap = $('boardListWrap');
+ if (wrap) wrap.scrollTop = 0;
+ renderBoard();
+}
+function paginateBoardList(sorted) {
+ const res = sliceBoardListPage(sorted, boardListPage || 1, normalizeBoardListPageSize(boardListPageSize));
+ boardListPage = res.meta.page;
+ renderBoardListPager(res.meta);
+ return res.items;
+}
+// Deep-link jumps must survive the following renderBoard(): set page and filter key together.
+function syncBoardListPageForTask(tid) {
+ if (typeof boardViewMode === 'undefined' || boardViewMode !== 'list') return;
+ const allTasks = typeof boardTasks === 'function' ? boardTasks() : [];
+ const baseVisible = typeof filterBoardTasksWithStatus === 'function'
+  ? filterBoardTasksWithStatus(allTasks, {
+   assigneeFilter: boardAssigneeFilter,
+   highOnly: boardHighOnly,
+   unassignedOnly: boardUnassignedOnly,
+   hideDone: boardHideDone,
+   statusFilter: boardStatusFilter,
+   query: boardSearchQuery,
+   resolveName: displayName,
+  })
+  : allTasks;
+ const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
+  ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
+  : baseVisible;
+ const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+ const sorted = typeof sortBoardTasks === 'function'
+  ? sortBoardTasks(visible, boardListSort.key, boardListSort.dir, linkedById)
+  : visible;
+ const targetPage = resolveBoardListPageForTask(sorted, tid, normalizeBoardListPageSize(boardListPageSize));
+ if (targetPage != null) {
+  boardListPage = targetPage;
+  boardListLastFilterKey = boardListFilterKey();
+ }
+}
+function renderBoardListPager(meta) {
+ const pager = $('boardListPager');
+ if (!pager) return;
+ const listMode = typeof boardViewMode === 'undefined' || boardViewMode === 'list';
+ if (!listMode || !meta || !(meta.totalItems > 20)) {
+  pager.hidden = true;
+  pager.replaceChildren();
+  return;
+ }
+ const active = document.activeElement;
+ const focusedKey = active && pager.contains && pager.contains(active) && typeof active.getAttribute === 'function'
+  ? active.getAttribute('data-pager-key')
+  : null;
+ pager.replaceChildren();
+ pager.hidden = false;
+ const left = el('div', 'board-list-pager-left');
+ const info = el('span', 'board-list-pager-info', t(
+  '총 ' + meta.totalItems + '건 중 ' + meta.startItem + '–' + meta.endItem,
+  meta.startItem + '–' + meta.endItem + ' of ' + meta.totalItems
+ ));
+ left.append(info);
+ const sizes = el('div', 'board-list-pager-sizes');
+ sizes.setAttribute('role', 'group');
+ sizes.setAttribute('aria-label', t('페이지당 행 수', 'Rows per page'));
+ for (const sz of [20, 50, 100]) {
+  const btn = el('button', 'board-list-pager-size', String(sz));
+  btn.type = 'button';
+  btn.setAttribute('data-pager-key', 'size-' + sz);
+  btn.setAttribute('aria-pressed', String(meta.pageSize === sz));
+  btn.setAttribute('aria-label', t(sz + '개씩 보기', 'Show ' + sz + ' rows per page'));
+  btn.addEventListener('click', () => setBoardListPageSize(sz));
+  sizes.append(btn);
+ }
+ left.append(sizes);
+ const right = el('div', 'board-list-pager-right');
+ if (meta.totalPages > 1) {
+  const prev = el('button', 'board-list-pager-step', t('이전', 'Prev'));
+  prev.type = 'button';
+  prev.setAttribute('data-pager-key', 'prev');
+  prev.setAttribute('aria-label', t('이전 페이지', 'Previous page'));
+  prev.disabled = meta.page <= 1;
+  prev.addEventListener('click', () => setBoardListPage(meta.page - 1));
+  right.append(prev);
+  for (const entry of buildBoardListPageNumbers(meta.page, meta.totalPages)) {
+   if (entry === '...') {
+    const dots = el('span', 'board-list-pager-dots', '…');
+    dots.setAttribute('aria-hidden', 'true');
+    right.append(dots);
+    continue;
+   }
+   const pbtn = el('button', 'board-list-pager-page', String(entry));
+   pbtn.type = 'button';
+   pbtn.setAttribute('data-pager-key', 'page-' + entry);
+   if (entry === meta.page) pbtn.setAttribute('aria-current', 'page');
+   pbtn.setAttribute('aria-label', t(entry + ' 페이지', 'Page ' + entry));
+   pbtn.addEventListener('click', () => setBoardListPage(entry));
+   right.append(pbtn);
+  }
+  const next = el('button', 'board-list-pager-step', t('다음', 'Next'));
+  next.type = 'button';
+  next.setAttribute('data-pager-key', 'next');
+  next.setAttribute('aria-label', t('다음 페이지', 'Next page'));
+  next.disabled = meta.page >= meta.totalPages;
+  next.addEventListener('click', () => setBoardListPage(meta.page + 1));
+  right.append(next);
+ }
+ pager.append(left, right);
+ if (focusedKey) {
+  const findKey = key => pager.querySelector('[data-pager-key="' + key + '"]');
+  let target = findKey(focusedKey);
+  if (!target || target.disabled) {
+   const fallbacks = focusedKey.indexOf('page-') === 0
+    ? ['page-' + meta.page, 'prev', 'next']
+    : ['prev', 'next', 'page-' + meta.page];
+   target = null;
+   for (const fk of fallbacks) {
+    const cand = findKey(fk);
+    if (cand && !cand.disabled) { target = cand; break; }
+   }
+   if (!target) {
+    const cur = pager.querySelector('[aria-current="page"]');
+    if (cur && !cur.disabled) target = cur;
+   }
+  }
+  if (target && typeof target.focus === 'function') target.focus();
+ }
+}
 // --- Board Badge & Bulk Actions ---
 function updateBoardBadge() {
  const badge = $('boardReviewBadge'); if (!badge) return;
@@ -2226,6 +2396,21 @@ function updateBoardBadge() {
  }
 }
 function renderBoardBulkBar() {
+ const table = $('boardListTable');
+ if (table && typeof table.querySelector === 'function' && typeof table.querySelectorAll === 'function') {
+  const thead = table.querySelector('thead');
+  const headCb = thead && typeof thead.querySelector === 'function' ? thead.querySelector('.task-select-cb') : null;
+  if (headCb) {
+   const rowCbs = [];
+   for (const row of table.querySelectorAll('.board-list-row')) {
+    const cb = row && typeof row.querySelector === 'function' ? row.querySelector('.task-select-cb') : null;
+    if (cb) rowCbs.push(cb);
+   }
+   const checkedCount = rowCbs.filter(cb => cb.checked).length;
+   headCb.checked = rowCbs.length > 0 && checkedCount === rowCbs.length;
+   headCb.indeterminate = checkedCount > 0 && checkedCount < rowCbs.length;
+  }
+ }
  const bar = $('boardBulkBar'), cntEl = $('boardBulkCount');
  if (!bar) return;
  const cnt = selectedTaskIds.size;

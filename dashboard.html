@@ -1726,6 +1726,20 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .bl-st-pill.is-active[data-status="done"]{background:var(--sched-status-done-bg);border-color:var(--sched-status-done-border);color:var(--sched-status-done-ink)}
 .board-list-time{font:11px ui-monospace,SFMono-Regular,monospace;color:var(--soft);white-space:nowrap;font-variant-numeric:tabular-nums}
 :root[data-theme="light"] .board-list-time{color:#475569}
+.board-list-pager{flex-shrink:0;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;width:100%;max-width:100%;box-sizing:border-box;padding:8px 20px max(8px,env(safe-area-inset-bottom,0px));border-top:1px solid var(--border-subtle);background:var(--chrome-bg)}
+.board-list-pager[hidden]{display:none!important}
+.board-list-pager-left,.board-list-pager-right{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+.board-list-pager-info{font:600 11.5px ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:var(--soft);white-space:nowrap}
+:root[data-theme="light"] .board-list-pager-info{color:#475569}
+.board-list-pager-sizes{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--border-subtle);border-radius:999px;background:var(--pills-bg)}
+.board-list-pager button{font-variant-numeric:tabular-nums;transition:background-color 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out}
+.board-list-pager-size{min-width:34px;padding:3px 8px;border-radius:999px;border:1px solid transparent;background:transparent;color:var(--soft);font-size:11px;font-weight:700}
+.board-list-pager-size[aria-pressed="true"]{background:var(--btn-active-bg);border-color:var(--btn-active-border);color:var(--btn-active-text)}
+.board-list-pager-page,.board-list-pager-step{min-width:30px;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--btn-bg);color:var(--soft);font-size:11.5px;font-weight:700}
+.board-list-pager-page[aria-current="page"]{background:var(--btn-active-bg);border-color:var(--btn-active-border);color:var(--btn-active-text)}
+.board-list-pager-dots{padding:0 2px;color:var(--muted);font-size:12px;line-height:1}
+@media (prefers-reduced-motion: reduce){.board-list-pager button{transition:none}}
+@media(max-width:760px){.board-list-pager{padding:6px 10px max(6px,env(safe-area-inset-bottom,0px));gap:6px}.board-list-pager-size{min-width:30px;padding:3px 7px}.board-list-pager-page,.board-list-pager-step{min-width:28px;padding:4px 8px}}
 @media(max-width:760px){
  .board-list-wrap{padding:6px 10px max(76px,env(safe-area-inset-bottom,0px))}
  .board-list-table{min-width:680px;font-size:12px}
@@ -4545,6 +4559,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  <div id="boardListWrap" class="board-list-wrap" hidden>
   <table id="boardListTable" class="board-list-table" aria-label="업무 목록 표"></table>
  </div>
+ <nav id="boardListPager" class="board-list-pager" aria-label="업무 목록 페이지" hidden></nav>
  <div id="boardTimelineWrap" class="board-timeline-wrap" aria-label="업무 타임라인" hidden></div>
  <div id="boardBulkBar" class="board-bulk-bar" role="region" aria-label="선택된 업무 일괄 작업" hidden>
   <span id="boardBulkCount" class="board-bulk-count">0개 선택됨</span>
@@ -11333,6 +11348,63 @@ function formatUnansweredJumpLabel(count, activeIndex, langCode = 'ko') {
   : ('Awaiting bot (' + total + ') · Jump (' + pos + '/' + total + ')');
 }
 // --- End Chat UX Unanswered & Composer Dismiss Pure Helpers ---
+// --- Task Board List Pagination Pure Helpers ---
+// Page size is persisted per browser; only 20/50/100 are valid, anything else falls back to 20.
+function normalizeBoardListPageSize(raw) {
+ const n = Number(raw);
+ return (n === 50 || n === 100) ? n : 20;
+}
+// Computes the clamped page window for the Task Board list view. Empty lists still report page 1
+// with zero items so callers can render a stable pager state.
+function computeBoardListPageWindow(totalItems, page, pageSize) {
+ const size = normalizeBoardListPageSize(pageSize);
+ const total = Math.max(0, Math.floor(Number(totalItems) || 0));
+ const totalPages = Math.max(1, Math.ceil(total / size));
+ const requested = Math.floor(Number(page) || 1);
+ const clamped = Math.min(Math.max(1, requested), totalPages);
+ const startIdx = (clamped - 1) * size;
+ const endIdx = Math.min(total, startIdx + size);
+ return {
+  page: clamped,
+  pageSize: size,
+  totalItems: total,
+  totalPages,
+  startIdx,
+  endIdx,
+  startItem: total > 0 ? startIdx + 1 : 0,
+  endItem: endIdx,
+ };
+}
+function sliceBoardListPage(sortedTasks, page, pageSize) {
+ const list = Array.isArray(sortedTasks) ? sortedTasks : [];
+ const meta = computeBoardListPageWindow(list.length, page, pageSize);
+ return { items: list.slice(meta.startIdx, meta.endIdx), meta };
+}
+// Deep-link helper: finds the 1-based page that contains taskId in the already-sorted list.
+function resolveBoardListPageForTask(sortedTasks, taskId, pageSize) {
+ const list = Array.isArray(sortedTasks) ? sortedTasks : [];
+ const size = normalizeBoardListPageSize(pageSize);
+ if (taskId == null || taskId === '') return null;
+ const idx = list.findIndex(tk => tk && String(tk.id) === String(taskId));
+ return idx < 0 ? null : Math.floor(idx / size) + 1;
+}
+// Compact numbered sequence: first, last, and neighbors of the current page with '...' gaps.
+function buildBoardListPageNumbers(page, totalPages) {
+ const total = Math.max(1, Math.floor(Number(totalPages) || 1));
+ const cur = Math.min(Math.max(1, Math.floor(Number(page) || 1)), total);
+ const wanted = new Set([1, total]);
+ for (let p = cur - 1; p <= cur + 1; p++) {
+  if (p >= 1 && p <= total) wanted.add(p);
+ }
+ const nums = [...wanted].sort((a, b) => a - b);
+ const out = [];
+ for (let i = 0; i < nums.length; i++) {
+  if (i > 0 && nums[i] - nums[i - 1] > 1) out.push('...');
+  out.push(nums[i]);
+ }
+ return out;
+}
+// --- End Task Board List Pagination Pure Helpers ---
 function mePeer() { return peers().find(isHuman) || null; }
 function botPeers() { return orderedPeers().filter(p => !isHost(p) && !isHuman(p)); }
 function peerLabel(peer) {
@@ -17718,6 +17790,7 @@ function applyStaticLang() {
  setTxt('#boardViewListBtn .kub-lbl', '리스트', 'List');
  setAria('boardSavedViewsBar', '저장된 뷰', 'Saved views');
  setAria('boardListTable', '업무 목록 표', 'Task list table');
+ setAria('boardListPager', '업무 목록 페이지', 'Task list pagination');
  setAria('boardBulkBar', '선택된 업무 일괄 작업', 'Bulk task actions');
  setTxt('#bulkMoveQueued .kub-lbl', '대기', 'Queued');
  setTxt('#bulkMoveProgress .kub-lbl', '진행 중', 'In Progress');
@@ -29649,7 +29722,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : ''
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : '', typeof boardListPageSig === 'function' ? boardListPageSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -30033,6 +30106,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  table.replaceChildren();
  const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
  const sorted = sortBoardTasks(visibleTasks, boardListSort.key, boardListSort.dir, linkedById);
+ const paged = typeof paginateBoardList === 'function' ? paginateBoardList(sorted) : sorted;
  const thead = document.createElement('thead');
  const hr = document.createElement('tr');
  const thCb = document.createElement('th');
@@ -30040,13 +30114,13 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  const allCb = document.createElement('input');
  allCb.type = 'checkbox';
  allCb.className = 'task-select-cb';
- allCb.setAttribute('aria-label', t('표시된 업무 모두 선택', 'Select all visible tasks'));
- const allVisibleSelected = sorted.length > 0 && sorted.every(tk => selectedTaskIds.has(tk.id));
+ allCb.setAttribute('aria-label', t('이 페이지의 업무 모두 선택', 'Select all tasks on this page'));
+ const allVisibleSelected = paged.length > 0 && paged.every(tk => selectedTaskIds.has(tk.id));
  allCb.checked = allVisibleSelected;
  allCb.addEventListener('click', ev => ev.stopPropagation());
  allCb.addEventListener('change', () => {
-  if (allCb.checked) selectedTaskIds.selectAll(sorted.map(x => x.id));
-  else for (const tk of sorted) selectedTaskIds.setSelected(tk.id, false);
+  if (allCb.checked) selectedTaskIds.selectAll(paged.map(x => x.id));
+  else for (const tk of paged) selectedTaskIds.setSelected(tk.id, false);
   renderBoard();
  });
  thCb.append(allCb);
@@ -30078,7 +30152,8 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  table.append(thead);
 
  const tbody = document.createElement('tbody');
- if (!sorted.length) {
+ if (!paged.length) {
+  if (typeof renderBoardListPager === 'function') renderBoardListPager({ totalItems: 0 });
   const tr = document.createElement('tr');
   const td = document.createElement('td');
   td.colSpan = 7;
@@ -30099,10 +30174,11 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  }
 
  const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['검토', 'Review'], done: ['완료', 'Done'] };
- for (const tk of sorted) {
+ for (const tk of paged) {
   const isSel = selectedTaskIds.has(tk.id);
   const tr = document.createElement('tr');
   tr.dataset.taskId = String(tk.id);
+  tr.classList.add('board-list-row');
   if (isSel) tr.classList.add('is-selected');
   tr.addEventListener('click', ev => {
    if (ev.target.closest('input, select, button, label, a')) return;
@@ -30205,6 +30281,7 @@ function focusBoardTask(taskId, pushUrl = true) {
  const tk = Number.isInteger(tid) && tid > 0 ? boardTasks().find(x => Number(x.id) === tid) : null;
  if (tk) {
   if (typeof resetBoardFiltersForRoute === 'function') resetBoardFiltersForRoute();
+  if (typeof syncBoardListPageForTask === 'function') syncBoardListPageForTask(tid);
   boardMobileStatus = tk.status || 'in_progress';
   boardMobilePicked = true;
  }
@@ -30411,6 +30488,7 @@ function renderBoard() {
  }
  if (swimWrap) swimWrap.hidden = !isSwimlaneMode;
  if (listWrap) listWrap.hidden = !isListMode;
+ if (typeof renderBoardListPager === 'function' && !isListMode) renderBoardListPager(null);
  if (timelineWrap) timelineWrap.hidden = !isTimelineMode;
 
  const grouped = {queued:[], in_progress:[], review:[], done:[]};
@@ -36627,6 +36705,176 @@ function syncR5StaticLang() {
  renderActivityFeedIfOpen();
 }
 
+// --- Task Board List Pagination Controller ---
+// State is declared with var so 40-board-routing.js can safely probe helpers before 60 executes.
+var BOARD_LIST_PAGE_SIZE_STORAGE_KEY = 'peers_bridge.boardListPageSize';
+function readBoardListPageSizePref() {
+ try { return localStorage.getItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY); } catch { return null; }
+}
+function persistBoardListPageSizePref(size) {
+ try { localStorage.setItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY, String(size)); } catch {}
+}
+var boardListPage = 1;
+var boardListPageSize = normalizeBoardListPageSize(readBoardListPageSizePref());
+var boardListLastFilterKey = '';
+function boardListFilterKey() {
+ const query = typeof boardSearchQuery !== 'undefined' ? String(boardSearchQuery || '') : '';
+ const filter = typeof boardFilter !== 'undefined' ? String(boardFilter || '') : '';
+ const assignee = typeof boardAssigneeFilter !== 'undefined' ? String(boardAssigneeFilter || '') : '';
+ const status = typeof boardStatusFilter !== 'undefined' ? String(boardStatusFilter || '') : '';
+ const flags = [typeof boardHighOnly !== 'undefined' && boardHighOnly ? '1' : '0', typeof boardUnassignedOnly !== 'undefined' && boardUnassignedOnly ? '1' : '0', typeof boardHideDone !== 'undefined' && boardHideDone ? '1' : '0'].join('');
+ const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? JSON.stringify(boardMultiFilterCriteria) : '';
+ const sort = typeof boardListSort !== 'undefined' && boardListSort ? String(boardListSort.key || '') + '.' + String(boardListSort.dir || '') : '';
+ const view = typeof boardViewMode !== 'undefined' ? String(boardViewMode) : '';
+ const sortBy = typeof boardSortBy !== 'undefined' ? String(boardSortBy || '') : '';
+ return [query, filter, assignee, status, flags, multi, sort, view, sortBy].join('|');
+}
+// Called from computeBoardContentSig before renderBoard compares signatures, so filter changes reset to page 1.
+function boardListPageSig() {
+ const key = boardListFilterKey();
+ if (key !== boardListLastFilterKey) {
+  boardListLastFilterKey = key;
+  boardListPage = 1;
+ }
+ return String(boardListPage || 1) + ':' + String(normalizeBoardListPageSize(boardListPageSize));
+}
+function setBoardListPage(page) {
+ boardListPage = Math.max(1, Math.floor(Number(page) || 1));
+ boardListLastFilterKey = boardListFilterKey();
+ const wrap = $('boardListWrap');
+ if (wrap) wrap.scrollTop = 0;
+ renderBoard();
+}
+function setBoardListPageSize(size) {
+ boardListPageSize = normalizeBoardListPageSize(size);
+ persistBoardListPageSizePref(boardListPageSize);
+ boardListPage = 1;
+ boardListLastFilterKey = boardListFilterKey();
+ const wrap = $('boardListWrap');
+ if (wrap) wrap.scrollTop = 0;
+ renderBoard();
+}
+function paginateBoardList(sorted) {
+ const res = sliceBoardListPage(sorted, boardListPage || 1, normalizeBoardListPageSize(boardListPageSize));
+ boardListPage = res.meta.page;
+ renderBoardListPager(res.meta);
+ return res.items;
+}
+// Deep-link jumps must survive the following renderBoard(): set page and filter key together.
+function syncBoardListPageForTask(tid) {
+ if (typeof boardViewMode === 'undefined' || boardViewMode !== 'list') return;
+ const allTasks = typeof boardTasks === 'function' ? boardTasks() : [];
+ const baseVisible = typeof filterBoardTasksWithStatus === 'function'
+  ? filterBoardTasksWithStatus(allTasks, {
+   assigneeFilter: boardAssigneeFilter,
+   highOnly: boardHighOnly,
+   unassignedOnly: boardUnassignedOnly,
+   hideDone: boardHideDone,
+   statusFilter: boardStatusFilter,
+   query: boardSearchQuery,
+   resolveName: displayName,
+  })
+  : allTasks;
+ const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
+  ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
+  : baseVisible;
+ const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+ const sorted = typeof sortBoardTasks === 'function'
+  ? sortBoardTasks(visible, boardListSort.key, boardListSort.dir, linkedById)
+  : visible;
+ const targetPage = resolveBoardListPageForTask(sorted, tid, normalizeBoardListPageSize(boardListPageSize));
+ if (targetPage != null) {
+  boardListPage = targetPage;
+  boardListLastFilterKey = boardListFilterKey();
+ }
+}
+function renderBoardListPager(meta) {
+ const pager = $('boardListPager');
+ if (!pager) return;
+ const listMode = typeof boardViewMode === 'undefined' || boardViewMode === 'list';
+ if (!listMode || !meta || !(meta.totalItems > 20)) {
+  pager.hidden = true;
+  pager.replaceChildren();
+  return;
+ }
+ const active = document.activeElement;
+ const focusedKey = active && pager.contains && pager.contains(active) && typeof active.getAttribute === 'function'
+  ? active.getAttribute('data-pager-key')
+  : null;
+ pager.replaceChildren();
+ pager.hidden = false;
+ const left = el('div', 'board-list-pager-left');
+ const info = el('span', 'board-list-pager-info', t(
+  '총 ' + meta.totalItems + '건 중 ' + meta.startItem + '–' + meta.endItem,
+  meta.startItem + '–' + meta.endItem + ' of ' + meta.totalItems
+ ));
+ left.append(info);
+ const sizes = el('div', 'board-list-pager-sizes');
+ sizes.setAttribute('role', 'group');
+ sizes.setAttribute('aria-label', t('페이지당 행 수', 'Rows per page'));
+ for (const sz of [20, 50, 100]) {
+  const btn = el('button', 'board-list-pager-size', String(sz));
+  btn.type = 'button';
+  btn.setAttribute('data-pager-key', 'size-' + sz);
+  btn.setAttribute('aria-pressed', String(meta.pageSize === sz));
+  btn.setAttribute('aria-label', t(sz + '개씩 보기', 'Show ' + sz + ' rows per page'));
+  btn.addEventListener('click', () => setBoardListPageSize(sz));
+  sizes.append(btn);
+ }
+ left.append(sizes);
+ const right = el('div', 'board-list-pager-right');
+ if (meta.totalPages > 1) {
+  const prev = el('button', 'board-list-pager-step', t('이전', 'Prev'));
+  prev.type = 'button';
+  prev.setAttribute('data-pager-key', 'prev');
+  prev.setAttribute('aria-label', t('이전 페이지', 'Previous page'));
+  prev.disabled = meta.page <= 1;
+  prev.addEventListener('click', () => setBoardListPage(meta.page - 1));
+  right.append(prev);
+  for (const entry of buildBoardListPageNumbers(meta.page, meta.totalPages)) {
+   if (entry === '...') {
+    const dots = el('span', 'board-list-pager-dots', '…');
+    dots.setAttribute('aria-hidden', 'true');
+    right.append(dots);
+    continue;
+   }
+   const pbtn = el('button', 'board-list-pager-page', String(entry));
+   pbtn.type = 'button';
+   pbtn.setAttribute('data-pager-key', 'page-' + entry);
+   if (entry === meta.page) pbtn.setAttribute('aria-current', 'page');
+   pbtn.setAttribute('aria-label', t(entry + ' 페이지', 'Page ' + entry));
+   pbtn.addEventListener('click', () => setBoardListPage(entry));
+   right.append(pbtn);
+  }
+  const next = el('button', 'board-list-pager-step', t('다음', 'Next'));
+  next.type = 'button';
+  next.setAttribute('data-pager-key', 'next');
+  next.setAttribute('aria-label', t('다음 페이지', 'Next page'));
+  next.disabled = meta.page >= meta.totalPages;
+  next.addEventListener('click', () => setBoardListPage(meta.page + 1));
+  right.append(next);
+ }
+ pager.append(left, right);
+ if (focusedKey) {
+  const findKey = key => pager.querySelector('[data-pager-key="' + key + '"]');
+  let target = findKey(focusedKey);
+  if (!target || target.disabled) {
+   const fallbacks = focusedKey.indexOf('page-') === 0
+    ? ['page-' + meta.page, 'prev', 'next']
+    : ['prev', 'next', 'page-' + meta.page];
+   target = null;
+   for (const fk of fallbacks) {
+    const cand = findKey(fk);
+    if (cand && !cand.disabled) { target = cand; break; }
+   }
+   if (!target) {
+    const cur = pager.querySelector('[aria-current="page"]');
+    if (cur && !cur.disabled) target = cur;
+   }
+  }
+  if (target && typeof target.focus === 'function') target.focus();
+ }
+}
 // --- Board Badge & Bulk Actions ---
 function updateBoardBadge() {
  const badge = $('boardReviewBadge'); if (!badge) return;
@@ -36646,6 +36894,21 @@ function updateBoardBadge() {
  }
 }
 function renderBoardBulkBar() {
+ const table = $('boardListTable');
+ if (table && typeof table.querySelector === 'function' && typeof table.querySelectorAll === 'function') {
+  const thead = table.querySelector('thead');
+  const headCb = thead && typeof thead.querySelector === 'function' ? thead.querySelector('.task-select-cb') : null;
+  if (headCb) {
+   const rowCbs = [];
+   for (const row of table.querySelectorAll('.board-list-row')) {
+    const cb = row && typeof row.querySelector === 'function' ? row.querySelector('.task-select-cb') : null;
+    if (cb) rowCbs.push(cb);
+   }
+   const checkedCount = rowCbs.filter(cb => cb.checked).length;
+   headCb.checked = rowCbs.length > 0 && checkedCount === rowCbs.length;
+   headCb.indeterminate = checkedCount > 0 && checkedCount < rowCbs.length;
+  }
+ }
  const bar = $('boardBulkBar'), cntEl = $('boardBulkCount');
  if (!bar) return;
  const cnt = selectedTaskIds.size;

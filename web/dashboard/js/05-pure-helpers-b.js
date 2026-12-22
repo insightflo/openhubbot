@@ -2096,3 +2096,60 @@ function formatUnansweredJumpLabel(count, activeIndex, langCode = 'ko') {
   : ('Awaiting bot (' + total + ') · Jump (' + pos + '/' + total + ')');
 }
 // --- End Chat UX Unanswered & Composer Dismiss Pure Helpers ---
+// --- Task Board List Pagination Pure Helpers ---
+// Page size is persisted per browser; only 20/50/100 are valid, anything else falls back to 20.
+function normalizeBoardListPageSize(raw) {
+ const n = Number(raw);
+ return (n === 50 || n === 100) ? n : 20;
+}
+// Computes the clamped page window for the Task Board list view. Empty lists still report page 1
+// with zero items so callers can render a stable pager state.
+function computeBoardListPageWindow(totalItems, page, pageSize) {
+ const size = normalizeBoardListPageSize(pageSize);
+ const total = Math.max(0, Math.floor(Number(totalItems) || 0));
+ const totalPages = Math.max(1, Math.ceil(total / size));
+ const requested = Math.floor(Number(page) || 1);
+ const clamped = Math.min(Math.max(1, requested), totalPages);
+ const startIdx = (clamped - 1) * size;
+ const endIdx = Math.min(total, startIdx + size);
+ return {
+  page: clamped,
+  pageSize: size,
+  totalItems: total,
+  totalPages,
+  startIdx,
+  endIdx,
+  startItem: total > 0 ? startIdx + 1 : 0,
+  endItem: endIdx,
+ };
+}
+function sliceBoardListPage(sortedTasks, page, pageSize) {
+ const list = Array.isArray(sortedTasks) ? sortedTasks : [];
+ const meta = computeBoardListPageWindow(list.length, page, pageSize);
+ return { items: list.slice(meta.startIdx, meta.endIdx), meta };
+}
+// Deep-link helper: finds the 1-based page that contains taskId in the already-sorted list.
+function resolveBoardListPageForTask(sortedTasks, taskId, pageSize) {
+ const list = Array.isArray(sortedTasks) ? sortedTasks : [];
+ const size = normalizeBoardListPageSize(pageSize);
+ if (taskId == null || taskId === '') return null;
+ const idx = list.findIndex(tk => tk && String(tk.id) === String(taskId));
+ return idx < 0 ? null : Math.floor(idx / size) + 1;
+}
+// Compact numbered sequence: first, last, and neighbors of the current page with '...' gaps.
+function buildBoardListPageNumbers(page, totalPages) {
+ const total = Math.max(1, Math.floor(Number(totalPages) || 1));
+ const cur = Math.min(Math.max(1, Math.floor(Number(page) || 1)), total);
+ const wanted = new Set([1, total]);
+ for (let p = cur - 1; p <= cur + 1; p++) {
+  if (p >= 1 && p <= total) wanted.add(p);
+ }
+ const nums = [...wanted].sort((a, b) => a - b);
+ const out = [];
+ for (let i = 0; i < nums.length; i++) {
+  if (i > 0 && nums[i] - nums[i - 1] > 1) out.push('...');
+  out.push(nums[i]);
+ }
+ return out;
+}
+// --- End Task Board List Pagination Pure Helpers ---

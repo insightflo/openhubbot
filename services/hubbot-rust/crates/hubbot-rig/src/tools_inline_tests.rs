@@ -7121,3 +7121,100 @@ async fn executes_web_search_through_broker_proxy() {
         json!({"query": "openhubbot", "limit": 2, "topic": "general"})
     );
 }
+
+#[tokio::test]
+async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
+    let (client, server) = client_and_server(|request| match request.path.as_str() {
+        "/api/messages" => (200, json!({"ok": true, "message_id": 101})),
+        "/api/approvals" => (200, json!({"ok": true, "id": 201})),
+        _ => (200, json!({"ok": true})),
+    })
+    .await;
+    let ctx = BrokerContext {
+        peers: peer_rows(),
+        turn_room_id: Some("task:187".to_owned()),
+        ..BrokerContext::default()
+    };
+
+    let status_action = HubBotAction::AskBotStatus {
+        bot_id: "bot-1".to_owned(),
+        topic: "릴리스".to_owned(),
+        question: "현재 진행 상태를 알려주세요".to_owned(),
+    };
+    let status_result = execute_broker_action(&status_action, &client, &ctx, "human").await;
+    assert!(status_result.ok, "{}", status_result.message);
+
+    let message_action = HubBotAction::SendMessageToBot {
+        bot_id: "bot-1".to_owned(),
+        text: "완료되면 알려주세요".to_owned(),
+    };
+    let message_result = execute_broker_action(&message_action, &client, &ctx, "human").await;
+    assert!(message_result.ok, "{}", message_result.message);
+
+    let card_action = HubBotAction::CreateDecisionCard {
+        title: "릴리스 승인".to_owned(),
+        summary: Some("승인할까요?".to_owned()),
+        peer_id: None,
+        room_id: Some("grp:model-invented".to_owned()),
+    };
+    let card_result = execute_broker_action(&card_action, &client, &ctx, "human").await;
+    assert!(card_result.ok, "{}", card_result.message);
+
+    let requests = server.requests();
+    let message_bodies: Vec<Value> = requests
+        .iter()
+        .filter(|req| req.method == "POST" && req.path == "/api/messages")
+        .map(|req| serde_json::from_str(&req.body).expect("message body json"))
+        .collect();
+    assert_eq!(message_bodies.len(), 2, "requests: {message_bodies:?}");
+    for body in &message_bodies {
+        assert_eq!(
+            body.get("source_room_id"),
+            Some(&json!("task:187")),
+            "outreach must carry durable source_room_id: {body}"
+        );
+        assert!(
+            body.get("room_id").is_none(),
+            "outreach must keep landing in direct:<bot> (no explicit room_id): {body}"
+        );
+    }
+
+    let card_body: Value = requests
+        .iter()
+        .find(|req| req.method == "POST" && req.path == "/api/approvals")
+        .map(|req| serde_json::from_str(&req.body).expect("approval body json"))
+        .expect("decision card request");
+    assert_eq!(
+        card_body.get("source_room_id"),
+        Some(&json!("task:187")),
+        "task/grp turn room must outrank a model-supplied room_id: {card_body}"
+    );
+
+    // A non-topic turn room keeps the model-supplied room (legacy behavior).
+    let dm_ctx = BrokerContext {
+        peers: peer_rows(),
+        turn_room_id: Some("direct:hubbot".to_owned()),
+        ..BrokerContext::default()
+    };
+    let dm_card = HubBotAction::CreateDecisionCard {
+        title: "일반 승인".to_owned(),
+        summary: None,
+        peer_id: None,
+        room_id: Some("direct:hubbot".to_owned()),
+    };
+    let dm_result = execute_broker_action(&dm_card, &client, &dm_ctx, "human").await;
+    assert!(dm_result.ok, "{}", dm_result.message);
+    let approval_bodies: Vec<Value> = server
+        .requests()
+        .into_iter()
+        .filter(|req| req.method == "POST" && req.path == "/api/approvals")
+        .map(|req| serde_json::from_str(&req.body).expect("approval body json"))
+        .collect();
+    assert_eq!(approval_bodies.len(), 2, "requests: {approval_bodies:?}");
+    assert_eq!(
+        approval_bodies[1].get("source_room_id"),
+        Some(&json!("direct:hubbot")),
+        "direct:hubbot turn room must not override the model-supplied room: {:?}",
+        approval_bodies[1]
+    );
+}

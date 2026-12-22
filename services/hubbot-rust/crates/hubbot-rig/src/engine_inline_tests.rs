@@ -3808,6 +3808,7 @@ fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(777),
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -3830,6 +3831,7 @@ fn bot_report_digestion_prompt_requires_persisting_durable_operational_facts() {
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(999),
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -3868,6 +3870,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(888),
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     }];
     let long_theme = "가".repeat(40);
@@ -4089,6 +4092,7 @@ fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_interna
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(901),
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -4192,6 +4196,7 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
             report_message_id: Some(501),
             room_id: Some("direct:bot-alpha".to_owned()),
             origin_room_id: None,
+            origin_room_resolved: false,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -4309,6 +4314,7 @@ async fn handle_bot_report_with_redacted_config_preserves_cached_credentials() {
                 report_message_id: Some(600 + idx as i64),
                 room_id: Some("direct:bot-beta".to_owned()),
                 origin_room_id: None,
+                origin_room_resolved: false,
                 config: Some(cfg),
             })
             .await;
@@ -5877,6 +5883,7 @@ async fn bot_report_digest_exact_silent_length_makes_one_llm_request_and_zero_po
             report_message_id: Some(910),
             room_id: Some("direct:bot-alpha".to_owned()),
             origin_room_id: None,
+            origin_room_resolved: false,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -8965,6 +8972,7 @@ fn scope_checkpoint_routine_drops_all_history_and_reports() {
         report_message_id: Some(9),
         room_id: None,
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     }];
     let checkpoint = ScopeContextCheckpoint::new(
@@ -9250,6 +9258,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         report_message_id: Some(1),
         room_id: None,
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     });
     let context = BrokerContext::default();
@@ -9277,6 +9286,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         report_message_id: Some(2),
         room_id: None,
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     });
     let _late_job = engine
@@ -9685,6 +9695,7 @@ async fn background_job_bot_reports_match_exact_job_id_boundary() {
             report_message_id: None,
             room_id: None,
             origin_room_id: None,
+            origin_room_resolved: false,
             config: None,
         });
     }
@@ -9726,6 +9737,7 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
             report_message_id: Some(index as i64 + 1),
             room_id: None,
             origin_room_id: None,
+            origin_room_resolved: false,
             config: None,
         })
         .collect::<Vec<_>>();
@@ -9824,6 +9836,7 @@ async fn checkpoint_mandatory_overflow_preserves_mandatory_content_intact() {
         report_message_id: Some(1),
         room_id: None,
         origin_room_id: None,
+        origin_room_resolved: false,
         config: None,
     }];
     let checkpoint = ScopeContextCheckpoint::new(
@@ -11353,6 +11366,7 @@ async fn bot_reply_clears_outreach_dedup_allowing_followup_without_explicit_send
             report_message_id: Some(901),
             room_id: Some("direct:bot-1".to_owned()),
             origin_room_id: None,
+            origin_room_resolved: false,
             config: None,
         })
         .await;
@@ -12249,6 +12263,7 @@ async fn outreach_followup_cancelled_when_bot_replies_in_time() {
             report_message_id: Some(502),
             room_id: Some("direct:Hunter".to_owned()),
             origin_room_id: None,
+            origin_room_resolved: false,
             config: None,
         })
         .await;
@@ -12500,6 +12515,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
             report_message_id: Some(801),
             room_id: Some(room_id.to_owned()),
             origin_room_id: None,
+            origin_room_resolved: false,
             config: None,
         };
         let task_reports = vec![topic_report("task:42")];
@@ -12587,6 +12603,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
                 report_message_id: Some(701),
                 room_id: Some("direct:bot-1".to_owned()),
                 origin_room_id: None,
+                origin_room_resolved: false,
                 config: Some(test_config(&llm_url)),
             })
             .await;
@@ -12732,6 +12749,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
                 report_message_id: Some(602),
                 room_id: Some("direct:bot-1".to_owned()),
                 origin_room_id: None,
+                origin_room_resolved: false,
                 config: None,
             })
             .await;
@@ -13098,6 +13116,7 @@ async fn pending_outreach_persists_across_engine_restart_and_cancels_on_reply() 
             report_message_id: Some(602),
             room_id: Some("direct:Hunter".to_owned()),
             origin_room_id: None,
+            origin_room_resolved: false,
             config: None,
         })
         .await;
@@ -14253,4 +14272,161 @@ fn prompt_skill_section_includes_enabled_custom_skills_only() {
     assert!(section.contains("- [주간 정리] 금요일 정리 절차"));
     assert!(section.contains("- [기본 활성] enabled 생략 시 활성"));
     assert!(!section.contains("보이면 안 됨"));
+}
+
+#[tokio::test]
+async fn bot_report_coalescing_partitions_by_origin_room() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+    let llm_url = llm.url("/v1");
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+        } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+            (200, json!({"schedules": []}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 1}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = engine
+        .with_report_coalesce_ms(0)
+        .with_outreach_followup_ms(0);
+
+    for (report_id, origin, text) in [
+        (701, "task:187", "187 진행 보고입니다."),
+        (702, "task:190", "190 완료 보고입니다."),
+    ] {
+        let ack = engine
+            .handle_bot_report(BotReportInput {
+                bot_id: "bot-alpha".to_owned(),
+                bot_name: "알파봇".to_owned(),
+                text: text.to_owned(),
+                report_message_id: Some(report_id),
+                room_id: Some("direct:bot-alpha".to_owned()),
+                origin_room_id: Some(origin.to_owned()),
+                origin_room_resolved: true,
+                config: Some(test_config(&llm_url)),
+            })
+            .await;
+        assert!(ack.accepted && ack.digested, "unexpected ack for {origin}: {ack:?}");
+    }
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let jobs = engine.pool().list_jobs(None, 20).expect("list jobs");
+            if jobs.len() >= 2 && jobs.iter().all(HubBotJobRecord::is_terminal) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both origin-room digestion jobs reach a terminal state");
+
+    let jobs = engine.pool().list_jobs(None, 20).expect("list jobs");
+    assert_eq!(
+        jobs.len(),
+        2,
+        "reports from the same bot for different origin rooms must never coalesce: {jobs:?}"
+    );
+    let mut rooms: Vec<String> = jobs
+        .iter()
+        .filter_map(|job| job.source_room_id.clone())
+        .collect();
+    rooms.sort();
+    assert_eq!(rooms, vec!["task:187".to_owned(), "task:190".to_owned()]);
+    for job in &jobs {
+        let expected = if job.source_room_id.as_deref() == Some("task:187") {
+            "187 진행 보고"
+        } else {
+            "190 완료 보고"
+        };
+        assert!(
+            job.prompt.contains(expected),
+            "job {:?} must only carry its own room's report: {}",
+            job.source_room_id,
+            job.prompt
+        );
+    }
+}
+
+#[tokio::test]
+async fn resolved_roomless_origin_does_not_resurrect_pending_outreach_room() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+    let llm_url = llm.url("/v1");
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+        } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+            (200, json!({"schedules": []}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 1}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = engine
+        .with_report_coalesce_ms(0)
+        .with_outreach_followup_ms(0);
+    let seeded_ms = now_ms() as i64;
+    engine
+        .pool()
+        .upsert_pending_outreach(&PendingOutreachRow {
+            outreach_key: "602".to_owned(),
+            target_peer_id: "bot-alpha".to_owned(),
+            target_label: "알파봇".to_owned(),
+            scope_room_id: "task:190".to_owned(),
+            message_id: 602,
+            summary: "task 190 상태 확인".to_owned(),
+            original_request: "task 190 진행 확인".to_owned(),
+            created_at_ms: seeded_ms,
+            fire_at_ms: seeded_ms + 60_000,
+        })
+        .expect("seed pending outreach ledger");
+
+    let ack = engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "bot-alpha".to_owned(),
+            bot_name: "알파봇".to_owned(),
+            text: "방 없는 1:1 회신입니다.".to_owned(),
+            report_message_id: Some(602),
+            room_id: Some("direct:bot-alpha".to_owned()),
+            origin_room_id: None,
+            origin_room_resolved: true,
+            config: Some(test_config(&llm_url)),
+        })
+        .await;
+    assert!(ack.accepted && ack.digested, "unexpected ack: {ack:?}");
+    assert!(
+        engine
+            .pool()
+            .load_pending_outreach()
+            .expect("load pending outreach")
+            .is_empty(),
+        "matched pending follow-up must still be cancelled"
+    );
+
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let jobs = engine.pool().list_jobs(None, 20).expect("list jobs");
+            if jobs.len() == 1 && jobs.iter().all(HubBotJobRecord::is_terminal) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("digestion job reaches a terminal state");
+    let jobs = engine.pool().list_jobs(None, 20).expect("list jobs");
+    let job = jobs.first().expect("digestion job");
+    assert_eq!(
+        job.source_room_id.as_deref(),
+        Some("direct:hubbot"),
+        "broker-resolved None origin must not resurrect task:190 from the pending outreach ledger: {job:?}"
+    );
 }
