@@ -24,6 +24,7 @@ DASHBOARD_PATH = ROOT / "dashboard.html"
 PROVIDER_LIST_JS = ROOT / "web" / "dashboard" / "js" / "79-hubbot-provider-list.js"
 DRAWER_JS = ROOT / "web" / "dashboard" / "js" / "70-hubbot-drawer.js"
 JOBS_JS = ROOT / "web" / "dashboard" / "js" / "78-hubbot-jobs.js"
+WEB_SEARCH_JS = ROOT / "web" / "dashboard" / "js" / "73-hubbot-web-search.js"
 CHAT_CSS = ROOT / "web" / "dashboard" / "styles" / "10-hubbot-chat.css"
 DIALOG_MARKUP = ROOT / "web" / "dashboard" / "markup" / "10-dialogs-core.html"
 AUTH_TS = ROOT / "hubbot_auth.ts"
@@ -279,6 +280,28 @@ class HubBotProviderListStaticGateTests(unittest.TestCase):
         self.assertIn("#boardSavedViewsBar{display:none!important}", hybrid_css)
         self.assertIn("#schedViewAgendaBtn{display:none!important}", hybrid_css)
 
+    def test_unified_provider_tab_and_hidden_key_navigation_contract(self) -> None:
+        markup = DIALOG_MARKUP.read_text(encoding="utf-8")
+        self.assertIn('id="hubbotTabSub" class="hubbot-tab" role="tab" aria-selected="true" tabindex="0" aria-controls="hubbotPanelSub">제공자</button>', markup)
+        key_button = re.search(r'<button[^>]*id="hubbotTabKey"[^>]*>', markup)
+        self.assertIsNotNone(key_button)
+        self.assertIn('class="hubbot-tab"', key_button.group(0))
+        self.assertIn('aria-hidden="true"', key_button.group(0))
+        self.assertIn('tabindex="-1"', key_button.group(0))
+        self.assertIn('id="hubbotPanelKey" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabSub"', markup)
+        onboarding = (ROOT / "web" / "dashboard" / "js" / "20-onboarding-guide.js").read_text(encoding="utf-8")
+        self.assertIn("setTxt('#hubbotTabSub', '제공자', 'Providers');", onboarding)
+        css = CHAT_CSS.read_text(encoding="utf-8")
+        self.assertIn("#hubbotTabKey{display:none!important}", css)
+        self.assertIn("#hubbotPanelSub:not(.is-provider-detail) #hubbotSubIntro", css)
+        self.assertIn("#hubbotPanelSub:not(.is-provider-detail) #hubbotSubCards", css)
+        self.assertIn("#hubbotPanelSub:not(.is-provider-detail) #hubbotOauthCard", css)
+        self.assertIn("#hubbotPanelSub:not(.is-provider-detail) #hubbotAuthCard{display:none!important}", css)
+        jobs = JOBS_JS.read_text(encoding="utf-8")
+        self.assertIn("hubBotNextTabIndex(idx, event.key, HUBBOT_TAB_IDS.length)", jobs)
+        self.assertIn("if (HUBBOT_TAB_IDS[nextIdx] === 'hubbotTabKey')", jobs)
+        self.assertIn("footerMode === 'master' || footerMode === 'detail-sub'", jobs)
+
     def test_touched_js_files_pass_node_check(self) -> None:
         node = shutil.which("node")
         self.assertIsNotNone(node, "node is required for JS syntax verification")
@@ -352,7 +375,6 @@ function applyHubBotDecisionProviderDefaults() {
 function renderHubBotApiProviderOptions() {}
 function renderHubBotDecisionSection() {}
 function renderHubBotFallbackSection() {}
-function syncHubBotWebSearchUi(cfg) {}
 function syncHubBotReasoningGroup() {}
 function hubBotWatchdogEnabled(cfg) { return true; }
 function hubBotMainKeyStatusText(cfg) { return ''; }
@@ -372,11 +394,16 @@ for (const id of HUBBOT_TAB_IDS) {
  tab.addEventListener('click', () => activateHubBotTab(id, false));
 }
 window.__hubbotFormSubmitCount = 0;
+window.__hubbotSaveInvoked = 0;
 const __hubbotSettingsForm = $('hubbotSettingsForm');
 if (__hubbotSettingsForm) {
  __hubbotSettingsForm.addEventListener('submit', event => {
   event.preventDefault();
   window.__hubbotFormSubmitCount += 1;
+  const __dlg = $('hubbotSettingsDialog');
+  const __mode = __dlg && __dlg.dataset ? __dlg.dataset.footerMode : '';
+  if (__mode === 'master' || __mode === 'detail-sub') return;
+  window.__hubbotSaveInvoked += 1;
  });
 }
 window.__searchEnter = { keydowns: 0, prevented: 0 };
@@ -573,6 +600,13 @@ _SCENARIO_BROWSE = r"""
    connectedEmptyHidden: $('hubbotProviderConnectedEmpty').hidden,
    searchEmptyHidden: $('hubbotProviderSearchEmpty').hidden,
    defaultTitle: $('hubbotProviderDefaultTitle') ? $('hubbotProviderDefaultTitle').textContent : null,
+   footerMode: dlg.dataset.footerMode,
+   legacyShown: {
+    intro: __isShown($('hubbotSubIntro')),
+    cards: __isShown($('hubbotSubCards')),
+    oauth: __isShown($('hubbotOauthCard')),
+    auth: __isShown($('hubbotAuthCard')),
+   },
   };
  };
 
@@ -610,8 +644,7 @@ _SCENARIO_BROWSE = r"""
   defaultTitle: __contrastInfo($('hubbotProviderDefaultTitle')),
   defaultSub: __contrastInfo($('hubbotProviderDefaultSub')),
   search: __contrastInfo($('hubbotProviderSearch')),
-  footButton: __contrastInfo($('hubbotTestBtn')),
-  saveButton: __contrastInfo($('hubbotSaveBtn')),
+  closeButton: __contrastInfo($('hubbotCloseBtn')),
  };
 
  const baseGroups = collect();
@@ -704,6 +737,21 @@ _SCENARIO_BROWSE = r"""
   filters: { anthro: f1, none: f2, cleared: f3, ocx: f4, back },
   focus: { activeId: document.activeElement ? document.activeElement.id : null, value: search.value, start: search.selectionStart, end: search.selectionEnd },
   theme: document.documentElement.getAttribute('data-theme'),
+  tabs: {
+   subLabel: $('hubbotTabSub').textContent.trim(),
+   subSelected: $('hubbotTabSub').getAttribute('aria-selected'),
+   subActiveClass: $('hubbotTabSub').classList.contains('is-active'),
+   keyDisplay: getComputedStyle($('hubbotTabKey')).display,
+   keyAriaHidden: $('hubbotTabKey').getAttribute('aria-hidden'),
+   panelKeyLabelledBy: $('hubbotPanelKey').getAttribute('aria-labelledby'),
+  },
+  footer: {
+   mode: dlg.dataset.footerMode,
+   testShown: __isShown($('hubbotTestBtn')),
+   resetShown: __isShown($('hubbotResetBtn')),
+   saveShown: __isShown($('hubbotSaveBtn')),
+   closeShown: __isShown($('hubbotCloseBtn')),
+  },
  };
 })()
 """
@@ -745,6 +793,7 @@ _SCENARIO_TICK = r"""
 
  search.value = '';
  search.dispatchEvent(new Event('input', { bubbles: true }));
+ document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
  const signInBtn = document.querySelector('.hubbot-sub-connect[data-provider="chatgpt-sub"]');
  signInBtn.focus();
  renderHubBotSubCards();
@@ -754,6 +803,7 @@ _SCENARIO_TICK = r"""
   activeConnected: document.contains(signInBtn),
   label: signInBtn.textContent.trim(),
  };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
 
  const row = document.querySelector('.hubbot-prov-row[data-provider-id="anthropic"]');
  row.click();
@@ -820,10 +870,10 @@ _SCENARIO_GEOMETRY = r"""
   defaultTitle: __contrastInfo($('hubbotProviderDefaultTitle')),
   defaultSub: __contrastInfo($('hubbotProviderDefaultSub')),
   search: __contrastInfo($('hubbotProviderSearch')),
-  footButton: __contrastInfo($('hubbotTestBtn')),
-  saveButton: __contrastInfo($('hubbotSaveBtn')),
+  closeButton: __contrastInfo($('hubbotCloseBtn')),
  };
  out.browseGeometry = {
+  footerMode: dlg.dataset.footerMode,
   overflow: __overflowReport('#hubbotProviderMasterShell'),
   searchWidth: $('hubbotProviderSearch').getBoundingClientRect().width,
   searchMaxWidth: getComputedStyle($('hubbotProviderSearch')).maxWidth,
@@ -1026,18 +1076,29 @@ _SCENARIO_SAVE_API_EDIT = r"""
  const keyInput = $('hubbotApiKey');
  keyInput.value = 'sk-new-openai-key';
  keyInput.dispatchEvent(new Event('input', { bubbles: true }));
+ const beforeSwitchValues = collectHubBotConfigFormValues();
+ const beforeSwitchPayload = buildHubBotConfigPayload(beforeSwitchValues, hubBotConfigCache);
  $('hubbotTabSub').click();
  const values = collectHubBotConfigFormValues();
  const payload = buildHubBotConfigPayload(values, hubBotConfigCache);
  return {
   detailBefore,
+  detailIntent: beforeSwitchValues.saveIntent,
+  detailPayload: beforeSwitchPayload,
   detailAfter: hubBotProviderDetail,
   activeTab: HUBBOT_TAB_IDS.find(id => $(id).getAttribute('aria-selected') === 'true'),
   panelSubHidden: $('hubbotPanelSub').hidden,
   panelKeyHidden: $('hubbotPanelKey').hidden,
+  masterHidden: $('hubbotProviderMasterShell').hidden,
+  footerMode: dlg.dataset.footerMode,
   saveIntent: values.saveIntent,
   payload,
   keyFieldValue: keyInput.value,
+  fieldsAfterDiscard: {
+   provider: $('hubbotApiProvider').value,
+   baseUrl: $('hubbotApiBaseUrl').value,
+   model: $('hubbotApiModel').value,
+  },
  };
 })()
 """
@@ -1054,18 +1115,26 @@ _SCENARIO_SAVE_OAUTH_EDIT = r"""
  setInput('hubbotOauthBaseUrl', 'https://oauth.example.test/v1');
  setInput('hubbotOauthModel', 'oauth-custom-model');
  setInput('hubbotOauthToken', 'oauth-token-abc');
- $('hubbotTabKey').click();
+ const beforeSwitchValues = collectHubBotConfigFormValues();
+ const beforeSwitchPayload = buildHubBotConfigPayload(beforeSwitchValues, hubBotConfigCache);
+ $('hubbotTabSub').click();
  const values = collectHubBotConfigFormValues();
  const payload = buildHubBotConfigPayload(values, hubBotConfigCache);
  return {
   detailBefore,
+  detailIntent: beforeSwitchValues.saveIntent,
+  detailPayload: beforeSwitchPayload,
   detailAfter: hubBotProviderDetail,
   activeTab: HUBBOT_TAB_IDS.find(id => $(id).getAttribute('aria-selected') === 'true'),
   panelSubHidden: $('hubbotPanelSub').hidden,
   panelKeyHidden: $('hubbotPanelKey').hidden,
+  masterHidden: $('hubbotProviderMasterShell').hidden,
+  footerMode: dlg.dataset.footerMode,
   saveIntent: values.saveIntent,
   payload,
   oauthFieldValue: $('hubbotOauthToken').value,
+  oauthBaseValue: $('hubbotOauthBaseUrl').value,
+  oauthModelValue: $('hubbotOauthModel').value,
  };
 })()
 """
@@ -1339,6 +1408,293 @@ _SCENARIO_RESYNC_IN_DETAIL_DEEPSEEK = r"""
 })()
 """
 
+_SCENARIO_FOOTER_MODES = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig();
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ const snap = () => ({
+  mode: dlg.dataset.footerMode,
+  testShown: __isShown($('hubbotTestBtn')),
+  resetShown: __isShown($('hubbotResetBtn')),
+  saveShown: __isShown($('hubbotSaveBtn')),
+  closeShown: __isShown($('hubbotCloseBtn')),
+  testHidden: $('hubbotTestBtn').hidden,
+  resetHidden: $('hubbotResetBtn').hidden,
+  saveHidden: $('hubbotSaveBtn').hidden,
+  closeHidden: $('hubbotCloseBtn').hidden,
+ });
+ const submitProbe = () => {
+  const before = window.__hubbotSaveInvoked || 0;
+  const ev = new Event('submit', { bubbles: true, cancelable: true });
+  $('hubbotSettingsForm').dispatchEvent(ev);
+  const after = window.__hubbotSaveInvoked || 0;
+  return { before, after, defaultPrevented: ev.defaultPrevented };
+ };
+ const out = {};
+ out.master = {
+  ...snap(),
+  legacyShown: {
+   intro: __isShown($('hubbotSubIntro')),
+   cards: __isShown($('hubbotSubCards')),
+   oauth: __isShown($('hubbotOauthCard')),
+   auth: __isShown($('hubbotAuthCard')),
+  },
+  submit: submitProbe(),
+ };
+ // Logged-in-but-inactive subscription: chatgpt-sub is connected while anthropic stays active.
+ document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
+ out.detailSubLoggedInInactive = { ...snap(), submit: submitProbe(), selectedTab: $('hubbotTabSub').getAttribute('aria-selected') };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ // Currently active subscription: chatgpt-sub is the saved active provider.
+ hubBotConfigCache = __hubBotTestConfig({ provider: 'chatgpt-sub' });
+ syncHubBotDialog();
+ document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
+ out.detailSubActive = { ...snap(), submit: submitProbe(), selectedTab: $('hubbotTabSub').getAttribute('aria-selected') };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ hubBotConfigCache = __hubBotTestConfig();
+ syncHubBotDialog();
+ document.querySelector('.hubbot-prov-row[data-provider-id="claude-sub"]').click();
+ out.detailSubUnconnected = { ...snap(), submit: submitProbe() };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ document.querySelector('.hubbot-prov-row[data-provider-id="openai"]').click();
+ out.detailEditApi = {
+  ...snap(),
+  submit: submitProbe(),
+  selectedTab: $('hubbotTabSub').getAttribute('aria-selected'),
+  selectedKey: $('hubbotTabKey').getAttribute('aria-selected'),
+  subActiveClass: $('hubbotTabSub').classList.contains('is-active'),
+ };
+ document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
+ document.querySelector('.hubbot-prov-row[data-provider-id="oauth-direct"]').click();
+ out.detailEditOauth = { ...snap() };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ document.querySelector('.hubbot-prov-row[data-provider-id="web-search"]').click();
+ out.detailWebsearch = {
+  ...snap(),
+  panelKeyHidden: $('hubbotPanelKey').hidden,
+  panelSubHidden: $('hubbotPanelSub').hidden,
+  webSearchShown: __isShown($('hubbotWebSearchSection')),
+  directGridShown: __isShown($('hubbotPanelKey').querySelector(':scope > .hubbot-field-grid')),
+  opencodeShown: __isShown($('hubbotOpenCodeCard')),
+  selectedTab: $('hubbotTabSub').getAttribute('aria-selected'),
+  selectedKey: $('hubbotTabKey').getAttribute('aria-selected'),
+ };
+ document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
+ $('hubbotTabOps').click();
+ out.ops = { ...snap(), submit: submitProbe() };
+ $('hubbotTabMemories').click();
+ out.other = { ...snap() };
+ return out;
+})()
+"""
+
+_SCENARIO_WEBSEARCH_SAVE_BACK = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig({ has_firecrawl_api_key: false, has_tavily_api_key: true, tavily_api_key_hint: 'tvly-...1234' });
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ syncHubBotDialog();
+ const webRow = document.querySelector('.hubbot-prov-row[data-provider-id="web-search"]');
+ const masterBefore = {
+  rowExists: !!webRow,
+  rowKind: webRow ? webRow.dataset.providerKind : null,
+  rowTitle: webRow ? webRow.querySelector('.hubbot-prov-row-title').textContent : null,
+  rowPill: webRow ? webRow.querySelector('.hubbot-prov-row-pill').textContent : null,
+  rowPillClass: webRow ? webRow.querySelector('.hubbot-prov-row-pill').className : null,
+  apiProvider: $('hubbotApiProvider').value,
+ };
+ webRow.click();
+ const detail = {
+  kind: hubBotProviderDetail && hubBotProviderDetail.kind,
+  provider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  panel: hubBotProviderDetail && hubBotProviderDetail.panel,
+  panelKeyHidden: $('hubbotPanelKey').hidden,
+  panelSubHidden: $('hubbotPanelSub').hidden,
+  keyClass: $('hubbotPanelKey').className,
+  webSearchShown: __isShown($('hubbotWebSearchSection')),
+  directGridShown: __isShown($('hubbotPanelKey').querySelector(':scope > .hubbot-field-grid')),
+  opencodeShown: __isShown($('hubbotOpenCodeCard')),
+  apiProvider: $('hubbotApiProvider').value,
+  scrollTop: dlg.scrollTop,
+  footerMode: dlg.dataset.footerMode,
+  selectedTab: $('hubbotTabSub').getAttribute('aria-selected'),
+  selectedKey: $('hubbotTabKey').getAttribute('aria-selected'),
+  headTitle: document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-detail-title').textContent,
+ };
+ const setInput = (id, value) => { const n = $(id); n.value = value; n.dispatchEvent(new Event('input', { bubbles: true })); };
+ setInput('hubbotFirecrawlApiKey', 'fc-key-1');
+ setInput('hubbotTavilyApiKey', 'tvly-key-2');
+ const buildSavePayload = () => {
+  const values = collectHubBotConfigFormValues();
+  return Object.assign({}, buildHubBotConfigPayload(values, hubBotConfigCache), buildHubBotWebSearchPayload());
+ };
+ const saveIntent = hubBotProviderSaveIntent();
+ const payload1 = buildSavePayload();
+ hubBotConfigCache = Object.assign({}, hubBotConfigCache, payload1, {
+  has_firecrawl_api_key: true, firecrawl_api_key_hint: 'fc-...1111',
+  has_tavily_api_key: true, tavily_api_key_hint: 'tvly-...2222',
+ });
+ hubBotOnProviderConfigSynced();
+ syncHubBotDialog();
+ const afterSync = {
+  detailKind: hubBotProviderDetail && hubBotProviderDetail.kind,
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  apiProvider: $('hubbotApiProvider').value,
+  webSearchShown: __isShown($('hubbotWebSearchSection')),
+  snapshotNull: hubBotProviderDetailSnapshot === null,
+  saveIntent: hubBotProviderSaveIntent(),
+ };
+ setInput('hubbotFirecrawlApiKey', 'fc-key-3');
+ const payload2 = buildSavePayload();
+ const snapshotAfterSave = hubBotProviderDetailSnapshot === null;
+ document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
+ const afterBack = {
+  detail: hubBotProviderDetail,
+  activeTab: HUBBOT_TAB_IDS.find(id => $(id).getAttribute('aria-selected') === 'true'),
+  panelSubHidden: $('hubbotPanelSub').hidden,
+  panelKeyHidden: $('hubbotPanelKey').hidden,
+  masterHidden: $('hubbotProviderMasterShell').hidden,
+  masterShown: __isShown($('hubbotProviderMasterShell')),
+  panelSubClass: $('hubbotPanelSub').className,
+  panelKeyClass: $('hubbotPanelKey').className,
+  footerMode: dlg.dataset.footerMode,
+  apiProvider: $('hubbotApiProvider').value,
+ };
+ return {
+  masterBefore,
+  detail,
+  saveIntent,
+  payload1,
+  payload2,
+  payloadKeys: [Object.keys(payload1), Object.keys(payload2)],
+  afterSync,
+  snapshotAfterSave,
+  afterBack,
+ };
+})()
+"""
+
+_SCENARIO_WEBSEARCH_DELETE_RESET = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig({ has_tavily_api_key: true, tavily_api_key_hint: 'tvly-...9999' });
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ document.querySelector('.hubbot-prov-row[data-provider-id="web-search"]').click();
+ const checkbox = $('hubbotTavilyApiKeyClear');
+ checkbox.checked = true;
+ checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+ const checkedBefore = checkbox.checked;
+ const payloadBeforeBack = Object.assign({}, buildHubBotConfigPayload(collectHubBotConfigFormValues(), hubBotConfigCache), buildHubBotWebSearchPayload());
+ document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
+ const checkedAfter = checkbox.checked;
+ const payloadAfterBack = Object.assign({}, buildHubBotConfigPayload(collectHubBotConfigFormValues(), hubBotConfigCache), buildHubBotWebSearchPayload());
+ return { checkedBefore, payloadBeforeBack, checkedAfter, payloadAfterBack, detail: hubBotProviderDetail };
+})()
+"""
+
+_SCENARIO_OAUTH_RESYNC_TAB_DISCARD = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig({
+  provider: 'oauth-bearer', auth_type: 'subscription', base_url: 'https://oauth.saved.test/v1', model: 'oauth-saved-model',
+  oauth_base_url: 'https://oauth.saved.test/v1', oauth_model: 'oauth-saved-model',
+  has_api_key: false, has_oauth_token: true, oauth_connected: true,
+ });
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ document.querySelector('.hubbot-prov-row[data-provider-id="oauth-direct"]').click();
+ const setInput = (id, value) => { const n = $(id); n.value = value; n.dispatchEvent(new Event('input', { bubbles: true })); };
+ setInput('hubbotOauthBaseUrl', 'https://draft.one.test/v1');
+ setInput('hubbotOauthModel', 'draft-one-model');
+ setInput('hubbotOauthToken', 'draft-token-one');
+ const beforeResync = {
+  base: $('hubbotOauthBaseUrl').value,
+  model: $('hubbotOauthModel').value,
+  token: $('hubbotOauthToken').value,
+  saveIntent: hubBotProviderSaveIntent(),
+ };
+ hubBotConfigCache = __hubBotTestConfig({
+  provider: 'oauth-bearer', auth_type: 'subscription', base_url: 'https://oauth.resynced.test/v1', model: 'oauth-resynced-model',
+  oauth_base_url: 'https://oauth.resynced.test/v1', oauth_model: 'oauth-resynced-model',
+  has_api_key: false, has_oauth_token: true, oauth_connected: true,
+ });
+ syncHubBotDialog();
+ const afterResync = {
+  detailKind: hubBotProviderDetail && hubBotProviderDetail.kind,
+  detailProvider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  snapshotNull: hubBotProviderDetailSnapshot === null,
+  base: $('hubbotOauthBaseUrl').value,
+  model: $('hubbotOauthModel').value,
+  token: $('hubbotOauthToken').value,
+ };
+ setInput('hubbotOauthBaseUrl', 'https://draft.two.test/v1');
+ setInput('hubbotOauthModel', 'draft-two-model');
+ setInput('hubbotOauthToken', 'draft-token-two');
+ const beforeTab = { saveIntent: hubBotProviderSaveIntent(), base: $('hubbotOauthBaseUrl').value };
+ $('hubbotTabOps').click();
+ const values = collectHubBotConfigFormValues();
+ const payload = buildHubBotConfigPayload(values, hubBotConfigCache);
+ return {
+  beforeResync,
+  afterResync,
+  beforeTab,
+  detailAfter: hubBotProviderDetail,
+  activeTab: HUBBOT_TAB_IDS.find(id => $(id).getAttribute('aria-selected') === 'true'),
+  footerMode: dlg.dataset.footerMode,
+  base: $('hubbotOauthBaseUrl').value,
+  model: $('hubbotOauthModel').value,
+  token: $('hubbotOauthToken').value,
+  saveIntent: values.saveIntent,
+  payload,
+ };
+})()
+"""
+
+_SCENARIO_AUTH_MATCHING = r"""
+(() => {
+ const dlg = $('hubbotSettingsDialog');
+ hubBotConfigCache = __hubBotTestConfig();
+ if (!dlg.open) dlg.showModal();
+ renderHubBotSubCards();
+ const setFlow = (provider) => {
+  hubBotAuthFlow = provider ? {
+   provider, flow_id: 'flow-1', status: 'waiting',
+   authorization_url: 'https://example.test/auth', user_code: '', accepts_code_paste: false,
+  } : null;
+  renderHubBotAuthCard();
+ };
+ const banner = () => {
+  const node = document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-detail-status');
+  return { shown: node ? __isShown(node) : false, text: node ? text(node.textContent).trim() : '' };
+ };
+ setFlow('chatgpt-sub');
+ const inMaster = { authShown: __isShown($('hubbotAuthCard')), masterShown: __isShown($('hubbotProviderMasterShell')) };
+ document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
+ const chatgptDetail = {
+  authShown: __isShown($('hubbotAuthCard')),
+  authTitle: $('hubbotAuthTitle').textContent,
+  banner: banner(),
+ };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ const afterLeave = { authShown: __isShown($('hubbotAuthCard')), masterShown: __isShown($('hubbotProviderMasterShell')) };
+ document.querySelector('.hubbot-prov-row[data-provider-id="chatgpt-sub"]').click();
+ const afterReenter = { authShown: __isShown($('hubbotAuthCard')), banner: banner() };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ document.querySelector('.hubbot-prov-row[data-provider-id="claude-sub"]').click();
+ const mismatchDetail = {
+  authShown: __isShown($('hubbotAuthCard')),
+  banner: banner(),
+ };
+ document.querySelector('#hubbotProvDetailHeadSub .hubbot-prov-back').click();
+ setFlow(null);
+ return { inMaster, chatgptDetail, afterLeave, afterReenter, mismatchDetail };
+})()
+"""
+
 _SCENARIOS = [
     {
         "name": "browse_icons_groups_filter_and_enter",
@@ -1462,6 +1818,46 @@ _SCENARIOS = [
         "theme": "dark",
         "script": _SCENARIO_RESYNC_IN_DETAIL_DEEPSEEK,
     },
+    {
+        "name": "footer_modes_and_submit_guard",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_FOOTER_MODES,
+    },
+    {
+        "name": "websearch_save_and_back",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_WEBSEARCH_SAVE_BACK,
+    },
+    {
+        "name": "websearch_delete_reset_on_back",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_WEBSEARCH_DELETE_RESET,
+    },
+    {
+        "name": "oauth_resync_edit_switch_ops",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_OAUTH_RESYNC_TAB_DISCARD,
+    },
+    {
+        "name": "auth_card_matches_viewed_provider",
+        "width": 1280,
+        "height": 900,
+        "mobile": False,
+        "theme": "dark",
+        "script": _SCENARIO_AUTH_MATCHING,
+    },
 ]
 
 
@@ -1502,6 +1898,8 @@ def _extracted_provider_helpers_js() -> str:
         "renderHubBotReasoningGroup",
         "setHubBotSettingsStatus",
         "setHubBotAuthStatus",
+        "hubBotKeySavedFlag",
+        "hubBotKeyStatusText",
         "renderHubBotSubCards",
         "syncHubBotDialog",
         "renderHubBotAuthCard",
@@ -1540,6 +1938,7 @@ def _build_provider_test_page() -> str:
         _BOOTSTRAP_JS,
         _extracted_provider_helpers_js(),
         PROVIDER_LIST_JS.read_text(encoding="utf-8"),
+        WEB_SEARCH_JS.read_text(encoding="utf-8"),
         _WIRE_JS,
         _HELPERS_JS,
     ]
@@ -1780,6 +2179,16 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertTrue(initial["connectedEmptyHidden"])
         self.assertTrue(initial["searchEmptyHidden"])
         self.assertEqual(initial["defaultTitle"], "Anthropic (Claude)")
+        self.assertEqual(initial["footerMode"], "master")
+        self.assertEqual(initial["legacyShown"], {"intro": False, "cards": False, "oauth": False, "auth": False})
+        self.assertEqual(r["tabs"]["subLabel"], "제공자")
+        self.assertEqual(r["tabs"]["subSelected"], "true")
+        self.assertTrue(r["tabs"]["subActiveClass"])
+        self.assertEqual(r["tabs"]["keyDisplay"], "none")
+        self.assertEqual(r["tabs"]["keyAriaHidden"], "true")
+        self.assertEqual(r["tabs"]["panelKeyLabelledBy"], "hubbotTabSub")
+        self.assertEqual(r["footer"], {"mode": "master", "testShown": False, "resetShown": False, "saveShown": False, "closeShown": True})
+        self.assertIn("web-search", initial["other"])
 
         # Every row renders a per-service inline SVG icon stroked with currentColor.
         icons = r["icons"]
@@ -2134,39 +2543,53 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
     def test_save_intent_api_edit_switch_tab(self) -> None:
         r = self.results["save_api_edit_switch_tab"]["first"]
         self.assertEqual(r["detailBefore"], {"panel": "hubbotPanelKey", "provider": "openai"})
-        self.assertIsNone(r["detailAfter"], "switching tab after edits must leave the detail view")
+        # Before switching, the edit is still an API save.
+        self.assertEqual(r["detailIntent"], "api")
+        self.assertEqual(r["detailPayload"]["provider"], "openai")
+        self.assertEqual(r["detailPayload"]["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(r["detailPayload"]["model"], "gpt-4.1-mini")
+        self.assertEqual(r["detailPayload"]["api_key"], "sk-new-openai-key")
+        self.assertEqual(r["detailPayload"]["auth_type"], "api_key")
+        self.assertNotIn("oauth_token", r["detailPayload"])
+        self.assertNotIn("oauth_base_url", r["detailPayload"])
+        # Switching tabs discards the hidden draft and clears the detail view.
+        self.assertIsNone(r["detailAfter"], "switching tab must leave the detail view")
         self.assertEqual(r["activeTab"], "hubbotTabSub")
         self.assertFalse(r["panelSubHidden"])
         self.assertTrue(r["panelKeyHidden"])
-        self.assertEqual(r["saveIntent"], "api")
+        self.assertFalse(r["masterHidden"])
+        self.assertEqual(r["footerMode"], "master")
+        self.assertEqual(r["keyFieldValue"], "")
+        self.assertEqual(r["fieldsAfterDiscard"], {
+            "provider": "anthropic",
+            "baseUrl": "https://api.anthropic.com",
+            "model": "claude-sonnet-4-5",
+        })
+        self.assertEqual(r["saveIntent"], "preserve")
         payload = r["payload"]
-        self.assertEqual(payload["provider"], "openai")
-        self.assertEqual(payload["base_url"], "https://api.openai.com/v1")
-        self.assertEqual(payload["model"], "gpt-4.1-mini")
-        self.assertEqual(payload["api_key"], "sk-new-openai-key")
-        self.assertEqual(payload["auth_type"], "api_key")
-        self.assertNotIn("oauth_token", payload)
-        self.assertNotIn("oauth_base_url", payload)
+        for key in ("provider", "base_url", "model", "api_key", "auth_type", "oauth_token", "oauth_base_url"):
+            self.assertNotIn(key, payload, f"discarded draft must not leak {key}")
         self.assertEqual(payload["reasoning_effort"], "auto")
 
     def test_save_intent_oauth_edit_switch_tab(self) -> None:
         r = self.results["save_oauth_edit_switch_tab"]["first"]
         self.assertEqual(r["detailBefore"], {"panel": "hubbotPanelSub", "kind": "oauth", "provider": "oauth-direct"})
+        self.assertEqual(r["detailIntent"], "oauth")
+        self.assertEqual(r["detailPayload"]["oauth_token"], "oauth-token-abc")
+        self.assertEqual(r["detailPayload"]["provider"], "oauth-bearer")
         self.assertIsNone(r["detailAfter"])
-        self.assertEqual(r["activeTab"], "hubbotTabKey")
-        self.assertTrue(r["panelSubHidden"])
-        self.assertFalse(r["panelKeyHidden"])
-        self.assertEqual(r["saveIntent"], "oauth")
+        self.assertEqual(r["activeTab"], "hubbotTabSub")
+        self.assertFalse(r["panelSubHidden"])
+        self.assertTrue(r["panelKeyHidden"])
+        self.assertFalse(r["masterHidden"])
+        self.assertEqual(r["footerMode"], "master")
+        self.assertEqual(r["oauthFieldValue"], "")
+        self.assertEqual(r["oauthBaseValue"], "")
+        self.assertEqual(r["oauthModelValue"], "")
+        self.assertEqual(r["saveIntent"], "preserve")
         payload = r["payload"]
-        self.assertEqual(payload["provider"], "oauth-bearer")
-        self.assertEqual(payload["auth_type"], "subscription")
-        self.assertEqual(payload["oauth_token"], "oauth-token-abc")
-        self.assertEqual(payload["base_url"], "https://oauth.example.test/v1")
-        self.assertEqual(payload["model"], "oauth-custom-model")
-        self.assertEqual(payload["oauth_base_url"], "https://oauth.example.test/v1")
-        self.assertEqual(payload["oauth_model"], "oauth-custom-model")
-        self.assertNotIn("api_key", payload)
-        self.assertNotIn("clear_api_key", payload)
+        for key in ("provider", "base_url", "model", "auth_type", "oauth_token", "oauth_base_url", "oauth_model", "api_key"):
+            self.assertNotIn(key, payload, f"discarded OAuth draft must not leak {key}")
 
     def test_save_intent_opencode_free_defaults(self) -> None:
         r = self.results["save_opencode_free_defaults"]["first"]
@@ -2257,9 +2680,11 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         r = self.results["reopen_saved_provider_resets_fields"]["first"]
         switched = r["afterTabSwitch"]
         self.assertIsNone(switched["detail"])
-        self.assertEqual(switched["baseUrl"], "https://api.deepseek.com")
-        self.assertEqual(switched["model"], "deepseek-chat")
-        self.assertEqual(switched["apiKey"], "sk-deepseek-stale-b")
+        # Tab switch discards hidden drafts from the saved server config (openai).
+        self.assertEqual(switched["provider"], "openai")
+        self.assertEqual(switched["baseUrl"], "https://api.openai.com/v1")
+        self.assertEqual(switched["model"], "gpt-4.1-mini")
+        self.assertEqual(switched["apiKey"], "")
         opened = r["afterOpenSaved"]
         self.assertEqual(opened["detailProvider"], "openai")
         self.assertEqual(opened["provider"], "openai")
@@ -2295,6 +2720,209 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(payload["api_key"], "sk-deepseek-scenario-c")
         self.assertNotEqual(payload["base_url"], "https://api.openai.com/v1")
         self.assertNotEqual(payload["model"], "gpt-4.1-mini")
+
+
+    # --- 6. Issue #234: unified Providers tab, zero duplicate cards, footer ---
+
+    def test_footer_modes_and_enter_submit_guard(self) -> None:
+        r = self.results["footer_modes_and_submit_guard"]["first"]
+        m = r["master"]
+        self.assertEqual(m["mode"], "master")
+        self.assertFalse(m["testShown"])
+        self.assertFalse(m["resetShown"])
+        self.assertFalse(m["saveShown"])
+        self.assertTrue(m["closeShown"])
+        self.assertEqual(m["legacyShown"], {"intro": False, "cards": False, "oauth": False, "auth": False})
+        self.assertEqual(m["submit"]["after"], m["submit"]["before"])
+        self.assertTrue(m["submit"]["defaultPrevented"])
+
+        sub_logged_in_inactive = r["detailSubLoggedInInactive"]
+        self.assertEqual(sub_logged_in_inactive["mode"], "detail-sub")
+        self.assertFalse(sub_logged_in_inactive["saveShown"])
+        self.assertTrue(sub_logged_in_inactive["saveHidden"])
+        self.assertFalse(sub_logged_in_inactive["testShown"])
+        self.assertFalse(sub_logged_in_inactive["resetShown"])
+        self.assertTrue(sub_logged_in_inactive["testHidden"])
+        self.assertTrue(sub_logged_in_inactive["resetHidden"])
+        self.assertTrue(sub_logged_in_inactive["closeShown"])
+        self.assertEqual(sub_logged_in_inactive["submit"]["after"], sub_logged_in_inactive["submit"]["before"])
+        self.assertEqual(sub_logged_in_inactive["selectedTab"], "true")
+
+        sub_active = r["detailSubActive"]
+        self.assertEqual(sub_active["mode"], "detail-sub")
+        self.assertFalse(sub_active["saveShown"])
+        self.assertTrue(sub_active["saveHidden"])
+        self.assertTrue(sub_active["testShown"])
+        self.assertTrue(sub_active["resetShown"])
+        self.assertFalse(sub_active["testHidden"])
+        self.assertFalse(sub_active["resetHidden"])
+        self.assertTrue(sub_active["closeShown"])
+        self.assertEqual(sub_active["submit"]["after"], sub_active["submit"]["before"])
+        self.assertEqual(sub_active["selectedTab"], "true")
+
+        sub_unconnected = r["detailSubUnconnected"]
+        self.assertEqual(sub_unconnected["mode"], "detail-sub")
+        self.assertFalse(sub_unconnected["saveShown"])
+        self.assertFalse(sub_unconnected["testShown"])
+        self.assertFalse(sub_unconnected["resetShown"])
+        self.assertTrue(sub_unconnected["closeShown"])
+        self.assertEqual(sub_unconnected["submit"]["after"], sub_unconnected["submit"]["before"])
+
+        api = r["detailEditApi"]
+        self.assertEqual(api["mode"], "detail-edit")
+        self.assertTrue(api["testShown"])
+        self.assertTrue(api["saveShown"])
+        self.assertFalse(api["resetShown"])
+        self.assertTrue(api["closeShown"])
+        # PanelKey detail keeps the visible Providers tab selected.
+        self.assertEqual(api["selectedTab"], "true")
+        self.assertEqual(api["selectedKey"], "false")
+        self.assertTrue(api["subActiveClass"])
+
+        oauth = r["detailEditOauth"]
+        self.assertEqual(oauth["mode"], "detail-edit")
+        self.assertTrue(oauth["testShown"])
+        self.assertTrue(oauth["saveShown"])
+        self.assertFalse(oauth["resetShown"])
+        self.assertTrue(oauth["closeShown"])
+
+        web = r["detailWebsearch"]
+        self.assertEqual(web["mode"], "detail-websearch")
+        self.assertTrue(web["saveShown"])
+        self.assertTrue(web["closeShown"])
+        self.assertFalse(web["testShown"])
+        self.assertFalse(web["resetShown"])
+        self.assertFalse(web["panelKeyHidden"])
+        self.assertTrue(web["panelSubHidden"])
+        self.assertTrue(web["webSearchShown"])
+        self.assertFalse(web["directGridShown"])
+        self.assertFalse(web["opencodeShown"])
+        self.assertEqual(web["selectedTab"], "true")
+        self.assertEqual(web["selectedKey"], "false")
+
+        ops = r["ops"]
+        self.assertEqual(ops["mode"], "ops")
+        self.assertTrue(ops["testShown"])
+        self.assertTrue(ops["resetShown"])
+        self.assertTrue(ops["saveShown"])
+        self.assertTrue(ops["closeShown"])
+        self.assertEqual(ops["submit"]["after"], ops["submit"]["before"] + 1)
+
+        other = r["other"]
+        self.assertEqual(other["mode"], "other")
+        self.assertTrue(other["testShown"])
+        self.assertTrue(other["resetShown"])
+        self.assertTrue(other["saveShown"])
+        self.assertTrue(other["closeShown"])
+
+    def test_websearch_row_detail_double_save_and_back(self) -> None:
+        r = self.results["websearch_save_and_back"]["first"]
+        before = r["masterBefore"]
+        self.assertTrue(before["rowExists"])
+        self.assertEqual(before["rowKind"], "websearch")
+        self.assertEqual(before["rowTitle"], "웹 검색 (Firecrawl / Tavily)")
+        self.assertEqual(before["rowPill"], "연결됨")
+        self.assertIn("is-ok", before["rowPillClass"])
+        self.assertEqual(before["apiProvider"], "anthropic")
+
+        detail = r["detail"]
+        self.assertEqual(detail["kind"], "websearch")
+        self.assertEqual(detail["provider"], "web-search")
+        self.assertEqual(detail["panel"], "hubbotPanelKey")
+        self.assertFalse(detail["panelKeyHidden"])
+        self.assertTrue(detail["panelSubHidden"])
+        self.assertIn("is-provider-detail", detail["keyClass"])
+        self.assertIn("is-websearch-detail", detail["keyClass"])
+        self.assertTrue(detail["webSearchShown"])
+        self.assertFalse(detail["directGridShown"])
+        self.assertFalse(detail["opencodeShown"])
+        self.assertEqual(detail["apiProvider"], "anthropic")
+        self.assertEqual(detail["scrollTop"], 0.0)
+        self.assertEqual(detail["footerMode"], "detail-websearch")
+        self.assertEqual(detail["selectedTab"], "true")
+        self.assertEqual(detail["selectedKey"], "false")
+        self.assertEqual(detail["headTitle"], "웹 검색 (Firecrawl / Tavily)")
+
+        self.assertEqual(r["saveIntent"], "preserve")
+        for idx, payload in enumerate((r["payload1"], r["payload2"])):
+            self.assertEqual(payload["web_search_provider"], "firecrawl")
+            for key in ("provider", "base_url", "model", "auth_type", "api_key"):
+                self.assertNotIn(key, payload, f"websearch save #{idx + 1} leaked {key}")
+        self.assertEqual(r["payload1"]["firecrawl_api_key"], "fc-key-1")
+        self.assertEqual(r["payload1"]["tavily_api_key"], "tvly-key-2")
+        self.assertEqual(r["payload2"]["firecrawl_api_key"], "fc-key-3")
+        self.assertNotIn("tavily_api_key", r["payload2"])
+
+        after_sync = r["afterSync"]
+        self.assertEqual(after_sync["detailKind"], "websearch")
+        self.assertEqual(after_sync["detailProvider"], "web-search")
+        self.assertEqual(after_sync["apiProvider"], "anthropic")
+        self.assertTrue(after_sync["webSearchShown"])
+        self.assertTrue(after_sync["snapshotNull"])
+        self.assertEqual(after_sync["saveIntent"], "preserve")
+        self.assertTrue(r["snapshotAfterSave"], "config sync must null the detail snapshot")
+
+        back = r["afterBack"]
+        self.assertIsNone(back["detail"])
+        self.assertEqual(back["activeTab"], "hubbotTabSub")
+        self.assertFalse(back["panelSubHidden"])
+        self.assertTrue(back["panelKeyHidden"])
+        self.assertFalse(back["masterHidden"])
+        self.assertTrue(back["masterShown"])
+        self.assertNotIn("is-provider-detail", back["panelSubClass"])
+        self.assertNotIn("is-provider-detail", back["panelKeyClass"])
+        self.assertNotIn("is-websearch-detail", back["panelKeyClass"])
+        self.assertEqual(back["footerMode"], "master")
+        self.assertEqual(back["apiProvider"], "anthropic")
+
+    def test_websearch_delete_checkbox_resets_on_back(self) -> None:
+        r = self.results["websearch_delete_reset_on_back"]["first"]
+        self.assertTrue(r["checkedBefore"])
+        self.assertTrue(r["payloadBeforeBack"].get("clear_tavily_api_key"))
+        self.assertFalse(r["checkedAfter"], "Back must reset the Tavily delete checkbox")
+        self.assertNotIn("clear_tavily_api_key", r["payloadAfterBack"])
+        self.assertIsNone(r["detail"])
+
+    def test_oauth_detail_resync_edit_switch_ops_discards_draft(self) -> None:
+        r = self.results["oauth_resync_edit_switch_ops"]["first"]
+        self.assertEqual(r["beforeResync"], {
+            "base": "https://draft.one.test/v1",
+            "model": "draft-one-model",
+            "token": "draft-token-one",
+            "saveIntent": "oauth",
+        })
+        self.assertEqual(r["afterResync"]["detailKind"], "oauth")
+        self.assertEqual(r["afterResync"]["detailProvider"], "oauth-direct")
+        self.assertTrue(r["afterResync"]["snapshotNull"])
+        self.assertEqual(r["afterResync"]["base"], "https://oauth.resynced.test/v1")
+        self.assertEqual(r["afterResync"]["model"], "oauth-resynced-model")
+        self.assertEqual(r["afterResync"]["token"], "")
+        self.assertEqual(r["beforeTab"], {"saveIntent": "oauth", "base": "https://draft.two.test/v1"})
+        self.assertIsNone(r["detailAfter"])
+        self.assertEqual(r["activeTab"], "hubbotTabOps")
+        self.assertEqual(r["footerMode"], "ops")
+        self.assertEqual(r["base"], "https://oauth.resynced.test/v1")
+        self.assertEqual(r["model"], "oauth-resynced-model")
+        self.assertEqual(r["token"], "")
+        self.assertEqual(r["saveIntent"], "preserve")
+        for key in ("provider", "base_url", "model", "auth_type", "oauth_token", "oauth_base_url", "oauth_model", "api_key"):
+            self.assertNotIn(key, r["payload"], f"hidden OAuth draft leaked {key} on ops tab")
+
+    def test_auth_card_and_banner_only_for_matching_provider(self) -> None:
+        r = self.results["auth_card_matches_viewed_provider"]["first"]
+        self.assertEqual(r["inMaster"], {"authShown": False, "masterShown": True})
+        detail = r["chatgptDetail"]
+        self.assertTrue(detail["authShown"])
+        self.assertIn("chatgpt-sub", detail["authTitle"])
+        self.assertTrue(detail["banner"]["shown"])
+        self.assertIn("인증", detail["banner"]["text"])
+        self.assertEqual(r["afterLeave"], {"authShown": False, "masterShown": True})
+        self.assertTrue(r["afterReenter"]["authShown"])
+        self.assertTrue(r["afterReenter"]["banner"]["shown"])
+        mismatch = r["mismatchDetail"]
+        self.assertFalse(mismatch["authShown"], "auth card must hide for non-matching provider")
+        self.assertFalse(mismatch["banner"]["shown"], "top banner must hide stale auth status for other provider")
+        self.assertEqual(mismatch["banner"]["text"], "")
 
 
 # ---------------------------------------------------------------------------

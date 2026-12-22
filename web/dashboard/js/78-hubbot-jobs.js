@@ -651,11 +651,22 @@ for (const id of HUBBOT_TAB_IDS) {
   if (!['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
   event.preventDefault();
   const idx = HUBBOT_TAB_IDS.indexOf(id);
-  const next = hubBotNextTabIndex(idx, event.key, HUBBOT_TAB_IDS.length);
-  activateHubBotTab(HUBBOT_TAB_IDS[next], true);
+  let nextIdx = hubBotNextTabIndex(idx, event.key, HUBBOT_TAB_IDS.length);
+  // #hubbotTabKey is hidden, so keyboard navigation must step over it.
+  if (HUBBOT_TAB_IDS[nextIdx] === 'hubbotTabKey') {
+   const dir = (event.key === 'ArrowLeft' || event.key === 'ArrowUp' || event.key === 'End') ? -1 : 1;
+   nextIdx = (nextIdx + dir + HUBBOT_TAB_IDS.length) % HUBBOT_TAB_IDS.length;
+  }
+  activateHubBotTab(HUBBOT_TAB_IDS[nextIdx], true);
  });
 }
-if ($('hubbotSettingsForm')) $('hubbotSettingsForm').addEventListener('submit', event => { event.preventDefault(); void saveHubBotConfig(); });
+if ($('hubbotSettingsForm')) $('hubbotSettingsForm').addEventListener('submit', event => {
+ event.preventDefault();
+ const dlg = $('hubbotSettingsDialog');
+ const footerMode = dlg && dlg.dataset ? dlg.dataset.footerMode : '';
+ if (footerMode === 'master' || footerMode === 'detail-sub') return;
+ void saveHubBotConfig();
+});
 if ($('hubbotDetectTimezoneBtn')) $('hubbotDetectTimezoneBtn').addEventListener('click', () => {
  const input = $('hubbotUserTimezone');
  if (!input) return;
