@@ -333,6 +333,7 @@ class MightyOpsTestCase(unittest.TestCase):
         return peer_id
 
     def create_task(self, title: str, assignees: list[str], **extra: Any) -> dict[str, Any]:
+        extra.setdefault("open_room", True)
         status, payload = self.request(
             "POST",
             "/api/tasks",

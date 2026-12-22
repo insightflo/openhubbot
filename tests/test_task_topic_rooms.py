@@ -347,6 +347,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
                 "title": "API 성능 측정",
                 "assignees": [bot_a, bot_b],
                 "status": "done",
+                "open_room": True,
             },
         )
         self.assertEqual(status, 201)
@@ -436,7 +437,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         status, created = self._req(
             "POST",
             "/api/tasks",
-            {"title": "초기 제목", "assignees": [bot_a]},
+            {"title": "초기 제목", "assignees": [bot_a], "open_room": True},
         )
         self.assertEqual(status, 201)
         tid = created["task"]["id"]
@@ -478,7 +479,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         status, created = self._req(
             "POST",
             "/api/tasks",
-            {"title": "리드 전담 업무", "assignees": [lead]},
+            {"title": "리드 전담 업무", "assignees": [lead], "open_room": True},
         )
         self.assertEqual(status, 201)
         tid = created["task"]["id"]
@@ -502,7 +503,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         status, patched = self._req(
             "PATCH",
             f"/api/tasks/{tid2}",
-            {"assignees": [lead]},
+            {"assignees": [lead], "open_room": True},
         )
         self.assertEqual(status, 200)
         self.assertEqual(patched["room_id"], f"task:{tid2}")
@@ -589,7 +590,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         status, created = self._req(
             "POST",
             "/api/tasks",
-            {"title": "직접 생성한 완료 가드 업무", "assignees": [bot_a]},
+            {"title": "직접 생성한 완료 가드 업무", "assignees": [bot_a], "open_room": True},
         )
         self.assertEqual(status, 201, created)
         task = created["task"]

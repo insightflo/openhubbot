@@ -212,7 +212,7 @@ function renderMessengerSidebar(opts) {
   ...customRooms.map(r => r.id + ':' + r.name + ':' + (r.bot_relay ? 1 : 0) + ':' + r.members.join(',')),
   ...taskRoomSorted.map(r => {
    const tk = taskForRoomId(r.id);
-   return r.id + ':' + (tk ? (tk.status + ':' + text(tk.title) + ':' + text(tk.latest_update).slice(0, 30)) : '');
+   return r.id + ':' + (tk ? (tk.status + ':' + text(tk.title) + ':' + text(tk.latest_update).slice(0, 30)) : '') + ':' + (r.is_ghost ? 1 : 0);
   }),
   ...peerRoomIds.map(rid => rid + ':' + text(peerRoomLatest.get(rid) && peerRoomLatest.get(rid).msg && peerRoomLatest.get(rid).msg.id)),
   ...bots.map(b => {
@@ -520,6 +520,7 @@ function renderMessengerSidebar(opts) {
   ensureRoomHistory(tr.id, {previewOnly: true});
   const cfg = roomConfig(tr.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
   const unreadCnt = unreadForMe(raw).length;
+  if (typeof ktmShouldHideGhostTaskRoom === 'function' && ktmShouldHideGhostTaskRoom(tr, { activeRoomId, unreadCnt, pendingApprovals: pendingApprovalsByRoom.get(tr.id) || 0, hasDraft: draftStore.has(tr.id), pinned: pinnedRoomSet.has(tr.id) })) continue;
   const trTyping = roomTypingPeers(cfg, raw);
   const isTaskReview = Boolean(cfg.isTaskRoom && cfg.task && String(cfg.task.status || '').trim().toLowerCase() === 'review');
   const taskSub = last

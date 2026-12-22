@@ -586,6 +586,10 @@ pub enum HubBotAction {
         duration_min: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme: Option<String>,
+        #[serde(default)]
+        open_room: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_room_id: Option<String>,
     },
     UpdateTask {
         task_id: i64,
@@ -1983,7 +1987,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_and_assign_task",
-            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다.",
+            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다. 단발 지시는 기본 open_room=false로 1:1/부모 방에 전달하고, 다중 봇·다단계 협업만 open_room=true로 task:<id> 주제방을 엽니다.",
             schema_object(
                 json!({
                     "title": str_schema("업무 제목"),
@@ -1993,6 +1997,8 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 연결된 타임라인 슬롯을 한 번에 생성"),
                     "duration_min": int_schema("연결 일정의 예상 소요 시간(분, 15~1440)"),
                     "theme": opt_str_schema("연결 일정 블록의 메인 주제"),
+                    "open_room": bool_schema("true면 task:<id> 주제방을 즉시 생성(다중 봇·다단계 협업용). 기본 false(단발 지시는 1:1/부모 방)"),
+                    "parent_room_id": opt_str_schema("기존 주제방/그룹방을 재사용할 때 부모 방 id"),
                 }),
                 &["title"],
             ),
@@ -2802,6 +2808,8 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             scheduled_at: opt_string(args, "scheduled_at"),
             duration_min: opt_u32(args, "duration_min"),
             theme: opt_string(args, "theme"),
+            open_room: opt_bool(args, "open_room").unwrap_or(false),
+            parent_room_id: opt_string(args, "parent_room_id"),
         }),
         "update_task" => Ok(HubBotAction::UpdateTask {
             task_id: req_i64(args, "task_id", name)?,
@@ -8451,8 +8459,14 @@ pub async fn execute_broker_action_with_jobs(
             scheduled_at,
             duration_min,
             theme,
+            open_room,
+            parent_room_id,
         } => {
             let assignee = resolve_task_owner_id(bot_id.as_deref(), &peers);
+            let is_hubbot_owner = assignee == HUBBOT_ID;
+            let scheduled = scheduled_at
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
             let mut payload = Map::new();
             payload.insert("title".to_owned(), json!(title));
             put_opt_string(&mut payload, "description", description.as_ref());
@@ -8462,10 +8476,23 @@ pub async fn execute_broker_action_with_jobs(
             put_opt_string(&mut payload, "scheduled_at", scheduled_at.as_ref());
             put_opt_u32(&mut payload, "duration_min", *duration_min);
             put_opt_string(&mut payload, "theme", theme.as_ref());
-            // Legacy Bun host object parity (broker.remote-hub.ts ~L2327):
-            // dispatching on task creation inserts the kickoff message into
-            // `task:<id>` and wakes the assigned bot via notifyMessage.
-            payload.insert("dispatch".to_owned(), json!(true));
+            put_opt_string(&mut payload, "parent_room_id", parent_room_id.as_ref());
+            let dispatch = if *open_room {
+                payload.insert("open_room".to_owned(), json!(true));
+                !scheduled
+            } else if is_hubbot_owner {
+                false
+            } else if scheduled {
+                false
+            } else {
+                let room_id = parent_room_id
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| format!("direct:{assignee}"));
+                payload.insert("room_id".to_owned(), json!(room_id));
+                true
+            };
+            payload.insert("dispatch".to_owned(), json!(dispatch));
             payload.insert("from_id".to_owned(), json!(HUBBOT_ID));
             match broker.create_task(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(

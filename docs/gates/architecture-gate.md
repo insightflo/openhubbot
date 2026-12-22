@@ -9,6 +9,7 @@ Every API, DB, HubBot, or cross-layer change MUST satisfy all items below at **G
   - Tasks and Schedules are ONE unified entity: items with `scheduled_at` (or recurrence) appear on the timeline; items without appear on Board/List.
   - **No Unassigned (`미배정`) state**: every task/schedule MUST have a responsible owner bot, defaulting to `hubbot` when none is specified.
   - `task:N` topic rooms are created ONLY when real worker bots (non-`hubbot`) are assigned; `hubbot` operates in `direct:hubbot`.
+  - `task:<id>` rooms are created lazily on `open_room: true` or the first `task:<id>` message; snapshots include additive `message_count` and `is_ghost` fields for client-neutral ghost-room filtering.
 
 ## 2. Multi-Tenant Hub Core & Client-Agnostic Boundary
 - **Central Hub Core stays lean**: auth, tenant-isolated DB (`hub_id`, defaulting to `'default'` via `tenant_context.ts`), HTTP+SSE fan-out, and push notifications.

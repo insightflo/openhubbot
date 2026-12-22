@@ -172,8 +172,8 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
 
     def test_task_rooms_expose_additive_task_status(self) -> None:
         bot = self.create_peer("RoomStatusBot")
-        queued = self.create_task("대기 중인 첫 업무", [bot], status="queued", dispatch=False)
-        done = self.create_task("완료된 두번째 업무", [bot], status="done", dispatch=False)
+        queued = self.create_task("대기 중인 첫 업무", [bot], status="queued", dispatch=False, open_room=True)
+        done = self.create_task("완료된 두번째 업무", [bot], status="done", dispatch=False, open_room=True)
         self.assertEqual(queued["id"], 1)
         self.assertEqual(done["id"], 2)
         status, created = self.request(

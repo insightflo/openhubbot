@@ -582,6 +582,7 @@ function createHubBotMissionTask(input: { title: string; description: string; as
     assignees: [input.assignee_id],
     status: "in_progress",
     dispatch: true,
+    open_room: true,
     created_by: HUBBOT_ID,
     from_id: HUBBOT_ID,
     latest_update: "허브봇 미션 단계 실행",
@@ -1495,6 +1496,7 @@ function handleHubBotBotReport(input: {
   room_id?: string;
   accepted_as?: string;
 } {
+  const originalReplyToId = input.reply_to_id;
   const sourceRoomId = typeof input.source_room_id === "string" && input.source_room_id.trim()
     ? input.source_room_id.trim()
     : null;
@@ -1558,6 +1560,15 @@ function handleHubBotBotReport(input: {
       },
     );
     markMessageDelivered(id);
+    if (originalReplyToId !== null && findTaskByKickoffAnchorForBot(input.from_id, originalReplyToId)) {
+      advanceTasksOnBotReply({
+        botId: input.from_id,
+        roomId: `direct:${input.from_id}`,
+        replyToId: originalReplyToId,
+        msgId: id,
+        text,
+      });
+    }
     broadcastDashboardMessage(id);
     broadcastSnapshot();
     const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
@@ -1607,6 +1618,15 @@ function handleHubBotBotReport(input: {
   markMessageDelivered(id);
   if (outreach.id) {
     db.run("UPDATE messages SET replied_at = ? WHERE id = ? AND replied_at IS NULL", [new Date().toISOString(), outreach.id]);
+  }
+  if (originalReplyToId !== null && findTaskByKickoffAnchorForBot(input.from_id, originalReplyToId)) {
+    advanceTasksOnBotReply({
+      botId: input.from_id,
+      roomId: `direct:${input.from_id}`,
+      replyToId: originalReplyToId,
+      msgId: id,
+      text,
+    });
   }
   broadcastDashboardMessage(id);
   broadcastSnapshot();
@@ -5508,6 +5528,7 @@ interface ChatRoomRow {
   // over the room row on mismatch.
   task_auto_created?: number | null;
   task_completed_at?: string | null;
+  task_responded_json?: string | null;
 }
 
 interface GoalSummary {
@@ -5538,6 +5559,9 @@ interface ChatRoomPublic {
   // registered (external system notice thread). `unregistered` is the negation.
   peer_registered?: boolean;
   unregistered?: boolean;
+  // Client-neutral additive ghost-room metadata for task:<id> rooms.
+  message_count?: number;
+  is_ghost?: boolean;
 }
 
 type GoalChildTaskRow = {
@@ -5618,13 +5642,29 @@ function listChatRooms(): ChatRoomPublic[] {
   const rows = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
             r.created_by, r.auto_created, r.status, r.completed_at,
-            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at
+            t.status AS task_status, t.auto_created AS task_auto_created, t.completed_at AS task_completed_at,
+            t.responded_json AS task_responded_json
        FROM chat_rooms r
        LEFT JOIN tasks t ON r.id = 'task:' || t.id
       WHERE r.deleted = 0
       ORDER BY r.updated_at DESC, r.created_at DESC`,
   ).all() as ChatRoomRow[];
-  const rooms = rows.map(toChatRoomPublic);
+  const taskMessageCounts = new Map<string, number>();
+  const countRows = db.query(
+    "SELECT room_id, COUNT(*) AS cnt FROM messages WHERE room_id LIKE 'task:%' GROUP BY room_id",
+  ).all() as Array<{ room_id: string; cnt: number }>;
+  for (const countRow of countRows) {
+    taskMessageCounts.set(countRow.room_id, Number(countRow.cnt) || 0);
+  }
+  const rooms = rows.map((row) => {
+    const room = toChatRoomPublic(row);
+    if (room.id.startsWith("task:")) {
+      const count = taskMessageCounts.get(room.id) ?? 0;
+      room.message_count = count;
+      room.is_ghost = isGhostTaskRoom(count, row.task_responded_json, row.task_status);
+    }
+    return room;
+  });
   const childRows = db.query(
     "SELECT id, parent_room_id, title, status, updated_at FROM tasks WHERE parent_room_id IS NOT NULL ORDER BY id ASC",
   ).all() as GoalChildTaskRow[];
@@ -6726,6 +6766,7 @@ db.run(`
     source_message_id INTEGER,
     latest_message_id INTEGER,
     latest_update TEXT NOT NULL DEFAULT '',
+    dispatch_message_ids_json TEXT NOT NULL DEFAULT '{}',
     created_by TEXT NOT NULL DEFAULT 'dashboard',
     auto_created INTEGER NOT NULL DEFAULT 0,
     priority TEXT NOT NULL DEFAULT 'normal',
@@ -6758,6 +6799,9 @@ if (!hasColumn("tasks", "revision")) {
 }
 if (!hasColumn("tasks", "version")) {
   db.run("ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
+}
+if (!hasColumn("tasks", "dispatch_message_ids_json")) {
+  db.run("ALTER TABLE tasks ADD COLUMN dispatch_message_ids_json TEXT NOT NULL DEFAULT '{}'");
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
 
@@ -7748,6 +7792,83 @@ function workerAssigneesOf(assignees: string[]): string[] {
 function assigneesWithDefaultTaskOwner(assignees: string[]): string[] {
   return assignees.length > 0 ? assignees : [DEFAULT_TASK_OWNER_ID];
 }
+
+function parseTaskDispatchMessageIds(raw: string | null | undefined): Record<string, number[]> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const ids = parsed.map((value) => Number(value)).filter((id) => Number.isInteger(id) && id > 0);
+      return ids.length ? { _all: ids } : {};
+    }
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, number[]> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const list = Array.isArray(value) ? value : [value];
+      const ids = list.map((item) => Number(item)).filter((id) => Number.isInteger(id) && id > 0);
+      if (ids.length) out[key] = ids;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function flattenTaskDispatchMessageIds(raw: string | null | undefined): number[] {
+  return Array.from(new Set(Object.values(parseTaskDispatchMessageIds(raw)).flat()));
+}
+
+function taskMatchesTrackedReplyAnchor(task: TaskRow, messageId: number | null | undefined): boolean {
+  if (messageId === null || messageId === undefined) return false;
+  const id = Number(messageId);
+  if (!Number.isInteger(id) || id <= 0) return false;
+  if (Number(task.source_message_id ?? 0) === id) return true;
+  if (Number(task.latest_message_id ?? 0) === id) return true;
+  return flattenTaskDispatchMessageIds(task.dispatch_message_ids_json).includes(id);
+}
+
+function countOpenTasksForBotInRoom(botId: string, roomId: string): number {
+  const row = db.query(
+    "SELECT COUNT(*) AS n FROM tasks WHERE room_id = ? AND status NOT IN ('done', 'cancelled') AND assignees_json LIKE ?",
+  ).get(roomId, `%${JSON.stringify(botId)}%`) as { n: number } | null;
+  return Number(row?.n ?? 0);
+}
+
+function findTaskByKickoffAnchorForBot(botId: string, messageId: number | null | undefined): TaskRow | null {
+  if (!botId || messageId === null || messageId === undefined) return null;
+  const id = Number(messageId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const exactRows = db.query(
+    "SELECT * FROM tasks WHERE source_message_id = ? OR latest_message_id = ? ORDER BY updated_at DESC LIMIT 50",
+  ).all(id, id) as TaskRow[];
+  const exact = exactRows.find((task) => parseRoomMembersJson(task.assignees_json).includes(botId) && taskMatchesTrackedReplyAnchor(task, id));
+  if (exact) return exact;
+  const dispatchRows = db.query(
+    "SELECT * FROM tasks WHERE dispatch_message_ids_json IS NOT NULL AND dispatch_message_ids_json NOT IN ('', '{}', '[]') ORDER BY updated_at DESC LIMIT 500",
+  ).all() as TaskRow[];
+  return dispatchRows.find((task) => parseRoomMembersJson(task.assignees_json).includes(botId) && taskMatchesTrackedReplyAnchor(task, id)) ?? null;
+}
+
+function ensureLazyTaskRoomForMessage(roomId: string | null | undefined): void {
+  const taskId = parseTaskRoomId(roomId);
+  const normalized = typeof roomId === "string" ? roomId.trim() : "";
+  if (taskId === null || !normalized) return;
+  const existing = db.query("SELECT id FROM chat_rooms WHERE id = ?").get(normalized) as { id: string } | null;
+  if (existing) return;
+  const task = getTaskById(taskId);
+  if (!task) return;
+  if (workerAssigneesOf(parseRoomMembersJson(task.assignees_json)).length === 0) return;
+  if (typeof task.parent_room_id === "string" && task.parent_room_id.trim().startsWith("grp:")) return;
+  ensureTaskTopicRoom(task);
+}
+
+function isGhostTaskRoom(messageCount: number, respondedJson: string | null | undefined, taskStatus: string | null | undefined): boolean {
+  if (messageCount === 0) return true;
+  if (messageCount !== 1) return false;
+  const responded = parseRoomMembersJson(respondedJson ?? "[]");
+  const status = (taskStatus ?? "").trim().toLowerCase();
+  return responded.length === 0 && (status === "done" || status === "cancelled");
+}
 type TaskUpdateKind = "reply" | "followup" | "note" | "status";
 
 interface TaskUpdateEntry {
@@ -7771,6 +7892,7 @@ interface TaskRow {
   source_room_id?: string | null;
   latest_message_id: number | null;
   latest_update: string;
+  dispatch_message_ids_json?: string | null;
   created_by: string;
   auto_created: number;
   priority: string;
@@ -9558,6 +9680,12 @@ function handleEnsureTaskRoom(rawId: string | number): { ok: true; room: ChatRoo
   if (!room) {
     throw new RequestValidationError("Assign at least one bot before opening a topic room");
   }
+  if (room.id.startsWith("task:")) {
+    const countRow = db.query("SELECT COUNT(*) AS cnt FROM messages WHERE room_id = ?").get(room.id) as { cnt: number } | null;
+    const count = Number(countRow?.cnt ?? 0);
+    room.message_count = count;
+    room.is_ghost = isGhostTaskRoom(count, existing.responded_json, existing.status);
+  }
   broadcastSnapshot();
   return { ok: true, room, task: attachNextScheduleToTask(toTaskPublic(getTaskById(id)!)) };
 }
@@ -9590,6 +9718,7 @@ function handleCreateTask(
   const durationMin = scheduledAt ? normalizeBotScheduleDuration(body.duration_min, 60) : 60;
   const scheduleTheme = scheduledAt ? (optionalBotScheduleText(body.theme, "theme") || "업무") : "";
   const scheduleWhy = scheduledAt ? (optionalBotScheduleText(body.why, "why") || rawDesc || title) : "";
+  const openRoom = body.open_room === true;
 
   const taskInput: CreateTaskRecordInput = {
     title,
@@ -9642,7 +9771,7 @@ function handleCreateTask(
 
   let effectiveRoomId = explicitRoomId;
   let topicRoom: ChatRoomPublic | null = null;
-  if (!effectiveRoomId && workerAssignees.length > 0) {
+  if (((body.dispatch === true && !effectiveRoomId) || openRoom) && workerAssignees.length > 0) {
     const row = getTaskById(created.id);
     if (row) {
       topicRoom = ensureTaskTopicRoom(row);
@@ -9660,11 +9789,15 @@ function handleCreateTask(
     const dispatchText = rawDesc && rawDesc !== rawTitle ? `${title}
 
 ${rawDesc}` : (rawDesc || title);
-    const dispatchRoom = effectiveRoomId ?? `task:${created.id}`;
+    const dispatchRoom = openRoom !== true && workerAssignees.length >= 2 && effectiveRoomId && effectiveRoomId.startsWith("direct:")
+      ? `task:${created.id}`
+      : (effectiveRoomId ?? `task:${created.id}`);
     effectiveRoomId = dispatchRoom;
+    const dispatchIds = parseTaskDispatchMessageIds((getTaskById(created.id) as TaskRow | null)?.dispatch_message_ids_json);
     for (const targetId of workerAssignees) {
       if (isPeerMuted(targetId)) continue;
       const mid = insertMessageRow(fromId, targetId, dispatchText, fromAlias, fromKind, [], dispatchRoom, null);
+      dispatchIds[targetId] = [...(dispatchIds[targetId] ?? []), mid];
       dispatched.push(mid);
       pendingNotify.push({ targetId, mid });
     }
@@ -9672,10 +9805,17 @@ ${rawDesc}` : (rawDesc || title);
       const now = new Date().toISOString();
       const finalSourceMsgId = sourceMessageId ?? dispatched[0];
       db.run(
-        "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-        [effectiveRoomId, finalSourceMsgId, dispatched[0], now, created.id],
+        "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+        [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
       );
     }
+  }
+  if (topicRoom && topicRoom.id.startsWith("task:")) {
+    const latestRow = getTaskById(created.id);
+    const countRow = db.query("SELECT COUNT(*) AS cnt FROM messages WHERE room_id = ?").get(topicRoom.id) as { cnt: number } | null;
+    const count = Number(countRow?.cnt ?? 0);
+    topicRoom.message_count = count;
+    topicRoom.is_ghost = isGhostTaskRoom(count, latestRow?.responded_json, latestRow?.status);
   }
 
   const task = attachNextScheduleToTask(toTaskPublic(getTaskById(created.id)!));
@@ -9853,7 +9993,7 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
         "UPDATE chat_rooms SET name = ?, members_json = ?, updated_at = ? WHERE id = ?",
         [formatTaskTopicRoomName(id, title), JSON.stringify(workerAssignees), now, topicRoomId],
       );
-    } else if (workerAssignees.length > 0 && (!roomId || parseTaskRoomId(roomId) !== null)) {
+    } else if (body.open_room === true && workerAssignees.length > 0 && (!roomId || parseTaskRoomId(roomId) !== null)) {
       const refreshedRow = getTaskById(id);
       if (refreshedRow) ensureTaskTopicRoom(refreshedRow);
     }
@@ -13705,6 +13845,25 @@ function maybeMirrorSplitTaskReplyToSourceRoom(params: {
   return mirrorId;
 }
 
+function canAttachTaskFromReply(
+  task: TaskRow,
+  botId: string,
+  roomId: string | null,
+  replyToRoomId: string | null,
+  replyToId: number | null,
+): boolean {
+  const taskRoomId = normalizeRoomId(task.room_id);
+  const replyRoomId = normalizeRoomId(roomId);
+  const assignees = parseRoomMembersJson(task.assignees_json);
+  if (taskRoomId && taskRoomId.startsWith("direct:")) {
+    if (!assignees.includes(botId)) return false;
+    if (replyToId !== null) return taskMatchesTrackedReplyAnchor(task, replyToId);
+    if (replyRoomId && replyRoomId !== taskRoomId) return false;
+    return countOpenTasksForBotInRoom(botId, taskRoomId) === 1;
+  }
+  return canAdvanceTaskFromReply(task, roomId, replyToRoomId);
+}
+
 function advanceTasksOnBotReply(params: {
   botId: string;
   roomId: string | null;
@@ -13719,25 +13878,36 @@ function advanceTasksOnBotReply(params: {
         (db.query("SELECT room_id FROM messages WHERE id = ?").get(params.replyToId) as { room_id: string | null } | null)?.room_id,
       )
     : null;
+  const allowDoneAnchor = (task: TaskRow): boolean => params.replyToId !== null
+    && taskMatchesTrackedReplyAnchor(task, params.replyToId)
+    && parseRoomMembersJson(task.assignees_json).includes(params.botId);
   const topicTaskId = parseTaskRoomId(params.roomId);
   const replyTopicTaskId = parseTaskRoomId(replyToRoomId);
   if (topicTaskId !== null) {
     const exactTask = getTaskById(topicTaskId);
-    if (!exactTask || exactTask.status === "done") return;
+    if (!exactTask) return;
+    if ((exactTask.status === "done" || exactTask.status === "cancelled") && !allowDoneAnchor(exactTask)) return;
     match = exactTask;
   } else if (replyTopicTaskId !== null) {
     const exactTask = getTaskById(replyTopicTaskId);
-    if (!exactTask || exactTask.status === "done") return;
+    if (!exactTask) return;
+    if ((exactTask.status === "done" || exactTask.status === "cancelled") && !allowDoneAnchor(exactTask)) return;
     match = exactTask;
   } else {
     const candidates = (db.query(
       "SELECT * FROM tasks WHERE status IN ('queued', 'in_progress', 'review') ORDER BY updated_at DESC LIMIT 40",
-    ).all() as TaskRow[]).filter((c) => canAdvanceTaskFromReply(c, params.roomId, replyToRoomId));
+    ).all() as TaskRow[]).filter((c) => canAttachTaskFromReply(c, params.botId, params.roomId, replyToRoomId, params.replyToId));
     if (params.replyToId) {
-      match = candidates.find((c) => c.source_message_id === params.replyToId || c.latest_message_id === params.replyToId) ?? null;
+      const anchorTask = findTaskByKickoffAnchorForBot(params.botId, params.replyToId);
+      if (anchorTask && !candidates.some((c) => c.id === anchorTask.id)
+        && canAttachTaskFromReply(anchorTask, params.botId, params.roomId, replyToRoomId, params.replyToId)) {
+        candidates.unshift(anchorTask);
+      }
+      match = candidates.find((c) => taskMatchesTrackedReplyAnchor(c, params.replyToId)) ?? null;
     }
     if (!match && params.roomId) {
-      match = candidates.find((c) => c.room_id === params.roomId && parseRoomMembersJson(c.assignees_json).includes(params.botId)) ?? null;
+      match = candidates.find((c) => normalizeRoomId(c.room_id) === normalizeRoomId(params.roomId)
+        && parseRoomMembersJson(c.assignees_json).includes(params.botId)) ?? null;
     }
     if (!match) {
       match = candidates.find((c) => parseRoomMembersJson(c.assignees_json).includes(params.botId)) ?? null;
@@ -14177,6 +14347,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
   provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null } | null = null,
   trace?: Record<string, unknown> | null): number {
+  ensureLazyTaskRoomForMessage(roomId);
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   // Every write path funnels traces through the shared sanitizer (32 KiB cap,
@@ -14271,6 +14442,7 @@ function insertSettledMessageRow(
   roomId: string | null = null,
   replyToId: number | null = null,
 ): number {
+  ensureLazyTaskRoomForMessage(roomId);
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   const settledMessageId = db.transaction(() => {
