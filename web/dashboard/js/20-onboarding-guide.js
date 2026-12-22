@@ -1470,7 +1470,7 @@ function applyStaticLang() {
  setTxt('#telephonySaveBtn', '저장', 'Save');
  setTxt('#hubbotSettingsTitle .kub-lbl', '허브봇 AI 두뇌 설정', 'HubBot AI Brain Settings');
  setTxt('#hubbotSettingsDesc', '구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 1단계 기본 모드로 대화할 수 있습니다.', 'Connect a subscription or LLM API key so HubBot can route tasks and guide progress. Without a connection it still chats in Stage 1 basic mode.');
- setTxt('#hubbotTabSub', '구독 인증', 'Subscription Auth');
+ setTxt('#hubbotTabSub', '제공자', 'Providers');
  setTxt('#hubbotTabKey', 'LLM API 키', 'LLM API Key');
  setTxt('#hubbotTabOps', '운영 동작', 'Operations');
  setTxt('#hubbotTabMemories', '공유 규칙', 'Shared Rules');

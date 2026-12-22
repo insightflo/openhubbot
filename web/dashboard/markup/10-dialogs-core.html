@@ -554,8 +554,8 @@
  </div>
  <div id="hubbotSettingsSummary" class="hubbot-summary" role="status" aria-live="polite"></div>
  <div class="hubbot-tabs" role="tablist" aria-label="허브봇 AI 두뇌 설정 탭">
-  <button type="button" id="hubbotTabSub" class="hubbot-tab" role="tab" aria-selected="true" tabindex="0" aria-controls="hubbotPanelSub">구독 인증</button>
-  <button type="button" id="hubbotTabKey" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelKey">LLM API 키</button>
+  <button type="button" id="hubbotTabSub" class="hubbot-tab" role="tab" aria-selected="true" tabindex="0" aria-controls="hubbotPanelSub">제공자</button>
+  <button type="button" id="hubbotTabKey" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-hidden="true" aria-controls="hubbotPanelKey">LLM API 키</button>
   <button type="button" id="hubbotTabOps" class="hubbot-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelOps">운영 동작</button>
   <button type="button" id="hubbotTabMemories" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMemories">공유 규칙</button>
   <button type="button" id="hubbotTabMissions" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMissions">미션</button>
@@ -602,7 +602,7 @@
     </div>
    </div>
   </div>
-  <div id="hubbotPanelKey" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabKey" tabindex="0" hidden>
+  <div id="hubbotPanelKey" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabSub" tabindex="0" hidden>
    <p class="hubbot-card-note" id="hubbotKeyIntro">API 키를 직접 입력해 OpenAI · Anthropic · Gemini · OpenRouter · Ollama 호환 모델을 연결합니다.</p>
    <div class="hubbot-field-grid">
     <label for="hubbotApiProvider">Provider</label>

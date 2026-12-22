@@ -5,8 +5,9 @@
 .hubbot-summary[hidden]{display:none!important}
 .hubbot-tabs{display:flex;gap:4px;margin-top:12px;padding:3px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);overflow-x:auto}
 .hubbot-tab{flex:1 1 auto;min-height:36px;padding:7px 11px;border:0;border-radius:8px;background:transparent;color:var(--soft);font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer}
-.hubbot-tab[aria-selected="true"]{background:var(--panel-card-head);color:var(--text);box-shadow:inset 0 0 0 1px var(--border);font-weight:700}
-.hubbot-tab:focus-visible{outline:2px solid var(--cyan);outline-offset:-2px}
+.hubbot-tab[aria-selected="true"],.hubbot-tab.is-active{background:var(--panel-card-head);color:var(--text);box-shadow:inset 0 0 0 1px var(--border);font-weight:700}
+.hubbot-tab:focus-visible{outline:2px solid var(--teal);outline-offset:-2px}
+#hubbotTabKey{display:none!important}
 .hubbot-panel{display:grid;gap:10px;margin-top:12px}
 .hubbot-panel[hidden]{display:none!important}
 .hubbot-card-grid{display:grid;gap:10px}
@@ -416,6 +417,10 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .hubbot-prov-detail-status[hidden]{display:none!important}
 .hubbot-prov-detail-status.is-error{border-color:var(--danger-border);background:var(--error-bg);color:var(--error-text)}
 .hubbot-prov-detail-status.is-success{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
+#hubbotPanelSub:not(.is-provider-detail) #hubbotSubIntro,
+#hubbotPanelSub:not(.is-provider-detail) #hubbotSubCards,
+#hubbotPanelSub:not(.is-provider-detail) #hubbotOauthCard,
+#hubbotPanelSub:not(.is-provider-detail) #hubbotAuthCard{display:none!important}
 #hubbotPanelSub.is-provider-detail #hubbotProviderMasterShell,
 #hubbotPanelSub.is-provider-detail #hubbotSubIntro{display:none!important}
 #hubbotPanelKey.is-provider-detail label[for="hubbotApiProvider"],
@@ -423,6 +428,9 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 #hubbotPanelKey.is-provider-detail #hubbotApiProviderHint,
 #hubbotPanelKey.is-provider-detail #hubbotKeyIntro,
 #hubbotPanelKey.is-provider-detail #hubbotWebSearchSection{display:none!important}
+#hubbotPanelKey.is-websearch-detail > .hubbot-field-grid,
+#hubbotPanelKey.is-websearch-detail #hubbotOpenCodeCard{display:none!important}
+#hubbotPanelKey.is-websearch-detail #hubbotWebSearchSection{display:block!important}
 #hubbotPanelSub.is-provider-detail,
 #hubbotPanelKey.is-provider-detail{gap:9px}
 #hubbotPanelSub.is-provider-detail .hubbot-card,
@@ -430,6 +438,7 @@ dialog.hbr-viewer{width:min(760px,calc(100vw - 24px));max-height:min(88vh,940px)
 .hubbot-sticky-foot{position:sticky;bottom:0;z-index:6;display:grid;gap:8px;margin:12px -2px -4px;padding:10px 2px 4px;background:var(--dialog-bg);border-top:1px solid var(--border)}
 .hubbot-sticky-foot .svc-guide-foot{margin:0;padding-top:0;border-top:0;justify-content:flex-end}
 .hubbot-sticky-foot #hubbotSettingsStatus{margin:0}
+.hubbot-sticky-foot .svc-guide-foot button[hidden]{display:none!important}
 @media(max-width:760px){
  .hubbot-prov-search{width:100%;max-width:none;flex:1 1 100%}
  .hubbot-prov-row{padding:9px 10px;gap:8px}

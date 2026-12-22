@@ -141,6 +141,10 @@ function hubBotProviderIconSvg(providerId) {
    path('M14.8 9v2');
    add('circle', { cx: '6', cy: '9', r: '.8', fill: 'currentColor', stroke: 'none' });
    break;
+  case 'web-search':
+   add('circle', { cx: '8', cy: '8', r: '4.3' });
+   path('M11.2 11.2 15 15');
+   break;
   default:
    add('rect', { x: '3', y: '3.5', width: '12', height: '11', rx: '2.5' });
    add('circle', { cx: '9', cy: '7.4', r: '1.3' });
@@ -194,6 +198,12 @@ function hubBotProviderConnections(cfg) {
  return map;
 }
 
+function hubBotWebSearchKeyConfigured(cfg, flagKey, hintKey) {
+ const src = hubBotPlainObject(cfg) || {};
+ const flag = src[flagKey];
+ return flag === true || flag === 'true' || Boolean(text(src[hintKey]).trim());
+}
+
 function hubBotProviderRows(cfg) {
  const rows = [];
  for (const p of HUBBOT_AUTH_PROVIDERS) {
@@ -209,6 +219,12 @@ function hubBotProviderRows(cfg) {
   kind: 'oauth',
   title: t('OAuth / 구독 토큰 직접 연결', 'OAuth / Direct subscription token'),
   desc: t('발급받은 구독 토큰과 엔드포인트를 직접 입력합니다.', 'Paste an issued subscription token and endpoint.'),
+ });
+ rows.push({
+  id: 'web-search',
+  kind: 'websearch',
+  title: t('웹 검색 (Firecrawl / Tavily)', 'Web Search (Firecrawl / Tavily)'),
+  desc: t('Firecrawl 또는 Tavily 키로 웹 검색을 연결합니다.', 'Connect web search with a Firecrawl or Tavily key.'),
  });
  for (const entry of hubBotProviderCatalog(cfg)) {
   rows.push({
@@ -235,6 +251,17 @@ function hubBotProviderRows(cfg) {
 }
 
 function hubBotProviderRowState(cfg, row, connMap) {
+ if (row.kind === 'websearch') {
+  const firecrawl = hubBotWebSearchKeyConfigured(cfg, 'has_firecrawl_api_key', 'firecrawl_api_key_hint');
+  const tavily = hubBotWebSearchKeyConfigured(cfg, 'has_tavily_api_key', 'tavily_api_key_hint');
+  if (firecrawl || tavily) {
+   const names = [];
+   if (firecrawl) names.push('Firecrawl');
+   if (tavily) names.push('Tavily');
+   return { connected: true, tone: 'is-ok', label: t('연결됨', 'Connected'), hint: names.join(' · ') };
+  }
+  return { connected: false, tone: 'is-off', label: t('미연결', 'Not connected'), hint: row.desc };
+ }
  const info = connMap.get(row.id);
  if (info) {
   if (info.connected || info.connection_status === 'connected') {
@@ -434,6 +461,8 @@ function renderHubBotProviderMaster(cfg, connMap, rows) {
  const sig = JSON.stringify([
   text(cfg && cfg.provider), text(cfg && cfg.auth_type), text(cfg && cfg.model), text(cfg && cfg.base_url),
   cfg && cfg.has_api_key === true, cfg && cfg.has_oauth_token === true,
+  cfg && cfg.has_firecrawl_api_key === true, cfg && cfg.has_tavily_api_key === true,
+  text(cfg && cfg.firecrawl_api_key_hint), text(cfg && cfg.tavily_api_key_hint), text(cfg && cfg.web_search_provider),
   connEntries,
   decorated.map(item => [item.row.id, item.row.kind, item.row.title, item.row.desc, item.state.connected, item.state.tone, item.state.label, item.state.hint]),
  ]);
@@ -486,32 +515,40 @@ function hubBotApplyProviderDetailVisibility() {
  const detail = hubBotProviderDetail;
  const subPanel = $('hubbotPanelSub');
  const keyPanel = $('hubbotPanelKey');
- if (subPanel) subPanel.classList.toggle('is-provider-detail', Boolean(detail && detail.panel === 'hubbotPanelSub'));
- if (keyPanel) keyPanel.classList.toggle('is-provider-detail', Boolean(detail && detail.panel === 'hubbotPanelKey'));
+ const subDetail = Boolean(detail && detail.panel === 'hubbotPanelSub');
+ const keyDetail = Boolean(detail && detail.panel === 'hubbotPanelKey');
+ const webSearchDetail = Boolean(detail && detail.kind === 'websearch');
+ if (subPanel) subPanel.classList.toggle('is-provider-detail', subDetail);
+ if (keyPanel) {
+  keyPanel.classList.toggle('is-provider-detail', keyDetail);
+  keyPanel.classList.toggle('is-websearch-detail', webSearchDetail);
+ }
  const master = $('hubbotProviderMasterShell');
  if (master) master.hidden = Boolean(detail);
  const subHead = $('hubbotProvDetailHeadSub');
- if (subHead) subHead.hidden = !(detail && detail.panel === 'hubbotPanelSub');
+ if (subHead) subHead.hidden = !subDetail;
  const keyHead = $('hubbotProvDetailHeadKey');
- if (keyHead) keyHead.hidden = !(detail && detail.panel === 'hubbotPanelKey');
+ if (keyHead) keyHead.hidden = !keyDetail;
  const intro = $('hubbotSubIntro');
- if (intro) intro.hidden = Boolean(detail);
  const cards = $('hubbotSubCards');
  const oauthCard = $('hubbotOauthCard');
  const authCard = $('hubbotAuthCard');
  const keyIntro = $('hubbotKeyIntro');
  const opencodeCard = $('hubbotOpenCodeCard');
  const webSearch = $('hubbotWebSearchSection');
- const flowActive = Boolean(typeof hubBotAuthFlow !== 'undefined' && hubBotAuthFlow);
+ const directGrid = keyPanel ? Array.from(keyPanel.children).find(child => child.classList && child.classList.contains('hubbot-field-grid')) || null : null;
+ const flow = typeof hubBotAuthFlow !== 'undefined' && hubBotAuthFlow && typeof hubBotAuthFlow === 'object' ? hubBotAuthFlow : null;
+ const flowProvider = flow ? text(flow.provider).trim() : '';
+ const flowMatches = Boolean(detail && flowProvider && flowProvider === text(detail.providerId).trim());
  if (!detail) {
-  if (cards) {
-   cards.hidden = false;
-   for (const card of cards.querySelectorAll('.hubbot-card')) card.hidden = false;
-  }
-  if (oauthCard) oauthCard.hidden = false;
+  if (intro) intro.hidden = true;
+  if (cards) cards.hidden = true;
+  if (oauthCard) oauthCard.hidden = true;
+  if (authCard) authCard.hidden = true;
   if (keyIntro) keyIntro.hidden = false;
   if (webSearch) webSearch.hidden = false;
-  if (authCard) authCard.hidden = !flowActive;
+  if (directGrid) directGrid.hidden = false;
+  if (typeof hubBotSyncFooterMode === 'function') hubBotSyncFooterMode();
   return;
  }
  if (detail.panel === 'hubbotPanelSub') {
@@ -526,19 +563,30 @@ function hubBotApplyProviderDetailVisibility() {
    }
    cards.hidden = !any;
   }
+  if (intro) intro.hidden = true;
   if (oauthCard) oauthCard.hidden = detail.kind === 'sub';
-  if (authCard) authCard.hidden = detail.kind === 'sub' ? !flowActive : true;
+  if (authCard) authCard.hidden = !flowMatches;
   if (keyIntro) keyIntro.hidden = false;
   if (webSearch) webSearch.hidden = false;
   if (opencodeCard) opencodeCard.hidden = true;
+  if (directGrid) directGrid.hidden = false;
+  if (typeof hubBotSyncFooterMode === 'function') hubBotSyncFooterMode();
   return;
  }
  if (cards) cards.hidden = true;
  if (oauthCard) oauthCard.hidden = true;
  if (authCard) authCard.hidden = true;
  if (keyIntro) keyIntro.hidden = true;
- if (webSearch) webSearch.hidden = true;
- if (opencodeCard) opencodeCard.hidden = detail.providerId !== 'opencode';
+ if (detail.kind === 'websearch') {
+  if (webSearch) webSearch.hidden = false;
+  if (opencodeCard) opencodeCard.hidden = true;
+  if (directGrid) directGrid.hidden = true;
+ } else {
+  if (webSearch) webSearch.hidden = true;
+  if (opencodeCard) opencodeCard.hidden = detail.providerId !== 'opencode';
+  if (directGrid) directGrid.hidden = false;
+ }
+ if (typeof hubBotSyncFooterMode === 'function') hubBotSyncFooterMode();
 }
 
 function hubBotUpdateDetailHead(head, row, state) {
@@ -579,11 +627,14 @@ function syncHubBotProviderDetailStatus() {
  const active = detail ? (detail.panel === 'hubbotPanelSub' ? heads[0] : heads[1]) : null;
  const settings = $('hubbotSettingsStatus');
  const auth = $('hubbotAuthStatus');
+ const flow = typeof hubBotAuthFlow !== 'undefined' && hubBotAuthFlow && typeof hubBotAuthFlow === 'object' ? hubBotAuthFlow : null;
+ const flowProvider = flow ? text(flow.provider).trim() : '';
+ const flowMatches = Boolean(detail && flowProvider && flowProvider === text(detail.providerId).trim());
  const candidates = [];
  if (settings && !settings.hidden && text(settings.textContent).trim()) {
   candidates.push({ msg: text(settings.textContent).trim(), isError: settings.classList.contains('error') });
  }
- if (auth && !auth.hidden && text(auth.textContent).trim()) {
+ if (auth && flowMatches && !auth.hidden && text(auth.textContent).trim()) {
   candidates.push({ msg: text(auth.textContent).trim(), isError: auth.classList.contains('error') });
  }
  const chosen = candidates.find(item => item.isError) || candidates[0] || null;
@@ -610,20 +661,70 @@ function hubBotApplyVisibilitySoft() {
  syncHubBotProviderDetailStatus();
 }
 
+function hubBotSubscriptionProviderConnected(providerId) {
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const rows = hubBotProviderRows(cfg);
+ const row = rows.find(item => item.id === providerId);
+ if (!row) return hubBotActiveProviderId(cfg) === providerId;
+ return hubBotProviderRowState(cfg, row, hubBotProviderConnections(cfg)).connected === true;
+}
+
+function hubBotSetFooterButton(id, visible) {
+ const btn = $(id);
+ if (btn) btn.hidden = !visible;
+}
+
+function hubBotSyncFooterMode() {
+ const dlg = $('hubbotSettingsDialog');
+ if (!dlg) return 'other';
+ const detail = hubBotProviderDetail;
+ const subPanel = $('hubbotPanelSub');
+ const keyPanel = $('hubbotPanelKey');
+ let mode = 'other';
+ if (subPanel && !subPanel.hidden) {
+  if (detail && detail.panel === 'hubbotPanelSub' && subPanel.classList.contains('is-provider-detail')) {
+   mode = detail.kind === 'sub' ? 'detail-sub' : 'detail-edit';
+  } else {
+   mode = 'master';
+  }
+ } else if (keyPanel && !keyPanel.hidden) {
+  if (detail && detail.kind === 'websearch') mode = 'detail-websearch';
+  else if (detail && detail.panel === 'hubbotPanelKey') mode = 'detail-edit';
+  else mode = 'master';
+ } else {
+  const selected = HUBBOT_TAB_IDS.find(id => $(id) && $(id).getAttribute('aria-selected') === 'true') || '';
+  mode = selected === 'hubbotTabOps' ? 'ops' : 'other';
+ }
+ dlg.dataset.footerMode = mode;
+ const subConnected = mode === 'detail-sub' && hubBotSubscriptionProviderConnected(detail && detail.providerId);
+ const showTest = mode === 'ops' || mode === 'detail-edit' || (mode === 'detail-sub' && subConnected);
+ const showReset = mode === 'ops' || (mode === 'detail-sub' && subConnected);
+ const showSave = mode === 'ops' || mode === 'detail-edit' || mode === 'detail-websearch';
+ const showAll = mode === 'other';
+ hubBotSetFooterButton('hubbotTestBtn', showAll || showTest);
+ hubBotSetFooterButton('hubbotResetBtn', showAll || showReset);
+ hubBotSetFooterButton('hubbotSaveBtn', showAll || showSave);
+ hubBotSetFooterButton('hubbotCloseBtn', true);
+ return mode;
+}
+
 function hubBotShowPanel(tabId) {
  const target = HUBBOT_TAB_IDS.includes(tabId) ? tabId : HUBBOT_TAB_IDS[0];
+ const visualTab = target === 'hubbotTabKey' ? 'hubbotTabSub' : target;
  const idx = HUBBOT_TAB_IDS.indexOf(target);
  for (const id of HUBBOT_TAB_IDS) {
   const tab = $(id);
   if (!tab) continue;
-  const selected = id === target;
+  const selected = id === visualTab;
   tab.setAttribute('aria-selected', String(selected));
   tab.tabIndex = selected ? 0 : -1;
+  tab.classList.toggle('is-active', selected);
  }
  for (const id of HUBBOT_PANEL_IDS) {
   const panel = $(id);
   if (panel) panel.hidden = id !== HUBBOT_PANEL_IDS[idx];
  }
+ if (typeof hubBotSyncFooterMode === 'function') hubBotSyncFooterMode();
 }
 
 function hubBotTakeProviderFormSnapshot() {
@@ -679,6 +780,7 @@ function hubBotRestoreProviderFormSnapshot(snapshot) {
 
 function hubBotProviderSaveIntent() {
  const detail = hubBotProviderDetail;
+ if (detail && detail.kind === 'websearch') return 'preserve';
  if (detail) {
   if (detail.panel === 'hubbotPanelKey') return 'api';
   if (detail.kind === 'oauth') {
@@ -742,6 +844,7 @@ function hubBotBrowseSnapshotFromConfig(cfg, activeTab) {
 function hubBotReapplyProviderDetailAfterSync(browseTab) {
  const detail = hubBotProviderDetail;
  if (!detail) return;
+ if (detail.kind === 'websearch') return;
  if (detail.kind !== 'api' && detail.panel !== 'hubbotPanelKey') return;
  const savedCfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotBrowseSnapshotFromConfig(savedCfg, browseTab);
@@ -761,14 +864,40 @@ function hubBotReapplyProviderDetailAfterSync(browseTab) {
  if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
 }
 
+function hubBotDiscardProviderDraft() {
+ const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const provider = text(cfg.provider).trim();
+ const oauthBound = cfg.auth_type === 'oauth_bearer' || cfg.auth_type === 'subscription' || provider === 'oauth-bearer';
+ const providerSel = $('hubbotApiProvider');
+ if (providerSel) {
+  if (provider && Array.from(providerSel.options).some(opt => opt.value === provider)) providerSel.value = provider;
+  else if (provider) providerSel.value = provider;
+ }
+ if ($('hubbotApiBaseUrl')) $('hubbotApiBaseUrl').value = text(cfg.base_url);
+ if ($('hubbotApiModel')) $('hubbotApiModel').value = text(cfg.model);
+ if ($('hubbotApiKey')) $('hubbotApiKey').value = '';
+ if ($('hubbotApiKeyClear')) $('hubbotApiKeyClear').checked = false;
+ if ($('hubbotOauthBaseUrl')) $('hubbotOauthBaseUrl').value = text(cfg.oauth_base_url || (oauthBound ? cfg.base_url : ''));
+ if ($('hubbotOauthModel')) $('hubbotOauthModel').value = text(cfg.oauth_model || (oauthBound ? cfg.model : ''));
+ if ($('hubbotOauthToken')) $('hubbotOauthToken').value = '';
+ if ($('hubbotOauthRefreshUrl')) $('hubbotOauthRefreshUrl').value = text(cfg.oauth_refresh_url);
+ if ($('hubbotOauthRefreshToken')) $('hubbotOauthRefreshToken').value = '';
+ hubBotApiDirtyAt = 0;
+ hubBotOauthDirtyAt = 0;
+ if (typeof syncHubBotWebSearchUi === 'function') syncHubBotWebSearchUi(cfg);
+ if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
+}
+
 function hubBotEnterProviderDetail(kind, providerId) {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotProviderDetailSnapshot = hubBotTakeProviderFormSnapshot();
  hubBotProviderLastFocusId = providerId;
+ const panelId = kind === 'api' || kind === 'websearch' ? 'hubbotPanelKey' : 'hubbotPanelSub';
  hubBotProviderDetail = {
   kind,
   providerId,
-  panel: kind === 'api' ? 'hubbotPanelKey' : 'hubbotPanelSub',
+  panel: panelId,
  };
  if (kind === 'api') {
   const sameSaved = text(cfg.provider).trim() === providerId && text(cfg.auth_type).trim() === 'api_key';
@@ -786,6 +915,10 @@ function hubBotEnterProviderDetail(kind, providerId) {
   }
   hubBotShowPanel('hubbotTabKey');
   if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ } else if (kind === 'websearch') {
+  // Web search reuses #hubbotPanelKey's section without touching the saved
+  // LLM API provider selection; the CSS/visibility helpers swap the grids.
+  hubBotShowPanel('hubbotTabKey');
  } else {
   hubBotShowPanel('hubbotTabSub');
  }
@@ -793,9 +926,9 @@ function hubBotEnterProviderDetail(kind, providerId) {
  renderHubBotProviderUi();
  const dlg = $('hubbotSettingsDialog');
  if (dlg) dlg.scrollTop = 0;
- const panel = $(hubBotProviderDetail.panel);
+ const panel = $(panelId);
  if (panel) panel.scrollTop = 0;
- const head = $(hubBotProviderDetail.panel === 'hubbotPanelSub' ? 'hubbotProvDetailHeadSub' : 'hubbotProvDetailHeadKey');
+ const head = $(panelId === 'hubbotPanelSub' ? 'hubbotProvDetailHeadSub' : 'hubbotProvDetailHeadKey');
  const back = head && head.querySelector('.hubbot-prov-back');
  if (back && typeof back.focus === 'function') back.focus({ preventScroll: true });
 }
@@ -803,10 +936,13 @@ function hubBotEnterProviderDetail(kind, providerId) {
 function hubBotResetProviderDetail(opts = {}) {
  const snapshot = hubBotProviderDetailSnapshot;
  const restore = opts.restoreSnapshot === true;
- if (restore && snapshot) hubBotRestoreProviderFormSnapshot(snapshot);
- if (opts.restoreTab && snapshot && snapshot.activeTab) hubBotShowPanel(snapshot.activeTab);
+ if (restore) {
+  if (snapshot) hubBotRestoreProviderFormSnapshot(snapshot);
+  else hubBotDiscardProviderDraft();
+ }
  hubBotProviderDetail = null;
  hubBotProviderDetailSnapshot = null;
+ if (opts.restoreTab) hubBotShowPanel(snapshot && snapshot.activeTab ? snapshot.activeTab : 'hubbotTabSub');
  if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
  renderHubBotProviderUi();
  if (opts.focusRow && hubBotProviderLastFocusId) {
@@ -823,13 +959,32 @@ function hubBotResetProviderDetail(opts = {}) {
 }
 
 function hubBotProviderBack() {
- hubBotResetProviderDetail({ restoreSnapshot: true, restoreTab: true, focusRow: true });
+ hubBotDiscardProviderDraft();
+ hubBotProviderDetail = null;
+ hubBotProviderDetailSnapshot = null;
+ hubBotShowPanel('hubbotTabSub');
+ if (typeof renderHubBotOpenCodeCard === 'function') renderHubBotOpenCodeCard();
+ renderHubBotProviderUi();
+ const dlg = $('hubbotSettingsDialog');
+ if (dlg) dlg.scrollTop = 0;
+ if (hubBotProviderLastFocusId) {
+  const shell = $('hubbotProviderMasterShell');
+  if (shell) {
+   const rows = shell.querySelectorAll('.hubbot-prov-row');
+   let target = null;
+   for (const row of rows) {
+    if (row.dataset.providerId === hubBotProviderLastFocusId) { target = row; break; }
+   }
+   if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+ }
 }
 
-function hubBotHandleProviderTabSwitch(tabId) {
- if (!hubBotProviderDetail) return;
- const hasEdits = hubBotApiDirtyAt > 0 || hubBotOauthDirtyAt > 0;
- hubBotResetProviderDetail({ restoreSnapshot: !hasEdits, restoreTab: false });
+function hubBotHandleProviderTabSwitch() {
+ hubBotDiscardProviderDraft();
+ hubBotProviderDetail = null;
+ hubBotProviderDetailSnapshot = null;
+ renderHubBotProviderUi();
 }
 
 function hubBotOnProviderConfigSynced() {
@@ -855,6 +1010,11 @@ function hubBotOnProviderDialogClosed() {
 
 function renderHubBotProviderUi() {
  hubBotEnsureProviderDetailHeads();
+ for (const id of HUBBOT_TAB_IDS) {
+  const tab = $(id);
+  if (!tab) continue;
+  tab.classList.toggle('is-active', tab.getAttribute('aria-selected') === 'true');
+ }
  if (hubBotPendingProviderResync) {
   hubBotPendingProviderResync = false;
   const browseTab = hubBotResyncBrowseTab;

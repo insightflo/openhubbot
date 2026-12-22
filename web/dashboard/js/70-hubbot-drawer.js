@@ -1125,22 +1125,27 @@ function syncHubBotUi() {
 }
 function activateHubBotTab(tabId, moveFocus = false) {
  const target = HUBBOT_TAB_IDS.includes(tabId) ? tabId : HUBBOT_TAB_IDS[0];
+ // #hubbotTabKey stays in the DOM for panel wiring but is hidden; panelKey
+ // details keep the visible "제공자" tab selected so tabs never appear to jump.
+ const visualTab = target === 'hubbotTabKey' ? 'hubbotTabSub' : target;
  const dlg = $('hubbotSettingsDialog'); if (dlg) dlg.scrollTop = 0;
  if (typeof hubBotHandleProviderTabSwitch === 'function') hubBotHandleProviderTabSwitch(target);
  const idx = HUBBOT_TAB_IDS.indexOf(target);
  for (const id of HUBBOT_TAB_IDS) {
   const tab = $(id);
   if (!tab) continue;
-  const selected = id === target;
+  const selected = id === visualTab;
   tab.setAttribute('aria-selected', String(selected));
   tab.tabIndex = selected ? 0 : -1;
+  tab.classList.toggle('is-active', selected);
  }
  for (const id of HUBBOT_PANEL_IDS) {
   const panel = $(id);
   if (panel) panel.hidden = id !== HUBBOT_PANEL_IDS[idx];
  }
+ if (typeof hubBotSyncFooterMode === 'function') hubBotSyncFooterMode();
  if (moveFocus) {
-  const tab = $(target);
+  const tab = $(visualTab);
   if (tab && typeof tab.focus === 'function') tab.focus();
  }
  if (target === 'hubbotTabOps') void loadHubBotSkills();
