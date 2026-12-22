@@ -13,7 +13,22 @@ var (
 	boxDrawingOnlyRe = regexp.MustCompile(`^\s*[\x{2500}-\x{257f}\s]*[\x{2500}-\x{257f}][\x{2500}-\x{257f}\s]*$`)
 	hcSystemNoiseRe  = regexp.MustCompile(`(?i)^\s*(?:</?hc(?:\b[^>]*)?>.*|\[hc(?:\s+[^\]]*)?\]\s+.*)$`)
 
-	barePromptRe = regexp.MustCompile(`^\s*[>❯›]\s*(?:(?:Type a message|Ask anything|Send a message|Message)\.{0,3})?\s*$`)
+	barePromptRe = regexp.MustCompile(`^\s*[>❯›][\s\x{00a0}]*(?:(?:Type a message|Ask anything|Send a message|Message)\.{0,3})?[\s\x{00a0}]*$`)
+
+	// Bounded bottom input-box detection. Only box-drawing rules are matched so
+	// markdown `---` horizontal rules in assistant prose stay intact.
+	inputBoxPromptRe     = regexp.MustCompile(`^[❯›>][\s\x{00a0}]*.*$`)
+	inputBoxBottomRuleRe = regexp.MustCompile(`^\s*[─━═]{4,}\s*$`)
+	inputBoxTopRuleRe    = regexp.MustCompile(`^\s*[─━═]{2,}(?:[^─━═\n]*[─━═]+)?\s*$`)
+
+	// Claude Code foreground activity/spinner chrome.
+	claudeActiveSpinnerRe = regexp.MustCompile(`^[✻✽✶✳✢·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+.+…(?:\s*\([^)]*\))?$`)
+	claudeChromeSpinnerRe = regexp.MustCompile(`^[✻✽✶✳✢⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+.+…(?:\s*\([^)]*\))?$`)
+	claudeMidDotSpinnerRe = regexp.MustCompile(`^·\s+.+…\s*\([^)]*\)$`)
+	claudeTimingSummaryRe = regexp.MustCompile(`^[✻✽✶✳✢]\s+\S+(?:\s+\S+){0,4}\s+for\s+\d+[smh].*$`)
+	subOutputBlockRe      = regexp.MustCompile(`^\s*⎿`)
+	subOutputSummaryRe    = regexp.MustCompile(`^\s*…\s*\+\d+\s+(?:pending|lines|more)\b`)
+	checkboxTodoRe        = regexp.MustCompile(`^\s*(?:[☐☑☒✔✘◻◼]\s|\[[ xX]\]\s)`)
 
 	backgroundTaskFooterRe = regexp.MustCompile(
 		`(?i)^\s*[●•·◦○]\s+\[\d{2}:\d{2}:\d{2}\]\s+.*\b(?:running|queued|waiting|pending|done|failed|completed)\s*$`,
@@ -178,6 +193,9 @@ func StripTUIFooter(s string) string {
 
 func stripTUIFooterLines(lines []string) []string {
 	end := len(lines)
+	if boxStart := findBottomInputBoxStart(lines); boxStart >= 0 {
+		end = boxStart
+	}
 	sawFooterChrome := false
 	sawTipChrome := false
 	for end > 0 {
@@ -235,6 +253,101 @@ func stripTUIFooterLines(lines []string) []string {
 	return lines[:end]
 }
 
+// findBottomInputBoxStart locates a live bottom input box inside the last 18
+// non-empty lines: a bottom box-drawing rule, 1..6 input lines whose first line
+// starts with the prompt glyph (empty, `/…`, typed text, or placeholder), and
+// a top box-drawing rule (optionally with an embedded label). It returns the
+// index of the top rule so everything from there to the end of the screen is
+// truncated. Returns -1 when no such box exists.
+func findBottomInputBoxStart(lines []string) int {
+	if len(lines) == 0 {
+		return -1
+	}
+	nonEmpty := make([]int, 0, len(lines))
+	for i, raw := range lines {
+		if strings.TrimSpace(StripANSI(raw)) != "" {
+			nonEmpty = append(nonEmpty, i)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return -1
+	}
+	windowStart := 0
+	if len(nonEmpty) > 18 {
+		windowStart = len(nonEmpty) - 18
+	}
+	windowStartLine := nonEmpty[windowStart]
+
+	for pos := len(nonEmpty) - 1; pos >= windowStart; pos-- {
+		bottom := nonEmpty[pos]
+		if !inputBoxBottomRuleRe.MatchString(strings.TrimSpace(StripANSI(lines[bottom]))) {
+			continue
+		}
+		for k := 1; k <= 6; k++ {
+			start := bottom - k
+			top := start - 1
+			if top < windowStartLine {
+				break
+			}
+			// The box lines immediately above the bottom rule must be
+			// contiguous: a blank line ends the input-box block.
+			if strings.TrimSpace(StripANSI(lines[start])) == "" {
+				break
+			}
+			if k > 1 {
+				contiguous := true
+				for j := start; j < bottom; j++ {
+					if strings.TrimSpace(StripANSI(lines[j])) == "" {
+						contiguous = false
+						break
+					}
+				}
+				if !contiguous {
+					break
+				}
+			}
+			if !inputBoxPromptRe.MatchString(StripANSI(lines[start])) {
+				continue
+			}
+			if !inputBoxTopRuleRe.MatchString(strings.TrimSpace(StripANSI(lines[top]))) {
+				continue
+			}
+			return top
+		}
+	}
+	return -1
+}
+
+// markSubOutputLines marks `⎿` result blocks (the marker line, deeper-indented
+// continuation lines, and collapsed summaries) as sub-output so tool-result
+// chrome is never mistaken for foreground agent activity.
+func markSubOutputLines(lines []string) []bool {
+	marked := make([]bool, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if !subOutputBlockRe.MatchString(lines[i]) {
+			continue
+		}
+		indent := leadingSpaceCount(lines[i])
+		marked[i] = true
+		for j := i + 1; j < len(lines); j++ {
+			if strings.TrimSpace(lines[j]) == "" {
+				marked[j] = true
+				continue
+			}
+			if subOutputSummaryRe.MatchString(lines[j]) {
+				marked[j] = true
+				continue
+			}
+			if leadingSpaceCount(lines[j]) > indent {
+				marked[j] = true
+				continue
+			}
+			break
+		}
+	}
+	return marked
+}
+
 func isChromeLine(line string) bool {
 	stripped := strings.TrimSpace(line)
 	if stripped == "" {
@@ -265,6 +378,12 @@ func isChromeLine(line string) bool {
 		return true
 	}
 	if spinnerChromeRe.MatchString(line) {
+		return true
+	}
+	if claudeTimingSummaryRe.MatchString(stripped) {
+		return true
+	}
+	if claudeChromeSpinnerRe.MatchString(stripped) || claudeMidDotSpinnerRe.MatchString(stripped) {
 		return true
 	}
 	if toolResultPreviewRe.MatchString(line) {
@@ -894,10 +1013,19 @@ func ScreenHasForegroundActivity(screen string) bool {
 		tail = lines
 	}
 
+	isSubOutput := markSubOutputLines(tail)
+
 	for i := len(tail) - 1; i >= 0; i-- {
 		raw := tail[i]
 		stripped := strings.TrimSpace(raw)
 		if stripped == "" || horizontalRuleRe.MatchString(stripped) || boxDrawingOnlyRe.MatchString(stripped) {
+			continue
+		}
+		if isSubOutput[i] {
+			continue
+		}
+		// Explicit checkbox todo lines are static task lists, not live work.
+		if checkboxTodoRe.MatchString(raw) {
 			continue
 		}
 		// Historical/bare shell command echo lines (including background dg/hc
@@ -905,6 +1033,12 @@ func ScreenHasForegroundActivity(screen string) bool {
 		// reply on the same screen can still be extracted.
 		if looksLikeShellCommandLine(raw) {
 			continue
+		}
+		if claudeActiveSpinnerRe.MatchString(stripped) {
+			return true
+		}
+		if claudeTimingSummaryRe.MatchString(stripped) {
+			return false
 		}
 		if spinnerChromeRe.MatchString(raw) {
 			return true
