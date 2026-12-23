@@ -46,6 +46,8 @@ pub struct PendingApproval {
     pub requester_alias: String,
     pub target_human_id: String,
     pub source_room_id: Option<String>,
+    #[serde(default)]
+    pub relay_room_id: Option<String>,
     pub options: Vec<String>,
     pub selected_option: Option<String>,
     pub multi_select: bool,
@@ -90,6 +92,8 @@ pub struct CreateDecisionCardRequest {
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_room_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]

@@ -575,6 +575,8 @@ pub enum HubBotAction {
         peer_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<String>,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -2046,13 +2048,14 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_decision_card",
-            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다. Never ask for passwords, API keys, or tokens via plain form fields. For credentials, define a field with type: \"secret\" (requires vault_name; optional vault_kind and service_hint) so the value is collected straight into the encrypted Vault instead of plain text fields.",
+            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다. 주제방/업무 관련 결정은 반드시 task_id(또는 room_id: \"task:<id>\")를 지정해 1:1 DM 방(direct:hubbot / direct:<bot>)이 아닌 주제방(task:<id>)에 카드가 렌더되도록 하세요. Never ask for passwords, API keys, or tokens via plain form fields. For credentials, define a field with type: \"secret\" (requires vault_name; optional vault_kind and service_hint) so the value is collected straight into the encrypted Vault instead of plain text fields.",
             schema_object(
                 json!({
                     "title": str_schema("결정 카드 제목"),
                     "summary": opt_str_schema("결정에 필요한 요약"),
                     "peer_id": opt_str_schema("카드를 요청한 봇(없으면 허브봇)"),
-                    "room_id": opt_str_schema("카드를 올릴 방 ID"),
+                    "room_id": opt_str_schema("카드를 올릴 방 ID. 주제/업무 결정이면 \"task:<id>\"를 사용하세요"),
+                    "task_id": int_schema("주제/업무 결정 카드를 연결할 업무 ID (>0). 지정하면 카드가 1:1 DM이 아닌 주제방 task:<id>에 렌더됩니다"),
                     "options": str_array_schema("선택지 목록(2~6개면 선택형 카드, 비우면 단순 승인/거절)"),
                     "multi_select": bool_schema("true면 여러 선택지 동시 선택 허용"),
                     "allow_other": bool_schema("true면 선택지 외 기타 입력 허용"),
@@ -3003,6 +3006,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 summary: opt_string(args, "summary"),
                 peer_id: opt_string_any(args, &["peer_id", "bot_id"]),
                 room_id: opt_string(args, "room_id"),
+                task_id: opt_i64(args, "task_id"),
                 options: string_list_value(args.get("options")),
                 multi_select: opt_bool(args, "multi_select").unwrap_or(false),
                 allow_other: opt_bool(args, "allow_other").unwrap_or(false),
@@ -4568,6 +4572,11 @@ fn pending_approval_view(entry: &Value, peers: &[PeerInfo], rooms: &[Value]) -> 
     );
     if let Some(answers) = entry.get("answers").filter(|value| !value.is_null()) {
         map.insert("answers".to_owned(), answers.clone());
+    }
+    // Relay room provenance must survive pending-approval compaction so the
+    // card can still route updates back to the originating room.
+    if let Some(relay_room_id) = entry.get("relay_room_id").filter(|value| !value.is_null()) {
+        map.insert("relay_room_id".to_owned(), relay_room_id.clone());
     }
     // Vault lease metadata must survive context compaction so HubBot can
     // still recognize (and refuse) human-only vault lease cards.
@@ -7903,6 +7912,159 @@ fn task_id_exists_in_context_tasks(tasks: &[Value], task_id: i64) -> bool {
         .any(|task| task.get("id").and_then(Value::as_i64) == Some(task_id))
 }
 
+/// Whether a task ledger row is still active (anything except done).
+fn task_is_non_done(task: &Value) -> bool {
+    !task
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("done"))
+}
+
+/// Parse ASCII decimal digits starting at `start`, returning `(value, end)`.
+fn parse_ascii_digits_at(text: &str, start: usize) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    text[start..end].parse::<i64>().ok()
+}
+
+/// Scan one text fragment for explicit task references (`업무#N`, `업무 #N`,
+/// `task:N`) and bare `#N` references. Returns explicit references first in
+/// textual order, followed by bare references in textual order.
+fn scan_decision_card_task_refs(text: &str) -> (Vec<i64>, Vec<i64>) {
+    let mut explicit: Vec<(usize, i64)> = Vec::new();
+    let mut bare: Vec<i64> = Vec::new();
+    for (idx, _) in text.match_indices('#') {
+        let Some(id) = parse_ascii_digits_at(text, idx + 1) else {
+            continue;
+        };
+        let prefix = text[..idx].trim_end();
+        if prefix.ends_with("업무") {
+            explicit.push((idx, id));
+        } else {
+            bare.push(id);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("task:") {
+        if let Some(id) = parse_ascii_digits_at(&lower, idx + "task:".len()) {
+            explicit.push((idx, id));
+        }
+    }
+    explicit.sort_by_key(|(idx, _)| *idx);
+    (explicit.into_iter().map(|(_, id)| id).collect(), bare)
+}
+
+/// Deterministic target-room resolution for `create_decision_card` (Issue
+/// #250). Topic/task decisions must never silently land in a 1:1 DM room.
+///
+/// Priority:
+/// 1. explicit `task_id` (validated against the ledger snapshot)
+/// 2. active turn room (`task:`/`grp:`)
+/// 3. model-supplied `room_id` (`task:`/`grp:`)
+/// 4. scan title/summary/options for explicit task refs, or bare `#N` only
+///    when that ID is a non-done task in `ctx.tasks`
+/// 5. keep the model-supplied `room_id`
+fn resolve_decision_card_target(
+    explicit_task_id: Option<i64>,
+    model_room_id: Option<&str>,
+    title: &str,
+    summary: Option<&str>,
+    options: &[String],
+    ctx: &BrokerContext,
+    requester: &str,
+) -> (Option<String>, Option<i64>) {
+    if let Some(task_id) = explicit_task_id.filter(|id| *id > 0) {
+        let valid = ctx.tasks.is_empty() || task_id_exists_in_context_tasks(&ctx.tasks, task_id);
+        if valid {
+            return (Some(format!("task:{task_id}")), Some(task_id));
+        }
+    }
+
+    let turn_room_id = ctx.turn_room_id.as_deref().map(str::trim);
+    if let Some(room) = turn_room_id
+        .filter(|room| !room.is_empty() && (room.starts_with("task:") || room.starts_with("grp:")))
+    {
+        return (Some(room.to_owned()), None);
+    }
+
+    let model_room = model_room_id.map(str::trim);
+    if let Some(room) = model_room
+        .filter(|room| !room.is_empty() && (room.starts_with("task:") || room.starts_with("grp:")))
+    {
+        return (Some(room.to_owned()), None);
+    }
+
+    let room_allows_scan = model_room.is_none_or(|room| room.starts_with("direct:"));
+    if room_allows_scan && !ctx.tasks.is_empty() {
+        let mut explicit: Vec<i64> = Vec::new();
+        let mut bare: Vec<i64> = Vec::new();
+        let mut scan_text = |text: &str| {
+            let (fragment_explicit, fragment_bare) = scan_decision_card_task_refs(text);
+            explicit.extend(fragment_explicit);
+            bare.extend(fragment_bare);
+        };
+        scan_text(title);
+        if let Some(summary) = summary {
+            scan_text(summary);
+        }
+        for option in options {
+            scan_text(option);
+        }
+
+        let active_ids: Vec<i64> = ctx
+            .tasks
+            .iter()
+            .filter(|task| task_is_non_done(task))
+            .filter_map(|task| task.get("id").and_then(Value::as_i64))
+            .collect();
+        let mut unique_matches: Vec<i64> = Vec::new();
+        for id in explicit.iter().chain(bare.iter()) {
+            if active_ids.contains(id) && !unique_matches.contains(id) {
+                unique_matches.push(*id);
+            }
+        }
+
+        let chosen = if unique_matches.len() == 1 {
+            Some(unique_matches[0])
+        } else if unique_matches.len() > 1 {
+            let assigned: Vec<i64> = unique_matches
+                .iter()
+                .copied()
+                .filter(|id| {
+                    ctx.tasks
+                        .iter()
+                        .find(|task| task.get("id").and_then(Value::as_i64) == Some(*id))
+                        .is_some_and(|task| {
+                            task_assignee_ids(task)
+                                .iter()
+                                .any(|assignee| assignee.eq_ignore_ascii_case(requester))
+                        })
+                })
+                .collect();
+            if assigned.len() == 1 {
+                Some(assigned[0])
+            } else {
+                // Ambiguous bare `#N` refs keep legacy behavior; only
+                // explicit `업무#N`/`task:N` refs disambiguate deterministically.
+                explicit.iter().copied().find(|id| active_ids.contains(id))
+            }
+        } else {
+            None
+        };
+        if let Some(task_id) = chosen {
+            return (Some(format!("task:{task_id}")), Some(task_id));
+        }
+    }
+
+    (model_room_id.map(str::to_owned), None)
+}
+
 fn create_room_preflight_error(members: &[String], peers: &[PeerInfo]) -> Option<String> {
     if members.is_empty() {
         return Some("⛔ 그룹방 참여자를 1명 이상 지정해 주세요.".to_owned());
@@ -9398,6 +9560,7 @@ pub async fn execute_broker_action_with_jobs(
             summary,
             peer_id,
             room_id,
+            task_id,
             options,
             multi_select,
             allow_other,
@@ -9408,19 +9571,18 @@ pub async fn execute_broker_action_with_jobs(
                 .map(|target| resolve_peer_id(target, &peers))
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| HUBBOT_ID.to_owned());
-            // Issue #239: the active turn's trusted task/group room outranks
-            // any model-supplied room so decision cards stay in the room the
-            // human is actually looking at.
-            let turn_room_id = ctx.turn_room_id.as_deref().map(str::trim);
-            let preferred_room_id: Option<&String> = match turn_room_id {
-                Some(room)
-                    if (room.starts_with("task:") || room.starts_with("grp:"))
-                        && !room.is_empty() =>
-                {
-                    ctx.turn_room_id.as_ref()
-                }
-                _ => room_id.as_ref(),
-            };
+            // Issue #239/#250: resolve the card's room deterministically so
+            // topic/task decisions land in their topic room instead of a 1:1
+            // DM room, while unrelated DM cards keep their legacy room.
+            let (source_room_id, resolved_task_id) = resolve_decision_card_target(
+                *task_id,
+                room_id.as_deref(),
+                title,
+                summary.as_deref(),
+                options,
+                ctx,
+                &requester,
+            );
             let fields = match fields_json.as_deref() {
                 None => None,
                 Some(raw) => {
@@ -9435,7 +9597,8 @@ pub async fn execute_broker_action_with_jobs(
                 target_human_id: primary_human_id(&peers),
                 title: title.clone(),
                 summary: summary.clone(),
-                source_room_id: preferred_room_id.cloned(),
+                source_room_id,
+                task_id: resolved_task_id,
                 options: options.clone(),
                 multi_select: *multi_select,
                 allow_other: *allow_other,
