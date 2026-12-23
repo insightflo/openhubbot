@@ -4046,6 +4046,14 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
     Map<String, dynamic>? answers,
   }) async {
     if (_busyIds.contains(approval.id)) return;
+    if (approval.requiresVaultAdmin &&
+        !widget.controller.isVaultUnlocked) {
+      final token = await promptVaultAdminUnlock(
+        context,
+        widget.controller,
+      );
+      if (token == null || !mounted) return;
+    }
     final note = _noteCtrlFor(approval.id).text.trim();
     if (decision == 'revised' && note.isEmpty) {
       setState(() {
@@ -4069,6 +4077,8 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
         selectedOptions: selectedOptions,
         otherText: otherText,
         answers: answers,
+        vaultAdminToken: widget.controller.vaultAdminToken,
+        secretCapable: approval.hasSecretFields,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -4373,6 +4383,14 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
                                             otherText: otherText,
                                             answers: answers,
                                           ),
+                                      onRequestVaultUnlock: () async {
+                                        final token =
+                                            await promptVaultAdminUnlock(
+                                              context,
+                                              widget.controller,
+                                            );
+                                        return token != null;
+                                      },
                                       onRevise: () =>
                                           _decide(approval, 'revised', s),
                                     )

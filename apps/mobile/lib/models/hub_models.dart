@@ -1446,6 +1446,9 @@ class ApprovalField {
     this.defaultValue,
     this.min,
     this.max,
+    this.vaultName,
+    this.vaultKind,
+    this.serviceHint,
   });
 
   final String id;
@@ -1459,6 +1462,11 @@ class ApprovalField {
   final dynamic defaultValue;
   final double? min;
   final double? max;
+
+  /// Vault target metadata for `type: "secret"` fields.
+  final String? vaultName;
+  final String? vaultKind;
+  final String? serviceHint;
 
   String get normalizedType => type.trim().toLowerCase();
 
@@ -1474,6 +1482,12 @@ class ApprovalField {
     'default_value': defaultValue,
     'min': min,
     'max': max,
+    if (vaultName != null && vaultName!.trim().isNotEmpty)
+      'vault_name': vaultName,
+    if (vaultKind != null && vaultKind!.trim().isNotEmpty)
+      'vault_kind': vaultKind,
+    if (serviceHint != null && serviceHint!.trim().isNotEmpty)
+      'service_hint': serviceHint,
   };
 
   factory ApprovalField.fromJson(Map<String, dynamic> json) {
@@ -1491,6 +1505,11 @@ class ApprovalField {
       return null;
     }
 
+    String? optString(Object? raw) {
+      final value = raw?.toString().trim() ?? '';
+      return value.isEmpty ? null : value;
+    }
+
     return ApprovalField(
       id: (json['id'] ?? '').toString(),
       label: (json['label'] ?? json['id'] ?? '').toString(),
@@ -1504,6 +1523,9 @@ class ApprovalField {
       defaultValue: json['default_value'] ?? json['defaultValue'],
       min: optDouble(json['min']),
       max: optDouble(json['max']),
+      vaultName: optString(json['vault_name'] ?? json['vaultName']),
+      vaultKind: optString(json['vault_kind'] ?? json['vaultKind']),
+      serviceHint: optString(json['service_hint'] ?? json['serviceHint']),
     );
   }
 }
@@ -1556,6 +1578,7 @@ class HumanApproval {
     this.allowOther = false,
     this.fields = const [],
     this.answers,
+    this.vaultLease,
   });
 
   final int id;
@@ -1588,6 +1611,10 @@ class HumanApproval {
   final List<ApprovalField> fields;
   final Map<String, dynamic>? answers;
 
+  /// One-time vault lease metadata when the approval grants a bot temporary
+  /// access to a vault entry (`approval.vault_lease`).
+  final VaultLeaseMeta? vaultLease;
+
   final String? decisionNote;
   final String? decidedBy;
   final String createdAt;
@@ -1597,8 +1624,18 @@ class HumanApproval {
 
   bool get isCancelled => status.trim().toLowerCase() == 'cancelled';
 
+  bool get hasSecretFields =>
+      fields.any((f) => f.normalizedType == 'secret');
+
+  /// True when the card needs the Vault admin token before it can be decided.
+  bool get requiresVaultAdmin => hasSecretFields || vaultLease != null;
+
   bool get requiresInput =>
-      fields.isNotEmpty || multiSelect || options.isNotEmpty;
+      fields.isNotEmpty ||
+      multiSelect ||
+      options.isNotEmpty ||
+      hasSecretFields ||
+      vaultLease != null;
 
   HumanApproval copyWith({
     String? status,
@@ -1611,6 +1648,7 @@ class HumanApproval {
     bool? allowOther,
     List<ApprovalField>? fields,
     Map<String, dynamic>? answers,
+    VaultLeaseMeta? vaultLease,
   }) => HumanApproval(
     id: id,
     requesterId: requesterId,
@@ -1633,6 +1671,7 @@ class HumanApproval {
     allowOther: allowOther ?? this.allowOther,
     fields: fields ?? this.fields,
     answers: answers ?? this.answers,
+    vaultLease: vaultLease ?? this.vaultLease,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -1657,6 +1696,7 @@ class HumanApproval {
     'allow_other': allowOther,
     'fields': fields.map((field) => field.toJson()).toList(),
     'answers': answers,
+    if (vaultLease != null) 'vault_lease': vaultLease!.toJson(),
   };
 
   factory HumanApproval.fromJson(Map<String, dynamic> json) => HumanApproval(
@@ -1682,6 +1722,9 @@ class HumanApproval {
     allowOther: json['allow_other'] == true || json['allowOther'] == true,
     fields: _parseApprovalFields(json['fields']),
     answers: _parseApprovalAnswers(json['answers']),
+    vaultLease: VaultLeaseMeta.maybeFromJson(
+      json['vault_lease'] ?? json['vaultLease'],
+    ),
   );
 
   /// Parses `options` defensively: non-list or legacy payloads yield an
@@ -1731,6 +1774,438 @@ List<ApprovalField> _parseApprovalFieldsHelper(Object? raw) {
 Map<String, dynamic>? _parseApprovalAnswersHelper(Object? raw) {
   if (raw is! Map) return null;
   return Map<String, dynamic>.from(raw);
+}
+
+String _vaultString(Map<String, dynamic> json, List<String> keys) {
+  for (final key in keys) {
+    final value = json[key]?.toString().trim() ?? '';
+    if (value.isNotEmpty) return value;
+  }
+  return '';
+}
+
+bool _vaultBool(Map<String, dynamic> json, List<String> keys) {
+  for (final key in keys) {
+    final value = json[key];
+    if (value is bool) return value;
+    if (value is num) return value != 0;
+    if (value is String) {
+      final normalized = value.trim().toLowerCase();
+      if (normalized == 'true' || normalized == '1' || normalized == 'yes') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+int _vaultInt(Map<String, dynamic> json, List<String> keys, {int fallback = 0}) {
+  for (final key in keys) {
+    final value = json[key];
+    if (value is num) return value.toInt();
+    if (value is String) {
+      final parsed = int.tryParse(value.trim());
+      if (parsed != null) return parsed;
+    }
+  }
+  return fallback;
+}
+
+List<String> _vaultStringList(Object? raw) {
+  if (raw is! List) return const <String>[];
+  final values = <String>[];
+  for (final entry in raw) {
+    final value = entry?.toString().trim() ?? '';
+    if (value.isNotEmpty) values.add(value);
+  }
+  return List<String>.unmodifiable(values);
+}
+
+/// One-time vault lease embedded in an approval request.
+class VaultLeaseMeta {
+  const VaultLeaseMeta({
+    this.entryName = '',
+    this.botId = '',
+    this.ttlSeconds = 0,
+    this.reason = '',
+  });
+
+  final String entryName;
+  final String botId;
+  final int ttlSeconds;
+  final String reason;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'entry_name': entryName,
+    'bot_id': botId,
+    'ttl_seconds': ttlSeconds,
+    'reason': reason,
+  };
+
+  factory VaultLeaseMeta.fromJson(Map<String, dynamic> json) => VaultLeaseMeta(
+    entryName: _vaultString(json, const ['entry_name', 'entryName', 'name']),
+    botId: _vaultString(json, const ['bot_id', 'botId']),
+    ttlSeconds: _vaultInt(json, const ['ttl_seconds', 'ttlSeconds', 'ttl']),
+    reason: _vaultString(json, const ['reason', 'note']),
+  );
+
+  static VaultLeaseMeta? maybeFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    return VaultLeaseMeta.fromJson(Map<String, dynamic>.from(raw));
+  }
+}
+
+/// Vault configuration/status reported by `GET /api/vault/status`.
+class VaultStatus {
+  const VaultStatus({
+    this.configured = false,
+    this.adminKeyConfigured = false,
+    this.masterKeyConfigured = false,
+    this.entryCount = 0,
+    this.botKeyCount = 0,
+    this.activeLeaseCount = 0,
+  });
+
+  final bool configured;
+  final bool adminKeyConfigured;
+  final bool masterKeyConfigured;
+  final int entryCount;
+  final int botKeyCount;
+  final int activeLeaseCount;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'configured': configured,
+    'admin_key_configured': adminKeyConfigured,
+    'master_key_configured': masterKeyConfigured,
+    'entry_count': entryCount,
+    'bot_key_count': botKeyCount,
+    'active_lease_count': activeLeaseCount,
+  };
+
+  factory VaultStatus.fromJson(Map<String, dynamic> json) {
+    final adminConfigured = _vaultBool(json, const [
+      'admin_key_configured',
+      'adminKeyConfigured',
+      'admin_key_present',
+      'has_admin_key',
+    ]);
+    final masterConfigured = _vaultBool(json, const [
+      'master_key_configured',
+      'masterKeyConfigured',
+      'master_key_present',
+      'has_master_key',
+    ]);
+    final explicitConfigured = json['configured'];
+    final configured = explicitConfigured is bool
+        ? explicitConfigured
+        : (json.containsKey('configured')
+              ? _vaultBool(json, const ['configured'])
+              : adminConfigured && masterConfigured);
+    return VaultStatus(
+      configured: configured,
+      adminKeyConfigured: adminConfigured,
+      masterKeyConfigured: masterConfigured,
+      entryCount: _vaultInt(json, const [
+        'entry_count',
+        'entryCount',
+        'entries',
+      ]),
+      botKeyCount: _vaultInt(json, const [
+        'bot_key_count',
+        'botKeyCount',
+        'bot_keys',
+      ]),
+      activeLeaseCount: _vaultInt(json, const [
+        'active_lease_count',
+        'activeLeaseCount',
+        'active_leases',
+        'leases',
+      ]),
+    );
+  }
+}
+
+/// Vault session returned by `POST /api/vault/unlock`.
+class VaultUnlockSession {
+  const VaultUnlockSession({required this.token, this.expiresAt});
+
+  final String token;
+  final DateTime? expiresAt;
+
+  factory VaultUnlockSession.fromJson(Map<String, dynamic> json) {
+    final token = _vaultString(json, const [
+      'admin_token',
+      'vault_admin_token',
+      'token',
+    ]);
+    DateTime? expiresAt;
+    final rawTtl = json['expires_in'] ?? json['expiresIn'] ?? json['ttl_seconds'];
+    if (rawTtl is num && rawTtl > 0) {
+      expiresAt = DateTime.now().toUtc().add(Duration(seconds: rawTtl.toInt()));
+    } else {
+      final rawExpires = json['expires_at'] ?? json['expiresAt'];
+      if (rawExpires != null) {
+        expiresAt = DateTime.tryParse(rawExpires.toString())?.toUtc();
+      }
+    }
+    return VaultUnlockSession(token: token, expiresAt: expiresAt);
+  }
+}
+
+/// Masked vault entry metadata (secret values are never returned to mobile).
+class VaultEntry {
+  const VaultEntry({
+    required this.name,
+    this.label = '',
+    this.kind = '',
+    this.serviceHint = '',
+    this.hint = '',
+    this.allowedBots = const <String>[],
+    this.proxy = false,
+    this.lease = false,
+    this.createdAt = '',
+    this.updatedAt = '',
+  });
+
+  final String name;
+  final String label;
+  final String kind;
+  final String serviceHint;
+  final String hint;
+  final List<String> allowedBots;
+  final bool proxy;
+  final bool lease;
+  final String createdAt;
+  final String updatedAt;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'name': name,
+    'label': label,
+    'kind': kind,
+    'service_hint': serviceHint,
+    'hint': hint,
+    'allowed_bots': allowedBots,
+    'proxy': proxy,
+    'lease': lease,
+    'created_at': createdAt,
+    'updated_at': updatedAt,
+  };
+
+  factory VaultEntry.fromJson(Map<String, dynamic> json) => VaultEntry(
+    name: _vaultString(json, const ['name', 'entry_name', 'entryName']),
+    label: _vaultString(json, const ['label', 'title']),
+    kind: _vaultString(json, const ['kind', 'vault_kind', 'type']),
+    serviceHint: _vaultString(json, const ['service_hint', 'serviceHint']),
+    hint: _vaultString(json, const ['hint', 'description']),
+    allowedBots: _vaultStringList(
+      json['allowed_bots'] ?? json['allowedBots'] ?? json['allowed_bot_ids'],
+    ),
+    proxy: _vaultBool(json, const ['proxy', 'proxy_enabled', 'proxyEnabled']),
+    lease: _vaultBool(json, const [
+      'lease',
+      'lease_enabled',
+      'leaseEnabled',
+      'allow_lease',
+    ]),
+    createdAt: _vaultString(json, const ['created_at', 'createdAt']),
+    updatedAt: _vaultString(json, const ['updated_at', 'updatedAt']),
+  );
+}
+
+/// Vault bot API key. [rawKey] (`vbt_...`) is only present on issuance.
+class VaultBotKey {
+  const VaultBotKey({
+    required this.id,
+    this.botId = '',
+    this.label = '',
+    this.createdAt = '',
+    this.lastUsedAt = '',
+    this.revokedAt,
+    this.rawKey,
+  });
+
+  final String id;
+  final String botId;
+  final String label;
+  final String createdAt;
+  final String lastUsedAt;
+  final String? revokedAt;
+  final String? rawKey;
+
+  bool get isRevoked => (revokedAt ?? '').trim().isNotEmpty;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'bot_id': botId,
+    'label': label,
+    'created_at': createdAt,
+    'last_used_at': lastUsedAt,
+    if (revokedAt != null) 'revoked_at': revokedAt,
+    if (rawKey != null) 'key': rawKey,
+  };
+
+  factory VaultBotKey.fromJson(Map<String, dynamic> json) {
+    String? opt(Object? raw) {
+      final value = raw?.toString().trim() ?? '';
+      return value.isEmpty ? null : value;
+    }
+
+    return VaultBotKey(
+      id: _vaultString(json, const ['id', 'key_id', 'keyId']),
+      botId: _vaultString(json, const ['bot_id', 'botId']),
+      label: _vaultString(json, const ['label', 'name']),
+      createdAt: _vaultString(json, const ['created_at', 'createdAt']),
+      lastUsedAt: _vaultString(json, const ['last_used_at', 'lastUsedAt']),
+      revokedAt: opt(json['revoked_at'] ?? json['revokedAt']),
+      rawKey: opt(
+        json['key'] ??
+            json['raw_key'] ??
+            json['rawKey'] ??
+            json['token'],
+      ),
+    );
+  }
+}
+
+/// One-time vault lease granted (or revoked) for a bot.
+class VaultLease {
+  const VaultLease({
+    required this.id,
+    this.entryName = '',
+    this.botId = '',
+    this.ttlSeconds = 0,
+    this.reason = '',
+    this.status = 'active',
+    this.createdAt = '',
+    this.expiresAt = '',
+    this.revokedAt,
+  });
+
+  final String id;
+  final String entryName;
+  final String botId;
+  final int ttlSeconds;
+  final String reason;
+  final String status;
+  final String createdAt;
+  final String expiresAt;
+  final String? revokedAt;
+
+  bool get isActive {
+    final normalized = status.trim().toLowerCase();
+    if (isRevoked) return false;
+    return normalized.isEmpty ||
+        normalized == 'active' ||
+        normalized == 'pending' ||
+        normalized == 'issued';
+  }
+
+  bool get isRevoked => (revokedAt ?? '').trim().isNotEmpty;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'entry_name': entryName,
+    'bot_id': botId,
+    'ttl_seconds': ttlSeconds,
+    'reason': reason,
+    'status': status,
+    'created_at': createdAt,
+    'expires_at': expiresAt,
+    if (revokedAt != null) 'revoked_at': revokedAt,
+  };
+
+  factory VaultLease.fromJson(Map<String, dynamic> json) {
+    String? opt(Object? raw) {
+      final value = raw?.toString().trim() ?? '';
+      return value.isEmpty ? null : value;
+    }
+
+    final revokedAt = opt(json['revoked_at'] ?? json['revokedAt']);
+    return VaultLease(
+      id: _vaultString(json, const ['id', 'lease_id', 'leaseId']),
+      entryName: _vaultString(json, const [
+        'entry_name',
+        'entryName',
+        'entry',
+        'name',
+      ]),
+      botId: _vaultString(json, const ['bot_id', 'botId']),
+      ttlSeconds: _vaultInt(json, const [
+        'ttl_seconds',
+        'ttlSeconds',
+        'ttl',
+      ]),
+      reason: _vaultString(json, const ['reason', 'note']),
+      status: revokedAt != null
+          ? 'revoked'
+          : _vaultString(json, const ['status', 'state']).isEmpty
+          ? 'active'
+          : _vaultString(json, const ['status', 'state']),
+      createdAt: _vaultString(json, const ['created_at', 'createdAt']),
+      expiresAt: _vaultString(json, const [
+        'expires_at',
+        'expiresAt',
+        'expiry',
+      ]),
+      revokedAt: revokedAt,
+    );
+  }
+}
+
+/// Vault audit log row (`GET /api/vault/audit`).
+class VaultAuditEntry {
+  const VaultAuditEntry({
+    this.id = '',
+    this.action = '',
+    this.entryName = '',
+    this.botId = '',
+    this.actor = '',
+    this.detail = '',
+    this.createdAt = '',
+    this.ok = true,
+  });
+
+  final String id;
+  final String action;
+  final String entryName;
+  final String botId;
+  final String actor;
+  final String detail;
+  final String createdAt;
+  final bool ok;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'action': action,
+    'entry_name': entryName,
+    'bot_id': botId,
+    'actor': actor,
+    'detail': detail,
+    'created_at': createdAt,
+    'ok': ok,
+  };
+
+  factory VaultAuditEntry.fromJson(Map<String, dynamic> json) =>
+      VaultAuditEntry(
+        id: _vaultString(json, const ['id', 'audit_id']),
+        action: _vaultString(json, const ['action', 'event', 'type']),
+        entryName: _vaultString(json, const [
+          'entry_name',
+          'entryName',
+          'entry',
+        ]),
+        botId: _vaultString(json, const ['bot_id', 'botId']),
+        actor: _vaultString(json, const ['actor', 'admin', 'user', 'by']),
+        detail: _vaultString(json, const [
+          'detail',
+          'message',
+          'reason',
+          'note',
+        ]),
+        createdAt: _vaultString(json, const ['created_at', 'createdAt', 'at']),
+        ok: !_vaultBool(json, const ['failed', 'error']) &&
+            (json['ok'] != false),
+      );
 }
 
 class LinkSafetyReason {
@@ -5889,6 +6364,7 @@ class CeoInboxDecideItem {
     this.allowOther = false,
     this.fields = const [],
     this.answers,
+    this.vaultLease,
   });
 
   final String key;
@@ -5911,9 +6387,18 @@ class CeoInboxDecideItem {
   final bool allowOther;
   final List<ApprovalField> fields;
   final Map<String, dynamic>? answers;
+  final VaultLeaseMeta? vaultLease;
+
+  bool get hasSecretFields =>
+      fields.any((field) => field.normalizedType == 'secret');
+
+  bool get requiresVaultAdmin => hasSecretFields || vaultLease != null;
 
   bool get requiresInput =>
-      fields.isNotEmpty || multiSelect || options.isNotEmpty;
+      fields.isNotEmpty ||
+      multiSelect ||
+      options.isNotEmpty ||
+      requiresVaultAdmin;
 
   /// Adapts this inbox row into the shared approval form model.
   HumanApproval toHumanApproval() => HumanApproval(
@@ -5933,6 +6418,7 @@ class CeoInboxDecideItem {
     allowOther: allowOther,
     fields: fields,
     answers: answers,
+    vaultLease: vaultLease,
     createdAt: createdAt,
   );
 
@@ -5971,6 +6457,9 @@ class CeoInboxDecideItem {
       allowOther: json['allow_other'] == true || json['allowOther'] == true,
       fields: _parseApprovalFieldsHelper(json['fields']),
       answers: _parseApprovalAnswersHelper(json['answers']),
+      vaultLease: VaultLeaseMeta.maybeFromJson(
+        json['vault_lease'] ?? json['vaultLease'],
+      ),
     );
   }
 }

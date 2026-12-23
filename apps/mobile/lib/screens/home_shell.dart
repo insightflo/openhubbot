@@ -2683,6 +2683,13 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
     Map<String, dynamic>? answers,
   }) async {
     if (_decisionInFlight.contains(item.id)) return;
+    if (item.requiresVaultAdmin && !widget.controller.isVaultUnlocked) {
+      final token = await promptVaultAdminUnlock(
+        context,
+        widget.controller,
+      );
+      if (token == null || !mounted) return;
+    }
     setState(() => _decisionInFlight.add(item.id));
     final s = AppStrings.of(context, widget.controller);
     try {
@@ -2694,6 +2701,8 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
         selectedOptions: selectedOptions,
         otherText: otherText,
         answers: answers,
+        vaultAdminToken: widget.controller.vaultAdminToken,
+        secretCapable: item.hasSecretFields,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -2849,7 +2858,10 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               color: cs.onSurface.withValues(alpha: 0.62),
             ),
           ),
-          if (item.multiSelect || item.allowOther || item.fields.isNotEmpty) ...[
+          if (item.multiSelect ||
+              item.allowOther ||
+              item.fields.isNotEmpty ||
+              item.requiresVaultAdmin) ...[
             const SizedBox(height: 10),
             if (expanded)
               ApprovalFormWidget(
@@ -2875,6 +2887,13 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
                       otherText: otherText,
                       answers: answers,
                     ),
+                onRequestVaultUnlock: () async {
+                  final token = await promptVaultAdminUnlock(
+                    context,
+                    widget.controller,
+                  );
+                  return token != null;
+                },
                 onRevise: () => unawaited(_promptRevise(item)),
               )
             else
@@ -2953,7 +2972,9 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               children: [
                 // Plain single-select option cards approve through their inline
                 // option buttons; hide the option-less blind approve button.
-                if (item.options.isEmpty)
+                // Vault-gated cards (secret fields / vault_lease) must be
+                // unlocked and decided through their interactive form.
+                if (item.options.isEmpty && !item.requiresVaultAdmin)
                   FilledButton.tonalIcon(
                     key: ValueKey('ceo-inbox-approve-${item.id}'),
                     style: FilledButton.styleFrom(
