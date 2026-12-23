@@ -12053,6 +12053,12 @@ fn idle_foreground_slot(turn_id: u64, scope_room_id: &str) -> (ForegroundSlot, C
         sender_id: "human".to_owned(),
         text: "진행 중인 주제방 요청".to_owned(),
         scope_room_id: Some(scope_room_id.to_owned()),
+        progress_context: ProgressNotificationContext::new(
+            scope_room_id,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        ),
     };
     (slot, token)
 }
@@ -15013,5 +15019,468 @@ async fn custom_skill_staging_card_neutralizes_injected_card_markup() {
             .iter()
             .all(|req| !req.path.starts_with("/api/hubbot/skills/custom")),
         "staged skill must wait for confirmation"
+    );
+}
+
+// ---- Issue #254: live telemetry, heartbeat watchdog, nudge context ----
+
+const HEARTBEAT_MARKER: &str = "한동안 아무 소식도 받지 못했습니다";
+const HEARTBEAT_LINE: &str = "예비 모델로 바꿔서 이어서 확인하고 있어요.";
+
+/// LLM mock that answers heartbeat and round requests separately, each after
+/// its own delay. Needs a multi-thread runtime.
+async fn heartbeat_llm(
+    round_delay_ms: u64,
+    heartbeat_delay_ms: u64,
+    heartbeat: (u16, Value),
+) -> MockHttpServer {
+    MockHttpServer::start(move |request| {
+        let is_heartbeat = request.body.contains(HEARTBEAT_MARKER);
+        let delay = if is_heartbeat {
+            heartbeat_delay_ms
+        } else {
+            round_delay_ms
+        };
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(delay)));
+        if is_heartbeat {
+            heartbeat.clone()
+        } else {
+            (200, openai_response_text("최종 결과입니다."))
+        }
+    })
+    .await
+}
+
+async fn heartbeat_broker(context_config: Value) -> MockHttpServer {
+    MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": context_config, "peers": []}))
+        } else if request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else if request.path.starts_with("/api/hubbot/memories") {
+            (200, json!({"memories": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 940}))
+        }
+    })
+    .await
+}
+
+fn heartbeat_requests(llm: &MockHttpServer) -> usize {
+    llm.requests()
+        .iter()
+        .filter(|request| request.body.contains(HEARTBEAT_MARKER))
+        .count()
+}
+
+fn room_posts(broker: &MockHttpServer) -> Vec<String> {
+    broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .map(|request| request.body)
+        .collect()
+}
+
+/// Run one foreground turn against the heartbeat mocks and let any late
+/// watchdog activity surface before returning.
+async fn run_heartbeat_turn(
+    llm: &MockHttpServer,
+    settings: (u64, u64, u64),
+    adjust: impl FnOnce(&mut HubBotTurnRequest),
+) -> (HubBotTurnResponse, MockHttpServer) {
+    let broker = heartbeat_broker(json!({})).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = engine.with_progress_heartbeat(settings.0, settings.1, settings.2);
+    let mut request = turn_request("상황 확인해줘", test_config(&llm.url("/v1")));
+    adjust(&mut request);
+    let response = engine.handle_turn(request).await;
+    sleep(Duration::from_millis(150)).await;
+    (response, broker)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_turn_emits_no_heartbeat() {
+    let llm = heartbeat_llm(0, 0, (200, openai_response_text(HEARTBEAT_LINE))).await;
+    let (response, broker) = run_heartbeat_turn(&llm, (5_000, 5_000, 4), |_| {}).await;
+    assert!(response.text.contains("최종 결과입니다."), "{response:?}");
+    assert_eq!(heartbeat_requests(&llm), 0);
+    assert!(room_posts(&broker).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_job_heartbeat_uses_the_failover_provider_and_records_usage() {
+    let primary = MockHttpServer::start(|_| (500, json!({"error": {"message": "down"}}))).await;
+    let backup_line = format!("[runtime meter: x] {HEARTBEAT_LINE}\n키 {TEST_SECRET}");
+    let backup = heartbeat_llm(700, 0, (200, openai_response_text(&backup_line))).await;
+    let broker = heartbeat_broker(json!({
+        "provider": "openai",
+        "auth_type": "api_key",
+        "model": "test-model",
+        "base_url": primary.url("/v1"),
+        "api_key": TEST_SECRET,
+        "fallback_models": [{
+            "provider": "openai",
+            "model": "backup-model",
+            "base_url": backup.url("/v1"),
+            "api_key": TEST_SECRET
+        }]
+    }))
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let engine = engine.with_progress_heartbeat(60, 10_000, 1);
+    let job = engine
+        .spawn_background_job_with_config(
+            HubBotJobInput::background("로그 점검", "로그를 확인해줘").requested_by("human"),
+            test_config(&primary.url("/v1")),
+        )
+        .expect("spawn job");
+    let record = wait_for_terminal_job(&engine, job.id).await;
+
+    assert_eq!(record.status, HubBotJobStatus::Completed, "{record:?}");
+    assert_eq!(heartbeat_requests(&backup), 1);
+    assert_eq!(
+        heartbeat_requests(&primary),
+        0,
+        "must skip the failing primary"
+    );
+    let posts = room_posts(&broker);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(posts[0].contains(HEARTBEAT_LINE));
+    assert!(!posts[0].contains(TEST_SECRET));
+    assert!(!posts[0].contains("runtime meter"));
+    let receipt = record.receipt.expect("receipt");
+    assert_eq!(
+        receipt.input_tokens,
+        Some(2),
+        "one round plus one heartbeat: {receipt:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_or_silent_heartbeat_posts_nothing_and_backs_off() {
+    for heartbeat in [
+        (500, json!({"error": {"message": "down"}})),
+        (200, openai_response_text("[SILENT]")),
+        (200, openai_response_text("NO_REPLY")),
+        (200, openai_response_text("   ")),
+    ] {
+        let label = heartbeat.1.to_string();
+        let llm = heartbeat_llm(500, 0, heartbeat).await;
+        let (response, broker) = run_heartbeat_turn(&llm, (40, 10_000, 4), |_| {}).await;
+        assert!(response.text.contains("최종 결과입니다."), "{response:?}");
+        assert_eq!(heartbeat_requests(&llm), 1, "{label}");
+        assert!(room_posts(&broker).is_empty(), "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_attempts_stop_at_the_max_count() {
+    let llm = heartbeat_llm(700, 0, (200, openai_response_text("[SILENT]"))).await;
+    let (_, broker) = run_heartbeat_turn(&llm, (40, 20, 2), |_| {}).await;
+    assert_eq!(heartbeat_requests(&llm), 2);
+    assert!(room_posts(&broker).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_still_generating_at_final_answer_never_posts() {
+    let llm = heartbeat_llm(300, 800, (200, openai_response_text(HEARTBEAT_LINE))).await;
+    let (response, broker) = run_heartbeat_turn(&llm, (40, 10_000, 4), |_| {}).await;
+    assert!(response.text.contains("최종 결과입니다."), "{response:?}");
+    assert_eq!(heartbeat_requests(&llm), 1);
+    sleep(Duration::from_millis(900)).await;
+    assert!(room_posts(&broker).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_and_bot_dm_turns_never_get_a_heartbeat() {
+    for voice in [true, false] {
+        let llm = heartbeat_llm(400, 0, (200, openai_response_text(HEARTBEAT_LINE))).await;
+        let (_, broker) = run_heartbeat_turn(&llm, (40, 10_000, 4), |request| {
+            if voice {
+                request.voice_call = true;
+            } else {
+                request.scope_room_id = Some("direct:other-bot".to_owned());
+            }
+        })
+        .await;
+        assert_eq!(heartbeat_requests(&llm), 0, "voice={voice}");
+        assert!(room_posts(&broker).is_empty(), "voice={voice}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routine_and_system_jobs_never_get_a_heartbeat() {
+    for requester in ["routine:daily", "hubbot"] {
+        let llm = heartbeat_llm(400, 0, (200, openai_response_text(HEARTBEAT_LINE))).await;
+        let broker = heartbeat_broker(json!({
+            "provider": "openai",
+            "auth_type": "api_key",
+            "model": "test-model",
+            "base_url": llm.url("/v1"),
+            "api_key": TEST_SECRET
+        }))
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let engine = engine.with_progress_heartbeat(40, 10_000, 4);
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "확인해줘").requested_by(requester),
+                test_config(&llm.url("/v1")),
+            )
+            .expect("spawn job");
+        wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(heartbeat_requests(&llm), 0, "{requester}");
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_eligibility_covers_every_exclusion() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let base = engine
+        .spawn_background_job_with_config(
+            HubBotJobInput::background("점검", "확인해줘").requested_by("human"),
+            HubBotConfig::default(),
+        )
+        .expect("spawn job");
+    let job_is_eligible =
+        |job: &HubBotJobRecord, bot_report: bool, outreach_followup: bool, room: &str| {
+            should_enable_progress_heartbeat(
+                HeartbeatSubject::Job {
+                    job,
+                    bot_report,
+                    outreach_followup,
+                },
+                room,
+            )
+        };
+    assert!(job_is_eligible(&base, false, false, HUBBOT_ROOM_ID));
+    assert!(job_is_eligible(&base, false, false, "grp:topic"));
+    assert!(!job_is_eligible(&base, true, false, HUBBOT_ROOM_ID));
+    assert!(!job_is_eligible(&base, false, true, HUBBOT_ROOM_ID));
+    assert!(!job_is_eligible(&base, false, false, "direct:other-bot"));
+    for requester in [
+        None,
+        Some("hubbot"),
+        Some("Watcher"),
+        Some("system"),
+        Some("routine:cron"),
+        Some("watcher:idle"),
+        Some("system:sweep"),
+    ] {
+        let mut job = base.clone();
+        job.requested_by = requester.map(str::to_owned);
+        assert!(
+            !job_is_eligible(&job, false, false, HUBBOT_ROOM_ID),
+            "{requester:?}"
+        );
+    }
+    let mut detached = base.clone();
+    detached.kind = HubBotJobKind::DetachedTurn;
+    assert!(!job_is_eligible(&detached, false, false, HUBBOT_ROOM_ID));
+    let turn = |voice_call, room| {
+        should_enable_progress_heartbeat(HeartbeatSubject::Turn { voice_call }, room)
+    };
+    assert!(turn(false, HUBBOT_ROOM_ID));
+    assert!(!turn(true, HUBBOT_ROOM_ID));
+    assert!(!turn(false, "direct:other-bot"));
+}
+
+#[tokio::test]
+async fn visible_progress_suppresses_a_stale_heartbeat_and_close_blocks_all_posts() {
+    let broker_server = heartbeat_broker(json!({})).await;
+    let broker =
+        BrokerClient::new(broker_server.base_url.clone(), "hub-token").expect("broker client");
+    let progress = ProgressNotificationContext::new(
+        HUBBOT_ROOM_ID,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let generation_started = Instant::now();
+    let before = progress.telemetry().snapshot().last_user_visible_at;
+    sleep(Duration::from_millis(5)).await;
+    assert!(
+        progress
+            .post_intermediate_assistant_text("원장부터 확인할게요.", &broker)
+            .await
+    );
+    let after = progress.telemetry().snapshot().last_user_visible_at;
+    assert!(after > before, "a real post must reset the silence clock");
+    assert!(
+        !progress
+            .post_heartbeat_text("아직 확인하고 있어요.", &broker, generation_started)
+            .await,
+        "a heartbeat generated before that post is stale"
+    );
+
+    progress.close().await;
+    assert!(
+        !progress
+            .post_heartbeat_text("늦은 진행 알림", &broker, Instant::now())
+            .await
+    );
+    assert!(
+        !progress
+            .post_intermediate_assistant_text("늦은 중간 문장", &broker)
+            .await
+    );
+    let result = execute_broker_action_with_jobs(
+        &HubBotAction::NotifyUserProgress {
+            message: "늦은 알림".to_owned(),
+        },
+        &broker,
+        &BrokerContext::default(),
+        "human",
+        None,
+        Some(progress.clone()),
+    )
+    .await;
+    assert_eq!(result.data["posted"], json!(false));
+    assert_eq!(room_posts(&broker_server).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_notify_progress_suppresses_the_redundant_heartbeat() {
+    let llm = MockHttpServer::start(|request| {
+        if request.body.contains(HEARTBEAT_MARKER) {
+            return (200, openai_response_text(HEARTBEAT_LINE));
+        }
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+        if request.body.contains("\"role\":\"tool\"") {
+            (200, openai_response_text("최종 결과입니다."))
+        } else {
+            (
+                200,
+                openai_response_tool(&[(
+                    "notify_user_progress",
+                    json!({"message": "작업 목록을 확인하고 있어요."}),
+                )]),
+            )
+        }
+    })
+    .await;
+    let (_, broker) = run_heartbeat_turn(&llm, (800, 10_000, 4), |_| {}).await;
+    assert_eq!(heartbeat_requests(&llm), 0);
+    assert_eq!(room_posts(&broker).len(), 1);
+}
+
+#[tokio::test]
+async fn auto_detach_attaches_the_job_id_to_the_previous_progress_context() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let (slot, _) = idle_foreground_slot(7, "grp:topic-1");
+    slot.entered_work_phase.store(true, Ordering::SeqCst);
+    *lock_mutex(&slot.handle) = Some(tokio::spawn(async {
+        sleep(Duration::from_secs(5)).await;
+        detached_turn_job_outcome(&Ok(TurnExecutionOutput::default()), None, None)
+    }));
+    let progress = slot.progress_context.clone();
+    lock_mutex(&engine.foreground).insert("grp:topic-1".to_owned(), slot);
+
+    engine.detach_or_cancel_previous(&scoped_turn_request(Some("grp:topic-1")));
+
+    let job_id = progress.job_id().expect("job id propagated");
+    assert_eq!(progress.telemetry().snapshot().job_id, Some(job_id));
+}
+
+#[tokio::test]
+async fn nudge_prompt_sees_live_state_and_only_same_room_outreach() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let live = |room: &str, title: &str| {
+        let telemetry = TurnLiveTelemetry::new(room, None);
+        telemetry.describe(Some(1), title, &CancellationToken::new());
+        telemetry
+    };
+    let here = live("grp:topic-1", "원장 보고서 찾기");
+    here.set_round(3, 12);
+    here.tool_started("get_report");
+    here.set_waiting_on_bot("bot-b", "데이터봇", "원장 확인");
+    let elsewhere = live("grp:topic-2", "다른 방 비밀 요청");
+    let _here = engine.live_turns.register(here.clone());
+    let _elsewhere = engine.live_turns.register(elsewhere);
+    for (room, message_id, label) in [("grp:topic-1", 11, "조사봇"), ("grp:topic-2", 12, "타방봇")]
+    {
+        engine
+            .pool
+            .upsert_pending_outreach(&PendingOutreachRow {
+                outreach_key: message_id.to_string(),
+                target_peer_id: "bot-x".to_owned(),
+                target_label: label.to_owned(),
+                scope_room_id: room.to_owned(),
+                message_id,
+                summary: "회신 요청".to_owned(),
+                original_request: "확인".to_owned(),
+                created_at_ms: now_ms() as i64,
+                fire_at_ms: now_ms() as i64 + 60_000,
+            })
+            .expect("persist outreach");
+    }
+    let mut request = turn_request("못찾아?", HubBotConfig::default());
+    request.scope_room_id = Some("grp:topic-1".to_owned());
+    let context = BrokerContext::default();
+    let checkpoint =
+        engine.capture_scope_checkpoint(request.turn_scope(), &context, Some("grp:topic-1"), None);
+    let assembly = engine.assemble_checkpoint_prompt(
+        &context,
+        &[],
+        false,
+        &request.text,
+        &request.text,
+        &checkpoint,
+        None,
+    );
+    let system = &assembly.messages[0].content;
+    for expected in [
+        "원장 보고서 찾기",
+        "round 3/12",
+        "step: 보고서 조회",
+        "waiting_bot: 데이터봇",
+        "pending_outreach: 조사봇",
+    ] {
+        assert!(system.contains(expected), "missing {expected}");
+    }
+    assert!(!system.contains("다른 방 비밀 요청"));
+    assert!(!system.contains("타방봇"));
+
+    // The reply from the awaited bot clears the wait.
+    engine.cancel_pending_outreach_followups("bot-b", None);
+    assert!(here.snapshot().waiting_on_bot.is_none());
+}
+
+#[test]
+fn enriched_meter_is_baseline_when_quiet_and_fully_strippable_otherwise() {
+    let redactor = SecretRedactor::default();
+    let telemetry = TurnLiveTelemetry::new(HUBBOT_ROOM_ID, None);
+    let meter = |telemetry: &TurnLiveTelemetry| {
+        format_turn_meter_with_telemetry(
+            2,
+            12,
+            14,
+            18_400,
+            48_000,
+            &telemetry.snapshot(),
+            &redactor,
+        )
+    };
+    assert_eq!(
+        meter(&telemetry),
+        format_turn_meter(2, 12, 14, 18_400, 48_000)
+    );
+
+    telemetry.set_waiting_on_bot("b", "데이터[봇]]", "확인");
+    telemetry.record_failover(crate::llm::LlmFailoverEvent {
+        from_provider: "openai-compat]".to_owned(),
+        from_model: "a".to_owned(),
+        to_provider: "[zai".to_owned(),
+        to_model: "b".to_owned(),
+        error_kind: "provider",
+        fallback_index: 1,
+    });
+    let enriched = meter(&telemetry);
+    assert!(enriched.contains("failover: openai-compat->zai(provider)"));
+    assert!(enriched.contains("waiting: 데이터봇"));
+    assert_eq!(
+        strip_runtime_meter_mentions(&format!("앞 {enriched} 뒤")),
+        "앞  뒤"
     );
 }

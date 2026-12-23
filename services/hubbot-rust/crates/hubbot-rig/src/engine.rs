@@ -16,7 +16,9 @@ use crate::compaction::{
 use crate::config::{
     DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
     chat_work_split_from_env, clamp_soft_detach_ms, extended_tools_from_env,
-    outreach_followup_ms_from_env, text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
+    outreach_followup_ms_from_env, progress_heartbeat_initial_ms_from_env,
+    progress_heartbeat_interval_ms_from_env, progress_heartbeat_max_count_from_env,
+    text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{self, DecisionFactPlan};
@@ -30,7 +32,10 @@ use crate::jobs::{
     BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
     HubBotJobRecord, HubBotJobStatus, JobsError, PendingOutreachRow, TurnDigestInput,
     WorkSessionPool, WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
-    render_working_plan_block, validate_scope_key,
+    format_jobs_context_block_with_live, render_working_plan_block, validate_scope_key,
+};
+use crate::live_turn::{
+    self, LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, tool_phase_label,
 };
 use crate::llm::{
     HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
@@ -961,6 +966,47 @@ impl TurnExecutionError {
 
 type TurnExecutionResult = Result<TurnExecutionOutput, TurnExecutionError>;
 
+/// Reporting progress is not itself the step being reported.
+fn track_tool_start(telemetry: &TurnLiveTelemetry, action: &HubBotAction) {
+    if !matches!(action, HubBotAction::NotifyUserProgress { .. }) {
+        telemetry.tool_started(action.tool_name());
+    }
+}
+
+/// Record a finished broker tool and, after a successful outreach, which bot
+/// the turn is now waiting on.
+fn track_tool_finish(
+    telemetry: &TurnLiveTelemetry,
+    action: &HubBotAction,
+    result: &crate::tools::ActionExecutionResult,
+    peers: &[PeerInfo],
+) {
+    if matches!(action, HubBotAction::NotifyUserProgress { .. }) {
+        return;
+    }
+    telemetry.tool_finished(action.tool_name(), result.ok);
+    if result.ok
+        && let Some((bot_id, outreach_text, _)) = outreach_dedup_parts(action)
+    {
+        let peer = resolve_peer(bot_id, peers);
+        let display = peer
+            .map(PeerInfo::display_label)
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| bot_id.to_owned());
+        telemetry.set_waiting_on_bot(
+            peer.map(|peer| peer.id.trim()).unwrap_or(bot_id.trim()),
+            &display,
+            &clip_chars(&outreach_text, 120),
+        );
+    }
+}
+
+#[path = "engine_heartbeat.rs"]
+mod heartbeat;
+use heartbeat::{
+    HeartbeatSettings, HeartbeatSubject, should_enable_progress_heartbeat, spawn_progress_watchdog,
+};
+
 struct ForegroundSlot {
     turn_id: u64,
     token: CancellationToken,
@@ -973,6 +1019,8 @@ struct ForegroundSlot {
     /// report is posted back there, so topic/group rooms keep their scoped
     /// replies in-room instead of falling back to the operations room.
     scope_room_id: Option<String>,
+    /// The turn's progress channel, so auto-detach can attach the job id.
+    progress_context: ProgressNotificationContext,
 }
 
 /// Parse a wire job-status string into the durable status enum.
@@ -3331,6 +3379,54 @@ pub fn format_turn_meter(
     )
 }
 
+/// Silence after which the meter asks the model to report progress itself.
+const METER_SILENCE_HINT_SECS: u64 = 25;
+
+/// [`format_turn_meter`] plus live failover, waiting-bot, and silence hints.
+/// With none of them present the line is exactly the baseline.
+fn format_turn_meter_with_telemetry(
+    round: usize,
+    max_rounds: usize,
+    elapsed_secs: u64,
+    approx_ctx_chars: usize,
+    budget_chars: usize,
+    live: &TurnLiveSnapshot,
+    redactor: &SecretRedactor,
+) -> String {
+    let mut meter = format_turn_meter(
+        round,
+        max_rounds,
+        elapsed_secs,
+        approx_ctx_chars,
+        budget_chars,
+    );
+    let clean = |value: &str| live_turn::clean_fragment(&redactor.redact(value), 40);
+    let mut suffix = String::new();
+    if let Some(event) = &live.last_failover {
+        suffix.push_str(&format!(
+            " | failover: {}->{}({})",
+            clean(&event.from_provider),
+            clean(&event.to_provider),
+            event.error_kind
+        ));
+    }
+    if let Some(waiting) = &live.waiting_on_bot {
+        suffix.push_str(&format!(" | waiting: {}", clean(&waiting.display_name)));
+    }
+    let silent_secs = live.last_user_visible_at.elapsed().as_secs();
+    if silent_secs >= METER_SILENCE_HINT_SECS {
+        suffix.push_str(&format!(
+            " | silent: {silent_secs}s (notify_user_progress 권장)"
+        ));
+    }
+    if !suffix.is_empty() {
+        meter.pop();
+        meter.push_str(&suffix);
+        meter.push(']');
+    }
+    meter
+}
+
 fn strip_runtime_meter_mentions(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let mut rest = text;
@@ -4766,6 +4862,7 @@ async fn complete_with_transient_retry(
         error = %error,
         "transient LLM failure; retrying exactly once after a short pause"
     );
+    live_turn::note_retry();
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(LlmError::Cancelled),
@@ -5159,6 +5256,8 @@ struct BackgroundRuntime {
     /// Shared fail-quiet defect telemetry sink so background jobs report
     /// genuine broker/tool failures exactly like foreground turns.
     defect_sink: DefectReportSink,
+    /// Heartbeat timing inherited from the spawning engine.
+    heartbeat: HeartbeatSettings,
 }
 
 /// Synchronous adapter exposed to `tools.rs` for job actions.
@@ -5301,6 +5400,12 @@ pub struct HubBotEngine {
     /// `Some(0)` explicitly disables soft detach; `None` falls back to config/defaults.
     voice_soft_detach_env: Option<u64>,
     text_soft_detach_env: Option<u64>,
+    /// Automatic progress heartbeat timing
+    /// (`HUBBOT_PROGRESS_HEARTBEAT_{INITIAL_MS,INTERVAL_MS,MAX_COUNT}`).
+    progress_heartbeat: HeartbeatSettings,
+    /// Running turns and jobs; the pool's registry, so background prompt
+    /// engines built on the same pool see the same entries.
+    live_turns: LiveTurnRegistry,
     /// Whether immediate work-session offload (chat/work split) is enabled
     /// (`HUBBOT_CHAT_WORK_SPLIT`, default true).
     chat_work_split_enabled: bool,
@@ -5465,10 +5570,13 @@ impl HubBotEngine {
     pub fn new(broker: Arc<BrokerClient>, pool: WorkSessionPool) -> Self {
         let last_auth_config = Arc::new(Mutex::new(None));
         let sink_broker = Arc::clone(&broker);
+        let live_turns = pool.live_turns();
         Self {
             broker,
             http: reqwest::Client::new(),
             pool,
+            live_turns,
+            progress_heartbeat: HeartbeatSettings::from_env(),
             foreground: Arc::new(Mutex::new(HashMap::new())),
             pending_batches: Arc::new(Mutex::new(HashMap::new())),
             recent_executed_outreach: Arc::new(Mutex::new(HashMap::new())),
@@ -5504,6 +5612,22 @@ impl HubBotEngine {
     /// `HUBBOT_REPORT_COALESCE_MS` (default 4000ms).
     pub fn with_report_coalesce_ms(mut self, coalesce_ms: u64) -> Self {
         self.report_coalesce_ms = coalesce_ms;
+        self
+    }
+
+    /// Override heartbeat timing without touching the process environment.
+    #[cfg(test)]
+    fn with_progress_heartbeat(
+        mut self,
+        initial_ms: u64,
+        interval_ms: u64,
+        max_count: u64,
+    ) -> Self {
+        self.progress_heartbeat = HeartbeatSettings {
+            progress_heartbeat_initial_ms: initial_ms,
+            progress_heartbeat_interval_ms: interval_ms,
+            progress_heartbeat_max_count: max_count,
+        };
         self
     }
 
@@ -5740,6 +5864,7 @@ impl HubBotEngine {
         if from_id.is_empty() && reply_to_id.is_none() {
             return None;
         }
+        self.live_turns.clear_waiting_on_bot(from_id);
         let reply_matches = |entry: &PendingOutreachFollowup| {
             reply_to_id.is_some_and(|id| id == entry.outreach_message_id)
         };
@@ -7229,6 +7354,7 @@ impl HubBotEngine {
             extended_tools: self.extended_tools,
             outreach_followups: self.outreach_followup_state(),
             defect_sink: self.defect_sink.clone(),
+            heartbeat: self.progress_heartbeat,
         };
         Ok(spawn_background_job_with_runtime(&runtime, input)?)
     }
@@ -7287,6 +7413,9 @@ impl HubBotEngine {
                 Some(self.pool.clone()),
                 Arc::clone(&turn_progress_notified),
             );
+            progress_context
+                .telemetry()
+                .describe(None, &clip_chars(&request.text, 80), &token);
             let engine = self.clone();
             let worker_request = request.clone();
             let worker_token = token.clone();
@@ -7380,6 +7509,11 @@ impl HubBotEngine {
             Some(self.pool.clone()),
             Arc::clone(&turn_progress_notified),
         );
+        progress_context.telemetry().describe(
+            Some(turn_id),
+            &clip_chars(&request.text, 80),
+            &token,
+        );
         let (result_tx, mut result_rx) = oneshot::channel::<TurnExecutionResult>();
 
         let engine = self.clone();
@@ -7426,6 +7560,7 @@ impl HubBotEngine {
             sender_id: request.sender_id.clone(),
             text: request.text.clone(),
             scope_room_id: request.scope_room_id.clone(),
+            progress_context: progress_context.clone(),
         };
         let slot_key = request.foreground_slot_key().to_owned();
         lock_mutex(&self.foreground).insert(slot_key.clone(), slot);
@@ -7630,6 +7765,7 @@ impl HubBotEngine {
             .register_detached(input, previous.token.clone(), handle)
         {
             Ok(job) => {
+                previous.progress_context.set_job_id(job.id);
                 tracing::info!(
                     job_id = job.id,
                     turn_id = previous.turn_id,
@@ -7668,17 +7804,40 @@ impl HubBotEngine {
         // turn itself is never aborted on a timer. Voice sanitization stays
         // here (not in the caller) so a detached turn's completion report is
         // always voice-sanitized before it is posted.
-        let outcome = self
-            .execute_turn_inner(
-            request.clone(),
-            cancellation,
-            entered_work_phase,
-            usage,
-            trace,
-            progress_context,
+        let telemetry = progress_context.telemetry().clone();
+        let _live = self.live_turns.register(telemetry.clone());
+        let _watchdog = should_enable_progress_heartbeat(
+            HeartbeatSubject::Turn {
+                voice_call: request.voice_call,
+            },
+            progress_context.room_id(),
         )
-        .await
-        .map(|mut output| {
+        .then(|| {
+            spawn_progress_watchdog(
+                self.progress_heartbeat,
+                &progress_context,
+                Arc::clone(&self.broker),
+                usage.clone(),
+                &request.text,
+                &cancellation,
+            )
+        })
+        .flatten();
+        let outcome = live_turn::scope_turn(
+            telemetry,
+            Box::pin(self.execute_turn_inner(
+                request.clone(),
+                cancellation,
+                entered_work_phase,
+                usage,
+                trace,
+                progress_context.clone(),
+            )),
+        )
+        .await;
+        // No progress line may land once the final answer is due.
+        progress_context.close().await;
+        let outcome = outcome.map(|mut output| {
             output.text = strip_runtime_meter_mentions(&output.text);
             if !output.staged
                 && (output.text.trim().is_empty() || is_silent_reply_marker(&output.text))
@@ -8004,6 +8163,8 @@ impl HubBotEngine {
             .build_llm_client(&selected_config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         let tools = hubbot_chat_tool_definitions(self.extended_tools);
+        let telemetry = progress_context.telemetry().clone();
+        telemetry.set_heartbeat_config(selected_config.clone());
         let prompt_assembly = self.assemble_checkpoint_prompt(
             context,
             &peers,
@@ -8263,17 +8424,31 @@ impl HubBotEngine {
                 );
                 continue;
             }
-            let meter = format_turn_meter(
-                round.saturating_add(1),
-                FOREGROUND_MAX_TOOL_ROUNDS,
-                trace_elapsed_ms(&trace) / 1000,
-                approx_context_chars(&messages),
-                active_checkpoint.scope.prompt_budget_chars(),
-            );
+            telemetry.set_round(round.saturating_add(1), FOREGROUND_MAX_TOOL_ROUNDS);
+            let meter = if is_unattended_routine {
+                format_turn_meter(
+                    round.saturating_add(1),
+                    FOREGROUND_MAX_TOOL_ROUNDS,
+                    trace_elapsed_ms(&trace) / 1000,
+                    approx_context_chars(&messages),
+                    active_checkpoint.scope.prompt_budget_chars(),
+                )
+            } else {
+                format_turn_meter_with_telemetry(
+                    round.saturating_add(1),
+                    FOREGROUND_MAX_TOOL_ROUNDS,
+                    trace_elapsed_ms(&trace) / 1000,
+                    approx_context_chars(&messages),
+                    active_checkpoint.scope.prompt_budget_chars(),
+                    &telemetry.snapshot(),
+                    &brain_redactor,
+                )
+            };
             messages.push(LlmMessage::user(meter.clone()));
             runtime_meter_line = Some(meter);
             segment_round = segment_round.saturating_add(1);
 
+            telemetry.set_llm_in_flight(true);
             let round_completion = complete_tool_round_with_overflow_retry(
                 &llm,
                 &mut messages,
@@ -8296,6 +8471,7 @@ impl HubBotEngine {
                 LlmError::Cancelled => TurnExecutionError::Cancelled,
                 other => TurnExecutionError::Engine(EngineError::Llm(other)),
             })?;
+            telemetry.set_llm_in_flight(false);
             if let Some(outcome) = round_completion.overflow_compaction {
                 handoff_state.note_compaction();
                 last_compaction_tokens_after = Some(outcome.tokens_after);
@@ -8540,6 +8716,7 @@ impl HubBotEngine {
                     extended_tools: self.extended_tools,
                     outreach_followups: self.outreach_followup_state(),
                     defect_sink: self.defect_sink.clone(),
+                    heartbeat: self.progress_heartbeat,
                 },
                 batch_id,
                 source_room_id: Some(request.reply_room_id().to_owned()),
@@ -8936,6 +9113,7 @@ impl HubBotEngine {
                         }
                         record_shared_tool_calls(&usage, group_calls.len());
                         let tool_start = trace_elapsed_ms(&trace);
+                        track_tool_start(&telemetry, &action);
                         let result = execute_broker_action_with_jobs(
                             &action,
                             &self.broker,
@@ -8945,6 +9123,7 @@ impl HubBotEngine {
                             Some(progress_context.clone()),
                         )
                         .await;
+                        track_tool_finish(&telemetry, &action, &result, &peers);
                         // Genuine broker/tool failures (HTTP 4xx/5xx, validation
                         // or schema rejections, e.g. a broker-side task_id
                         // rejection) become automatic GitHub issue telemetry.
@@ -9115,6 +9294,7 @@ impl HubBotEngine {
                     let ctx_snapshot = Arc::clone(&ctx_snapshot);
                     let actor_id = actor_id.clone();
                     let handler = handler.clone();
+                    track_tool_start(&telemetry, &action);
                     read_tasks.spawn(async move {
                         let result = execute_broker_action_with_jobs(
                             &action,
@@ -9140,6 +9320,7 @@ impl HubBotEngine {
                     // become defect telemetry exactly like direct executions.
                     self.defect_sink
                         .report_broker_tool_failure(&action, &result);
+                    track_tool_finish(&telemetry, &action, &result, &peers);
                     record_shared_tool_calls(&usage, group_calls.len());
                     round_read_executed = round_read_executed.saturating_add(1);
                     non_duplicate_non_confirm_count =
@@ -9666,7 +9847,7 @@ impl HubBotEngine {
             },
             system_prompt_extra: extra,
             jobs_context_block: if include_checkpoint_details {
-                format_jobs_context_block(&jobs)
+                self.live_jobs_context_block(context, checkpoint, &jobs)
             } else {
                 String::new()
             },
@@ -9705,6 +9886,56 @@ impl HubBotEngine {
             current_time_block: context.formatted_current_time_block(),
             cross_room_activity_block,
         })
+    }
+
+    /// The jobs block plus live telemetry this scope may see. A room sees its
+    /// own running work; the operations room sees all; a background job sees
+    /// its attributable jobs; routines see none.
+    fn live_jobs_context_block(
+        &self,
+        context: &BrokerContext,
+        checkpoint: Option<&ScopeContextCheckpoint>,
+        jobs: &[HubBotJobRecord],
+    ) -> String {
+        let redactor = secret_redactor_for_config(&context.config);
+        let room_id = match checkpoint.map(|checkpoint| &checkpoint.scope) {
+            Some(TurnScope::Foreground { room_id }) => Some(room_id.as_str()),
+            Some(TurnScope::BackgroundJob { .. }) => None,
+            _ => return format_jobs_context_block(jobs),
+        };
+        let live = self
+            .live_turns
+            .snapshots()
+            .into_iter()
+            .filter(|snapshot| {
+                if snapshot.cancelled {
+                    return false;
+                }
+                let listed = snapshot
+                    .job_id
+                    .is_some_and(|id| jobs.iter().any(|job| job.id == id));
+                match room_id {
+                    Some(room) => snapshot.room_id == room || (listed && room == HUBBOT_ROOM_ID),
+                    None => listed,
+                }
+            })
+            .map(|snapshot| snapshot.redacted(&redactor))
+            .collect::<Vec<_>>();
+        let outreach = room_id
+            .map(|room| {
+                self.pool
+                    .load_pending_outreach()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| row.scope_room_id == room)
+                    .map(|mut row| {
+                        row.summary = redactor.redact(&row.summary);
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        format_jobs_context_block_with_live(jobs, &live, &outreach)
     }
 
     /// Assemble the immutable `[system + initial history + user]` checkpoint
@@ -9868,6 +10099,7 @@ impl HubBotEngine {
                 extended_tools: self.extended_tools,
                 outreach_followups: self.outreach_followup_state(),
                 defect_sink: self.defect_sink.clone(),
+                heartbeat: self.progress_heartbeat,
             },
             batch_id: None,
             source_room_id: Some(request.reply_room_id().to_owned()),
@@ -10610,6 +10842,7 @@ async fn run_outreach_followup_wakeup(
         extended_tools,
         outreach_followups: state,
         defect_sink,
+        heartbeat: HeartbeatSettings::from_env(),
     };
     match spawn_background_job_with_runtime(&runtime, input) {
         Ok(job) => tracing::info!(
@@ -10703,16 +10936,31 @@ async fn run_background_job(
     lock_trace_recorder(&trace).set_goal(goal_source);
     let started = Instant::now();
     let actor_label = format!("job:{}", job.id);
-    let result = run_background_job_inner(
-        runtime,
-        job,
-        cancellation,
-        steering,
-        extras,
-        usage.clone(),
-        trace.clone(),
+    let progress_context = ProgressNotificationContext::new(
+        job.source_room_id.as_deref().unwrap_or(HUBBOT_ROOM_ID),
+        Some(job.id),
+        Some(runtime.pool.clone()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let telemetry = progress_context.telemetry().clone();
+    telemetry.describe(None, &clip_chars(&job.title, 80), &cancellation);
+    let _live = runtime.pool.live_turns().register(telemetry.clone());
+    let result = live_turn::scope_turn(
+        telemetry,
+        Box::pin(run_background_job_inner(
+            runtime,
+            job,
+            cancellation,
+            steering,
+            extras,
+            usage.clone(),
+            trace.clone(),
+            progress_context.clone(),
+        )),
     )
     .await;
+    // No progress line may land once the job's report is due.
+    progress_context.close().await;
     let receipt = finish_shared_usage(&usage, started.elapsed().as_millis() as u64);
     if let Err(error) = &result {
         record_turn_level_error_span(&trace, "job", error);
@@ -10772,6 +11020,7 @@ async fn refresh_background_context_for_handoff(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_background_job_inner(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
@@ -10780,6 +11029,7 @@ async fn run_background_job_inner(
     extras: BackgroundJobExtras,
     usage: SharedUsageAccumulator,
     trace: SharedTraceRecorder,
+    progress_context: ProgressNotificationContext,
 ) -> crate::jobs::JobExecutionResult {
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
@@ -10896,12 +11146,29 @@ async fn run_background_job_inner(
             "mandatory background checkpoint text exceeds scope budget; optional context dropped"
         );
     }
-    let progress_context = ProgressNotificationContext::new(
-        job.source_room_id.as_deref().unwrap_or(HUBBOT_ROOM_ID),
-        Some(job.id),
-        Some(runtime.pool.clone()),
-        Arc::new(AtomicBool::new(false)),
+    let telemetry = progress_context.telemetry().clone();
+    telemetry.set_heartbeat_config(context.config.clone());
+    let speaks_progress = should_enable_progress_heartbeat(
+        HeartbeatSubject::Job {
+            job: &job,
+            bot_report: report_context.is_some(),
+            outreach_followup: is_outreach_followup,
+        },
+        progress_context.room_id(),
     );
+    let _watchdog = speaks_progress
+        .then(|| {
+            spawn_progress_watchdog(
+                runtime.heartbeat,
+                &progress_context,
+                Arc::clone(&runtime.broker),
+                usage.clone(),
+                &job.prompt,
+                &cancellation,
+            )
+        })
+        .flatten();
+    let mut runtime_meter_line: Option<String> = None;
     let mut base_messages = prompt_assembly.messages;
     let mut base_messages_len = base_messages.len();
     let mut messages = base_messages.clone();
@@ -11146,6 +11413,43 @@ async fn run_background_job_inner(
         }
         segment_round = segment_round.saturating_add(1);
 
+        telemetry.set_round(round.saturating_add(1), BACKGROUND_JOB_MAX_TOOL_ROUNDS);
+        if let Some(previous_meter) = runtime_meter_line.take()
+            && let Some(index) = messages.iter().rposition(|message| {
+                message.role == LlmRole::User && message.content == previous_meter
+            })
+        {
+            messages.remove(index);
+        }
+        // Unattended work gets the meter only when it has something live to
+        // report, and only if a person is waiting for it.
+        if speaks_progress {
+            let elapsed = trace_elapsed_ms(&trace) / 1000;
+            let chars = approx_context_chars(&messages);
+            let budget = active_checkpoint.scope.prompt_budget_chars();
+            let meter = format_turn_meter_with_telemetry(
+                round.saturating_add(1),
+                BACKGROUND_JOB_MAX_TOOL_ROUNDS,
+                elapsed,
+                chars,
+                budget,
+                &telemetry.snapshot(),
+                &brain_redactor,
+            );
+            let baseline = format_turn_meter(
+                round.saturating_add(1),
+                BACKGROUND_JOB_MAX_TOOL_ROUNDS,
+                elapsed,
+                chars,
+                budget,
+            );
+            if meter != baseline {
+                messages.push(LlmMessage::user(meter.clone()));
+                runtime_meter_line = Some(meter);
+            }
+        }
+
+        telemetry.set_llm_in_flight(true);
         let round_completion = match complete_tool_round_with_overflow_retry(
             &llm,
             &mut messages,
@@ -11168,6 +11472,7 @@ async fn run_background_job_inner(
             Ok(completion) => completion,
             Err(error) => return Err(error.to_string()),
         };
+        telemetry.set_llm_in_flight(false);
         if let Some(outcome) = round_completion.overflow_compaction {
             handoff_state.note_compaction();
             last_compaction_tokens_after = Some(outcome.tokens_after);
@@ -11412,6 +11717,7 @@ async fn run_background_job_inner(
                 }
                 record_shared_tool_calls(&usage, group_calls.len());
                 let tool_start = trace_elapsed_ms(&trace);
+                track_tool_start(&telemetry, &action);
                 let result = execute_broker_action_with_jobs(
                     &action,
                     &runtime.broker,
@@ -11421,6 +11727,7 @@ async fn run_background_job_inner(
                     Some(progress_context.clone()),
                 )
                 .await;
+                track_tool_finish(&telemetry, &action, &result, &peers);
                 // Background jobs (including bot-report digestion with its
                 // upsert_bot_schedule bookkeeping) report genuine broker/tool
                 // failures as automatic GitHub issue telemetry, fail-quiet.

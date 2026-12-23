@@ -1,10 +1,11 @@
 use crate::engine::{PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals};
+use crate::live_turn::{LiveTurnRegistry, TurnLiveSnapshot, clean_fragment, tool_phase_label};
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
@@ -879,6 +880,8 @@ struct PoolInner {
     /// Lease identity granted to every job this pool runs. Recovery sweeps
     /// use it to tell a live executor's lease from a dead process's lease.
     lease_owner: String,
+    /// Running turns and jobs, shared by every engine using this pool.
+    live_turns: LiveTurnRegistry,
 }
 
 impl PoolInner {
@@ -1270,10 +1273,16 @@ impl WorkSessionPool {
                 emitted_batches: Mutex::new(HashSet::new()),
                 on_report: Arc::new(on_report),
                 lease_owner: format!("hubbot-rig-pool-{}", std::process::id()),
+                live_turns: LiveTurnRegistry::default(),
             }),
         };
         pool.recover_interrupted_jobs()?;
         Ok(pool)
+    }
+
+    /// Live execution telemetry registry (in memory only).
+    pub fn live_turns(&self) -> LiveTurnRegistry {
+        self.inner.live_turns.clone()
     }
 
     /// Mark rows orphaned by a previous process as failed. Returns the number
@@ -3288,19 +3297,148 @@ pub fn format_jobs_context_block(jobs: &[HubBotJobRecord]) -> String {
     }
     let mut out = String::from("[background_jobs]");
     for job in jobs {
-        out.push_str(&format!(
-            "\n- #{} [{}] {}{}",
-            job.id,
-            job.status.as_str(),
-            clip(&job.title, 80),
-            job.batch_id
-                .as_ref()
-                .map(|batch| format!(" (batch: {batch})"))
-                .unwrap_or_default()
-        ));
+        out.push_str(&job_context_line(job));
     }
     out.push_str("\n[/background_jobs]");
     out
+}
+
+const LIVE_BLOCK_MAX_JOBS: usize = 5;
+const LIVE_BLOCK_MAX_OUTREACH: usize = 3;
+/// Ceiling on everything added on top of the baseline jobs block, so live
+/// telemetry can never push the prompt budget into dropping it.
+const LIVE_BLOCK_MAX_CHARS: usize = 1_200;
+
+fn live_snapshot_line(snapshot: &TurnLiveSnapshot) -> String {
+    let mut parts = vec![format!(
+        "elapsed {}s",
+        snapshot.started_at.elapsed().as_secs()
+    )];
+    if snapshot.round > 0 {
+        parts.push(format!("round {}/{}", snapshot.round, snapshot.max_rounds));
+    }
+    if let Some(tool) = &snapshot.current_tool {
+        parts.push(format!("step: {}", tool_phase_label(tool)));
+    } else if snapshot.llm_in_flight {
+        parts.push("step: 모델 응답 대기".to_owned());
+    } else if let Some(tool) = &snapshot.last_tool {
+        parts.push(format!("step: {} 완료", tool_phase_label(tool)));
+    }
+    if let Some(event) = &snapshot.last_failover {
+        parts.push(format!(
+            "failover: {}->{}({})",
+            clean_fragment(&event.from_provider, 24),
+            clean_fragment(&event.to_provider, 24),
+            event.error_kind
+        ));
+    }
+    if let Some(waiting) = &snapshot.waiting_on_bot {
+        parts.push(format!(
+            "waiting_bot: {} {}s",
+            clean_fragment(&waiting.display_name, 40),
+            waiting.since.elapsed().as_secs()
+        ));
+    }
+    if let Some(last) = &snapshot.last_progress_text {
+        parts.push(format!("last: {}", clean_fragment(last, 100)));
+    }
+    parts.join(" | ")
+}
+
+/// [`format_jobs_context_block`] enriched with live telemetry so a nudge turn
+/// can answer with what is really happening. Callers pass only snapshots and
+/// outreach rows the current turn is allowed to see. With nothing live to add,
+/// the output is identical to the baseline block.
+pub fn format_jobs_context_block_with_live(
+    jobs: &[HubBotJobRecord],
+    live_snapshots: &[TurnLiveSnapshot],
+    room_pending_outreach: &[PendingOutreachRow],
+) -> String {
+    let mut remaining = LIVE_BLOCK_MAX_CHARS;
+    let mut take = |line: String| -> Option<String> {
+        let cost = line.chars().count();
+        (cost <= remaining).then(|| {
+            remaining -= cost;
+            line
+        })
+    };
+    let mut enriched = 0;
+    let mut job_lines = BTreeMap::new();
+    for job in jobs {
+        if enriched >= LIVE_BLOCK_MAX_JOBS {
+            break;
+        }
+        if !matches!(
+            job.status,
+            HubBotJobStatus::Running | HubBotJobStatus::Queued
+        ) {
+            continue;
+        }
+        let Some(snapshot) = live_snapshots
+            .iter()
+            .find(|snapshot| snapshot.job_id == Some(job.id))
+        else {
+            continue;
+        };
+        if let Some(line) = take(format!("\n  live: {}", live_snapshot_line(snapshot))) {
+            job_lines.insert(job.id, line);
+            enriched += 1;
+        }
+    }
+    let mut extra_lines = String::new();
+    for snapshot in live_snapshots
+        .iter()
+        .filter(|snapshot| snapshot.job_id.is_none())
+    {
+        if enriched >= LIVE_BLOCK_MAX_JOBS {
+            break;
+        }
+        if let Some(line) = take(format!(
+            "\n- 현재 방 진행 중 요청: {} | {}",
+            clean_fragment(&snapshot.title, 80),
+            live_snapshot_line(snapshot)
+        )) {
+            extra_lines.push_str(&line);
+            enriched += 1;
+        }
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    for row in room_pending_outreach.iter().take(LIVE_BLOCK_MAX_OUTREACH) {
+        if let Some(line) = take(format!(
+            "\n- pending_outreach: {} | waiting {}s | sent: {}",
+            clean_fragment(&row.target_label, 40),
+            now_ms.saturating_sub(row.created_at_ms).max(0) / 1_000,
+            clean_fragment(&row.summary, 100)
+        )) {
+            extra_lines.push_str(&line);
+        }
+    }
+    if job_lines.is_empty() && extra_lines.is_empty() {
+        return format_jobs_context_block(jobs);
+    }
+    let mut out = String::from("[background_jobs]");
+    for job in jobs {
+        out.push_str(&job_context_line(job));
+        if let Some(line) = job_lines.get(&job.id) {
+            out.push_str(line);
+        }
+    }
+    out.push_str(&extra_lines);
+    out.push_str("\n[/background_jobs]");
+    out
+}
+
+fn job_context_line(job: &HubBotJobRecord) -> String {
+    format!(
+        "\n- #{} [{}] {}{}",
+        job.id,
+        job.status.as_str(),
+        clip(&job.title, 80),
+        job.batch_id
+            .as_ref()
+            .map(|batch| format!(" (batch: {batch})"))
+            .unwrap_or_default()
+    )
 }
 
 /// Immediate acknowledgement for a newly accepted background job.
@@ -3684,6 +3822,38 @@ mod tests {
                 .expect("summary")
                 .contains("우선순위를 바꿔줘")
         );
+    }
+
+    #[test]
+    fn live_jobs_block_keeps_the_baseline_and_bounds_enrichment() {
+        let jobs = (1..=8)
+            .map(|id| {
+                let mut job = visual_report_job(HubBotJobKind::Background, String::new());
+                job.id = id;
+                job.status = HubBotJobStatus::Running;
+                job
+            })
+            .collect::<Vec<_>>();
+        let baseline = format_jobs_context_block(&jobs);
+        assert_eq!(
+            format_jobs_context_block_with_live(&jobs, &[], &[]),
+            baseline
+        );
+
+        let live = jobs
+            .iter()
+            .map(|job| {
+                let telemetry = crate::live_turn::TurnLiveTelemetry::new("grp:a", Some(job.id));
+                telemetry.mark_user_visible(&"긴 [진행] 설명 ".repeat(100));
+                telemetry.snapshot()
+            })
+            .collect::<Vec<_>>();
+        let block = format_jobs_context_block_with_live(&jobs, &live, &[]);
+        assert!(block.starts_with("[background_jobs]\n- #1 "));
+        assert!(block.ends_with("\n[/background_jobs]"));
+        assert_eq!(block.matches('[').count(), baseline.matches('[').count());
+        assert!(block.matches("  live: ").count() <= 5);
+        assert!(block.chars().count() <= baseline.chars().count() + 1_200);
     }
 
     #[tokio::test]

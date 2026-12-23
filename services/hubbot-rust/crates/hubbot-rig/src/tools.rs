@@ -11,6 +11,7 @@ use crate::broker_client::{
     WebFetchResult, ledger_ids_param,
 };
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
+use crate::live_turn::TurnLiveTelemetry;
 use crate::llm::{LlmToolDef, TraceSpanEnrichment};
 use crate::operator_manual::{
     canonical_operator_manual_topic, detect_manual_note_secret_or_pii,
@@ -31,6 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// Built-in HubBot peer id. HubBot is never a valid action target.
 pub const HUBBOT_ID: &str = "hubbot";
@@ -8563,6 +8565,12 @@ pub struct ProgressNotificationContext {
     pool: Option<WorkSessionPool>,
     turn_progress_notified: Arc<AtomicBool>,
     dedup: Arc<tokio::sync::Mutex<ProgressNotificationDedup>>,
+    telemetry: TurnLiveTelemetry,
+    /// `true` once the turn's final answer is due. Every progress post checks
+    /// it while holding the lock across the broker call, so nothing can land
+    /// after [`Self::close`] returns. Never held during an LLM call.
+    publish_gate: Arc<tokio::sync::Mutex<bool>>,
+    watchdog: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 impl ProgressNotificationContext {
@@ -8578,12 +8586,16 @@ impl ProgressNotificationContext {
         } else {
             room_id
         };
+        let telemetry = TurnLiveTelemetry::new(room_id.clone(), job_id);
         Self {
             room_id,
             job_id: Arc::new(Mutex::new(job_id)),
             pool,
             turn_progress_notified,
             dedup: Arc::new(tokio::sync::Mutex::new(ProgressNotificationDedup::default())),
+            telemetry,
+            publish_gate: Arc::new(tokio::sync::Mutex::new(false)),
+            watchdog: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -8604,6 +8616,34 @@ impl ProgressNotificationContext {
             .job_id
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(job_id);
+        self.telemetry.set_job_id(job_id);
+    }
+
+    /// Live execution telemetry shared by every clone of this context.
+    pub fn telemetry(&self) -> &TurnLiveTelemetry {
+        &self.telemetry
+    }
+
+    /// Remember the watchdog's own token so [`Self::close`] can stop it.
+    pub(crate) fn install_watchdog(&self, token: CancellationToken) {
+        *self
+            .watchdog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(token);
+    }
+
+    /// Stop the watchdog and refuse every later progress post. Call before the
+    /// final answer is returned or posted; waits for an in-flight post.
+    pub async fn close(&self) {
+        let token = self
+            .watchdog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        *self.publish_gate.lock().await = true;
     }
 
     pub fn turn_progress_notified(&self) -> Arc<AtomicBool> {
@@ -8627,6 +8667,27 @@ impl ProgressNotificationContext {
         message: &str,
         broker: &BrokerClient,
     ) -> bool {
+        self.post_progress_line(message, broker, None).await
+    }
+
+    /// Post one watchdog-generated line. Skipped when the user already saw
+    /// something newer than `generated_since`, the start of its generation.
+    pub(crate) async fn post_heartbeat_text(
+        &self,
+        message: &str,
+        broker: &BrokerClient,
+        generated_since: Instant,
+    ) -> bool {
+        self.post_progress_line(message, broker, Some(generated_since))
+            .await
+    }
+
+    async fn post_progress_line(
+        &self,
+        message: &str,
+        broker: &BrokerClient,
+        generated_since: Option<Instant>,
+    ) -> bool {
         let trimmed = message.trim();
         if trimmed.is_empty() {
             return false;
@@ -8639,6 +8700,13 @@ impl ProgressNotificationContext {
         }
         let message = truncate_chars_exact(trimmed, NOTIFY_USER_PROGRESS_MAX_CHARS);
         let job_id = self.job_id();
+        let closed = self.publish_gate.lock().await;
+        if *closed
+            || generated_since
+                .is_some_and(|since| self.telemetry.snapshot().last_user_visible_at > since)
+        {
+            return false;
+        }
         let mut dedup = self.dedup.lock().await;
         if dedup.last_message.as_deref() == Some(message.as_str()) {
             // The LLM (or the engine moments earlier) already shared this
@@ -8672,6 +8740,7 @@ impl ProgressNotificationContext {
             .await
         {
             Ok(response) if response.ok => {
+                self.telemetry.mark_user_visible(&message);
                 dedup.last_message = Some(message);
                 dedup.last_posted_at = Some(Instant::now());
                 self.turn_progress_notified.store(true, Ordering::Relaxed);
@@ -8707,6 +8776,13 @@ async fn execute_notify_user_progress(
     }
     let message = truncate_chars_exact(trimmed, NOTIFY_USER_PROGRESS_MAX_CHARS);
     let job_id = progress.job_id();
+    let closed = progress.publish_gate.lock().await;
+    if *closed {
+        return ActionExecutionResult::success(
+            "최종 답변 단계라 진행 메시지는 게시하지 않았습니다.",
+            json!({"ok": true, "posted": false, "reason": "closed"}),
+        );
+    }
     let mut dedup = progress.dedup.lock().await;
     if dedup.last_message.as_deref() == Some(message.as_str()) {
         return ActionExecutionResult::success(
@@ -8738,6 +8814,7 @@ async fn execute_notify_user_progress(
         .await
     {
         Ok(response) if response.ok => {
+            progress.telemetry.mark_user_visible(&message);
             dedup.last_message = Some(message);
             dedup.last_posted_at = Some(Instant::now());
             progress
