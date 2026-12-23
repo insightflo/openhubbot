@@ -220,6 +220,10 @@ async fn attempt_heartbeat(
         tracing::debug!(attempt, "heartbeat had nothing to say");
         return;
     }
+    // The work may have ended after the response arrived but before `close()`.
+    if token.is_cancelled() {
+        return;
+    }
     progress
         .post_heartbeat_text(&line, broker, generated_since)
         .await;

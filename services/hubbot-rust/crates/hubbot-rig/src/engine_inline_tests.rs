@@ -15484,3 +15484,145 @@ fn enriched_meter_is_baseline_when_quiet_and_fully_strippable_otherwise() {
         "앞  뒤"
     );
 }
+
+/// Cancel lands after the heartbeat response arrived but before the post and
+/// before `close()`. Holding the usage lock parks the watchdog in that window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_cancelled_during_generation_never_posts_before_close() {
+    let llm = heartbeat_llm(0, 100, (200, openai_response_text(HEARTBEAT_LINE))).await;
+    let broker_server = heartbeat_broker(json!({})).await;
+    let broker = Arc::new(
+        BrokerClient::new(broker_server.base_url.clone(), "hub-token").expect("broker client"),
+    );
+    let progress = ProgressNotificationContext::new(
+        HUBBOT_ROOM_ID,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    progress
+        .telemetry()
+        .set_heartbeat_config(test_config(&llm.url("/v1")));
+    let usage = crate::llm::new_shared_usage_accumulator();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let usage = Arc::clone(&usage);
+        std::thread::spawn(move || {
+            let _held = lock_mutex(&usage);
+            locked_tx.send(()).expect("signal lock");
+            let _ = release_rx.recv();
+        })
+    };
+    locked_rx.recv().expect("usage locked");
+    let cancellation = CancellationToken::new();
+    let _watchdog = spawn_progress_watchdog(
+        HeartbeatSettings {
+            progress_heartbeat_initial_ms: 20,
+            progress_heartbeat_interval_ms: 10_000,
+            progress_heartbeat_max_count: 1,
+        },
+        &progress,
+        broker,
+        Arc::clone(&usage),
+        "상황 확인해줘",
+        &cancellation,
+    )
+    .expect("watchdog");
+    // The parked watchdog blocks a runtime worker, which can stall tokio
+    // timers, so this thread waits with std sleeps until the release. By then
+    // the 100ms response has arrived and the watchdog is at the usage lock.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(heartbeat_requests(&llm), 1);
+    cancellation.cancel();
+    release_tx.send(()).expect("release lock");
+    holder.join().expect("lock holder");
+    sleep(Duration::from_millis(200)).await;
+    assert!(room_posts(&broker_server).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_job_of_bot_report_digestion_gets_no_heartbeat() {
+    for from_bot_report in [true, false] {
+        let llm = MockHttpServer::start(|request| {
+            if request.body.contains(HEARTBEAT_MARKER) {
+                (200, openai_response_text(HEARTBEAT_LINE))
+            } else if request.body.contains("\"role\":\"tool\"") {
+                (200, openai_response_text("최종 결과입니다."))
+            } else if request.body.contains("제목: 후속점검-자식") {
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+                (200, openai_response_text("자식 작업 결과입니다."))
+            } else {
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "start_background_job",
+                        json!({"title": "후속점검-자식", "prompt": "확인해줘"}),
+                    )]),
+                )
+            }
+        })
+        .await;
+        let broker = heartbeat_broker(json!({
+            "provider": "openai",
+            "auth_type": "api_key",
+            "model": "test-model",
+            "base_url": llm.url("/v1"),
+            "api_key": TEST_SECRET
+        }))
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let engine = engine.with_progress_heartbeat(40, 10_000, 1);
+        let mut input =
+            HubBotJobInput::background("부모-보고", "보고를 분석해줘").requested_by("bot-x");
+        if from_bot_report {
+            input = input.with_report_context(crate::jobs::BotReportTurnContext {
+                stable_bot_id: "bot-x".to_owned(),
+                binding: None,
+                plan_write_allowed: false,
+            });
+        }
+        let parent = engine
+            .spawn_background_job_with_config(input, test_config(&llm.url("/v1")))
+            .expect("spawn job");
+        wait_for_terminal_job(&engine, parent.id).await;
+        let child = wait_for_terminal_job(&engine, parent.id + 1).await;
+
+        assert_eq!(child.title, "후속점검-자식");
+        assert_eq!(child.requested_by.as_deref(), Some("bot-x"));
+        // The control run (a normal parent) proves the child is slow enough.
+        // Its parent is fast, so any heartbeat call belongs to the child.
+        assert_eq!(
+            heartbeat_requests(&llm),
+            usize::from(!from_bot_report),
+            "from_bot_report={from_bot_report}"
+        );
+    }
+}
+
+#[test]
+fn voice_and_bot_dm_meters_never_carry_the_progress_nudge() {
+    let redactor = SecretRedactor::default();
+    let mut live = TurnLiveTelemetry::new(HUBBOT_ROOM_ID, None).snapshot();
+    live.last_user_visible_at = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("monotonic clock is past one minute");
+    let meter = |unattended: bool, voice_call: bool, room: &str| {
+        format_foreground_turn_meter(
+            unattended, voice_call, room, 2, 12, 60, 18_400, 48_000, &live, &redactor,
+        )
+    };
+    assert!(meter(false, false, HUBBOT_ROOM_ID).contains("notify_user_progress 권장"));
+    let plain = format_turn_meter(2, 12, 60, 18_400, 48_000);
+    assert_eq!(meter(false, true, HUBBOT_ROOM_ID), plain, "voice call");
+    assert_eq!(
+        meter(false, false, "direct:other-bot"),
+        plain,
+        "other bot DM"
+    );
+    assert_eq!(
+        meter(true, false, HUBBOT_ROOM_ID),
+        plain,
+        "unattended routine"
+    );
+}
