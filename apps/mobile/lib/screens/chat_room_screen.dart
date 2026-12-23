@@ -72,6 +72,7 @@ class ChatRoomScreen extends StatefulWidget {
     this.mediaViewerService,
     this.onOpenBoard,
     this.initialHighlightMessageId,
+    this.initialApprovalId,
   });
 
   final HubController controller;
@@ -86,6 +87,11 @@ class ChatRoomScreen extends StatefulWidget {
   /// cross-room deep links (e.g. HubBot approval rows) so the pushed room
   /// lands directly on the approval card.
   final int? initialHighlightMessageId;
+
+  /// Pending approval to focus immediately on room open. Resolves the relay
+  /// message when reachable; otherwise opens the focused approval sheet so
+  /// the user never lands on a plain room without seeing the pending approval.
+  final int? initialApprovalId;
 
   /// Formats loaded room messages chronologically as a clean Markdown transcript:
   /// `# <Room Title>\n\n**Sender** (HH:MM):\n<text>\n`
@@ -436,6 +442,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
   /// One-shot guard for [ChatRoomScreen.initialHighlightMessageId] jumps.
   bool _didInitialHighlightJump = false;
+
+  /// One-shot guard for [ChatRoomScreen.initialApprovalId] focus handling.
+  bool _didInitialApprovalFocus = false;
+  bool _approvalFocusInProgress = false;
   int? _highlightedMessageId;
   Timer? _highlightTimer;
   String? _didAutoJumpUnansweredForRoom;
@@ -537,36 +547,35 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     );
   }
 
-  /// Deep-link entry from HubBot ops-sheet rows. Resolves the authoritative
-  /// room for [approvalId] — a matched `HumanApproval.sourceRoomId` ALWAYS
-  /// wins over the briefing's `direct:<peerId>` fallback — then either jumps
-  /// inside this room or pushes the target room scrolled to the approval's
-  /// `relayMessageId`.
+  /// Deep-link entry from HubBot ops-sheet rows. Resolves the canonical
+  /// approval room (`resolveApprovalRoomId`: cached relay room, then
+  /// `relayRoomId`, then `sourceRoomId`, then requester direct fallback),
+  /// then either focuses the pending approval inside this room or pushes the
+  /// target room with approval focus already wired.
   void _openRoomFromHubBotOps(String roomId, {int? approvalId}) {
-    HumanApproval? matched;
-    if (approvalId != null) {
-      for (final a in widget.controller.approvals) {
-        if (a.id == approvalId) {
-          matched = a;
-          break;
-        }
-      }
-    }
-    final matchedRoom = matched?.sourceRoomId.trim() ?? '';
+    final matched = _approvalById(approvalId);
     final requestedRoom = roomId.trim();
     final String targetRoomId;
-    if (matchedRoom.isNotEmpty) {
-      targetRoomId = matchedRoom;
+    if (matched != null) {
+      final resolved = widget.controller.resolveApprovalRoomId(matched);
+      targetRoomId = resolved.isNotEmpty ? resolved : requestedRoom;
     } else if (requestedRoom.isNotEmpty) {
       targetRoomId = requestedRoom;
     } else {
-      final requester = matched?.requesterId.trim() ?? '';
-      targetRoomId = requester.isNotEmpty ? 'direct:$requester' : 'all';
+      targetRoomId = 'all';
     }
     if (targetRoomId.isEmpty) return;
+    final jumpMessageId = matched != null
+        ? widget.controller.resolveApprovalJumpMessageId(matched)
+        : null;
     if (targetRoomId == widget.roomId) {
-      final relayId = matched?.relayMessageId;
-      if (relayId != null) _jumpToMessageIdInRoom(relayId);
+      if (matched != null) {
+        unawaited(
+          _focusApprovalInRoom(matched, preferredMessageId: jumpMessageId),
+        );
+      } else if (jumpMessageId != null) {
+        _jumpToMessageIdInRoom(jumpMessageId);
+      }
       return;
     }
     Navigator.of(context).push(
@@ -574,8 +583,329 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         builder: (_) => ChatRoomScreen(
           controller: widget.controller,
           roomId: targetRoomId,
-          initialHighlightMessageId: matched?.relayMessageId,
+          initialHighlightMessageId: jumpMessageId,
+          initialApprovalId: approvalId,
         ),
+      ),
+    );
+  }
+
+  HumanApproval? _approvalById(int? approvalId) {
+    if (approvalId == null) return null;
+    for (final approval in widget.controller.approvals) {
+      if (approval.id == approvalId) return approval;
+    }
+    return null;
+  }
+
+  bool _timelineContainsMessage(String roomId, int messageId) {
+    for (final item in widget.controller.timelineForRoom(roomId)) {
+      if (item.primary.id == messageId || item.ids.contains(messageId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int? _findLoadedApprovalMessageId(String roomId, int approvalId) {
+    for (final message in widget.controller.messagesForRoom(roomId)) {
+      if (_approvalForMessage(message)?.id == approvalId) {
+        return message.id;
+      }
+    }
+    return null;
+  }
+
+  int? _resolveApprovalTargetMessageId(
+    String roomId,
+    HumanApproval approval, {
+    int? preferredMessageId,
+  }) {
+    if (preferredMessageId != null &&
+        preferredMessageId > 0 &&
+        _timelineContainsMessage(roomId, preferredMessageId)) {
+      return preferredMessageId;
+    }
+    final relayId = approval.relayMessageId;
+    if (relayId != null &&
+        relayId > 0 &&
+        _timelineContainsMessage(roomId, relayId)) {
+      return relayId;
+    }
+    return _findLoadedApprovalMessageId(roomId, approval.id);
+  }
+
+  void _scheduleJumpToMessageInRoom(
+    int messageId, {
+    required String roomId,
+    required int openGen,
+  }) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          widget.roomId != roomId ||
+          openGen != _roomOpenGeneration) {
+        return;
+      }
+      _jumpToMessageIdInRoom(messageId);
+    });
+  }
+
+  /// Initial focus for [ChatRoomScreen.initialApprovalId] (and legacy
+  /// [ChatRoomScreen.initialHighlightMessageId] when no approval is given).
+  bool _tryInitialApprovalFocus(String targetRoomId, int openGen) {
+    final approvalId = widget.initialApprovalId;
+    if (approvalId == null) {
+      return _tryInitialHighlightJump(targetRoomId, openGen);
+    }
+    if (_didInitialApprovalFocus) return false;
+    final approval = _approvalById(approvalId);
+    final preferredId = widget.initialHighlightMessageId;
+    int? targetId;
+    if (approval != null) {
+      targetId = _resolveApprovalTargetMessageId(
+        targetRoomId,
+        approval,
+        preferredMessageId: preferredId,
+      );
+    } else if (preferredId != null &&
+        preferredId > 0 &&
+        _timelineContainsMessage(targetRoomId, preferredId)) {
+      targetId = preferredId;
+    } else {
+      targetId = _findLoadedApprovalMessageId(targetRoomId, approvalId);
+    }
+    _didInitialApprovalFocus = true;
+    _didInitialHighlightJump = true;
+    _initialScrollDone = true;
+    setState(() {});
+    if (targetId != null) {
+      _scheduleJumpToMessageInRoom(
+        targetId,
+        roomId: targetRoomId,
+        openGen: openGen,
+      );
+      return true;
+    }
+    unawaited(
+      _paginateAndFocusApproval(
+        approvalId,
+        preferredMessageId: preferredId,
+        roomId: targetRoomId,
+        openGen: openGen,
+      ),
+    );
+    return true;
+  }
+
+  Future<void> _paginateAndFocusApproval(
+    int approvalId, {
+    int? preferredMessageId,
+    required String roomId,
+    required int openGen,
+  }) async {
+    var pages = 0;
+    int? targetId;
+    while (mounted &&
+        widget.roomId == roomId &&
+        openGen == _roomOpenGeneration &&
+        pages < 3 &&
+        widget.controller.hasMoreForRoom(roomId)) {
+      final before = widget.controller.timelineForRoom(roomId).length;
+      await widget.controller.loadOlderRoomMessages(roomId);
+      if (!mounted ||
+          widget.roomId != roomId ||
+          openGen != _roomOpenGeneration) {
+        return;
+      }
+      pages++;
+      final approval = _approvalById(approvalId);
+      if (approval != null) {
+        targetId = _resolveApprovalTargetMessageId(
+          roomId,
+          approval,
+          preferredMessageId: preferredMessageId,
+        );
+      } else if (preferredMessageId != null &&
+          preferredMessageId > 0 &&
+          _timelineContainsMessage(roomId, preferredMessageId)) {
+        targetId = preferredMessageId;
+      } else {
+        targetId = _findLoadedApprovalMessageId(roomId, approvalId);
+      }
+      if (targetId != null) break;
+      final after = widget.controller.timelineForRoom(roomId).length;
+      if (after <= before) break;
+    }
+    if (!mounted ||
+        widget.roomId != roomId ||
+        openGen != _roomOpenGeneration) {
+      return;
+    }
+    if (targetId != null) {
+      _initialScrollDone = true;
+      setState(() {});
+      _scheduleJumpToMessageInRoom(
+        targetId,
+        roomId: roomId,
+        openGen: openGen,
+      );
+      return;
+    }
+    final approval = _approvalById(approvalId);
+    if (approval != null && approval.isPending) {
+      await _showFocusedApprovalSheet(approval.id);
+    }
+  }
+
+  /// Jump/highlight a pending approval inside the currently open room, paging
+  /// back up to 3 older messages pages before falling back to the focused
+  /// approval sheet.
+  Future<void> _focusApprovalInRoom(
+    HumanApproval approval, {
+    int? preferredMessageId,
+  }) async {
+    if (_approvalFocusInProgress) return;
+    final roomId = widget.roomId;
+    final openGen = _roomOpenGeneration;
+    _approvalFocusInProgress = true;
+    try {
+      var targetId = _resolveApprovalTargetMessageId(
+        roomId,
+        approval,
+        preferredMessageId: preferredMessageId,
+      );
+      if (targetId != null) {
+        _initialScrollDone = true;
+        _scheduleJumpToMessageInRoom(
+          targetId,
+          roomId: roomId,
+          openGen: openGen,
+        );
+        return;
+      }
+      var pages = 0;
+      while (mounted &&
+          widget.roomId == roomId &&
+          openGen == _roomOpenGeneration &&
+          pages < 3 &&
+          widget.controller.hasMoreForRoom(roomId)) {
+        final before = widget.controller.timelineForRoom(roomId).length;
+        await widget.controller.loadOlderRoomMessages(roomId);
+        if (!mounted ||
+            widget.roomId != roomId ||
+            openGen != _roomOpenGeneration) {
+          return;
+        }
+        pages++;
+        final fresh = _approvalById(approval.id) ?? approval;
+        targetId = _resolveApprovalTargetMessageId(
+          roomId,
+          fresh,
+          preferredMessageId: preferredMessageId,
+        );
+        if (targetId != null) {
+          _initialScrollDone = true;
+          setState(() {});
+          _scheduleJumpToMessageInRoom(
+            targetId,
+            roomId: roomId,
+            openGen: openGen,
+          );
+          return;
+        }
+        final after = widget.controller.timelineForRoom(roomId).length;
+        if (after <= before) break;
+      }
+      if (!mounted ||
+          widget.roomId != roomId ||
+          openGen != _roomOpenGeneration) {
+        return;
+      }
+      final fresh = _approvalById(approval.id) ?? approval;
+      if (fresh.isPending) {
+        await _showFocusedApprovalSheet(fresh.id);
+      }
+    } finally {
+      _approvalFocusInProgress = false;
+    }
+  }
+
+  Future<void> _showFocusedApprovalSheet(int approvalId) async {
+    if (!mounted) return;
+    await showAppModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) => AnimatedBuilder(
+        animation: widget.controller,
+        builder: (ctx, _) {
+          final approval = _approvalById(approvalId);
+          final s = AppStrings.of(ctx, widget.controller);
+          final isDark = Theme.of(ctx).brightness == Brightness.dark;
+          if (approval == null) {
+            return Container(
+              key: ValueKey('focused-approval-sheet-$approvalId'),
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
+              child: Text(
+                s.t('승인 요청을 찾을 수 없습니다.', 'Approval request not found.'),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            );
+          }
+          return Container(
+            key: ValueKey('focused-approval-sheet-${approval.id}'),
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.74,
+            ),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.verified_user_outlined,
+                      size: 18,
+                      color: isDark
+                          ? AppColors.docAmber
+                          : AppColors.amberLightText,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '승인 요청 #${approval.id}',
+                          'Approval request #${approval.id}',
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: ValueKey(
+                        'focused-approval-sheet-close-${approval.id}',
+                      ),
+                      tooltip: s.t('닫기', 'Close'),
+                      icon: const Icon(Icons.close_rounded),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: _buildApprovalCard(s, approval, isDark),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -663,7 +993,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         if (msgs.isNotEmpty) {
           _lastSeenLatestMsgId = msgs.last.id;
         }
-        if (_tryInitialHighlightJump(targetRoomId, openGen)) return;
+        if (_tryInitialApprovalFocus(targetRoomId, openGen)) return;
         final jumpId =
             _pendingJumpMessageId ??
             widget.controller.takePendingJumpMessageId(targetRoomId);
@@ -1206,6 +1536,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       _didAutoJumpUnansweredForRoom = null;
       _unansweredJumpIndex = 0;
       _hasFocusedUnanswered = false;
+      _didInitialApprovalFocus = false;
+      _didInitialHighlightJump = false;
+      _approvalFocusInProgress = false;
       _messageItemKeys.clear();
       _showScrollToBottom = false;
       _pendingNewCount = 0;
@@ -2159,6 +2492,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       widget.roomId,
     );
     final unansweredIds = widget.controller.unansweredMessageIdsForRoom(
+      widget.roomId,
+    );
+    final pendingRoomApprovals = widget.controller.pendingApprovalsForRoom(
       widget.roomId,
     );
     final loading = widget.controller.isLoadingRoom(widget.roomId);
@@ -3716,6 +4052,13 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               s: s,
               isDark: isDark,
               count: hubbot!.needsYouCount,
+            ),
+          if (!_zenMode && pendingRoomApprovals.isNotEmpty)
+            _buildPendingApprovalsBar(
+              context,
+              s: s,
+              isDark: isDark,
+              approvals: pendingRoomApprovals,
             ),
           if (_zenMode)
             _buildZenIndicatorBar(context, s: s, isDark: isDark),
