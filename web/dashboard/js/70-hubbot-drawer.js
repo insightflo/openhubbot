@@ -1687,54 +1687,30 @@ function hubBotNormalizeReasoningEffort(value, levels) {
  const allowed = Array.isArray(levels) && levels.length ? levels : HUBBOT_REASONING_DEFAULT_LEVELS;
  return allowed.indexOf(v) >= 0 ? v : 'auto';
 }
-// Resolves the supported reasoning levels for a provider + model from the
-// hub capabilities block, falling back to the client map. Returns levels in
-// canonical display order.
+// Unified Fast/Frontier resolver lives in 73-hubbot-web-search.js so this
+// module stays under the 2,500-line cap. It intersects per-model/provider
+// levels against the full canonical set and never narrows to the active
+// model's top-level caps.levels.
 function hubBotReasoningLevelsFor(cfg, provider, model) {
- const src = hubBotPlainObject(cfg) || {};
- const caps = hubBotPlainObject(src.reasoning_capabilities) || {};
- const known = Array.isArray(caps.levels)
-  ? caps.levels.map(l => text(l).trim().toLowerCase()).filter(l => HUBBOT_REASONING_KNOWN.has(l))
-  : [];
- const knownSet = known.length ? new Set(known) : HUBBOT_REASONING_KNOWN;
- const usable = raw => {
-  const out = [];
-  for (const item of Array.isArray(raw) ? raw : []) {
-   const l = text(item).trim().toLowerCase();
-   if (knownSet.has(l) && out.indexOf(l) < 0) out.push(l);
-  }
-  return out;
- };
- const byProvider = hubBotPlainObject(caps.by_provider) || {};
- const pid = text(provider).trim();
- const entry = hubBotPlainObject(byProvider[pid]) || hubBotPlainObject(byProvider[pid.toLowerCase()]) || null;
- const modelKey = text(model).trim();
- let levels = [];
- if (entry) {
-  const byModel = hubBotPlainObject(entry.by_model) || {};
-  const modelLevels = Array.isArray(byModel[modelKey]) ? byModel[modelKey] : (Array.isArray(byModel[modelKey.toLowerCase()]) ? byModel[modelKey.toLowerCase()] : null);
-  if (modelLevels) levels = usable(modelLevels);
-  if (!levels.length) levels = usable(Array.isArray(entry.supported) ? entry.supported : []);
- }
- if (!levels.length) levels = usable(Array.isArray(caps.supported) ? caps.supported : []);
- if (!levels.length) {
-  const lower = modelKey.toLowerCase();
-  let prefix = '';
-  for (const p of Object.keys(HUBBOT_REASONING_FALLBACK_BY_MODEL)) {
-   if (lower.indexOf(p) === 0 && p.length > prefix.length) prefix = p;
-  }
-  levels = usable(prefix ? HUBBOT_REASONING_FALLBACK_BY_MODEL[prefix] : HUBBOT_REASONING_DEFAULT_LEVELS);
- }
- if (!levels.length) levels = usable(HUBBOT_REASONING_DEFAULT_LEVELS);
+ const levels = typeof hubBotResolveReasoningLevels === 'function'
+  ? hubBotResolveReasoningLevels(cfg, provider, model)
+  : ['auto', 'off', 'low', 'medium', 'high'];
  return levels;
 }
 function hubBotWireReasoningListeners() {
  if (hubBotReasoningWired) return;
  hubBotReasoningWired = true;
- const providerSel = $('hubbotApiProvider');
- if (providerSel) providerSel.addEventListener('change', () => renderHubBotReasoningGroup());
- const modelInput = $('hubbotApiModel');
- if (modelInput) modelInput.addEventListener('change', () => renderHubBotReasoningGroup());
+ const bind = node => {
+  if (!node || node._hubBotReasoningBound) return;
+  node._hubBotReasoningBound = true;
+  node.addEventListener('input', () => renderHubBotReasoningGroup());
+  node.addEventListener('change', () => renderHubBotReasoningGroup());
+ };
+ bind($('hubbotApiProvider'));
+ bind($('hubbotApiModel'));
+ bind($('hubbotPrimaryModelProvider'));
+ bind($('hubbotPrimaryModelInput'));
+ bind($('hubbotPrimaryModelSelect'));
 }
 // Rebuilds the segmented pills when the supported set changes; otherwise just
 // refreshes the pressed state, badge, and the 1-line unsupported note.
@@ -1743,10 +1719,30 @@ function renderHubBotReasoningGroup() {
  const group = $('hubbotReasoningEffortGroup');
  if (!group) return;
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const dlg = $('hubbotSettingsDialog');
+ const modelsTab = Boolean(
+  (dlg && dlg.dataset && dlg.dataset.footerMode === 'models')
+  || ($('hubbotTabModels') && $('hubbotTabModels').getAttribute('aria-selected') === 'true')
+ );
  const providerSel = $('hubbotApiProvider');
  const modelInput = $('hubbotApiModel');
- const provider = text(providerSel && providerSel.value).trim() || text(cfg.provider).trim();
- const model = text(modelInput && modelInput.value).trim() || text(cfg.model).trim();
+ const cfgProvider = text(cfg.provider).trim() || 'none';
+ let provider = '';
+ let model = '';
+ if (modelsTab) {
+  const primarySel = $('hubbotPrimaryModelProvider');
+  const primaryInput = $('hubbotPrimaryModelInput');
+  const primaryModelSel = $('hubbotPrimaryModelSelect');
+  provider = text(primarySel && primarySel.value).trim();
+  model = text(primaryInput && primaryInput.value).trim();
+  if (!model) {
+   const picked = text(primaryModelSel && primaryModelSel.value).trim();
+   if (picked && picked !== '__custom__') model = picked;
+  }
+  if (!model && provider === cfgProvider) model = text(cfg.model).trim();
+ }
+ if (!provider) provider = text(providerSel && providerSel.value).trim() || text(cfg.provider).trim();
+ if (!model) model = text(modelInput && modelInput.value).trim() || text(cfg.model).trim();
  const levels = hubBotReasoningLevelsFor(cfg, provider, model);
  const sig = levels.join(',');
  if (sig !== hubBotReasoningRendered) {

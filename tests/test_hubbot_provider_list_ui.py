@@ -2108,6 +2108,7 @@ _SCENARIO_MODELS_TAB = r"""
   hint: $('hubbotPrimaryModelHint').textContent,
   payload: buildHubBotModelsPrimaryPayload(hubBotConfigCache),
   footerMode: dlg.dataset.footerMode,
+  effortButtons: Array.from($('hubbotReasoningEffortGroup').querySelectorAll('button')).map(b => b.dataset.effort),
   modelSelect: {
    exists: !!$('hubbotPrimaryModelSelect'),
    provider: $('hubbotPrimaryModelSelect') ? $('hubbotPrimaryModelSelect').dataset.modelProvider || '' : null,
@@ -2117,14 +2118,35 @@ _SCENARIO_MODELS_TAB = r"""
   },
  };
 
+ // Single-control picker: dropdown and manual input never appear together.
+ const primarySelect = $('hubbotPrimaryModelSelect');
+ const primaryManualBtn = $('hubbotPrimaryModelManualBtn');
+ const primaryListBtn = $('hubbotPrimaryModelListBtn');
+ const pickerMode = () => ({
+  selectShown: __isShown(primarySelect),
+  customShown: __isShown(primaryCustomWrap),
+  manualBtnShown: __isShown(primaryManualBtn),
+  listBtnShown: __isShown(primaryListBtn),
+  input: $('hubbotPrimaryModelInput').value,
+  selected: primarySelect.value,
+ });
+ const pickerBefore = pickerMode();
+ primaryManualBtn.click();
+ const pickerManual = pickerMode();
+ primaryListBtn.click();
+ const pickerBack = pickerMode();
+
  const sel = $('hubbotFrontierProvider');
  sel.value = 'anthropic';
  sel.dispatchEvent(new Event('change', { bubbles: true }));
  onHubBotFrontierProviderChange();
+ const frontierChips = () => Array.from($('hubbotFrontierReasoningGroup').querySelectorAll('button[data-frontier-effort]')).map(b => b.dataset.frontierEffort);
  const afterFixed = {
   fieldsHidden: $('hubbotFrontierFields').hidden,
   model: $('hubbotFrontierModel').value,
   state: $('hubbotFrontierState').textContent,
+  effort: $('hubbotFrontierReasoningGroup').dataset.effort,
+  frontierChips: frontierChips(),
   modelSelect: {
    provider: $('hubbotFrontierModelSelect').dataset.modelProvider || '',
    value: $('hubbotFrontierModelSelect').value,
@@ -2139,6 +2161,7 @@ _SCENARIO_MODELS_TAB = r"""
   model: $('hubbotFrontierModel').value,
   hint: $('hubbotFrontierProviderHint').textContent,
   options: Array.from(sel.options).map(o => o.value),
+  frontierChips: frontierChips(),
   modelSelectProvider: $('hubbotFrontierModelSelect').dataset.modelProvider || '',
   modelSelectValue: $('hubbotFrontierModelSelect').value,
  };
@@ -2168,9 +2191,10 @@ _SCENARIO_MODELS_TAB = r"""
  };
  $('hubbotFrontierModel').value = 'gpt-4o-mini';
  $('hubbotFrontierModel').dispatchEvent(new Event('input', { bubbles: true }));
- document.querySelector('#hubbotFrontierReasoningGroup button[data-frontier-effort="low"]').click();
+ const customChips = Array.from($('hubbotFrontierReasoningGroup').querySelectorAll('button[data-frontier-effort]')).map(b => b.dataset.frontierEffort);
  $('hubbotFrontierReasoningGroup').dataset.effort = 'low';
  syncHubBotFrontierEffortUi();
+ const customEffort = $('hubbotFrontierReasoningGroup').dataset.effort;
  const customPayload = buildHubBotFrontierPayload(hubBotConfigCache);
 
  // Stored-provider preservation: re-rendering from config keeps the saved
@@ -2254,9 +2278,14 @@ _SCENARIO_MODELS_TAB = r"""
   preHydration,
   base,
   primaryInline,
+  pickerBefore,
+  pickerManual,
+  pickerBack,
   afterFixed,
   afterSavedOpenAI,
   afterCustom,
+  customChips,
+  customEffort,
   customPayload,
   storedRender,
   switchedPayload,
@@ -3964,9 +3993,11 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(base["fallbackPressed"], ["none"])
         self.assertEqual(frontier["selected"], "none")
         self.assertTrue(frontier["fieldsHidden"])
-        self.assertEqual(frontier["effortCount"], 3)
-        self.assertEqual(frontier["effortLabels"], ["\ub0ae\uc74c", "\ubcf4\ud1b5", "\ub192\uc74c"])
-        self.assertEqual(frontier["effortChecked"], ["high"])
+        # Provider "none" is not reasoning-capable, so the unified Fast/Frontier
+        # resolver keeps Frontier on the Auto-only chip.
+        self.assertEqual(frontier["effortCount"], 1)
+        self.assertEqual(frontier["effortLabels"], ["\uc790\ub3d9"])
+        self.assertEqual(frontier["effortChecked"], ["auto"])
         self.assertTrue(frontier["modelSelect"]["exists"], "model picker select missing from frontier card")
         self.assertEqual(frontier["modelSelect"]["provider"], "")
         self.assertIn("__custom__", frontier["modelSelect"]["options"])
@@ -3989,10 +4020,38 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(inline["modelSelect"]["value"], "gpt-5.1-custom")
         self.assertIn("__custom__", inline["modelSelect"]["options"])
         self.assertTrue(inline["modelSelect"]["customHidden"])
+        self.assertEqual(
+            inline["effortButtons"],
+            ["auto", "off", "minimal", "low", "medium", "high", "xhigh"],
+            "Fast reasoning chips must resolve dynamically for gpt-5.1-custom",
+        )
+        # Single-control picker: dropdown and manual input are mutually exclusive.
+        self.assertEqual(r["pickerBefore"], {
+            "selectShown": True,
+            "customShown": False,
+            "manualBtnShown": True,
+            "listBtnShown": False,
+            "input": "gpt-5.1-custom",
+            "selected": "gpt-5.1-custom",
+        })
+        self.assertEqual(r["pickerManual"], {
+            "selectShown": False,
+            "customShown": True,
+            "manualBtnShown": False,
+            "listBtnShown": True,
+            "input": "gpt-5.1-custom",
+            "selected": "__custom__",
+        })
+        self.assertEqual(r["pickerBack"], r["pickerBefore"])
         self.assertEqual(r["afterSavedOpenAI"]["options"], ["none", "openai", "anthropic"])
         self.assertEqual(r["afterSavedOpenAI"]["model"], "gpt-5.1-custom")
         self.assertEqual(r["afterSavedOpenAI"]["modelSelectProvider"], "openai")
         self.assertEqual(r["afterSavedOpenAI"]["modelSelectValue"], "gpt-5.1-custom")
+        self.assertEqual(
+            r["afterSavedOpenAI"]["frontierChips"],
+            inline["effortButtons"],
+            "Frontier reasoning chips must match Fast chips for the same provider/model",
+        )
         self.assertIn("\uc81c\uacf5\uc790", r["afterSavedOpenAI"]["hint"])
 
         # Fixed cloud provider: model defaults in; credentials/base URL stay in vault.
@@ -4001,6 +4060,12 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(r["afterFixed"]["state"], "\ud65c\uc131")
         self.assertEqual(r["afterFixed"]["modelSelect"]["provider"], "anthropic")
         self.assertEqual(r["afterFixed"]["modelSelect"]["value"], "claude-opus-4-1")
+        self.assertEqual(r["afterFixed"]["effort"], "auto")
+        self.assertEqual(
+            r["afterFixed"]["frontierChips"],
+            ["auto", "off", "low", "high"],
+            "reasoning-capable provider must expose the multi-level Frontier chips",
+        )
         self.assertIn("\uc81c\uacf5\uc790", r["afterFixed"]["credentialNote"])
         self.assertTrue(r["afterFixed"]["legacyBadgeHidden"])
 
@@ -4013,10 +4078,12 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(r["afterCustom"]["modelSelect"]["provider"], "openai-compat")
         self.assertFalse(r["afterCustom"]["modelSelect"]["customWrap"], "empty custom model should reveal manual input")
 
+        self.assertEqual(r["customChips"], ["auto"], "openai-compat is auto-only")
+        self.assertEqual(r["customEffort"], "auto")
         payload = r["customPayload"]
         self.assertEqual(payload["frontier_provider"], "openai-compat")
         self.assertEqual(payload["frontier_model"], "gpt-4o-mini")
-        self.assertEqual(payload["frontier_reasoning_effort"], "low")
+        self.assertEqual(payload["frontier_reasoning_effort"], "auto")
         self.assertEqual(payload["frontier_credential_mode"], "inherit")
         self.assertNotIn("frontier_base_url", payload)
         self.assertNotIn("frontier_api_key", payload)
@@ -4024,11 +4091,13 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         stored = r["storedRender"]
         self.assertEqual(stored["selected"], "anthropic")
         self.assertEqual(stored["model"], "claude-opus-4-1")
-        self.assertEqual(stored["effort"], "medium")
+        # claude-opus-4 does not expose medium in the shared reasoning map, so
+        # the unified resolver snaps the unsupported stored value to its high fallback.
+        self.assertEqual(stored["effort"], "high")
         self.assertFalse(stored["payloadHasBaseUrl"])
         self.assertFalse(stored["payloadHasApiKey"])
         self.assertEqual(stored["payloadModel"], "claude-opus-4-1")
-        self.assertEqual(stored["payloadEffort"], "medium")
+        self.assertEqual(stored["payloadEffort"], "high")
         switched = r["switchedPayload"]
         self.assertEqual(switched["frontier_provider"], "openai")
         self.assertEqual(switched["frontier_model"], "gpt-5.1")
