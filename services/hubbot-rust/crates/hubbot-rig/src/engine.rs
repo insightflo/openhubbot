@@ -50,14 +50,14 @@ use crate::tools::{
     ActionExecutionResult, CUSTOM_SKILL_CONFIRMATION_MAX_CHARS,
     CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE, CUSTOM_SKILL_VOICE_REJECTION_MESSAGE, HUBBOT_ID,
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ProgressNotificationContext,
-    ToolSpec, action_live_preflight_error, action_preview_lines_with_context,
-    action_summary_with_context, action_trace_enrichment, denial_message, evaluate_action,
-    execute_broker_action_with_jobs, format_iso_in_user_tz, hubbot_chat_tool_definitions,
-    hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
-    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
-    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
-    tool_spec, unknown_peer_target,
+    ToolSpec, action_live_preflight_error, action_live_preflight_pinning_alias,
+    action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
+    denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
+    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_broker_error_result,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_internal_agent_peer,
+    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
+    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -8782,7 +8782,7 @@ impl HubBotEngine {
                     > CUSTOM_SKILL_CONFIRMATION_MAX_CHARS
             };
 
-            for (group_calls, action) in grouped_actions {
+            for (group_calls, mut action) in grouped_actions {
                 // Voice turns can never approve custom skill authoring blind:
                 // full-text review requires a text chat confirmation card.
                 if request.voice_call && is_custom_skill_authoring(&action) {
@@ -9076,8 +9076,8 @@ impl HubBotEngine {
                 // A preflight refusal happens before dispatch commit and therefore
                 // incurs zero execution debit.
                 if matches!(decision, DECISION_ALLOW | DECISION_REQUIRE_CONFIRMATION)
-                    && let Some(refusal) = action_live_preflight_error(
-                        &action,
+                    && let Some(refusal) = action_live_preflight_pinning_alias(
+                        &mut action,
                         context,
                         &self.broker,
                         &request.sender_id,

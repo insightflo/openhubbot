@@ -29,7 +29,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - list_peers, fleet_health_audit는 기본 Core 도구로 항상 사용할 수 있습니다.
 - update_operator_manual_note는 검증된 현장 보강 노트를 저장하는 Core 도구입니다(기준 매뉴얼과 충돌 시 기준 우선, 사람 확인 필요).
 - 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
-- list_host_capabilities, register_host_agent, add_host_cli_bot는 Extended 도구이며 기본 비활성입니다. 도구가 활성화된 경우(HUBBOT_EXTENDED_TOOLS=1) 또는 대시보드에서 확인·등록하세요.
+- list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구라 별도 활성화 없이 바로 사용합니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
 - Vault MCP 도구: vault_proxy_fetch, request_vault_lease (봇별 X-Vault-Bot-Key 인증). 비밀값·리스 승인 카드는 사람 전용이며 Web 또는 Mobile UI의 Vault Admin 잠금 해제 후 사람 운영자가 직접 결정합니다.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
 - 결정 카드: create_decision_card로 사람 승인 카드를 올릴 때 주제·업무 관련 결정은 task_id(업무 ID, 0보다 큼)를 지정해 카드가 1:1 DM(direct:hubbot / direct:<bot>)이 아닌 업무방(task:<id>)으로 라우팅되게 합니다. 승인 레코드에는 relay_room_id가 기록되어 카드가 렌더될 방을 결정합니다.
@@ -122,8 +122,8 @@ OpenBot 브리지는 한 머신의 OpenBot 에이전트들을 허브 피어로 �
 - 호스트는 openbot-host로, 각 에이전트는 별도 openbot 피어로 등록됩니다.
 
 호스트 측 프로비저닝(미등록 에이전트·CLI 봇 추가):
-- list_host_capabilities, register_host_agent, add_host_cli_bot는 Extended 도구이며 기본 비활성입니다.
-- 사용하려면 HUBBOT_EXTENDED_TOOLS=1로 활성화하거나 대시보드에서 등록하세요.
+- list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구입니다. 먼저 list_host_capabilities로 호스트의 미등록 하위 에이전트와 설치 CLI를 확인합니다.
+- register_host_agent(온라인 호스트)·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 무인 루틴에서는 사용할 수 없습니다. 대시보드에서도 등록할 수 있습니다.
 
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 현재 호스트·에이전트 피어 상태를 먼저 확인합니다.
@@ -843,6 +843,19 @@ mod tests {
                 message.contains("로컬 환경 확인 체크리스트"),
                 "topic {topic} must include the local-environment checklist"
             );
+        }
+    }
+
+    #[test]
+    fn host_provisioning_tools_are_documented_as_confirmed_core_tools() {
+        for topic in ["overview", "openbot"] {
+            let (_, message) = lookup_operator_manual(Some(topic));
+            assert!(
+                message.contains("add_host_cli_bot는 기본 Core 운영 도구"),
+                "topic {topic}"
+            );
+            assert!(message.contains("사람 확인 카드"), "topic {topic}");
+            assert!(message.contains("무인 루틴"), "topic {topic}");
         }
     }
 
