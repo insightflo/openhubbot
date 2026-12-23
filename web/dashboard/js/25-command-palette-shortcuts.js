@@ -47,7 +47,7 @@ function getCommandPaletteRegistry(ctx) {
  for (const ap of pendingApprovals) {
   const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '');
   const reqName = reqId ? displayName(reqId, ap.requester_alias) : text(ap.requester_alias || ap.requester_name || '');
-  const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'direct:hubbot');
+  const targetRoom = resolveCanonicalApprovalRoomId(ap) || 'direct:hubbot';
   items.push({
    id: 'approval:' + text(ap.id),
    group: t('승인 대기', 'Pending Approvals'),

@@ -226,6 +226,8 @@ _TEST_BRIDGE_JS = """/* Approval forms CDP test bridge - served copy only, never
   renderMessengerMain: { value: renderMessengerMain },
   renderMessengerIfOpen: { value: renderMessengerIfOpen },
   openMessengerRoom: { value: openMessengerRoom },
+  resolveCanonicalApprovalRoomId: { value: resolveCanonicalApprovalRoomId },
+  activeRoomId: { get() { return activeRoomId; } },
   openCeoInboxDrawer: { value: openCeoInboxDrawer },
   setApprovalRenderSurface: { value: setApprovalRenderSurface },
   approvalRequiresInput: { value: approvalRequiresInput },
@@ -886,6 +888,26 @@ const rows = summary ? [...summary.querySelectorAll('.ap-answers-row')].map(row 
 return { hasSummary: !!summary, rows };
 """
 
+_SCENARIO_APPROVAL_ROOM_NAV = _PREAMBLE_JS + r"""
+const relayTarget = { id: 701, status: 'pending', title: 'task approval', summary: 's', relay_room_id: 'task:182', source_room_id: 'task:999', requester_id: 'bot' };
+const peerRelayTarget = { id: 702, status: 'pending', title: 'peer approval', summary: 's', relay_room_id: 'peer:a:b', source_room_id: 'task:182', requester_id: 'bot' };
+const fallback = { id: 703, status: 'pending', title: 'fallback', summary: 's', relay_room_id: null, source_room_id: null, requester_id: 'bot' };
+const rooms = {
+ relayWins: $A.resolveCanonicalApprovalRoomId(relayTarget),
+ peerRelaySkipped: $A.resolveCanonicalApprovalRoomId(peerRelayTarget),
+ fallbackDirect: $A.resolveCanonicalApprovalRoomId(fallback),
+ hubbotKept: $A.resolveCanonicalApprovalRoomId({ requester_id: 'hubbot' }),
+};
+$A.displayed = { ...$A.displayed, approvals: [relayTarget] };
+$A.renderKtmApprovalBanner();
+const banner = $id('ktmApprovalBanner');
+const btn = banner.querySelector('.ktm-approval-open');
+const disabled = btn.disabled;
+btn.click();
+await waitUntil('approval jump task:182', () => $A.activeRoomId === 'task:182');
+return { rooms, disabled, activeRoomId: $A.activeRoomId };
+"""
+
 _SCENARIOS = [
     {"name": "mode_c_blank_optional_fields", "expr": _SCENARIO_BLANK_OPTIONAL},
     {"name": "mode_b_multi_select_other", "expr": _SCENARIO_MULTI},
@@ -893,6 +915,7 @@ _SCENARIOS = [
     {"name": "mode_c_eight_field_types", "expr": _SCENARIO_FIELDS_8},
     {"name": "surface_id_name_isolation", "expr": _SCENARIO_ISOLATION},
     {"name": "banner_popover_guard", "expr": _SCENARIO_BANNER_GUARD},
+    {"name": "approval_room_nav", "expr": _SCENARIO_APPROVAL_ROOM_NAV},
     {"name": "ime_focus_chat_and_inbox", "expr": _SCENARIO_FOCUS},
     {"name": "decided_readonly_summary", "expr": _SCENARIO_DECIDED_SUMMARY},
     {"name": "decided_multi_other_only", "expr": _SCENARIO_DECIDED_MULTI_OTHER_ONLY},
@@ -1301,6 +1324,17 @@ class ApprovalFormsBrowserTests(unittest.TestCase):
         classic_popover = value["popoverClassic"]
         self.assertEqual(classic_popover["count"], 1)
         self.assertFalse(classic_popover["approveHidden"], "classic popover quick-approve should be visible")
+
+    def test_approval_banner_open_uses_canonical_task_room(self) -> None:
+        value = self.results["approval_room_nav"]["value"]
+        self.assertEqual(value["rooms"], {
+            "relayWins": "task:182",
+            "peerRelaySkipped": "task:182",
+            "fallbackDirect": "direct:bot",
+            "hubbotKept": "direct:hubbot",
+        })
+        self.assertFalse(value["disabled"])
+        self.assertEqual(value["activeRoomId"], "task:182")
 
     def test_korean_ime_focus_survives_redraw_and_deferred_flush_completes(self) -> None:
         result = self.results["ime_focus_chat_and_inbox"]

@@ -2,6 +2,16 @@
 const R5_CANONICAL_STATUSES = ['queued', 'in_progress', 'review', 'done'];
 const R5_CANONICAL_PRIORITIES = ['high', 'normal', 'low'];
 
+function resolveCanonicalApprovalRoomId(ap) {
+ const read = value => typeof text === 'function' ? text(value) : (value == null ? '' : String(value));
+ const relayRoom = read(ap && ap.relay_room_id).trim();
+ if (relayRoom && !relayRoom.startsWith('peer:')) return relayRoom;
+ const srcRoom = read(ap && ap.source_room_id).trim();
+ if (srcRoom && !srcRoom.startsWith('peer:')) return srcRoom;
+ const reqId = read(ap && (ap.requester_id || ap.requesterId || ap.from_id)).trim();
+ return reqId ? ('direct:' + reqId) : '';
+}
+
 function nextCycleTaskStatus(currentStatus) {
  const idx = R5_CANONICAL_STATUSES.indexOf(String(currentStatus || 'queued'));
  return R5_CANONICAL_STATUSES[(idx < 0 ? 0 : idx + 1) % R5_CANONICAL_STATUSES.length];
@@ -83,7 +93,7 @@ function buildWorkspaceActivityFeed(ws, opts = {}) {
   const ts = Date.parse(iso) || 0;
   const st = String(ap.status || 'pending').toLowerCase();
   const reqId = String(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
-  const roomId = String(ap.source_room_id || (reqId ? ('direct:' + reqId) : 'all')).trim() || 'all';
+  const roomId = resolveCanonicalApprovalRoomId(ap) || 'all';
   items.push({
    id: 'ap:' + String(ap.id ?? ts),
    kind: 'approvals',
