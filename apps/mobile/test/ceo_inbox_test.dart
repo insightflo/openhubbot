@@ -106,6 +106,8 @@ class _TestInboxClient extends HubApiClient {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) async {
     decisionCalls.add(
       _DecisionCall(

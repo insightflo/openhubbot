@@ -559,6 +559,195 @@ class HubController extends ChangeNotifier {
     _approvalFormDrafts.remove(approvalId);
   }
 
+  // ---------------------------------------------------------------------------
+  // Secret Vault (Phase 2): the admin token lives in memory ONLY and is never
+  // persisted to SharedPreferences. It is cleared on lock, disconnect, and hub
+  // switch.
+  // ---------------------------------------------------------------------------
+
+  String? _vaultAdminToken;
+  DateTime? _vaultAdminExpiresAt;
+  VaultStatus? _vaultStatus;
+
+  VaultStatus? get vaultStatus => _vaultStatus;
+  DateTime? get vaultAdminExpiresAt => _vaultAdminExpiresAt;
+
+  /// Current in-memory admin token, or null when locked/expired.
+  String? get vaultAdminToken {
+    final token = _vaultAdminToken;
+    if (token == null || token.trim().isEmpty) return null;
+    final expiresAt = _vaultAdminExpiresAt;
+    if (expiresAt != null && !expiresAt.isAfter(DateTime.now().toUtc())) {
+      return null;
+    }
+    return token;
+  }
+
+  bool get isVaultUnlocked => vaultAdminToken != null;
+
+  void _clearVaultSession() {
+    _vaultAdminToken = null;
+    _vaultAdminExpiresAt = null;
+    _vaultStatus = null;
+  }
+
+  void lockVault({bool notify = true}) {
+    final hadToken = _vaultAdminToken != null || _vaultAdminExpiresAt != null;
+    _vaultAdminToken = null;
+    _vaultAdminExpiresAt = null;
+    if (notify && hadToken) notifyListeners();
+  }
+
+  HubApiClient _vaultClientOrThrow() {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException('허브에 연결되지 않았습니다.');
+    }
+    return c;
+  }
+
+  String _requireVaultAdminToken() {
+    final token = vaultAdminToken;
+    if (token == null) {
+      throw HubApiException('볼트 잠금을 먼저 해제해 주세요.', statusCode: 403);
+    }
+    return token;
+  }
+
+  Future<VaultStatus> refreshVaultStatus() async {
+    final c = _vaultClientOrThrow();
+    final status = await c.fetchVaultStatus();
+    _vaultStatus = status;
+    notifyListeners();
+    return status;
+  }
+
+  Future<void> unlockVault(String adminKey) async {
+    final trimmed = adminKey.trim();
+    if (trimmed.isEmpty) {
+      throw HubApiException('관리자 키를 입력해 주세요.', statusCode: 400);
+    }
+    final c = _vaultClientOrThrow();
+    final session = await c.unlockVault(trimmed);
+    final token = session.token.trim();
+    if (token.isEmpty) {
+      throw HubApiException('볼트 잠금 해제에 실패했습니다.', statusCode: 403);
+    }
+    _vaultAdminToken = token;
+    _vaultAdminExpiresAt =
+        session.expiresAt ??
+        DateTime.now().toUtc().add(const Duration(minutes: 15));
+    notifyListeners();
+  }
+
+  Future<List<VaultEntry>> fetchVaultEntries() async {
+    final c = _vaultClientOrThrow();
+    return c.fetchVaultEntries(vaultAdminToken: _requireVaultAdminToken());
+  }
+
+  Future<VaultEntry> createVaultEntry({
+    required String name,
+    required String value,
+    String label = '',
+    String kind = '',
+    String serviceHint = '',
+    String hint = '',
+    List<String> allowedBots = const <String>[],
+    bool proxy = false,
+    bool lease = false,
+  }) async {
+    final c = _vaultClientOrThrow();
+    return c.createVaultEntry(
+      name: name,
+      value: value,
+      label: label,
+      kind: kind,
+      serviceHint: serviceHint,
+      hint: hint,
+      allowedBots: allowedBots,
+      proxy: proxy,
+      lease: lease,
+      vaultAdminToken: _requireVaultAdminToken(),
+    );
+  }
+
+  Future<VaultEntry> updateVaultEntry(
+    String name, {
+    String? value,
+    String? label,
+    String? kind,
+    String? serviceHint,
+    String? hint,
+    List<String>? allowedBots,
+    bool? proxy,
+    bool? lease,
+  }) async {
+    final c = _vaultClientOrThrow();
+    return c.updateVaultEntry(
+      name,
+      value: value,
+      label: label,
+      kind: kind,
+      serviceHint: serviceHint,
+      hint: hint,
+      allowedBots: allowedBots,
+      proxy: proxy,
+      lease: lease,
+      vaultAdminToken: _requireVaultAdminToken(),
+    );
+  }
+
+  Future<void> deleteVaultEntry(String name) async {
+    final c = _vaultClientOrThrow();
+    await c.deleteVaultEntry(name, vaultAdminToken: _requireVaultAdminToken());
+  }
+
+  Future<List<VaultBotKey>> fetchVaultBotKeys() async {
+    final c = _vaultClientOrThrow();
+    return c.fetchVaultBotKeys(vaultAdminToken: _requireVaultAdminToken());
+  }
+
+  Future<VaultBotKey> createVaultBotKey({
+    String label = '',
+    String botId = '',
+  }) async {
+    final c = _vaultClientOrThrow();
+    return c.createVaultBotKey(
+      label: label,
+      botId: botId,
+      vaultAdminToken: _requireVaultAdminToken(),
+    );
+  }
+
+  Future<void> revokeVaultBotKey(String keyId) async {
+    final c = _vaultClientOrThrow();
+    await c.revokeVaultBotKey(
+      keyId,
+      vaultAdminToken: _requireVaultAdminToken(),
+    );
+  }
+
+  Future<List<VaultLease>> fetchVaultLeases() async {
+    final c = _vaultClientOrThrow();
+    return c.fetchVaultLeases(vaultAdminToken: _requireVaultAdminToken());
+  }
+
+  Future<void> revokeVaultLease(String leaseId) async {
+    final c = _vaultClientOrThrow();
+    await c.revokeVaultLease(
+      leaseId,
+      vaultAdminToken: _requireVaultAdminToken(),
+    );
+  }
+
+  Future<List<VaultAuditEntry>> fetchVaultAudit({int? limit}) async {
+    final c = _vaultClientOrThrow();
+    return c.fetchVaultAudit(
+      limit: limit,
+      vaultAdminToken: _requireVaultAdminToken(),
+    );
+  }
+
   List<HumanApproval> get pendingApprovals => _approvals
       .where((approval) => approval.isPending)
       .toList(growable: false);
@@ -2617,6 +2806,7 @@ class HubController extends ChangeNotifier {
     _client?.close();
     _client = null;
     _connectionState = HubConnectionState.disconnected;
+    _clearVaultSession();
     _telephonyConfig = const TelephonyConfig.empty();
     _hubBotRuntime = null;
     _hubBotJobs = const <HubBotJob>[];
@@ -4209,6 +4399,7 @@ class HubController extends ChangeNotifier {
     _client?.close();
 
     _client = _createClient(hub);
+    _clearVaultSession();
     _connectionState = HubConnectionState.connecting;
     _reconnectAttempt = 0;
     _lastError = null;
@@ -5719,9 +5910,15 @@ class HubController extends ChangeNotifier {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) async {
     final c = _client;
     if (c == null) throw HubApiException('허브에 연결되지 않았습니다.');
+    final requestedToken = vaultAdminToken?.trim() ?? '';
+    final resolvedVaultToken = requestedToken.isNotEmpty
+        ? requestedToken
+        : this.vaultAdminToken;
     final HumanApproval updated;
     try {
       updated = await c.decideApproval(
@@ -5733,6 +5930,8 @@ class HubController extends ChangeNotifier {
         otherText: otherText,
         answers: answers,
         decidedBy: mePeer?.id,
+        vaultAdminToken: resolvedVaultToken,
+        secretCapable: secretCapable,
       );
     } on HubApiException catch (e) {
       if (e.statusCode == 409) {

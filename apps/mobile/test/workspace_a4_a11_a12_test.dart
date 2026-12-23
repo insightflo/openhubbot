@@ -444,6 +444,8 @@ class _WorkspaceTestClient extends HubApiClient {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) async {
     decisionCalls.add(approvalId);
     throw StateError('deep links must never execute approval decisions');

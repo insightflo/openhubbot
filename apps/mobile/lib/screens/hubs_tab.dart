@@ -24,6 +24,7 @@ import 'home_shell.dart';
 import 'hubbot_settings_sheet.dart';
 import 'onboarding_screen.dart';
 import 'peers_tab.dart';
+import 'secret_vault_sheet.dart';
 
 const String kOnboardingDismissedPrefKey = 'peers_bridge.onboardingDismissed';
 
@@ -1896,6 +1897,49 @@ class _HubsTabState extends State<HubsTab> {
                       showHubBotSettingsSheet(context, controller),
                   child: Text(
                     s.t('설정', 'Configure'),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                key: const ValueKey('hubs-secret-vault-tile'),
+                leading: Icon(
+                  controller.isVaultUnlocked
+                      ? Icons.lock_open_rounded
+                      : Icons.lock_outline_rounded,
+                  color: controller.isVaultUnlocked ? AppColors.teal : null,
+                ),
+                title: Text(
+                  s.t('비밀값 보관함', 'Secret Vault'),
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  controller.isVaultUnlocked
+                      ? s.t(
+                          '잠금 해제됨 · 비밀값 · 봇 키 · 임대 · 감사',
+                          'Unlocked · Secrets · Bot keys · Leases · Audit',
+                        )
+                      : s.t(
+                          '잠김 · 승인 요청 시 관리자 키로 잠금 해제',
+                          'Locked · Unlock with admin key on approval',
+                        ),
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                trailing: OutlinedButton(
+                  key: const ValueKey('hubs-secret-vault-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: () =>
+                      showSecretVaultSheet(context, controller),
+                  child: Text(
+                    s.t('열기', 'Open'),
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
