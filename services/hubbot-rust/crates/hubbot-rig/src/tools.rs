@@ -5511,7 +5511,7 @@ pub fn action_preview_lines_with_context(
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            lines.push(format!("선택 항목: {}", clip_chars(option, 120)));
+            lines.push(format!("선택 항목: {option}"));
         }
         if let Some(options) = selected_options
             .as_ref()
@@ -5524,14 +5524,14 @@ pub fn action_preview_lines_with_context(
                 .collect::<Vec<_>>()
                 .join(" / ");
             if !joined.is_empty() {
-                lines.push(format!("복수 선택 항목: {}", clip_chars(&joined, 180)));
+                lines.push(format!("복수 선택 항목: {joined}"));
             }
         }
         if let Some(other) = other_text
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            lines.push(format!("기타 입력: {}", clip_chars(other, 120)));
+            lines.push(format!("기타 입력: {other}"));
         }
         if let Some(raw) = answers_json
             .as_deref()
@@ -5542,13 +5542,13 @@ pub fn action_preview_lines_with_context(
                     for (key, value) in answers {
                         lines.push(format!(
                             "응답 항목: {} = {}",
-                            clip_chars(key.trim(), 60),
-                            clip_chars(&preview_json_value_text(&value), 120)
+                            key.trim(),
+                            preview_json_value_text(&value)
                         ));
                     }
                 }
                 Err(_) => {
-                    lines.push(format!("응답 항목(원문): {}", clip_chars(raw, 120)));
+                    lines.push(format!("응답 항목(원문): {raw}"));
                 }
             }
         }

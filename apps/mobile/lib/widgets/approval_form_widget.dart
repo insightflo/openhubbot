@@ -225,7 +225,17 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
       entries.add(MapEntry<String, dynamic>('__selected_option__', selected));
     }
     final answers = approval.answers ?? const <String, dynamic>{};
-    entries.addAll(answers.entries);
+    for (final entry in answers.entries) {
+      if (selected.isNotEmpty &&
+          (entry.key == 'selected_option' ||
+              entry.key == 'selected_options' ||
+              entry.key == 'other_text') &&
+          _formatSummaryValue(s, entry.value) == selected) {
+        // The selected_option badge already renders this value.
+        continue;
+      }
+      entries.add(entry);
+    }
     final border = AppColors.teal.withValues(alpha: 0.50);
     final bg = isDark ? AppColors.darkCard : AppColors.lightCard;
     final textColor = isDark ? AppColors.darkText : AppColors.lightText;
@@ -299,9 +309,11 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
   }
 
   String _labelForKey(AppStrings s, String key) {
-    if (key == '__selected_option__') return s.t('선택', 'Selected');
-    if (key == 'selected_options') return s.t('선택한 옵션', 'Selected options');
-    if (key == 'other_text') return s.t('기타 입력', 'Other');
+    if (key == '__selected_option__' || key == 'selected_option') {
+      return s.t('선택 항목', 'Selected option');
+    }
+    if (key == 'selected_options') return s.t('선택 항목', 'Selected options');
+    if (key == 'other_text') return s.t('직접 입력', 'Direct input');
     for (final field in widget.approval.fields) {
       if (field.id == key) {
         return field.label.trim().isEmpty ? field.id : field.label.trim();

@@ -3952,6 +3952,47 @@ fn decide_approval_preview_renders_selected_options_other_text_and_answers() {
 }
 
 #[test]
+fn decide_approval_preview_renders_full_long_selection_and_answer_values() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let ctx = preview_ctx();
+    let long_a = "선택지가".repeat(60);
+    let long_b = "선택지나".repeat(60);
+    let long_other = "기타입력값".repeat(60);
+    let long_answer = "응답값입니다".repeat(60);
+    let action = HubBotAction::DecideApproval {
+        approval_id: 7,
+        decision: "approve".to_owned(),
+        note: None,
+        selected_option: Some(long_a.clone()),
+        selected_options: Some(vec![long_a.clone(), long_b.clone()]),
+        other_text: Some(long_other.clone()),
+        answers_json: Some(format!("{{\"memo\":\"{long_answer}\"}}")),
+    };
+    let lines = action_preview_lines_with_context(&action, &peers, Some(&ctx));
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains(&format!("선택 항목: {long_a}")),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains(&format!("복수 선택 항목: {long_a} / {long_b}")),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains(&format!("기타 입력: {long_other}")),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains(&format!("응답 항목: memo = {long_answer}")),
+        "lines: {joined}"
+    );
+    assert!(
+        !joined.contains('…'),
+        "confirmation preview must not truncate human-visible decisions: {joined}"
+    );
+}
+
+#[test]
 fn create_decision_card_tool_description_warns_never_use_plain_form_for_secrets() {
     let definition = hubbot_tool_definitions()
         .into_iter()

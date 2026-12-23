@@ -2951,18 +2951,21 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               spacing: 6,
               runSpacing: 4,
               children: [
-                FilledButton.tonalIcon(
-                  key: ValueKey('ceo-inbox-approve-${item.id}'),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(48, 40),
-                    visualDensity: VisualDensity.compact,
+                // Plain single-select option cards approve through their inline
+                // option buttons; hide the option-less blind approve button.
+                if (item.options.isEmpty)
+                  FilledButton.tonalIcon(
+                    key: ValueKey('ceo-inbox-approve-${item.id}'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(48, 40),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_decide(item, decision: 'approved')),
+                    icon: const Icon(Icons.check_rounded, size: 17),
+                    label: Text(s.t('승인', 'Approve')),
                   ),
-                  onPressed: busy
-                      ? null
-                      : () => unawaited(_decide(item, decision: 'approved')),
-                  icon: const Icon(Icons.check_rounded, size: 17),
-                  label: Text(s.t('승인', 'Approve')),
-                ),
                 TextButton.icon(
                   key: ValueKey('ceo-inbox-reject-${item.id}'),
                   style: TextButton.styleFrom(

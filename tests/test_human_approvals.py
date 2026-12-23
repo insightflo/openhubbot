@@ -743,6 +743,150 @@ class LiveBrokerTestCase(unittest.TestCase):
         payload = {"decided_by": self.ids["human"], **body}
         return self._req("POST", f"/api/approvals/{approval_id}/decide", payload, expected=expected)
 
+    def test_mode_c_omitted_blank_optional_fields_round_trip(self) -> None:
+        fields = [
+            {"id": "memo", "label": "메모", "type": "text", "required": True},
+            {"id": "qty", "label": "수량", "type": "number", "required": False},
+            {"id": "day", "label": "날짜", "type": "date", "required": False},
+            {"id": "at", "label": "시간", "type": "time", "required": False},
+            {"id": "extra", "label": "추가 메모", "type": "textarea", "required": False},
+            {
+                "id": "env",
+                "label": "환경",
+                "type": "single_select",
+                "required": False,
+                "options": ["dev", "prod"],
+            },
+        ]
+        _, created = self._create_approval_body(
+            {"title": "선택 입력 검증", "summary": "", "fields": fields}
+        )
+        _, decided = self._decide(
+            created["approval"]["id"],
+            {"decision": "approved", "answers": {"memo": "확인"}},
+            expected=200,
+        )
+        self.assertEqual(decided["approval"]["answers"], {"memo": "확인"})
+
+        _, created_bad = self._create_approval_body(
+            {"title": "빈 문자열 거부", "summary": "", "fields": fields}
+        )
+        _, bad = self._decide(
+            created_bad["approval"]["id"],
+            {"decision": "approved", "answers": {"memo": "확인", "qty": "", "day": "", "at": ""}},
+            expected=400,
+        )
+        self.assertEqual(bad["error"], "invalid_answers")
+
+    def test_internal_context_requires_input_flag_normal_and_repeated_compaction(self) -> None:
+        _, form_created = self._create_approval_body(
+            {
+                "title": "입력 카드",
+                "summary": "설명",
+                "fields": [{"id": "memo", "label": "메모", "type": "text", "required": True}],
+            }
+        )
+        _, option_created = self._create_approval_body(
+            {"title": "선택 카드", "summary": "", "options": ["A", "B"]}
+        )
+        form_id = form_created["approval"]["id"]
+        option_id = option_created["approval"]["id"]
+        _, context = self._req("GET", "/api/hubbot/internal/context", expected=200)
+        pending_by_id = {int(item["id"]): item for item in context["pending_approvals"]}
+        self.assertTrue(pending_by_id[form_id].get("requires_input"), pending_by_id[form_id])
+        self.assertTrue(pending_by_id[option_id].get("requires_input"), pending_by_id[option_id])
+
+        source = BROKER_PATH.read_text(encoding="utf-8")
+        slim_start = source.index("function slimInternalContextApproval")
+        slim_end = source.index("\nconst HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_MAX_BYTES", slim_start)
+        compact_start = source.index("function furtherCompactPendingApprovals")
+        compact_end = source.index("\nfunction enforceHubBotInternalContextByteBudget", compact_start)
+        slim_source = source[slim_start:slim_end]
+        compact_source = source[compact_start:compact_end]
+        approvals = [
+            {
+                "id": 1,
+                "requester_id": "bot",
+                "requester_alias": "Bot",
+                "target_human_id": "human",
+                "title": "아주 긴 제목 " + ("가" * 80),
+                "summary": "요약 " + ("나" * 200),
+                "options": ["A", "B"],
+                "fields": [
+                    {
+                        "id": "memo",
+                        "label": "메모",
+                        "type": "text",
+                        "required": True,
+                        "description": "설명",
+                    }
+                ],
+                "multi_select": False,
+                "allow_other": False,
+                "status": "pending",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "revision": 1,
+                "answers": None,
+            },
+            {
+                "id": 2,
+                "requester_id": "bot",
+                "requester_alias": "Bot",
+                "target_human_id": "human",
+                "title": "옵션 카드 " + ("다" * 80),
+                "summary": "",
+                "options": ["X", "Y"],
+                "fields": [],
+                "multi_select": True,
+                "allow_other": False,
+                "status": "pending",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "revision": 1,
+                "answers": None,
+            },
+        ]
+        script = f"""
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS = 240;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS = 120;
+const APPROVAL_OPTION_MAX_COUNT = 6;
+function clipTaskSnippet(raw: string, max = 180): string {{
+  const clean = raw.replace(/\\s+/g, " ").trim();
+  const chars = [...clean];
+  return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : clean;
+}}
+type HumanApprovalPublic = any;
+{slim_source}
+{compact_source}
+const approvals = {json.dumps(approvals, ensure_ascii=False)};
+const pending = approvals.map(slimInternalContextApproval);
+let rounds = 0;
+while (furtherCompactPendingApprovals(pending) && rounds < 20) rounds += 1;
+const stable = JSON.parse(JSON.stringify(pending));
+const afterStable = furtherCompactPendingApprovals(pending);
+console.log(JSON.stringify({{ rounds, stable, afterStable, pending }}));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".ts", delete=False, encoding="utf-8") as handle:
+            handle.write(script)
+            script_path = handle.name
+        try:
+            proc = subprocess.run(
+                ["bun", "run", script_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        probe = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreater(probe["rounds"], 0)
+        self.assertFalse(probe["afterStable"], "compaction must stabilize")
+        for item in probe["stable"]:
+            self.assertTrue(item.get("requires_input"), item)
+        for item in probe["pending"]:
+            self.assertTrue(item.get("requires_input"), item)
+
     def test_mode_b_multi_select_relay_decide_fallback_and_cap(self) -> None:
         _, created = self._create_approval_body(
             {
@@ -1135,6 +1279,40 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(repeat_bad["error"], "already_decided")
 
         # Also for option cards: 409 before invalid_option validation.
+        # Legacy selected_option still validates and persists on rejected/revised,
+        # while answers_json stays NULL.
+        _, legacy_rej = self._create_approval_body(
+            {"title": "레거시 거절", "summary": "", "options": ["A", "B"]}
+        )
+        _, rejected_sel = self._decide(
+            legacy_rej["approval"]["id"],
+            {"decision": "rejected", "selected_option": "A"},
+            expected=200,
+        )
+        self.assertEqual(rejected_sel["approval"]["selected_option"], "A")
+        self.assertIsNone(rejected_sel["approval"]["answers"])
+
+        _, legacy_rev = self._create_approval_body(
+            {"title": "레거시 수정", "summary": "", "options": ["A", "B"]}
+        )
+        _, revised_sel = self._decide(
+            legacy_rev["approval"]["id"],
+            {"decision": "revised", "note": "다시", "selected_option": "B"},
+            expected=200,
+        )
+        self.assertEqual(revised_sel["approval"]["selected_option"], "B")
+        self.assertIsNone(revised_sel["approval"]["answers"])
+
+        _, legacy_bad = self._create_approval_body(
+            {"title": "레거시 오류", "summary": "", "options": ["A", "B"]}
+        )
+        _, bad_sel = self._decide(
+            legacy_bad["approval"]["id"],
+            {"decision": "rejected", "selected_option": "not-an-option"},
+            expected=400,
+        )
+        self.assertEqual(bad_sel["error"], "invalid_option")
+
         _, created_opt = self._create_approval_body(
             {"title": "옵션 완료", "summary": "", "options": ["A", "B"]}
         )

@@ -4871,6 +4871,53 @@ fn pending_approvals_prompt_block_exposes_structured_input_metadata() {
     }
 }
 
+#[test]
+fn pending_approvals_prompt_block_keeps_complete_option_labels_and_field_metadata() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let rooms: Vec<Value> = Vec::new();
+    let option_a = "가".repeat(120);
+    let option_b = "나".repeat(120);
+    let option_c = "다".repeat(120);
+    let option_d = "라".repeat(120);
+    let field_option_a = "필드선택가".repeat(24);
+    let field_option_b = "필드선택나".repeat(24);
+    let pending = vec![json!({
+        "id": 13,
+        "status": "pending",
+        "title": "긴 선택지 카드",
+        "options": [option_a, option_b, option_c, option_d],
+        "fields": [{
+            "id": "env",
+            "label": "배포 환경",
+            "type": "single_select",
+            "required": true,
+            "options": [field_option_a, field_option_b]
+        }]
+    })];
+    let block = format_pending_approvals_context_block(&pending, &peers, &rooms);
+    for option in [&option_a, &option_b, &option_c] {
+        assert!(
+            block.contains(option.as_str()),
+            "complete option label must be rendered: {block}"
+        );
+    }
+    assert!(
+        block.contains("(+1 more)"),
+        "aggregate overflow must note remaining whole options: {block}"
+    );
+    assert!(!block.contains(option_d.as_str()), "{block}");
+    assert!(block.contains("배포 환경"), "{block}");
+    assert!(block.contains("id=env"), "{block}");
+    assert!(block.contains("type=single_select"), "{block}");
+    assert!(block.contains("필수"), "{block}");
+    assert!(block.contains(field_option_a.as_str()), "{block}");
+    assert!(block.contains(field_option_b.as_str()), "{block}");
+    assert!(
+        !block.contains('…'),
+        "option and field labels must never be sliced mid-string: {block}"
+    );
+}
+
 #[tokio::test]
 async fn empty_round_zero_reply_without_tools_returns_fallback_not_stub() {
     let llm = MockHttpServer::start(|_| (200, openai_response_text("   "))).await;

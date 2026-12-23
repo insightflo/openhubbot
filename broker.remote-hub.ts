@@ -2295,6 +2295,11 @@ function slimInternalContextApproval(approval: HumanApprovalPublic): Record<stri
     })),
     multi_select: approval.multi_select === true,
     allow_other: approval.allow_other === true,
+    requires_input: Boolean(
+      (approval.fields?.length ?? 0) > 0
+      || approval.multi_select === true
+      || (approval.options?.length ?? 0) > 0,
+    ),
     status: approval.status,
     created_at: approval.created_at,
     revision: approval.revision,
@@ -2393,9 +2398,12 @@ function furtherCompactPendingApprovals(pending: unknown[]): boolean {
   for (const rawItem of pending) {
     if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
     const item = rawItem as Record<string, unknown>;
-    const requiresInput = (Array.isArray(item.fields) && item.fields.length > 0)
+    const requiresInput = Boolean(
+      item.requires_input === true
+      || (Array.isArray(item.fields) && item.fields.length > 0)
       || item.multi_select === true
-      || item.allow_other === true;
+      || (Array.isArray(item.options) && item.options.length > 0),
+    );
     const floor: Record<string, unknown> = {
       id: item.id,
       title: clipTaskSnippet(typeof item.title === "string" ? item.title : "", 32),
@@ -10741,12 +10749,22 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
         { status: 400 },
       );
     }
+  } else if (selectedOption) {
+    // Legacy backward-compat: rejected/revised callers may still pass a valid
+    // selected_option. Validate and persist it, while keeping answers_json NULL.
+    if (current.options.length < APPROVAL_OPTION_MIN_COUNT || !current.options.includes(selectedOption)) {
+      return Response.json(
+        { error: "invalid_option", message: "selected_option must match one of the approval's options" },
+        { status: 400 },
+      );
+    }
+    persistedSelectedOption = selectedOption;
   }
 
   const outcome = applyHumanApprovalDecision(id, {
     decision,
     note,
-    selectedOption: decision === "approved" ? persistedSelectedOption : "",
+    selectedOption: persistedSelectedOption,
     answers: decision === "approved" ? answersPayload : null,
     decidedById: decidedPeer?.id ?? (decidedByRaw.toLowerCase() === "dashboard" ? "dashboard" : ""),
   });
@@ -21801,7 +21819,7 @@ const MCP_TOOLS = [
   },
   {
     name: "request_approval",
-    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make it a multi-choice card (the operator picks one or more options); pass `fields` (1-12 items) for an interactive input form instead of options. Without options or fields it is a plain approve/reject request. Do NOT ask for passwords, API keys, or tokens via plain form fields. The hub relays the choices/form and wakes you with the decision reply.",
+    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make a choice card. `options` defaults to single-select (the operator picks one option); set `multi_select: true` to opt into multi-select. Pass `fields` (1-12 items) for an interactive input form instead of options. Without options or fields it is a plain approve/reject request. Do NOT ask for passwords, API keys, or tokens via plain form fields. The hub relays the choices/form and wakes you with the decision reply.",
     inputSchema: {
       type: "object",
       properties: {
@@ -21811,11 +21829,11 @@ const MCP_TOOLS = [
         options: {
           type: "array",
           items: { type: "string" },
-          description: "Optional 2-6 explicit choice labels for a multi-choice approval card. Cannot be combined with fields.",
+          description: "Optional 2-6 explicit choice labels for a choice card. Single-select by default; set multi_select: true to allow multiple picks. Cannot be combined with fields.",
         },
         multi_select: {
           type: "boolean",
-          description: "Allow selecting multiple options (requires options, 2-6 labels).",
+          description: "Opt into selecting multiple options (default false = single-select; requires options, 2-6 labels).",
         },
         allow_other: {
           type: "boolean",

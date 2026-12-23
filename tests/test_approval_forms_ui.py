@@ -111,6 +111,7 @@ def _make_base_fixture() -> dict[str, Any]:
         {"id": 502, "from_id": "bot", "to_id": "me", "text": "[승인요청 #102] 여러 선택지", "sent_at": _utc_iso(now - timedelta(minutes=3)), "delivered": True, "room_id": "direct:bot"},
         {"id": 503, "from_id": "bot", "to_id": "me", "text": "[승인요청 #103] 단일 선택지", "sent_at": _utc_iso(now - timedelta(minutes=2)), "delivered": True, "room_id": "direct:bot"},
         {"id": 504, "from_id": "bot", "to_id": "me", "text": "[승인요청 #104] 승인 완료", "sent_at": _utc_iso(now - timedelta(minutes=1)), "delivered": True, "room_id": "direct:bot"},
+        {"id": 505, "from_id": "bot", "to_id": "me", "text": "[승인요청 #105] 선택 입력 항목", "sent_at": _utc_iso(now - timedelta(seconds=30)), "delivered": True, "room_id": "direct:bot"},
     ]
     approvals = [
         {
@@ -169,6 +170,28 @@ def _make_base_fixture() -> dict[str, Any]:
                 {"id": "go", "label": "진행", "type": "toggle"},
             ],
             "answers": {"memo": "배포 승인", "path": "staging", "checks": ["a", "b"], "go": False},
+        },
+        {
+            "id": 105,
+            "status": "pending",
+            "title": "선택 입력 항목",
+            "summary": "비어 있는 선택 항목은 answers에서 생략합니다.",
+            "requester_id": "bot",
+            "relay_message_id": 505,
+            "fields": [
+                {"id": "memo", "label": "메모", "type": "text", "required": True},
+                {"id": "qty", "label": "수량", "type": "number", "required": False},
+                {"id": "day", "label": "날짜", "type": "date", "required": False},
+                {"id": "at", "label": "시간", "type": "time", "required": False},
+                {"id": "extra", "label": "추가 메모", "type": "textarea", "required": False},
+                {
+                    "id": "env",
+                    "label": "환경",
+                    "type": "single_select",
+                    "required": False,
+                    "options": [{"value": "dev", "label": "개발"}, {"value": "prod", "label": "운영"}],
+                },
+            ],
         },
     ]
     return {
@@ -729,7 +752,18 @@ return {
 };
 """
 
+_SCENARIO_BLANK_OPTIONAL = _PREAMBLE_JS + r"""
+const log = await openChat();
+const form = approvalForm(log, 105);
+const memo = form.querySelector('.ap-form-field[data-field-id="memo"] input');
+setValue(memo, '확인');
+form.querySelector('.ap-form-submit').click();
+const state = await waitForPayloads(1);
+return { payload: state.payloads[0], formExists: !!approvalForm(log, 105) };
+"""
+
 _SCENARIOS = [
+    {"name": "mode_c_blank_optional_fields", "expr": _SCENARIO_BLANK_OPTIONAL},
     {"name": "mode_b_multi_select_other", "expr": _SCENARIO_MULTI},
     {"name": "mode_b_single_other_exclusion", "expr": _SCENARIO_SINGLE_OTHER},
     {"name": "mode_c_eight_field_types", "expr": _SCENARIO_FIELDS_8},
@@ -1023,6 +1057,16 @@ class ApprovalFormsBrowserTests(unittest.TestCase):
             cls.stop_event.set()
             cls.server.shutdown()
             cls.server.server_close()
+
+    def test_mode_c_blank_optional_fields_are_omitted_from_answers(self) -> None:
+        result = self.results["mode_c_blank_optional_fields"]
+        value = result["value"]
+        payload = value["payload"]["payload"]
+        self.assertEqual(value["payload"]["approval_id"], 105)
+        self.assertEqual(payload["decision"], "approved")
+        self.assertEqual(payload["answers"], {"memo": "확인"})
+        for omitted in ("qty", "day", "at", "extra", "env"):
+            self.assertNotIn(omitted, payload["answers"])
 
     def test_mode_b_multi_select_and_allow_other_payload(self) -> None:
         result = self.results["mode_b_multi_select_other"]

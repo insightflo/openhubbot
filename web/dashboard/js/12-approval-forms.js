@@ -157,13 +157,30 @@ function flushApprovalFormDeferredRefreshes() {
  } catch {}
 }
 
+function approvalFormCardOf(node) {
+ if (!node) return null;
+ if (typeof node.closest === 'function') return node.closest('.approval-form-card');
+ let cur = node;
+ while (cur) {
+  if (cur.classList && typeof cur.classList.contains === 'function' && cur.classList.contains('approval-form-card')) return cur;
+  cur = cur.parentNode || null;
+ }
+ return null;
+}
+
 function bindApprovalFormDeferredFlush(scope) {
  if (!scope || typeof scope.addEventListener !== 'function') return;
  if (approvalFlushBoundNodes.has(scope)) return;
  approvalFlushBoundNodes.add(scope);
- scope.addEventListener('focusout', () => {
+ scope.addEventListener('focusout', event => {
   if (typeof setTimeout !== 'function') return;
+  const sourceCard = approvalFormCardOf(event && event.target) || approvalFormCardOf(scope);
+  // Focus moving within the same form card (for example to its Submit or
+  // Reject button) must not trigger a deferred redraw that swallows the click.
+  if (sourceCard && approvalFormCardOf(event && event.relatedTarget) === sourceCard) return;
   setTimeout(() => {
+   const active = typeof document !== 'undefined' ? document.activeElement : null;
+   if (sourceCard && approvalFormCardOf(active) === sourceCard) return;
    const isFormCard = Boolean(scope.classList && typeof scope.classList.contains === 'function' && scope.classList.contains('approval-form-card'));
    const root = isFormCard ? approvalFormHost(scope) : scope;
    if (isApprovalFormFocused(root)) return;
@@ -817,7 +834,11 @@ function collectApprovalFieldAnswers(refs, summary) {
    }
   }
   if (message) errors.push({ ref, message });
-  answers[fid] = value;
+  const blankOptional = !required && (
+   (type === 'number' || type === 'date' || type === 'time' || type === 'text' || type === 'textarea' || type === 'single_select')
+   && (value === '' || value == null)
+  );
+  if (!blankOptional) answers[fid] = value;
  }
  return { answers, errors };
 }
@@ -844,6 +865,14 @@ function formatApprovalAnswerValue(value, field) {
  return text(value);
 }
 
+function approvalAnswerKeyLabel(key, fields) {
+ if (key === 'selected_options' || key === 'selected_option') return t('선택 항목', 'Selected option');
+ if (key === 'other_text') return t('직접 입력', 'Direct input');
+ const idx = fields ? fields.findIndex((field, i) => approvalFieldId(field, i) === key) : -1;
+ if (idx >= 0) return approvalFieldLabel(fields[idx], idx);
+ return key;
+}
+
 function renderApprovalAnswersSummary(ap, card) {
  if (!ap || !card) return false;
  const answers = ap.answers && typeof ap.answers === 'object' && !Array.isArray(ap.answers) ? ap.answers : null;
@@ -851,6 +880,7 @@ function renderApprovalAnswersSummary(ap, card) {
  const otherText = text(ap.other_text).trim();
  const hasAnswers = Boolean(answers && Object.keys(answers).length);
  if (!hasAnswers && !selectedOptions.length && !otherText) return false;
+ const badge = text(ap.selected_option).trim();
  const dl = el('dl', 'ap-answers-summary');
  const addRow = (label, value) => {
   const row = el('div', 'ap-answers-row');
@@ -869,13 +899,17 @@ function renderApprovalAnswersSummary(ap, card) {
   for (const key of Object.keys(answers)) if (!keys.includes(key)) keys.push(key);
   for (const key of keys) {
    const field = fieldById.get(key) || null;
-   const label = field ? approvalFieldLabel(field, fields.indexOf(field)) : key;
-   addRow(label, formatApprovalAnswerValue(answers[key], field));
+   const label = field ? approvalFieldLabel(field, fields.indexOf(field)) : approvalAnswerKeyLabel(key, fields);
+   const value = formatApprovalAnswerValue(answers[key], field);
+   // The selected_option badge already renders this value; skip duplicate rows.
+   if (badge && (key === 'selected_option' || key === 'selected_options' || key === 'other_text') && value === badge) continue;
+   addRow(label, value);
   }
  } else {
-  if (selectedOptions.length) addRow(t('선택', 'Selection'), selectedOptions.join(', '));
-  if (otherText) addRow(t('기타', 'Other'), otherText);
+  if (selectedOptions.length) addRow(t('선택 항목', 'Selected options'), selectedOptions.join(', '));
+  if (otherText) addRow(t('직접 입력', 'Direct input'), otherText);
  }
+ if (!dl.children.length) return false;
  card.append(dl);
  const note = text(ap.decision_note).trim();
  if (note) card.append(el('div', 'kt-approval-resolution', '💬 ' + note));
