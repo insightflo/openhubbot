@@ -196,6 +196,8 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
               _markModelsDirty();
               _primaryModelDirty = true;
             }),
+            onModelsLoaded: (providerId, models) =>
+                _rememberPickerModels('primary', providerId, models),
           ),
           const SizedBox(height: 12),
           _buildReasoningSection(s, cs, isDark),
@@ -208,11 +210,114 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
       ),
     );
   }
-  /// Snaps a hub frontier effort to `low` | `medium` | `high`; empty or
-  /// unknown values default to `high`, the tier this slot exists for.
+  /// Resolves a frontier effort against the current provider + model levels.
+  /// Keeps any supported canonical pick; otherwise defaults to `high` when
+  /// supported and `auto` otherwise (never `''`, which Rust treats as high).
   String _normalizedFrontierEffort(String raw) {
     final value = raw.trim().toLowerCase();
-    return kHubBotFrontierReasoningLevels.contains(value) ? value : 'high';
+    final levels = _reasoningLevelsForSlot(
+      'frontier',
+      _frontierProvider,
+      _frontierModelCtrl.text.trim(),
+    );
+    if (levels.contains(value)) return value;
+    if (levels.contains('high')) return 'high';
+    if (levels.contains('auto')) return 'auto';
+    return levels.isNotEmpty ? levels.first : 'auto';
+  }
+
+  /// Shared per-model reasoning resolver used by BOTH Fast (primary) and
+  /// Frontier: exact fetched model `reasoning_levels` wins, then the hub's
+  /// `reasoning_capabilities.levelsFor(...)` fallback. Always canonical.
+  List<String> _reasoningLevelsForSlot(
+    String slot,
+    String providerId,
+    String model,
+  ) {
+    final normalizedProvider = providerId.trim();
+    final normalizedModel = model.trim();
+    if (normalizedProvider.isNotEmpty && normalizedModel.isNotEmpty) {
+      final models = _fetchedModelsForSlot(slot, normalizedProvider);
+      if (models != null) {
+        HubBotProviderModelOption? match;
+        for (final option in models) {
+          if (option.id.trim() == normalizedModel) {
+            match = option;
+            break;
+          }
+        }
+        if (match == null) {
+          final lower = normalizedModel.toLowerCase();
+          for (final option in models) {
+            if (option.id.trim().toLowerCase() == lower) {
+              match = option;
+              break;
+            }
+          }
+        }
+        final dynamicLevels = match?.reasoningLevels;
+        if (dynamicLevels != null && dynamicLevels.isNotEmpty) {
+          final canonical = <String>[];
+          for (final raw in dynamicLevels) {
+            final level = raw.trim().toLowerCase();
+            if (kHubBotReasoningLevels.contains(level) &&
+                !canonical.contains(level)) {
+              canonical.add(level);
+            }
+          }
+          if (canonical.isNotEmpty) return List.unmodifiable(canonical);
+        }
+      }
+    }
+    return _controller.hubBotConfig.reasoningCapabilities.levelsFor(
+      normalizedProvider,
+      model: normalizedModel,
+    );
+  }
+
+  List<HubBotProviderModelOption>? _fetchedModelsForSlot(
+    String slot,
+    String providerId,
+  ) {
+    final byProvider = _fetchedModelsBySlot[slot];
+    if (byProvider == null) return null;
+    final exact = byProvider[providerId];
+    if (exact != null) return exact;
+    final lower = providerId.toLowerCase();
+    for (final entry in byProvider.entries) {
+      if (entry.key.toLowerCase() == lower) return entry.value;
+    }
+    final displayKey = hubBotProviderDisplayKey(providerId);
+    for (final entry in byProvider.entries) {
+      if (hubBotProviderDisplayKey(entry.key) == displayKey) {
+        return entry.value;
+      }
+    }
+    return null;
+  }
+
+  /// Stores a picker's fetched model list (with additive `reasoning_levels`)
+  /// and recomputes the frontier effort against the newly available levels.
+  void _rememberPickerModels(
+    String slot,
+    String providerId,
+    List<HubBotProviderModelOption> models,
+  ) {
+    final slotKey = slot.trim();
+    if (slotKey.isEmpty) return;
+    final byProvider = _fetchedModelsBySlot.putIfAbsent(
+      slotKey,
+      () => <String, List<HubBotProviderModelOption>>{},
+    );
+    byProvider[providerId.trim()] = models;
+    if (!mounted) return;
+    _setSheetState(() {
+      if (slotKey == 'frontier') {
+        _frontierReasoningEffort = _normalizedFrontierEffort(
+          _frontierReasoningEffort,
+        );
+      }
+    });
   }
 
   /// Frontier slot fragment of the save body. Credentials live in the
@@ -228,7 +333,7 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
       provider: provider,
       model: _frontierModelCtrl.text,
       credentialMode: providerChanged ? 'inherit' : cfg.frontierCredentialMode,
-      reasoningEffort: _frontierReasoningEffort,
+      reasoningEffort: _normalizedFrontierEffort(_frontierReasoningEffort),
     );
   }
 
@@ -242,6 +347,9 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
       // pick starts blank and shows the provider defaults as hints.
       final saved = cfg.frontierProvider.trim() == id;
       _frontierModelCtrl.text = saved ? cfg.frontierModel : '';
+      _frontierReasoningEffort = _normalizedFrontierEffort(
+        _frontierReasoningEffort,
+      );
     });
   }
 
@@ -282,6 +390,13 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
               : _serverDefaultModel(selected));
     final credentialOwn =
         _controller.hubBotConfig.frontierCredentialMode == 'own';
+    final frontierLevels = active
+        ? _reasoningLevelsForSlot(
+            'frontier',
+            selected,
+            _frontierModelCtrl.text.trim(),
+          )
+        : const <String>[];
     return Container(
       key: const ValueKey('hubbot-frontier-card'),
       width: double.infinity,
@@ -388,7 +503,14 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
                   ? s.t('모델 이름 입력', 'Enter a model name')
                   : modelHint,
               enabled: !_busy,
-              onChanged: (_) => _setSheetState(_markModelsDirty),
+              onChanged: (_) => _setSheetState(() {
+                _markModelsDirty();
+                _frontierReasoningEffort = _normalizedFrontierEffort(
+                  _frontierReasoningEffort,
+                );
+              }),
+              onModelsLoaded: (providerId, models) =>
+                  _rememberPickerModels('frontier', providerId, models),
             ),
             const SizedBox(height: 4),
             Wrap(
@@ -433,7 +555,7 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                for (final level in kHubBotFrontierReasoningLevels)
+                for (final level in frontierLevels)
                   ChoiceChip(
                     key: ValueKey('hubbot-frontier-reasoning-chip-$level'),
                     label: Text(
@@ -479,9 +601,10 @@ extension _HubBotSettingsModelsPart on _HubBotSettingsSheetState {
   /// omit the block; the model layer then falls back to the clean client map
   /// ([kFallbackHubBotReasoningLevels] + model-prefix refinements).
   List<String> get _supportedReasoningLevels =>
-      _controller.hubBotConfig.reasoningCapabilities.levelsFor(
+      _reasoningLevelsForSlot(
+        'primary',
         _primaryProvider,
-        model: _modelCtrl.text.trim(),
+        _modelCtrl.text.trim(),
       );
 
   /// Selected level as it is safe to persist: an unsupported pick snaps to

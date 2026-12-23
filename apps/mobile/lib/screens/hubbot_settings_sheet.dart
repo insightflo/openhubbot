@@ -356,8 +356,16 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// Optional 심화 모델 (frontier) provider id; `none` disables the slot.
   String _frontierProvider = 'none';
 
-  /// Frontier reasoning effort: `low` | `medium` | `high` (default `high`).
+  /// Frontier reasoning effort: one of [kHubBotReasoningLevels], resolved
+  /// against the same model-aware levels as the primary slot (default `high`).
   String _frontierReasoningEffort = 'high';
+
+  /// Models fetched by the models-tab pickers, keyed by slot then provider.
+  /// Carries additive per-model `reasoning_levels` so both Fast and Frontier
+  /// render identical model-aware chips without duplicating fetches.
+  final Map<String, Map<String, List<HubBotProviderModelOption>>>
+  _fetchedModelsBySlot =
+      <String, Map<String, List<HubBotProviderModelOption>>>{};
 
   /// Set when the user asks to wipe the saved frontier API key.
 

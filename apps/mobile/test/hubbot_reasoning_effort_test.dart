@@ -63,11 +63,16 @@ Map<String, dynamic> _hubBotPayload() => <String, dynamic>{
 Map<String, dynamic> _configPayload({
   String model = 'gpt-4.1-mini',
   String reasoningEffort = 'low',
+  String provider = 'openai',
+  List<Map<String, dynamic>>? providers,
   Map<String, dynamic>? reasoningCapabilities,
+  String frontierProvider = 'none',
+  String frontierModel = '',
+  String frontierReasoningEffort = '',
 }) => <String, dynamic>{
   'configured': true,
   'mode': 'autonomous',
-  'provider': 'openai',
+  'provider': provider,
   'auth_type': 'api_key',
   'model': model,
   'base_url': 'https://api.openai.com/v1',
@@ -81,15 +86,94 @@ Map<String, dynamic> _configPayload({
   'user_timezone': '',
   'reasoning_effort': reasoningEffort,
   'reasoning_capabilities': ?reasoningCapabilities,
-  'providers': [
+  'frontier_provider': frontierProvider,
+  'frontier_model': frontierModel,
+  'frontier_reasoning_effort': frontierReasoningEffort,
+  'providers': providers ?? [
     {'id': 'openai', 'label': 'OpenAI', 'auth_type': 'api_key'},
   ],
 };
 
+/// Server-shaped model-aware capabilities: top-level `levels` describes ONLY
+/// the active primary model (`auto`), while `by_provider` carries each
+/// provider's canonical levels and exact per-model presets.
+Map<String, dynamic> _modelAwareCaps() => <String, dynamic>{
+  'levels': ['auto'],
+  'supported': true,
+  'by_provider': {
+    'zai': {
+      'supported': true,
+      'levels': ['auto', 'off', 'low', 'medium', 'high'],
+      'by_model': {
+        'glm-5.3-flash': ['auto', 'off', 'low', 'medium', 'high'],
+      },
+    },
+    'anthropic': {
+      'supported': true,
+      'levels': ['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'max'],
+      'by_model': {
+        'claude-opus-5-6': [
+          'auto',
+          'off',
+          'low',
+          'medium',
+          'high',
+          'xhigh',
+          'max',
+        ],
+      },
+    },
+    'openrouter': {
+      'supported': true,
+      'levels': ['auto', 'off', 'low', 'medium', 'high', 'xhigh'],
+      'by_model': {
+        'openai/gpt-4.1-mini': ['auto'],
+      },
+    },
+    'gemini': {
+      'supported': true,
+      'levels': ['auto', 'off', 'minimal', 'low', 'medium', 'high'],
+      'by_model': {
+        'gemini-2.5-pro': ['auto', 'low', 'medium', 'high'],
+        'gemini-2.5-flash': ['auto', 'off', 'minimal', 'low', 'medium', 'high'],
+      },
+    },
+  },
+};
+
+Map<String, dynamic> _connectedProvider(String id) => <String, dynamic>{
+  'id': id,
+  'label': id,
+  'auth_type': 'api_key',
+  'connected': true,
+  'connection_status': 'connected',
+};
+
+List<String> _renderedChipLevels(WidgetTester tester, String keyPrefix) {
+  const canonical = [
+    'auto',
+    'off',
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+  ];
+  return [
+    for (final level in canonical)
+      if (find.byKey(ValueKey('$keyPrefix$level')).evaluate().isNotEmpty) level,
+  ];
+}
+
 class _FakeHub {
-  _FakeHub({this.configPayload});
+  _FakeHub({
+    this.configPayload,
+    this.providerModels = const <String, List<Map<String, dynamic>>>{},
+  });
 
   final Map<String, dynamic>? configPayload;
+  final Map<String, List<Map<String, dynamic>>> providerModels;
   final List<StreamController<List<int>>> _sse = [];
   final List<Map<String, dynamic>> configPuts = [];
 
@@ -138,6 +222,17 @@ class _FakeHub {
 
       if (p == '/api/messages' && req.method == 'GET') {
         return _json({'messages': const [], 'has_more': false});
+      }
+
+      if (p == '/hubbot/models' && req.method == 'GET') {
+        final provider = req.url.queryParameters['provider'] ?? '';
+        return _json({
+          'ok': true,
+          'provider': provider,
+          'source': 'live',
+          'models': providerModels[provider] ??
+              const <Map<String, dynamic>>[],
+        });
       }
 
       if (p == '/hubbot/config') {
@@ -353,6 +448,78 @@ void main() {
         _configPayload(reasoningEffort: 'medium', reasoningCapabilities: caps),
       );
       expect(cfg.toUpdateJson(), <String, dynamic>{'reasoning_effort': 'medium'});
+    });
+
+    test('by_provider levels are read and never clamped by the active '
+        'primary model top-level levels', () {
+      final parsed = HubBotReasoningCapabilities.fromJson(<String, dynamic>{
+        'levels': ['auto'],
+        'supported': true,
+        'by_provider': {
+          'zai': {
+            'supported': true,
+            'levels': ['auto', 'off', 'low', 'medium', 'high'],
+          },
+          'ollama': {
+            'supported': true,
+            'levels': ['auto', 'off', 'low', 'medium', 'high'],
+          },
+          'openai-compat': {
+            'supported': false,
+            'levels': ['auto'],
+          },
+        },
+      });
+      expect(
+        parsed.levelsFor('zai', model: 'unknown-model'),
+        ['auto', 'off', 'low', 'medium', 'high'],
+        reason: 'entry.levels must survive top-level auto-only levels',
+      );
+      expect(
+        parsed.levelsFor('ollama', model: 'glm-5.3-flash'),
+        ['auto', 'off', 'low', 'medium', 'high'],
+        reason: 'ollama entry.levels is the flat supported set',
+      );
+      expect(
+        parsed.levelsFor('openai-compat', model: 'anything'),
+        ['auto'],
+        reason: 'custom openai-compat stays knob-only',
+      );
+      expect(
+        HubBotReasoningCapabilities.fromJson(_modelAwareCaps()).levelsFor(
+          'anthropic',
+          model: 'claude-opus-5-6',
+        ),
+        ['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'max'],
+        reason: 'Anthropic frontier keeps max even when primary is auto-only',
+      );
+    });
+
+    test('parses additive reasoning_levels on provider model options', () {
+      final withLevels = HubBotProviderModelOption.fromJson(<String, dynamic>{
+        'id': 'glm-5.3-flash',
+        'label': 'GLM 5.3 Flash',
+        'reasoning_levels': ['AUTO', 'low', 'high', 'garbage', 'low'],
+      });
+      expect(withLevels.reasoningLevels, ['auto', 'low', 'high']);
+      final absent = HubBotProviderModelOption.fromJson(<String, dynamic>{
+        'id': 'gpt-4.1-mini',
+      });
+      expect(absent.reasoningLevels, isNull, reason: 'backward compatible');
+      final response = HubBotProviderModelsResponse.fromJson(<String, dynamic>{
+        'provider': 'zai',
+        'source': 'live',
+        'models': [
+          {
+            'id': 'glm-5.3-flash',
+            'reasoning_levels': ['auto', 'off', 'low', 'medium', 'high'],
+          },
+        ],
+      });
+      expect(
+        response.models.single.reasoningLevels,
+        ['auto', 'off', 'low', 'medium', 'high'],
+      );
     });
   });
 
@@ -590,6 +757,169 @@ void main() {
           findsNothing);
       expect(tester.takeException(), isNull);
     }
+  });
+
+  testWidgets('Fast and Frontier show identical model-aware reasoning levels '
+      '(Z.AI, Anthropic, OpenRouter auto-only, Gemini Pro vs Flash)',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final cases = <({String provider, String model, List<String> expected})>[
+      (
+        provider: 'zai',
+        model: 'glm-5.3-flash',
+        expected: ['auto', 'off', 'low', 'medium', 'high'],
+      ),
+      (
+        provider: 'anthropic',
+        model: 'claude-opus-5-6',
+        expected: ['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'max'],
+      ),
+      (
+        provider: 'openrouter',
+        model: 'openai/gpt-4.1-mini',
+        expected: ['auto'],
+      ),
+      (
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        expected: ['auto', 'low', 'medium', 'high'],
+      ),
+      (
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        expected: ['auto', 'off', 'minimal', 'low', 'medium', 'high'],
+      ),
+    ];
+
+    for (final testCase in cases) {
+      final fake = _FakeHub(
+        configPayload: _configPayload(
+          provider: testCase.provider,
+          model: testCase.model,
+          reasoningEffort: 'auto',
+          reasoningCapabilities: _modelAwareCaps(),
+          frontierProvider: testCase.provider,
+          frontierModel: testCase.model,
+          frontierReasoningEffort: 'high',
+          providers: [_connectedProvider(testCase.provider)],
+        ),
+      );
+      // Re-creating a controller after the first pump must run outside the
+      // fake-async clock, otherwise SharedPreferences never resolves and the
+      // test hangs indefinitely.
+      final controller = (await tester.runAsync(
+        () => _createController(fake),
+      ))!;
+
+      await _pumpOptionsTab(tester, controller);
+
+      final fast = _renderedChipLevels(tester, 'hubbot-reasoning-chip-');
+      final frontier = _renderedChipLevels(
+        tester,
+        'hubbot-frontier-reasoning-chip-',
+      );
+      final label = '${testCase.provider}/${testCase.model}';
+      expect(fast, testCase.expected, reason: 'Fast chips for $label');
+      expect(
+        frontier,
+        testCase.expected,
+        reason: 'Frontier chips must match Fast for $label',
+      );
+      if (testCase.expected.contains('high')) {
+        expect(
+          tester
+              .widget<ChoiceChip>(
+                find.byKey(
+                  const ValueKey('hubbot-frontier-reasoning-chip-high'),
+                ),
+              )
+              .selected,
+          isTrue,
+          reason: 'Frontier keeps high when supported for $label',
+        );
+      } else {
+        // `high` is unsupported: default to auto, never '' or high.
+        expect(
+          tester
+              .widget<ChoiceChip>(
+                find.byKey(
+                  const ValueKey('hubbot-frontier-reasoning-chip-auto'),
+                ),
+              )
+              .selected,
+          isTrue,
+          reason: 'Frontier falls back to auto for $label',
+        );
+      }
+      expect(tester.takeException(), isNull, reason: label);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+    }
+  });
+
+  testWidgets('fetched model reasoning_levels override fallback for both '
+      'Fast and Frontier immediately', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fake = _FakeHub(
+      configPayload: _configPayload(
+        provider: 'zai',
+        model: 'glm-5.3-auto',
+        reasoningEffort: 'auto',
+        frontierProvider: 'zai',
+        frontierModel: 'glm-5.3-auto',
+        frontierReasoningEffort: 'high',
+        providers: [_connectedProvider('zai')],
+      ),
+      providerModels: {
+        'zai': [
+          {
+            'id': 'glm-5.3-auto',
+            'label': 'GLM 5.3 Auto',
+            'reasoning_levels': ['auto'],
+          },
+        ],
+      },
+    );
+    final controller = await _createController(fake);
+    addTearDown(() async {
+      controller.dispose();
+      await fake.dispose();
+    });
+
+    await _pumpOptionsTab(tester, controller);
+
+    // Fetched reasoning_levels = ['auto'] beats the glm-5 prefix fallback and
+    // the empty capabilities block for both slots.
+    expect(
+      _renderedChipLevels(tester, 'hubbot-reasoning-chip-'),
+      ['auto'],
+    );
+    expect(
+      _renderedChipLevels(tester, 'hubbot-frontier-reasoning-chip-'),
+      ['auto'],
+    );
+    expect(
+      tester
+          .widget<ChoiceChip>(
+            find.byKey(const ValueKey('hubbot-frontier-reasoning-chip-auto')),
+          )
+          .selected,
+      isTrue,
+      reason: 'unsupported high defaults to auto, never an empty effort',
+    );
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('reasoning card stays overflow-free at 360x640 @ 1.3x in both '
