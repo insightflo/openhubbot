@@ -30,6 +30,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - update_operator_manual_note는 검증된 현장 보강 노트를 저장하는 Core 도구입니다(기준 매뉴얼과 충돌 시 기준 우선, 사람 확인 필요).
 - 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 Extended 도구이며 기본 비활성입니다. 도구가 활성화된 경우(HUBBOT_EXTENDED_TOOLS=1) 또는 대시보드에서 확인·등록하세요.
+- Vault MCP 도구: vault_proxy_fetch, request_vault_lease (봇별 X-Vault-Bot-Key 인증). 비밀값·리스 승인 카드는 사람 전용이며 Web 또는 Mobile UI의 Vault Admin 잠금 해제 후 사람 운영자가 직접 결정합니다.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
 
 공통 규칙:
@@ -94,7 +95,7 @@ MCP 등록:
 승인 요청 카드:
   peers approval-request --title <제목> --summary <요약> --option <선택지1> --option <선택지2> --multi-select --allow-other --fields-json '<필드 JSON 배열>'
 - --option은 반복 지정할 수 있으며, --multi-select는 복수 선택, --allow-other는 선택지 외 기타 입력을 허용합니다.
-- --fields-json은 추가 입력 필드 정의를 담은 JSON 배열 문자열이며, 비밀번호·API 키·토큰 같은 비밀값은 평문 입력 필드로 요청하지 마세요.
+- --fields-json은 추가 입력 필드 정의를 담은 JSON 배열 문자열이며, 비밀번호·API 키·토큰 같은 비밀값은 평문 입력 필드로 요청하지 마세요. 대신 type:"secret" 필드(vault_name 필수, service_hint 선택)로 정의하면 채팅에 평문을 남기지 않고 암호화 Vault로 바로 저장(create-only)됩니다.
 
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 현재 등록된 봇·호스트 상태를 먼저 확인합니다.
@@ -172,11 +173,14 @@ env 파일 탐색 순서:
 - CLAUDE_PEERS_BROKER_AUTH (또는 CLAUDE_PEERS_HUB_TOKEN): 허브 인증 토큰
 - CLAUDE_PEERS_NAME: 피어 표시 이름
 - PEERS_STATE_DIR 또는 CLAUDE_PEERS_STATE_DIR: 로컬 상태 디렉터리
+- CLAUDE_PEERS_VAULT_MASTER_KEY: Vault 마스터 키(AES-256-GCM). 64자리 16진수 또는 32바이트 base64로 지정하며, 비어 있으면 <db_dir>/.vault.key 파일(권한 0o600)을 사용합니다.
+- CLAUDE_PEERS_VAULT_ADMIN_KEY: 사람 Vault 잠금 해제용 관리자 키(최소 16자). HUB_TOKEN·마스터 키와 반드시 달라야 하며, 사람 Vault Admin unlock에 필요합니다.
 
 보안·격리:
 - env 파일은 소유자만 읽도록 chmod 600으로 설정합니다. 예: chmod 600 ~/.peers-bridge/hub.env
 - --state-dir로 프로세스마다 별도 상태 디렉터리를 지정하면 세션·피어 ID가 섞이지 않습니다.
 - Herdr 기본 상태 디렉터리는 ~/.peers-bridge/herdr-state 입니다.
+- 잔여 위협 경계: 같은 호스트의 같은 OS 사용자 권한은 peers.db, .vault.key, /proc 환경변수를 직접 읽을 수 있습니다. 허브 브로커 OS 사용자를 신뢰할 수 없는 로컬 봇 프로세스와 분리해 격리하세요.
 
 예시 env 파일:
 CLAUDE_PEERS_BROKER_URL=<hub-url>
