@@ -3,7 +3,7 @@ use crate::llm::TurnTrace;
 use crate::redact::SecretRedactor;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +29,91 @@ pub struct CurrentTimeContext {
     pub utc_offset: String,
     #[serde(default)]
     pub formatted: String,
+}
+
+/// One pending human approval card as returned by the broker context or
+/// `/api/approvals`. Every field is additive and defaults cleanly so older
+/// broker payloads keep deserializing without the newer structured-input
+/// metadata.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingApproval {
+    pub id: i64,
+    pub status: String,
+    pub title: String,
+    pub summary: String,
+    pub requester_id: String,
+    pub requester_alias: String,
+    pub target_human_id: String,
+    pub source_room_id: Option<String>,
+    pub options: Vec<String>,
+    pub selected_option: Option<String>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    pub requires_input: bool,
+    pub options_omitted: bool,
+    pub fields: Vec<Value>,
+    pub answers: Option<Value>,
+}
+
+/// Compatibility alias for the compact pending-approval summary shape.
+pub type ApprovalSummary = PendingApproval;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_none_or_empty_vec<T>(value: &Option<Vec<T>>) -> bool {
+    value.as_ref().is_none_or(Vec::is_empty)
+}
+
+/// Wire payload for creating a human approval / decision card.
+///
+/// Empty options, false flags, and absent fields are omitted so legacy
+/// payloads stay byte-compatible with older brokers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateDecisionCardRequest {
+    pub requester_id: String,
+    pub target_human_id: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_room_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub multi_select: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_other: bool,
+    #[serde(skip_serializing_if = "is_none_or_empty_vec")]
+    pub fields: Option<Vec<Value>>,
+}
+
+/// Wire payload for posting one human approval decision.
+///
+/// The legacy `decision`, `selected_option`, and `note`/`decision_note` fields
+/// stay intact; structured multi-select and form-answer fields are omitted
+/// when absent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecideApprovalRequest {
+    pub decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_option: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_options: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Map<String, Value>>,
 }
 
 const DEFAULT_BROKER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1206,6 +1291,38 @@ impl BrokerClient {
         self.post_serialized("/api/approvals", &input).await
     }
 
+    /// Create a structured human decision card from the typed request wire
+    /// shape, omitting legacy empty/false/None fields.
+    pub async fn create_decision_card(
+        &self,
+        request: &CreateDecisionCardRequest,
+    ) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/approvals", request).await
+    }
+
+    /// Record a structured approval decision from the typed wire payload.
+    ///
+    /// `decided_by` is the verified human operator id: the broker's
+    /// `human_only` guard requires it in both the JSON body and the
+    /// `X-Peer-Id` header, otherwise a human's own confirmation is rejected
+    /// with HTTP 403.
+    pub async fn decide_approval_request(
+        &self,
+        approval_id: i64,
+        request: &DecideApprovalRequest,
+    ) -> Result<Value, BrokerError> {
+        let decided_by = request.decided_by.as_deref().unwrap_or_default();
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!("/api/approvals/{approval_id}/decide"),
+            )
+            .header("X-Peer-Id", decided_by)
+            .json(request),
+        )
+        .await
+    }
+
     /// Record an approval decision (`approve`/`reject`/`revise` as defined
     /// by the broker). `decided_by` is the verified human operator id: the
     /// broker's `human_only` guard requires it in both the JSON body and the
@@ -1220,23 +1337,20 @@ impl BrokerClient {
         decided_by: &str,
         selected_option: Option<&str>,
     ) -> Result<Value, BrokerError> {
-        let mut body = serde_json::json!({
-            "decision": decision,
-            "note": note.unwrap_or(""),
-            "decided_by": decided_by,
-        });
-        if let Some(selected) = selected_option.filter(|value| !value.trim().is_empty()) {
-            body["selected_option"] = Value::String(selected.to_owned());
-        }
-        self.send_json(
-            self.request(
-                Method::POST,
-                &format!("/api/approvals/{approval_id}/decide"),
-            )
-            .header("X-Peer-Id", decided_by)
-            .json(&body),
-        )
-        .await
+        let normalized_note = note
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let request = DecideApprovalRequest {
+            decision: decision.to_owned(),
+            note: normalized_note.clone(),
+            decision_note: normalized_note,
+            decided_by: Some(decided_by.to_owned()),
+            selected_option: selected_option
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned),
+            ..DecideApprovalRequest::default()
+        };
+        self.decide_approval_request(approval_id, &request).await
     }
 
     /// Search room messages through the broker's server-side FTS5 index.
@@ -1954,6 +2068,166 @@ mod tests {
         let body: Value = serde_json::from_str(&server.requests()[1].body).expect("body");
         assert_eq!(body["decided_by"], "dashboard");
         assert!(body.get("selected_option").is_none());
+    }
+
+    #[test]
+    fn pending_approval_deserializes_structured_metadata_and_legacy_defaults() {
+        let structured: PendingApproval = serde_json::from_value(json!({
+            "id": 7,
+            "status": "pending",
+            "title": "배포 승인",
+            "summary": "검토해 주세요",
+            "requester_id": "hubbot",
+            "options": ["지금 배포", "내일 배포"],
+            "multi_select": true,
+            "allow_other": true,
+            "requires_input": true,
+            "options_omitted": true,
+            "fields": [{
+                "id": "email",
+                "label": "이메일",
+                "type": "text",
+                "required": true
+            }],
+            "answers": {"email": "ops@example.com"}
+        }))
+        .expect("structured pending approval");
+        assert_eq!(structured.id, 7);
+        assert!(structured.multi_select);
+        assert!(structured.allow_other);
+        assert!(structured.requires_input);
+        assert!(structured.options_omitted);
+        assert_eq!(structured.fields.len(), 1);
+        assert_eq!(structured.fields[0]["label"], "이메일");
+        assert_eq!(
+            structured
+                .answers
+                .as_ref()
+                .and_then(|value| value.get("email")),
+            Some(&json!("ops@example.com"))
+        );
+
+        // Legacy broker rows omit every new field; serde defaults must keep
+        // deserializing them as a plain single-choice approval card.
+        let legacy: ApprovalSummary = serde_json::from_value(json!({
+            "id": 8,
+            "status": "pending",
+            "title": "레거시 승인"
+        }))
+        .expect("legacy pending approval");
+        assert_eq!(legacy.id, 8);
+        assert!(!legacy.multi_select);
+        assert!(!legacy.allow_other);
+        assert!(!legacy.requires_input);
+        assert!(!legacy.options_omitted);
+        assert!(legacy.fields.is_empty());
+        assert!(legacy.answers.is_none());
+    }
+
+    #[test]
+    fn create_decision_card_request_skips_empty_false_and_none_fields() {
+        let legacy = CreateDecisionCardRequest {
+            requester_id: "hubbot".to_owned(),
+            target_human_id: "human".to_owned(),
+            title: "배포 승인".to_owned(),
+            ..CreateDecisionCardRequest::default()
+        };
+        let legacy_body = serde_json::to_value(&legacy).expect("legacy request");
+        assert_eq!(legacy_body["title"], "배포 승인");
+        assert!(legacy_body.get("options").is_none());
+        assert!(legacy_body.get("multi_select").is_none());
+        assert!(legacy_body.get("allow_other").is_none());
+        assert!(legacy_body.get("fields").is_none());
+
+        let structured = CreateDecisionCardRequest {
+            requester_id: "hubbot".to_owned(),
+            target_human_id: "human".to_owned(),
+            title: "배포 승인".to_owned(),
+            options: vec!["지금 배포".to_owned(), "내일 배포".to_owned()],
+            multi_select: true,
+            allow_other: true,
+            fields: Some(vec![json!({
+                "id": "email",
+                "label": "이메일",
+                "type": "text",
+                "required": true
+            })]),
+            ..CreateDecisionCardRequest::default()
+        };
+        let body = serde_json::to_value(&structured).expect("structured request");
+        assert_eq!(body["options"], json!(["지금 배포", "내일 배포"]));
+        assert_eq!(body["multi_select"], true);
+        assert_eq!(body["allow_other"], true);
+        assert_eq!(body["fields"][0]["label"], "이메일");
+    }
+
+    #[tokio::test]
+    async fn create_decision_card_and_structured_decide_use_typed_wire_payloads() {
+        let (client, server) = client_and_server(|request| {
+            if request.path == "/api/approvals" {
+                (201, json!({"ok": true, "id": 71}))
+            } else {
+                (200, json!({"ok": true, "status": "approved"}))
+            }
+        })
+        .await;
+
+        let card = CreateDecisionCardRequest {
+            requester_id: "hubbot".to_owned(),
+            target_human_id: "human".to_owned(),
+            title: "배포 승인".to_owned(),
+            options: vec!["지금 배포".to_owned(), "내일 배포".to_owned()],
+            multi_select: true,
+            allow_other: true,
+            fields: Some(vec![json!({"id": "email", "label": "이메일"})]),
+            ..CreateDecisionCardRequest::default()
+        };
+        let created = client
+            .create_decision_card(&card)
+            .await
+            .expect("create decision card");
+        assert_eq!(created["id"], 71);
+        let create_body: Value =
+            serde_json::from_str(&server.requests()[0].body).expect("create body");
+        assert_eq!(create_body["options"], json!(["지금 배포", "내일 배포"]));
+        assert_eq!(create_body["multi_select"], true);
+        assert_eq!(create_body["allow_other"], true);
+        assert_eq!(create_body["fields"][0]["label"], "이메일");
+
+        let mut answers = Map::new();
+        answers.insert("email".to_owned(), json!("ops@example.com"));
+        let decide = DecideApprovalRequest {
+            decision: "approved".to_owned(),
+            selected_option: Some("지금 배포".to_owned()),
+            note: Some("진행".to_owned()),
+            decision_note: Some("진행".to_owned()),
+            decided_by: Some("dashboard".to_owned()),
+            selected_options: Some(vec!["지금 배포".to_owned(), "내일 배포".to_owned()]),
+            other_text: Some("추가 메모".to_owned()),
+            answers: Some(answers),
+        };
+        let decided = client
+            .decide_approval_request(71, &decide)
+            .await
+            .expect("structured decide");
+        assert_eq!(decided["status"], "approved");
+        let decide_request = &server.requests()[1];
+        assert_eq!(decide_request.path, "/api/approvals/71/decide");
+        assert_eq!(
+            decide_request.headers.get("x-peer-id").map(String::as_str),
+            Some("dashboard")
+        );
+        let decide_body: Value = serde_json::from_str(&decide_request.body).expect("decide body");
+        assert_eq!(decide_body["decision"], "approved");
+        assert_eq!(decide_body["selected_option"], "지금 배포");
+        assert_eq!(decide_body["decision_note"], "진행");
+        assert_eq!(decide_body["note"], "진행");
+        assert_eq!(
+            decide_body["selected_options"],
+            json!(["지금 배포", "내일 배포"])
+        );
+        assert_eq!(decide_body["other_text"], "추가 메모");
+        assert_eq!(decide_body["answers"]["email"], "ops@example.com");
     }
 
     #[tokio::test]

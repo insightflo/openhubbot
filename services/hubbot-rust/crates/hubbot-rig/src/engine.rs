@@ -1296,6 +1296,7 @@ fn format_pending_approvals_context_block(
             }
         };
         let summary = field(entry, &["summary"]);
+        let boolean = |key: &str| entry.get(key).and_then(Value::as_bool).unwrap_or(false);
         let mut line = format!("\n- {id} · {title}");
         if !requester.is_empty() {
             line.push_str(&format!(" · 요청자: {requester}"));
@@ -1305,6 +1306,69 @@ fn format_pending_approvals_context_block(
         }
         if !summary.is_empty() {
             line.push_str(&format!(" · 요약: {}", clip_chars(&summary, 100)));
+        }
+        let options_omitted = boolean("options_omitted");
+        if !options_omitted && let Some(options) = entry.get("options").and_then(Value::as_array) {
+            let joined = options
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if !joined.is_empty() {
+                line.push_str(&format!(" · 선택지: {}", clip_chars(&joined, 120)));
+            }
+        }
+        if boolean("multi_select") {
+            line.push_str(" · multi_select: true");
+        }
+        if boolean("allow_other") {
+            line.push_str(" · allow_other: true (선택지 외 기타 입력 허용)");
+        }
+        if boolean("requires_input") {
+            line.push_str(" · requires_input: true (필수 입력 응답 없이 단순 승인 금지)");
+        }
+        if options_omitted {
+            line.push_str(" · options_omitted: true (선택지 목록 생략됨)");
+        }
+        if let Some(fields) = entry.get("fields").and_then(Value::as_array)
+            && !fields.is_empty()
+        {
+            let rendered = fields
+                .iter()
+                .map(|field| {
+                    if let Some(text) = field.as_str() {
+                        return clip_chars(text.trim(), 50).to_string();
+                    }
+                    let label = ["label", "title", "name", "key", "id"]
+                        .iter()
+                        .find_map(|key| field.get(*key).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("필드");
+                    let mut parts = vec![clip_chars(label, 40).to_string()];
+                    if field
+                        .get("required")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        parts.push("필수".to_owned());
+                    }
+                    if let Some(kind) = field
+                        .get("type")
+                        .or_else(|| field.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        parts.push(clip_chars(kind, 30).to_string());
+                    }
+                    parts.join(", ")
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            line.push_str(&format!(" · fields: {}", clip_chars(&rendered, 180)));
         }
         out.push_str(&line);
     }
