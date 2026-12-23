@@ -1554,7 +1554,8 @@ console.log(JSON.stringify(out));
                     self.assertIn(needle, block)
 
         quickstart = (ROOT / "docs" / "quickstart-60s.md").read_text(encoding="utf-8")
-        self.assertIn("0.8.69", quickstart)
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(version, quickstart)
         for needle in (
             "5-Way Quick Comparison",
             "Setup script (`hub.env` + one-command install/connect)",
