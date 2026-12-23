@@ -575,6 +575,46 @@ function maybeAutoJumpToUnanswered(cfg, timeline, unansweredIds) {
  ktmUnansweredAutoJumpedNonce = ktmRoomOpenNonce;
  return false;
 }
+// Opens a room at the "여기까지 읽었습니다" divider. One decision per room open
+// (room id + open nonce), so SSE repaints never drag the reader back up.
+let ktmUnreadScrollLandedKey = '';
+let ktmUnreadScrollDidLand = false;
+function ktmUnreadScrollOpenKey(roomId) {
+ return String(roomId) + '#' + String(typeof ktmRoomOpenNonce === 'number' ? ktmRoomOpenNonce : 0);
+}
+function resetKtmUnreadScrollLanded() {
+ ktmUnreadScrollLandedKey = '';
+ ktmUnreadScrollDidLand = false;
+}
+// Sending clears the divider while the room stays open: mark this open as
+// decided so the send repaint goes to the bottom, not back to the divider.
+function latchKtmUnreadScrollLanded(roomId) {
+ ktmUnreadScrollLandedKey = ktmUnreadScrollOpenKey(roomId);
+ ktmUnreadScrollDidLand = false;
+}
+function isKtmUnreadScrollLanded(roomId) {
+ return ktmUnreadScrollDidLand && ktmUnreadScrollLandedKey === ktmUnreadScrollOpenKey(roomId);
+}
+function maybeScrollToUnreadDividerOnOpen(cfg, log, scrollToBottom, didAutoJump) {
+ if (!scrollToBottom || !cfg || !cfg.id || !log) return false;
+ const openKey = ktmUnreadScrollOpenKey(cfg.id);
+ if (ktmUnreadScrollLandedKey === openKey) return false;
+ ktmUnreadScrollLandedKey = openKey;
+ ktmUnreadScrollDidLand = false;
+ if (didAutoJump) return false;
+ const divider = typeof log.querySelector === 'function' ? log.querySelector('.kt-unread-divider') : null;
+ if (!divider) return false;
+ let rawTop;
+ if (typeof log.getBoundingClientRect === 'function' && typeof divider.getBoundingClientRect === 'function') {
+  rawTop = log.scrollTop + (divider.getBoundingClientRect().top - log.getBoundingClientRect().top) - 12;
+ } else if (typeof divider.offsetTop === 'number' && Number.isFinite(divider.offsetTop)) {
+  rawTop = divider.offsetTop - 12;
+ } else return false;
+ const maxTop = Math.max(0, (log.scrollHeight || 0) - (log.clientHeight || 0));
+ log.scrollTop = Math.max(0, Math.min(maxTop, rawTop));
+ ktmUnreadScrollDidLand = true;
+ return true;
+}
 if ($('ktmUnansweredJumpBtn')) {
  $('ktmUnansweredJumpBtn').addEventListener('click', () => {
   const ids = ktmUnansweredJumpState.ids || [];

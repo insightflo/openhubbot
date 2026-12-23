@@ -521,6 +521,7 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
       }
       _mutate(() {
         _firstUnreadMsgId = null;
+        _landedAtUnreadDivider = false;
         if (overrideText == null) {
           _replyTo = null;
           _createTask = false;
@@ -544,6 +545,7 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     _mutate(() {
       _sending = true;
       _firstUnreadMsgId = null;
+      _landedAtUnreadDivider = false;
     });
     try {
       await widget.controller.sendRoomMessage(

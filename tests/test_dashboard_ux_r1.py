@@ -313,6 +313,75 @@ console.log(JSON.stringify({
         self.assertEqual(res["byKoreanIds"], ["a1"])
         self.assertEqual(res["noneCount"], 0)
 
+    def test_w3_unread_divider_landing_on_room_open(self) -> None:
+        start = self.html.index("let ktmUnreadScrollLandedKey")
+        end = self.html.index("if ($('ktmUnansweredJumpBtn'))", start)
+        res = _run_node_json(
+            "let ktmRoomOpenNonce = 1;\n"
+            + self.html[start:end]
+            + r"""
+const rect = top => () => ({ top });
+function mkLog(divider, extra) {
+ return Object.assign({ scrollTop: 0, scrollHeight: 2000, clientHeight: 500,
+  querySelector: sel => (sel === '.kt-unread-divider' ? divider : null) }, extra || {});
+}
+const cfg = { id: 'direct:b1' };
+const run = (log, toBottom = true, autoJump = false) => {
+ const hit = maybeScrollToUnreadDividerOnOpen(cfg, log, toBottom, autoJump);
+ return [hit, log.scrollTop];
+};
+const out = {};
+const real = () => mkLog({ getBoundingClientRect: rect(700) }, { getBoundingClientRect: rect(100) });
+out.notBottomRender = run(real(), false);
+out.fresh = run(real());
+out.landedFlag = isKtmUnreadScrollLanded(cfg.id);
+out.sameNonce = run(real());
+resetKtmUnreadScrollLanded();
+out.afterReset = run(real());
+ktmRoomOpenNonce = 2;
+out.newNonce = run(real());
+ktmRoomOpenNonce = 3;
+out.autoJump = run(real(), true, true);
+out.afterAutoJump = run(real());
+ktmRoomOpenNonce = 4;
+out.noDivider = run(mkLog(null));
+out.lateDivider = run(real());
+ktmRoomOpenNonce = 5;
+out.noGeometry = run(mkLog({}));
+ktmRoomOpenNonce = 6;
+out.offsetTop = run(mkLog({ offsetTop: 312 }));
+ktmRoomOpenNonce = 7;
+out.clampMax = run(mkLog({ offsetTop: 1990 }));
+ktmRoomOpenNonce = 8;
+out.clampMin = run(mkLog({ offsetTop: 4 }, { scrollTop: 50 }));
+ktmRoomOpenNonce = 9;
+run(real());
+resetKtmUnreadScrollLanded();
+latchKtmUnreadScrollLanded(cfg.id);
+out.afterSend = run(real());
+out.afterSendFlag = isKtmUnreadScrollLanded(cfg.id);
+console.log(JSON.stringify(out));
+"""
+        )
+        self.assertEqual(res["notBottomRender"], [False, 0])
+        self.assertEqual(res["fresh"], [True, 588])
+        self.assertTrue(res["landedFlag"])
+        self.assertEqual(res["sameNonce"], [False, 0])
+        self.assertEqual(res["afterReset"], [True, 588])
+        self.assertEqual(res["newNonce"], [True, 588])
+        self.assertEqual(res["autoJump"], [False, 0])
+        self.assertEqual(res["afterAutoJump"], [False, 0])
+        self.assertEqual(res["noDivider"], [False, 0])
+        self.assertEqual(res["lateDivider"], [False, 0])
+        self.assertEqual(res["noGeometry"], [False, 0])
+        self.assertEqual(res["offsetTop"], [True, 300])
+        self.assertEqual(res["clampMax"], [True, 1500])
+        self.assertEqual(res["clampMin"], [True, 0])
+        self.assertEqual(res["afterSend"], [False, 0])
+        self.assertFalse(res["afterSendFlag"])
+        # History arriving after the landing must not snap back to the bottom.
+        self.assertIn("if (keepUnansweredFocus || keepUnreadLanding)", self.html)
+
     def test_w2_triage_priority_sorting(self) -> None:
         res = _run_node_json(
             self.helpers
