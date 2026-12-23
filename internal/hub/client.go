@@ -276,18 +276,18 @@ func (e Event) ReconnectRequestedAt() string {
 }
 
 type Client struct {
-	BaseURL       string
-	Auth          string
-	Name          string
-	Summary       string
-	StateDir      string
-	Kind          string
-	Role          string
-	HostID        string
-	AgentID       string
-	Agents        []AgentSpec
-	PID           int
-	HTTP          *http.Client
+	BaseURL           string
+	Auth              string
+	Name              string
+	Summary           string
+	StateDir          string
+	Kind              string
+	Role              string
+	HostID            string
+	AgentID           string
+	Agents            []AgentSpec
+	PID               int
+	HTTP              *http.Client
 	mu                sync.RWMutex
 	peerID            string
 	backendStatus     string
@@ -1390,6 +1390,74 @@ func (c *Client) RequestApproval(ctx context.Context, title, summary, sourceRoom
 		if len(cleaned) > 0 {
 			body["options"] = cleaned
 		}
+	}
+	var out map[string]any
+	err := c.jsonWithAPIFallback(ctx, "POST", "/approvals", "/api/approvals", body, &out)
+	return out, err
+}
+
+// ApprovalRequestSpec describes a human approval card, including interactive
+// form fields and multi-select/allow-other option extensions.
+type ApprovalRequestSpec struct {
+	Title        string
+	Summary      string
+	SourceRoomID string
+	RoomID       string
+	RequesterID  string
+	Options      []string
+	MultiSelect  bool
+	AllowOther   bool
+	Fields       any
+	FieldsJSON   string
+}
+
+// RequestApprovalWithSpec creates a human approval card using a structured
+// spec. It keeps RequestApproval's variadic API untouched while adding
+// multi_select, allow_other, and fields forwarding.
+func (c *Client) RequestApprovalWithSpec(ctx context.Context, spec ApprovalRequestSpec) (map[string]any, error) {
+	requesterID := strings.TrimSpace(spec.RequesterID)
+	if requesterID == "" {
+		if _, err := c.EnsureOnline(ctx); err != nil {
+			return nil, err
+		}
+		requesterID = c.PeerID()
+	}
+	body := map[string]any{"requester_id": requesterID, "title": spec.Title}
+	if spec.Summary != "" {
+		body["summary"] = spec.Summary
+	}
+	sourceRoomID := spec.SourceRoomID
+	if sourceRoomID == "" {
+		sourceRoomID = spec.RoomID
+	}
+	if sourceRoomID != "" {
+		body["source_room_id"] = sourceRoomID
+	}
+	if len(spec.Options) > 0 {
+		cleaned := make([]string, 0, len(spec.Options))
+		for _, option := range spec.Options {
+			if trimmed := strings.TrimSpace(option); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if len(cleaned) > 0 {
+			body["options"] = cleaned
+		}
+	}
+	if spec.MultiSelect {
+		body["multi_select"] = true
+	}
+	if spec.AllowOther {
+		body["allow_other"] = true
+	}
+	if spec.Fields != nil {
+		body["fields"] = spec.Fields
+	} else if strings.TrimSpace(spec.FieldsJSON) != "" {
+		var fields any
+		if err := json.Unmarshal([]byte(spec.FieldsJSON), &fields); err != nil {
+			return nil, fmt.Errorf("invalid fields JSON: %w", err)
+		}
+		body["fields"] = fields
 	}
 	var out map[string]any
 	err := c.jsonWithAPIFallback(ctx, "POST", "/approvals", "/api/approvals", body, &out)

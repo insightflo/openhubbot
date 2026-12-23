@@ -773,11 +773,17 @@ class PeersClient:
         room_id: str = "",
         requester_id: str = "",
         options: list[str] | None = None,
+        multi_select: bool = False,
+        allow_other: bool = False,
+        fields: list[dict[str, Any]] | None = None,
+        fields_json: str = "",
     ) -> dict[str, Any]:
         """Create a human approval card through the hub approval API.
 
         Pass 2-6 ``options`` for a multi-choice card (the operator picks one);
-        without options the card is a classic approve/reject request.
+        set ``multi_select``/``allow_other`` to extend option cards, or pass
+        ``fields`` for an interactive input form. Without options or fields the
+        card is a classic approve/reject request.
         """
         pid = requester_id.strip() or self.ensure_online()
         body: dict[str, Any] = {
@@ -792,6 +798,18 @@ class PeersClient:
             cleaned = [str(option).strip() for option in options if str(option).strip()]
             if cleaned:
                 body["options"] = cleaned
+        if multi_select:
+            body["multi_select"] = True
+        if allow_other:
+            body["allow_other"] = True
+        resolved_fields = fields
+        if resolved_fields is None and fields_json:
+            parsed = json.loads(fields_json)
+            if not isinstance(parsed, list):
+                raise ValueError("fields_json must decode to a JSON array")
+            resolved_fields = parsed
+        if resolved_fields is not None:
+            body["fields"] = resolved_fields
         return self._request_json_with_fallback("POST", "/approvals", "/api/approvals", body)
 
     def list_tasks(self, status: str = "", assignee: str = "", limit: int = 100) -> dict[str, Any]:
@@ -1240,6 +1258,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Multi-choice option label (repeatable, 2-6 options turn the card into a choice question)",
     )
+    p_approval.add_argument(
+        "--multi-select",
+        action="store_true",
+        help="Allow selecting multiple options on a choice card (requires --option 2-6 labels)",
+    )
+    p_approval.add_argument(
+        "--allow-other",
+        action="store_true",
+        help="Allow a free-text custom choice on a choice card (requires --option 2-6 labels)",
+    )
+    p_approval.add_argument(
+        "--fields-json",
+        default="",
+        help="Interactive form fields as a JSON array (1-12 field objects; cannot combine with --option)",
+    )
 
     p_reply = sub.add_parser("reply", help="Reply to an inbox message ID in its original room")
     p_reply.add_argument("msg_id", type=int, help="Message ID from `inbox`")
@@ -1487,13 +1520,31 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.cmd == "approval-request":
-        res = client.approval_request(
-            title=args.title,
-            summary=args.summary,
-            room_id=args.room,
-            requester_id=args.from_id,
-            options=[option for option in (args.option or []) if option.strip()] or None,
-        )
+        fields = None
+        if args.fields_json:
+            try:
+                parsed_fields = json.loads(args.fields_json)
+            except json.JSONDecodeError as exc:
+                print(f"invalid --fields-json: {exc}", file=sys.stderr)
+                return 2
+            if not isinstance(parsed_fields, list):
+                print("invalid --fields-json: must be a JSON array", file=sys.stderr)
+                return 2
+            fields = parsed_fields
+        try:
+            res = client.approval_request(
+                title=args.title,
+                summary=args.summary,
+                room_id=args.room,
+                requester_id=args.from_id,
+                options=[option for option in (args.option or []) if option.strip()] or None,
+                multi_select=args.multi_select,
+                allow_other=args.allow_other,
+                fields=fields,
+            )
+        except ValueError as exc:
+            print(f"invalid --fields-json: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "notify":

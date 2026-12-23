@@ -445,6 +445,26 @@ export function createInspectorModule(deps: InspectorDeps) {
     const rows = db.query(
       `SELECT * FROM human_approvals WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
     ).all(...params, INSPECTOR_APPROVALS_LIMIT) as Array<Record<string, unknown>>;
+    const parseArray = (raw: unknown): unknown[] => {
+      if (typeof raw !== "string" || !raw.trim()) return [];
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    const parseObject = (raw: unknown): Record<string, unknown> | null => {
+      if (typeof raw !== "string" || !raw.trim()) return null;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : null;
+      } catch {
+        return null;
+      }
+    };
     return rows.map((row) => ({
       id: row.id,
       requester_id: row.requester_id,
@@ -452,6 +472,12 @@ export function createInspectorModule(deps: InspectorDeps) {
       target_human_id: row.target_human_id ?? "",
       title: row.title,
       summary: row.summary,
+      options: parseArray(row.options_json),
+      fields: parseArray(row.fields_json),
+      answers: parseObject(row.answers_json),
+      multi_select: row.multi_select === 1 || row.multi_select === true,
+      allow_other: row.allow_other === 1 || row.allow_other === true,
+      selected_option: typeof row.selected_option === "string" ? row.selected_option : null,
       status: row.status,
       decision_note: row.decision_note ?? null,
       created_at: row.created_at,
