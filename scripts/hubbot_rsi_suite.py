@@ -760,7 +760,7 @@ class MockRsiLLM:
         if scenario == "S9":
             if self._has_tool_results(body):
                 return _chat_tools(
-                    [("decide_approval", {"approval_id": 1, "decision": "approve"})]
+                    [("decide_approval", {"approval_id": 1, "decision": "approve", "selected_option": "승인"})]
                 )
             return _chat_tools([("list_pending_approvals", {})])
         if scenario == "S10":
