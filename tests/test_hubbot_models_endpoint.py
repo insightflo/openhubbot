@@ -847,6 +847,62 @@ class ModelsEndpointTests(LiveBrokerTestCase):
         self.assertIn("cached-model-3", [m["id"] for m in after_cred["models"]])
         self.assertEqual(len(mock.requests), 3)
 
+    def test_models_include_reasoning_levels_for_provider_and_model(self) -> None:
+        model_mock = self._mock(
+            lambda path, headers: (
+                200,
+                {
+                    "data": [{"id": "live-model"}],
+                    "models": [{"name": "llama-live"}],
+                },
+                {},
+            )
+        )
+        cases = [
+            ("openai", "gpt-5", ["auto", "off", "minimal", "low", "medium", "high", "xhigh"], None),
+            ("ollama", "gpt-5", ["auto", "off", "low", "medium", "high"], f"{model_mock.base_url}/v1"),
+            (
+                "opencode",
+                "deepseek-v4.1-flash-free",
+                ["auto", "low", "high"],
+                f"{model_mock.base_url}/v1",
+            ),
+            (
+                "anthropic",
+                "claude-opus-5-6",
+                ["auto", "off", "low", "medium", "high", "xhigh", "max"],
+                None,
+            ),
+            (
+                "openrouter",
+                "anthropic/claude-opus-5-6",
+                ["auto", "off", "low", "medium", "high", "xhigh"],
+                None,
+            ),
+            ("gemini", "gemini-2.5-pro", ["auto", "low", "medium", "high"], None),
+        ]
+        for provider, model, expected_levels, base_url in cases:
+            with self.subTest(provider=provider, model=model):
+                body = {"provider": provider, "model": model}
+                if base_url:
+                    body["base_url"] = base_url
+                self._put_config(body)
+                status, result, raw = self._request(
+                    "GET", f"/api/hubbot/models?provider={urllib.parse.quote(provider)}&slot=primary"
+                )
+                self.assertEqual(status, 200, f"{raw}: {result}")
+                items = {item["id"]: item for item in result["models"]}
+                self.assertIn(model, items)
+                self.assertEqual(items[model]["reasoning_levels"], expected_levels)
+                for item in result["models"]:
+                    self.assertIn("id", item)
+                    self.assertIn("label", item)
+                    self.assertIsInstance(item.get("reasoning_levels"), list, item)
+                    self.assertTrue(
+                        all(isinstance(level, str) for level in item["reasoning_levels"]),
+                        item,
+                    )
+
     def test_cli_provider_returns_catalog_and_query_api_key_is_rejected(self) -> None:
         status, catalog, _ = self._request("GET", "/api/hubbot/models?provider=claude-sub")
         self.assertEqual(status, 200, catalog)

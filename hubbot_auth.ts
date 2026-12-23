@@ -385,7 +385,17 @@ function normalizeHubBotFallbackProvider(value: unknown): string {
 }
 
 /** Allowed reasoning effort levels for the optional Frontier (심화) slot ("" = provider default). */
-export const HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS = ["", "low", "medium", "high"] as const;
+export const HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS = [
+  "",
+  "auto",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
 export type HubBotFrontierReasoningEffort = (typeof HUBBOT_FRONTIER_REASONING_EFFORT_LEVELS)[number];
 
 /** Returns the canonical Frontier effort level, or null for unknown spellings. */
@@ -1297,10 +1307,14 @@ export interface HubBotReasoningCapability {
   levels: string[];
   /** Wire mechanism the engine uses ("none"/"cli_native" = not applicable). */
   mechanism: string;
+  /** Per-model preset levels for this provider entry (always arrays). */
+  by_model?: Record<string, string[]>;
 }
 
 /** Capability surface returned by `GET /api/hubbot/config`. */
 export interface HubBotReasoningCapabilities extends HubBotReasoningCapability {
+  /** Per-model preset levels for the active provider (always arrays). */
+  by_model: Record<string, string[]>;
   by_provider: Record<string, HubBotReasoningCapability>;
 }
 
@@ -1362,10 +1376,242 @@ function reasoningFamilyForProvider(providerId: string): string | null {
 
 /** Known legacy model ids that accept no explicit reasoning field at all. */
 const LEGACY_NON_REASONING_MODEL_RE =
-  /^(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|chatgpt-4o|claude-2|claude-instant|claude-3-haiku|claude-3-sonnet|claude-3-opus|claude-3-5-|gemini-1\.|gemini-2\.0|deepseek-chat|deepseek-v3|llama-3\.)/i;
+  /^(gpt-4o|gpt-4\.1|gpt-4-turbo|gpt-3\.5|chatgpt-4o|claude-2|claude-instant|claude-3-haiku|claude-3-sonnet|claude-3-opus|claude-3[.-]5|gemini-1\.|gemini-2\.0|deepseek-chat|deepseek-v3|llama-3\.)/i;
 
 function isLegacyNonReasoningModel(model: string): boolean {
   return LEGACY_NON_REASONING_MODEL_RE.test(model.trim().toLowerCase());
+}
+
+/** Model-aware reasoning preset resolved for one provider + model pair. */
+export interface HubBotModelReasoningPreset {
+  supported: boolean;
+  levels: string[];
+}
+
+const HUBBOT_REASONING_UNSUPPORTED_PRESET: HubBotModelReasoningPreset = {
+  supported: false,
+  levels: ["auto"],
+};
+
+/** Ollama exposes one flat supported set regardless of the underlying model. */
+const HUBBOT_OLLAMA_REASONING_LEVELS = ["auto", "off", "low", "medium", "high"] as const;
+
+/** OpenCode Zen free-tier per-model reasoning map (no `max` anywhere). */
+const HUBBOT_OPENCODE_FREE_MODEL_LEVELS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  "glm-5.3-flash-free": ["auto", "low", "high"],
+  "deepseek-v4.1-flash-free": ["auto", "low", "high"],
+  "beam-free": ["auto", "low", "medium", "high", "xhigh"],
+  "flint-40b-free": ["auto", "low", "medium", "high", "xhigh"],
+  "minimax-m3.1-flash-free": ["auto", "low", "medium", "high", "xhigh"],
+  "inkling-2-small-free": ["auto", "off", "minimal", "low", "medium", "high"],
+  "nemotron-3.5-super-vl-free": ["auto", "off", "minimal", "low", "medium", "high", "xhigh"],
+  "big-pickle": ["auto", "medium"],
+  "iceman-free": ["auto", "medium"],
+  "longcat-2.5-free": ["auto", "medium"],
+  "mimo-v2.6-flash-free": ["auto", "medium"],
+  "nemotron-3.5-lightning-free": ["auto", "medium"],
+});
+
+/**
+ * Resolve the canonical reasoning preset for one provider + model pair.
+ *
+ * Strict order: provider validity -> model normalization -> legacy
+ * non-reasoning families -> Ollama flat set -> OpenCode free-model exception
+ * map -> anchored model-family presets -> provider family fallback. Anthropic
+ * wire providers keep `max`; every OpenAI-compatible gateway omits it.
+ */
+export function resolveHubBotModelReasoningPreset(
+  rawProvider: string,
+  rawModel: string,
+): HubBotModelReasoningPreset {
+  // 1) Normalize/resolve the provider FIRST; invalid/knob-only providers never
+  // trust model patterns (vendor CLIs negotiate reasoning themselves).
+  const provider = normalizeHubBotProviderId(rawProvider);
+  const spec = getHubBotProvider(provider);
+  if (
+    provider === "none"
+    || !spec
+    || provider === "openai-compat"
+    || spec.api_style === "cli"
+  ) {
+    return { ...HUBBOT_REASONING_UNSUPPORTED_PRESET, levels: ["auto"] };
+  }
+  // 2) Normalize the model id and strip vendor prefixes like `openai/`.
+  const lower = (rawModel ?? "").trim().toLowerCase();
+  const baseModel = lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
+  // 3) Legacy non-reasoning families never advertise explicit reasoning.
+  if (isLegacyNonReasoningModel(baseModel)) {
+    return { ...HUBBOT_REASONING_UNSUPPORTED_PRESET, levels: ["auto"] };
+  }
+  // 4) Ollama keeps a flat supported set right after the legacy check so it
+  // never advertises `xhigh` for gpt-5/deepseek-v4 models.
+  if (provider === "ollama") {
+    return { supported: true, levels: [...HUBBOT_OLLAMA_REASONING_LEVELS] };
+  }
+  // 5) OpenCode Zen free models use an explicit exception map.
+  if (provider === "opencode") {
+    const freeLevels = HUBBOT_OPENCODE_FREE_MODEL_LEVELS[lower]
+      ?? HUBBOT_OPENCODE_FREE_MODEL_LEVELS[baseModel];
+    if (freeLevels) return { supported: true, levels: [...freeLevels] };
+  }
+  const anthropicWire = provider === "anthropic"
+    || provider === "anthropic-compat"
+    || spec.api_style === "anthropic";
+  // 6) Anchored model-family presets on the normalized base model.
+  if (/^claude-haiku-5[.-]5/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "medium"] };
+  }
+  if (/^claude-(?:opus|sonnet|haiku|fable)-(?:5|4[.-][6-9])/.test(baseModel)) {
+    return {
+      supported: true,
+      levels: anthropicWire
+        ? ["auto", "off", "low", "medium", "high", "xhigh", "max"]
+        : ["auto", "off", "low", "medium", "high", "xhigh"],
+    };
+  }
+  if (/^claude-(?:3[.-]7|(?:opus|sonnet|haiku)-4(?:[.-][0-5])?(?:-|$))/.test(baseModel)) {
+    return {
+      supported: true,
+      levels: anthropicWire
+        ? ["auto", "off", "low", "medium", "high", "max"]
+        : ["auto", "off", "low", "medium", "high"],
+    };
+  }
+  if (/^gpt-(?:5\.6|6|5)/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "minimal", "low", "medium", "high", "xhigh"] };
+  }
+  if (/^o[134](?:-|$)/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "low", "medium", "high"] };
+  }
+  if (/^gemini-(?:2\.5|3|4).*pro/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "low", "medium", "high"] };
+  }
+  if (/^gemini-(?:2\.5|3|4)/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "minimal", "low", "medium", "high"] };
+  }
+  if (/^glm-(?:4\.5|5)/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "low", "medium", "high"] };
+  }
+  if (/^deepseek-r1/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off"] };
+  }
+  if (/^deepseek-v4/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "low", "medium", "high", "xhigh"] };
+  }
+  if (/^grok-4/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "low", "medium", "high"] };
+  }
+  if (/^jev-1\.14/.test(baseModel)) {
+    return { supported: true, levels: ["auto", "off", "low", "medium", "high"] };
+  }
+  // 7) Fallback: provider family default (Anthropic wire keeps `max` only).
+  const family = reasoningFamilyForProvider(provider);
+  const familyLevels = family ? HUBBOT_REASONING_FAMILY_LEVELS[family] : null;
+  if (!family || !familyLevels || family === "custom") {
+    return { ...HUBBOT_REASONING_UNSUPPORTED_PRESET, levels: ["auto"] };
+  }
+  const levels = [...familyLevels].filter((level) => anthropicWire || level !== "max");
+  if (!levels.length) return { ...HUBBOT_REASONING_UNSUPPORTED_PRESET, levels: ["auto"] };
+  return { supported: levels.some((level) => level !== "auto"), levels };
+}
+
+/** Wire mechanism for one provider id (used by the capability surface). */
+function reasoningMechanismForProvider(providerRaw: string): string {
+  const provider = normalizeHubBotProviderId(providerRaw);
+  const spec = getHubBotProvider(provider);
+  if (!spec || provider === "none" || provider === "openai-compat") {
+    return HUBBOT_REASONING_MECHANISM_NONE;
+  }
+  if (spec.api_style === "cli") return HUBBOT_REASONING_MECHANISM_CLI;
+  if (spec.api_style === "anthropic") return HUBBOT_REASONING_MECHANISM_ANTHROPIC;
+  if (spec.api_style === "gemini") return HUBBOT_REASONING_MECHANISM_GEMINI;
+  if (spec.api_style === "openai") return HUBBOT_REASONING_MECHANISM_OPENAI;
+  return HUBBOT_REASONING_MECHANISM_NONE;
+}
+
+/** Canonical preset/catalog model ids populated into every `by_model` map. */
+const HUBBOT_REASONING_PRESET_MODEL_IDS: readonly string[] = Object.freeze([
+  "claude-haiku-5-5",
+  "claude-haiku-5.5",
+  "claude-opus-5-6",
+  "claude-sonnet-5",
+  "claude-opus-4-6",
+  "claude-opus-4-5",
+  "claude-sonnet-4-5",
+  "claude-sonnet-4",
+  "claude-opus-4",
+  "claude-3-7-sonnet",
+  "claude-3.7-sonnet",
+  "claude-3-5-sonnet",
+  "claude-3.5-sonnet",
+  "anthropic/claude-opus-5-6",
+  "gpt-5",
+  "gpt-5.6",
+  "gpt-6",
+  "gpt-5-codex",
+  "gpt-4.1-mini",
+  "gpt-4o-mini",
+  "openai/gpt-4.1-mini",
+  "o1",
+  "o3",
+  "o4-mini",
+  "gemini-2.5-pro",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-3-pro",
+  "gemini-3-flash",
+  "gemini-4-pro",
+  "google/gemini-2.5-pro",
+  "google/gemini-2.5-flash",
+  "glm-5.3",
+  "glm-5.3-flash",
+  "glm-5.3-flash-free",
+  "glm-4.5",
+  "deepseek-v4.1-flash-free",
+  "deepseek-v4",
+  "deepseek-r1",
+  "deepseek-chat",
+  "grok-4",
+  "jev-1.14",
+  "beam-free",
+  "flint-40b-free",
+  "minimax-m3.1-flash-free",
+  "inkling-2-small-free",
+  "nemotron-3.5-super-vl-free",
+  "big-pickle",
+  "iceman-free",
+  "longcat-2.5-free",
+  "mimo-v2.6-flash-free",
+  "nemotron-3.5-lightning-free",
+  "llama3.1",
+  "llama3.2",
+  "llama-3.3-70b-versatile",
+  "kimi-k2",
+  "kimi-for-coding",
+  "qwen3-coder-plus",
+  "MiniMax-M1",
+]);
+
+function hubBotReasoningByModelFor(
+  provider: string,
+  extraModels: readonly string[],
+): Record<string, string[]> {
+  const ids = new Set<string>();
+  const spec = getHubBotProvider(provider);
+  if (spec) {
+    if (spec.default_model) ids.add(spec.default_model);
+    for (const model of spec.models ?? []) if (model) ids.add(model);
+  }
+  for (const id of HUBBOT_REASONING_PRESET_MODEL_IDS) ids.add(id);
+  for (const model of extraModels) {
+    const trimmed = asTrimmedString(model);
+    if (trimmed) ids.add(trimmed);
+  }
+  const by_model: Record<string, string[]> = {};
+  for (const id of ids) {
+    by_model[id] = [...resolveHubBotModelReasoningPreset(provider, id).levels];
+  }
+  return by_model;
 }
 
 /** Never throws: unknown/empty values return null so callers decide the fallback. */
@@ -1382,7 +1628,11 @@ export function normalizeHubBotReasoningEffort(value: unknown): HubBotReasoningE
  * the Rust engine's wire mappings (`thinking` budget / `reasoning_effort`)
  * are the mechanisms named here.
  */
-export function hubBotReasoningCapabilitiesFor(provider: string, model: string): HubBotReasoningCapabilities {
+export function hubBotReasoningCapability(
+  provider: string,
+  model: string,
+  extraModels: readonly string[] = [],
+): HubBotReasoningCapabilities {
   const by_provider: Record<string, HubBotReasoningCapability> = {
     anthropic: {
       supported: true,
@@ -1417,20 +1667,57 @@ export function hubBotReasoningCapabilitiesFor(provider: string, model: string):
       mechanism: HUBBOT_REASONING_MECHANISM_NONE,
     },
   };
-  // Vendor CLI subscriptions (claude-sub, chatgpt-sub, ...) negotiate reasoning
-  // inside their own CLIs, never through this config knob.
-  if (getHubBotProvider(provider)?.api_style === "cli") {
-    return { supported: false, levels: ["auto"], mechanism: HUBBOT_REASONING_MECHANISM_CLI, by_provider };
+  const extra = (extraModels ?? []).map((item) => asTrimmedString(item)).filter(Boolean);
+  // Every catalog provider id gets its own entry. When the id overlaps a
+  // family key (openai/anthropic/opencode), merge `by_model` onto the existing
+  // family entry instead of overwriting its `levels`/`mechanism`.
+  for (const spec of HUBBOT_PROVIDERS) {
+    const id = spec.id;
+    const by_model = hubBotReasoningByModelFor(id, extra);
+    const existing = by_provider[id];
+    if (existing) {
+      existing.by_model = by_model;
+    } else {
+      const preset = resolveHubBotModelReasoningPreset(id, spec.default_model);
+      by_provider[id] = {
+        supported: preset.supported,
+        levels: [...preset.levels],
+        mechanism: reasoningMechanismForProvider(id),
+        by_model,
+      };
+    }
   }
-  const family = reasoningFamilyForProvider(provider);
-  if (!family) {
-    return { supported: false, levels: ["auto"], mechanism: HUBBOT_REASONING_MECHANISM_NONE, by_provider };
+  // Family-only buckets (google/codex/custom) still carry a by_model map.
+  for (const [key, entry] of Object.entries(by_provider)) {
+    if (!entry.by_model) {
+      const familyProvider = key === "google"
+        ? "gemini"
+        : key === "codex"
+          ? "ocx-proxy"
+          : key === "custom" ? "openai-compat" : key;
+      entry.by_model = hubBotReasoningByModelFor(familyProvider, extra);
+    }
   }
-  const entry = by_provider[family];
-  if (!entry.supported || isLegacyNonReasoningModel(model)) {
-    return { supported: false, levels: ["auto"], mechanism: entry.mechanism, by_provider };
-  }
-  return { ...entry, by_provider };
+  const preset = resolveHubBotModelReasoningPreset(provider, model);
+  const normalizedProvider = normalizeHubBotProviderId(provider);
+  const by_model = hubBotReasoningByModelFor(normalizedProvider, extra);
+  const trimmedModel = asTrimmedString(model);
+  if (trimmedModel) by_model[trimmedModel] = [...preset.levels];
+  return {
+    supported: preset.supported,
+    levels: [...preset.levels],
+    mechanism: reasoningMechanismForProvider(provider),
+    by_model,
+    by_provider,
+  };
+}
+
+export function hubBotReasoningCapabilitiesFor(
+  provider: string,
+  model: string,
+  extraModels: readonly string[] = [],
+): HubBotReasoningCapabilities {
+  return hubBotReasoningCapability(provider, model, extraModels);
 }
 
 function loadHubBotConfigInternal(
@@ -2308,7 +2595,13 @@ export function toPublicHubBotConfig(config: HubBotConfig): HubBotPublicConfig {
     user_timezone: config.user_timezone,
     resolved_timezone: resolveHubBotUserTimeZone(config.user_timezone),
     reasoning_effort: config.reasoning_effort,
-    reasoning_capabilities: hubBotReasoningCapabilitiesFor(config.provider, config.model),
+    reasoning_capabilities: hubBotReasoningCapabilitiesFor(config.provider, config.model, [
+      config.model,
+      config.frontier_model,
+      config.fallback_model,
+      ...config.fallback_models.map((entry) => entry.model),
+      config.decision_model,
+    ]),
     configured,
     decision_mode: config.decision_mode,
     decision_enabled: config.decision_mode !== "off",
@@ -4339,6 +4632,8 @@ export type HubBotModelsLiveError =
 export interface HubBotModelOption {
   id: string;
   label: string;
+  /** Advertised reasoning levels for this provider + model (SSOT preset). */
+  reasoning_levels?: string[];
 }
 export interface HubBotProviderModelsResult {
   ok: true;
@@ -4386,6 +4681,7 @@ function curatedHubBotModels(spec: HubBotProviderSpec): HubBotModelOption[] {
 }
 
 function mergeHubBotModels(
+  provider: string,
   saved: readonly string[],
   defaults: readonly HubBotModelOption[],
   live: readonly HubBotModelOption[],
@@ -4396,7 +4692,11 @@ function mergeHubBotModels(
     const id = asTrimmedString(item.id);
     if (!id || seen.has(id) || out.length >= HUBBOT_MODELS_MAX_ITEMS) return;
     seen.add(id);
-    out.push({ id, label: asTrimmedString(item.label) || id });
+    out.push({
+      id,
+      label: asTrimmedString(item.label) || id,
+      reasoning_levels: [...resolveHubBotModelReasoningPreset(provider, id).levels],
+    });
   };
   for (const id of saved) if (asTrimmedString(id)) add(modelIdLabel(asTrimmedString(id)));
   for (const item of defaults) add(item);
@@ -4763,7 +5063,7 @@ export async function listHubBotProviderModels(
       ok: true,
       provider,
       source: "catalog",
-      models: mergeHubBotModels(savedModels, defaults, []),
+      models: mergeHubBotModels(provider, savedModels, defaults, []),
     };
   }
   if (provider === "oauth-bearer") {
@@ -4771,14 +5071,14 @@ export async function listHubBotProviderModels(
       ok: true,
       provider,
       source: "catalog",
-      models: mergeHubBotModels(savedModels, defaults, []),
+      models: mergeHubBotModels(provider, savedModels, defaults, []),
     };
   }
   if (!baseUrl) {
-    return { ok: true, provider, source: "catalog", models: mergeHubBotModels(savedModels, defaults, []) };
+    return { ok: true, provider, source: "catalog", models: mergeHubBotModels(provider, savedModels, defaults, []) };
   }
   if (!apiKey && spec.requires_api_key) {
-    return { ok: true, provider, source: "catalog", models: mergeHubBotModels(savedModels, defaults, []) };
+    return { ok: true, provider, source: "catalog", models: mergeHubBotModels(provider, savedModels, defaults, []) };
   }
 
   const cacheKey = `${provider}\u0000${comparableHubBotBaseUrl(baseUrl)}\u0000${modelsApiKeyHash(apiKey)}`;
@@ -4812,7 +5112,7 @@ export async function listHubBotProviderModels(
       ok: true,
       provider,
       source: "catalog",
-      models: mergeHubBotModels(savedModels, defaults, []),
+      models: mergeHubBotModels(provider, savedModels, defaults, []),
       live_error: response.error,
     };
   } else if ("status" in response) {
@@ -4822,7 +5122,7 @@ export async function listHubBotProviderModels(
         ok: true,
         provider,
         source: "catalog",
-        models: mergeHubBotModels(savedModels, defaults, []),
+        models: mergeHubBotModels(provider, savedModels, defaults, []),
         live_error: "invalid_json",
       };
     } else {
@@ -4830,7 +5130,7 @@ export async function listHubBotProviderModels(
         ok: true,
         provider,
         source: "live",
-        models: mergeHubBotModels(savedModels, defaults, parsed),
+        models: mergeHubBotModels(provider, savedModels, defaults, parsed),
       };
     }
   } else {
@@ -4838,7 +5138,7 @@ export async function listHubBotProviderModels(
       ok: true,
       provider,
       source: "catalog",
-      models: mergeHubBotModels(savedModels, defaults, []),
+      models: mergeHubBotModels(provider, savedModels, defaults, []),
       live_error: "network_error",
     };
   }
