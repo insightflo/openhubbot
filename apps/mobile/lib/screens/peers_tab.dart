@@ -829,6 +829,163 @@ class _PeersTabState extends State<PeersTab> {
             ],
           );
 
+          Widget pcGuideCard() {
+            final isHerdr = selectedCli == 'herdr';
+            final isOpenBot = selectedCli == 'openbot';
+            final isHermes = selectedCli == 'hermes';
+
+            final envClarification = s.t(
+              '옵션 1 (설정 스크립트 hub.env 등록) · 이 스크립트는 연결 자격증명을 ~/.peers-bridge/hub.env에 저장(chmod 600)하고 릴리스 peers 바이너리를 설치(install.sh)한 뒤 peers connect를 실행합니다. hub.env 저장만으로는 봇이 등록되지 않으며 peers connect까지 실행해야 합니다. Mac/Linux의 고정 홈 경로를 쓰므로 어느 디렉터리에서도 안전합니다. 기존 hub.env를 덮어쓰니 필요하면 별도 --env-file을 사용하세요. 토큰이 포함된 명령을 공개 채팅·채널에 절대 붙여넣지 마세요.',
+              'Option 1 (setup script hub.env registration) · This script saves connection credentials to ~/.peers-bridge/hub.env (chmod 600), installs the release peers binary (install.sh), and then runs peers connect. Saving hub.env alone does NOT register a bot until peers connect runs. It uses the fixed home path, so it is safe to run from any directory on Mac/Linux. It overwrites an existing hub.env, so use a separate --env-file if needed. NEVER paste token-bearing commands into public chat or channels.',
+            );
+
+            final String prereqMode;
+            final String safetyMode;
+            final String verifyMode;
+            if (isHerdr) {
+              prereqMode = s.t(
+                '대상 터미널을 먼저 열고 hc ls로 실시간 terminal ID를 확인하세요. Herdr가 없는 기기에서는 Headless 또는 CLI를 대신 고르세요.',
+                'Open the target terminal first and check the live terminal ID with hc ls. Machines without Herdr should choose Headless or CLI instead.',
+              );
+              safetyMode = s.t(
+                'herdr.json의 terminal 값을 hc ls 결과와 정확히 일치시키세요. 같은 호스트에서 --herdr 브리지 프로세스를 두 번째로 실행하지 마세요. 기존 herdr.json에 항목을 추가하고 브리지를 재시작하거나 별도 --state-dir를 지정하세요. herdr.json과 hub.env는 덮어쓰기 전에 확인하세요.',
+                'Match the herdr.json terminal value exactly to hc ls. Do NOT run a second --herdr bridge process on the same host. Append to the existing herdr.json and restart the bridge, or use a separate --state-dir. Check before overwriting herdr.json or hub.env.',
+              );
+              verifyMode = s.t(
+                '브리지를 재시작한 뒤 Hub peer 목록에서 ONLINE 상태를 확인하세요.',
+                'Restart the bridge and confirm ONLINE in the Hub peer list.',
+              );
+            } else if (isOpenBot) {
+              prereqMode = s.t(
+                '대상 기기에서 OpenBot이 실행 중이어야 합니다(기본 --openbot-url http://127.0.0.1:18789).',
+                'OpenBot must be running on the target machine (default --openbot-url http://127.0.0.1:18789).',
+              );
+              safetyMode = s.t(
+                'Host 1대와 각 에이전트가 개별 peer로 자동 등록됩니다. 기존 hub.env 덮어쓰기와 토큰 안전에 주의하세요.',
+                'One Host and each agent are registered automatically as individual peers. Watch out for overwriting hub.env and for token safety.',
+              );
+              verifyMode = s.t(
+                'peers doctor를 실행한 뒤 Hub에서 Host와 하위 에이전트가 모두 ONLINE인지 확인하세요.',
+                'Run peers doctor and confirm the Host and child agents are ONLINE in the Hub.',
+              );
+            } else if (isHermes) {
+              prereqMode = s.t(
+                '위 Hermes 사전 체크리스트(포트 8642)를 먼저 완료하세요.',
+                'Complete the Hermes prerequisites checklist above (port 8642) first.',
+              );
+              safetyMode = s.t(
+                'Hermes 설정은 위 사전 체크리스트 명령으로 적용하세요. 기존 hub.env 덮어쓰기와 토큰 안전에 주의하세요.',
+                'Apply Hermes settings with the checklist commands above. Watch out for overwriting hub.env and for token safety.',
+              );
+              verifyMode = s.t(
+                '터미널에서 peers doctor --env-file ~/.peers-bridge/hub.env를 실행하고 Hub peer 목록에서 ONLINE 상태를 확인하세요.',
+                'Run peers doctor --env-file ~/.peers-bridge/hub.env and confirm ONLINE in the Hub peer list.',
+              );
+            } else {
+              prereqMode = s.t(
+                '선택한 CLI($selectedCli)가 설치되어 로그인되어 있어야 합니다. Herdr나 터미널 ID는 필요 없습니다(일반 PC·서버 경로). 서버·백그라운드 구조화 I/O는 --headless, 화면에 보이는 상시 터미널 봇은 --cli 중 하나를 고르세요.',
+                'The selected CLI ($selectedCli) must be installed and signed in. No Herdr or terminal ID is required (standard PC/server path). Choose --headless for server/background structured I/O or --cli for a visible always-on terminal bot.',
+              );
+              safetyMode = s.t(
+                '--auto-approve는 신뢰하는 --cwd 폴더에서만 사용하세요.',
+                'Use --auto-approve only in trusted --cwd folders.',
+              );
+              verifyMode = s.t(
+                '터미널에서 peers doctor --env-file ~/.peers-bridge/hub.env를 실행하고 Hub peer 목록에서 ONLINE 상태를 확인하세요.',
+                'Run peers doctor --env-file ~/.peers-bridge/hub.env and confirm ONLINE in the Hub peer list.',
+              );
+            }
+
+            final safetyWarning = s.t(
+              '기존 ~/.peers-bridge/hub.env를 덮어쓰므로 필요하면 별도 --env-file을 쓰세요. 토큰이 포함된 명령은 공개 채팅·채널에 절대 붙여넣지 마세요. ',
+              'Overwrites an existing ~/.peers-bridge/hub.env, so use a separate --env-file if needed. NEVER paste token-bearing commands into public chat or channels. ',
+            );
+            final acpNote = s.t(
+              'ACP 참고: --acp는 --acp-cmd <path>가 필요하며 --approval-relay를 지원합니다(타임아웃 시 fail-closed).',
+              'ACP note: --acp requires --acp-cmd <path> and supports --approval-relay (fail-closed on timeout).',
+            );
+
+            Widget guideRow({
+              required Key key,
+              required String title,
+              required String body,
+            }) => Container(
+              key: key,
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    body,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.35,
+                      color: Theme.of(ctx).colorScheme.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+            );
+
+            return Container(
+              key: const ValueKey('connect-pc-guide-card'),
+              width: double.infinity,
+              margin: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: isDark ? AppColors.darkPanel : AppColors.lightBg,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                border: Border.all(
+                  color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  guideRow(
+                    key: const ValueKey('connect-pc-guide-prereq'),
+                    title: s.t('① 사전 조건', '① Prerequisites'),
+                    body: '$envClarification\n$prereqMode',
+                  ),
+                  guideRow(
+                    key: const ValueKey('connect-pc-guide-safety'),
+                    title: s.t(
+                      '② 실행 · 덮어쓰기 · 보안 주의',
+                      '② Run & Safety Notes',
+                    ),
+                    body: '$safetyWarning$safetyMode',
+                  ),
+                  guideRow(
+                    key: const ValueKey('connect-pc-guide-verify'),
+                    title: s.t('③ 연결 확인', '③ Verify Online'),
+                    body: verifyMode,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 2, 8, 4),
+                    child: Text(
+                      acpNote,
+                      key: const ValueKey('connect-pc-guide-acp-note'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        height: 1.35,
+                        color: mutedText,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }
+
           Widget pcSteps() => Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -944,6 +1101,7 @@ class _PeersTabState extends State<PeersTab> {
                   ),
                 ),
               ],
+              pcGuideCard(),
               stepTitle(
                 s.t(
                   '2 · PC·서버 터미널에 1줄 붙여넣기',
