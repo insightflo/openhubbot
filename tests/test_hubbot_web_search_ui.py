@@ -560,7 +560,9 @@ console.log(JSON.stringify({ populated, custom, picked }));
         self.assertEqual(populated["labels"][:2], ["GPT-5", "Claude Sonnet 4.5"])
         self.assertEqual(populated["selected"], "legacy-model")
         self.assertEqual(populated["input"], "legacy-model")
-        self.assertEqual(result["custom"], {"inputValue": "", "hidden": False, "focused": True})
+        # B6: switching to 직접 입력 keeps the previous value in the input
+        # instead of wiping it, so the user can edit the legacy model in place.
+        self.assertEqual(result["custom"], {"inputValue": "legacy-model", "hidden": False, "focused": True})
         self.assertEqual(result["picked"], {"inputValue": "claude-sonnet-4-5", "hidden": True})
 
     def test_load_models_caches_and_refreshes_with_encoded_query(self) -> None:

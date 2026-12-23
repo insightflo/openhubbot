@@ -1016,6 +1016,25 @@ impl ReasoningEffort {
             _ => None,
         }
     }
+
+    /// Gemini `generationConfig.thinkingConfig.thinkingBudget` for this level
+    /// (`None` when no `thinkingConfig` must be emitted). Flash/non-Pro models
+    /// accept `off` as an explicit zero budget; Pro models omit `off` and
+    /// `minimal` (mapped to the smallest 1024 budget). `auto` emits nothing.
+    pub fn gemini_thinking_budget(self, model: &str) -> Option<u64> {
+        let is_pro = model.to_lowercase().contains("pro");
+        match self {
+            Self::Auto => None,
+            Self::Off if is_pro => None,
+            Self::Off => Some(0),
+            Self::Minimal if is_pro => Some(1_024),
+            Self::Minimal => Some(512),
+            Self::Low => Some(1_024),
+            Self::Medium => Some(4_096),
+            Self::High => Some(8_192),
+            Self::XHigh | Self::Max => Some(16_384),
+        }
+    }
 }
 
 impl HubBotLlmClient {
@@ -1541,12 +1560,24 @@ impl HubBotLlmClient {
             }
         };
         // Reasoning knob (broker `reasoning_effort`): normalized levels map
-        // onto the provider's own wire field. `auto`/`off` and providers with
-        // no mapping send nothing, matching pre-knob requests byte for byte.
+        // onto the provider's own wire field. `auto` sends nothing, matching
+        // pre-knob requests byte for byte.
         let mut reasoning_params = serde_json::Map::new();
-        if include_reasoning && self.reasoning.is_active() {
+        let mut gemini_thinking_budget: Option<u64> = None;
+        if include_reasoning {
             match self.kind {
-                ProviderKind::Anthropic => {
+                ProviderKind::Gemini => {
+                    // Gemini is gated only on `include_reasoning` (NOT
+                    // `is_active`) so `Off` reaches Flash as `thinkingBudget: 0`.
+                    if let Some(budget) = self.reasoning.gemini_thinking_budget(&self.model) {
+                        gemini_thinking_budget = Some(budget);
+                        reasoning_params.insert(
+                            "generationConfig".to_owned(),
+                            json!({"thinkingConfig": {"thinkingBudget": budget}}),
+                        );
+                    }
+                }
+                ProviderKind::Anthropic if self.reasoning.is_active() => {
                     if let Some(budget) = self.reasoning.anthropic_budget_tokens() {
                         reasoning_params.insert(
                             "thinking".to_owned(),
@@ -1558,14 +1589,17 @@ impl HubBotLlmClient {
                 // so both take the same `reasoning_effort` field. Custom
                 // `openai-compat` gateways have an unknown wire, so the field
                 // is never emitted for them.
-                ProviderKind::OpenAiCompatible | ProviderKind::Ollama => {
+                ProviderKind::OpenAiCompatible | ProviderKind::Ollama
+                    if self.reasoning.is_active() =>
+                {
                     if self.provider != "openai-compat"
                         && let Some(effort) = self.reasoning.openai_reasoning_effort()
                     {
                         reasoning_params.insert("reasoning_effort".to_owned(), json!(effort));
                     }
                 }
-                ProviderKind::Gemini => {}
+                ProviderKind::Anthropic | ProviderKind::OpenAiCompatible | ProviderKind::Ollama => {
+                }
             }
         }
         let effective_max_tokens = match self.kind {
@@ -1574,6 +1608,12 @@ impl HubBotLlmClient {
                 effective_max_tokens.map(|tokens| {
                     tokens.max(budget.unwrap_or(0) + ANTHROPIC_THINKING_HEADROOM_TOKENS)
                 })
+            }
+            _ => effective_max_tokens,
+        };
+        let effective_max_tokens = match (self.kind, gemini_thinking_budget) {
+            (ProviderKind::Gemini, Some(budget)) if budget > 0 => {
+                effective_max_tokens.map(|tokens| tokens + budget)
             }
             _ => effective_max_tokens,
         };
@@ -4435,6 +4475,164 @@ mod tests {
             );
             assert_eq!(body["max_tokens"], ANTHROPIC_DEFAULT_MAX_TOKENS);
         }
+    }
+
+    fn gemini_request(
+        model: &str,
+        effort: ReasoningEffort,
+        max_tokens: Option<u64>,
+        include_reasoning: bool,
+    ) -> CompletionRequest {
+        let client = HubBotLlmClient::new(
+            "gemini",
+            model,
+            "https://generativelanguage.googleapis.com",
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("gemini client")
+        .with_reasoning_effort(effort);
+        client
+            .build_request(
+                &[LlmMessage::user("깊게 생각해서 답해줘")],
+                &[],
+                max_tokens,
+                include_reasoning,
+            )
+            .expect("gemini request")
+    }
+
+    fn gemini_thinking_budget(request: &CompletionRequest) -> Option<u64> {
+        request
+            .additional_params
+            .as_ref()
+            .and_then(|params| params.pointer("/generationConfig/thinkingConfig/thinkingBudget"))
+            .and_then(Value::as_u64)
+    }
+
+    #[test]
+    fn gemini_flash_auto_omits_thinking_config() {
+        let request = gemini_request("gemini-2.5-flash", ReasoningEffort::Auto, Some(100), true);
+        assert!(request.additional_params.is_none());
+        assert_eq!(request.max_tokens, Some(100));
+    }
+
+    #[test]
+    fn gemini_flash_off_sets_zero_thinking_budget() {
+        let request = gemini_request("gemini-2.5-flash", ReasoningEffort::Off, Some(100), true);
+        assert_eq!(gemini_thinking_budget(&request), Some(0));
+        assert_eq!(request.max_tokens, Some(100));
+    }
+
+    #[test]
+    fn gemini_flash_medium_sets_budget_and_max_tokens_headroom() {
+        let request = gemini_request("gemini-2.5-flash", ReasoningEffort::Medium, Some(100), true);
+        assert_eq!(gemini_thinking_budget(&request), Some(4_096));
+        assert_eq!(request.max_tokens, Some(100 + 4_096));
+    }
+
+    #[test]
+    fn gemini_flash_budgets_cover_minimal_low_high() {
+        for (effort, budget) in [
+            (ReasoningEffort::Minimal, 512),
+            (ReasoningEffort::Low, 1_024),
+            (ReasoningEffort::High, 8_192),
+        ] {
+            let request = gemini_request("gemini-2.5-flash", effort, Some(100), true);
+            assert_eq!(gemini_thinking_budget(&request), Some(budget), "{effort}");
+            assert_eq!(request.max_tokens, Some(100 + budget), "{effort}");
+        }
+    }
+
+    #[test]
+    fn gemini_pro_off_omits_thinking_config() {
+        let request = gemini_request("gemini-2.5-pro", ReasoningEffort::Off, Some(100), true);
+        assert!(request.additional_params.is_none());
+        assert_eq!(request.max_tokens, Some(100));
+    }
+
+    #[test]
+    fn gemini_pro_minimal_and_low_use_smallest_budget() {
+        for effort in [ReasoningEffort::Minimal, ReasoningEffort::Low] {
+            let request = gemini_request("gemini-2.5-pro", effort, Some(100), true);
+            assert_eq!(gemini_thinking_budget(&request), Some(1_024), "{effort}");
+            assert_eq!(request.max_tokens, Some(100 + 1_024), "{effort}");
+        }
+    }
+
+    #[test]
+    fn gemini_disabled_reasoning_omits_thinking_config() {
+        let request = gemini_request(
+            "gemini-2.5-flash",
+            ReasoningEffort::Medium,
+            Some(100),
+            false,
+        );
+        assert!(request.additional_params.is_none());
+        assert_eq!(request.max_tokens, Some(100));
+    }
+
+    #[test]
+    fn gemini_xhigh_and_max_set_strongest_budget() {
+        for effort in [ReasoningEffort::XHigh, ReasoningEffort::Max] {
+            let request = gemini_request("gemini-2.5-flash", effort, Some(100), true);
+            assert_eq!(gemini_thinking_budget(&request), Some(16_384), "{effort}");
+            assert_eq!(request.max_tokens, Some(100 + 16_384), "{effort}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_wire_body_carries_thinking_config_and_max_tokens_headroom() {
+        let server = MockHttpServer::start(|_| {
+            (
+                200,
+                json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"text": "추론 완료."}]},
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 10,
+                        "candidatesTokenCount": 4,
+                        "totalTokenCount": 14
+                    },
+                    "modelVersion": "gemini-2.5-flash"
+                }),
+            )
+        })
+        .await;
+        let client = HubBotLlmClient::new(
+            "gemini",
+            "gemini-2.5-flash",
+            server.url(""),
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("gemini client")
+        .with_reasoning_effort(ReasoningEffort::Medium);
+        let response = client
+            .complete(
+                &[LlmMessage::user("깊게 생각해서 답해줘")],
+                &[],
+                Some(100),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("gemini completion");
+        assert_eq!(response.text, "추론 완료.");
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget": 4_096}),
+            "medium effort must land in generationConfig.thinkingConfig: {body}"
+        );
+        assert_eq!(
+            body["generationConfig"]["maxOutputTokens"],
+            json!(100 + 4_096),
+            "max_tokens must gain thinkingBudget headroom: {body}"
+        );
     }
 
     #[tokio::test]

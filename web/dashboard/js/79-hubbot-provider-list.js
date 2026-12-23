@@ -1221,7 +1221,11 @@ function hubBotNormalizeModelList(raw) {
   if (!id || seen[id]) continue;
   seen[id] = true;
   const label = text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id;
-  out.push({ id, label });
+  const item = { id, label };
+  if (Array.isArray(modelObj.reasoning_levels)) {
+   item.reasoning_levels = modelObj.reasoning_levels.map(level => text(level).trim().toLowerCase()).filter(Boolean);
+  }
+  out.push(item);
  }
  out.models = out;
  try {
@@ -1277,7 +1281,11 @@ function hubBotPopulateModelSelect(selectEl, customInputEl, models, currentValue
   const id = text(modelObj.id || modelObj.model || modelObj.value || '').trim();
   if (!id || seen[id]) continue;
   seen[id] = true;
-  normalized.push({ id, label: text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id });
+  const item = { id, label: text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id };
+  if (Array.isArray(modelObj.reasoning_levels)) {
+   item.reasoning_levels = modelObj.reasoning_levels.map(level => text(level).trim().toLowerCase()).filter(Boolean);
+  }
+  normalized.push(item);
  }
  const optionData = normalized.map(item => ({ value: item.id, label: item.label }));
  if (current && !seen[current]) {
@@ -1298,37 +1306,145 @@ function hubBotPopulateModelSelect(selectEl, customInputEl, models, currentValue
   option.textContent = item.label;
   if (typeof selectEl.appendChild === 'function') selectEl.appendChild(option);
  }
+ selectEl._hubBotModelList = normalized;
+ const manualMode = Boolean(selectEl.dataset && selectEl.dataset.manualMode === '1');
  let picked = '';
- if (current) picked = current;
+ if (manualMode) picked = '__custom__';
+ else if (current) picked = current;
  else if (normalized.length) picked = normalized[0].id;
  else picked = '__custom__';
  selectEl.value = picked;
- if (customInputEl) {
-  if (picked !== '__custom__') customInputEl.value = picked;
-  hubBotSetCustomModelInputVisible(customInputEl, picked === '__custom__');
-  selectEl._hubBotModelInputEl = customInputEl;
+ if (picked !== '__custom__') {
+  if (selectEl.dataset) selectEl.dataset.modelLastValue = picked;
+  if (customInputEl) customInputEl.value = picked;
  }
+ const pickerPrefix = () => {
+  const id = text(selectEl.id).trim();
+  // Button ids keep the Model segment: hubbotPrimaryModelSelect ->
+  // hubbotPrimaryModelManualBtn / hubbotPrimaryModelListBtn.
+  return id.indexOf('ModelSelect') > 0 ? id.slice(0, id.length - 'Select'.length) : '';
+ };
+ const pickerButtons = () => {
+  const prefix = pickerPrefix();
+  if (!prefix) return { manualBtn: null, listBtn: null };
+  const owner = selectEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!owner) return { manualBtn: null, listBtn: null };
+  let manualBtn = selectEl._hubBotManualBtn || null;
+  if (!manualBtn && typeof owner.getElementById === 'function') manualBtn = owner.getElementById(prefix + 'ManualBtn');
+  let listBtn = selectEl._hubBotListBtn || null;
+  if (!listBtn && typeof owner.getElementById === 'function') listBtn = owner.getElementById(prefix + 'ListBtn');
+  const createBtn = (id, labelKo, labelEn, parent) => {
+   if (typeof owner.createElement !== 'function' || !parent) return null;
+   const btn = owner.createElement('button');
+   btn.type = 'button';
+   btn.id = id;
+   btn.className = 'ghost sm';
+   btn.textContent = t(labelKo, labelEn);
+   btn.hidden = true;
+   if (typeof parent.appendChild === 'function') parent.appendChild(btn);
+   return btn;
+  };
+  if (!manualBtn) {
+   const row = selectEl.parentElement || selectEl.parentNode || null;
+   manualBtn = createBtn(prefix + 'ManualBtn', '직접 입력', 'Enter manually', row);
+  }
+  if (!listBtn && customInputEl) {
+   let wrap = null;
+   try { wrap = typeof customInputEl.closest === 'function' ? customInputEl.closest('[data-model-custom-wrap]') : null; } catch {}
+   if (!wrap && customInputEl.parentElement && typeof customInputEl.parentElement.hasAttribute === 'function' && customInputEl.parentElement.hasAttribute('data-model-custom-wrap')) wrap = customInputEl.parentElement;
+   listBtn = createBtn(prefix + 'ListBtn', '목록에서 선택', 'Choose from list', wrap);
+  }
+  selectEl._hubBotManualBtn = manualBtn;
+  selectEl._hubBotListBtn = listBtn;
+  return { manualBtn, listBtn };
+ };
+ const applyMode = () => {
+  const hasModels = normalized.length > 0 || Boolean(current && current !== '__custom__');
+  const manual = Boolean(selectEl.dataset && selectEl.dataset.manualMode === '1');
+  const showManual = manual || !hasModels;
+  const showSelect = hasModels && !manual;
+  selectEl.hidden = !showSelect;
+  const parts = pickerButtons();
+  if (parts.manualBtn) parts.manualBtn.hidden = !showSelect;
+  if (parts.listBtn) parts.listBtn.hidden = !(manual && hasModels);
+  if (customInputEl) hubBotSetCustomModelInputVisible(customInputEl, showManual);
+ };
+ const dispatchPicked = value => {
+  if (!customInputEl) return;
+  customInputEl.value = value;
+  if (typeof customInputEl.dispatchEvent === 'function' && typeof Event === 'function') customInputEl.dispatchEvent(new Event('input', { bubbles: true }));
+ };
+ const setManual = manual => {
+  if (!customInputEl) return;
+  if (manual) {
+   if (selectEl.dataset) {
+    const last = text(selectEl.dataset.modelLastValue).trim();
+    if (last && last !== '__custom__') selectEl.dataset.manualPrev = last;
+    else {
+     const prev = text(selectEl.value).trim();
+     if (prev && prev !== '__custom__') selectEl.dataset.manualPrev = prev;
+    }
+    selectEl.dataset.manualMode = '1';
+   }
+   const hasCustomOption = Array.from(selectEl.options || []).some(option => option.value === '__custom__');
+   if (hasCustomOption) selectEl.value = '__custom__';
+   applyMode();
+   return;
+  }
+  if (selectEl.dataset) delete selectEl.dataset.manualMode;
+  const options = Array.from(selectEl.options || []).map(option => text(option.value).trim()).filter(value => value && value !== '__custom__');
+  const currentInput = text(customInputEl.value).trim();
+  let target = '';
+  if (currentInput && options.indexOf(currentInput) >= 0) target = currentInput;
+  if (!target && selectEl.dataset) {
+   const prev = text(selectEl.dataset.manualPrev).trim();
+   if (prev && options.indexOf(prev) >= 0) target = prev;
+  }
+  if (!target && options.length) target = options[0];
+  if (target) {
+   selectEl.value = target;
+   if (selectEl.dataset) selectEl.dataset.modelLastValue = target;
+   dispatchPicked(target);
+  } else if (selectEl.dataset) {
+   selectEl.dataset.manualMode = '1';
+  }
+  applyMode();
+ };
+ const wireButtons = () => {
+  const parts = pickerButtons();
+  if (parts.manualBtn && !parts.manualBtn._hubBotModeWired && typeof parts.manualBtn.addEventListener === 'function') {
+   parts.manualBtn._hubBotModeWired = true;
+   parts.manualBtn.addEventListener('click', () => {
+    setManual(true);
+    if (customInputEl && typeof customInputEl.focus === 'function') customInputEl.focus();
+   });
+  }
+  if (parts.listBtn && !parts.listBtn._hubBotModeWired && typeof parts.listBtn.addEventListener === 'function') {
+   parts.listBtn._hubBotModeWired = true;
+   parts.listBtn.addEventListener('click', () => setManual(false));
+  }
+ };
+ if (customInputEl) selectEl._hubBotModelInputEl = customInputEl;
  if (typeof selectEl.addEventListener === 'function' && !selectEl._hubBotModelWired) {
   selectEl._hubBotModelWired = true;
   selectEl.addEventListener('change', () => {
-   const input = selectEl._hubBotModelInputEl || null;
-   const value = text(selectEl.value);
+   const value = text(selectEl.value).trim();
    if (value === '__custom__') {
-    hubBotSetCustomModelInputVisible(input, true);
-    if (input) {
-     input.value = '';
-     if (typeof input.focus === 'function') input.focus();
-     if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    setManual(true);
+    if (customInputEl && typeof customInputEl.focus === 'function') customInputEl.focus();
     return;
    }
-   hubBotSetCustomModelInputVisible(input, false);
-   if (input) {
-    input.value = value;
-    if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
+   if (selectEl.dataset) {
+    delete selectEl.dataset.manualMode;
+    selectEl.dataset.modelLastValue = value;
    }
+   dispatchPicked(value);
+   applyMode();
   });
  }
+ applyMode();
+ wireButtons();
+ if (typeof hubBotSyncReasoningForModelPicker === 'function') hubBotSyncReasoningForModelPicker(selectEl);
  return optionData;
 }
 function hubBotHydrateTierModelPicker(opts) {
@@ -1343,6 +1459,7 @@ function hubBotHydrateTierModelPicker(opts) {
  const seq = (Number(selectEl._hubBotModelRequestSeq) || 0) + 1;
  selectEl._hubBotModelRequestSeq = seq;
  if (selectEl.dataset) {
+  if (text(selectEl.dataset.modelProvider).trim() !== providerId) delete selectEl.dataset.manualMode;
   selectEl.dataset.modelProvider = providerId;
   selectEl.dataset.modelSlot = slot;
  }

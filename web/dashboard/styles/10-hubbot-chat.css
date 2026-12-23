@@ -42,6 +42,7 @@
 .hubbot-auth-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .hubbot-auth-actions button{flex:0 1 auto}
 .hubbot-field-grid{display:grid;gap:8px}
+.hubbot-field-grid[hidden], [data-model-custom-wrap][hidden] { display: none !important; }
 .form label.hubbot-toggle-row,.hubbot-toggle-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px 12px;cursor:pointer}
 .form label.hubbot-toggle-row>span,.hubbot-toggle-row>span{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0;flex:1 1 auto;font-size:12px;line-height:1.45;color:var(--text)}
 .form label.hubbot-toggle-row>span>br,.hubbot-toggle-row>span>br{display:none}

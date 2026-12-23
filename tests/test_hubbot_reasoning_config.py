@@ -130,7 +130,7 @@ class LiveBrokerHubBotReasoningConfigTests(unittest.TestCase):
     def setUp(self) -> None:
         # Every test starts from the neutral default so tests never depend on
         # each other through the persisted hub_settings store.
-        status, payload, _ = self._request("PUT", "/api/hubbot/config", {"reasoning_effort": "auto"})
+        status, payload, _ = self._request("DELETE", "/api/hubbot/config")
         self.assertEqual(status, 200, payload)
 
     def _request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
@@ -178,6 +178,121 @@ class LiveBrokerHubBotReasoningConfigTests(unittest.TestCase):
         self.assertEqual(by_provider["anthropic"]["levels"], ["auto", "off", "low", "medium", "high", "max"])
         self.assertEqual(by_provider["openai"]["levels"], ["auto", "off", "low", "medium", "high", "xhigh"])
         self.assertEqual(by_provider["google"]["levels"], ["auto", "off", "minimal", "low", "medium", "high"])
+
+    def test_model_reasoning_presets_are_provider_model_aware(self) -> None:
+        cases = [
+            ("openrouter", "openai/gpt-4.1-mini", ["auto"], False),
+            ("ollama", "gpt-5", ["auto", "off", "low", "medium", "high"], True),
+            ("ollama", "llama3.2", ["auto", "off", "low", "medium", "high"], True),
+            ("zai", "glm-5.3-flash", ["auto", "off", "low", "medium", "high"], True),
+            ("opencode", "deepseek-v4.1-flash-free", ["auto", "low", "high"], True),
+            (
+                "anthropic",
+                "claude-opus-5-6",
+                ["auto", "off", "low", "medium", "high", "xhigh", "max"],
+                True,
+            ),
+            (
+                "openrouter",
+                "anthropic/claude-opus-5-6",
+                ["auto", "off", "low", "medium", "high", "xhigh"],
+                True,
+            ),
+            ("gemini", "gemini-2.5-pro", ["auto", "low", "medium", "high"], True),
+            (
+                "gemini",
+                "gemini-2.5-flash",
+                ["auto", "off", "minimal", "low", "medium", "high"],
+                True,
+            ),
+        ]
+        for provider, model, expected_levels, expected_supported in cases:
+            with self.subTest(provider=provider, model=model):
+                status, payload, _ = self._request(
+                    "PUT", "/api/hubbot/config", {"provider": provider, "model": model}
+                )
+                self.assertEqual(status, 200, payload)
+                status, payload, _ = self._request("GET", "/api/hubbot/config")
+                self.assertEqual(status, 200, payload)
+                caps = payload["config"]["reasoning_capabilities"]
+                self.assertEqual(caps["supported"], expected_supported)
+                self.assertEqual(caps["levels"], expected_levels)
+                self.assertEqual(caps["by_model"][model], expected_levels)
+                provider_caps = caps["by_provider"][provider]
+                self.assertEqual(provider_caps["by_model"][model], expected_levels)
+
+        # OpenCode's free-model exception must not leak into other providers.
+        status, payload, _ = self._request(
+            "PUT", "/api/hubbot/config", {"provider": "openai", "model": "deepseek-v4.1-flash-free"}
+        )
+        self.assertEqual(status, 200, payload)
+        status, payload, _ = self._request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        opencode_levels = (
+            payload["config"]["reasoning_capabilities"]["by_provider"]["opencode"]["by_model"]
+            ["deepseek-v4.1-flash-free"]
+        )
+        openai_levels = (
+            payload["config"]["reasoning_capabilities"]["by_provider"]["openai"]["by_model"]
+            ["deepseek-v4.1-flash-free"]
+        )
+        self.assertEqual(opencode_levels, ["auto", "low", "high"])
+        self.assertNotEqual(opencode_levels, openai_levels)
+
+        # Every catalog provider id has an entry with a per-model map.
+        by_provider = payload["config"]["reasoning_capabilities"]["by_provider"]
+        for provider_id in (
+            "openai",
+            "anthropic",
+            "gemini",
+            "zai",
+            "xai",
+            "deepseek",
+            "openrouter",
+            "opencode",
+            "ollama",
+            "anthropic-compat",
+            "openai-compat",
+            "claude-sub",
+            "ocx-proxy",
+        ):
+            self.assertIn(provider_id, by_provider)
+            self.assertIsInstance(by_provider[provider_id]["by_model"], dict)
+
+    def test_cli_and_custom_providers_remain_unsupported(self) -> None:
+        for provider, model, mechanism in (
+            ("claude-sub", "claude-opus-5-6", "cli_native"),
+            ("openai-compat", "gpt-5", "none"),
+        ):
+            with self.subTest(provider=provider):
+                body = {"provider": provider, "model": model}
+                if provider == "openai-compat":
+                    body["base_url"] = "http://127.0.0.1:1234/v1"
+                status, payload, _ = self._request("PUT", "/api/hubbot/config", body)
+                self.assertEqual(status, 200, payload)
+                status, payload, _ = self._request("GET", "/api/hubbot/config")
+                self.assertEqual(status, 200, payload)
+                caps = payload["config"]["reasoning_capabilities"]
+                self.assertFalse(caps["supported"])
+                self.assertEqual(caps["levels"], ["auto"])
+                self.assertEqual(caps["mechanism"], mechanism)
+
+    def test_frontier_accepts_all_advertised_reasoning_levels(self) -> None:
+        for level in ("auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(level=level):
+                status, payload, _ = self._request(
+                    "PUT",
+                    "/api/hubbot/config",
+                    {"frontier_provider": "openai", "frontier_reasoning_effort": level},
+                )
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["config"]["frontier_reasoning_effort"], level)
+        status, payload, _ = self._request(
+            "PUT",
+            "/api/hubbot/config",
+            {"frontier_provider": "openai", "frontier_reasoning_effort": "ultra"},
+        )
+        self.assertEqual(status, 400, payload)
 
     # --- 2) PUT round-trips the normalized level ---------------------------
 

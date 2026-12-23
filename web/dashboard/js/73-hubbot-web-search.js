@@ -50,6 +50,194 @@ function buildHubBotWebSearchPayload(values) {
  return payload;
 }
 
+// --- Shared reasoning resolver + Frontier chips (Fast/Frontier parity) ---
+// One resolver drives Fast (primary) and Frontier reasoning chips. Levels are
+// intersected against the full 8-level canonical set, never the active
+// model's top-level caps.levels. Priority: fetched /api/hubbot/models
+// reasoning_levels cache -> caps.by_provider[provider].by_model[model] ->
+// caps.by_provider[provider].levels -> family fallback.
+function hubBotReasoningCanonicalLevels() {
+ return ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+}
+function hubBotReasoningUsableLevels(raw) {
+ const canonical = hubBotReasoningCanonicalLevels();
+ const picked = {};
+ for (const item of Array.isArray(raw) ? raw : []) {
+  const level = text(item).trim().toLowerCase();
+  if (canonical.indexOf(level) >= 0) picked[level] = true;
+ }
+ return canonical.filter(level => picked[level]);
+}
+function hubBotFetchedModelReasoningLevels(provider, model) {
+ const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : {});
+ const cache = root && root.__hubBotProviderModelCache;
+ const pid = text(provider).trim().toLowerCase();
+ const wanted = text(model).trim().toLowerCase();
+ if (!cache || typeof cache !== 'object' || !pid || !wanted) return [];
+ for (const key of Object.keys(cache)) {
+  const entry = cache[key];
+  if (!entry || typeof entry !== 'object') continue;
+  const entryProvider = text(entry.provider).trim().toLowerCase();
+  const keyProvider = text(key).trim().toLowerCase().split('|')[0];
+  if (entryProvider !== pid && keyProvider !== pid) continue;
+  const items = Array.isArray(entry.models) ? entry.models : [];
+  for (const item of items) {
+   if (!item || typeof item !== 'object') continue;
+   const id = text(item.id || item.model || item.value).trim().toLowerCase();
+   if (id !== wanted) continue;
+   if (Array.isArray(item.reasoning_levels) && item.reasoning_levels.length) return item.reasoning_levels;
+  }
+ }
+ return [];
+}
+function hubBotReasoningFallbackByModel() {
+ if (typeof HUBBOT_REASONING_FALLBACK_BY_MODEL !== 'undefined' && HUBBOT_REASONING_FALLBACK_BY_MODEL) return HUBBOT_REASONING_FALLBACK_BY_MODEL;
+ return {
+  'gpt-5': ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  o1: ['auto', 'off', 'low', 'medium', 'high'],
+  o3: ['auto', 'off', 'low', 'medium', 'high'],
+  o4: ['auto', 'off', 'low', 'medium', 'high'],
+  'glm-5': ['auto', 'off', 'low', 'medium', 'high'],
+  'claude-opus-4': ['auto', 'off', 'low', 'high'],
+  'claude-sonnet-4': ['auto', 'off', 'low', 'medium', 'high'],
+  'gemini-2.5': ['auto', 'off', 'low', 'medium', 'high'],
+  'gemini-3': ['auto', 'off', 'low', 'medium', 'high'],
+  'deepseek-v4': ['auto', 'off', 'low', 'medium', 'high'],
+  'jev-1.14': ['auto', 'off', 'low', 'medium', 'high'],
+ };
+}
+function hubBotReasoningFamilyFallback(provider, model) {
+ const pid = text(provider).trim().toLowerCase();
+ const wanted = text(model).trim().toLowerCase();
+ if (!pid || pid === 'none' || pid === 'openai-compat') return ['auto'];
+ if (pid === 'ollama') return ['auto', 'off', 'low', 'medium', 'high'];
+ const fallback = hubBotReasoningFallbackByModel();
+ let prefix = '';
+ for (const key of Object.keys(fallback)) {
+  if (wanted.indexOf(key) === 0 && key.length > prefix.length) prefix = key;
+ }
+ if (prefix) return fallback[prefix];
+ if (pid === 'anthropic' || pid === 'anthropic-compat') return ['auto', 'off', 'low', 'medium', 'high', 'max'];
+ if (pid === 'gemini' || pid === 'google') return ['auto', 'off', 'minimal', 'low', 'medium', 'high'];
+ if (['openai', 'zai', 'zhipu-bigmodel', 'xai', 'deepseek', 'moonshot', 'kimi-coding', 'qwen-cloud', 'minimax', 'groq', 'cerebras', 'openrouter', 'oauth-bearer', 'opencode', 'ocx-proxy', 'codex', 'chatgpt-sub'].indexOf(pid) >= 0) return ['auto', 'off', 'low', 'medium', 'high', 'xhigh'];
+ return ['auto', 'off', 'low', 'medium', 'high'];
+}
+function hubBotResolveReasoningLevels(cfg, provider, model) {
+ const src = hubBotPlainObject(cfg) || {};
+ const caps = hubBotPlainObject(src.reasoning_capabilities) || {};
+ const pid = text(provider).trim();
+ const pidLower = pid.toLowerCase();
+ const modelKey = text(model).trim();
+ let levels = hubBotReasoningUsableLevels(hubBotFetchedModelReasoningLevels(pid, modelKey));
+ if (!levels.length && pidLower && pidLower !== pid) {
+  levels = hubBotReasoningUsableLevels(hubBotFetchedModelReasoningLevels(pidLower, modelKey));
+ }
+ const byProvider = hubBotPlainObject(caps.by_provider) || {};
+ const entry = hubBotPlainObject(byProvider[pid]) || hubBotPlainObject(byProvider[pidLower]) || null;
+ if (!levels.length && entry) {
+  const byModel = hubBotPlainObject(entry.by_model) || {};
+  let modelLevels = null;
+  if (modelKey) {
+   if (Array.isArray(byModel[modelKey])) modelLevels = byModel[modelKey];
+   else if (Array.isArray(byModel[modelKey.toLowerCase()])) modelLevels = byModel[modelKey.toLowerCase()];
+  }
+  if (modelLevels) levels = hubBotReasoningUsableLevels(modelLevels);
+  if (!levels.length) levels = hubBotReasoningUsableLevels(entry.levels);
+ }
+ if (!levels.length) levels = hubBotReasoningUsableLevels(hubBotReasoningFamilyFallback(pid, modelKey));
+ return levels.length ? levels : hubBotReasoningUsableLevels(['auto', 'off', 'low', 'medium', 'high']);
+}
+function hubBotReasoningChipLabel(level) {
+ if (typeof hubBotReasoningLabel === 'function') return hubBotReasoningLabel(level);
+ const labels = { auto: ['자동', 'Auto'], off: ['끄기', 'Off'], minimal: ['최소', 'Minimal'], low: ['낮음', 'Low'], medium: ['보통', 'Medium'], high: ['높음', 'High'], xhigh: ['최고', 'Highest'], max: ['최대', 'Max'] };
+ const pair = labels[text(level).trim().toLowerCase()];
+ return pair ? t(pair[0], pair[1]) : text(level);
+}
+function hubBotFrontierReasoningLevels() {
+ const providerSel = $('hubbotFrontierProvider');
+ const provider = providerSel ? text(providerSel.value).trim() || 'none' : 'none';
+ const input = $('hubbotFrontierModel');
+ const select = $('hubbotFrontierModelSelect');
+ const cfg = typeof hubBotConfigCache !== 'undefined' && hubBotConfigCache ? hubBotConfigCache : {};
+ let model = input ? text(input.value).trim() : '';
+ if (!model && select) {
+  const picked = text(select.value).trim();
+  if (picked && picked !== '__custom__') model = picked;
+ }
+ return hubBotResolveReasoningLevels(cfg, provider, model);
+}
+function hubBotFrontierEffortFallback(levels) {
+ return Array.isArray(levels) && levels.indexOf('high') >= 0 ? 'high' : 'auto';
+}
+function hubBotWireFrontierReasoningListeners() {
+ const rerender = () => hubBotRenderFrontierReasoningGroup();
+ const providerSel = $('hubbotFrontierProvider');
+ if (providerSel && !providerSel._hubBotFrontierReasoningWired && typeof providerSel.addEventListener === 'function') {
+  providerSel._hubBotFrontierReasoningWired = true;
+  providerSel.addEventListener('input', rerender);
+  providerSel.addEventListener('change', rerender);
+ }
+ const modelInput = $('hubbotFrontierModel');
+ if (modelInput && !modelInput._hubBotFrontierReasoningWired && typeof modelInput.addEventListener === 'function') {
+  modelInput._hubBotFrontierReasoningWired = true;
+  modelInput.addEventListener('input', rerender);
+  modelInput.addEventListener('change', rerender);
+ }
+ const modelSelect = $('hubbotFrontierModelSelect');
+ if (modelSelect && !modelSelect._hubBotFrontierReasoningWired && typeof modelSelect.addEventListener === 'function') {
+  modelSelect._hubBotFrontierReasoningWired = true;
+  modelSelect.addEventListener('change', rerender);
+ }
+}
+function hubBotRenderFrontierReasoningGroup(force) {
+ const group = $('hubbotFrontierReasoningGroup');
+ if (!group) return;
+ hubBotWireFrontierReasoningListeners();
+ const levels = hubBotFrontierReasoningLevels();
+ const sig = levels.join(',');
+ const raw = text(group.dataset && group.dataset.effort).trim().toLowerCase();
+ const picked = levels.indexOf(raw) >= 0 ? raw : hubBotFrontierEffortFallback(levels);
+ if (group.dataset) group.dataset.effort = picked;
+ const buttons = group.querySelectorAll ? group.querySelectorAll('button[data-frontier-effort]') : [];
+ const needsBuild = force === true || text(group.dataset && group.dataset.reasoningSig) !== sig || !buttons || buttons.length === 0;
+ if (needsBuild) {
+  if (group.dataset) group.dataset.reasoningSig = sig;
+  if (typeof group.replaceChildren === 'function') group.replaceChildren();
+  const doc = group.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  for (const level of levels) {
+   const btn = doc && typeof doc.createElement === 'function' ? doc.createElement('button') : null;
+   if (!btn) continue;
+   btn.type = 'button';
+   btn.dataset.frontierEffort = level;
+   btn.setAttribute('aria-pressed', level === picked ? 'true' : 'false');
+   btn.textContent = hubBotReasoningChipLabel(level);
+   if (typeof btn.addEventListener === 'function') {
+    btn.addEventListener('click', () => {
+     group.dataset.effort = level;
+     hubBotRenderFrontierReasoningGroup(false);
+    });
+   }
+   if (typeof group.appendChild === 'function') group.appendChild(btn);
+  }
+ } else {
+  for (const btn of buttons) {
+   btn.setAttribute('aria-pressed', btn.dataset.frontierEffort === picked ? 'true' : 'false');
+  }
+ }
+}
+function hubBotSyncReasoningForModelPicker(selectEl) {
+ const id = text(selectEl && selectEl.id).trim();
+ if (
+  id === 'hubbotPrimaryModelSelect' || id === 'hubbotApiModelSelect'
+  || id === 'hubbotDecisionModelSelect' || id === 'hubbotFallbackModelSelect'
+ ) {
+  if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ }
+ if (id === 'hubbotFrontierModelSelect' || id === 'hubbotFrontierModel') {
+  hubBotRenderFrontierReasoningGroup();
+ }
+}
+
 // --- HubBot model tiers: fast/default card + frontier (auto-promote) card ---
 // The 모델 설정 tab owns three cards: the saved primary model, the optional
 // frontier model used for hard plans/verification, and the error fallback.
@@ -474,12 +662,7 @@ function buildHubBotModelsPrimaryPayload(cfg) {
  return { provider, model, reasoning_effort: effort, ...frontier, ...fallback };
 }
 function syncHubBotFrontierEffortUi() {
- const group = $('hubbotFrontierReasoningGroup');
- if (!group) return;
- const picked = text(group.dataset.effort).trim() || 'high';
- for (const btn of group.querySelectorAll('button[data-frontier-effort]')) {
-  btn.setAttribute('aria-pressed', btn.dataset.frontierEffort === picked ? 'true' : 'false');
- }
+ hubBotRenderFrontierReasoningGroup();
 }
 function syncHubBotFrontierProviderHint(cfg) {
  const sel = $('hubbotFrontierProvider');
@@ -547,10 +730,7 @@ function renderHubBotFrontierSection(cfg) {
  const spec = hubBotFrontierProviderFor(storedProvider, src);
  if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = text(src.frontier_model).trim() || spec.model;
  const group = $('hubbotFrontierReasoningGroup');
- if (group) {
-  const effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
-  group.dataset.effort = ['low', 'medium', 'high'].indexOf(effort) >= 0 ? effort : 'high';
- }
+ if (group) group.dataset.effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
  renderHubBotFrontierSection._hydrated = true;
  renderHubBotFrontierSection._hydratedProvider = storedProvider;
  renderHubBotFrontierSection._storedModel = text(src.frontier_model).trim();
@@ -564,7 +744,7 @@ function collectHubBotFrontierFormValues() {
  return {
   provider: sel ? text(sel.value).trim() || 'none' : 'none',
   model: $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : '',
-  effort: group ? text(group.dataset.effort).trim() || 'high' : 'high',
+  effort: group ? text(group.dataset.effort).trim() : '',
  };
 }
 // Early saves (before the models tab was ever rendered) must not blank the
@@ -579,10 +759,16 @@ function buildHubBotFrontierPayload(cfg) {
  const hydratedProvider = text(renderHubBotFrontierSection._hydratedProvider).trim() || 'none';
  const provider = spec.id;
  const switching = provider !== hydratedProvider;
+ const model = text(v.model).trim() || spec.model;
+ const levels = typeof hubBotReasoningLevelsFor === 'function' ? hubBotReasoningLevelsFor(src, provider, model) : ['auto'];
+ const rawEffort = text(v.effort).trim().toLowerCase();
+ const effort = levels.indexOf(rawEffort) >= 0
+  ? rawEffort
+  : (rawEffort ? 'auto' : hubBotFrontierEffortFallback(levels));
  const payload = {
   frontier_provider: provider,
-  frontier_model: text(v.model).trim() || spec.model,
-  frontier_reasoning_effort: ['low', 'medium', 'high'].indexOf(text(v.effort).trim()) >= 0 ? text(v.effort).trim() : 'high',
+  frontier_model: model,
+  frontier_reasoning_effort: effort,
  };
  const storedMode = typeof hubBotSlotCredentialMode === 'function' ? hubBotSlotCredentialMode(src, 'frontier') : text(src.frontier_credential_mode).trim();
  if (switching && provider !== 'none') payload.frontier_credential_mode = 'inherit';
