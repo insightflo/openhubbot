@@ -2132,6 +2132,8 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
   ) {
     final url = widget.controller.client?.attachmentUrl(att.id);
     final imgHeaders = widget.controller.client?.imageHeaders;
+    final inlineCacheWidth =
+        (MediaQuery.devicePixelRatioOf(context) * 280).round().clamp(360, 960).toInt();
     if (att.isImage && url != null) {
       return GestureDetector(
         onTap: () {
@@ -2151,46 +2153,16 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
         },
         child: ClipRRect(
           borderRadius: BorderRadius.circular(10),
-          child: Image.network(
-            url,
+          child: _CachedInlineAttachmentImage(
+            attachmentId: att.id,
+            url: url,
             headers: imgHeaders,
-            height: 176,
-            fit: BoxFit.cover,
-            loadingBuilder: (_, child, progress) {
-              if (progress == null) return child;
-              return Container(
-                height: 120,
-                width: 210,
-                color: Colors.black.withValues(alpha: 0.22),
-                alignment: Alignment.center,
-                child: const SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              );
-            },
-            errorBuilder: (_, _, _) => Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.16),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.image_outlined, size: 16, color: fg),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      '${att.name}${att.sizeLabel.isNotEmpty ? ' · ${att.sizeLabel}' : ''}',
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: fg),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            hubScope: widget.controller.attachmentCacheScope,
+            cacheEnabled: !widget.controller.isDemoMode,
+            cacheWidth: inlineCacheWidth,
+            fg: fg,
+            name: att.name,
+            sizeLabel: att.sizeLabel,
           ),
         ),
       );
@@ -3181,6 +3153,146 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
             ),
           ),
         );
+      },
+    );
+  }
+}
+
+
+/// Inline 176px attachment tile backed by [AttachmentImageCache].
+///
+/// Uses the hub-scoped attachment id as the cache key (never the token-bearing
+/// URL) and falls back to `Image.network` when the cache is unavailable, in
+/// tests/Demo Mode, or after a decode/download error. [cacheWidth] caps decode
+/// memory for 4K screenshots while the full viewer still shows full resolution.
+class _CachedInlineAttachmentImage extends StatefulWidget {
+  const _CachedInlineAttachmentImage({
+    required this.attachmentId,
+    required this.url,
+    required this.headers,
+    required this.hubScope,
+    required this.cacheEnabled,
+    required this.cacheWidth,
+    required this.fg,
+    required this.name,
+    required this.sizeLabel,
+  });
+
+  final String attachmentId;
+  final String url;
+  final Map<String, String>? headers;
+  final String hubScope;
+  final bool cacheEnabled;
+  final int cacheWidth;
+  final Color fg;
+  final String name;
+  final String sizeLabel;
+
+  @override
+  State<_CachedInlineAttachmentImage> createState() =>
+      _CachedInlineAttachmentImageState();
+}
+
+class _CachedInlineAttachmentImageState
+    extends State<_CachedInlineAttachmentImage> {
+  late Future<Uint8List?> _bytesFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _bytesFuture = _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CachedInlineAttachmentImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachmentId != widget.attachmentId ||
+        oldWidget.url != widget.url ||
+        oldWidget.hubScope != widget.hubScope ||
+        oldWidget.cacheEnabled != widget.cacheEnabled) {
+      _bytesFuture = _load();
+    }
+  }
+
+  Future<Uint8List?> _load() {
+    if (!widget.cacheEnabled) return Future<Uint8List?>.value(null);
+    final uri = Uri.tryParse(widget.url);
+    if (uri == null) return Future<Uint8List?>.value(null);
+    return AttachmentImageCache.instance.load(
+      hubScope: widget.hubScope,
+      attachmentId: widget.attachmentId,
+      uri: uri,
+      headers: widget.headers ?? const <String, String>{},
+    );
+  }
+
+  Widget _loading() => Container(
+    height: 120,
+    width: 210,
+    color: Colors.black.withValues(alpha: 0.22),
+    alignment: Alignment.center,
+    child: const SizedBox(
+      width: 22,
+      height: 22,
+      child: CircularProgressIndicator(strokeWidth: 2),
+    ),
+  );
+
+  Widget _error() => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+    decoration: BoxDecoration(
+      color: Colors.black.withValues(alpha: 0.16),
+      borderRadius: BorderRadius.circular(8),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.image_outlined, size: 16, color: widget.fg),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            '${widget.name}${widget.sizeLabel.isNotEmpty ? ' · ${widget.sizeLabel}' : ''}',
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 12, color: widget.fg),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _networkImage() => Image.network(
+    widget.url,
+    headers: widget.headers,
+    height: 176,
+    fit: BoxFit.cover,
+    cacheWidth: widget.cacheWidth,
+    loadingBuilder: (_, child, progress) {
+      if (progress == null) return child;
+      return _loading();
+    },
+    errorBuilder: (_, _, _) => _error(),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: _bytesFuture,
+      builder: (context, snapshot) {
+        final bytes = snapshot.data;
+        if (bytes != null && bytes.isNotEmpty) {
+          return Image.memory(
+            bytes,
+            height: 176,
+            fit: BoxFit.cover,
+            cacheWidth: widget.cacheWidth,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => _networkImage(),
+          );
+        }
+        if (snapshot.connectionState == ConnectionState.done) {
+          return _networkImage();
+        }
+        return _loading();
       },
     );
   }

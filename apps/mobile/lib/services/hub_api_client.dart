@@ -3030,6 +3030,10 @@ class HubApiClient {
             final req = http.Request('GET', target);
             req.headers.addAll(_headers());
             req.headers['Accept'] = 'text/event-stream';
+            // Explicitly request gzip. `package:http`'s IOClient keeps
+            // dart:io's `HttpClient.autoUncompress = true`, so the chunked SSE
+            // body is inflated incrementally instead of being buffered.
+            req.headers['Accept-Encoding'] = 'gzip';
             req.headers['Cache-Control'] = 'no-cache';
             if (lastEventId != null && lastEventId.isNotEmpty) {
               req.headers['Last-Event-ID'] = lastEventId;

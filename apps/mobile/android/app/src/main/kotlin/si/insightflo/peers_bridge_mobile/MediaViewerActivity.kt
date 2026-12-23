@@ -280,6 +280,39 @@ class MediaViewerActivity : Activity() {
         }
     }
 
+    private fun pauseMediaPlayback() {
+        val wv = webView ?: return
+        try {
+            wv.onPause()
+        } catch (_: Throwable) {
+        }
+        try {
+            wv.evaluateJavascript(
+                "(function(){try{document.querySelectorAll('video,audio').forEach(function(e){try{e.pause();}catch(_){}});}catch(_){}})();",
+                null,
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onPause() {
+        pauseMediaPlayback()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        pauseMediaPlayback()
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        try {
+            webView?.onResume()
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onDestroy() {
         webView?.let {
             try {
