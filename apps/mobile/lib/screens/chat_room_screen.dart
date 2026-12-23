@@ -450,6 +450,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   int? _highlightedMessageId;
   Timer? _highlightTimer;
   String? _didAutoJumpUnansweredForRoom;
+  String? _didAutoJumpUnreadForRoom;
+  // True after the room opened at the unread divider: SSE auto-follow stays
+  // off (even when less than the FAB threshold sits below) until the user
+  // scrolls to the bottom, taps the FAB, or sends a message.
+  bool _landedAtUnreadDivider = false;
   int _roomOpenGeneration = 0;
   int _unansweredJumpIndex = 0;
   bool _hasFocusedUnanswered = false;
@@ -752,6 +757,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       );
       return;
     }
+    // The eager bottom scroll is suppressed for approval opens, so rest at the
+    // newest message when there is no target to focus.
+    _scrollToBottom(animate: false, settlePasses: 4);
     final approval = _approvalById(approvalId);
     if (approval != null && approval.isPending) {
       await _showFocusedApprovalSheet(approval.id);
@@ -935,7 +943,52 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     return true;
   }
 
-  void _jumpToMessageIdInRoom(int messageId) {
+  /// Opens the room at the "여기까지 읽었습니다" divider instead of the bottom.
+  void _landAtUnreadDivider(int unreadId, String targetRoomId, int openGen) {
+    _didAutoJumpUnreadForRoom = '$targetRoomId#$openGen';
+    _initialScrollDone = true;
+    _landedAtUnreadDivider = true;
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          widget.roomId != targetRoomId ||
+          openGen != _roomOpenGeneration) {
+        return;
+      }
+      if (_timelineContainsMessage(targetRoomId, unreadId)) {
+        _jumpToMessageIdInRoom(
+          unreadId,
+          alignment: 0.06,
+          highlight: false,
+          onLanded: _settleUnreadLanding,
+        );
+        return;
+      }
+      // Older than the loaded page: stay on the oldest loaded unread message.
+      // jumpTo also drops an offset carried over from the previous room.
+      if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
+      _settleUnreadLanding();
+    });
+  }
+
+  /// Shows the scroll-to-bottom button when content remains below the landing
+  /// spot. A landing that already rests at the bottom keeps auto-follow on.
+  void _settleUnreadLanding() {
+    if (!mounted || !_landedAtUnreadDivider || !_scrollCtrl.hasClients) return;
+    final pos = _scrollCtrl.position;
+    final hasMoreBelow = pos.maxScrollExtent - pos.pixels > 8;
+    if (!hasMoreBelow) _landedAtUnreadDivider = false;
+    if (hasMoreBelow != _showScrollToBottom) {
+      setState(() => _showScrollToBottom = hasMoreBelow);
+    }
+  }
+
+  void _jumpToMessageIdInRoom(
+    int messageId, {
+    double alignment = 0.35,
+    bool highlight = true,
+    VoidCallback? onLanded,
+  }) {
     final fullTimeline = widget.controller.timelineForRoom(widget.roomId);
     if (fullTimeline.isEmpty) return;
     final visibleTimeline = sliceChatWindow<TimelineMessage>(
@@ -955,6 +1008,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       fullTimeline,
       leadingOffset: leadingOffset,
       totalItems: totalItems,
+      alignment: alignment,
+      highlight: highlight,
+      onLanded: onLanded,
     );
   }
 
@@ -1049,6 +1105,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             return;
           }
         }
+        final firstUnreadId = _firstUnreadMsgId;
+        if (firstUnreadId != null && _didAutoJumpUnreadForRoom != autoJumpKey) {
+          _landAtUnreadDivider(firstUnreadId, targetRoomId, openGen);
+          return;
+        }
         setState(() {});
         _scrollToBottom(animate: false, settlePasses: 4, markInitialDone: true);
       });
@@ -1086,7 +1147,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     );
     if (cachedMsgs.isNotEmpty) {
       _lastSeenLatestMsgId = cachedMsgs.last.id;
-      if (_pendingJumpMessageId == null &&
+      if (widget.initialApprovalId == null &&
+          _pendingJumpMessageId == null &&
+          _firstUnreadMsgId == null &&
           widget.controller
               .unansweredMessageIdsForRoom(widget.roomId)
               .isEmpty) {
@@ -1225,6 +1288,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     List<TimelineMessage> timeline, {
     required int leadingOffset,
     required int totalItems,
+    double alignment = 0.35,
+    bool highlight = true,
+    VoidCallback? onLanded,
   }) {
     final fullTimeline = widget.controller.timelineForRoom(widget.roomId);
     final lookupTimeline = fullTimeline.isNotEmpty ? fullTimeline : timeline;
@@ -1240,7 +1306,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     final targetItem = lookupTimeline[fullIdx];
     final primaryId = targetItem.primary.id;
     final gen = ++_jumpGeneration;
-    _highlightTimer?.cancel();
+    if (highlight) _highlightTimer?.cancel();
 
     // R10 #102: Auto-expand collapsed long message (>1200 chars) and expand
     // the visible chat window if target sits outside the latest N items.
@@ -1254,7 +1320,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         : _chatWindowLimit;
 
     setState(() {
-      _highlightedMessageId = primaryId;
+      if (highlight) _highlightedMessageId = primaryId;
       if (needsLongExpand) {
         _expandedLongMsgIds.add(primaryId);
       }
@@ -1262,11 +1328,26 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         _chatWindowLimit = nextWindowLimit;
       }
     });
-    _highlightTimer = Timer(const Duration(milliseconds: 1200), () {
-      if (mounted && _highlightedMessageId == primaryId) {
-        setState(() => _highlightedMessageId = null);
-      }
-    });
+    if (highlight) {
+      _highlightTimer = Timer(const Duration(milliseconds: 1200), () {
+        if (mounted && _highlightedMessageId == primaryId) {
+          setState(() => _highlightedMessageId = null);
+        }
+      });
+    }
+
+    void reveal(BuildContext target, Duration duration) {
+      unawaited(
+        Scrollable.ensureVisible(
+          target,
+          duration: duration,
+          curve: Curves.easeOutCubic,
+          alignment: alignment,
+        ).then((_) {
+          if (mounted && gen == _jumpGeneration) onLanded?.call();
+        }),
+      );
+    }
 
     void startSeek() {
       if (!mounted || gen != _jumpGeneration) return;
@@ -1286,14 +1367,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
       final ctx = _messageItemKeys[primaryId]?.currentContext;
       if (ctx != null) {
-        unawaited(
-          Scrollable.ensureVisible(
-            ctx,
-            duration: const Duration(milliseconds: 240),
-            curve: Curves.easeOutCubic,
-            alignment: 0.35,
-          ),
-        );
+        reveal(ctx, const Duration(milliseconds: 240));
         return;
       }
 
@@ -1326,14 +1400,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         }
         final mountedCtx = _messageItemKeys[primaryId]?.currentContext;
         if (mountedCtx != null) {
-          unawaited(
-            Scrollable.ensureVisible(
-              mountedCtx,
-              duration: const Duration(milliseconds: 180),
-              curve: Curves.easeOutCubic,
-              alignment: 0.35,
-            ),
-          );
+          reveal(mountedCtx, const Duration(milliseconds: 180));
           return;
         }
         if (step >= maxIterations) return;
@@ -1535,6 +1602,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       _jumpGeneration++;
       _roomOpenGeneration++;
       _didAutoJumpUnansweredForRoom = null;
+      _didAutoJumpUnreadForRoom = null;
+      _landedAtUnreadDivider = false;
       _unansweredJumpIndex = 0;
       _hasFocusedUnanswered = false;
       _didInitialApprovalFocus = false;
@@ -1559,7 +1628,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       final cachedMsgs = widget.controller.messagesForRoom(widget.roomId);
       if (cachedMsgs.isNotEmpty) {
         _lastSeenLatestMsgId = cachedMsgs.last.id;
-        if (_pendingJumpMessageId == null &&
+        if (widget.initialApprovalId == null &&
+            _pendingJumpMessageId == null &&
+            _firstUnreadMsgId == null &&
             widget.controller
                 .unansweredMessageIdsForRoom(widget.roomId)
                 .isEmpty) {
@@ -2284,13 +2355,18 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     if (latestId > _lastSeenLatestMsgId) {
       if (_lastSeenLatestMsgId > 0) {
         final newMsgs = msgs.where((m) => m.id > _lastSeenLatestMsgId).toList();
-        if (_showScrollToBottom || _isUserDragging) {
+        if (_showScrollToBottom ||
+            _isUserDragging ||
+            _landedAtUnreadDivider) {
           // User is reading older messages (or actively dragging): keep the
           // new messages pending on the scroll-to-bottom badge instead of
           // snapping the viewport back down on every SSE tick.
           _pendingNewCount += newMsgs.isNotEmpty ? newMsgs.length : 1;
           _showScrollToBottom = true;
-        } else if (_pendingJumpMessageId == null) {
+        } else if (_pendingJumpMessageId == null &&
+            (_initialScrollDone || _firstUnreadMsgId == null)) {
+          // While an unread room is still loading, leave the viewport for
+          // the divider landing.
           _scrollToBottom();
         }
         if (widget.controller.autoReadTts) {
@@ -2345,7 +2421,14 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     // Extent-aware threshold: short lists (maxScrollExtent below 140) would
     // never trip the old fixed 140px gate, so the scroll-to-bottom affordance
     // stayed hidden while SSE ticks kept snapping the viewport back down.
-    final awayThreshold = pos.maxScrollExtent > 200
+    // Only a user gesture releases the unread landing; the programmatic seek
+    // passing near the bottom must not.
+    if (_landedAtUnreadDivider && _isUserDragging && distFromBottom <= 24) {
+      _landedAtUnreadDivider = false;
+    }
+    final awayThreshold = _landedAtUnreadDivider
+        ? 8.0
+        : pos.maxScrollExtent > 200
         ? 140.0
         : math.max(24.0, pos.maxScrollExtent * 0.25);
     final shouldShow = distFromBottom > awayThreshold;
@@ -2406,6 +2489,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       if (markInitialDone) _initialScrollDone = true;
       return;
     }
+    _landedAtUnreadDivider = false;
     if (_showScrollToBottom || _pendingNewCount > 0) {
       setState(() {
         _showScrollToBottom = false;

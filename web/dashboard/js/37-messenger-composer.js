@@ -1741,6 +1741,7 @@ $('ktmForm').addEventListener('submit',async event => {
   error: '',
  });
  markActiveRoomReadOnLeave(cfg.id);
+ if (typeof latchKtmUnreadScrollLanded === 'function') latchKtmUnreadScrollLanded(cfg.id);
  input.value = '';
  syncKtmComposerMeta();
  draftStore.remove(cfg.id);

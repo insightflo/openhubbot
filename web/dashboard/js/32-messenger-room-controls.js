@@ -1902,12 +1902,13 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  syncTypingHost(log, typingPeers);
  if (typeof syncKtmRoomSearchHighlights === 'function') syncKtmRoomSearchHighlights(false);
  const didAutoJump = maybeAutoJumpToUnanswered(cfg, timeline, unansweredIds);
- if (!didAutoJump) {
+ const didUnreadJump = typeof maybeScrollToUnreadDividerOnOpen === 'function' && maybeScrollToUnreadDividerOnOpen(cfg, log, scrollToBottom, didAutoJump);
+ if (!didAutoJump && !didUnreadJump) {
   if (preserveScroll) log.scrollTop = Math.max(0, prevScrollTop + (log.scrollHeight - prevScrollHeight));
   else if (wasNearBottom) log.scrollTop = log.scrollHeight;
  }
  const latestItemId = timeline.length ? Number(timeline[timeline.length - 1].id || 0) : 0;
- syncKtmScrollBottomState(cfg.id, latestItemId, !didAutoJump && (scrollToBottom || wasNearBottom));
+ syncKtmScrollBottomState(cfg.id, latestItemId, !didAutoJump && !didUnreadJump && (scrollToBottom || wasNearBottom));
  handleAutoReadNewMessages(cfg, timeline, log, { skipSpeak: isAutoReadBaselineInit || preserveScroll });
  if (typeof renderThreadDrawerIfOpen === 'function') renderThreadDrawerIfOpen();
  if (typeof renderGalleryDrawerIfOpen === 'function') renderGalleryDrawerIfOpen();

@@ -1802,6 +1802,7 @@ function clearRoomUnreadDivider(roomId) {
  if (!roomId) return;
  delete roomUnreadDividerId[roomId];
  roomUnreadDividerSnapshotted.delete(roomId);
+ if (typeof resetKtmUnreadScrollLanded === 'function') resetKtmUnreadScrollLanded();
 }
 function syncRoomDraftOnSwitch(nextRoomId) {
  const input = $('ktmInput');

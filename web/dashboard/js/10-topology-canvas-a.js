@@ -1577,7 +1577,8 @@ function ensureRoomHistory(roomId, {force = false, previewOnly = false} = {}) {
    if (!previewOnly && roomId === activeRoomId) {
     advanceAutoReadBaselineFromMessages(roomId, merged);
     const keepUnansweredFocus = typeof ktmUnansweredJumpState !== 'undefined' && ktmUnansweredJumpState && ktmUnansweredJumpState.roomId === roomId && ktmUnansweredJumpState.index >= 0 && typeof ktmUnansweredAutoJumpedNonce !== 'undefined' && typeof ktmRoomOpenNonce !== 'undefined' && ktmUnansweredAutoJumpedNonce === ktmRoomOpenNonce;
-    if (keepUnansweredFocus) { renderMessengerSidebar(); renderMessengerMain(false, true); }
+    const keepUnreadLanding = typeof isKtmUnreadScrollLanded === 'function' && isKtmUnreadScrollLanded(roomId);
+    if (keepUnansweredFocus || keepUnreadLanding) { renderMessengerSidebar(); renderMessengerMain(false, true); }
     else renderMessenger(true);
    } else renderMessengerSidebar();
   }
