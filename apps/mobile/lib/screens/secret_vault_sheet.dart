@@ -400,27 +400,25 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
           label: result.label,
           kind: result.kind,
           serviceHint: result.serviceHint,
-          hint: result.hint,
           allowedBots: result.allowedBots,
-          proxy: result.proxy,
-          lease: result.lease,
+          allowProxy: result.allowProxy,
+          allowLease: result.allowLease,
         );
       } else if (rotateOnly) {
         await widget.controller.updateVaultEntry(
-          existing.name,
+          existing.id,
           value: result.value,
         );
       } else {
         await widget.controller.updateVaultEntry(
-          existing.name,
+          existing.id,
           value: result.value.trim().isEmpty ? null : result.value,
           label: result.label,
           kind: result.kind,
           serviceHint: result.serviceHint,
-          hint: result.hint,
           allowedBots: result.allowedBots,
-          proxy: result.proxy,
-          lease: result.lease,
+          allowProxy: result.allowProxy,
+          allowLease: result.allowLease,
         );
       }
       await _loadData();
@@ -476,7 +474,7 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
     if (confirmed != true || !mounted) return;
     setState(() => _actionBusy = true);
     try {
-      await widget.controller.deleteVaultEntry(entry.name);
+      await widget.controller.deleteVaultEntry(entry.id);
       await _loadData();
       if (!mounted) return;
       _showSnack(s.t('비밀값을 삭제했습니다.', 'Secret entry deleted.'));
@@ -1576,12 +1574,12 @@ class _EntryCard extends StatelessWidget {
                   color: textColor,
                 ),
               ),
-              if (entry.proxy)
+              if (entry.allowProxy)
                 _VaultBadge(
                   label: s.t('프록시', 'Proxy'),
                   active: true,
                 ),
-              if (entry.lease)
+              if (entry.allowLease)
                 _VaultBadge(
                   label: s.t('임대 가능', 'Leaseable'),
                   active: true,
@@ -1773,8 +1771,8 @@ class _VaultEntryFormResult {
     required this.serviceHint,
     required this.hint,
     required this.allowedBots,
-    required this.proxy,
-    required this.lease,
+    required this.allowProxy,
+    required this.allowLease,
   });
 
   final String name;
@@ -1784,8 +1782,8 @@ class _VaultEntryFormResult {
   final String serviceHint;
   final String hint;
   final List<String> allowedBots;
-  final bool proxy;
-  final bool lease;
+  final bool allowProxy;
+  final bool allowLease;
 }
 
 class _VaultEntryDialog extends StatefulWidget {
@@ -1826,8 +1824,8 @@ class _VaultEntryDialogState extends State<_VaultEntryDialog> {
     _serviceHint = TextEditingController(text: e?.serviceHint ?? '');
     _hint = TextEditingController(text: e?.hint ?? '');
     _allowedBots = TextEditingController(text: e?.allowedBots.join(', ') ?? '');
-    _proxy = e?.proxy ?? false;
-    _lease = e?.lease ?? false;
+    _proxy = e?.allowProxy ?? false;
+    _lease = e?.allowLease ?? false;
   }
 
   @override
@@ -1879,8 +1877,8 @@ class _VaultEntryDialogState extends State<_VaultEntryDialog> {
         serviceHint: _serviceHint.text.trim(),
         hint: _hint.text.trim(),
         allowedBots: bots,
-        proxy: _proxy,
-        lease: _lease,
+        allowProxy: _proxy,
+        allowLease: _lease,
       ),
     );
   }

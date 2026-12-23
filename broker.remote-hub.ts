@@ -347,11 +347,19 @@ db.run("PRAGMA busy_timeout = 3000");
 // Same DI pattern as broker/telephony.ts: the vault module owns AES-256-GCM
 // storage, bot keys, leases, redaction, and the hardened proxy fetch. Vault env
 // vars are scrubbed from every child process (see scrubVaultEnv).
+let brokerServer: ReturnType<typeof Bun.serve> | null = null;
 const vault: VaultModule = createVaultModule({
   db,
   hubId: "default",
   env: process.env,
   dbDir: DB_PATH === ":memory:" ? process.cwd() : dirname(DB_PATH),
+  getRequestIp: (req) => {
+    try {
+      return brokerServer?.requestIP(req)?.address ?? "";
+    } catch {
+      return "";
+    }
+  },
   createLeaseApprovalCard: (input) => createVaultLeaseApprovalCard(input),
 });
 setVaultTraceSecretProvider(() => vault.collectSecretsForRedaction());
@@ -25900,6 +25908,7 @@ const server = Bun.serve({
     return response;
   },
 });
+brokerServer = server;
 
 let shuttingDown = false;
 function shutdownBroker(): void {

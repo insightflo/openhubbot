@@ -1956,60 +1956,114 @@ class VaultUnlockSession {
 class VaultEntry {
   const VaultEntry({
     required this.name,
+    this.id = '',
     this.label = '',
     this.kind = '',
     this.serviceHint = '',
+    this.allowSubdomains = false,
+    this.injectHeader = '',
+    this.injectPrefix = '',
+    this.username = '',
     this.hint = '',
     this.allowedBots = const <String>[],
-    this.proxy = false,
-    this.lease = false,
+    this.allowProxy = false,
+    this.allowLease = false,
+    this.keyVersion = 1,
     this.createdAt = '',
     this.updatedAt = '',
+    this.createdBy = '',
+    this.sourceApprovalId,
   });
 
+  final String id;
   final String name;
   final String label;
   final String kind;
   final String serviceHint;
+  final bool allowSubdomains;
+  final String injectHeader;
+  final String injectPrefix;
+  final String username;
   final String hint;
   final List<String> allowedBots;
-  final bool proxy;
-  final bool lease;
+  final bool allowProxy;
+  final bool allowLease;
+  final int keyVersion;
   final String createdAt;
   final String updatedAt;
+  final String createdBy;
+  final int? sourceApprovalId;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
+    if (id.isNotEmpty) 'id': id,
     'name': name,
     'label': label,
     'kind': kind,
     'service_hint': serviceHint,
+    'allow_subdomains': allowSubdomains,
+    'inject_header': injectHeader,
+    'inject_prefix': injectPrefix,
+    'username': username.trim().isEmpty ? null : username,
     'hint': hint,
     'allowed_bots': allowedBots,
-    'proxy': proxy,
-    'lease': lease,
+    'allow_proxy': allowProxy,
+    'allow_lease': allowLease,
+    'key_version': keyVersion,
     'created_at': createdAt,
     'updated_at': updatedAt,
+    'created_by': createdBy,
+    if (sourceApprovalId != null) 'source_approval_id': sourceApprovalId,
   };
 
-  factory VaultEntry.fromJson(Map<String, dynamic> json) => VaultEntry(
-    name: _vaultString(json, const ['name', 'entry_name', 'entryName']),
-    label: _vaultString(json, const ['label', 'title']),
-    kind: _vaultString(json, const ['kind', 'vault_kind', 'type']),
-    serviceHint: _vaultString(json, const ['service_hint', 'serviceHint']),
-    hint: _vaultString(json, const ['hint', 'description']),
-    allowedBots: _vaultStringList(
-      json['allowed_bots'] ?? json['allowedBots'] ?? json['allowed_bot_ids'],
-    ),
-    proxy: _vaultBool(json, const ['proxy', 'proxy_enabled', 'proxyEnabled']),
-    lease: _vaultBool(json, const [
-      'lease',
-      'lease_enabled',
-      'leaseEnabled',
-      'allow_lease',
-    ]),
-    createdAt: _vaultString(json, const ['created_at', 'createdAt']),
-    updatedAt: _vaultString(json, const ['updated_at', 'updatedAt']),
-  );
+  factory VaultEntry.fromJson(Map<String, dynamic> json) {
+    final sourceApproval = _vaultInt(
+      json,
+      const ['source_approval_id', 'sourceApprovalId'],
+    );
+    return VaultEntry(
+      id: _vaultString(json, const ['id', 'entry_id', 'entryId']),
+      name: _vaultString(json, const ['name', 'entry_name', 'entryName']),
+      label: _vaultString(json, const ['label', 'title']),
+      kind: _vaultString(json, const ['kind', 'vault_kind', 'type']),
+      serviceHint: _vaultString(json, const ['service_hint', 'serviceHint']),
+      allowSubdomains: _vaultBool(json, const [
+        'allow_subdomains',
+        'allowSubdomains',
+      ]),
+      injectHeader: _vaultString(json, const ['inject_header', 'injectHeader']),
+      injectPrefix: _vaultString(json, const ['inject_prefix', 'injectPrefix']),
+      username: _vaultString(json, const ['username']),
+      hint: _vaultString(json, const ['hint', 'description']),
+      allowedBots: _vaultStringList(
+        json['allowed_bots'] ??
+            json['allowedBots'] ??
+            json['allowed_bot_ids'],
+      ),
+      allowProxy: _vaultBool(json, const [
+        'allow_proxy',
+        'allowProxy',
+        'proxy',
+        'proxy_enabled',
+        'proxyEnabled',
+      ]),
+      allowLease: _vaultBool(json, const [
+        'allow_lease',
+        'allowLease',
+        'lease',
+        'lease_enabled',
+        'leaseEnabled',
+      ]),
+      keyVersion: _vaultInt(
+        json,
+        const ['key_version', 'keyVersion'],
+        fallback: 1,
+      ),
+      createdAt: _vaultString(json, const ['created_at', 'createdAt']),
+      updatedAt: _vaultString(json, const ['updated_at', 'updatedAt']),
+      createdBy: _vaultString(json, const ['created_by', 'createdBy']),
+      sourceApprovalId: sourceApproval > 0 ? sourceApproval : null,
+    );
+  }
 }
 
 /// Vault bot API key. [rawKey] (`vbt_...`) is only present on issuance.

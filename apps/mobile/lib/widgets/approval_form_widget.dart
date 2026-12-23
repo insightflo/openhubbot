@@ -273,6 +273,20 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     }
   }
 
+  Future<void> _submitDecisionWithVault(String decision) async {
+    if (!await _ensureVaultAccess()) return;
+    await widget.onDecide(decision: decision);
+  }
+
+  Future<void> _requestReviseWithVault() async {
+    if (!await _ensureVaultAccess()) return;
+    if (widget.onRevise != null) {
+      widget.onRevise!.call();
+    } else {
+      await widget.onDecide(decision: 'revised');
+    }
+  }
+
   Widget _buildVaultLeaseHeader(AppStrings s, bool isDark) {
     final meta = widget.approval.vaultLease;
     if (meta == null) return const SizedBox.shrink();
@@ -448,7 +462,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () => widget.onDecide(decision: 'rejected'),
+                  : () => _submitDecisionWithVault('rejected'),
               child: Text(
                 s.t('반려', 'Reject'),
                 style: const TextStyle(fontSize: 12),
@@ -468,13 +482,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () {
-                      if (widget.onRevise != null) {
-                        widget.onRevise!.call();
-                      } else {
-                        widget.onDecide(decision: 'revised');
-                      }
-                    },
+                  : _requestReviseWithVault,
               child: Text(
                 s.t('수정 요청', 'Revise'),
                 style: const TextStyle(fontSize: 12),
@@ -1113,7 +1121,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () => widget.onDecide(decision: 'rejected'),
+                  : () => _submitDecisionWithVault('rejected'),
               child: Text(
                 s.t('반려', 'Reject'),
                 style: const TextStyle(fontSize: 12),
@@ -1133,13 +1141,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () {
-                      if (widget.onRevise != null) {
-                        widget.onRevise!.call();
-                      } else {
-                        widget.onDecide(decision: 'revised');
-                      }
-                    },
+                  : _requestReviseWithVault,
               child: Text(
                 s.t('수정 요청', 'Revise'),
                 style: const TextStyle(fontSize: 12),
@@ -1238,7 +1240,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () => widget.onDecide(decision: 'rejected'),
+                  : () => _submitDecisionWithVault('rejected'),
               child: Text(
                 s.t('반려', 'Reject'),
                 style: const TextStyle(fontSize: 12),
@@ -1258,13 +1260,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () {
-                      if (widget.onRevise != null) {
-                        widget.onRevise!.call();
-                      } else {
-                        widget.onDecide(decision: 'revised');
-                      }
-                    },
+                  : _requestReviseWithVault,
               child: Text(
                 s.t('수정 요청', 'Revise'),
                 style: const TextStyle(fontSize: 12),

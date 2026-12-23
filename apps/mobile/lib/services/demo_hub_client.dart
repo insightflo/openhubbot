@@ -218,6 +218,7 @@ class DemoHubApiClient extends HubApiClient {
   final List<VaultBotKey> _vaultBotKeys = <VaultBotKey>[];
   final List<VaultLease> _vaultLeases = <VaultLease>[];
   final List<VaultAuditEntry> _vaultAudit = <VaultAuditEntry>[];
+  int _nextVaultEntrySeq = 3;
   int _nextVaultBotKeySeq = 1;
   int _nextVaultLeaseSeq = 1;
   int _nextVaultAuditSeq = 1;
@@ -263,29 +264,32 @@ class DemoHubApiClient extends HubApiClient {
     _vaultAudit.clear();
     final now = _nowIso();
     _vaultEntries['stripe_key'] = VaultEntry(
+      id: '1',
       name: 'stripe_key',
       label: 'Stripe live key',
       kind: 'api_key',
       serviceHint: 'Stripe',
       hint: 'sk_live_...',
       allowedBots: const <String>['hubbot'],
-      proxy: true,
-      lease: false,
+      allowProxy: true,
+      allowLease: false,
       createdAt: now,
       updatedAt: now,
     );
     _vaultEntries['github_token'] = VaultEntry(
+      id: '2',
       name: 'github_token',
       label: 'GitHub deploy token',
-      kind: 'token',
+      kind: 'api_key',
       serviceHint: 'GitHub',
       hint: 'ghp_...',
       allowedBots: const <String>['builder'],
-      proxy: false,
-      lease: true,
+      allowProxy: false,
+      allowLease: true,
       createdAt: now,
       updatedAt: now,
     );
+    _nextVaultEntrySeq = 3;
     _nextVaultBotKeySeq = 2;
     _nextVaultAuditSeq = 4;
     _vaultBotKeys.add(
@@ -2273,10 +2277,13 @@ class DemoHubApiClient extends HubApiClient {
     String label = '',
     String kind = '',
     String serviceHint = '',
-    String hint = '',
+    bool allowSubdomains = false,
+    String injectHeader = '',
+    String injectPrefix = '',
+    String? username,
     List<String> allowedBots = const <String>[],
-    bool proxy = false,
-    bool lease = false,
+    bool allowProxy = false,
+    bool allowLease = false,
     String? vaultAdminToken,
   }) async {
     _requireDemoVaultToken(vaultAdminToken);
@@ -2291,17 +2298,25 @@ class DemoHubApiClient extends HubApiClient {
       throw HubApiException('entry_already_exists', statusCode: 409);
     }
     final now = _nowIso();
+    final trimmedLabel = label.trim();
+    final trimmedKind = kind.trim();
     final entry = VaultEntry(
+      id: '${_nextVaultEntrySeq++}',
       name: trimmedName,
-      label: label.trim(),
-      kind: kind.trim(),
+      label: trimmedLabel.isEmpty ? trimmedName : trimmedLabel,
+      kind: trimmedKind.isEmpty ? 'generic' : trimmedKind,
       serviceHint: serviceHint.trim(),
-      hint: hint.trim(),
+      allowSubdomains: allowSubdomains,
+      injectHeader: injectHeader.trim().isEmpty
+          ? 'Authorization'
+          : injectHeader.trim(),
+      injectPrefix: injectPrefix,
+      username: username?.trim() ?? '',
       allowedBots: List<String>.unmodifiable(
         allowedBots.map((e) => e.trim()).where((e) => e.isNotEmpty),
       ),
-      proxy: proxy,
-      lease: lease,
+      allowProxy: allowProxy,
+      allowLease: allowLease,
       createdAt: now,
       updatedAt: now,
     );
@@ -2312,58 +2327,84 @@ class DemoHubApiClient extends HubApiClient {
 
   @override
   Future<VaultEntry> updateVaultEntry(
-    String name, {
+    String id, {
     String? value,
     String? label,
     String? kind,
     String? serviceHint,
-    String? hint,
+    bool? allowSubdomains,
+    String? injectHeader,
+    String? injectPrefix,
+    String? username,
     List<String>? allowedBots,
-    bool? proxy,
-    bool? lease,
+    bool? allowProxy,
+    bool? allowLease,
     String? vaultAdminToken,
   }) async {
     _requireDemoVaultToken(vaultAdminToken);
-    final existing = _vaultEntries[name];
-    if (existing == null) {
+    String? key;
+    for (final entry in _vaultEntries.entries) {
+      if (entry.value.id == id) {
+        key = entry.key;
+        break;
+      }
+    }
+    if (key == null) {
       throw HubApiException('entry_not_found', statusCode: 404);
     }
+    final existing = _vaultEntries[key]!;
     final updated = VaultEntry(
+      id: existing.id,
       name: existing.name,
       label: label?.trim() ?? existing.label,
       kind: kind?.trim() ?? existing.kind,
       serviceHint: serviceHint?.trim() ?? existing.serviceHint,
-      hint: hint?.trim() ?? existing.hint,
+      allowSubdomains: allowSubdomains ?? existing.allowSubdomains,
+      injectHeader: injectHeader?.trim() ?? existing.injectHeader,
+      injectPrefix: injectPrefix ?? existing.injectPrefix,
+      username: username?.trim() ?? existing.username,
+      hint: existing.hint,
       allowedBots: allowedBots == null
           ? existing.allowedBots
           : List<String>.unmodifiable(
               allowedBots.map((e) => e.trim()).where((e) => e.isNotEmpty),
             ),
-      proxy: proxy ?? existing.proxy,
-      lease: lease ?? existing.lease,
+      allowProxy: allowProxy ?? existing.allowProxy,
+      allowLease: allowLease ?? existing.allowLease,
+      keyVersion: existing.keyVersion + 1,
       createdAt: existing.createdAt,
       updatedAt: _nowIso(),
+      createdBy: existing.createdBy,
+      sourceApprovalId: existing.sourceApprovalId,
     );
-    _vaultEntries[name] = updated;
+    _vaultEntries[key] = updated;
     _vaultAuditLog(
       action: value != null && value.isNotEmpty
           ? 'entry_rotated'
           : 'entry_updated',
-      entryName: name,
+      entryName: existing.name,
     );
     return updated;
   }
 
   @override
   Future<void> deleteVaultEntry(
-    String name, {
+    String id, {
     String? vaultAdminToken,
   }) async {
     _requireDemoVaultToken(vaultAdminToken);
-    if (_vaultEntries.remove(name) == null) {
+    String? key;
+    for (final entry in _vaultEntries.entries) {
+      if (entry.value.id == id) {
+        key = entry.key;
+        break;
+      }
+    }
+    if (key == null) {
       throw HubApiException('entry_not_found', statusCode: 404);
     }
-    _vaultAuditLog(action: 'entry_deleted', entryName: name);
+    final removed = _vaultEntries.remove(key);
+    _vaultAuditLog(action: 'entry_deleted', entryName: removed?.name ?? '');
   }
 
   @override

@@ -609,26 +609,36 @@ class HubApiClient {
     String label = '',
     String kind = '',
     String serviceHint = '',
-    String hint = '',
+    bool allowSubdomains = false,
+    String injectHeader = '',
+    String injectPrefix = '',
+    String? username,
     List<String> allowedBots = const <String>[],
-    bool proxy = false,
-    bool lease = false,
+    bool allowProxy = false,
+    bool allowLease = false,
     String? vaultAdminToken,
   }) async {
+    final trimmedName = name.trim();
+    final trimmedLabel = label.trim();
+    final trimmedKind = kind.trim();
+    final trimmedHeader = injectHeader.trim();
     final data = await _requestJson(
       'POST',
       '/api/vault/entries',
       extraHeaders: _vaultHeaders(vaultAdminToken),
       body: <String, dynamic>{
-        'name': name,
+        'name': trimmedName,
+        'label': trimmedLabel.isEmpty ? trimmedName : trimmedLabel,
+        'kind': trimmedKind.isEmpty ? 'generic' : trimmedKind,
+        'service_hint': serviceHint.trim(),
+        if (allowSubdomains) 'allow_subdomains': true,
+        if (trimmedHeader.isNotEmpty) 'inject_header': trimmedHeader,
+        if (injectPrefix.isNotEmpty) 'inject_prefix': injectPrefix,
+        'username': ?username?.trim(),
         'value': value,
-        if (label.trim().isNotEmpty) 'label': label.trim(),
-        if (kind.trim().isNotEmpty) 'kind': kind.trim(),
-        if (serviceHint.trim().isNotEmpty) 'service_hint': serviceHint.trim(),
-        if (hint.trim().isNotEmpty) 'hint': hint.trim(),
-        if (allowedBots.isNotEmpty) 'allowed_bots': allowedBots,
-        'proxy': proxy,
-        'lease': lease,
+        'allowed_bots': allowedBots,
+        'allow_proxy': allowProxy,
+        'allow_lease': allowLease,
       },
     );
     final entry = data['entry'];
@@ -638,30 +648,36 @@ class HubApiClient {
   }
 
   Future<VaultEntry> updateVaultEntry(
-    String name, {
+    String id, {
     String? value,
     String? label,
     String? kind,
     String? serviceHint,
-    String? hint,
+    bool? allowSubdomains,
+    String? injectHeader,
+    String? injectPrefix,
+    String? username,
     List<String>? allowedBots,
-    bool? proxy,
-    bool? lease,
+    bool? allowProxy,
+    bool? allowLease,
     String? vaultAdminToken,
   }) async {
     final data = await _requestJson(
-      'PUT',
-      '/api/vault/entries/${Uri.encodeComponent(name)}',
+      'PATCH',
+      '/api/vault/entries/${Uri.encodeComponent(id)}',
       extraHeaders: _vaultHeaders(vaultAdminToken),
       body: <String, dynamic>{
         if (value != null && value.isNotEmpty) 'value': value,
         if (label != null) 'label': label.trim(),
         if (kind != null) 'kind': kind.trim(),
         if (serviceHint != null) 'service_hint': serviceHint.trim(),
-        if (hint != null) 'hint': hint.trim(),
+        'allow_subdomains': ?allowSubdomains,
+        if (injectHeader != null) 'inject_header': injectHeader.trim(),
+        'inject_prefix': ?injectPrefix,
+        'username': ?username?.trim(),
         'allowed_bots': ?allowedBots,
-        'proxy': ?proxy,
-        'lease': ?lease,
+        'allow_proxy': ?allowProxy,
+        'allow_lease': ?allowLease,
       },
     );
     final entry = data['entry'];
@@ -671,12 +687,12 @@ class HubApiClient {
   }
 
   Future<void> deleteVaultEntry(
-    String name, {
+    String id, {
     String? vaultAdminToken,
   }) async {
     await _requestJson(
       'DELETE',
-      '/api/vault/entries/${Uri.encodeComponent(name)}',
+      '/api/vault/entries/${Uri.encodeComponent(id)}',
       extraHeaders: _vaultHeaders(vaultAdminToken),
     );
   }
@@ -730,10 +746,9 @@ class HubApiClient {
     String? vaultAdminToken,
   }) async {
     await _requestJson(
-      'POST',
-      '/api/vault/bot-keys/${Uri.encodeComponent(keyId)}/revoke',
+      'DELETE',
+      '/api/vault/bot-keys/${Uri.encodeComponent(keyId)}',
       extraHeaders: _vaultHeaders(vaultAdminToken),
-      body: const <String, dynamic>{},
     );
   }
 

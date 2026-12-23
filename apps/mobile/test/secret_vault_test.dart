@@ -74,25 +74,38 @@ Map<String, dynamic> _secretApprovalJson({
 };
 
 Map<String, dynamic> _entryJson({
+  String id = '1',
   String name = 'stripe_key',
   String label = 'Stripe live key',
   String kind = 'api_key',
   String serviceHint = 'Stripe',
   String hint = 'sk_live_...',
   List<String> allowedBots = const <String>['hubbot'],
-  bool proxy = true,
-  bool lease = false,
+  bool allowProxy = true,
+  bool allowLease = false,
+  bool allowSubdomains = false,
+  String injectHeader = 'Authorization',
+  String injectPrefix = 'Bearer ',
+  String username = '',
 }) => <String, dynamic>{
+  'id': id,
   'name': name,
   'label': label,
   'kind': kind,
   'service_hint': serviceHint,
   'hint': hint,
   'allowed_bots': allowedBots,
-  'proxy': proxy,
-  'lease': lease,
+  'allow_proxy': allowProxy,
+  'allow_lease': allowLease,
+  'allow_subdomains': allowSubdomains,
+  'inject_header': injectHeader,
+  'inject_prefix': injectPrefix,
+  'username': username,
+  'key_version': 1,
   'created_at': '2026-01-02T03:04:05Z',
   'updated_at': '2026-01-02T03:04:05Z',
+  'created_by': 'human',
+  'source_approval_id': null,
 };
 
 Future<HubController> _demoController({
@@ -313,8 +326,8 @@ void main() {
           serviceHint: 'OpenAI',
           hint: 'sk-...',
           allowedBots: const <String>['hubbot', 'builder'],
-          proxy: true,
-          lease: true,
+          allowProxy: true,
+          allowLease: true,
         ),
         'created_at': '2026-01-01T00:00:00Z',
         'updated_at': '2026-01-02T00:00:00Z',
@@ -324,11 +337,17 @@ void main() {
       expect(entry.kind, 'api_key');
       expect(entry.serviceHint, 'OpenAI');
       expect(entry.hint, 'sk-...');
+      expect(entry.id, '1');
       expect(entry.allowedBots, ['hubbot', 'builder']);
-      expect(entry.proxy, isTrue);
-      expect(entry.lease, isTrue);
+      expect(entry.allowProxy, isTrue);
+      expect(entry.allowLease, isTrue);
       expect(entry.createdAt, '2026-01-01T00:00:00Z');
       expect(entry.updatedAt, '2026-01-02T00:00:00Z');
+      final json = entry.toJson();
+      expect(json['allow_proxy'], isTrue);
+      expect(json['allow_lease'], isTrue);
+      expect(json.containsKey('proxy'), isFalse);
+      expect(json.containsKey('lease'), isFalse);
 
       final camel = VaultEntry.fromJson({
         'entryName': 'gh',
@@ -339,8 +358,8 @@ void main() {
       });
       expect(camel.name, 'gh');
       expect(camel.allowedBots, ['a']);
-      expect(camel.proxy, isTrue);
-      expect(camel.lease, isTrue);
+      expect(camel.allowProxy, isTrue);
+      expect(camel.allowLease, isTrue);
       expect(camel.serviceHint, 'GitHub');
     });
 
@@ -670,15 +689,17 @@ void main() {
         }
         if (path == '/api/vault/entries' && req.method == 'POST') {
           return _jsonResponse({
-            'entry': _entryJson(name: 'new_key'),
-          });
+            'ok': true,
+            'entry': _entryJson(id: '9', name: 'new_key'),
+          }, 201);
         }
-        if (path == '/api/vault/entries/stripe_key' && req.method == 'PUT') {
+        if (path == '/api/vault/entries/1' && req.method == 'PATCH') {
           return _jsonResponse({
-            'entry': _entryJson(name: 'stripe_key'),
+            'ok': true,
+            'entry': _entryJson(id: '1', name: 'stripe_key'),
           });
         }
-        if (path == '/api/vault/entries/stripe_key' && req.method == 'DELETE') {
+        if (path == '/api/vault/entries/1' && req.method == 'DELETE') {
           return _jsonResponse({'ok': true});
         }
         if (path == '/api/vault/bot-keys' && req.method == 'GET') {
@@ -694,18 +715,24 @@ void main() {
         }
         if (path == '/api/vault/bot-keys' && req.method == 'POST') {
           return _jsonResponse({
-            'bot_key': {'id': 'bk_9', 'bot_id': 'builder', 'label': 'Deploy'},
+            'ok': true,
+            'id': 7,
             'key': 'vbt_once_123',
-          });
+            'bot_id': 'builder',
+            'label': 'Deploy',
+            'key_prefix': 'vbt_once_123',
+            'created_at': '2026-01-02T03:04:05Z',
+            'revoked_at': null,
+          }, 201);
         }
-        if (path == '/api/vault/bot-keys/bk_9/revoke') {
+        if (path == '/api/vault/bot-keys/7' && req.method == 'DELETE') {
           return _jsonResponse({'ok': true});
         }
         if (path == '/api/vault/leases' && req.method == 'GET') {
           return _jsonResponse({
             'leases': [
               {
-                'id': 'lease_1',
+                'id': 1,
                 'entry_name': 'github_token',
                 'bot_id': 'builder',
                 'ttl_seconds': 300,
@@ -715,7 +742,7 @@ void main() {
             ],
           });
         }
-        if (path == '/api/vault/leases/lease_1/revoke') {
+        if (path == '/api/vault/leases/1/revoke' && req.method == 'POST') {
           return _jsonResponse({'ok': true});
         }
         if (path == '/api/vault/audit') {
@@ -740,7 +767,7 @@ void main() {
 
       final entries = await api.fetchVaultEntries(vaultAdminToken: token);
       expect(entries.single.name, 'stripe_key');
-      expect(entries.single.proxy, isTrue);
+      expect(entries.single.allowProxy, isTrue);
 
       final created = await api.createVaultEntry(
         name: 'new_key',
@@ -748,47 +775,62 @@ void main() {
         label: 'New key',
         kind: 'api_key',
         serviceHint: 'Stripe',
-        hint: 'sk-...',
+        allowSubdomains: true,
+        injectHeader: 'X-Api-Key',
+        injectPrefix: '',
+        username: 'svc-user',
         allowedBots: const ['hubbot'],
-        proxy: true,
-        lease: true,
+        allowProxy: true,
+        allowLease: true,
         vaultAdminToken: token,
       );
       expect(created.name, 'new_key');
+      final createReq = requests.last;
+      expect(createReq.method, 'POST');
+      expect(createReq.url.path, '/api/vault/entries');
       final createBody = jsonDecode(
-        requests.last.body,
+        createReq.body,
       ) as Map<String, dynamic>;
       expect(createBody['name'], 'new_key');
       expect(createBody['value'], 'sk-new');
       expect(createBody['label'], 'New key');
       expect(createBody['kind'], 'api_key');
       expect(createBody['service_hint'], 'Stripe');
-      expect(createBody['hint'], 'sk-...');
+      expect(createBody['allow_subdomains'], isTrue);
+      expect(createBody['inject_header'], 'X-Api-Key');
+      expect(createBody['username'], 'svc-user');
       expect(createBody['allowed_bots'], ['hubbot']);
-      expect(createBody['proxy'], isTrue);
-      expect(createBody['lease'], isTrue);
+      expect(createBody['allow_proxy'], isTrue);
+      expect(createBody['allow_lease'], isTrue);
+      expect(createBody.containsKey('proxy'), isFalse);
+      expect(createBody.containsKey('lease'), isFalse);
+      expect(createBody.containsKey('hint'), isFalse);
 
       final updated = await api.updateVaultEntry(
-        'stripe_key',
+        '1',
         value: 'sk-rotated',
         label: 'Stripe rotated',
         allowedBots: const ['builder'],
-        proxy: false,
-        lease: true,
+        allowProxy: false,
+        allowLease: true,
         vaultAdminToken: token,
       );
       expect(updated.name, 'stripe_key');
       final updateReq = requests.last;
-      expect(updateReq.method, 'PUT');
+      expect(updateReq.method, 'PATCH');
+      expect(updateReq.url.path, '/api/vault/entries/1');
       final updateBody = jsonDecode(updateReq.body) as Map<String, dynamic>;
       expect(updateBody['value'], 'sk-rotated');
       expect(updateBody['allowed_bots'], ['builder']);
-      expect(updateBody['proxy'], false);
-      expect(updateBody['lease'], true);
+      expect(updateBody['allow_proxy'], false);
+      expect(updateBody['allow_lease'], true);
+      expect(updateBody.containsKey('proxy'), isFalse);
+      expect(updateBody.containsKey('lease'), isFalse);
+      expect(updateBody.containsKey('name'), isFalse);
 
-      await api.deleteVaultEntry('stripe_key', vaultAdminToken: token);
+      await api.deleteVaultEntry('1', vaultAdminToken: token);
       expect(requests.last.method, 'DELETE');
-      expect(requests.last.url.path, '/api/vault/entries/stripe_key');
+      expect(requests.last.url.path, '/api/vault/entries/1');
 
       final botKeys = await api.fetchVaultBotKeys(vaultAdminToken: token);
       expect(botKeys.single.id, 'bk_1');
@@ -799,7 +841,7 @@ void main() {
         botId: 'builder',
         vaultAdminToken: token,
       );
-      expect(issued.id, 'bk_9');
+      expect(issued.id, '7');
       expect(issued.rawKey, 'vbt_once_123');
       final botKeyBody = jsonDecode(
         requests.last.body,
@@ -807,20 +849,20 @@ void main() {
       expect(botKeyBody['label'], 'Deploy');
       expect(botKeyBody['bot_id'], 'builder');
 
-      await api.revokeVaultBotKey('bk_9', vaultAdminToken: token);
-      expect(
-        requests.last.url.path,
-        '/api/vault/bot-keys/bk_9/revoke',
-      );
+      await api.revokeVaultBotKey('7', vaultAdminToken: token);
+      expect(requests.last.method, 'DELETE');
+      expect(requests.last.url.path, '/api/vault/bot-keys/7');
+      expect(requests.last.body, isEmpty);
 
       final leases = await api.fetchVaultLeases(vaultAdminToken: token);
-      expect(leases.single.id, 'lease_1');
+      expect(leases.single.id, '1');
       expect(leases.single.isActive, isTrue);
 
-      await api.revokeVaultLease('lease_1', vaultAdminToken: token);
+      await api.revokeVaultLease('1', vaultAdminToken: token);
+      expect(requests.last.method, 'POST');
       expect(
         requests.last.url.path,
-        '/api/vault/leases/lease_1/revoke',
+        '/api/vault/leases/1/revoke',
       );
 
       final audit = await api.fetchVaultAudit(
@@ -887,17 +929,17 @@ void main() {
         label: 'OpenAI key',
         kind: 'api_key',
         serviceHint: 'OpenAI',
-        hint: 'sk-...',
         allowedBots: const ['hubbot', 'builder'],
-        proxy: true,
-        lease: true,
+        allowProxy: true,
+        allowLease: true,
         vaultAdminToken: token,
       );
       expect(created.name, 'openai_key');
       expect(created.label, 'OpenAI key');
+      expect(created.id, isNotEmpty);
       expect(created.allowedBots, ['hubbot', 'builder']);
-      expect(created.proxy, isTrue);
-      expect(created.lease, isTrue);
+      expect(created.allowProxy, isTrue);
+      expect(created.allowLease, isTrue);
 
       await expectLater(
         demo.createVaultEntry(
@@ -913,18 +955,18 @@ void main() {
       );
 
       final updated = await demo.updateVaultEntry(
-        'openai_key',
+        created.id,
         value: 'sk-openai-rotated',
         label: 'OpenAI rotated',
         allowedBots: const ['builder'],
-        proxy: false,
-        lease: false,
+        allowProxy: false,
+        allowLease: false,
         vaultAdminToken: token,
       );
       expect(updated.label, 'OpenAI rotated');
       expect(updated.allowedBots, ['builder']);
-      expect(updated.proxy, isFalse);
-      expect(updated.lease, isFalse);
+      expect(updated.allowProxy, isFalse);
+      expect(updated.allowLease, isFalse);
 
       final issued = await demo.createVaultBotKey(
         label: 'Deploy key',
@@ -965,7 +1007,7 @@ void main() {
         ]),
       );
 
-      await demo.deleteVaultEntry('openai_key', vaultAdminToken: token);
+      await demo.deleteVaultEntry(created.id, vaultAdminToken: token);
       final afterDelete = await demo.fetchVaultEntries(vaultAdminToken: token);
       expect(afterDelete.any((e) => e.name == 'openai_key'), isFalse);
     });
@@ -1019,14 +1061,20 @@ void main() {
         ).firstMatch(path);
         if (req.method == 'POST' && decideMatch != null) {
           final id = int.parse(decideMatch.group(1)!);
+          final decision =
+              (jsonDecode(req.body) as Map<String, dynamic>)['decision']
+                  ?.toString() ??
+              'approved';
           return _jsonResponse({
             'approval': _secretApprovalJson(
               id: id,
-              status: 'approved',
-              answers: {
-                'vault_ref': 'vault://stripe_key',
-                'stored': true,
-              },
+              status: decision,
+              answers: decision == 'approved'
+                  ? {
+                      'vault_ref': 'vault://stripe_key',
+                      'stored': true,
+                    }
+                  : null,
             ),
           });
         }
@@ -1137,6 +1185,20 @@ void main() {
       );
       // An explicit token does not silently unlock the in-memory session.
       expect(controller.isVaultUnlocked, isFalse);
+
+      final rejected = await controller.decideApproval(
+        90,
+        decision: 'rejected',
+        vaultAdminToken: 'vad_explicit_override',
+      );
+      expect(rejected.status, 'rejected');
+      final rejectReq = requests.lastWhere(
+        (r) => r.url.path == '/api/approvals/90/decide',
+      );
+      expect(
+        _headerValue(rejectReq, 'X-Vault-Admin-Token'),
+        'vad_explicit_override',
+      );
     });
   });
 
@@ -1437,6 +1499,83 @@ void main() {
       expect(unlockPrompts, 2);
       expect(calls, hasLength(1));
       expect(calls.single.decision, 'approved');
+    });
+
+    testWidgets('reject and revise on a lease card require Vault unlock callback', (tester) async {
+      final approval = leaseApproval(id: 9203);
+      var unlockPrompts = 0;
+      var allowUnlock = false;
+      final calls = await _pumpForm(
+        tester,
+        approval,
+        onRequestVaultUnlock: () async {
+          unlockPrompts++;
+          return allowUnlock;
+        },
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('approval-form-9203-reject')),
+      );
+      await tester.pumpAndSettle();
+      expect(unlockPrompts, 1);
+      expect(calls, isEmpty);
+
+      await tester.tap(
+        find.byKey(const ValueKey('approval-form-9203-revise')),
+      );
+      await tester.pumpAndSettle();
+      expect(unlockPrompts, 2);
+      expect(calls, isEmpty);
+
+      allowUnlock = true;
+      await tester.tap(
+        find.byKey(const ValueKey('approval-form-9203-reject')),
+      );
+      await tester.pumpAndSettle();
+      expect(unlockPrompts, 3);
+      expect(calls, hasLength(1));
+      expect(calls.single.decision, 'rejected');
+
+      await tester.tap(
+        find.byKey(const ValueKey('approval-form-9203-revise')),
+      );
+      await tester.pumpAndSettle();
+      expect(unlockPrompts, 4);
+      expect(calls, hasLength(2));
+      expect(calls.last.decision, 'revised');
+    });
+  });
+
+  group('ApprovalFormWidget secret field reject', () {
+    testWidgets('reject on a secret field card requires Vault unlock callback', (tester) async {
+      final approval = HumanApproval.fromJson(_secretApprovalJson(id: 9102));
+      var unlockPrompts = 0;
+      var allowUnlock = false;
+      final calls = await _pumpForm(
+        tester,
+        approval,
+        onRequestVaultUnlock: () async {
+          unlockPrompts++;
+          return allowUnlock;
+        },
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey('approval-form-9102-reject')),
+      );
+      await tester.pumpAndSettle();
+      expect(unlockPrompts, 1);
+      expect(calls, isEmpty);
+
+      allowUnlock = true;
+      await tester.tap(
+        find.byKey(const ValueKey('approval-form-9102-reject')),
+      );
+      await tester.pumpAndSettle();
+      expect(unlockPrompts, 2);
+      expect(calls, hasLength(1));
+      expect(calls.single.decision, 'rejected');
     });
   });
 

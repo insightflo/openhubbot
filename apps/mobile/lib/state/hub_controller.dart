@@ -651,10 +651,13 @@ class HubController extends ChangeNotifier {
     String label = '',
     String kind = '',
     String serviceHint = '',
-    String hint = '',
+    bool allowSubdomains = false,
+    String injectHeader = '',
+    String injectPrefix = '',
+    String? username,
     List<String> allowedBots = const <String>[],
-    bool proxy = false,
-    bool lease = false,
+    bool allowProxy = false,
+    bool allowLease = false,
   }) async {
     final c = _vaultClientOrThrow();
     return c.createVaultEntry(
@@ -663,43 +666,52 @@ class HubController extends ChangeNotifier {
       label: label,
       kind: kind,
       serviceHint: serviceHint,
-      hint: hint,
+      allowSubdomains: allowSubdomains,
+      injectHeader: injectHeader,
+      injectPrefix: injectPrefix,
+      username: username,
       allowedBots: allowedBots,
-      proxy: proxy,
-      lease: lease,
+      allowProxy: allowProxy,
+      allowLease: allowLease,
       vaultAdminToken: _requireVaultAdminToken(),
     );
   }
 
   Future<VaultEntry> updateVaultEntry(
-    String name, {
+    String id, {
     String? value,
     String? label,
     String? kind,
     String? serviceHint,
-    String? hint,
+    bool? allowSubdomains,
+    String? injectHeader,
+    String? injectPrefix,
+    String? username,
     List<String>? allowedBots,
-    bool? proxy,
-    bool? lease,
+    bool? allowProxy,
+    bool? allowLease,
   }) async {
     final c = _vaultClientOrThrow();
     return c.updateVaultEntry(
-      name,
+      id,
       value: value,
       label: label,
       kind: kind,
       serviceHint: serviceHint,
-      hint: hint,
+      allowSubdomains: allowSubdomains,
+      injectHeader: injectHeader,
+      injectPrefix: injectPrefix,
+      username: username,
       allowedBots: allowedBots,
-      proxy: proxy,
-      lease: lease,
+      allowProxy: allowProxy,
+      allowLease: allowLease,
       vaultAdminToken: _requireVaultAdminToken(),
     );
   }
 
-  Future<void> deleteVaultEntry(String name) async {
+  Future<void> deleteVaultEntry(String id) async {
     final c = _vaultClientOrThrow();
-    await c.deleteVaultEntry(name, vaultAdminToken: _requireVaultAdminToken());
+    await c.deleteVaultEntry(id, vaultAdminToken: _requireVaultAdminToken());
   }
 
   Future<List<VaultBotKey>> fetchVaultBotKeys() async {

@@ -44,6 +44,11 @@ export const VAULT_PROXY_MAX_RETURN_CHARS = 256 * 1024;
 const VAULT_SESSION_TTL_MS = 30 * 60_000;
 const VAULT_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 const VAULT_RATE_LIMIT_MAX_FAILURES = 5;
+// Hard cap so spoofed headers / arbitrary source keys cannot grow memory.
+const VAULT_RATE_LIMIT_MAX_BUCKETS = 4096;
+const VAULT_RATE_LIMIT_PRUNE_THRESHOLD = 256;
+const VAULT_TRUST_PROXY_ENV = "CLAUDE_PEERS_VAULT_TRUST_PROXY";
+const VAULT_LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1", "::ffff:127.0.0.2", "localhost"]);
 
 const VAULT_HINT_MASK = "••••••••";
 export const VAULT_HINT_MASK_VALUE = VAULT_HINT_MASK;
@@ -635,18 +640,78 @@ export function createVaultModule(deps: VaultModuleDeps) {
   const now = () => nowFn();
   const nowIso = () => nowFn().toISOString();
 
-  function sourceIp(req: Request): string {
+  function actualPeerIp(req: Request): string {
     if (deps.getRequestIp) {
       try {
-        const value = deps.getRequestIp(req);
+        const value = (deps.getRequestIp(req) ?? "").trim();
         if (value) return value;
       } catch { /* fall through */ }
     }
-    const cf = (req.headers.get("cf-connecting-ip") ?? "").trim();
-    if (cf) return cf;
-    const xff = (req.headers.get("x-forwarded-for") ?? "").split(",")[0]?.trim();
-    if (xff) return xff;
+    return "";
+  }
+
+  function rightmostForwardedIp(header: string): string {
+    const parts = header.split(",").map((part) => part.trim()).filter(Boolean);
+    return parts.length ? parts[parts.length - 1]! : "";
+  }
+
+  function sourceIp(req: Request): string {
+    const peer = actualPeerIp(req);
+    const trustProxy = (env[VAULT_TRUST_PROXY_ENV] ?? "") !== "0";
+    // Proxy headers are trusted ONLY when the real TCP peer is loopback
+    // (local reverse proxy) and the operator has not disabled proxy trust.
+    // A non-loopback peer is always keyed on its real socket address, so
+    // rotating X-Forwarded-For / CF-Connecting-IP cannot evade the limiter.
+    if (peer && VAULT_LOOPBACK_PEERS.has(peer) && trustProxy) {
+      const cf = (req.headers.get("cf-connecting-ip") ?? "").trim();
+      if (cf) return cf;
+      const realIp = (req.headers.get("x-real-ip") ?? "").trim();
+      if (realIp) return realIp;
+      const xff = rightmostForwardedIp(req.headers.get("x-forwarded-for") ?? "");
+      if (xff) return xff;
+    }
+    if (peer) return peer;
+    // No socket peer info (e.g. unit tests constructing Request objects):
+    // fall back to loopback header only when proxy trust is enabled.
+    if (trustProxy) {
+      const cf = (req.headers.get("cf-connecting-ip") ?? "").trim();
+      if (cf) return cf;
+      const realIp = (req.headers.get("x-real-ip") ?? "").trim();
+      if (realIp) return realIp;
+      const xff = rightmostForwardedIp(req.headers.get("x-forwarded-for") ?? "");
+      if (xff) return xff;
+    }
     return "local";
+  }
+
+  function pruneExpiredFailures(currentMs: number): void {
+    const cutoff = currentMs - VAULT_RATE_LIMIT_WINDOW_MS;
+    for (const [ip, timestamps] of failedAttempts) {
+      const kept = timestamps.filter((ts) => ts > cutoff);
+      if (kept.length) failedAttempts.set(ip, kept);
+      else failedAttempts.delete(ip);
+    }
+  }
+
+  function enforceRateLimitCap(currentMs: number, protectIp?: string): void {
+    if (failedAttempts.size <= VAULT_RATE_LIMIT_PRUNE_THRESHOLD) {
+      if (failedAttempts.size > VAULT_RATE_LIMIT_MAX_BUCKETS) pruneExpiredFailures(currentMs);
+    } else {
+      pruneExpiredFailures(currentMs);
+    }
+    if (failedAttempts.size <= VAULT_RATE_LIMIT_MAX_BUCKETS) return;
+    // Evict oldest buckets (by latest failure timestamp) until under the cap.
+    const ranked = [...failedAttempts.entries()]
+      .map(([ip, timestamps]) => ({ ip, latest: timestamps[timestamps.length - 1] ?? 0 }))
+      .sort((a, b) => a.latest - b.latest);
+    for (const entry of ranked) {
+      if (failedAttempts.size <= VAULT_RATE_LIMIT_MAX_BUCKETS) break;
+      if (protectIp && entry.ip === protectIp) continue;
+      failedAttempts.delete(entry.ip);
+    }
+    if (failedAttempts.size > VAULT_RATE_LIMIT_MAX_BUCKETS && protectIp) {
+      failedAttempts.delete(protectIp);
+    }
   }
 
   function pruneRateLimit(ip: string, currentMs: number): number[] {
@@ -654,6 +719,9 @@ export function createVaultModule(deps: VaultModuleDeps) {
     const list = (failedAttempts.get(ip) ?? []).filter((ts) => ts > cutoff);
     if (list.length) failedAttempts.set(ip, list);
     else failedAttempts.delete(ip);
+    if (failedAttempts.size > VAULT_RATE_LIMIT_PRUNE_THRESHOLD) {
+      enforceRateLimitCap(currentMs, ip);
+    }
     return list;
   }
 
@@ -666,6 +734,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
     const list = pruneRateLimit(ip, currentMs);
     list.push(currentMs);
     failedAttempts.set(ip, list);
+    enforceRateLimitCap(currentMs, ip);
   }
 
   function clearFailures(ip: string): void {

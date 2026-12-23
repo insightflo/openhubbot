@@ -148,6 +148,7 @@ def _make_base_fixture() -> dict[str, Any]:
     vault = {
         "entries": [
             {
+                "id": 1,
                 "name": "openai_api_key",
                 "label": "OpenAI 운영 키",
                 "kind": "api_key",
@@ -165,7 +166,7 @@ def _make_base_fixture() -> dict[str, Any]:
         ],
         "bot_keys": [
             {
-                "id": "key-1",
+                "id": 1,
                 "bot_id": "bot",
                 "label": "기존 봇 키",
                 "key_prefix": "vbt_old1",
@@ -175,7 +176,7 @@ def _make_base_fixture() -> dict[str, Any]:
         ],
         "leases": [
             {
-                "id": "lease-1",
+                "id": 1,
                 "entry_name": "openai_api_key",
                 "bot_id": "bot",
                 "status": "active",
@@ -254,6 +255,7 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
         "payloads": [],
         "requests": [],
         "next_key": 2,
+        "next_entry": 2,
     }
 
     def reset_state() -> None:
@@ -268,6 +270,7 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
             state["payloads"] = []
             state["requests"] = []
             state["next_key"] = 2
+            state["next_entry"] = 2
 
     def approval_needs_vault_admin(target: dict[str, Any]) -> bool:
         if isinstance(target.get("vault_lease"), dict):
@@ -340,31 +343,39 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                     self._json({"error": "invalid_admin_key"}, status=403)
                     return
                 expires = _utc_iso(datetime.now(timezone.utc) + timedelta(minutes=30))
-                self._json({"token": VAULT_SESSION_TOKEN, "expires_at": expires})
+                self._json({"ok": True, "token": VAULT_SESSION_TOKEN, "expires_at": expires})
                 return
 
             if path == "/api/vault/entries":
                 if not self._require_admin():
                     return
-                entry = {
-                    "name": str(body.get("name") or "").strip(),
-                    "label": str(body.get("label") or "").strip(),
-                    "kind": str(body.get("kind") or "").strip(),
-                    "service_hint": str(body.get("service_hint") or "").strip(),
-                    "allow_subdomains": bool(body.get("allow_subdomains")),
-                    "inject_header": str(body.get("inject_header") or "").strip(),
-                    "inject_prefix": str(body.get("inject_prefix") or ""),
-                    "username": str(body.get("username") or "").strip(),
-                    "hint": _mask_hint(body.get("value")),
-                    "allowed_bots": [str(b) for b in (body.get("allowed_bots") or []) if b],
-                    "allow_proxy": bool(body.get("allow_proxy")),
-                    "allow_lease": bool(body.get("allow_lease")),
-                }
+                if "proxy" in body or "lease" in body:
+                    self._json({"error": "invalid_request", "message": "Use allow_proxy/allow_lease"}, status=400)
+                    return
                 with lock:
                     entries = state["vault"]["entries"]
-                    entries[:] = [e for e in entries if e.get("name") != entry["name"]]
+                    if any(e.get("name") == str(body.get("name") or "").strip() for e in entries):
+                        self._json({"error": "vault_entry_exists"}, status=409)
+                        return
+                    entry_id = int(state["next_entry"])
+                    state["next_entry"] = entry_id + 1
+                    entry = {
+                        "id": entry_id,
+                        "name": str(body.get("name") or "").strip(),
+                        "label": str(body.get("label") or "").strip(),
+                        "kind": str(body.get("kind") or "").strip(),
+                        "service_hint": str(body.get("service_hint") or "").strip(),
+                        "allow_subdomains": bool(body.get("allow_subdomains")),
+                        "inject_header": str(body.get("inject_header") or "Authorization").strip(),
+                        "inject_prefix": str(body.get("inject_prefix") if "inject_prefix" in body else "Bearer "),
+                        "username": body.get("username"),
+                        "hint": _mask_hint(body.get("value")),
+                        "allowed_bots": [str(b) for b in (body.get("allowed_bots") or []) if b],
+                        "allow_proxy": bool(body.get("allow_proxy")),
+                        "allow_lease": bool(body.get("allow_lease")),
+                    }
                     entries.append(entry)
-                self._json({"ok": True, "entry": entry})
+                self._json({"ok": True, "entry": entry}, status=201)
                 return
 
             if path == "/api/vault/bot-keys":
@@ -375,29 +386,19 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                     state["next_key"] = idx + 1
                     raw_key = "vbt_onetime_%d_rawkey" % idx
                     item = {
-                        "id": "key-%d" % idx,
+                        "id": idx,
                         "bot_id": str(body.get("bot_id") or "").strip(),
                         "label": str(body.get("label") or "").strip(),
                         "key_prefix": raw_key[:10],
-                        "status": "active",
                         "created_at": _utc_iso(datetime.now(timezone.utc)),
+                        "revoked_at": None,
                     }
                     state["vault"]["bot_keys"].append(item)
-                self._json({"key": raw_key, "bot_key": copy.deepcopy(item)})
+                response = {"ok": True, "id": idx, "key": raw_key}
+                response.update(copy.deepcopy(item))
+                self._json(response, status=201)
                 return
 
-            match = re.fullmatch(r"/api/vault/bot-keys/([^/]+)/revoke", path)
-            if match:
-                if not self._require_admin():
-                    return
-                key_id = unquote(match.group(1))
-                with lock:
-                    for item in state["vault"]["bot_keys"]:
-                        if str(item.get("id")) == key_id:
-                            item["status"] = "revoked"
-                            item["revoked_at"] = _utc_iso(datetime.now(timezone.utc))
-                self._json({"ok": True})
-                return
 
             match = re.fullmatch(r"/api/vault/leases/([^/]+)/revoke", path)
             if match:
@@ -424,7 +425,6 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                         decision = str(body.get("decision") or "pending").strip().lower()
                         if (
                             target is not None
-                            and decision == "approved"
                             and approval_needs_vault_admin(target)
                             and not self._has_admin_token()
                         ):
@@ -463,15 +463,25 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
             body = self._read_json()
             if path.startswith("/api/"):
                 self._record("PUT", path, body)
-            match = re.fullmatch(r"/api/vault/entries/([^/]+)", path)
+            self._json({"error": "not_found"}, status=404)
+
+        def do_PATCH(self) -> None:
+            path = urlparse(self.path).path
+            body = self._read_json()
+            if path.startswith("/api/"):
+                self._record("PATCH", path, body)
+            match = re.fullmatch(r"/api/vault/entries/(\d+)", path)
             if match:
                 if not self._require_admin():
                     return
-                name = unquote(match.group(1))
+                if "proxy" in body or "lease" in body:
+                    self._json({"error": "invalid_request", "message": "Use allow_proxy/allow_lease"}, status=400)
+                    return
+                entry_id = int(match.group(1))
                 with lock:
-                    entry = next((e for e in state["vault"]["entries"] if e.get("name") == name), None)
+                    entry = next((e for e in state["vault"]["entries"] if int(e.get("id", -1)) == entry_id), None)
                     if entry is None:
-                        self._json({"error": "not_found"}, status=404)
+                        self._json({"error": "vault_entry_not_found"}, status=404)
                         return
                     for field in (
                         "label",
@@ -479,10 +489,11 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                         "service_hint",
                         "inject_header",
                         "inject_prefix",
-                        "username",
                     ):
                         if field in body:
                             entry[field] = str(body.get(field) or "").strip()
+                    if "username" in body:
+                        entry["username"] = body.get("username")
                     if "allow_subdomains" in body:
                         entry["allow_subdomains"] = bool(body.get("allow_subdomains"))
                     if "allow_proxy" in body:
@@ -502,15 +513,38 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
             path = urlparse(self.path).path
             if path.startswith("/api/"):
                 self._record("DELETE", path, None)
-            match = re.fullmatch(r"/api/vault/entries/([^/]+)", path)
+            match = re.fullmatch(r"/api/vault/entries/(\d+)", path)
             if match:
                 if not self._require_admin():
                     return
-                name = unquote(match.group(1))
+                entry_id = int(match.group(1))
                 with lock:
-                    state["vault"]["entries"][:] = [
-                        e for e in state["vault"]["entries"] if e.get("name") != name
-                    ]
+                    entries = state["vault"]["entries"]
+                    if not any(int(e.get("id", -1)) == entry_id for e in entries):
+                        self._json({"error": "vault_entry_not_found"}, status=404)
+                        return
+                    entries[:] = [e for e in entries if int(e.get("id", -1)) != entry_id]
+                self._json({"ok": True})
+                return
+            match = re.fullmatch(r"/api/vault/bot-keys/(\d+)", path)
+            if match:
+                if not self._require_admin():
+                    return
+                key_id = int(match.group(1))
+                with lock:
+                    found = False
+                    bot_id = ""
+                    for item in state["vault"]["bot_keys"]:
+                        if int(item.get("id", -1)) == key_id:
+                            found = True
+                            bot_id = str(item.get("bot_id") or "")
+                            item["revoked_at"] = _utc_iso(datetime.now(timezone.utc))
+                    if not found:
+                        self._json({"error": "vault_bot_key_not_found"}, status=404)
+                        return
+                    for lease in state["vault"]["leases"]:
+                        if str(lease.get("bot_id") or "") == bot_id and not lease.get("redeemed_at") and not lease.get("revoked_at"):
+                            lease["revoked_at"] = _utc_iso(datetime.now(timezone.utc))
                 self._json({"ok": True})
                 return
             self._json({"error": "not_found"}, status=404)
@@ -584,35 +618,35 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                     return
                 return
             if path == "/api/vault/status":
-                self._json({"configured": True})
+                self._json({"ok": True, "configured": True, "unlocked": self._has_admin_token()})
                 return
             if path == "/api/vault/entries":
                 if not self._require_admin():
                     return
                 with lock:
                     entries = copy.deepcopy(state["vault"]["entries"])
-                self._json({"entries": entries})
+                self._json({"ok": True, "entries": entries})
                 return
             if path == "/api/vault/bot-keys":
                 if not self._require_admin():
                     return
                 with lock:
                     keys = copy.deepcopy(state["vault"]["bot_keys"])
-                self._json({"bot_keys": keys})
+                self._json({"ok": True, "keys": keys})
                 return
             if path == "/api/vault/leases":
                 if not self._require_admin():
                     return
                 with lock:
                     leases = copy.deepcopy(state["vault"]["leases"])
-                self._json({"leases": leases})
+                self._json({"ok": True, "leases": leases})
                 return
             if path == "/api/vault/audit":
                 if not self._require_admin():
                     return
                 with lock:
                     audit = copy.deepcopy(state["vault"]["audit"])
-                self._json({"audit": audit})
+                self._json({"ok": True, "audit": audit})
                 return
             if path == "/api/peers":
                 self._json({"peers": fixture["peers"]})
@@ -795,22 +829,29 @@ await waitUntil('copied raw key', () => window.__copied === rawKey);
 const copyBtnText = $id('vaultKeyRevealCopyBtn').textContent;
 $id('vaultKeyRevealCloseBtn').click();
 await waitUntil('reveal dialog closed and cleared', () => !$id('vaultKeyRevealDialog').open && $id('vaultKeyRevealValue').value === '');
-await waitUntil('new bot key card', () => qa('#vaultPanelBotKeys .sv-botkey-card').some(c => c.dataset.keyId === 'key-2'));
+await waitUntil('new bot key card', () => qa('#vaultPanelBotKeys .sv-botkey-card').some(c => c.dataset.keyId === '2'));
 const botKeysAfter = qa('#vaultPanelBotKeys .sv-botkey-card').map(c => c.dataset.keyId);
-const botKeyNewText = q('#vaultPanelBotKeys .sv-botkey-card[data-key-id="key-2"]')?.textContent || '';
+const botKeyNewText = q('#vaultPanelBotKeys .sv-botkey-card[data-key-id="2"]')?.textContent || '';
 const rawKeyInDomAfterClose = document.body.innerHTML.includes(rawKey) || document.body.textContent.includes(rawKey);
+const newKeyCard = q('#vaultPanelBotKeys .sv-botkey-card[data-key-id="2"]');
+newKeyCard.querySelector('.sv-key-revoke').click();
+await waitUntil('bot key revoked', () => {
+ const c = q('#vaultPanelBotKeys .sv-botkey-card[data-key-id="2"]');
+ return !!c && !!c.querySelector('.sv-status-badge.is-revoked');
+});
+const botKeyRevoked = !!q('#vaultPanelBotKeys .sv-botkey-card[data-key-id="2"] .sv-status-badge.is-revoked');
 
 $id('vaultTabLeases').click();
-await waitUntil('lease card rendered', () => !$id('vaultPanelLeases').hidden && !!q('#vaultPanelLeases .sv-lease-card[data-lease-id="lease-1"]'));
-const leaseCardBefore = q('#vaultPanelLeases .sv-lease-card[data-lease-id="lease-1"]');
+await waitUntil('lease card rendered', () => !$id('vaultPanelLeases').hidden && !!q('#vaultPanelLeases .sv-lease-card[data-lease-id="1"]'));
+const leaseCardBefore = q('#vaultPanelLeases .sv-lease-card[data-lease-id="1"]');
 const leaseBefore = {
  status: leaseCardBefore.dataset.leaseStatus,
  hasRevoke: !!leaseCardBefore.querySelector('.sv-lease-revoke'),
  text: leaseCardBefore.textContent,
 };
 leaseCardBefore.querySelector('.sv-lease-revoke').click();
-await waitUntil('lease revoked', () => q('#vaultPanelLeases .sv-lease-card[data-lease-id="lease-1"]')?.dataset.leaseStatus === 'revoked');
-const leaseCardAfter = q('#vaultPanelLeases .sv-lease-card[data-lease-id="lease-1"]');
+await waitUntil('lease revoked', () => q('#vaultPanelLeases .sv-lease-card[data-lease-id="1"]')?.dataset.leaseStatus === 'revoked');
+const leaseCardAfter = q('#vaultPanelLeases .sv-lease-card[data-lease-id="1"]');
 const leaseAfter = {
  status: leaseCardAfter.dataset.leaseStatus,
  hasRevoke: !!leaseCardAfter.querySelector('.sv-lease-revoke'),
@@ -837,6 +878,7 @@ return {
  botKeysAfter,
  botKeyNewText,
  rawKeyInDomAfterClose,
+ botKeyRevoked,
  leaseBefore,
  leaseAfter,
  audit,
@@ -1019,6 +1061,64 @@ return {
 };
 """
 
+_SCENARIO_SECRET_REJECT_APPROVAL = _PREAMBLE_JS + r"""
+$V.openMessengerRoom('direct:bot');
+const log = $id('ktmLog');
+await waitUntil('secret approval form 501', () => !!log.querySelector('.approval-form-card[data-approval-id="501"]'));
+const form = log.querySelector('.approval-form-card[data-approval-id="501"]');
+const tokenBefore = $V.getToken();
+form.querySelector('.kt-approval-reject').click();
+await waitUntil('secret reject inline unlock dialog', () => $id('vaultUnlockDialog').open);
+await sleep(80);
+const lockedState = await testState();
+const noDecideBeforeUnlock = lockedState.payloads.length === 0
+ && lockedState.requests.filter(r => r.method === 'POST' && r.path === '/api/approvals/501/decide').length === 0;
+setValue($id('vaultUnlockAdminKey'), 'admin-key-secret');
+$id('vaultUnlockSubmitBtn').click();
+await waitUntil('secret reject decide payload', async () => {
+ const st = await testState();
+ return st.payloads.some(p => p.approval_id === 501 && p.payload.decision === 'rejected');
+});
+const finalState = await testState();
+return {
+ tokenBefore,
+ noDecideBeforeUnlock,
+ unlockDialogClosed: !$id('vaultUnlockDialog').open,
+ token: $V.getToken(),
+ payload: finalState.payloads.find(p => p.approval_id === 501),
+ storageHasToken: storageContains('vault-admin-session-token-777'),
+};
+"""
+
+_SCENARIO_VAULT_LEASE_REJECT_APPROVAL = _PREAMBLE_JS + r"""
+$V.openMessengerRoom('direct:bot');
+const log = $id('ktmLog');
+await waitUntil('lease approval card 502', () => !!log.querySelector('.kt-approval-card[data-approval-id="502"]'));
+const card = log.querySelector('.kt-approval-card[data-approval-id="502"]');
+const tokenBefore = $V.getToken();
+card.querySelector('.kt-approval-reject').click();
+await waitUntil('lease reject inline unlock dialog', () => $id('vaultUnlockDialog').open);
+await sleep(80);
+const lockedState = await testState();
+const noDecideBeforeUnlock = lockedState.payloads.length === 0
+ && lockedState.requests.filter(r => r.method === 'POST' && r.path === '/api/approvals/502/decide').length === 0;
+setValue($id('vaultUnlockAdminKey'), 'admin-key-secret');
+$id('vaultUnlockSubmitBtn').click();
+await waitUntil('lease reject decide payload', async () => {
+ const st = await testState();
+ return st.payloads.some(p => p.approval_id === 502 && p.payload.decision === 'rejected');
+});
+const finalState = await testState();
+return {
+ tokenBefore,
+ noDecideBeforeUnlock,
+ unlockDialogClosed: !$id('vaultUnlockDialog').open,
+ token: $V.getToken(),
+ payload: finalState.payloads.find(p => p.approval_id === 502),
+ storageHasToken: storageContains('vault-admin-session-token-777'),
+};
+"""
+
 _SCENARIO_RESPONSIVE = _PREAMBLE_JS + r"""
 await clickVaultTrigger();
 await unlockVaultModal('admin-key-secret');
@@ -1045,6 +1145,8 @@ _SCENARIOS = [
     {"name": "vault_entry_create_rotate_delete", "expr": _SCENARIO_ENTRY_CRUD},
     {"name": "secret_field_approval", "expr": _SCENARIO_SECRET_FIELD_APPROVAL},
     {"name": "vault_lease_approval", "expr": _SCENARIO_VAULT_LEASE_APPROVAL},
+    {"name": "secret_reject_approval", "expr": _SCENARIO_SECRET_REJECT_APPROVAL},
+    {"name": "vault_lease_reject_approval", "expr": _SCENARIO_VAULT_LEASE_REJECT_APPROVAL},
     {"name": "responsive_390", "expr": _SCENARIO_RESPONSIVE, "viewport": {"width": 390, "height": 844, "mobile": True}},
     {"name": "responsive_1280", "expr": _SCENARIO_RESPONSIVE, "viewport": {"width": 1280, "height": 900, "mobile": False}},
 ]
@@ -1452,18 +1554,26 @@ class SecretVaultBrowserTests(unittest.TestCase):
                 f"GET {path} must send X-Vault-Admin-Token",
             )
 
-        self.assertIn("key-1", value["botKeysBefore"])
+        self.assertIn("1", value["botKeysBefore"])
         self.assertTrue(value["rawKey"].startswith("vbt_"), "Issued bot key must be raw vbt_ value")
         self.assertEqual(value["revealInputType"], "text")
         self.assertEqual(value["copiedRawKey"], value["rawKey"], "Copy button must copy the one-time raw key")
         self.assertIn("복사", value["copyBtnText"])
-        self.assertIn("key-2", value["botKeysAfter"])
+        self.assertIn("2", value["botKeysAfter"])
         self.assertIn("배포 봇 키", value["botKeyNewText"])
         self.assertFalse(value["rawKeyInDomAfterClose"], "Raw key must clear from DOM after closing reveal")
         issue_posts = self._requests(result, "POST", "/api/vault/bot-keys")
         self.assertTrue(issue_posts)
         self.assertEqual(issue_posts[0]["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
         self.assertEqual(issue_posts[0]["body"], {"bot_id": "bot", "label": "배포 봇 키"})
+        self.assertTrue(value["botKeyRevoked"], "Bot key revoke must update card state")
+        revoke_deletes = self._requests(result, "DELETE", "/api/vault/bot-keys/2")
+        self.assertTrue(revoke_deletes, "Bot key revoke must DELETE /api/vault/bot-keys/<id>")
+        self.assertEqual(revoke_deletes[0]["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
+        self.assertFalse(
+            self._requests(result, "POST", "/api/vault/bot-keys/2/revoke"),
+            "Bot key revoke must NOT use POST /revoke",
+        )
 
         lease_before = value["leaseBefore"]
         self.assertEqual(lease_before["status"], "active")
@@ -1474,7 +1584,7 @@ class SecretVaultBrowserTests(unittest.TestCase):
         self.assertEqual(lease_after["status"], "revoked")
         self.assertFalse(lease_after["hasRevoke"], "Revoked lease must not expose revoke")
         self.assertIn("폐기", lease_after["text"])
-        revoke_posts = self._requests(result, "POST", "/api/vault/leases/lease-1/revoke")
+        revoke_posts = self._requests(result, "POST", "/api/vault/leases/1/revoke")
         self.assertTrue(revoke_posts)
         self.assertEqual(revoke_posts[0]["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
 
@@ -1511,6 +1621,8 @@ class SecretVaultBrowserTests(unittest.TestCase):
         self.assertEqual(body["allowed_bots"], ["bot"])
         self.assertTrue(body["allow_proxy"])
         self.assertTrue(body["allow_lease"])
+        self.assertNotIn("proxy", body)
+        self.assertNotIn("lease", body)
         self.assertEqual(body["value"], CREATE_ENTRY_PLAINTEXT)
 
         self.assertTrue(value["editState"]["nameReadOnly"])
@@ -1521,17 +1633,21 @@ class SecretVaultBrowserTests(unittest.TestCase):
         self.assertFalse(after_rotate["plaintextInDom"], "Rotated plaintext secret must not remain in DOM")
         self.assertTrue(after_rotate["editCancelGone"])
 
-        puts = self._requests(result, "PUT", "/api/vault/entries/new_api_key")
-        self.assertTrue(puts, "Rotate must PUT /api/vault/entries/new_api_key")
-        self.assertEqual(puts[0]["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
-        self.assertEqual(puts[0]["body"]["value"], ROTATE_ENTRY_PLAINTEXT)
+        self.assertFalse(self._requests(result, "PUT", "/api/vault/entries/new_api_key"), "Rotate must NOT use PUT by name")
+        patches = self._requests(result, "PATCH", "/api/vault/entries/2")
+        self.assertTrue(patches, "Rotate must PATCH /api/vault/entries/<id>")
+        self.assertEqual(patches[0]["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
+        self.assertEqual(patches[0]["body"]["value"], ROTATE_ENTRY_PLAINTEXT)
+        self.assertNotIn("proxy", patches[0]["body"])
+        self.assertNotIn("lease", patches[0]["body"])
 
         after_delete = value["afterDelete"]
         self.assertFalse(after_delete["exists"])
         self.assertEqual(after_delete["remaining"], ["openai_api_key"])
-        deletes = self._requests(result, "DELETE", "/api/vault/entries/new_api_key")
-        self.assertTrue(deletes, "Delete must DELETE /api/vault/entries/new_api_key")
+        deletes = self._requests(result, "DELETE", "/api/vault/entries/2")
+        self.assertTrue(deletes, "Delete must DELETE /api/vault/entries/<id>")
         self.assertEqual(deletes[0]["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
+        self.assertFalse(self._requests(result, "DELETE", "/api/vault/entries/new_api_key"), "Delete must NOT use entry name")
 
         names = [e.get("name") for e in result["state"]["vault"]["entries"]]
         self.assertEqual(names, ["openai_api_key"])
@@ -1626,6 +1742,38 @@ class SecretVaultBrowserTests(unittest.TestCase):
         payload = result["state"]["payloads"][0]
         self.assertEqual(payload["approval_id"], 502)
         self.assertEqual(payload["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
+
+    def test_rejecting_secret_and_lease_cards_prompts_unlock_and_sends_admin_header(self) -> None:
+        for scenario, approval_id in (
+            ("secret_reject_approval", 501),
+            ("vault_lease_reject_approval", 502),
+        ):
+            with self.subTest(scenario=scenario):
+                result = self.results[scenario]
+                value = result["value"]
+                self.assertIsNone(value["tokenBefore"])
+                self.assertTrue(
+                    value["noDecideBeforeUnlock"],
+                    "Reject must not fire before inline Vault admin unlock",
+                )
+                self.assertEqual(value["token"], VAULT_SESSION_TOKEN)
+                self.assertTrue(value["unlockDialogClosed"])
+                self.assertFalse(value["storageHasToken"])
+                self.assertIsNotNone(value["payload"])
+                self.assertEqual(value["payload"]["payload"]["decision"], "rejected")
+                self.assertEqual(
+                    value["payload"]["headers"]["x-vault-admin-token"],
+                    VAULT_SESSION_TOKEN,
+                )
+                decides = self._requests(
+                    result, "POST", f"/api/approvals/{approval_id}/decide"
+                )
+                self.assertTrue(decides)
+                self.assertEqual(decides[0]["body"]["decision"], "rejected")
+                self.assertEqual(
+                    decides[0]["headers"]["x-vault-admin-token"],
+                    VAULT_SESSION_TOKEN,
+                )
 
     def test_responsive_vault_dialog_at_390px_and_1280px(self) -> None:
         for name, width in (("responsive_390", 390), ("responsive_1280", 1280)):

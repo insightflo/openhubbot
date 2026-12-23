@@ -951,11 +951,10 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  const inputs = card ? [...card.querySelectorAll('.kt-approval-note-input')] : [];
  for (const btn of buttons) btn.disabled = true;
  for (const inp of inputs) inp.disabled = true;
- const decidingSecret = decision === 'approved' && (
+ const decidingSecret =
   (typeof approvalRequiresVaultAdmin === 'function' && approvalRequiresVaultAdmin(ap)) ||
   (Array.isArray(ap.fields) && ap.fields.some(field => field && text(field.type).trim().toLowerCase() === 'secret')) ||
-  Boolean(ap.vault_lease)
- );
+  Boolean(ap.vault_lease);
  let vaultAdminToken = null;
  if (decidingSecret) {
   try {
@@ -972,7 +971,9 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  }
  try {
   if (decision === 'revised') {
-   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) });
+   const revisedOptions = { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) };
+   if (decidingSecret && vaultAdminToken) revisedOptions.headers = { 'X-Vault-Admin-Token': vaultAdminToken };
+   await api('/api/approvals/' + ap.id + '/decide', revisedOptions);
   } else {
    const body = { decision, decided_by: (mePeer() && mePeer().id) || 'dashboard' };
    if (decidingSecret) body.secret_capable = true;

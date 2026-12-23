@@ -12918,11 +12918,10 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  const inputs = card ? [...card.querySelectorAll('.kt-approval-note-input')] : [];
  for (const btn of buttons) btn.disabled = true;
  for (const inp of inputs) inp.disabled = true;
- const decidingSecret = decision === 'approved' && (
+ const decidingSecret =
   (typeof approvalRequiresVaultAdmin === 'function' && approvalRequiresVaultAdmin(ap)) ||
   (Array.isArray(ap.fields) && ap.fields.some(field => field && text(field.type).trim().toLowerCase() === 'secret')) ||
-  Boolean(ap.vault_lease)
- );
+  Boolean(ap.vault_lease);
  let vaultAdminToken = null;
  if (decidingSecret) {
   try {
@@ -12939,7 +12938,9 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  }
  try {
   if (decision === 'revised') {
-   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) });
+   const revisedOptions = { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) };
+   if (decidingSecret && vaultAdminToken) revisedOptions.headers = { 'X-Vault-Admin-Token': vaultAdminToken };
+   await api('/api/approvals/' + ap.id + '/decide', revisedOptions);
   } else {
    const body = { decision, decided_by: (mePeer() && mePeer().id) || 'dashboard' };
    if (decidingSecret) body.secret_capable = true;
@@ -52178,6 +52179,7 @@ function vaultNormalizeEntry(entry) {
  const name = vaultText(raw.name != null ? raw.name : (raw.entry_name != null ? raw.entry_name : raw.id)).trim();
  return {
   raw,
+  id: vaultText(raw.id != null ? raw.id : (raw.entry_id != null ? raw.entry_id : raw.entryId)).trim(),
   name,
   label: vaultText(raw.label != null ? raw.label : name).trim() || name,
   kind: vaultText(raw.kind != null ? raw.kind : raw.type).trim(),
@@ -52283,7 +52285,7 @@ function renderVaultEntriesPanel() {
   const deleteBtn = vaultNode('button', 'sv-btn danger sv-entry-delete', vaultT('삭제', 'Delete'));
   deleteBtn.type = 'button';
   deleteBtn.dataset.entryAction = 'delete';
-  deleteBtn.addEventListener('click', () => { void deleteVaultEntry(info.name); });
+  deleteBtn.addEventListener('click', () => { void deleteVaultEntry(info.id, info.name); });
   actions.append(editBtn, deleteBtn);
   card.append(actions);
   listWrap.append(card);
@@ -52509,20 +52511,25 @@ function renderVaultEntriesForm() {
    return;
   }
   vaultSetUnlockError(errorNode, '');
-  void saveVaultEntry(payload, editing ? editing.name : null);
+  void saveVaultEntry(payload, editing ? editing.id : null);
  });
  wrap.append(form);
  return wrap;
 }
 
-async function saveVaultEntry(payload, originalName) {
+async function saveVaultEntry(payload, originalId) {
  if (vaultBusy) return;
  vaultBusy = true;
  try {
-  if (originalName) {
-   await vaultRequest('/api/vault/entries/' + encodeURIComponent(originalName), { method: 'PUT', admin: true, body: payload });
+  if (originalId) {
+   const patchPayload = { ...payload };
+   delete patchPayload.name;
+   await vaultRequest('/api/vault/entries/' + encodeURIComponent(originalId), { method: 'PATCH', admin: true, body: patchPayload });
   } else {
-   await vaultRequest('/api/vault/entries', { method: 'POST', admin: true, body: payload });
+   const createPayload = { ...payload };
+   if (!createPayload.label) createPayload.label = createPayload.name;
+   if (!createPayload.kind) createPayload.kind = 'generic';
+   await vaultRequest('/api/vault/entries', { method: 'POST', admin: true, body: createPayload });
   }
   vaultEditingEntryName = null;
   await refreshSecretVaultDialog();
@@ -52543,14 +52550,16 @@ async function saveVaultEntry(payload, originalName) {
  }
 }
 
-async function deleteVaultEntry(name) {
+async function deleteVaultEntry(entryId, entryName = '') {
  if (vaultBusy) return;
- const entryName = vaultText(name).trim();
- if (!entryName) return;
+ const id = vaultText(entryId).trim();
+ if (!id) return;
  vaultBusy = true;
  try {
-  await vaultRequest('/api/vault/entries/' + encodeURIComponent(entryName), { method: 'DELETE', admin: true });
-  if (vaultEditingEntryName === entryName) vaultEditingEntryName = null;
+  await vaultRequest('/api/vault/entries/' + encodeURIComponent(id), { method: 'DELETE', admin: true });
+  const editing = vaultEditingEntry();
+  if (editing && editing.id === id) vaultEditingEntryName = null;
+  else if (entryName && vaultEditingEntryName === vaultText(entryName).trim() && !editing) vaultEditingEntryName = null;
   await refreshSecretVaultDialog();
   vaultSetTransientStatus(vaultT('비밀값을 삭제했습니다.', 'Secret deleted.'), 'success');
  } catch (error) {
@@ -52712,7 +52721,7 @@ async function revokeVaultBotKey(keyId) {
  if (!id) return;
  vaultBusy = true;
  try {
-  await vaultRequest('/api/vault/bot-keys/' + encodeURIComponent(id) + '/revoke', { method: 'POST', admin: true, body: {} });
+  await vaultRequest('/api/vault/bot-keys/' + encodeURIComponent(id), { method: 'DELETE', admin: true });
   await refreshSecretVaultDialog();
   vaultSetTransientStatus(vaultT('봇 키를 폐기했습니다.', 'Bot key revoked.'), 'success');
  } catch (error) {
