@@ -2091,9 +2091,18 @@ async function handleHubBotRuntimeRoute(): Promise<Response> {
   let rustHealthy = false;
   let rustHealth: unknown;
   if (runtime === "rust") {
-    const probe = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 1_500 });
-    rustHealthy = probe.ok && probe.status >= 200 && probe.status < 300;
-    if (rustHealthy) rustHealth = probe.data;
+    // A busy sidecar (e.g. top-of-hour scheduling burst) can miss a single
+    // `/health` probe. Use a 3s timeout and retry ONCE after a short backoff
+    // so the canary never flaps on a one-shot transient failure.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 200));
+      const probe = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 3_000 });
+      rustHealthy = probe.ok && probe.status >= 200 && probe.status < 300;
+      if (rustHealthy) {
+        rustHealth = probe.data;
+        break;
+      }
+    }
   }
   return Response.json({
     ok: true,
@@ -10646,10 +10655,36 @@ function createVaultLeaseApprovalCard(input: {
   });
 }
 
+// HubBot is a built-in virtual sender with no `peers` row, so approval cards
+// authored by it (`requester_id: "hubbot"`) synthesize a peer-shaped object.
+function hubBotVirtualApprovalRequester(): PeerWithAlias {
+  const nowIso = new Date().toISOString();
+  return {
+    id: HUBBOT_ID,
+    pid: 0,
+    cwd: "/",
+    git_root: null,
+    tty: null,
+    summary: "HubBot built-in virtual sender",
+    registered_at: nowIso,
+    last_seen: nowIso,
+    alias: HUBBOT_NAME,
+    alias_custom: true,
+    managed: 1,
+    role: "hubbot",
+    status: "online",
+    kind: "hubbot" as PeerKind,
+    host_id: null,
+    agent_id: null,
+  };
+}
+
 function handleCreateHumanApproval(body: Record<string, unknown>): { approval: HumanApprovalPublic; message_id: number } {
   const rawRequester = typeof body.requester_id === "string" ? body.requester_id.trim() : "";
   if (!rawRequester) throw new RequestValidationError("requester_id is required");
-  const requester = resolvePeer(rawRequester);
+  const requester = rawRequester.toLowerCase() === HUBBOT_ID
+    ? hubBotVirtualApprovalRequester()
+    : resolvePeer(rawRequester);
   if (!requester) throw new PeerNotFoundError(`Peer ${rawRequester} not found`);
   const { title, summary } = validateApprovalTextFields(body.title, body.summary);
   const targetHuman = resolveApprovalTargetHuman(body.target_human_id);

@@ -102,6 +102,7 @@ class MockRustSidecar:
         self.requests: list[dict[str, Any]] = []
         self.bot_report_status = 200
         self.bot_report_payload: dict[str, Any] = {"ok": True, "digested": True}
+        self.health_failures_remaining = 0
         self.lock = threading.Lock()
         outer = self
 
@@ -133,7 +134,16 @@ class MockRustSidecar:
                 parsed = urllib.parse.urlsplit(self.path)
                 self._record("GET")
                 if parsed.path == "/health":
-                    self._json(200, {"ok": True, "runtime": "rust", "healthy": True})
+                    with outer.lock:
+                        if outer.health_failures_remaining > 0:
+                            outer.health_failures_remaining -= 1
+                            fail = True
+                        else:
+                            fail = False
+                    if fail:
+                        self._json(503, {"ok": False, "error": "sidecar_busy"})
+                    else:
+                        self._json(200, {"ok": True, "runtime": "rust", "healthy": True})
                     return
                 self._json(404, {"ok": False, "error": "not_found"})
 
@@ -1856,6 +1866,40 @@ class SelfAuditAndSettingsTests(MightyOpsTestCase):
         status, prefs = self.request("GET", "/api/rooms/hidden")
         self.assertEqual(status, 200, prefs)
         return list(prefs["hidden_room_ids"])
+
+
+class RuntimeHealthProbeRetryTests(MightyOpsTestCase):
+    use_rust_mock = True
+
+    def test_single_transient_health_failure_recovers_on_retry(self) -> None:
+        assert self.rust is not None
+        with self.rust.lock:
+            self.rust.requests.clear()
+        self.rust.health_failures_remaining = 1
+
+        status, payload = self.request("GET", "/api/hubbot/runtime")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["runtime"], "rust")
+        self.assertTrue(payload["rust_healthy"], payload)
+        self.assertEqual(payload["rust_health"]["runtime"], "rust")
+        probes = self.rust.received("GET", "/health")
+        self.assertEqual(len(probes), 2, probes)
+
+    def test_consecutive_health_failures_report_unhealthy(self) -> None:
+        assert self.rust is not None
+        with self.rust.lock:
+            self.rust.requests.clear()
+        self.rust.health_failures_remaining = 2
+
+        status, payload = self.request("GET", "/api/hubbot/runtime")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["runtime"], "rust")
+        self.assertFalse(payload["rust_healthy"])
+        self.assertNotIn("rust_health", payload)
+        probes = self.rust.received("GET", "/health")
+        self.assertEqual(len(probes), 2, probes)
 
 
 class BotReportDigestionTests(MightyOpsTestCase):
