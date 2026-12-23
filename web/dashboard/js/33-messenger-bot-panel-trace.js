@@ -250,6 +250,8 @@ function humanizeTraceToolPurpose(name, summary) {
   update_room: ['대화방 설정 수정', 'Update room'],
   delete_room: ['대화방 삭제', 'Delete room'],
   decide_approval: ['승인 요청 처리', 'Decide approval'],
+  vault_proxy_fetch: ['볼트 프록시 조회', 'Fetch via vault proxy'],
+  request_vault_lease: ['볼트 임시 임대 요청', 'Request vault lease'],
  };
  const known = labels[key];
  if (known) return t(known[0], known[1]);

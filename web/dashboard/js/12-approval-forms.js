@@ -89,8 +89,72 @@ function approvalFieldId(field, idx) {
 
 function approvalFieldType(field) {
  const raw = text(field && field.type).trim().toLowerCase();
- const allowed = ['single_select', 'multi_select', 'text', 'textarea', 'number', 'toggle', 'date', 'time'];
+ const allowed = ['single_select', 'multi_select', 'text', 'textarea', 'number', 'toggle', 'date', 'time', 'secret'];
  return allowed.includes(raw) ? raw : 'text';
+}
+
+function approvalRequiresVaultAdmin(ap) {
+ if (!ap || typeof ap !== 'object') return false;
+ if (ap.vault_lease && typeof ap.vault_lease === 'object') return true;
+ return approvalFieldList(ap).some(field => approvalFieldType(field) === 'secret');
+}
+
+function approvalVaultStoredLabel(value, field) {
+ const fieldSecret = Boolean(field && approvalFieldType(field) === 'secret');
+ const obj = value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+ const objectStored = Boolean(obj && (obj.stored === true || obj.vault_ref != null || obj.vault_name != null));
+ if (!fieldSecret && !objectStored) return null;
+ let ref = '';
+ if (obj) {
+  ref = text(obj.vault_ref != null ? obj.vault_ref : (obj.vault_name != null ? obj.vault_name : '')).trim();
+ }
+ if (!ref && field) {
+  ref = text(field.vault_ref != null ? field.vault_ref : (field.vault_name != null ? field.vault_name : (field.name != null ? field.name : ''))).trim();
+ }
+ if (!ref) ref = 'secret';
+ if (!ref.startsWith('vault://')) ref = 'vault://' + ref;
+ return '🔒 볼트 저장됨 (' + ref + ')';
+}
+
+function renderApprovalVaultLeaseBanner(ap, card) {
+ if (!ap || !card || !ap.vault_lease || typeof ap.vault_lease !== 'object') return null;
+ const lease = ap.vault_lease;
+ const entryName = text(lease.entry_name != null ? lease.entry_name : lease.entry).trim();
+ const botId = text(lease.bot_id != null ? lease.bot_id : '').trim();
+ const ttlRaw = lease.ttl_seconds != null ? lease.ttl_seconds : lease.ttl;
+ const ttlText = text(ttlRaw).trim();
+ const reason = text(lease.reason != null ? lease.reason : '').trim();
+ const banner = el('div', 'ap-vault-lease');
+ banner.setAttribute('role', 'note');
+ banner.dataset.entryName = entryName;
+ banner.dataset.botId = botId;
+ banner.dataset.ttlSeconds = ttlText;
+ banner.append(el('div', 'ap-vault-lease-title', '🔐 볼트 1회성 임대 요청'));
+ const facts = el('div', 'ap-vault-lease-facts');
+ const addFact = (label, value) => {
+  const fact = el('span', 'ap-vault-lease-fact');
+  fact.append(el('strong', '', label), el('span', '', value));
+  facts.append(fact);
+ };
+ addFact(t('비밀값', 'Secret'), entryName || '-');
+ addFact(t('대상 봇', 'Bot'), botId || '-');
+ addFact(t('유효 시간', 'TTL'), (ttlText || '-') + (ttlText ? t('초', 's') : ''));
+ banner.append(facts);
+ const quote = el('blockquote', 'ap-vault-lease-quote');
+ quote.append(el('div', 'ap-vault-lease-quote-label', '봇 요청 사유 (미검증)'));
+ quote.append(el('div', 'ap-vault-lease-quote-text', reason || t('사유 없음', 'No reason provided')));
+ banner.append(quote);
+ banner.append(el('div', 'ap-vault-lease-warning', t('승인하면 해당 봇에게 이 비밀값의 1회성 평문 조회 권한이 부여됩니다.', 'Approving grants this bot one-time plaintext retrieval of the secret.')));
+ card.append(banner);
+ return banner;
+}
+
+function clearApprovalSecretInputs(root) {
+ const scope = root && typeof root.querySelectorAll === 'function' ? root : (typeof document !== 'undefined' ? document : null);
+ if (!scope || typeof scope.querySelectorAll !== 'function') return;
+ for (const node of scope.querySelectorAll('input[data-ap-secret-input],textarea[data-ap-secret-input],.ap-secret-input,.ap-secret-pem')) {
+  if (node) node.value = '';
+ }
 }
 
 function approvalFieldLabel(field, idx) {
@@ -279,6 +343,7 @@ function syncApprovalDraftFromForm(formWrap) {
   const fid = text(wrapper.dataset.fieldId).trim();
   const type = formWrap.dataset.approvalMode === 'fields' ? (wrapper.dataset.fieldType || 'text') : 'text';
   if (!fid) continue;
+  if (type === 'secret') continue;
   if (type === 'toggle') {
    const cb = wrapper.querySelector('.ap-toggle-input');
    draft.fields[fid] = Boolean(cb && cb.checked);
@@ -337,6 +402,7 @@ function applyApprovalDraftToForm(formWrap) {
  for (const wrapper of formWrap.querySelectorAll('.ap-form-field')) {
   const fid = text(wrapper.dataset.fieldId).trim();
   const type = wrapper.dataset.fieldType || 'text';
+  if (type === 'secret') continue;
   if (!fid || !Object.prototype.hasOwnProperty.call(draft.fields || {}, fid)) continue;
   const value = draft.fields[fid];
   const otherOpen = Boolean(draft.fieldOtherOpen && draft.fieldOtherOpen[fid]);
@@ -598,6 +664,9 @@ function renderApprovalFieldsForm(ap, card, surfaceKey) {
   let otherRow = null;
   let otherToggle = null;
   let otherInput = null;
+  let secretInputRef = null;
+  let secretAreaRef = null;
+  let pemToggleRef = null;
   if (type === 'single_select' || type === 'multi_select') {
    const options = approvalNormalizeOptions(field.options);
    const allowOther = field.allow_other === true;
@@ -677,6 +746,85 @@ function renderApprovalFieldsForm(ap, card, surfaceKey) {
    }
    displayNodes.push(group);
    if (otherRow) displayNodes.push(otherRow);
+  } else if (type === 'secret') {
+   const vaultName = text(field.vault_name != null ? field.vault_name : (field.name != null ? field.name : fid)).trim() || fid;
+   const serviceHint = text(field.service_hint != null ? field.service_hint : field.service).trim();
+   const target = el('div', 'ap-secret-target');
+   target.dataset.vaultName = vaultName;
+   target.append(el('span', 'ap-secret-target-label', '🔐 볼트 생성 전용'), el('strong', 'ap-secret-target-name', 'vault://' + vaultName));
+   if (serviceHint) target.append(el('span', 'ap-secret-target-service', serviceHint));
+   displayNodes.push(target);
+   const secretInput = document.createElement('input');
+   secretInput.type = 'password';
+   secretInput.id = baseId;
+   secretInput.className = 'ap-field-control ap-secret-input';
+   secretInput.autocomplete = 'new-password';
+   secretInput.dataset.apSecretInput = '1';
+   secretInput.setAttribute('aria-describedby', descText ? (descId + ' ' + errId) : errId);
+   if (required) secretInput.setAttribute('aria-required', 'true');
+   const eyeBtn = el('button', 'ap-secret-eye', t('표시', 'Show'));
+   eyeBtn.type = 'button';
+   eyeBtn.setAttribute('aria-pressed', 'false');
+   eyeBtn.setAttribute('aria-label', t('비밀값 표시 전환', 'Toggle secret visibility'));
+   eyeBtn.addEventListener('click', event => {
+    event.stopPropagation();
+    const reveal = secretInput.type === 'password';
+    secretInput.type = reveal ? 'text' : 'password';
+    eyeBtn.textContent = reveal ? t('숨기기', 'Hide') : t('표시', 'Show');
+    eyeBtn.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+   });
+   const singleRow = el('div', 'ap-secret-single-row');
+   singleRow.append(secretInput, eyeBtn);
+   displayNodes.push(singleRow);
+   const pemToggle = document.createElement('input');
+   pemToggle.type = 'checkbox';
+   pemToggle.id = baseId + '-pem';
+   pemToggle.className = 'ap-secret-pem-toggle';
+   pemToggle.setAttribute('aria-label', t('여러 줄 키(PEM)', 'Multi-line key (PEM)'));
+   const pemToggleRow = el('label', 'ap-secret-pem-toggle-row');
+   pemToggleRow.setAttribute('for', pemToggle.id);
+   pemToggleRow.append(pemToggle, el('span', 'ap-secret-pem-label', t('여러 줄 키(PEM)', 'Multi-line key (PEM)')));
+   displayNodes.push(pemToggleRow);
+   const pemWrap = el('div', 'ap-secret-pem-wrap');
+   pemWrap.hidden = true;
+   const secretArea = document.createElement('textarea');
+   secretArea.id = baseId + '-pem-input';
+   secretArea.rows = 4;
+   secretArea.autocomplete = 'off';
+   secretArea.spellcheck = false;
+   secretArea.className = 'ap-field-control ap-secret-pem';
+   secretArea.dataset.apSecretInput = '1';
+   secretArea.placeholder = t('PEM 키 전체를 붙여넣으세요', 'Paste the full PEM key');
+   secretArea.setAttribute('aria-describedby', descText ? (descId + ' ' + errId) : errId);
+   secretArea.setAttribute('aria-label', labelText + ' ' + t('여러 줄 키', 'multi-line key'));
+   if (required) secretArea.setAttribute('aria-required', 'true');
+   const pemEyeBtn = el('button', 'ap-secret-eye ap-secret-pem-eye', t('표시', 'Show'));
+   pemEyeBtn.type = 'button';
+   pemEyeBtn.setAttribute('aria-pressed', 'false');
+   pemEyeBtn.setAttribute('aria-label', t('PEM 값 표시 전환', 'Toggle PEM visibility'));
+   pemEyeBtn.addEventListener('click', event => {
+    event.stopPropagation();
+    const reveal = secretArea.classList.toggle('is-revealed');
+    pemEyeBtn.textContent = reveal ? t('숨기기', 'Hide') : t('표시', 'Show');
+    pemEyeBtn.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+   });
+   pemToggle.addEventListener('change', () => {
+    const pemOn = Boolean(pemToggle.checked);
+    singleRow.hidden = pemOn;
+    pemWrap.hidden = !pemOn;
+    if (!pemOn) {
+     secretArea.classList.remove('is-revealed');
+     pemEyeBtn.textContent = t('표시', 'Show');
+     pemEyeBtn.setAttribute('aria-pressed', 'false');
+    }
+   });
+   pemWrap.append(secretArea, pemEyeBtn);
+   displayNodes.push(pemWrap);
+   controls.push(secretInput, secretArea);
+   wrapper.dataset.secretField = '1';
+   secretInputRef = secretInput;
+   secretAreaRef = secretArea;
+   pemToggleRef = pemToggle;
   } else if (type === 'toggle') {
    const initialToggle = existingHasField ? Boolean(draftValue) : approvalFieldDefaultValue(field, 'toggle');
    const toggleInput = document.createElement('input');
@@ -737,7 +885,7 @@ function renderApprovalFieldsForm(ap, card, surfaceKey) {
   }
   for (const node of displayNodes) wrapper.append(node);
   wrapper.append(errNode);
-  const ref = { field, fid, type, idx, labelText, wrapper, errNode, controls, otherRow, otherToggle, otherInput };
+  const ref = { field, fid, type, idx, labelText, wrapper, errNode, controls, otherRow, otherToggle, otherInput, secretInput: secretInputRef, secretArea: secretAreaRef, pemToggle: pemToggleRef };
   refs.push(ref);
   wrapper.addEventListener('input', () => {
    setApprovalFieldError(ref, '');
@@ -806,6 +954,15 @@ function collectApprovalFieldAnswers(refs, summary) {
    }
    value = selected;
    if (!message && required && !selected.length) message = t('하나 이상 선택해 주세요.', 'Select at least one option.');
+  } else if (type === 'secret') {
+   const pemToggle = ref.pemToggle || wrapper.querySelector('.ap-secret-pem-toggle');
+   const pemOn = Boolean(pemToggle && pemToggle.checked);
+   const control = pemOn
+    ? (ref.secretArea || wrapper.querySelector('textarea.ap-secret-pem'))
+    : (ref.secretInput || wrapper.querySelector('input.ap-secret-input'));
+   const raw = control ? String(control.value || '') : '';
+   value = pemOn ? raw.replace(/\r\n/g, '\n').trim() : raw.trim();
+   if (!value && required) message = t('필수 항목입니다.', 'This field is required.');
   } else if (type === 'toggle') {
    const input = wrapper.querySelector('.ap-toggle-input');
    value = Boolean(input && input.checked);
@@ -843,7 +1000,7 @@ function collectApprovalFieldAnswers(refs, summary) {
   }
   if (message) errors.push({ ref, message });
   const blankOptional = !required && (
-   (type === 'number' || type === 'date' || type === 'time' || type === 'text' || type === 'textarea' || type === 'single_select')
+   (type === 'number' || type === 'date' || type === 'time' || type === 'text' || type === 'textarea' || type === 'single_select' || type === 'secret')
    && (value === '' || value == null)
   );
   if (!blankOptional) answers[fid] = value;
@@ -863,6 +1020,8 @@ function renderDelegatedApprovalCardForm(ap, card, surfaceKey) {
 }
 
 function formatApprovalAnswerValue(value, field) {
+ const vaultStored = approvalVaultStoredLabel(value, field);
+ if (vaultStored) return vaultStored;
  if (Array.isArray(value)) {
   const list = value.map(item => text(item).trim()).filter(Boolean);
   return list.length ? list.join(', ') : '-';
@@ -966,6 +1125,7 @@ function approvalDecisionPayload(ap, card, selectedOption) {
   for (const [idx, field] of approvalFieldList(ap).entries()) {
    const fid = approvalFieldId(field, idx);
    const type = approvalFieldType(field);
+   if (type === 'secret') continue;
    const existing = draft.fields && Object.prototype.hasOwnProperty.call(draft.fields, fid)
     ? draft.fields[fid]
     : approvalFieldDefaultValue(field, type);
