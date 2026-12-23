@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -25,6 +26,22 @@ const String _kWideSubscriptionTable = '''
 | LiveKit | demo_team | Ship | 12/20 | on | \$0 | \$0 | 실시간 통화 |
 | Claude | demo_team | Max | 12/25 | on | \$100 | \$100 | 메인 개발 |
 ''';
+
+
+double _relativeLuminance(Color color) {
+  double lin(double channel) => channel <= 0.03928
+      ? channel / 12.92
+      : math.pow((channel + 0.055) / 1.055, 2.4).toDouble();
+  return 0.2126 * lin(color.r) + 0.7152 * lin(color.g) + 0.0722 * lin(color.b);
+}
+
+double _contrastRatio(Color fg, Color bg) {
+  final l1 = _relativeLuminance(fg);
+  final l2 = _relativeLuminance(bg);
+  final lighter = math.max(l1, l2);
+  final darker = math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -268,5 +285,95 @@ flutter test
     // Let the check-state reset timer finish cleanly so no pending timers remain.
     await tester.pump(const Duration(milliseconds: 1600));
     expect(find.byIcon(Icons.copy_rounded), findsOneWidget);
+  });
+
+  group('Issue #253 — dark-mode rich text WCAG AA contrast', () {
+    test(
+      'links, plain URLs, mentions and inline code stay >= 4.5:1 in all bubble/theme combinations',
+      () {
+        for (final isMine in [true, false]) {
+          for (final isDark in [true, false]) {
+            final bubbleBg = isMine
+                ? (isDark ? AppColors.myBubbleDark : AppColors.myBubbleLight)
+                : (isDark ? AppColors.peerBubbleDark : AppColors.peerBubbleLight);
+            final bubbleFg = isMine
+                ? (isDark
+                      ? AppColors.myBubbleTextDark
+                      : AppColors.myBubbleText)
+                : (isDark
+                      ? const Color(0xFFEEF3FB)
+                      : const Color(0xFF111827));
+            final baseStyle = TextStyle(
+              fontSize: 13.5,
+              height: 1.44,
+              color: bubbleFg,
+            );
+            final combos = <(String, String, bool)>[
+              (
+                'https://example.com/docs',
+                'https://example.com/docs',
+                true,
+              ),
+              ('[릴리스 링크](https://example.com/release)', '릴리스 링크', true),
+              ('@운영봇 확인해줘', '@운영봇', false),
+            ];
+            for (final (input, expectedText, isLink) in combos) {
+              final spans = buildRichMarkdownInlineSpans(
+                input,
+                baseStyle,
+                isDark: isDark,
+                isMine: isMine,
+              );
+              final span = spans
+                  .whereType<TextSpan>()
+                  .firstWhere((s) => s.text == expectedText);
+              final color = span.style?.color;
+              expect(
+                color,
+                isNotNull,
+                reason: 'missing color for "$expectedText" (mine=$isMine dark=$isDark)',
+              );
+              final ratio = _contrastRatio(color!, bubbleBg);
+              expect(
+                ratio,
+                greaterThanOrEqualTo(4.5),
+                reason:
+                    '"$expectedText" contrast $ratio < 4.5 (mine=$isMine dark=$isDark, color=$color, bg=$bubbleBg)',
+              );
+              if (isLink) {
+                expect(span.style?.decoration, TextDecoration.underline);
+                expect(
+                  span.style?.decorationColor,
+                  color,
+                  reason: 'link underline must match link text color',
+                );
+              }
+            }
+
+            final codeSpans = buildRichMarkdownInlineSpans(
+              '값은 `v0.5.3` 입니다',
+              baseStyle,
+              isDark: isDark,
+              isMine: isMine,
+            );
+            final codeSpan = codeSpans
+                .whereType<TextSpan>()
+                .firstWhere((s) => s.text == 'v0.5.3');
+            final codeColor = codeSpan.style?.color;
+            final codeBg = codeSpan.style?.backgroundColor;
+            expect(codeColor, isNotNull);
+            expect(codeBg, isNotNull);
+            final effectiveCodeBg = Color.alphaBlend(codeBg!, bubbleBg);
+            final codeRatio = _contrastRatio(codeColor!, effectiveCodeBg);
+            expect(
+              codeRatio,
+              greaterThanOrEqualTo(4.5),
+              reason:
+                  'inline code contrast $codeRatio < 4.5 (mine=$isMine dark=$isDark)',
+            );
+          }
+        }
+      },
+    );
   });
 }

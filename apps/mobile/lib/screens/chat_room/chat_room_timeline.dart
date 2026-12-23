@@ -1181,16 +1181,20 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                                   estimateReadingMinutes(
                                                     displayText,
                                                   );
+                                              final myBubbleFg = isDark
+                                                  ? AppColors.myBubbleTextDark
+                                                  : AppColors.myBubbleText;
                                               final badgeBg = isMine
-                                                  ? AppColors.myBubbleText
-                                                        .withValues(alpha: 0.10)
+                                                  ? myBubbleFg.withValues(
+                                                        alpha: 0.10,
+                                                      )
                                                   : (isDark
                                                         ? AppColors.darkCard
                                                         : const Color(
                                                             0xFFF1F5F9,
                                                           ));
                                               final badgeFg = isMine
-                                                  ? AppColors.myBubbleText
+                                                  ? myBubbleFg
                                                   : (isDark
                                                         ? AppColors.teal
                                                         : const Color(

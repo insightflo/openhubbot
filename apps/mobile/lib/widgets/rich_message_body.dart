@@ -301,17 +301,19 @@ List<InlineSpan> buildRichMarkdownInlineSpans(
   if (matches.isEmpty) {
     return [TextSpan(text: text, style: baseStyle)];
   }
-  final mentionColor = isMine
-      ? const Color(0xFF0A4F48)
+  // Outgoing dark bubbles (myBubbleDark #134E4A) need a bright mint-teal
+  // foreground; dark ink #0A4F48 on #134E4A falls below WCAG AA.
+  final linkColor = isMine
+      ? (isDark ? const Color(0xFF99F6E4) : const Color(0xFF0A4F48))
       : (isDark ? AppColors.teal : AppColors.lightTeal);
+  final mentionColor = linkColor;
   final codeBg = isMine
-      ? Colors.black.withValues(alpha: 0.08)
+      ? (isDark
+            ? Colors.white.withValues(alpha: 0.12)
+            : Colors.black.withValues(alpha: 0.08))
       : (isDark
             ? Colors.white.withValues(alpha: 0.10)
             : Colors.black.withValues(alpha: 0.06));
-  final linkColor = isMine
-      ? const Color(0xFF0A4F48)
-      : (isDark ? AppColors.teal : AppColors.lightTeal);
 
   final spans = <InlineSpan>[];
   void openLink(String url, String? label) {
@@ -371,6 +373,7 @@ List<InlineSpan> buildRichMarkdownInlineSpans(
           style: baseStyle.copyWith(
             color: linkColor,
             decoration: TextDecoration.underline,
+            decorationColor: linkColor,
             fontWeight: FontWeight.w600,
           ),
           recognizer: linkRecognizer(url, label),
@@ -389,6 +392,7 @@ List<InlineSpan> buildRichMarkdownInlineSpans(
           style: baseStyle.copyWith(
             color: linkColor,
             decoration: TextDecoration.underline,
+            decorationColor: linkColor,
             fontWeight: FontWeight.w600,
           ),
           recognizer: linkRecognizer(cleanUrl, null),
@@ -553,12 +557,16 @@ class RichMessageBody extends StatelessWidget {
         baseStyle.color ?? (isDark ? AppColors.darkText : AppColors.lightText);
     final borderColor = fg.withValues(alpha: isDark ? 0.18 : 0.15);
     final headerBg = isMine
-        ? Colors.black.withValues(alpha: 0.09)
+        ? (isDark
+              ? Colors.white.withValues(alpha: 0.12)
+              : Colors.black.withValues(alpha: 0.09))
         : (isDark
               ? Colors.white.withValues(alpha: 0.08)
               : const Color(0xFFF1F5F9));
     final stripeBg = isMine
-        ? Colors.black.withValues(alpha: 0.03)
+        ? (isDark
+              ? Colors.white.withValues(alpha: 0.06)
+              : Colors.black.withValues(alpha: 0.03))
         : (isDark
               ? Colors.white.withValues(alpha: 0.03)
               : const Color(0xFFF8FAFC));
@@ -711,7 +719,9 @@ class _CopyableCodeCardState extends State<_CopyableCodeCard> {
   @override
   Widget build(BuildContext context) {
     final bg = widget.isMine
-        ? Colors.black.withValues(alpha: 0.08)
+        ? (widget.isDark
+              ? Colors.white.withValues(alpha: 0.12)
+              : Colors.black.withValues(alpha: 0.08))
         : (widget.isDark
               ? Colors.black.withValues(alpha: 0.28)
               : const Color(0xFFF1F5F9));

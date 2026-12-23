@@ -305,11 +305,14 @@ class _MarkdownTableWithCsvCardState extends State<_MarkdownTableWithCsvCard> {
   @override
   Widget build(BuildContext context) {
     final isKo = Localizations.maybeLocaleOf(context)?.languageCode == 'ko';
+    final myBubbleFg = widget.isDark
+        ? AppColors.myBubbleTextDark
+        : AppColors.myBubbleText;
     final btnFg = widget.isMine
-        ? AppColors.myBubbleText
+        ? myBubbleFg
         : (widget.isDark ? AppColors.teal : const Color(0xFF0A534D));
     final copiedFg = widget.isMine
-        ? AppColors.myBubbleText
+        ? myBubbleFg
         : (widget.isDark ? AppColors.emerald : AppColors.emeraldLightText);
     final label = _copied
         ? (isKo ? 'CSV 복사됨' : 'CSV Copied')
@@ -435,21 +438,26 @@ class _ExpandableCodeCardState extends State<_ExpandableCodeCard> {
 
   @override
   Widget build(BuildContext context) {
+    final myBubbleFg = widget.isDark
+        ? AppColors.myBubbleTextDark
+        : AppColors.myBubbleText;
     final bg = widget.isMine
-        ? Colors.black.withValues(alpha: 0.08)
+        ? (widget.isDark
+              ? Colors.white.withValues(alpha: 0.12)
+              : Colors.black.withValues(alpha: 0.08))
         : (widget.isDark ? const Color(0xFF0E1520) : const Color(0xFFF1F5F9));
     final codeFg = widget.isMine
-        ? AppColors.myBubbleText
+        ? myBubbleFg
         : (widget.isDark ? AppColors.darkText : AppColors.lightText);
     final headerFg = widget.isMine
-        ? AppColors.myBubbleText
+        ? myBubbleFg
         : (widget.isDark ? AppColors.darkSoft : AppColors.slateLightText);
     final accentFg = widget.isMine
-        ? AppColors.myBubbleText
+        ? myBubbleFg
         : (widget.isDark ? AppColors.teal : const Color(0xFF0A534D));
     final border = codeFg.withValues(alpha: 0.16);
     final copiedColor = widget.isMine
-        ? AppColors.myBubbleText
+        ? myBubbleFg
         : (widget.isDark ? AppColors.emerald : AppColors.emeraldLightText);
     final isKo = Localizations.maybeLocaleOf(context)?.languageCode == 'ko';
     final copyTooltip = _copied
