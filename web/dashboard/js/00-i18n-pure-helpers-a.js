@@ -88,6 +88,7 @@ function setTextIfChanged(node, next) {
 function hasSelectionInside(container) {
  if (!container) return false;
  if (pointerSelectingText) return true;
+ if (typeof isApprovalFormFocused === 'function' && isApprovalFormFocused(container)) return true;
  const sel = window.getSelection && window.getSelection();
  if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
  const anchor = sel.anchorNode, focus = sel.focusNode;
