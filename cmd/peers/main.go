@@ -1048,6 +1048,8 @@ func cmdApprovalWithIO(ctx context.Context, hc *hub.Client, cmd string, args []s
 		args = args[1:]
 	}
 	var summary, room, requester, titleFlag, fromFlag *string
+	var fieldsJSON *string
+	var multiSelect, allowOther *bool
 	var options stringSliceFlag
 	_, pos, err := parseFlagsTo("approval request", args, stdout, func(f *flag.FlagSet) {
 		summary = f.String("summary", "", "summary")
@@ -1056,6 +1058,9 @@ func cmdApprovalWithIO(ctx context.Context, hc *hub.Client, cmd string, args []s
 		titleFlag = f.String("title", "", "title")
 		fromFlag = f.String("from", "", "requester")
 		f.Var(&options, "option", "choice option (repeatable, 2-6 options make a multi-choice card)")
+		multiSelect = f.Bool("multi-select", false, "allow selecting multiple options (requires --option 2-6 labels)")
+		allowOther = f.Bool("allow-other", false, "allow a free-text custom choice (requires --option 2-6 labels)")
+		fieldsJSON = f.String("fields-json", "", "interactive form fields as a JSON array")
 	})
 	if errors.Is(err, errHelpShown) {
 		return 0
@@ -1075,7 +1080,22 @@ func cmdApprovalWithIO(ctx context.Context, hc *hub.Client, cmd string, args []s
 	if *fromFlag != "" {
 		*requester = *fromFlag
 	}
-	out, err := hc.RequestApproval(ctx, title, *summary, *room, *requester, options...)
+	var out map[string]any
+	if *multiSelect || *allowOther || *fieldsJSON != "" {
+		spec := hub.ApprovalRequestSpec{
+			Title:        title,
+			Summary:      *summary,
+			SourceRoomID: *room,
+			RequesterID:  *requester,
+			Options:      []string(options),
+			MultiSelect:  *multiSelect,
+			AllowOther:   *allowOther,
+			FieldsJSON:   *fieldsJSON,
+		}
+		out, err = hc.RequestApprovalWithSpec(ctx, spec)
+	} else {
+		out, err = hc.RequestApproval(ctx, title, *summary, *room, *requester, options...)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "approval: %v\n", err)
 		return 1

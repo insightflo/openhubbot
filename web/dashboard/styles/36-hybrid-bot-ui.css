@@ -296,3 +296,39 @@
 @media (prefers-reduced-motion:reduce){.ktm-read-settle-bar{animation:none;transform:scaleX(0)}.ktm-room-row-wrap.ktm-flip-settling{transition:none}}
 :root.reduced-motion .ktm-read-settle-bar{animation:none;transform:scaleX(0)}
 :root.reduced-motion .ktm-room-row-wrap.ktm-flip-settling{transition:none}
+
+/* --- Track 3: Interactive approval forms (Mode B chips + Mode C fields) --- */
+.approval-form-card{display:grid;gap:8px;min-width:0;margin-top:2px;color:var(--text)}
+.ap-chip-row{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.ap-chip-opt{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;border:1px solid var(--border);background:var(--input-bg);color:var(--text);font-size:11.5px;font-weight:600;line-height:1.35;cursor:pointer;min-width:0;max-width:100%;transition:border-color .12s ease-out,background-color .12s ease-out,color .12s ease-out}
+.ap-chip-opt input{width:auto;min-width:0;margin:0;accent-color:var(--teal);flex-shrink:0}
+.ap-chip-opt:hover{border-color:var(--teal)}
+.ap-chip-opt:has(input:checked){border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
+.ap-chip-opt:has(input:focus-visible){outline:2px solid var(--teal);outline-offset:1px}
+.ap-other-row{display:grid;gap:4px;min-width:0}
+.ap-other-row[hidden]{display:none!important}
+.ap-other-row input{width:100%;max-width:100%;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);color:var(--text);padding:7px 9px;font-size:12px}
+.ap-form-field{display:grid;gap:4px;min-width:0;padding:2px 0}
+.ap-form-label{display:flex;align-items:center;gap:4px;margin:0;font-size:11.5px;font-weight:700;color:var(--text);line-height:1.35;min-width:0}
+.ap-req{color:var(--error-text);font-weight:800}
+.ap-form-desc{margin:0;font-size:11px;line-height:1.4;color:var(--soft);overflow-wrap:anywhere}
+.ap-field-control{width:100%;max-width:100%;min-width:0;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);color:var(--text);padding:7px 9px;font-size:12px}
+textarea.ap-field-control{min-height:64px;resize:vertical}
+.ap-field-control:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.ap-form-err-summary{display:grid;gap:2px;padding:6px 9px;border-radius:8px;border:1px solid var(--danger-border);background:var(--error-bg);color:var(--error-text);font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+.ap-form-err-summary[hidden]{display:none!important}
+.ap-form-err{margin:0;font-size:11px;line-height:1.35;color:var(--error-text);overflow-wrap:anywhere}
+.ap-form-err[hidden]{display:none!important}
+.approval-form-card [aria-invalid="true"]{border-color:var(--error-text)}
+.ap-toggle-row{display:flex;align-items:center;gap:8px;min-height:24px}
+.ap-toggle-input{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+.ap-toggle-track{position:relative;display:inline-flex;align-items:center;width:38px;height:22px;border-radius:999px;border:1px solid var(--ktm-switch-off-border);background:var(--ktm-switch-off-bg);cursor:pointer;flex-shrink:0;transition:background-color .12s ease-out,border-color .12s ease-out}
+.ap-toggle-thumb{position:absolute;left:2px;width:16px;height:16px;border-radius:999px;background:var(--ktm-switch-off-thumb);transition:transform .12s ease-out}
+.ap-toggle-input:checked + .ap-toggle-track{background:var(--ktm-switch-on-bg);border-color:var(--ktm-switch-on-bg)}
+.ap-toggle-input:checked + .ap-toggle-track .ap-toggle-thumb{transform:translateX(16px);background:var(--ktm-switch-on-thumb)}
+.ap-toggle-input:focus-visible + .ap-toggle-track{outline:2px solid var(--teal);outline-offset:2px}
+.ap-answers-summary{display:grid;gap:4px;margin:6px 0 0;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--panel-card-head)}
+.ap-answers-row{display:grid;grid-template-columns:minmax(84px,auto) minmax(0,1fr);gap:8px;font-size:11.5px;line-height:1.45}
+.ap-answers-row dt{color:var(--soft);font-weight:700;overflow-wrap:anywhere}
+.ap-answers-row dd{margin:0;color:var(--text);overflow-wrap:anywhere;white-space:pre-wrap}
+@media (prefers-reduced-motion:reduce){.ap-chip-opt,.ap-toggle-track,.ap-toggle-thumb{transition:none}}

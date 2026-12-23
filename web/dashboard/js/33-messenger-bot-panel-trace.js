@@ -988,7 +988,7 @@ function renderBotPanelApprovalsTab(body, model) {
  list.style.flexDirection = 'column';
  list.style.gap = '6px';
  for (const ap of model.approvals) {
-  const card = typeof renderApprovalCard === 'function' ? renderApprovalCard(ap) : null;
+  const card = typeof renderApprovalCard === 'function' ? renderApprovalCard(ap, 'trace') : null;
   if (card) list.append(card);
   else {
    const row = el('button', 'ktm-bp-row');

@@ -733,6 +733,844 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(ok_dash["approval"]["status"], "approved")
 
 
+    # --- Track 1: Interactive approval forms (Mode B & Mode C) ------------
+
+    def _create_approval_body(self, body: dict, expected: int = 201) -> tuple[int, dict]:
+        payload = {"requester_id": self.ids["bot_a"], **body}
+        return self._req("POST", "/api/approvals", payload, expected=expected)
+
+    def _decide(self, approval_id: int, body: dict, expected: int | None = None) -> tuple[int, dict]:
+        payload = {"decided_by": self.ids["human"], **body}
+        return self._req("POST", f"/api/approvals/{approval_id}/decide", payload, expected=expected)
+
+    def test_mode_c_omitted_blank_optional_fields_round_trip(self) -> None:
+        fields = [
+            {"id": "memo", "label": "메모", "type": "text", "required": True},
+            {"id": "qty", "label": "수량", "type": "number", "required": False},
+            {"id": "day", "label": "날짜", "type": "date", "required": False},
+            {"id": "at", "label": "시간", "type": "time", "required": False},
+            {"id": "extra", "label": "추가 메모", "type": "textarea", "required": False},
+            {
+                "id": "env",
+                "label": "환경",
+                "type": "single_select",
+                "required": False,
+                "options": ["dev", "prod"],
+            },
+        ]
+        _, created = self._create_approval_body(
+            {"title": "선택 입력 검증", "summary": "", "fields": fields}
+        )
+        _, decided = self._decide(
+            created["approval"]["id"],
+            {"decision": "approved", "answers": {"memo": "확인"}},
+            expected=200,
+        )
+        self.assertEqual(decided["approval"]["answers"], {"memo": "확인"})
+
+        _, created_bad = self._create_approval_body(
+            {"title": "빈 문자열 거부", "summary": "", "fields": fields}
+        )
+        _, bad = self._decide(
+            created_bad["approval"]["id"],
+            {"decision": "approved", "answers": {"memo": "확인", "qty": "", "day": "", "at": ""}},
+            expected=400,
+        )
+        self.assertEqual(bad["error"], "invalid_answers")
+
+    def test_internal_context_requires_input_flag_normal_and_repeated_compaction(self) -> None:
+        _, form_created = self._create_approval_body(
+            {
+                "title": "입력 카드",
+                "summary": "설명",
+                "fields": [{"id": "memo", "label": "메모", "type": "text", "required": True}],
+            }
+        )
+        _, option_created = self._create_approval_body(
+            {"title": "선택 카드", "summary": "", "options": ["A", "B"]}
+        )
+        form_id = form_created["approval"]["id"]
+        option_id = option_created["approval"]["id"]
+        _, context = self._req("GET", "/api/hubbot/internal/context", expected=200)
+        pending_by_id = {int(item["id"]): item for item in context["pending_approvals"]}
+        self.assertTrue(pending_by_id[form_id].get("requires_input"), pending_by_id[form_id])
+        self.assertTrue(pending_by_id[option_id].get("requires_input"), pending_by_id[option_id])
+
+        source = BROKER_PATH.read_text(encoding="utf-8")
+        slim_start = source.index("function slimInternalContextApproval")
+        slim_end = source.index("\nconst HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_MAX_BYTES", slim_start)
+        compact_start = source.index("function furtherCompactPendingApprovals")
+        compact_end = source.index("\nfunction enforceHubBotInternalContextByteBudget", compact_start)
+        slim_source = source[slim_start:slim_end]
+        compact_source = source[compact_start:compact_end]
+        approvals = [
+            {
+                "id": 1,
+                "requester_id": "bot",
+                "requester_alias": "Bot",
+                "target_human_id": "human",
+                "title": "아주 긴 제목 " + ("가" * 80),
+                "summary": "요약 " + ("나" * 200),
+                "options": ["A", "B"],
+                "fields": [
+                    {
+                        "id": "memo",
+                        "label": "메모",
+                        "type": "text",
+                        "required": True,
+                        "description": "설명",
+                    }
+                ],
+                "multi_select": False,
+                "allow_other": False,
+                "status": "pending",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "revision": 1,
+                "answers": None,
+            },
+            {
+                "id": 2,
+                "requester_id": "bot",
+                "requester_alias": "Bot",
+                "target_human_id": "human",
+                "title": "옵션 카드 " + ("다" * 80),
+                "summary": "",
+                "options": ["X", "Y"],
+                "fields": [],
+                "multi_select": True,
+                "allow_other": False,
+                "status": "pending",
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "revision": 1,
+                "answers": None,
+            },
+        ]
+        script = f"""
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS = 240;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS = 120;
+const APPROVAL_OPTION_MAX_COUNT = 6;
+function clipTaskSnippet(raw: string, max = 180): string {{
+  const clean = raw.replace(/\\s+/g, " ").trim();
+  const chars = [...clean];
+  return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : clean;
+}}
+type HumanApprovalPublic = any;
+{slim_source}
+{compact_source}
+const approvals = {json.dumps(approvals, ensure_ascii=False)};
+const pending = approvals.map(slimInternalContextApproval);
+let rounds = 0;
+while (furtherCompactPendingApprovals(pending) && rounds < 20) rounds += 1;
+const stable = JSON.parse(JSON.stringify(pending));
+const afterStable = furtherCompactPendingApprovals(pending);
+console.log(JSON.stringify({{ rounds, stable, afterStable, pending }}));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".ts", delete=False, encoding="utf-8") as handle:
+            handle.write(script)
+            script_path = handle.name
+        try:
+            proc = subprocess.run(
+                ["bun", "run", script_path],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        probe = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreater(probe["rounds"], 0)
+        self.assertFalse(probe["afterStable"], "compaction must stabilize")
+        for item in probe["stable"]:
+            self.assertTrue(item.get("requires_input"), item)
+        for item in probe["pending"]:
+            self.assertTrue(item.get("requires_input"), item)
+
+    def test_mode_b_multi_select_relay_decide_fallback_and_cap(self) -> None:
+        _, created = self._create_approval_body(
+            {
+                "title": "복수 선택 카드",
+                "summary": "여러 옵션을 고르세요",
+                "options": ["Alpha", "Beta", "Gamma"],
+                "multi_select": True,
+            }
+        )
+        approval = created["approval"]
+        self.assertEqual(approval["options"], ["Alpha", "Beta", "Gamma"])
+        self.assertTrue(approval["multi_select"])
+        self.assertFalse(approval["allow_other"])
+        self.assertEqual(approval["fields"], [])
+        self.assertIsNone(approval["answers"])
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertIn("[복수 선택]", relay["text"])
+        self.assertLess(relay["text"].index("[복수 선택]"), relay["text"].index("[선택지]"))
+        self.assertIn("[선택지]\n- Alpha\n- Beta\n- Gamma", relay["text"])
+
+        _, decided = self._decide(
+            approval["id"],
+            {"selected_options": ["Beta", "Alpha", "Beta"]},
+            expected=200,
+        )
+        decided_ap = decided["approval"]
+        self.assertEqual(decided_ap["status"], "approved")
+        self.assertEqual(decided_ap["answers"], {"selected_options": ["Beta", "Alpha"]})
+        self.assertEqual(decided_ap["selected_option"], "Beta, Alpha")
+        reply = next(m for m in self._messages() if m["id"] == decided["message_id"])
+        self.assertIn("- 선택: Beta, Alpha", reply["text"])
+        self.assertIn("[응답 JSON]", reply["text"])
+        self.assertIn('{"selected_options":["Beta","Alpha"]}', reply["text"])
+
+        # Legacy single selected_option fallback converts into selected_options.
+        _, created2 = self._create_approval_body(
+            {"title": "레거시 호환", "summary": "", "options": ["X", "Y"], "multi_select": True}
+        )
+        ap2 = created2["approval"]
+        _, decided2 = self._decide(ap2["id"], {"selected_option": "Y"}, expected=200)
+        self.assertEqual(decided2["approval"]["answers"], {"selected_options": ["Y"]})
+        self.assertEqual(decided2["approval"]["selected_option"], "Y")
+
+        # Empty selection is rejected (not decided).
+        _, created3 = self._create_approval_body(
+            {"title": "빈 다중", "summary": "", "options": ["P", "Q"], "multi_select": True}
+        )
+        ap3 = created3["approval"]
+        _, empty = self._decide(ap3["id"], {"decision": "approved", "selected_options": []}, expected=400)
+        self.assertEqual(empty["error"], "invalid_option")
+
+        # Summary caps at 240 chars with an ellipsis while full values live in answers_json.
+        option_a = ("가" * 118) + "01"
+        option_b = ("가" * 118) + "02"
+        _, created4 = self._create_approval_body(
+            {"title": "요약 상한", "summary": "", "options": [option_a, option_b], "multi_select": True}
+        )
+        ap4 = created4["approval"]
+        _, decided4 = self._decide(ap4["id"], {"selected_options": [option_a, option_b]}, expected=200)
+        self.assertLessEqual(len(decided4["approval"]["selected_option"]), 240)
+        self.assertTrue(decided4["approval"]["selected_option"].endswith("…"))
+        self.assertEqual(decided4["approval"]["answers"]["selected_options"], [option_a, option_b])
+
+        # multi_select + allow_other accepts other_text and rejects >400 chars.
+        _, created5 = self._create_approval_body(
+            {
+                "title": "다중 직접입력",
+                "summary": "",
+                "options": ["A", "B"],
+                "multi_select": True,
+                "allow_other": True,
+            }
+        )
+        ap5 = created5["approval"]
+        relay5 = next(m for m in self._messages() if m["id"] == ap5["relay_message_id"])
+        self.assertLess(relay5["text"].index("[복수 선택]"), relay5["text"].index("[선택지]"))
+        self.assertLess(relay5["text"].index("(직접 입력 가능)"), relay5["text"].index("[선택지]"))
+        _, too_long = self._decide(
+            ap5["id"],
+            {"selected_options": ["A"], "other_text": "x" * 401},
+            expected=400,
+        )
+        self.assertEqual(too_long["error"], "other_text_too_long")
+        _, decided5 = self._decide(
+            ap5["id"],
+            {"selected_options": ["A"], "other_text": "custom"},
+            expected=200,
+        )
+        self.assertEqual(
+            decided5["approval"]["answers"],
+            {"selected_options": ["A"], "other_text": "custom"},
+        )
+        self.assertEqual(decided5["approval"]["selected_option"], "A, custom")
+
+    def test_mode_b_allow_other_single_select_conflict_and_limits(self) -> None:
+        _, created = self._create_approval_body(
+            {
+                "title": "직접 입력 단일",
+                "summary": "",
+                "options": ["A", "B"],
+                "allow_other": True,
+            }
+        )
+        approval = created["approval"]
+        self.assertTrue(approval["allow_other"])
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertIn("(직접 입력 가능)", relay["text"])
+        self.assertLess(relay["text"].index("(직접 입력 가능)"), relay["text"].index("[선택지]"))
+        self.assertNotIn("[복수 선택]", relay["text"])
+
+        _, conflict = self._decide(
+            approval["id"],
+            {"selected_option": "A", "other_text": "custom"},
+            expected=400,
+        )
+        self.assertEqual(conflict["error"], "conflicting_selection")
+        _, too_long = self._decide(approval["id"], {"other_text": "x" * 401}, expected=400)
+        self.assertEqual(too_long["error"], "other_text_too_long")
+        _, ok = self._decide(approval["id"], {"other_text": "custom"}, expected=200)
+        self.assertEqual(ok["approval"]["selected_option"], "custom")
+        self.assertEqual(ok["approval"]["answers"], {"selected_option": "custom", "other_text": "custom"})
+        reply = next(m for m in self._messages() if m["id"] == ok["message_id"])
+        self.assertIn("- 직접 입력: custom", reply["text"])
+        self.assertIn("[응답 JSON]", reply["text"])
+
+        # Free-text selected_option is accepted when allow_other is true.
+        _, created2 = self._create_approval_body(
+            {"title": "자유 선택", "summary": "", "options": ["A", "B"], "allow_other": True}
+        )
+        _, ok2 = self._decide(created2["approval"]["id"], {"selected_option": "free choice"}, expected=200)
+        self.assertEqual(ok2["approval"]["selected_option"], "free choice")
+        self.assertEqual(ok2["approval"]["answers"], {"selected_option": "free choice"})
+
+        # Empty (no selected_option/other_text) still fails.
+        _, created3 = self._create_approval_body(
+            {"title": "선택 필요", "summary": "", "options": ["A", "B"], "allow_other": True}
+        )
+        _, empty = self._decide(created3["approval"]["id"], {"decision": "approved"}, expected=400)
+        self.assertEqual(empty["error"], "invalid_option")
+
+    def test_mode_b_flags_require_explicit_valid_options(self) -> None:
+        for extra in (
+            {"multi_select": True},
+            {"allow_other": True},
+            {"multi_select": True, "options": []},
+            {"allow_other": True, "options": ["only-one"]},
+            {"options": ["A\nB", "C"]},
+            {"options": ["A", "B"], "multi_select": "yes"},
+            {"options": ["A", "B"], "allow_other": 1},
+        ):
+            with self.subTest(extra=extra):
+                _, payload = self._create_approval_body(
+                    {"title": "잘못된 플래그", "summary": "선택 1) A 2) B", **extra},
+                    expected=400,
+                )
+                self.assertEqual(payload["error"], "invalid_options")
+
+    def test_mode_c_all_field_types_zero_false_and_default_not_autofilled(self) -> None:
+        fields = [
+            {"id": "name", "label": "이름", "type": "text", "required": True},
+            {"id": "note", "label": "메모", "type": "textarea", "required": False, "default": "prefill"},
+            {"id": "env", "label": "환경", "type": "single_select", "options": ["dev", "prod"], "required": True},
+            {"id": "custom", "label": "직접", "type": "single_select", "options": ["x", "y"], "allow_other": True, "required": False},
+            {"id": "tags", "label": "태그", "type": "multi_select", "options": ["a", "b"], "required": False},
+            {"id": "count", "label": "개수", "type": "number", "min": 0, "max": 5, "required": True},
+            {"id": "confirm", "label": "확인", "type": "toggle", "required": True},
+            {"id": "date", "label": "날짜", "type": "date", "required": True},
+            {"id": "time", "label": "시간", "type": "time", "required": True},
+        ]
+        _, created = self._create_approval_body(
+            {
+                "title": "채널 선택",
+                "summary": "1) 인플로(추천) — 설명\n2) 새 채널 — 설명",
+                "fields": fields,
+            }
+        )
+        approval = created["approval"]
+        self.assertEqual(approval["options"], [])
+        self.assertEqual(approval["fields"][0]["required"], True)
+        self.assertEqual(approval["fields"][6]["required"], True)
+        # Required defaults per type: toggle defaults false only when omitted.
+        _, created_default = self._create_approval_body(
+            {
+                "title": "토글 기본값",
+                "summary": "",
+                "fields": [{"id": "opt", "label": "옵션", "type": "toggle"}],
+            }
+        )
+        self.assertFalse(created_default["approval"]["fields"][0]["required"])
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertIn("[입력 항목]", relay["text"])
+        self.assertNotIn("[선택지]", relay["text"])
+        self.assertIn("이름 (text, 필수)", relay["text"])
+        self.assertIn("환경 (single_select, 필수): dev / prod", relay["text"])
+
+        # Missing answers object -> exact answers_required contract.
+        _, missing = self._decide(approval["id"], {"decision": "approved"}, expected=400)
+        self.assertEqual(missing["error"], "answers_required")
+        self.assertEqual(
+            missing["message"],
+            "이 카드는 입력 양식이 필요합니다. 앱/클라이언트를 최신 버전으로 업데이트해 주세요.",
+        )
+
+        valid_base = {
+            "name": "Kim",
+            "env": "prod",
+            "custom": "custom-value",
+            "tags": ["a", "a", "b"],
+            "count": 0,
+            "confirm": False,
+            "date": "2024-02-29",
+            "time": "23:59",
+        }
+        invalid_answers_cases = [
+            {**valid_base, "unknown_field": "x"},
+            {"name": "Kim"},
+            {**valid_base, "date": "2026-02-30"},
+            {**valid_base, "time": "24:00"},
+            {**valid_base, "time": "9:00"},
+            {**valid_base, "count": "0"},
+            {**valid_base, "count": 6},
+            {**valid_base, "confirm": "false"},
+            {**valid_base, "tags": ["a", "z"]},
+            {**valid_base, "env": "staging"},
+            {**valid_base, "name": "x" * 401},
+            {**valid_base, "custom": "x" * 401},
+        ]
+        for answers in invalid_answers_cases:
+            with self.subTest(answers=answers):
+                _, bad = self._decide(
+                    approval["id"],
+                    {"decision": "approved", "answers": answers},
+                    expected=400,
+                )
+                self.assertEqual(bad["error"], "invalid_answers")
+
+        # Still pending after all rejected attempts; valid answers decide with 0 and false preserved.
+        _, ok = self._decide(approval["id"], {"decision": "approved", "answers": valid_base}, expected=200)
+        decided = ok["approval"]
+        self.assertEqual(decided["status"], "approved")
+        self.assertEqual(decided["answers"]["count"], 0)
+        self.assertIs(decided["answers"]["confirm"], False)
+        self.assertEqual(decided["answers"]["tags"], ["a", "b"])
+        self.assertEqual(decided["answers"]["custom"], "custom-value")
+        self.assertNotIn("note", decided["answers"])
+        reply = next(m for m in self._messages() if m["id"] == ok["message_id"])
+        self.assertIn("- 이름: Kim", reply["text"])
+        self.assertIn("[응답 JSON]", reply["text"])
+        self.assertIn('"count":0', reply["text"])
+
+    def test_mode_c_fields_validation_conflict_size_and_answer_cap(self) -> None:
+        valid_field = {"id": "ok", "label": "확인", "type": "text"}
+        _, conflict = self._create_approval_body(
+            {"title": "충돌", "summary": "", "options": ["A", "B"], "fields": [valid_field]},
+            expected=400,
+        )
+        self.assertEqual(conflict["error"], "conflicting_options_and_fields")
+
+        invalid_fields_cases = [
+            {"title": "빈", "summary": "", "fields": []},
+            {"title": "아님", "summary": "", "fields": "nope"},
+            {"title": "초과", "summary": "", "fields": [
+                {"id": f"f{i}", "label": "L", "type": "text"} for i in range(13)
+            ]},
+            {"title": "나쁜id", "summary": "", "fields": [{"id": "bad id", "label": "L", "type": "text"}]},
+            {"title": "중복id", "summary": "", "fields": [
+                {"id": "same", "label": "A", "type": "text"},
+                {"id": "same", "label": "B", "type": "text"},
+            ]},
+            *[
+                {"title": "프로토", "summary": "", "fields": [{"id": forbidden, "label": "L", "type": "text"}]}
+                for forbidden in ("__proto__", "constructor", "prototype")
+            ],
+            {"title": "줄바꿈", "summary": "", "fields": [{"id": "a", "label": "L\nB", "type": "text"}]},
+            {"title": "옵션줄바꿈", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "single_select", "options": ["A\nB", "C"]}
+            ]},
+            {"title": "비선택옵션", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "text", "options": ["A", "B"]}
+            ]},
+            {"title": "비선택직접", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "text", "allow_other": True}
+            ]},
+            {"title": "선택옵션없음", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "single_select"}
+            ]},
+            {"title": "선택옵션적음", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "single_select", "options": ["A"]}
+            ]},
+            {"title": "선택옵션많음", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "multi_select", "options": [f"O{i}" for i in range(11)]}
+            ]},
+            {"title": "선택옵션중복", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "single_select", "options": ["A", "A"]}
+            ]},
+            {"title": "선택옵션김", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "single_select", "options": ["A", "x" * 121]}
+            ]},
+            {"title": "minmax타입", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "text", "min": 0}
+            ]},
+            {"title": "minmax역전", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "number", "min": 5, "max": 1}
+            ]},
+            {"title": "min문자열", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "number", "min": "1"}
+            ]},
+            {"title": "잘못된기본값", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "number", "default": "zero"}
+            ]},
+            {"title": "잘못된날짜기본값", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "date", "default": "2026-02-30"}
+            ]},
+            {"title": "아닌타입", "summary": "", "fields": [
+                {"id": "a", "label": "L", "type": "unknown"}
+            ]},
+        ]
+        for case in invalid_fields_cases:
+            with self.subTest(title=case["title"]):
+                _, payload = self._create_approval_body(case, expected=400)
+                self.assertEqual(payload["error"], "invalid_fields", payload)
+
+        # fields_json > 8,192 UTF-8 bytes -> payload_too_large.
+        long_options = [("옵" + f"{i:02d}") + ("가" * 117) for i in range(10)]
+        oversized_fields = [
+            {"id": f"f{i}", "label": "가" * 120, "type": "single_select", "options": long_options}
+            for i in range(6)
+        ]
+        _, too_large = self._create_approval_body(
+            {"title": "너무 큰 양식", "summary": "", "fields": oversized_fields},
+            expected=400,
+        )
+        self.assertEqual(too_large["error"], "payload_too_large")
+
+        # answers_json > 8,192 UTF-8 bytes -> payload_too_large.
+        textarea_fields = [
+            {"id": f"t{i}", "label": f"텍스트{i}", "type": "textarea", "required": True}
+            for i in range(5)
+        ]
+        _, created = self._create_approval_body(
+            {"title": "응답 크기", "summary": "", "fields": textarea_fields}
+        )
+        _, answers_too_large = self._decide(
+            created["approval"]["id"],
+            {"decision": "approved", "answers": {f"t{i}": "a" * 1900 for i in range(5)}},
+            expected=400,
+        )
+        self.assertEqual(answers_too_large["error"], "payload_too_large")
+
+    def test_mode_c_rejected_revised_clear_answers_and_409_precedence(self) -> None:
+        fields = [{"id": "name", "label": "이름", "type": "text", "required": True}]
+        _, created_rej = self._create_approval_body(
+            {"title": "거절 양식", "summary": "", "fields": fields}
+        )
+        rej_id = created_rej["approval"]["id"]
+        _, rejected = self._decide(
+            rej_id,
+            {"decision": "rejected", "answers": {"name": "ignored"}},
+            expected=200,
+        )
+        self.assertEqual(rejected["approval"]["status"], "rejected")
+        self.assertIsNone(rejected["approval"]["answers"])
+
+        _, created_rev = self._create_approval_body(
+            {"title": "수정 양식", "summary": "", "fields": fields}
+        )
+        rev_id = created_rev["approval"]["id"]
+        _, revised = self._decide(
+            rev_id,
+            {"decision": "revised", "note": "다시", "answers": {"name": "ignored"}},
+            expected=200,
+        )
+        self.assertEqual(revised["approval"]["status"], "revised")
+        self.assertIsNone(revised["approval"]["answers"])
+
+        # already_decided (409) takes precedence over answers validation (400).
+        _, created_ok = self._create_approval_body(
+            {"title": "결정 완료 양식", "summary": "", "fields": fields}
+        )
+        ok_id = created_ok["approval"]["id"]
+        _, first = self._decide(ok_id, {"decision": "approved", "answers": {"name": "Kim"}}, expected=200)
+        self.assertEqual(first["approval"]["answers"], {"name": "Kim"})
+        _, repeat = self._decide(ok_id, {"decision": "approved"}, expected=409)
+        self.assertEqual(repeat["error"], "already_decided")
+        _, repeat_bad = self._decide(
+            ok_id,
+            {"decision": "approved", "answers": {"__proto__": "bad"}},
+            expected=409,
+        )
+        self.assertEqual(repeat_bad["error"], "already_decided")
+
+        # Also for option cards: 409 before invalid_option validation.
+        # Legacy selected_option still validates and persists on rejected/revised,
+        # while answers_json stays NULL.
+        _, legacy_rej = self._create_approval_body(
+            {"title": "레거시 거절", "summary": "", "options": ["A", "B"]}
+        )
+        _, rejected_sel = self._decide(
+            legacy_rej["approval"]["id"],
+            {"decision": "rejected", "selected_option": "A"},
+            expected=200,
+        )
+        self.assertEqual(rejected_sel["approval"]["selected_option"], "A")
+        self.assertIsNone(rejected_sel["approval"]["answers"])
+
+        _, legacy_rev = self._create_approval_body(
+            {"title": "레거시 수정", "summary": "", "options": ["A", "B"]}
+        )
+        _, revised_sel = self._decide(
+            legacy_rev["approval"]["id"],
+            {"decision": "revised", "note": "다시", "selected_option": "B"},
+            expected=200,
+        )
+        self.assertEqual(revised_sel["approval"]["selected_option"], "B")
+        self.assertIsNone(revised_sel["approval"]["answers"])
+
+        _, legacy_bad = self._create_approval_body(
+            {"title": "레거시 오류", "summary": "", "options": ["A", "B"]}
+        )
+        _, bad_sel = self._decide(
+            legacy_bad["approval"]["id"],
+            {"decision": "rejected", "selected_option": "not-an-option"},
+            expected=400,
+        )
+        self.assertEqual(bad_sel["error"], "invalid_option")
+
+        _, created_opt = self._create_approval_body(
+            {"title": "옵션 완료", "summary": "", "options": ["A", "B"]}
+        )
+        opt_id = created_opt["approval"]["id"]
+        self._decide(opt_id, {"selected_option": "A"}, expected=200)
+        _, repeat_opt = self._decide(opt_id, {"selected_option": "not-an-option"}, expected=409)
+        self.assertEqual(repeat_opt["error"], "already_decided")
+
+    def test_inspector_ceo_inbox_and_public_surfaces_propagate_form_fields(self) -> None:
+        fields = [
+            {"id": "name", "label": "이름", "type": "text", "required": True, "description": "설명"},
+            {"id": "env", "label": "환경", "type": "single_select", "options": ["dev", "prod"]},
+        ]
+        _, created_form = self._create_approval_body(
+            {"title": "양식 전파", "summary": "컨텍스트", "fields": fields}
+        )
+        form_ap = created_form["approval"]
+        _, approved = self._decide(
+            form_ap["id"],
+            {"decision": "approved", "answers": {"name": "Kim", "env": "prod"}},
+            expected=200,
+        )
+        self.assertEqual(approved["approval"]["answers"], {"name": "Kim", "env": "prod"})
+
+        _, created_multi = self._create_approval_body(
+            {
+                "title": "복수 전파",
+                "summary": "두개",
+                "options": ["A", "B"],
+                "multi_select": True,
+                "allow_other": True,
+            }
+        )
+        multi_ap = created_multi["approval"]
+
+        _, listing = self._req("GET", "/api/approvals?status=all&limit=50", expected=200)
+        by_id = {row["id"]: row for row in listing["approvals"]}
+        self.assertEqual(by_id[form_ap["id"]]["fields"], form_ap["fields"])
+        self.assertEqual(by_id[form_ap["id"]]["answers"], {"name": "Kim", "env": "prod"})
+        self.assertTrue(by_id[multi_ap["id"]]["multi_select"])
+        self.assertTrue(by_id[multi_ap["id"]]["allow_other"])
+
+        _, snap = self._req("GET", "/api/snapshot", expected=200)
+        snap_by_id = {row["id"]: row for row in snap["approvals"]}
+        self.assertEqual(snap_by_id[form_ap["id"]]["answers"], {"name": "Kim", "env": "prod"})
+        self.assertEqual(snap_by_id[form_ap["id"]]["fields"][0]["id"], "name")
+        self.assertTrue(snap_by_id[multi_ap["id"]]["multi_select"])
+
+        _, inbox = self._req(
+            "GET",
+            f"/api/inbox?viewer_id={urllib.parse.quote(self.ids['human'])}&limit=50",
+            expected=200,
+        )
+        inbox_multi = next(row for row in inbox["decide"] if row["id"] == multi_ap["id"])
+        self.assertEqual(inbox_multi["multi_select"], True)
+        self.assertEqual(inbox_multi["allow_other"], True)
+        self.assertEqual(inbox_multi["options"], ["A", "B"])
+        self.assertEqual(inbox_multi["fields"], [])
+        self.assertIsNone(inbox_multi["answers"])
+
+        _, inspector = self._req(
+            "GET",
+            f"/api/peers/{urllib.parse.quote(self.ids['bot_a'])}/inspector",
+            expected=200,
+        )
+        inspector_by_id = {row["id"]: row for row in inspector["approvals"]}
+        self.assertEqual(inspector_by_id[form_ap["id"]]["answers"], {"name": "Kim", "env": "prod"})
+        self.assertEqual(inspector_by_id[form_ap["id"]]["fields"][0]["id"], "name")
+        self.assertEqual(inspector_by_id[multi_ap["id"]]["options"], ["A", "B"])
+        self.assertTrue(inspector_by_id[multi_ap["id"]]["multi_select"])
+        self.assertTrue(inspector_by_id[multi_ap["id"]]["allow_other"])
+
+    def test_mcp_request_approval_supports_fields_flags_and_safety_note(self) -> None:
+        _, tools_payload = self._req(
+            "POST",
+            f"/mcp?peer={self.ids['bot_a']}",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            expected=200,
+        )
+        tool = next(t for t in tools_payload["result"]["tools"] if t["name"] == "request_approval")
+        props = tool["inputSchema"]["properties"]
+        for key, expected_type in (("options", "array"), ("multi_select", "boolean"), ("allow_other", "boolean"), ("fields", "array")):
+            self.assertIn(key, props)
+            self.assertEqual(props[key]["type"], expected_type)
+        self.assertIn(
+            "Do NOT ask for passwords, API keys, or tokens via plain form fields.",
+            tool["description"],
+        )
+
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "request_approval",
+                "arguments": {
+                    "title": "MCP 양식 승인",
+                    "summary": "MCP 경유 양식",
+                    "fields": [{"id": "name", "label": "이름", "type": "text", "required": True}],
+                },
+            },
+        }
+        _, payload = self._req("POST", f"/mcp?peer={self.ids['bot_a']}", rpc, expected=200)
+        self.assertFalse(payload["result"]["isError"], payload)
+        data = json.loads(payload["result"]["content"][0]["text"])
+        self.assertEqual(data["approval"]["fields"][0]["id"], "name")
+        self.assertEqual(data["approval"]["options"], [])
+
+        rpc_multi = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "request_approval",
+                "arguments": {
+                    "title": "MCP 복수 승인",
+                    "summary": "MCP 경유 복수",
+                    "options": ["A", "B"],
+                    "multi_select": True,
+                    "allow_other": True,
+                },
+            },
+        }
+        _, payload_multi = self._req("POST", f"/mcp?peer={self.ids['bot_a']}", rpc_multi, expected=200)
+        self.assertFalse(payload_multi["result"]["isError"], payload_multi)
+        data_multi = json.loads(payload_multi["result"]["content"][0]["text"])
+        self.assertTrue(data_multi["approval"]["multi_select"])
+        self.assertTrue(data_multi["approval"]["allow_other"])
+
+    def test_hubbot_internal_context_20_worst_case_korean_cards_survive_budget(self) -> None:
+        human = self.ids["human"]
+        bots = []
+        long_summary = "대표 승인과 운영 점검을 위한 아주 긴 한국어 요약 설명입니다. " * 4
+        for i in range(24):
+            status, peer = self._req(
+                "POST",
+                "/api/peers",
+                {
+                    "alias": f"중량봇{i:02d}",
+                    "kind": "peer",
+                    "role": "bot",
+                    "summary": long_summary,
+                },
+            )
+            self.assertEqual(status, 201, peer)
+            bots.append(str(peer["id"]))
+        long_text = "56KB 하드 상한 검증용 아주 긴 한국어 운영 설명과 진행 메모입니다. " * 14
+        for i in range(30):
+            status, task = self._req(
+                "POST",
+                "/api/tasks",
+                {
+                    "title": f"중량 업무 {i:02d} " + "제목" * 20,
+                    "description": long_text[:800],
+                    "assignees": [bots[i % len(bots)]],
+                    "status": "in_progress",
+                    "due_at": "2020-01-01T00:00:00.000Z",
+                },
+            )
+            self.assertEqual(status, 201, task)
+        now_iso = "2026-01-01T00:00:00.000Z"
+        with sqlite3.connect(self.root / "peers.db", timeout=5) as db:
+            for i in range(30):
+                db.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
+                    "VALUES (?, ?, ?, ?, 1, ?, 'peer', NULL, ?, NULL)",
+                    (
+                        "hubbot" if i % 2 == 0 else human,
+                        human if i % 2 == 0 else "hubbot",
+                        f"중량 대화 {i:02d} " + long_text[:600],
+                        now_iso,
+                        "허브봇" if i % 2 == 0 else "Owner",
+                        "direct:hubbot",
+                    ),
+                )
+        for i in range(20):
+            status, memory = self._req(
+                "POST",
+                "/api/hubbot/memories",
+                {"title": f"중량 기억 {i:02d}", "rule": long_text[:900], "kind": "rule"},
+            )
+            self.assertEqual(status, 201, memory)
+            status, dossier = self._req(
+                "POST",
+                "/api/hubbot/memories",
+                {
+                    "title": f"중량 도시에 {i:02d}",
+                    "rule": long_text[:900],
+                    "kind": "dossier",
+                    "scope": f"bot:heavy-{i:02d}",
+                },
+            )
+            self.assertEqual(status, 201, dossier)
+        for i in range(8):
+            status, routine = self._req(
+                "POST",
+                "/api/hubbot/routines",
+                {
+                    "title": f"중량 루틴 {i:02d}",
+                    "prompt": long_text[:900],
+                    "schedule_kind": "interval",
+                    "interval_minutes": 30,
+                },
+            )
+            self.assertEqual(status, 201, routine)
+
+        # 20 worst-case Korean cards: long titles/summaries + near-8KB form fields.
+        long_option_labels = [
+            ("선택" + f"{j:02d}") + ("가" * 116)
+            for j in range(10)
+        ]
+        korean_fields = [
+            {
+                "id": "choice",
+                "label": "가" * 120,
+                "type": "single_select",
+                "options": long_option_labels,
+                "allow_other": True,
+                "placeholder": "나" * 160,
+                "description": "다" * 240,
+            }
+        ]
+        created_ids = []
+        for i in range(20):
+            status, created = self._req(
+                "POST",
+                "/api/approvals",
+                {
+                    "requester_id": bots[i % len(bots)],
+                    "title": (f"최악 승인 카드 {i:02d} " + "제목" * 30)[:200],
+                    "summary": ("라" * 900)[:1900],
+                    "fields": korean_fields,
+                },
+                expected=201,
+            )
+            created_ids.append(created["approval"]["id"])
+        self.assertEqual(len(set(created_ids)), 20)
+
+        _, context = self._req("GET", "/api/hubbot/internal/context", expected=200)
+        payload_bytes = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(payload_bytes, 56_000, f"internal/context over hard budget: {payload_bytes}B")
+        self.assertTrue(context.get("context_truncated"), "worst-case context must report truncation")
+        pending = context["pending_approvals"]
+        surviving_ids = {item["id"] for item in pending}
+        self.assertEqual(surviving_ids, set(created_ids), "ALL 20 pending approval ids must survive context diet")
+        self.assertLessEqual(
+            len(json.dumps(pending, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+            14_000,
+            "pending_approvals aggregate must stay <=14KB",
+        )
+        for item in pending:
+            if "options" in item:
+                for option in item["options"]:
+                    self.assertEqual(len(option), 120)
+            else:
+                self.assertTrue(item.get("options_omitted") is True)
+
+
 class BridgeAndClientUnitTests(unittest.TestCase):
     def test_peers_client_approval_request_method_and_parser(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -833,6 +1671,107 @@ class BridgeAndClientUnitTests(unittest.TestCase):
         self.assertEqual(
             args.option,
             ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"],
+        )
+
+
+    def test_peers_client_approval_request_forwards_interactive_form_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            client = peers_client.PeersClient(
+                broker_url="http://127.0.0.1:1",
+                broker_auth="token",
+                name="ClientBot",
+                state_dir=Path(td).resolve(),
+            )
+            with (
+                mock.patch.object(client, "ensure_online", return_value="self-peer"),
+                mock.patch.object(client, "request_json", return_value={"ok": True}) as request_json,
+            ):
+                result = client.approval_request(
+                    title="복수 선택",
+                    summary="세부",
+                    room_id="peer:room",
+                    requester_id="override-peer",
+                    options=["A", "B"],
+                    multi_select=True,
+                    allow_other=True,
+                )
+        self.assertEqual(result, {"ok": True})
+        request_json.assert_called_once_with(
+            "POST",
+            "/approvals",
+            {
+                "requester_id": "override-peer",
+                "title": "복수 선택",
+                "summary": "세부",
+                "source_room_id": "peer:room",
+                "options": ["A", "B"],
+                "multi_select": True,
+                "allow_other": True,
+            },
+        )
+
+    def test_peers_client_approval_request_fields_and_cli_flags(self) -> None:
+        fields = [{"id": "name", "label": "이름", "type": "text", "required": True}]
+        with tempfile.TemporaryDirectory() as td:
+            client = peers_client.PeersClient(
+                broker_url="http://127.0.0.1:1",
+                broker_auth="token",
+                name="ClientBot",
+                state_dir=Path(td).resolve(),
+            )
+            with (
+                mock.patch.object(client, "ensure_online", return_value="self-peer"),
+                mock.patch.object(client, "request_json", return_value={"ok": True}) as request_json,
+            ):
+                result = client.approval_request(
+                    title="입력 양식",
+                    summary="",
+                    room_id="",
+                    requester_id="override-peer",
+                    fields=fields,
+                )
+                self.assertEqual(result, {"ok": True})
+                request_json.assert_called_once_with(
+                    "POST",
+                    "/approvals",
+                    {
+                        "requester_id": "override-peer",
+                        "title": "입력 양식",
+                        "fields": fields,
+                    },
+                )
+                request_json.reset_mock()
+                client.approval_request(
+                    title="JSON 필드",
+                    requester_id="override-peer",
+                    fields_json=json.dumps(fields, ensure_ascii=False),
+                )
+                request_json.assert_called_once_with(
+                    "POST",
+                    "/approvals",
+                    {
+                        "requester_id": "override-peer",
+                        "title": "JSON 필드",
+                        "fields": fields,
+                    },
+                )
+
+        args = peers_client.build_parser().parse_args(
+            [
+                "approval-request",
+                "--title",
+                "플래그",
+                "--multi-select",
+                "--allow-other",
+                "--fields-json",
+                '[{"id":"name","label":"이름","type":"text"}]',
+            ]
+        )
+        self.assertTrue(args.multi_select)
+        self.assertTrue(args.allow_other)
+        self.assertEqual(
+            json.loads(args.fields_json),
+            [{"id": "name", "label": "이름", "type": "text"}],
         )
 
 

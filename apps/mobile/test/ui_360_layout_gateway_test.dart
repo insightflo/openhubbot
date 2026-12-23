@@ -1083,8 +1083,15 @@ Future<void> _runInboxGateway(
       _expectStrictTarget(tester, finder, 'ceo-inbox-option-$opt');
       controls.add(('option-$opt', finder));
     }
+    // Plain single-select option cards approve through their inline option
+    // buttons; the option-less blind approve button must stay hidden.
+    expect(
+      find.byKey(
+        const ValueKey<String>('ceo-inbox-approve-$_gatewayApprovalId'),
+      ),
+      findsNothing,
+    );
     for (final entry in const <(String, String, String)>[
-      ('approve', 'ceo-inbox-approve-*', 'ceo-inbox-approve'),
       ('reject', 'ceo-inbox-reject-*', 'ceo-inbox-reject'),
       ('revise', 'ceo-inbox-revise-*', 'ceo-inbox-revise'),
     ]) {

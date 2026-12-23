@@ -13,6 +13,7 @@ import '../services/notification_service.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
+import '../widgets/approval_form_widget.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
@@ -2644,6 +2645,7 @@ class _CeoInboxSheet extends StatefulWidget {
 class _CeoInboxSheetState extends State<_CeoInboxSheet> {
   String _lane = 'decide';
   final Set<int> _decisionInFlight = <int>{};
+  final Set<int> _expandedInputIds = <int>{};
 
   int _countForLane(CeoInboxCounts counts, String lane) => switch (lane) {
     'decide' => counts.decide,
@@ -2676,6 +2678,9 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
     required String decision,
     String? note,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) async {
     if (_decisionInFlight.contains(item.id)) return;
     setState(() => _decisionInFlight.add(item.id));
@@ -2686,6 +2691,9 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
         decision: decision,
         note: note,
         selectedOption: selectedOption,
+        selectedOptions: selectedOptions,
+        otherText: otherText,
+        answers: answers,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -2771,6 +2779,7 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final busy = _decisionInFlight.contains(item.id);
+    final expanded = _expandedInputIds.contains(item.id);
     final requester = item.requesterAlias.trim().isNotEmpty
         ? item.requesterAlias.trim()
         : item.requesterId.trim();
@@ -2840,70 +2849,148 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               color: cs.onSurface.withValues(alpha: 0.62),
             ),
           ),
-          if (item.options.isNotEmpty) ...[
+          if (item.multiSelect || item.allowOther || item.fields.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            if (expanded)
+              ApprovalFormWidget(
+                key: ValueKey('ceo-inbox-approval-form-${item.id}'),
+                approval: item.toHumanApproval(),
+                draft: widget.controller.draftForApproval(item.id),
+                submitting: busy,
+                strings: s,
+                onDecide:
+                    ({
+                      required decision,
+                      note,
+                      selectedOption,
+                      selectedOptions,
+                      otherText,
+                      answers,
+                    }) => _decide(
+                      item,
+                      decision: decision,
+                      note: note,
+                      selectedOption: selectedOption,
+                      selectedOptions: selectedOptions,
+                      otherText: otherText,
+                      answers: answers,
+                    ),
+                onRevise: () => unawaited(_promptRevise(item)),
+              )
+            else
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  FilledButton.tonalIcon(
+                    key: ValueKey('ceo-inbox-open-${item.id}'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(48, 40),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => setState(
+                            () => _expandedInputIds.add(item.id),
+                          ),
+                    icon: const Icon(Icons.edit_note_rounded, size: 17),
+                    label: Text(s.t('입력하기', 'Open')),
+                  ),
+                  TextButton.icon(
+                    key: ValueKey('ceo-inbox-reject-${item.id}'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 40),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_decide(item, decision: 'rejected')),
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                    label: Text(s.t('거절', 'Reject')),
+                  ),
+                  TextButton.icon(
+                    key: ValueKey('ceo-inbox-revise-${item.id}'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 40),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(_promptRevise(item)),
+                    icon: const Icon(Icons.edit_note_rounded, size: 18),
+                    label: Text(s.t('수정', 'Revise')),
+                  ),
+                ],
+              ),
+          ] else ...[
+            if (item.options.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final opt in item.options)
+                    ActionChip(
+                      key: ValueKey('ceo-inbox-option-${item.id}-$opt'),
+                      label: Text(opt),
+                      onPressed: busy
+                          ? null
+                          : () => unawaited(
+                              _decide(
+                                item,
+                                decision: 'approved',
+                                selectedOption: opt,
+                              ),
+                            ),
+                    ),
+                ],
+              ),
+            ],
             const SizedBox(height: 10),
             Wrap(
               spacing: 6,
-              runSpacing: 6,
+              runSpacing: 4,
               children: [
-                for (final opt in item.options)
-                  ActionChip(
-                    key: ValueKey('ceo-inbox-option-${item.id}-$opt'),
-                    label: Text(opt),
+                // Plain single-select option cards approve through their inline
+                // option buttons; hide the option-less blind approve button.
+                if (item.options.isEmpty)
+                  FilledButton.tonalIcon(
+                    key: ValueKey('ceo-inbox-approve-${item.id}'),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(48, 40),
+                      visualDensity: VisualDensity.compact,
+                    ),
                     onPressed: busy
                         ? null
-                        : () => unawaited(
-                            _decide(
-                              item,
-                              decision: 'approved',
-                              selectedOption: opt,
-                            ),
-                          ),
+                        : () => unawaited(_decide(item, decision: 'approved')),
+                    icon: const Icon(Icons.check_rounded, size: 17),
+                    label: Text(s.t('승인', 'Approve')),
                   ),
+                TextButton.icon(
+                  key: ValueKey('ceo-inbox-reject-${item.id}'),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(48, 40),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: busy
+                      ? null
+                      : () => unawaited(_decide(item, decision: 'rejected')),
+                  icon: const Icon(Icons.close_rounded, size: 17),
+                  label: Text(s.t('거절', 'Reject')),
+                ),
+                TextButton.icon(
+                  key: ValueKey('ceo-inbox-revise-${item.id}'),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(48, 40),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  onPressed: busy ? null : () => unawaited(_promptRevise(item)),
+                  icon: const Icon(Icons.edit_note_rounded, size: 18),
+                  label: Text(s.t('수정', 'Revise')),
+                ),
               ],
             ),
           ],
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              FilledButton.tonalIcon(
-                key: ValueKey('ceo-inbox-approve-${item.id}'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(48, 40),
-                  visualDensity: VisualDensity.compact,
-                ),
-                onPressed: busy
-                    ? null
-                    : () => unawaited(_decide(item, decision: 'approved')),
-                icon: const Icon(Icons.check_rounded, size: 17),
-                label: Text(s.t('승인', 'Approve')),
-              ),
-              TextButton.icon(
-                key: ValueKey('ceo-inbox-reject-${item.id}'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(48, 40),
-                  visualDensity: VisualDensity.compact,
-                ),
-                onPressed: busy
-                    ? null
-                    : () => unawaited(_decide(item, decision: 'rejected')),
-                icon: const Icon(Icons.close_rounded, size: 17),
-                label: Text(s.t('거절', 'Reject')),
-              ),
-              TextButton.icon(
-                key: ValueKey('ceo-inbox-revise-${item.id}'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(48, 40),
-                  visualDensity: VisualDensity.compact,
-                ),
-                onPressed: busy ? null : () => unawaited(_promptRevise(item)),
-                icon: const Icon(Icons.edit_note_rounded, size: 18),
-                label: Text(s.t('수정', 'Revise')),
-              ),
-            ],
-          ),
         ],
       ),
     );

@@ -118,6 +118,9 @@ class _BlockingDecisionDemoClient extends DemoHubApiClient {
     String? note,
     String? decidedBy,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) => completer.future;
 }
 
@@ -137,6 +140,9 @@ class _CapturingDemoClient extends DemoHubApiClient {
     String? note,
     String? decidedBy,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) {
     decideCalls.add({
       'decision': decision,
@@ -148,6 +154,9 @@ class _CapturingDemoClient extends DemoHubApiClient {
       note: note,
       decidedBy: decidedBy,
       selectedOption: selectedOption,
+      selectedOptions: selectedOptions,
+      otherText: otherText,
+      answers: answers,
     );
   }
 }

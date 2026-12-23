@@ -537,6 +537,28 @@ class HubController extends ChangeNotifier {
   List<HumanApproval> _approvals = const [];
   List<HumanApproval> get approvals => _approvals;
 
+  /// In-progress interactive approval drafts keyed by approval id. Snapshot
+  /// and SSE refreshes never clear this map; only a successful decision does.
+  final Map<int, ApprovalFormDraft> _approvalFormDrafts =
+      <int, ApprovalFormDraft>{};
+
+  ApprovalFormDraft draftForApproval(int approvalId) => _approvalFormDrafts
+      .putIfAbsent(approvalId, () => ApprovalFormDraft());
+
+  ApprovalFormDraft? approvalDraftOrNull(int approvalId) =>
+      _approvalFormDrafts[approvalId];
+
+  void updateApprovalDraft(
+    int approvalId,
+    void Function(ApprovalFormDraft draft) mutate,
+  ) {
+    mutate(draftForApproval(approvalId));
+  }
+
+  void clearApprovalDraft(int approvalId) {
+    _approvalFormDrafts.remove(approvalId);
+  }
+
   List<HumanApproval> get pendingApprovals => _approvals
       .where((approval) => approval.isPending)
       .toList(growable: false);
@@ -5694,6 +5716,9 @@ class HubController extends ChangeNotifier {
     required String decision,
     String? note,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) async {
     final c = _client;
     if (c == null) throw HubApiException('허브에 연결되지 않았습니다.');
@@ -5704,6 +5729,9 @@ class HubController extends ChangeNotifier {
         decision: decision,
         note: note,
         selectedOption: selectedOption,
+        selectedOptions: selectedOptions,
+        otherText: otherText,
+        answers: answers,
         decidedBy: mePeer?.id,
       );
     } on HubApiException catch (e) {
@@ -5713,6 +5741,7 @@ class HubController extends ChangeNotifier {
       }
       rethrow;
     }
+    _approvalFormDrafts.remove(approvalId);
     final next = <HumanApproval>[];
     var replaced = false;
     for (final approval in _approvals) {

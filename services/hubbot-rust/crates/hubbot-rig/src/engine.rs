@@ -1296,6 +1296,7 @@ fn format_pending_approvals_context_block(
             }
         };
         let summary = field(entry, &["summary"]);
+        let boolean = |key: &str| entry.get(key).and_then(Value::as_bool).unwrap_or(false);
         let mut line = format!("\n- {id} · {title}");
         if !requester.is_empty() {
             line.push_str(&format!(" · 요청자: {requester}"));
@@ -1305,6 +1306,105 @@ fn format_pending_approvals_context_block(
         }
         if !summary.is_empty() {
             line.push_str(&format!(" · 요약: {}", clip_chars(&summary, 100)));
+        }
+        let options_omitted = boolean("options_omitted");
+        if !options_omitted && let Some(options) = entry.get("options").and_then(Value::as_array) {
+            // Render complete option labels. If the aggregate exceeds a generous
+            // bound, stop at a whole option boundary and note how many remain;
+            // never slice an option label mid-word.
+            const OPTION_RENDER_BUDGET: usize = 750;
+            let mut rendered_options: Vec<&str> = Vec::new();
+            let mut remaining = 0usize;
+            let mut used = 0usize;
+            for label in options
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let added = label.chars().count() + if rendered_options.is_empty() { 0 } else { 3 };
+                if !rendered_options.is_empty() && used + added > OPTION_RENDER_BUDGET {
+                    remaining += 1;
+                    continue;
+                }
+                used += added;
+                rendered_options.push(label);
+            }
+            if !rendered_options.is_empty() {
+                let mut joined = rendered_options.join(" / ");
+                if remaining > 0 {
+                    joined.push_str(&format!(" (+{remaining} more)"));
+                }
+                line.push_str(&format!(" · 선택지: {joined}"));
+            }
+        }
+        if boolean("multi_select") {
+            line.push_str(" · multi_select: true");
+        }
+        if boolean("allow_other") {
+            line.push_str(" · allow_other: true (선택지 외 기타 입력 허용)");
+        }
+        if boolean("requires_input") {
+            line.push_str(" · requires_input: true (필수 입력 응답 없이 단순 승인 금지)");
+        }
+        if options_omitted {
+            line.push_str(" · options_omitted: true (선택지 목록 생략됨)");
+        }
+        if let Some(fields) = entry.get("fields").and_then(Value::as_array)
+            && !fields.is_empty()
+        {
+            let rendered = fields
+                .iter()
+                .map(|field| {
+                    if let Some(text) = field.as_str() {
+                        return text.trim().to_string();
+                    }
+                    let label = ["label", "title", "name", "key", "id"]
+                        .iter()
+                        .find_map(|key| field.get(*key).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("필드");
+                    let mut parts = vec![label.to_string()];
+                    if let Some(id) = field
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        parts.push(format!("id={id}"));
+                    }
+                    if let Some(kind) = field
+                        .get("type")
+                        .or_else(|| field.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        parts.push(format!("type={kind}"));
+                    }
+                    let required = field
+                        .get("required")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    parts.push(if required { "필수" } else { "선택" }.to_owned());
+                    if let Some(options) = field.get("options").and_then(Value::as_array) {
+                        let joined = options
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        if !joined.is_empty() {
+                            parts.push(format!("options: {joined}"));
+                        }
+                    }
+                    parts.join(", ")
+                })
+                .collect::<Vec<_>>()
+                .join(" / ");
+            line.push_str(&format!(" · fields: {rendered}"));
         }
         out.push_str(&line);
     }

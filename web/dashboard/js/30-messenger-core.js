@@ -1140,6 +1140,7 @@ function captureCeoInboxApprovalDrafts() {
    selectionEnd: hadFocus && input && typeof input.selectionEnd === 'number' ? input.selectionEnd : null,
   });
  }
+ if (typeof captureApprovalFormDrafts === 'function') captureApprovalFormDrafts(list);
  return drafts;
 }
 function restoreCeoInboxApprovalDrafts() {
@@ -1171,12 +1172,25 @@ function restoreCeoInboxApprovalDrafts() {
    });
   }
  }
+ if (typeof restoreApprovalFormDrafts === 'function') restoreApprovalFormDrafts(list);
+}
+function flushCeoInboxDeferredRender() {
+ if (!ceoInboxState.renderDeferred) return false;
+ ceoInboxState.renderDeferred = false;
+ renderCeoInboxItems();
+ return true;
 }
 function renderCeoInboxItems() {
  const list = $('ceoInboxList');
  const empty = $('ceoInboxEmpty');
  if (!list) return;
  captureCeoInboxApprovalDrafts();
+ if (typeof isApprovalFormFocused === 'function' && isApprovalFormFocused(list)) {
+  ceoInboxState.renderDeferred = true;
+  if (typeof bindApprovalFormDeferredFlush === 'function') bindApprovalFormDeferredFlush(list);
+  return;
+ }
+ ceoInboxState.renderDeferred = false;
  list.replaceChildren();
  const data = ceoInboxState.data || {};
  const lane = ceoInboxState.lane;
@@ -1195,7 +1209,9 @@ function renderCeoInboxItems() {
  for (const item of items) {
   if (!item || typeof item !== 'object') continue;
   if (lane === 'decide') {
+   if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('inbox');
    const card = renderApprovalCard({...item, status: item.status || 'pending'});
+   if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('chat');
    if (card) list.append(card);
    continue;
   }

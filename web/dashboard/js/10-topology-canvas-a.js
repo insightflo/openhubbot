@@ -831,13 +831,15 @@ function renderApprovalsPopover() {
   if (text(ap.summary).trim() && text(ap.summary).trim() !== text(ap.title).trim()) {
    item.append(el('div', 'kt-approval-summary', clipText(ap.summary, 140)));
   }
+  const needsInput = typeof approvalRequiresInput === 'function' && approvalRequiresInput(ap);
   const acts = el('div', 'kt-approval-actions');
   const approveBtn = el('button', 'ktm-approval-quick-approve', t('✅ 승인', '✅ Approve'));
   const rejectBtn = el('button', 'ktm-approval-quick-reject', t('❌ 거절', '❌ Reject'));
   const reviseToggle = el('button', '', t('💬 수정', '💬 Revise'));
   const cancelBtn = el('button', 'kt-approval-cancel', t('취소', 'Cancel'));
-  const openBtn = el('button', '', t('열기', 'Open'));
+  const openBtn = el('button', '', needsInput ? t('입력하기', 'Fill in') : t('열기', 'Open'));
   for (const b of [approveBtn, rejectBtn, reviseToggle, cancelBtn, openBtn]) b.type = 'button';
+  approveBtn.hidden = needsInput;
   approveBtn.addEventListener('click', ev => { ev.stopPropagation(); void submitApprovalDecision(ap, 'approved', '', item); });
   rejectBtn.addEventListener('click', ev => { ev.stopPropagation(); void submitApprovalDecision(ap, 'rejected', '', item); });
   cancelBtn.addEventListener('click', ev => { ev.stopPropagation(); void submitApprovalCancel(ap, item); });
@@ -845,6 +847,7 @@ function renderApprovalsPopover() {
   openBtn.addEventListener('click', ev => {
    ev.stopPropagation();
    closeApprovalsPopover(false);
+   if (needsInput && typeof focusApprovalFullCard === 'function') { focusApprovalFullCard(ap); return; }
    void openObjectThread('approval', ap.id);
   });
   const noteRow = el('div', 'kt-approval-note-editor');
@@ -890,6 +893,7 @@ function renderKtmApprovalBanner() {
   return;
  }
  const first = pending[0];
+ const needsInput = typeof approvalRequiresInput === 'function' && approvalRequiresInput(first);
  const requesterId = text(first.requester_id || first.requester_peer_id || first.from_id || '');
  const requesterAlias = requesterId ? displayName(requesterId, first.requester_alias) : text(first.requester_alias || first.requester_name || '');
  const title = clipText(text(first.title || first.summary || t('승인 요청','Approval request')), 48);
@@ -899,6 +903,7 @@ function renderKtmApprovalBanner() {
  const quickActs = el('div', 'ktm-approval-quick-acts');
  const approveBtn = el('button', 'ktm-approval-quick-approve', t('승인', 'Approve'));
  approveBtn.type = 'button';
+ approveBtn.hidden = needsInput;
  approveBtn.addEventListener('click', event => {
   event.stopPropagation();
   void submitApprovalDecision(first, 'approved', '', banner);
@@ -909,11 +914,12 @@ function renderKtmApprovalBanner() {
   event.stopPropagation();
   void submitApprovalDecision(first, 'rejected', '', banner);
  });
- const openBtn = el('button','ktm-approval-open',t('열기','Open'));
+ const openBtn = el('button','ktm-approval-open',needsInput ? t('입력하기','Fill in') : t('열기','Open'));
  openBtn.type = 'button';
- openBtn.disabled = !requesterId;
+ openBtn.disabled = !requesterId && !needsInput;
  openBtn.addEventListener('click',event => {
   event.stopPropagation();
+  if (needsInput && typeof focusApprovalFullCard === 'function') { focusApprovalFullCard(first); return; }
   if (requesterId) openMessengerRoom('direct:' + requesterId);
  });
  quickActs.append(approveBtn, rejectBtn, openBtn);
@@ -939,7 +945,7 @@ function renderKtmApprovalBanner() {
  banner.hidden = false;
  if ($('ktmApprovalsPopover') && !$('ktmApprovalsPopover').hidden) renderApprovalsPopover();
 }
-async function submitApprovalDecision(ap, decision, note = '', card = null, selectedOption = null) {
+async function submitApprovalDecision(ap, decision, note = '', card = null, selectedOption = null, extraPayload = undefined) {
  if (!ap || ap.id == null) return;
  const buttons = card ? [...card.querySelectorAll('button')] : [];
  const inputs = card ? [...card.querySelectorAll('.kt-approval-note-input')] : [];
@@ -951,10 +957,18 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   } else {
    const body = { decision, decided_by: (mePeer() && mePeer().id) || 'dashboard' };
    if (selectedOption) body.selected_option = selectedOption;
+   let extra = extraPayload && typeof extraPayload === 'object' ? extraPayload : null;
+   if (extraPayload === undefined && typeof approvalDecisionPayload === 'function') extra = approvalDecisionPayload(ap, card, selectedOption);
+   if (extra && typeof extra === 'object') {
+    if (Array.isArray(extra.selected_options)) body.selected_options = extra.selected_options.map(value => text(value)).filter(Boolean);
+    if (typeof extra.other_text === 'string' && extra.other_text.trim()) body.other_text = extra.other_text.trim();
+    if (extra.answers && typeof extra.answers === 'object' && !Array.isArray(extra.answers)) body.answers = extra.answers;
+   }
    await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify(body) });
   }
  } catch (error) {
   if (error && error.status === 409) {
+   if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
    try { await refresh(); } catch {}
    try { await refreshCeoInbox(); } catch {}
    return;
@@ -964,8 +978,10 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   for (const inp of inputs) inp.disabled = false;
   return;
  }
+ if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  try { await refreshCeoInbox(); } catch {}
+ if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
 async function submitApprovalCancel(ap, card = null) {
  if (!ap || ap.id == null) return;
@@ -978,6 +994,7 @@ async function submitApprovalCancel(ap, card = null) {
    method: 'POST',
    body: JSON.stringify({ decided_by: (mePeer() && mePeer().id) || 'dashboard' }),
   });
+  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  } catch (error) {
   if (error && error.status === 409) {
    try { await refresh(); } catch {}
@@ -991,8 +1008,9 @@ async function submitApprovalCancel(ap, card = null) {
  }
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  try { await refreshCeoInbox(); } catch {}
+ if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
-function renderApprovalCard(ap) {
+function renderApprovalCard(ap, surfaceKey = '') {
  if (!ap || typeof ap !== 'object') return null;
  const info = approvalStatusInfo(ap.status);
  const card = el('div','kt-approval-card is-' + info.key);
@@ -1015,6 +1033,10 @@ function renderApprovalCard(ap) {
  if (text(ap.summary).trim()) body.append(el('div','kt-approval-summary',ap.summary));
  card.append(head,body);
  if (info.key === 'pending') {
+  if (typeof approvalCardNeedsDelegatedForm === 'function' && typeof renderDelegatedApprovalCardForm === 'function' && approvalCardNeedsDelegatedForm(ap)) {
+   renderDelegatedApprovalCardForm(ap, card, surfaceKey);
+   return card;
+  }
   const options = (Array.isArray(ap.options) ? ap.options : []).map(opt => text(opt).trim()).filter(Boolean);
   const noteWrap = el('div','kt-approval-note-editor');
   noteWrap.hidden = true;
@@ -1088,6 +1110,9 @@ function renderApprovalCard(ap) {
    card.append(actions,noteWrap);
   }
  } else {
+  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
+  const delegatedSummary = typeof renderApprovalAnswersSummary === 'function' ? renderApprovalAnswersSummary(ap, card) : false;
+  if (delegatedSummary) return card;
   const chosen = text(ap.selected_option).trim();
   const resolutionNote = text(ap.decision_note).trim();
   if (chosen) {

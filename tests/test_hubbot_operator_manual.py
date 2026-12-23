@@ -153,12 +153,26 @@ class HubBotOperatorManualTests(unittest.TestCase):
         manual_text = "\n".join(re.findall(r'r#"(.*?)"#', self.manual, re.DOTALL))
         flags = sorted(set(re.findall(r"--([a-z][a-z0-9-]*)", manual_text)))
         self.assertTrue(flags, "manual should mention real CLI flags")
-        missing = [flag for flag in flags if f'"{flag}"' not in self.go_text]
+        missing = [
+            flag for flag in flags if f'"{flag}"' not in self.go_text
+        ]
         self.assertEqual(
             missing,
             [],
             f"operator_manual.rs references flags absent from Go CLI sources: {missing}",
         )
+
+    def test_cli_manual_documents_approval_request_flags_and_secret_warning(self) -> None:
+        cli_text = self._constant("CLI")
+        self.assertIn("peers approval-request", cli_text)
+        for flag in ("--option", "--multi-select", "--allow-other", "--fields-json"):
+            self.assertIn(
+                flag,
+                cli_text,
+                f"CLI manual must document approval-request flag {flag}",
+            )
+        self.assertRegex(cli_text, r"비밀번호[^\n]*(토큰|API 키)")
+        self.assertRegex(cli_text, r"평문 입력 필드로 요청하지 마세요")
 
     def test_manual_has_no_personal_paths_hosts_or_tokens(self) -> None:
         for term in FORBIDDEN_TERMS:

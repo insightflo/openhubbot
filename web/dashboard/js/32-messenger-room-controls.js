@@ -1414,7 +1414,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
   return;
  }
- if (!scrollToBottom && !preserveScroll && hasSelectionInside(log)) { deferredSelectionRenders.add('messenger'); return; }
+ if (!preserveScroll && hasSelectionInside(log) && (!scrollToBottom || (typeof isApprovalFormFocused === 'function' && isApprovalFormFocused(log) && log.dataset.renderSig?.split('|')[0] === String(cfg.id)))) { deferredSelectionRenders.add('messenger'); return; }
  log.dataset.renderSig = msgSig;
  const existingTypingHost = log.querySelector('.kt-typing-host');
  log.replaceChildren();

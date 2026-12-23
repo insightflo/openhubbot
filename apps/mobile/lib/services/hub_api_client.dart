@@ -493,7 +493,15 @@ class HubApiClient {
     String? note,
     String? decidedBy,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) async {
+    final normalizedOptions = selectedOptions
+        ?.map((option) => option.trim())
+        .where((option) => option.isNotEmpty)
+        .toList();
+    final trimmedOther = otherText?.trim() ?? '';
     final data = await _requestJson(
       'POST',
       '/api/approvals/$approvalId/decide',
@@ -504,6 +512,10 @@ class HubApiClient {
           'decided_by': decidedBy.trim(),
         if (selectedOption != null && selectedOption.trim().isNotEmpty)
           'selected_option': selectedOption.trim(),
+        if (normalizedOptions != null && normalizedOptions.isNotEmpty)
+          'selected_options': normalizedOptions,
+        if (trimmedOther.isNotEmpty) 'other_text': trimmedOther,
+        'answers': ?answers,
       },
     );
     final rawApproval = data['approval'];
