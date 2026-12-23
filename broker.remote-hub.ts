@@ -32,7 +32,17 @@ import { RequestValidationError, assertPublicHttpUrl, fetchOgPreview, inspectLin
 import { WebFetchError, fetchWebPage } from "./broker/web_fetch";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
-import { createInspectorModule, sanitizeTracePayload } from "./broker/inspector";
+import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
+import {
+  createVaultModule,
+  scrubVaultEnv,
+  redactVaultText,
+  VaultHttpError,
+  VAULT_KINDS,
+  validateVaultEntryName,
+  validateVaultServiceHint,
+  type VaultModule,
+} from "./broker/vault";
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
 import { isIPv6 } from "node:net";
@@ -332,6 +342,19 @@ if (DB_PATH !== ":memory:") {
 const db = new Database(DB_PATH);
 db.run("PRAGMA journal_mode = WAL");
 db.run("PRAGMA busy_timeout = 3000");
+
+// --- Encrypted secret vault (Phase 2 Track 1) ---
+// Same DI pattern as broker/telephony.ts: the vault module owns AES-256-GCM
+// storage, bot keys, leases, redaction, and the hardened proxy fetch. Vault env
+// vars are scrubbed from every child process (see scrubVaultEnv).
+const vault: VaultModule = createVaultModule({
+  db,
+  hubId: "default",
+  env: process.env,
+  dbDir: DB_PATH === ":memory:" ? process.cwd() : dirname(DB_PATH),
+  createLeaseApprovalCard: (input) => createVaultLeaseApprovalCard(input),
+});
+setVaultTraceSecretProvider(() => vault.collectSecretsForRedaction());
 // NOTE: PRAGMA foreign_keys stays OFF (legacy default). The messages table declares
 // FK constraints to peers(id) but intentionally uses virtual senders (hubbot,
 // dashboard, all) that are never peer rows, so global enforcement breaks legacy
@@ -2305,6 +2328,10 @@ function slimInternalContextApproval(approval: HumanApprovalPublic): Record<stri
     revision: approval.revision,
   };
   if (approval.answers !== null && approval.answers !== undefined) slim.answers = approval.answers;
+  if (approval.vault_lease !== null && approval.vault_lease !== undefined) {
+    slim.vault_lease = approval.vault_lease;
+    slim.vault_lease_restricted = true;
+  }
   for (const key of [
     "source_room_id",
     "source_room_label",
@@ -2410,6 +2437,10 @@ function furtherCompactPendingApprovals(pending: unknown[]): boolean {
       status: item.status,
     };
     if (requiresInput) floor.requires_input = true;
+    if (item.vault_lease_restricted === true) {
+      floor.vault_lease_restricted = true;
+      if (item.vault_lease && typeof item.vault_lease === "object") floor.vault_lease = item.vault_lease;
+    }
     if (JSON.stringify(floor) !== JSON.stringify(item)) {
       for (const key of Object.keys(item)) delete item[key];
       Object.assign(item, floor);
@@ -3162,7 +3193,7 @@ function buildHubCapabilities(): Record<string, unknown> {
 }
 
 const HUB_PEER_DIRECT_ROUTES = ["GET /guide?format=md", "GET/POST /shared-states", "GET/POST /schedules", "PATCH /schedules/:id", "GET /bundle/peers_client.py"];
-const HUB_MCP_TOOLS = ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "list_schedules", "request_approval"];
+const HUB_MCP_TOOLS = ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "list_schedules", "request_approval", "vault_proxy_fetch", "request_vault_lease"];
 
 function slimInternalContextCustomSkill(skill: HubBotCustomSkill): Record<string, unknown> {
   const fullPrompt = typeof skill.prompt === "string" ? skill.prompt : "";
@@ -3187,6 +3218,16 @@ function slimInternalContextCustomSkill(skill: HubBotCustomSkill): Record<string
     created_by: skill.created_by,
     created_at: skill.created_at,
     updated_at: skill.updated_at,
+  };
+}
+
+function compactInternalContextReasoningCapabilities(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const caps = raw as Record<string, unknown>;
+  return {
+    supported: caps.supported,
+    levels: caps.levels,
+    mechanism: caps.mechanism,
   };
 }
 
@@ -3226,6 +3267,10 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     hub_capabilities: buildHubCapabilities(),
     config: {
       ...publicConfig,
+      // The internals payload only needs the *active* reasoning capability
+      // summary; `by_provider`/`by_model` enumerate every known model and
+      // would otherwise blow the 56KB internal-context budget on their own.
+      reasoning_capabilities: compactInternalContextReasoningCapabilities(publicConfig.reasoning_capabilities),
       user_timezone: config.user_timezone,
       resolved_timezone: resolveHubBotUserTimeZone(config.user_timezone),
     },
@@ -8083,6 +8128,11 @@ if (!hasColumn("human_approvals", "multi_select")) {
 if (!hasColumn("human_approvals", "allow_other")) {
   db.run("ALTER TABLE human_approvals ADD COLUMN allow_other INTEGER NOT NULL DEFAULT 0");
 }
+// Phase 2 vault lease projection: SERVER-ONLY metadata, never accepted from
+// POST /api/approvals or MCP request_approval. Additive migration.
+if (!hasColumn("human_approvals", "vault_lease_meta_json")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN vault_lease_meta_json TEXT");
+}
 
 db.run(`
   CREATE TABLE IF NOT EXISTS activity_events (
@@ -9244,7 +9294,8 @@ type ApprovalFieldType =
   | "number"
   | "toggle"
   | "date"
-  | "time";
+  | "time"
+  | "secret";
 
 interface ApprovalField {
   id: string;
@@ -9258,6 +9309,9 @@ interface ApprovalField {
   default?: unknown;
   min?: number;
   max?: number;
+  vault_name?: string;
+  vault_kind?: string;
+  service_hint?: string;
 }
 
 interface HumanApprovalRow {
@@ -9277,6 +9331,7 @@ interface HumanApprovalRow {
   answers_json?: string | null;
   multi_select?: number | boolean | null;
   allow_other?: number | boolean | null;
+  vault_lease_meta_json?: string | null;
   status: string;
   decision_note: string | null;
   decided_by: string | null;
@@ -9300,6 +9355,7 @@ interface HumanApprovalPublic {
   selected_option: string | null;
   fields: ApprovalField[];
   answers: Record<string, unknown> | null;
+  vault_lease: { entry_name: string; bot_id: string; ttl_seconds: number; reason: string } | null;
   multi_select: boolean;
   allow_other: boolean;
   status: HumanApprovalStatus;
@@ -9346,6 +9402,7 @@ const APPROVAL_FIELD_TYPES = new Set<string>([
   "toggle",
   "date",
   "time",
+  "secret",
 ]);
 const APPROVAL_FIELD_SELECT_TYPES = new Set<string>(["single_select", "multi_select"]);
 const APPROVAL_FORM_JSON_MAX_BYTES = 8_192;
@@ -9571,6 +9628,13 @@ function validateApprovalFieldValue(
       }
       return raw;
     }
+    case "secret": {
+      if (typeof raw !== "string") return fail(`field ${field.id} must be a string`);
+      const bytes = Buffer.byteLength(raw, "utf8");
+      // Preserve whitespace and multi-line PEM verbatim; only enforce 1..8192 bytes.
+      if (bytes < 1 || bytes > 8192) return fail(`field ${field.id} must be 1..8192 UTF-8 bytes`);
+      return raw;
+    }
   }
   return fail(`field ${field.id} has an unsupported type`);
 }
@@ -9617,6 +9681,30 @@ function validateApprovalFields(raw: unknown): ApprovalField[] {
       required = record.required;
     }
     const field: ApprovalField = { id: rawId, label, type, required };
+    if (type === "secret") {
+      const vaultName = validateVaultEntryName(record.vault_name);
+      if (!vaultName) {
+        return fail(`fields[${index}].vault_name is required and must be a valid vault slug`);
+      }
+      const rawVaultKind = Object.hasOwn(record, "vault_kind") && record.vault_kind !== undefined
+        ? record.vault_kind
+        : "api_key";
+      if (typeof rawVaultKind !== "string" || !(VAULT_KINDS as readonly string[]).includes(rawVaultKind)) {
+        return fail(`fields[${index}].vault_kind is invalid`);
+      }
+      if (
+        Object.hasOwn(record, "service_hint")
+        && record.service_hint !== undefined
+        && record.service_hint !== null
+        && record.service_hint !== ""
+      ) {
+        const serviceHint = validateVaultServiceHint(record.service_hint);
+        if (!serviceHint) return fail(`fields[${index}].service_hint is invalid`);
+        field.service_hint = serviceHint;
+      }
+      field.vault_name = vaultName;
+      field.vault_kind = rawVaultKind;
+    }
     if (Object.hasOwn(record, "placeholder") && record.placeholder !== undefined) {
       if (typeof record.placeholder !== "string" || record.placeholder.length > 160) {
         return fail(`fields[${index}].placeholder must be a string of at most 160 characters`);
@@ -9688,10 +9776,21 @@ function validateApprovalFields(raw: unknown): ApprovalField[] {
       return fail(`fields[${index}].min/max are only valid on number fields`);
     }
     if (Object.hasOwn(record, "default") && record.default !== undefined) {
+      if (type === "secret") {
+        return fail(`fields[${index}].default is not allowed on secret fields`);
+      }
       field.default = validateApprovalFieldValue(field, record.default, false, "invalid_fields");
     }
     seenIds.add(rawId);
     fields.push(field);
+  }
+  const seenVaultNames = new Set<string>();
+  for (const field of fields) {
+    if (field.type !== "secret" || !field.vault_name) continue;
+    if (seenVaultNames.has(field.vault_name)) {
+      throw new ApprovalRequestHttpError("invalid_fields", `duplicate vault_name: ${field.vault_name}`, 400);
+    }
+    seenVaultNames.add(field.vault_name);
   }
   if (approvalFormJsonBytes(fields) > APPROVAL_FORM_JSON_MAX_BYTES) {
     throw new ApprovalRequestHttpError("payload_too_large", "fields payload is too large", 400);
@@ -9722,7 +9821,14 @@ function validateApprovalAnswers(fields: ApprovalField[], raw: unknown): Record<
     const value = validateApprovalFieldValue(field, input[field.id], field.required, "invalid_answers");
     normalized[field.id] = value;
   }
-  if (approvalFormJsonBytes(normalized) > APPROVAL_FORM_JSON_MAX_BYTES) {
+  // Secret answers are excluded from the 8 KiB answers_json limit; they are
+  // moved into the encrypted vault instead of persisted in answers_json.
+  const nonSecretAnswers: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (field.type === "secret") continue;
+    if (Object.hasOwn(normalized, field.id)) nonSecretAnswers[field.id] = normalized[field.id];
+  }
+  if (approvalFormJsonBytes(nonSecretAnswers) > APPROVAL_FORM_JSON_MAX_BYTES) {
     throw new ApprovalRequestHttpError("payload_too_large", "answers payload is too large", 400);
   }
   return normalized;
@@ -9771,6 +9877,7 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
   }
   const fields = parseApprovalFieldsCell(row.fields_json);
   const answers = parseApprovalAnswersCell(row.answers_json);
+  const vaultLease = vault.projectLeaseMeta(row.vault_lease_meta_json);
   return {
     id: row.id,
     requester_id: row.requester_id,
@@ -9786,6 +9893,7 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
     selected_option: typeof row.selected_option === "string" && row.selected_option.trim() ? row.selected_option.trim() : null,
     fields,
     answers,
+    vault_lease: vaultLease,
     multi_select: row.multi_select === 1 || row.multi_select === true,
     allow_other: row.allow_other === 1 || row.allow_other === true,
     status: (HUMAN_APPROVAL_STATUSES.has(row.status) ? row.status : "pending") as HumanApprovalStatus,
@@ -9892,6 +10000,7 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
       options: approval.options,
       fields: approval.fields,
       answers: approval.answers,
+      vault_lease: approval.vault_lease,
       multi_select: approval.multi_select,
       allow_other: approval.allow_other,
       status: approval.status,
@@ -10139,6 +10248,8 @@ function insertHumanApprovalRecord(input: {
   sourceRoomId?: string | null;
   sourceMessageId?: number | null;
   relayMessageId?: number | null;
+  /** SERVER-ONLY lease metadata; never populated from API/MCP request bodies. */
+  vaultLeaseMetaJson?: string | null;
 }): HumanApprovalPublic {
   // Store `options_json` on EVERY write ("[]" when empty) so post-migration rows
   // never hit the legacy lazy-inference path in `toHumanApproval`.
@@ -10157,8 +10268,8 @@ function insertHumanApprovalRecord(input: {
       `INSERT INTO human_approvals (
         requester_id, requester_alias, target_human_id, source_room_id, source_room_label,
         source_message_id, relay_message_id, title, summary, options_json, fields_json,
-        multi_select, allow_other, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        multi_select, allow_other, vault_lease_meta_json, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
       [
         input.requester.id,
         input.requester.alias ?? input.requester.id,
@@ -10173,6 +10284,7 @@ function insertHumanApprovalRecord(input: {
         fieldsJson,
         multiSelect,
         allowOther,
+        input.vaultLeaseMetaJson ?? null,
         now,
       ],
     );
@@ -10284,6 +10396,7 @@ function createHumanApprovalWithRelay(input: {
   allowOther?: unknown;
   sourceRoomId?: string | null;
   sourceMessageId?: number | null;
+  vaultLeaseMetaJson?: string | null;
 }): { approval: HumanApprovalPublic; message_id: number } {
   const hasFieldsRaw = input.fields !== undefined && input.fields !== null;
   const hasOptionsRaw = input.options !== undefined && input.options !== null;
@@ -10335,6 +10448,7 @@ function createHumanApprovalWithRelay(input: {
     allowOther,
     sourceRoomId: input.sourceRoomId ?? null,
     sourceMessageId: input.sourceMessageId ?? null,
+    vaultLeaseMetaJson: input.vaultLeaseMetaJson ?? null,
   });
   const summaryBlock = input.summary ? `${input.summary}\n` : "";
   let relayText: string;
@@ -10384,6 +10498,35 @@ function createHumanApprovalWithRelay(input: {
     }
   }
   return { approval, message_id: msgId };
+}
+
+function createVaultLeaseApprovalCard(input: {
+  botId: string;
+  entryId: number;
+  entryName: string;
+  reason: string;
+  ttlSeconds: number;
+}): { approval: HumanApprovalPublic; message_id: number } {
+  const requester = resolvePeer(input.botId) ?? ({ id: input.botId, alias: input.botId } as unknown as PeerWithAlias);
+  const targetHuman = resolvePrimaryHumanRecipient();
+  const meta = JSON.stringify({
+    entry_id: input.entryId,
+    entry_name: input.entryName,
+    bot_id: input.botId,
+    ttl_seconds: input.ttlSeconds,
+    reason: input.reason,
+  });
+  return createHumanApprovalWithRelay({
+    requester,
+    targetHuman,
+    title: `볼트 임대 요청: ${input.entryName}`,
+    summary: input.reason,
+    options: undefined,
+    fields: undefined,
+    sourceRoomId: null,
+    sourceMessageId: null,
+    vaultLeaseMetaJson: meta,
+  });
 }
 
 function handleCreateHumanApproval(body: Record<string, unknown>): { approval: HumanApprovalPublic; message_id: number } {
@@ -10537,6 +10680,12 @@ function approvalMultiSummary(parts: string[]): string {
 }
 
 function formatApprovalAnswerValue(value: unknown): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const vaultRef = (value as Record<string, unknown>).vault_ref;
+    if (typeof vaultRef === "string" && vaultRef.startsWith("vault://")) {
+      return `🔒 볼트 저장됨 (${vaultRef})`;
+    }
+  }
   if (Array.isArray(value)) return value.map((entry) => String(entry)).join(", ");
   if (typeof value === "boolean") return value ? "true" : "false";
   if (value === null || value === undefined) return "";
@@ -10597,6 +10746,19 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
     );
   }
 
+  // Vault-gated cards: a secret-field card or a lease card ALWAYS requires a
+  // verified human vault unlock (HUB_TOKEN alone never passes).
+  const secretFields = current.fields.filter((field) => field.type === "secret");
+  const hasSecretFields = secretFields.length > 0;
+  const leaseMetaRow = db.query("SELECT vault_lease_meta_json FROM human_approvals WHERE id = ?").get(id) as
+    { vault_lease_meta_json: string | null } | null;
+  const vaultLeaseMetaRaw = leaseMetaRow?.vault_lease_meta_json ?? null;
+  const hasVaultLeaseMeta = Boolean(vaultLeaseMetaRaw);
+  if (hasSecretFields || hasVaultLeaseMeta) {
+    const vaultDenied = vault.requireHumanAuth(req);
+    if (vaultDenied) return vaultDenied;
+  }
+
   const hasSelectedOption = Object.hasOwn(body, "selected_option")
     && body.selected_option !== undefined
     && body.selected_option !== null;
@@ -10632,9 +10794,29 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
   if (decision === "revised" && !note) {
     return Response.json({ error: "note_required", message: "revised decisions require a non-empty note" }, { status: 400 });
   }
+  if (decision === "approved" && hasSecretFields) {
+    const secretCapable = body.secret_capable === true
+      || (req.headers.get("X-Approval-Secret-Capable") ?? "").trim() === "1";
+    if (!secretCapable) {
+      return Response.json(
+        { error: "client_upgrade_required", message: "Secret fields require secret_capable=true" },
+        { status: 400 },
+      );
+    }
+  }
 
   let persistedSelectedOption = "";
   let answersPayload: Record<string, unknown> | null = null;
+  let vaultSecretStores: Array<{
+    field_id: string;
+    name: string;
+    label: string;
+    kind: string;
+    service_hint: string;
+    value: string;
+    created_by: string;
+    source_approval_id: number;
+  }> = [];
 
   if (decision === "approved") {
     if (current.fields.length > 0) {
@@ -10644,6 +10826,39 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
       }
       answersPayload = validateApprovalAnswers(current.fields, body.answers);
       persistedSelectedOption = "";
+      if (hasSecretFields) {
+        const decidedActorId = decidedPeer?.id ?? (decidedByRaw.toLowerCase() === "dashboard" ? "dashboard" : "");
+        const sanitizedAnswers: Record<string, unknown> = { ...answersPayload };
+        for (const field of secretFields) {
+          if (!Object.hasOwn(sanitizedAnswers, field.id)) continue;
+          const rawValue = sanitizedAnswers[field.id];
+          if (typeof rawValue !== "string") {
+            throw new ApprovalRequestHttpError("invalid_answers", `field ${field.id} must be a string`, 400);
+          }
+          const bytes = Buffer.byteLength(rawValue, "utf8");
+          if (bytes < 1 || bytes > 8192) {
+            throw new ApprovalRequestHttpError("invalid_answers", `field ${field.id} must be 1..8192 UTF-8 bytes`, 400);
+          }
+          const vaultName = validateVaultEntryName(field.vault_name);
+          if (!vaultName) {
+            throw new ApprovalRequestHttpError("invalid_fields", `field ${field.id} has no valid vault_name`, 400);
+          }
+          vaultSecretStores.push({
+            field_id: field.id,
+            name: vaultName,
+            label: field.label,
+            kind: typeof field.vault_kind === "string" ? field.vault_kind : "api_key",
+            service_hint: typeof field.service_hint === "string" ? field.service_hint : "",
+            value: rawValue,
+            created_by: decidedActorId || "human",
+            source_approval_id: id,
+          });
+          // Placeholder reference only — the raw secret is NEVER persisted in
+          // answers_json (entry_id is patched in inside the same transaction).
+          sanitizedAnswers[field.id] = { vault_ref: `vault://${vaultName}`, stored: true };
+        }
+        answersPayload = sanitizedAnswers;
+      }
     } else if (current.options.length >= APPROVAL_OPTION_MIN_COUNT) {
       // Mode B: option card without a form schema.
       if (!current.multi_select && !current.allow_other) {
@@ -10767,6 +10982,8 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
     selectedOption: persistedSelectedOption,
     answers: decision === "approved" ? answersPayload : null,
     decidedById: decidedPeer?.id ?? (decidedByRaw.toLowerCase() === "dashboard" ? "dashboard" : ""),
+    vaultSecretStores: decision === "approved" ? vaultSecretStores : [],
+    vaultLeaseMetaRaw: decision === "approved" ? vaultLeaseMetaRaw : null,
   });
   if (!outcome.ok) {
     return Response.json(
@@ -10793,6 +11010,17 @@ function applyHumanApprovalDecision(
     selectedOption?: string;
     answers?: Record<string, unknown> | null;
     decidedById: string;
+    vaultSecretStores?: Array<{
+      field_id: string;
+      name: string;
+      label: string;
+      kind: string;
+      service_hint: string;
+      value: string;
+      created_by: string;
+      source_approval_id: number;
+    }>;
+    vaultLeaseMetaRaw?: string | null;
   },
 ): { ok: boolean; status: number; error?: string; message?: string; approval?: HumanApprovalPublic | null; message_id?: number } {
   const existing = getHumanApproval(id);
@@ -10810,14 +11038,55 @@ function applyHumanApprovalDecision(
     ? input.answers
     : null;
   const answersJson = answersForStorage ? JSON.stringify(answersForStorage) : null;
-  const updatedCount = db.transaction(() => {
-    const updated = db.run(
-      `UPDATE human_approvals
-       SET status = ?, decision_note = ?, selected_option = ?, answers_json = ?, decided_by = ?, decided_at = ?, revision = ?
-       WHERE id = ? AND status = 'pending'`,
-      [input.decision, storedNote, selectedOption || null, answersJson, storedDecidedBy, decidedAt, nextRevision, id],
-    );
-    if (Number(updated.changes) === 1) {
+  let updatedCount = 0;
+  let leaseGrant: { lease_id: number; expires_at: string } | null = null;
+  try {
+    updatedCount = db.transaction(() => {
+      // Step 1: update human_approvals FIRST (one-way pending transition).
+      const updated = db.run(
+        `UPDATE human_approvals
+         SET status = ?, decision_note = ?, selected_option = ?, answers_json = ?, decided_by = ?, decided_at = ?, revision = ?
+         WHERE id = ? AND status = 'pending'`,
+        [input.decision, storedNote, selectedOption || null, answersJson, storedDecidedBy, decidedAt, nextRevision, id],
+      );
+      const changes = Number(updated.changes) || 0;
+      if (changes !== 1) return changes;
+      // Step 2 (same transaction): insert NEW vault entries (create-only, 409 on
+      // duplicate rolls the whole decision back) and patch answers_json with
+      // entry_id refs (never any hint or plaintext).
+      if (input.decision === "approved" && Array.isArray(input.vaultSecretStores) && input.vaultSecretStores.length > 0) {
+        if (answersForStorage) {
+          const finalAnswers: Record<string, unknown> = { ...answersForStorage };
+          for (const store of input.vaultSecretStores) {
+            const stored = vault.insertEntry({
+              name: store.name,
+              label: store.label,
+              kind: store.kind,
+              service_hint: store.service_hint,
+              value: store.value,
+              allowed_bots: [],
+              allow_proxy: true,
+              allow_lease: false,
+              created_by: store.created_by,
+              source_approval_id: id,
+            });
+            finalAnswers[store.field_id] = {
+              vault_ref: `vault://${stored.name}`,
+              entry_id: stored.id,
+              stored: true,
+            };
+          }
+          db.run(
+            "UPDATE human_approvals SET answers_json = ? WHERE id = ?",
+            [JSON.stringify(finalAnswers), id],
+          );
+        }
+      }
+      // Step 3 (same transaction): grant a one-time lease for lease cards.
+      if (input.decision === "approved" && input.vaultLeaseMetaRaw) {
+        const lease = vault.createLeaseForApproval(input.vaultLeaseMetaRaw, id);
+        leaseGrant = { lease_id: lease.lease_id, expires_at: lease.expires_at };
+      }
       insertActivityEvent({
         kind: "approval",
         objectKey: objectThreadKey("approval", id),
@@ -10827,9 +11096,14 @@ function applyHumanApprovalDecision(
         summary: `승인 결정: ${existing.title} (${input.decision})`,
         payload: { action: "decided", approval_id: id, decision: input.decision, selected_option: selectedOption || null },
       });
+      return changes;
+    })();
+  } catch (error) {
+    if (error instanceof VaultHttpError) {
+      return { ok: false, status: error.status, error: error.code, message: error.message };
     }
-    return Number(updated.changes) || 0;
-  })();
+    throw error;
+  }
   if (updatedCount !== 1) {
     return { ok: false, status: 409, error: "already_decided", approval: getHumanApproval(id) };
   }
@@ -10847,7 +11121,11 @@ function applyHumanApprovalDecision(
   const fromAlias = humanSender ? (humanSender.alias ?? humanSender.id) : "Dashboard";
   const fromKind = humanSender ? "peer" : "system";
   let replyText = "";
-  if (input.decision === "approved") {
+  if (input.decision === "approved" && leaseGrant) {
+    // Lease cards notify the requesting bot with ONLY lease_id and expires_at.
+    replyText = `✅ [승인 완료 #${approval.id}] 볼트 임대 승인\nlease_id: ${leaseGrant.lease_id}\nexpires_at: ${leaseGrant.expires_at}`;
+    if (input.note) replyText += `\n${input.note}`;
+  } else if (input.decision === "approved") {
     replyText = selectedOption
       ? `✅ [승인 완료 #${approval.id}] 선택: ${selectedOption}`
       : `✅ [승인 완료 #${approval.id}] ${approval.title}`;
@@ -21819,7 +22097,7 @@ const MCP_TOOLS = [
   },
   {
     name: "request_approval",
-    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make a choice card. `options` defaults to single-select (the operator picks one option); set `multi_select: true` to opt into multi-select. Pass `fields` (1-12 items) for an interactive input form instead of options. Without options or fields it is a plain approve/reject request. Do NOT ask for passwords, API keys, or tokens via plain form fields. The hub relays the choices/form and wakes you with the decision reply.",
+    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make a choice card. `options` defaults to single-select (the operator picks one option); set `multi_select: true` to opt into multi-select. Pass `fields` (1-12 items) for an interactive input form instead of options. Do NOT ask for passwords, API keys, or tokens via plain form fields. For secrets (API keys, tokens, passwords), use a field with type:\"secret\" (recommended instead of text/textarea) and set vault_name (required slug), vault_kind (api_key|login|token|generic, default api_key), and an optional service_hint FQDN; the value is stored encrypted in the vault and only a vault:// reference is returned. Without options or fields it is a plain approve/reject request. The hub relays the choices/form and wakes you with the decision reply.",
     inputSchema: {
       type: "object",
       properties: {
@@ -21841,7 +22119,7 @@ const MCP_TOOLS = [
         },
         fields: {
           type: "array",
-          description: "Interactive form fields (1-12 items). Each item: id, label, type (single_select|multi_select|text|textarea|number|toggle|date|time), required, options, allow_other, placeholder, description, default, min, max.",
+          description: "Interactive form fields (1-12 items). Each item: id, label, type (single_select|multi_select|text|textarea|number|toggle|date|time|secret), required, options, allow_other, placeholder, description, default, min, max. For type:\"secret\" also set vault_name (required slug), vault_kind (api_key|login|token|generic, default api_key) and optional service_hint (validated FQDN).",
           items: {
             type: "object",
             properties: {
@@ -21849,7 +22127,7 @@ const MCP_TOOLS = [
               label: { type: "string", description: "Single-line field label, max 120 chars." },
               type: {
                 type: "string",
-                enum: ["single_select", "multi_select", "text", "textarea", "number", "toggle", "date", "time"],
+                enum: ["single_select", "multi_select", "text", "textarea", "number", "toggle", "date", "time", "secret"],
               },
               required: { type: "boolean" },
               options: { type: "array", items: { type: "string" } },
@@ -21859,12 +22137,46 @@ const MCP_TOOLS = [
               default: {},
               min: { type: "number" },
               max: { type: "number" },
+              vault_name: { type: "string", description: "Required for type:secret. Vault entry slug (^[a-z0-9][a-z0-9._-]{1,63}$)." },
+              vault_kind: { type: "string", enum: ["api_key", "login", "token", "generic"], description: "Optional secret kind (default api_key)." },
+              service_hint: { type: "string", description: "Optional validated FQDN hostname the secret may be proxied to." },
             },
             required: ["id", "label", "type"],
           },
         },
       },
       required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "vault_proxy_fetch",
+    description: "Use an encrypted vault secret for an outbound HTTPS request WITHOUT revealing it to the bot. Requires the X-Vault-Bot-Key header. The hub injects the secret into the entry's configured header and returns a redacted, truncated response. Only HTTPS port 443, exact (or allow_subdomains) service_hint match, allow_proxy=1, and a secret of at least 16 chars are allowed. Redirects and compressed responses are blocked.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        vault_entry: { type: "string", description: "Vault entry name to use for injection." },
+        method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"], description: "HTTP method." },
+        url: { type: "string", description: "Target HTTPS URL on port 443." },
+        headers: { type: "object", description: "Optional request headers (forbidden/hop-by-hop and inject_header headers are rejected)." },
+        body: { type: "string", description: "Optional request body string." },
+        timeout_ms: { type: "integer", description: "Timeout in milliseconds (1000..15000, default 8000)." },
+      },
+      required: ["vault_entry", "method", "url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "request_vault_lease",
+    description: "Request a human-approved one-time vault secret lease. Requires the X-Vault-Bot-Key header. Creates a human approval card; once approved the human decides a ttl-bounded one-time lease that can be redeemed exactly once via POST /api/vault/lease/redeem. Requires entry allow_lease=1 and the bot in allowed_bots.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        entry_name: { type: "string", description: "Vault entry name to lease." },
+        reason: { type: "string", description: "Reason for the lease request (1..240 chars)." },
+        ttl_seconds: { type: "integer", description: "Lease TTL in seconds (60..300, default 180)." },
+      },
+      required: ["entry_name", "reason"],
       additionalProperties: false,
     },
   },
@@ -22049,7 +22361,7 @@ function resolveMcpBoundPeerId(req: Request, url: URL): string {
   return resolved ? resolved.id : headerPeer;
 }
 
-function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId: string): unknown {
+async function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId: string, vaultBotKey = ""): Promise<unknown> {
   const resolveSender = (explicit: unknown): string => {
     const raw = typeof explicit === "string" && explicit.trim() ? explicit.trim() : boundPeerId;
     if (!raw) return "";
@@ -22132,6 +22444,24 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
         sourceRoomId: normalizeRoomId(args.source_room_id),
       });
       return { ok: true, approval: result.approval };
+    }
+    case "vault_proxy_fetch": {
+      const auth = vault.authenticateBotKey(vaultBotKey);
+      try {
+        return await vault.proxyFetch(auth, args);
+      } catch (error) {
+        if (error instanceof VaultHttpError) throw new Error(`${error.code}: ${error.message}`);
+        throw error;
+      }
+    }
+    case "request_vault_lease": {
+      const auth = vault.authenticateBotKey(vaultBotKey);
+      try {
+        return vault.requestLease(auth, args);
+      } catch (error) {
+        if (error instanceof VaultHttpError) throw new Error(`${error.code}: ${error.message}`);
+        throw error;
+      }
     }
     case "check_inbox": {
       const pid = resolveSender(args.peer_id);
@@ -22237,7 +22567,7 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
   }
 }
 
-function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string): { response: Record<string, unknown> | null; sessionId?: string } {
+async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string, vaultBotKey = ""): Promise<{ response: Record<string, unknown> | null; sessionId?: string }> {
   const id = "id" in msg ? msg.id : undefined;
   const method = typeof msg.method === "string" ? msg.method : "";
   const params = (msg.params && typeof msg.params === "object" && !Array.isArray(msg.params))
@@ -22279,7 +22609,7 @@ function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string):
           : {};
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
         try {
-          const out = executeMcpTool(toolName, toolArgs, boundPeerId);
+          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey);
           return {
             response: ok({
               content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
@@ -22357,11 +22687,12 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   const incomingSid = req.headers.get("Mcp-Session-Id");
   if (incomingSid) headers["Mcp-Session-Id"] = incomingSid;
 
+  const mcpVaultBotKey = (req.headers.get("X-Vault-Bot-Key") ?? "").trim();
   if (Array.isArray(parsed)) {
     const responses: Record<string, unknown>[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const r = handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId);
+      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey);
       if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
       if (r.response) responses.push(r.response);
     }
@@ -22371,7 +22702,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   if (!parsed || typeof parsed !== "object") {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, { status: 400 });
   }
-  const r = handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId);
+  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey);
   if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
   if (!r.response) return new Response(null, { status: 202, headers });
   return new Response(JSON.stringify(r.response), { status: 200, headers });
@@ -22579,7 +22910,7 @@ async function executeWakeHook(
         "-p", port,
         userHost,
         hook.command || "true",
-      ], { stdout: "pipe", stderr: "pipe" });
+      ], { stdout: "pipe", stderr: "pipe", env: scrubVaultEnv(process.env) });
       const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 18_000);
       const [exitCode, stdoutTxt, stderrTxt] = await Promise.all([
         proc.exited,
@@ -22908,7 +23239,7 @@ async function handleSystemUpdate(): Promise<Response> {
     const argv = customCmd
       ? ["/bin/sh", "-lc", customCmd]
       : ["git", "-C", import.meta.dir, "pull", "--ff-only"];
-    const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", env: scrubVaultEnv(process.env) });
     const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 60_000);
     const [exitCode, stdoutTxt, stderrTxt] = await Promise.all([
       proc.exited,
@@ -23713,6 +24044,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     return Response.json({ error: "unsupported_media_type" }, { status: 415 });
   }
   try {
+    if (path.startsWith("/api/vault/")) {
+      return await vault.handleRoute(req, url, path, method);
+    }
     if (method === "GET" && path === "/api/guide") {
       const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
       const accept = req.headers.get("Accept") ?? "";

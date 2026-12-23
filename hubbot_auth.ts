@@ -23,6 +23,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { RequestValidationError, isPrivateIp, parseIpv6Words, resolvePublicHttpTarget } from "./broker/link_preview";
 import { createPinnedLookup } from "./broker/web_fetch";
+import { scrubVaultEnv } from "./broker/vault";
 
 export type HubBotAuthType = "none" | "api_key" | "subscription";
 export type HubBotCredentialMode = "inherit" | "own" | "none";
@@ -3148,7 +3149,7 @@ export class HubBotAuthController {
     let installed = false;
     let detail = "CLI 미설치";
     try {
-      const proc = Bun.spawn([binary, ...versionArgs], { stdout: "pipe", stderr: "pipe", env: process.env });
+      const proc = Bun.spawn([binary, ...versionArgs], { stdout: "pipe", stderr: "pipe", env: scrubVaultEnv(process.env) });
       const result = await collectProcess(proc, 2500);
       installed = result.code === 0 && !result.timedOut;
       if (installed) detail = "CLI 설치됨 · 로그인 확인 필요";
@@ -3160,7 +3161,7 @@ export class HubBotAuthController {
       return { installed: true, logged_in: true, detail: "설치됨 · 로그인됨" };
     }
     try {
-      const proc = Bun.spawn([binary, ...loginArgs], { stdout: "pipe", stderr: "pipe", env: process.env });
+      const proc = Bun.spawn([binary, ...loginArgs], { stdout: "pipe", stderr: "pipe", env: scrubVaultEnv(process.env) });
       const result = await collectProcess(proc, 2500);
       const combined = stripAnsi(`${result.stdout}\n${result.stderr}`).trim();
       let loggedIn = result.code === 0 && !result.timedOut;
@@ -3215,7 +3216,7 @@ export class HubBotAuthController {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, CI: process.env.CI ?? "1", NO_COLOR: "1" },
+        env: scrubVaultEnv({ ...process.env, CI: process.env.CI ?? "1", NO_COLOR: "1" }),
       });
     } catch (error) {
       flow.cli_installed = false;
@@ -3805,7 +3806,7 @@ async function callCliRunner(
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, NO_COLOR: "1" },
+      env: scrubVaultEnv({ ...process.env, NO_COLOR: "1" }),
     });
   } catch (error) {
     return {
