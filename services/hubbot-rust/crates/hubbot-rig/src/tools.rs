@@ -6,8 +6,9 @@
 //! broker transport needed to execute an already approved action.
 
 use crate::broker_client::{
-    BrokerClient, BrokerContext, BrokerError, CustomSkillWriteOutcome, LedgerSearchQuery,
-    ManualNoteWriteOutcome, WebFetchOutcome, WebFetchResult, ledger_ids_param,
+    BrokerClient, BrokerContext, BrokerError, CreateDecisionCardRequest, CustomSkillWriteOutcome,
+    DecideApprovalRequest, LedgerSearchQuery, ManualNoteWriteOutcome, WebFetchOutcome,
+    WebFetchResult, ledger_ids_param,
 };
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::llm::{LlmToolDef, TraceSpanEnrichment};
@@ -574,6 +575,14 @@ pub enum HubBotAction {
         peer_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        multi_select: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_other: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fields_json: Option<String>,
     },
     AskBotStatus {
         bot_id: String,
@@ -853,6 +862,12 @@ pub enum HubBotAction {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selected_option: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_options: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        other_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers_json: Option<String>,
     },
     CreateWatcher {
         name: String,
@@ -1122,6 +1137,10 @@ pub(crate) const CUSTOM_SKILL_CONFIRMATION_MAX_CHARS: usize = 2_800;
 pub(crate) const CUSTOM_SKILL_PREVIEW_OVERFLOW_MESSAGE: &str = "스킬 지침 미리보기가 확인 카드 길이 상한을 초과했습니다. 1건씩 나누거나 줄바꿈을 줄여 다시 요청하세요.";
 /// Voice-turn rejection for custom-skill authoring (needs full-text review).
 pub(crate) const CUSTOM_SKILL_VOICE_REJECTION_MESSAGE: &str = "커스텀 스킬 등록·수정은 지침 전문 확인이 필요해 음성 통화에서는 실행할 수 없습니다. 텍스트 채팅에서 진행해 주세요.";
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 fn schema_object(properties: Value, required: &[&str]) -> Value {
     json!({
@@ -2027,13 +2046,17 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_decision_card",
-            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다.",
+            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다. Never ask for passwords, API keys, or tokens via plain form fields.",
             schema_object(
                 json!({
                     "title": str_schema("결정 카드 제목"),
                     "summary": opt_str_schema("결정에 필요한 요약"),
                     "peer_id": opt_str_schema("카드를 요청한 봇(없으면 허브봇)"),
                     "room_id": opt_str_schema("카드를 올릴 방 ID"),
+                    "options": str_array_schema("선택지 목록(2~6개면 선택형 카드, 비우면 단순 승인/거절)"),
+                    "multi_select": bool_schema("true면 여러 선택지 동시 선택 허용"),
+                    "allow_other": bool_schema("true면 선택지 외 기타 입력 허용"),
+                    "fields_json": opt_str_schema("추가 입력 필드를 담은 JSON 배열 문자열. 예: [{\"id\":\"email\",\"label\":\"이메일\",\"type\":\"text\",\"required\":true}]. 비밀번호·API 키·토큰은 평문 입력 필드로 요청하지 마세요."),
                 }),
                 &["title"],
             ),
@@ -2377,13 +2400,16 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "decide_approval",
-            "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다. revise는 수정 사유(note)가 필수이며, 사용자가 사유를 주지 않았거나 '메모 없이'를 명시한 경우 note를 지어내지 말고 사용자에게 수정 사유를 요청하세요.",
+            "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다. revise는 수정 사유(note)가 필수이며, 사용자가 사유를 주지 않았거나 '메모 없이'를 명시한 경우 note를 지어내지 말고 사용자에게 수정 사유를 요청하세요. requires_input 카드는 필수 선택·기타 입력·answers_json 응답을 함께 보내야 합니다.",
             schema_object(
                 json!({
                     "approval_id": int_schema("승인 카드 ID"),
                     "decision": str_schema("approve, reject, revise 중 하나"),
                     "note": opt_str_schema("결정 메모. revise에는 필수"),
-                    "selected_option": opt_str_schema("다중 선택 승인 카드에서 선택한 항목"),
+                    "selected_option": opt_str_schema("단일 선택 승인 카드에서 선택한 항목"),
+                    "selected_options": str_array_schema("다중 선택 승인 카드에서 선택한 항목 목록"),
+                    "other_text": opt_str_schema("allow_other 카드에서 선택지 외 기타 입력"),
+                    "answers_json": opt_str_schema("입력 필드 응답을 담은 JSON 객체 문자열. 예: {\"email\":\"a@example.com\"}"),
                 }),
                 &["approval_id", "decision"],
             ),
@@ -2670,6 +2696,33 @@ fn normalize_reconnect_mode(raw: Option<String>) -> String {
     }
 }
 
+/// Parse and validate a JSON array string argument (`fields_json`). The
+/// tool schema keeps this as a plain string so OpenAI/Anthropic/Gemini strict
+/// function schemas stay portable; the model supplies a JSON array string.
+fn parse_json_array_text(raw: &str, tool: &str, field: &str) -> Result<Vec<Value>, String> {
+    let parsed: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| format!("{tool}: `{field}` must be a valid JSON array string"))?;
+    match parsed {
+        Value::Array(items) => Ok(items),
+        _ => Err(format!("{tool}: `{field}` must be a JSON array")),
+    }
+}
+
+/// Parse and validate a JSON object string argument (`answers_json`) into the
+/// map forwarded as the broker's `answers` field.
+fn parse_json_object_text(
+    raw: &str,
+    tool: &str,
+    field: &str,
+) -> Result<Map<String, Value>, String> {
+    let parsed: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| format!("{tool}: `{field}` must be a valid JSON object string"))?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!("{tool}: `{field}` must be a JSON object")),
+    }
+}
+
 fn normalize_decision(raw: String) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "approve" | "approved" => "approve".to_owned(),
@@ -2940,12 +2993,22 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             job_id: req_i64(args, "job_id", name)?,
             reason: opt_string(args, "reason"),
         }),
-        "create_decision_card" => Ok(HubBotAction::CreateDecisionCard {
-            title: req_string(args, "title", name)?,
-            summary: opt_string(args, "summary"),
-            peer_id: opt_string_any(args, &["peer_id", "bot_id"]),
-            room_id: opt_string(args, "room_id"),
-        }),
+        "create_decision_card" => {
+            let fields_json = opt_string(args, "fields_json");
+            if let Some(raw) = fields_json.as_deref() {
+                parse_json_array_text(raw, name, "fields_json")?;
+            }
+            Ok(HubBotAction::CreateDecisionCard {
+                title: req_string(args, "title", name)?,
+                summary: opt_string(args, "summary"),
+                peer_id: opt_string_any(args, &["peer_id", "bot_id"]),
+                room_id: opt_string(args, "room_id"),
+                options: string_list_value(args.get("options")),
+                multi_select: opt_bool(args, "multi_select").unwrap_or(false),
+                allow_other: opt_bool(args, "allow_other").unwrap_or(false),
+                fields_json,
+            })
+        }
         "ask_bot_status" => Ok(HubBotAction::AskBotStatus {
             bot_id: req_string(args, "bot_id", name)?,
             topic: req_string(args, "topic", name)?,
@@ -3133,12 +3196,25 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             auto_hide_completed: opt_bool(args, "auto_hide_completed"),
             hide_completed_rooms: opt_bool(args, "hide_completed_rooms"),
         }),
-        "decide_approval" => Ok(HubBotAction::DecideApproval {
-            approval_id: req_i64(args, "approval_id", name)?,
-            decision: normalize_decision(req_string(args, "decision", name)?),
-            note: opt_string(args, "note"),
-            selected_option: opt_string(args, "selected_option"),
-        }),
+        "decide_approval" => {
+            let answers_json = opt_string(args, "answers_json");
+            if let Some(raw) = answers_json.as_deref() {
+                parse_json_object_text(raw, name, "answers_json")?;
+            }
+            let selected_options = args
+                .get("selected_options")
+                .map(|_| string_list_value(args.get("selected_options")))
+                .filter(|values| !values.is_empty());
+            Ok(HubBotAction::DecideApproval {
+                approval_id: req_i64(args, "approval_id", name)?,
+                decision: normalize_decision(req_string(args, "decision", name)?),
+                note: opt_string(args, "note"),
+                selected_option: opt_string(args, "selected_option"),
+                selected_options,
+                other_text: opt_string(args, "other_text"),
+                answers_json,
+            })
+        }
         "list_host_capabilities" => Ok(HubBotAction::ListHostCapabilities {
             host_id: opt_string_any(args, &["host_id", "host", "peer_id"]),
         }),
@@ -3507,7 +3583,18 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
             positive_id(*job_id) && nonblank(message)
         }
         HubBotAction::CancelBackgroundJob { job_id, .. } => positive_id(*job_id),
-        HubBotAction::CreateDecisionCard { title, .. } => nonblank(title),
+        HubBotAction::CreateDecisionCard {
+            title,
+            options,
+            fields_json,
+            ..
+        } => {
+            nonblank(title)
+                && options.iter().all(|option| nonblank(option))
+                && fields_json.as_deref().is_none_or(|raw| {
+                    parse_json_array_text(raw, "create_decision_card", "fields_json").is_ok()
+                })
+        }
         HubBotAction::AskBotStatus {
             bot_id,
             topic,
@@ -3738,6 +3825,9 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
             decision,
             note,
             selected_option,
+            selected_options,
+            other_text,
+            answers_json,
         } => {
             positive_id(*approval_id)
                 && matches!(decision.as_str(), "approve" | "reject" | "revise")
@@ -3746,6 +3836,15 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                 && selected_option
                     .as_deref()
                     .is_none_or(|option| !option.trim().is_empty())
+                && selected_options.as_deref().is_none_or(|options| {
+                    !options.is_empty() && options.iter().all(|option| nonblank(option))
+                })
+                && other_text
+                    .as_deref()
+                    .is_none_or(|text| !text.trim().is_empty())
+                && answers_json.as_deref().is_none_or(|raw| {
+                    parse_json_object_text(raw, "decide_approval", "answers_json").is_ok()
+                })
         }
         HubBotAction::ListHostCapabilities { .. } => true,
         HubBotAction::RegisterHostAgent {
@@ -4445,6 +4544,31 @@ fn pending_approval_view(entry: &Value, peers: &[PeerInfo], rooms: &[Value]) -> 
         Value::Array(options.into_iter().map(Value::String).collect()),
     );
     map.insert("status".to_owned(), Value::String(status));
+    // Structured approval metadata (additive; older broker payloads default
+    // cleanly to plain single-choice approval cards).
+    for key in [
+        "multi_select",
+        "allow_other",
+        "requires_input",
+        "options_omitted",
+    ] {
+        map.insert(
+            key.to_owned(),
+            Value::Bool(entry.get(key).and_then(Value::as_bool).unwrap_or(false)),
+        );
+    }
+    map.insert(
+        "fields".to_owned(),
+        entry
+            .get("fields")
+            .and_then(Value::as_array)
+            .cloned()
+            .map(Value::Array)
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    if let Some(answers) = entry.get("answers").filter(|value| !value.is_null()) {
+        map.insert("answers".to_owned(), answers.clone());
+    }
     Value::Object(map)
 }
 
@@ -5316,6 +5440,18 @@ fn custom_skill_confirmation_preview(
     }
 }
 
+fn preview_json_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(preview_json_value_text)
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_string(),
+    }
+}
+
 /// Detailed confirmation preview lines for one action.
 pub fn action_preview_lines(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<String> {
     action_preview_lines_with_context(action, peers, None)
@@ -5334,6 +5470,9 @@ pub fn action_preview_lines_with_context(
         decision,
         note,
         selected_option,
+        selected_options,
+        other_text,
+        answers_json,
     } = action
     {
         let kr_decision = decision_label_kr(decision);
@@ -5373,6 +5512,45 @@ pub fn action_preview_lines_with_context(
             .filter(|value| !value.trim().is_empty())
         {
             lines.push(format!("선택 항목: {}", clip_chars(option, 120)));
+        }
+        if let Some(options) = selected_options
+            .as_ref()
+            .filter(|values| !values.is_empty())
+        {
+            let joined = options
+                .iter()
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if !joined.is_empty() {
+                lines.push(format!("복수 선택 항목: {}", clip_chars(&joined, 180)));
+            }
+        }
+        if let Some(other) = other_text
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            lines.push(format!("기타 입력: {}", clip_chars(other, 120)));
+        }
+        if let Some(raw) = answers_json
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            match parse_json_object_text(raw, "decide_approval", "answers_json") {
+                Ok(answers) => {
+                    for (key, value) in answers {
+                        lines.push(format!(
+                            "응답 항목: {} = {}",
+                            clip_chars(key.trim(), 60),
+                            clip_chars(&preview_json_value_text(&value), 120)
+                        ));
+                    }
+                }
+                Err(_) => {
+                    lines.push(format!("응답 항목(원문): {}", clip_chars(raw, 120)));
+                }
+            }
         }
         if let Some(note) = note.as_deref().filter(|value| !value.trim().is_empty()) {
             lines.push(format!("메모: {}", clip_chars(note, 120)));
@@ -7463,11 +7641,27 @@ pub fn approval_preflight_error(
         approval_id,
         decision,
         note,
-        selected_option: _,
+        selected_option,
+        selected_options,
+        other_text,
+        answers_json,
     } = action
     else {
         return None;
     };
+    let has_structured_input = selected_option
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || selected_options
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        || other_text
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || answers_json
+            .as_deref()
+            .and_then(|raw| parse_json_object_text(raw, "decide_approval", "answers_json").ok())
+            .is_some_and(|answers| !answers.is_empty());
 
     // 1. Only a verified human operator may decide approvals. The broker
     //    rejects everything else with 403 human_only, so refuse before staging
@@ -7516,6 +7710,17 @@ pub fn approval_preflight_error(
             if status != "pending" {
                 return Some(format!(
                     "⛔ 승인 카드 #{approval_id}은(는) 이미 {status} 상태라 더 이상 결정할 수 없습니다."
+                ));
+            }
+            if decision == "approve"
+                && entry
+                    .get("requires_input")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                && !has_structured_input
+            {
+                return Some(format!(
+                    "⛔ 승인 카드 #{approval_id}은(는) 필수 입력(requires_input)이 필요합니다. 선택 항목(selected_option/selected_options), 기타 입력(other_text), 또는 answers_json 응답을 함께 보내 주세요."
                 ));
             }
         } else {
@@ -9122,20 +9327,16 @@ pub async fn execute_broker_action_with_jobs(
             summary,
             peer_id,
             room_id,
+            options,
+            multi_select,
+            allow_other,
+            fields_json,
         } => {
             let requester = peer_id
                 .as_deref()
                 .map(|target| resolve_peer_id(target, &peers))
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| HUBBOT_ID.to_owned());
-            let mut payload = Map::new();
-            payload.insert("requester_id".to_owned(), json!(requester));
-            payload.insert(
-                "target_human_id".to_owned(),
-                json!(primary_human_id(&peers)),
-            );
-            payload.insert("title".to_owned(), json!(title));
-            put_opt_string(&mut payload, "summary", summary.as_ref());
             // Issue #239: the active turn's trusted task/group room outranks
             // any model-supplied room so decision cards stay in the room the
             // human is actually looking at.
@@ -9149,8 +9350,27 @@ pub async fn execute_broker_action_with_jobs(
                 }
                 _ => room_id.as_ref(),
             };
-            put_opt_string(&mut payload, "source_room_id", preferred_room_id);
-            match broker.create_approval(&Value::Object(payload)).await {
+            let fields = match fields_json.as_deref() {
+                None => None,
+                Some(raw) => {
+                    match parse_json_array_text(raw, "create_decision_card", "fields_json") {
+                        Ok(items) => (!items.is_empty()).then_some(items),
+                        Err(message) => return ActionExecutionResult::failure(message),
+                    }
+                }
+            };
+            let request = CreateDecisionCardRequest {
+                requester_id: requester,
+                target_human_id: primary_human_id(&peers),
+                title: title.clone(),
+                summary: summary.clone(),
+                source_room_id: preferred_room_id.cloned(),
+                options: options.clone(),
+                multi_select: *multi_select,
+                allow_other: *allow_other,
+                fields,
+            };
+            match broker.create_decision_card(&request).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60)),
                     value,
@@ -10465,6 +10685,9 @@ pub async fn execute_broker_action_with_jobs(
             decision,
             note,
             selected_option,
+            selected_options,
+            other_text,
+            answers_json,
         } => {
             let broker_decision = match decision.as_str() {
                 "approve" => "approved",
@@ -10480,16 +10703,37 @@ pub async fn execute_broker_action_with_jobs(
             } else {
                 actor_id.trim()
             };
-            match broker
-                .decide_approval(
-                    *approval_id,
-                    broker_decision,
-                    note.as_deref(),
-                    actor,
-                    selected_option.as_deref(),
-                )
-                .await
-            {
+            let answers = match answers_json.as_deref() {
+                None => None,
+                Some(raw) => match parse_json_object_text(raw, "decide_approval", "answers_json") {
+                    Ok(map) => Some(map),
+                    Err(message) => return ActionExecutionResult::failure(message),
+                },
+            };
+            let normalized_note = note
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned);
+            let request = DecideApprovalRequest {
+                decision: broker_decision.to_owned(),
+                selected_option: selected_option
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned),
+                note: normalized_note.clone(),
+                decision_note: normalized_note,
+                decided_by: Some(actor.to_owned()),
+                selected_options: selected_options
+                    .as_ref()
+                    .filter(|values| !values.is_empty())
+                    .cloned(),
+                other_text: other_text
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned),
+                answers,
+            };
+            match broker.decide_approval_request(*approval_id, &request).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!("승인 카드 #{approval_id} 결정을 기록했습니다."),
                     value,

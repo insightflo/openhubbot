@@ -506,6 +506,10 @@ fn unattended_routine_allows_reads_decision_cards_and_only_preapproved_outreach(
             summary: None,
             peer_id: None,
             room_id: None,
+            options: Vec::new(),
+            multi_select: false,
+            allow_other: false,
+            fields_json: None,
         },
     ];
     for action in read_actions {
@@ -584,6 +588,9 @@ fn unattended_routine_blocks_task_room_infra_routine_and_approval_mutations() {
             decision: "approve".to_owned(),
             note: None,
             selected_option: None,
+            selected_options: None,
+            other_text: None,
+            answers_json: None,
         },
     ];
 
@@ -709,6 +716,10 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 summary: Some("근거".to_owned()),
                 peer_id: Some("Hunter".to_owned()),
                 room_id: Some("task:7".to_owned()),
+                options: Vec::new(),
+                multi_select: false,
+                allow_other: false,
+                fields_json: None,
             },
         ),
         (
@@ -823,6 +834,9 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 decision: "approve".to_owned(),
                 note: Some("진행".to_owned()),
                 selected_option: Some("옵션 A".to_owned()),
+                selected_options: None,
+                other_text: None,
+                answers_json: None,
             },
         ),
         ("ops_self_audit", json!({}), HubBotAction::OpsSelfAudit),
@@ -1146,6 +1160,10 @@ async fn executes_create_decision_card_with_resolved_requester_and_human_target(
         summary: Some("검증 근거를 검토해 주세요".to_owned()),
         peer_id: Some("Hunter".to_owned()),
         room_id: Some("task:42".to_owned()),
+        options: Vec::new(),
+        multi_select: false,
+        allow_other: false,
+        fields_json: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
 
@@ -1161,6 +1179,73 @@ async fn executes_create_decision_card_with_resolved_requester_and_human_target(
     assert_eq!(body["title"], "배포 승인");
     assert_eq!(body["summary"], "검증 근거를 검토해 주세요");
     assert_eq!(body["source_room_id"], "task:42");
+    assert!(body.get("options").is_none());
+    assert!(body.get("multi_select").is_none());
+    assert!(body.get("allow_other").is_none());
+    assert!(body.get("fields").is_none());
+}
+
+#[tokio::test]
+async fn create_decision_card_parses_and_forwards_structured_options_and_fields() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 31}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "배포 선택",
+            "summary": "원하는 배포 시점을 선택해 주세요",
+            "options": ["지금 배포", "내일 배포"],
+            "multi_select": true,
+            "allow_other": true,
+            "fields_json": r#"[{"id":"email","label":"이메일","type":"text","required":true}]"#
+        }),
+    )
+    .expect("structured create_decision_card should parse");
+    match &action {
+        HubBotAction::CreateDecisionCard {
+            options,
+            multi_select,
+            allow_other,
+            fields_json,
+            ..
+        } => {
+            assert_eq!(options, &["지금 배포", "내일 배포"]);
+            assert!(*multi_select);
+            assert!(*allow_other);
+            assert!(
+                fields_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("이메일"))
+            );
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body["options"], json!(["지금 배포", "내일 배포"]));
+    assert_eq!(body["multi_select"], true);
+    assert_eq!(body["allow_other"], true);
+    assert_eq!(body["fields"][0]["id"], "email");
+    assert_eq!(body["fields"][0]["label"], "이메일");
+    assert_eq!(body["fields"][0]["required"], true);
+}
+
+#[test]
+fn create_decision_card_rejects_invalid_fields_json() {
+    for raw in ["not json", "{\"id\":\"email\"}", "[", "null"] {
+        let error = parse_tool_call(
+            "create_decision_card",
+            &json!({"title": "배포 승인", "fields_json": raw}),
+        )
+        .expect_err("invalid fields_json must be rejected");
+        assert!(
+            error.contains("fields_json"),
+            "error should name fields_json: {error}"
+        );
+    }
 }
 
 fn decide_action(approval_id: i64, decision: &str, note: Option<&str>) -> HubBotAction {
@@ -1169,6 +1254,9 @@ fn decide_action(approval_id: i64, decision: &str, note: Option<&str>) -> HubBot
         decision: decision.to_owned(),
         note: note.map(str::to_owned),
         selected_option: None,
+        selected_options: None,
+        other_text: None,
+        answers_json: None,
     }
 }
 
@@ -1243,6 +1331,9 @@ async fn executes_decide_approval_with_broker_decision_mapping() {
         decision: "approve".to_owned(),
         note: Some("진행하세요".to_owned()),
         selected_option: Some("옵션 B".to_owned()),
+        selected_options: None,
+        other_text: None,
+        answers_json: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
 
@@ -1261,6 +1352,111 @@ async fn executes_decide_approval_with_broker_decision_mapping() {
     assert_eq!(body["note"], "진행하세요");
     assert_eq!(body["decided_by"], "human");
     assert_eq!(body["selected_option"], "옵션 B");
+}
+
+#[tokio::test]
+async fn decide_approval_parses_and_forwards_structured_inputs() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "status": "approved"}))).await;
+    let action = parse_tool_call(
+        "decide_approval",
+        &json!({
+            "approval_id": 45,
+            "decision": "approved",
+            "note": "선택 완료",
+            "selected_options": ["지금 배포", "내일 배포"],
+            "other_text": "추가 요청사항",
+            "answers_json": r#"{"email":"ops@example.com","retries":2}"#
+        }),
+    )
+    .expect("structured decide_approval should parse");
+    match &action {
+        HubBotAction::DecideApproval {
+            decision,
+            selected_options,
+            other_text,
+            answers_json,
+            ..
+        } => {
+            assert_eq!(decision, "approve");
+            assert_eq!(
+                selected_options.as_deref(),
+                Some(&["지금 배포".to_owned(), "내일 배포".to_owned()][..])
+            );
+            assert_eq!(other_text.as_deref(), Some("추가 요청사항"));
+            assert!(
+                answers_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("ops@example.com"))
+            );
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("decision body");
+    assert_eq!(body["decision"], "approved");
+    assert_eq!(body["note"], "선택 완료");
+    assert_eq!(body["decision_note"], "선택 완료");
+    assert_eq!(body["selected_options"], json!(["지금 배포", "내일 배포"]));
+    assert_eq!(body["other_text"], "추가 요청사항");
+    assert_eq!(body["answers"]["email"], "ops@example.com");
+    assert_eq!(body["answers"]["retries"], 2);
+}
+
+#[test]
+fn decide_approval_rejects_invalid_answers_json() {
+    for raw in ["not json", "[]", "\"text\"", "{"] {
+        let error = parse_tool_call(
+            "decide_approval",
+            &json!({"approval_id": 45, "decision": "approve", "answers_json": raw}),
+        )
+        .expect_err("invalid answers_json must be rejected");
+        assert!(
+            error.contains("answers_json"),
+            "error should name answers_json: {error}"
+        );
+    }
+    assert!(
+        parse_tool_call(
+            "decide_approval",
+            &json!({"approval_id": 45, "decision": "approve", "answers_json": "{}"}),
+        )
+        .is_ok(),
+        "an empty JSON object is structurally valid"
+    );
+}
+
+#[test]
+fn preflight_refuses_requires_input_card_without_structured_input() {
+    let mut ctx = context();
+    ctx.pending_approvals = vec![json!({
+        "id": 7,
+        "status": "pending",
+        "title": "배포 승인",
+        "requires_input": true
+    })];
+    let refused = approval_preflight_error(&decide_action(7, "approve", None), &ctx, "human")
+        .expect("requires_input card must not be plain-approved without input");
+    assert!(refused.contains("requires_input"), "{refused}");
+    assert!(refused.contains("필수 입력"), "{refused}");
+
+    let with_answer = HubBotAction::DecideApproval {
+        approval_id: 7,
+        decision: "approve".to_owned(),
+        note: None,
+        selected_option: None,
+        selected_options: None,
+        other_text: None,
+        answers_json: Some(r#"{"email":"ops@example.com"}"#.to_owned()),
+    };
+    assert!(
+        approval_preflight_error(&with_answer, &ctx, "human").is_none(),
+        "structured answers satisfy requires_input"
+    );
 }
 
 #[tokio::test]
@@ -3715,6 +3911,76 @@ fn decide_approval_preview_renders_full_sanitized_card_with_kr_decision() {
 }
 
 #[test]
+fn decide_approval_preview_renders_selected_options_other_text_and_answers() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let ctx = preview_ctx();
+    let action = HubBotAction::DecideApproval {
+        approval_id: 7,
+        decision: "approve".to_owned(),
+        note: Some("검토 완료".to_owned()),
+        selected_option: None,
+        selected_options: Some(vec!["지금 배포".to_owned(), "내일 배포".to_owned()]),
+        other_text: Some("추가 요청사항".to_owned()),
+        answers_json: Some(
+            r#"{"email":"ops@example.com","region":"ap-northeast-2","tags":["blue","green"]}"#
+                .to_owned(),
+        ),
+    };
+    let lines = action_preview_lines_with_context(&action, &peers, Some(&ctx));
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains("복수 선택 항목: 지금 배포 / 내일 배포"),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains("기타 입력: 추가 요청사항"),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains("응답 항목: email = ops@example.com"),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains("응답 항목: region = ap-northeast-2"),
+        "lines: {joined}"
+    );
+    assert!(
+        joined.contains("응답 항목: tags = blue, green"),
+        "lines: {joined}"
+    );
+    assert!(joined.contains("메모: 검토 완료"), "lines: {joined}");
+}
+
+#[test]
+fn create_decision_card_tool_description_warns_never_use_plain_form_for_secrets() {
+    let definition = hubbot_tool_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "create_decision_card")
+        .expect("create_decision_card definition");
+    assert!(
+        definition
+            .description
+            .contains("Never ask for passwords, API keys, or tokens via plain form fields."),
+        "description: {}",
+        definition.description
+    );
+    let properties = definition.parameters["properties"]
+        .as_object()
+        .expect("schema properties");
+    for key in ["options", "multi_select", "allow_other", "fields_json"] {
+        assert!(
+            properties.contains_key(key),
+            "missing schema property {key}"
+        );
+    }
+    assert_eq!(
+        properties["fields_json"]["type"],
+        json!(["string", "null"]),
+        "fields_json must stay a portable nullable-string schema"
+    );
+}
+
+#[test]
 fn decide_approval_preview_resolves_requester_and_room_from_peers_and_rooms() {
     let peers = vec![PeerInfo {
         id: "uztadmnp".to_owned(),
@@ -4472,6 +4738,9 @@ async fn live_preflight_refuses_decide_approval_when_real_broker_has_zero_pendin
         decision: "approve".to_owned(),
         note: None,
         selected_option: None,
+        selected_options: None,
+        other_text: None,
+        answers_json: None,
     };
     // A real broker snapshot (mode="chat") with zero pending approvals
     // must refuse decide_approval before staging — approval #6 cannot
@@ -7245,6 +7514,10 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         summary: Some("승인할까요?".to_owned()),
         peer_id: None,
         room_id: Some("grp:model-invented".to_owned()),
+        options: Vec::new(),
+        multi_select: false,
+        allow_other: false,
+        fields_json: None,
     };
     let card_result = execute_broker_action(&card_action, &client, &ctx, "human").await;
     assert!(card_result.ok, "{}", card_result.message);
@@ -7290,6 +7563,10 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         summary: None,
         peer_id: None,
         room_id: Some("direct:hubbot".to_owned()),
+        options: Vec::new(),
+        multi_select: false,
+        allow_other: false,
+        fields_json: None,
     };
     let dm_result = execute_broker_action(&dm_card, &client, &dm_ctx, "human").await;
     assert!(dm_result.ok, "{}", dm_result.message);

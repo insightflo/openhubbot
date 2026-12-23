@@ -4817,6 +4817,60 @@ fn pending_approvals_prompt_block_resolves_peer_and_room_names() {
     assert!(!direct_block.contains("direct:"), "{direct_block}");
 }
 
+#[test]
+fn pending_approvals_prompt_block_exposes_structured_input_metadata() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let rooms: Vec<Value> = Vec::new();
+    let pending = vec![json!({
+        "id": 11,
+        "status": "pending",
+        "title": "배포 세부 설정",
+        "summary": "대상 환경과 이메일을 입력해 주세요",
+        "options": ["지금 배포", "내일 배포"],
+        "multi_select": true,
+        "allow_other": true,
+        "requires_input": true,
+        "options_omitted": true,
+        "fields": [
+            {"id": "email", "label": "이메일", "type": "text", "required": true},
+            {"id": "region", "label": "리전", "type": "select", "required": false}
+        ]
+    })];
+    let block = format_pending_approvals_context_block(&pending, &peers, &rooms);
+    assert!(block.contains("multi_select: true"), "{block}");
+    assert!(block.contains("allow_other: true"), "{block}");
+    assert!(block.contains("requires_input: true"), "{block}");
+    assert!(block.contains("options_omitted: true"), "{block}");
+    assert!(block.contains("이메일"), "{block}");
+    assert!(block.contains("필수"), "{block}");
+    assert!(block.contains("text"), "{block}");
+    assert!(block.contains("리전"), "{block}");
+    assert!(
+        !block.contains("선택지: 지금 배포"),
+        "options_omitted cards must not advertise omitted options: {block}"
+    );
+
+    // Legacy rows omitted every new field and stay a simple pending card.
+    let legacy = vec![json!({
+        "id": 12,
+        "status": "pending",
+        "title": "단순 승인"
+    })];
+    let legacy_block = format_pending_approvals_context_block(&legacy, &peers, &rooms);
+    for marker in [
+        "multi_select",
+        "allow_other",
+        "requires_input",
+        "options_omitted",
+        "fields:",
+    ] {
+        assert!(
+            !legacy_block.contains(marker),
+            "legacy block must not show {marker}: {legacy_block}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn empty_round_zero_reply_without_tools_returns_fallback_not_stub() {
     let llm = MockHttpServer::start(|_| (200, openai_response_text("   "))).await;

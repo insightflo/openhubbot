@@ -91,6 +91,11 @@ CLI 브리지는 로컬 코딩 CLI를 허브 봇으로 연결합니다.
 MCP 등록:
   peers setup-mcp --cli <cli> --name <label> --env-file <env-file>
 
+승인 요청 카드:
+  peers approval-request --title <제목> --summary <요약> --option <선택지1> --option <선택지2> --multi-select --allow-other --fields-json '<필드 JSON 배열>'
+- --option은 반복 지정할 수 있으며, --multi-select는 복수 선택, --allow-other는 선택지 외 기타 입력을 허용합니다.
+- --fields-json은 추가 입력 필드 정의를 담은 JSON 배열 문자열이며, 비밀번호·API 키·토큰 같은 비밀값은 평문 입력 필드로 요청하지 마세요.
+
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 현재 등록된 봇·호스트 상태를 먼저 확인합니다.
 2) 로컬에서만 알 수 있는 사실을 1~3개 확인합니다: OS/셸, 설치된 CLI, 기존 호스트에 봇 추가인지 새 호스트인지, 대상 cwd.
