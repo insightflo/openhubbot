@@ -1078,13 +1078,18 @@ _SCENARIO_GEOMETRY = r"""
  const apiBaseInput = $('hubbotApiBaseUrl');
  const apiModelInput = $('hubbotApiModel');
  const apiProviderSel = $('hubbotApiProvider');
- apiBaseInput.scrollIntoView({ block: 'center' });
+ const apiModelSelect = $('hubbotApiModelSelect');
+ const apiModelBlock = $('hubbotApiModelBlock');
+ const apiBaseWrap = $('hubbotApiBaseUrlWrap');
+ const apiSaveKeyBtn = $('hubbotApiSaveKeyBtn');
+ apiKeyInput.scrollIntoView({ block: 'center' });
  const apiFieldMeasure = measure('api-fields');
  out.api = {
   base: keyBase,
   scrollTopAtEntry: keyBase.scrollTop,
   kind: hubBotProviderDetail && hubBotProviderDetail.kind,
   provider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  apiConnected: hubBotProviderDetail && hubBotProviderDetail.apiConnected,
   panelKeyHidden: $('hubbotPanelKey').hidden,
   panelSubHidden: $('hubbotPanelSub').hidden,
   headShown: __isShown(keyHead),
@@ -1096,7 +1101,14 @@ _SCENARIO_GEOMETRY = r"""
   providerSelectShown: __isShown(apiProviderSel),
   webSearchShown: __isShown($('hubbotWebSearchSection')),
   opencodeCardShown: __isShown($('hubbotOpenCodeCard')),
+  modelBlockHidden: apiModelBlock.hidden,
+  modelBlockShown: __isShown(apiModelBlock),
+  baseWrapHidden: apiBaseWrap.hidden,
+  baseWrapShown: __isShown(apiBaseWrap),
+  modelSelectShown: __isShown(apiModelSelect),
+  saveKeyBtnShown: __isShown(apiSaveKeyBtn),
   values: { provider: apiProviderSel.value, baseUrl: apiBaseInput.value, model: apiModelInput.value, apiKey: apiKeyInput.value },
+  keyFieldInside: __isInside(__rect(apiKeyInput), apiFieldMeasure.area.visible),
   baseFieldInside: __isInside(__rect(apiBaseInput), apiFieldMeasure.area.visible),
   modelFieldInside: __isInside(__rect(apiModelInput), apiFieldMeasure.area.visible),
   footInsideAfterScroll: apiFieldMeasure.stickyInside,
@@ -1127,6 +1139,34 @@ _SCENARIO_GEOMETRY = r"""
   panelKeyHidden: $('hubbotPanelKey').hidden,
   masterHidden: $('hubbotProviderMasterShell').hidden,
  };
+
+ // --- connected API provider detail (step 2: model picker visible) ---
+ document.querySelector('.hubbot-prov-row[data-provider-id="anthropic"]').click();
+ const connectedHead = $('hubbotProvDetailHeadKey');
+ const connectedMeasure = measure('connected-api');
+ const connectedModelSelect = $('hubbotApiModelSelect');
+ out.connectedApi = {
+  kind: hubBotProviderDetail && hubBotProviderDetail.kind,
+  provider: hubBotProviderDetail && hubBotProviderDetail.providerId,
+  apiConnected: hubBotProviderDetail && hubBotProviderDetail.apiConnected,
+  headShown: __isShown(connectedHead),
+  modelBlockShown: __isShown($('hubbotApiModelBlock')),
+  modelBlockHidden: $('hubbotApiModelBlock').hidden,
+  modelSelectShown: __isShown(connectedModelSelect),
+  modelSelectProvider: connectedModelSelect.dataset.modelProvider || '',
+  modelSelectValue: connectedModelSelect.value,
+  modelSelectOptions: Array.from(connectedModelSelect.options).map(o => o.value),
+  baseWrapShown: __isShown($('hubbotApiBaseUrlWrap')),
+  baseWrapHidden: $('hubbotApiBaseUrlWrap').hidden,
+  keyFieldShown: __isShown($('hubbotApiKey')),
+  modelFieldShown: __isShown($('hubbotApiModel')),
+  model: $('hubbotApiModel').value,
+  saveKeyBtnShown: __isShown($('hubbotApiSaveKeyBtn')),
+  opencodeCardShown: __isShown($('hubbotOpenCodeCard')),
+  footInside: connectedMeasure.stickyInside,
+  detailOverflow: __overflowReport('#hubbotPanelKey'),
+ };
+ document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
 
  // --- opencode detail (free defaults card)
  document.querySelector('.hubbot-prov-row[data-provider-id="opencode"]').click();
@@ -1811,17 +1851,24 @@ _SCENARIO_TOGGLE_ROW = r"""
  };
 
  document.querySelector('.hubbot-prov-row[data-provider-id="openai"]').click();
- const api = measure('hubbotApiKeyClear');
+ const legacyKeyRow = $('hubbotApiKeyClear').closest('.hubbot-toggle-row');
+ const legacyApiKeyDelete = {
+  hidden: legacyKeyRow.hidden,
+  display: getComputedStyle(legacyKeyRow).display,
+  deleteButtonShown: __isShown($('hubbotApiDeleteKeyBtn')),
+ };
  document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
 
  document.querySelector('.hubbot-prov-row[data-provider-id="web-search"]').click();
  const websearch = measure('hubbotFirecrawlApiKeyClear');
- const webRow = $('hubbotFirecrawlApiKeyClear').closest('.hubbot-toggle-row');
+ const tavily = measure('hubbotTavilyApiKeyClear');
+ const webRow = $('hubbotTavilyApiKeyClear').closest('.hubbot-toggle-row');
  webRow.scrollIntoView({ block: 'center' });
- const websearchScrolled = measure('hubbotFirecrawlApiKeyClear');
+ const websearchScrolled = measure('hubbotTavilyApiKeyClear');
  return {
-  api,
+  legacyApiKeyDelete,
   websearch,
+  tavily,
   websearchScrolled,
   viewport: { width: window.innerWidth, height: window.innerHeight },
   detail: hubBotProviderDetail && { kind: hubBotProviderDetail.kind, provider: hubBotProviderDetail.providerId },
@@ -1913,10 +1960,13 @@ _SCENARIO_TOGGLE_GRID = r"""
  }
  const skills = Array.from(host.querySelectorAll('label.hubbot-toggle-row')).map(rowInfo);
 
- // Key-delete row inside a provider detail.
+ // Key-delete row inside a provider detail is hidden by Issue #243 (the
+ // 2-step detail saves/deletes credentials via dedicated buttons instead).
  activateHubBotTab('hubbotTabSub', false);
  document.querySelector('.hubbot-prov-row[data-provider-id="openai"]').click();
- const keyDelete = rowInfo($('hubbotApiKeyClear').closest('.hubbot-toggle-row'));
+ const keyDeleteRow = $('hubbotApiKeyClear').closest('.hubbot-toggle-row');
+ const keyDeleteHidden = keyDeleteRow.hidden;
+ const keyDeleteDisplay = getComputedStyle(keyDeleteRow).display;
  document.querySelector('#hubbotProvDetailHeadKey .hubbot-prov-back').click();
 
  // Routine day chips + mobile pair toggle shapes.
@@ -1928,7 +1978,8 @@ _SCENARIO_TOGGLE_GRID = r"""
   tealRgb,
   opsCheckbox,
   watchdog,
-  keyDelete,
+  keyDeleteHidden,
+  keyDeleteDisplay,
   stall,
   tz,
   stallClasses,
@@ -2023,7 +2074,14 @@ _SCENARIO_MODELS_TAB = r"""
    effortCount: frontierButtons.length,
    effortLabels: frontierButtons.map(b => b.textContent),
    effortChecked: frontierButtons.filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.frontierEffort),
-   baseWrapHidden: $('hubbotFrontierBaseUrlWrap').hidden,
+   modelSelect: {
+    exists: !!$('hubbotFrontierModelSelect'),
+    provider: $('hubbotFrontierModelSelect') ? $('hubbotFrontierModelSelect').dataset.modelProvider || '' : null,
+    value: $('hubbotFrontierModelSelect') ? $('hubbotFrontierModelSelect').value : null,
+    options: $('hubbotFrontierModelSelect') ? Array.from($('hubbotFrontierModelSelect').options).map(o => o.value) : [],
+   },
+   credentialNote: $('hubbotFrontierCredentialNote') ? $('hubbotFrontierCredentialNote').textContent : null,
+   legacyBadgeHidden: $('hubbotFrontierLegacyCredentialBadge') ? $('hubbotFrontierLegacyCredentialBadge').hidden : null,
   },
   fallbackChips: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).map(b => b.dataset.fallbackProvider),
   fallbackPressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider),
@@ -2042,6 +2100,7 @@ _SCENARIO_MODELS_TAB = r"""
  renderHubBotFrontierSection(hubBotConfigCache);
  $('hubbotPrimaryModelProvider').value = 'openai';
  $('hubbotPrimaryModelProvider').dispatchEvent(new Event('change', { bubbles: true }));
+ const primaryCustomWrap = $('hubbotPrimaryModelInput').closest('[data-model-custom-wrap]');
  const primaryInline = {
   selected: $('hubbotPrimaryModelProvider').value,
   model: $('hubbotPrimaryModelInput').value,
@@ -2049,6 +2108,13 @@ _SCENARIO_MODELS_TAB = r"""
   hint: $('hubbotPrimaryModelHint').textContent,
   payload: buildHubBotModelsPrimaryPayload(hubBotConfigCache),
   footerMode: dlg.dataset.footerMode,
+  modelSelect: {
+   exists: !!$('hubbotPrimaryModelSelect'),
+   provider: $('hubbotPrimaryModelSelect') ? $('hubbotPrimaryModelSelect').dataset.modelProvider || '' : null,
+   value: $('hubbotPrimaryModelSelect') ? $('hubbotPrimaryModelSelect').value : null,
+   options: $('hubbotPrimaryModelSelect') ? Array.from($('hubbotPrimaryModelSelect').options).map(o => o.value) : [],
+   customHidden: primaryCustomWrap ? primaryCustomWrap.hidden : null,
+  },
  };
 
  const sel = $('hubbotFrontierProvider');
@@ -2057,22 +2123,28 @@ _SCENARIO_MODELS_TAB = r"""
  onHubBotFrontierProviderChange();
  const afterFixed = {
   fieldsHidden: $('hubbotFrontierFields').hidden,
-  baseWrapHidden: $('hubbotFrontierBaseUrlWrap').hidden,
   model: $('hubbotFrontierModel').value,
-  base: $('hubbotFrontierBaseUrl').value,
   state: $('hubbotFrontierState').textContent,
+  modelSelect: {
+   provider: $('hubbotFrontierModelSelect').dataset.modelProvider || '',
+   value: $('hubbotFrontierModelSelect').value,
+  },
+  credentialNote: $('hubbotFrontierCredentialNote').textContent,
+  legacyBadgeHidden: $('hubbotFrontierLegacyCredentialBadge').hidden,
  };
  sel.value = 'openai';
  sel.dispatchEvent(new Event('change', { bubbles: true }));
  onHubBotFrontierProviderChange();
  const afterSavedOpenAI = {
   model: $('hubbotFrontierModel').value,
-  base: $('hubbotFrontierBaseUrl').value,
   hint: $('hubbotFrontierProviderHint').textContent,
   options: Array.from(sel.options).map(o => o.value),
+  modelSelectProvider: $('hubbotFrontierModelSelect').dataset.modelProvider || '',
+  modelSelectValue: $('hubbotFrontierModelSelect').value,
  };
 
- // Custom endpoint: connected openai-compat is selectable; base URL stays hidden until needed.
+ // Custom endpoint: connected openai-compat is selectable; credentials/base URL
+ // stay in the Providers vault and are never echoed by model settings.
  hubBotConfigCache = __hubBotTestConfig({
   providers: __hubBotTestProviders({
    'openai-compat': { connected: true, connection_status: 'connected', connection_hint: 'sk-cmp••••2222' },
@@ -2082,22 +2154,27 @@ _SCENARIO_MODELS_TAB = r"""
  sel.value = 'openai-compat';
  sel.dispatchEvent(new Event('change', { bubbles: true }));
  onHubBotFrontierProviderChange();
+ const customPayloadBeforeModel = buildHubBotFrontierPayload(hubBotConfigCache);
  const afterCustom = {
   fieldsHidden: $('hubbotFrontierFields').hidden,
-  baseWrapHidden: $('hubbotFrontierBaseUrlWrap').hidden,
   model: $('hubbotFrontierModel').value,
-  base: $('hubbotFrontierBaseUrl').value,
-  payloadBaseUrl: buildHubBotFrontierPayload(hubBotConfigCache).frontier_base_url,
+  payloadHasBaseUrl: Object.prototype.hasOwnProperty.call(customPayloadBeforeModel, 'frontier_base_url'),
+  payloadHasApiKey: Object.prototype.hasOwnProperty.call(customPayloadBeforeModel, 'frontier_api_key'),
+  credentialMode: customPayloadBeforeModel.frontier_credential_mode || '',
+  modelSelect: {
+   provider: $('hubbotFrontierModelSelect').dataset.modelProvider || '',
+   customWrap: $('hubbotFrontierModel').closest('[data-model-custom-wrap]').hidden,
+  },
  };
- $('hubbotFrontierBaseUrl').value = 'https://gateway.example/v1';
  $('hubbotFrontierModel').value = 'gpt-4o-mini';
+ $('hubbotFrontierModel').dispatchEvent(new Event('input', { bubbles: true }));
  document.querySelector('#hubbotFrontierReasoningGroup button[data-frontier-effort="low"]').click();
  $('hubbotFrontierReasoningGroup').dataset.effort = 'low';
  syncHubBotFrontierEffortUi();
  const customPayload = buildHubBotFrontierPayload(hubBotConfigCache);
 
- // Stored-provider preservation: re-rendering from config keeps the saved base
- // URL, and switching away never echoes that old endpoint.
+ // Stored-provider preservation: re-rendering from config keeps the saved
+ // provider/model, and model settings never echo legacy slot credentials.
  hubBotConfigCache = __hubBotTestConfig({
   providers: __hubBotTestProviders({ openai: { connected: true, connection_status: 'connected' } }),
   frontier_provider: 'anthropic',
@@ -2106,25 +2183,29 @@ _SCENARIO_MODELS_TAB = r"""
   frontier_reasoning_effort: 'medium',
  });
  renderHubBotFrontierSection(hubBotConfigCache);
+ const storedPayload = buildHubBotFrontierPayload(hubBotConfigCache);
  const storedRender = {
   selected: $('hubbotFrontierProvider').value,
   model: $('hubbotFrontierModel').value,
-  base: $('hubbotFrontierBaseUrl').value,
   effort: $('hubbotFrontierReasoningGroup').dataset.effort,
-  payloadBaseUrl: buildHubBotFrontierPayload(hubBotConfigCache).frontier_base_url,
-  payloadEffort: buildHubBotFrontierPayload(hubBotConfigCache).frontier_reasoning_effort,
+  payloadHasBaseUrl: Object.prototype.hasOwnProperty.call(storedPayload, 'frontier_base_url'),
+  payloadHasApiKey: Object.prototype.hasOwnProperty.call(storedPayload, 'frontier_api_key'),
+  payloadModel: storedPayload.frontier_model,
+  payloadEffort: storedPayload.frontier_reasoning_effort,
  };
  sel.value = 'openai';
  sel.dispatchEvent(new Event('change', { bubbles: true }));
  onHubBotFrontierProviderChange();
  const switchedPayload = buildHubBotFrontierPayload(hubBotConfigCache);
 
- // Blank stored base URL: an unchanged provider must round-trip "" verbatim.
+ // Blank stored base URL: the legacy endpoint never leaks into payloads.
  hubBotConfigCache = __hubBotTestConfig({ frontier_provider: 'anthropic', frontier_model: 'claude-opus-4-1', frontier_base_url: '', frontier_reasoning_effort: 'medium' });
  renderHubBotFrontierSection(hubBotConfigCache);
+ const blankPayload = buildHubBotFrontierPayload(hubBotConfigCache);
  const blankStored = {
-  base: $('hubbotFrontierBaseUrl').value,
-  payloadBaseUrl: buildHubBotFrontierPayload(hubBotConfigCache).frontier_base_url,
+  model: $('hubbotFrontierModel').value,
+  payloadHasBaseUrl: Object.prototype.hasOwnProperty.call(blankPayload, 'frontier_base_url'),
+  payloadBaseUrl: blankPayload.frontier_base_url || '',
  };
 
  // Legacy/disconnected stored provider IDs stay selectable and never collapse to none.
@@ -2151,6 +2232,8 @@ _SCENARIO_MODELS_TAB = r"""
   fallbackChips: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).map(b => b.dataset.fallbackProvider),
   fallbackPressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider),
   fallbackPayload: buildHubBotFallbackPayload(collectHubBotFallbackFormValues()),
+  fallbackCredentialNote: $('hubbotFallbackCredentialNote').textContent,
+  fallbackLegacyBadgeHidden: $('hubbotFallbackLegacyCredentialBadge').hidden,
  };
 
  // Fallback chips overwrite model/base on switch and restore the saved original on return.
@@ -2163,9 +2246,9 @@ _SCENARIO_MODELS_TAB = r"""
  renderHubBotFallbackSection();
  const chipsBefore = Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).map(b => b.dataset.fallbackProvider);
  document.querySelector('#hubbotFallbackProviderGroup button[data-fallback-provider="openai"]').click();
- const chipOpenAI = { model: $('hubbotFallbackModel').value, base: $('hubbotFallbackBaseUrl').value, pressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider) };
+ const chipOpenAI = { model: $('hubbotFallbackModel').value, pressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider), modelSelectProvider: $('hubbotFallbackModelSelect').dataset.modelProvider || '' };
  document.querySelector('#hubbotFallbackProviderGroup button[data-fallback-provider="anthropic"]').click();
- const chipBack = { model: $('hubbotFallbackModel').value, base: $('hubbotFallbackBaseUrl').value, pressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider) };
+ const chipBack = { model: $('hubbotFallbackModel').value, pressed: Array.from($('hubbotFallbackProviderGroup').querySelectorAll('button[data-fallback-provider]')).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.fallbackProvider), modelSelectProvider: $('hubbotFallbackModelSelect').dataset.modelProvider || '', payload: buildHubBotFallbackPayload(collectHubBotFallbackFormValues()) };
 
  return {
   preHydration,
@@ -3214,6 +3297,7 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
             self.assertEqual(api["scrollTopAtEntry"], 0.0)
             self.assertEqual(api["kind"], "api")
             self.assertEqual(api["provider"], "openai")
+            self.assertFalse(api["apiConnected"])
             self.assertFalse(api["panelKeyHidden"])
             self.assertTrue(api["panelSubHidden"])
             self.assertTrue(api["headShown"])
@@ -3225,13 +3309,45 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
             self.assertFalse(api["providerSelectShown"], f"{label}: provider <select> must be hidden in detail view")
             self.assertFalse(api["webSearchShown"])
             self.assertFalse(api["opencodeCardShown"])
+            # Issue #243 step 1: unconnected fixed-cloud provider only exposes
+            # the credential stage; base URL and model picker stay hidden.
+            self.assertTrue(api["baseWrapHidden"])
+            self.assertFalse(api["baseWrapShown"])
+            self.assertTrue(api["modelBlockHidden"])
+            self.assertFalse(api["modelBlockShown"])
+            self.assertFalse(api["modelSelectShown"])
+            self.assertTrue(api["saveKeyBtnShown"])
             self.assertEqual(api["values"]["baseUrl"], "https://api.openai.com/v1")
             self.assertEqual(api["values"]["model"], "gpt-4.1-mini")
             self.assertEqual(api["values"]["apiKey"], "")
-            self.assertTrue(api["baseFieldInside"], f"{label}: API base_url field off-screen after scroll")
-            self.assertTrue(api["modelFieldInside"], f"{label}: API model field off-screen after scroll")
+            self.assertTrue(api["keyFieldInside"], f"{label}: API credential key field off-screen after scroll")
+            self.assertFalse(api["baseFieldInside"], f"{label}: hidden API base_url field must not count as visible")
+            self.assertFalse(api["modelFieldInside"], f"{label}: hidden API model field must not count as visible")
             self.assertTrue(api["footInsideAfterScroll"], f"{label}: sticky footer off-screen after scrolling API fields")
             self.assertEqual(api["detailOverflow"], [], f"{label}: horizontal overflow in API detail")
+
+        with self.subTest(case=label, part="connected_api_model_step"):
+            api = r["connectedApi"]
+            self.assertEqual(api["kind"], "api")
+            self.assertEqual(api["provider"], "anthropic")
+            self.assertTrue(api["apiConnected"])
+            self.assertTrue(api["headShown"])
+            self.assertTrue(api["footInside"])
+            # Issue #243 step 2: connected provider exposes the model picker,
+            # while fixed-cloud endpoint/key fields stay in the Providers vault.
+            self.assertFalse(api["modelBlockHidden"])
+            self.assertTrue(api["modelBlockShown"])
+            self.assertTrue(api["modelSelectShown"])
+            self.assertEqual(api["modelSelectProvider"], "anthropic")
+            self.assertEqual(api["modelSelectValue"], "claude-sonnet-4-5")
+            self.assertIn("__custom__", api["modelSelectOptions"])
+            self.assertTrue(api["baseWrapHidden"])
+            self.assertFalse(api["baseWrapShown"])
+            self.assertTrue(api["keyFieldShown"])
+            self.assertTrue(api["saveKeyBtnShown"])
+            self.assertEqual(api["model"], "claude-sonnet-4-5")
+            self.assertFalse(api["opencodeCardShown"])
+            self.assertEqual(api["detailOverflow"], [])
 
         with self.subTest(case=label, part="api_status_and_back"):
             self.assertTrue(r["apiStatus"]["shown"])
@@ -3696,7 +3812,10 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
 
     def test_toggle_row_compact_horizontal_geometry_and_screenshot(self) -> None:
         r = self.results["toggle_row_geometry"]["first"]
-        for label, key in (("api", "api"), ("websearch", "websearch"), ("websearch_scrolled", "websearchScrolled")):
+        legacy = r["legacyApiKeyDelete"]
+        self.assertTrue(legacy["hidden"], "legacy API key delete checkbox row must stay hidden in 2-step detail")
+        self.assertEqual(legacy["display"], "none")
+        for label, key in (("websearch", "websearch"), ("tavily", "tavily"), ("websearch_scrolled", "websearchScrolled")):
             info = r[key]
             with self.subTest(target=label):
                 self.assertEqual(info["display"], "flex")
@@ -3731,7 +3850,9 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
             r = self.results[f"toggle_grid_{width}"]["first"]
             with self.subTest(width=width):
                 self.assertEqual(r["viewport"]["width"], width)
-                rows = [("ops", r["opsCheckbox"]), ("watchdog", r["watchdog"]), ("key-delete", r["keyDelete"])]
+                self.assertTrue(r["keyDeleteHidden"], "legacy API key delete checkbox row must stay hidden")
+                self.assertEqual(r["keyDeleteDisplay"], "none")
+                rows = [("ops", r["opsCheckbox"]), ("watchdog", r["watchdog"])]
                 rows += [(f"skill-{i}", info) for i, info in enumerate(r["skills"])]
                 self.assertEqual(r["skillCount"], 17, "the built-in skills list must render 17 toggle rows")
                 for label, info in rows:
@@ -3846,6 +3967,11 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(frontier["effortCount"], 3)
         self.assertEqual(frontier["effortLabels"], ["\ub0ae\uc74c", "\ubcf4\ud1b5", "\ub192\uc74c"])
         self.assertEqual(frontier["effortChecked"], ["high"])
+        self.assertTrue(frontier["modelSelect"]["exists"], "model picker select missing from frontier card")
+        self.assertEqual(frontier["modelSelect"]["provider"], "")
+        self.assertIn("__custom__", frontier["modelSelect"]["options"])
+        self.assertIn("\uc81c\uacf5\uc790", frontier["credentialNote"])
+        self.assertTrue(frontier["legacyBadgeHidden"])
         self.assertTrue(base["fallbackInsideModels"])
         self.assertTrue(base["fallbackShown"])
 
@@ -3858,41 +3984,59 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertEqual(inline["payload"]["provider"], "openai")
         self.assertEqual(inline["payload"]["model"], "gpt-5.1-custom")
         self.assertNotIn("base_url", inline["payload"])
+        self.assertTrue(inline["modelSelect"]["exists"], "primary model picker select missing")
+        self.assertEqual(inline["modelSelect"]["provider"], "openai")
+        self.assertEqual(inline["modelSelect"]["value"], "gpt-5.1-custom")
+        self.assertIn("__custom__", inline["modelSelect"]["options"])
+        self.assertTrue(inline["modelSelect"]["customHidden"])
         self.assertEqual(r["afterSavedOpenAI"]["options"], ["none", "openai", "anthropic"])
         self.assertEqual(r["afterSavedOpenAI"]["model"], "gpt-5.1-custom")
+        self.assertEqual(r["afterSavedOpenAI"]["modelSelectProvider"], "openai")
+        self.assertEqual(r["afterSavedOpenAI"]["modelSelectValue"], "gpt-5.1-custom")
         self.assertIn("\uc81c\uacf5\uc790", r["afterSavedOpenAI"]["hint"])
 
-        # Fixed cloud provider: model defaults in, custom base URL stays hidden.
+        # Fixed cloud provider: model defaults in; credentials/base URL stay in vault.
         self.assertFalse(r["afterFixed"]["fieldsHidden"])
-        self.assertTrue(r["afterFixed"]["baseWrapHidden"])
         self.assertEqual(r["afterFixed"]["model"], "claude-opus-4-1")
-        self.assertEqual(r["afterFixed"]["base"], "https://api.anthropic.com")
         self.assertEqual(r["afterFixed"]["state"], "\ud65c\uc131")
+        self.assertEqual(r["afterFixed"]["modelSelect"]["provider"], "anthropic")
+        self.assertEqual(r["afterFixed"]["modelSelect"]["value"], "claude-opus-4-1")
+        self.assertIn("\uc81c\uacf5\uc790", r["afterFixed"]["credentialNote"])
+        self.assertTrue(r["afterFixed"]["legacyBadgeHidden"])
 
-        # Custom endpoint: base URL field appears and never inherits the old value.
-        self.assertFalse(r["afterCustom"]["baseWrapHidden"])
-        self.assertEqual(r["afterCustom"]["base"], "")
-        self.assertEqual(r["afterCustom"]["payloadBaseUrl"], "")
+        # Custom endpoint: model picker exists, but base/key are never echoed.
+        self.assertFalse(r["afterCustom"]["fieldsHidden"])
+        self.assertEqual(r["afterCustom"]["model"], "")
+        self.assertFalse(r["afterCustom"]["payloadHasBaseUrl"])
+        self.assertFalse(r["afterCustom"]["payloadHasApiKey"])
+        self.assertEqual(r["afterCustom"]["credentialMode"], "inherit")
+        self.assertEqual(r["afterCustom"]["modelSelect"]["provider"], "openai-compat")
+        self.assertFalse(r["afterCustom"]["modelSelect"]["customWrap"], "empty custom model should reveal manual input")
 
         payload = r["customPayload"]
         self.assertEqual(payload["frontier_provider"], "openai-compat")
         self.assertEqual(payload["frontier_model"], "gpt-4o-mini")
-        self.assertEqual(payload["frontier_base_url"], "https://gateway.example/v1")
         self.assertEqual(payload["frontier_reasoning_effort"], "low")
+        self.assertEqual(payload["frontier_credential_mode"], "inherit")
+        self.assertNotIn("frontier_base_url", payload)
+        self.assertNotIn("frontier_api_key", payload)
 
         stored = r["storedRender"]
         self.assertEqual(stored["selected"], "anthropic")
         self.assertEqual(stored["model"], "claude-opus-4-1")
-        self.assertEqual(stored["base"], "https://anthropic.example/v1")
         self.assertEqual(stored["effort"], "medium")
-        self.assertEqual(stored["payloadBaseUrl"], "https://anthropic.example/v1")
+        self.assertFalse(stored["payloadHasBaseUrl"])
+        self.assertFalse(stored["payloadHasApiKey"])
+        self.assertEqual(stored["payloadModel"], "claude-opus-4-1")
         self.assertEqual(stored["payloadEffort"], "medium")
         switched = r["switchedPayload"]
         self.assertEqual(switched["frontier_provider"], "openai")
-        self.assertNotEqual(switched["frontier_base_url"], "https://anthropic.example/v1")
         self.assertEqual(switched["frontier_model"], "gpt-5.1")
-        self.assertEqual(r["blankStored"]["base"], "", "blank stored base URL must not be backfilled")
-        self.assertEqual(r["blankStored"]["payloadBaseUrl"], "", "blank stored base URL must round-trip as blank")
+        self.assertEqual(switched["frontier_credential_mode"], "inherit")
+        self.assertNotIn("frontier_base_url", switched)
+        self.assertNotIn("frontier_api_key", switched)
+        self.assertEqual(r["blankStored"]["model"], "claude-opus-4-1")
+        self.assertFalse(r["blankStored"]["payloadHasBaseUrl"], "model settings must never emit legacy base_url")
 
         legacy = r["legacyPreserved"]
         self.assertIn("google", legacy["primaryOptions"])
@@ -3904,14 +4048,22 @@ class HubBotProviderListBrowserTests(unittest.TestCase):
         self.assertIn("custom", legacy["fallbackChips"])
         self.assertEqual(legacy["fallbackPressed"], ["custom"])
         self.assertEqual(legacy["fallbackPayload"]["fallback_provider"], "custom")
+        self.assertEqual(legacy["fallbackPayload"]["fallback_model"], "legacy-fallback")
+        self.assertNotIn("fallback_base_url", legacy["fallbackPayload"])
+        self.assertNotIn("fallback_api_key", legacy["fallbackPayload"])
+        self.assertIn("\uc81c\uacf5\uc790", legacy["fallbackCredentialNote"])
+        self.assertTrue(legacy["fallbackLegacyBadgeHidden"])
 
         self.assertEqual(r["chipsBefore"], ["none", "openai", "anthropic"])
         self.assertEqual(r["chipOpenAI"]["model"], "gpt-4o-saved")
-        self.assertEqual(r["chipOpenAI"]["base"], "https://api.openai.com/v2")
         self.assertEqual(r["chipOpenAI"]["pressed"], ["openai"])
+        self.assertEqual(r["chipOpenAI"]["modelSelectProvider"], "openai")
         self.assertEqual(r["chipBack"]["model"], "claude-sonnet-4-5")
-        self.assertEqual(r["chipBack"]["base"], "https://api.anthropic.com")
         self.assertEqual(r["chipBack"]["pressed"], ["anthropic"])
+        self.assertEqual(r["chipBack"]["modelSelectProvider"], "anthropic")
+        self.assertEqual(r["chipBack"]["payload"]["fallback_provider"], "anthropic")
+        self.assertEqual(r["chipBack"]["payload"]["fallback_model"], "claude-sonnet-4-5")
+        self.assertNotIn("fallback_base_url", r["chipBack"]["payload"])
 
     def test_duplicate_inner_card_heads_hidden_in_detail_views(self) -> None:
         r = self.results["detail_heads"]["first"]
