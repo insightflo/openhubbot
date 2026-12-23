@@ -8,6 +8,7 @@ import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
 import '../models/hubbot_provider_logic.dart';
 import '../services/app_update_service.dart';
+import '../services/attachment_image_cache.dart';
 import '../services/background_alert_service.dart';
 import '../services/demo_hub_client.dart';
 import '../services/hub_api_client.dart';
@@ -143,6 +144,7 @@ class HubController extends ChangeNotifier {
     this.defaultLanguage = AppLanguage.ko,
     Locale? Function()? systemLocaleProvider,
     this.isPlayStoreBuild = kIsPlayStoreBuild,
+    this.resumeSnapshotGraceTimeout = const Duration(seconds: 4),
     void Function({
       int? id,
       required String title,
@@ -234,6 +236,13 @@ class HubController extends ChangeNotifier {
 
   bool get isDemoMode => isDemoHub(activeHub);
 
+  /// Credential-free cache namespace for inline attachment images.
+  String get attachmentCacheScope {
+    final hub = activeHub;
+    if (hub == null) return '';
+    return '${hub.id}|${normalizeHubUrl(hub.url)}';
+  }
+
   final BackgroundAlertService _backgroundAlertService;
   final WebAuthService _webAuthService;
   final AppUpdateService _appUpdateService;
@@ -264,6 +273,10 @@ class HubController extends ChangeNotifier {
   final bool enableNotifications;
   final List<Duration> _reconnectDelays;
   final int maxReconnectAttempts;
+
+  /// How long a resumed SSE stream gets to deliver its authoritative initial
+  /// `snapshot` frame before the liveness probe falls back to a REST refresh.
+  final Duration resumeSnapshotGraceTimeout;
 
   /// App version reported to the hub in `GET /api/version?app_version=`.
   /// Defaults to the shipped [kAppVersion]; tests inject a different value to
@@ -922,6 +935,72 @@ class HubController extends ChangeNotifier {
   bool _foregroundPaused = false;
   bool get isForegroundPaused => _foregroundPaused;
   bool _resumeProbeInFlight = false;
+
+  /// Epoch-scoped evidence that the current SSE link is actually delivering
+  /// events (not merely that a subscription object exists). This is what lets
+  /// post-mutation paths skip REST refetches safely.
+  bool _sseLinkEstablished = false;
+  int _sseLinkEpoch = -1;
+
+  /// Monotonic counter of authoritative `event: snapshot` frames applied from
+  /// SSE, plus waiters used by the resume probe to wait for a fresh snapshot.
+  int _sseSnapshotSeq = 0;
+  final List<Completer<bool>> _sseSnapshotWaiters = <Completer<bool>>[];
+
+  /// Reconnect bookkeeping: after an SSE-only reconnect fails to open/deliver
+  /// an event, the next attempt must fall back to fetching `/api/snapshot`.
+  bool _reconnectNeedsSnapshotFetch = false;
+  bool _awaitingSseInitialForReconnect = false;
+  int? _reconnectTimerEpoch;
+
+  bool get _isSseLive =>
+      !isDemoMode &&
+      _connectionState == HubConnectionState.live &&
+      _sseSub != null &&
+      _sseLinkEstablished &&
+      _sseLinkEpoch == _connectionEpoch;
+
+  bool _isRoomLoaded(String roomId) =>
+      _roomMessages.containsKey(normalizeRoomId(roomId)) ||
+      _roomMessages.containsKey(roomId);
+
+  Future<void> _refreshRoomAfterSend(String roomId) async {
+    // When the live SSE link already delivered its authoritative snapshot and
+    // the room is cached, the broker broadcasts the sent message incrementally;
+    // downloading the full 50-message page is pure duplicate traffic.
+    if (_isSseLive && _isRoomLoaded(roomId)) return;
+    await loadRoomInitial(roomId);
+  }
+
+  void _completeSseSnapshotWaiters(bool delivered) {
+    for (final waiter in List<Completer<bool>>.from(_sseSnapshotWaiters)) {
+      if (!waiter.isCompleted) waiter.complete(delivered);
+    }
+    _sseSnapshotWaiters.clear();
+  }
+
+  Future<bool> _waitForSseSnapshot(
+    int epoch,
+    int baselineSeq,
+    Duration timeout,
+  ) {
+    if (epoch != _connectionEpoch || _sseLinkEpoch != epoch) {
+      return Future<bool>.value(false);
+    }
+    if (_sseSnapshotSeq > baselineSeq) return Future<bool>.value(true);
+    final waiter = Completer<bool>();
+    _sseSnapshotWaiters.add(waiter);
+    Timer? timer;
+    timer = Timer(timeout, () {
+      if (!waiter.isCompleted) waiter.complete(false);
+      _sseSnapshotWaiters.remove(waiter);
+    });
+    waiter.future.whenComplete(() {
+      timer?.cancel();
+      _sseSnapshotWaiters.remove(waiter);
+    });
+    return waiter.future;
+  }
   int _highestNotifiedMsgId = 0;
   final Set<int> _notifiedReviewTaskIds = {};
   bool _hasSeededNotifBaseline = false;
@@ -2836,10 +2915,17 @@ class HubController extends ChangeNotifier {
     _resetSseVersionState();
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _reconnectTimerEpoch = null;
     _sseSub?.cancel();
     _sseSub = null;
     _client?.close();
     _client = null;
+    _sseLinkEstablished = false;
+    _sseLinkEpoch = -1;
+    _reconnectNeedsSnapshotFetch = false;
+    _awaitingSseInitialForReconnect = false;
+    _completeSseSnapshotWaiters(false);
+    unawaited(AttachmentImageCache.instance.releaseScope());
     _connectionState = HubConnectionState.disconnected;
     _clearVaultSession();
     _telephonyConfig = const TelephonyConfig.empty();
@@ -4430,10 +4516,18 @@ class HubController extends ChangeNotifier {
     final epoch = ++_connectionEpoch;
     _resetSseVersionState();
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectTimerEpoch = null;
     _sseSub?.cancel();
     _client?.close();
+    _sseLinkEstablished = false;
+    _sseLinkEpoch = -1;
+    _reconnectNeedsSnapshotFetch = false;
+    _awaitingSseInitialForReconnect = false;
+    _completeSseSnapshotWaiters(false);
 
     _client = _createClient(hub);
+    unawaited(AttachmentImageCache.instance.activateScope(attachmentCacheScope));
     _clearVaultSession();
     _connectionState = HubConnectionState.connecting;
     _reconnectAttempt = 0;
@@ -4617,6 +4711,7 @@ class HubController extends ChangeNotifier {
         }
         _sseSub?.cancel();
         _sseSub = null;
+        _reconnectNeedsSnapshotFetch = true;
         _scheduleReconnect(epoch);
         return;
       }
@@ -4652,9 +4747,15 @@ class HubController extends ChangeNotifier {
       _foregroundPaused = false;
       if (_client != null && !isDemoMode && activeHub != null) {
         _reconnectAttempt = 0;
+        final snapshotBaseline = _sseSnapshotSeq;
         _startSse(_connectionEpoch);
         if (!_resumeProbeInFlight) {
-          unawaited(_runResumeLivenessProbe(_connectionEpoch));
+          unawaited(
+            _runResumeLivenessProbe(
+              _connectionEpoch,
+              snapshotBaseline: snapshotBaseline,
+            ),
+          );
         }
       }
       return;
@@ -4662,10 +4763,19 @@ class HubController extends ChangeNotifier {
     if (!probeIfActive) return;
     if (_client == null || isDemoMode || activeHub == null) return;
     if (_resumeProbeInFlight) return;
-    unawaited(_runResumeLivenessProbe(_connectionEpoch));
+    final snapshotBaseline = _sseSnapshotSeq;
+    unawaited(
+      _runResumeLivenessProbe(
+        _connectionEpoch,
+        snapshotBaseline: snapshotBaseline,
+      ),
+    );
   }
 
-  Future<void> _runResumeLivenessProbe(int epoch) async {
+  Future<void> _runResumeLivenessProbe(
+    int epoch, {
+    int snapshotBaseline = 0,
+  }) async {
     final c = _client;
     if (c == null || isDemoMode || activeHub == null) return;
     if (_resumeProbeInFlight) return;
@@ -4673,7 +4783,26 @@ class HubController extends ChangeNotifier {
     try {
       await c.probeHealth();
       if (epoch != _connectionEpoch || _foregroundPaused) return;
-      await refresh();
+      // Let an SSE frame that was already queued on the freshly resumed stream
+      // land before deciding whether a REST catch-up refresh is needed.
+      await Future<void>.microtask(() {});
+      if (epoch != _connectionEpoch || _foregroundPaused) return;
+      var snapshotDelivered =
+          _sseLinkEpoch == epoch && _sseSnapshotSeq > snapshotBaseline;
+      if (!snapshotDelivered &&
+          _sseLinkEstablished &&
+          _sseLinkEpoch == epoch &&
+          _sseSub != null) {
+        snapshotDelivered = await _waitForSseSnapshot(
+          epoch,
+          snapshotBaseline,
+          resumeSnapshotGraceTimeout,
+        );
+        if (epoch != _connectionEpoch || _foregroundPaused) return;
+      }
+      if (!snapshotDelivered) {
+        await refresh();
+      }
       if (epoch != _connectionEpoch || _foregroundPaused) return;
       if (_connectionState == HubConnectionState.live && _sseSub == null) {
         _startSse(epoch);
@@ -4698,6 +4827,9 @@ class HubController extends ChangeNotifier {
               _reconnectTimer == null)) {
         _sseSub?.cancel();
         _sseSub = null;
+        // A failed liveness probe cannot assume SSE will recover on its own;
+        // force the next reconnect attempt to fetch an authoritative snapshot.
+        _reconnectNeedsSnapshotFetch = true;
         _scheduleReconnect(epoch);
       } else {
         notifyListeners();
@@ -5093,6 +5225,10 @@ class HubController extends ChangeNotifier {
     final prevState = _connectionState;
     _connectionState = HubConnectionState.live;
     _reconnectAttempt = 0;
+    _sseLinkEstablished = true;
+    _sseLinkEpoch = epoch;
+    _reconnectNeedsSnapshotFetch = false;
+    _awaitingSseInitialForReconnect = false;
     if (prevState != HubConnectionState.live && _outboxItems.isNotEmpty) {
       unawaited(flushOutbox());
     }
@@ -5111,6 +5247,12 @@ class HubController extends ChangeNotifier {
         HubSnapshot.fromJson(payload),
         epoch,
       );
+      _sseSnapshotSeq++;
+      final waiters = List<Completer<bool>>.from(_sseSnapshotWaiters);
+      _sseSnapshotWaiters.clear();
+      for (final waiter in waiters) {
+        if (!waiter.isCompleted) waiter.complete(true);
+      }
       notifyListeners();
     } else if (event.event == 'message') {
       final msg = ChatMessage.fromJson(payload);
@@ -5166,6 +5308,11 @@ class HubController extends ChangeNotifier {
             _lastAuthGate = err is HubApiException
                 ? err.authGate
                 : AuthGateType.none;
+            if (_awaitingSseInitialForReconnect) {
+              _awaitingSseInitialForReconnect = false;
+              _reconnectNeedsSnapshotFetch = true;
+            }
+            _sseSub = null;
             if (err is HubApiException && err.isAuthGate) {
               _reconnectTimer?.cancel();
               _connectionState = HubConnectionState.error;
@@ -5176,6 +5323,11 @@ class HubController extends ChangeNotifier {
           },
           onDone: () {
             if (epoch != _connectionEpoch) return;
+            if (_awaitingSseInitialForReconnect) {
+              _awaitingSseInitialForReconnect = false;
+              _reconnectNeedsSnapshotFetch = true;
+            }
+            _sseSub = null;
             _scheduleReconnect(epoch);
           },
           cancelOnError: true,
@@ -5184,7 +5336,16 @@ class HubController extends ChangeNotifier {
 
   void _scheduleReconnect(int epoch) {
     if (_foregroundPaused) return;
+    // Duplicate onError/onDone notifications for the same epoch must not
+    // increment the retry budget or stack timers.
+    if (_reconnectTimer != null &&
+        _reconnectTimer!.isActive &&
+        _reconnectTimerEpoch == epoch) {
+      return;
+    }
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectTimerEpoch = null;
     if (_reconnectAttempt >= maxReconnectAttempts) {
       _connectionState = HubConnectionState.error;
       _lastError ??= strings.t(
@@ -5200,8 +5361,39 @@ class HubController extends ChangeNotifier {
     _connectionState = HubConnectionState.reconnecting;
     notifyListeners();
 
+    _reconnectTimerEpoch = epoch;
     _reconnectTimer = Timer(delay, () async {
+      _reconnectTimer = null;
+      _reconnectTimerEpoch = null;
       if (epoch != _connectionEpoch || _client == null || _foregroundPaused) {
+        return;
+      }
+      // Once this epoch has proven a live SSE link, reconnect with SSE alone
+      // and let its initial snapshot frame be authoritative. If that stream
+      // fails to open, `_awaitingSseInitialForReconnect` forces the next
+      // attempt back onto the REST snapshot fallback.
+      final useSseOnly =
+          _sseLinkEstablished &&
+          _sseLinkEpoch == epoch &&
+          !_reconnectNeedsSnapshotFetch;
+      if (useSseOnly) {
+        _awaitingSseInitialForReconnect = true;
+        try {
+          _startSse(epoch);
+        } catch (e) {
+          _awaitingSseInitialForReconnect = false;
+          _reconnectNeedsSnapshotFetch = true;
+          _lastError = e is HubApiException ? e.message : e.toString();
+          _lastAuthGate = e is HubApiException
+              ? e.authGate
+              : AuthGateType.none;
+          if (e is HubApiException && e.isAuthGate) {
+            _connectionState = HubConnectionState.error;
+            notifyListeners();
+            return;
+          }
+          _scheduleReconnect(epoch);
+        }
         return;
       }
       try {
@@ -5211,6 +5403,8 @@ class HubController extends ChangeNotifier {
         }
         _applySnapshotAndReplayBufferedSseDeltas(snap, epoch);
         _lastError = null;
+        _reconnectNeedsSnapshotFetch = false;
+        _awaitingSseInitialForReconnect = true;
         // Keep state in `reconnecting` until SSE actually delivers a valid
         // frame so a broken/redirected SSE stream never blinks LIVE<->retry.
         _startSse(epoch);
@@ -5989,7 +6183,12 @@ class HubController extends ChangeNotifier {
     if (!replaced) next.add(updated);
     _approvals = List<HumanApproval>.unmodifiable(next);
     notifyListeners();
-    await refresh();
+    // With a proven live SSE link the broker broadcasts the updated approval
+    // snapshot immediately, so a parallel full `/api/snapshot` refetch would
+    // just duplicate bandwidth. Fall back to REST when SSE is not live.
+    if (!_isSseLive) {
+      await refresh();
+    }
     unawaited(refreshInbox(silent: true));
     return updated;
   }
@@ -6197,7 +6396,7 @@ class HubController extends ChangeNotifier {
         attachments: attachmentIds,
       );
     }
-    await loadRoomInitial(roomId);
+    await _refreshRoomAfterSend(roomId);
   }
 
   /// Sends a single-bot targeted message inside a group/all room (used by
@@ -6217,7 +6416,7 @@ class HubController extends ChangeNotifier {
       text: trimmed,
       roomId: roomId,
     );
-    await loadRoomInitial(roomId);
+    await _refreshRoomAfterSend(roomId);
   }
 
   Future<ChatRoomInfo> createGroupRoom({
@@ -7807,8 +8006,12 @@ PEERS_BIN="\$(command -v peers || echo "\$HOME/.local/bin/peers")" &&
       _playStoreUpdateService.dispose();
     }
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectTimerEpoch = null;
     _hubBotOptimisticResetTimer?.cancel();
     _sseSub?.cancel();
+    _sseSub = null;
+    _completeSseSnapshotWaiters(false);
     _client?.close();
     super.dispose();
   }

@@ -43,6 +43,13 @@ Future<void> showHubBotSettingsSheet(
 class HubBotSettingsSheet extends StatefulWidget {
   const HubBotSettingsSheet({super.key, required this.controller});
 
+  /// Hard lifetime cap for one auth polling flow (~10 minutes at 2s).
+  static const int maxAuthPollAttempts = 300;
+
+  /// Pure cap predicate shared by the timer and focused unit tests.
+  static bool hasReachedAuthPollCap(int attempts) =>
+      attempts >= maxAuthPollAttempts;
+
   final HubController controller;
 
   @override
@@ -448,6 +455,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   bool _feedbackIsError = false;
 
   Timer? _pollTimer;
+  int _pollAttempts = 0;
+  String? _pollFlowId;
   HubBotAuthFlow? _flow;
   String _authProvider = 'chatgpt-sub';
 
@@ -1552,10 +1561,39 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     if (flow == null || !flow.isPending) {
       _pollTimer?.cancel();
       _pollTimer = null;
+      _pollAttempts = 0;
+      _pollFlowId = null;
       return;
     }
     if (_pollTimer != null) return;
-    _pollTimer = Timer.periodic(_pollInterval, (_) => _pollAuth());
+    if (_pollFlowId != flow.flowId) {
+      _pollFlowId = flow.flowId;
+      _pollAttempts = 0;
+    }
+    _pollTimer = Timer.periodic(_pollInterval, (_) => _onPollTimerTick());
+  }
+
+  void _onPollTimerTick() {
+    if (_polling) return;
+    if (HubBotSettingsSheet.hasReachedAuthPollCap(_pollAttempts)) {
+      _stopPollingForTimeout();
+      return;
+    }
+    _pollAttempts++;
+    _pollAuth();
+  }
+
+  void _stopPollingForTimeout() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    if (!mounted) return;
+    _setFeedback(
+      AppStrings.of(context, _controller).t(
+        '인증 확인 시간이 초과되었습니다. 다시 시도해 주세요.',
+        'Authorization timed out. Please try again.',
+      ),
+      isError: true,
+    );
   }
 
   Future<void> _startAuth(String provider) async {
@@ -1568,6 +1606,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     try {
       final flow = await _controller.startHubBotAuth(provider);
       if (!mounted) return;
+      _pollAttempts = 0;
+      _pollFlowId = flow.flowId;
       setState(() {
         _flow = flow;
         _expandedProvider = _flowProviderId;
@@ -1624,6 +1664,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                 ),
           isError: true,
         );
+      } else if (HubBotSettingsSheet.hasReachedAuthPollCap(_pollAttempts)) {
+        _stopPollingForTimeout();
       }
     } catch (_) {
       // Transient polling failures are expected (network hiccup, hub restart);
@@ -1679,6 +1721,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
       if (!mounted) return;
       _pollTimer?.cancel();
       _pollTimer = null;
+      _pollAttempts = 0;
+      _pollFlowId = null;
       setState(() => _flow = next);
       _setFeedback(s.t('인증을 취소했습니다.', 'Authorization cancelled.'));
     } catch (e) {
