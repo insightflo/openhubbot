@@ -130,6 +130,10 @@ pub struct HubBotJobInput {
     /// job row), exactly like `report_context`.
     #[serde(default)]
     pub is_outreach_followup: bool,
+    /// Marks a child job started by bot-report digestion (directly or through
+    /// an earlier child): nobody asked for it, so it never posts automatic
+    /// heartbeats. Lives only in memory, exactly like `report_context`.
+    pub is_bot_report_child: bool,
     #[serde(default, skip_serializing)]
     pub report_context: Option<BotReportTurnContext>,
 }
@@ -146,6 +150,7 @@ impl HubBotJobInput {
             requested_by: None,
             allow_safe_outreach: false,
             is_outreach_followup: false,
+            is_bot_report_child: false,
             report_context: None,
         }
     }
@@ -183,6 +188,13 @@ impl HubBotJobInput {
     /// into itself (max one auto-wakeup per outreach).
     pub fn marked_outreach_followup(mut self) -> Self {
         self.is_outreach_followup = true;
+        self
+    }
+
+    /// See [`HubBotJobInput::is_bot_report_child`].
+    #[must_use]
+    pub fn as_bot_report_child(mut self) -> Self {
+        self.is_bot_report_child = true;
         self
     }
 

@@ -3427,6 +3427,42 @@ fn format_turn_meter_with_telemetry(
     meter
 }
 
+/// Foreground meter: live hints (including the `notify_user_progress` nudge)
+/// only when a person is visibly waiting in a room that may hear progress.
+#[allow(clippy::too_many_arguments)]
+fn format_foreground_turn_meter(
+    is_unattended_routine: bool,
+    voice_call: bool,
+    reply_room_id: &str,
+    round: usize,
+    max_rounds: usize,
+    elapsed_secs: u64,
+    approx_ctx_chars: usize,
+    budget_chars: usize,
+    live: &TurnLiveSnapshot,
+    redactor: &SecretRedactor,
+) -> String {
+    if !is_unattended_routine && !voice_call && !is_other_bot_dm_room(reply_room_id) {
+        format_turn_meter_with_telemetry(
+            round,
+            max_rounds,
+            elapsed_secs,
+            approx_ctx_chars,
+            budget_chars,
+            live,
+            redactor,
+        )
+    } else {
+        format_turn_meter(
+            round,
+            max_rounds,
+            elapsed_secs,
+            approx_ctx_chars,
+            budget_chars,
+        )
+    }
+}
+
 fn strip_runtime_meter_mentions(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let mut rest = text;
@@ -5267,6 +5303,8 @@ struct EngineJobActionHandler {
     batch_id: Option<String>,
     source_room_id: Option<String>,
     requested_by: Option<String>,
+    /// Jobs started here descend from bot-report digestion.
+    bot_report_origin: bool,
 }
 
 impl EngineJobActionHandler {
@@ -5281,6 +5319,9 @@ impl EngineJobActionHandler {
         }
         if let Some(actor) = &self.requested_by {
             input = input.requested_by(actor.clone());
+        }
+        if self.bot_report_origin {
+            input = input.as_bot_report_child();
         }
         input
     }
@@ -8425,25 +8466,18 @@ impl HubBotEngine {
                 continue;
             }
             telemetry.set_round(round.saturating_add(1), FOREGROUND_MAX_TOOL_ROUNDS);
-            let meter = if is_unattended_routine {
-                format_turn_meter(
-                    round.saturating_add(1),
-                    FOREGROUND_MAX_TOOL_ROUNDS,
-                    trace_elapsed_ms(&trace) / 1000,
-                    approx_context_chars(&messages),
-                    active_checkpoint.scope.prompt_budget_chars(),
-                )
-            } else {
-                format_turn_meter_with_telemetry(
-                    round.saturating_add(1),
-                    FOREGROUND_MAX_TOOL_ROUNDS,
-                    trace_elapsed_ms(&trace) / 1000,
-                    approx_context_chars(&messages),
-                    active_checkpoint.scope.prompt_budget_chars(),
-                    &telemetry.snapshot(),
-                    &brain_redactor,
-                )
-            };
+            let meter = format_foreground_turn_meter(
+                is_unattended_routine,
+                request.voice_call,
+                request.reply_room_id(),
+                round.saturating_add(1),
+                FOREGROUND_MAX_TOOL_ROUNDS,
+                trace_elapsed_ms(&trace) / 1000,
+                approx_context_chars(&messages),
+                active_checkpoint.scope.prompt_budget_chars(),
+                &telemetry.snapshot(),
+                &brain_redactor,
+            );
             messages.push(LlmMessage::user(meter.clone()));
             runtime_meter_line = Some(meter);
             segment_round = segment_round.saturating_add(1);
@@ -8721,6 +8755,7 @@ impl HubBotEngine {
                 batch_id,
                 source_room_id: Some(request.reply_room_id().to_owned()),
                 requested_by: Some(request.sender_id.clone()),
+                bot_report_origin: false,
             };
 
             let mut duplicate_read_count = 0_usize;
@@ -10104,6 +10139,7 @@ impl HubBotEngine {
             batch_id: None,
             source_room_id: Some(request.reply_room_id().to_owned()),
             requested_by: Some(request.sender_id.clone()),
+            bot_report_origin: false,
         };
 
         let total = batch.actions.len();
@@ -10527,6 +10563,7 @@ fn bot_report_digestion_job_input_with_schedules(
 struct BackgroundJobExtras {
     report_context: Option<BotReportTurnContext>,
     is_outreach_followup: bool,
+    is_bot_report_child: bool,
 }
 
 fn spawn_background_job_with_runtime(
@@ -10537,6 +10574,7 @@ fn spawn_background_job_with_runtime(
     let extras = BackgroundJobExtras {
         report_context: input.report_context.clone(),
         is_outreach_followup: input.is_outreach_followup,
+        is_bot_report_child: input.is_bot_report_child,
     };
     runtime
         .pool
@@ -11037,6 +11075,7 @@ async fn run_background_job_inner(
     let BackgroundJobExtras {
         report_context,
         is_outreach_followup,
+        is_bot_report_child,
     } = extras;
     let mut context = match runtime.broker.fetch_context().await {
         Ok(mut context) => {
@@ -11151,7 +11190,7 @@ async fn run_background_job_inner(
     let speaks_progress = should_enable_progress_heartbeat(
         HeartbeatSubject::Job {
             job: &job,
-            bot_report: report_context.is_some(),
+            bot_report: report_context.is_some() || is_bot_report_child,
             outreach_followup: is_outreach_followup,
         },
         progress_context.room_id(),
@@ -11560,6 +11599,7 @@ async fn run_background_job_inner(
             batch_id: job.batch_id.clone(),
             source_room_id: job.source_room_id.clone(),
             requested_by: job.requested_by.clone(),
+            bot_report_origin: report_context.is_some() || is_bot_report_child,
         };
 
         let mut duplicate_read_count = 0_usize;
