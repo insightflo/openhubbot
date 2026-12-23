@@ -20,10 +20,6 @@ GO_SOURCES = [ROOT / "cmd/peers/main.go"] + [
 ]
 
 SERVICE_ONLY_FLAGS = {"system-prompt"}
-# Track 1 adds these to `peers approval-request` in cmd/peers/main.go. During
-# isolated parallel development this worktree documents them ahead of the Go
-# merge, so the flag-drift test tolerates them until the Track 1 branch lands.
-TRACK1_APPROVAL_REQUEST_FLAGS = {"multi-select", "allow-other", "fields-json"}
 TOOLS_PATH = ROOT / "services/hubbot-rust/crates/hubbot-rig/src/tools.rs"
 
 KNOWN_NON_TOOL_IDENTIFIERS = {
@@ -158,10 +154,7 @@ class HubBotOperatorManualTests(unittest.TestCase):
         flags = sorted(set(re.findall(r"--([a-z][a-z0-9-]*)", manual_text)))
         self.assertTrue(flags, "manual should mention real CLI flags")
         missing = [
-            flag
-            for flag in flags
-            if f'"{flag}"' not in self.go_text
-            and flag not in TRACK1_APPROVAL_REQUEST_FLAGS
+            flag for flag in flags if f'"{flag}"' not in self.go_text
         ]
         self.assertEqual(
             missing,
