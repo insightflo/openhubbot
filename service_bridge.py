@@ -51,7 +51,7 @@ from service_adapters.web_session import _log_turn_timeout_diag, _poll_turn_cand
 from service_adapters.webhook import WebhookAdapter
 
 USER_AGENT = "peers-bridge-service/1.0"
-BRIDGE_VERSION = "0.8.72"
+BRIDGE_VERSION = "0.8.73"
 BRIDGE_ADAPTER = "service_bridge.py"
 DEFAULT_BROKER_URL = "http://127.0.0.1:7899"
 INTERRUPT_CMD_RE = re.compile(r"^\s*(?:!중단|!멈춰|!stop|/stop|/cancel|/interrupt)\s*$", re.IGNORECASE)
