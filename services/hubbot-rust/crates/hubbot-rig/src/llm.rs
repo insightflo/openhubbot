@@ -835,6 +835,37 @@ pub fn finish_shared_trace(
     lock_trace_recorder(recorder).finish(receipt, actor_label)
 }
 
+/// One automatic provider failover inside [`HubBotLlmClient::complete`].
+/// Carries identifiers and the error variant only, never provider text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlmFailoverEvent {
+    pub from_provider: String,
+    pub from_model: String,
+    pub to_provider: String,
+    pub to_model: String,
+    pub error_kind: &'static str,
+    /// `k >= 1` addresses `fallbacks[k - 1]`; see
+    /// [`HubBotLlmClient::complete_single_attempt`].
+    pub fallback_index: usize,
+}
+
+/// Receiver for failover events raised on the observing task.
+pub type LlmFailoverObserver = Arc<dyn Fn(LlmFailoverEvent) + Send + Sync>;
+
+tokio::task_local! {
+    static LLM_FAILOVER_OBSERVER: LlmFailoverObserver;
+}
+
+/// Observe every failover raised while `future` runs. The observer is task
+/// local: concurrent turns never see each other's events, and
+/// [`HubBotLlmClient::complete`] keeps its signature.
+pub async fn scope_failover_observer<F: std::future::Future>(
+    observer: LlmFailoverObserver,
+    future: F,
+) -> F::Output {
+    LLM_FAILOVER_OBSERVER.scope(observer, future).await
+}
+
 /// LLM construction, timeout, cancellation, transport, and decoding errors.
 /// Provider/error text stored here is secret-redacted before it is exposed.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -1366,6 +1397,7 @@ impl HubBotLlmClient {
         }
         let mut previous_kind = llm_error_kind(&primary_error);
         let mut failures = Vec::with_capacity(self.fallbacks.len());
+        let mut previous = self;
         for (index, fallback) in self.fallbacks.iter().enumerate() {
             // Secret-free failover notice: only the error kind is logged,
             // never the provider message text.
@@ -1378,6 +1410,17 @@ impl HubBotLlmClient {
                 error_kind = previous_kind,
                 "LLM completion failed; failing over to the next fallback provider"
             );
+            let _ = LLM_FAILOVER_OBSERVER.try_with(|observer| {
+                observer(LlmFailoverEvent {
+                    from_provider: previous.provider.clone(),
+                    from_model: previous.model.clone(),
+                    to_provider: fallback.provider.clone(),
+                    to_model: fallback.model.clone(),
+                    error_kind: previous_kind,
+                    fallback_index: index + 1,
+                })
+            });
+            previous = fallback;
             match fallback
                 .complete_once(messages, tools, max_tokens, &cancellation)
                 .await
@@ -1391,6 +1434,25 @@ impl HubBotLlmClient {
             }
         }
         Err(self.combine_failover_errors(&primary_error, &failures))
+    }
+
+    /// Run exactly one provider attempt without tools and without walking the
+    /// failover chain. Index `0` (or `None`) is the primary and `k >= 1` is
+    /// `fallbacks[k - 1]`; an out-of-range index falls back to the primary.
+    pub async fn complete_single_attempt(
+        &self,
+        messages: &[LlmMessage],
+        preferred_provider_index: Option<usize>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let client = preferred_provider_index
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| self.fallbacks.get(index))
+            .unwrap_or(self);
+        let cancellation = cancellation.cloned().unwrap_or_default();
+        client
+            .complete_once(messages, &[], None, &cancellation)
+            .await
     }
 
     /// Combine the primary failure with every fallback failure (in chain
@@ -3093,6 +3155,60 @@ mod tests {
                 parameters: json!({"type":"object","properties":{"verbose":{"type":"boolean"}}}),
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn failover_observer_is_task_local_and_single_attempt_honors_the_index() {
+        let failing = MockHttpServer::start(|_| (500, json!({"error": {"message": "down"}}))).await;
+        let backup = MockHttpServer::start(|_| (200, openai_reply("ok"))).await;
+        let client = Arc::new(
+            openai_client(failing.url("/v1"), Duration::from_secs(5)).with_fallbacks(vec![
+                openai_client(backup.url("/v1"), Duration::from_secs(5)),
+            ]),
+        );
+        let run = |client: Arc<HubBotLlmClient>| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            tokio::spawn(async move {
+                scope_failover_observer(
+                    Arc::new(move |event| sink.lock().unwrap().push(event)),
+                    client.complete(
+                        &[LlmMessage::user("hi")],
+                        &[],
+                        None,
+                        CancellationToken::new(),
+                    ),
+                )
+                .await
+                .expect("fallback answers");
+                seen.lock().unwrap().clone()
+            })
+        };
+        let (first, second) = tokio::join!(run(Arc::clone(&client)), run(Arc::clone(&client)));
+        for events in [first.unwrap(), second.unwrap()] {
+            assert_eq!(events.len(), 1, "no bleed across tasks: {events:?}");
+            assert_eq!(events[0].from_provider, "openai");
+            assert_eq!(events[0].to_provider, "openai");
+            assert_eq!(events[0].error_kind, "provider");
+            assert_eq!(events[0].fallback_index, 1);
+            assert!(!format!("{events:?}").contains(API_SECRET));
+        }
+
+        let primary_calls = failing.requests().len();
+        let messages = [LlmMessage::user("hi")];
+        client
+            .complete_single_attempt(&messages, Some(1), None)
+            .await
+            .expect("fallback index");
+        assert_eq!(failing.requests().len(), primary_calls);
+        let backup_calls = backup.requests().len();
+        for index in [None, Some(0), Some(9)] {
+            client
+                .complete_single_attempt(&messages, index, None)
+                .await
+                .expect_err("primary only, no failover");
+        }
+        assert_eq!(backup.requests().len(), backup_calls);
     }
 
     fn openai_client(base_url: String, timeout: Duration) -> HubBotLlmClient {

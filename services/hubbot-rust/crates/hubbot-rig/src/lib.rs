@@ -15,6 +15,7 @@ pub mod engine;
 pub mod guidelines;
 pub mod handoff;
 pub mod jobs;
+pub mod live_turn;
 pub mod llm;
 pub mod mention_boundary;
 pub mod operator_manual;

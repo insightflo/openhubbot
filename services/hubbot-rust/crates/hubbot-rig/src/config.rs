@@ -273,6 +273,44 @@ pub fn text_soft_detach_ms_from_env() -> Option<u64> {
     text_soft_detach_ms_from_lookup(|name| std::env::var(name).ok())
 }
 
+/// Silence before the first automatic progress heartbeat (Issue #254).
+pub const DEFAULT_PROGRESS_HEARTBEAT_INITIAL_MS: u64 = 30_000;
+/// Minimum gap between later heartbeat attempts.
+pub const DEFAULT_PROGRESS_HEARTBEAT_INTERVAL_MS: u64 = 45_000;
+/// Heartbeat attempts allowed per turn or job.
+pub const DEFAULT_PROGRESS_HEARTBEAT_MAX_COUNT: u64 = 4;
+
+fn u64_env_or(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Read `HUBBOT_PROGRESS_HEARTBEAT_INITIAL_MS` (0 disables).
+pub fn progress_heartbeat_initial_ms_from_env() -> u64 {
+    u64_env_or(
+        "HUBBOT_PROGRESS_HEARTBEAT_INITIAL_MS",
+        DEFAULT_PROGRESS_HEARTBEAT_INITIAL_MS,
+    )
+}
+
+/// Read `HUBBOT_PROGRESS_HEARTBEAT_INTERVAL_MS`.
+pub fn progress_heartbeat_interval_ms_from_env() -> u64 {
+    u64_env_or(
+        "HUBBOT_PROGRESS_HEARTBEAT_INTERVAL_MS",
+        DEFAULT_PROGRESS_HEARTBEAT_INTERVAL_MS,
+    )
+}
+
+/// Read `HUBBOT_PROGRESS_HEARTBEAT_MAX_COUNT`.
+pub fn progress_heartbeat_max_count_from_env() -> u64 {
+    u64_env_or(
+        "HUBBOT_PROGRESS_HEARTBEAT_MAX_COUNT",
+        DEFAULT_PROGRESS_HEARTBEAT_MAX_COUNT,
+    )
+}
+
 /// Whether the chat/work session split (immediate work-session offload for
 /// explicit background delegation or fleet-wide campaign requests) is
 /// enabled. Enabled by default; a falsy `HUBBOT_CHAT_WORK_SPLIT` value
