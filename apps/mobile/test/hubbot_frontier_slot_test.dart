@@ -361,7 +361,8 @@ void main() {
           'frontier_credential_mode': 'inherit',
         },
       );
-      // Credential fields are never sent; garbage effort -> ''.
+      // Credential fields are never sent; canonical xhigh is preserved now
+      // that Frontier shares the full canonical reasoning set with Fast.
       expect(
         cfg.toFrontierUpdateJson(
           provider: 'claude-sub',
@@ -371,7 +372,7 @@ void main() {
         <String, dynamic>{
           'frontier_provider': 'claude-sub',
           'frontier_model': 'claude-opus-4-1',
-          'frontier_reasoning_effort': '',
+          'frontier_reasoning_effort': 'xhigh',
         },
       );
       expect(

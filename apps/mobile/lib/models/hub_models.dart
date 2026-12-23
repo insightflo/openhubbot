@@ -2699,13 +2699,18 @@ String normalizeHubBotReasoningEffort(String? raw) {
 /// Per-provider slice of `GET /api/hubbot/config` `reasoning_capabilities`.
 ///
 /// Shape (all optional, tolerated missing):
-/// `{"supported": [...], "by_model": {"<model-id>": [...]}}`
+/// `{"supported": [...], "levels": [...], "by_model": {"<model-id>": [...]}}`.
+/// Newer hubs send `supported` as a bool and put the provider's accepted
+/// levels in `levels`; legacy hubs sent a list in `supported`. Both are
+/// tolerated so provider entries stay accurate across hub versions.
 class HubBotReasoningProviderCaps {
   const HubBotReasoningProviderCaps({
+    this.levels = const <String>[],
     this.supported = const <String>[],
     this.byModel = const <String, List<String>>{},
   });
 
+  final List<String> levels;
   final List<String> supported;
   final Map<String, List<String>> byModel;
 
@@ -2721,6 +2726,7 @@ class HubBotReasoningProviderCaps {
       });
     }
     return HubBotReasoningProviderCaps(
+      levels: _reasoningLevelList(json['levels']),
       supported: _reasoningLevelList(json['supported']),
       byModel: Map.unmodifiable(byModel),
     );
@@ -2774,26 +2780,49 @@ class HubBotReasoningCapabilities {
 
   /// Levels the given provider (+ optional model) supports.
   ///
-  /// Resolution order: provider's `by_model[model]` exact match, then the
-  /// provider's `supported`, then the hub-wide `supported`, then the client
-  /// fallback map ([kFallbackHubBotReasoningByModelPrefix] longest-prefix
-  /// match, then [kFallbackHubBotReasoningLevels]). Only levels the hub
-  /// declares in `levels` (when present) survive, keeping unknown/garbage
-  /// values out of the UI.
+  /// Resolution order: the provider's `by_model[model]` exact match, then the
+  /// provider's `levels`, then the provider's legacy `supported` list, then
+  /// the hub-wide `supported`, then the client fallback map
+  /// ([kFallbackHubBotReasoningByModelPrefix] longest-prefix match, then
+  /// [kFallbackHubBotReasoningLevels]). Resolved lists are always intersected
+  /// with the FULL canonical [kHubBotReasoningLevels] set - never with this
+  /// response's top-level `levels`, which only describes the active primary
+  /// model and must not clamp the frontier slot.
   List<String> levelsFor(String providerId, {String model = ''}) {
-    final known = levels.isEmpty ? kHubBotReasoningLevels : levels;
-    bool usable(String level) => known.contains(level);
     List<String>? pick(Iterable<String>? raw) {
-      final list = raw?.where(usable).toList() ?? const <String>[];
+      if (raw == null) return null;
+      final list = <String>[];
+      for (final item in raw) {
+        final level = item.trim().toLowerCase();
+        if (kHubBotReasoningLevels.contains(level) && !list.contains(level)) {
+          list.add(level);
+        }
+      }
       return list.isEmpty ? null : list;
     }
 
-    final entry = byProvider[providerId.trim()];
+    List<String>? pickModel(Map<String, List<String>> byModel, String key) {
+      if (key.isEmpty) return null;
+      final exact = pick(byModel[key]);
+      if (exact != null) return exact;
+      final lowerKey = key.toLowerCase();
+      for (final entry in byModel.entries) {
+        if (entry.key.trim().toLowerCase() == lowerKey) {
+          final match = pick(entry.value);
+          if (match != null) return match;
+        }
+      }
+      return null;
+    }
+
     final modelKey = model.trim();
+    final entry = _providerCapsFor(providerId.trim());
     if (entry != null) {
-      final byModel = modelKey.isEmpty ? null : entry.byModel[modelKey];
       final resolved =
-          pick(byModel) ?? pick(entry.supported) ?? pick(supported);
+          pickModel(entry.byModel, modelKey) ??
+          pick(entry.levels) ??
+          pick(entry.supported) ??
+          pick(supported);
       if (resolved != null) return List.unmodifiable(resolved);
     }
     final hubWide = pick(supported);
@@ -2810,7 +2839,36 @@ class HubBotReasoningCapabilities {
     final fallback = bestPrefix == null
         ? kFallbackHubBotReasoningLevels
         : kFallbackHubBotReasoningByModelPrefix[bestPrefix]!;
-    return List.unmodifiable(fallback.where(usable).toList());
+    return List.unmodifiable(pick(fallback) ?? const <String>['auto']);
+  }
+
+  /// Looks up a provider capability slice, tolerating case differences and
+  /// the client's display-id aliases (`google` <-> `gemini`, `custom-openai`).
+  HubBotReasoningProviderCaps? _providerCapsFor(String providerId) {
+    if (providerId.isEmpty) return null;
+    final direct = byProvider[providerId];
+    if (direct != null) return direct;
+    final lower = providerId.toLowerCase();
+    for (final entry in byProvider.entries) {
+      if (entry.key.trim().toLowerCase() == lower) return entry.value;
+    }
+    const aliases = <String, List<String>>{
+      'google': <String>['gemini'],
+      'gemini': <String>['google'],
+      'custom-openai': <String>['openai-compat', 'custom'],
+      'openai-compat': <String>['custom-openai', 'custom'],
+      'local-ollama': <String>['ollama'],
+      'local-ollaya': <String>['ollama'],
+      'ocx-proxy': <String>['codex'],
+    };
+    for (final alias in aliases[lower] ?? const <String>[]) {
+      final match = byProvider[alias];
+      if (match != null) return match;
+      for (final entry in byProvider.entries) {
+        if (entry.key.trim().toLowerCase() == alias) return entry.value;
+      }
+    }
+    return null;
   }
 }
 
@@ -2863,8 +2921,10 @@ class HubBotSeedGuidelinesResult {
 const int kHubBotMaxFallbackModels = 6;
 
 /// Reasoning levels the optional frontier (심화) model slot accepts
-/// (`frontier_reasoning_effort`); `''` means the provider default.
-const kHubBotFrontierReasoningLevels = <String>['low', 'medium', 'high'];
+/// (`frontier_reasoning_effort`); `''` means the provider default. This is the
+/// full canonical set, shared with Fast (primary) so Frontier never clamps
+/// `xhigh` / `max` / `off` / `minimal` / `auto` away.
+const kHubBotFrontierReasoningLevels = kHubBotReasoningLevels;
 
 /// One ordered backup model in the HubBot fallback chain (`fallback_models`).
 ///
@@ -3280,7 +3340,7 @@ class HubBotConfig {
   /// the write-only key fields: `frontier_api_key` ships only when [apiKey]
   /// is non-empty and `clear_frontier_api_key` only when [clearApiKey] is
   /// true. `none` (or empty) resets the whole slot, matching the hub, and a
-  /// reasoning effort outside `low` / `medium` / `high` falls back to `''`.
+  /// reasoning effort outside the canonical levels falls back to `''`.
   Map<String, dynamic> toFrontierUpdateJson({
     required String provider,
     required String model,
@@ -3778,19 +3838,44 @@ String _normalizeDecisionMode(dynamic raw, {dynamic legacyEnabled}) {
 
 /// One selectable model returned by `GET /api/hubbot/models`.
 class HubBotProviderModelOption {
-  const HubBotProviderModelOption({this.id = '', this.label = ''});
+  const HubBotProviderModelOption({
+    this.id = '',
+    this.label = '',
+    this.reasoningLevels,
+  });
 
   final String id;
   final String label;
+
+  /// Additive per-model `reasoning_levels` from `GET /hubbot/models`; `null`
+  /// when the hub omitted the field (older hubs), so clients fall back to
+  /// `reasoning_capabilities` without changing behavior.
+  final List<String>? reasoningLevels;
 
   String get displayLabel => label.trim().isNotEmpty ? label.trim() : id.trim();
 
   factory HubBotProviderModelOption.fromJson(Map<String, dynamic> json) {
     final id = _stringOrNull(json['id']) ?? _stringOrNull(json['model']) ?? '';
     final label = _stringOrNull(json['label']) ?? _stringOrNull(json['name']);
+    List<String>? reasoningLevels;
+    final rawLevels = json['reasoning_levels'];
+    if (rawLevels is List) {
+      final parsed = <String>[];
+      for (final item in rawLevels) {
+        if (item is String) {
+          final level = item.trim().toLowerCase();
+          if (kHubBotReasoningLevels.contains(level) &&
+              !parsed.contains(level)) {
+            parsed.add(level);
+          }
+        }
+      }
+      reasoningLevels = List<String>.unmodifiable(parsed);
+    }
     return HubBotProviderModelOption(
       id: id.trim(),
       label: (label ?? id).trim(),
+      reasoningLevels: reasoningLevels,
     );
   }
 }

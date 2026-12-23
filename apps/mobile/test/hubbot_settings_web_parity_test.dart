@@ -392,6 +392,24 @@ String? _dropdownInitialValue(WidgetTester tester, String key) =>
 String _fieldText(WidgetTester tester, String key) =>
     tester.widget<TextField>(find.byKey(ValueKey(key))).controller!.text;
 
+/// The single-control picker shows a dropdown when models are loaded; switch
+/// it to 직접 입력 mode so the TextField (and its stable key) is visible.
+Future<void> _switchToManualModelField(
+  WidgetTester tester, {
+  required String slot,
+  required String fieldKey,
+}) async {
+  final field = find.byKey(ValueKey(fieldKey));
+  if (field.evaluate().isEmpty) {
+    await _tapVisible(
+      tester,
+      ValueKey('hubbot-model-picker-toggle-$slot'),
+    );
+    await tester.pump();
+  }
+  expect(field, findsOneWidget);
+}
+
 bool? _saveEnabled(WidgetTester tester) =>
     tester.widget<FilledButton>(find.byKey(const ValueKey('hubbot-save-btn')))
         .onPressed !=
@@ -652,6 +670,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      await _switchToManualModelField(
+        tester,
+        slot: 'frontier',
+        fieldKey: 'hubbot-frontier-model-field',
+      );
       final frontierModel = find.byKey(
         const ValueKey('hubbot-frontier-model-field'),
       );
@@ -863,12 +886,22 @@ void main() {
         findsOneWidget,
       );
       await _tapVisible(tester, const ValueKey('hubbot-opencode-apply-btn'));
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       expect(
         _fieldText(tester, 'hubbot-model-field'),
         'deepseek-v4.1-flash-free',
       );
 
       await _openTab(tester, 'models');
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       expect(_fieldText(tester, 'hubbot-model-field'), 'gpt-5.2');
       expect(
         _dropdownInitialValue(tester, 'hubbot-api-provider-dropdown'),
@@ -953,6 +986,11 @@ void main() {
       await _pumpSheet(tester, controller);
 
       // Unsaved edit in the 모델 설정 scope.
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-model-field')),
         'gpt-unsaved-models',
@@ -974,6 +1012,11 @@ void main() {
       expect(fake.configPuts.single.containsKey('provider'), isFalse);
 
       await _openTab(tester, 'models');
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       expect(
         _fieldText(tester, 'hubbot-model-field'),
         'gpt-unsaved-models',
@@ -988,6 +1031,11 @@ void main() {
       );
       await tester.pump();
       await _openTab(tester, 'models');
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-model-field')),
         'gpt-second-save',
@@ -1025,6 +1073,11 @@ void main() {
       });
 
       await _pumpSheet(tester, controller);
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-model-field')),
         'models-draft-keep',
@@ -1042,6 +1095,11 @@ void main() {
       expect(fake.configPuts.single['provider'], 'openai');
 
       await _openTab(tester, 'models');
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       expect(
         _fieldText(tester, 'hubbot-model-field'),
         'models-draft-keep',
@@ -1161,6 +1219,11 @@ void main() {
       // Editing the primary model marks only the primary dirty; the stored
       // wire id still round-trips untouched.
       await _openTab(tester, 'models');
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-model-field')),
         'acme-2',
@@ -1198,6 +1261,11 @@ void main() {
         'google',
       );
 
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       await tester.enterText(
         find.byKey(const ValueKey('hubbot-model-field')),
         'gemini-2.5-flash-preview',
@@ -1457,8 +1525,9 @@ void main() {
       expect(modelReqs.last.url.queryParameters['provider'], 'openai');
       expect(modelReqs.last.url.queryParameters['slot'], 'primary');
 
-      // Step 2: model picker is visible and populated, with apply/delete.
-      expect(find.byKey(const ValueKey('hubbot-model-field')), findsOneWidget);
+      // Step 2: models loaded -> single-control dropdown ONLY (no duplicate
+      // TextField), with apply/delete.
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
       expect(
         find.byKey(const ValueKey('hubbot-model-picker-dropdown-primary')),
         findsOneWidget,
@@ -1480,7 +1549,33 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('GPT-5.2 Live').last);
       await tester.pumpAndSettle();
+
+      // 직접 입력 swaps to ONLY the TextField while preserving the pick.
+      await _switchToManualModelField(
+        tester,
+        slot: 'primary',
+        fieldKey: 'hubbot-model-field',
+      );
       expect(_fieldText(tester, 'hubbot-model-field'), 'gpt-5.2-live');
+      expect(
+        find.byKey(const ValueKey('hubbot-model-picker-dropdown-primary')),
+        findsNothing,
+      );
+
+      // 목록에서 선택 swaps back to ONLY the dropdown.
+      await _tapVisible(
+        tester,
+        const ValueKey('hubbot-model-picker-toggle-primary'),
+      );
+      expect(find.byKey(const ValueKey('hubbot-model-field')), findsNothing);
+      final dropdown = find.byKey(
+        const ValueKey('hubbot-model-picker-dropdown-primary'),
+      );
+      expect(dropdown, findsOneWidget);
+      expect(
+        tester.widget<DropdownButtonFormField<String>>(dropdown).initialValue,
+        'gpt-5.2-live',
+      );
 
       await _tapVisible(
         tester,
@@ -1681,8 +1776,13 @@ void main() {
       await _pumpSheet(tester, controller);
       await _openProviderDetail(tester, 'decision');
 
+      // Models loaded -> single-control dropdown ONLY (no TextField).
       expect(
         find.byKey(const ValueKey('hubbot-decision-model-field')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-model-picker-dropdown-decision')),
         findsOneWidget,
       );
       expect(
@@ -1792,7 +1892,8 @@ void main() {
         await _openProviderDetail(tester, 'openai');
         for (final key in <String>[
           'hubbot-provider-detail',
-          'hubbot-model-field',
+          'hubbot-model-picker-dropdown-primary',
+          'hubbot-model-picker-toggle-primary',
           'hubbot-provider-apply-btn',
           'hubbot-provider-delete-key-btn',
         ]) {
@@ -1800,6 +1901,20 @@ void main() {
           await tester.pump();
           expect(tester.takeException(), isNull, reason: key);
         }
+        await _switchToManualModelField(
+          tester,
+          slot: 'primary',
+          fieldKey: 'hubbot-model-field',
+        );
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('hubbot-model-field')),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: 'hubbot-model-field');
+        await _tapVisible(
+          tester,
+          const ValueKey('hubbot-model-picker-toggle-primary'),
+        );
         await _tapVisible(tester, const ValueKey('hubbot-provider-back'));
         await _tapVisible(tester, const ValueKey('hubbot-provider-row-anthropic'));
         for (final key in <String>[
@@ -1835,12 +1950,26 @@ void main() {
         for (final key in <String>[
           'hubbot-decision-mode-selector',
           'hubbot-decision-provider-dropdown',
-          'hubbot-decision-model-field',
+          'hubbot-model-picker-dropdown-decision',
         ]) {
           await tester.ensureVisible(find.byKey(ValueKey(key)));
           await tester.pump();
           expect(tester.takeException(), isNull, reason: key);
         }
+        await _switchToManualModelField(
+          tester,
+          slot: 'decision',
+          fieldKey: 'hubbot-decision-model-field',
+        );
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('hubbot-decision-model-field')),
+        );
+        await tester.pump();
+        expect(
+          tester.takeException(),
+          isNull,
+          reason: 'hubbot-decision-model-field',
+        );
         await _tapVisible(tester, const ValueKey('hubbot-provider-back'));
         expect(find.byKey(const ValueKey('hubbot-providers-tab')), findsOneWidget);
       }
