@@ -266,7 +266,20 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
         )
         ap_t = task_inferred["approval"]
         self.assertEqual(ap_t["source_room_id"], peer_ab)
+        self.assertEqual(ap_t["relay_room_id"], "task:7")
         self.assertEqual(self._message_by_id(ap_t["relay_message_id"])["room_id"], "task:7")
+
+        # Issue #250: source_room_id keeps peer:* provenance while relay_room_id
+        # exposes the physical relay room on both GET /api/approvals and /api/snapshot.
+        _, pending = self._req("GET", "/api/approvals?status=pending&limit=100", expected=200)
+        listed = next(row for row in pending["approvals"] if row["id"] == ap_t["id"])
+        self.assertEqual(listed["source_room_id"], peer_ab)
+        self.assertEqual(listed["relay_room_id"], "task:7")
+
+        _, snapshot = self._req("GET", "/api/snapshot", expected=200)
+        snap_listed = next(row for row in snapshot["approvals"] if row["id"] == ap_t["id"])
+        self.assertEqual(snap_listed["source_room_id"], peer_ab)
+        self.assertEqual(snap_listed["relay_room_id"], "task:7")
 
         _, dec_t = self._req(
             "POST",
