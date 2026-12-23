@@ -2227,7 +2227,9 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
   }) {
     final isFailed = opt.status == _OptimisticSendStatus.failed;
     final bubbleBg = isDark ? AppColors.myBubbleDark : AppColors.myBubbleLight;
-    final bubbleFg = AppColors.myBubbleText;
+    final bubbleFg = isDark
+        ? AppColors.myBubbleTextDark
+        : AppColors.myBubbleText;
     final statusColor = isFailed
         ? (isDark ? const Color(0xFFFDA4AF) : const Color(0xFFBE123C))
         : (isDark ? const Color(0xFFA9B8CF) : const Color(0xFF334948));
