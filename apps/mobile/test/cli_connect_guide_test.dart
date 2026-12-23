@@ -931,7 +931,12 @@ void main() {
       expect(launcher, isNot(contains('CLAUDE_PEERS_BROKER_AUTH=Bearer ')));
       expect(launcher, isNot(contains('Bearer Bearer')));
 
-      await tester.tap(find.text('고급 · 상시 실행 없이 Claude Code MCP 도구만 추가'));
+      final advancedTile = find.text(
+        '고급 · 상시 실행 없이 Claude Code MCP 도구만 추가',
+      );
+      await tester.ensureVisible(advancedTile);
+      await tester.pumpAndSettle();
+      await tester.tap(advancedTile);
       await tester.pumpAndSettle();
       await _tapCopyButton(
         tester,
@@ -1098,7 +1103,12 @@ void main() {
       );
       expect(cliText.style?.color, AppColors.chatUnreadLight);
 
-      await tester.tap(find.text('고급 · 상시 실행 없이 Claude Code MCP 도구만 추가'));
+      final advancedTile = find.text(
+        '고급 · 상시 실행 없이 Claude Code MCP 도구만 추가',
+      );
+      await tester.ensureVisible(advancedTile);
+      await tester.pumpAndSettle();
+      await tester.tap(advancedTile);
       await tester.pumpAndSettle();
       final mcpCmdText = tester.widget<SelectableText>(
         find.byKey(const ValueKey('connect-claude-mcp-command')),
@@ -1326,6 +1336,259 @@ void main() {
       expect(RegExp(r'[\uac00-\ud7a3]').hasMatch(cloudPrompt), isFalse);
     },
   );
+
+  testWidgets(
+    'pc guide card renders 3-part KO/EN guidance for CLI, headless, Herdr, OpenBot, and Hermes',
+    (tester) async {
+      _useCompactTestSurface(tester);
+      final harness = await _pumpPeersTab(
+        tester,
+        token: 'strong-secret-99',
+        peers: [
+          {
+            'id': 'pc-guide',
+            'alias': 'PC Guide Bot',
+            'role': 'cli',
+            'kind': 'service',
+            'status': 'online',
+          },
+        ],
+      );
+      await _openConnectSheet(tester, 'pc-guide');
+
+      expect(
+        find.byKey(const ValueKey('connect-pc-guide-card')),
+        findsOneWidget,
+      );
+      for (final key in [
+        'connect-pc-guide-prereq',
+        'connect-pc-guide-safety',
+        'connect-pc-guide-verify',
+      ]) {
+        expect(find.byKey(ValueKey(key)), findsOneWidget, reason: key);
+      }
+
+      // CLI default (auto): env-script clarification, CLI rules, safety, verify, ACP note.
+      var cardText = _guideCardText(tester);
+      expect(cardText, contains('① 사전 조건'));
+      expect(cardText, contains('② 실행 · 덮어쓰기 · 보안 주의'));
+      expect(cardText, contains('③ 연결 확인'));
+      expect(cardText, contains('옵션 1 (설정 스크립트 hub.env 등록)'));
+      expect(cardText, contains('~/.peers-bridge/hub.env'));
+      expect(cardText, contains('chmod 600'));
+      expect(cardText, contains('install.sh'));
+      expect(cardText, contains('peers connect'));
+      expect(cardText, contains('저장만으로는 봇이 등록되지 않'));
+      expect(cardText, contains('Mac/Linux'));
+      expect(cardText, contains('--env-file'));
+      expect(cardText, contains('공개 채팅'));
+      expect(cardText, contains('Herdr나 터미널 ID는 필요 없'));
+      expect(cardText, contains('--headless'));
+      expect(cardText, contains('--cli'));
+      expect(cardText, contains('--auto-approve'));
+      expect(cardText, contains('--cwd'));
+      expect(
+        cardText,
+        contains('peers doctor --env-file ~/.peers-bridge/hub.env'),
+      );
+      expect(cardText, contains('ONLINE'));
+      expect(cardText, contains('--acp-cmd <path>'));
+      expect(cardText, contains('--approval-relay'));
+      expect(cardText, contains('fail-closed'));
+
+      // Headless CLI toggle keeps the guide and flips the launcher mode.
+      await _selectPcChip(tester, 'connect-pc-headless-chip');
+      expect(
+        tester
+            .widget<FilterChip>(
+              find.byKey(const ValueKey('connect-pc-headless-chip')),
+            )
+            .selected,
+        isTrue,
+      );
+      expect(cardText = _guideCardText(tester), contains('--headless'));
+
+      // Herdr: hc ls, herdr.json matching, no second bridge, state-dir.
+      await _selectPcChip(tester, 'connect-cli-chip-herdr');
+      cardText = _guideCardText(tester);
+      expect(cardText, contains('hc ls'));
+      expect(cardText, contains('herdr.json'));
+      expect(cardText, contains('terminal'));
+      expect(cardText, contains('두 번째로 실행하지 마세요'));
+      expect(cardText, contains('--state-dir'));
+      expect(cardText, contains('브리지를 재시작'));
+      expect(cardText, contains('ONLINE'));
+      expect(cardText, contains('Herdr가 없는 기기'));
+      expect(cardText, isNot(contains('--auto-approve')));
+
+      // OpenBot: --openbot-url, Host + child agents as individual peers.
+      await _selectPcChip(tester, 'connect-cli-chip-openbot');
+      cardText = _guideCardText(tester);
+      expect(cardText, contains('--openbot-url'));
+      expect(cardText, contains('http://127.0.0.1:18789'));
+      expect(cardText, contains('Host 1대'));
+      expect(cardText, contains('개별 peer'));
+      expect(cardText, contains('peers doctor'));
+      expect(cardText, contains('하위 에이전트'));
+      expect(cardText, contains('ONLINE'));
+      expect(cardText, contains('공개 채팅'));
+
+      // Hermes keeps its prerequisite card and aligns safety/verify.
+      await _selectPcChip(tester, 'connect-cli-chip-hermes');
+      expect(
+        find.byKey(const ValueKey('connect-hermes-prereq-card')),
+        findsOneWidget,
+      );
+      cardText = _guideCardText(tester);
+      expect(cardText, contains('~/.peers-bridge/hub.env'));
+      expect(cardText, contains('토큰'));
+      expect(cardText, contains('peers doctor'));
+      expect(cardText, contains('ONLINE'));
+
+      // Switch to English and reopen the sheet.
+      Navigator.of(
+        tester.element(find.byKey(const ValueKey('connect-pc-guide-card'))),
+      ).pop();
+      await tester.pumpAndSettle();
+      await harness.controller.setAppLanguage(AppLanguage.en);
+      await tester.pumpAndSettle();
+      await _openConnectSheet(tester, 'pc-guide');
+
+      cardText = _guideCardText(tester);
+      expect(cardText, contains('① Prerequisites'));
+      expect(cardText, contains('② Run & Safety Notes'));
+      expect(cardText, contains('③ Verify Online'));
+      expect(cardText, contains('Option 1 (setup script hub.env registration)'));
+      expect(cardText, contains('~/.peers-bridge/hub.env'));
+      expect(cardText, contains('chmod 600'));
+      expect(cardText, contains('install.sh'));
+      expect(cardText, contains('peers connect'));
+      expect(cardText, contains('does NOT register a bot'));
+      expect(cardText, contains('Mac/Linux'));
+      expect(cardText, contains('--env-file'));
+      expect(cardText, contains('public chat'));
+      expect(cardText, contains('No Herdr or terminal ID'));
+      expect(cardText, contains('--headless'));
+      expect(cardText, contains('--cli'));
+      expect(cardText, contains('--auto-approve'));
+      expect(cardText, contains('--cwd'));
+      expect(
+        cardText,
+        contains('peers doctor --env-file ~/.peers-bridge/hub.env'),
+      );
+      expect(cardText, contains('ONLINE'));
+      expect(cardText, contains('--acp-cmd <path>'));
+      expect(cardText, contains('--approval-relay'));
+      expect(cardText, contains('fail-closed'));
+      expect(RegExp(r'[\uac00-\ud7a3]').hasMatch(cardText), isFalse);
+
+      await _selectPcChip(tester, 'connect-cli-chip-herdr');
+      cardText = _guideCardText(tester);
+      expect(cardText, contains('hc ls'));
+      expect(cardText, contains('herdr.json'));
+      expect(cardText, contains('Do NOT run a second --herdr bridge'));
+      expect(cardText, contains('--state-dir'));
+      expect(cardText, contains('Restart the bridge'));
+      expect(cardText, contains('ONLINE'));
+      expect(RegExp(r'[\uac00-\ud7a3]').hasMatch(cardText), isFalse);
+
+      await _selectPcChip(tester, 'connect-cli-chip-openbot');
+      cardText = _guideCardText(tester);
+      expect(cardText, contains('--openbot-url'));
+      expect(cardText, contains('http://127.0.0.1:18789'));
+      expect(cardText, contains('One Host'));
+      expect(cardText, contains('individual peers'));
+      expect(cardText, contains('peers doctor'));
+      expect(cardText, contains('child agents'));
+      expect(cardText, contains('ONLINE'));
+      expect(RegExp(r'[\uac00-\ud7a3]').hasMatch(cardText), isFalse);
+    },
+  );
+
+  testWidgets(
+    'pc guide card zero RenderFlex overflow at 360x640 @ 1.3x in light and dark across modes',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final flutterErrors = <FlutterErrorDetails>[];
+      final prevOnError = FlutterError.onError;
+      FlutterError.onError = (details) {
+        flutterErrors.add(details);
+      };
+
+      try {
+        for (final theme in [buildLightTheme(), buildDarkTheme()]) {
+          for (final language in [AppLanguage.ko, AppLanguage.en]) {
+            await _pumpPeersTab(
+              tester,
+              token: 'strong-secret-99',
+              language: language,
+              theme: theme,
+              textScale: 1.3,
+              peers: [
+                {
+                  'id': 'pc-guide-360',
+                  'alias': 'PC Guide Bot',
+                  'role': 'cli',
+                  'kind': 'service',
+                  'status': 'online',
+                },
+              ],
+            );
+            await _openConnectSheet(tester, 'pc-guide-360');
+            expect(
+              find.byKey(const ValueKey('connect-pc-guide-card')),
+              findsOneWidget,
+            );
+            // CLI, headless, Herdr, OpenBot, and Hermes states.
+            await _selectPcChip(tester, 'connect-pc-headless-chip');
+            await _selectPcChip(tester, 'connect-cli-chip-herdr');
+            await _selectPcChip(tester, 'connect-cli-chip-openbot');
+            await _selectPcChip(tester, 'connect-cli-chip-hermes');
+            Navigator.of(
+              tester.element(
+                find.byKey(const ValueKey('connect-pc-guide-card')),
+              ),
+            ).pop();
+            await tester.pumpAndSettle();
+          }
+        }
+      } finally {
+        FlutterError.onError = prevOnError;
+      }
+
+      final overflowErrors = flutterErrors
+          .where((e) => e.toString().toLowerCase().contains('overflow'))
+          .toList();
+      expect(
+        overflowErrors,
+        isEmpty,
+        reason:
+            'Expected zero RenderFlex overflows at 360x640 @ 1.3x: $overflowErrors',
+      );
+    },
+  );
+}
+
+String _guideCardText(WidgetTester tester) {
+  final card = find.byKey(const ValueKey('connect-pc-guide-card'));
+  final texts = tester.widgetList<Text>(
+    find.descendant(of: card, matching: find.byType(Text)),
+  );
+  return texts.map((t) => t.data ?? '').join('\n');
+}
+
+Future<void> _selectPcChip(WidgetTester tester, String key) async {
+  final chip = find.byKey(ValueKey(key));
+  await tester.ensureVisible(chip);
+  await tester.pumpAndSettle();
+  await tester.tap(chip);
+  await tester.pumpAndSettle();
 }
 
 void _useCompactTestSurface(WidgetTester tester) {
@@ -1360,6 +1623,7 @@ Future<({HubController controller, _FakeCliGuideHub fake})> _pumpPeersTab(
   required String token,
   AppLanguage language = AppLanguage.ko,
   ThemeData? theme,
+  double textScale = 1.0,
   List<Map<String, Object?>>? peers,
 }) async {
   final fake = _FakeCliGuideHub(peers: peers);
@@ -1381,6 +1645,14 @@ Future<({HubController controller, _FakeCliGuideHub fake})> _pumpPeersTab(
   await tester.pumpWidget(
     MaterialApp(
       theme: theme ?? buildDarkTheme(),
+      builder: textScale == 1.0
+          ? null
+          : (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(textScale)),
+              child: child!,
+            ),
       home: AnimatedBuilder(
         animation: controller,
         builder: (_, _) => PeersTab(controller: controller),

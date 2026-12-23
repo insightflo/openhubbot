@@ -456,3 +456,13 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 @media(max-width:760px){.top-actions .secret-vault-trigger{display:inline-flex!important;align-items:center;justify-content:center;min-width:34px;height:34px;padding:0 7px;font-size:15px;line-height:1}.top-actions .secret-vault-trigger .btn-lbl{display:none!important}}
 @media (prefers-reduced-motion:reduce){.sv-icon-btn,.sv-input,.sv-textarea,.sv-btn,.sv-tab{transition:none}}
 :root.reduced-motion .sv-icon-btn,:root.reduced-motion .sv-input,:root.reduced-motion .sv-textarea,:root.reduced-motion .sv-btn,:root.reduced-motion .sv-tab{transition:none}
+
+/* --- PC/Server connect guidance card (#mcpPcGuideCard) --- */
+.mcp-pc-guide-card{display:grid;gap:8px;margin:8px 0;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--panel);color:var(--text)}
+.mcp-pc-guide-card[hidden]{display:none!important}
+.mcp-pc-guide-row{display:grid;grid-template-columns:minmax(120px,176px) minmax(0,1fr);gap:8px 12px;align-items:start;min-width:0}
+.mcp-pc-guide-label{display:inline-flex;align-items:center;justify-content:flex-start;padding:2px 8px;border:1px solid color-mix(in srgb,var(--teal) 45%,var(--border));border-radius:999px;background:color-mix(in srgb,var(--teal) 8%,var(--panel));color:var(--text);font-size:11px;font-weight:700;line-height:1.4;min-width:0;overflow-wrap:anywhere}
+.mcp-pc-guide-text{margin:0;color:var(--text);font-size:11.5px;line-height:1.5;overflow-wrap:anywhere}
+@media (max-width:640px){
+ .mcp-pc-guide-row{grid-template-columns:minmax(0,1fr)}
+}

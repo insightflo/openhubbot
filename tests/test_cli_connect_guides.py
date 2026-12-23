@@ -1242,5 +1242,341 @@ console.log(JSON.stringify({
         )
 
 
+    def test_pc_server_guide_card_markup_and_css_contract(self) -> None:
+        mcp_dialog = extract_html_block('<dialog id="mcpDialog"', '<dialog id="tokenDialog"')
+        for marker in (
+            'id="mcpPcGuideCard"',
+            'id="mcpPcGuidePrereq"',
+            'id="mcpPcGuideSafety"',
+            'id="mcpPcGuideVerify"',
+            'id="mcpPcGuidePrereqLabel">사전 조건</span>',
+            'id="mcpPcGuideSafetyLabel">실행 · 덮어쓰기 · 보안 주의</span>',
+            'id="mcpPcGuideVerifyLabel">연결 확인</span>',
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, mcp_dialog)
+        card_tag = re.search(r'<div[^>]*id="mcpPcGuideCard"[^>]*>', mcp_dialog)
+        self.assertIsNotNone(card_tag)
+        self.assertIn("hidden", card_tag.group(0))
+        self.assertIn("role=\"group\"", card_tag.group(0))
+
+        css = (ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css").read_text(encoding="utf-8")
+        self.assertIn(".mcp-pc-guide-card{", css)
+        self.assertIn("background:var(--panel)", css)
+        self.assertIn("border:1px solid var(--border)", css)
+        self.assertIn("color-mix(in srgb,var(--teal) 45%,var(--border))", css)
+        self.assertIn(".mcp-pc-guide-card[hidden]{display:none!important}", css)
+        guide_css = css[css.index(".mcp-pc-guide-card{") :]
+        self.assertNotIn("transition:", guide_css)
+        self.assertNotIn("border-left:4px", guide_css)
+
+    def test_pc_server_five_option_guide_content_ko_and_en(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for the PC/server guide content test")
+
+        block = extract_js_block("function mcpFormatCategory", "function openMcpDialog")
+        script = (
+            """
+function text(value) { return String(value ?? ''); }
+var __lang = 'en';
+function t(ko, en) { return __lang === 'ko' ? ko : en; }
+var location = { origin: 'https://hub.test' };
+function effectiveMcpToken() { return 'tok123'; }
+function stripBearerPrefix(v) { return String(v || '').replace(/^Bearer\\s+/i, ''); }
+function hubAuthorizationValue() { return 'Bearer tok123'; }
+function peers() { return [{ id: 'p-cli', alias: 'Claude-Code', role: 'claude-code', client_adapter: 'peers' }]; }
+function peerLabel(p) { return p.alias || p.id; }
+function online() { return false; }
+function setTextIfChanged(el, val) { if (el) el.textContent = val; }
+function syncMcpCopyButton() {}
+function renderMcpFormatTabLabels() {}
+function buildPeersOpenBotSnippet() { return 'openbot snippet'; }
+function buildPeersHeadlessSnippet() { return 'headless snippet'; }
+function buildPeersHerdrLiveSessionCommand() { return 'herdr snippet'; }
+function buildPeersAcpSnippet() { return 'acp snippet'; }
+function buildCliBotAgentSnippet() { return 'cli snippet'; }
+function buildAppBotVaultPrompt() { return 'appbot snippet'; }
+function buildCloudAgentPrompt() { return 'cloud snippet'; }
+function makeNode(tag) {
+  const attrs = {};
+  return {
+    tagName: tag.toUpperCase(),
+    dataset: {},
+    hidden: false,
+    open: false,
+    checked: true,
+    disabled: false,
+    textContent: '',
+    className: '',
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+    closest() { return null; },
+  };
+}
+const ids = ['mcpDialog','mcpDialogTitle','mcpDialogDesc','mcpStatusPill','mcpStatusDot','mcpStatusText',
+  'mcpStep1Title','mcpStep2Title','mcpStep3Title','mcpIncludeToken','mcpIncludeTokenWrap','mcpIncludeTokenLabel',
+  'mcpUrlLabel','mcpAuthLabel','mcpUrlBox','mcpAuthBox','mcpCopyAuthBtn','mcpAdvancedTools','mcpAiAppSubtabs',
+  'mcpPcBotPills','mcpPcBotExtraPills','mcpPcIoModePills','mcpPcIoModeHint','mcpPcGuideCard',
+  'mcpPcGuidePrereqLabel','mcpPcGuideSafetyLabel','mcpPcGuideVerifyLabel','mcpPcGuidePrereq','mcpPcGuideSafety',
+  'mcpPcGuideVerify','mcpWhereHint','mcpCheckText','mcpNoteText','mcpCliOnlyDetails','mcpCliOnlySummary',
+  'mcpCliOnlyPills','mcpUrlOnlyBox','mcpSnippetStep','mcpSnippetTitle','mcpSnippetBox','mcpPickleVaultBox',
+  'mcpPickleVaultTitle','mcpPickleVaultHint','mcpPicklePeerIdValue','mcpCopyPicklePeerIdBtn',
+  'mcpCopyPickleTokenBtn','mcpCloudCopyNote','mcpCloudTokenBar','mcpCopyCloudTokenBtn','mcpCopyUrlBtn',
+  'mcpCopyAuthBtn','mcpCopySnippetBtn','mcpCopyPicklePeerIdBtn','mcpFormatTabs'];
+const nodes = {};
+for (const id of ids) nodes[id] = makeNode('div');
+function $(id) { return nodes[id] || null; }
+const document = {
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createDocumentFragment() { return { append() {} }; },
+};
+let mcpDialogPeerId = 'p-cli';
+let mcpDialogFormat = 'cli-bot';
+let mcpPcBotSelection = '';
+let mcpPcIoMode = 'headless';
+"""
+            + block
+            + """
+function snapshot(step) {
+  return {
+    step,
+    guideHidden: nodes.mcpPcGuideCard.hidden,
+    prereqLabel: nodes.mcpPcGuidePrereqLabel.textContent,
+    safetyLabel: nodes.mcpPcGuideSafetyLabel.textContent,
+    verifyLabel: nodes.mcpPcGuideVerifyLabel.textContent,
+    prereq: nodes.mcpPcGuidePrereq.textContent,
+    safety: nodes.mcpPcGuideSafety.textContent,
+    verify: nodes.mcpPcGuideVerify.textContent,
+    where: nodes.mcpWhereHint.textContent,
+  };
+}
+const out = {};
+for (const lang of ['en', 'ko']) {
+  __lang = lang;
+  mcpDialogFormat = 'cli-bot';
+  mcpPcBotSelection = '';
+  mcpPcIoMode = 'headless';
+  renderMcpDialog();
+  out[lang + ':script'] = snapshot('script');
+  mcpPcIoMode = 'cli';
+  renderMcpDialog();
+  out[lang + ':cli'] = snapshot('cli');
+  mcpPcIoMode = 'headless';
+  renderMcpDialog();
+  out[lang + ':headless'] = snapshot('headless');
+  mcpPcIoMode = 'herdr';
+  renderMcpDialog();
+  out[lang + ':herdr'] = snapshot('herdr');
+  mcpPcIoMode = 'headless';
+  mcpPcBotSelection = 'openbot';
+  renderMcpDialog();
+  out[lang + ':openbot'] = snapshot('openbot');
+  mcpPcBotSelection = '';
+  mcpPcIoMode = 'acp';
+  renderMcpDialog();
+  out[lang + ':acp'] = snapshot('acp');
+  mcpDialogFormat = 'url';
+  renderMcpDialog();
+  out[lang + ':hidden-url'] = snapshot('hidden-url');
+  mcpDialogFormat = 'http';
+  renderMcpDialog();
+  out[lang + ':hidden-http'] = snapshot('hidden-http');
+}
+console.log(JSON.stringify(out));
+"""
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as handle:
+            handle.write(script)
+            script_path = Path(handle.name)
+        try:
+            result = subprocess.run([node, str(script_path)], capture_output=True, text=True, check=False)
+        finally:
+            script_path.unlink(missing_ok=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+
+        # Option 1 script / env clarification is shown in #mcpWhereHint in both languages.
+        for lang, required in {
+            "en": (
+                "This script runs in order",
+                "~/.peers-bridge/hub.env",
+                "permissions 600",
+                "install.sh",
+                "peers connect",
+                "does not start the bot",
+                "comes online when peers connect runs",
+                "any directory on Mac or Linux",
+                "overwritten",
+                "separate --env-file path",
+                "Never paste commands containing tokens",
+            ),
+            "ko": (
+                "이 스크립트는 ① 접속정보(~/.peers-bridge/hub.env, 권한 600) 등록",
+                "배포본 단일 peers 바이너리 설치(install.sh)",
+                "peers connect 봇 실행 순서",
+                "접속정보 등록만으로는 봇이 올라오지 않으며",
+                "peers connect 실행 시점에 온라인이 됩니다",
+                "Mac·Linux 어느 디렉토리에서나 실행할 수 있습니다",
+                "기존 ~/.peers-bridge/hub.env가 있으면 덮어쓰므로",
+                "--env-file 경로를 별도로 지정하세요",
+                "토큰이 포함된 명령은 채팅·공용 채널에 붙여넣지 마세요",
+            ),
+        }.items():
+            with self.subTest(lang=lang, part="where"):
+                where = data[lang + ":script"]["where"]
+                for needle in required:
+                    self.assertIn(needle, where)
+
+        for lang in ("en", "ko"):
+            with self.subTest(lang=lang, part="visibility-and-labels"):
+                for step in ("script", "headless", "cli", "herdr", "openbot", "acp"):
+                    self.assertFalse(data[lang + ":" + step]["guideHidden"], step)
+                self.assertTrue(data[lang + ":hidden-url"]["guideHidden"])
+                self.assertTrue(data[lang + ":hidden-http"]["guideHidden"])
+                if lang == "en":
+                    self.assertEqual(data[lang + ":script"]["prereqLabel"], "Prerequisites")
+                    self.assertEqual(data[lang + ":script"]["safetyLabel"], "Run & Safety Notes")
+                    self.assertEqual(data[lang + ":script"]["verifyLabel"], "Verify Online")
+                else:
+                    self.assertEqual(data[lang + ":script"]["prereqLabel"], "사전 조건")
+                    self.assertEqual(data[lang + ":script"]["safetyLabel"], "실행 · 덮어쓰기 · 보안 주의")
+                    self.assertEqual(data[lang + ":script"]["verifyLabel"], "연결 확인")
+
+        # Option 2: --headless vs --cli without Herdr.
+        for lang, required_per_field in {
+            "en": {
+                "prereq": ("At least one supported CLI", "claude, codex, gemini, agy, pi, opencode, grok", "No Herdr or fixed terminal ID is needed"),
+                "safety": ("--headless is the standard for screenless servers", "--cli is an always-on bot", "overwriting an existing hub.env", "token leaks", "--auto-approve", "--cwd"),
+                "verify": ("peers doctor --env-file ~/.peers-bridge/hub.env", "ONLINE badge in the hub peer list"),
+            },
+            "ko": {
+                "prereq": ("지원 CLI(claude, codex, gemini, agy, pi, opencode, grok)", "Herdr·고정 터미널 ID 불필요"),
+                "safety": ("--headless는 화면 없는 서버·백그라운드 표준", "--cli는 터미널을 보며 쓰는 상시 봇", "기존 hub.env 덮어쓰기", "토큰 유출", "--auto-approve", "--cwd"),
+                "verify": ("peers doctor --env-file ~/.peers-bridge/hub.env", "ONLINE 표시"),
+            },
+        }.items():
+            for mode in ("headless", "cli"):
+                with self.subTest(lang=lang, option="cli-direct", mode=mode):
+                    snap = data[lang + ":" + mode]
+                    for field, needles in required_per_field.items():
+                        for needle in needles:
+                            self.assertIn(needle, snap[field])
+
+        # Option 3: Herdr live terminal (hc ls, no duplicate process, --state-dir).
+        for lang, required_per_field in {
+            "en": {
+                "prereq": ("Herdr (hc) installed", "hc ls", "live terminal address (ID)", "without Herdr", "Headless CLI or Always-on CLI option"),
+                "safety": ("terminal value in herdr.json", "hc ls address", "duplicate separate --herdr process", "--state-dir", "overwriting existing herdr.json or hub.env", "token leaks"),
+                "verify": ("hc ls session", "hub peer list", "ONLINE"),
+            },
+            "ko": {
+                "prereq": ("Herdr(hc)가 설치된 머신", "hc ls로 살아있는 터미널 주소(ID)", "Herdr가 없는 일반 PC·서버", "Headless CLI 또는 상시 CLI 옵션"),
+                "safety": ("herdr.json의 terminal 값을 hc ls 주소", "별도 --herdr 프로세스를 중복 실행하지 말고", "--state-dir", "기존 herdr.json·hub.env 덮어쓰기", "토큰 유출 주의"),
+                "verify": ("hc ls 세션", "허브 피어 목록", "ONLINE"),
+            },
+        }.items():
+            with self.subTest(lang=lang, option="herdr"):
+                snap = data[lang + ":herdr"]
+                for field, needles in required_per_field.items():
+                    for needle in needles:
+                        self.assertIn(needle, snap[field])
+
+        # Option 4: OpenBot host default URL + host/agents structure.
+        for lang, required_per_field in {
+            "en": {
+                "prereq": ("OpenBot must be running", "--openbot-url http://127.0.0.1:18789", "when the port differs"),
+                "safety": ("One host registers automatically", "each agent underneath it", "individual peer", "overwriting an existing hub.env (chmod 600)", "commands that contain tokens"),
+                "verify": ("peers doctor --env-file ~/.peers-bridge/hub.env", "hub topology", "host and its child agents", "ONLINE"),
+            },
+            "ko": {
+                "prereq": ("대상 PC·서버에서 OpenBot이 실행 중", "--openbot-url http://127.0.0.1:18789", "포트가 다르면 --openbot-url 지정"),
+                "safety": ("호스트 1개가 자동 등록", "각 에이전트가 개별 피어로 자동 연결", "기존 hub.env 덮어쓰기(chmod 600)", "토큰 포함 명령의 외부 유출"),
+                "verify": ("peers doctor --env-file ~/.peers-bridge/hub.env", "허브 토폴로지", "호스트와 하위 에이전트", "ONLINE"),
+            },
+        }.items():
+            with self.subTest(lang=lang, option="openbot"):
+                snap = data[lang + ":openbot"]
+                for field, needles in required_per_field.items():
+                    for needle in needles:
+                        self.assertIn(needle, snap[field])
+
+        # Option 5: ACP resident process (--acp-cmd required, --approval-relay fail-closed).
+        for lang, required_per_field in {
+            "en": {
+                "prereq": ("ACP (JSON-RPC) compatible agent executable path", "--acp-cmd <executable path> is required"),
+                "safety": ("--approval-relay", "safely auto-denies, fail-closed", "overwriting an existing hub.env", "token leaks"),
+                "verify": ("ONLINE badge in the hub peer list", "test message"),
+            },
+            "ko": {
+                "prereq": ("ACP(JSON-RPC) 호환 에이전트 실행 파일 경로", "--acp-cmd <실행경로> 필수"),
+                "safety": ("--approval-relay 옵션", "안전하게 자동 거절 · fail-closed", "기존 hub.env 덮어쓰기", "토큰 유출 주의"),
+                "verify": ("허브 피어 목록에서 ONLINE 표시", "테스트 메시지 응답"),
+            },
+        }.items():
+            with self.subTest(lang=lang, option="acp"):
+                snap = data[lang + ":acp"]
+                for field, needles in required_per_field.items():
+                    for needle in needles:
+                        self.assertIn(needle, snap[field])
+
+    def test_onboarding_and_quickstart_reflect_pc_server_five_options(self) -> None:
+        ob_herdr = extract_js_block("} else if (onboardingChoice === 'herdr') {", "} else {")
+        wizard = extract_js_block("if (target === 'herdr') {", "if (target === 'openbot-linux') {")
+        for block_name, block in (("onboarding-step3-herdr", ob_herdr), ("install-wizard-herdr", wizard)):
+            with self.subTest(block=block_name):
+                for needle in (
+                    "~/.peers-bridge/hub.env",
+                    "install.sh",
+                    "peers connect",
+                    "Mac·Linux 어느 디렉토리에서나",
+                    "--env-file",
+                    "토큰이 포함된 명령",
+                    "Headless CLI",
+                    "--headless",
+                    "--cli",
+                    "hc ls",
+                    "--herdr",
+                    "--state-dir",
+                    "--openbot",
+                    "--openbot-url",
+                    "http://127.0.0.1:18789",
+                    "--acp",
+                    "--acp-cmd",
+                    "--approval-relay",
+                    "fail-closed",
+                ):
+                    self.assertIn(needle, block)
+
+        quickstart = (ROOT / "docs" / "quickstart-60s.md").read_text(encoding="utf-8")
+        self.assertIn("0.8.69", quickstart)
+        for needle in (
+            "5-Way Quick Comparison",
+            "Setup script (`hub.env` + one-command install/connect)",
+            "Direct CLI (`--headless` or `--cli`)",
+            "Herdr live terminal (`--herdr`)",
+            "OpenBot host (`--openbot`)",
+            "ACP resident process (`--acp`)",
+            "--openbot-url http://127.0.0.1:18789",
+            "--acp-cmd <path>",
+            "--approval-relay",
+            "fail-closed",
+            "hc ls",
+            "--state-dir",
+            "3-Part Safety and Verification Notes",
+            "~/.peers-bridge/hub.env",
+            "chmod 600",
+            "peers doctor --env-file ~/.peers-bridge/hub.env",
+            "ONLINE",
+        ):
+            with self.subTest(quickstart=needle):
+                self.assertIn(needle, quickstart)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -749,6 +749,34 @@ function detectPcCliKind(peer) {
  if (roleAlias.includes('openbot')) return 'openbot';
  return 'auto';
 }
+function pcGuideTexts(ioMode) {
+ if (ioMode === 'openbot') {
+  return {
+   prereq: t('대상 PC·서버에서 OpenBot이 실행 중이어야 합니다(기본 주소 --openbot-url http://127.0.0.1:18789, 포트가 다르면 --openbot-url 지정).', 'OpenBot must be running on the target PC or server (default address --openbot-url http://127.0.0.1:18789; set --openbot-url when the port differs).'),
+   safety: t('호스트 1개가 자동 등록되고 그 아래 각 에이전트가 개별 피어로 자동 연결됩니다. 기존 hub.env 덮어쓰기(chmod 600) 및 토큰 포함 명령의 외부 유출에 주의하세요.', 'One host registers automatically, and each agent underneath it connects automatically as an individual peer. Watch out for overwriting an existing hub.env (chmod 600) and for leaking commands that contain tokens.'),
+   verify: t('실행 후 peers doctor --env-file ~/.peers-bridge/hub.env 및 허브 토폴로지에서 호스트와 하위 에이전트가 ONLINE인지 확인하세요.', 'After launch, run peers doctor --env-file ~/.peers-bridge/hub.env and confirm in the hub topology that the host and its child agents show ONLINE.'),
+  };
+ }
+ if (ioMode === 'herdr') {
+  return {
+   prereq: t('Herdr(hc)가 설치된 머신에서 연결할 터미널을 먼저 열어둔 뒤 hc ls로 살아있는 터미널 주소(ID)를 확인하세요. Herdr가 없는 일반 PC·서버는 Headless CLI 또는 상시 CLI 옵션을 사용하세요.', 'On a machine with Herdr (hc) installed, open the terminal to connect first, then use hc ls to check the live terminal address (ID). On a regular PC or server without Herdr, use the Headless CLI or Always-on CLI option instead.'),
+   safety: t('herdr.json의 terminal 값을 hc ls 주소와 정확히 일치시키세요. 같은 호스트에서 별도 --herdr 프로세스를 중복 실행하지 말고 기존 호스트 herdr.json에 세션을 추가해 브리지를 재시작하세요(분리 실행 시 --state-dir 별도 지정 필수). 기존 herdr.json·hub.env 덮어쓰기 및 토큰 유출 주의.', 'Match the terminal value in herdr.json exactly to the hc ls address. Do not run a duplicate separate --herdr process on the same host; add the session to the existing host herdr.json and restart the bridge (a separate run must pass its own --state-dir). Watch out for overwriting existing herdr.json or hub.env and for token leaks.'),
+   verify: t('브리지 재시작 후 hc ls 세션과 허브 피어 목록에서 해당 봇이 ONLINE으로 표시되는지 확인하세요.', 'After restarting the bridge, confirm in the hc ls session and the hub peer list that the bot shows ONLINE.'),
+  };
+ }
+ if (ioMode === 'acp') {
+  return {
+   prereq: t('ACP(JSON-RPC) 호환 에이전트 실행 파일 경로가 준비되어 있어야 합니다(--acp-cmd <실행경로> 필수).', 'An ACP (JSON-RPC) compatible agent executable path must be ready (--acp-cmd <executable path> is required).'),
+   safety: t('외부 도구 실행 승인을 허브 카드로 받으려면 --approval-relay 옵션을 사용하세요(응답 타임아웃 시 안전하게 자동 거절 · fail-closed). 기존 hub.env 덮어쓰기 및 토큰 유출 주의.', 'To receive external tool execution approvals through hub cards, use the --approval-relay option (on response timeout it safely auto-denies, fail-closed). Watch out for overwriting an existing hub.env and for token leaks.'),
+   verify: t('실행 후 허브 피어 목록에서 ONLINE 표시와 테스트 메시지 응답을 확인하세요.', 'After launch, confirm the ONLINE badge in the hub peer list and a reply to a test message.'),
+  };
+ }
+ return {
+  prereq: t('지원 CLI(claude, codex, gemini, agy, pi, opencode, grok) 중 1개 이상 설치·로그인 완료. Herdr·고정 터미널 ID 불필요(peers 리드가 없는 일반 PC·서버 표준 경로).', 'At least one supported CLI (claude, codex, gemini, agy, pi, opencode, grok) is installed and signed in. No Herdr or fixed terminal ID is needed (the standard path for a regular PC or server with no peers lead).'),
+  safety: t('--headless는 화면 없는 서버·백그라운드 표준, --cli는 터미널을 보며 쓰는 상시 봇입니다. 기존 hub.env 덮어쓰기·토큰 유출에 주의하고, --auto-approve 등 자동 승인은 신뢰하는 작업 폴더(--cwd)에서만 사용하세요.', '--headless is the standard for screenless servers and background use, while --cli is an always-on bot you use in a visible terminal. Watch out for overwriting an existing hub.env and for token leaks, and use auto-approval flags such as --auto-approve only in a trusted working folder (--cwd).'),
+  verify: t('실행 후 peers doctor --env-file ~/.peers-bridge/hub.env로 점검하고 허브 피어 목록에서 ONLINE 표시를 확인하세요.', 'After launch, check with peers doctor --env-file ~/.peers-bridge/hub.env and confirm the ONLINE badge in the hub peer list.'),
+ };
+}
 function renderMcpDialog() {
  const peer = mcpDialogPeerId ? peers().find(p => p.id === mcpDialogPeerId) : null;
  const label = peer ? peerLabel(peer) : 'peers-bridge';
@@ -831,6 +859,16 @@ function renderMcpDialog() {
  if ($('mcpPcBotExtraPills')) $('mcpPcBotExtraPills').hidden = !isPcMode;
  if ($('mcpPcIoModePills')) $('mcpPcIoModePills').hidden = !isPcMode;
  if ($('mcpPcIoModeHint')) $('mcpPcIoModeHint').hidden = !isPcMode;
+ if ($('mcpPcGuideCard')) $('mcpPcGuideCard').hidden = !isPcMode;
+ setTextIfChanged($('mcpPcGuidePrereqLabel'), t('사전 조건', 'Prerequisites'));
+ setTextIfChanged($('mcpPcGuideSafetyLabel'), t('실행 · 덮어쓰기 · 보안 주의', 'Run & Safety Notes'));
+ setTextIfChanged($('mcpPcGuideVerifyLabel'), t('연결 확인', 'Verify Online'));
+ const guidePcKind = mcpPcBotSelection || detectPcCliKind(peer);
+ const guideIoMode = guidePcKind === 'openbot' ? 'openbot' : (typeof mcpPcIoMode === 'undefined' ? 'headless' : mcpPcIoMode);
+ const pcGuide = pcGuideTexts(guideIoMode);
+ setTextIfChanged($('mcpPcGuidePrereq'), pcGuide.prereq);
+ setTextIfChanged($('mcpPcGuideSafety'), pcGuide.safety);
+ setTextIfChanged($('mcpPcGuideVerify'), pcGuide.verify);
  const cliOnlyDetails = $('mcpCliOnlyDetails');
  if (cliOnlyDetails) {
   cliOnlyDetails.hidden = !isPcMode;
@@ -871,12 +909,12 @@ function renderMcpDialog() {
   let pcKind = mcpPcBotSelection || detectPcCliKind(peer);
   if (pcKind !== 'openbot' && !['auto','claude','codex','gemini','agy','pi','opencode','grok'].includes(pcKind)) pcKind = 'auto';
   setTextIfChanged($('mcpWhereHint'), t(
-   '1. OpenBot 또는 코딩 CLI가 설치된 컴퓨터를 고르세요.\n2. 아래 안전한 1-커맨드를 그 컴퓨터 터미널에 붙여넣으면 상시 자동응답 봇이 실행됩니다.\n3. MCP 도구만 필요하면 아래 접이식 고급 안내를 여세요.',
-   '1. Choose the machine running OpenBot or a coding CLI.\n2. Paste the safe one-command block into that machine\'s terminal to run an always-on auto-reply bot.\n3. Open the collapsed advanced section only if you need MCP tools without the bot runner.'
+   '이 스크립트는 ① 접속정보(~/.peers-bridge/hub.env, 권한 600) 등록 → ② 배포본 단일 peers 바이너리 설치(install.sh) → ③ peers connect 봇 실행 순서로 동작합니다. 접속정보 등록만으로는 봇이 올라오지 않으며 peers connect 실행 시점에 온라인이 됩니다.\n홈 고정 경로(~/.peers-bridge/hub.env)를 쓰므로 Mac·Linux 어느 디렉토리에서나 실행할 수 있습니다.\n기존 ~/.peers-bridge/hub.env가 있으면 덮어쓰므로 다른 허브/봇과 분리하려면 --env-file 경로를 별도로 지정하세요. 토큰이 포함된 명령은 채팅·공용 채널에 붙여넣지 마세요.\n1. OpenBot 또는 코딩 CLI가 설치된 컴퓨터를 고르세요.\n2. 아래 안전한 1-커맨드를 그 컴퓨터 터미널에 붙여넣으면 상시 자동응답 봇이 실행됩니다.\n3. MCP 도구만 필요하면 아래 접이식 고급 안내를 여세요.',
+   'This script runs in order: ① register connection info (~/.peers-bridge/hub.env, permissions 600) → ② install the single release peers binary (install.sh) → ③ launch the bot with peers connect. Registering connection info alone does not start the bot; it comes online when peers connect runs.\nBecause it uses the fixed home path (~/.peers-bridge/hub.env), you can run it from any directory on Mac or Linux.\nIf ~/.peers-bridge/hub.env already exists it is overwritten, so pass a separate --env-file path to isolate another hub or bot. Never paste commands containing tokens into chat or shared channels.\n1. Choose the machine running OpenBot or a coding CLI.\n2. Paste the safe one-command block into that machine\'s terminal to run an always-on auto-reply bot.\n3. Open the collapsed advanced section only if you need MCP tools without the bot runner.'
   ));
   if ($('mcpPcIoModeHint')) setTextIfChanged($('mcpPcIoModeHint'), t(
-   'Headless CLI 모드는 허더(Herdr) 터미널 없이도 구조화된 CLI 입출력으로 대화합니다. 허더는 이미 켜 둔 실시간 터미널 세션에 붙을 때만, ACP는 JSON-RPC 상주 프로세스를 쓸 때만 고르세요.',
-   'Headless CLI chats through structured CLI I/O without any Herdr terminal. Pick Herdr only to attach existing live terminal sessions, and ACP only for a persistent JSON-RPC process.'
+   'Headless CLI(--headless)와 상시 CLI(--cli)는 허더(Herdr) 터미널 없이도 동작합니다. OpenBot 호스트는 --openbot(--openbot-url 기본 http://127.0.0.1:18789), 허더는 이미 켜 둔 실시간 터미널 세션에 붙을 때만(--herdr, hc ls), ACP는 JSON-RPC 상주 프로세스를 쓸 때만(--acp --acp-cmd, 승인은 --approval-relay) 고르세요.',
+   'Headless CLI (--headless) and Always-on CLI (--cli) work without any Herdr terminal. Pick OpenBot host for --openbot (--openbot-url default http://127.0.0.1:18789), Herdr only to attach live terminal sessions (--herdr, hc ls), and ACP only for a persistent JSON-RPC process (--acp --acp-cmd, approvals via --approval-relay).'
   ));
   const activeIoMode = (typeof mcpPcIoMode === 'undefined' ? 'headless' : mcpPcIoMode);
   const ioMode = pcKind === 'openbot' ? 'openbot' : activeIoMode;
