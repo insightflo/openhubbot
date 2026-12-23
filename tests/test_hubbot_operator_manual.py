@@ -35,6 +35,9 @@ KNOWN_NON_TOOL_IDENTIFIERS = {
     "vault_name",
     "service_hint",
     "db_dir",
+    # create_decision_card / approval record field names (not tool names).
+    "task_id",
+    "relay_room_id",
 }
 REQUIRED_REFERENCED_TOOLS = {
     "list_peers",

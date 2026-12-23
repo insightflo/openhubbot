@@ -7977,7 +7977,6 @@ fn resolve_decision_card_target(
     summary: Option<&str>,
     options: &[String],
     ctx: &BrokerContext,
-    requester: &str,
 ) -> (Option<String>, Option<i64>) {
     if let Some(task_id) = explicit_task_id.filter(|id| *id > 0) {
         let valid = ctx.tasks.is_empty() || task_id_exists_in_context_tasks(&ctx.tasks, task_id);
@@ -8000,7 +7999,8 @@ fn resolve_decision_card_target(
         return (Some(room.to_owned()), None);
     }
 
-    let room_allows_scan = model_room.is_none_or(|room| room.starts_with("direct:"));
+    let room_allows_scan = model_room
+        .is_none_or(|room| room.starts_with("direct:") || room.eq_ignore_ascii_case("all"));
     if room_allows_scan && !ctx.tasks.is_empty() {
         let mut explicit: Vec<i64> = Vec::new();
         let mut bare: Vec<i64> = Vec::new();
@@ -8030,30 +8030,10 @@ fn resolve_decision_card_target(
             }
         }
 
+        // Require a UNIQUE active task match: when the text mentions two or
+        // more distinct active tasks we must not guess and misroute the card.
         let chosen = if unique_matches.len() == 1 {
             Some(unique_matches[0])
-        } else if unique_matches.len() > 1 {
-            let assigned: Vec<i64> = unique_matches
-                .iter()
-                .copied()
-                .filter(|id| {
-                    ctx.tasks
-                        .iter()
-                        .find(|task| task.get("id").and_then(Value::as_i64) == Some(*id))
-                        .is_some_and(|task| {
-                            task_assignee_ids(task)
-                                .iter()
-                                .any(|assignee| assignee.eq_ignore_ascii_case(requester))
-                        })
-                })
-                .collect();
-            if assigned.len() == 1 {
-                Some(assigned[0])
-            } else {
-                // Ambiguous bare `#N` refs keep legacy behavior; only
-                // explicit `업무#N`/`task:N` refs disambiguate deterministically.
-                explicit.iter().copied().find(|id| active_ids.contains(id))
-            }
         } else {
             None
         };
@@ -9581,7 +9561,6 @@ pub async fn execute_broker_action_with_jobs(
                 summary.as_deref(),
                 options,
                 ctx,
-                &requester,
             );
             let fields = match fields_json.as_deref() {
                 None => None,

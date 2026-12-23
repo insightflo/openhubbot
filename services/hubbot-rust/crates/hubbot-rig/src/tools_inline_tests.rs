@@ -7908,6 +7908,61 @@ async fn create_decision_card_without_task_reference_keeps_direct_room() {
 }
 
 #[tokio::test]
+async fn create_decision_card_ambiguous_task_refs_do_not_pick_arbitrarily() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 94}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "업무#159 와 업무#196 릴리스 승인",
+            "summary": "두 업무가 모두 진행 중입니다",
+            "room_id": "direct:hubbot"
+        }),
+    )
+    .expect("create_decision_card with ambiguous references should parse");
+
+    let mut ctx = decision_card_task_context();
+    ctx.tasks.push(json!({
+        "id": 196,
+        "title": "릴리스 점검",
+        "status": "in_progress",
+        "assignees": ["bot-1"]
+    }));
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("direct:hubbot")));
+    assert!(
+        body.get("task_id").is_none(),
+        "ambiguous active task refs must not arbitrarily pick one: {body}"
+    );
+}
+
+#[tokio::test]
+async fn create_decision_card_all_room_with_single_task_reference_promotes_to_task_room() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 95}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "업무#159 릴리스 승인",
+            "summary": "진행 전 확인이 필요합니다",
+            "room_id": "all"
+        }),
+    )
+    .expect("create_decision_card with all room should parse");
+
+    let ctx = decision_card_task_context();
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("task:159")));
+    assert_eq!(body.get("task_id"), Some(&json!(159)));
+}
+
+#[tokio::test]
 async fn read_operator_manual_live_merges_framed_note_with_numeric_timestamps_and_clips_only_note()
 {
     let stamp = chrono::DateTime::parse_from_rfc3339("2026-12-22T23:30:00Z")
