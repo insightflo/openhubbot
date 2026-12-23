@@ -1566,3 +1566,79 @@ func TestCreateRoomPrimaryAndFallbacks(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestApprovalWithSpecForwardsInteractiveFields(t *testing.T) {
+	var payload map[string]any
+	requests := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/approvals" {
+			w.WriteHeader(404)
+			return
+		}
+		requests++
+		b, _ := io.ReadAll(r.Body)
+		payload = nil
+		if err := json.Unmarshal(b, &payload); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		fmt.Fprint(w, `{"ok":true,"approval":{"id":42}}`)
+	}))
+	defer ts.Close()
+	c := testClient(ts.URL)
+	defer c.close()
+
+	fields := []map[string]any{
+		{"id": "name", "label": "이름", "type": "text", "required": true},
+	}
+	res, err := c.RequestApprovalWithSpec(context.Background(), ApprovalRequestSpec{
+		Title:        "양식 승인",
+		Summary:      "입력해주세요",
+		SourceRoomID: "peer:room",
+		RequesterID:  "me",
+		Options:      []string{" A ", "B", ""},
+		MultiSelect:  true,
+		AllowOther:   true,
+		Fields:       fields,
+	})
+	if err != nil || res["ok"] != true {
+		t.Fatalf("res=%v err=%v", res, err)
+	}
+	if payload["title"] != "양식 승인" || payload["summary"] != "입력해주세요" || payload["source_room_id"] != "peer:room" || payload["requester_id"] != "me" {
+		t.Fatalf("unexpected base payload: %v", payload)
+	}
+	if payload["multi_select"] != true || payload["allow_other"] != true {
+		t.Fatalf("missing interactive flags: %v", payload)
+	}
+	opts, ok := payload["options"].([]any)
+	if !ok || len(opts) != 2 || opts[0] != "A" || opts[1] != "B" {
+		t.Fatalf("options=%v", payload["options"])
+	}
+	gotFields, ok := payload["fields"].([]any)
+	if !ok || len(gotFields) != 1 {
+		t.Fatalf("fields=%v", payload["fields"])
+	}
+
+	// FieldsJSON is decoded and forwarded when Fields is nil.
+	if _, err := c.RequestApprovalWithSpec(context.Background(), ApprovalRequestSpec{
+		Title:       "JSON 양식",
+		RequesterID: "me",
+		FieldsJSON:  `[{"id":"note","label":"메모","type":"textarea"}]`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2 {
+		t.Fatalf("requests=%d", requests)
+	}
+	jsonFields, ok := payload["fields"].([]any)
+	if !ok || len(jsonFields) != 1 {
+		t.Fatalf("json fields=%v", payload["fields"])
+	}
+
+	if _, err := c.RequestApprovalWithSpec(context.Background(), ApprovalRequestSpec{
+		Title:       "잘못된 JSON",
+		RequesterID: "me",
+		FieldsJSON:  `{not-json`,
+	}); err == nil {
+		t.Fatal("expected invalid fields JSON to error")
+	}
+}

@@ -2134,7 +2134,7 @@ const HUBBOT_INTERNAL_CONTEXT_ROUTINES_MAX_BYTES = 3_000;
 const HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_LIMIT = 20;
 const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
 const HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS = 240;
-const HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS = 80;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS = 120;
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 24;
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 320;
 const HUBBOT_INTERNAL_CONTEXT_DONE_TASKS = 5;
@@ -2287,12 +2287,24 @@ function slimInternalContextApproval(approval: HumanApprovalPublic): Record<stri
     title: clipTaskSnippet(approval.title ?? "", HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS),
     summary: clipTaskSnippet(approval.summary ?? "", HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS),
     options: (approval.options ?? [])
-      .slice(0, 4)
+      .slice(0, APPROVAL_OPTION_MAX_COUNT)
       .map((option) => clipTaskSnippet(option, HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS)),
+    fields: (approval.fields ?? []).map((field) => ({
+      ...field,
+      ...(Array.isArray(field.options) ? { options: [...field.options] } : {}),
+    })),
+    multi_select: approval.multi_select === true,
+    allow_other: approval.allow_other === true,
+    requires_input: Boolean(
+      (approval.fields?.length ?? 0) > 0
+      || approval.multi_select === true
+      || (approval.options?.length ?? 0) > 0,
+    ),
     status: approval.status,
     created_at: approval.created_at,
     revision: approval.revision,
   };
+  if (approval.answers !== null && approval.answers !== undefined) slim.answers = approval.answers;
   for (const key of [
     "source_room_id",
     "source_room_label",
@@ -2307,6 +2319,104 @@ function slimInternalContextApproval(approval: HumanApprovalPublic): Record<stri
     if (value !== null && value !== undefined && value !== "") slim[key] = value;
   }
   return slim;
+}
+
+const HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_MAX_BYTES = 14_000;
+
+function furtherCompactPendingApprovals(pending: unknown[]): boolean {
+  // Tier 1: strip summary and field description/placeholder.
+  let tier1Changed = false;
+  for (const rawItem of pending) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    if (Object.hasOwn(item, "summary")) {
+      delete item.summary;
+      tier1Changed = true;
+    }
+    if (Array.isArray(item.fields)) {
+      for (const rawField of item.fields) {
+        if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) continue;
+        const field = rawField as Record<string, unknown>;
+        if (Object.hasOwn(field, "description")) {
+          delete field.description;
+          tier1Changed = true;
+        }
+        if (Object.hasOwn(field, "placeholder")) {
+          delete field.placeholder;
+          tier1Changed = true;
+        }
+      }
+    }
+  }
+  if (tier1Changed) return true;
+
+  // Tier 2: shrink title/room labels and reduce fields to {id, type, required}.
+  let tier2Changed = false;
+  for (const rawItem of pending) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    if (typeof item.title === "string" && item.title.length > 40) {
+      item.title = clipTaskSnippet(item.title, 40);
+      tier2Changed = true;
+    }
+    for (const key of ["source_room_label", "room_label"] as const) {
+      const value = item[key];
+      if (typeof value === "string" && value.length > 40) {
+        item[key] = clipTaskSnippet(value, 40);
+        tier2Changed = true;
+      }
+    }
+    if (Array.isArray(item.fields)) {
+      const reduced = item.fields.map((rawField) => {
+        if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) return rawField;
+        const field = rawField as Record<string, unknown>;
+        return { id: field.id, type: field.type, required: Boolean(field.required) };
+      });
+      if (JSON.stringify(reduced) !== JSON.stringify(item.fields)) {
+        item.fields = reduced;
+        tier2Changed = true;
+      }
+    }
+  }
+  if (tier2Changed) return true;
+
+  // Tier 2b: never slice option labels mid-string — drop options wholesale.
+  let optionsChanged = false;
+  for (const rawItem of pending) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    if (Array.isArray(item.options) && item.options.length > 0) {
+      delete item.options;
+      item.options_omitted = true;
+      optionsChanged = true;
+    }
+  }
+  if (optionsChanged) return true;
+
+  // Tier 3 hard floor: preserve ALL card ids forever.
+  let tier3Changed = false;
+  for (const rawItem of pending) {
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+    const item = rawItem as Record<string, unknown>;
+    const requiresInput = Boolean(
+      item.requires_input === true
+      || (Array.isArray(item.fields) && item.fields.length > 0)
+      || item.multi_select === true
+      || (Array.isArray(item.options) && item.options.length > 0),
+    );
+    const floor: Record<string, unknown> = {
+      id: item.id,
+      title: clipTaskSnippet(typeof item.title === "string" ? item.title : "", 32),
+      status: item.status,
+    };
+    if (requiresInput) floor.requires_input = true;
+    if (JSON.stringify(floor) !== JSON.stringify(item)) {
+      for (const key of Object.keys(item)) delete item[key];
+      Object.assign(item, floor);
+      tier3Changed = true;
+    }
+  }
+  return tier3Changed;
 }
 
 function enforceHubBotInternalContextByteBudget(
@@ -2325,6 +2435,16 @@ function enforceHubBotInternalContextByteBudget(
       mutated = true;
     }
   };
+  // Pending approvals have their own 14KB aggregate budget and a hard floor that
+  // ALWAYS preserves every card id (never pop pending cards off the tail).
+  const pendingApprovals = arrayAt("pending_approvals");
+  if (pendingApprovals) {
+    while (internalContextJsonBytes(pendingApprovals) > HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_MAX_BYTES) {
+      if (!furtherCompactPendingApprovals(pendingApprovals)) break;
+      mutated = true;
+    }
+    if (mutated) payload.context_truncated = true;
+  }
   if (!overBudget()) return payload;
   payload.context_truncated = true;
   mutated = true;
@@ -2346,7 +2466,6 @@ function enforceHubBotInternalContextByteBudget(
   // before shrinking the active direct-room conversation.
   popTailWhileOver("recent_cross_room_activity", 0);
   popTailWhileOver("recent_messages", 6);
-  popTailWhileOver("pending_approvals", 0);
   popTailWhileOver("routines", 0);
   if (overBudget()) {
     const customSkills = arrayAt("custom_skills");
@@ -2457,6 +2576,13 @@ function enforceHubBotInternalContextByteBudget(
       }
     }
     mutated = true;
+  }
+
+  if (pendingApprovals && overBudget()) {
+    while (overBudget()) {
+      if (!furtherCompactPendingApprovals(pendingApprovals)) break;
+      mutated = true;
+    }
   }
 
   if (mutated) payload.context_truncated = true;
@@ -7945,6 +8071,18 @@ if (!hasColumn("human_approvals", "selected_option")) {
 if (!hasColumn("human_approvals", "revision")) {
   db.run("ALTER TABLE human_approvals ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
 }
+if (!hasColumn("human_approvals", "fields_json")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN fields_json TEXT");
+}
+if (!hasColumn("human_approvals", "answers_json")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN answers_json TEXT");
+}
+if (!hasColumn("human_approvals", "multi_select")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN multi_select INTEGER NOT NULL DEFAULT 0");
+}
+if (!hasColumn("human_approvals", "allow_other")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN allow_other INTEGER NOT NULL DEFAULT 0");
+}
 
 db.run(`
   CREATE TABLE IF NOT EXISTS activity_events (
@@ -9098,6 +9236,30 @@ function taskCounts(): Record<TaskStatus, number> {
 
 type HumanApprovalStatus = "pending" | "approved" | "rejected" | "revised" | "cancelled";
 
+type ApprovalFieldType =
+  | "single_select"
+  | "multi_select"
+  | "text"
+  | "textarea"
+  | "number"
+  | "toggle"
+  | "date"
+  | "time";
+
+interface ApprovalField {
+  id: string;
+  label: string;
+  type: ApprovalFieldType;
+  required: boolean;
+  placeholder?: string;
+  description?: string;
+  options?: string[];
+  allow_other?: boolean;
+  default?: unknown;
+  min?: number;
+  max?: number;
+}
+
 interface HumanApprovalRow {
   id: number;
   requester_id: string;
@@ -9111,6 +9273,10 @@ interface HumanApprovalRow {
   summary: string;
   options_json: string | null;
   selected_option: string | null;
+  fields_json?: string | null;
+  answers_json?: string | null;
+  multi_select?: number | boolean | null;
+  allow_other?: number | boolean | null;
   status: string;
   decision_note: string | null;
   decided_by: string | null;
@@ -9132,6 +9298,10 @@ interface HumanApprovalPublic {
   summary: string;
   options: string[];
   selected_option: string | null;
+  fields: ApprovalField[];
+  answers: Record<string, unknown> | null;
+  multi_select: boolean;
+  allow_other: boolean;
   status: HumanApprovalStatus;
   decision_note: string | null;
   decided_by: string | null;
@@ -9146,10 +9316,44 @@ const HUMAN_APPROVAL_DECISIONS = new Set<string>(["approved", "rejected", "revis
 /** Thrown when an explicit `options` array fails the 2..6 invariant (HTTP 400 `invalid_options`). */
 class InvalidApprovalOptionsError extends Error {}
 
+/** Structured 400 error for the interactive approval-form contract. */
+class ApprovalRequestHttpError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
 const APPROVAL_OPTION_MIN_COUNT = 2;
 const APPROVAL_OPTION_MAX_COUNT = 6;
 const APPROVAL_OPTION_MAX_CHARS = 120;
 const APPROVAL_OPTION_LABEL_MAX_CHARS = 60;
+const APPROVAL_FIELDS_MIN_COUNT = 1;
+const APPROVAL_FIELDS_MAX_COUNT = 12;
+const APPROVAL_FIELD_OPTIONS_MIN_COUNT = 2;
+const APPROVAL_FIELD_OPTIONS_MAX_COUNT = 10;
+const APPROVAL_FIELD_ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
+const APPROVAL_FIELD_FORBIDDEN_IDS = new Set<string>(["__proto__", "constructor", "prototype"]);
+const APPROVAL_FIELD_TYPES = new Set<string>([
+  "single_select",
+  "multi_select",
+  "text",
+  "textarea",
+  "number",
+  "toggle",
+  "date",
+  "time",
+]);
+const APPROVAL_FIELD_SELECT_TYPES = new Set<string>(["single_select", "multi_select"]);
+const APPROVAL_FORM_JSON_MAX_BYTES = 8_192;
+const APPROVAL_OTHER_TEXT_MAX_CHARS = 400;
+const APPROVAL_TEXT_ANSWER_MAX_CHARS = 400;
+const APPROVAL_TEXTAREA_ANSWER_MAX_CHARS = 2_000;
+const APPROVAL_MULTI_SUMMARY_MAX_CHARS = 240;
+const APPROVAL_ANSWERS_REQUIRED_MESSAGE = "이 카드는 입력 양식이 필요합니다. 앱/클라이언트를 최신 버전으로 업데이트해 주세요.";
 // A standalone `[선택지]` / `Choices:` header line inside the summary.
 const APPROVAL_OPTIONS_HEADER_RE = /^\s*[\[(]?\s*(?:선택지|선택\s*옵션|선택\s*사항|choices?|options?)\s*[\])]\s*[:：]?\s*$/i;
 // Choice-question intent in the title or summary (Korean first, then English).
@@ -9246,6 +9450,11 @@ function normalizeApprovalOptions(rawOptions: unknown, title: string, summary: s
   if (!Array.isArray(rawOptions)) {
     throw new InvalidApprovalOptionsError("options must be an array of strings");
   }
+  for (const option of rawOptions) {
+    if (typeof option === "string" && /[\r\n]/.test(option)) {
+      throw new InvalidApprovalOptionsError("option labels must be single-line");
+    }
+  }
   const sanitized = sanitizeApprovalOptionList(rawOptions);
   if (!sanitized.length) {
     return inferApprovalOptionsFromText(title, summary);
@@ -9254,6 +9463,293 @@ function normalizeApprovalOptions(rawOptions: unknown, title: string, summary: s
     throw new InvalidApprovalOptionsError("options must contain between 2 and 6 non-empty choices");
   }
   return sanitized;
+}
+
+function approvalFormJsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+}
+
+function isValidApprovalFieldDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split("-").map((part) => Number(part));
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day);
+  return (
+    date.getUTCFullYear() === year
+    && date.getUTCMonth() === month - 1
+    && date.getUTCDate() === day
+  );
+}
+
+function isValidApprovalFieldTime(value: string): boolean {
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+function validateApprovalFieldValue(
+  field: ApprovalField,
+  raw: unknown,
+  required: boolean,
+  errorCode: string,
+): unknown {
+  const fail = (message: string): never => {
+    throw new ApprovalRequestHttpError(errorCode, message, 400);
+  };
+  switch (field.type) {
+    case "text": {
+      if (typeof raw !== "string") return fail(`field ${field.id} must be a string`);
+      const trimmed = raw.trim();
+      if (trimmed.length > APPROVAL_TEXT_ANSWER_MAX_CHARS) return fail(`field ${field.id} is too long`);
+      if (required && !trimmed) return fail(`field ${field.id} is required`);
+      return trimmed;
+    }
+    case "textarea": {
+      if (typeof raw !== "string") return fail(`field ${field.id} must be a string`);
+      const trimmed = raw.trim();
+      if (trimmed.length > APPROVAL_TEXTAREA_ANSWER_MAX_CHARS) return fail(`field ${field.id} is too long`);
+      if (required && !trimmed) return fail(`field ${field.id} is required`);
+      return trimmed;
+    }
+    case "single_select": {
+      if (typeof raw !== "string") return fail(`field ${field.id} must be a string`);
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        if (required) return fail(`field ${field.id} is required`);
+        return "";
+      }
+      if (Array.isArray(field.options) && field.options.includes(trimmed)) return trimmed;
+      if (field.allow_other === true && trimmed.length <= APPROVAL_OTHER_TEXT_MAX_CHARS) return trimmed;
+      return fail(`field ${field.id} must match one of the options`);
+    }
+    case "multi_select": {
+      if (!Array.isArray(raw)) return fail(`field ${field.id} must be an array of strings`);
+      const seen = new Set<string>();
+      const selected: string[] = [];
+      let otherCount = 0;
+      for (const item of raw) {
+        if (typeof item !== "string") return fail(`field ${field.id} must be an array of strings`);
+        const trimmed = item.trim();
+        if (!trimmed) return fail(`field ${field.id} contains an empty selection`);
+        if (Array.isArray(field.options) && field.options.includes(trimmed)) {
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed);
+            selected.push(trimmed);
+          }
+          continue;
+        }
+        if (field.allow_other !== true) return fail(`field ${field.id} must match one of the options`);
+        if (trimmed.length > APPROVAL_OTHER_TEXT_MAX_CHARS) return fail(`field ${field.id} is too long`);
+        if (seen.has(trimmed)) continue;
+        otherCount += 1;
+        if (otherCount > 1) return fail(`field ${field.id} allows at most one custom value`);
+        seen.add(trimmed);
+        selected.push(trimmed);
+      }
+      if (required && selected.length < 1) return fail(`field ${field.id} is required`);
+      return selected;
+    }
+    case "number": {
+      if (typeof raw !== "number" || !Number.isFinite(raw)) return fail(`field ${field.id} must be a finite number`);
+      if (field.min !== undefined && raw < field.min) return fail(`field ${field.id} is below min`);
+      if (field.max !== undefined && raw > field.max) return fail(`field ${field.id} is above max`);
+      return raw;
+    }
+    case "toggle": {
+      if (typeof raw !== "boolean") return fail(`field ${field.id} must be a boolean`);
+      return raw;
+    }
+    case "date": {
+      if (typeof raw !== "string" || !isValidApprovalFieldDate(raw)) {
+        return fail(`field ${field.id} must be a valid YYYY-MM-DD date`);
+      }
+      return raw;
+    }
+    case "time": {
+      if (typeof raw !== "string" || !isValidApprovalFieldTime(raw)) {
+        return fail(`field ${field.id} must be a valid HH:MM time`);
+      }
+      return raw;
+    }
+  }
+  return fail(`field ${field.id} has an unsupported type`);
+}
+
+function validateApprovalFields(raw: unknown): ApprovalField[] {
+  const fail = (message: string): never => {
+    throw new ApprovalRequestHttpError("invalid_fields", message, 400);
+  };
+  if (!Array.isArray(raw)) return fail("fields must be an array");
+  if (raw.length < APPROVAL_FIELDS_MIN_COUNT || raw.length > APPROVAL_FIELDS_MAX_COUNT) {
+    return fail("fields must contain between 1 and 12 items");
+  }
+  const seenIds = new Set<string>();
+  const fields: ApprovalField[] = [];
+  for (let index = 0; index < raw.length; index++) {
+    const rawField = raw[index];
+    if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) {
+      return fail(`fields[${index}] must be an object`);
+    }
+    const record = rawField as Record<string, unknown>;
+    const rawId = record.id;
+    if (
+      typeof rawId !== "string"
+      || !APPROVAL_FIELD_ID_RE.test(rawId)
+      || APPROVAL_FIELD_FORBIDDEN_IDS.has(rawId)
+      || seenIds.has(rawId)
+    ) {
+      return fail(`fields[${index}].id is invalid or duplicated`);
+    }
+    const rawLabel = record.label;
+    if (typeof rawLabel !== "string" || /[\r\n]/.test(rawLabel)) {
+      return fail(`fields[${index}].label must be single-line text`);
+    }
+    const label = rawLabel.trim();
+    if (!label || label.length > 120) return fail(`fields[${index}].label must be 1..120 characters`);
+    const rawType = record.type;
+    if (typeof rawType !== "string" || !APPROVAL_FIELD_TYPES.has(rawType)) {
+      return fail(`fields[${index}].type is invalid`);
+    }
+    const type = rawType as ApprovalFieldType;
+    let required = type === "toggle" ? false : true;
+    if (Object.hasOwn(record, "required") && record.required !== undefined) {
+      if (typeof record.required !== "boolean") return fail(`fields[${index}].required must be a boolean`);
+      required = record.required;
+    }
+    const field: ApprovalField = { id: rawId, label, type, required };
+    if (Object.hasOwn(record, "placeholder") && record.placeholder !== undefined) {
+      if (typeof record.placeholder !== "string" || record.placeholder.length > 160) {
+        return fail(`fields[${index}].placeholder must be a string of at most 160 characters`);
+      }
+      field.placeholder = record.placeholder;
+    }
+    if (Object.hasOwn(record, "description") && record.description !== undefined) {
+      if (typeof record.description !== "string" || record.description.length > 240) {
+        return fail(`fields[${index}].description must be a string of at most 240 characters`);
+      }
+      field.description = record.description;
+    }
+    const isSelect = APPROVAL_FIELD_SELECT_TYPES.has(type);
+    if (isSelect) {
+      if (!Array.isArray(record.options)) return fail(`fields[${index}].options is required for select fields`);
+      if (
+        record.options.length < APPROVAL_FIELD_OPTIONS_MIN_COUNT
+        || record.options.length > APPROVAL_FIELD_OPTIONS_MAX_COUNT
+      ) {
+        return fail(`fields[${index}].options must contain between 2 and 10 items`);
+      }
+      const seenOptions = new Set<string>();
+      const optionList: string[] = [];
+      for (const rawOption of record.options) {
+        if (typeof rawOption !== "string" || /[\r\n]/.test(rawOption)) {
+          return fail(`fields[${index}].options must be single-line strings`);
+        }
+        const trimmed = rawOption.trim();
+        if (!trimmed || trimmed.length > APPROVAL_OPTION_MAX_CHARS || seenOptions.has(trimmed)) {
+          return fail(`fields[${index}].options must be unique non-empty labels of at most 120 characters`);
+        }
+        seenOptions.add(trimmed);
+        optionList.push(trimmed);
+      }
+      field.options = optionList;
+      let allowOther = false;
+      if (Object.hasOwn(record, "allow_other") && record.allow_other !== undefined) {
+        if (typeof record.allow_other !== "boolean") return fail(`fields[${index}].allow_other must be a boolean`);
+        allowOther = record.allow_other;
+      }
+      field.allow_other = allowOther;
+    } else {
+      if (Object.hasOwn(record, "options") && record.options !== undefined) {
+        return fail(`fields[${index}].options is only valid on select fields`);
+      }
+      if (Object.hasOwn(record, "allow_other") && record.allow_other !== undefined) {
+        return fail(`fields[${index}].allow_other is only valid on select fields`);
+      }
+    }
+    const hasMin = Object.hasOwn(record, "min") && record.min !== undefined;
+    const hasMax = Object.hasOwn(record, "max") && record.max !== undefined;
+    if (type === "number") {
+      if (hasMin) {
+        if (typeof record.min !== "number" || !Number.isFinite(record.min)) {
+          return fail(`fields[${index}].min must be a finite number`);
+        }
+        field.min = record.min;
+      }
+      if (hasMax) {
+        if (typeof record.max !== "number" || !Number.isFinite(record.max)) {
+          return fail(`fields[${index}].max must be a finite number`);
+        }
+        field.max = record.max;
+      }
+      if (hasMin && hasMax && (field.min as number) > (field.max as number)) {
+        return fail(`fields[${index}].min must be <= max`);
+      }
+    } else if (hasMin || hasMax) {
+      return fail(`fields[${index}].min/max are only valid on number fields`);
+    }
+    if (Object.hasOwn(record, "default") && record.default !== undefined) {
+      field.default = validateApprovalFieldValue(field, record.default, false, "invalid_fields");
+    }
+    seenIds.add(rawId);
+    fields.push(field);
+  }
+  if (approvalFormJsonBytes(fields) > APPROVAL_FORM_JSON_MAX_BYTES) {
+    throw new ApprovalRequestHttpError("payload_too_large", "fields payload is too large", 400);
+  }
+  return fields;
+}
+
+function validateApprovalAnswers(fields: ApprovalField[], raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApprovalRequestHttpError("answers_required", APPROVAL_ANSWERS_REQUIRED_MESSAGE, 400);
+  }
+  const input = raw as Record<string, unknown>;
+  const byId = new Map<string, ApprovalField>();
+  for (const field of fields) byId.set(field.id, field);
+  for (const key of Object.keys(input)) {
+    if (!Object.hasOwn(input, key) || !byId.has(key)) {
+      throw new ApprovalRequestHttpError("invalid_answers", `unknown answer field: ${key}`, 400);
+    }
+  }
+  const normalized: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (!Object.hasOwn(input, field.id)) {
+      if (field.required) {
+        throw new ApprovalRequestHttpError("invalid_answers", `field ${field.id} is required`, 400);
+      }
+      continue;
+    }
+    const value = validateApprovalFieldValue(field, input[field.id], field.required, "invalid_answers");
+    normalized[field.id] = value;
+  }
+  if (approvalFormJsonBytes(normalized) > APPROVAL_FORM_JSON_MAX_BYTES) {
+    throw new ApprovalRequestHttpError("payload_too_large", "answers payload is too large", 400);
+  }
+  return normalized;
+}
+
+function parseApprovalFieldsCell(raw: unknown): ApprovalField[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is ApprovalField =>
+      Boolean(entry) && typeof entry === "object" && !Array.isArray(entry) && typeof (entry as { id?: unknown }).id === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseApprovalAnswersCell(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
@@ -9273,6 +9769,8 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
     // multi-choice approvals still render option buttons.
     options = normalizeApprovalOptions(null, row.title, row.summary);
   }
+  const fields = parseApprovalFieldsCell(row.fields_json);
+  const answers = parseApprovalAnswersCell(row.answers_json);
   return {
     id: row.id,
     requester_id: row.requester_id,
@@ -9286,6 +9784,10 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
     summary: row.summary,
     options,
     selected_option: typeof row.selected_option === "string" && row.selected_option.trim() ? row.selected_option.trim() : null,
+    fields,
+    answers,
+    multi_select: row.multi_select === 1 || row.multi_select === true,
+    allow_other: row.allow_other === 1 || row.allow_other === true,
     status: (HUMAN_APPROVAL_STATUSES.has(row.status) ? row.status : "pending") as HumanApprovalStatus,
     decision_note: row.decision_note,
     decided_by: row.decided_by,
@@ -9388,6 +9890,10 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
       source_message_id: approval.source_message_id,
       relay_message_id: approval.relay_message_id,
       options: approval.options,
+      fields: approval.fields,
+      answers: approval.answers,
+      multi_select: approval.multi_select,
+      allow_other: approval.allow_other,
       status: approval.status,
       source_room_label: approval.source_room_label,
       created_at: approval.created_at,
@@ -9627,22 +10133,32 @@ function insertHumanApprovalRecord(input: {
   title: string;
   summary: string;
   options?: string[] | null;
+  fields?: ApprovalField[] | null;
+  multiSelect?: boolean;
+  allowOther?: boolean;
   sourceRoomId?: string | null;
   sourceMessageId?: number | null;
   relayMessageId?: number | null;
 }): HumanApprovalPublic {
   // Store `options_json` on EVERY write ("[]" when empty) so post-migration rows
   // never hit the legacy lazy-inference path in `toHumanApproval`.
-  const options = Array.isArray(input.options)
-    ? sanitizeApprovalOptionList(input.options)
-    : normalizeApprovalOptions(null, input.title, input.summary);
+  const hasFields = Array.isArray(input.fields) && input.fields.length > 0;
+  const options = hasFields
+    ? []
+    : Array.isArray(input.options)
+      ? sanitizeApprovalOptionList(input.options)
+      : normalizeApprovalOptions(null, input.title, input.summary);
+  const fieldsJson = hasFields ? JSON.stringify(input.fields) : null;
+  const multiSelect = !hasFields && input.multiSelect === true ? 1 : 0;
+  const allowOther = !hasFields && input.allowOther === true ? 1 : 0;
   const now = new Date().toISOString();
   const approval = db.transaction(() => {
     const inserted = db.run(
       `INSERT INTO human_approvals (
         requester_id, requester_alias, target_human_id, source_room_id, source_room_label,
-        source_message_id, relay_message_id, title, summary, options_json, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        source_message_id, relay_message_id, title, summary, options_json, fields_json,
+        multi_select, allow_other, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
       [
         input.requester.id,
         input.requester.alias ?? input.requester.id,
@@ -9654,6 +10170,9 @@ function insertHumanApprovalRecord(input: {
         input.title,
         input.summary,
         JSON.stringify(options),
+        fieldsJson,
+        multiSelect,
+        allowOther,
         now,
       ],
     );
@@ -9760,24 +10279,84 @@ function createHumanApprovalWithRelay(input: {
   title: string;
   summary: string;
   options?: unknown;
+  fields?: unknown;
+  multiSelect?: unknown;
+  allowOther?: unknown;
   sourceRoomId?: string | null;
   sourceMessageId?: number | null;
 }): { approval: HumanApprovalPublic; message_id: number } {
-  const options = normalizeApprovalOptions(input.options, input.title, input.summary);
+  const hasFieldsRaw = input.fields !== undefined && input.fields !== null;
+  const hasOptionsRaw = input.options !== undefined && input.options !== null;
+  if (hasFieldsRaw && hasOptionsRaw) {
+    throw new ApprovalRequestHttpError("conflicting_options_and_fields", "options and fields cannot be combined", 400);
+  }
+  const hasMultiFlag = input.multiSelect !== undefined && input.multiSelect !== null;
+  const hasAllowFlag = input.allowOther !== undefined && input.allowOther !== null;
+  if (hasMultiFlag && typeof input.multiSelect !== "boolean") {
+    throw new InvalidApprovalOptionsError("multi_select must be a boolean");
+  }
+  if (hasAllowFlag && typeof input.allowOther !== "boolean") {
+    throw new InvalidApprovalOptionsError("allow_other must be a boolean");
+  }
+  let fields: ApprovalField[] | null = null;
+  let options: string[] = [];
+  let multiSelect = false;
+  let allowOther = false;
+  if (hasFieldsRaw) {
+    if (hasMultiFlag || hasAllowFlag) {
+      throw new InvalidApprovalOptionsError("multi_select and allow_other are not valid with fields");
+    }
+    fields = validateApprovalFields(input.fields);
+    options = [];
+  } else {
+    multiSelect = input.multiSelect === true;
+    allowOther = input.allowOther === true;
+    if (hasMultiFlag || hasAllowFlag) {
+      if (!Array.isArray(input.options)) {
+        throw new InvalidApprovalOptionsError("multi_select and allow_other require explicit options");
+      }
+      const sanitized = sanitizeApprovalOptionList(input.options);
+      if (sanitized.length < APPROVAL_OPTION_MIN_COUNT || sanitized.length > APPROVAL_OPTION_MAX_COUNT) {
+        throw new InvalidApprovalOptionsError("options must contain between 2 and 6 non-empty choices");
+      }
+      options = normalizeApprovalOptions(input.options, input.title, input.summary);
+    } else {
+      options = normalizeApprovalOptions(input.options, input.title, input.summary);
+    }
+  }
   const initial = insertHumanApprovalRecord({
     requester: input.requester,
     targetHumanId: input.targetHuman.id,
     title: input.title,
     summary: input.summary,
     options,
+    fields,
+    multiSelect,
+    allowOther,
     sourceRoomId: input.sourceRoomId ?? null,
     sourceMessageId: input.sourceMessageId ?? null,
   });
   const summaryBlock = input.summary ? `${input.summary}\n` : "";
-  const choicesBlock = options.length >= APPROVAL_OPTION_MIN_COUNT
-    ? options.map((option) => `- ${option}`).join("\n")
-    : "- ✅ 승인\n- ❌ 거절";
-  const relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n[선택지]\n${choicesBlock}`;
+  let relayText: string;
+  if (fields && fields.length) {
+    const fieldLines = fields.map((field) => {
+      const requiredLabel = field.required ? "필수" : "선택";
+      const base = `- ${field.label} (${field.type}, ${requiredLabel})`;
+      const optionsSuffix = field.options && field.options.length ? `: ${field.options.join(" / ")}` : "";
+      const otherSuffix = field.allow_other ? " (직접 입력 가능)" : "";
+      return `${base}${optionsSuffix}${otherSuffix}`;
+    }).join("\n");
+    relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n[입력 항목]\n${fieldLines}`;
+  } else {
+    const hints: string[] = [];
+    if (multiSelect) hints.push("[복수 선택]");
+    if (allowOther) hints.push("(직접 입력 가능)");
+    const hintBlock = hints.length ? `${hints.join("\n")}\n` : "";
+    const choicesBlock = options.length >= APPROVAL_OPTION_MIN_COUNT
+      ? options.map((option) => `- ${option}`).join("\n")
+      : "- ✅ 승인\n- ❌ 거절";
+    relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n${hintBlock}[선택지]\n${choicesBlock}`;
+  }
   const roomId = resolveApprovalRelayRoom(input.requester.id, input.sourceRoomId);
   const msgId = insertMessageRow(
     input.requester.id,
@@ -9825,6 +10404,9 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
     title,
     summary,
     options: rawOptions,
+    fields: body.fields,
+    multiSelect: body.multi_select,
+    allowOther: body.allow_other,
     sourceRoomId,
     sourceMessageId,
   });
@@ -9947,6 +10529,20 @@ function humanOnlyApprovalResponse(): Response {
   );
 }
 
+function approvalMultiSummary(parts: string[]): string {
+  const joined = parts.join(", ");
+  return joined.length > APPROVAL_MULTI_SUMMARY_MAX_CHARS
+    ? `${joined.slice(0, APPROVAL_MULTI_SUMMARY_MAX_CHARS - 1).trimEnd()}…`
+    : joined;
+}
+
+function formatApprovalAnswerValue(value: unknown): string {
+  if (Array.isArray(value)) return value.map((entry) => String(entry)).join(", ");
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (value === null || value === undefined) return "";
+  return String(value);
+}
+
 function handleDecideHumanApproval(id: number, body: Record<string, unknown>, req: Request): Response {
   if (!Number.isInteger(id) || id <= 0) {
     return Response.json({ error: "not_found", message: "Approval not found" }, { status: 404 });
@@ -9988,18 +10584,41 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
     return humanOnlyApprovalResponse();
   }
 
-  const selectedOptionSource = body.selected_option;
-  let selectedOption = "";
-  if (selectedOptionSource !== undefined && selectedOptionSource !== null) {
-    if (typeof selectedOptionSource !== "string") {
-      return Response.json({ error: "invalid_option", message: "selected_option must be a string" }, { status: 400 });
-    }
-    selectedOption = selectedOptionSource.trim();
+  // One-way transition: check the row's status BEFORE validating options/answers
+  // so an already-decided card always returns 409 already_decided.
+  const current = getHumanApproval(id);
+  if (!current) {
+    return Response.json({ error: "not_found", message: "Approval not found" }, { status: 404 });
   }
+  if (current.status !== "pending") {
+    return Response.json(
+      { error: "already_decided", approval: current, status: current.status },
+      { status: 409 },
+    );
+  }
+
+  const hasSelectedOption = Object.hasOwn(body, "selected_option")
+    && body.selected_option !== undefined
+    && body.selected_option !== null;
+  const rawSelectedOption = hasSelectedOption ? body.selected_option : undefined;
+  if (hasSelectedOption && typeof rawSelectedOption !== "string") {
+    return Response.json({ error: "invalid_option", message: "selected_option must be a string" }, { status: 400 });
+  }
+  const selectedOption = typeof rawSelectedOption === "string" ? rawSelectedOption.trim() : "";
+  const hasOtherText = Object.hasOwn(body, "other_text")
+    && body.other_text !== undefined
+    && body.other_text !== null;
+  const hasSelectedOptions = Object.hasOwn(body, "selected_options")
+    && body.selected_options !== undefined;
+  const hasAnswers = Object.hasOwn(body, "answers")
+    && body.answers !== undefined
+    && body.answers !== null;
+
   let decision = typeof body.decision === "string" ? body.decision.trim().toLowerCase() : "";
-  // A picked option implies approval: default `decision='approved'` BEFORE the
-  // whitelist check so `selected_option` alone is a valid decide payload.
-  if (selectedOption && !decision) {
+  // A picked option/answer implies approval: default `decision='approved'` BEFORE
+  // the whitelist check so selection-only payloads remain valid decide requests.
+  const hasOtherTextContent = hasOtherText && typeof body.other_text === "string" && body.other_text.trim() !== "";
+  if (!decision && (selectedOption || hasOtherTextContent || hasSelectedOptions || hasAnswers)) {
     decision = "approved";
   }
   if (!HUMAN_APPROVAL_DECISIONS.has(decision)) {
@@ -10013,23 +10632,140 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
   if (decision === "revised" && !note) {
     return Response.json({ error: "note_required", message: "revised decisions require a non-empty note" }, { status: 400 });
   }
-  if (selectedOption) {
-    const current = getHumanApproval(id);
-    if (!current) {
-      return Response.json({ error: "not_found", message: "Approval not found" }, { status: 404 });
+
+  let persistedSelectedOption = "";
+  let answersPayload: Record<string, unknown> | null = null;
+
+  if (decision === "approved") {
+    if (current.fields.length > 0) {
+      // Mode C: structured form card. Require body.answers as an own object.
+      if (!hasAnswers) {
+        throw new ApprovalRequestHttpError("answers_required", APPROVAL_ANSWERS_REQUIRED_MESSAGE, 400);
+      }
+      answersPayload = validateApprovalAnswers(current.fields, body.answers);
+      persistedSelectedOption = "";
+    } else if (current.options.length >= APPROVAL_OPTION_MIN_COUNT) {
+      // Mode B: option card without a form schema.
+      if (!current.multi_select && !current.allow_other) {
+        // Legacy single-select: exact existing selected_option validation.
+        if (selectedOption) {
+          if (!current.options.includes(selectedOption)) {
+            return Response.json(
+              { error: "invalid_option", message: "selected_option must match one of the approval's options" },
+              { status: 400 },
+            );
+          }
+          persistedSelectedOption = selectedOption;
+        }
+      } else if (current.allow_other && !current.multi_select) {
+        let otherText = "";
+        if (hasOtherText) {
+          if (typeof body.other_text !== "string") {
+            return Response.json({ error: "invalid_option", message: "other_text must be a string" }, { status: 400 });
+          }
+          otherText = body.other_text.trim();
+          if (otherText.length > APPROVAL_OTHER_TEXT_MAX_CHARS) {
+            throw new ApprovalRequestHttpError("other_text_too_long", "other_text must be at most 400 characters", 400);
+          }
+        }
+        if (selectedOption && otherText) {
+          throw new ApprovalRequestHttpError("conflicting_selection", "send either selected_option or other_text, not both", 400);
+        }
+        if (selectedOption) {
+          if (selectedOption.length > APPROVAL_OTHER_TEXT_MAX_CHARS) {
+            throw new ApprovalRequestHttpError("invalid_option", "selected_option must be at most 400 characters", 400);
+          }
+          persistedSelectedOption = selectedOption;
+          answersPayload = { selected_option: persistedSelectedOption };
+        } else if (otherText) {
+          persistedSelectedOption = otherText;
+          answersPayload = { selected_option: otherText, other_text: otherText };
+        } else {
+          return Response.json(
+            { error: "invalid_option", message: "selected_option or other_text is required" },
+            { status: 400 },
+          );
+        }
+      } else if (current.multi_select) {
+        const selectedList: string[] = [];
+        if (hasSelectedOptions) {
+          if (!Array.isArray(body.selected_options)) {
+            return Response.json({ error: "invalid_option", message: "selected_options must be an array of strings" }, { status: 400 });
+          }
+          const seen = new Set<string>();
+          for (const item of body.selected_options as unknown[]) {
+            if (typeof item !== "string") {
+              return Response.json({ error: "invalid_option", message: "selected_options must be an array of strings" }, { status: 400 });
+            }
+            const trimmed = item.trim();
+            if (!trimmed || !current.options.includes(trimmed)) {
+              return Response.json({ error: "invalid_option", message: "selected_options must match the approval's options" }, { status: 400 });
+            }
+            if (!seen.has(trimmed)) {
+              seen.add(trimmed);
+              selectedList.push(trimmed);
+            }
+          }
+        } else if (selectedOption) {
+          // Legacy single selected_option fallback.
+          if (!current.options.includes(selectedOption)) {
+            return Response.json(
+              { error: "invalid_option", message: "selected_option must match one of the approval's options" },
+              { status: 400 },
+            );
+          }
+          selectedList.push(selectedOption);
+        }
+        let otherText = "";
+        if (hasOtherText) {
+          if (typeof body.other_text !== "string") {
+            return Response.json({ error: "invalid_option", message: "other_text must be a string" }, { status: 400 });
+          }
+          otherText = body.other_text.trim();
+          if (otherText.length > APPROVAL_OTHER_TEXT_MAX_CHARS) {
+            throw new ApprovalRequestHttpError("other_text_too_long", "other_text must be at most 400 characters", 400);
+          }
+          if (otherText && !current.allow_other) {
+            return Response.json({ error: "invalid_option", message: "other_text is not allowed for this approval" }, { status: 400 });
+          }
+        }
+        if (selectedList.length < 1 && !otherText) {
+          return Response.json(
+            { error: "invalid_option", message: "select at least one option or provide other_text" },
+            { status: 400 },
+          );
+        }
+        const summaryParts = [...selectedList, ...(otherText ? [otherText] : [])];
+        persistedSelectedOption = approvalMultiSummary(summaryParts);
+        answersPayload = {
+          selected_options: selectedList,
+          ...(otherText ? { other_text: otherText } : {}),
+        };
+      }
+    } else if (selectedOption) {
+      // Mode A plain approval has no options to match.
+      return Response.json(
+        { error: "invalid_option", message: "selected_option must match one of the approval's options" },
+        { status: 400 },
+      );
     }
+  } else if (selectedOption) {
+    // Legacy backward-compat: rejected/revised callers may still pass a valid
+    // selected_option. Validate and persist it, while keeping answers_json NULL.
     if (current.options.length < APPROVAL_OPTION_MIN_COUNT || !current.options.includes(selectedOption)) {
       return Response.json(
         { error: "invalid_option", message: "selected_option must match one of the approval's options" },
         { status: 400 },
       );
     }
+    persistedSelectedOption = selectedOption;
   }
 
   const outcome = applyHumanApprovalDecision(id, {
     decision,
     note,
-    selectedOption,
+    selectedOption: persistedSelectedOption,
+    answers: decision === "approved" ? answersPayload : null,
     decidedById: decidedPeer?.id ?? (decidedByRaw.toLowerCase() === "dashboard" ? "dashboard" : ""),
   });
   if (!outcome.ok) {
@@ -10051,7 +10787,13 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
  */
 function applyHumanApprovalDecision(
   id: number,
-  input: { decision: string; note: string; selectedOption?: string; decidedById: string },
+  input: {
+    decision: string;
+    note: string;
+    selectedOption?: string;
+    answers?: Record<string, unknown> | null;
+    decidedById: string;
+  },
 ): { ok: boolean; status: number; error?: string; message?: string; approval?: HumanApprovalPublic | null; message_id?: number } {
   const existing = getHumanApproval(id);
   if (!existing) return { ok: false, status: 404, error: "not_found", message: "Approval not found" };
@@ -10064,12 +10806,16 @@ function applyHumanApprovalDecision(
   const storedNote = selectedOption ? (note ? `${selectedOption} — ${note}` : selectedOption) : (note || null);
   const currentRevision = Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1;
   const nextRevision = currentRevision + 1;
+  const answersForStorage = input.decision === "approved" && input.answers !== undefined && input.answers !== null
+    ? input.answers
+    : null;
+  const answersJson = answersForStorage ? JSON.stringify(answersForStorage) : null;
   const updatedCount = db.transaction(() => {
     const updated = db.run(
       `UPDATE human_approvals
-       SET status = ?, decision_note = ?, selected_option = ?, decided_by = ?, decided_at = ?, revision = ?
+       SET status = ?, decision_note = ?, selected_option = ?, answers_json = ?, decided_by = ?, decided_at = ?, revision = ?
        WHERE id = ? AND status = 'pending'`,
-      [input.decision, storedNote, selectedOption || null, storedDecidedBy, decidedAt, nextRevision, id],
+      [input.decision, storedNote, selectedOption || null, answersJson, storedDecidedBy, decidedAt, nextRevision, id],
     );
     if (Number(updated.changes) === 1) {
       insertActivityEvent({
@@ -10106,6 +10852,28 @@ function applyHumanApprovalDecision(
       ? `✅ [승인 완료 #${approval.id}] 선택: ${selectedOption}`
       : `✅ [승인 완료 #${approval.id}] ${approval.title}`;
     if (input.note) replyText += `\n${input.note}`;
+    if (approval.answers) {
+      const summaryLines: string[] = [];
+      if (approval.fields.length > 0) {
+        for (const field of approval.fields) {
+          if (Object.hasOwn(approval.answers, field.id)) {
+            summaryLines.push(`- ${field.label}: ${formatApprovalAnswerValue(approval.answers[field.id])}`);
+          }
+        }
+      } else if (Array.isArray(approval.answers.selected_options)) {
+        const selectedOptions = approval.answers.selected_options.map((entry) => String(entry));
+        if (selectedOptions.length) summaryLines.push(`- 선택: ${selectedOptions.join(", ")}`);
+        if (typeof approval.answers.other_text === "string" && approval.answers.other_text) {
+          summaryLines.push(`- 직접 입력: ${approval.answers.other_text}`);
+        }
+      } else if (typeof approval.answers.other_text === "string" && approval.answers.other_text) {
+        summaryLines.push(`- 직접 입력: ${approval.answers.other_text}`);
+      } else if (typeof approval.answers.selected_option === "string" && approval.answers.selected_option) {
+        summaryLines.push(`- 선택: ${approval.answers.selected_option}`);
+      }
+      if (summaryLines.length) replyText += `\n${summaryLines.join("\n")}`;
+      replyText += `\n[응답 JSON] ${JSON.stringify(approval.answers)}`;
+    }
   } else if (input.decision === "rejected") {
     replyText = `❌ [거절됨 #${approval.id}] ${approval.title}`;
     if (input.note) replyText += `\n${input.note}`;
@@ -21051,7 +21819,7 @@ const MCP_TOOLS = [
   },
   {
     name: "request_approval",
-    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make it a multi-choice card (the operator picks one option); without options it is a plain approve/reject request. The hub relays the choices and wakes you with the decision reply.",
+    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make a choice card. `options` defaults to single-select (the operator picks one option); set `multi_select: true` to opt into multi-select. Pass `fields` (1-12 items) for an interactive input form instead of options. Without options or fields it is a plain approve/reject request. Do NOT ask for passwords, API keys, or tokens via plain form fields. The hub relays the choices/form and wakes you with the decision reply.",
     inputSchema: {
       type: "object",
       properties: {
@@ -21061,7 +21829,39 @@ const MCP_TOOLS = [
         options: {
           type: "array",
           items: { type: "string" },
-          description: "Optional 2-6 explicit choice labels for a multi-choice approval card.",
+          description: "Optional 2-6 explicit choice labels for a choice card. Single-select by default; set multi_select: true to allow multiple picks. Cannot be combined with fields.",
+        },
+        multi_select: {
+          type: "boolean",
+          description: "Opt into selecting multiple options (default false = single-select; requires options, 2-6 labels).",
+        },
+        allow_other: {
+          type: "boolean",
+          description: "Allow a free-text custom option up to 400 chars (requires options, 2-6 labels).",
+        },
+        fields: {
+          type: "array",
+          description: "Interactive form fields (1-12 items). Each item: id, label, type (single_select|multi_select|text|textarea|number|toggle|date|time), required, options, allow_other, placeholder, description, default, min, max.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Field key: 1-48 chars of [a-zA-Z0-9_-]." },
+              label: { type: "string", description: "Single-line field label, max 120 chars." },
+              type: {
+                type: "string",
+                enum: ["single_select", "multi_select", "text", "textarea", "number", "toggle", "date", "time"],
+              },
+              required: { type: "boolean" },
+              options: { type: "array", items: { type: "string" } },
+              allow_other: { type: "boolean" },
+              placeholder: { type: "string" },
+              description: { type: "string" },
+              default: {},
+              min: { type: "number" },
+              max: { type: "number" },
+            },
+            required: ["id", "label", "type"],
+          },
         },
       },
       required: ["title"],
@@ -21326,6 +22126,9 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
         title,
         summary,
         options: args.options,
+        fields: args.fields,
+        multiSelect: args.multi_select,
+        allowOther: args.allow_other,
         sourceRoomId: normalizeRoomId(args.source_room_id),
       });
       return { ok: true, approval: result.approval };
@@ -24442,6 +25245,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (e instanceof InvalidApprovalOptionsError) {
       return Response.json({ error: "invalid_options", message: e.message }, { status: 400 });
+    }
+    if (e instanceof ApprovalRequestHttpError) {
+      return Response.json({ error: e.code, message: e.message }, { status: e.status });
     }
     if (e instanceof RevisionConflictError) {
       return Response.json({

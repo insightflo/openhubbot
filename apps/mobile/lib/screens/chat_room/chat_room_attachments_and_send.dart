@@ -741,6 +741,9 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     String decision, {
     String? note,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) async {
     if (_submittingApprovalIds.contains(approval.id)) return;
     _mutate(() => _submittingApprovalIds.add(approval.id));
@@ -750,6 +753,9 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
         decision: decision,
         note: note,
         selectedOption: selectedOption,
+        selectedOptions: selectedOptions,
+        otherText: otherText,
+        answers: answers,
       );
     } catch (e) {
       if (!mounted) return;
@@ -820,6 +826,12 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     // card; classic approvals keep the exact legacy [승인][거절][수정 요청] row.
     final showChoiceButtons =
         approval.isPending && approval.options.length >= 2;
+    // Interactive forms (multi-select, allow-other, or typed fields) replace
+    // the legacy choice/action rows; legacy options-only cards are unchanged.
+    final usesInteractiveForm =
+        approval.fields.isNotEmpty ||
+        approval.multiSelect ||
+        approval.allowOther;
     final selectedOption = approval.selectedOption?.trim() ?? '';
     final decisionNote = approval.decisionNote?.trim() ?? '';
     final fromBotRoom =
@@ -945,7 +957,36 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
               style: const TextStyle(fontSize: 11.5, height: 1.3),
             ),
           ],
-          if (showChoiceButtons) ...[
+          if (usesInteractiveForm &&
+              (approval.isPending || approval.answers != null)) ...[
+            const SizedBox(height: 9),
+            ApprovalFormWidget(
+              key: ValueKey('approval-form-${approval.id}'),
+              approval: approval,
+              draft: widget.controller.draftForApproval(approval.id),
+              submitting: submitting,
+              strings: s,
+              onDecide:
+                  ({
+                    required decision,
+                    note,
+                    selectedOption,
+                    selectedOptions,
+                    otherText,
+                    answers,
+                  }) => _decideApproval(
+                    approval,
+                    decision,
+                    note: note,
+                    selectedOption: selectedOption,
+                    selectedOptions: selectedOptions,
+                    otherText: otherText,
+                    answers: answers,
+                  ),
+              onRevise: () =>
+                  _showReviseApprovalDialog(approval),
+            ),
+          ] else if (showChoiceButtons) ...[
             ..._buildApprovalChoiceSection(s, approval, submitting, isDark),
           ] else if (approval.isPending) ...[
             const SizedBox(height: 9),

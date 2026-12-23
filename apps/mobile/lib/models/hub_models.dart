@@ -1432,6 +1432,107 @@ class DeletedPeerInfo {
       );
 }
 
+/// One interactive field inside an approval request form.
+class ApprovalField {
+  const ApprovalField({
+    required this.id,
+    required this.label,
+    this.type = 'text',
+    this.required = false,
+    this.placeholder = '',
+    this.description = '',
+    this.options = const [],
+    this.allowOther = false,
+    this.defaultValue,
+    this.min,
+    this.max,
+  });
+
+  final String id;
+  final String label;
+  final String type;
+  final bool required;
+  final String placeholder;
+  final String description;
+  final List<String> options;
+  final bool allowOther;
+  final dynamic defaultValue;
+  final double? min;
+  final double? max;
+
+  String get normalizedType => type.trim().toLowerCase();
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'label': label,
+    'type': type,
+    'required': required,
+    'placeholder': placeholder,
+    'description': description,
+    'options': options,
+    'allow_other': allowOther,
+    'default_value': defaultValue,
+    'min': min,
+    'max': max,
+  };
+
+  factory ApprovalField.fromJson(Map<String, dynamic> json) {
+    final rawOptions = json['options'];
+    final options = <String>[];
+    if (rawOptions is List) {
+      for (final entry in rawOptions) {
+        final value = entry?.toString().trim() ?? '';
+        if (value.isNotEmpty) options.add(value);
+      }
+    }
+    double? optDouble(Object? raw) {
+      if (raw is num) return raw.toDouble();
+      if (raw is String) return double.tryParse(raw.trim());
+      return null;
+    }
+
+    return ApprovalField(
+      id: (json['id'] ?? '').toString(),
+      label: (json['label'] ?? json['id'] ?? '').toString(),
+      type: (json['type'] ?? 'text').toString(),
+      required: json['required'] == true,
+      placeholder: (json['placeholder'] ?? '').toString(),
+      description: (json['description'] ?? '').toString(),
+      options: List<String>.unmodifiable(options),
+      allowOther:
+          json['allow_other'] == true || json['allowOther'] == true,
+      defaultValue: json['default_value'] ?? json['defaultValue'],
+      min: optDouble(json['min']),
+      max: optDouble(json['max']),
+    );
+  }
+}
+
+/// In-progress interactive approval input owned by the controller so live
+/// snapshot/SSE refreshes never wipe typing or checkbox state.
+class ApprovalFormDraft {
+  ApprovalFormDraft({
+    this.selectedOption,
+    Set<String>? selectedOptions,
+    this.otherEnabled = false,
+    this.otherText = '',
+    Map<String, dynamic>? answers,
+    Map<String, bool>? fieldOtherEnabled,
+    Map<String, String>? fieldOtherText,
+  }) : selectedOptions = selectedOptions ?? <String>{},
+       answers = answers ?? <String, dynamic>{},
+       fieldOtherEnabled = fieldOtherEnabled ?? <String, bool>{},
+       fieldOtherText = fieldOtherText ?? <String, String>{};
+
+  String? selectedOption;
+  Set<String> selectedOptions;
+  bool otherEnabled;
+  String otherText;
+  Map<String, dynamic> answers;
+  Map<String, bool> fieldOtherEnabled;
+  Map<String, String> fieldOtherText;
+}
+
 class HumanApproval {
   const HumanApproval({
     required this.id,
@@ -1451,6 +1552,10 @@ class HumanApproval {
     this.decidedBy,
     this.createdAt = '',
     this.decidedAt,
+    this.multiSelect = false,
+    this.allowOther = false,
+    this.fields = const [],
+    this.answers,
   });
 
   final int id;
@@ -1476,6 +1581,13 @@ class HumanApproval {
   /// The option the human picked, once a multi-choice approval is decided.
   final String? selectedOption;
 
+  /// Interactive form flags and structured field schema. Legacy payloads
+  /// default to false/empty, preserving existing choice-only cards.
+  final bool multiSelect;
+  final bool allowOther;
+  final List<ApprovalField> fields;
+  final Map<String, dynamic>? answers;
+
   final String? decisionNote;
   final String? decidedBy;
   final String createdAt;
@@ -1485,6 +1597,9 @@ class HumanApproval {
 
   bool get isCancelled => status.trim().toLowerCase() == 'cancelled';
 
+  bool get requiresInput =>
+      fields.isNotEmpty || multiSelect || options.isNotEmpty;
+
   HumanApproval copyWith({
     String? status,
     List<String>? options,
@@ -1492,6 +1607,10 @@ class HumanApproval {
     String? decisionNote,
     String? decidedBy,
     String? decidedAt,
+    bool? multiSelect,
+    bool? allowOther,
+    List<ApprovalField>? fields,
+    Map<String, dynamic>? answers,
   }) => HumanApproval(
     id: id,
     requesterId: requesterId,
@@ -1510,6 +1629,10 @@ class HumanApproval {
     decidedBy: decidedBy ?? this.decidedBy,
     createdAt: createdAt,
     decidedAt: decidedAt ?? this.decidedAt,
+    multiSelect: multiSelect ?? this.multiSelect,
+    allowOther: allowOther ?? this.allowOther,
+    fields: fields ?? this.fields,
+    answers: answers ?? this.answers,
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -1530,6 +1653,10 @@ class HumanApproval {
     'decided_by': decidedBy,
     'created_at': createdAt,
     'decided_at': decidedAt,
+    'multi_select': multiSelect,
+    'allow_other': allowOther,
+    'fields': fields.map((field) => field.toJson()).toList(),
+    'answers': answers,
   };
 
   factory HumanApproval.fromJson(Map<String, dynamic> json) => HumanApproval(
@@ -1550,6 +1677,11 @@ class HumanApproval {
     decidedBy: json['decided_by']?.toString(),
     createdAt: (json['created_at'] ?? '').toString(),
     decidedAt: json['decided_at']?.toString(),
+    multiSelect:
+        json['multi_select'] == true || json['multiSelect'] == true,
+    allowOther: json['allow_other'] == true || json['allowOther'] == true,
+    fields: _parseApprovalFields(json['fields']),
+    answers: _parseApprovalAnswers(json['answers']),
   );
 
   /// Parses `options` defensively: non-list or legacy payloads yield an
@@ -1563,6 +1695,42 @@ class HumanApproval {
     }
     return List<String>.unmodifiable(values);
   }
+
+  static List<ApprovalField> _parseApprovalFields(Object? raw) {
+    if (raw is! List) return const <ApprovalField>[];
+    final fields = <ApprovalField>[];
+    for (final entry in raw) {
+      if (entry is Map) {
+        fields.add(
+          ApprovalField.fromJson(Map<String, dynamic>.from(entry)),
+        );
+      }
+    }
+    return List<ApprovalField>.unmodifiable(fields);
+  }
+
+  static Map<String, dynamic>? _parseApprovalAnswers(Object? raw) {
+    if (raw is! Map) return null;
+    return Map<String, dynamic>.from(raw);
+  }
+}
+
+List<ApprovalField> _parseApprovalFieldsHelper(Object? raw) {
+  if (raw is! List) return const <ApprovalField>[];
+  final fields = <ApprovalField>[];
+  for (final entry in raw) {
+    if (entry is Map) {
+      fields.add(
+        ApprovalField.fromJson(Map<String, dynamic>.from(entry)),
+      );
+    }
+  }
+  return List<ApprovalField>.unmodifiable(fields);
+}
+
+Map<String, dynamic>? _parseApprovalAnswersHelper(Object? raw) {
+  if (raw is! Map) return null;
+  return Map<String, dynamic>.from(raw);
 }
 
 class LinkSafetyReason {
@@ -5632,6 +5800,10 @@ class CeoInboxDecideItem {
     this.sourceRoomLabel,
     required this.createdAt,
     required this.ageMs,
+    this.multiSelect = false,
+    this.allowOther = false,
+    this.fields = const [],
+    this.answers,
   });
 
   final String key;
@@ -5650,6 +5822,34 @@ class CeoInboxDecideItem {
   final String? sourceRoomLabel;
   final String createdAt;
   final int ageMs;
+  final bool multiSelect;
+  final bool allowOther;
+  final List<ApprovalField> fields;
+  final Map<String, dynamic>? answers;
+
+  bool get requiresInput =>
+      fields.isNotEmpty || multiSelect || options.isNotEmpty;
+
+  /// Adapts this inbox row into the shared approval form model.
+  HumanApproval toHumanApproval() => HumanApproval(
+    id: id,
+    requesterId: requesterId,
+    requesterAlias: requesterAlias,
+    targetHumanId: targetHumanId,
+    sourceRoomId: sourceRoomId ?? '',
+    sourceRoomLabel: sourceRoomLabel ?? '',
+    sourceMessageId: sourceMessageId,
+    relayMessageId: relayMessageId,
+    title: title,
+    summary: summary,
+    status: status,
+    options: options,
+    multiSelect: multiSelect,
+    allowOther: allowOther,
+    fields: fields,
+    answers: answers,
+    createdAt: createdAt,
+  );
 
   factory CeoInboxDecideItem.fromJson(Map<String, dynamic> json) {
     int? optInt(dynamic value) => value is num
@@ -5671,12 +5871,21 @@ class CeoInboxDecideItem {
       sourceMessageId: optInt(json['source_message_id']),
       relayMessageId: optInt(json['relay_message_id']),
       options: rawOptions is List
-          ? List<String>.unmodifiable(rawOptions.map((e) => e.toString()))
+          ? List<String>.unmodifiable(
+              rawOptions
+                  .map((e) => e?.toString().trim() ?? '')
+                  .where((value) => value.isNotEmpty),
+            )
           : const [],
       status: (json['status'] ?? 'pending').toString(),
       sourceRoomLabel: _stringOrNull(json['source_room_label']),
       createdAt: (json['created_at'] ?? '').toString(),
       ageMs: _intOr(json['age_ms'], 0),
+      multiSelect:
+          json['multi_select'] == true || json['multiSelect'] == true,
+      allowOther: json['allow_other'] == true || json['allowOther'] == true,
+      fields: _parseApprovalFieldsHelper(json['fields']),
+      answers: _parseApprovalAnswersHelper(json['answers']),
     );
   }
 }
@@ -5900,6 +6109,10 @@ class CeoInboxSnapshot {
         ageMs: createdMs == null
             ? 0
             : effectiveNow.millisecondsSinceEpoch - createdMs,
+        multiSelect: approval.multiSelect,
+        allowOther: approval.allowOther,
+        fields: approval.fields,
+        answers: approval.answers,
       );
     }).toList();
 
