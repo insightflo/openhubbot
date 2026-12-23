@@ -2,11 +2,12 @@ use super::hubbot_chat_tool_definitions;
 use super::hubbot_core_tool_definitions;
 use super::{
     HubBotAction, PeerInfo, ProgressNotificationContext, action_live_preflight_error,
-    action_preflight_error, action_preview_lines, action_preview_lines_with_context,
-    action_summary, action_summary_with_context, approval_preflight_error, classify_target_peer,
-    coalesce_actions, denial_message, evaluate_action, execute_broker_action,
-    execute_broker_action_with_jobs, is_broker_error_result, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, routine_tool_allowed, tool_spec,
+    action_live_preflight_pinning_alias, action_preflight_error, action_preview_lines,
+    action_preview_lines_with_context, action_summary, action_summary_with_context,
+    approval_preflight_error, classify_target_peer, coalesce_actions, denial_message,
+    evaluate_action, execute_broker_action, execute_broker_action_with_jobs,
+    is_broker_error_result, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
+    routine_tool_allowed, tool_spec,
 };
 use super::{
     TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
@@ -1055,7 +1056,7 @@ async fn executes_read_room_messages_since_id_and_returns_next_cursor() {
 }
 
 #[tokio::test]
-async fn executes_fleet_health_audit_from_context_without_network() {
+async fn fleet_health_audit_marks_unregistered_agents_unknown_when_peer_list_fails() {
     let (client, server) = client_and_server(|_| (500, json!({"error": "unexpected"}))).await;
     let mut ctx = context();
     ctx.briefing = json!({"hub_version": "2.0.0"});
@@ -1098,6 +1099,21 @@ async fn executes_fleet_health_audit_from_context_without_network() {
         execute_broker_action(&HubBotAction::FleetHealthAudit, &client, &ctx, "human").await;
     assert!(result.ok, "{}", result.message);
     let audit = &result.data["audit"];
+    assert!(
+        audit["unregistered_host_agents"].is_null(),
+        "audit: {audit}"
+    );
+    assert!(
+        audit["unregistered_host_agents_error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("확인 불가")),
+        "audit: {audit}"
+    );
+    assert!(
+        result.message.contains("미등록 하위 에이전트 확인 불가"),
+        "message: {}",
+        result.message
+    );
     assert_eq!(
         audit["outdated_peers"]
             .as_array()
@@ -1128,8 +1144,11 @@ async fn executes_fleet_health_audit_from_context_without_network() {
         1
     );
     assert!(
-        server.requests().is_empty(),
-        "fleet audit is context-local and must not hit the broker"
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET" && request.path == "/api/peers"),
+        "fleet audit only reads the live peer list"
     );
 }
 
@@ -4503,7 +4522,19 @@ fn coo_policy_gates_provisioning_and_room_management() {
         register_action("랩 호스트", "agent-2"),
         add_cli_action("랩 호스트", "pi"),
     ] {
-        assert_interactive_confirmation_ladder(&action, &peers);
+        // No confirmation-disabled shortcut: provisioning always confirms.
+        assert_eq!(
+            evaluate_interactive(&action, &peers, false, false),
+            DECISION_REQUIRE_CONFIRMATION
+        );
+        assert_eq!(
+            evaluate_interactive(&action, &peers, true, false),
+            DECISION_REQUIRE_CONFIRMATION
+        );
+        assert_eq!(
+            evaluate_interactive(&action, &peers, true, true),
+            DECISION_ALLOW
+        );
         assert_eq!(
             evaluate_unattended(&action, &peers, true),
             DECISION_DENY,
@@ -5403,7 +5434,14 @@ async fn executes_list_host_capabilities_with_installed_filtering() {
 
 #[tokio::test]
 async fn executes_register_host_agent_with_derived_alias() {
-    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": "bot-13"}))).await;
+    let (client, server) = client_and_server(|request| {
+        if request.method == "GET" {
+            (200, json!({"peers": coo_peer_rows()}))
+        } else {
+            (201, json!({"ok": true, "id": "bot-13"}))
+        }
+    })
+    .await;
     let action = HubBotAction::RegisterHostAgent {
         host_id: "랩 호스트".to_owned(),
         agent_id: "agent-2".to_owned(),
@@ -5419,10 +5457,11 @@ async fn executes_register_host_agent_with_derived_alias() {
         result.message
     );
     let requests = server.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[0].path, "/api/peers");
-    let body: Value = serde_json::from_str(&requests[0].body).expect("peer body");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].path, "/api/peers");
+    let body: Value = serde_json::from_str(&requests[1].body).expect("peer body");
     assert_eq!(body["alias"], "분석가");
     assert_eq!(body["kind"], "openbot");
     assert_eq!(body["host_id"], "host-9");
@@ -7108,12 +7147,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_45_core_and_71_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_48_core_and_71_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        45,
-        "hubbot_core_tool_definitions must expose exactly 45 Core tools"
+        48,
+        "hubbot_core_tool_definitions must expose exactly 48 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7177,6 +7216,10 @@ fn core_and_chat_tool_definitions_expose_exact_45_core_and_71_total_surfaces() {
         "list_skills",
         "create_custom_skill",
         "update_custom_skill",
+        // Host inventory and provisioning (3)
+        "list_host_capabilities",
+        "register_host_agent",
+        "add_host_cli_bot",
         // Embedded self-operator manual + living field note updates (2)
         "read_operator_manual",
         "update_operator_manual_note",
@@ -7187,16 +7230,10 @@ fn core_and_chat_tool_definitions_expose_exact_45_core_and_71_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 45);
+    assert_eq!(chat_default.len(), 48);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
-    for excluded in [
-        "plan_mission",
-        "launch_mission",
-        "register_host_agent",
-        "add_host_cli_bot",
-        "suppress_false_positive",
-    ] {
+    for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
         assert!(
             !chat_default_set.contains(excluded),
             "Extended-only tool `{excluded}` must be excluded when extended_tools=false"
@@ -8958,4 +8995,200 @@ async fn list_skills_summary_caps_twenty_max_length_custom_skills_and_detail_ret
     let serialized_data = serde_json::to_string(&detail.data).expect("serialize detail data");
     assert!(!serialized_data.contains(&prompts[0]));
     assert_eq!(server.requests().len(), 2);
+}
+
+const TUBE_AGENT_ID: &str = "agent-0f9d29db-0ad7-4a6f-bc3d-8e8af8c4b1d0";
+
+fn tube_host_row(agents: Value) -> Value {
+    json!({
+        "id": "host-mac",
+        "alias": "OpenBot-Mac",
+        "display_name": "OpenBot-Mac",
+        "kind": "openbot-host",
+        "role": "host",
+        "status": "online",
+        "agents": agents
+    })
+}
+
+/// Turn context as `slimInternalContextPeers()` emits it: no `agents`.
+fn slim_host_context() -> BrokerContext {
+    let mut host = tube_host_row(json!([]));
+    host.as_object_mut().expect("host row").remove("agents");
+    BrokerContext {
+        peers: vec![host],
+        ..BrokerContext::default()
+    }
+}
+
+#[test]
+fn host_provisioning_always_requires_confirmation_and_stays_denied_in_routines() {
+    let peers = parse_peer_infos(&coo_peer_rows());
+    for action in [
+        register_action("랩 호스트", "agent-2"),
+        add_cli_action("랩 호스트", "pi"),
+    ] {
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_REQUIRE_CONFIRMATION,
+            "{action:?}"
+        );
+        assert_eq!(
+            evaluate_action(&action, &peers, false, true, false, false),
+            DECISION_ALLOW,
+            "{action:?}"
+        );
+        for confirmed in [false, true] {
+            assert_eq!(
+                evaluate_action(&action, &peers, false, confirmed, true, true),
+                DECISION_DENY,
+                "{action:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn add_host_cli_bot_preview_shows_auto_approve_state() {
+    let ctx = coo_context();
+    let peers = parse_peer_infos(&ctx.peers);
+    for (auto_approve, label) in [
+        (Some(true), "자동 승인: 허용"),
+        (Some(false), "자동 승인: 차단"),
+        (None, "자동 승인: 차단"),
+    ] {
+        let mut action = add_cli_action("랩 호스트", "pi");
+        if let HubBotAction::AddHostCliBot {
+            auto_approve: value,
+            ..
+        } = &mut action
+        {
+            *value = auto_approve;
+        }
+        for context in [Some(&ctx), None] {
+            let preview = action_preview_lines_with_context(&action, &peers, context).join("\n");
+            assert!(preview.contains(label), "preview: {preview}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn fleet_health_audit_lists_live_unregistered_agents_with_a_cap() {
+    let agents: Vec<Value> = (0..25)
+        .map(|index| json!({"id": format!("agent-{index:02}"), "name": format!("일꾼{index:02}")}))
+        .collect();
+    let rows = vec![tube_host_row(Value::Array(agents))];
+    let (client, _server) = client_and_server(move |_| (200, json!({"peers": rows.clone()}))).await;
+    let ctx = slim_host_context();
+
+    let audit =
+        execute_broker_action(&HubBotAction::FleetHealthAudit, &client, &ctx, "human").await;
+    assert!(audit.ok, "{}", audit.message);
+    assert!(
+        audit.message.starts_with(
+            "인프라 감사 완료: 미등록 하위 에이전트 25건 (OpenBot-Mac: 일꾼00, OpenBot-Mac: 일꾼01, OpenBot-Mac: 일꾼02 등)"
+        ),
+        "message: {}",
+        audit.message
+    );
+    let host = &audit.data["audit"]["unregistered_host_agents"][0];
+    assert_eq!(host["agents"].as_array().expect("agents").len(), 20);
+    assert_eq!(host["unregistered_count"], 25);
+    assert_eq!(host["truncated"], true);
+    assert_eq!(host["host_status"], "online");
+
+    let listing = execute_broker_action(
+        &HubBotAction::ListHostCapabilities { host_id: None },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert_eq!(
+        listing.data["hosts"][0]["unregistered_agents"]
+            .as_array()
+            .expect("agents")
+            .len(),
+        25,
+        "registration needs every id"
+    );
+}
+
+#[tokio::test]
+async fn register_host_agent_derives_alias_from_live_peers_when_context_is_slim() {
+    let rows = vec![tube_host_row(
+        json!([{"id": TUBE_AGENT_ID, "name": "튜브"}]),
+    )];
+    let (client, server) = client_and_server(move |request| {
+        if request.method == "GET" {
+            (200, json!({"peers": rows.clone()}))
+        } else {
+            (201, json!({"ok": true}))
+        }
+    })
+    .await;
+    let ctx = slim_host_context();
+
+    let mut action = register_action("OpenBot-Mac", TUBE_AGENT_ID);
+    let refusal = action_live_preflight_pinning_alias(&mut action, &ctx, &client, "human").await;
+    assert_eq!(refusal, None);
+    assert!(
+        matches!(&action, HubBotAction::RegisterHostAgent { alias: Some(alias), .. } if alias == "튜브"),
+        "{action:?}"
+    );
+    let peers = parse_peer_infos(&ctx.peers);
+    let summary = action_summary_with_context(&action, &peers, Some(&ctx));
+    assert!(summary.contains("새 봇 '튜브'"), "summary: {summary}");
+    let preview = action_preview_lines_with_context(&action, &peers, Some(&ctx)).join("\n");
+    assert!(preview.contains("새 봇 별칭: 튜브"), "preview: {preview}");
+
+    let result = execute_broker_action(
+        &register_action("OpenBot-Mac", TUBE_AGENT_ID),
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    let post = requests.last().expect("post");
+    let body: Value = serde_json::from_str(&post.body).expect("peer body");
+    assert_eq!(body["alias"], "튜브");
+}
+
+#[tokio::test]
+async fn register_host_agent_refuses_unresolvable_or_conflicting_alias_without_posting() {
+    let cases = [
+        // No live name to derive from: never mint a raw-id alias.
+        (
+            vec![tube_host_row(json!([]))],
+            "별칭(alias)을 지정해 주세요",
+        ),
+        (
+            vec![
+                tube_host_row(json!([{"id": TUBE_AGENT_ID, "name": "튜브"}])),
+                json!({"id": "bot-9", "alias": "튜브", "role": "bot", "status": "online"}),
+            ],
+            "이미 등록된 피어가 사용 중입니다",
+        ),
+    ];
+    for (rows, expected) in cases {
+        let (client, server) =
+            client_and_server(move |_| (200, json!({"peers": rows.clone()}))).await;
+        let ctx = slim_host_context();
+        let action = register_action("OpenBot-Mac", TUBE_AGENT_ID);
+        let refusal = action_live_preflight_error(&action, &ctx, &client, "human")
+            .await
+            .expect("preflight refusal");
+        assert!(refusal.contains(expected), "refusal: {refusal}");
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(!result.ok);
+        assert!(result.message.contains(expected), "{}", result.message);
+        assert!(
+            server
+                .requests()
+                .iter()
+                .all(|request| request.method == "GET")
+        );
+    }
 }

@@ -11900,7 +11900,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_45_core_by_default_and_71_when_extended() {
+async fn foreground_and_background_turns_advertise_48_core_by_default_and_71_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -11916,7 +11916,7 @@ async fn foreground_and_background_turns_advertise_45_core_by_default_and_71_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 45_usize), (true, 71_usize)] {
+    for (extended, expected_count) in [(false, 48_usize), (true, 71_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
@@ -15625,4 +15625,75 @@ fn voice_and_bot_dm_meters_never_carry_the_progress_nudge() {
         plain,
         "unattended routine"
     );
+}
+
+#[tokio::test]
+async fn slim_context_host_registration_stages_and_executes_with_live_derived_alias() {
+    const AGENT_ID: &str = "agent-0f9d29db-0ad7-4a6f-bc3d-8e8af8c4b1d0";
+    let llm = MockHttpServer::start(move |_| {
+        (
+            200,
+            openai_response_tool(&[(
+                "register_host_agent",
+                json!({"host_id": "OpenBot-Mac", "agent_id": AGENT_ID}),
+            )]),
+        )
+    })
+    .await;
+    // Context peers carry no `agents`, like `slimInternalContextPeers()`.
+    let slim_host = json!({
+        "id": "host-mac",
+        "alias": "OpenBot-Mac",
+        "display_name": "OpenBot-Mac",
+        "kind": "openbot-host",
+        "status": "online"
+    });
+    let mut live_host = slim_host.clone();
+    live_host["agents"] = json!([{"id": AGENT_ID, "name": "튜브"}]);
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {"confirm_before_action": false},
+                    "peers": [slim_host.clone()]
+                }),
+            )
+        } else if request.method == "GET" && request.path == "/api/peers" {
+            (200, json!({"peers": [live_host.clone()]}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut config = test_config(&llm.url("/v1"));
+    config.confirm_before_action = false;
+    let staged = engine
+        .handle_turn(turn_request("튜브 에이전트 등록해줘", config.clone()))
+        .await;
+    assert!(staged.staged, "provisioning must always stage: {staged:?}");
+    assert!(
+        staged.text.contains("새 봇 별칭: 튜브"),
+        "preview: {}",
+        staged.text
+    );
+    assert!(
+        !broker
+            .requests()
+            .iter()
+            .any(|request| request.method == "POST" && request.path == "/api/peers"),
+        "registration must wait for confirmation"
+    );
+
+    let confirmed = engine.handle_turn(turn_request("확인", config)).await;
+    assert!(confirmed.ok, "confirm turn: {confirmed:?}");
+    let post = broker
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST" && request.path == "/api/peers")
+        .expect("registration POST");
+    let body: Value = serde_json::from_str(&post.body).expect("peer body");
+    assert_eq!(body["alias"], "튜브");
+    assert_eq!(body["agent_id"], AGENT_ID);
 }

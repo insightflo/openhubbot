@@ -1185,7 +1185,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (45) are advertised by default on foreground chat and
+/// `Core` tools (48) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (26) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1510,19 +1510,6 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         false,
         false,
     ),
-    inspection("list_host_capabilities", ToolSurface::Extended, false),
-    mutation(
-        "register_host_agent",
-        ToolSurface::Extended,
-        ACTION_PEER_INFRA,
-        false,
-    ),
-    mutation(
-        "add_host_cli_bot",
-        ToolSurface::Extended,
-        ACTION_PEER_INFRA,
-        false,
-    ),
     mutation(
         "update_room",
         ToolSurface::Core,
@@ -1536,6 +1523,19 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         false,
     ),
     mutation("decide_approval", ToolSurface::Core, ACTION_APPROVAL, false),
+    inspection("list_host_capabilities", ToolSurface::Core, false),
+    mutation(
+        "register_host_agent",
+        ToolSurface::Core,
+        ACTION_PEER_INFRA,
+        false,
+    ),
+    mutation(
+        "add_host_cli_bot",
+        ToolSurface::Core,
+        ACTION_PEER_INFRA,
+        false,
+    ),
     mutation(
         "create_watcher",
         ToolSurface::Core,
@@ -1623,7 +1623,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 45-tool Core surface, preserving
+/// LLM tool definitions for the default 48-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1633,7 +1633,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 45-tool Core surface when `extended_tools` is `false`, or all 71 tools
+/// the 48-tool Core surface when `extended_tools` is `false`, or all 71 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -4062,14 +4062,18 @@ pub fn evaluate_action(
         return DECISION_DENY;
     }
     let gate = GateFlags {
-        // Living-manual writes can never bypass human confirmation, even when
-        // the workspace disables `confirm_before_action`.
+        // Living-manual writes, custom-skill authoring, and host provisioning
+        // (a new process/permission surface on a real machine) can never bypass
+        // human confirmation, even when the workspace disables
+        // `confirm_before_action`. Unattended routines stay denied by the gate.
         confirm_before_action: confirm_before_action
             || matches!(
                 action,
                 HubBotAction::UpdateOperatorManualNote { .. }
                     | HubBotAction::CreateCustomSkill { .. }
                     | HubBotAction::UpdateCustomSkill { .. }
+                    | HubBotAction::RegisterHostAgent { .. }
+                    | HubBotAction::AddHostCliBot { .. }
             ),
         is_confirmed,
         is_unattended_routine,
@@ -4440,23 +4444,216 @@ fn effective_register_alias(host: &PeerInfo, agent_id: &str, explicit: Option<&S
     {
         return alias.to_owned();
     }
+    host_agent_name(host, agent_id)
+        .unwrap_or_else(|| agent_id.trim())
+        .to_owned()
+}
+
+/// Non-blank display name a host reports for one of its sub-agents.
+fn host_agent_name<'a>(host: &'a PeerInfo, agent_id: &str) -> Option<&'a str> {
     host.agents
         .iter()
         .find(|agent| {
             agent
                 .get("id")
                 .and_then(Value::as_str)
+                .is_some_and(|id| id == agent_id.trim())
+        })
+        .and_then(|agent| agent.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// Validate one sub-agent registration against the **live** peer list and
+/// return the alias to register. Turn context peers are slimmed by the broker
+/// (no `agents`, no `agent_id`), so only live rows can prove membership,
+/// duplication, and the default alias. Shared by pre-staging and execution.
+fn live_register_host_agent_alias(
+    host: &PeerInfo,
+    agent_id: &str,
+    explicit: Option<&String>,
+    live_peers: &[PeerInfo],
+) -> Result<String, String> {
+    let agent_id = agent_id.trim();
+    if !host
+        .status
+        .as_deref()
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("online")
+    {
+        return Err(format!(
+            "⛔ 호스트 '{}'이(가) 현재 오프라인이라 하위 에이전트를 등록할 수 없습니다. 호스트를 먼저 연결해 주세요.",
+            host.display_label()
+        ));
+    }
+    if !host.agents.is_empty()
+        && !host.agents.iter().any(|agent| {
+            agent
+                .get("id")
+                .and_then(Value::as_str)
                 .is_some_and(|id| id == agent_id)
         })
-        .and_then(|agent| {
-            agent
-                .get("name")
-                .and_then(Value::as_str)
+    {
+        return Err(format!(
+            "⛔ 호스트 '{}'에 하위 에이전트 '{}'이(가) 없습니다.",
+            host.display_label(),
+            agent_id
+        ));
+    }
+    let already_registered = live_peers.iter().any(|peer| {
+        peer.host_id
+            .as_deref()
+            .is_some_and(|host_id| host_id == host.id)
+            && peer
+                .agent_id
+                .as_deref()
+                .is_some_and(|peer_agent| peer_agent == agent_id)
+    });
+    if already_registered {
+        return Err(format!(
+            "⛔ 호스트 '{}'의 하위 에이전트 '{}'은(는) 이미 봇으로 등록되어 있습니다.",
+            host.display_label(),
+            agent_id
+        ));
+    }
+    let alias = explicit
+        .map(|alias| alias.trim())
+        .filter(|alias| !alias.is_empty())
+        .or_else(|| host_agent_name(host, agent_id))
+        .ok_or_else(|| {
+            format!(
+                "⛔ 호스트 '{}'의 실시간 목록에서 하위 에이전트 '{}'의 이름을 확인할 수 없어 봇 별칭을 자동으로 정할 수 없습니다. 별칭(alias)을 지정해 주세요.",
+                host.display_label(),
+                agent_id
+            )
+        })?;
+    if let Some(error) = alias_preflight_error(alias) {
+        return Err(error);
+    }
+    // The broker compares new aliases against existing `alias` and `id`.
+    if live_peers.iter().any(|peer| {
+        peer.id.eq_ignore_ascii_case(alias)
+            || peer
+                .alias
+                .as_deref()
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(alias))
+    }) {
+        return Err(format!(
+            "⛔ 봇 별칭 '{alias}'은(는) 이미 등록된 피어가 사용 중입니다. 다른 별칭을 지정해 주세요."
+        ));
+    }
+    Ok(alias.to_owned())
+}
+
+/// One host's registration inventory derived from the live peer list.
+struct HostAgentInventory<'a> {
+    host: &'a PeerInfo,
+    registered: Vec<&'a PeerInfo>,
+    /// `{id, name}` rows for reported sub-agents with no registered bot.
+    unregistered: Vec<Value>,
+}
+
+/// Every host (offline ones included) with its registered bots and
+/// unregistered sub-agents. Shared by `list_host_capabilities` and
+/// `fleet_health_audit` so both classify identically; `peers` must be the
+/// live `GET /api/peers` rows, not the slimmed turn context.
+fn collect_unregistered_host_agents(peers: &[PeerInfo]) -> Vec<HostAgentInventory<'_>> {
+    peers
+        .iter()
+        .filter(|peer| classify_peer_info(peer) == TARGET_HOST)
+        .map(|host| {
+            let registered: Vec<&PeerInfo> = peers
+                .iter()
+                .filter(|peer| {
+                    peer.host_id
+                        .as_deref()
+                        .is_some_and(|host_id| host_id == host.id)
+                        && is_assignable_agent(classify_peer_info(peer))
+                })
+                .collect();
+            let registered_agent_ids: Vec<&str> = registered
+                .iter()
+                .filter_map(|peer| peer.agent_id.as_deref())
                 .map(str::trim)
-                .filter(|name| !name.is_empty())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let unregistered = host
+                .agents
+                .iter()
+                .filter(|agent| {
+                    let id = agent
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or_default();
+                    !id.is_empty() && !registered_agent_ids.contains(&id)
+                })
+                .map(|agent| {
+                    json!({
+                        "id": agent.get("id").cloned().unwrap_or(Value::Null),
+                        "name": agent.get("name").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            HostAgentInventory {
+                host,
+                registered,
+                unregistered,
+            }
         })
-        .map(str::to_owned)
-        .unwrap_or_else(|| agent_id.trim().to_owned())
+        .collect()
+}
+
+/// Per-host preview cap for unregistered sub-agents in `fleet_health_audit`.
+/// `list_host_capabilities` stays uncapped: registration needs every id.
+const FLEET_AUDIT_AGENT_PREVIEW_LIMIT: usize = 20;
+const FLEET_AUDIT_SAMPLE_NAMES: usize = 3;
+
+/// Audit rows for hosts that still have unregistered sub-agents, plus the
+/// short phrase that leads the audit summary (so result truncation keeps it).
+fn fleet_unregistered_host_agents(peers: &[PeerInfo]) -> (Vec<Value>, String) {
+    let mut total = 0_usize;
+    let mut samples: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    for entry in collect_unregistered_host_agents(peers) {
+        let count = entry.unregistered.len();
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        let host_name = entry.host.display_label();
+        for agent in &entry.unregistered {
+            if samples.len() >= FLEET_AUDIT_SAMPLE_NAMES {
+                break;
+            }
+            let name = ["name", "id"]
+                .iter()
+                .filter_map(|key| agent.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|value| !value.is_empty())
+                .unwrap_or_default();
+            samples.push(format!("{host_name}: {}", clip_chars(name, 40)));
+        }
+        rows.push(json!({
+            "host_id": entry.host.id,
+            "host_name": host_name,
+            "host_status": entry.host.status.clone().unwrap_or_default(),
+            "registration_note": "하위 에이전트 등록은 온라인 호스트에서만 가능합니다. 전체 목록은 list_host_capabilities로 확인하세요.",
+            "agents": entry
+                .unregistered
+                .iter()
+                .take(FLEET_AUDIT_AGENT_PREVIEW_LIMIT)
+                .collect::<Vec<_>>(),
+            "unregistered_count": count,
+            "truncated": count > FLEET_AUDIT_AGENT_PREVIEW_LIMIT,
+        }));
+    }
+    let mut phrase = format!("미등록 하위 에이전트 {total}건");
+    if total > 0 {
+        let more = if total > samples.len() { " 등" } else { "" };
+        phrase.push_str(&format!(" ({}{more})", samples.join(", ")));
+    }
+    (rows, phrase)
 }
 
 /// Installed CLI names a host reports, strictly filtered by
@@ -7594,14 +7791,12 @@ fn fleet_health_audit_from_context(ctx: &BrokerContext) -> Value {
             }
         }
     }
-    let unregistered_hosts = Vec::<Value>::new();
     json!({
         "hub_version": hub_version,
         "outdated_peers": outdated,
         "offline_bots": offline,
         "degraded_bots": degraded,
         "stale_working_peers": stale_working,
-        "unregistered_host_agents": unregistered_hosts,
     })
 }
 
@@ -8382,6 +8577,18 @@ pub async fn action_live_preflight_error(
     broker: &BrokerClient,
     sender_id: &str,
 ) -> Option<String> {
+    action_live_preflight_pinning_alias(&mut action.clone(), ctx, broker, sender_id).await
+}
+
+/// [`action_live_preflight_error`] that also writes the live-derived alias into
+/// an alias-less `RegisterHostAgent`, so the confirmation card, summary, and
+/// later execution all name the same bot (never the raw sub-agent id).
+pub(crate) async fn action_live_preflight_pinning_alias(
+    action: &mut HubBotAction,
+    ctx: &BrokerContext,
+    broker: &BrokerClient,
+    sender_id: &str,
+) -> Option<String> {
     if let Some(error) = action_preflight_error(action, ctx, sender_id) {
         return Some(error);
     }
@@ -8391,7 +8598,7 @@ pub async fn action_live_preflight_error(
         evidence,
         expected_revision_ms,
         clear,
-    } = action
+    } = &*action
     {
         // Runtime hub auth token must be rejected BEFORE a confirmation card
         // is staged. `clear: true` is a delete path guarded by exact note and
@@ -8420,7 +8627,7 @@ pub async fn action_live_preflight_error(
     // cards), so refuse decide_approval upfront instead of staging a card
     // that can only fail with a 404 at the broker. Bare unit-test contexts
     // keep the sync "unknown" semantics above.
-    if let HubBotAction::DecideApproval { approval_id, .. } = action
+    if let HubBotAction::DecideApproval { approval_id, .. } = &*action
         && ctx.pending_approvals.is_empty()
         && (!ctx.mode.is_empty() || !ctx.hub_settings.is_null() || !ctx.briefing.is_null())
     {
@@ -8428,7 +8635,7 @@ pub async fn action_live_preflight_error(
             "⛔ 현재 대기 중인 승인 카드가 없어 승인 카드 #{approval_id}을(를) 처리할 수 없습니다. 추가 조회 없이 지금 바로 사용자에게 실행 불가 사유를 간결하게 안내해 주세요."
         ));
     }
-    let host_target = match action {
+    let host_target = match &*action {
         HubBotAction::RegisterHostAgent { host_id, .. }
         | HubBotAction::AddHostCliBot { host_id, .. } => host_id,
         _ => return None,
@@ -8452,50 +8659,15 @@ pub async fn action_live_preflight_error(
         }
     };
     match action {
-        HubBotAction::RegisterHostAgent { agent_id, .. } => {
-            if !host
-                .status
-                .as_deref()
-                .unwrap_or_default()
-                .eq_ignore_ascii_case("online")
-            {
-                return Some(format!(
-                    "⛔ 호스트 '{}'이(가) 현재 오프라인이라 하위 에이전트를 등록할 수 없습니다. 호스트를 먼저 연결해 주세요.",
-                    host.display_label()
-                ));
+        HubBotAction::RegisterHostAgent {
+            agent_id, alias, ..
+        } => match live_register_host_agent_alias(host, agent_id, alias.as_ref(), &live_peers) {
+            Ok(resolved) => {
+                *alias = Some(resolved);
+                None
             }
-            if !host.agents.is_empty()
-                && !host.agents.iter().any(|agent| {
-                    agent
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| id == agent_id.trim())
-                })
-            {
-                return Some(format!(
-                    "⛔ 호스트 '{}'에 하위 에이전트 '{}'이(가) 없습니다.",
-                    host.display_label(),
-                    agent_id
-                ));
-            }
-            let already_registered = live_peers.iter().any(|peer| {
-                peer.host_id
-                    .as_deref()
-                    .is_some_and(|host_id| host_id == host.id)
-                    && peer
-                        .agent_id
-                        .as_deref()
-                        .is_some_and(|peer_agent| peer_agent == agent_id.trim())
-            });
-            if already_registered {
-                return Some(format!(
-                    "⛔ 호스트 '{}'의 하위 에이전트 '{}'은(는) 이미 봇으로 등록되어 있습니다.",
-                    host.display_label(),
-                    agent_id
-                ));
-            }
-            None
-        }
+            Err(error) => Some(error),
+        },
         HubBotAction::AddHostCliBot { cli, .. } => {
             // `installed_clis` entries carry `installed: false` for missing
             // CLIs; an absent/empty capability block is unknown, not a block.
@@ -8954,7 +9126,22 @@ pub async fn execute_broker_action_with_jobs(
             }
         }
         HubBotAction::FleetHealthAudit => {
-            let audit = fleet_health_audit_from_context(ctx);
+            let mut audit = fleet_health_audit_from_context(ctx);
+            // Turn-context peers carry no `agents`/`agent_id`; only the live
+            // list can tell which sub-agents are still unregistered.
+            let unregistered = match broker.list_peers().await {
+                Ok(rows) => {
+                    let (hosts, phrase) = fleet_unregistered_host_agents(&parse_peer_infos(&rows));
+                    audit["unregistered_host_agents"] = Value::Array(hosts);
+                    phrase
+                }
+                Err(_) => {
+                    audit["unregistered_host_agents"] = Value::Null;
+                    audit["unregistered_host_agents_error"] =
+                        json!("확인 불가 (실시간 피어 목록을 조회하지 못했습니다)");
+                    "미등록 하위 에이전트 확인 불가".to_owned()
+                }
+            };
             let counts = [
                 audit["outdated_peers"].as_array().map_or(0, Vec::len),
                 audit["offline_bots"].as_array().map_or(0, Vec::len),
@@ -8963,7 +9150,7 @@ pub async fn execute_broker_action_with_jobs(
             ];
             ActionExecutionResult::success(
                 format!(
-                    "인프라 감사 완료: 구버전 {}·오프라인 {}·degraded {}·정체 {}",
+                    "인프라 감사 완료: {unregistered}·구버전 {}·오프라인 {}·degraded {}·정체 {}",
                     counts[0], counts[1], counts[2], counts[3]
                 ),
                 json!({"audit": audit}),
@@ -10029,10 +10216,10 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => return broker_error("호스트 구성 조회", error),
             };
             let infos = parse_peer_infos(&rows);
-            let hosts: Vec<&PeerInfo> = infos
-                .iter()
-                .filter(|peer| classify_peer_info(peer) == TARGET_HOST)
-                .filter(|peer| {
+            let hosts: Vec<HostAgentInventory<'_>> = collect_unregistered_host_agents(&infos)
+                .into_iter()
+                .filter(|entry| {
+                    let peer = entry.host;
                     host_id
                         .as_deref()
                         .map(str::trim)
@@ -10055,40 +10242,8 @@ pub async fn execute_broker_action_with_jobs(
             let mut total_unregistered = 0_usize;
             let mut total_installed = 0_usize;
             let mut entries = Vec::with_capacity(hosts.len());
-            for host in &hosts {
-                let registered: Vec<&PeerInfo> = infos
-                    .iter()
-                    .filter(|peer| {
-                        peer.host_id
-                            .as_deref()
-                            .is_some_and(|host_id| host_id == host.id)
-                            && is_assignable_agent(classify_peer_info(peer))
-                    })
-                    .collect();
-                let registered_agent_ids: Vec<&str> = registered
-                    .iter()
-                    .filter_map(|peer| peer.agent_id.as_deref())
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .collect();
-                let unregistered_agents: Vec<Value> = host
-                    .agents
-                    .iter()
-                    .filter(|agent| {
-                        let id = agent
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or_default();
-                        !id.is_empty() && !registered_agent_ids.contains(&id)
-                    })
-                    .map(|agent| {
-                        json!({
-                            "id": agent.get("id").cloned().unwrap_or(Value::Null),
-                            "name": agent.get("name").cloned().unwrap_or(Value::Null),
-                        })
-                    })
-                    .collect();
+            for entry in &hosts {
+                let host = entry.host;
                 // Only CLIs reported with `installed != false` count as
                 // installed; hosts reporting `installed: false` entries are
                 // filtered out here.
@@ -10106,17 +10261,17 @@ pub async fn execute_broker_action_with_jobs(
                         })
                     })
                     .collect::<Vec<_>>();
-                total_unregistered += unregistered_agents.len();
+                total_unregistered += entry.unregistered.len();
                 total_installed += installed_clis.len();
                 entries.push(json!({
                     "host_id": host.id,
                     "host_name": host.display_label(),
                     "status": host.status.clone().unwrap_or_default(),
-                    "registered_bots": registered.iter().map(|peer| json!({
+                    "registered_bots": entry.registered.iter().map(|peer| json!({
                         "id": peer.id,
                         "name": peer.display_label(),
                     })).collect::<Vec<_>>(),
-                    "unregistered_agents": unregistered_agents,
+                    "unregistered_agents": entry.unregistered,
                     "installed_clis": installed_clis,
                     "managed_cli_bots": managed_cli_bots,
                 }));
@@ -10147,13 +10302,22 @@ pub async fn execute_broker_action_with_jobs(
             role,
             summary,
         } => {
-            let Some(host) = resolve_host_peer(host_id, &peers) else {
+            let rows = match broker.list_peers().await {
+                Ok(rows) => rows,
+                Err(error) => return broker_error("하위 에이전트 등록", error),
+            };
+            let live_peers = parse_peer_infos(&rows);
+            let Some(host) = resolve_host_peer(host_id, &live_peers) else {
                 return ActionExecutionResult::failure(format!(
                     "호스트({})을(를) 찾을 수 없습니다.",
                     host_id.trim()
                 ));
             };
-            let effective_alias = effective_register_alias(host, agent_id, alias.as_ref());
+            let effective_alias =
+                match live_register_host_agent_alias(host, agent_id, alias.as_ref(), &live_peers) {
+                    Ok(alias) => alias,
+                    Err(error) => return ActionExecutionResult::failure(error),
+                };
             let mut payload = Map::new();
             payload.insert("alias".to_owned(), json!(effective_alias));
             payload.insert("kind".to_owned(), json!("openbot"));
