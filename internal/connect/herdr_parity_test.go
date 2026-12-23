@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,15 +129,25 @@ func TestDaemonOptInSkipRegisterAndSkipUnregister(t *testing.T) {
 		d.SkipUnregisterOnExit = true
 		d.PollInterval = 50 * time.Millisecond
 		d.HeartbeatInterval = 50 * time.Millisecond
+		sseStarted := make(chan struct{}, 1)
 		d.streamEventsFn = func(ctx context.Context, _ string, _ func(hub.Event)) error {
+			select {
+			case sseStarted <- struct{}{}:
+			default:
+			}
 			<-ctx.Done()
 			return ctx.Err()
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- d.Run(ctx) }()
-		time.Sleep(120 * time.Millisecond)
+		select {
+		case <-sseStarted: // SSE starts only after registration
+		case <-time.After(5 * time.Second):
+			t.Fatal("daemon did not start its SSE stream")
+		}
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatalf("daemon run err = %v", err)
@@ -189,15 +200,25 @@ func TestDaemonOptInSkipRegisterAndSkipUnregister(t *testing.T) {
 		d.SkipRegisterIfOnline = true
 		d.PollInterval = 50 * time.Millisecond
 		d.HeartbeatInterval = 50 * time.Millisecond
+		sseStarted := make(chan struct{}, 1)
 		d.streamEventsFn = func(ctx context.Context, _ string, _ func(hub.Event)) error {
+			select {
+			case sseStarted <- struct{}{}:
+			default:
+			}
 			<-ctx.Done()
 			return ctx.Err()
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- d.Run(ctx) }()
-		time.Sleep(120 * time.Millisecond)
+		select {
+		case <-sseStarted: // SSE starts only after registration
+		case <-time.After(5 * time.Second):
+			t.Fatal("daemon did not start its SSE stream")
+		}
 		cancel()
 		if err := <-done; err != nil {
 			t.Fatalf("daemon run err = %v", err)
@@ -209,6 +230,37 @@ func TestDaemonOptInSkipRegisterAndSkipUnregister(t *testing.T) {
 			t.Fatalf("expected default SkipUnregisterOnExit=false to call /unregister once, got %d", unregCount)
 		}
 	})
+}
+
+// waitUntil polls pending (15ms tick, 5s cap) until it returns "". It replaces
+// blind sleeps; on timeout the last pending description fails the test.
+func waitUntil(t *testing.T, pending func() string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		missing := pending()
+		if missing == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", missing)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+// stopHerdrHost must be deferred AFTER `defer ts.Close()` so that, LIFO, it runs
+// first. Without it an early t.Fatal leaves ts.Close() blocked on the open
+// /events stream until go test's 10m alarm (Issue #252).
+func stopHerdrHost(t *testing.T, cancel context.CancelFunc, shutdownSSE chan struct{}, closeSSE *sync.Once, done <-chan error) {
+	t.Helper()
+	cancel()
+	closeSSE.Do(func() { close(shutdownSSE) })
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("RunHerdrHost did not stop within 5s of cancel")
+	}
 }
 
 type fakeFullHcRunner struct {
@@ -291,6 +343,9 @@ func TestRunHerdrHostExactReclaimNoUnregisterAndStateIsolation(t *testing.T) {
 	heartbeatsByID := map[string]int{}
 	summariesByID := map[string][]string{}
 	activitiesByID := map[string][]string{}
+	pollsByID := map[string]int{}
+	shutdownSSE := make(chan struct{})
+	var closeSSE sync.Once
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -334,6 +389,12 @@ func TestRunHerdrHostExactReclaimNoUnregisterAndStateIsolation(t *testing.T) {
 			mu.Unlock()
 			fmt.Fprint(w, `{"ok":true}`)
 		case "/poll-messages":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id, _ := body["id"].(string)
+			mu.Lock()
+			pollsByID[id]++
+			mu.Unlock()
 			fmt.Fprint(w, `{"messages":[]}`)
 		case "/events":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -342,7 +403,10 @@ func TestRunHerdrHostExactReclaimNoUnregisterAndStateIsolation(t *testing.T) {
 			if flusher != nil {
 				flusher.Flush()
 			}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-shutdownSSE:
+			}
 		default:
 			fmt.Fprint(w, `{"ok":true}`)
 		}
@@ -379,7 +443,9 @@ func TestRunHerdrHostExactReclaimNoUnregisterAndStateIsolation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	defer stopHerdrHost(t, cancel, shutdownSSE, &closeSSE, done)
 	go func() {
+		defer close(done)
 		done <- RunHerdrHost(
 			ctx, base, cfg, runner,
 			2*time.Second, 50*time.Millisecond, 50*time.Millisecond,
@@ -388,7 +454,36 @@ func TestRunHerdrHostExactReclaimNoUnregisterAndStateIsolation(t *testing.T) {
 		)
 	}()
 
-	time.Sleep(180 * time.Millisecond)
+	// A child's first poll proves its daemon is past startup, so the
+	// no-register/no-unregister assertions below cover a running daemon.
+	waitUntil(t, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, id := range []string{"zc5pq1ot", "uoo2sp7p", "brjgrcv7"} {
+			if heartbeatsByID[id] == 0 {
+				return fmt.Sprintf("heartbeat from %s, got %v", id, heartbeatsByID)
+			}
+		}
+		if len(hookedChildren) != 2 {
+			return fmt.Sprintf("2 hooked children, got %d", len(hookedChildren))
+		}
+		for _, id := range []string{"uoo2sp7p", "brjgrcv7"} {
+			if pollsByID[id] == 0 {
+				return fmt.Sprintf("daemon poll from %s, got %v", id, pollsByID)
+			}
+		}
+		if !slices.ContainsFunc(activitiesByID["uoo2sp7p"], func(det string) bool {
+			return strings.Contains(det, "하위 워커 1개") && strings.Contains(det, "Worker1")
+		}) {
+			return fmt.Sprintf("child worker activity on uoo2sp7p, got %v", activitiesByID["uoo2sp7p"])
+		}
+		if !slices.ContainsFunc(summariesByID["brjgrcv7"], func(sum string) bool {
+			return strings.Contains(sum, HerdrClosedSummarySuffix)
+		}) {
+			return fmt.Sprintf("closed summary on brjgrcv7, got %v", summariesByID["brjgrcv7"])
+		}
+		return ""
+	})
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("RunHerdrHost err = %v", err)
@@ -874,7 +969,16 @@ func TestHerdrBusyPolicyRejectQueueForceAndCoalesce(t *testing.T) {
 
 	// Force prefix [예약] bypasses reject policy; once terminal becomes idle reply returns.
 	go func() {
-		time.Sleep(60 * time.Millisecond)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			runner.mu.Lock()
+			sent := len(runner.sends) > 0
+			runner.mu.Unlock()
+			if sent {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		runner.mu.Lock()
 		runner.terminals[0].Status = "idle"
 		runner.mu.Unlock()
@@ -902,8 +1006,8 @@ func TestHerdrBusyPolicyRejectQueueForceAndCoalesce(t *testing.T) {
 		Alias:             "Alpha",
 		BusyPolicy:        "queue",
 		QueueAck:          true,
-		CoalesceSec:       0.08,
-		ReplyWait:         600 * time.Millisecond,
+		CoalesceSec:       0.5, // wide enough that follow-b cannot miss follow-a's window
+		ReplyWait:         10 * time.Second,
 		ReplyPollInterval: 30 * time.Millisecond,
 	}
 
@@ -929,13 +1033,27 @@ func TestHerdrBusyPolicyRejectQueueForceAndCoalesce(t *testing.T) {
 		defer wg.Done()
 		_ = ag2.HandleMessages(context.Background(), []hub.Message{{ID: 11, FromID: "human", FromRole: "human", RoomID: "r1", Text: "follow-a"}})
 	}()
-	time.Sleep(15 * time.Millisecond)
+	waitUntil(t, func() string {
+		ag2.mu.Lock()
+		defer ag2.mu.Unlock()
+		if ag2.coalesceBuffered[11] {
+			return ""
+		}
+		return "follow-a to be buffered"
+	})
 	go func() {
 		defer wg.Done()
 		_ = ag2.HandleMessages(context.Background(), []hub.Message{{ID: 12, FromID: "human", FromRole: "human", RoomID: "r1", Text: "follow-b"}})
 	}()
 
-	time.Sleep(140 * time.Millisecond)
+	waitUntil(t, func() string {
+		runner2.mu.Lock()
+		defer runner2.mu.Unlock()
+		if len(runner2.sends) >= 2 {
+			return ""
+		}
+		return fmt.Sprintf("coalesced follow-up send, got %v", runner2.sends)
+	})
 	runner2.mu.Lock()
 	runner2.terminals[0].Status = "idle"
 	runner2.mu.Unlock()
@@ -1088,6 +1206,9 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 
 	var mu sync.Mutex
 	hbCounts := map[string]int{}
+	pollCounts := map[string]int{}
+	shutdownSSE := make(chan struct{})
+	var closeSSE sync.Once
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/heartbeat":
@@ -1101,6 +1222,12 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 		case "/list-peers":
 			fmt.Fprint(w, `{"peers":[{"id":"uoo2sp7p","alias":"Alpha","kind":"openbot","host_id":"zc5pq1ot","agent_id":"t155"}]}`)
 		case "/poll-messages":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id, _ := body["id"].(string)
+			mu.Lock()
+			pollCounts[id]++
+			mu.Unlock()
 			fmt.Fprint(w, `{"messages":[]}`)
 		case "/events":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -1109,7 +1236,10 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 			if flusher != nil {
 				flusher.Flush()
 			}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-shutdownSSE:
+			}
 		default:
 			fmt.Fprint(w, `{"ok":true}`)
 		}
@@ -1119,9 +1249,11 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 	var clkMu sync.Mutex
 	wall := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
 	mono := time.Duration(0)
+	nowCalls := 0 // only the host WakeWatch uses this clock
 	nowFn := func() time.Time {
 		clkMu.Lock()
 		defer clkMu.Unlock()
+		nowCalls++
 		return wall
 	}
 	monoFn := func() time.Duration {
@@ -1140,7 +1272,9 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	defer stopHerdrHost(t, cancel, shutdownSSE, &closeSSE, done)
 	go func() {
+		defer close(done)
 		// Use long normal intervals so ONLY WakeWatch triggers heartbeat after startup!
 		done <- RunHerdrHost(
 			ctx, base, cfg, runner,
@@ -1156,7 +1290,20 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 		)
 	}()
 
-	time.Sleep(80 * time.Millisecond)
+	// Advance the clock only after WakeWatch has its baseline and startup
+	// heartbeats are done. The child's first poll follows its daemon's startup
+	// heartbeat, so that one cannot be mistaken for the wake heartbeat.
+	waitUntil(t, func() string {
+		clkMu.Lock()
+		calls := nowCalls
+		clkMu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
+		if calls >= 1 && hbCounts["zc5pq1ot"] >= 1 && hbCounts["uoo2sp7p"] >= 1 && pollCounts["uoo2sp7p"] >= 1 {
+			return ""
+		}
+		return fmt.Sprintf("WakeWatch baseline and startup: nowCalls=%d heartbeats=%v polls=%v", calls, hbCounts, pollCounts)
+	})
 	mu.Lock()
 	hostBefore := hbCounts["zc5pq1ot"]
 	childBefore := hbCounts["uoo2sp7p"]
@@ -1173,11 +1320,11 @@ func TestRunHerdrHostWakeWatchTriggersHostAndChildRecovery(t *testing.T) {
 		if jump < time.Minute {
 			t.Fatalf("unexpected wake jump %s", jump)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("WakeWatch did not trigger host wake")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
 		hNow := hbCounts["zc5pq1ot"]
@@ -1336,7 +1483,20 @@ func TestHerdrTranscriptWiringEndToEndAndLocalUserGuard(t *testing.T) {
 				appendJSONLLine(t, compactPath, stepJSON)
 				appendJSONLLine(t, fullPath, stepJSON)
 
-				time.Sleep(50 * time.Millisecond)
+				// Hold the final reply until the live step was relayed; the
+				// sawStep assertion below reports it if that never happens.
+				relayBy := time.Now().Add(1500 * time.Millisecond)
+				for time.Now().Before(relayBy) {
+					mu.Lock()
+					relayed := slices.ContainsFunc(activities, func(a string) bool {
+						return strings.Contains(a, "Hydrating full transcript")
+					})
+					mu.Unlock()
+					if relayed {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
 
 				truncJSON := `{"type":"PLANNER_RESPONSE","step_index":2,"content":"short truncated preview...","truncated_fields":["content"]}`
 				fullJSON := `{"type":"PLANNER_RESPONSE","step_index":2,"content":"## Hydrated Final Reply\n\nAll checks passed."}`
@@ -1861,6 +2021,8 @@ func TestRunHerdrHostDynamicDiscoveryAndServedPeersAdoption(t *testing.T) {
 	deliveredDynMsg := false
 	sentMessages := map[string][]string{}
 	replyReceivedCh := make(chan struct{}, 1)
+	shutdownSSE := make(chan struct{})
+	var closeSSE sync.Once
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1960,7 +2122,10 @@ func TestRunHerdrHostDynamicDiscoveryAndServedPeersAdoption(t *testing.T) {
 			if flusher != nil {
 				flusher.Flush()
 			}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-shutdownSSE:
+			}
 		default:
 			fmt.Fprint(w, `{"ok":true}`)
 		}
@@ -2002,7 +2167,9 @@ func TestRunHerdrHostDynamicDiscoveryAndServedPeersAdoption(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	defer stopHerdrHost(t, cancel, shutdownSSE, &closeSSE, done)
 	go func() {
+		defer close(done)
 		done <- RunHerdrHost(
 			ctx, base, cfg, runner,
 			3*time.Second, 40*time.Millisecond, 40*time.Millisecond,
