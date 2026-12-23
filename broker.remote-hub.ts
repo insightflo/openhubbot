@@ -2477,6 +2477,22 @@ function enforceHubBotInternalContextByteBudget(
     if (mutated) payload.context_truncated = true;
   }
   if (!overBudget()) return payload;
+
+  // Issue #248 defense-in-depth: strip the bulky per-provider / per-model
+  // reasoning matrices from config before trimming peers, tasks, rooms, etc.
+  const rawConfig = payload.config;
+  if (rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig)) {
+    const capabilities = (rawConfig as Record<string, unknown>).reasoning_capabilities;
+    if (capabilities && typeof capabilities === "object" && !Array.isArray(capabilities)) {
+      const caps = capabilities as Record<string, unknown>;
+      if ("by_provider" in caps || "by_model" in caps) {
+        delete caps.by_provider;
+        delete caps.by_model;
+        mutated = true;
+      }
+    }
+  }
+
   payload.context_truncated = true;
   mutated = true;
 
@@ -3221,13 +3237,23 @@ function slimInternalContextCustomSkill(skill: HubBotCustomSkill): Record<string
   };
 }
 
-function compactInternalContextReasoningCapabilities(raw: unknown): Record<string, unknown> | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const caps = raw as Record<string, unknown>;
+/**
+ * Issue #248: the full reasoning capability matrix (~94KB with by_provider /
+ * by_model) stays on GET /api/hubbot/config for Web/Mobile pickers. HubBot's
+ * internal context only needs the active model's supported/levels/mechanism
+ * triple; embedding the full matrix blew the 56KB total budget and caused
+ * destructive compaction to wipe peers, tasks, rooms, and memories.
+ */
+function compactInternalContextReasoningCapabilities(raw: unknown): Record<string, unknown> {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
   return {
-    supported: caps.supported,
-    levels: caps.levels,
-    mechanism: caps.mechanism,
+    supported: source.supported === true,
+    levels: Array.isArray(source.levels)
+      ? source.levels.filter((level): level is string => typeof level === "string")
+      : [],
+    mechanism: typeof source.mechanism === "string" ? source.mechanism : "none",
   };
 }
 
@@ -3267,9 +3293,6 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     hub_capabilities: buildHubCapabilities(),
     config: {
       ...publicConfig,
-      // The internals payload only needs the *active* reasoning capability
-      // summary; `by_provider`/`by_model` enumerate every known model and
-      // would otherwise blow the 56KB internal-context budget on their own.
       reasoning_capabilities: compactInternalContextReasoningCapabilities(publicConfig.reasoning_capabilities),
       user_timezone: config.user_timezone,
       resolved_timezone: resolveHubBotUserTimeZone(config.user_timezone),
