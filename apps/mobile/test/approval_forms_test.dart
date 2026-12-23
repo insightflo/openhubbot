@@ -884,6 +884,54 @@ void main() {
     });
 
     testWidgets(
+      'approved Mode C summary keeps field labels for Mode B-reserved field ids',
+      (tester) async {
+        final approval = HumanApproval.fromJson(
+          _approvalJson(
+            id: 905,
+            status: 'approved',
+            fields: [
+              {
+                'id': 'selected_option',
+                'label': '단일 선택 필드',
+                'type': 'text',
+              },
+              {
+                'id': 'selected_options',
+                'label': '복수 선택 필드',
+                'type': 'text',
+              },
+              {
+                'id': 'other_text',
+                'label': '기타 입력 필드',
+                'type': 'text',
+              },
+            ],
+            answers: {
+              'selected_option': 'A',
+              'selected_options': 'B',
+              'other_text': 'C',
+            },
+          ),
+        );
+        await _pumpForm(tester, approval);
+
+        expect(
+          find.byKey(const ValueKey('approval-form-905-summary')),
+          findsOneWidget,
+        );
+        expect(find.text('단일 선택 필드'), findsOneWidget);
+        expect(find.text('복수 선택 필드'), findsOneWidget);
+        expect(find.text('기타 입력 필드'), findsOneWidget);
+        expect(find.text('A'), findsOneWidget);
+        expect(find.text('B'), findsOneWidget);
+        expect(find.text('C'), findsOneWidget);
+        expect(find.text('선택 항목'), findsNothing);
+        expect(find.text('직접 입력'), findsNothing);
+      },
+    );
+
+    testWidgets(
       'approved multi-select other_text-only summary skips empty selected_options and duplicate header',
       (tester) async {
         final approval = HumanApproval.fromJson(

@@ -819,6 +819,73 @@ const state = await waitForPayloads(1);
 return { payload: state.payloads[0], formExists: !!approvalForm(log, 105) };
 """
 
+_SCENARIO_DECIDED_NOTE_PREFIX = _PREAMBLE_JS + r"""
+const cases = [
+ {
+  id: 911,
+  selectedOption: '배포, 알림',
+  selectedOptions: ['배포', '알림'],
+  note: '배포, 알림 — 알림은 금요일 이후에만',
+ },
+ {
+  id: 912,
+  selectedOption: '배포',
+  selectedOptions: ['배포'],
+  note: '배포 — 배포는 내일',
+ },
+ {
+  id: 913,
+  selectedOption: '조정',
+  selectedOptions: ['조정'],
+  note: '조정 — -5% 반영',
+ },
+];
+const notes = cases.map(entry => {
+ const ap = {
+  id: entry.id,
+  status: 'approved',
+  title: '메모 접두사',
+  summary: 'decision_note 접두사 검증',
+  requester_id: 'bot',
+  multi_select: true,
+  options: entry.selectedOptions.map(value => ({ value, label: value })),
+  selected_option: entry.selectedOption,
+  selected_options: entry.selectedOptions,
+  answers: { selected_options: entry.selectedOptions },
+  decision_note: entry.note,
+ };
+ const card = document.createElement('div');
+ $A.renderApprovalAnswersSummary(ap, card);
+ const noteNode = card.querySelector('.kt-approval-resolution');
+ return noteNode ? noteNode.textContent : '';
+});
+return { notes };
+"""
+
+_SCENARIO_MODE_C_RESERVED_FIELD_IDS = _PREAMBLE_JS + r"""
+const ap = {
+ id: 905,
+ status: 'approved',
+ title: '예약 필드 ID',
+ summary: 'Mode C 필드 ID 충돌 검증',
+ requester_id: 'bot',
+ fields: [
+  { id: 'selected_option', label: '단일 선택 필드', type: 'text' },
+  { id: 'selected_options', label: '복수 선택 필드', type: 'text' },
+  { id: 'other_text', label: '기타 입력 필드', type: 'text' },
+ ],
+ answers: { selected_option: 'A', selected_options: 'B', other_text: 'C' },
+};
+const card = $A.renderApprovalCard(ap, 'chat');
+$id('ktmLog').append(card);
+const summary = card.querySelector('.ap-answers-summary');
+const rows = summary ? [...summary.querySelectorAll('.ap-answers-row')].map(row => ({
+ label: row.querySelector('dt') ? row.querySelector('dt').textContent : '',
+ value: row.querySelector('dd') ? row.querySelector('dd').textContent : '',
+})) : [];
+return { hasSummary: !!summary, rows };
+"""
+
 _SCENARIOS = [
     {"name": "mode_c_blank_optional_fields", "expr": _SCENARIO_BLANK_OPTIONAL},
     {"name": "mode_b_multi_select_other", "expr": _SCENARIO_MULTI},
@@ -830,6 +897,8 @@ _SCENARIOS = [
     {"name": "decided_readonly_summary", "expr": _SCENARIO_DECIDED_SUMMARY},
     {"name": "decided_multi_other_only", "expr": _SCENARIO_DECIDED_MULTI_OTHER_ONLY},
     {"name": "decided_multi_options_and_other", "expr": _SCENARIO_DECIDED_MULTI_OPTIONS_AND_OTHER},
+    {"name": "decided_note_prefix", "expr": _SCENARIO_DECIDED_NOTE_PREFIX},
+    {"name": "mode_c_reserved_field_ids", "expr": _SCENARIO_MODE_C_RESERVED_FIELD_IDS},
 ]
 
 _HARNESS_JS = r"""
@@ -1307,6 +1376,29 @@ class ApprovalFormsBrowserTests(unittest.TestCase):
             ],
         )
         self.assertEqual(value["noteText"], "")
+
+    def test_decided_note_strips_exact_selected_option_prefix_once(self) -> None:
+        value = self.results["decided_note_prefix"]["value"]
+        self.assertEqual(
+            value["notes"],
+            [
+                "💬 알림은 금요일 이후에만",
+                "💬 배포는 내일",
+                "💬 -5% 반영",
+            ],
+        )
+
+    def test_mode_c_reserved_field_ids_render_with_field_labels(self) -> None:
+        value = self.results["mode_c_reserved_field_ids"]["value"]
+        self.assertTrue(value["hasSummary"])
+        self.assertEqual(
+            value["rows"],
+            [
+                {"label": "단일 선택 필드", "value": "A"},
+                {"label": "복수 선택 필드", "value": "B"},
+                {"label": "기타 입력 필드", "value": "C"},
+            ],
+        )
 
 
 if __name__ == "__main__":

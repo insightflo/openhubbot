@@ -222,38 +222,58 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     final entries = <MapEntry<String, dynamic>>[];
     final selected = approval.selectedOption?.trim() ?? '';
     final answers = approval.answers ?? const <String, dynamic>{};
-    final hasAnswerSelection =
-        answers.containsKey('selected_options') ||
-        answers.containsKey('other_text');
-    if (selected.isNotEmpty && !hasAnswerSelection) {
-      entries.add(MapEntry<String, dynamic>('__selected_option__', selected));
-    }
-    for (final entry in answers.entries) {
-      if (entry.key == 'selected_option') {
-        final value = _formatSummaryValue(s, entry.value);
-        if (selected.isNotEmpty || value == '-') continue;
+    final fields = approval.fields;
+    if (fields.isNotEmpty) {
+      final hasSelectedOptionField =
+          fields.any((field) => field.id == 'selected_option');
+      if (selected.isNotEmpty &&
+          !hasSelectedOptionField &&
+          !answers.containsKey('selected_option')) {
+        entries.add(MapEntry<String, dynamic>('__selected_option__', selected));
+      }
+      for (final field in fields) {
+        if (answers.containsKey(field.id)) {
+          entries.add(MapEntry<String, dynamic>(field.id, answers[field.id]));
+        }
+      }
+      for (final entry in answers.entries) {
+        if (fields.any((field) => field.id == entry.key)) continue;
         entries.add(entry);
-        continue;
       }
-      if (entry.key == 'selected_options') {
-        final raw = entry.value;
-        final values = raw is List
-            ? raw
-                .map((item) => item?.toString().trim() ?? '')
-                .where((item) => item.isNotEmpty)
-                .toList()
-            : const <String>[];
-        if (values.isEmpty) continue;
-        entries.add(MapEntry<String, dynamic>('selected_options', values));
-        continue;
+    } else {
+      final hasAnswerSelection =
+          answers.containsKey('selected_options') ||
+          answers.containsKey('other_text');
+      if (selected.isNotEmpty && !hasAnswerSelection) {
+        entries.add(MapEntry<String, dynamic>('__selected_option__', selected));
       }
-      if (entry.key == 'other_text') {
-        final value = entry.value?.toString().trim() ?? '';
-        if (value.isEmpty) continue;
-        entries.add(MapEntry<String, dynamic>('other_text', value));
-        continue;
+      for (final entry in answers.entries) {
+        if (entry.key == 'selected_option') {
+          final value = _formatSummaryValue(s, entry.value);
+          if (selected.isNotEmpty || value == '-') continue;
+          entries.add(entry);
+          continue;
+        }
+        if (entry.key == 'selected_options') {
+          final raw = entry.value;
+          final values = raw is List
+              ? raw
+                  .map((item) => item?.toString().trim() ?? '')
+                  .where((item) => item.isNotEmpty)
+                  .toList()
+              : const <String>[];
+          if (values.isEmpty) continue;
+          entries.add(MapEntry<String, dynamic>('selected_options', values));
+          continue;
+        }
+        if (entry.key == 'other_text') {
+          final value = entry.value?.toString().trim() ?? '';
+          if (value.isEmpty) continue;
+          entries.add(MapEntry<String, dynamic>('other_text', value));
+          continue;
+        }
+        entries.add(entry);
       }
-      entries.add(entry);
     }
     final border = AppColors.teal.withValues(alpha: 0.50);
     final bg = isDark ? AppColors.darkCard : AppColors.lightCard;
@@ -328,16 +348,16 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
   }
 
   String _labelForKey(AppStrings s, String key) {
-    if (key == '__selected_option__' || key == 'selected_option') {
-      return s.t('선택 항목', 'Selected option');
-    }
-    if (key == 'selected_options') return s.t('선택 항목', 'Selected options');
-    if (key == 'other_text') return s.t('직접 입력', 'Direct input');
     for (final field in widget.approval.fields) {
       if (field.id == key) {
         return field.label.trim().isEmpty ? field.id : field.label.trim();
       }
     }
+    if (key == '__selected_option__' || key == 'selected_option') {
+      return s.t('선택 항목', 'Selected option');
+    }
+    if (key == 'selected_options') return s.t('선택 항목', 'Selected options');
+    if (key == 'other_text') return s.t('직접 입력', 'Direct input');
     return key;
   }
 

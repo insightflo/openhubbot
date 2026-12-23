@@ -895,6 +895,8 @@ function renderApprovalAnswersSummary(ap, card) {
  const otherText = topOtherText || answerOtherText;
  const selectedOption = cleanText(ap.selected_option);
  const hasAnswers = Boolean(answers && Object.keys(answers).length);
+ const fields = approvalFieldList(ap);
+ const fieldMode = fields.length > 0;
  if (!hasAnswers && !selectedOptions.length && !otherText && !selectedOption) return false;
  const dl = el('dl', 'ap-answers-summary');
  const addRow = (label, value) => {
@@ -902,11 +904,15 @@ function renderApprovalAnswersSummary(ap, card) {
   row.append(el('dt', '', label), el('dd', '', value));
   dl.append(row);
  };
- if (selectedOptions.length) addRow(t('선택 항목', 'Selected options'), selectedOptions.join(', '));
- else if (selectedOption && selectedOption !== otherText) addRow(t('선택 항목', 'Selected option'), selectedOption);
- if (otherText) addRow(t('직접 입력', 'Direct input'), otherText);
+ if (fieldMode) {
+  const hasSelectedOptionField = fields.some((field, idx) => approvalFieldId(field, idx) === 'selected_option');
+  if (selectedOption && !hasSelectedOptionField && !hasAnswerKey('selected_option')) addRow(t('선택 항목', 'Selected option'), selectedOption);
+ } else {
+  if (selectedOptions.length) addRow(t('선택 항목', 'Selected options'), selectedOptions.join(', '));
+  else if (selectedOption && selectedOption !== otherText) addRow(t('선택 항목', 'Selected option'), selectedOption);
+  if (otherText) addRow(t('직접 입력', 'Direct input'), otherText);
+ }
  if (hasAnswers) {
-  const fields = approvalFieldList(ap);
   const fieldById = new Map();
   for (const [idx, field] of fields.entries()) fieldById.set(approvalFieldId(field, idx), field);
   const keys = [];
@@ -916,8 +922,8 @@ function renderApprovalAnswersSummary(ap, card) {
   }
   for (const key of Object.keys(answers)) if (!keys.includes(key)) keys.push(key);
   for (const key of keys) {
-   if (key === 'selected_option' || key === 'selected_options' || key === 'other_text') continue;
    const field = fieldById.get(key) || null;
+   if (!field && (key === 'selected_option' || key === 'selected_options' || key === 'other_text')) continue;
    const label = field ? approvalFieldLabel(field, fields.indexOf(field)) : approvalAnswerKeyLabel(key, fields);
    const value = formatApprovalAnswerValue(answers[key], field);
    addRow(label, value);
@@ -931,16 +937,9 @@ function renderApprovalAnswersSummary(ap, card) {
    .map(cleanText)
    .filter(Boolean);
   let extra = note;
-  for (const choice of choices) {
-   if (extra === choice) {
-    extra = '';
-    break;
-   }
-   if (extra.startsWith(choice)) {
-    const rest = extra.slice(choice.length).replace(/^[\s\-:·,\u2013\u2014]+/, '').trim();
-    if (rest) extra = rest;
-   }
-  }
+  const sep = ' \u2014 ';
+  if (selectedOption && note === selectedOption) extra = '';
+  else if (selectedOption && note.startsWith(selectedOption + sep)) extra = note.slice(selectedOption.length + sep.length).trim();
   if (extra && !choices.includes(extra)) card.append(el('div', 'kt-approval-resolution', '💬 ' + extra));
  }
  return true;
