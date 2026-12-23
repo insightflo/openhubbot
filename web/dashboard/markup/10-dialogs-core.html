@@ -1122,3 +1122,84 @@
   </div>
  </form>
 </dialog>
+<!-- Phase 2 Track 3: Secret Vault dialogs -->
+<dialog id="vaultUnlockDialog" class="sv-dialog sv-unlock-dialog" aria-labelledby="vaultUnlockTitle">
+ <div class="sv-head">
+  <h2 id="vaultUnlockTitle">🔐 볼트 잠금 해제</h2>
+  <button type="button" id="vaultUnlockCloseBtn" class="sv-icon-btn" aria-label="닫기">×</button>
+ </div>
+ <p id="vaultUnlockDesc" class="sv-desc">비밀값 저장·임대 승인에는 볼트 관리자 세션이 필요합니다. 관리자 키는 이 화면 메모리에만 보관됩니다.</p>
+ <form id="vaultUnlockForm" class="sv-form" autocomplete="off">
+  <label class="sv-field" for="vaultUnlockAdminKey">
+   <span class="sv-field-label">관리자 키</span>
+   <input type="password" id="vaultUnlockAdminKey" class="sv-input" autocomplete="current-password" placeholder="CLAUDE_PEERS_VAULT_ADMIN_KEY">
+  </label>
+  <div id="vaultUnlockError" class="sv-error" role="alert" hidden></div>
+  <div class="sv-actions">
+   <button type="button" id="vaultUnlockCancelBtn" class="sv-btn">취소</button>
+   <button type="submit" id="vaultUnlockSubmitBtn" class="primary sv-btn">잠금 해제</button>
+  </div>
+ </form>
+</dialog>
+<dialog id="secretVaultDialog" class="sv-dialog sv-vault-dialog" aria-labelledby="secretVaultTitle">
+ <div class="sv-head">
+  <h2 id="secretVaultTitle">🔐 시크릿 볼트</h2>
+  <div class="sv-head-actions">
+   <span id="secretVaultStateBadge" class="sv-badge sv-state-badge" hidden></span>
+   <button type="button" id="secretVaultCloseBtn" class="sv-icon-btn" aria-label="닫기">×</button>
+  </div>
+ </div>
+ <div id="secretVaultStatus" class="sv-status" role="status" hidden></div>
+ <section id="secretVaultSetup" class="sv-setup" hidden>
+  <h3 class="sv-setup-title">볼트가 아직 설정되지 않았습니다</h3>
+  <p class="sv-setup-desc">서버 환경 변수에 볼트 관리자 키와 마스터 키를 설정한 뒤 서버를 다시 시작해 주세요.</p>
+  <ul class="sv-setup-list">
+   <li><code>CLAUDE_PEERS_VAULT_ADMIN_KEY</code>: 볼트 관리자 세션을 여는 관리자 키입니다.</li>
+   <li><code>CLAUDE_PEERS_VAULT_MASTER_KEY</code>: 저장된 비밀값을 암호화하는 마스터 키입니다.</li>
+  </ul>
+  <p class="sv-setup-desc">두 환경 변수가 모두 없으면 비밀값 저장·프록시·임대 기능을 사용할 수 없습니다. 설정 전에는 아래 관리 버튼이 열리지 않습니다.</p>
+ </section>
+ <section id="secretVaultLocked" class="sv-locked" hidden>
+  <h3 class="sv-locked-title">볼트 잠금 해제</h3>
+  <p class="sv-desc">비밀값을 조회·편집·발급·폐기하려면 관리자 키를 입력해 주세요. 세션 토큰은 브라우저 저장소에 남지 않습니다.</p>
+  <form id="vaultDialogUnlockForm" class="sv-form" autocomplete="off">
+   <label class="sv-field" for="vaultDialogAdminKey">
+    <span class="sv-field-label">관리자 키</span>
+    <input type="password" id="vaultDialogAdminKey" class="sv-input" autocomplete="current-password" placeholder="관리자 키 입력">
+   </label>
+   <div id="vaultDialogUnlockError" class="sv-error" role="alert" hidden></div>
+   <div class="sv-actions">
+    <button type="submit" id="vaultDialogUnlockBtn" class="primary sv-btn">잠금 해제</button>
+   </div>
+  </form>
+ </section>
+ <section id="secretVaultBody" class="sv-body" hidden>
+  <div class="sv-toolbar">
+   <div class="sv-tabs" role="tablist" aria-label="볼트 관리">
+    <button type="button" class="sv-tab" role="tab" id="vaultTabEntries" data-vault-tab="entries" aria-selected="true" aria-controls="vaultPanelEntries">비밀값</button>
+    <button type="button" class="sv-tab" role="tab" id="vaultTabBotKeys" data-vault-tab="bot-keys" aria-selected="false" aria-controls="vaultPanelBotKeys">봇 키</button>
+    <button type="button" class="sv-tab" role="tab" id="vaultTabLeases" data-vault-tab="leases" aria-selected="false" aria-controls="vaultPanelLeases">임시 임대</button>
+    <button type="button" class="sv-tab" role="tab" id="vaultTabAudit" data-vault-tab="audit" aria-selected="false" aria-controls="vaultPanelAudit">감사 로그</button>
+   </div>
+   <button type="button" id="vaultLockBtn" class="sv-btn sv-lock-btn">잠금</button>
+  </div>
+  <div id="vaultPanelEntries" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabEntries"></div>
+  <div id="vaultPanelBotKeys" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabBotKeys" hidden></div>
+  <div id="vaultPanelLeases" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabLeases" hidden></div>
+  <div id="vaultPanelAudit" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabAudit" hidden></div>
+ </section>
+</dialog>
+<dialog id="vaultKeyRevealDialog" class="sv-dialog sv-key-reveal-dialog" aria-labelledby="vaultKeyRevealTitle">
+ <div class="sv-head">
+  <h2 id="vaultKeyRevealTitle">🔑 새 봇 키가 발급되었습니다</h2>
+  <button type="button" id="vaultKeyRevealCloseBtn" class="sv-icon-btn" aria-label="닫기">×</button>
+ </div>
+ <div class="sv-key-warning" role="alert">이 창을 닫으면 다시 볼 수 없습니다. 지금 복사해 안전한 곳에 보관하세요.</div>
+ <div class="sv-key-banner">
+  <input type="text" id="vaultKeyRevealValue" class="sv-key-value" readonly autocomplete="off" spellcheck="false" aria-label="발급된 봇 키">
+  <button type="button" id="vaultKeyRevealCopyBtn" class="primary sv-btn">복사</button>
+ </div>
+ <div class="sv-actions">
+  <button type="button" id="vaultKeyRevealCloseActionBtn" class="sv-btn">닫기</button>
+ </div>
+</dialog>
