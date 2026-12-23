@@ -1072,6 +1072,7 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-auth-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .hubbot-auth-actions button{flex:0 1 auto}
 .hubbot-field-grid{display:grid;gap:8px}
+.hubbot-field-grid[hidden], [data-model-custom-wrap][hidden] { display: none !important; }
 .form label.hubbot-toggle-row,.hubbot-toggle-row{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg);padding:10px 12px;cursor:pointer}
 .form label.hubbot-toggle-row>span,.hubbot-toggle-row>span{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 8px;min-width:0;flex:1 1 auto;font-size:12px;line-height:1.45;color:var(--text)}
 .form label.hubbot-toggle-row>span>br,.hubbot-toggle-row>span>br{display:none}
@@ -5529,10 +5530,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <select id="hubbotApiModelSelect" name="model_select" aria-describedby="hubbotApiModelHint" style="flex:1 1 180px;min-width:0"></select>
       <button type="button" id="hubbotApiModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+      <button type="button" id="hubbotApiModelManualBtn" class="ghost sm" hidden>직접 입력</button>
      </div>
      <div id="hubbotApiModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
       <label for="hubbotApiModel">모델</label>
       <input id="hubbotApiModel" name="model" type="text" autocomplete="off" placeholder="gpt-4o-mini" aria-describedby="hubbotApiModelHint">
+      <button type="button" id="hubbotApiModelListBtn" class="ghost sm" hidden>목록에서 선택</button>
      </div>
      <span id="hubbotApiModelHint" class="hubbot-key-hint">모델 목록에서 고르거나 직접 입력하세요.</span>
      <div class="hubbot-ops-actions">
@@ -5596,10 +5599,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
       <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
        <select id="hubbotDecisionModelSelect" name="decision_model_select" style="flex:1 1 180px;min-width:0"></select>
        <button type="button" id="hubbotDecisionModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+       <button type="button" id="hubbotDecisionModelManualBtn" class="ghost sm" hidden>직접 입력</button>
       </div>
       <div id="hubbotDecisionModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
        <label for="hubbotDecisionModel">모델</label>
        <input id="hubbotDecisionModel" name="decision_model" type="text" autocomplete="off" placeholder="typesafe/jev-1.14">
+       <button type="button" id="hubbotDecisionModelListBtn" class="ghost sm" hidden>목록에서 선택</button>
       </div>
       <div id="hubbotDecisionBaseUrlWrap" class="hubbot-field-grid">
        <label for="hubbotDecisionBaseUrl">Base URL</label>
@@ -5877,10 +5882,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <select id="hubbotPrimaryModelSelect" name="primary_model_select" aria-describedby="hubbotPrimaryModelHint" style="flex:1 1 180px;min-width:0"></select>
       <button type="button" id="hubbotPrimaryModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+      <button type="button" id="hubbotPrimaryModelManualBtn" class="ghost sm" hidden>직접 입력</button>
      </div>
      <div id="hubbotPrimaryModelCustomWrap" class="hubbot-model-fields" data-model-custom-wrap>
       <label for="hubbotPrimaryModelInput">모델</label>
       <input id="hubbotPrimaryModelInput" name="primary_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5" aria-describedby="hubbotPrimaryModelHint">
+      <button type="button" id="hubbotPrimaryModelListBtn" class="ghost sm" hidden>목록에서 선택</button>
      </div>
      <span id="hubbotPrimaryModelHint" class="hubbot-key-hint" role="note"></span>
     </div>
@@ -5913,17 +5920,15 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <select id="hubbotFrontierModelSelect" name="frontier_model_select" style="flex:1 1 180px;min-width:0"></select>
       <button type="button" id="hubbotFrontierModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+      <button type="button" id="hubbotFrontierModelManualBtn" class="ghost sm" hidden>직접 입력</button>
      </div>
      <div id="hubbotFrontierModelCustomWrap" class="hubbot-model-fields" data-model-custom-wrap>
       <label for="hubbotFrontierModel">모델</label>
       <input id="hubbotFrontierModel" name="frontier_model" type="text" autocomplete="off" placeholder="claude-sonnet-4-5">
+      <button type="button" id="hubbotFrontierModelListBtn" class="ghost sm" hidden>목록에서 선택</button>
      </div>
      <span id="hubbotFrontierReasoningLabel" class="hubbot-field-label">심화 추론 수준</span>
-     <div id="hubbotFrontierReasoningGroup" class="hubbot-decision-fields" role="group" aria-label="심화 추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px">
-      <button type="button" data-frontier-effort="low" aria-pressed="false">낮음</button>
-      <button type="button" data-frontier-effort="medium" aria-pressed="false">보통</button>
-      <button type="button" data-frontier-effort="high" aria-pressed="true">높음</button>
-     </div>
+     <div id="hubbotFrontierReasoningGroup" class="hubbot-decision-fields" role="group" aria-label="심화 추론 수준 선택" style="display:flex;flex-wrap:wrap;gap:6px"></div>
     </div>
    </section>
    <section id="hubbotFallbackSection" class="hubbot-decision" role="group" aria-labelledby="hubbotFallbackTitle">
@@ -5936,10 +5941,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <div class="hubbot-ops-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <select id="hubbotFallbackModelSelect" name="fallback_model_select" style="flex:1 1 180px;min-width:0"></select>
       <button type="button" id="hubbotFallbackModelRefreshBtn" class="ghost sm" aria-label="모델 목록 새로고침">새로고침</button>
+      <button type="button" id="hubbotFallbackModelManualBtn" class="ghost sm" hidden>직접 입력</button>
      </div>
      <div id="hubbotFallbackModelCustomWrap" class="hubbot-field-grid" data-model-custom-wrap>
       <label for="hubbotFallbackModel">Model</label>
       <input id="hubbotFallbackModel" name="fallback_model" type="text" autocomplete="off" placeholder="deepseek-v4.1-flash-free">
+      <button type="button" id="hubbotFallbackModelListBtn" class="ghost sm" hidden>목록에서 선택</button>
      </div>
      <p class="hubbot-model-note" id="hubbotFallbackCredentialNote">제공자 탭에 저장된 인증·주소를 자동 사용합니다.</p>
      <span id="hubbotFallbackLegacyCredentialBadge" class="hubbot-decision-badge" hidden>기존 개별 인증 유지 중</span>
@@ -41224,54 +41231,30 @@ function hubBotNormalizeReasoningEffort(value, levels) {
  const allowed = Array.isArray(levels) && levels.length ? levels : HUBBOT_REASONING_DEFAULT_LEVELS;
  return allowed.indexOf(v) >= 0 ? v : 'auto';
 }
-// Resolves the supported reasoning levels for a provider + model from the
-// hub capabilities block, falling back to the client map. Returns levels in
-// canonical display order.
+// Unified Fast/Frontier resolver lives in 73-hubbot-web-search.js so this
+// module stays under the 2,500-line cap. It intersects per-model/provider
+// levels against the full canonical set and never narrows to the active
+// model's top-level caps.levels.
 function hubBotReasoningLevelsFor(cfg, provider, model) {
- const src = hubBotPlainObject(cfg) || {};
- const caps = hubBotPlainObject(src.reasoning_capabilities) || {};
- const known = Array.isArray(caps.levels)
-  ? caps.levels.map(l => text(l).trim().toLowerCase()).filter(l => HUBBOT_REASONING_KNOWN.has(l))
-  : [];
- const knownSet = known.length ? new Set(known) : HUBBOT_REASONING_KNOWN;
- const usable = raw => {
-  const out = [];
-  for (const item of Array.isArray(raw) ? raw : []) {
-   const l = text(item).trim().toLowerCase();
-   if (knownSet.has(l) && out.indexOf(l) < 0) out.push(l);
-  }
-  return out;
- };
- const byProvider = hubBotPlainObject(caps.by_provider) || {};
- const pid = text(provider).trim();
- const entry = hubBotPlainObject(byProvider[pid]) || hubBotPlainObject(byProvider[pid.toLowerCase()]) || null;
- const modelKey = text(model).trim();
- let levels = [];
- if (entry) {
-  const byModel = hubBotPlainObject(entry.by_model) || {};
-  const modelLevels = Array.isArray(byModel[modelKey]) ? byModel[modelKey] : (Array.isArray(byModel[modelKey.toLowerCase()]) ? byModel[modelKey.toLowerCase()] : null);
-  if (modelLevels) levels = usable(modelLevels);
-  if (!levels.length) levels = usable(Array.isArray(entry.supported) ? entry.supported : []);
- }
- if (!levels.length) levels = usable(Array.isArray(caps.supported) ? caps.supported : []);
- if (!levels.length) {
-  const lower = modelKey.toLowerCase();
-  let prefix = '';
-  for (const p of Object.keys(HUBBOT_REASONING_FALLBACK_BY_MODEL)) {
-   if (lower.indexOf(p) === 0 && p.length > prefix.length) prefix = p;
-  }
-  levels = usable(prefix ? HUBBOT_REASONING_FALLBACK_BY_MODEL[prefix] : HUBBOT_REASONING_DEFAULT_LEVELS);
- }
- if (!levels.length) levels = usable(HUBBOT_REASONING_DEFAULT_LEVELS);
+ const levels = typeof hubBotResolveReasoningLevels === 'function'
+  ? hubBotResolveReasoningLevels(cfg, provider, model)
+  : ['auto', 'off', 'low', 'medium', 'high'];
  return levels;
 }
 function hubBotWireReasoningListeners() {
  if (hubBotReasoningWired) return;
  hubBotReasoningWired = true;
- const providerSel = $('hubbotApiProvider');
- if (providerSel) providerSel.addEventListener('change', () => renderHubBotReasoningGroup());
- const modelInput = $('hubbotApiModel');
- if (modelInput) modelInput.addEventListener('change', () => renderHubBotReasoningGroup());
+ const bind = node => {
+  if (!node || node._hubBotReasoningBound) return;
+  node._hubBotReasoningBound = true;
+  node.addEventListener('input', () => renderHubBotReasoningGroup());
+  node.addEventListener('change', () => renderHubBotReasoningGroup());
+ };
+ bind($('hubbotApiProvider'));
+ bind($('hubbotApiModel'));
+ bind($('hubbotPrimaryModelProvider'));
+ bind($('hubbotPrimaryModelInput'));
+ bind($('hubbotPrimaryModelSelect'));
 }
 // Rebuilds the segmented pills when the supported set changes; otherwise just
 // refreshes the pressed state, badge, and the 1-line unsupported note.
@@ -41280,10 +41263,30 @@ function renderHubBotReasoningGroup() {
  const group = $('hubbotReasoningEffortGroup');
  if (!group) return;
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
+ const dlg = $('hubbotSettingsDialog');
+ const modelsTab = Boolean(
+  (dlg && dlg.dataset && dlg.dataset.footerMode === 'models')
+  || ($('hubbotTabModels') && $('hubbotTabModels').getAttribute('aria-selected') === 'true')
+ );
  const providerSel = $('hubbotApiProvider');
  const modelInput = $('hubbotApiModel');
- const provider = text(providerSel && providerSel.value).trim() || text(cfg.provider).trim();
- const model = text(modelInput && modelInput.value).trim() || text(cfg.model).trim();
+ const cfgProvider = text(cfg.provider).trim() || 'none';
+ let provider = '';
+ let model = '';
+ if (modelsTab) {
+  const primarySel = $('hubbotPrimaryModelProvider');
+  const primaryInput = $('hubbotPrimaryModelInput');
+  const primaryModelSel = $('hubbotPrimaryModelSelect');
+  provider = text(primarySel && primarySel.value).trim();
+  model = text(primaryInput && primaryInput.value).trim();
+  if (!model) {
+   const picked = text(primaryModelSel && primaryModelSel.value).trim();
+   if (picked && picked !== '__custom__') model = picked;
+  }
+  if (!model && provider === cfgProvider) model = text(cfg.model).trim();
+ }
+ if (!provider) provider = text(providerSel && providerSel.value).trim() || text(cfg.provider).trim();
+ if (!model) model = text(modelInput && modelInput.value).trim() || text(cfg.model).trim();
  const levels = hubBotReasoningLevelsFor(cfg, provider, model);
  const sig = levels.join(',');
  if (sig !== hubBotReasoningRendered) {
@@ -43535,6 +43538,194 @@ function buildHubBotWebSearchPayload(values) {
  return payload;
 }
 
+// --- Shared reasoning resolver + Frontier chips (Fast/Frontier parity) ---
+// One resolver drives Fast (primary) and Frontier reasoning chips. Levels are
+// intersected against the full 8-level canonical set, never the active
+// model's top-level caps.levels. Priority: fetched /api/hubbot/models
+// reasoning_levels cache -> caps.by_provider[provider].by_model[model] ->
+// caps.by_provider[provider].levels -> family fallback.
+function hubBotReasoningCanonicalLevels() {
+ return ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+}
+function hubBotReasoningUsableLevels(raw) {
+ const canonical = hubBotReasoningCanonicalLevels();
+ const picked = {};
+ for (const item of Array.isArray(raw) ? raw : []) {
+  const level = text(item).trim().toLowerCase();
+  if (canonical.indexOf(level) >= 0) picked[level] = true;
+ }
+ return canonical.filter(level => picked[level]);
+}
+function hubBotFetchedModelReasoningLevels(provider, model) {
+ const root = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : {});
+ const cache = root && root.__hubBotProviderModelCache;
+ const pid = text(provider).trim().toLowerCase();
+ const wanted = text(model).trim().toLowerCase();
+ if (!cache || typeof cache !== 'object' || !pid || !wanted) return [];
+ for (const key of Object.keys(cache)) {
+  const entry = cache[key];
+  if (!entry || typeof entry !== 'object') continue;
+  const entryProvider = text(entry.provider).trim().toLowerCase();
+  const keyProvider = text(key).trim().toLowerCase().split('|')[0];
+  if (entryProvider !== pid && keyProvider !== pid) continue;
+  const items = Array.isArray(entry.models) ? entry.models : [];
+  for (const item of items) {
+   if (!item || typeof item !== 'object') continue;
+   const id = text(item.id || item.model || item.value).trim().toLowerCase();
+   if (id !== wanted) continue;
+   if (Array.isArray(item.reasoning_levels) && item.reasoning_levels.length) return item.reasoning_levels;
+  }
+ }
+ return [];
+}
+function hubBotReasoningFallbackByModel() {
+ if (typeof HUBBOT_REASONING_FALLBACK_BY_MODEL !== 'undefined' && HUBBOT_REASONING_FALLBACK_BY_MODEL) return HUBBOT_REASONING_FALLBACK_BY_MODEL;
+ return {
+  'gpt-5': ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+  o1: ['auto', 'off', 'low', 'medium', 'high'],
+  o3: ['auto', 'off', 'low', 'medium', 'high'],
+  o4: ['auto', 'off', 'low', 'medium', 'high'],
+  'glm-5': ['auto', 'off', 'low', 'medium', 'high'],
+  'claude-opus-4': ['auto', 'off', 'low', 'high'],
+  'claude-sonnet-4': ['auto', 'off', 'low', 'medium', 'high'],
+  'gemini-2.5': ['auto', 'off', 'low', 'medium', 'high'],
+  'gemini-3': ['auto', 'off', 'low', 'medium', 'high'],
+  'deepseek-v4': ['auto', 'off', 'low', 'medium', 'high'],
+  'jev-1.14': ['auto', 'off', 'low', 'medium', 'high'],
+ };
+}
+function hubBotReasoningFamilyFallback(provider, model) {
+ const pid = text(provider).trim().toLowerCase();
+ const wanted = text(model).trim().toLowerCase();
+ if (!pid || pid === 'none' || pid === 'openai-compat') return ['auto'];
+ if (pid === 'ollama') return ['auto', 'off', 'low', 'medium', 'high'];
+ const fallback = hubBotReasoningFallbackByModel();
+ let prefix = '';
+ for (const key of Object.keys(fallback)) {
+  if (wanted.indexOf(key) === 0 && key.length > prefix.length) prefix = key;
+ }
+ if (prefix) return fallback[prefix];
+ if (pid === 'anthropic' || pid === 'anthropic-compat') return ['auto', 'off', 'low', 'medium', 'high', 'max'];
+ if (pid === 'gemini' || pid === 'google') return ['auto', 'off', 'minimal', 'low', 'medium', 'high'];
+ if (['openai', 'zai', 'zhipu-bigmodel', 'xai', 'deepseek', 'moonshot', 'kimi-coding', 'qwen-cloud', 'minimax', 'groq', 'cerebras', 'openrouter', 'oauth-bearer', 'opencode', 'ocx-proxy', 'codex', 'chatgpt-sub'].indexOf(pid) >= 0) return ['auto', 'off', 'low', 'medium', 'high', 'xhigh'];
+ return ['auto', 'off', 'low', 'medium', 'high'];
+}
+function hubBotResolveReasoningLevels(cfg, provider, model) {
+ const src = hubBotPlainObject(cfg) || {};
+ const caps = hubBotPlainObject(src.reasoning_capabilities) || {};
+ const pid = text(provider).trim();
+ const pidLower = pid.toLowerCase();
+ const modelKey = text(model).trim();
+ let levels = hubBotReasoningUsableLevels(hubBotFetchedModelReasoningLevels(pid, modelKey));
+ if (!levels.length && pidLower && pidLower !== pid) {
+  levels = hubBotReasoningUsableLevels(hubBotFetchedModelReasoningLevels(pidLower, modelKey));
+ }
+ const byProvider = hubBotPlainObject(caps.by_provider) || {};
+ const entry = hubBotPlainObject(byProvider[pid]) || hubBotPlainObject(byProvider[pidLower]) || null;
+ if (!levels.length && entry) {
+  const byModel = hubBotPlainObject(entry.by_model) || {};
+  let modelLevels = null;
+  if (modelKey) {
+   if (Array.isArray(byModel[modelKey])) modelLevels = byModel[modelKey];
+   else if (Array.isArray(byModel[modelKey.toLowerCase()])) modelLevels = byModel[modelKey.toLowerCase()];
+  }
+  if (modelLevels) levels = hubBotReasoningUsableLevels(modelLevels);
+  if (!levels.length) levels = hubBotReasoningUsableLevels(entry.levels);
+ }
+ if (!levels.length) levels = hubBotReasoningUsableLevels(hubBotReasoningFamilyFallback(pid, modelKey));
+ return levels.length ? levels : hubBotReasoningUsableLevels(['auto', 'off', 'low', 'medium', 'high']);
+}
+function hubBotReasoningChipLabel(level) {
+ if (typeof hubBotReasoningLabel === 'function') return hubBotReasoningLabel(level);
+ const labels = { auto: ['자동', 'Auto'], off: ['끄기', 'Off'], minimal: ['최소', 'Minimal'], low: ['낮음', 'Low'], medium: ['보통', 'Medium'], high: ['높음', 'High'], xhigh: ['최고', 'Highest'], max: ['최대', 'Max'] };
+ const pair = labels[text(level).trim().toLowerCase()];
+ return pair ? t(pair[0], pair[1]) : text(level);
+}
+function hubBotFrontierReasoningLevels() {
+ const providerSel = $('hubbotFrontierProvider');
+ const provider = providerSel ? text(providerSel.value).trim() || 'none' : 'none';
+ const input = $('hubbotFrontierModel');
+ const select = $('hubbotFrontierModelSelect');
+ const cfg = typeof hubBotConfigCache !== 'undefined' && hubBotConfigCache ? hubBotConfigCache : {};
+ let model = input ? text(input.value).trim() : '';
+ if (!model && select) {
+  const picked = text(select.value).trim();
+  if (picked && picked !== '__custom__') model = picked;
+ }
+ return hubBotResolveReasoningLevels(cfg, provider, model);
+}
+function hubBotFrontierEffortFallback(levels) {
+ return Array.isArray(levels) && levels.indexOf('high') >= 0 ? 'high' : 'auto';
+}
+function hubBotWireFrontierReasoningListeners() {
+ const rerender = () => hubBotRenderFrontierReasoningGroup();
+ const providerSel = $('hubbotFrontierProvider');
+ if (providerSel && !providerSel._hubBotFrontierReasoningWired && typeof providerSel.addEventListener === 'function') {
+  providerSel._hubBotFrontierReasoningWired = true;
+  providerSel.addEventListener('input', rerender);
+  providerSel.addEventListener('change', rerender);
+ }
+ const modelInput = $('hubbotFrontierModel');
+ if (modelInput && !modelInput._hubBotFrontierReasoningWired && typeof modelInput.addEventListener === 'function') {
+  modelInput._hubBotFrontierReasoningWired = true;
+  modelInput.addEventListener('input', rerender);
+  modelInput.addEventListener('change', rerender);
+ }
+ const modelSelect = $('hubbotFrontierModelSelect');
+ if (modelSelect && !modelSelect._hubBotFrontierReasoningWired && typeof modelSelect.addEventListener === 'function') {
+  modelSelect._hubBotFrontierReasoningWired = true;
+  modelSelect.addEventListener('change', rerender);
+ }
+}
+function hubBotRenderFrontierReasoningGroup(force) {
+ const group = $('hubbotFrontierReasoningGroup');
+ if (!group) return;
+ hubBotWireFrontierReasoningListeners();
+ const levels = hubBotFrontierReasoningLevels();
+ const sig = levels.join(',');
+ const raw = text(group.dataset && group.dataset.effort).trim().toLowerCase();
+ const picked = levels.indexOf(raw) >= 0 ? raw : hubBotFrontierEffortFallback(levels);
+ if (group.dataset) group.dataset.effort = picked;
+ const buttons = group.querySelectorAll ? group.querySelectorAll('button[data-frontier-effort]') : [];
+ const needsBuild = force === true || text(group.dataset && group.dataset.reasoningSig) !== sig || !buttons || buttons.length === 0;
+ if (needsBuild) {
+  if (group.dataset) group.dataset.reasoningSig = sig;
+  if (typeof group.replaceChildren === 'function') group.replaceChildren();
+  const doc = group.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  for (const level of levels) {
+   const btn = doc && typeof doc.createElement === 'function' ? doc.createElement('button') : null;
+   if (!btn) continue;
+   btn.type = 'button';
+   btn.dataset.frontierEffort = level;
+   btn.setAttribute('aria-pressed', level === picked ? 'true' : 'false');
+   btn.textContent = hubBotReasoningChipLabel(level);
+   if (typeof btn.addEventListener === 'function') {
+    btn.addEventListener('click', () => {
+     group.dataset.effort = level;
+     hubBotRenderFrontierReasoningGroup(false);
+    });
+   }
+   if (typeof group.appendChild === 'function') group.appendChild(btn);
+  }
+ } else {
+  for (const btn of buttons) {
+   btn.setAttribute('aria-pressed', btn.dataset.frontierEffort === picked ? 'true' : 'false');
+  }
+ }
+}
+function hubBotSyncReasoningForModelPicker(selectEl) {
+ const id = text(selectEl && selectEl.id).trim();
+ if (
+  id === 'hubbotPrimaryModelSelect' || id === 'hubbotApiModelSelect'
+  || id === 'hubbotDecisionModelSelect' || id === 'hubbotFallbackModelSelect'
+ ) {
+  if (typeof renderHubBotReasoningGroup === 'function') renderHubBotReasoningGroup();
+ }
+ if (id === 'hubbotFrontierModelSelect' || id === 'hubbotFrontierModel') {
+  hubBotRenderFrontierReasoningGroup();
+ }
+}
+
 // --- HubBot model tiers: fast/default card + frontier (auto-promote) card ---
 // The 모델 설정 tab owns three cards: the saved primary model, the optional
 // frontier model used for hard plans/verification, and the error fallback.
@@ -43959,12 +44150,7 @@ function buildHubBotModelsPrimaryPayload(cfg) {
  return { provider, model, reasoning_effort: effort, ...frontier, ...fallback };
 }
 function syncHubBotFrontierEffortUi() {
- const group = $('hubbotFrontierReasoningGroup');
- if (!group) return;
- const picked = text(group.dataset.effort).trim() || 'high';
- for (const btn of group.querySelectorAll('button[data-frontier-effort]')) {
-  btn.setAttribute('aria-pressed', btn.dataset.frontierEffort === picked ? 'true' : 'false');
- }
+ hubBotRenderFrontierReasoningGroup();
 }
 function syncHubBotFrontierProviderHint(cfg) {
  const sel = $('hubbotFrontierProvider');
@@ -44032,10 +44218,7 @@ function renderHubBotFrontierSection(cfg) {
  const spec = hubBotFrontierProviderFor(storedProvider, src);
  if ($('hubbotFrontierModel')) $('hubbotFrontierModel').value = text(src.frontier_model).trim() || spec.model;
  const group = $('hubbotFrontierReasoningGroup');
- if (group) {
-  const effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
-  group.dataset.effort = ['low', 'medium', 'high'].indexOf(effort) >= 0 ? effort : 'high';
- }
+ if (group) group.dataset.effort = text(src.frontier_reasoning_effort).trim().toLowerCase();
  renderHubBotFrontierSection._hydrated = true;
  renderHubBotFrontierSection._hydratedProvider = storedProvider;
  renderHubBotFrontierSection._storedModel = text(src.frontier_model).trim();
@@ -44049,7 +44232,7 @@ function collectHubBotFrontierFormValues() {
  return {
   provider: sel ? text(sel.value).trim() || 'none' : 'none',
   model: $('hubbotFrontierModel') ? $('hubbotFrontierModel').value : '',
-  effort: group ? text(group.dataset.effort).trim() || 'high' : 'high',
+  effort: group ? text(group.dataset.effort).trim() : '',
  };
 }
 // Early saves (before the models tab was ever rendered) must not blank the
@@ -44064,10 +44247,16 @@ function buildHubBotFrontierPayload(cfg) {
  const hydratedProvider = text(renderHubBotFrontierSection._hydratedProvider).trim() || 'none';
  const provider = spec.id;
  const switching = provider !== hydratedProvider;
+ const model = text(v.model).trim() || spec.model;
+ const levels = typeof hubBotReasoningLevelsFor === 'function' ? hubBotReasoningLevelsFor(src, provider, model) : ['auto'];
+ const rawEffort = text(v.effort).trim().toLowerCase();
+ const effort = levels.indexOf(rawEffort) >= 0
+  ? rawEffort
+  : (rawEffort ? 'auto' : hubBotFrontierEffortFallback(levels));
  const payload = {
   frontier_provider: provider,
-  frontier_model: text(v.model).trim() || spec.model,
-  frontier_reasoning_effort: ['low', 'medium', 'high'].indexOf(text(v.effort).trim()) >= 0 ? text(v.effort).trim() : 'high',
+  frontier_model: model,
+  frontier_reasoning_effort: effort,
  };
  const storedMode = typeof hubBotSlotCredentialMode === 'function' ? hubBotSlotCredentialMode(src, 'frontier') : text(src.frontier_credential_mode).trim();
  if (switching && provider !== 'none') payload.frontier_credential_mode = 'inherit';
@@ -47515,7 +47704,11 @@ function hubBotNormalizeModelList(raw) {
   if (!id || seen[id]) continue;
   seen[id] = true;
   const label = text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id;
-  out.push({ id, label });
+  const item = { id, label };
+  if (Array.isArray(modelObj.reasoning_levels)) {
+   item.reasoning_levels = modelObj.reasoning_levels.map(level => text(level).trim().toLowerCase()).filter(Boolean);
+  }
+  out.push(item);
  }
  out.models = out;
  try {
@@ -47571,7 +47764,11 @@ function hubBotPopulateModelSelect(selectEl, customInputEl, models, currentValue
   const id = text(modelObj.id || modelObj.model || modelObj.value || '').trim();
   if (!id || seen[id]) continue;
   seen[id] = true;
-  normalized.push({ id, label: text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id });
+  const item = { id, label: text(modelObj.label || modelObj.name || modelObj.title || id).trim() || id };
+  if (Array.isArray(modelObj.reasoning_levels)) {
+   item.reasoning_levels = modelObj.reasoning_levels.map(level => text(level).trim().toLowerCase()).filter(Boolean);
+  }
+  normalized.push(item);
  }
  const optionData = normalized.map(item => ({ value: item.id, label: item.label }));
  if (current && !seen[current]) {
@@ -47592,37 +47789,145 @@ function hubBotPopulateModelSelect(selectEl, customInputEl, models, currentValue
   option.textContent = item.label;
   if (typeof selectEl.appendChild === 'function') selectEl.appendChild(option);
  }
+ selectEl._hubBotModelList = normalized;
+ const manualMode = Boolean(selectEl.dataset && selectEl.dataset.manualMode === '1');
  let picked = '';
- if (current) picked = current;
+ if (manualMode) picked = '__custom__';
+ else if (current) picked = current;
  else if (normalized.length) picked = normalized[0].id;
  else picked = '__custom__';
  selectEl.value = picked;
- if (customInputEl) {
-  if (picked !== '__custom__') customInputEl.value = picked;
-  hubBotSetCustomModelInputVisible(customInputEl, picked === '__custom__');
-  selectEl._hubBotModelInputEl = customInputEl;
+ if (picked !== '__custom__') {
+  if (selectEl.dataset) selectEl.dataset.modelLastValue = picked;
+  if (customInputEl) customInputEl.value = picked;
  }
+ const pickerPrefix = () => {
+  const id = text(selectEl.id).trim();
+  // Button ids keep the Model segment: hubbotPrimaryModelSelect ->
+  // hubbotPrimaryModelManualBtn / hubbotPrimaryModelListBtn.
+  return id.indexOf('ModelSelect') > 0 ? id.slice(0, id.length - 'Select'.length) : '';
+ };
+ const pickerButtons = () => {
+  const prefix = pickerPrefix();
+  if (!prefix) return { manualBtn: null, listBtn: null };
+  const owner = selectEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!owner) return { manualBtn: null, listBtn: null };
+  let manualBtn = selectEl._hubBotManualBtn || null;
+  if (!manualBtn && typeof owner.getElementById === 'function') manualBtn = owner.getElementById(prefix + 'ManualBtn');
+  let listBtn = selectEl._hubBotListBtn || null;
+  if (!listBtn && typeof owner.getElementById === 'function') listBtn = owner.getElementById(prefix + 'ListBtn');
+  const createBtn = (id, labelKo, labelEn, parent) => {
+   if (typeof owner.createElement !== 'function' || !parent) return null;
+   const btn = owner.createElement('button');
+   btn.type = 'button';
+   btn.id = id;
+   btn.className = 'ghost sm';
+   btn.textContent = t(labelKo, labelEn);
+   btn.hidden = true;
+   if (typeof parent.appendChild === 'function') parent.appendChild(btn);
+   return btn;
+  };
+  if (!manualBtn) {
+   const row = selectEl.parentElement || selectEl.parentNode || null;
+   manualBtn = createBtn(prefix + 'ManualBtn', '직접 입력', 'Enter manually', row);
+  }
+  if (!listBtn && customInputEl) {
+   let wrap = null;
+   try { wrap = typeof customInputEl.closest === 'function' ? customInputEl.closest('[data-model-custom-wrap]') : null; } catch {}
+   if (!wrap && customInputEl.parentElement && typeof customInputEl.parentElement.hasAttribute === 'function' && customInputEl.parentElement.hasAttribute('data-model-custom-wrap')) wrap = customInputEl.parentElement;
+   listBtn = createBtn(prefix + 'ListBtn', '목록에서 선택', 'Choose from list', wrap);
+  }
+  selectEl._hubBotManualBtn = manualBtn;
+  selectEl._hubBotListBtn = listBtn;
+  return { manualBtn, listBtn };
+ };
+ const applyMode = () => {
+  const hasModels = normalized.length > 0 || Boolean(current && current !== '__custom__');
+  const manual = Boolean(selectEl.dataset && selectEl.dataset.manualMode === '1');
+  const showManual = manual || !hasModels;
+  const showSelect = hasModels && !manual;
+  selectEl.hidden = !showSelect;
+  const parts = pickerButtons();
+  if (parts.manualBtn) parts.manualBtn.hidden = !showSelect;
+  if (parts.listBtn) parts.listBtn.hidden = !(manual && hasModels);
+  if (customInputEl) hubBotSetCustomModelInputVisible(customInputEl, showManual);
+ };
+ const dispatchPicked = value => {
+  if (!customInputEl) return;
+  customInputEl.value = value;
+  if (typeof customInputEl.dispatchEvent === 'function' && typeof Event === 'function') customInputEl.dispatchEvent(new Event('input', { bubbles: true }));
+ };
+ const setManual = manual => {
+  if (!customInputEl) return;
+  if (manual) {
+   if (selectEl.dataset) {
+    const last = text(selectEl.dataset.modelLastValue).trim();
+    if (last && last !== '__custom__') selectEl.dataset.manualPrev = last;
+    else {
+     const prev = text(selectEl.value).trim();
+     if (prev && prev !== '__custom__') selectEl.dataset.manualPrev = prev;
+    }
+    selectEl.dataset.manualMode = '1';
+   }
+   const hasCustomOption = Array.from(selectEl.options || []).some(option => option.value === '__custom__');
+   if (hasCustomOption) selectEl.value = '__custom__';
+   applyMode();
+   return;
+  }
+  if (selectEl.dataset) delete selectEl.dataset.manualMode;
+  const options = Array.from(selectEl.options || []).map(option => text(option.value).trim()).filter(value => value && value !== '__custom__');
+  const currentInput = text(customInputEl.value).trim();
+  let target = '';
+  if (currentInput && options.indexOf(currentInput) >= 0) target = currentInput;
+  if (!target && selectEl.dataset) {
+   const prev = text(selectEl.dataset.manualPrev).trim();
+   if (prev && options.indexOf(prev) >= 0) target = prev;
+  }
+  if (!target && options.length) target = options[0];
+  if (target) {
+   selectEl.value = target;
+   if (selectEl.dataset) selectEl.dataset.modelLastValue = target;
+   dispatchPicked(target);
+  } else if (selectEl.dataset) {
+   selectEl.dataset.manualMode = '1';
+  }
+  applyMode();
+ };
+ const wireButtons = () => {
+  const parts = pickerButtons();
+  if (parts.manualBtn && !parts.manualBtn._hubBotModeWired && typeof parts.manualBtn.addEventListener === 'function') {
+   parts.manualBtn._hubBotModeWired = true;
+   parts.manualBtn.addEventListener('click', () => {
+    setManual(true);
+    if (customInputEl && typeof customInputEl.focus === 'function') customInputEl.focus();
+   });
+  }
+  if (parts.listBtn && !parts.listBtn._hubBotModeWired && typeof parts.listBtn.addEventListener === 'function') {
+   parts.listBtn._hubBotModeWired = true;
+   parts.listBtn.addEventListener('click', () => setManual(false));
+  }
+ };
+ if (customInputEl) selectEl._hubBotModelInputEl = customInputEl;
  if (typeof selectEl.addEventListener === 'function' && !selectEl._hubBotModelWired) {
   selectEl._hubBotModelWired = true;
   selectEl.addEventListener('change', () => {
-   const input = selectEl._hubBotModelInputEl || null;
-   const value = text(selectEl.value);
+   const value = text(selectEl.value).trim();
    if (value === '__custom__') {
-    hubBotSetCustomModelInputVisible(input, true);
-    if (input) {
-     input.value = '';
-     if (typeof input.focus === 'function') input.focus();
-     if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    setManual(true);
+    if (customInputEl && typeof customInputEl.focus === 'function') customInputEl.focus();
     return;
    }
-   hubBotSetCustomModelInputVisible(input, false);
-   if (input) {
-    input.value = value;
-    if (typeof input.dispatchEvent === 'function' && typeof Event === 'function') input.dispatchEvent(new Event('input', { bubbles: true }));
+   if (selectEl.dataset) {
+    delete selectEl.dataset.manualMode;
+    selectEl.dataset.modelLastValue = value;
    }
+   dispatchPicked(value);
+   applyMode();
   });
  }
+ applyMode();
+ wireButtons();
+ if (typeof hubBotSyncReasoningForModelPicker === 'function') hubBotSyncReasoningForModelPicker(selectEl);
  return optionData;
 }
 function hubBotHydrateTierModelPicker(opts) {
@@ -47637,6 +47942,7 @@ function hubBotHydrateTierModelPicker(opts) {
  const seq = (Number(selectEl._hubBotModelRequestSeq) || 0) + 1;
  selectEl._hubBotModelRequestSeq = seq;
  if (selectEl.dataset) {
+  if (text(selectEl.dataset.modelProvider).trim() !== providerId) delete selectEl.dataset.manualMode;
   selectEl.dataset.modelProvider = providerId;
   selectEl.dataset.modelSlot = slot;
  }
