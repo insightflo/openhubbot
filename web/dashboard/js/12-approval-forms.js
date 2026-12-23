@@ -229,7 +229,7 @@ function updateApprovalOptionsFormState(formWrap) {
   const otherText = otherInput ? otherInput.value.trim() : '';
   enabled = anyChecked || Boolean(otherText);
  } else {
-  const checked = formWrap.querySelector('input[type="radio"][data-ap-role="option"]:checked');
+  const checked = formWrap.querySelector('input[type="radio"][data-ap-role="option"]:checked, input[type="radio"][data-ap-role="other-toggle"]:checked');
   if (checked) enabled = checked.value === '__other__' ? Boolean(otherInput && otherInput.value.trim()) : true;
  }
  submitBtn.disabled = !enabled;
@@ -513,7 +513,7 @@ function renderApprovalOptionsForm(ap, card, surfaceKey) {
    void submitApprovalDecision(ap, 'approved', '', card, null, payload);
    return;
   }
-  const checked = formWrap.querySelector('input[type="radio"][data-ap-role="option"]:checked');
+  const checked = formWrap.querySelector('input[type="radio"][data-ap-role="option"]:checked, input[type="radio"][data-ap-role="other-toggle"]:checked');
   if (!checked) {
    failValidation(t('선택지를 하나 골라 주세요.', 'Choose one option.'));
    return;
