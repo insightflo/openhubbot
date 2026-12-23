@@ -46,6 +46,7 @@ import {
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
 import { isIPv6 } from "node:net";
+import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import {
@@ -10619,7 +10620,7 @@ function createHumanApprovalWithRelay(input: {
   if (alertSubscribers.size) {
     const row = selectMessageById.get(msgId) as MessageRow | null;
     if (row) {
-      const alertMsg = event("message", toMessage(row));
+      const alertMsg = event("message", toAlertMessage(toMessage(row)));
       for (const controller of alertSubscribers) push(controller, alertMsg);
     }
   }
@@ -15634,13 +15635,15 @@ function advanceTasksOnMessageDelivered(msgId: number): void {
   }
 }
 
-function advanceTasksOnBotActivity(peerId: string, state: string, detail: string): void {
-  if (state !== "working" && state !== "waiting") return;
+/** Returns true only when a task changed status (e.g. queued -> in_progress). */
+function advanceTasksOnBotActivity(peerId: string, state: string, detail: string): boolean {
+  if (state !== "working" && state !== "waiting") return false;
   const active = db.query(
     "SELECT id, title, status, assignees_json, latest_update, room_id, revision FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY updated_at DESC LIMIT 25",
   ).all() as Array<Pick<TaskRow, "id" | "title" | "status" | "assignees_json" | "latest_update" | "room_id" | "revision">>;
   const now = new Date().toISOString();
   let touched = false;
+  let transitioned = false;
   for (const row of active) {
     const assignees = parseRoomMembersJson(row.assignees_json);
     if (!assignees.includes(peerId)) continue;
@@ -15669,6 +15672,7 @@ function advanceTasksOnBotActivity(peerId: string, state: string, detail: string
       }
     })();
     touched = true;
+    transitioned = nextStatus !== row.status;
     break;
   }
   // An already in_progress task must keep a fresh heartbeat while its bot is
@@ -15680,6 +15684,7 @@ function advanceTasksOnBotActivity(peerId: string, state: string, detail: string
       db.run("UPDATE tasks SET updated_at = ?, version = version + 1 WHERE id = ?", [now, row.id]);
     }
   }
+  return transitioned;
 }
 
 const INTERIM_PROGRESS_RE = /(?:확인해\s*볼게|확인\s*중|진행\s*중|진행할게|진행하겠|전달했|전했어요|보냈어요|답변\s*오면|알려드릴게|기다리|예약해\s*뒀|예약했|작업\s*중|먼저\s*확인|잠시만|곧\s*알려|1단계|단계\s*진행|working on|in progress|checking|will update|scheduled for|on it)/i;
@@ -16437,6 +16442,28 @@ function toMessage(row: MessageRow): MessageWithAttachments {
   return out;
 }
 
+const ALERT_TEXT_MAX_CODE_POINTS = 400;
+
+/**
+ * Alert-lite projection for `mode=alerts` subscribers only: drops `trace` and
+ * clips `text` by code points so surrogate pairs are never split.
+ */
+function toAlertMessage(message: MessageWithAttachments): MessageWithAttachments {
+  const { trace: _trace, text, attachments, ...rest } = message;
+  const chars = Array.from(text);
+  const fromDisplayName = typeof message.from_display_name === "string" && message.from_display_name.trim()
+    ? message.from_display_name
+    : (message.from_alias ?? message.from_id);
+  return {
+    ...rest,
+    from_display_name: fromDisplayName,
+    text: chars.length > ALERT_TEXT_MAX_CODE_POINTS
+      ? `${chars.slice(0, ALERT_TEXT_MAX_CODE_POINTS).join("")}…`
+      : text,
+    attachments: attachments.map(({ id, name, mime, size }) => ({ id, name, mime, size })),
+  };
+}
+
 function insertMessageRow(fromId: string, toId: string, text: string, fromAlias: string | null,
   fromKind: string, attachments: AttachmentRef[], roomId: string | null = null,
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
@@ -16723,24 +16750,41 @@ function normalizeReplyToId(value: unknown): number | null {
   return n;
 }
 
-function setPeerActivity(peerId: string, state: ActivityState, detail: string): boolean {
+// What an activity write altered. Every member is a non-empty string (so truthy,
+// "none" included): callers must compare explicitly, never `if (change)`.
+type ActivityChange = "none" | "detail_only" | "state_changed";
+
+function mergeActivityChange(a: ActivityChange, b: ActivityChange): ActivityChange {
+  if (a === "state_changed" || b === "state_changed") return "state_changed";
+  if (a === "detail_only" || b === "detail_only") return "detail_only";
+  return "none";
+}
+
+function classifyActivityChange(
+  prevState: string, prevDetail: string, nextState: string, nextDetail: string,
+): ActivityChange {
+  if (prevState !== nextState) return "state_changed";
+  return prevDetail !== nextDetail ? "detail_only" : "none";
+}
+
+function setPeerActivity(peerId: string, state: ActivityState, detail: string): ActivityChange {
   const current = db.query("SELECT activity, activity_detail FROM peers WHERE id = ?").get(peerId) as
     { activity: string; activity_detail: string } | null;
-  if (!current) return false;
+  if (!current) return "none";
   const now = new Date().toISOString();
   const nextDetail = state === "idle" ? "" : detail;
   db.run("UPDATE peers SET activity = ?, activity_detail = ?, activity_updated_at = ? WHERE id = ?", [
     state, nextDetail, now, peerId,
   ]);
-  return current.activity !== state || current.activity_detail !== nextDetail;
+  return classifyActivityChange(current.activity, current.activity_detail, state, nextDetail);
 }
 
-function applyActivityPayload(peer: PeerWithAlias, body: Record<string, unknown>): boolean {
-  let changed = false;
+function applyActivityPayload(peer: PeerWithAlias, body: Record<string, unknown>): ActivityChange {
+  let changed: ActivityChange = "none";
   const explicitState = normalizeActivityState(body.activity);
   const explicitDetail = "activity_detail" in body ? normalizeActivityDetail(body.activity_detail) : "";
   if (explicitState) {
-    if (setPeerActivity(peer.id, explicitState, explicitDetail)) changed = true;
+    changed = mergeActivityChange(changed, setPeerActivity(peer.id, explicitState, explicitDetail));
   }
   if (peer.kind === "openbot-host" && body.child_activities !== undefined && body.child_activities !== null) {
     if (typeof body.child_activities !== "object" || Array.isArray(body.child_activities)) {
@@ -16751,12 +16795,12 @@ function applyActivityPayload(peer: PeerWithAlias, body: Record<string, unknown>
       if (!allowedChildren.has(childId)) continue;
       if (typeof raw === "string") {
         const state = normalizeActivityState(raw);
-        if (state && setPeerActivity(childId, state, "")) changed = true;
+        if (state) changed = mergeActivityChange(changed, setPeerActivity(childId, state, ""));
       } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
         const entry = raw as Record<string, unknown>;
         const state = normalizeActivityState(entry.state ?? entry.activity);
         const detail = normalizeActivityDetail(entry.detail ?? entry.activity_detail);
-        if (state && setPeerActivity(childId, state, detail)) changed = true;
+        if (state) changed = mergeActivityChange(changed, setPeerActivity(childId, state, detail));
       }
     }
   }
@@ -16784,7 +16828,10 @@ function applyActivityPayload(peer: PeerWithAlias, body: Record<string, unknown>
         db.run("UPDATE host_agents SET activity = ?, activity_detail = ?, activity_updated_at = ? WHERE host_id = ? AND agent_id = ?", [
           nextState, nextDetail, now, peer.id, agentId,
         ]);
-        if (current.activity !== nextState || current.activity_detail !== nextDetail) changed = true;
+        changed = mergeActivityChange(
+          changed,
+          classifyActivityChange(current.activity, current.activity_detail, nextState, nextDetail),
+        );
       }
     }
   }
@@ -18554,23 +18601,39 @@ function handleHeartbeat(body: HeartbeatRequest & {
       : { ok: false, reregister: true };
   }
   updateLastSeen.run(new Date().toISOString(), body.id);
-  const agentFingerprint = () => JSON.stringify(hostAgents(existing.id).map((row) => ({
-    id: row.id,
-    name: row.name,
-    activity: row.activity ?? null,
-    activity_detail: row.activity_detail ?? "",
-  })));
-  const agentsBefore = agents ? agentFingerprint() : null;
+  // Roster identity and activity are fingerprinted apart so that detail-only
+  // clock ticks can take the slower activity-snapshot path.
+  const rosterFingerprint = (rows: HostAgent[]) => JSON.stringify(rows.map((row) => [row.id, row.name]));
+  const activityFingerprint = (rows: HostAgent[]) => ({
+    states: JSON.stringify(rows.map((row) => [row.id, row.activity ?? null])),
+    details: JSON.stringify(rows.map((row) => [row.id, row.activity_detail ?? ""])),
+  });
+  const agentsBefore = agents ? hostAgents(existing.id) : null;
   if (agents) replaceHostAgents(existing.id, agents);
   const clientMetaChanged = applyClientMeta(existing.id, body as unknown as Record<string, unknown>);
   const capabilitiesChanged = applyHostCapabilities(existing.id, existing.kind, body as unknown as Record<string, unknown>);
-  const activityChanged = applyActivityPayload(existing, body as unknown as Record<string, unknown>);
+  const activityChange = applyActivityPayload(existing, body as unknown as Record<string, unknown>);
   const backendChanged = applyBackendHealth(existing.id, backendStatus, body.backend_error);
-  const agentsChanged = agentsBefore !== null && agentFingerprint() !== agentsBefore;
+  let rosterChanged = false;
+  let agentStateChanged = false;
+  let agentDetailChanged = false;
+  if (agentsBefore !== null) {
+    const agentsAfter = hostAgents(existing.id);
+    const before = activityFingerprint(agentsBefore);
+    const after = activityFingerprint(agentsAfter);
+    rosterChanged = rosterFingerprint(agentsAfter) !== rosterFingerprint(agentsBefore);
+    agentStateChanged = after.states !== before.states;
+    agentDetailChanged = after.details !== before.details;
+  }
   // A pure keepalive only refreshes last_seen. It must not publish a reset
   // barrier or wake every dashboard for otherwise identical peer state.
-  if (clientMetaChanged || capabilitiesChanged || activityChanged || backendChanged || agentsChanged) {
+  if (
+    clientMetaChanged || capabilitiesChanged || backendChanged || rosterChanged || agentStateChanged ||
+    activityChange === "state_changed"
+  ) {
     broadcastSnapshot();
+  } else if (activityChange === "detail_only" || agentDetailChanged) {
+    broadcastActivitySnapshot();
   }
   const fresh = getPeer(existing.id) ?? existing;
   return heartbeatResponseForPeer(fresh, body as unknown as Record<string, unknown>);
@@ -18584,11 +18647,16 @@ function handleActivity(body: Record<string, unknown>): { ok: boolean; reregiste
   if (!existing || existing.status !== "online") {
     return { ok: false, reregister: true };
   }
-  const changed = applyActivityPayload(existing, body);
+  const activityChange = applyActivityPayload(existing, body);
+  let taskAdvanced = false;
   if (typeof body.activity === "string") {
-    advanceTasksOnBotActivity(existing.id, body.activity.trim().toLowerCase(), typeof body.activity_detail === "string" ? body.activity_detail.trim() : "");
+    taskAdvanced = advanceTasksOnBotActivity(existing.id, body.activity.trim().toLowerCase(), typeof body.activity_detail === "string" ? body.activity_detail.trim() : "");
   }
-  if (changed) broadcastSnapshot();
+  if (activityChange === "state_changed" || taskAdvanced) {
+    broadcastSnapshot();
+  } else if (activityChange === "detail_only") {
+    broadcastActivitySnapshot();
+  }
   return { ok: true };
 }
 
@@ -18805,7 +18873,7 @@ function handleSendMessage(
       db.run("UPDATE peers SET last_seen = ? WHERE id = ?", [now, sender.id]);
     }
     const svc = getServiceBot(sender.id);
-    if ((rawBody.bridge_mode === "cloud" || svc?.adapter === "mcp") && !(svc && Number(svc.cloud_connected) === 1)) {
+    if (svc && (rawBody.bridge_mode === "cloud" || svc.adapter === "mcp") && Number(svc.cloud_connected) !== 1) {
       setServiceCloudConnected(sender.id, true);
       senderStatusChanged = true;
     }
@@ -19044,7 +19112,7 @@ function handleSendMessage(
       if (alertSubscribers.size) {
         const row = selectMessageById.get(id) as MessageRow | null;
         if (row) {
-          const alertMsg = event("message", toMessage(row));
+          const alertMsg = event("message", toAlertMessage(toMessage(row)));
           for (const controller of alertSubscribers) push(controller, alertMsg);
         }
       }
@@ -19254,7 +19322,7 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
   let statusChanged = false;
   if (peer) {
     const svc = getServiceBot(peer.id);
-    if ((body.bridge_mode === "cloud" || svc?.adapter === "mcp") && !(svc && Number(svc.cloud_connected) === 1)) {
+    if (svc && (body.bridge_mode === "cloud" || svc.adapter === "mcp") && Number(svc.cloud_connected) !== 1) {
       setServiceCloudConnected(peer.id, true);
       statusChanged = true;
     }
@@ -19657,6 +19725,9 @@ const deltaDashboardSubscribers = new Set<Controller>();
 const dashboardSubscribers = legacyDashboardSubscribers;
 const alertSubscribers = new Set<Controller>();
 const subscriberCleanup = new Map<Controller, () => void>();
+// Per-connection gzip sinks for opted-in SSE streams; push() routes through them.
+const streamGzipSinks = new WeakMap<Controller, Gzip>();
+const SSE_GZIP_ENABLED = !["0", "false"].includes((process.env.CLAUDE_PEERS_SSE_GZIP ?? "").trim().toLowerCase());
 const encoder = new TextEncoder();
 
 type UnansweredStatsRow = { to_id: string; cnt: number; oldest: string | null };
@@ -19930,10 +20001,10 @@ function directRoomIdentityMeta(rawRoom: string): Record<string, unknown> {
   return { peer_registered: registered, unregistered: !registered };
 }
 
-function queryRoomMessagesResponse(rawRoom: string, limit: number, beforeId: number | null): Response {
+function queryRoomMessagesResponse(req: Request, rawRoom: string, limit: number, beforeId: number | null): Response {
   const filter = buildRoomMessagesFilter(rawRoom);
   if (filter.empty) {
-    return Response.json({ messages: [], has_more: false, next_before_id: null, ...directRoomIdentityMeta(rawRoom) });
+    return jsonResponse(req, { messages: [], has_more: false, next_before_id: null, ...directRoomIdentityMeta(rawRoom) });
   }
   const beforeClause = beforeId !== null ? " AND m.id < ?" : "";
   const params = [...filter.params, ...(beforeId !== null ? [beforeId] : []), limit + 1];
@@ -19946,15 +20017,15 @@ function queryRoomMessagesResponse(rawRoom: string, limit: number, beforeId: num
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
   const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
-  return Response.json({ messages, has_more: hasMore, next_before_id: nextBeforeId, ...directRoomIdentityMeta(rawRoom) });
+  return jsonResponse(req, { messages, has_more: hasMore, next_before_id: nextBeforeId, ...directRoomIdentityMeta(rawRoom) });
 }
 
-function queryRoomMessagesForwardResponse(rawRoom: string, limit: number, sinceId: number): Response {
+function queryRoomMessagesForwardResponse(req: Request, rawRoom: string, limit: number, sinceId: number): Response {
   const filter = buildRoomMessagesFilter(rawRoom);
   const latest = db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null;
   const latestId = Number(latest?.latest_id ?? 0) || 0;
   if (filter.empty) {
-    return Response.json({ messages: [], has_more: false, next_since_id: sinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
+    return jsonResponse(req, { messages: [], has_more: false, next_since_id: sinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
   }
   const params = [...filter.params, sinceId, limit + 1];
   const rows = db.query(
@@ -19966,7 +20037,7 @@ function queryRoomMessagesForwardResponse(rawRoom: string, limit: number, sinceI
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(toMessage);
   const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
-  return Response.json({ messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
+  return jsonResponse(req, { messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId, ...directRoomIdentityMeta(rawRoom) });
 }
 
 /** Newest-N messages scanned by the HubBot message search (bounded for SQLite). */
@@ -20272,7 +20343,14 @@ function event(name: string, data: unknown): string {
 
 function push(controller: Controller, data: string): boolean {
   try {
-    controller.enqueue(encoder.encode(data));
+    const gzip = streamGzipSinks.get(controller);
+    if (gzip) {
+      gzip.write(data);
+      // Sync-flush every frame so the client can decode it immediately.
+      gzip.flush(zlibConstants.Z_SYNC_FLUSH);
+    } else {
+      controller.enqueue(encoder.encode(data));
+    }
     return true;
   } catch {
     subscriberCleanup.get(controller)?.();
@@ -20280,13 +20358,34 @@ function push(controller: Controller, data: string): boolean {
   }
 }
 
-const SNAPSHOT_BROADCAST_COALESCE_MS = 50;
+function coalesceMsFromEnv(name: string, fallback: number): number {
+  const raw = (process.env[name] ?? "").trim();
+  const value = raw ? Number(raw) : Number.NaN;
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+const SNAPSHOT_BROADCAST_COALESCE_MS = coalesceMsFromEnv("CLAUDE_PEERS_SNAPSHOT_COALESCE_MS", 150);
+const ACTIVITY_SNAPSHOT_COALESCE_MS = coalesceMsFromEnv("CLAUDE_PEERS_ACTIVITY_SNAPSHOT_COALESCE_MS", 3_000);
 let lastSnapshotBroadcastAt = 0;
 let snapshotBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+let activitySnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDeltaResetBarrier = false;
 
+/** Slow trailing publication for detail-only activity ticks (no state change). */
+function broadcastActivitySnapshot(): void {
+  pendingDeltaResetBarrier = true;
+  // An already scheduled flush will carry the newest detail text.
+  if (snapshotBroadcastTimer || activitySnapshotTimer) return;
+  activitySnapshotTimer = setTimeout(flushSnapshotBroadcast, ACTIVITY_SNAPSHOT_COALESCE_MS);
+  activitySnapshotTimer.unref?.();
+}
+
 function flushSnapshotBroadcast(): void {
+  // One flush satisfies both schedules: cancel whichever timer is still pending.
+  if (snapshotBroadcastTimer) clearTimeout(snapshotBroadcastTimer);
+  if (activitySnapshotTimer) clearTimeout(activitySnapshotTimer);
   snapshotBroadcastTimer = null;
+  activitySnapshotTimer = null;
   const publishResetBarrier = pendingDeltaResetBarrier;
   pendingDeltaResetBarrier = false;
   let barrierSeq = eventSeq;
@@ -21204,12 +21303,28 @@ function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boo
 }
 
 function openStream(req: Request, subscribers: Set<Controller>, initial: () => string,
-  intervalMs: number, onEmpty?: () => void, onKeepalive?: () => void): Response {
+  intervalMs: number, onEmpty?: () => void, onKeepalive?: () => void, enableGzip = false): Response {
+  const useGzip = enableGzip && SSE_GZIP_ENABLED &&
+    (req.headers.get("accept-encoding") ?? "").toLowerCase().includes("gzip");
   let cleanup = () => {};
   let closed = false;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       subscribers.add(controller);
+      const gzip = useGzip ? createGzip() : null;
+      if (gzip) {
+        streamGzipSinks.set(controller, gzip);
+        // Compression is asynchronous, so enqueue failures surface here rather
+        // than in push(): evict the dead subscriber immediately.
+        gzip.on("data", (chunk: Buffer) => {
+          try {
+            controller.enqueue(new Uint8Array(chunk));
+          } catch {
+            cleanup();
+          }
+        });
+        gzip.on("error", () => cleanup());
+      }
       const timer = setInterval(() => {
         if (closed) return;
         if (push(controller, ": keepalive\n\n")) {
@@ -21226,6 +21341,8 @@ function openStream(req: Request, subscribers: Set<Controller>, initial: () => s
         clearInterval(timer);
         subscribers.delete(controller);
         subscriberCleanup.delete(controller);
+        streamGzipSinks.delete(controller);
+        gzip?.destroy();
         req.signal.removeEventListener("abort", abort);
         if (!subscribers.size) onEmpty?.();
       };
@@ -21236,9 +21353,16 @@ function openStream(req: Request, subscribers: Set<Controller>, initial: () => s
     },
     cancel() { cleanup(); },
   });
-  return new Response(stream, { headers: {
+  const headers: Record<string, string> = {
     "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive",
-  } });
+  };
+  if (useGzip) {
+    headers["Content-Encoding"] = "gzip";
+    headers["Vary"] = "Accept-Encoding";
+    headers["Cache-Control"] = "no-cache, no-transform";
+    headers["X-Accel-Buffering"] = "no";
+  }
+  return new Response(stream, { headers });
 }
 
 function parseDeltaCursorValue(raw: string | null): number | null {
@@ -21281,7 +21405,7 @@ function openDeltaStream(req: Request, url: URL): Response {
       .map((record) => deltaEventFrame(record.seq, record.event, replayedDeltaPayload(record.data)))
       .join("");
   };
-  return openStream(req, deltaDashboardSubscribers, initial, 20_000);
+  return openStream(req, deltaDashboardSubscribers, initial, 20_000, undefined, undefined, true);
 }
 
 function requiredAlias(value: unknown): string {
@@ -24511,9 +24635,9 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!/^\d+$/.test(trimmedSince)) throw new RequestValidationError("since_id must be a non-negative integer");
           const parsedSince = Number(trimmedSince);
           if (!Number.isSafeInteger(parsedSince) || parsedSince < 0) throw new RequestValidationError("since_id must be a non-negative integer");
-          return queryRoomMessagesForwardResponse(decodedRoom, limit, parsedSince);
+          return queryRoomMessagesForwardResponse(req, decodedRoom, limit, parsedSince);
         }
-        return queryRoomMessagesResponse(decodedRoom, limit, beforeId);
+        return queryRoomMessagesResponse(req, decodedRoom, limit, beforeId);
       }
       // Read-only Bot Inspector ("hubbot" or any registered peer id/alias). The
       // global bearer-token gate above already protects this endpoint.
@@ -24526,7 +24650,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           cleanStalePeers();
           // Additive virtual HubBot peer view: the `peers` array keeps its exact
           // registered-peer contract; hubbot's notify_muted SSOT rides along.
-          return Response.json({ peers: dashboardPeers(), hubbot_peer: hubBotVirtualPeerView() });
+          return jsonResponse(req, { peers: dashboardPeers(), hubbot_peer: hubBotVirtualPeerView() });
         case "/api/peers/deleted":
           return Response.json({ deleted_peers: listDeletedPeers(50) });
         case "/api/auth-token":
@@ -24592,8 +24716,8 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/rooms": {
           const kindParam = url.searchParams.get("kind");
           const qParam = url.searchParams.get("q");
-          if (kindParam === null && qParam === null) return Response.json({ rooms: listChatRooms() });
-          return Response.json({ rooms: listRoomsForApi(kindParam, qParam) });
+          if (kindParam === null && qParam === null) return jsonResponse(req, { rooms: listChatRooms() });
+          return jsonResponse(req, { rooms: listRoomsForApi(kindParam, qParam) });
         }
         case "/api/settings":
           return Response.json({
@@ -24608,7 +24732,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           // Additive ledger-search filters: keyword match + exact id lookup.
           const searchNeedle = (url.searchParams.get("q") ?? "").trim();
           const searchIds = parseLedgerIdList(url.searchParams.get("ids"));
-          return Response.json({
+          return jsonResponse(req, {
             tasks: listTasks(requested, statusFilter, assigneeFilter, { q: searchNeedle, ids: searchIds }),
             counts: taskCounts(),
             auto_task_enabled: isAutoTaskEnabled(),
@@ -24644,7 +24768,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           return Response.json({ ok: true, series: rows.map((row) => botScheduleSeriesToPublic(row, true)) }, { headers: { "Cache-Control": "no-store" } });
         }
         case "/api/inbox":
-          return Response.json(buildCeoInbox(
+          return jsonResponse(req, buildCeoInbox(
             url.searchParams.get("limit"),
             url.searchParams.get("viewer_id"),
           ), { headers: { "Cache-Control": "no-store" } });
@@ -24654,7 +24778,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (statusFilter && statusFilter !== "all" && statusFilter !== "pending" && statusFilter !== "cancelled") {
             throw new RequestValidationError("status must be pending, cancelled, or all");
           }
-          return Response.json({
+          return jsonResponse(req, {
             ok: true,
             approvals: listHumanApprovals(requested, statusFilter),
             pending_count: countPendingApprovals(),
@@ -24679,7 +24803,8 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (streamMode === "delta") {
             return openDeltaStream(req, url);
           }
-          return openStream(req, dashboardSubscribers, () => event("snapshot", snapshot()), 20_000);
+          return openStream(req, dashboardSubscribers, () => event("snapshot", snapshot()), 20_000,
+            undefined, undefined, true);
         }
         case "/api/messages": {
           // Dashboard history (same projection as snapshot.recent_messages),
@@ -24708,21 +24833,21 @@ async function route(req: Request, url: URL): Promise<Response> {
             const page = hasMore ? rows.slice(0, limit) : rows;
             const messages = page.map(toMessage);
             const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
-            return Response.json({ messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestMessageId });
+            return jsonResponse(req, { messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestMessageId });
           };
           const pageResult = (rows: MessageRow[]) => {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
             const messages = page.map(toMessage);
             const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
-            return Response.json({ messages, has_more: hasMore, next_before_id: nextBeforeId });
+            return jsonResponse(req, { messages, has_more: hasMore, next_before_id: nextBeforeId });
           };
           const rawA = (url.searchParams.get("pair_a") ?? "").trim();
           const rawB = (url.searchParams.get("pair_b") ?? "").trim();
           if (rawA && rawB) {
             const idsA = Array.from(new Set(rawA.split(",").map((s) => s.trim()).filter(Boolean))).slice(0, 32);
             const idsB = Array.from(new Set(rawB.split(",").map((s) => s.trim()).filter(Boolean))).slice(0, 32);
-            if (!idsA.length || !idsB.length) return Response.json({ messages: [], has_more: false, next_before_id: null });
+            if (!idsA.length || !idsB.length) return jsonResponse(req, { messages: [], has_more: false, next_before_id: null });
             const phA = idsA.map(() => "?").join(", ");
             const phB = idsB.map(() => "?").join(", ");
             if (sinceId !== null) {
@@ -24748,8 +24873,8 @@ async function route(req: Request, url: URL): Promise<Response> {
           const rawRoom = (url.searchParams.get("room_id") ?? "").trim();
           if (rawRoom) {
             return sinceId !== null
-              ? queryRoomMessagesForwardResponse(rawRoom, limit, sinceId)
-              : queryRoomMessagesResponse(rawRoom, limit, beforeId);
+              ? queryRoomMessagesForwardResponse(req, rawRoom, limit, sinceId)
+              : queryRoomMessagesResponse(req, rawRoom, limit, beforeId);
           }
           if (sinceId !== null) {
             const rows = db.query(`${messageProjection} WHERE m.id > ? ORDER BY m.id ASC LIMIT ?`).all(sinceId, limit + 1) as MessageRow[];
@@ -25709,7 +25834,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           const rawBefore = body.before_id;
           const parsedBefore = rawBefore !== null && rawBefore !== undefined && String(rawBefore).trim() !== "" ? Number(rawBefore) : null;
           const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
-          return queryRoomMessagesResponse(decodedRoom, limit, beforeId);
+          return queryRoomMessagesResponse(req, decodedRoom, limit, beforeId);
         }
         case "/create-room":
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
@@ -26026,7 +26151,11 @@ const server = Bun.serve({
     const normalizedPath = url.pathname.startsWith("/dashboard/api/")
       ? url.pathname.slice("/dashboard".length)
       : (url.pathname.startsWith("/board/api/") ? url.pathname.slice("/board".length) : url.pathname);
-    if (url.pathname.startsWith("/api/") || normalizedPath.startsWith("/api/telephony/")) {
+    const isEventStream = (response.headers.get("Content-Type") ?? "").toLowerCase().startsWith("text/event-stream");
+    const isGzipEventStream = isEventStream && (response.headers.get("Content-Encoding") ?? "").toLowerCase().includes("gzip");
+    // Gzipped SSE keeps `no-cache, no-transform` (compressing proxy safety);
+    // every other authenticated API response keeps the stricter no-store default.
+    if (!isGzipEventStream && (url.pathname.startsWith("/api/") || normalizedPath.startsWith("/api/telephony/"))) {
       response.headers.set("Cache-Control", "no-store");
     }
     return response;
