@@ -658,30 +658,17 @@ export function createVaultModule(deps: VaultModuleDeps) {
   function sourceIp(req: Request): string {
     const peer = actualPeerIp(req);
     const trustProxy = (env[VAULT_TRUST_PROXY_ENV] ?? "") !== "0";
-    // Proxy headers are trusted ONLY when the real TCP peer is loopback
-    // (local reverse proxy) and the operator has not disabled proxy trust.
-    // A non-loopback peer is always keyed on its real socket address, so
-    // rotating X-Forwarded-For / CF-Connecting-IP cannot evade the limiter.
+    // Never trust CF-Connecting-IP or X-Real-IP. Proxy headers are trusted
+    // ONLY when the real TCP peer is loopback (local reverse proxy) and the
+    // operator has not disabled proxy trust; then key solely on the rightmost
+    // hop the proxy appended to X-Forwarded-For, falling back to the peer.
+    // Non-loopback or unknown peers are keyed on their real socket address and
+    // ignore every forwarded header so rotation cannot evade the limiter.
     if (peer && VAULT_LOOPBACK_PEERS.has(peer) && trustProxy) {
-      const cf = (req.headers.get("cf-connecting-ip") ?? "").trim();
-      if (cf) return cf;
-      const realIp = (req.headers.get("x-real-ip") ?? "").trim();
-      if (realIp) return realIp;
       const xff = rightmostForwardedIp(req.headers.get("x-forwarded-for") ?? "");
       if (xff) return xff;
     }
-    if (peer) return peer;
-    // No socket peer info (e.g. unit tests constructing Request objects):
-    // fall back to loopback header only when proxy trust is enabled.
-    if (trustProxy) {
-      const cf = (req.headers.get("cf-connecting-ip") ?? "").trim();
-      if (cf) return cf;
-      const realIp = (req.headers.get("x-real-ip") ?? "").trim();
-      if (realIp) return realIp;
-      const xff = rightmostForwardedIp(req.headers.get("x-forwarded-for") ?? "");
-      if (xff) return xff;
-    }
-    return "local";
+    return peer || "unknown";
   }
 
   function pruneExpiredFailures(currentMs: number): void {

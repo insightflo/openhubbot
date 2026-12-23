@@ -526,7 +526,7 @@ function renderVaultEntriesForm() {
  kindInput.id = 'vaultEntryKind';
  kindInput.type = 'text';
  kindInput.maxLength = 64;
- kindInput.placeholder = 'api_key, token, password, pem';
+ kindInput.placeholder = 'api_key, login, token, generic';
  if (editing) kindInput.value = editing.kind;
  const serviceInput = vaultNode('input', 'sv-input');
  serviceInput.id = 'vaultEntryServiceHint';
@@ -716,11 +716,16 @@ async function saveVaultEntry(payload, originalId) {
   if (originalId) {
    const patchPayload = { ...payload };
    delete patchPayload.name;
+   const current = vaultEditingEntry();
+   if (!patchPayload.inject_header || (current && patchPayload.inject_header === current.injectHeader)) {
+    delete patchPayload.inject_header;
+   }
    await vaultRequest('/api/vault/entries/' + encodeURIComponent(originalId), { method: 'PATCH', admin: true, body: patchPayload });
   } else {
    const createPayload = { ...payload };
    if (!createPayload.label) createPayload.label = createPayload.name;
    if (!createPayload.kind) createPayload.kind = 'generic';
+   if (!createPayload.inject_header) createPayload.inject_header = 'Authorization';
    await vaultRequest('/api/vault/entries', { method: 'POST', admin: true, body: createPayload });
   }
   vaultEditingEntryName = null;

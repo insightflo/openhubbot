@@ -333,6 +333,45 @@ console.log(JSON.stringify({ failures, sixth, rotating }));
         self.assertEqual(result["sixth"]["body"]["error"], "rate_limited")
         self.assertEqual(result["rotating"], [429, 429, 429], result)
 
+    def test_unknown_peer_ignores_spoofed_proxy_headers(self) -> None:
+        result = run_bun_json(
+            """
+const db = makeDb();
+const vault = V.createVaultModule({
+  db,
+  env: ENV,
+  dbDir: "/tmp",
+  // No socket peer info (unknown peer); forwarded headers must never be trusted.
+  getRequestIp: () => "",
+});
+async function attempt(adminKey, spoofIndex) {
+  const url = new URL("http://hub.local/api/vault/unlock");
+  const req = new Request(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-forwarded-for": `192.0.2.${spoofIndex}, 203.0.113.9`,
+      "cf-connecting-ip": `192.0.2.${spoofIndex + 10}`,
+      "x-real-ip": `192.0.2.${spoofIndex + 20}`,
+    },
+    body: JSON.stringify({ admin_key: adminKey }),
+  });
+  const res = await vault.handleRoute(req, url, "/api/vault/unlock", "POST");
+  return { status: res.status, body: await res.json() };
+}
+const failures = [];
+for (let i = 0; i < 5; i++) failures.push((await attempt("wrong-admin-key-0000", i)).status);
+const sixth = await attempt(%s, 99);
+const rotating = [];
+for (let i = 0; i < 3; i++) rotating.push((await attempt(%s, 100 + i)).status);
+console.log(JSON.stringify({ failures, sixth, rotating }));
+""" % (json.dumps(ADMIN), json.dumps(ADMIN))
+        )
+        self.assertEqual(result["failures"], [403, 403, 403, 403, 403], result)
+        self.assertEqual(result["sixth"]["status"], 429, result)
+        self.assertEqual(result["sixth"]["body"]["error"], "rate_limited")
+        self.assertEqual(result["rotating"], [429, 429, 429], result)
+
     def test_unlock_rate_limit_bucket_map_is_bounded(self) -> None:
         result = run_bun_json(
             """
@@ -1910,16 +1949,22 @@ class RateLimitAndAuthIsolationTests(unittest.TestCase):
             self.assertEqual(status, 429, payload)
             self.assertEqual(payload["error"], "rate_limited")
 
-        # Rotating CF-Connecting-IP / X-Real-IP headers from loopback is equally
-        # ineffective once the bucket is keyed on the trusted hop/real IP.
-        status, payload = http_req(
-            self.base,
-            "POST",
-            "/api/vault/unlock",
-            {"admin_key": "wrong-admin-key-0000"},
-            headers={"X-Real-IP": "198.51.100.200"},
-        )
-        self.assertEqual(status, 403, payload)
+        # Rotating CF-Connecting-IP / X-Real-IP headers while the bucket is locked
+        # is equally ineffective: those headers are never trusted.
+        for i in range(3):
+            status, payload = http_req(
+                self.base,
+                "POST",
+                "/api/vault/unlock",
+                {"admin_key": ADMIN},
+                headers={
+                    "X-Forwarded-For": fixed_proxy_hop,
+                    "CF-Connecting-IP": f"198.51.100.{200 + i}",
+                    "X-Real-IP": f"192.0.2.{200 + i}",
+                },
+            )
+            self.assertEqual(status, 429, payload)
+            self.assertEqual(payload["error"], "rate_limited")
 
     def test_bot_hub_token_and_dashboard_decided_by_cannot_touch_vault_cards(self) -> None:
         # Vault CRUD / key management rejected for HUB_TOKEN only.

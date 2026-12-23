@@ -246,6 +246,41 @@ def _mask_hint(value: Any) -> str:
     return "\u2022\u2022\u2022\u2022" + tail
 
 
+_VAULT_FORBIDDEN_HEADER_NAMES = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "accept-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "range",
+        "if-range",
+    }
+)
+
+
+def _validate_inject_header(raw: Any) -> str | None:
+    """Mirror broker/vault.ts validateVaultInjectHeader()."""
+    if raw is None:
+        value = "Authorization"
+    elif isinstance(raw, str):
+        value = raw.strip()
+    else:
+        return None
+    if not value:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,80}", value):
+        return None
+    lower = value.lower()
+    if lower in _VAULT_FORBIDDEN_HEADER_NAMES or lower.startswith("proxy-"):
+        return None
+    return value
+
+
 def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
     dashboard_bytes = _dashboard_test_bytes()
     lock = threading.Lock()
@@ -352,6 +387,10 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                 if "proxy" in body or "lease" in body:
                     self._json({"error": "invalid_request", "message": "Use allow_proxy/allow_lease"}, status=400)
                     return
+                validated_header = _validate_inject_header(body.get("inject_header"))
+                if validated_header is None:
+                    self._json({"error": "invalid_inject_header"}, status=400)
+                    return
                 with lock:
                     entries = state["vault"]["entries"]
                     if any(e.get("name") == str(body.get("name") or "").strip() for e in entries):
@@ -366,7 +405,7 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                         "kind": str(body.get("kind") or "").strip(),
                         "service_hint": str(body.get("service_hint") or "").strip(),
                         "allow_subdomains": bool(body.get("allow_subdomains")),
-                        "inject_header": str(body.get("inject_header") or "Authorization").strip(),
+                        "inject_header": validated_header,
                         "inject_prefix": str(body.get("inject_prefix") if "inject_prefix" in body else "Bearer "),
                         "username": body.get("username"),
                         "hint": _mask_hint(body.get("value")),
@@ -478,6 +517,12 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                     self._json({"error": "invalid_request", "message": "Use allow_proxy/allow_lease"}, status=400)
                     return
                 entry_id = int(match.group(1))
+                validated_header = None
+                if "inject_header" in body:
+                    validated_header = _validate_inject_header(body.get("inject_header"))
+                    if validated_header is None:
+                        self._json({"error": "invalid_inject_header"}, status=400)
+                        return
                 with lock:
                     entry = next((e for e in state["vault"]["entries"] if int(e.get("id", -1)) == entry_id), None)
                     if entry is None:
@@ -487,11 +532,12 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                         "label",
                         "kind",
                         "service_hint",
-                        "inject_header",
                         "inject_prefix",
                     ):
                         if field in body:
                             entry[field] = str(body.get(field) or "").strip()
+                    if "inject_header" in body:
+                        entry["inject_header"] = validated_header
                     if "username" in body:
                         entry["username"] = body.get("username")
                     if "allow_subdomains" in body:
@@ -941,6 +987,24 @@ const afterDelete = {
 return { secretInputTypeBefore, afterCreate, editState, afterRotate, afterDelete };
 """
 
+_SCENARIO_ENTRY_DEFAULT_FORM = _PREAMBLE_JS + r"""
+await clickVaultTrigger();
+await unlockVaultModal('admin-key-secret');
+const formHeaderBlank = ($id('vaultEntryInjectHeader') || {}).value === '';
+const kindPlaceholder = ($id('vaultEntryKind') || {}).placeholder || '';
+setValue($id('vaultEntryName'), 'default_header_key');
+setValue($id('vaultEntryValue'), 'sk-default-header-value-1111');
+$id('vaultEntrySubmitBtn').click();
+await waitUntil('default entry card rendered', () => !!q('.sv-entry-card[data-entry-name="default_header_key"]'));
+const card = q('.sv-entry-card[data-entry-name="default_header_key"]');
+return {
+ formHeaderBlank,
+ kindPlaceholder,
+ cardText: card.textContent,
+ formError: ($id('vaultEntryFormError') || {}).textContent || '',
+};
+"""
+
 _SCENARIO_SECRET_FIELD_APPROVAL = _PREAMBLE_JS + r"""
 $V.openMessengerRoom('direct:bot');
 const log = $id('ktmLog');
@@ -1143,6 +1207,7 @@ return {
 _SCENARIOS = [
     {"name": "vault_lock_unlock_tabs", "expr": _SCENARIO_VAULT_LOCK_UNLOCK},
     {"name": "vault_entry_create_rotate_delete", "expr": _SCENARIO_ENTRY_CRUD},
+    {"name": "vault_entry_default_form", "expr": _SCENARIO_ENTRY_DEFAULT_FORM},
     {"name": "secret_field_approval", "expr": _SCENARIO_SECRET_FIELD_APPROVAL},
     {"name": "vault_lease_approval", "expr": _SCENARIO_VAULT_LEASE_APPROVAL},
     {"name": "secret_reject_approval", "expr": _SCENARIO_SECRET_REJECT_APPROVAL},
@@ -1364,6 +1429,10 @@ class SecretVaultStaticGateTests(unittest.TestCase):
             "openSecretVaultDialog",
         ):
             self.assertIn(symbol, self.vault_js, f"80-secret-vault.js missing {symbol}")
+
+    def test_kind_placeholder_advertises_only_supported_vault_kinds(self) -> None:
+        self.assertIn("kindInput.placeholder = 'api_key, login, token, generic';", self.vault_js)
+        self.assertNotIn("api_key, token, password, pem", self.vault_js)
 
     def test_zero_innerhtml_and_no_browser_storage_token_persistence(self) -> None:
         for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML"):
@@ -1591,6 +1660,26 @@ class SecretVaultBrowserTests(unittest.TestCase):
         self.assertEqual(value["audit"]["count"], 1)
         self.assertIn("secret.read", value["audit"]["text"])
         self.assertIn("openai_api_key", value["audit"]["text"])
+
+    def test_vault_entry_default_form_succeeds_with_valid_inject_header(self) -> None:
+        result = self.results["vault_entry_default_form"]
+        value = result["value"]
+        self.assertTrue(value["formHeaderBlank"], "Default Add Secret form starts with blank inject header")
+        self.assertEqual(value["kindPlaceholder"], "api_key, login, token, generic")
+        self.assertNotIn("password", value["kindPlaceholder"])
+        self.assertNotIn("pem", value["kindPlaceholder"])
+        self.assertIn("default_header_key", value["cardText"])
+        self.assertIn("Authorization", value["cardText"])
+        self.assertEqual(value["formError"], "")
+        creates = self._requests(result, "POST", "/api/vault/entries")
+        self.assertTrue(creates, "Default Add Secret form must POST /api/vault/entries")
+        create = creates[0]
+        self.assertEqual(create["headers"]["x-vault-admin-token"], VAULT_SESSION_TOKEN)
+        body = create["body"]
+        self.assertEqual(body["name"], "default_header_key")
+        self.assertEqual(body["kind"], "generic")
+        self.assertEqual(body["inject_header"], "Authorization")
+        self.assertEqual(body["value"], "sk-default-header-value-1111")
 
     def test_vault_entry_create_rotate_delete_with_admin_header(self) -> None:
         result = self.results["vault_entry_create_rotate_delete"]
