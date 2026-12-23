@@ -10,6 +10,7 @@ import '../models/hub_models.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
+import '../widgets/approval_form_widget.dart';
 import '../widgets/bot_avatar.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
@@ -4021,6 +4022,7 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
   final Map<int, TextEditingController> _noteControllers =
       <int, TextEditingController>{};
   final Set<int> _busyIds = <int>{};
+  final Set<int> _expandedInputIds = <int>{};
   final Map<int, String> _errors = <int, String>{};
 
   TextEditingController _noteCtrlFor(int approvalId) =>
@@ -4037,8 +4039,12 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
   Future<void> _decide(
     HumanApproval approval,
     String decision,
-    AppStrings s,
-  ) async {
+    AppStrings s, {
+    String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
+  }) async {
     if (_busyIds.contains(approval.id)) return;
     final note = _noteCtrlFor(approval.id).text.trim();
     if (decision == 'revised' && note.isEmpty) {
@@ -4059,6 +4065,10 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
         approval.id,
         decision: decision,
         note: note.isEmpty ? null : note,
+        selectedOption: selectedOption,
+        selectedOptions: selectedOptions,
+        otherText: otherText,
+        answers: answers,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context)
@@ -4188,6 +4198,9 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
                         final noteCtrl = _noteCtrlFor(approval.id);
                         final hasNote = noteCtrl.text.trim().isNotEmpty;
                         final isBusy = _busyIds.contains(approval.id);
+                        final isExpanded = _expandedInputIds.contains(
+                          approval.id,
+                        );
                         final err = _errors[approval.id];
                         return Card(
                           key: ValueKey('batch-approval-card-${approval.id}'),
@@ -4298,6 +4311,72 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
                                   ),
                                 ],
                                 const SizedBox(height: 10),
+                                if (approval.requiresInput)
+                                  if (!isExpanded)
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        FilledButton.icon(
+                                          key: ValueKey(
+                                            'batch-approval-open-${approval.id}',
+                                          ),
+                                          style: FilledButton.styleFrom(
+                                            minimumSize: const Size(48, 48),
+                                            visualDensity:
+                                                VisualDensity.standard,
+                                            backgroundColor: approveBg,
+                                            foregroundColor: approveFg,
+                                          ),
+                                          onPressed: isBusy
+                                              ? null
+                                              : () => setState(
+                                                  () => _expandedInputIds.add(
+                                                    approval.id,
+                                                  ),
+                                                ),
+                                          icon: const Icon(
+                                            Icons.edit_note_rounded,
+                                            size: 17,
+                                          ),
+                                          label: Text(
+                                            s.t('입력하기', 'Open'),
+                                          ),
+                                        ),
+                                      ],
+                                    )
+                                  else
+                                    ApprovalFormWidget(
+                                      key: ValueKey(
+                                        'batch-approval-form-${approval.id}',
+                                      ),
+                                      approval: approval,
+                                      draft: widget.controller.draftForApproval(
+                                        approval.id,
+                                      ),
+                                      submitting: isBusy,
+                                      strings: s,
+                                      onDecide:
+                                          ({
+                                            required decision,
+                                            note,
+                                            selectedOption,
+                                            selectedOptions,
+                                            otherText,
+                                            answers,
+                                          }) => _decide(
+                                            approval,
+                                            decision,
+                                            s,
+                                            selectedOption: selectedOption,
+                                            selectedOptions: selectedOptions,
+                                            otherText: otherText,
+                                            answers: answers,
+                                          ),
+                                      onRevise: () =>
+                                          _decide(approval, 'revised', s),
+                                    )
+                                else
                                 Wrap(
                                   spacing: 8,
                                   runSpacing: 8,

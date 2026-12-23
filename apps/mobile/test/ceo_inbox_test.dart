@@ -103,6 +103,9 @@ class _TestInboxClient extends HubApiClient {
     String? note,
     String? decidedBy,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) async {
     decisionCalls.add(
       _DecisionCall(
@@ -1016,25 +1019,42 @@ void main() {
           findsOneWidget,
         );
 
-        await tester.tap(find.byKey(const ValueKey('ceo-inbox-option-42-A')));
+        // Options-only cards now require opening the interactive approval form
+        // instead of exposing a one-tap quick approve.
+        expect(
+          find.byKey(const ValueKey('ceo-inbox-approve-42')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('ceo-inbox-option-42-A')),
+          findsNothing,
+        );
+        await tester.tap(find.byKey(const ValueKey('ceo-inbox-open-42')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('approval-form-42-chip-0')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('approval-form-42-approve')));
         await tester.pumpAndSettle();
         expect(fixture.client.decisionCalls, hasLength(1));
         expect(fixture.client.decisionCalls.last.decision, 'approved');
         expect(fixture.client.decisionCalls.last.selectedOption, 'A');
         expect(fixture.client.decisionCalls.last.decidedBy, 'me1');
 
-        await tester.tap(find.byKey(const ValueKey('ceo-inbox-approve-42')));
+        await tester.tap(find.byKey(const ValueKey('approval-form-42-chip-1')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('approval-form-42-approve')));
         await tester.pumpAndSettle();
         expect(fixture.client.decisionCalls, hasLength(2));
         expect(fixture.client.decisionCalls.last.decision, 'approved');
-        expect(fixture.client.decisionCalls.last.selectedOption, isNull);
+        expect(fixture.client.decisionCalls.last.selectedOption, 'B');
 
-        await tester.tap(find.byKey(const ValueKey('ceo-inbox-reject-42')));
+        await tester.tap(find.byKey(const ValueKey('approval-form-42-reject')));
         await tester.pumpAndSettle();
         expect(fixture.client.decisionCalls, hasLength(3));
         expect(fixture.client.decisionCalls.last.decision, 'rejected');
 
-        await tester.tap(find.byKey(const ValueKey('ceo-inbox-revise-42')));
+        await tester.tap(find.byKey(const ValueKey('approval-form-42-revise')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('ceo-inbox-revise-note')), findsOneWidget);
         expect(
