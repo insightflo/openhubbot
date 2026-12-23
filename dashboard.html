@@ -9641,6 +9641,16 @@ function buildCodeArtifactMeta(source, lang = 'code', kind = 'code') {
 const R5_CANONICAL_STATUSES = ['queued', 'in_progress', 'review', 'done'];
 const R5_CANONICAL_PRIORITIES = ['high', 'normal', 'low'];
 
+function resolveCanonicalApprovalRoomId(ap) {
+ const read = value => typeof text === 'function' ? text(value) : (value == null ? '' : String(value));
+ const relayRoom = read(ap && ap.relay_room_id).trim();
+ if (relayRoom && !relayRoom.startsWith('peer:')) return relayRoom;
+ const srcRoom = read(ap && ap.source_room_id).trim();
+ if (srcRoom && !srcRoom.startsWith('peer:')) return srcRoom;
+ const reqId = read(ap && (ap.requester_id || ap.requesterId || ap.from_id)).trim();
+ return reqId ? ('direct:' + reqId) : '';
+}
+
 function nextCycleTaskStatus(currentStatus) {
  const idx = R5_CANONICAL_STATUSES.indexOf(String(currentStatus || 'queued'));
  return R5_CANONICAL_STATUSES[(idx < 0 ? 0 : idx + 1) % R5_CANONICAL_STATUSES.length];
@@ -9722,7 +9732,7 @@ function buildWorkspaceActivityFeed(ws, opts = {}) {
   const ts = Date.parse(iso) || 0;
   const st = String(ap.status || 'pending').toLowerCase();
   const reqId = String(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
-  const roomId = String(ap.source_room_id || (reqId ? ('direct:' + reqId) : 'all')).trim() || 'all';
+  const roomId = resolveCanonicalApprovalRoomId(ap) || 'all';
   items.push({
    id: 'ap:' + String(ap.id ?? ts),
    kind: 'approvals',
@@ -12913,13 +12923,14 @@ function renderKtmApprovalBanner() {
   event.stopPropagation();
   void submitApprovalDecision(first, 'rejected', '', banner);
  });
+ const canonicalRoomId = resolveCanonicalApprovalRoomId(first);
  const openBtn = el('button','ktm-approval-open',needsInput ? t('입력하기','Fill in') : t('열기','Open'));
  openBtn.type = 'button';
- openBtn.disabled = !requesterId && !needsInput;
+ openBtn.disabled = !canonicalRoomId && !needsInput;
  openBtn.addEventListener('click',event => {
   event.stopPropagation();
   if (needsInput && typeof focusApprovalFullCard === 'function') { focusApprovalFullCard(first); return; }
-  if (requesterId) openMessengerRoom('direct:' + requesterId);
+  if (canonicalRoomId) openMessengerRoom(canonicalRoomId);
  });
  quickActs.append(approveBtn, rejectBtn, openBtn);
  if (pending.length > 1) {
@@ -20027,7 +20038,7 @@ function getCommandPaletteRegistry(ctx) {
  for (const ap of pendingApprovals) {
   const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '');
   const reqName = reqId ? displayName(reqId, ap.requester_alias) : text(ap.requester_alias || ap.requester_name || '');
-  const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'direct:hubbot');
+  const targetRoom = resolveCanonicalApprovalRoomId(ap) || 'direct:hubbot';
   items.push({
    id: 'approval:' + text(ap.id),
    group: t('승인 대기', 'Pending Approvals'),
@@ -22678,13 +22689,8 @@ function computeVisibleSidebarUnreadCount(details = null) {
  const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
  const pendingApprovalsByRoom = new Map();
  for (const ap of pendingApprovals) {
-  const srcRoom = text(ap.source_room_id).trim();
-  const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
-  if (srcRoom) pendingApprovalsByRoom.set(srcRoom, (pendingApprovalsByRoom.get(srcRoom) || 0) + 1);
-  if (reqId) {
-   const directId = 'direct:' + reqId;
-   if (directId !== srcRoom) pendingApprovalsByRoom.set(directId, (pendingApprovalsByRoom.get(directId) || 0) + 1);
-  }
+  const roomId = resolveCanonicalApprovalRoomId(ap);
+  if (roomId) pendingApprovalsByRoom.set(roomId, (pendingApprovalsByRoom.get(roomId) || 0) + 1);
  }
  const visibleApprovalRoomIds = new Set(visibleRoomIds);
  if (visibleRoomIds.has('direct:hubbot')) visibleApprovalRoomIds.add('hubbot');
@@ -23387,13 +23393,8 @@ function renderMessengerSidebar(opts) {
  const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
  const pendingApprovalsByRoom = new Map();
  for (const ap of pendingApprovals) {
-  const srcRoom = text(ap.source_room_id).trim();
-  const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
-  if (srcRoom) pendingApprovalsByRoom.set(srcRoom, (pendingApprovalsByRoom.get(srcRoom) || 0) + 1);
-  if (reqId) {
-   const directId = 'direct:' + reqId;
-   if (directId !== srcRoom) pendingApprovalsByRoom.set(directId, (pendingApprovalsByRoom.get(directId) || 0) + 1);
-  }
+  const roomId = resolveCanonicalApprovalRoomId(ap);
+  if (roomId) pendingApprovalsByRoom.set(roomId, (pendingApprovalsByRoom.get(roomId) || 0) + 1);
  }
  const peerRoomLatest = new Map();
  for (const [m, rid] of roomIdx.map.entries()) {

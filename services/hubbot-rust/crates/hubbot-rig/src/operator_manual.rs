@@ -32,6 +32,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 Extended 도구이며 기본 비활성입니다. 도구가 활성화된 경우(HUBBOT_EXTENDED_TOOLS=1) 또는 대시보드에서 확인·등록하세요.
 - Vault MCP 도구: vault_proxy_fetch, request_vault_lease (봇별 X-Vault-Bot-Key 인증). 비밀값·리스 승인 카드는 사람 전용이며 Web 또는 Mobile UI의 Vault Admin 잠금 해제 후 사람 운영자가 직접 결정합니다.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
+- 결정 카드: create_decision_card로 사람 승인 카드를 올릴 때 주제·업무 관련 결정은 task_id(업무 ID, 0보다 큼)를 지정해 카드가 1:1 DM(direct:hubbot / direct:<bot>)이 아닌 업무방(task:<id>)으로 라우팅되게 합니다. 승인 레코드에는 relay_room_id가 기록되어 카드가 렌더될 방을 결정합니다.
 
 공통 규칙:
 - 토큰·비밀값은 결과·로그에 남기지 않습니다. env 파일은 chmod 600으로 보호합니다.

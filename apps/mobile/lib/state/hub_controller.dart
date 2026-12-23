@@ -2098,22 +2098,45 @@ class HubController extends ChangeNotifier {
 
   /// Resolves the room where [approval]'s card is rendered.
   ///
-  /// The card attaches to the message matching `relayMessageId`, which may
-  /// live in a different room than `sourceRoomId` (relayed approvals). When
-  /// that message is cached, its room wins; otherwise fall back to
-  /// `sourceRoomId`, then the requester's direct room.
+  /// Priority:
+  /// 1. The cached room holding `relayMessageId` (non-`peer:*` bot-pair rooms
+  ///    never render approval cards).
+  /// 2. The server-provided canonical `relayRoomId` (e.g. `task:<id>`).
+  /// 3. The non-`peer:*` `sourceRoomId`.
+  /// 4. The requester's direct room fallback.
   String resolveApprovalRoomId(HumanApproval approval) {
     final relayId = approval.relayMessageId;
     if (relayId != null) {
       for (final entry in _roomMessages.entries) {
-        if (entry.key.trim().isEmpty) continue;
-        if (entry.value.any((m) => m.id == relayId)) return entry.key;
+        final key = entry.key.trim();
+        if (key.isEmpty || key.startsWith('peer:')) continue;
+        if (entry.value.any((m) => m.id == relayId)) return normalizeRoomId(key);
       }
     }
+    final relayRoom = approval.relayRoomId?.trim() ?? '';
+    if (relayRoom.isNotEmpty && !relayRoom.startsWith('peer:')) {
+      return normalizeRoomId(relayRoom);
+    }
     final sourceRoom = approval.sourceRoomId.trim();
-    return normalizeRoomId(
-      sourceRoom.isNotEmpty ? sourceRoom : 'direct:${approval.requesterId}',
-    );
+    if (sourceRoom.isNotEmpty && !sourceRoom.startsWith('peer:')) {
+      return normalizeRoomId(sourceRoom);
+    }
+    return normalizeRoomId('direct:${approval.requesterId}');
+  }
+
+  /// Message ID that should be scrolled to / highlighted for [approval].
+  ///
+  /// The relayed card lives on `relayMessageId`; legacy/source-only approvals
+  /// fall back to `sourceMessageId`.
+  int? resolveApprovalJumpMessageId(HumanApproval approval) =>
+      approval.relayMessageId ?? approval.sourceMessageId;
+
+  /// Pending approvals whose card renders in [roomId].
+  List<HumanApproval> pendingApprovalsForRoom(String roomId) {
+    final normalized = normalizeRoomId(roomId);
+    return pendingApprovals
+        .where((a) => resolveApprovalRoomId(a) == normalized)
+        .toList(growable: false);
   }
 
   /// Counts pending human approvals targeting [roomId].

@@ -506,6 +506,7 @@ fn unattended_routine_allows_reads_decision_cards_and_only_preapproved_outreach(
             summary: None,
             peer_id: None,
             room_id: None,
+            task_id: None,
             options: Vec::new(),
             multi_select: false,
             allow_other: false,
@@ -716,6 +717,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 summary: Some("근거".to_owned()),
                 peer_id: Some("Hunter".to_owned()),
                 room_id: Some("task:7".to_owned()),
+                task_id: None,
                 options: Vec::new(),
                 multi_select: false,
                 allow_other: false,
@@ -1160,6 +1162,7 @@ async fn executes_create_decision_card_with_resolved_requester_and_human_target(
         summary: Some("검증 근거를 검토해 주세요".to_owned()),
         peer_id: Some("Hunter".to_owned()),
         room_id: Some("task:42".to_owned()),
+        task_id: None,
         options: Vec::new(),
         multi_select: false,
         allow_other: false,
@@ -4250,7 +4253,8 @@ async fn list_pending_approvals_resolves_requester_and_room_names() {
             "status": "pending",
             "title": "해커톤 결산 보고",
             "requester_id": "uztadmnp",
-            "source_room_id": "grp:hackathon"
+            "source_room_id": "grp:hackathon",
+            "relay_room_id": "grp:hackathon"
         })],
         ..BrokerContext::default()
     };
@@ -4264,6 +4268,11 @@ async fn list_pending_approvals_resolves_requester_and_room_names() {
     assert_eq!(
         result.data["approvals"][0]["source_room"],
         json!("해커톤 진행방")
+    );
+    assert_eq!(
+        result.data["approvals"][0]["relay_room_id"],
+        json!("grp:hackathon"),
+        "relay_room_id must survive pending_approval_view compaction"
     );
 }
 
@@ -7734,6 +7743,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         summary: Some("승인할까요?".to_owned()),
         peer_id: None,
         room_id: Some("grp:model-invented".to_owned()),
+        task_id: None,
         options: Vec::new(),
         multi_select: false,
         allow_other: false,
@@ -7783,6 +7793,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         summary: None,
         peer_id: None,
         room_id: Some("direct:hubbot".to_owned()),
+        task_id: None,
         options: Vec::new(),
         multi_select: false,
         allow_other: false,
@@ -7803,6 +7814,152 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         "direct:hubbot turn room must not override the model-supplied room: {:?}",
         approval_bodies[1]
     );
+}
+
+fn decision_card_task_context() -> BrokerContext {
+    BrokerContext {
+        peers: peer_rows(),
+        tasks: vec![
+            json!({"id": 159, "title": "릴리스 준비", "status": "in_progress", "assignees": ["bot-1"]}),
+            json!({"id": 200, "title": "완료된 업무", "status": "done", "assignees": ["bot-1"]}),
+        ],
+        turn_room_id: Some("direct:hubbot".to_owned()),
+        ..BrokerContext::default()
+    }
+}
+
+#[tokio::test]
+async fn create_decision_card_task_id_promotes_dm_room_to_topic_room() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 91}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "릴리스 승인",
+            "summary": "업무 #159 결정이 필요합니다",
+            "room_id": "direct:hubbot",
+            "task_id": 159
+        }),
+    )
+    .expect("create_decision_card with task_id should parse");
+    match &action {
+        HubBotAction::CreateDecisionCard { task_id, .. } => {
+            assert_eq!(task_id, &Some(159));
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let ctx = decision_card_task_context();
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("task:159")));
+    assert_eq!(body.get("task_id"), Some(&json!(159)));
+}
+
+#[tokio::test]
+async fn create_decision_card_text_task_reference_promotes_dm_room_to_topic_room() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 92}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "업무#159 릴리스 승인",
+            "summary": "진행 전 확인이 필요합니다",
+            "room_id": "direct:hubbot"
+        }),
+    )
+    .expect("create_decision_card with task reference should parse");
+
+    let ctx = decision_card_task_context();
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("task:159")));
+    assert_eq!(body.get("task_id"), Some(&json!(159)));
+}
+
+#[tokio::test]
+async fn create_decision_card_without_task_reference_keeps_direct_room() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 93}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "일반 승인",
+            "summary": "업무 참조 없음",
+            "room_id": "direct:hubbot"
+        }),
+    )
+    .expect("create_decision_card without task reference should parse");
+
+    let ctx = decision_card_task_context();
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("direct:hubbot")));
+    assert!(
+        body.get("task_id").is_none(),
+        "unrelated DM cards must not gain a task_id: {body}"
+    );
+}
+
+#[tokio::test]
+async fn create_decision_card_ambiguous_task_refs_do_not_pick_arbitrarily() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 94}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "업무#159 와 업무#196 릴리스 승인",
+            "summary": "두 업무가 모두 진행 중입니다",
+            "room_id": "direct:hubbot"
+        }),
+    )
+    .expect("create_decision_card with ambiguous references should parse");
+
+    let mut ctx = decision_card_task_context();
+    ctx.tasks.push(json!({
+        "id": 196,
+        "title": "릴리스 점검",
+        "status": "in_progress",
+        "assignees": ["bot-1"]
+    }));
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("direct:hubbot")));
+    assert!(
+        body.get("task_id").is_none(),
+        "ambiguous active task refs must not arbitrarily pick one: {body}"
+    );
+}
+
+#[tokio::test]
+async fn create_decision_card_all_room_with_single_task_reference_promotes_to_task_room() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 95}))).await;
+    let action = parse_tool_call(
+        "create_decision_card",
+        &json!({
+            "title": "업무#159 릴리스 승인",
+            "summary": "진행 전 확인이 필요합니다",
+            "room_id": "all"
+        }),
+    )
+    .expect("create_decision_card with all room should parse");
+
+    let ctx = decision_card_task_context();
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body.get("source_room_id"), Some(&json!("task:159")));
+    assert_eq!(body.get("task_id"), Some(&json!(159)));
 }
 
 #[tokio::test]

@@ -87,6 +87,79 @@ Future<HubController> _demoController({
   return controller;
 }
 
+class _FixedApprovalsDemoClient extends DemoHubApiClient {
+  _FixedApprovalsDemoClient(this.fixed)
+    : super(korean: true, replyDelay: Duration.zero);
+
+  final List<HumanApproval> fixed;
+
+  @override
+  Future<List<HumanApproval>> fetchApprovals({String status = 'all'}) async =>
+      fixed;
+
+  @override
+  Future<HubSnapshot> fetchSnapshot() async {
+    final snap = await super.fetchSnapshot();
+    return HubSnapshot(
+      peers: snap.peers,
+      recentMessages: snap.recentMessages,
+      rooms: snap.rooms,
+      tasks: snap.tasks,
+      taskCounts: snap.taskCounts,
+      autoTaskEnabled: snap.autoTaskEnabled,
+      approvals: List<HumanApproval>.unmodifiable(fixed),
+      pendingApprovalsCount: fixed.where((a) => a.isPending).length,
+      hubbot: snap.hubbot,
+      schedulesSummary: snap.schedulesSummary,
+      eventSeq: snap.eventSeq,
+    );
+  }
+
+  @override
+  Stream<SseEvent> connectSse({
+    Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
+  }) {
+    return super
+        .connectSse(idleTimeout: idleTimeout, lastEventId: lastEventId)
+        .map((event) {
+          if (event.event != 'snapshot') return event;
+          final data = event.jsonData;
+          if (data == null) return event;
+          final patched = <String, dynamic>{
+            ...data,
+            'approvals': fixed.map((a) => a.toJson()).toList(growable: false),
+            'pending_approvals_count': fixed
+                .where((a) => a.isPending)
+                .length,
+          };
+          return SseEvent(
+            event: event.event,
+            data: jsonEncode(patched),
+            id: event.id,
+          );
+        });
+  }
+
+}
+
+Future<HubController> _fixedApprovalsController(
+  List<HumanApproval> approvals,
+) async {
+  SharedPreferences.setMockInitialValues({});
+  final client = _FixedApprovalsDemoClient(approvals);
+  final controller = HubController(
+    enableNotifications: false,
+    defaultLanguage: AppLanguage.ko,
+    clientFactory: (_) => client,
+  );
+  addTearDown(controller.dispose);
+  await controller.init();
+  await controller.enterDemoMode();
+  await controller.refreshApprovals();
+  return controller;
+}
+
 Future<void> _pumpRoom(
   WidgetTester tester,
   HubController controller, {
@@ -951,5 +1024,136 @@ void main() {
         findsWidgets,
       );
     });
+  });
+
+  group('Issue #249 pending approval direct focus', () {
+    HumanApproval unreachableApproval() => const HumanApproval(
+      id: 77,
+      requesterId: 'scout',
+      requesterAlias: 'Scout',
+      targetHumanId: 'me',
+      sourceRoomId: 'direct:scout',
+      sourceMessageId: 1,
+      title: 'Approve unreachable rollout',
+      summary: 'Pending card without a relay message in the room.',
+      createdAt: '2026-01-02T03:04:05Z',
+    );
+
+    testWidgets(
+      'opening with initialApprovalId surfaces focused sheet and room bar',
+      (tester) async {
+        final controller = await _fixedApprovalsController([
+          unreachableApproval(),
+        ]);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildDarkTheme(),
+            home: ChatRoomScreen(
+              controller: controller,
+              roomId: 'direct:scout',
+              initialApprovalId: 77,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('focused-approval-sheet-77')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('room-pending-approvals-bar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('approval-approve-77')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'room-pending-approvals-bar tap opens focused sheet when unreachable',
+      (tester) async {
+        final controller = await _fixedApprovalsController([
+          unreachableApproval(),
+        ]);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildDarkTheme(),
+            home: ChatRoomScreen(
+              controller: controller,
+              roomId: 'direct:scout',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('focused-approval-sheet-77')),
+          findsNothing,
+        );
+        final bar = find.byKey(const ValueKey('room-pending-approvals-bar'));
+        expect(bar, findsOneWidget);
+        await tester.tap(bar);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('focused-approval-sheet-77')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'room-pending-approvals-bar has zero overflow at 360x640 @ 1.3x light & dark',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+        final overflowErrors = <FlutterErrorDetails>[];
+        final oldOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          if (details.exceptionAsString().contains('overflowed')) {
+            overflowErrors.add(details);
+          }
+          oldOnError?.call(details);
+        };
+        addTearDown(() => FlutterError.onError = oldOnError);
+
+        final controller = await _fixedApprovalsController([
+          unreachableApproval(),
+        ]);
+        for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              darkTheme: buildDarkTheme(),
+              themeMode: mode,
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(360, 640),
+                  textScaler: TextScaler.linear(1.3),
+                ),
+                child: ChatRoomScreen(
+                  controller: controller,
+                  roomId: 'direct:scout',
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          final bar = find.byKey(
+            const ValueKey('room-pending-approvals-bar'),
+          );
+          expect(bar, findsOneWidget);
+          final size = tester.getSize(bar);
+          expect(size.width, lessThanOrEqualTo(360));
+          expect(size.height, greaterThanOrEqualTo(48));
+        }
+        expect(overflowErrors, isEmpty);
+      },
+    );
   });
 }

@@ -1129,6 +1129,101 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
     );
   }
 
+  void _handlePendingApprovalsBarTap(List<HumanApproval> approvals) {
+    if (approvals.isEmpty) return;
+    unawaited(_focusApprovalInRoom(approvals.first));
+  }
+
+  Widget _buildPendingApprovalsBar(
+    BuildContext context, {
+    required AppStrings s,
+    required bool isDark,
+    required List<HumanApproval> approvals,
+  }) {
+    final count = approvals.length;
+    final label = s.t(
+      '승인 대기 $count건 · 바로 보기',
+      count == 1
+          ? '1 pending approval · Jump'
+          : '$count pending approvals · Jump',
+    );
+    final hint = s.t(
+      '대기 중인 승인 카드로 바로 이동',
+      'Jump straight to the pending approval card',
+    );
+    final bgColor = isDark
+        ? AppColors.alertStripDark
+        : AppColors.alertStripLight;
+    final borderColor = AppColors.docAmber.withValues(
+      alpha: isDark ? 0.30 : 0.22,
+    );
+    final fgColor = isDark
+        ? const Color(0xFFFDE68A)
+        : const Color(0xFF92400E);
+    final iconColor = isDark
+        ? AppColors.docAmber
+        : const Color(0xFF92400E);
+    return Material(
+      color: bgColor,
+      child: Container(
+        key: const ValueKey('room-pending-approvals-bar'),
+        width: double.infinity,
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: borderColor, width: 1)),
+        ),
+        child: Semantics(
+          button: true,
+          label: label,
+          hint: hint,
+          child: Tooltip(
+            message: hint,
+            child: InkWell(
+              onTap: () => _handlePendingApprovalsBarTap(approvals),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.verified_user_outlined,
+                        size: 16,
+                        color: iconColor,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.25,
+                            fontWeight: FontWeight.w700,
+                            color: fgColor,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 18,
+                        color: fgColor,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHubBotNeedsYouBanner(
     BuildContext context, {
     required AppStrings s,

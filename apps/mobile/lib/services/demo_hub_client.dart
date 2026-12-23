@@ -1023,7 +1023,18 @@ class DemoHubApiClient extends HubApiClient {
 
     final approvalId = _nextApprovalId++;
     final approvalCreatedAt = _isoOffset(const Duration(minutes: -3));
-    final approvalRelay = _addSeedMessage(
+    _addSeedMessage(
+      fromId: 'scout',
+      toId: 'me',
+      roomId: 'grp:launch',
+      text: _t(
+        '[승인요청 #$approvalId] 릴리스 태그 생성 승인\nLaunch Crew 협업 결과를 바탕으로 Scout가 v$kAppVersion 태그 생성을 요청했습니다.',
+        '[Approval Request #$approvalId] Approve release tag creation\nScout requested creation of the v$kAppVersion tag from the Launch Crew collaboration.',
+      ),
+      sentAt: approvalCreatedAt,
+      delivered: true,
+    );
+    _addSeedMessage(
       fromId: 'scout',
       toId: 'me',
       roomId: 'direct:scout',
@@ -1043,7 +1054,6 @@ class DemoHubApiClient extends HubApiClient {
         sourceRoomId: 'grp:launch',
         sourceRoomLabel: 'Launch Crew',
         sourceMessageId: launchScoutMessage.id,
-        relayMessageId: approvalRelay.id,
         title: _t('릴리스 태그 생성 승인', 'Approve release tag creation'),
         summary: _t(
           'Scout가 정리한 릴리스 노트와 체크리스트를 바탕으로 v$kAppVersion 태그를 만들지 확인해 주세요.',
@@ -1392,7 +1402,7 @@ class DemoHubApiClient extends HubApiClient {
   void _seedChoiceApprovals({required int sourceMessageId}) {
     final choiceId = _nextApprovalId++;
     final choiceCreatedAt = _isoOffset(const Duration(minutes: -2));
-    final choiceRelay = _addSeedMessage(
+    _addSeedMessage(
       fromId: 'builder',
       toId: 'me',
       roomId: 'direct:builder',
@@ -1413,7 +1423,6 @@ class DemoHubApiClient extends HubApiClient {
         sourceRoomId: 'grp:launch',
         sourceRoomLabel: 'Launch Crew',
         sourceMessageId: sourceMessageId,
-        relayMessageId: choiceRelay.id,
         title: _t(
           'Archil 제출용 YouTube 채널 선택 (삼지선다)',
           'Choose the YouTube channel for Archil (3-way)',
@@ -1437,7 +1446,7 @@ class DemoHubApiClient extends HubApiClient {
 
     final cancelledId = _nextApprovalId++;
     final cancelledCreatedAt = _isoOffset(const Duration(minutes: -90));
-    final cancelledRelay = _addSeedMessage(
+    _addSeedMessage(
       fromId: 'reviewer',
       toId: 'me',
       roomId: 'direct:reviewer',
@@ -1457,7 +1466,6 @@ class DemoHubApiClient extends HubApiClient {
         sourceRoomId: 'grp:launch',
         sourceRoomLabel: 'Launch Crew',
         sourceMessageId: sourceMessageId,
-        relayMessageId: cancelledRelay.id,
         title: _t('야간 점검 창구 승인', 'Nightly maintenance window approval'),
         summary: _t(
           '정기 야간 점검 창구 진행 여부를 확인하는 승인 요청이었습니다. 마감 후 자동 취소되었습니다.',

@@ -2315,6 +2315,9 @@ function slimInternalContextApproval(approval: HumanApprovalPublic): Record<stri
     requester_id: approval.requester_id,
     requester_alias: approval.requester_alias,
     target_human_id: approval.target_human_id,
+    source_room_id: approval.source_room_id,
+    relay_message_id: approval.relay_message_id,
+    relay_room_id: approval.relay_room_id,
     title: clipTaskSnippet(approval.title ?? "", HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS),
     summary: clipTaskSnippet(approval.summary ?? "", HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS),
     options: (approval.options ?? [])
@@ -9380,6 +9383,7 @@ interface HumanApprovalPublic {
   source_room_label: string | null;
   source_message_id: number | null;
   relay_message_id: number | null;
+  relay_room_id: string | null;
   title: string;
   summary: string;
   options: string[];
@@ -9889,7 +9893,39 @@ function parseApprovalAnswersCell(raw: unknown): Record<string, unknown> | null 
   }
 }
 
-function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
+function loadRelayRoomMap(rows: HumanApprovalRow[]): Map<number, string | null> {
+  const ids = Array.from(new Set(
+    rows
+      .map((row) => row.relay_message_id)
+      .filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0),
+  ));
+  const map = new Map<number, string | null>();
+  if (!ids.length) return map;
+  const placeholders = ids.map(() => "?").join(", ");
+  const messageRows = db.query(
+    `SELECT id, room_id FROM messages WHERE id IN (${placeholders})`,
+  ).all(...ids) as Array<{ id: number; room_id: string | null }>;
+  for (const messageRow of messageRows) {
+    const roomId = typeof messageRow.room_id === "string" && messageRow.room_id.trim()
+      ? messageRow.room_id.trim()
+      : null;
+    map.set(Number(messageRow.id), roomId);
+  }
+  return map;
+}
+
+function lookupRelayRoomId(relayMessageId: number | null): string | null {
+  if (typeof relayMessageId !== "number" || !Number.isInteger(relayMessageId) || relayMessageId <= 0) {
+    return null;
+  }
+  const row = db.query("SELECT room_id FROM messages WHERE id = ?").get(relayMessageId) as { room_id: string | null } | null;
+  return typeof row?.room_id === "string" && row.room_id.trim() ? row.room_id.trim() : null;
+}
+
+function serializeHumanApproval(
+  row: HumanApprovalRow,
+  relayRoomMap?: Map<number, string | null>,
+): HumanApprovalPublic {
   let options: string[] = [];
   if (typeof row.options_json === "string" && row.options_json.trim()) {
     try {
@@ -9909,6 +9945,9 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
   const fields = parseApprovalFieldsCell(row.fields_json);
   const answers = parseApprovalAnswersCell(row.answers_json);
   const vaultLease = vault.projectLeaseMeta(row.vault_lease_meta_json);
+  const relayRoomId = relayRoomMap
+    ? (row.relay_message_id != null ? relayRoomMap.get(row.relay_message_id) ?? null : null)
+    : lookupRelayRoomId(row.relay_message_id);
   return {
     id: row.id,
     requester_id: row.requester_id,
@@ -9918,6 +9957,7 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
     source_room_label: row.source_room_label,
     source_message_id: row.source_message_id,
     relay_message_id: row.relay_message_id,
+    relay_room_id: relayRoomId,
     title: row.title,
     summary: row.summary,
     options,
@@ -9938,7 +9978,7 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
 
 function getHumanApproval(id: number): HumanApprovalPublic | null {
   const row = db.query("SELECT * FROM human_approvals WHERE id = ?").get(id) as HumanApprovalRow | null;
-  return row ? toHumanApproval(row) : null;
+  return row ? serializeHumanApproval(row) : null;
 }
 
 function listHumanApprovals(limit = 50, statusFilter = ""): HumanApprovalPublic[] {
@@ -9950,7 +9990,13 @@ function listHumanApprovals(limit = 50, statusFilter = ""): HumanApprovalPublic[
   const rows = db.query(
     `SELECT * FROM human_approvals ${where} ORDER BY id DESC LIMIT ?`,
   ).all(...params, safeLimit) as HumanApprovalRow[];
-  return rows.map(toHumanApproval);
+  const relayRoomMap = loadRelayRoomMap(rows);
+  return rows.map((row) => serializeHumanApproval(row, relayRoomMap));
+}
+
+// Backwards-compatible single-row serializer used by legacy call sites.
+function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
+  return serializeHumanApproval(row);
 }
 
 function countPendingApprovals(): number {
@@ -10013,9 +10059,10 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
   const decideRows = db.query(
     `SELECT * FROM human_approvals ${decideWhere} ORDER BY id ASC LIMIT ?`,
   ).all(...decideParams, limit) as HumanApprovalRow[];
+  const decideRelayRoomMap = loadRelayRoomMap(decideRows);
   const decide = decideRows.map((row) => {
-    const approval = toHumanApproval(row);
-    const relayRoomId = ceoInboxRelayRoomId(approval.relay_message_id);
+    const approval = serializeHumanApproval(row, decideRelayRoomMap);
+    const relayRoomId = approval.relay_room_id ?? "";
     return {
       key: `approval:${approval.id}`,
       id: approval.id,
@@ -10178,9 +10225,10 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
      ORDER BY COALESCE(completed_at, updated_at) DESC, id DESC
      LIMIT 10`,
   ).all() as TaskRow[];
+  const decidedRelayRoomMap = loadRelayRoomMap(decidedApprovalRows);
   const activityEntries = [
     ...decidedApprovalRows.map((row) => {
-      const approval = toHumanApproval(row);
+      const approval = serializeHumanApproval(row, decidedRelayRoomMap);
       const at = approval.decided_at || approval.created_at;
       return {
         key: `activity:approval:${approval.id}`,
@@ -10190,7 +10238,7 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
         status: approval.status,
         actor_id: approval.requester_id,
         actor_alias: approval.requester_alias,
-        room_id: ceoInboxRelayRoomId(approval.relay_message_id) || approval.source_room_id,
+        room_id: approval.relay_room_id || approval.source_room_id,
         at,
         sort_ms: Date.parse(at) || 0,
       };
@@ -10277,6 +10325,7 @@ function insertHumanApprovalRecord(input: {
   multiSelect?: boolean;
   allowOther?: boolean;
   sourceRoomId?: string | null;
+  sourceRoomLabel?: string | null;
   sourceMessageId?: number | null;
   relayMessageId?: number | null;
   /** SERVER-ONLY lease metadata; never populated from API/MCP request bodies. */
@@ -10306,7 +10355,9 @@ function insertHumanApprovalRecord(input: {
         input.requester.alias ?? input.requester.id,
         input.targetHumanId,
         input.sourceRoomId ?? null,
-        approvalRoomLabel(input.sourceRoomId ?? null),
+        input.sourceRoomLabel !== undefined && input.sourceRoomLabel !== null
+          ? input.sourceRoomLabel
+          : approvalRoomLabel(input.sourceRoomId ?? null),
         input.sourceMessageId ?? null,
         input.relayMessageId ?? null,
         input.title,
@@ -10398,6 +10449,35 @@ function resolveApprovalRelayRoom(requesterId: string, sourceRoomId: string | nu
   return `direct:${requesterId}`;
 }
 
+// Issue #250: optional `task_id` binds an approval card to `task:<id>` so it
+// never falls into a 1:1 DM room (`direct:hubbot` / `direct:<bot>`).
+function resolveApprovalTaskBinding(
+  rawTaskId: unknown,
+  sourceRoomId: string | null | undefined,
+): { roomId: string | null; sourceRoomLabel: string | null } {
+  const currentRoomId = normalizeRoomId(sourceRoomId);
+  let taskId: number | null = null;
+  if (typeof rawTaskId === "number" && Number.isInteger(rawTaskId) && rawTaskId > 0) {
+    taskId = rawTaskId;
+  } else if (typeof rawTaskId === "string" && /^\d+$/.test(rawTaskId.trim())) {
+    const parsed = Number(rawTaskId.trim());
+    if (Number.isInteger(parsed) && parsed > 0) taskId = parsed;
+  }
+  if (taskId === null) return { roomId: currentRoomId, sourceRoomLabel: null };
+  if (currentRoomId && (currentRoomId.startsWith("task:") || currentRoomId.startsWith("grp:"))) {
+    return { roomId: currentRoomId, sourceRoomLabel: null };
+  }
+  const taskRow = db.query("SELECT id, title FROM tasks WHERE id = ?").get(taskId) as {
+    id: number;
+    title: string | null;
+  } | null;
+  if (!taskRow) return { roomId: currentRoomId, sourceRoomLabel: null };
+  const label = typeof taskRow.title === "string" && taskRow.title.trim()
+    ? taskRow.title.trim().slice(0, 200)
+    : null;
+  return { roomId: `task:${taskId}`, sourceRoomLabel: label };
+}
+
 function dispatchApprovalEscalationPush(approval: HumanApprovalPublic, body: string, url: string): boolean {
   if (countPushSubscriptions() <= 0) return false;
   if (isPeerNotifyMuted(approval.requester_id)) return false;
@@ -10426,7 +10506,9 @@ function createHumanApprovalWithRelay(input: {
   multiSelect?: unknown;
   allowOther?: unknown;
   sourceRoomId?: string | null;
+  sourceRoomLabel?: string | null;
   sourceMessageId?: number | null;
+  taskId?: unknown;
   vaultLeaseMetaJson?: string | null;
 }): { approval: HumanApprovalPublic; message_id: number } {
   const hasFieldsRaw = input.fields !== undefined && input.fields !== null;
@@ -10468,6 +10550,9 @@ function createHumanApprovalWithRelay(input: {
       options = normalizeApprovalOptions(input.options, input.title, input.summary);
     }
   }
+  const taskBinding = resolveApprovalTaskBinding(input.taskId, input.sourceRoomId ?? null);
+  const effectiveSourceRoomId = taskBinding.roomId;
+  const effectiveSourceRoomLabel = taskBinding.sourceRoomLabel ?? input.sourceRoomLabel ?? null;
   const initial = insertHumanApprovalRecord({
     requester: input.requester,
     targetHumanId: input.targetHuman.id,
@@ -10477,7 +10562,8 @@ function createHumanApprovalWithRelay(input: {
     fields,
     multiSelect,
     allowOther,
-    sourceRoomId: input.sourceRoomId ?? null,
+    sourceRoomId: effectiveSourceRoomId,
+    sourceRoomLabel: effectiveSourceRoomLabel,
     sourceMessageId: input.sourceMessageId ?? null,
     vaultLeaseMetaJson: input.vaultLeaseMetaJson ?? null,
   });
@@ -10502,7 +10588,7 @@ function createHumanApprovalWithRelay(input: {
       : "- ✅ 승인\n- ❌ 거절";
     relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n${hintBlock}[선택지]\n${choicesBlock}`;
   }
-  const roomId = resolveApprovalRelayRoom(input.requester.id, input.sourceRoomId);
+  const roomId = resolveApprovalRelayRoom(input.requester.id, effectiveSourceRoomId);
   const msgId = insertMessageRow(
     input.requester.id,
     input.targetHuman.id,
@@ -10583,6 +10669,7 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
     allowOther: body.allow_other,
     sourceRoomId,
     sourceMessageId,
+    taskId: body.task_id,
   });
 }
 
@@ -22128,13 +22215,14 @@ const MCP_TOOLS = [
   },
   {
     name: "request_approval",
-    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make a choice card. `options` defaults to single-select (the operator picks one option); set `multi_select: true` to opt into multi-select. Pass `fields` (1-12 items) for an interactive input form instead of options. Do NOT ask for passwords, API keys, or tokens via plain form fields. For secrets (API keys, tokens, passwords), use a field with type:\"secret\" (recommended instead of text/textarea) and set vault_name (required slug), vault_kind (api_key|login|token|generic, default api_key), and an optional service_hint FQDN; the value is stored encrypted in the vault and only a vault:// reference is returned. Without options or fields it is a plain approve/reject request. The hub relays the choices/form and wakes you with the decision reply.",
+    description: "Create a human approval card for a decision that requires the human operator. Pass optional `task_id` to bind the card and its relay message to `task:<task_id>` instead of a 1:1 DM room. Pass 2-6 `options` strings to make a choice card. `options` defaults to single-select (the operator picks one option); set `multi_select: true` to opt into multi-select. Pass `fields` (1-12 items) for an interactive input form instead of options. Do NOT ask for passwords, API keys, or tokens via plain form fields. For secrets (API keys, tokens, passwords), use a field with type:\"secret\" (recommended instead of text/textarea) and set vault_name (required slug), vault_kind (api_key|login|token|generic, default api_key), and an optional service_hint FQDN; the value is stored encrypted in the vault and only a vault:// reference is returned. Without options or fields it is a plain approve/reject request. The hub relays the choices/form and wakes you with the decision reply.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Short approval request title (required, max 200 chars)." },
         summary: { type: "string", description: "Optional context or decision details (max 2000 chars)." },
         source_room_id: { type: "string", description: "Optional originating chat room ID." },
+        task_id: { type: "integer", minimum: 1, description: "Optional task ID to bind this approval to task:<task_id> room (never a 1:1 DM room)." },
         options: {
           type: "array",
           items: { type: "string" },
@@ -22473,6 +22561,7 @@ async function executeMcpTool(name: string, args: Record<string, unknown>, bound
         multiSelect: args.multi_select,
         allowOther: args.allow_other,
         sourceRoomId: normalizeRoomId(args.source_room_id),
+        taskId: args.task_id,
       });
       return { ok: true, approval: result.approval };
     }

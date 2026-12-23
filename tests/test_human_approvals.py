@@ -189,6 +189,82 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(relay["to_id"], self.ids["human"])
         self.assertEqual(relay["room_id"], f"direct:{self.ids['bot_a']}")
 
+    def test_rest_create_approval_with_task_id_routes_card_and_relay_to_task_room(self) -> None:
+        _, created_task = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "Issue #250 태스크 승인", "description": "task 결속 승인 검증"},
+            expected=201,
+        )
+        task_id = int(created_task["task"]["id"])
+        task_room = f"task:{task_id}"
+
+        # Case 1: source_room_id omitted -> task:<id>
+        _, payload = self._req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": self.ids["bot_a"],
+                "title": "태스크 결속 승인 (방 미지정)",
+                "summary": "task_id만 전달",
+                "task_id": task_id,
+            },
+            expected=201,
+        )
+        approval = payload["approval"]
+        self.assertEqual(approval["source_room_id"], task_room)
+        self.assertEqual(approval["source_room_label"], "Issue #250 태스크 승인")
+        self.assertEqual(approval["relay_room_id"], task_room)
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertEqual(relay["room_id"], task_room)
+
+        # Case 2: explicit direct:hubbot still promotes to task:<id> (never a 1:1 DM room)
+        _, payload2 = self._req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": self.ids["bot_a"],
+                "title": "태스크 결속 승인 (direct:hubbot)",
+                "summary": "direct:hubbot이어도 task로 승격",
+                "source_room_id": "direct:hubbot",
+                "task_id": task_id,
+            },
+            expected=201,
+        )
+        approval2 = payload2["approval"]
+        self.assertEqual(approval2["source_room_id"], task_room)
+        self.assertEqual(approval2["relay_room_id"], task_room)
+        relay2 = next(m for m in self._messages() if m["id"] == approval2["relay_message_id"])
+        self.assertEqual(relay2["room_id"], task_room)
+
+        # Case 3: explicit task/grp source_room_id wins over task_id
+        _, payload3 = self._req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": self.ids["bot_a"],
+                "title": "명시적 그룹방 유지",
+                "summary": "grp 명시",
+                "source_room_id": "grp:keep-me",
+                "task_id": task_id,
+            },
+            expected=201,
+        )
+        approval3 = payload3["approval"]
+        self.assertEqual(approval3["source_room_id"], "grp:keep-me")
+        self.assertEqual(approval3["relay_room_id"], "grp:keep-me")
+
+        # GET /api/approvals and /api/snapshot serialize the same relay_room_id
+        _, listing = self._req("GET", "/api/approvals?status=pending&limit=100", expected=200)
+        by_id = {row["id"]: row for row in listing["approvals"]}
+        self.assertEqual(by_id[approval["id"]]["relay_room_id"], task_room)
+        self.assertEqual(by_id[approval2["id"]]["relay_room_id"], task_room)
+
+        _, snap = self._req("GET", "/api/snapshot", expected=200)
+        snap_by_id = {row["id"]: row for row in snap["approvals"]}
+        self.assertEqual(snap_by_id[approval["id"]]["relay_room_id"], task_room)
+        self.assertEqual(snap_by_id[approval2["id"]]["relay_room_id"], task_room)
+
     def test_decide_approved_rejected_revised_and_one_way_transition(self) -> None:
         approved = self._create_approval(title="승인 케이스")
         _, payload = self._req(
@@ -539,6 +615,49 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(approval["requester_id"], self.ids["bot_a"])
         self.assertEqual(approval["source_room_id"], "peer:mcp-source")
         self.assertEqual(approval["status"], "pending")
+
+    def test_mcp_request_approval_with_task_id_routes_to_task_room(self) -> None:
+        _, created_task = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "MCP task 결속 승인", "description": "MCP request_approval task_id 검증"},
+            expected=201,
+        )
+        task_id = int(created_task["task"]["id"])
+        task_room = f"task:{task_id}"
+
+        _, tools_payload = self._req(
+            "POST",
+            f"/mcp?peer={self.ids['bot_a']}",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            expected=200,
+        )
+        tool = next(t for t in tools_payload["result"]["tools"] if t["name"] == "request_approval")
+        self.assertIn("task_id", tool["inputSchema"]["properties"])
+        self.assertEqual(tool["inputSchema"]["properties"]["task_id"]["type"], "integer")
+
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "request_approval",
+                "arguments": {
+                    "title": "MCP 태스크 승인",
+                    "summary": "task_id로 결속",
+                    "task_id": task_id,
+                    "source_room_id": "direct:hubbot",
+                },
+            },
+        }
+        _, payload = self._req("POST", f"/mcp?peer={self.ids['bot_a']}", rpc, expected=200)
+        self.assertFalse(payload["result"]["isError"], payload)
+        data = json.loads(payload["result"]["content"][0]["text"])
+        approval = data["approval"]
+        self.assertEqual(approval["source_room_id"], task_room)
+        self.assertEqual(approval["relay_room_id"], task_room)
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertEqual(relay["room_id"], task_room)
 
     def test_peer_escalation_positive_negative_dedupe_and_direct_link(self) -> None:
         positive_one = "파일 확인 완료했고 지금은 대표님 승인 대기 중이야."
