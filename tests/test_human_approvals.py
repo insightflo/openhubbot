@@ -265,6 +265,95 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(snap_by_id[approval["id"]]["relay_room_id"], task_room)
         self.assertEqual(snap_by_id[approval2["id"]]["relay_room_id"], task_room)
 
+    def test_create_and_decide_hubbot_virtual_requester_direct_room(self) -> None:
+        status, payload = self._req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": "hubbot",
+                "title": "HubBot 결정 카드 (direct)",
+                "summary": "가상 발신자 승인",
+                "source_room_id": "direct:hubbot",
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        approval = payload["approval"]
+        self.assertEqual(approval["requester_id"], "hubbot")
+        self.assertEqual(approval["requester_alias"], "허브봇")
+        self.assertEqual(approval["source_room_id"], "direct:hubbot")
+        self.assertEqual(approval["relay_room_id"], "direct:hubbot")
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertEqual(relay["room_id"], "direct:hubbot")
+        self.assertEqual(relay["from_id"], "hubbot")
+        self.assertEqual(relay["from_alias"], "허브봇")
+
+        _, decided = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"decision": "approved", "note": "좋아요", "decided_by": self.ids["human"]},
+            expected=200,
+        )
+        self.assertEqual(decided["ok"], True)
+        self.assertEqual(decided["approval"]["status"], "approved")
+        reply = next(m for m in self._messages() if m["id"] == decided["message_id"])
+        self.assertEqual(reply["room_id"], "direct:hubbot")
+        self.assertEqual(reply["to_id"], "hubbot")
+        self.assertEqual(reply["reply_to_id"], approval["relay_message_id"])
+        self.assertIn("승인 완료", reply["text"])
+
+    def test_create_and_decide_hubbot_virtual_requester_task_room(self) -> None:
+        _, created_task = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "HubBot 승인 태스크", "description": "task 결속 승인 검증"},
+            expected=201,
+        )
+        task_id = int(created_task["task"]["id"])
+        task_room = f"task:{task_id}"
+        status, payload = self._req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": "  HuBbOt  ",
+                "title": "HubBot 결정 카드 (task)",
+                "summary": "task 결속 승인",
+                "source_room_id": "direct:hubbot",
+                "task_id": task_id,
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        approval = payload["approval"]
+        self.assertEqual(approval["requester_id"], "hubbot")
+        self.assertEqual(approval["source_room_id"], task_room)
+        self.assertEqual(approval["relay_room_id"], task_room)
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertEqual(relay["room_id"], task_room)
+
+        _, decided = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"decision": "rejected", "decided_by": self.ids["human"]},
+            expected=200,
+        )
+        self.assertEqual(decided["approval"]["status"], "rejected")
+        reply = next(m for m in self._messages() if m["id"] == decided["message_id"])
+        self.assertEqual(reply["room_id"], task_room)
+        self.assertEqual(reply["to_id"], "hubbot")
+        self.assertEqual(reply["reply_to_id"], approval["relay_message_id"])
+
+    def test_create_approval_unknown_requester_still_404(self) -> None:
+        status, payload = self._req(
+            "POST",
+            "/api/approvals",
+            {
+                "requester_id": "nonexistent-peer",
+                "title": "미존재 발신자",
+                "summary": "404 검증",
+            },
+        )
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(payload.get("error"), "peer_not_found")
+
     def test_decide_approved_rejected_revised_and_one_way_transition(self) -> None:
         approved = self._create_approval(title="승인 케이스")
         _, payload = self._req(
