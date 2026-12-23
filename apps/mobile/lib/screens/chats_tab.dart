@@ -826,12 +826,8 @@ class _ChatsTabState extends State<ChatsTab> {
     return count;
   }
 
-  String _approvalAttentionRoomId(HumanApproval approval) {
-    final sourceRoom = approval.sourceRoomId.trim();
-    return _canonicalAttentionRoomId(
-      sourceRoom.isNotEmpty ? sourceRoom : 'direct:${approval.requesterId}',
-    );
-  }
+  String _approvalAttentionRoomId(HumanApproval approval) =>
+      _canonicalAttentionRoomId(controller.resolveApprovalRoomId(approval));
 
   int _pendingApprovalAttentionCountForRoom(String roomId) {
     final target = _canonicalAttentionRoomId(roomId);
@@ -1805,6 +1801,13 @@ class _ChatsTabState extends State<ChatsTab> {
                                                 builder: (_) => ChatRoomScreen(
                                                   controller: controller,
                                                   roomId: targetRoomId,
+                                                  initialHighlightMessageId:
+                                                      controller
+                                                          .resolveApprovalJumpMessageId(
+                                                            approval,
+                                                          ),
+                                                  initialApprovalId:
+                                                      approval.id,
                                                 ),
                                               ),
                                             );
@@ -3090,6 +3093,12 @@ class _ChatsTabState extends State<ChatsTab> {
 
     final isUserPinned =
         !isAll && !isHistory && _userPinnedRooms.contains(roomId);
+    final pendingRoomApprovals = (isAll || isHistory)
+        ? const <HumanApproval>[]
+        : controller.pendingApprovalsForRoom(roomId);
+    final firstPendingApproval = pendingRoomApprovals.isEmpty
+        ? null
+        : pendingRoomApprovals.first;
     final assignedFolder = (!isAll && !isHistory) ? _roomFolders[roomId] : null;
     final pinColor = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final unreadAccent = isDark
@@ -3123,8 +3132,16 @@ class _ChatsTabState extends State<ChatsTab> {
         onTap: () {
           Navigator.of(context).push(
             MaterialPageRoute(
-              builder: (_) =>
-                  ChatRoomScreen(controller: controller, roomId: roomId),
+              builder: (_) => ChatRoomScreen(
+                controller: controller,
+                roomId: roomId,
+                initialHighlightMessageId: firstPendingApproval == null
+                    ? null
+                    : controller.resolveApprovalJumpMessageId(
+                        firstPendingApproval,
+                      ),
+                initialApprovalId: firstPendingApproval?.id,
+              ),
             ),
           );
         },

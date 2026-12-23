@@ -1044,6 +1044,7 @@ class DemoHubApiClient extends HubApiClient {
         sourceRoomLabel: 'Launch Crew',
         sourceMessageId: launchScoutMessage.id,
         relayMessageId: approvalRelay.id,
+        relayRoomId: 'direct:scout',
         title: _t('릴리스 태그 생성 승인', 'Approve release tag creation'),
         summary: _t(
           'Scout가 정리한 릴리스 노트와 체크리스트를 바탕으로 v$kAppVersion 태그를 만들지 확인해 주세요.',
@@ -1414,6 +1415,7 @@ class DemoHubApiClient extends HubApiClient {
         sourceRoomLabel: 'Launch Crew',
         sourceMessageId: sourceMessageId,
         relayMessageId: choiceRelay.id,
+        relayRoomId: 'direct:builder',
         title: _t(
           'Archil 제출용 YouTube 채널 선택 (삼지선다)',
           'Choose the YouTube channel for Archil (3-way)',
@@ -1458,6 +1460,7 @@ class DemoHubApiClient extends HubApiClient {
         sourceRoomLabel: 'Launch Crew',
         sourceMessageId: sourceMessageId,
         relayMessageId: cancelledRelay.id,
+        relayRoomId: 'direct:reviewer',
         title: _t('야간 점검 창구 승인', 'Nightly maintenance window approval'),
         summary: _t(
           '정기 야간 점검 창구 진행 여부를 확인하는 승인 요청이었습니다. 마감 후 자동 취소되었습니다.',

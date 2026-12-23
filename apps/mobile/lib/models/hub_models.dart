@@ -1565,6 +1565,7 @@ class HumanApproval {
     this.sourceRoomLabel = '',
     this.sourceMessageId,
     this.relayMessageId,
+    this.relayRoomId,
     this.title = '',
     this.summary = '',
     this.status = 'pending',
@@ -1589,6 +1590,13 @@ class HumanApproval {
   final String sourceRoomLabel;
   final int? sourceMessageId;
   final int? relayMessageId;
+
+  /// Canonical server-provided room that renders this approval card.
+  ///
+  /// Relayed approvals may attach to a topic room (`task:*` / `grp:*`)
+  /// instead of the requester's direct room. Preserved through copyWith and
+  /// toJson so mobile routing never falls back to `direct:<requester>`.
+  final String? relayRoomId;
   final String title;
   final String summary;
   final String status;
@@ -1658,6 +1666,7 @@ class HumanApproval {
     sourceRoomLabel: sourceRoomLabel,
     sourceMessageId: sourceMessageId,
     relayMessageId: relayMessageId,
+    relayRoomId: relayRoomId,
     title: title,
     summary: summary,
     status: status ?? this.status,
@@ -1683,6 +1692,7 @@ class HumanApproval {
     'source_room_label': sourceRoomLabel,
     'source_message_id': sourceMessageId,
     'relay_message_id': relayMessageId,
+    'relay_room_id': relayRoomId,
     'title': title,
     'summary': summary,
     'status': status,
@@ -1708,6 +1718,7 @@ class HumanApproval {
     sourceRoomLabel: (json['source_room_label'] ?? '').toString(),
     sourceMessageId: (json['source_message_id'] as num?)?.toInt(),
     relayMessageId: (json['relay_message_id'] as num?)?.toInt(),
+    relayRoomId: _parseOptionalRelayRoomId(json['relay_room_id']),
     title: (json['title'] ?? '').toString(),
     summary: (json['summary'] ?? '').toString(),
     status: (json['status'] ?? 'pending').toString(),
@@ -1755,6 +1766,12 @@ class HumanApproval {
   static Map<String, dynamic>? _parseApprovalAnswers(Object? raw) {
     if (raw is! Map) return null;
     return Map<String, dynamic>.from(raw);
+  }
+
+  static String? _parseOptionalRelayRoomId(Object? raw) {
+    if (raw == null) return null;
+    final value = raw.toString().trim();
+    return value.isEmpty ? null : value;
   }
 }
 

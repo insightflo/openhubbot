@@ -143,13 +143,17 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _openApprovalContext(HumanApproval approval) {
-    final sourceRoom = approval.sourceRoomId.trim();
-    final roomId = sourceRoom.isNotEmpty
-        ? sourceRoom
-        : 'direct:${approval.requesterId}';
+    final roomId = widget.controller.resolveApprovalRoomId(approval);
+    final jumpMessageId = widget.controller.resolveApprovalJumpMessageId(
+      approval,
+    );
     // Deliberately no decideApproval call: object links only expose read-only
     // context and must never execute an approval decision.
-    _openRoomLink(roomId, jumpMessageId: approval.sourceMessageId);
+    _openRoomLink(
+      roomId,
+      jumpMessageId: jumpMessageId,
+      approvalId: approval.id,
+    );
   }
 
   Future<void> _resolveApprovalObjectLink(int objectId) async {
@@ -262,7 +266,11 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
-  void _openRoomLink(String roomId, {int? jumpMessageId}) {
+  void _openRoomLink(
+    String roomId, {
+    int? jumpMessageId,
+    int? approvalId,
+  }) {
     _pendingApprovalObjectId = null;
     final normalized = roomId.trim();
     if (normalized.isEmpty) return;
@@ -277,8 +285,12 @@ class _HomeShellState extends State<HomeShell> {
     nav.popUntil((route) => route.isFirst);
     nav.push(
       MaterialPageRoute<void>(
-        builder: (_) =>
-            ChatRoomScreen(controller: widget.controller, roomId: normalized),
+        builder: (_) => ChatRoomScreen(
+          controller: widget.controller,
+          roomId: normalized,
+          initialHighlightMessageId: jumpMessageId,
+          initialApprovalId: approvalId,
+        ),
       ),
     );
   }
@@ -1362,15 +1374,23 @@ Future<void> _runHomeSheetAction(
   _HomeShellState? shell,
 ) async {
   switch (action) {
-    case _OpenRoomSheetAction(:final roomId, :final jumpMessageId):
+    case _OpenRoomSheetAction(
+      :final roomId,
+      :final jumpMessageId,
+      :final approvalId,
+    ):
       shell?._pendingApprovalObjectId = null;
       if (jumpMessageId != null && jumpMessageId > 0) {
         controller.setPendingJumpMessage(roomId, jumpMessageId);
       }
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
-          builder: (_) =>
-              ChatRoomScreen(controller: controller, roomId: roomId),
+          builder: (_) => ChatRoomScreen(
+            controller: controller,
+            roomId: roomId,
+            initialHighlightMessageId: jumpMessageId,
+            initialApprovalId: approvalId,
+          ),
         ),
       );
     case _OpenTabSheetAction(:final tabIndex):
@@ -2052,10 +2072,15 @@ sealed class _HomeSheetAction {
 }
 
 class _OpenRoomSheetAction extends _HomeSheetAction {
-  const _OpenRoomSheetAction(this.roomId, {this.jumpMessageId});
+  const _OpenRoomSheetAction(
+    this.roomId, {
+    this.jumpMessageId,
+    this.approvalId,
+  });
 
   final String roomId;
   final int? jumpMessageId;
+  final int? approvalId;
 }
 
 class _OpenTabSheetAction extends _HomeSheetAction {
@@ -3739,17 +3764,17 @@ class _ActivityCenterSheetState extends State<_ActivityCenterSheet> {
                                       color: mutedColor,
                                     ),
                                     onTap: () {
-                                      final targetRoom =
-                                          approval.sourceRoomId
-                                              .trim()
-                                              .isNotEmpty
-                                          ? approval.sourceRoomId.trim()
-                                          : 'direct:${approval.requesterId}';
+                                      final targetRoom = c
+                                          .resolveApprovalRoomId(approval);
+                                      final jumpMessageId = c
+                                          .resolveApprovalJumpMessageId(
+                                            approval,
+                                          );
                                       Navigator.of(context).pop(
                                         _OpenRoomSheetAction(
                                           targetRoom,
-                                          jumpMessageId:
-                                              approval.sourceMessageId,
+                                          jumpMessageId: jumpMessageId,
+                                          approvalId: approval.id,
                                         ),
                                       );
                                     },
@@ -4270,14 +4295,15 @@ class _TodayBriefSheet extends StatelessWidget {
                                 color: mutedFg,
                               ),
                               onTap: () {
-                                final targetRoom =
-                                    approval.sourceRoomId.trim().isNotEmpty
-                                    ? approval.sourceRoomId.trim()
-                                    : 'direct:${approval.requesterId}';
+                                final targetRoom = c
+                                    .resolveApprovalRoomId(approval);
+                                final jumpMessageId = c
+                                    .resolveApprovalJumpMessageId(approval);
                                 Navigator.of(context).pop(
                                   _OpenRoomSheetAction(
                                     targetRoom,
-                                    jumpMessageId: approval.sourceMessageId,
+                                    jumpMessageId: jumpMessageId,
+                                    approvalId: approval.id,
                                   ),
                                 );
                               },
