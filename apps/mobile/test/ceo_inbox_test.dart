@@ -257,6 +257,7 @@ CeoInboxSnapshot _widgetInbox() => const CeoInboxSnapshot(
       sourceMessageId: 901,
       relayMessageId: 902,
       options: ['A', 'B'],
+      allowOther: true,
       status: 'pending',
       sourceRoomLabel: 'Alpha DM',
       createdAt: '2026-12-15T08:00:00Z',
@@ -1019,8 +1020,8 @@ void main() {
           findsOneWidget,
         );
 
-        // Options-only cards now require opening the interactive approval form
-        // instead of exposing a one-tap quick approve.
+        // Interactive cards (allowOther/multiSelect/fields) require opening
+        // the approval form instead of exposing a blind quick approve.
         expect(
           find.byKey(const ValueKey('ceo-inbox-approve-42')),
           findsNothing,

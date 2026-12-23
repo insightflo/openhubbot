@@ -2849,7 +2849,7 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               color: cs.onSurface.withValues(alpha: 0.62),
             ),
           ),
-          if (item.requiresInput) ...[
+          if (item.multiSelect || item.allowOther || item.fields.isNotEmpty) ...[
             const SizedBox(height: 10),
             if (expanded)
               ApprovalFormWidget(
