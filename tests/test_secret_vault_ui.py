@@ -1332,6 +1332,7 @@ const BOOT_EXPR = `document.readyState === 'complete' && !!window.__vaultTest &&
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: "try { localStorage.setItem('peers_bridge.lang', 'ko'); } catch (e) {}" }, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
 
     const results = {};
@@ -1627,7 +1628,7 @@ class SecretVaultBrowserTests(unittest.TestCase):
         self.assertTrue(value["rawKey"].startswith("vbt_"), "Issued bot key must be raw vbt_ value")
         self.assertEqual(value["revealInputType"], "text")
         self.assertEqual(value["copiedRawKey"], value["rawKey"], "Copy button must copy the one-time raw key")
-        self.assertIn("복사", value["copyBtnText"])
+        self.assertTrue("복사" in value["copyBtnText"] or "Copied" in value["copyBtnText"], f"Unexpected copy button text: {value['copyBtnText']!r}")
         self.assertIn("2", value["botKeysAfter"])
         self.assertIn("배포 봇 키", value["botKeyNewText"])
         self.assertFalse(value["rawKeyInDomAfterClose"], "Raw key must clear from DOM after closing reveal")

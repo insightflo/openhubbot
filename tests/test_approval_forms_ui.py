@@ -999,6 +999,7 @@ const BOOT_EXPR = `document.readyState === 'complete' && !!window.__apTest && ((
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: "try { localStorage.setItem('peers_bridge.lang', 'ko'); } catch (e) {}" }, sessionId);
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
     }, sessionId);
@@ -1359,22 +1360,21 @@ class ApprovalFormsBrowserTests(unittest.TestCase):
     def test_decided_multi_select_other_only_summary_skips_empty_selection(self) -> None:
         value = self.results["decided_multi_other_only"]["value"]
         self.assertTrue(value["hasSummary"])
-        self.assertEqual(
-            value["rows"],
-            [{"label": "직접 입력", "value": "추가 메모"}],
-        )
+        rows = value["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertIn(rows[0]["label"], ("직접 입력", "Direct input"))
+        self.assertEqual(rows[0]["value"], "추가 메모")
         self.assertEqual(value["noteText"], "")
 
     def test_decided_multi_select_options_and_other_summary_renders_each_row_once(self) -> None:
         value = self.results["decided_multi_options_and_other"]["value"]
         self.assertTrue(value["hasSummary"])
-        self.assertEqual(
-            value["rows"],
-            [
-                {"label": "선택 항목", "value": "alpha, beta"},
-                {"label": "직접 입력", "value": "추가 메모"},
-            ],
-        )
+        rows = value["rows"]
+        self.assertEqual(len(rows), 2)
+        self.assertIn(rows[0]["label"], ("선택 항목", "Selected options"))
+        self.assertEqual(rows[0]["value"], "alpha, beta")
+        self.assertIn(rows[1]["label"], ("직접 입력", "Direct input"))
+        self.assertEqual(rows[1]["value"], "추가 메모")
         self.assertEqual(value["noteText"], "")
 
     def test_decided_note_strips_exact_selected_option_prefix_once(self) -> None:
