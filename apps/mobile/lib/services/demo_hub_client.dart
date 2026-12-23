@@ -1995,6 +1995,9 @@ class DemoHubApiClient extends HubApiClient {
     String? note,
     String? decidedBy,
     String? selectedOption,
+    List<String>? selectedOptions,
+    String? otherText,
+    Map<String, dynamic>? answers,
   }) async {
     final idx = _approvals.indexWhere((a) => a.id == approvalId);
     if (idx < 0) {
@@ -2019,16 +2022,28 @@ class DemoHubApiClient extends HubApiClient {
       throw HubApiException('revision_note_required', statusCode: 400);
     }
     final trimmedOption = selectedOption?.trim() ?? '';
+    final trimmedOptions = selectedOptions
+        ?.map((option) => option.trim())
+        .where((option) => option.isNotEmpty)
+        .toList() ??
+        const <String>[];
+    final trimmedOther = otherText?.trim() ?? '';
+    final chosenLabel = trimmedOption.isNotEmpty
+        ? trimmedOption
+        : trimmedOptions.isNotEmpty
+        ? trimmedOptions.join(', ')
+        : trimmedOther;
     final updated = current.copyWith(
       status: nextStatus,
       decisionNote: trimmedNote.isNotEmpty
           ? trimmedNote
-          : (trimmedOption.isNotEmpty ? trimmedOption : null),
-      selectedOption: trimmedOption.isNotEmpty ? trimmedOption : null,
+          : (chosenLabel.isNotEmpty ? chosenLabel : null),
+      selectedOption: chosenLabel.isNotEmpty ? chosenLabel : null,
       decidedBy: decidedBy?.trim().isNotEmpty == true
           ? decidedBy!.trim()
           : 'me',
       decidedAt: _nowIso(),
+      answers: answers,
     );
     _approvals[idx] = updated;
     _emitSnapshot();
