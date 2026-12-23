@@ -54,6 +54,15 @@ pub struct PendingApproval {
     pub options_omitted: bool,
     pub fields: Vec<Value>,
     pub answers: Option<Value>,
+    /// Vault lease metadata for human-only lease approval cards. Preserved
+    /// even under Tier 3 context compaction so HubBot can still recognize
+    /// and refuse these cards instead of treating them as ordinary approvals.
+    #[serde(default)]
+    pub vault_lease: Option<serde_json::Value>,
+    /// True when the broker marks this card as a restricted vault lease
+    /// decision that only a human operator may make.
+    #[serde(default)]
+    pub vault_lease_restricted: bool,
 }
 
 /// Compatibility alias for the compact pending-approval summary shape.
@@ -2122,6 +2131,25 @@ mod tests {
         assert!(!legacy.options_omitted);
         assert!(legacy.fields.is_empty());
         assert!(legacy.answers.is_none());
+        assert!(legacy.vault_lease.is_none());
+        assert!(!legacy.vault_lease_restricted);
+
+        let vault_card: PendingApproval = serde_json::from_value(json!({
+            "id": 9,
+            "status": "pending",
+            "title": "Vault 리스 승인",
+            "vault_lease": {"vault_name": "prod-openai", "scope": "read"},
+            "vault_lease_restricted": true
+        }))
+        .expect("vault lease pending approval");
+        assert_eq!(
+            vault_card
+                .vault_lease
+                .as_ref()
+                .and_then(|value| value.get("vault_name")),
+            Some(&json!("prod-openai"))
+        );
+        assert!(vault_card.vault_lease_restricted);
     }
 
     #[test]

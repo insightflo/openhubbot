@@ -28,6 +28,13 @@ KNOWN_NON_TOOL_IDENTIFIERS = {
     "host_name",
     "host_summary",
     "openbot_host",
+    # Vault MCP tools (broker-side MCP surface, not HubBot TOOL_REGISTRY),
+    # approval field schema keys, and the <db_dir> placeholder path.
+    "vault_proxy_fetch",
+    "request_vault_lease",
+    "vault_name",
+    "service_hint",
+    "db_dir",
 }
 REQUIRED_REFERENCED_TOOLS = {
     "list_peers",
@@ -189,6 +196,30 @@ class HubBotOperatorManualTests(unittest.TestCase):
             "CLAUDE_PEERS_STATE_DIR",
         ):
             self.assertIn(env_name, self.manual)
+
+    def test_manual_documents_vault_keys_secret_fields_and_mcp_tools(self) -> None:
+        env_text = self._constant("ENV_AND_STATE")
+        self.assertIn("CLAUDE_PEERS_VAULT_MASTER_KEY", env_text)
+        self.assertIn("CLAUDE_PEERS_VAULT_ADMIN_KEY", env_text)
+        self.assertIn("AES-256-GCM", env_text)
+        self.assertIn("64자리 16진수", env_text)
+        self.assertIn("32바이트 base64", env_text)
+        self.assertIn(".vault.key", env_text)
+        self.assertIn("0o600", env_text)
+        self.assertIn("HUB_TOKEN", env_text)
+        # Residual same-host OS-user threat boundary must be documented.
+        self.assertIn("peers.db", env_text)
+        self.assertIn("/proc", env_text)
+        self.assertIn("OS 사용자", env_text)
+
+        cli_text = self._constant("CLI")
+        self.assertIn('type:"secret"', cli_text)
+        self.assertIn("vault_name", cli_text)
+        self.assertIn("service_hint", cli_text)
+
+        overview_text = self._constant("OVERVIEW")
+        for tool in ("vault_proxy_fetch", "request_vault_lease", "X-Vault-Bot-Key"):
+            self.assertIn(tool, overview_text)
 
     def test_ts_manual_topic_allowlist_matches_rust(self) -> None:
         rust_match = re.search(
