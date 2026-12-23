@@ -582,6 +582,36 @@ class InternalContextDietTests(MightyOpsTestCase):
                 status, payload = self.request("GET", path, token=None)
                 self.assertEqual(status, 401, payload)
 
+    def test_internal_context_compacts_reasoning_capabilities_without_wiping_peers(self) -> None:
+        """Issue #248: compact the ~94KB reasoning matrices out of internal context."""
+        self._fixture()
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+
+        # Registered peers must never be wiped to [] by destructive compaction.
+        self.assertGreaterEqual(len(context["peers"]), 1, context["peers"])
+        payload_bytes = _json_utf8_bytes(context)
+        self.assertLess(payload_bytes, 56_000, f"internal/context over hard budget: {payload_bytes}B")
+
+        caps = context["config"]["reasoning_capabilities"]
+        self.assertNotIn("by_provider", caps)
+        self.assertNotIn("by_model", caps)
+        self.assertIn("supported", caps)
+        self.assertIn("levels", caps)
+        self.assertIn("mechanism", caps)
+
+        # Public config retains the full matrices for Web/Mobile UI pickers.
+        status, public = self.request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, public)
+        public_caps = public["config"]["reasoning_capabilities"]
+        self.assertIn("by_provider", public_caps)
+        self.assertIn("by_model", public_caps)
+        self.assertIsInstance(public_caps["by_provider"], dict)
+        self.assertIsInstance(public_caps["by_model"], dict)
+        for key in ("supported", "levels", "mechanism"):
+            self.assertEqual(caps[key], public_caps[key], key)
+
     def test_context_slims_skills_and_routines_payloads(self) -> None:
         fixture = self._fixture()
 
