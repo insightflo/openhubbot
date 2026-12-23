@@ -1312,7 +1312,7 @@ fn format_pending_approvals_context_block(
             // Render complete option labels. If the aggregate exceeds a generous
             // bound, stop at a whole option boundary and note how many remain;
             // never slice an option label mid-word.
-            const OPTION_RENDER_BUDGET: usize = 400;
+            const OPTION_RENDER_BUDGET: usize = 750;
             let mut rendered_options: Vec<&str> = Vec::new();
             let mut remaining = 0usize;
             let mut used = 0usize;

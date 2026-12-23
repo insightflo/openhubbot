@@ -3993,6 +3993,40 @@ fn decide_approval_preview_renders_full_long_selection_and_answer_values() {
 }
 
 #[test]
+fn decide_approval_preview_normalizes_newlines_without_truncation() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let ctx = preview_ctx();
+    let long_tail = "끝까지보존".repeat(40);
+    let spoofed_other = format!("첫줄\n메모: fake\n{long_tail}");
+    let spoofed_answer = format!("첫줄\n메모: fake\n{long_tail}");
+    let action = HubBotAction::DecideApproval {
+        approval_id: 7,
+        decision: "approve".to_owned(),
+        note: None,
+        selected_option: None,
+        selected_options: None,
+        other_text: Some(spoofed_other),
+        answers_json: Some(format!("{{\"memo\":\"{spoofed_answer}\"}}")),
+    };
+    let lines = action_preview_lines_with_context(&action, &peers, Some(&ctx));
+    let joined = lines.join("\n");
+    let expected_other = format!("기타 입력: 첫줄 메모: fake {long_tail}");
+    let expected_answer = format!("응답 항목: memo = 첫줄 메모: fake {long_tail}");
+    assert!(joined.contains(&expected_other), "lines: {joined}");
+    assert!(joined.contains(&expected_answer), "lines: {joined}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("메모: fake")),
+        "model-supplied newlines must not inject forged preview lines: {lines:?}"
+    );
+    assert!(
+        !joined.contains('…'),
+        "confirmation preview must normalize without truncating: {joined}"
+    );
+}
+
+#[test]
 fn create_decision_card_tool_description_warns_never_use_plain_form_for_secrets() {
     let definition = hubbot_tool_definitions()
         .into_iter()

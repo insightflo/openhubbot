@@ -5507,11 +5507,11 @@ pub fn action_preview_lines_with_context(
             }
         }
         lines.push(format!("결정: {kr_decision}"));
-        if let Some(option) = selected_option
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            lines.push(format!("선택 항목: {option}"));
+        if let Some(option) = selected_option.as_deref() {
+            let option = clip_chars(option, usize::MAX);
+            if !option.is_empty() {
+                lines.push(format!("선택 항목: {option}"));
+            }
         }
         if let Some(options) = selected_options
             .as_ref()
@@ -5519,7 +5519,7 @@ pub fn action_preview_lines_with_context(
         {
             let joined = options
                 .iter()
-                .map(|value| value.trim())
+                .map(|value| clip_chars(value, usize::MAX))
                 .filter(|value| !value.is_empty())
                 .collect::<Vec<_>>()
                 .join(" / ");
@@ -5527,28 +5527,26 @@ pub fn action_preview_lines_with_context(
                 lines.push(format!("복수 선택 항목: {joined}"));
             }
         }
-        if let Some(other) = other_text
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            lines.push(format!("기타 입력: {other}"));
+        if let Some(other) = other_text.as_deref() {
+            let other = clip_chars(other, usize::MAX);
+            if !other.is_empty() {
+                lines.push(format!("기타 입력: {other}"));
+            }
         }
-        if let Some(raw) = answers_json
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            match parse_json_object_text(raw, "decide_approval", "answers_json") {
-                Ok(answers) => {
-                    for (key, value) in answers {
-                        lines.push(format!(
-                            "응답 항목: {} = {}",
-                            key.trim(),
-                            preview_json_value_text(&value)
-                        ));
+        if let Some(raw) = answers_json.as_deref() {
+            let raw = clip_chars(raw, usize::MAX);
+            if !raw.is_empty() {
+                match parse_json_object_text(&raw, "decide_approval", "answers_json") {
+                    Ok(answers) => {
+                        for (key, value) in answers {
+                            let key = clip_chars(&key, usize::MAX);
+                            let value = clip_chars(&preview_json_value_text(&value), usize::MAX);
+                            lines.push(format!("응답 항목: {key} = {value}"));
+                        }
                     }
-                }
-                Err(_) => {
-                    lines.push(format!("응답 항목(원문): {raw}"));
+                    Err(_) => {
+                        lines.push(format!("응답 항목(원문): {raw}"));
+                    }
                 }
             }
         }

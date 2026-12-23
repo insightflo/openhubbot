@@ -882,6 +882,66 @@ void main() {
         findsNothing,
       );
     });
+
+    testWidgets(
+      'approved multi-select other_text-only summary skips empty selected_options and duplicate header',
+      (tester) async {
+        final approval = HumanApproval.fromJson(
+          _approvalJson(
+            id: 903,
+            status: 'approved',
+            multiSelect: true,
+            allowOther: true,
+            options: ['alpha', 'beta'],
+            selectedOption: '추가 메모',
+            answers: {
+              'selected_options': <String>[],
+              'other_text': '추가 메모',
+            },
+          ),
+        );
+        await _pumpForm(tester, approval);
+
+        expect(
+          find.byKey(const ValueKey('approval-form-903-summary')),
+          findsOneWidget,
+        );
+        expect(find.text('선택 항목'), findsNothing);
+        expect(find.text('직접 입력'), findsOneWidget);
+        expect(find.text('추가 메모'), findsOneWidget);
+        expect(find.text('-'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'approved multi-select options plus other_text summary renders each row once',
+      (tester) async {
+        final approval = HumanApproval.fromJson(
+          _approvalJson(
+            id: 904,
+            status: 'approved',
+            multiSelect: true,
+            allowOther: true,
+            options: ['alpha', 'beta'],
+            selectedOption: 'alpha',
+            answers: {
+              'selected_options': ['alpha', 'beta'],
+              'other_text': '추가 메모',
+            },
+          ),
+        );
+        await _pumpForm(tester, approval);
+
+        expect(
+          find.byKey(const ValueKey('approval-form-904-summary')),
+          findsOneWidget,
+        );
+        expect(find.text('선택 항목'), findsOneWidget);
+        expect(find.text('alpha, beta'), findsOneWidget);
+        expect(find.text('직접 입력'), findsOneWidget);
+        expect(find.text('추가 메모'), findsOneWidget);
+      },
+    );
   });
 
   group('Batch approval quick-approve skip', () {

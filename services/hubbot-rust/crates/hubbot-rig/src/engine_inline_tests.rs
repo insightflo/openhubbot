@@ -4879,13 +4879,17 @@ fn pending_approvals_prompt_block_keeps_complete_option_labels_and_field_metadat
     let option_b = "나".repeat(120);
     let option_c = "다".repeat(120);
     let option_d = "라".repeat(120);
+    let option_e = "마".repeat(120);
+    let option_f = "바".repeat(120);
+    let option_g = "사".repeat(120);
+    let option_h = "아".repeat(120);
     let field_option_a = "필드선택가".repeat(24);
     let field_option_b = "필드선택나".repeat(24);
     let pending = vec![json!({
         "id": 13,
         "status": "pending",
         "title": "긴 선택지 카드",
-        "options": [option_a, option_b, option_c, option_d],
+        "options": [option_a, option_b, option_c, option_d, option_e, option_f, option_g, option_h],
         "fields": [{
             "id": "env",
             "label": "배포 환경",
@@ -4895,17 +4899,20 @@ fn pending_approvals_prompt_block_keeps_complete_option_labels_and_field_metadat
         }]
     })];
     let block = format_pending_approvals_context_block(&pending, &peers, &rooms);
-    for option in [&option_a, &option_b, &option_c] {
+    for option in [
+        &option_a, &option_b, &option_c, &option_d, &option_e, &option_f,
+    ] {
         assert!(
             block.contains(option.as_str()),
             "complete option label must be rendered: {block}"
         );
     }
     assert!(
-        block.contains("(+1 more)"),
+        block.contains("(+2 more)"),
         "aggregate overflow must note remaining whole options: {block}"
     );
-    assert!(!block.contains(option_d.as_str()), "{block}");
+    assert!(!block.contains(option_g.as_str()), "{block}");
+    assert!(!block.contains(option_h.as_str()), "{block}");
     assert!(block.contains("배포 환경"), "{block}");
     assert!(block.contains("id=env"), "{block}");
     assert!(block.contains("type=single_select"), "{block}");
@@ -4915,6 +4922,35 @@ fn pending_approvals_prompt_block_keeps_complete_option_labels_and_field_metadat
     assert!(
         !block.contains('…'),
         "option and field labels must never be sliced mid-string: {block}"
+    );
+}
+
+#[test]
+fn pending_approvals_prompt_block_fits_six_120_char_options_without_more_note() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let rooms: Vec<Value> = Vec::new();
+    let options = (0..6)
+        .map(|index| {
+            format!(
+                "{}{}",
+                "가나다라마바".chars().nth(index).unwrap(),
+                "가".repeat(119)
+            )
+        })
+        .collect::<Vec<_>>();
+    let pending = vec![json!({
+        "id": 14,
+        "status": "pending",
+        "title": "여섯 선택지 카드",
+        "options": options,
+    })];
+    let block = format_pending_approvals_context_block(&pending, &peers, &rooms);
+    for option in &options {
+        assert!(block.contains(option.as_str()), "{block}");
+    }
+    assert!(
+        !block.contains("more"),
+        "six 120-char options must fit without a more note: {block}"
     );
 }
 

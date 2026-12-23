@@ -221,17 +221,36 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     final approval = widget.approval;
     final entries = <MapEntry<String, dynamic>>[];
     final selected = approval.selectedOption?.trim() ?? '';
-    if (selected.isNotEmpty) {
+    final answers = approval.answers ?? const <String, dynamic>{};
+    final hasAnswerSelection =
+        answers.containsKey('selected_options') ||
+        answers.containsKey('other_text');
+    if (selected.isNotEmpty && !hasAnswerSelection) {
       entries.add(MapEntry<String, dynamic>('__selected_option__', selected));
     }
-    final answers = approval.answers ?? const <String, dynamic>{};
     for (final entry in answers.entries) {
-      if (selected.isNotEmpty &&
-          (entry.key == 'selected_option' ||
-              entry.key == 'selected_options' ||
-              entry.key == 'other_text') &&
-          _formatSummaryValue(s, entry.value) == selected) {
-        // The selected_option badge already renders this value.
+      if (entry.key == 'selected_option') {
+        final value = _formatSummaryValue(s, entry.value);
+        if (selected.isNotEmpty || value == '-') continue;
+        entries.add(entry);
+        continue;
+      }
+      if (entry.key == 'selected_options') {
+        final raw = entry.value;
+        final values = raw is List
+            ? raw
+                .map((item) => item?.toString().trim() ?? '')
+                .where((item) => item.isNotEmpty)
+                .toList()
+            : const <String>[];
+        if (values.isEmpty) continue;
+        entries.add(MapEntry<String, dynamic>('selected_options', values));
+        continue;
+      }
+      if (entry.key == 'other_text') {
+        final value = entry.value?.toString().trim() ?? '';
+        if (value.isEmpty) continue;
+        entries.add(MapEntry<String, dynamic>('other_text', value));
         continue;
       }
       entries.add(entry);

@@ -752,6 +752,63 @@ return {
 };
 """
 
+_SCENARIO_DECIDED_MULTI_OTHER_ONLY = _PREAMBLE_JS + r"""
+const ap = {
+ id: 901,
+ status: 'approved',
+ title: '기타만 선택',
+ summary: 'multi-select + other_text only',
+ requester_id: 'bot',
+ multi_select: true,
+ allow_other: true,
+ options: [{ value: 'alpha', label: '알파' }, { value: 'beta', label: '베타' }],
+ selected_option: '추가 메모',
+ answers: { selected_options: [], other_text: '추가 메모' },
+ decision_note: '추가 메모',
+};
+const card = $A.renderApprovalCard(ap, 'chat');
+$id('ktmLog').append(card);
+const summary = card.querySelector('.ap-answers-summary');
+const rows = summary ? [...summary.querySelectorAll('.ap-answers-row')].map(row => ({
+ label: row.querySelector('dt') ? row.querySelector('dt').textContent : '',
+ value: row.querySelector('dd') ? row.querySelector('dd').textContent : '',
+})) : [];
+return {
+ hasSummary: !!summary,
+ rows,
+ noteText: card.querySelector('.kt-approval-resolution') ? card.querySelector('.kt-approval-resolution').textContent : '',
+};
+"""
+
+_SCENARIO_DECIDED_MULTI_OPTIONS_AND_OTHER = _PREAMBLE_JS + r"""
+const ap = {
+ id: 902,
+ status: 'approved',
+ title: '복수 선택과 기타',
+ summary: 'multi-select + options + other_text',
+ requester_id: 'bot',
+ multi_select: true,
+ allow_other: true,
+ options: [{ value: 'alpha', label: '알파' }, { value: 'beta', label: '베타' }],
+ selected_options: ['alpha', 'beta'],
+ other_text: '추가 메모',
+ answers: { selected_options: ['alpha', 'beta'], other_text: '추가 메모' },
+ decision_note: 'alpha, beta',
+};
+const card = $A.renderApprovalCard(ap, 'chat');
+$id('ktmLog').append(card);
+const summary = card.querySelector('.ap-answers-summary');
+const rows = summary ? [...summary.querySelectorAll('.ap-answers-row')].map(row => ({
+ label: row.querySelector('dt') ? row.querySelector('dt').textContent : '',
+ value: row.querySelector('dd') ? row.querySelector('dd').textContent : '',
+})) : [];
+return {
+ hasSummary: !!summary,
+ rows,
+ noteText: card.querySelector('.kt-approval-resolution') ? card.querySelector('.kt-approval-resolution').textContent : '',
+};
+"""
+
 _SCENARIO_BLANK_OPTIONAL = _PREAMBLE_JS + r"""
 const log = await openChat();
 const form = approvalForm(log, 105);
@@ -771,6 +828,8 @@ _SCENARIOS = [
     {"name": "banner_popover_guard", "expr": _SCENARIO_BANNER_GUARD},
     {"name": "ime_focus_chat_and_inbox", "expr": _SCENARIO_FOCUS},
     {"name": "decided_readonly_summary", "expr": _SCENARIO_DECIDED_SUMMARY},
+    {"name": "decided_multi_other_only", "expr": _SCENARIO_DECIDED_MULTI_OTHER_ONLY},
+    {"name": "decided_multi_options_and_other", "expr": _SCENARIO_DECIDED_MULTI_OPTIONS_AND_OTHER},
 ]
 
 _HARNESS_JS = r"""
@@ -1227,6 +1286,27 @@ class ApprovalFormsBrowserTests(unittest.TestCase):
         self.assertEqual(rows.get("체크리스트"), "a, b")
         self.assertIn(rows.get("진행"), ("아니요", "No"))
         self.assertIn("확인 완료", value["noteText"])
+
+    def test_decided_multi_select_other_only_summary_skips_empty_selection(self) -> None:
+        value = self.results["decided_multi_other_only"]["value"]
+        self.assertTrue(value["hasSummary"])
+        self.assertEqual(
+            value["rows"],
+            [{"label": "직접 입력", "value": "추가 메모"}],
+        )
+        self.assertEqual(value["noteText"], "")
+
+    def test_decided_multi_select_options_and_other_summary_renders_each_row_once(self) -> None:
+        value = self.results["decided_multi_options_and_other"]["value"]
+        self.assertTrue(value["hasSummary"])
+        self.assertEqual(
+            value["rows"],
+            [
+                {"label": "선택 항목", "value": "alpha, beta"},
+                {"label": "직접 입력", "value": "추가 메모"},
+            ],
+        )
+        self.assertEqual(value["noteText"], "")
 
 
 if __name__ == "__main__":

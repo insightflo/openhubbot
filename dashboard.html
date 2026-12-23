@@ -14435,7 +14435,15 @@ function collectApprovalFieldAnswers(refs, summary) {
   } else {
    const input = wrapper.querySelector('input,textarea');
    const raw = input ? String(input.value || '').trim() : '';
-   if (!raw) {
+   const badInput = Boolean(input && input.validity && input.validity.badInput && (type === 'number' || type === 'date' || type === 'time'));
+   if (!raw && badInput) {
+    message = type === 'number'
+     ? t('숫자를 입력해 주세요.', 'Enter a number.')
+     : type === 'date'
+      ? t('날짜를 올바르게 입력해 주세요.', 'Enter a valid date.')
+      : t('시간을 올바르게 입력해 주세요.', 'Enter a valid time.');
+    value = '';
+   } else if (!raw) {
     if (required) message = t('필수 항목입니다.', 'This field is required.');
     value = type === 'number' ? '' : '';
    } else if (type === 'number') {
@@ -14499,43 +14507,65 @@ function approvalAnswerKeyLabel(key, fields) {
 function renderApprovalAnswersSummary(ap, card) {
  if (!ap || !card) return false;
  const answers = ap.answers && typeof ap.answers === 'object' && !Array.isArray(ap.answers) ? ap.answers : null;
- const selectedOptions = Array.isArray(ap.selected_options) ? ap.selected_options.map(text).filter(Boolean) : [];
- const otherText = text(ap.other_text).trim();
+ const hasAnswerKey = key => Boolean(answers && Object.prototype.hasOwnProperty.call(answers, key));
+ const cleanList = value => Array.isArray(value) ? value.map(item => text(item).trim()).filter(Boolean) : [];
+ const cleanText = value => text(value).trim();
+ const topSelectedOptions = cleanList(ap.selected_options);
+ const answerSelectedOptions = hasAnswerKey('selected_options') ? cleanList(answers.selected_options) : [];
+ const selectedOptions = topSelectedOptions.length ? topSelectedOptions : answerSelectedOptions;
+ const topOtherText = cleanText(ap.other_text);
+ const answerOtherText = hasAnswerKey('other_text') ? cleanText(answers.other_text) : '';
+ const otherText = topOtherText || answerOtherText;
+ const selectedOption = cleanText(ap.selected_option);
  const hasAnswers = Boolean(answers && Object.keys(answers).length);
- if (!hasAnswers && !selectedOptions.length && !otherText) return false;
- const badge = text(ap.selected_option).trim();
+ if (!hasAnswers && !selectedOptions.length && !otherText && !selectedOption) return false;
  const dl = el('dl', 'ap-answers-summary');
  const addRow = (label, value) => {
   const row = el('div', 'ap-answers-row');
   row.append(el('dt', '', label), el('dd', '', value));
   dl.append(row);
  };
+ if (selectedOptions.length) addRow(t('선택 항목', 'Selected options'), selectedOptions.join(', '));
+ else if (selectedOption && selectedOption !== otherText) addRow(t('선택 항목', 'Selected option'), selectedOption);
+ if (otherText) addRow(t('직접 입력', 'Direct input'), otherText);
  if (hasAnswers) {
   const fields = approvalFieldList(ap);
   const fieldById = new Map();
   for (const [idx, field] of fields.entries()) fieldById.set(approvalFieldId(field, idx), field);
   const keys = [];
-  for (const field of fields) {
-   const fid = approvalFieldId(field, fields.indexOf(field));
+  for (const [idx, field] of fields.entries()) {
+   const fid = approvalFieldId(field, idx);
    if (Object.prototype.hasOwnProperty.call(answers, fid) && !keys.includes(fid)) keys.push(fid);
   }
   for (const key of Object.keys(answers)) if (!keys.includes(key)) keys.push(key);
   for (const key of keys) {
+   if (key === 'selected_option' || key === 'selected_options' || key === 'other_text') continue;
    const field = fieldById.get(key) || null;
    const label = field ? approvalFieldLabel(field, fields.indexOf(field)) : approvalAnswerKeyLabel(key, fields);
    const value = formatApprovalAnswerValue(answers[key], field);
-   // The selected_option badge already renders this value; skip duplicate rows.
-   if (badge && (key === 'selected_option' || key === 'selected_options' || key === 'other_text') && value === badge) continue;
    addRow(label, value);
   }
- } else {
-  if (selectedOptions.length) addRow(t('선택 항목', 'Selected options'), selectedOptions.join(', '));
-  if (otherText) addRow(t('직접 입력', 'Direct input'), otherText);
  }
  if (!dl.children.length) return false;
  card.append(dl);
- const note = text(ap.decision_note).trim();
- if (note) card.append(el('div', 'kt-approval-resolution', '💬 ' + note));
+ const note = cleanText(ap.decision_note);
+ if (note) {
+  const choices = [selectedOption, otherText, ...selectedOptions, selectedOptions.join(', '), selectedOptions.join(' / ')]
+   .map(cleanText)
+   .filter(Boolean);
+  let extra = note;
+  for (const choice of choices) {
+   if (extra === choice) {
+    extra = '';
+    break;
+   }
+   if (extra.startsWith(choice)) {
+    const rest = extra.slice(choice.length).replace(/^[\s\-:·,\u2013\u2014]+/, '').trim();
+    if (rest) extra = rest;
+   }
+  }
+  if (extra && !choices.includes(extra)) card.append(el('div', 'kt-approval-resolution', '💬 ' + extra));
+ }
  return true;
 }
 
