@@ -866,6 +866,7 @@ class CommandPaletteDynamicTests(unittest.TestCase):
             "parseQuickCommandInput",
             "createRecentCommandsStore",
             "splitHighlightSegments",
+            "resolveCanonicalApprovalRoomId",
         )
         helpers = "\n".join(_extract_js_function(html, name) for name in helper_names)
 
