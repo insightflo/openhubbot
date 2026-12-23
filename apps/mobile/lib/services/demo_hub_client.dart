@@ -145,6 +145,7 @@ class DemoHubApiClient extends HubApiClient {
     super.httpClient,
   }) : super(baseUrl: 'http://localhost', token: kDemoHubToken) {
     _seedInitialData();
+    _seedVaultInitialData();
   }
 
   /// Controls whether seeded copy and simulated bot replies default to Korean.
@@ -209,6 +210,19 @@ class DemoHubApiClient extends HubApiClient {
   int _telephonySecretSeq = 0;
   int _telephonyTestSeq = 0;
   int _telephonyDeliveriesLastHour = 0;
+
+  // Built-in demo Secret Vault state (masked entries, bot keys, leases, audit).
+  bool _vaultConfigured = true;
+  String? _activeVaultAdminToken;
+  final Map<String, VaultEntry> _vaultEntries = <String, VaultEntry>{};
+  final List<VaultBotKey> _vaultBotKeys = <VaultBotKey>[];
+  final List<VaultLease> _vaultLeases = <VaultLease>[];
+  final List<VaultAuditEntry> _vaultAudit = <VaultAuditEntry>[];
+  int _nextVaultEntrySeq = 3;
+  int _nextVaultBotKeySeq = 1;
+  int _nextVaultLeaseSeq = 1;
+  int _nextVaultAuditSeq = 1;
+
   final bool _autoTaskEnabled = false;
   bool _closed = false;
 
@@ -240,6 +254,142 @@ class DemoHubApiClient extends HubApiClient {
       DateTime.now().toUtc().add(offset).toIso8601String();
 
   String _nowIso() => DateTime.now().toUtc().toIso8601String();
+
+  void _seedVaultInitialData() {
+    _vaultConfigured = true;
+    _activeVaultAdminToken = null;
+    _vaultEntries.clear();
+    _vaultBotKeys.clear();
+    _vaultLeases.clear();
+    _vaultAudit.clear();
+    final now = _nowIso();
+    _vaultEntries['stripe_key'] = VaultEntry(
+      id: '1',
+      name: 'stripe_key',
+      label: 'Stripe live key',
+      kind: 'api_key',
+      serviceHint: 'Stripe',
+      hint: 'sk_live_...',
+      allowedBots: const <String>['hubbot'],
+      allowProxy: true,
+      allowLease: false,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _vaultEntries['github_token'] = VaultEntry(
+      id: '2',
+      name: 'github_token',
+      label: 'GitHub deploy token',
+      kind: 'api_key',
+      serviceHint: 'GitHub',
+      hint: 'ghp_...',
+      allowedBots: const <String>['builder'],
+      allowProxy: false,
+      allowLease: true,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _nextVaultEntrySeq = 3;
+    _nextVaultBotKeySeq = 2;
+    _nextVaultAuditSeq = 4;
+    _vaultBotKeys.add(
+      VaultBotKey(
+        id: 'bk_1',
+        botId: 'hubbot',
+        label: 'HubBot demo key',
+        createdAt: now,
+        lastUsedAt: now,
+      ),
+    );
+    final leaseId1 = 'lease_${_nextVaultLeaseSeq++}';
+    _vaultLeases.add(
+      VaultLease(
+        id: leaseId1,
+        entryName: 'github_token',
+        botId: 'builder',
+        ttlSeconds: 300,
+        reason: 'Deploy hotfix',
+        status: 'active',
+        createdAt: now,
+        expiresAt: _isoOffset(const Duration(minutes: 5)),
+      ),
+    );
+    final leaseId2 = 'lease_${_nextVaultLeaseSeq++}';
+    _vaultLeases.add(
+      VaultLease(
+        id: leaseId2,
+        entryName: 'stripe_key',
+        botId: 'scout',
+        ttlSeconds: 60,
+        reason: 'Old pricing lookup',
+        status: 'revoked',
+        createdAt: now,
+        expiresAt: now,
+        revokedAt: now,
+      ),
+    );
+    _vaultAudit.addAll(const <VaultAuditEntry>[
+      VaultAuditEntry(
+        id: 'audit_1',
+        action: 'entry_created',
+        entryName: 'stripe_key',
+        actor: 'admin',
+        detail: 'Stripe live key added',
+      ),
+      VaultAuditEntry(
+        id: 'audit_2',
+        action: 'lease_issued',
+        entryName: 'github_token',
+        botId: 'builder',
+        actor: 'admin',
+        detail: 'ttl=300s',
+      ),
+      VaultAuditEntry(
+        id: 'audit_3',
+        action: 'lease_revoked',
+        entryName: 'stripe_key',
+        botId: 'scout',
+        actor: 'admin',
+        detail: 'Revoked by admin',
+      ),
+    ]);
+  }
+
+  void _vaultAuditLog({
+    required String action,
+    String entryName = '',
+    String botId = '',
+    String actor = 'admin',
+    String detail = '',
+  }) {
+    _vaultAudit.insert(
+      0,
+      VaultAuditEntry(
+        id: 'audit_${_nextVaultAuditSeq++}',
+        action: action,
+        entryName: entryName,
+        botId: botId,
+        actor: actor,
+        detail: detail,
+        createdAt: _nowIso(),
+      ),
+    );
+  }
+
+  String _requireDemoVaultToken(String? token) {
+    final normalized = token?.trim() ?? '';
+    if (!_vaultConfigured) {
+      throw HubApiException(
+        '비밀값 보관함이 설정되지 않았습니다.',
+        statusCode: 400,
+      );
+    }
+    if (_activeVaultAdminToken == null ||
+        normalized != _activeVaultAdminToken) {
+      throw HubApiException('볼트가 잠겨 있습니다.', statusCode: 403);
+    }
+    return normalized;
+  }
 
   void _seedInitialData() {
     _voiceConfig = VoiceSttConfig(
@@ -1998,6 +2148,8 @@ class DemoHubApiClient extends HubApiClient {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) async {
     final idx = _approvals.indexWhere((a) => a.id == approvalId);
     if (idx < 0) {
@@ -2033,6 +2185,29 @@ class DemoHubApiClient extends HubApiClient {
         : trimmedOptions.isNotEmpty
         ? trimmedOptions.join(', ')
         : trimmedOther;
+    // Demo mirrors the broker: secret values submitted through a `type:"secret"`
+    // field are never echoed back; they collapse into a vault reference.
+    Map<String, dynamic>? sanitizedAnswers = answers;
+    if (answers != null && current.hasSecretFields) {
+      final next = Map<String, dynamic>.from(answers);
+      for (final field in current.fields) {
+        if (field.normalizedType != 'secret') continue;
+        if (!next.containsKey(field.id)) continue;
+        final entryName =
+            (field.vaultName ?? '').trim().isNotEmpty
+                ? field.vaultName!.trim()
+                : (field.vaultKind ?? '').trim().isNotEmpty
+                ? field.vaultKind!.trim()
+                : field.id;
+        final rawRef = next['vault_ref']?.toString().trim() ?? '';
+        next['vault_ref'] = rawRef.isNotEmpty
+            ? rawRef
+            : 'vault://$entryName';
+        next['stored'] = true;
+        next.remove(field.id);
+      }
+      sanitizedAnswers = next;
+    }
     final updated = current.copyWith(
       status: nextStatus,
       decisionNote: trimmedNote.isNotEmpty
@@ -2043,11 +2218,312 @@ class DemoHubApiClient extends HubApiClient {
           ? decidedBy!.trim()
           : 'me',
       decidedAt: _nowIso(),
-      answers: answers,
+      answers: sanitizedAnswers,
     );
     _approvals[idx] = updated;
     _emitSnapshot();
     return updated;
+  }
+
+  @override
+  Future<VaultStatus> fetchVaultStatus() async {
+    final activeLeases = _vaultLeases.where((lease) => lease.isActive).length;
+    return VaultStatus(
+      configured: _vaultConfigured,
+      adminKeyConfigured: _vaultConfigured,
+      masterKeyConfigured: _vaultConfigured,
+      entryCount: _vaultEntries.length,
+      botKeyCount: _vaultBotKeys.where((key) => !key.isRevoked).length,
+      activeLeaseCount: activeLeases,
+    );
+  }
+
+  @override
+  Future<VaultUnlockSession> unlockVault(String adminKey) async {
+    if (!_vaultConfigured) {
+      throw HubApiException(
+        '비밀값 보관함이 설정되지 않았습니다.',
+        statusCode: 400,
+      );
+    }
+    final trimmed = adminKey.trim();
+    if (trimmed.length < 4) {
+      throw HubApiException('invalid_vault_admin_key', statusCode: 403);
+    }
+    final token = 'vad_demo_${DateTime.now().microsecondsSinceEpoch}';
+    _activeVaultAdminToken = token;
+    _vaultAuditLog(
+      action: 'vault_unlocked',
+      detail: 'Demo admin session opened',
+    );
+    return VaultUnlockSession(
+      token: token,
+      expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 15)),
+    );
+  }
+
+  @override
+  Future<List<VaultEntry>> fetchVaultEntries({
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    return List<VaultEntry>.unmodifiable(_vaultEntries.values);
+  }
+
+  @override
+  Future<VaultEntry> createVaultEntry({
+    required String name,
+    required String value,
+    String label = '',
+    String kind = '',
+    String serviceHint = '',
+    bool allowSubdomains = false,
+    String injectHeader = '',
+    String injectPrefix = '',
+    String? username,
+    List<String> allowedBots = const <String>[],
+    bool allowProxy = false,
+    bool allowLease = false,
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    final trimmedName = name.trim();
+    if (trimmedName.isEmpty) {
+      throw HubApiException('entry_name_required', statusCode: 400);
+    }
+    if (value.isEmpty) {
+      throw HubApiException('entry_value_required', statusCode: 400);
+    }
+    if (_vaultEntries.containsKey(trimmedName)) {
+      throw HubApiException('entry_already_exists', statusCode: 409);
+    }
+    final now = _nowIso();
+    final trimmedLabel = label.trim();
+    final trimmedKind = kind.trim();
+    final entry = VaultEntry(
+      id: '${_nextVaultEntrySeq++}',
+      name: trimmedName,
+      label: trimmedLabel.isEmpty ? trimmedName : trimmedLabel,
+      kind: trimmedKind.isEmpty ? 'generic' : trimmedKind,
+      serviceHint: serviceHint.trim(),
+      allowSubdomains: allowSubdomains,
+      injectHeader: injectHeader.trim().isEmpty
+          ? 'Authorization'
+          : injectHeader.trim(),
+      injectPrefix: injectPrefix,
+      username: username?.trim() ?? '',
+      allowedBots: List<String>.unmodifiable(
+        allowedBots.map((e) => e.trim()).where((e) => e.isNotEmpty),
+      ),
+      allowProxy: allowProxy,
+      allowLease: allowLease,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _vaultEntries[trimmedName] = entry;
+    _vaultAuditLog(action: 'entry_created', entryName: trimmedName);
+    return entry;
+  }
+
+  @override
+  Future<VaultEntry> updateVaultEntry(
+    String id, {
+    String? value,
+    String? label,
+    String? kind,
+    String? serviceHint,
+    bool? allowSubdomains,
+    String? injectHeader,
+    String? injectPrefix,
+    String? username,
+    List<String>? allowedBots,
+    bool? allowProxy,
+    bool? allowLease,
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    String? key;
+    for (final entry in _vaultEntries.entries) {
+      if (entry.value.id == id) {
+        key = entry.key;
+        break;
+      }
+    }
+    if (key == null) {
+      throw HubApiException('entry_not_found', statusCode: 404);
+    }
+    final existing = _vaultEntries[key]!;
+    final updated = VaultEntry(
+      id: existing.id,
+      name: existing.name,
+      label: label?.trim() ?? existing.label,
+      kind: kind?.trim() ?? existing.kind,
+      serviceHint: serviceHint?.trim() ?? existing.serviceHint,
+      allowSubdomains: allowSubdomains ?? existing.allowSubdomains,
+      injectHeader: injectHeader?.trim() ?? existing.injectHeader,
+      injectPrefix: injectPrefix ?? existing.injectPrefix,
+      username: username?.trim() ?? existing.username,
+      hint: existing.hint,
+      allowedBots: allowedBots == null
+          ? existing.allowedBots
+          : List<String>.unmodifiable(
+              allowedBots.map((e) => e.trim()).where((e) => e.isNotEmpty),
+            ),
+      allowProxy: allowProxy ?? existing.allowProxy,
+      allowLease: allowLease ?? existing.allowLease,
+      keyVersion: existing.keyVersion + 1,
+      createdAt: existing.createdAt,
+      updatedAt: _nowIso(),
+      createdBy: existing.createdBy,
+      sourceApprovalId: existing.sourceApprovalId,
+    );
+    _vaultEntries[key] = updated;
+    _vaultAuditLog(
+      action: value != null && value.isNotEmpty
+          ? 'entry_rotated'
+          : 'entry_updated',
+      entryName: existing.name,
+    );
+    return updated;
+  }
+
+  @override
+  Future<void> deleteVaultEntry(
+    String id, {
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    String? key;
+    for (final entry in _vaultEntries.entries) {
+      if (entry.value.id == id) {
+        key = entry.key;
+        break;
+      }
+    }
+    if (key == null) {
+      throw HubApiException('entry_not_found', statusCode: 404);
+    }
+    final removed = _vaultEntries.remove(key);
+    _vaultAuditLog(action: 'entry_deleted', entryName: removed?.name ?? '');
+  }
+
+  @override
+  Future<List<VaultBotKey>> fetchVaultBotKeys({
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    return List<VaultBotKey>.unmodifiable(_vaultBotKeys);
+  }
+
+  @override
+  Future<VaultBotKey> createVaultBotKey({
+    String label = '',
+    String botId = '',
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    final seq = _nextVaultBotKeySeq++;
+    final now = _nowIso();
+    final rawKey = 'vbt_demo_${seq.toString().padLeft(6, '0')}_secret';
+    final stored = VaultBotKey(
+      id: 'bk_$seq',
+      botId: botId.trim(),
+      label: label.trim().isEmpty ? 'Bot key $seq' : label.trim(),
+      createdAt: now,
+      lastUsedAt: '',
+    );
+    _vaultBotKeys.add(stored);
+    _vaultAuditLog(
+      action: 'bot_key_created',
+      botId: stored.botId,
+      detail: stored.label,
+    );
+    return VaultBotKey(
+      id: stored.id,
+      botId: stored.botId,
+      label: stored.label,
+      createdAt: stored.createdAt,
+      lastUsedAt: stored.lastUsedAt,
+      rawKey: rawKey,
+    );
+  }
+
+  @override
+  Future<void> revokeVaultBotKey(
+    String keyId, {
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    final idx = _vaultBotKeys.indexWhere((key) => key.id == keyId);
+    if (idx < 0) {
+      throw HubApiException('bot_key_not_found', statusCode: 404);
+    }
+    final existing = _vaultBotKeys[idx];
+    _vaultBotKeys[idx] = VaultBotKey(
+      id: existing.id,
+      botId: existing.botId,
+      label: existing.label,
+      createdAt: existing.createdAt,
+      lastUsedAt: existing.lastUsedAt,
+      revokedAt: _nowIso(),
+    );
+    _vaultAuditLog(
+      action: 'bot_key_revoked',
+      botId: existing.botId,
+      detail: existing.label,
+    );
+  }
+
+  @override
+  Future<List<VaultLease>> fetchVaultLeases({
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    return List<VaultLease>.unmodifiable(_vaultLeases);
+  }
+
+  @override
+  Future<void> revokeVaultLease(
+    String leaseId, {
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    final idx = _vaultLeases.indexWhere((lease) => lease.id == leaseId);
+    if (idx < 0) {
+      throw HubApiException('lease_not_found', statusCode: 404);
+    }
+    final existing = _vaultLeases[idx];
+    if (existing.isRevoked) return;
+    _vaultLeases[idx] = VaultLease(
+      id: existing.id,
+      entryName: existing.entryName,
+      botId: existing.botId,
+      ttlSeconds: existing.ttlSeconds,
+      reason: existing.reason,
+      status: 'revoked',
+      createdAt: existing.createdAt,
+      expiresAt: existing.expiresAt,
+      revokedAt: _nowIso(),
+    );
+    _vaultAuditLog(
+      action: 'lease_revoked',
+      entryName: existing.entryName,
+      botId: existing.botId,
+    );
+  }
+
+  @override
+  Future<List<VaultAuditEntry>> fetchVaultAudit({
+    int? limit,
+    String? vaultAdminToken,
+  }) async {
+    _requireDemoVaultToken(vaultAdminToken);
+    final items = _vaultAudit.isEmpty
+        ? const <VaultAuditEntry>[]
+        : _vaultAudit.length > (limit ?? 100)
+        ? _vaultAudit.sublist(0, limit ?? 100)
+        : _vaultAudit;
+    return List<VaultAuditEntry>.unmodifiable(items);
   }
 
   @override

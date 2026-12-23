@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import type { Database } from "bun:sqlite";
 
 import { RequestValidationError } from "./link_preview";
+import { scrubVaultEnv } from "./vault";
 import { deriveHubBotMode, loadHubBotConfig, type HubBotSettingStore } from "../hubbot_auth";
 import { HUBBOT_ID, HUBBOT_NAME } from "../hubbot_shared.ts";
 
@@ -1975,7 +1976,7 @@ async function prepareAudioForCohere(
     writeFileSync(inPath, audioBytes);
     const proc = Bun.spawn(
       [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", inPath, "-ar", "16000", "-ac", "1", "-f", "wav", outPath],
-      { stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 15_000, killSignal: "SIGKILL" },
+      { stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 15_000, killSignal: "SIGKILL", env: scrubVaultEnv(process.env) },
     );
     const exitCode = await proc.exited;
     if (exitCode !== 0) return null;

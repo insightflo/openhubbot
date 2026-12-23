@@ -70,7 +70,10 @@ if [ "$auto_start_rust" != "0" ] && is_loopback_rust_url "${HUBBOT_RUST_URL:-}";
     trap on_term TERM
     trap on_int INT
 
-    /app/bin/peers-hubbot &
+    # Vault secrets must never reach the Rust sidecar environment (same effect as
+    # `unset CLAUDE_PEERS_VAULT_ADMIN_KEY CLAUDE_PEERS_VAULT_MASTER_KEY` for the
+    # sidecar only; the broker app keeps them for its own vault operations).
+    env -u CLAUDE_PEERS_VAULT_ADMIN_KEY -u CLAUDE_PEERS_VAULT_MASTER_KEY /app/bin/peers-hubbot &
     sidecar_pid=$!
 
     "$@" &

@@ -13,6 +13,29 @@
 
 import type { Database } from "bun:sqlite";
 import { HUBBOT_ID, HUBBOT_NAME, HUBBOT_SUMMARY } from "../hubbot_shared.ts";
+import { redactVaultText } from "./vault";
+
+// Dedicated vault-secret redactor for trace payloads. The broker wires this to
+// the encrypted vault (decrypted secrets, length >= 16 only) at startup.
+let vaultTraceSecretProvider: (() => string[]) | null = null;
+
+export function setVaultTraceSecretProvider(provider: (() => string[]) | null): void {
+  vaultTraceSecretProvider = provider;
+}
+
+function deepRedactTraceSecrets(value: unknown, secrets: string[], depth = 0): unknown {
+  if (depth > 10) return value;
+  if (typeof value === "string") return redactVaultText(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => deepRedactTraceSecrets(item, secrets, depth + 1));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = deepRedactTraceSecrets(child, secrets, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 // --- Message trace sanitization ------------------------------------------------
 
@@ -110,8 +133,14 @@ function sanitizeTraceSpan(raw: unknown): Record<string, unknown> | null {
  *   `detail` fields and then shedding spans from the tail — never throwing.
  * - Returns null when nothing survivable remains (caller stores SQL NULL).
  */
-export function sanitizeTracePayload(raw: unknown): Record<string, unknown> | null {
+export function sanitizeTracePayload(raw: unknown, extraSecrets?: string[]): Record<string, unknown> | null {
   if (!isPlainObject(raw)) return null;
+  const secrets = extraSecrets && extraSecrets.length > 0
+    ? extraSecrets
+    : (vaultTraceSecretProvider ? vaultTraceSecretProvider() : []);
+  if (secrets.length > 0) {
+    raw = deepRedactTraceSecrets(raw, secrets) as Record<string, unknown>;
+  }
   const out: Record<string, unknown> = {};
   const spans: Record<string, unknown>[] = [];
   if (Array.isArray(raw.spans)) {

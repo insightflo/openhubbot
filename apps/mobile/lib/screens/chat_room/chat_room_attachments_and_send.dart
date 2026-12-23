@@ -746,6 +746,14 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     Map<String, dynamic>? answers,
   }) async {
     if (_submittingApprovalIds.contains(approval.id)) return;
+    if (approval.requiresVaultAdmin &&
+        !widget.controller.isVaultUnlocked) {
+      final token = await promptVaultAdminUnlock(
+        context,
+        widget.controller,
+      );
+      if (token == null || !mounted) return;
+    }
     _mutate(() => _submittingApprovalIds.add(approval.id));
     try {
       await widget.controller.decideApproval(
@@ -756,6 +764,8 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
         selectedOptions: selectedOptions,
         otherText: otherText,
         answers: answers,
+        vaultAdminToken: widget.controller.vaultAdminToken,
+        secretCapable: approval.hasSecretFields,
       );
     } catch (e) {
       if (!mounted) return;
@@ -831,7 +841,8 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     final usesInteractiveForm =
         approval.fields.isNotEmpty ||
         approval.multiSelect ||
-        approval.allowOther;
+        approval.allowOther ||
+        approval.vaultLease != null;
     final selectedOption = approval.selectedOption?.trim() ?? '';
     final decisionNote = approval.decisionNote?.trim() ?? '';
     final fromBotRoom =
@@ -983,6 +994,13 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
                     otherText: otherText,
                     answers: answers,
                   ),
+              onRequestVaultUnlock: () async {
+                final token = await promptVaultAdminUnlock(
+                  context,
+                  widget.controller,
+                );
+                return token != null;
+              },
               onRevise: () =>
                   _showReviseApprovalDialog(approval),
             ),

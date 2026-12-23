@@ -951,11 +951,32 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  const inputs = card ? [...card.querySelectorAll('.kt-approval-note-input')] : [];
  for (const btn of buttons) btn.disabled = true;
  for (const inp of inputs) inp.disabled = true;
+ const decidingSecret =
+  (typeof approvalRequiresVaultAdmin === 'function' && approvalRequiresVaultAdmin(ap)) ||
+  (Array.isArray(ap.fields) && ap.fields.some(field => field && text(field.type).trim().toLowerCase() === 'secret')) ||
+  Boolean(ap.vault_lease);
+ let vaultAdminToken = null;
+ if (decidingSecret) {
+  try {
+   vaultAdminToken = typeof ensureVaultAdminUnlocked === 'function' ? await ensureVaultAdminUnlocked() : null;
+  } catch (error) {
+   status('ktmStatus', error && error.message ? error.message : String(error));
+   vaultAdminToken = null;
+  }
+  if (!vaultAdminToken) {
+   for (const btn of buttons) btn.disabled = false;
+   for (const inp of inputs) inp.disabled = false;
+   return;
+  }
+ }
  try {
   if (decision === 'revised') {
-   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) });
+   const revisedOptions = { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) };
+   if (decidingSecret && vaultAdminToken) revisedOptions.headers = { 'X-Vault-Admin-Token': vaultAdminToken };
+   await api('/api/approvals/' + ap.id + '/decide', revisedOptions);
   } else {
    const body = { decision, decided_by: (mePeer() && mePeer().id) || 'dashboard' };
+   if (decidingSecret) body.secret_capable = true;
    if (selectedOption) body.selected_option = selectedOption;
    let extra = extraPayload && typeof extraPayload === 'object' ? extraPayload : null;
    if (extraPayload === undefined && typeof approvalDecisionPayload === 'function') extra = approvalDecisionPayload(ap, card, selectedOption);
@@ -964,7 +985,9 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
     if (typeof extra.other_text === 'string' && extra.other_text.trim()) body.other_text = extra.other_text.trim();
     if (extra.answers && typeof extra.answers === 'object' && !Array.isArray(extra.answers)) body.answers = extra.answers;
    }
-   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify(body) });
+   const requestOptions = { method: 'POST', body: JSON.stringify(body) };
+   if (decidingSecret && vaultAdminToken) requestOptions.headers = { 'X-Vault-Admin-Token': vaultAdminToken };
+   await api('/api/approvals/' + ap.id + '/decide', requestOptions);
   }
  } catch (error) {
   if (error && error.status === 409) {
@@ -978,6 +1001,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   for (const inp of inputs) inp.disabled = false;
   return;
  }
+ if (typeof clearApprovalSecretInputs === 'function') clearApprovalSecretInputs(card || (typeof document !== 'undefined' ? document : null));
  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
  try { await refreshCeoInbox(); } catch {}
@@ -1032,6 +1056,7 @@ function renderApprovalCard(ap, surfaceKey = '') {
  if (text(ap.title).trim()) body.append(el('strong','kt-approval-title',ap.title));
  if (text(ap.summary).trim()) body.append(el('div','kt-approval-summary',ap.summary));
  card.append(head,body);
+ if (typeof renderApprovalVaultLeaseBanner === 'function') renderApprovalVaultLeaseBanner(ap, card);
  if (info.key === 'pending') {
   if (typeof approvalCardNeedsDelegatedForm === 'function' && typeof renderDelegatedApprovalCardForm === 'function' && approvalCardNeedsDelegatedForm(ap)) {
    renderDelegatedApprovalCardForm(ap, card, surfaceKey);

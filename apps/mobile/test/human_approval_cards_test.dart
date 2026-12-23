@@ -121,6 +121,8 @@ class _BlockingDecisionDemoClient extends DemoHubApiClient {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) => completer.future;
 }
 
@@ -143,6 +145,8 @@ class _CapturingDemoClient extends DemoHubApiClient {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) {
     decideCalls.add({
       'decision': decision,

@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../l10n/app_strings.dart';
+
+export '../screens/secret_vault_sheet.dart' show promptVaultAdminUnlock;
+
 import '../models/hub_models.dart';
 import '../theme/app_theme.dart';
 
@@ -32,6 +35,7 @@ class ApprovalFormWidget extends StatefulWidget {
     this.submitting = false,
     this.onDraftChanged,
     this.strings,
+    this.onRequestVaultUnlock,
   });
 
   final HumanApproval approval;
@@ -42,6 +46,10 @@ class ApprovalFormWidget extends StatefulWidget {
   final VoidCallback? onDraftChanged;
   final AppStrings? strings;
 
+  /// Called before deciding a vault-gated approval (`type:"secret"` fields or
+  /// `vault_lease`). Returning `false` cancels submission.
+  final Future<bool> Function()? onRequestVaultUnlock;
+
   @override
   State<ApprovalFormWidget> createState() => _ApprovalFormWidgetState();
 }
@@ -51,6 +59,13 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
       <String, TextEditingController>{};
   final Map<String, TextEditingController> _fieldOtherControllers =
       <String, TextEditingController>{};
+
+  /// Transient controllers for `type:"secret"` inputs. Secret text NEVER
+  /// enters the controller-owned [ApprovalFormDraft] and is cleared on submit.
+  final Map<String, TextEditingController> _secretControllers =
+      <String, TextEditingController>{};
+  final Map<String, bool> _secretRevealed = <String, bool>{};
+  final Map<String, bool> _secretPem = <String, bool>{};
   TextEditingController? _otherController;
   final Map<String, String> _errors = <String, String>{};
 
@@ -89,6 +104,12 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
       controller.dispose();
     }
     _fieldOtherControllers.clear();
+    for (final controller in _secretControllers.values) {
+      controller.dispose();
+    }
+    _secretControllers.clear();
+    _secretRevealed.clear();
+    _secretPem.clear();
     _otherController?.dispose();
     _otherController = null;
   }
@@ -98,6 +119,12 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     // Apply defaults once for fields without a stored answer.
     for (final field in widget.approval.fields) {
       final type = field.normalizedType;
+      if (type == 'secret') {
+        _secretControllers[field.id] = TextEditingController();
+        _secretRevealed[field.id] = false;
+        _secretPem[field.id] = false;
+        continue;
+      }
       if (!draft.answers.containsKey(field.id)) {
         if (type == 'toggle') {
           draft.answers[field.id] = _defaultBool(field.defaultValue);
@@ -202,15 +229,464 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final approval = widget.approval;
     final status = approval.status.trim().toLowerCase();
+    final Widget content;
     if (!approval.isPending &&
         (status == 'approved' || status == 'approve') &&
         approval.answers != null) {
-      return _buildReadOnlySummary(s, isDark);
+      content = _buildReadOnlySummary(s, isDark);
+    } else if (approval.fields.isNotEmpty) {
+      content = _buildFieldsMode(s, isDark);
+    } else if (approval.vaultLease != null &&
+        approval.options.isEmpty &&
+        !approval.multiSelect &&
+        !approval.allowOther) {
+      content = _buildVaultLeaseDecision(s, isDark);
+    } else {
+      content = _buildOptionsMode(s, isDark);
     }
-    if (approval.fields.isNotEmpty) {
-      return _buildFieldsMode(s, isDark);
+    if (approval.vaultLease != null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildVaultLeaseHeader(s, isDark),
+          const SizedBox(height: 9),
+          content,
+        ],
+      );
     }
-    return _buildOptionsMode(s, isDark);
+    return content;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Vault lease (`vault_lease`) + secret field helpers
+  // ---------------------------------------------------------------------------
+
+  Future<bool> _ensureVaultAccess() async {
+    if (!widget.approval.requiresVaultAdmin) return true;
+    final callback = widget.onRequestVaultUnlock;
+    if (callback == null) return true;
+    try {
+      return await callback();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _submitDecisionWithVault(String decision) async {
+    if (!await _ensureVaultAccess()) return;
+    await widget.onDecide(decision: decision);
+  }
+
+  Future<void> _requestReviseWithVault() async {
+    if (!await _ensureVaultAccess()) return;
+    if (widget.onRevise != null) {
+      widget.onRevise!.call();
+    } else {
+      await widget.onDecide(decision: 'revised');
+    }
+  }
+
+  Widget _buildVaultLeaseHeader(AppStrings s, bool isDark) {
+    final meta = widget.approval.vaultLease;
+    if (meta == null) return const SizedBox.shrink();
+    final tealFg = isDark ? AppColors.teal : AppColors.lightTeal;
+    final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    final textColor = isDark ? AppColors.darkText : AppColors.lightText;
+    final ttlText = s.t('${meta.ttlSeconds}초', '${meta.ttlSeconds}s');
+    final reason = meta.reason.trim().isEmpty ? '-' : meta.reason.trim();
+    return Container(
+      key: ValueKey('$_prefix-vault-lease'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: AppColors.teal.withValues(alpha: isDark ? 0.10 : 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: AppColors.teal.withValues(alpha: 0.55),
+          width: 0.9,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.lock_rounded, size: 16, color: tealFg),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '🔐 볼트 1회성 임대 요청',
+                    '🔐 One-time vault lease request',
+                  ),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    height: 1.25,
+                    color: tealFg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              Text(
+                'vault://${meta.entryName}',
+                key: ValueKey('$_prefix-vault-lease-entry'),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w700,
+                  color: textColor,
+                ),
+              ),
+              Text(
+                s.t('봇 ${meta.botId}', 'bot ${meta.botId}'),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: muted,
+                ),
+              ),
+              Text(
+                'TTL $ttlText',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: muted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Container(
+            key: ValueKey('$_prefix-vault-lease-reason'),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            decoration: BoxDecoration(
+              color: isDark ? AppColors.darkPanel : Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+              ),
+            ),
+            child: Text(
+              s.t(
+                '봇 요청 사유 (미검증): $reason',
+                'Bot-provided reason (unverified): $reason',
+              ),
+              style: TextStyle(
+                fontSize: 11,
+                height: 1.3,
+                fontStyle: FontStyle.italic,
+                color: muted,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            s.t(
+              '⚠️ 승인 시 봇이 이 비밀값을 1회 평문으로 사용하며, 즉시 만료됩니다.',
+              '⚠️ Approving grants one-time plaintext access to this bot and expires immediately.',
+            ),
+            style: TextStyle(
+              fontSize: 10.5,
+              height: 1.3,
+              fontWeight: FontWeight.w600,
+              color: muted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVaultLeaseDecision(AppStrings s, bool isDark) {
+    final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          s.t(
+            '이 임대는 잠금 해제된 Vault 관리자 세션에서만 승인할 수 있습니다.',
+            'This lease can only be approved with an unlocked Vault admin session.',
+          ),
+          style: TextStyle(fontSize: 10.5, height: 1.3, color: muted),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            FilledButton(
+              key: ValueKey('$_prefix-approve'),
+              style: FilledButton.styleFrom(
+                backgroundColor: AppColors.teal,
+                foregroundColor: AppColors.darkOnTeal,
+                minimumSize: const Size(48, 48),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+              ),
+              onPressed: widget.submitting
+                  ? null
+                  : () async {
+                      if (!await _ensureVaultAccess()) return;
+                      await widget.onDecide(decision: 'approved');
+                    },
+              child: Text(
+                s.t('제출 / 승인', 'Submit / Approve'),
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+            OutlinedButton(
+              key: ValueKey('$_prefix-reject'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: isDark
+                    ? AppColors.rose
+                    : AppColors.roseLightText,
+                minimumSize: const Size(48, 48),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+              ),
+              onPressed: widget.submitting
+                  ? null
+                  : () => _submitDecisionWithVault('rejected'),
+              child: Text(
+                s.t('반려', 'Reject'),
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+            OutlinedButton(
+              key: ValueKey('$_prefix-revise'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: isDark
+                    ? AppColors.teal
+                    : AppColors.lightTeal,
+                minimumSize: const Size(48, 48),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+              ),
+              onPressed: widget.submitting
+                  ? null
+                  : _requestReviseWithVault,
+              child: Text(
+                s.t('수정 요청', 'Revise'),
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSecretField(
+    AppStrings s,
+    bool isDark,
+    ApprovalField field,
+    Widget errorWidget,
+    Widget descriptionWidget,
+  ) {
+    final textColor = isDark ? AppColors.darkText : AppColors.lightText;
+    final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    final tealFg = isDark ? AppColors.teal : AppColors.lightTeal;
+    final vaultName = (field.vaultName ?? '').trim().isNotEmpty
+        ? field.vaultName!.trim()
+        : field.id;
+    final service = (field.serviceHint ?? '').trim();
+    final kind = (field.vaultKind ?? '').trim();
+    final revealed = _secretRevealed[field.id] ?? false;
+    final pem = _secretPem[field.id] ?? false;
+    final obscure = !revealed && !pem;
+    final label = field.label.trim().isEmpty ? field.id : field.label.trim();
+    return Container(
+      key: ValueKey('$_prefix-field-${field.id}'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            key: ValueKey('$_prefix-secret-target-${field.id}'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: AppColors.teal.withValues(alpha: isDark ? 0.10 : 0.08),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: AppColors.teal.withValues(alpha: 0.45),
+                width: 0.9,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Icon(Icons.lock_rounded, size: 15, color: tealFg),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        s.t(
+                          '보관 대상 · vault://$vaultName',
+                          'Stored at · vault://$vaultName',
+                        ),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          height: 1.25,
+                          color: tealFg,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (service.isNotEmpty || kind.isNotEmpty) ...[
+                  const SizedBox(height: 5),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      if (kind.isNotEmpty)
+                        _SecretBadge(label: kind, isDark: isDark),
+                      if (service.isNotEmpty)
+                        _SecretBadge(label: service, isDark: isDark),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 3,
+            runSpacing: 2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.25,
+                  fontWeight: FontWeight.w700,
+                  color: textColor,
+                ),
+              ),
+              if (field.required)
+                Text(
+                  '*',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    color: isDark ? AppColors.rose : AppColors.roseLightText,
+                  ),
+                ),
+            ],
+          ),
+          descriptionWidget,
+          const SizedBox(height: 5),
+          TextField(
+            key: ValueKey('$_prefix-field-${field.id}-input'),
+            controller: _secretControllers[field.id],
+            enabled: !widget.submitting,
+            obscureText: obscure,
+            minLines: pem ? 3 : 1,
+            maxLines: pem ? 6 : 1,
+            maxLength: pem ? 4000 : 400,
+            autocorrect: false,
+            enableSuggestions: false,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: textColor,
+              fontFamily: pem ? 'monospace' : null,
+            ),
+            decoration: InputDecoration(
+              isDense: true,
+              counterText: '',
+              hintText: field.placeholder.trim().isEmpty
+                  ? null
+                  : field.placeholder.trim(),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              suffixIcon: IconButton(
+                key: ValueKey('$_prefix-field-${field.id}-eye'),
+                tooltip: revealed
+                    ? s.t('숨기기', 'Hide')
+                    : s.t('표시', 'Show'),
+                onPressed: widget.submitting
+                    ? null
+                    : () => setState(
+                        () => _secretRevealed[field.id] = !revealed,
+                      ),
+                icon: Icon(
+                  obscure
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                  size: 18,
+                ),
+              ),
+            ),
+            onChanged: (_) {
+              _errors.remove(field.id);
+              if (mounted) setState(() {});
+            },
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              TextButton.icon(
+                key: ValueKey('$_prefix-field-${field.id}-pem-toggle'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 40),
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                ),
+                onPressed: widget.submitting
+                    ? null
+                    : () => setState(() => _secretPem[field.id] = !pem),
+                icon: Icon(
+                  pem ? Icons.notes_rounded : Icons.short_text_rounded,
+                  size: 15,
+                ),
+                label: Text(
+                  s.t('PEM 여러 줄', 'Multi-line PEM'),
+                  style: const TextStyle(fontSize: 11),
+                ),
+              ),
+              Text(
+                s.t(
+                  '비밀값은 화면에 남지 않고 제출 시 비워집니다.',
+                  'Secret text is cleared on submit.',
+                ),
+                style: TextStyle(fontSize: 10.5, color: muted),
+              ),
+            ],
+          ),
+          errorWidget,
+        ],
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -223,6 +699,51 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     final selected = approval.selectedOption?.trim() ?? '';
     final answers = approval.answers ?? const <String, dynamic>{};
     final fields = approval.fields;
+    final secretFieldIds = fields
+        .where((field) => field.normalizedType == 'secret')
+        .map((field) => field.id)
+        .toSet();
+    String? vaultRefName;
+    String normalizeVaultName(String raw) {
+      var value = raw.trim();
+      if (value.startsWith('vault://')) {
+        value = value.substring('vault://'.length);
+      }
+      return value.trim();
+    }
+
+    final rawVaultRef = answers['vault_ref'];
+    if (rawVaultRef is String && rawVaultRef.trim().isNotEmpty) {
+      vaultRefName = normalizeVaultName(rawVaultRef);
+    }
+    if (vaultRefName == null) {
+      for (final fieldId in secretFieldIds) {
+        final rawAnswer = answers[fieldId];
+        if (rawAnswer is Map) {
+          final nested = rawAnswer['vault_ref']?.toString().trim() ?? '';
+          if (nested.isNotEmpty) {
+            vaultRefName = normalizeVaultName(nested);
+            break;
+          }
+        }
+      }
+    }
+    final hasVaultSave =
+        vaultRefName != null ||
+        approval.hasSecretFields ||
+        answers['stored'] == true;
+    if (vaultRefName == null || vaultRefName.isEmpty) {
+      final secretField = fields.where((f) => f.normalizedType == 'secret');
+      if (secretField.isNotEmpty) {
+        final first = secretField.first;
+        final candidate = (first.vaultName ?? '').trim().isNotEmpty
+            ? first.vaultName!.trim()
+            : first.id;
+        vaultRefName = normalizeVaultName(candidate);
+      } else if (answers['stored'] == true) {
+        vaultRefName = 'vault';
+      }
+    }
     if (fields.isNotEmpty) {
       final hasSelectedOptionField =
           fields.any((field) => field.id == 'selected_option');
@@ -232,12 +753,14 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
         entries.add(MapEntry<String, dynamic>('__selected_option__', selected));
       }
       for (final field in fields) {
+        if (secretFieldIds.contains(field.id)) continue;
         if (answers.containsKey(field.id)) {
           entries.add(MapEntry<String, dynamic>(field.id, answers[field.id]));
         }
       }
       for (final entry in answers.entries) {
         if (fields.any((field) => field.id == entry.key)) continue;
+        if (entry.key == 'vault_ref' || entry.key == 'stored') continue;
         entries.add(entry);
       }
     } else {
@@ -274,6 +797,12 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
         }
         entries.add(entry);
       }
+      entries.removeWhere(
+        (entry) =>
+            entry.key == 'vault_ref' ||
+            entry.key == 'stored' ||
+            secretFieldIds.contains(entry.key),
+      );
     }
     final border = AppColors.teal.withValues(alpha: 0.50);
     final bg = isDark ? AppColors.darkCard : AppColors.lightCard;
@@ -312,6 +841,31 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
             ],
           ),
+          if (hasVaultSave) ...[
+            const SizedBox(height: 6),
+            Container(
+              key: ValueKey('$_prefix-vault-stored'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                color: AppColors.teal.withValues(alpha: isDark ? 0.12 : 0.09),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: AppColors.teal.withValues(alpha: 0.45),
+                  width: 0.8,
+                ),
+              ),
+              child: Text(
+                '🔒 볼트 저장됨 (vault://$vaultRefName)',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.3,
+                  fontWeight: FontWeight.w800,
+                  color: isDark ? AppColors.teal : AppColors.lightTeal,
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 6),
           for (final entry in entries) ...[
             Padding(
@@ -567,7 +1121,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () => widget.onDecide(decision: 'rejected'),
+                  : () => _submitDecisionWithVault('rejected'),
               child: Text(
                 s.t('반려', 'Reject'),
                 style: const TextStyle(fontSize: 12),
@@ -587,13 +1141,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () {
-                      if (widget.onRevise != null) {
-                        widget.onRevise!.call();
-                      } else {
-                        widget.onDecide(decision: 'revised');
-                      }
-                    },
+                  : _requestReviseWithVault,
               child: Text(
                 s.t('수정 요청', 'Revise'),
                 style: const TextStyle(fontSize: 12),
@@ -692,7 +1240,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () => widget.onDecide(decision: 'rejected'),
+                  : () => _submitDecisionWithVault('rejected'),
               child: Text(
                 s.t('반려', 'Reject'),
                 style: const TextStyle(fontSize: 12),
@@ -712,13 +1260,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
               ),
               onPressed: widget.submitting
                   ? null
-                  : () {
-                      if (widget.onRevise != null) {
-                        widget.onRevise!.call();
-                      } else {
-                        widget.onDecide(decision: 'revised');
-                      }
-                    },
+                  : _requestReviseWithVault,
               child: Text(
                 s.t('수정 요청', 'Revise'),
                 style: const TextStyle(fontSize: 12),
@@ -798,6 +1340,16 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     }
 
     List<Widget> body = const [];
+
+    if (type == 'secret') {
+      return _buildSecretField(
+        s,
+        isDark,
+        field,
+        errorWidget(),
+        descriptionWidget(),
+      );
+    }
 
     if (type == 'toggle') {
       final value = draft.answers[field.id] is bool
@@ -1178,6 +1730,7 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
       await _submitFieldsDecision('approved');
       return;
     }
+    if (!await _ensureVaultAccess()) return;
     final draft = widget.draft;
     final multi = widget.approval.multiSelect;
     final allowOther = widget.approval.allowOther;
@@ -1245,6 +1798,14 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
     for (final field in widget.approval.fields) {
       final type = field.normalizedType;
       switch (type) {
+        case 'secret':
+          final raw = _secretControllers[field.id]?.text ?? '';
+          final value = raw.trim();
+          if (field.required && value.isEmpty) {
+            errors[field.id] = requiredError(field);
+            continue;
+          }
+          if (value.isNotEmpty) result[field.id] = raw;
         case 'single_select':
           final otherOn = draft.fieldOtherEnabled[field.id] ?? false;
           var value = '';
@@ -1348,7 +1909,45 @@ class _ApprovalFormWidgetState extends State<ApprovalFormWidget> {
       });
       return;
     }
+    if (!await _ensureVaultAccess()) return;
+    // Clear transient secret controllers immediately on submit so the value
+    // never lingers in widget state after the decision is sent.
+    if (widget.approval.hasSecretFields) {
+      for (final field in widget.approval.fields) {
+        if (field.normalizedType != 'secret') continue;
+        _secretControllers[field.id]?.clear();
+      }
+      if (mounted) setState(() {});
+    }
     setState(() => _errors.clear());
     await widget.onDecide(decision: decision, answers: result);
+  }
+}
+
+class _SecretBadge extends StatelessWidget {
+  const _SecretBadge({required this.label, required this.isDark});
+
+  final String label;
+  final bool isDark;
+
+  @override
+  Widget build(BuildContext context) {
+    final fg = isDark ? AppColors.teal : AppColors.lightTeal;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: AppColors.teal.withValues(alpha: isDark ? 0.16 : 0.12),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: fg.withValues(alpha: 0.35)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: fg,
+        ),
+      ),
+    );
   }
 }

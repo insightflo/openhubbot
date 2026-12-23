@@ -2046,7 +2046,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_decision_card",
-            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다. Never ask for passwords, API keys, or tokens via plain form fields.",
+            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다. Never ask for passwords, API keys, or tokens via plain form fields. For credentials, define a field with type: \"secret\" (requires vault_name; optional vault_kind and service_hint) so the value is collected straight into the encrypted Vault instead of plain text fields.",
             schema_object(
                 json!({
                     "title": str_schema("결정 카드 제목"),
@@ -2056,7 +2056,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "options": str_array_schema("선택지 목록(2~6개면 선택형 카드, 비우면 단순 승인/거절)"),
                     "multi_select": bool_schema("true면 여러 선택지 동시 선택 허용"),
                     "allow_other": bool_schema("true면 선택지 외 기타 입력 허용"),
-                    "fields_json": opt_str_schema("추가 입력 필드를 담은 JSON 배열 문자열. 예: [{\"id\":\"email\",\"label\":\"이메일\",\"type\":\"text\",\"required\":true}]. 비밀번호·API 키·토큰은 평문 입력 필드로 요청하지 마세요."),
+                    "fields_json": opt_str_schema("추가 입력 필드를 담은 JSON 배열 문자열. 예: [{\"id\":\"email\",\"label\":\"이메일\",\"type\":\"text\",\"required\":true}]. 비밀번호·API 키·토큰은 평문 입력 필드로 요청하지 마세요. 대신 type:\"secret\" 필드(vault_name 필수, vault_kind·service_hint 선택)를 정의하면 평문 대신 암호화 Vault로 바로 저장됩니다."),
                 }),
                 &["title"],
             ),
@@ -4569,7 +4569,53 @@ fn pending_approval_view(entry: &Value, peers: &[PeerInfo], rooms: &[Value]) -> 
     if let Some(answers) = entry.get("answers").filter(|value| !value.is_null()) {
         map.insert("answers".to_owned(), answers.clone());
     }
+    // Vault lease metadata must survive context compaction so HubBot can
+    // still recognize (and refuse) human-only vault lease cards.
+    if let Some(vault_lease) = entry.get("vault_lease").filter(|value| !value.is_null()) {
+        map.insert("vault_lease".to_owned(), vault_lease.clone());
+    }
+    if entry
+        .get("vault_lease_restricted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        map.insert("vault_lease_restricted".to_owned(), Value::Bool(true));
+    }
     Value::Object(map)
+}
+
+/// True when a pending approval card collects Vault credentials (`type:
+/// "secret"` fields) or grants/restricts a vault lease. Such cards are
+/// strictly human-only and must be decided directly by the human operator in
+/// the Web or Mobile UI with Vault Admin unlock.
+fn pending_approval_is_vault_or_secret(entry: &Value) -> bool {
+    let has_vault_lease = entry
+        .get("vault_lease")
+        .is_some_and(|value| !value.is_null());
+    let vault_lease_restricted = entry
+        .get("vault_lease_restricted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_secret_field = entry
+        .get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| {
+            fields.iter().any(|field| {
+                field
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("secret"))
+            })
+        });
+    has_vault_lease || vault_lease_restricted || has_secret_field
+}
+
+/// Refusal message for vault secret/lease approval cards. Deliberately not a
+/// broker_error: the refusal is a policy guard, not a broker failure.
+fn vault_secret_approval_refusal(approval_id: i64) -> String {
+    format!(
+        "⛔ 승인 카드 #{approval_id}은(는) Vault 비밀값·리스 승인 카드라 허브봇이 대신 결정할 수 없습니다. 사람 운영자가 Web 또는 Mobile UI에서 Vault Admin 잠금을 해제한 뒤 직접 승인·거절해야 하며, 비밀값은 확인 미리보기나 채팅에 출력되지 않습니다."
+    )
 }
 
 /// Pending-approval entries that are still undecided.
@@ -5478,7 +5524,11 @@ pub fn action_preview_lines_with_context(
         let kr_decision = decision_label_kr(decision);
         let rooms: &[Value] = ctx.map(|ctx| ctx.rooms.as_slice()).unwrap_or(&[]);
         let mut lines = vec![action_summary_with_context(action, peers, ctx)];
-        if let Some(entry) = pending_approval_by_id(ctx, *approval_id, peers, rooms) {
+        let pending_entry = pending_approval_by_id(ctx, *approval_id, peers, rooms);
+        let secret_card = pending_entry
+            .as_ref()
+            .is_some_and(pending_approval_is_vault_or_secret);
+        if let Some(entry) = pending_entry.as_ref() {
             for (key, label) in [
                 ("title", "카드 제목"),
                 ("requester", "요청자"),
@@ -5536,16 +5586,25 @@ pub fn action_preview_lines_with_context(
         if let Some(raw) = answers_json.as_deref() {
             let raw = clip_chars(raw, usize::MAX);
             if !raw.is_empty() {
-                match parse_json_object_text(&raw, "decide_approval", "answers_json") {
-                    Ok(answers) => {
-                        for (key, value) in answers {
-                            let key = clip_chars(&key, usize::MAX);
-                            let value = clip_chars(&preview_json_value_text(&value), usize::MAX);
-                            lines.push(format!("응답 항목: {key} = {value}"));
+                if secret_card {
+                    // Never print answers_json for a Vault secret/lease card in
+                    // any confirmation preview, even if staging slips through.
+                    lines.push(
+                        "응답 항목: Vault 비밀값은 확인 미리보기에 표시하지 않습니다".to_owned(),
+                    );
+                } else {
+                    match parse_json_object_text(&raw, "decide_approval", "answers_json") {
+                        Ok(answers) => {
+                            for (key, value) in answers {
+                                let key = clip_chars(&key, usize::MAX);
+                                let value =
+                                    clip_chars(&preview_json_value_text(&value), usize::MAX);
+                                lines.push(format!("응답 항목: {key} = {value}"));
+                            }
                         }
-                    }
-                    Err(_) => {
-                        lines.push(format!("응답 항목(원문): {raw}"));
+                        Err(_) => {
+                            lines.push(format!("응답 항목(원문): {raw}"));
+                        }
                     }
                 }
             }
@@ -7660,6 +7719,20 @@ pub fn approval_preflight_error(
             .as_deref()
             .and_then(|raw| parse_json_object_text(raw, "decide_approval", "answers_json").ok())
             .is_some_and(|answers| !answers.is_empty());
+
+    // 0. Vault secret & lease approval cards are strictly human-only: the
+    //    human operator must decide them directly in the Web or Mobile UI with
+    //    Vault Admin unlock. Refuse BEFORE any confirmation preview or broker
+    //    call so answers_json (credentials) can never be echoed into chat.
+    if let Some(entry) = ctx.pending_approvals.iter().find(|entry| {
+        entry
+            .get("id")
+            .and_then(Value::as_i64)
+            .is_some_and(|id| id == *approval_id)
+    }) && pending_approval_is_vault_or_secret(entry)
+    {
+        return Some(vault_secret_approval_refusal(*approval_id));
+    }
 
     // 1. Only a verified human operator may decide approvals. The broker
     //    rejects everything else with 403 human_only, so refuse before staging
@@ -10687,6 +10760,18 @@ pub async fn execute_broker_action_with_jobs(
             other_text,
             answers_json,
         } => {
+            // Defense in depth: vault secret / lease approval cards are
+            // strictly human-only. Refuse before calling the broker even if a
+            // caller bypassed the pre-staging preflight.
+            if let Some(entry) = ctx.pending_approvals.iter().find(|entry| {
+                entry
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|id| id == *approval_id)
+            }) && pending_approval_is_vault_or_secret(entry)
+            {
+                return ActionExecutionResult::failure(vault_secret_approval_refusal(*approval_id));
+            }
             let broker_decision = match decision.as_str() {
                 "approve" => "approved",
                 "reject" => "rejected",

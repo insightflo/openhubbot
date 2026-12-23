@@ -288,6 +288,7 @@ class HubApiClient {
     String path, {
     Map<String, String>? query,
     Map<String, dynamic>? body,
+    Map<String, String>? extraHeaders,
     Duration timeout = const Duration(seconds: 15),
   }) async {
     final uri = _uri(path, query);
@@ -295,6 +296,13 @@ class HubApiClient {
       (target) {
         final req = http.Request(method, target);
         req.headers.addAll(_headers(jsonBody: body != null));
+        if (extraHeaders != null) {
+          for (final entry in extraHeaders.entries) {
+            final k = entry.key.trim();
+            final v = entry.value.trim();
+            if (k.isNotEmpty && v.isNotEmpty) req.headers[k] = v;
+          }
+        }
         if (body != null) {
           req.body = jsonEncode(body);
         }
@@ -496,15 +504,22 @@ class HubApiClient {
     List<String>? selectedOptions,
     String? otherText,
     Map<String, dynamic>? answers,
+    String? vaultAdminToken,
+    bool secretCapable = false,
   }) async {
     final normalizedOptions = selectedOptions
         ?.map((option) => option.trim())
         .where((option) => option.isNotEmpty)
         .toList();
     final trimmedOther = otherText?.trim() ?? '';
+    final trimmedVaultToken = vaultAdminToken?.trim() ?? '';
     final data = await _requestJson(
       'POST',
       '/api/approvals/$approvalId/decide',
+      extraHeaders: {
+        if (trimmedVaultToken.isNotEmpty)
+          'X-Vault-Admin-Token': trimmedVaultToken,
+      },
       body: {
         'decision': decision,
         if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
@@ -515,6 +530,7 @@ class HubApiClient {
         if (normalizedOptions != null && normalizedOptions.isNotEmpty)
           'selected_options': normalizedOptions,
         if (trimmedOther.isNotEmpty) 'other_text': trimmedOther,
+        if (secretCapable) 'secret_capable': true,
         'answers': ?answers,
       },
     );
@@ -523,6 +539,262 @@ class HubApiClient {
       return HumanApproval.fromJson(rawApproval);
     }
     return HumanApproval.fromJson(data);
+  }
+
+  Map<String, String> _vaultHeaders(String? vaultAdminToken) {
+    final token = vaultAdminToken?.trim() ?? '';
+    return <String, String>{
+      if (token.isNotEmpty) 'X-Vault-Admin-Token': token,
+    };
+  }
+
+  List<Map<String, dynamic>> _vaultList(Object? raw) {
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    final items = <Map<String, dynamic>>[];
+    for (final entry in raw) {
+      if (entry is Map) {
+        items.add(Map<String, dynamic>.from(entry));
+      }
+    }
+    return items;
+  }
+
+  /// `GET /api/vault/status` — vault key configuration state.
+  Future<VaultStatus> fetchVaultStatus() async {
+    final data = await _requestJson('GET', '/api/vault/status');
+    final status = data['status'];
+    if (status is Map) {
+      return VaultStatus.fromJson(Map<String, dynamic>.from(status));
+    }
+    return VaultStatus.fromJson(data);
+  }
+
+  /// `POST /api/vault/unlock` — exchanges the admin key for a short-lived
+  /// in-memory admin token.
+  Future<VaultUnlockSession> unlockVault(String adminKey) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/vault/unlock',
+      body: {'admin_key': adminKey.trim()},
+    );
+    final session = data['session'];
+    final map = session is Map
+        ? Map<String, dynamic>.from(session)
+        : data;
+    final merged = <String, dynamic>{...map};
+    if (merged['token'] == null && data['token'] != null) {
+      merged['token'] = data['token'];
+    }
+    if (merged['admin_token'] == null && data['admin_token'] != null) {
+      merged['admin_token'] = data['admin_token'];
+    }
+    return VaultUnlockSession.fromJson(merged);
+  }
+
+  Future<List<VaultEntry>> fetchVaultEntries({String? vaultAdminToken}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/vault/entries',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+    final raw = data['entries'] ?? data['items'] ?? data['vault_entries'];
+    return List<VaultEntry>.unmodifiable(
+      _vaultList(raw).map(VaultEntry.fromJson),
+    );
+  }
+
+  Future<VaultEntry> createVaultEntry({
+    required String name,
+    required String value,
+    String label = '',
+    String kind = '',
+    String serviceHint = '',
+    bool allowSubdomains = false,
+    String injectHeader = '',
+    String injectPrefix = '',
+    String? username,
+    List<String> allowedBots = const <String>[],
+    bool allowProxy = false,
+    bool allowLease = false,
+    String? vaultAdminToken,
+  }) async {
+    final trimmedName = name.trim();
+    final trimmedLabel = label.trim();
+    final trimmedKind = kind.trim();
+    final trimmedHeader = injectHeader.trim();
+    final data = await _requestJson(
+      'POST',
+      '/api/vault/entries',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+      body: <String, dynamic>{
+        'name': trimmedName,
+        'label': trimmedLabel.isEmpty ? trimmedName : trimmedLabel,
+        'kind': trimmedKind.isEmpty ? 'generic' : trimmedKind,
+        'service_hint': serviceHint.trim(),
+        if (allowSubdomains) 'allow_subdomains': true,
+        if (trimmedHeader.isNotEmpty) 'inject_header': trimmedHeader,
+        if (injectPrefix.isNotEmpty) 'inject_prefix': injectPrefix,
+        'username': ?username?.trim(),
+        'value': value,
+        'allowed_bots': allowedBots,
+        'allow_proxy': allowProxy,
+        'allow_lease': allowLease,
+      },
+    );
+    final entry = data['entry'];
+    return VaultEntry.fromJson(
+      entry is Map ? Map<String, dynamic>.from(entry) : data,
+    );
+  }
+
+  Future<VaultEntry> updateVaultEntry(
+    String id, {
+    String? value,
+    String? label,
+    String? kind,
+    String? serviceHint,
+    bool? allowSubdomains,
+    String? injectHeader,
+    String? injectPrefix,
+    String? username,
+    List<String>? allowedBots,
+    bool? allowProxy,
+    bool? allowLease,
+    String? vaultAdminToken,
+  }) async {
+    final data = await _requestJson(
+      'PATCH',
+      '/api/vault/entries/${Uri.encodeComponent(id)}',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+      body: <String, dynamic>{
+        if (value != null && value.isNotEmpty) 'value': value,
+        if (label != null) 'label': label.trim(),
+        if (kind != null) 'kind': kind.trim(),
+        if (serviceHint != null) 'service_hint': serviceHint.trim(),
+        'allow_subdomains': ?allowSubdomains,
+        if (injectHeader != null) 'inject_header': injectHeader.trim(),
+        'inject_prefix': ?injectPrefix,
+        'username': ?username?.trim(),
+        'allowed_bots': ?allowedBots,
+        'allow_proxy': ?allowProxy,
+        'allow_lease': ?allowLease,
+      },
+    );
+    final entry = data['entry'];
+    return VaultEntry.fromJson(
+      entry is Map ? Map<String, dynamic>.from(entry) : data,
+    );
+  }
+
+  Future<void> deleteVaultEntry(
+    String id, {
+    String? vaultAdminToken,
+  }) async {
+    await _requestJson(
+      'DELETE',
+      '/api/vault/entries/${Uri.encodeComponent(id)}',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+  }
+
+  Future<List<VaultBotKey>> fetchVaultBotKeys({
+    String? vaultAdminToken,
+  }) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/vault/bot-keys',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+    final raw =
+        data['bot_keys'] ?? data['keys'] ?? data['items'] ?? data['botKeys'];
+    return List<VaultBotKey>.unmodifiable(
+      _vaultList(raw).map(VaultBotKey.fromJson),
+    );
+  }
+
+  Future<VaultBotKey> createVaultBotKey({
+    String label = '',
+    String botId = '',
+    String? vaultAdminToken,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/vault/bot-keys',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+      body: <String, dynamic>{
+        if (label.trim().isNotEmpty) 'label': label.trim(),
+        if (botId.trim().isNotEmpty) 'bot_id': botId.trim(),
+      },
+    );
+    final rawKey = data['bot_key'] ?? data['botKey'];
+    final merged = rawKey is Map
+        ? Map<String, dynamic>.from(rawKey)
+        : Map<String, dynamic>.from(data);
+    for (final field in const ['key', 'raw_key', 'rawKey', 'token']) {
+      final value = data[field];
+      if (value is String &&
+          value.trim().isNotEmpty &&
+          merged[field] == null) {
+        merged[field] = value;
+      }
+    }
+    return VaultBotKey.fromJson(merged);
+  }
+
+  Future<void> revokeVaultBotKey(
+    String keyId, {
+    String? vaultAdminToken,
+  }) async {
+    await _requestJson(
+      'DELETE',
+      '/api/vault/bot-keys/${Uri.encodeComponent(keyId)}',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+  }
+
+  Future<List<VaultLease>> fetchVaultLeases({String? vaultAdminToken}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/vault/leases',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+    final raw =
+        data['leases'] ?? data['items'] ?? data['vault_leases'];
+    return List<VaultLease>.unmodifiable(
+      _vaultList(raw).map(VaultLease.fromJson),
+    );
+  }
+
+  Future<void> revokeVaultLease(
+    String leaseId, {
+    String? vaultAdminToken,
+  }) async {
+    await _requestJson(
+      'POST',
+      '/api/vault/leases/${Uri.encodeComponent(leaseId)}/revoke',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+      body: const <String, dynamic>{},
+    );
+  }
+
+  Future<List<VaultAuditEntry>> fetchVaultAudit({
+    int? limit,
+    String? vaultAdminToken,
+  }) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/vault/audit',
+      query: {if (limit != null) 'limit': '$limit'},
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+    final raw =
+        data['audit'] ??
+        data['audit_log'] ??
+        data['entries'] ??
+        data['items'];
+    return List<VaultAuditEntry>.unmodifiable(
+      _vaultList(raw).map(VaultAuditEntry.fromJson),
+    );
   }
 
   Future<LinkSafetyResult> checkLinkSafety(String url, {String? label}) async {

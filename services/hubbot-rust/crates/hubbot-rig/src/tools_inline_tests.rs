@@ -4053,6 +4053,151 @@ fn create_decision_card_tool_description_warns_never_use_plain_form_for_secrets(
         json!(["string", "null"]),
         "fields_json must stay a portable nullable-string schema"
     );
+    assert!(
+        definition.description.contains("type: \"secret\"")
+            && definition.description.contains("vault_name")
+            && definition.description.contains("vault_kind")
+            && definition.description.contains("service_hint"),
+        "description must document secure Vault secret fields: {}",
+        definition.description
+    );
+}
+
+#[test]
+fn decide_approval_preflight_refuses_secret_field_card_without_leaking_answers() {
+    let secret_value = "sk-super-secret-value-123";
+    let ctx = BrokerContext {
+        peers: peer_rows(),
+        pending_approvals: vec![json!({
+            "id": 11,
+            "status": "pending",
+            "title": "OpenAI 키 등록",
+            "fields": [{
+                "id": "api_key",
+                "label": "API 키",
+                "type": "secret",
+                "vault_name": "prod-openai"
+            }]
+        })],
+        ..BrokerContext::default()
+    };
+    let action = HubBotAction::DecideApproval {
+        approval_id: 11,
+        decision: "approve".to_owned(),
+        note: None,
+        selected_option: None,
+        selected_options: None,
+        other_text: None,
+        answers_json: Some(json!({"api_key": secret_value}).to_string()),
+    };
+
+    let refusal = approval_preflight_error(&action, &ctx, "dashboard")
+        .expect("secret-field card must be refused before staging");
+    assert!(refusal.contains("Vault"), "refusal: {refusal}");
+    assert!(refusal.contains("사람 운영자"), "refusal: {refusal}");
+    assert!(refusal.contains("Web"), "refusal: {refusal}");
+    assert!(refusal.contains("Mobile"), "refusal: {refusal}");
+    assert!(!refusal.contains(secret_value), "secret leaked: {refusal}");
+    assert!(
+        !refusal.contains("broker_error"),
+        "refusal must not be a broker error: {refusal}"
+    );
+    assert!(
+        action_preflight_error(&action, &ctx, "dashboard").is_some_and(|error| error == refusal),
+        "action preflight must surface the same refusal"
+    );
+
+    let preview = action_preview_lines_with_context(&action, &peers(), Some(&ctx)).join("\n");
+    assert!(
+        preview.contains("카드 제목: OpenAI 키 등록"),
+        "preview: {preview}"
+    );
+    assert!(
+        !preview.contains(secret_value),
+        "answers_json secret leaked into confirmation preview: {preview}"
+    );
+    assert!(
+        !preview.contains("api_key"),
+        "secret answer key/value must not appear in preview: {preview}"
+    );
+}
+
+#[tokio::test]
+async fn decide_approval_refuses_vault_lease_cards_without_leaking_answers_or_calling_broker() {
+    let secret_value = "vault-lease-secret-value-456";
+    for card_extra in [
+        json!({"vault_lease": {"vault_name": "prod-openai", "scope": "read"}}),
+        json!({"vault_lease_restricted": true}),
+    ] {
+        let mut entry = json!({
+            "id": 12,
+            "status": "pending",
+            "title": "Vault 리스 승인",
+            "fields": [{
+                "id": "api_key",
+                "label": "API 키",
+                "type": "secret",
+                "vault_name": "prod-openai"
+            }]
+        });
+        for (key, value) in card_extra.as_object().expect("object") {
+            entry
+                .as_object_mut()
+                .expect("entry object")
+                .insert(key.clone(), value.clone());
+        }
+        // Test the vault metadata branches without relying on secret fields.
+        entry["fields"] = json!([]);
+        let ctx = BrokerContext {
+            peers: peer_rows(),
+            pending_approvals: vec![entry],
+            ..BrokerContext::default()
+        };
+        let action = HubBotAction::DecideApproval {
+            approval_id: 12,
+            decision: "approve".to_owned(),
+            note: None,
+            selected_option: None,
+            selected_options: None,
+            other_text: None,
+            answers_json: Some(json!({"api_key": secret_value}).to_string()),
+        };
+
+        let refusal = approval_preflight_error(&action, &ctx, "dashboard")
+            .unwrap_or_else(|| panic!("vault lease card must be refused: {card_extra}"));
+        assert!(refusal.contains("Vault"), "refusal: {refusal}");
+        assert!(refusal.contains("사람 운영자"), "refusal: {refusal}");
+        assert!(!refusal.contains(secret_value), "secret leaked: {refusal}");
+        assert!(
+            !refusal.contains("broker_error"),
+            "refusal must not be a broker error: {refusal}"
+        );
+
+        let preview = action_preview_lines_with_context(&action, &peers(), Some(&ctx)).join("\n");
+        assert!(
+            !preview.contains(secret_value),
+            "answers_json secret leaked into confirmation preview: {preview}"
+        );
+
+        let (client, server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+        let result = execute_broker_action(&action, &client, &ctx, "dashboard").await;
+        assert!(!result.ok, "execution must be refused");
+        assert!(
+            !is_broker_error_result(&result),
+            "refusal must not be a broker_error: {}",
+            result.message
+        );
+        assert!(result.message.contains("사람 운영자"), "{}", result.message);
+        assert!(
+            !result.message.contains(secret_value),
+            "secret leaked into refusal: {}",
+            result.message
+        );
+        assert!(
+            server.requests().is_empty(),
+            "vault lease refusal must not call the broker"
+        );
+    }
 }
 
 #[test]
