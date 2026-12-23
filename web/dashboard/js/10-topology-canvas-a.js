@@ -914,13 +914,14 @@ function renderKtmApprovalBanner() {
   event.stopPropagation();
   void submitApprovalDecision(first, 'rejected', '', banner);
  });
+ const canonicalRoomId = resolveCanonicalApprovalRoomId(first);
  const openBtn = el('button','ktm-approval-open',needsInput ? t('입력하기','Fill in') : t('열기','Open'));
  openBtn.type = 'button';
- openBtn.disabled = !requesterId && !needsInput;
+ openBtn.disabled = !canonicalRoomId && !needsInput;
  openBtn.addEventListener('click',event => {
   event.stopPropagation();
   if (needsInput && typeof focusApprovalFullCard === 'function') { focusApprovalFullCard(first); return; }
-  if (requesterId) openMessengerRoom('direct:' + requesterId);
+  if (canonicalRoomId) openMessengerRoom(canonicalRoomId);
  });
  quickActs.append(approveBtn, rejectBtn, openBtn);
  if (pending.length > 1) {

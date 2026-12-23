@@ -151,13 +151,8 @@ function renderMessengerSidebar(opts) {
  const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
  const pendingApprovalsByRoom = new Map();
  for (const ap of pendingApprovals) {
-  const srcRoom = text(ap.source_room_id).trim();
-  const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
-  if (srcRoom) pendingApprovalsByRoom.set(srcRoom, (pendingApprovalsByRoom.get(srcRoom) || 0) + 1);
-  if (reqId) {
-   const directId = 'direct:' + reqId;
-   if (directId !== srcRoom) pendingApprovalsByRoom.set(directId, (pendingApprovalsByRoom.get(directId) || 0) + 1);
-  }
+  const roomId = resolveCanonicalApprovalRoomId(ap);
+  if (roomId) pendingApprovalsByRoom.set(roomId, (pendingApprovalsByRoom.get(roomId) || 0) + 1);
  }
  const peerRoomLatest = new Map();
  for (const [m, rid] of roomIdx.map.entries()) {

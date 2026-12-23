@@ -2176,6 +2176,9 @@ class UnreadBadgeSidebarSyncTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls.js05 = (ROOT / "web" / "dashboard" / "js" / "05-pure-helpers-b.js").read_text(encoding="utf-8")
+        cls.js10 = (ROOT / "web" / "dashboard" / "js" / "10-topology-canvas-a.js").read_text(encoding="utf-8")
+        cls.js25 = (ROOT / "web" / "dashboard" / "js" / "25-command-palette-shortcuts.js").read_text(encoding="utf-8")
         cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
         cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
 
@@ -2198,6 +2201,7 @@ class UnreadBadgeSidebarSyncTests(unittest.TestCase):
 
     def test_visible_sidebar_unread_count_excludes_archived_deleted_and_orphan_rooms(self) -> None:
         helper = _extract_function(self.js30, "computeVisibleSidebarUnreadCount")
+        canonical = _extract_function(self.js05, "resolveCanonicalApprovalRoomId")
         js_body = r'''
 const me = { id: 'me-human', role: 'human' };
 const bots = [{ id: 'bot-active', role: 'bot' }];
@@ -2245,11 +2249,99 @@ function isTaskRoomId(roomId) { return typeof roomId === 'string' && roomId.star
 function isGroupRoomArchived(roomId) { return archived.has(roomId); }
 function botPeers() { return bots; }
 function hubBotSnapshot() { return { id: 'hubbot' }; }
-''' + helper + r'''
+''' + canonical + "\n" + helper + r'''
 console.log(JSON.stringify({ count: computeVisibleSidebarUnreadCount() }));
 '''
         result = _run_node_json(js_body)
         self.assertEqual(result["count"], 9)
+
+    def test_canonical_approval_room_prefers_relay_then_source_then_direct(self) -> None:
+        helper = _extract_function(self.js05, "resolveCanonicalApprovalRoomId")
+        js_body = r'''
+const text = value => value == null ? '' : String(value);
+''' + helper + r'''
+const cases = {
+ relayWins: resolveCanonicalApprovalRoomId({ relay_room_id: 'task:182', source_room_id: 'task:999', requester_id: 'bot' }),
+ peerRelaySkipped: resolveCanonicalApprovalRoomId({ relay_room_id: 'peer:a:b', source_room_id: 'task:182', requester_id: 'bot' }),
+ peerSourceSkipped: resolveCanonicalApprovalRoomId({ relay_room_id: '', source_room_id: 'peer:a:b', requester_id: 'bot' }),
+ sourceWins: resolveCanonicalApprovalRoomId({ source_room_id: 'grp:7', requester_id: 'bot' }),
+ directFallback: resolveCanonicalApprovalRoomId({ source_room_id: null, relay_room_id: null, requester_id: 'bot' }),
+ camelFallback: resolveCanonicalApprovalRoomId({ requesterId: 'bot-camel' }),
+ fromFallback: resolveCanonicalApprovalRoomId({ from_id: 'bot-from' }),
+ hubbotFallback: resolveCanonicalApprovalRoomId({ requester_id: 'hubbot' }),
+ empty: resolveCanonicalApprovalRoomId({}),
+ nullish: resolveCanonicalApprovalRoomId(null),
+};
+console.log(JSON.stringify(cases));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result, {
+            "relayWins": "task:182",
+            "peerRelaySkipped": "task:182",
+            "peerSourceSkipped": "direct:bot",
+            "sourceWins": "grp:7",
+            "directFallback": "direct:bot",
+            "camelFallback": "direct:bot-camel",
+            "fromFallback": "direct:bot-from",
+            "hubbotFallback": "direct:hubbot",
+            "empty": "",
+            "nullish": "",
+        })
+
+    def test_pending_approvals_count_once_in_canonical_room_not_duplicate_direct(self) -> None:
+        helper = _extract_function(self.js30, "computeVisibleSidebarUnreadCount")
+        canonical = _extract_function(self.js05, "resolveCanonicalApprovalRoomId")
+        js_body = r'''
+const me = { id: 'me-human', role: 'human' };
+const bots = [{ id: 'bot-active', role: 'bot' }];
+let customRooms = [{ id: 'task:182', name: 'Task 182', members: ['bot-active'] }];
+function text(value) { return String(value == null ? '' : value); }
+function messengerMessagePool() { return []; }
+function buildRoomIndex(raw) {
+ const sorted = (Array.isArray(raw) ? raw : []).filter(Boolean).slice();
+ const map = new Map();
+ for (const m of sorted) map.set(m, text(m.room_id).trim() || ('direct:' + text(m.from_id)));
+ return { sorted, map };
+}
+function unreadForMe() { return []; }
+function isTaskRoomId(roomId) { return typeof roomId === 'string' && roomId.startsWith('task:'); }
+function isGroupRoomArchived() { return false; }
+function botPeers() { return bots; }
+function hubBotSnapshot() { return { id: 'hubbot' }; }
+''' + canonical + "\n" + helper + r'''
+let displayed = { approvals: [] };
+const cases = {
+ taskSource: [{ id: 1, status: 'pending', source_room_id: 'task:182', requester_id: 'bot-active' }],
+ relayTaskWithPeerSource: [{ id: 2, status: 'pending', relay_room_id: 'task:182', source_room_id: 'peer:a:b', requester_id: 'bot-active' }],
+ peerRelayThenTaskSource: [{ id: 3, status: 'pending', relay_room_id: 'peer:a:b', source_room_id: 'task:182', requester_id: 'bot-active' }],
+ directFallback: [{ id: 4, status: 'pending', source_room_id: null, relay_room_id: null, requester_id: 'bot-active' }],
+};
+const counts = {};
+for (const key of Object.keys(cases)) {
+ displayed = { approvals: cases[key] };
+ counts[key] = computeVisibleSidebarUnreadCount();
+}
+console.log(JSON.stringify(counts));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result, {
+            "taskSource": 1,
+            "relayTaskWithPeerSource": 1,
+            "peerRelayThenTaskSource": 1,
+            "directFallback": 1,
+        })
+        self.assertNotIn("const directId = 'direct:' + reqId;", self.js30)
+        self.assertNotIn("const directId = 'direct:' + reqId;", self.js32)
+        self.assertIn("resolveCanonicalApprovalRoomId(ap)", self.js30)
+        self.assertIn("resolveCanonicalApprovalRoomId(ap)", self.js32)
+
+    def test_approval_jump_targets_use_canonical_room_helper(self) -> None:
+        self.assertIn("resolveCanonicalApprovalRoomId(ap) || 'all'", self.js05)
+        self.assertIn("const canonicalRoomId = resolveCanonicalApprovalRoomId(first);", self.js10)
+        self.assertIn("openMessengerRoom(canonicalRoomId);", self.js10)
+        self.assertNotIn("openMessengerRoom('direct:' + requesterId);", self.js10)
+        self.assertIn("const targetRoom = resolveCanonicalApprovalRoomId(ap) || 'direct:hubbot';", self.js25)
+        self.assertIn("openMessengerRoom(targetRoom);", self.js25)
 
 
 class RoundedCardBorderSlopTests(unittest.TestCase):
