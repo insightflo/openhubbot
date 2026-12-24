@@ -883,6 +883,8 @@ function renderApprovalsPopover() {
  }
 }
 function renderKtmApprovalBanner() {
+ // Keep the in-chat approval sheet in step with every approval refresh.
+ if (typeof syncInChatApprovalForm === 'function') syncInChatApprovalForm();
  const banner = $('ktmApprovalBanner');
  if (!banner) return;
  const pending = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
@@ -995,6 +997,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
    if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
    try { await refresh(); } catch {}
+   if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
    try { await refreshCeoInbox(); } catch {}
    return;
   }
@@ -1007,6 +1010,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  if (typeof clearApprovalSecretInputs === 'function') clearApprovalSecretInputs(card || (typeof document !== 'undefined' ? document : null));
  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
+ if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
  try { await refreshCeoInbox(); } catch {}
  if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
@@ -1027,6 +1031,7 @@ async function submitApprovalCancel(ap, card = null) {
   if (error && error.status === 409) {
    if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    try { await refresh(); } catch {}
+   if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
    try { await refreshCeoInbox(); } catch {}
    return;
   }
@@ -1036,6 +1041,7 @@ async function submitApprovalCancel(ap, card = null) {
   return;
  }
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
+ if (typeof finishInChatApprovalForm === 'function') finishInChatApprovalForm(ap.id);
  try { await refreshCeoInbox(); } catch {}
  if (typeof flushApprovalFormDeferredRefreshes === 'function') flushApprovalFormDeferredRefreshes();
 }
