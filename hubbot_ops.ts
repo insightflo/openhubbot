@@ -78,6 +78,8 @@ export interface HubBotOpsHost {
   listTasks(): HubBotOpsTaskInfo[];
   listPendingApprovals(limit?: number): HubBotOpsApproval[];
   listUnansweredRooms(): HubBotOpsUnansweredRoom[];
+  /** Task ids whose every open schedule is a `pending` slot after `now`. */
+  listFutureScheduledTaskIds?(now: number): Set<number>;
   postToHubChat(text: string, opts?: { deferNotifications?: boolean }): HubBotOpsMessage & { flushNotifications?: () => void };
   broadcastSnapshot(): void;
   getWatchdogConfig(): HubBotWatchdogSettings;
@@ -1177,6 +1179,7 @@ export class HubBotOps {
     const peersById = new Map<string, HubBotPeerView>();
     for (const peer of allPeers) peersById.set(peer.id, peer);
 
+    const futureScheduled = this.host.listFutureScheduledTaskIds?.(now) ?? new Set<number>();
     const stalledTasks: HubBotBriefingStalledTask[] = [];
     for (const task of this.host.listTasks()) {
       if ((task.status ?? "").toLowerCase() !== "in_progress") continue;
@@ -1216,6 +1219,13 @@ export class HubBotOps {
         && task.has_unanswered_human_message !== true
         && !staleWorkingAssignee;
       if (answeredAndQuiet) continue;
+      // Waiting for a future slot is not a stall, unless a bot is hung mid-turn
+      // or a human is still waiting for an answer.
+      if (
+        futureScheduled.has(task.id)
+        && task.has_unanswered_human_message !== true
+        && !staleWorkingAssignee
+      ) continue;
       stalledTasks.push({
         id: task.id,
         title: clip(task.title ?? "", 140),

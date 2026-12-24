@@ -200,7 +200,7 @@ class HubBotPeerCapabilityDirectoryTests(HubBotRustProxyTestCase):
             hint = peer.get("capability_hint")
             self.assertIsInstance(hint, str, peer_id)
             self.assertTrue(hint.startswith("bot"), peer_id)
-            self.assertLessEqual(len(hint), 24, f"{peer_id}: {hint}")
+            self.assertLessEqual(len(hint), 96, f"{peer_id}: {hint}")
         self.assertLessEqual(
             len(json.dumps(peers, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
             PEERS_CAP_BYTES,

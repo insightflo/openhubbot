@@ -1312,6 +1312,43 @@ class TaskTopicSplitTests(unittest.TestCase):
         self.assertEqual(status, 201, res)
         self._assert_concise_split_title(res["task"]["title"], verbose)
 
+    def _say(self, from_id: str, to_id: str, room_id: str, text: str) -> None:
+        status, msg = self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": from_id, "to_id": to_id, "room_id": room_id, "text": text, "auto_task": False},
+        )
+        self.assertEqual(status, 201, msg)
+        self._poll_messages(to_id)
+
+    def _auto_title(self, bot_id: str) -> str:
+        status, res = self._req(
+            "POST",
+            "/api/tasks/split-from-room",
+            {"source_room_id": f"direct:{bot_id}", "context_mode": "recent", "notify_bots": False},
+        )
+        self.assertEqual(status, 201, res)
+        return str(res["task"]["title"])
+
+    def test_auto_title_skips_receipts_and_prefers_human_topic(self) -> None:
+        human_id = self._create_human("Boss")
+        bot_id = self._register_bot("ReceiptBot", pid=4288)
+        room = f"direct:{bot_id}"
+        self._say(bot_id, human_id, room, "✅ 확인된 1건을 모두 실행했습니다. (성공 1건)")
+        self._say(bot_id, human_id, room, "CEO님, 점검 결과를 공유합니다")
+        self._say(human_id, bot_id, room, "✅\ufe0f 확인 · 바로 실행")
+        self._say(human_id, bot_id, room, "정산 리포트 자동화")
+        title = self._auto_title(bot_id)
+        self.assertIn("정산 리포트", title)
+        self.assertNotIn("확인된", title)
+        self.assertNotIn("CEO님", title)
+
+    def test_auto_title_falls_back_when_only_receipts_exist(self) -> None:
+        human_id = self._create_human("Boss")
+        bot_id = self._register_bot("OnlyReceiptBot", pid=4289)
+        self._say(bot_id, human_id, f"direct:{bot_id}", "✅ 확인된 1건을 모두 실행했습니다. (성공 1건)")
+        self.assertIn("확인된", self._auto_title(bot_id))
+
     # --- auto_split_task_enabled: default-off central hub gate (Track H1) ---
 
     def _seed_direct_room(self, bot_id: str) -> str:
