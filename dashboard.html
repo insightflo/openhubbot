@@ -4566,12 +4566,19 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 #onboardingChecklistCard .ob-hero-status::before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:999px;background:var(--teal)}
 #onboardingChecklistCard .ob-hero-status.is-waiting::before{background:transparent;box-shadow:inset 0 0 0 2px var(--teal)}
 #onboardingChecklistCard .ob-hero-hint{margin:0;font-size:12px;line-height:1.5;color:var(--soft);text-wrap:pretty}
-#onboardingChecklistCard .ob-hero-acts{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#onboardingChecklistCard .ob-hero-acts{display:flex;align-items:flex-start;flex-wrap:wrap;gap:8px}
 #onboardingChecklistCard .ob-hero-acts button{min-height:36px;padding:7px 14px;border-radius:9px;font-size:12.5px;font-weight:700}
 #onboardingChecklistCard .ob-hero-cta{border:1px solid var(--teal);background:var(--ob-fill);color:var(--ob-on-teal)}
 #onboardingChecklistCard .ob-hero-replay{border:1px solid var(--border);background:transparent;color:var(--text)}
 #onboardingChecklistCard .ob-card-reopen,#onboardingChecklistCard .ob-card-dismiss{min-height:30px;padding:4px 10px;border-radius:9px;border:1px solid var(--border);background:transparent;color:var(--text)}
 #onboardingChecklistCard .ob-card-reopen[hidden]{display:none}
+#onboardingChecklistCard .ob-more{min-width:0;margin:0;padding:0;border:0;background:transparent}
+#onboardingChecklistCard .ob-more summary{display:flex;width:fit-content;margin:0;box-sizing:border-box;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:7px 14px;border:1px solid var(--border);border-radius:9px;color:var(--text);font-size:12.5px;font-weight:700;cursor:pointer;list-style:none}
+#onboardingChecklistCard .ob-more summary::-webkit-details-marker{display:none}
+#onboardingChecklistCard .ob-more summary::after{content:"▾";color:var(--soft)}
+#onboardingChecklistCard .ob-more[open] summary::after{content:"▴"}
+#onboardingChecklistCard .ob-more summary:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+#onboardingChecklistCard .ob-more-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 #onboardingChecklistCard .ob-card-item{min-height:36px;border-radius:9px}
 #onboardingChecklistCard .ob-card-item-btn.is-active{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,transparent);color:var(--text)}
 #onboardingChecklistCard .ob-card-progress-fill{background:var(--teal)}
@@ -4591,7 +4598,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 #getStartedDialog .gs-quick-input:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
 @media (max-width:560px){
  #onboardingChecklistCard{position:relative;z-index:calc(var(--z-sticky) + 1);margin-left:10px;margin-right:10px;padding:12px}
- #onboardingChecklistCard .ob-hero-acts,#onboardingChecklistCard .ob-hero-acts button{width:100%}
+ #onboardingChecklistCard .ob-hero-acts,#onboardingChecklistCard .ob-hero-acts button,#onboardingChecklistCard .ob-more,#onboardingChecklistCard .ob-more summary{width:100%}
 }
 
 /* --- Stage 4 PR-1a: --teal spotlight tour overlay (js/09-onboarding-tour.js) --- */
@@ -4666,6 +4673,7 @@ body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:non
        <button type="button" id="exportBriefingBtn" class="mob-secondary ui-adv-only" aria-label="브리핑 마크다운 내보내기" title="실행 브리핑 복사/다운로드" data-tip-ko="브리핑" data-tip-en="Briefing"><span class="kub-ico-slot" data-kub-ico="doc" aria-hidden="true"></span><span id="exportBriefingBtnLabel" class="btn-lbl kub-lbl">브리핑</span></button>
        <button type="button" id="getStartedBtn" hidden class="get-started-btn mob-primary" aria-label="시작하기 3단 온보딩 열기" aria-haspopup="dialog" aria-controls="getStartedDialog" title="시작하기 (3단 온보딩 · 빠른 봇 생성 · 템플릿)" data-tip-ko="시작하기" data-tip-en="Get Started"><span class="kub-ico-slot btn-ico" data-kub-ico="rocket" aria-hidden="true"></span><span id="getStartedBtnLabel" class="btn-lbl kub-lbl">시작하기</span></button>
        <button type="button" id="openOnboardingBtn" hidden class="mob-secondary ui-adv-only" aria-label="빠른 시작 가이드 열기" title="처음 설치자 빠른 시작 가이드" data-tip-ko="시작 가이드" data-tip-en="Quick Start"><span class="kub-ico-slot" data-kub-ico="compass" aria-hidden="true"></span><span class="btn-lbl kub-lbl">시작</span></button>
+       <button type="button" id="replayTourMenuBtn" class="mob-secondary" aria-label="화면 안내 다시 보기" title="화면 안내 다시 보기" data-tip-ko="화면 안내 다시 보기" data-tip-en="Replay guided tour"><span class="kub-ico-slot" data-kub-ico="compass" aria-hidden="true"></span><span class="btn-lbl kub-lbl">화면 안내 다시 보기</span></button>
        <button type="button" id="openCeoInboxBtn" class="ceo-inbox-launch mob-primary" aria-controls="ceoInboxDrawer" aria-expanded="false" aria-label="인박스 열기" title="인박스 열기" data-tip-ko="인박스" data-tip-en="Inbox"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="ktm-ico-duo" d="M4 5.5h16v10l-3 4H7l-3-4v-10z" fill="currentColor" fill-opacity="0.14"/><path d="M4 5.5h16v10l-3 4H7l-3-4v-10z"/><path d="M4 12.5h4l1.5 2h5l1.5-2h4"/><path d="M8 8.5h8"/></svg><span id="openCeoInboxLabel" class="btn-lbl kub-lbl"></span><span id="ceoInboxBadge" class="unread-dot" hidden>0</span></button>
        <button type="button" id="openSharedStatesBtn" class="ceo-inbox-launch mob-primary ui-adv-only" aria-controls="sharedStatesDrawer" aria-expanded="false" aria-label="공유 진척·결정 열기" title="공유 진척·결정 열기" data-tip-ko="공유 진척·결정" data-tip-en="Shared State"><span class="kub-ico-slot btn-ico" data-kub-ico="target" aria-hidden="true"></span><span id="openSharedStatesLabel" class="btn-lbl kub-lbl">공유 진척·결정</span><span id="sharedStatesBadge" class="unread-dot" hidden>0</span></button>
       </div>
@@ -4742,9 +4750,6 @@ body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:non
     <div class="group ob-card-head-tools">
      <div id="onboardingCardProgressTrack" class="ob-card-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="5" aria-valuenow="0" aria-label="온보딩 진행률"><div id="onboardingCardProgressFill" class="ob-card-progress-fill" style="transform:scaleX(0)"></div></div>
      <span id="onboardingProgress" class="kt-read-chip">0 / 5</span>
-     <button type="button" id="onboardingHubBotBtn" class="ob-card-reopen hubbot-start-cta" aria-label="허브봇과 시작하기" hidden>허브봇과 시작하기</button>
-     <button type="button" id="onboardingReopenGuideBtn" class="ob-card-reopen" aria-label="설정 가이드 다시 열기">가이드 다시 열기</button>
-     <button type="button" id="onboardingQuickStartBtn" class="ob-card-reopen" aria-label="빠른 시작">빠른 시작</button>
      <button type="button" id="onboardingDismissBtn" class="ob-card-dismiss" aria-label="시작 체크리스트 닫기">닫기</button>
     </div>
    </div>
@@ -4754,8 +4759,16 @@ body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:non
      <p id="onboardingHeroHint" class="ob-hero-hint">허브·허브봇을 먼저 확인하고, 보드·대화방·인박스를 둘러본 뒤 첫 봇을 추가합니다.</p>
     </div>
     <div class="ob-hero-acts">
-     <button type="button" id="onboardingStartTourBtn" class="ob-hero-cta" aria-label="허브봇과 투어 시작">허브봇과 투어 시작</button>
-     <button type="button" id="onboardingReplayTourBtn" class="ob-hero-replay" aria-label="투어 다시 보기">투어 다시 보기</button>
+     <button type="button" id="onboardingStartTourBtn" class="ob-hero-cta" aria-label="허브봇과 시작하기">허브봇과 시작하기</button>
+     <details class="ob-more">
+      <summary id="onboardingMoreSummary">다른 방법</summary>
+      <div class="ob-more-list">
+       <button type="button" id="onboardingReplayTourBtn" class="ob-hero-replay" aria-label="투어 다시 보기">투어 다시 보기</button>
+       <button type="button" id="onboardingHubBotBtn" class="ob-card-reopen hubbot-start-cta" aria-label="허브봇 대화 열기" hidden>허브봇 대화 열기</button>
+       <button type="button" id="onboardingReopenGuideBtn" class="ob-card-reopen" aria-label="설정 가이드 다시 열기">가이드 다시 열기</button>
+       <button type="button" id="onboardingQuickStartBtn" class="ob-card-reopen" aria-label="빠른 시작">빠른 시작</button>
+      </div>
+     </details>
     </div>
    </div>
    <div id="onboardingCardList" class="ob-card-list"></div>
@@ -20445,7 +20458,7 @@ function applyStaticLang() {
  setTxt('#hubbotSaveBtn', '저장', 'Save');
  if ($('ktmHubBotSettingsBtn')) $('ktmHubBotSettingsBtn').setAttribute('aria-label', t('허브봇 설정', 'HubBot Settings'));
  if ($('hubbotSettingsCloseX')) $('hubbotSettingsCloseX').setAttribute('aria-label', t('허브봇 설정 창 닫기', 'Close HubBot settings'));
- setTxt('#onboardingHubBotBtn', '허브봇과 시작하기', 'Start with HubBot');
+ setTxt('#onboardingHubBotBtn', '허브봇 대화 열기', 'Open HubBot chat');
  setAria('cmdPaletteBtn', '명령 팔레트 열기 (⌘K)', 'Open Command Palette (⌘K)');
  setTitle('cmdPaletteBtn', '명령 팔레트 (⌘K / Ctrl+K)', 'Command Palette (⌘K / Ctrl+K)');
  setAria('openMessenger', '대화방 열기', 'Open Chat Rooms');
@@ -20624,6 +20637,9 @@ function applyStaticLang() {
  setTxt('#prefsExportBtnLabel', '설정 백업', 'Export UI');
  setTxt('#prefsImportBtnLabel', '설정 복원', 'Import UI');
  setAria('openOnboardingBtn', '빠른 시작 가이드 열기', 'Open quick start guide');
+ setTxt('#replayTourMenuBtn .kub-lbl', '화면 안내 다시 보기', 'Replay guided tour');
+ setTitle('replayTourMenuBtn', '화면 안내 다시 보기', 'Replay guided tour');
+ setAria('replayTourMenuBtn', '화면 안내 다시 보기', 'Replay guided tour');
  setAria('toggleInspector', inspectorCollapsed ? '우측 봇 관리 패널 열기' : '우측 봇 관리 패널 닫기', inspectorCollapsed ? 'Open Bot Manager panel' : 'Close Bot Manager panel');
  setAria('pause', paused ? '화면 자동 새로고침 재개' : '화면 자동 새로고침 일시정지', paused ? 'Resume live view' : 'Pause live view');
  setAria('telephonyAppBtn', '전화·문자(010) 연동 설정', 'Phone & SMS (010) bridge settings');
@@ -35235,6 +35251,7 @@ function renderMobileMenuSheet() {
   { kubIcon: 'calendar', label: t('봇 일정표', 'Bot Schedule'), meta: schedTxt ? t(`미완료 ${schedTxt}`, `${schedTxt} pending`) : (scheduleOpen ? t('열림', 'Open') : ''), target: 'toggleSchedule' },
   { kubIcon: 'plus', label: t('새 봇 추가', 'Add New Bot'), meta: '', target: 'newPeer' },
   { kubIcon: 'compass', label: t('시작 가이드', 'Quick Start Guide'), meta: '', target: 'openOnboardingBtn' },
+  { kubIcon: 'compass', label: t('화면 안내 다시 보기', 'Replay guided tour'), meta: '', target: 'replayTourMenuBtn' },
   { kubIcon: 'chart', label: t('상단 지표 바', 'Top Metrics Bar'), meta: instOpen ? t('열림', 'Shown') : t('접힘', 'Hidden'), target: 'toggleInstruments' },
   { kubIcon: 'bot', label: t('봇 관리', 'Bot Manager'), meta: inspOpen ? t('열림', 'Open') : t('닫힘', 'Closed'), target: 'toggleInspector' },
   { kubIcon: 'mic', label: t('음성 · 목소리 · 통화 설정', 'Voice & Call Settings'), meta: '', action: () => { void openVoiceSettingsDialog(); } },
@@ -40618,8 +40635,8 @@ function syncR5StaticLang() {
   setKubBtnLabel('onboardingCardTitle', t('빠른 시작 체크리스트', 'Quick Start Checklist'));
   if ($('onboardingHubBotBtn')) {
    $('onboardingHubBotBtn').hidden = !hubBotSnapshot();
-   $('onboardingHubBotBtn').textContent = t('허브봇과 시작하기', 'Start with HubBot');
-   $('onboardingHubBotBtn').setAttribute('aria-label', t('허브봇과 시작하기', 'Start with HubBot'));
+   $('onboardingHubBotBtn').textContent = t('허브봇 대화 열기', 'Open HubBot chat');
+   $('onboardingHubBotBtn').setAttribute('aria-label', t('허브봇 대화 열기', 'Open HubBot chat'));
   }
   if ($('onboardingHubStatus')) {
    const hubStep = computed.steps[0];
@@ -40631,11 +40648,12 @@ function syncR5StaticLang() {
   if ($('onboardingHeroHint')) {
    $('onboardingHeroHint').textContent = t('허브·허브봇을 먼저 확인하고, 보드·대화방·인박스를 둘러본 뒤 첫 봇을 추가합니다.', 'Check your hub and HubBot, look around Board, Chat and Inbox, then add your first bot.');
   }
-  for (const [id, ko, en] of [['onboardingStartTourBtn', '허브봇과 투어 시작', 'Start tour with HubBot'], ['onboardingReplayTourBtn', '투어 다시 보기', 'Replay tour']]) {
+  for (const [id, ko, en] of [['onboardingStartTourBtn', '허브봇과 시작하기', 'Start with HubBot'], ['onboardingReplayTourBtn', '투어 다시 보기', 'Replay tour']]) {
    if (!$(id)) continue;
    $(id).textContent = t(ko, en);
    $(id).setAttribute('aria-label', t(ko, en));
   }
+  if ($('onboardingMoreSummary')) $('onboardingMoreSummary').textContent = t('다른 방법', 'Other options');
   if (prog) prog.textContent = computed.completedCount + ' / ' + computed.total;
   if ($('onboardingCardProgressTrack')) {
    $('onboardingCardProgressTrack').setAttribute('aria-valuemax', String(computed.total));
@@ -40681,6 +40699,13 @@ function syncR5StaticLang() {
  if ($('onboardingStartTourBtn')) $('onboardingStartTourBtn').addEventListener('click', () => startOnboardingTour(false));
  if ($('onboardingReplayTourBtn')) $('onboardingReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
  if ($('gsReplayTourBtn')) $('gsReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
+ // Close the menu and park focus on its trigger first, so the tour restores
+ // focus to a visible control when it ends.
+ if ($('replayTourMenuBtn')) $('replayTourMenuBtn').addEventListener('click', () => {
+  closeMoreToolsMenu(false);
+  if ($('moreToolsBtn')) $('moreToolsBtn').focus();
+  startOnboardingTour(true);
+ });
  renderOnboardingChecklistCard();
 
  // #69 Export / Import Local UI Preferences JSON Backup
@@ -41301,7 +41326,7 @@ function syncR5StaticLang() {
    if (typeof onboardingStore !== 'undefined' && onboardingStore && typeof onboardingStore.dismiss === 'function') onboardingStore.dismiss();
    if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
    closeGetStartedDialog(true);
-   showToast(t('온보딩 설정을 건너뛰었습니다.', 'Skipped setup.'), 'info');
+   showToast(t('화면 안내를 건너뛰었어요. 더보기 > 화면 안내 다시 보기에서 언제든 다시 열 수 있어요.', 'Guided tour skipped. Reopen it anytime from More > Replay guided tour.'), 'info');
   });
  }
  if ($('gsQuickPresetChips')) {
@@ -42348,7 +42373,7 @@ function toggleMoreToolsMenu() {
 }
 const MORE_TOOLS_AUTOCLOSE_IDS = new Set([
  'todayOverviewBtn', 'activityFeedBtn', 'exportBriefingBtn', 'getStartedBtn', 'openCeoInboxBtn',
- 'openSharedStatesBtn', 'openOnboardingBtn', 'telephonyAppBtn', 'hubbotAppBtn', 'installAppBtn', 'updateAppBtn',
+ 'openSharedStatesBtn', 'openOnboardingBtn', 'replayTourMenuBtn', 'telephonyAppBtn', 'hubbotAppBtn', 'installAppBtn', 'updateAppBtn',
  'tokenButton', 'prefsExportBtn', 'prefsImportBtn',
 ]);
 if ($('moreToolsBtn')) {

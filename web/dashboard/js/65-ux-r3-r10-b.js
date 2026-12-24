@@ -365,8 +365,8 @@
   setKubBtnLabel('onboardingCardTitle', t('빠른 시작 체크리스트', 'Quick Start Checklist'));
   if ($('onboardingHubBotBtn')) {
    $('onboardingHubBotBtn').hidden = !hubBotSnapshot();
-   $('onboardingHubBotBtn').textContent = t('허브봇과 시작하기', 'Start with HubBot');
-   $('onboardingHubBotBtn').setAttribute('aria-label', t('허브봇과 시작하기', 'Start with HubBot'));
+   $('onboardingHubBotBtn').textContent = t('허브봇 대화 열기', 'Open HubBot chat');
+   $('onboardingHubBotBtn').setAttribute('aria-label', t('허브봇 대화 열기', 'Open HubBot chat'));
   }
   if ($('onboardingHubStatus')) {
    const hubStep = computed.steps[0];
@@ -378,11 +378,12 @@
   if ($('onboardingHeroHint')) {
    $('onboardingHeroHint').textContent = t('허브·허브봇을 먼저 확인하고, 보드·대화방·인박스를 둘러본 뒤 첫 봇을 추가합니다.', 'Check your hub and HubBot, look around Board, Chat and Inbox, then add your first bot.');
   }
-  for (const [id, ko, en] of [['onboardingStartTourBtn', '허브봇과 투어 시작', 'Start tour with HubBot'], ['onboardingReplayTourBtn', '투어 다시 보기', 'Replay tour']]) {
+  for (const [id, ko, en] of [['onboardingStartTourBtn', '허브봇과 시작하기', 'Start with HubBot'], ['onboardingReplayTourBtn', '투어 다시 보기', 'Replay tour']]) {
    if (!$(id)) continue;
    $(id).textContent = t(ko, en);
    $(id).setAttribute('aria-label', t(ko, en));
   }
+  if ($('onboardingMoreSummary')) $('onboardingMoreSummary').textContent = t('다른 방법', 'Other options');
   if (prog) prog.textContent = computed.completedCount + ' / ' + computed.total;
   if ($('onboardingCardProgressTrack')) {
    $('onboardingCardProgressTrack').setAttribute('aria-valuemax', String(computed.total));
@@ -428,6 +429,13 @@
  if ($('onboardingStartTourBtn')) $('onboardingStartTourBtn').addEventListener('click', () => startOnboardingTour(false));
  if ($('onboardingReplayTourBtn')) $('onboardingReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
  if ($('gsReplayTourBtn')) $('gsReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
+ // Close the menu and park focus on its trigger first, so the tour restores
+ // focus to a visible control when it ends.
+ if ($('replayTourMenuBtn')) $('replayTourMenuBtn').addEventListener('click', () => {
+  closeMoreToolsMenu(false);
+  if ($('moreToolsBtn')) $('moreToolsBtn').focus();
+  startOnboardingTour(true);
+ });
  renderOnboardingChecklistCard();
 
  // #69 Export / Import Local UI Preferences JSON Backup
@@ -1048,7 +1056,7 @@
    if (typeof onboardingStore !== 'undefined' && onboardingStore && typeof onboardingStore.dismiss === 'function') onboardingStore.dismiss();
    if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
    closeGetStartedDialog(true);
-   showToast(t('온보딩 설정을 건너뛰었습니다.', 'Skipped setup.'), 'info');
+   showToast(t('화면 안내를 건너뛰었어요. 더보기 > 화면 안내 다시 보기에서 언제든 다시 열 수 있어요.', 'Guided tour skipped. Reopen it anytime from More > Replay guided tour.'), 'info');
   });
  }
  if ($('gsQuickPresetChips')) {
@@ -2095,7 +2103,7 @@ function toggleMoreToolsMenu() {
 }
 const MORE_TOOLS_AUTOCLOSE_IDS = new Set([
  'todayOverviewBtn', 'activityFeedBtn', 'exportBriefingBtn', 'getStartedBtn', 'openCeoInboxBtn',
- 'openSharedStatesBtn', 'openOnboardingBtn', 'telephonyAppBtn', 'hubbotAppBtn', 'installAppBtn', 'updateAppBtn',
+ 'openSharedStatesBtn', 'openOnboardingBtn', 'replayTourMenuBtn', 'telephonyAppBtn', 'hubbotAppBtn', 'installAppBtn', 'updateAppBtn',
  'tokenButton', 'prefsExportBtn', 'prefsImportBtn',
 ]);
 if ($('moreToolsBtn')) {

@@ -285,6 +285,7 @@ function renderMobileMenuSheet() {
   { kubIcon: 'calendar', label: t('봇 일정표', 'Bot Schedule'), meta: schedTxt ? t(`미완료 ${schedTxt}`, `${schedTxt} pending`) : (scheduleOpen ? t('열림', 'Open') : ''), target: 'toggleSchedule' },
   { kubIcon: 'plus', label: t('새 봇 추가', 'Add New Bot'), meta: '', target: 'newPeer' },
   { kubIcon: 'compass', label: t('시작 가이드', 'Quick Start Guide'), meta: '', target: 'openOnboardingBtn' },
+  { kubIcon: 'compass', label: t('화면 안내 다시 보기', 'Replay guided tour'), meta: '', target: 'replayTourMenuBtn' },
   { kubIcon: 'chart', label: t('상단 지표 바', 'Top Metrics Bar'), meta: instOpen ? t('열림', 'Shown') : t('접힘', 'Hidden'), target: 'toggleInstruments' },
   { kubIcon: 'bot', label: t('봇 관리', 'Bot Manager'), meta: inspOpen ? t('열림', 'Open') : t('닫힘', 'Closed'), target: 'toggleInspector' },
   { kubIcon: 'mic', label: t('음성 · 목소리 · 통화 설정', 'Voice & Call Settings'), meta: '', action: () => { void openVoiceSettingsDialog(); } },
