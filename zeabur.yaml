@@ -23,7 +23,7 @@ spec:
       domainKey: PUBLIC_DOMAIN
       spec:
         source:
-          image: ghcr.io/insightflo/peers-bridge:latest
+          image: ghcr.io/insightflo/openhubbot:latest
         ports:
           - id: web
             port: 7899

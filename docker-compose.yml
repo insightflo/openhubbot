@@ -1,6 +1,6 @@
 services:
   peers-bridge:
-    image: ghcr.io/insightflo/peers-bridge:latest
+    image: ghcr.io/insightflo/openhubbot:latest
     build: .
     restart: unless-stopped
     ports:
