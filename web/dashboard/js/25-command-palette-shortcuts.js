@@ -893,6 +893,13 @@ document.addEventListener('keydown',event => {
  if ($('globalSearchDialog') && $('globalSearchDialog').open) { event.preventDefault(); if (typeof closeGlobalSearch === 'function') closeGlobalSearch(true); return; }
  if ($('cmdPaletteDialog') && $('cmdPaletteDialog').open) { event.preventDefault(); closeCommandPalette(true); return; }
  if ($('shortcutCheatsheetDialog') && $('shortcutCheatsheetDialog').open) { event.preventDefault(); closeShortcutCheatsheet(); return; }
+ // In-chat approval sheet sits above the chat pane: Escape closes only the sheet.
+ if ($('ktmApprovalFormSheet') && !$('ktmApprovalFormSheet').hidden && $('messengerDialog') && $('messengerDialog').open) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (typeof closeInChatApprovalForm === 'function') closeInChatApprovalForm(true);
+  return;
+ }
  if ($('ktmGalleryDrawer') && !$('ktmGalleryDrawer').hidden && $('messengerDialog') && $('messengerDialog').open) {
   event.preventDefault();
   event.stopPropagation();
