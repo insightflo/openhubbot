@@ -150,7 +150,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 45, "template must wire exactly 45 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 46, "template must wire exactly 46 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -168,7 +168,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
             directory = ROOT / "web" / "dashboard" / subdir
             self.assertTrue(directory.is_dir(), f"missing module directory: {directory}")
             modules.extend(sorted(p for p in directory.iterdir() if p.is_file()))
-        self.assertEqual(len(modules), 45, f"expected 45 modular sources, found {len(modules)}")
+        self.assertEqual(len(modules), 46, f"expected 46 modular sources, found {len(modules)}")
         data = HYBRID_CSS_PATH.read_bytes()
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")

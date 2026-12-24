@@ -4555,6 +4555,45 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .osi-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;padding:1px 6px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:10.5px;font-weight:700;line-height:1.35;white-space:nowrap}
 .osi-cnt[hidden]{display:none!important}
 
+/* --- Stage 4 PR-1b: onboarding 1-card + Get started polish (single --teal accent) --- */
+#onboardingChecklistCard{--ob-fill:var(--send-btn-bg);--ob-on-teal:var(--send-btn-text);padding:14px 16px;gap:12px;border-radius:14px;border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
+#onboardingChecklistCard[hidden]{display:none}
+#onboardingChecklistCard #onboardingCardTitle{display:inline-flex;align-items:center;gap:6px}
+#onboardingChecklistCard .ob-card-head{flex-wrap:wrap}
+#onboardingChecklistCard .ob-hero{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px}
+#onboardingChecklistCard .ob-hero-text{display:grid;gap:3px;min-width:0;flex:1 1 260px}
+#onboardingChecklistCard .ob-hero-status{margin:0;font-size:14px;font-weight:700;line-height:1.35;color:var(--text);text-wrap:balance}
+#onboardingChecklistCard .ob-hero-status::before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:999px;background:var(--teal)}
+#onboardingChecklistCard .ob-hero-status.is-waiting::before{background:transparent;box-shadow:inset 0 0 0 2px var(--teal)}
+#onboardingChecklistCard .ob-hero-hint{margin:0;font-size:12px;line-height:1.5;color:var(--soft);text-wrap:pretty}
+#onboardingChecklistCard .ob-hero-acts{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#onboardingChecklistCard .ob-hero-acts button{min-height:36px;padding:7px 14px;border-radius:9px;font-size:12.5px;font-weight:700}
+#onboardingChecklistCard .ob-hero-cta{border:1px solid var(--teal);background:var(--ob-fill);color:var(--ob-on-teal)}
+#onboardingChecklistCard .ob-hero-replay{border:1px solid var(--border);background:transparent;color:var(--text)}
+#onboardingChecklistCard .ob-card-reopen,#onboardingChecklistCard .ob-card-dismiss{min-height:30px;padding:4px 10px;border-radius:9px;border:1px solid var(--border);background:transparent;color:var(--text)}
+#onboardingChecklistCard .ob-card-reopen[hidden]{display:none}
+#onboardingChecklistCard .ob-card-item{min-height:36px;border-radius:9px}
+#onboardingChecklistCard .ob-card-item-btn.is-active{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,transparent);color:var(--text)}
+#onboardingChecklistCard .ob-card-progress-fill{background:var(--teal)}
+#onboardingChecklistCard button:focus-visible,#getStartedDialog button:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+#getStartedDialog{--ob-fill:var(--send-btn-bg);--ob-on-teal:var(--send-btn-text)}
+#getStartedDialog .gs-head{flex-wrap:wrap}
+#getStartedDialog .gs-panel,#getStartedDialog .gs-tpl-card{border-radius:14px}
+#getStartedDialog .gs-head-actions button{min-height:32px;border-radius:9px}
+#getStartedDialog .gs-step.is-active{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 10%,transparent);color:var(--text)}
+#getStartedDialog .gs-step.is-done{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));background:color-mix(in srgb,var(--teal) 6%,transparent);color:var(--text)}
+#getStartedDialog .gs-step.is-done .gs-step-sub{color:var(--soft)}
+#getStartedDialog .gs-step.is-done .gs-step-icon,#getStartedDialog .gs-step.is-active .gs-step-icon,#getStartedDialog .gs-step-act,#getStartedDialog .gs-primary-btn,#getStartedDialog .gs-tpl-tab[aria-selected="true"]{border-color:var(--teal);background:var(--ob-fill);color:var(--ob-on-teal)}
+#getStartedDialog .gs-progress-count{background:color-mix(in srgb,var(--teal) 14%,transparent);color:var(--text)}
+#getStartedDialog .gs-progress-fill{background:var(--teal)}
+#getStartedDialog .gs-preset-chip{border-color:var(--border);background:transparent;color:var(--text)}
+#getStartedDialog .gs-preset-chip.is-selected{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 14%,transparent)}
+#getStartedDialog .gs-quick-input:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+@media (max-width:560px){
+ #onboardingChecklistCard{position:relative;z-index:calc(var(--z-sticky) + 1);margin-left:10px;margin-right:10px;padding:12px}
+ #onboardingChecklistCard .ob-hero-acts,#onboardingChecklistCard .ob-hero-acts button{width:100%}
+}
+
 /* --- Stage 4 PR-1a: --teal spotlight tour overlay (js/09-onboarding-tour.js) --- */
 /* Pure CSS spotlight: the ring's huge box-shadow paints the dimmed cutout
    (existing --dialog-backdrop token; zero canvas/SVG/clip-path tricks). The
@@ -4687,6 +4726,16 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      <button type="button" id="onboardingHubBotBtn" class="ob-card-reopen hubbot-start-cta" aria-label="허브봇과 시작하기" hidden>허브봇과 시작하기</button>
      <button type="button" id="onboardingReopenGuideBtn" class="ob-card-reopen" aria-label="설정 가이드 다시 열기">가이드 다시 열기</button>
      <button type="button" id="onboardingDismissBtn" class="ob-card-dismiss" aria-label="시작 체크리스트 닫기">닫기</button>
+    </div>
+   </div>
+   <div class="ob-hero">
+    <div class="ob-hero-text">
+     <p id="onboardingHubStatus" class="ob-hero-status" role="status">허브 연결 확인 중</p>
+     <p id="onboardingHeroHint" class="ob-hero-hint">허브·허브봇을 먼저 확인하고, 보드·대화방·인박스를 둘러본 뒤 첫 봇을 추가합니다.</p>
+    </div>
+    <div class="ob-hero-acts">
+     <button type="button" id="onboardingStartTourBtn" class="ob-hero-cta" aria-label="허브봇과 투어 시작">허브봇과 투어 시작</button>
+     <button type="button" id="onboardingReplayTourBtn" class="ob-hero-replay" aria-label="투어 다시 보기">투어 다시 보기</button>
     </div>
    </div>
    <div id="onboardingCardList" class="ob-card-list"></div>
@@ -7125,6 +7174,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    <span id="gsDialogSub" class="gs-head-sub">워크스페이스 점검 · 1줄 봇 빌더 · 템플릿으로 바로 연결</span>
   </div>
   <div class="gs-head-actions">
+   <button type="button" id="gsReplayTourBtn" class="gs-skip-btn" aria-label="투어 다시 보기">투어 다시 보기</button>
    <button type="button" id="gsSkipSetupBtn" class="gs-skip-btn" aria-label="온보딩 설정 건너뛰기">Skip setup</button>
    <button type="button" id="gsCloseBtn" class="gs-close-btn" aria-label="시작하기 창 닫기">×</button>
   </div>
@@ -17492,10 +17542,18 @@ $('registerForm').addEventListener('submit',event => {
   }
  });
 });
+// The single add-bot entrypoint: every "add bot" action passes (kind, preset)
+// here instead of drafting the form itself.
 function openRegisterModal(defaultKind) {
+ // Optional 2nd/3rd args: service preset key, force-fill form fields.
+ const servicePresetKey = arguments[1], forceFill = arguments[2];
  const rd = $('registerDialog'); if (!rd) return;
  status('registerStatus', '');
  setRegisterKind(defaultKind || registerKind || 'service');
+ if (servicePresetKey && registerKind === 'service' && $('servicePreset')) {
+  $('servicePreset').value = servicePresetKey;
+  applyServicePreset(servicePresetKey, Boolean(forceFill));
+ }
  if (!rd.open) rd.showModal();
  const focusTarget = registerKind === 'openbot'
   ? $('hostSelect')
@@ -18584,6 +18642,52 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', ev => { if (ev.persisted || !source || source.readyState === 2) reconnectIfNeeded(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reconnectIfNeeded(); });
 syncOnlineState();
+// --- Stage 4 PR-1b: add-bot preset registry (single lookup for every add-bot path) ---
+// Pure data lookup, no DOM. Labels and descriptions are NOT retyped here: they
+// are read from ONBOARDING_BOT_TEMPLATES and GS_QUICK_PRESETS (05-pure-helpers-b)
+// so each preset label has exactly one source. This module only adds the
+// routing metadata openRegisterModal(kind, preset) needs.
+// Edit note: a new preset belongs in one of those two lists; add routing below
+// only when it is a quick chip without a matching template.
+const BOT_ADD_QUICK_ROUTES = Object.freeze({
+ 'coding-cli': Object.freeze({ kind: 'peer', servicePreset: '', category: 'cli' }),
+ webhook: Object.freeze({ kind: 'service', servicePreset: 'webhook', category: 'cloud' }),
+});
+
+function listBotAddPresets() {
+ const templates = typeof ONBOARDING_BOT_TEMPLATES !== 'undefined' ? ONBOARDING_BOT_TEMPLATES : [];
+ const quick = typeof GS_QUICK_PRESETS !== 'undefined' ? GS_QUICK_PRESETS : [];
+ const out = templates.map(tpl => Object.freeze({
+  id: tpl.id,
+  labelKo: tpl.nameKo,
+  labelEn: tpl.nameEn,
+  kind: tpl.registerKind,
+  servicePreset: tpl.registerKind === 'service' ? tpl.presetKey : '',
+  category: tpl.category,
+  descKo: tpl.descKo,
+  descEn: tpl.descEn,
+ }));
+ for (const chip of quick) {
+  const route = BOT_ADD_QUICK_ROUTES[chip.id];
+  if (!route || out.some(item => item.id === chip.id)) continue;
+  out.push(Object.freeze({
+   id: chip.id,
+   labelKo: chip.labelKo,
+   labelEn: chip.labelEn,
+   kind: route.kind,
+   servicePreset: route.servicePreset,
+   category: route.category,
+   descKo: chip.promptKo,
+   descEn: chip.promptEn,
+  }));
+ }
+ return out;
+}
+
+function botAddPreset(id) {
+ const key = String(id || '');
+ return listBotAddPresets().find(item => item.id === key) || null;
+}
 // --- Progressive Sidebar Setup Wizard (#installDetails) ---
 let installWizTarget = 'mcp';
 let installWizStep = 1;
@@ -18620,7 +18724,7 @@ function buildInstallWizardSteps(target, includeTok) {
     titleEn: 'Step 1 · Register the App Bot (Pickle · Bui)',
     descKo: '먼저 앱봇을 허브에 등록하세요. 이미 등록했다면 다음 단계로 바로 넘어가면 됩니다.',
     descEn: 'Register the App Bot on the hub first. If it is already registered, continue to the next step.',
-    actionBtn: { labelKo: '+ 앱봇 등록 창 열기', labelEn: '+ Open App Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service'); const sel = $('servicePreset'); if (sel) { sel.value = 'pickle'; sel.dispatchEvent(new Event('change', { bubbles: true })); } } },
+    actionBtn: { labelKo: '+ 앱봇 등록 창 열기', labelEn: '+ Open App Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service', 'pickle'); } },
    },
    {
     titleKo: '2단계 · 토큰 없는 연결 글 + Vault ID/PW',
@@ -18641,7 +18745,7 @@ function buildInstallWizardSteps(target, includeTok) {
     titleEn: 'Step 1 · Register the Cloud Bot',
     descKo: 'Muse · GrokBot · 기타 웹 봇을 허브에 등록하세요. Muse처럼 전용 Linux 인스턴스가 제공되면 내 PC 설치 없이 봇 인스턴스에 실시간 브릿지를 바로 설치할 수 있습니다.',
     descEn: 'Register Muse, GrokBot, or another web bot on the hub. On a provided Linux instance such as Muse, install the real-time bridge directly on the bot instance—no PC bridge needed.',
-    actionBtn: { labelKo: '+ 클라우드 봇 등록 창 열기', labelEn: '+ Open Cloud Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service'); const sel = $('servicePreset'); if (sel) { sel.value = 'muse'; sel.dispatchEvent(new Event('change', { bubbles: true })); } } },
+    actionBtn: { labelKo: '+ 클라우드 봇 등록 창 열기', labelEn: '+ Open Cloud Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service', 'muse'); } },
    },
    {
     titleKo: '2단계 · 봇 자체 대화창에 프롬프트 붙여넣기',
@@ -19358,8 +19462,7 @@ function renderOnboardingDialog() {
     regBtn.type = 'button';
     regBtn.addEventListener('click', () => {
      $('onboardingDialog').close();
-     openRegisterModal('service');
-     const sel = $('servicePreset'); if (sel) { sel.value = 'pickle'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+     openRegisterModal('service', 'pickle');
     });
     acts.append(regBtn);
     frag.append(acts);
@@ -19375,8 +19478,7 @@ function renderOnboardingDialog() {
     regBtn.type = 'button';
     regBtn.addEventListener('click', () => {
      $('onboardingDialog').close();
-     openRegisterModal('service');
-     const sel = $('servicePreset'); if (sel) { sel.value = 'muse'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+     openRegisterModal('service', 'muse');
     });
     acts.append(regBtn);
     frag.append(acts);
@@ -40345,12 +40447,31 @@ function syncR5StaticLang() {
   });
  }
 
+ // Stage 4 PR-1b: 1-card entry + spotlight tour wiring. The chat room is a modal
+ // dialog that would cover the tour and its header targets, so the tour runs on
+ // the main shell and HubBot's welcome is only seeded in the background.
+ function startOnboardingTour(replay) {
+  if (typeof openHubBotTour !== 'function') return false;
+  closeGetStartedDialog(false);
+  if (replay && typeof resetHubBotTour === 'function') resetHubBotTour();
+  if (typeof maybeSeedHubBotWelcome === 'function') void maybeSeedHubBotWelcome();
+  return openHubBotTour({
+   startStep: 0,
+   force: true,
+   onComplete: () => { if (typeof openRegisterModal === 'function') openRegisterModal('service'); },
+  });
+ }
+ // Skipping onboarding also marks the tour skipped; replay clears it again.
+ function skipOnboardingTour() {
+  try { if (_r6Storage) _r6Storage.setItem('peers_bridge.tourDismissed', '1'); } catch {}
+ }
+
  // #68 / #158-#160 Unified 5-Step Guided Onboarding Checklist Card
  function runOnboardingCardStepAction(stepId) {
   if (stepId === 'hub_connected' || stepId === 'tunnel_ready') {
    openToken(false);
   } else if (stepId === 'first_bot_online') {
-   openOnboardingDialog(2);
+   openRegisterModal('service');
   } else if (stepId === 'first_test_msg') {
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
   } else if (stepId === 'rules_configured') {
@@ -40378,6 +40499,21 @@ function syncR5StaticLang() {
    $('onboardingHubBotBtn').hidden = !hubBotSnapshot();
    $('onboardingHubBotBtn').textContent = t('허브봇과 시작하기', 'Start with HubBot');
    $('onboardingHubBotBtn').setAttribute('aria-label', t('허브봇과 시작하기', 'Start with HubBot'));
+  }
+  if ($('onboardingHubStatus')) {
+   const hubStep = computed.steps[0];
+   const hubTxt = hubStep.done ? t('허브 연결됨', 'Hub connected') : t('허브 연결 대기 중', 'Waiting for hub');
+   const botTxt = typeof hubBotSnapshot === 'function' && hubBotSnapshot() ? t('허브봇 사용 가능', 'HubBot ready') : t('허브봇 미연결', 'HubBot not available');
+   $('onboardingHubStatus').textContent = hubTxt + ' · ' + botTxt;
+   $('onboardingHubStatus').classList.toggle('is-waiting', !hubStep.done);
+  }
+  if ($('onboardingHeroHint')) {
+   $('onboardingHeroHint').textContent = t('허브·허브봇을 먼저 확인하고, 보드·대화방·인박스를 둘러본 뒤 첫 봇을 추가합니다.', 'Check your hub and HubBot, look around Board, Chat and Inbox, then add your first bot.');
+  }
+  for (const [id, ko, en] of [['onboardingStartTourBtn', '허브봇과 투어 시작', 'Start tour with HubBot'], ['onboardingReplayTourBtn', '투어 다시 보기', 'Replay tour']]) {
+   if (!$(id)) continue;
+   $(id).textContent = t(ko, en);
+   $(id).setAttribute('aria-label', t(ko, en));
   }
   if (prog) prog.textContent = computed.completedCount + ' / ' + computed.total;
   if ($('onboardingCardProgressTrack')) {
@@ -40415,7 +40551,10 @@ function syncR5StaticLang() {
  }
  function markOnboardingMilestone(step) { onboardingStore.complete(step); renderOnboardingChecklistCard(); }
  if ($('onboardingReopenGuideBtn')) $('onboardingReopenGuideBtn').addEventListener('click', () => openOnboardingDialog(1));
- if ($('onboardingDismissBtn')) $('onboardingDismissBtn').addEventListener('click', () => { writeUnifiedOnboardingDismissed(_r6Storage, true); onboardingStore.dismiss(); renderOnboardingChecklistCard(); });
+ if ($('onboardingDismissBtn')) $('onboardingDismissBtn').addEventListener('click', () => { writeUnifiedOnboardingDismissed(_r6Storage, true); skipOnboardingTour(); onboardingStore.dismiss(); renderOnboardingChecklistCard(); });
+ if ($('onboardingStartTourBtn')) $('onboardingStartTourBtn').addEventListener('click', () => startOnboardingTour(false));
+ if ($('onboardingReplayTourBtn')) $('onboardingReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
+ if ($('gsReplayTourBtn')) $('gsReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
  renderOnboardingChecklistCard();
 
  // #69 Export / Import Local UI Preferences JSON Backup
@@ -40811,7 +40950,8 @@ function syncR5StaticLang() {
    closeGetStartedDialog(false);
    if ($('tokenButton')) $('tokenButton').click();
   } else if (stepId === 'first_bot_online') {
-   if ($('gsQuickInput')) $('gsQuickInput').focus();
+   closeGetStartedDialog(false);
+   openRegisterModal('service');
   } else if (stepId === 'first_test_msg') {
    closeGetStartedDialog(false);
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
@@ -40852,11 +40992,8 @@ function syncR5StaticLang() {
   if (tpl.registerKind === 'openbot') {
    openRegisterModal('openbot');
   } else if (tpl.registerKind === 'service') {
-   openRegisterModal('service');
-   if ($('servicePreset')) {
-    $('servicePreset').value = tpl.presetKey;
-    applyServicePreset(tpl.presetKey, true);
-   }
+   const shared = typeof botAddPreset === 'function' ? botAddPreset(tpl.id) : null;
+   openRegisterModal('service', shared ? shared.servicePreset : tpl.presetKey, true);
    if (customDraft && form) {
     const aliasEl = form.elements.namedItem('alias');
     const summaryEl = form.elements.namedItem('summary');
@@ -40903,10 +41040,15 @@ function syncR5StaticLang() {
  function renderGetStartedDialog() {
   const dlg = $('getStartedDialog');
   if (!dlg) return;
+  // Local helpers: applyStaticLang() keeps its own copies function-scoped.
+  const setTxt = (sel, ko, en) => { const n = document.querySelector(sel); if (n) n.textContent = t(ko, en); };
+  const setPh = (id, ko, en) => { const n = $(id); if (n) n.placeholder = t(ko, en); };
   const computed = computeWorkspaceOnboardingSteps(buildWorkspaceOnboardingSnapshot());
   setTxt('#gsDialogTitle .kub-lbl', '시작하기', 'Get started');
   setTxt('#gsDialogSub', '워크스페이스 점검 · 1줄 봇 빌더 · 템플릿으로 바로 연결', 'Workspace checklist · 1-line bot builder · templates');
   setTxt('#gsSkipSetupBtn', '설정 건너뛰기', 'Skip setup');
+  setTxt('#gsReplayTourBtn', '투어 다시 보기', 'Replay tour');
+  if ($('gsReplayTourBtn')) $('gsReplayTourBtn').setAttribute('aria-label', t('투어 다시 보기', 'Replay tour'));
   setTxt(
    '#gsChecklistTitle',
    '워크스페이스 설정 (' + computed.completedCount + ' / ' + computed.total + ')',
@@ -40948,7 +41090,9 @@ function syncR5StaticLang() {
   if (presetBox) {
    for (const chip of presetBox.querySelectorAll('button[data-gs-preset]')) {
     const p = GS_QUICK_PRESETS.find(item => item.id === chip.dataset.gsPreset);
-    if (p) setKubBtnLabel(chip, t(p.labelKo, p.labelEn));
+    const shared = typeof botAddPreset === 'function' ? botAddPreset(chip.dataset.gsPreset) : null;
+    const label = shared || p;
+    if (label) setKubBtnLabel(chip, t(label.labelKo, label.labelEn));
    }
   }
   setTxt('#gsQuickCreateBtn', '생성 및 프롬프트 복사', 'Create & Copy Prompt');
@@ -41027,6 +41171,7 @@ function syncR5StaticLang() {
  if ($('gsSkipSetupBtn')) {
   $('gsSkipSetupBtn').addEventListener('click', () => {
    writeUnifiedOnboardingDismissed(_r6Storage, true);
+   skipOnboardingTour();
    if (typeof onboardingStore !== 'undefined' && onboardingStore && typeof onboardingStore.dismiss === 'function') onboardingStore.dismiss();
    if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
    closeGetStartedDialog(true);
