@@ -102,7 +102,7 @@ function sideChatOwningBotId(cfg) {
  }
  return '';
 }
-// Mobile web "숨김 ON/OFF" toggle: reveal hidden rooms in the list (persisted in localStorage).
+// Mobile web hidden-rooms toggle: reveal hidden rooms in the list (persisted in localStorage).
 let showHiddenRooms = false;
 try { showHiddenRooms = localStorage.getItem('peers_bridge.showHiddenRooms') === '1'; } catch {}
 // Room list scroll preservation: while the user is actively scrolling/touching
@@ -373,8 +373,8 @@ function renderMessengerSidebar(opts) {
     qTaskVisibility.dataset.action = isHiddenCompletedTaskRow ? 'restore-task-room' : 'hide-task-room';
     const taskVisibilityLbl = isHiddenCompletedTaskRow ? t('목록에 다시 보이기', 'Restore to list') : t('목록에서 숨기기', 'Hide from list');
     qTaskVisibility.title = isHiddenCompletedTaskRow
-     ? t('완료 업무방 목록에 다시 보이기', 'Restore the completed task room to the list')
-     : t('완료 업무방 목록에서 숨기기', 'Hide the completed task room from the list');
+     ? t('완료 주제방 목록에 다시 보이기', 'Restore the completed topic room to the list')
+     : t('완료 주제방 목록에서 숨기기', 'Hide the completed topic room from the list');
     qTaskVisibility.setAttribute('aria-label', taskVisibilityLbl);
     qTaskVisibility.setAttribute('aria-pressed', String(isHiddenCompletedTaskRow));
     qTaskVisibility.addEventListener('click', ev => {
@@ -423,7 +423,7 @@ function renderMessengerSidebar(opts) {
   actsRow.append(toggle);
   const addBtn = el('button', 'ktm-sidechat-add-btn', '+');
   addBtn.type = 'button';
-  const addLbl = t(directEntry.cfg.name + '에 새 사이드 채팅(업무 주제방) 만들기', 'Create a new side chat (task topic room) with ' + directEntry.cfg.name);
+  const addLbl = t(directEntry.cfg.name + '에 새 사이드 채팅(주제방) 만들기', 'Create a new side chat (topic room) with ' + directEntry.cfg.name);
   addBtn.setAttribute('aria-label', addLbl);
   addBtn.title = addLbl;
   addBtn.addEventListener('click', ev => {
@@ -718,15 +718,15 @@ function renderMessengerSidebar(opts) {
  const totalCompletedTaskRooms = visibleCompletedTaskRooms.length + hiddenCompletedTaskRooms.length;
  if (taskItems.length || hiddenCompletedTaskRooms.length) {
   const taskSec = el('div','ktm-room-sec ktm-room-sec-task');
-  taskSec.append(el('span','ktm-room-sec-title',t('📋 업무 주제방','📋 Task Topic Rooms')));
+  taskSec.append(el('span','ktm-room-sec-title',t('📋 주제방','📋 Topic Rooms')));
   const taskSecActs = el('div','ktm-task-room-sec-acts');
   const autoHideBtn = el('button', 'ktm-task-room-chip', totalCompletedTaskRooms > 0 ? t('완료 자동숨김 (' + totalCompletedTaskRooms + ')', 'Auto-hide done (' + totalCompletedTaskRooms + ')') : t('완료 자동숨김', 'Auto-hide done'));
   autoHideBtn.type = 'button';
   autoHideBtn.id = 'ktmAutoHideCompletedBtn';
   autoHideBtn.setAttribute('aria-pressed', String(hiddenTaskRoomPrefs.auto_hide_completed));
   const autoHideLbl = hiddenTaskRoomPrefs.auto_hide_completed
-   ? t('완료 업무방 자동숨김 끄기', 'Turn off auto-hide for completed task rooms')
-   : t('완료 업무방 자동숨김 켜기', 'Turn on auto-hide for completed task rooms');
+   ? t('완료 주제방 자동숨김 끄기', 'Turn off auto-hide for completed topic rooms')
+   : t('완료 주제방 자동숨김 켜기', 'Turn on auto-hide for completed topic rooms');
   autoHideBtn.setAttribute('aria-label', autoHideLbl);
   autoHideBtn.title = autoHideLbl;
   autoHideBtn.addEventListener('click', () => {
@@ -739,7 +739,7 @@ function renderMessengerSidebar(opts) {
     saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: remainingHiddenIds });
    }
    renderMessengerRooms({ force: true });
-   showToast(nextAuto ? t('완료 업무방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed task rooms.') : t('완료 업무방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed task rooms.'), 'success');
+   showToast(nextAuto ? t('완료 주제방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed topic rooms.') : t('완료 주제방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed topic rooms.'), 'success');
   });
   taskSecActs.append(autoHideBtn);
   if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);
@@ -990,7 +990,7 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
   const showSplitTopic = Boolean(cfg && !isHistory && !cfg.isTaskRoom && (cfg.type === 'direct' || cfg.type === 'group' || cfg.type === 'all' || cfg.type === 'peer_pair'));
   splitTopicBtn.hidden = !showSplitTopic;
   const splitLbl = t('주제 분리', 'Split Topic');
-  const splitTitle = t('업무 주제로 분리', 'Split to Topic Room');
+  const splitTitle = t('주제방으로 분리', 'Split to Topic Room');
   setKtmBtnLabel(splitTopicBtn, splitLbl);
   splitTopicBtn.setAttribute('aria-label', splitTitle);
   splitTopicBtn.title = splitTitle;
@@ -1295,7 +1295,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  $('ktmHistoryFoot').hidden = !isHistory;
  if (!isHistory) {
   const me = mePeer();
-  $('ktmSenderTag').textContent = me ? t('보내는 사람: 나 (' + text(me.alias) + ')', 'Sender: Me (' + text(me.alias) + ')') : t('보내는 사람: Dashboard (답장 불가 — 좌측에서 "나" 등록)', 'Sender: Dashboard (no replies — register "Me" on the left)');
+  $('ktmSenderTag').textContent = me ? t('보내는 사람: 나 (' + text(me.alias) + ')', 'Sender: Me (' + text(me.alias) + ')') : t('보내는 사람: Dashboard (답장 불가 · 좌측에서 "나" 등록)', 'Sender: Dashboard (no replies · register "Me" on the left)');
   $('ktmInput').placeholder = cfg.type === 'direct' ? t('메시지 입력… (Enter 전송 · Shift+Enter 줄바꿈)', 'Type a message… (Enter to send · Shift+Enter newline)') : t('메시지 입력… (@이름 으로 대상 지정 · Enter 전송 · Shift+Enter 줄바꿈)', 'Type a message… (@name to target · Enter to send · Shift+Enter newline)');
   updateKtmTargetSummary(cfg);
  }
@@ -1798,7 +1798,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    if (!cfg.isTaskRoom && cfg.type !== 'history' && item.id != null && text(item.text).trim()) {
     const splitBtn = el('button', 'kt-act-btn kt-split-topic-btn');
     splitBtn.type = 'button';
-    const splitBtnLabel = t('이 메시지부터 업무 주제로 분리', 'Split to task topic from here');
+    const splitBtnLabel = t('이 메시지부터 주제방으로 분리', 'Split to topic room from here');
     splitBtn.title = splitBtnLabel;
     splitBtn.setAttribute('aria-label', splitBtnLabel);
     splitBtn.append(createKubaiIcon('board', { size: 'sm' }));
@@ -2302,7 +2302,7 @@ $('messengerDialog').addEventListener('close',() => {
  resetAutoReadBaseline();
  if (voiceCallState.active) void endVoiceCall({ silent: true });
 });
-// --- Mobile Web Room List: HubBot+pinned top strip, "더보기" vertical list, 숨김 ON/OFF ---
+// --- Mobile Web Room List: HubBot+pinned top strip, "더보기" vertical list, hidden-rooms toggle ---
 // Collapsed (default <= 760px): #ktmRoomList shows only HubBot + pinned rooms as the
 // horizontal top strip. Expanded (.is-mobile-rooms-open): full vertical scrollable list.
 let ktmMobileRoomsOpen = false;
@@ -2335,7 +2335,7 @@ function syncKtmHiddenToggleBtn() {
  const btn = $('ktmHiddenToggleBtn');
  if (!btn) return;
  btn.setAttribute('aria-pressed', String(showHiddenRooms));
- btn.textContent = showHiddenRooms ? t('숨김 ON', 'Hidden ON') : t('숨김 OFF', 'Hidden OFF');
+ btn.textContent = t('숨긴 방 보기', 'Show hidden rooms');
 }
 if ($('ktmHiddenToggleBtn')) {
  syncKtmHiddenToggleBtn();

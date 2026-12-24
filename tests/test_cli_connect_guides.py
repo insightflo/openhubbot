@@ -195,7 +195,7 @@ class CliConnectGuidesTest(unittest.TestCase):
         self.assertIn("$('mcpIncludeTokenWrap').hidden = isHttpMode", DASHBOARD)
         self.assertIn("$('mcpAdvancedTools').hidden = !isAiAppMode", DASHBOARD)
         self.assertIn("보안상 이 프롬프트에는 허브 토큰을 직접 넣지 않았습니다", DASHBOARD)
-        self.assertIn("Vault(보안 저장소) 자격증명", DASHBOARD)
+        self.assertIn("볼트(보안 금고) 자격증명", DASHBOARD)
         self.assertIn("PW(비밀번호) 칸에는 허브 토큰", DASHBOARD)
 
     def test_mcp_dialog_uses_oauth_first_unified_hub_token_copy(self) -> None:
@@ -213,8 +213,13 @@ class CliConnectGuidesTest(unittest.TestCase):
         self.assertNotIn("비밀번호 복사", DASHBOARD)
         self.assertNotIn("Auth password", DASHBOARD)
         self.assertNotIn("'Copy Password'", DASHBOARD)
-        self.assertIn("syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token')", DASHBOARD)
-        self.assertIn("setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token')", DASHBOARD)
+        self.assertIn(
+            "syncMcpCopyButton('mcpCopyAuthBtn',\n"
+            "  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',\n"
+            "  boundPeerId ? 'Copy bot token' : 'Copy hub token');",
+            DASHBOARD,
+        )
+        self.assertIn("setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy hub token')", DASHBOARD)
         self.assertIn("'② Hub token (header value · only for apps without OAuth)'", DASHBOARD)
         self.assertIn("the login window then asks for your hub token (same as dashboard login)", DASHBOARD)
         self.assertIn("허브 토큰 (AI 앱 커넥터 로그인에도 사용)", DASHBOARD)
@@ -279,13 +284,13 @@ class CliConnectGuidesTest(unittest.TestCase):
 
     def test_register_and_onboarding_use_same_four_card_taxonomy(self) -> None:
         for text in (
-            "📱 앱봇 (피클 · 부이 — 대화창 + Vault ID/PW)",
-            "☁️ 클라우드 봇 — 뮤즈 (Muse)",
-            "☁️ 클라우드 봇 — 그록봇 (GrokBot)",
+            "📱 앱봇 (피클 · 부이 · 대화창 + Vault ID/PW)",
+            "☁️ 클라우드 봇 · 뮤즈 (Muse)",
+            "☁️ 클라우드 봇 · 그록봇 (GrokBot)",
             "☁️ 기타 클라우드 · 웹 봇",
             "💬 AI 앱 연결 (Claude · Cursor · MCP)",
-            "고급 · API 직접 연동 — xAI Grok API",
-            "📱 App Bot (Pickle · Bui — chat + Vault ID/PW)",
+            "고급 · API 직접 연동: xAI Grok API",
+            "📱 App Bot (Pickle · Bui · chat + Vault ID/PW)",
         ):
             self.assertIn(text, DASHBOARD)
         self.assertIn("앱봇 (피클 · 부이) · 클라우드 봇 · 내 PC/서버 봇 · AI 앱 연결", DASHBOARD)
@@ -1482,7 +1487,7 @@ console.log(JSON.stringify(out));
             "en": {
                 "prereq": ("At least one supported CLI", "claude, codex, gemini, agy, pi, opencode, grok", "No Herdr or fixed terminal ID is needed"),
                 "safety": ("--headless is the standard for screenless servers", "--cli is an always-on bot", "overwriting an existing hub.env", "token leaks", "--auto-approve", "--cwd"),
-                "verify": ("peers doctor --env-file ~/.peers-bridge/hub.env", "ONLINE badge in the hub peer list"),
+                "verify": ("peers doctor --env-file ~/.peers-bridge/hub.env", "ONLINE badge in the hub bot list"),
             },
             "ko": {
                 "prereq": ("지원 CLI(claude, codex, gemini, agy, pi, opencode, grok)", "Herdr·고정 터미널 ID 불필요"),
@@ -1502,12 +1507,12 @@ console.log(JSON.stringify(out));
             "en": {
                 "prereq": ("Herdr (hc) installed", "hc ls", "live terminal address (ID)", "without Herdr", "Headless CLI or Always-on CLI option"),
                 "safety": ("terminal value in herdr.json", "hc ls address", "duplicate separate --herdr process", "--state-dir", "overwriting existing herdr.json or hub.env", "token leaks"),
-                "verify": ("hc ls session", "hub peer list", "ONLINE"),
+                "verify": ("hc ls session", "hub bot list", "ONLINE"),
             },
             "ko": {
                 "prereq": ("Herdr(hc)가 설치된 머신", "hc ls로 살아있는 터미널 주소(ID)", "Herdr가 없는 일반 PC·서버", "Headless CLI 또는 상시 CLI 옵션"),
                 "safety": ("herdr.json의 terminal 값을 hc ls 주소", "별도 --herdr 프로세스를 중복 실행하지 말고", "--state-dir", "기존 herdr.json·hub.env 덮어쓰기", "토큰 유출 주의"),
-                "verify": ("hc ls 세션", "허브 피어 목록", "ONLINE"),
+                "verify": ("hc ls 세션", "허브 봇 목록", "ONLINE"),
             },
         }.items():
             with self.subTest(lang=lang, option="herdr"):
@@ -1540,12 +1545,12 @@ console.log(JSON.stringify(out));
             "en": {
                 "prereq": ("ACP (JSON-RPC) compatible agent executable path", "--acp-cmd <executable path> is required"),
                 "safety": ("--approval-relay", "safely auto-denies, fail-closed", "overwriting an existing hub.env", "token leaks"),
-                "verify": ("ONLINE badge in the hub peer list", "test message"),
+                "verify": ("ONLINE badge in the hub bot list", "test message"),
             },
             "ko": {
                 "prereq": ("ACP(JSON-RPC) 호환 에이전트 실행 파일 경로", "--acp-cmd <실행경로> 필수"),
                 "safety": ("--approval-relay 옵션", "안전하게 자동 거절 · fail-closed", "기존 hub.env 덮어쓰기", "토큰 유출 주의"),
-                "verify": ("허브 피어 목록에서 ONLINE 표시", "테스트 메시지 응답"),
+                "verify": ("허브 봇 목록에서 ONLINE 표시", "테스트 메시지 응답"),
             },
         }.items():
             with self.subTest(lang=lang, option="acp"):

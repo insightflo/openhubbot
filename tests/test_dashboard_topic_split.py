@@ -145,7 +145,7 @@ class DashboardTopicSplitStaticTests(unittest.TestCase):
         self.assertEqual(parser.btn_attrs.get("type"), "button")
         self.assertEqual(parser.btn_attrs.get("id"), "ktmSplitTopicBtn")
         self.assertIn("hidden", parser.btn_attrs)
-        self.assertEqual(parser.btn_attrs.get("aria-label"), "업무 주제로 분리")
+        self.assertEqual(parser.btn_attrs.get("aria-label"), "주제방으로 분리")
 
         ico_svgs = [s for s in parser.svgs if {"ktm-ico", "ktm-ico-check"} <= set(s.get("class", "").split())]
         self.assertEqual(len(ico_svgs), 1)
@@ -256,8 +256,8 @@ class DashboardTopicSplitStaticTests(unittest.TestCase):
         split_idx = rm_src.index("kt-act-btn kt-split-topic-btn")
         self.assertLess(pin_idx, split_idx)
         self.assertIn("createKubaiIcon('board', { size: 'sm' })", rm_src[split_idx : split_idx + 600])
-        self.assertIn("이 메시지부터 업무 주제로 분리", rm_src[split_idx : split_idx + 600])
-        self.assertIn("Split to task topic from here", rm_src[split_idx : split_idx + 600])
+        self.assertIn("이 메시지부터 주제방으로 분리", rm_src[split_idx : split_idx + 600])
+        self.assertIn("Split to topic room from here", rm_src[split_idx : split_idx + 600])
 
         # Clickable split notice jump pill matches /(task:(\d+))/ and opens task room
         jump_idx = rm_src.index("kt-topic-jump-btn")
@@ -443,7 +443,7 @@ register('ktmSummarizeBtn', '의견 정리', '.ktm-btn-lbl');
 register('ktmNotifyBtn', '알림', '.ktm-btn-lbl');
 register('ktmCallBtn', '통화', '.ktm-btn-lbl');
 register('ktmMuteBtn', '일시정지', '.ktm-btn-lbl');
-register('splitTopicDialogTitle', '대화 → 업무 주제로 분리', '.kub-lbl');
+register('splitTopicDialogTitle', '대화 → 주제방으로 분리', '.kub-lbl');
 for (const [id, init] of [
  ['splitTopicDialogDesc', '설명'],
  ['splitTopicCloseX', '×'],

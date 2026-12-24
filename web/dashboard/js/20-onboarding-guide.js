@@ -1144,7 +1144,7 @@ function applyStaticLang() {
  setTxt('#installApkReleasesLink .kub-lbl', '전체 릴리스 보기', 'View All Releases');
  setTxt('#installMobileCredsNote .kub-lbl', '앱 설치 후 바로 붙여넣기:', 'Paste into the app after install:');
  setTxt('#installCopyHubOrigin .kub-lbl', '허브 주소 복사', 'Copy Hub URL');
- setTxt('#installCopyHubToken .kub-lbl', '현재 토큰 복사', 'Copy Hub Token');
+ setTxt('#installCopyHubToken .kub-lbl', '허브 토큰 복사', 'Copy hub token');
  setTxt('#installAppNativeTitle .kub-lbl', '브라우저 웹앱 (PWA) 1클릭 추가', '1-Click Browser Web App (PWA)');
  setTxt('#installAppNativeNote', 'APK를 설치하지 않고 지금 브라우저에서 바로 홈 화면 웹앱(PWA)으로 추가할 수도 있습니다.', 'Prefer no APK install? Add this dashboard to your home screen as a browser web app (PWA).');
  setTxt('#installAppTriggerBtn .kub-lbl', '홈 화면에 웹앱(PWA) 추가', 'Add Web App (PWA) to Home Screen');
@@ -1199,7 +1199,7 @@ function applyStaticLang() {
  setTxt('#tab-flow .kub-lbl', '전달 로그', 'Delivery Log');
  setTxt('#peerListCardTitle', '등록된 봇 목록', 'Registered Bots');
  setTxt('#inspectorAddPeer .kub-lbl', '새 봇 추가 등록', 'Add New Bot');
- setTxt('#manageModeLabel', '봇 관리 모드', 'Bot Management');
+ setTxt('#manageModeLabel', '봇 관리', 'Bot Manager');
  setTxt('#clearSelection', '← 봇 목록', '← Back to list');
  setTxt('#editAliasLabel', '봇 이름', 'Bot name');
  setTxt('#editRoleLabel', '역할 태그', 'Role tag');
@@ -1240,7 +1240,7 @@ function applyStaticLang() {
  setTxt('#mcpUrlLabel', '① 연결 주소 (URL)', '① Connection address (URL)');
  setTxt('#mcpAuthLabel', '② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)');
  setTxt('#mcpCopyUrlBtn .kub-lbl', '주소 복사', 'Copy URL');
- setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token');
+ setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy hub token');
  setTxt('#mcpCopySnippetBtn .kub-lbl', '내용 복사', 'Copy');
  setTxt('#mcpCheckText', '앱에 붙여넣은 뒤 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 위 상태가 바로 온라인으로 바뀝니다.', 'After pasting, ask your app: "Show the connected bots." When it works, the status above turns online right away.');
  setTxt('#mcpToolsLabel', '고급 · 연결되는 협업 기능 보기 (8종)', 'Advanced · View 8 collaboration features');
@@ -1274,7 +1274,7 @@ function applyStaticLang() {
  setTxt('#tokenTitle', '허브 연결', 'Connect to your hub');
  setTxt('#savedTokenTitle .kub-lbl', '모바일 앱 연결용 복사', 'Copy for Mobile App');
  setTxt('#copyHubOrigin .kub-lbl', '허브 주소 복사', 'Copy Hub URL');
- setTxt('#copySavedToken .kub-lbl', '현재 토큰 복사', 'Copy Current Token');
+ setTxt('#copySavedToken .kub-lbl', '허브 토큰 복사', 'Copy hub token');
  setTxt('#openVoiceSettingsFromToken .kub-lbl', '음성 · 목소리 · 통화 설정', 'Voice · Voices · Call Settings');
  setTxt('#tokenInputLabel', '허브 토큰 (AI 앱 커넥터 로그인에도 사용)', 'Hub token (also used for AI app connector login)');
  setPh('tokenInput', '허브 접속 토큰 입력', 'Enter hub access token');
@@ -1374,15 +1374,15 @@ function applyStaticLang() {
  setTxt('#testServicePeer .kub-lbl', '연결 테스트', 'Test Connection');
  const presetOpts = $('servicePreset') ? $('servicePreset').options : [];
  for (const o of presetOpts) {
-  if (o.value === 'pickle') o.textContent = t('📱 앱봇 (피클 · 부이 — 대화창 + Vault ID/PW)', '📱 App Bot (Pickle · Bui — chat + Vault ID/PW)');
+  if (o.value === 'pickle') o.textContent = t('📱 앱봇 (피클 · 부이 · 대화창 + Vault ID/PW)', '📱 App Bot (Pickle · Bui · chat + Vault ID/PW)');
   else if (o.value === 'mcp') o.textContent = t('💬 AI 앱 연결 (Claude · Cursor · MCP)', '💬 Connect AI App (Claude · Cursor · MCP)');
-  else if (o.value === 'grokbot') o.textContent = t('☁️ 클라우드 봇 — 그록봇 (GrokBot)', '☁️ Cloud Bot — GrokBot');
-  else if (o.value === 'muse') o.textContent = t('☁️ 클라우드 봇 — 뮤즈 (Muse)', '☁️ Cloud Bot — Muse');
+  else if (o.value === 'grokbot') o.textContent = t('☁️ 클라우드 봇 · 그록봇 (GrokBot)', '☁️ Cloud Bot · GrokBot');
+  else if (o.value === 'muse') o.textContent = t('☁️ 클라우드 봇 · 뮤즈 (Muse)', '☁️ Cloud Bot · Muse');
   else if (o.value === 'web') o.textContent = t('☁️ 기타 클라우드 · 웹 봇', '☁️ Other Cloud / Web Bot');
- else if (o.value === 'grok') o.textContent = t('고급 · API 직접 연동 — xAI Grok API', 'Advanced · Direct API — xAI Grok API');
- else if (o.value === 'openai') o.textContent = t('고급 · API 직접 연동 — OpenAI-compatible API', 'Advanced · Direct API — OpenAI-compatible API');
- else if (o.value === 'openrouter') o.textContent = t('고급 · API 직접 연동 — OpenRouter API', 'Advanced · Direct API — OpenRouter API');
- else if (o.value === 'webhook') o.textContent = t('고급 · API 직접 연동 — Webhook Bot', 'Advanced · Direct API — Webhook Bot');
+ else if (o.value === 'grok') o.textContent = t('고급 · API 직접 연동: xAI Grok API', 'Advanced · Direct API: xAI Grok API');
+ else if (o.value === 'openai') o.textContent = t('고급 · API 직접 연동: OpenAI-compatible API', 'Advanced · Direct API: OpenAI-compatible API');
+ else if (o.value === 'openrouter') o.textContent = t('고급 · API 직접 연동: OpenRouter API', 'Advanced · Direct API: OpenRouter API');
+ else if (o.value === 'webhook') o.textContent = t('고급 · API 직접 연동: Webhook Bot', 'Advanced · Direct API: Webhook Bot');
  }
  setTxt('#editSvcEndpointLabel', '연결 주소 (URL)', 'Connection URL');
  setTxt('#editSvcModelLabel', '모델명', 'Model');
@@ -1472,7 +1472,7 @@ function applyStaticLang() {
  setTxt('#telephonyCloseBtn', '닫기', 'Close');
  setTxt('#telephonySaveBtn', '저장', 'Save');
  setTxt('#hubbotSettingsTitle .kub-lbl', '허브봇 설정', 'HubBot Settings');
- setTxt('#hubbotSettingsDesc', '구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 1단계 기본 모드로 대화할 수 있습니다.', 'Connect a subscription or LLM API key so HubBot can route tasks and guide progress. Without a connection it still chats in Stage 1 basic mode.');
+ setTxt('#hubbotSettingsDesc', '구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 LLM 미연결 상태로 대화할 수 있습니다.', 'Connect a subscription or LLM API key so HubBot can route tasks and guide progress. Without a connection it still chats with no LLM connected.');
  setTxt('#hubbotTabSub', '제공자', 'Providers');
  setTxt('#hubbotTabKey', 'LLM API 키', 'LLM API Key');
  setTxt('#hubbotTabOps', '운영 동작', 'Operations');
@@ -1623,7 +1623,7 @@ function applyStaticLang() {
  setTxt('#hubbotDefaultGuidelinesHint', '모든 허브봇에 공통으로 적용되는 공용 지침입니다. 아래 목록은 읽기 전용이며 언제나 자동 적용됩니다.', 'Public guidelines that apply to every HubBot. This list is read-only and always active.');
  setTxt('#hubbotSeedDefaultGuidelinesBtn .kub-lbl', '기본 지침 불러오기', 'Load Default Guidelines');
  setTxt('#hubbotTestBtn .kub-lbl', '연결 테스트', 'Test connection');
- setTxt('#hubbotResetBtn', '기본 모드로 초기화', 'Reset to basic mode');
+ setTxt('#hubbotResetBtn', 'LLM 미연결로 초기화', 'Reset to LLM not connected');
  setTxt('#hubbotCloseBtn', '닫기', 'Close');
  setTxt('#hubbotSaveBtn', '저장', 'Save');
  if ($('ktmHubBotSettingsBtn')) $('ktmHubBotSettingsBtn').setAttribute('aria-label', t('허브봇 설정', 'HubBot Settings'));
@@ -1690,7 +1690,7 @@ function applyStaticLang() {
  setTxt('#bulkPrioNormal', '보통', 'Normal');
  setTxt('#bulkDeleteBtn .kub-lbl', '삭제', 'Delete');
  setAria('bulkClearBtn', '선택 해제', 'Clear selection');
- setAria('taskInspectorDrawer', '업무 상세 인스펙터', 'Task inspector drawer');
+ setAria('taskInspectorDrawer', '업무 상세', 'Task details');
  setAria('taskInspectorClose', '상세 패널 닫기', 'Close task inspector');
  setTxt('#taskInspectorJumpSource .kub-lbl', '원본 메시지로 이동', 'Jump to Source Message');
  setTxt('#taskInspectorTitleLbl', '제목', 'Title');
@@ -1848,13 +1848,13 @@ function applyStaticLang() {
  setTxt('#botAvSaveBtn', '저장', 'Save');
  setAria('botAvSaveBtn', '선택한 아바타 저장', 'Save bot avatar');
  setTxt('#ktmSplitTopicBtn .ktm-btn-lbl', '주제 분리', 'Split Topic');
- setAria('ktmSplitTopicBtn', '업무 주제로 분리', 'Split to Topic Room');
- setTitle('ktmSplitTopicBtn', '업무 주제로 분리', 'Split to Topic Room');
+ setAria('ktmSplitTopicBtn', '주제방으로 분리', 'Split to Topic Room');
+ setTitle('ktmSplitTopicBtn', '주제방으로 분리', 'Split to Topic Room');
  setTxt('#ktmConfirmTaskDoneBtn .ktm-btn-lbl', '완료 확인', 'Confirm done');
  setAria('ktmConfirmTaskDoneBtn', '완료 확인', 'Confirm done');
  setTitle('ktmConfirmTaskDoneBtn', '완료 확인', 'Confirm done');
- setTxt('#splitTopicDialogTitle .kub-lbl', '대화 → 업무 주제로 분리', 'Split Chat to Task Topic');
- setTxt('#splitTopicDialogDesc', '선택한 대화 맥락을 담아 전용 업무 주제방을 만들고 바로 이동합니다.', 'Create a dedicated task topic room with selected chat context and open it.');
+ setTxt('#splitTopicDialogTitle .kub-lbl', '대화 → 주제방으로 분리', 'Split Chat to Topic Room');
+ setTxt('#splitTopicDialogDesc', '선택한 대화 맥락을 담아 전용 주제방을 만들고 바로 이동합니다.', 'Create a dedicated topic room with selected chat context and open it.');
  setAria('splitTopicCloseX', '닫기', 'Close');
  setTxt('#splitTopicTitleLbl', '주제방 업무 제목', 'Topic room task title');
  setPh('splitTopicTitleInput', '예: 로그인 오류 원인 정리', 'e.g. Investigate login error');
@@ -1885,7 +1885,7 @@ function applyStaticLang() {
    const uiLbl = uiBtn.querySelector('.kub-lbl');
    if (uiLbl) uiLbl.textContent = adv ? t('고급 도구: 켬', 'Advanced tools: On') : t('고급 도구: 끔', 'Advanced tools: Off');
    const uiAria = adv
-    ? t('고급 도구 켜짐 (클릭하여 심플 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
+    ? t('고급 도구 켜짐 (클릭하여 기본 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
     : t('고급 도구 끔 (클릭하여 고급 모드로 전환)', 'Advanced tools off (click to switch to Advanced mode)');
    uiBtn.setAttribute('aria-label', uiAria);
    uiBtn.title = uiAria;
@@ -1899,10 +1899,10 @@ function applyStaticLang() {
     const cnt = Math.max(0, Number(pill.dataset && pill.dataset.count ? pill.dataset.count : 0) || 0);
     const displayNum = cnt > 99 ? '99+' : String(cnt);
     const fullLbl = pill.querySelector('.kub-lbl');
-    if (fullLbl) fullLbl.textContent = t('결정·막힘 ' + displayNum + '건', displayNum + ' decisions');
+    if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
     const pillAria = cnt > 0
-     ? t('결정·막힘 항목 ' + cnt + '건 열기', 'Open Inbox (' + cnt + ' decisions or blockers)')
-     : t('결정·막힘 인박스 열기', 'Open Inbox');
+     ? t('승인·막힘 항목 ' + cnt + '건 열기', 'Open Inbox (' + cnt + ' approvals or blockers)')
+     : t('승인·막힘 인박스 열기', 'Open Inbox');
     pill.setAttribute('aria-label', pillAria);
     pill.title = pillAria;
    }

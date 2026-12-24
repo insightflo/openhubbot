@@ -63,7 +63,7 @@
   <div id="installMobileCreds" style="margin-top:10px;padding-top:9px;border-top:1px solid var(--ok-border);display:flex;gap:6px;flex-wrap:wrap;align-items:center">
    <span class="form-note" id="installMobileCredsNote" style="margin-right:auto"><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">앱 설치 후 바로 붙여넣기:</span></span>
    <button type="button" id="installCopyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button>
-   <button type="button" id="installCopyHubToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">현재 토큰 복사</span></button>
+   <button type="button" id="installCopyHubToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button>
   </div>
  </div>
  <div id="installIosPushHint" class="svc-step" style="border-color:var(--warn-border);background:var(--notice-bg)" hidden>
@@ -356,7 +356,7 @@
  <p id="tokenDescription" data-i18n="onboarding.token.description">Enter the hub token. It is saved in this browser and used for authenticated requests.</p>
  <div id="savedTokenTools" class="svc-box" style="margin-bottom:12px" hidden>
   <div class="svc-box-title"><span id="savedTokenTitle"><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">모바일 앱 연결용 복사</span></span><span class="badge ok" id="savedTokenState">저장됨</span></div>
-  <div class="group" style="margin-top:8px;flex-wrap:wrap"><button type="button" id="copyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button><button type="button" id="copySavedToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">현재 토큰 복사</span></button><button type="button" id="openVoiceSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="mic" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">음성 (STT·TTS·통화) 설정</span></button><button type="button" id="openTelephonySettingsFromToken"><span class="kub-ico-slot" data-kub-ico="phone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전화·문자(010) 연동</span></button><button type="button" id="openHubBotSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></button></div>
+  <div class="group" style="margin-top:8px;flex-wrap:wrap"><button type="button" id="copyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button><button type="button" id="copySavedToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button><button type="button" id="openVoiceSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="mic" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">음성 (STT·TTS·통화) 설정</span></button><button type="button" id="openTelephonySettingsFromToken"><span class="kub-ico-slot" data-kub-ico="phone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전화·문자(010) 연동</span></button><button type="button" id="openHubBotSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></button></div>
   <div id="mobilePairBlock" class="mobile-pair-block">
    <div class="mobile-pair-head">
     <label class="mobile-pair-toggle" for="pairIncludeToken"><input type="checkbox" id="pairIncludeToken"><span id="pairIncludeTokenLabel">페어링 링크에 토큰 포함 (주의)</span></label>
@@ -565,7 +565,7 @@
 </dialog>
 <dialog id="hubbotSettingsDialog" class="svc-guide-dialog" aria-labelledby="hubbotSettingsTitle" aria-describedby="hubbotSettingsDesc">
  <div class="svc-guide-head">
-  <div><h2 id="hubbotSettingsTitle"><span class="kub-ico-slot" data-kub-ico="bot" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></h2><p class="form-note" id="hubbotSettingsDesc">구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 1단계 기본 모드로 대화할 수 있습니다.</p></div>
+  <div><h2 id="hubbotSettingsTitle"><span class="kub-ico-slot" data-kub-ico="bot" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></h2><p class="form-note" id="hubbotSettingsDesc">구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 LLM 미연결 상태로 대화할 수 있습니다.</p></div>
   <button type="button" id="hubbotSettingsCloseX" aria-label="허브봇 설정 창 닫기">×</button>
  </div>
  <div id="hubbotSettingsSummary" class="hubbot-summary" role="status" aria-live="polite"></div>
@@ -1088,7 +1088,7 @@
    <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div class="svc-guide-foot">
     <button type="button" id="hubbotTestBtn"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결 테스트</span></button>
-    <button type="button" id="hubbotResetBtn">기본 모드로 초기화</button>
+    <button type="button" id="hubbotResetBtn">LLM 미연결로 초기화</button>
     <button type="button" id="hubbotCloseBtn">닫기</button>
     <button type="submit" id="hubbotSaveBtn" class="primary">저장</button>
    </div>
@@ -1115,7 +1115,7 @@
   </div>
   <div id="hermesFields" class="hermes-prereq-box" hidden></div>
   <div id="serviceFields" hidden>
-   <label><span id="svcPresetLabel">봇 종류</span><select name="service_preset" id="servicePreset"><option value="pickle">📱 앱봇 (피클 · 부이 — 대화창 + Vault ID/PW)</option><option value="mcp">💬 AI 앱 연결 (Claude · Cursor · MCP)</option><option value="grokbot">☁️ 클라우드 봇 — 그록봇 (GrokBot)</option><option value="muse">☁️ 클라우드 봇 — 뮤즈 (Muse)</option><option value="web">☁️ 기타 클라우드 · 웹 봇</option><option value="grok">고급 · API 직접 연동 — xAI Grok API</option><option value="openai">고급 · API 직접 연동 — OpenAI-compatible API</option><option value="openrouter">고급 · API 직접 연동 — OpenRouter API</option><option value="webhook">고급 · API 직접 연동 — Webhook Bot</option></select></label>
+   <label><span id="svcPresetLabel">봇 종류</span><select name="service_preset" id="servicePreset"><option value="pickle">📱 앱봇 (피클 · 부이 · 대화창 + Vault ID/PW)</option><option value="mcp">💬 AI 앱 연결 (Claude · Cursor · MCP)</option><option value="grokbot">☁️ 클라우드 봇 · 그록봇 (GrokBot)</option><option value="muse">☁️ 클라우드 봇 · 뮤즈 (Muse)</option><option value="web">☁️ 기타 클라우드 · 웹 봇</option><option value="grok">고급 · API 직접 연동: xAI Grok API</option><option value="openai">고급 · API 직접 연동: OpenAI-compatible API</option><option value="openrouter">고급 · API 직접 연동: OpenRouter API</option><option value="webhook">고급 · API 직접 연동: Webhook Bot</option></select></label>
    <label id="svcEndpointField"><span id="svcEndpointLabel">연결 주소 (URL)</span><input name="service_endpoint" id="svcEndpoint" type="url" autocomplete="off" placeholder="https://muse.ai/"></label>
    <label id="svcModelField"><span id="svcModelLabel">모델명</span><input name="service_model" id="svcModel" maxlength="128" autocomplete="off" placeholder="grok-4"></label>
    <label id="svcApiKeyField"><span id="svcApiKeyLabel">API 키 / 토큰</span><input name="service_api_key" id="svcApiKey" type="password" autocomplete="new-password" placeholder="xai-... (허브 SQLite에 안전 저장)"></label>

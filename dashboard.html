@@ -4562,7 +4562,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
  <div class="topline">
   <div class="brand"><svg class="brandmark" viewBox="0 0 32 32" aria-hidden="true"><path d="M6 9 16 16 26 9M6 23 16 16 26 23M16 3V29" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="16" r="4" fill="var(--bg)" stroke="currentColor"/><circle cx="6" cy="9" r="2" fill="currentColor"/><circle cx="26" cy="23" r="2" fill="currentColor"/></svg><div><b>OpenHubBot</b><small>Live Signal Hub</small></div><span class="dot off" id="sseDot" role="status" aria-label="Stream disconnected"></span></div>
   <nav class="pills group" aria-label="Peer visibility" id="viewFilters"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="online" aria-pressed="false">Online</button><button type="button" data-filter="offline" aria-pressed="false">Offline</button><button type="button" data-filter="managed" aria-pressed="false">Managed</button></nav>
-  <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="ceoInboxDrawer" aria-label="결정·막힘 인박스 열기" title="결정·막힘 인박스 열기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">결정·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
+  <button type="button" id="simplePendingPill" class="simple-pending-pill" aria-controls="ceoInboxDrawer" aria-label="승인·막힘 인박스 열기" title="승인·막힘 인박스 열기" hidden><span class="kub-ico-slot" data-kub-ico="inbox" data-kub-size="sm" aria-hidden="true"></span><span id="simplePendingPillLabel" class="kub-lbl simple-pending-full">승인·막힘 0건</span><span id="simplePendingPillShort" class="simple-pending-short" aria-hidden="true">0</span></button>
   <div class="group top-actions">
    <button type="button" id="openMessenger" class="chat-launch mob-primary" aria-label="대화방 열기" data-tip-ko="대화방" data-tip-en="Chat"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="kub-ico-spark"><path class="ktm-ico-duo" d="M21 12a8.5 8.5 0 0 1-12.5 7.5L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12z" fill="currentColor" fill-opacity="0.14"/><path d="M9 11.5h6M9 14.5h3.8"/></g></svg><span id="openMessengerLabel" class="btn-lbl kub-lbl">대화방</span><span id="messengerUnread" class="unread-dot" hidden>0</span></button>
    <button type="button" id="toggleBoard" class="board-launch mob-primary" aria-pressed="false" aria-label="업무 현황판 열기" title="업무 현황판 열기" data-tip-ko="업무 현황판" data-tip-en="Task Board"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="ktm-ico-check"><rect class="ktm-ico-duo" x="3.5" y="4" width="17" height="16" rx="2.5" fill="currentColor" fill-opacity="0.14"/><path d="M9 4v16M15 4v16M6.2 8.5h.1M12 8.5h.1M17.8 8.5h.1"/></g></svg><span id="toggleBoardLabel" class="btn-lbl kub-lbl">현황판</span><span id="boardReviewBadge" class="unread-dot" hidden>0</span></button>
@@ -4721,7 +4721,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    </div></section>
    </div>
    <div id="editor" hidden>
-    <header class="editor-back-bar"><button type="button" id="clearSelection" style="padding:5px 10px;font-size:12px;font-weight:600">← 봇 목록</button><span class="eyebrow" id="manageModeLabel">봇 관리 모드</span></header>
+    <header class="editor-back-bar"><button type="button" id="clearSelection" style="padding:5px 10px;font-size:12px;font-weight:600">← 봇 목록</button><span class="eyebrow" id="manageModeLabel">봇 관리</span></header>
     <section class="panel-card"><div class="panel-card-body">
      <div class="editor-head-row">
       <button type="button" id="editorAvatarBtn" class="editor-avatar-btn" aria-label="봇 아바타 변경" aria-haspopup="dialog" aria-controls="botAvatarDialog" title="클릭해 봇 아바타 변경" hidden></button>
@@ -4783,7 +4783,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      <p class="form-note" id="hostDeleteNote" hidden></p>
      <section id="peerTokensBox" class="svc-box peer-tokens-box" aria-labelledby="peerTokensTitle" hidden>
       <div class="svc-box-title"><h4 id="peerTokensTitle" class="peer-tokens-title"><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span id="peerTokensTitleText">봇별 API 토큰</span></h4><span id="peerTokensBadge" class="badge peer-tokens-badge">보안</span></div>
-      <p class="svc-inline-note peer-tokens-note" id="peerTokensNote">봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.</p>
+      <p class="svc-inline-note peer-tokens-note" id="peerTokensNote">봇별 토큰은 승인(사람만 가능)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.</p>
       <p class="form-note peer-tokens-note" id="peerTokensRotateNote">봇 기기에 허브 토큰이 남아 있으면 폐기 후에도 다시 발급받을 수 있으니, 유출 시에는 허브 토큰도 함께 바꾸세요.</p>
       <div class="peer-token-issue-row">
        <label class="peer-token-label-field" for="peerTokenLabelInput"><span id="peerTokenLabelText">토큰 이름 (선택)</span><input id="peerTokenLabelInput" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="예: 노트북 브릿지"></label>
@@ -4917,7 +4917,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
   <button type="button" id="bulkDeleteBtn" class="danger"><span class="kub-ico-slot" data-kub-ico="trash" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">삭제</span></button>
   <button type="button" id="bulkClearBtn" aria-label="선택 해제">✕</button>
  </div>
- <aside id="taskInspectorDrawer" class="task-inspector-drawer" aria-label="업무 상세 인스펙터" hidden>
+ <aside id="taskInspectorDrawer" class="task-inspector-drawer" aria-label="업무 상세" hidden>
   <header class="task-inspector-head">
    <h2 id="taskInspectorHeading">업무 상세</h2>
    <button type="button" id="taskInspectorClose" aria-label="상세 패널 닫기">×</button>
@@ -5131,7 +5131,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
     <dl class="sched-meta-grid">
      <div class="sched-meta-row"><dt>담당 봇</dt><dd><span class="sched-meta-inline"><span id="schedInspBot" class="sched-meta-value">—</span><button type="button" id="schedInspBotChatBtn" class="sched-mini-btn">대화 열기</button></span></dd></div>
      <div class="sched-meta-row"><dt>예정 시각</dt><dd><span id="schedInspTime" class="sched-meta-value sched-time">—</span></dd></div>
-     <div class="sched-meta-row"><dt>연결 작업</dt><dd><span class="sched-meta-inline"><span id="schedInspTaskId" class="sched-meta-value">—</span><button type="button" id="schedInspTaskJumpBtn" class="sched-mini-btn">작업 보기</button></span></dd></div>
+     <div class="sched-meta-row"><dt>연결 업무</dt><dd><span class="sched-meta-inline"><span id="schedInspTaskId" class="sched-meta-value">—</span><button type="button" id="schedInspTaskJumpBtn" class="sched-mini-btn">작업 보기</button></span></dd></div>
      <div class="sched-meta-row"><dt>대화방</dt><dd><span class="sched-meta-inline"><span id="schedInspRoomId" class="sched-meta-value">—</span><button type="button" id="schedInspRoomJumpBtn" class="sched-mini-btn">방 열기</button></span></dd></div>
      <div class="sched-meta-row"><dt>관리</dt><dd><span id="schedInspManagedBy" class="sched-meta-value">—</span></dd></div>
      <div class="sched-meta-row"><dt>마지막 수정</dt><dd><span id="schedInspUpdatedAt" class="sched-meta-value sched-time">—</span></dd></div>
@@ -5221,7 +5221,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
   <div id="installMobileCreds" style="margin-top:10px;padding-top:9px;border-top:1px solid var(--ok-border);display:flex;gap:6px;flex-wrap:wrap;align-items:center">
    <span class="form-note" id="installMobileCredsNote" style="margin-right:auto"><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">앱 설치 후 바로 붙여넣기:</span></span>
    <button type="button" id="installCopyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button>
-   <button type="button" id="installCopyHubToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">현재 토큰 복사</span></button>
+   <button type="button" id="installCopyHubToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button>
   </div>
  </div>
  <div id="installIosPushHint" class="svc-step" style="border-color:var(--warn-border);background:var(--notice-bg)" hidden>
@@ -5514,7 +5514,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
  <p id="tokenDescription" data-i18n="onboarding.token.description">Enter the hub token. It is saved in this browser and used for authenticated requests.</p>
  <div id="savedTokenTools" class="svc-box" style="margin-bottom:12px" hidden>
   <div class="svc-box-title"><span id="savedTokenTitle"><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">모바일 앱 연결용 복사</span></span><span class="badge ok" id="savedTokenState">저장됨</span></div>
-  <div class="group" style="margin-top:8px;flex-wrap:wrap"><button type="button" id="copyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button><button type="button" id="copySavedToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">현재 토큰 복사</span></button><button type="button" id="openVoiceSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="mic" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">음성 (STT·TTS·통화) 설정</span></button><button type="button" id="openTelephonySettingsFromToken"><span class="kub-ico-slot" data-kub-ico="phone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전화·문자(010) 연동</span></button><button type="button" id="openHubBotSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></button></div>
+  <div class="group" style="margin-top:8px;flex-wrap:wrap"><button type="button" id="copyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button><button type="button" id="copySavedToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button><button type="button" id="openVoiceSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="mic" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">음성 (STT·TTS·통화) 설정</span></button><button type="button" id="openTelephonySettingsFromToken"><span class="kub-ico-slot" data-kub-ico="phone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전화·문자(010) 연동</span></button><button type="button" id="openHubBotSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></button></div>
   <div id="mobilePairBlock" class="mobile-pair-block">
    <div class="mobile-pair-head">
     <label class="mobile-pair-toggle" for="pairIncludeToken"><input type="checkbox" id="pairIncludeToken"><span id="pairIncludeTokenLabel">페어링 링크에 토큰 포함 (주의)</span></label>
@@ -5723,7 +5723,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 </dialog>
 <dialog id="hubbotSettingsDialog" class="svc-guide-dialog" aria-labelledby="hubbotSettingsTitle" aria-describedby="hubbotSettingsDesc">
  <div class="svc-guide-head">
-  <div><h2 id="hubbotSettingsTitle"><span class="kub-ico-slot" data-kub-ico="bot" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></h2><p class="form-note" id="hubbotSettingsDesc">구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 1단계 기본 모드로 대화할 수 있습니다.</p></div>
+  <div><h2 id="hubbotSettingsTitle"><span class="kub-ico-slot" data-kub-ico="bot" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></h2><p class="form-note" id="hubbotSettingsDesc">구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 LLM 미연결 상태로 대화할 수 있습니다.</p></div>
   <button type="button" id="hubbotSettingsCloseX" aria-label="허브봇 설정 창 닫기">×</button>
  </div>
  <div id="hubbotSettingsSummary" class="hubbot-summary" role="status" aria-live="polite"></div>
@@ -6246,7 +6246,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
    <div class="svc-guide-foot">
     <button type="button" id="hubbotTestBtn"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결 테스트</span></button>
-    <button type="button" id="hubbotResetBtn">기본 모드로 초기화</button>
+    <button type="button" id="hubbotResetBtn">LLM 미연결로 초기화</button>
     <button type="button" id="hubbotCloseBtn">닫기</button>
     <button type="submit" id="hubbotSaveBtn" class="primary">저장</button>
    </div>
@@ -6273,7 +6273,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
   </div>
   <div id="hermesFields" class="hermes-prereq-box" hidden></div>
   <div id="serviceFields" hidden>
-   <label><span id="svcPresetLabel">봇 종류</span><select name="service_preset" id="servicePreset"><option value="pickle">📱 앱봇 (피클 · 부이 — 대화창 + Vault ID/PW)</option><option value="mcp">💬 AI 앱 연결 (Claude · Cursor · MCP)</option><option value="grokbot">☁️ 클라우드 봇 — 그록봇 (GrokBot)</option><option value="muse">☁️ 클라우드 봇 — 뮤즈 (Muse)</option><option value="web">☁️ 기타 클라우드 · 웹 봇</option><option value="grok">고급 · API 직접 연동 — xAI Grok API</option><option value="openai">고급 · API 직접 연동 — OpenAI-compatible API</option><option value="openrouter">고급 · API 직접 연동 — OpenRouter API</option><option value="webhook">고급 · API 직접 연동 — Webhook Bot</option></select></label>
+   <label><span id="svcPresetLabel">봇 종류</span><select name="service_preset" id="servicePreset"><option value="pickle">📱 앱봇 (피클 · 부이 · 대화창 + Vault ID/PW)</option><option value="mcp">💬 AI 앱 연결 (Claude · Cursor · MCP)</option><option value="grokbot">☁️ 클라우드 봇 · 그록봇 (GrokBot)</option><option value="muse">☁️ 클라우드 봇 · 뮤즈 (Muse)</option><option value="web">☁️ 기타 클라우드 · 웹 봇</option><option value="grok">고급 · API 직접 연동: xAI Grok API</option><option value="openai">고급 · API 직접 연동: OpenAI-compatible API</option><option value="openrouter">고급 · API 직접 연동: OpenRouter API</option><option value="webhook">고급 · API 직접 연동: Webhook Bot</option></select></label>
    <label id="svcEndpointField"><span id="svcEndpointLabel">연결 주소 (URL)</span><input name="service_endpoint" id="svcEndpoint" type="url" autocomplete="off" placeholder="https://muse.ai/"></label>
    <label id="svcModelField"><span id="svcModelLabel">모델명</span><input name="service_model" id="svcModel" maxlength="128" autocomplete="off" placeholder="grok-4"></label>
    <label id="svcApiKeyField"><span id="svcApiKeyLabel">API 키 / 토큰</span><input name="service_api_key" id="svcApiKey" type="password" autocomplete="new-password" placeholder="xai-... (허브 SQLite에 안전 저장)"></label>
@@ -6390,10 +6390,10 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
     <button type="button" class="ktm-filter-pill" data-filter="needs_you" aria-pressed="false">확인 필요</button>
     <button type="button" class="ktm-filter-pill" data-filter="unread" aria-pressed="false">안 읽음</button>
     <button type="button" class="ktm-filter-pill" data-filter="online" aria-pressed="false">온라인</button>
-    <button type="button" id="ktmHiddenToggleBtn" class="ktm-filter-pill ktm-hidden-toggle-btn" aria-pressed="false" title="숨긴 대화방 표시 켜기/끄기">숨김 OFF</button>
+    <button type="button" id="ktmHiddenToggleBtn" class="ktm-filter-pill ktm-hidden-toggle-btn" aria-pressed="false" title="숨긴 대화방 표시 켜기/끄기">숨긴 방 보기</button>
    </div>
   </div>
-  <div id="ktmMeBanner" class="ktm-me-banner" hidden><span>"나" 피어를 등록하면 봇들이 이 대화방으로 직접 답장할 수 있습니다.</span><button type="button" id="ktmCreateMe" class="primary">+ "나" 피어 등록</button></div>
+  <div id="ktmMeBanner" class="ktm-me-banner" hidden><span>"나"를 봇 목록에 등록하면 봇들이 이 대화방으로 직접 답장할 수 있습니다.</span><button type="button" id="ktmCreateMe" class="primary">+ "나" 등록</button></div>
   <div id="ktmGroupEditor" class="ktm-group-editor" hidden>
    <h4 id="ktmGroupEditorTitle">새 초대 대화방</h4>
    <input type="text" id="ktmGroupName" maxlength="48" placeholder="방 이름 (비우면 멤버 이름)">
@@ -6413,7 +6413,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      <h3 id="ktmRoomTitle" class="ktm-head-title">허브봇</h3>
      <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="허브봇 설정 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><path class="ktm-ico-duo" d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/></g></svg></button>
      <span id="ktmBotRelayBadge" class="ktm-bot-relay-badge" hidden>봇 단톡</span>
-     <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="객체로 돌아가기" title="객체로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
+     <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="연결된 일정·승인으로 돌아가기" title="연결된 일정·승인으로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
      <span id="ktmHeadOnlineBadge" class="ktm-head-online" aria-label="온라인"><span class="ktm-head-online-dot" aria-hidden="true"></span><span class="ktm-head-online-lbl">Online</span></span>
      <button type="button" id="ktmRenameBtn" class="ktm-rename-btn" hidden title="방 이름 변경" aria-label="Rename room"><span class="kub-ico-slot" data-kub-ico="edit" data-kub-size="sm" aria-hidden="true"></span></button>
      <form id="ktmRenameForm" class="ktm-rename-form" hidden>
@@ -6428,7 +6428,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    <div class="ktm-head-acts">
     <button type="button" id="ktmNextUnreadBtn" class="ktm-next-unread-btn" aria-label="다음 안 읽은 또는 확인 필요 대화방으로 이동 (Alt+Shift+↓)" title="다음 확인 필요 대화방 (Alt+Shift+↓)" hidden><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" fill="currentColor" fill-opacity="0.14"/></svg><span id="ktmNextUnreadLabel" class="ktm-btn-lbl">다음 확인</span><span id="ktmNextUnreadCount" class="ktm-next-unread-cnt ktm-btn-cnt">0</span></button>
     <button type="button" id="ktmTaskBoardBtn" class="ktm-task-pill-btn" hidden aria-label="업무 현황판에서 이 업무 보기" title="업무 현황판에서 이 업무 보기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="8" y="2" width="8" height="4" rx="1" fill="currentColor" fill-opacity="0.14"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 10h6"/><path class="ktm-ico-check" d="m9 15 2 2 4-4"/></svg><span class="ktm-btn-lbl">업무</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
-    <button type="button" id="ktmHideTaskRoomBtn" class="ktm-task-pill-btn" hidden aria-label="목록에서 숨기기" title="완료 업무방 목록에서 숨기기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z" fill="currentColor" fill-opacity="0.14"/><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="m2 2 20 20"/></svg><span class="ktm-btn-lbl kub-lbl">숨기기</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
+    <button type="button" id="ktmHideTaskRoomBtn" class="ktm-task-pill-btn" hidden aria-label="목록에서 숨기기" title="완료 주제방 목록에서 숨기기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z" fill="currentColor" fill-opacity="0.14"/><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="m2 2 20 20"/></svg><span class="ktm-btn-lbl kub-lbl">숨기기</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmArchiveGroupRoomBtn" class="ktm-archive-room-btn" hidden aria-pressed="false" aria-label="그룹방 보관" title="그룹방 보관 (대화 기록 유지)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M4 8h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z" fill="currentColor" fill-opacity="0.14"/><path d="M3 4.5h18V8H3z"/><path d="M10 12h4"/></svg><span class="ktm-btn-lbl kub-lbl">보관</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmConfirmTaskDoneBtn" class="ktm-icon-btn" hidden aria-label="완료 확인" title="완료 확인"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><path d="m7.8 12.4 2.8 2.8 5.6-6"/></svg><span class="ktm-btn-lbl">완료 확인</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <div id="ktmScopeWrap" class="ktm-scope-pill" role="group" aria-label="전송 대상 범위" hidden><button type="button" data-scope="online" aria-pressed="true"><span class="ktm-btn-lbl">온라인만</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button><button type="button" data-scope="all" aria-pressed="false"><span class="ktm-btn-lbl">전체</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button></div>
@@ -6438,7 +6438,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
     <button type="button" id="ktmMuteBtn" class="ktm-mute-btn" hidden aria-pressed="false" aria-label="이 봇 송수신 일시정지" title="이 봇의 송수신을 즉시 일시정지/재개 (대기열 즉시 비움)"><svg class="ktm-ico ktm-ico-on" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="6" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity="0.14"/><rect class="ktm-ico-duo" x="14" y="4" width="4" height="16" rx="1" fill="currentColor" fill-opacity="0.14"/></svg><svg class="ktm-ico ktm-ico-off" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" hidden><polygon class="ktm-ico-duo" points="6 4 20 12 6 20 6 4" fill="currentColor" fill-opacity="0.14"/></svg><span class="ktm-btn-lbl">일시정지</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmSummarizeBtn" class="ktm-summarize-btn" hidden aria-expanded="false" aria-controls="ktmSummaryPanel" aria-label="의견 정리" title="이 방에 모인 에이전트 의견을 한 에이전트에게 정리 요청"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="currentColor" fill-opacity="0.14"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg><span class="ktm-btn-lbl">의견 정리</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmInviteBtn" class="ktm-invite-btn" hidden aria-label="멤버 편집" title="그룹 초대 · 멤버 편집"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle class="ktm-ico-duo" cx="9" cy="7" r="4" fill="currentColor" fill-opacity="0.14"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg><span class="ktm-btn-lbl">멤버 편집</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
-    <button type="button" id="ktmSplitTopicBtn" class="ktm-split-topic-btn" hidden aria-label="업무 주제로 분리" title="업무 주제로 분리"><svg class="ktm-ico ktm-ico-check" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="13" y="3" width="8" height="7" rx="1.5" fill="currentColor" fill-opacity="0.14"/><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M6 12c0-2.5 2-4 5-4h2"/><path d="M13 18h8"/></svg><span class="ktm-btn-lbl">주제 분리</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
+    <button type="button" id="ktmSplitTopicBtn" class="ktm-split-topic-btn" hidden aria-label="주제방으로 분리" title="주제방으로 분리"><svg class="ktm-ico ktm-ico-check" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="13" y="3" width="8" height="7" rx="1.5" fill="currentColor" fill-opacity="0.14"/><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M6 12c0-2.5 2-4 5-4h2"/><path d="M13 18h8"/></svg><span class="ktm-btn-lbl">주제 분리</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmDeleteRoomBtn" class="ktm-delete-btn" hidden aria-label="방 삭제" title="방 삭제"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-lid"><path d="M3 6h18"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></g><path class="ktm-ico-duo" d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" fill="currentColor" fill-opacity="0.14"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg><span class="ktm-btn-lbl">방 삭제</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmReactionFilterBtn" class="ktm-react-filter-btn ktm-icon-tab" aria-pressed="false" aria-label="반응 있는 메시지만 보기" title="반응 있는 메시지만 필터링"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14"/><path d="m9 12 2 2 4-4"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmBookmarksBtn" class="ktm-bookmarks-btn ktm-icon-tab" aria-label="저장된 메시지 보기" aria-expanded="false" aria-controls="ktmBookmarksPopover" title="저장된 메시지 (북마크)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon class="ktm-ico-duo ktm-ico-star" points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor" fill-opacity="0.14"/></svg><span class="ktm-btn-cnt" hidden></span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
@@ -15809,7 +15809,7 @@ function refreshEditorLiveStatus() {
    notifyBtn.setAttribute('aria-pressed', String(notifyMuted));
    notifyBtn.classList.toggle('notify-muted', notifyMuted);
    notifyBtn.title = notifyMuted
-    ? t('이 봇의 알림이 꺼져 있습니다 — 클릭해 다시 켜기 (대화·작업은 계속 유지)','Alerts from this bot are muted — click to re-enable (chat & work continue)')
+    ? t('이 봇의 알림이 꺼져 있습니다 · 클릭해 다시 켜기 (대화·작업은 계속 유지)','Alerts from this bot are muted · click to re-enable (chat & work continue)')
     : t('이 봇의 알림만 끄거나 켭니다 (대화·작업은 계속 유지)','Mute or unmute alerts from this bot only (chat & work continue)');
   }
  }
@@ -15936,7 +15936,7 @@ function fillEditor() {
   $('editSvcEndpoint').value = text(svc.endpoint);
   $('editSvcModel').value = text(svc.model);
   $('editSvcApiKey').value = '';
-  $('editSvcApiKey').placeholder = svc.has_api_key ? t('저장됨 — 변경 시에만 입력','Saved — leave blank to keep') : t('API 키 또는 토큰 입력','Enter API key or token');
+  $('editSvcApiKey').placeholder = svc.has_api_key ? t('저장됨 · 바꿀 때만 입력','Saved · leave blank to keep') : t('API 키 또는 토큰 입력','Enter API key or token');
   $('editSvcSystemPrompt').value = text(svc.system_prompt);
   const showSubs = isWeb && (svc.provider === 'grokbot' || isHost(peer));
   $('editSvcSubAgentsField').hidden = !showSubs;
@@ -16175,7 +16175,7 @@ function renderHostPopoverContent() {
    } else if (isLive) {
     const regBtn = el('button','',t('+ 등록','+ Register'));
     regBtn.type = 'button';
-    regBtn.title = t('이 에이전트를 허브 피어로 등록해 1:1 대화가 가능하게 합니다', 'Register this agent as a hub peer for 1:1 chat');
+    regBtn.title = t('이 에이전트를 허브에 봇으로 등록해 1:1 대화를 엽니다', 'Register this agent as a hub bot for 1:1 chat');
     regBtn.addEventListener('click',async () => {
      regBtn.disabled = true; status('hostPopoverStatus','');
      try {
@@ -17194,7 +17194,7 @@ function renderServiceGuide() {
  dot.className = connected ? 'dot' : 'dot off';
  stText.textContent = connected
   ? t('온라인 · 허브에 연결됨', 'ONLINE · Connected to hub')
-  : t('연결 대기 중 — 아래 프롬프트를 봇 대화창에 붙여넣으세요', 'Waiting — paste the prompt below into the bot chat');
+  : t('연결 대기 중 · 아래 프롬프트를 봇 대화창에 붙여넣으세요', 'Waiting · paste the prompt below into the bot chat');
  const _setLbl = (elOrId, s) => { const n = typeof elOrId === 'string' ? $(elOrId) : elOrId; if (!n) return; const l = typeof n.querySelector === 'function' ? n.querySelector('.kub-lbl') : null; setTextIfChanged(l || n, s); };
  const banner = $('svcGuideOnlineBanner');
  const bannerChatBtn = $('svcGuideBannerChatBtn');
@@ -17699,7 +17699,7 @@ function buildAppBotVaultPrompt(peerId, label, origin, hasAuth) {
  ];
  if (hasAuth) {
   lines.push(
-   t('보안상 이 프롬프트에는 허브 토큰을 직접 넣지 않았습니다. 먼저 나에게 Vault(보안 저장소) 자격증명 입력을 요청해서 ID 칸에는 내 Peer ID(' + pid + '), PW(비밀번호) 칸에는 허브 토큰을 저장해 주세요(단일 시크릿 Vault라면 PEERS_BRIDGE_TOKEN 키에 저장).', 'For security, this prompt does not embed the raw hub token. First ask me to enter Vault (secure storage) credentials: store my Peer ID (' + pid + ') in the ID field and the hub token in the PW/password field (or under the PEERS_BRIDGE_TOKEN key for a single-secret Vault).'),
+   t('보안상 이 프롬프트에는 허브 토큰을 직접 넣지 않았습니다. 먼저 나에게 볼트(보안 금고) 자격증명 입력을 요청해서 ID 칸에는 내 Peer ID(' + pid + '), PW(비밀번호) 칸에는 허브 토큰을 저장해 주세요(단일 시크릿 Vault라면 PEERS_BRIDGE_TOKEN 키에 저장).', 'For security, this prompt does not embed the raw hub token. First ask me to enter Vault (secure storage) credentials: store my Peer ID (' + pid + ') in the ID field and the hub token in the PW/password field (or under the PEERS_BRIDGE_TOKEN key for a single-secret Vault).'),
    t('이후 모든 요청에 Authorization: Bearer <Vault의 PW/토큰>을 사용하고, 저장 직후 /list-peers를 호출해 온라인 봇 목록을 확인해 주세요. Vault PW/토큰은 대화나 로그에 다시 출력하지 마.', 'Then use Authorization: Bearer <the Vault PW/token> on every request, and immediately after saving it call /list-peers to confirm the online bot list. Never echo the Vault PW/token in chat or logs.'),
    ''
   );
@@ -17765,20 +17765,20 @@ function pcGuideTexts(ioMode) {
   return {
    prereq: t('Herdr(hc)가 설치된 머신에서 연결할 터미널을 먼저 열어둔 뒤 hc ls로 살아있는 터미널 주소(ID)를 확인하세요. Herdr가 없는 일반 PC·서버는 Headless CLI 또는 상시 CLI 옵션을 사용하세요.', 'On a machine with Herdr (hc) installed, open the terminal to connect first, then use hc ls to check the live terminal address (ID). On a regular PC or server without Herdr, use the Headless CLI or Always-on CLI option instead.'),
    safety: t('herdr.json의 terminal 값을 hc ls 주소와 정확히 일치시키세요. 같은 호스트에서 별도 --herdr 프로세스를 중복 실행하지 말고 기존 호스트 herdr.json에 세션을 추가해 브리지를 재시작하세요(분리 실행 시 --state-dir 별도 지정 필수). 기존 herdr.json·hub.env 덮어쓰기 및 토큰 유출 주의.', 'Match the terminal value in herdr.json exactly to the hc ls address. Do not run a duplicate separate --herdr process on the same host; add the session to the existing host herdr.json and restart the bridge (a separate run must pass its own --state-dir). Watch out for overwriting existing herdr.json or hub.env and for token leaks.'),
-   verify: t('브리지 재시작 후 hc ls 세션과 허브 피어 목록에서 해당 봇이 ONLINE으로 표시되는지 확인하세요.', 'After restarting the bridge, confirm in the hc ls session and the hub peer list that the bot shows ONLINE.'),
+   verify: t('브리지 재시작 후 hc ls 세션과 허브 봇 목록에서 해당 봇이 ONLINE으로 표시되는지 확인하세요.', 'After restarting the bridge, confirm in the hc ls session and the hub bot list that the bot shows ONLINE.'),
   };
  }
  if (ioMode === 'acp') {
   return {
    prereq: t('ACP(JSON-RPC) 호환 에이전트 실행 파일 경로가 준비되어 있어야 합니다(--acp-cmd <실행경로> 필수).', 'An ACP (JSON-RPC) compatible agent executable path must be ready (--acp-cmd <executable path> is required).'),
    safety: t('외부 도구 실행 승인을 허브 카드로 받으려면 --approval-relay 옵션을 사용하세요(응답 타임아웃 시 안전하게 자동 거절 · fail-closed). 기존 hub.env 덮어쓰기 및 토큰 유출 주의.', 'To receive external tool execution approvals through hub cards, use the --approval-relay option (on response timeout it safely auto-denies, fail-closed). Watch out for overwriting an existing hub.env and for token leaks.'),
-   verify: t('실행 후 허브 피어 목록에서 ONLINE 표시와 테스트 메시지 응답을 확인하세요.', 'After launch, confirm the ONLINE badge in the hub peer list and a reply to a test message.'),
+   verify: t('실행 후 허브 봇 목록에서 ONLINE 표시와 테스트 메시지 응답을 확인하세요.', 'After launch, confirm the ONLINE badge in the hub bot list and a reply to a test message.'),
   };
  }
  return {
   prereq: t('지원 CLI(claude, codex, gemini, agy, pi, opencode, grok) 중 1개 이상 설치·로그인 완료. Herdr·고정 터미널 ID 불필요(peers 리드가 없는 일반 PC·서버 표준 경로).', 'At least one supported CLI (claude, codex, gemini, agy, pi, opencode, grok) is installed and signed in. No Herdr or fixed terminal ID is needed (the standard path for a regular PC or server with no peers lead).'),
   safety: t('--headless는 화면 없는 서버·백그라운드 표준, --cli는 터미널을 보며 쓰는 상시 봇입니다. 기존 hub.env 덮어쓰기·토큰 유출에 주의하고, --auto-approve 등 자동 승인은 신뢰하는 작업 폴더(--cwd)에서만 사용하세요.', '--headless is the standard for screenless servers and background use, while --cli is an always-on bot you use in a visible terminal. Watch out for overwriting an existing hub.env and for token leaks, and use auto-approval flags such as --auto-approve only in a trusted working folder (--cwd).'),
-  verify: t('실행 후 peers doctor --env-file ~/.peers-bridge/hub.env로 점검하고 허브 피어 목록에서 ONLINE 표시를 확인하세요.', 'After launch, check with peers doctor --env-file ~/.peers-bridge/hub.env and confirm the ONLINE badge in the hub peer list.'),
+  verify: t('실행 후 peers doctor --env-file ~/.peers-bridge/hub.env로 점검하고 허브 봇 목록에서 ONLINE 표시를 확인하세요.', 'After launch, check with peers doctor --env-file ~/.peers-bridge/hub.env and confirm the ONLINE badge in the hub bot list.'),
  };
 }
 function renderMcpDialog() {
@@ -17800,13 +17800,16 @@ function renderMcpDialog() {
  if (dot) dot.className = connected ? 'dot' : 'dot off';
  if (statusText) statusText.textContent = connected
   ? t('연결됨 (온라인)', 'Connected (online)')
-  : t('연결 대기 중 — 아래 안내를 끝내면 자동으로 온라인이 됩니다', 'Waiting — finish the steps below and the bot will come online automatically');
+  : t('연결 대기 중 · 아래 안내를 끝내면 자동으로 온라인이 됩니다', 'Waiting · finish the steps below and the bot will come online automatically');
  setTextIfChanged($('mcpStep1Title'), t('1 · 봇이 어디서 살고 있나요?', '1 · Where does your bot live?'));
  setTextIfChanged($('mcpStep2Title'), t('2 · 따라하기', '2 · Follow these steps'));
  setTextIfChanged($('mcpStep3Title'), t('3 · 연결 확인하기', '3 · Check the connection'));
  setTextIfChanged($('mcpIncludeTokenLabel'), t('토큰 포함', 'Include token'));
  setTextIfChanged($('mcpUrlLabel'), t('① 연결 주소 (URL)', '① Connection address (URL)'));
- setTextIfChanged($('mcpAuthLabel'), t('② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)'));
+ const boundPeerId = text(mcpDialogPeerId).trim();
+ setTextIfChanged($('mcpAuthLabel'), boundPeerId
+  ? t('② 이 봇 전용 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Bot token (header value · only for apps without OAuth)')
+  : t('② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)'));
  setTextIfChanged($('mcpCheckText'), t('붙여넣은 뒤 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 위 상태가 바로 온라인으로 바뀝니다.', 'After pasting, ask your app: "Show the connected bots." When it works, the status above turns online right away.'));
  setTextIfChanged($('mcpToolsLabel'), t('고급 · 연결되는 협업 기능 보기 (8종)', 'Advanced · View 8 collaboration features'));
  setTextIfChanged($('mcpPickleVaultTitle'), t('앱봇 Vault 로그인 정보', 'App Bot Vault Credentials'));
@@ -17834,10 +17837,11 @@ function renderMcpDialog() {
  const cliOnlyPills = $('mcpCliOnlyPills') || document.querySelector('#mcpCliOnlyDetails .pills.group');
  if (cliOnlyPills) cliOnlyPills.setAttribute('aria-label', t('터미널 MCP 도구 선택', 'Select terminal MCP tool'));
  syncMcpCopyButton('mcpCopyUrlBtn', '주소 복사', 'Copy URL');
- syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token');
+ syncMcpCopyButton('mcpCopyAuthBtn',
+  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
+  boundPeerId ? 'Copy bot token' : 'Copy hub token');
  syncMcpCopyButton('mcpCopySnippetBtn', '내용 복사', 'Copy');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
- const boundPeerId = text(mcpDialogPeerId).trim();
  syncMcpCopyButton('mcpCopyPickleTokenBtn',
   boundPeerId ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
   boundPeerId ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
@@ -17864,7 +17868,7 @@ function renderMcpDialog() {
  const tokenToggle = $('mcpIncludeToken');
  if (tokenToggle) tokenToggle.disabled = !hasSavedToken;
  setTextIfChanged($('mcpUrlBox'), baseUrl);
- setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 — 이 허브는 열린 모드이므로 비밀번호가 필요 없습니다', 'No auth required — this open hub does not need a password'));
+ setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 · 열린 허브라 허브 토큰이 필요 없습니다', 'No auth required · this open hub does not need a hub token'));
  if ($('mcpCopyAuthBtn')) $('mcpCopyAuthBtn').hidden = !authVal;
 
  const cat = mcpFormatCategory(mcpDialogFormat);
@@ -17997,7 +18001,7 @@ function renderMcpDialog() {
   }, null, 2));
  } else {
   setTextIfChanged($('mcpWhereHint'), t(
-   '1. 사용하는 AI 앱의 연결 또는 확장 설정을 열어 주세요.\n2. 주소 입력 칸에 ① 연결 주소를 붙여넣으세요.\n3. 비밀번호 입력 칸에 ② 값을 붙여넣고 저장하세요. (인증이 꺼진 허브는 비밀번호 칸을 비워 두세요)',
+   '1. 사용하는 AI 앱의 연결 또는 확장 설정을 열어 주세요.\n2. 주소 입력 칸에 ① 연결 주소를 붙여넣으세요.\n3. 앱의 비밀번호 칸에 ② 허브 토큰을 붙여넣고 저장하세요. (인증이 꺼진 허브는 비밀번호 칸을 비워 두세요)',
    '1. Open your AI app\'s connection or extension settings.\n2. Paste ① into the address field.\n3. Paste ② into the password field and save. (Leave the password empty on a no-auth hub.)'
   ));
  }
@@ -18368,7 +18372,7 @@ function renderMobilePairQr() {
  const includeToken = Boolean($('pairIncludeToken') && $('pairIncludeToken').checked);
  if (note) {
   note.textContent = includeToken
-   ? t('⚠️ 토큰 포함 QR — 화면 공유·캡처에 주의하세요 (URL #fragment 사용)', '⚠️ Token included in QR — avoid screen sharing (uses URL #fragment)')
+   ? t('⚠️ 토큰 포함 QR · 화면 공유·캡처에 주의하세요 (URL #fragment 사용)', '⚠️ Token included in QR · avoid screen sharing (uses URL #fragment)')
    : t('모바일 앱에서 스캔해 허브 주소를 바로 연결하세요 (토큰 미포함 안전 모드).', 'Scan in the mobile app to pair this hub (safe mode without token).');
  }
 }
@@ -19700,7 +19704,7 @@ function applyStaticLang() {
  setTxt('#installApkReleasesLink .kub-lbl', '전체 릴리스 보기', 'View All Releases');
  setTxt('#installMobileCredsNote .kub-lbl', '앱 설치 후 바로 붙여넣기:', 'Paste into the app after install:');
  setTxt('#installCopyHubOrigin .kub-lbl', '허브 주소 복사', 'Copy Hub URL');
- setTxt('#installCopyHubToken .kub-lbl', '현재 토큰 복사', 'Copy Hub Token');
+ setTxt('#installCopyHubToken .kub-lbl', '허브 토큰 복사', 'Copy hub token');
  setTxt('#installAppNativeTitle .kub-lbl', '브라우저 웹앱 (PWA) 1클릭 추가', '1-Click Browser Web App (PWA)');
  setTxt('#installAppNativeNote', 'APK를 설치하지 않고 지금 브라우저에서 바로 홈 화면 웹앱(PWA)으로 추가할 수도 있습니다.', 'Prefer no APK install? Add this dashboard to your home screen as a browser web app (PWA).');
  setTxt('#installAppTriggerBtn .kub-lbl', '홈 화면에 웹앱(PWA) 추가', 'Add Web App (PWA) to Home Screen');
@@ -19755,7 +19759,7 @@ function applyStaticLang() {
  setTxt('#tab-flow .kub-lbl', '전달 로그', 'Delivery Log');
  setTxt('#peerListCardTitle', '등록된 봇 목록', 'Registered Bots');
  setTxt('#inspectorAddPeer .kub-lbl', '새 봇 추가 등록', 'Add New Bot');
- setTxt('#manageModeLabel', '봇 관리 모드', 'Bot Management');
+ setTxt('#manageModeLabel', '봇 관리', 'Bot Manager');
  setTxt('#clearSelection', '← 봇 목록', '← Back to list');
  setTxt('#editAliasLabel', '봇 이름', 'Bot name');
  setTxt('#editRoleLabel', '역할 태그', 'Role tag');
@@ -19796,7 +19800,7 @@ function applyStaticLang() {
  setTxt('#mcpUrlLabel', '① 연결 주소 (URL)', '① Connection address (URL)');
  setTxt('#mcpAuthLabel', '② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)');
  setTxt('#mcpCopyUrlBtn .kub-lbl', '주소 복사', 'Copy URL');
- setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token');
+ setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy hub token');
  setTxt('#mcpCopySnippetBtn .kub-lbl', '내용 복사', 'Copy');
  setTxt('#mcpCheckText', '앱에 붙여넣은 뒤 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 위 상태가 바로 온라인으로 바뀝니다.', 'After pasting, ask your app: "Show the connected bots." When it works, the status above turns online right away.');
  setTxt('#mcpToolsLabel', '고급 · 연결되는 협업 기능 보기 (8종)', 'Advanced · View 8 collaboration features');
@@ -19830,7 +19834,7 @@ function applyStaticLang() {
  setTxt('#tokenTitle', '허브 연결', 'Connect to your hub');
  setTxt('#savedTokenTitle .kub-lbl', '모바일 앱 연결용 복사', 'Copy for Mobile App');
  setTxt('#copyHubOrigin .kub-lbl', '허브 주소 복사', 'Copy Hub URL');
- setTxt('#copySavedToken .kub-lbl', '현재 토큰 복사', 'Copy Current Token');
+ setTxt('#copySavedToken .kub-lbl', '허브 토큰 복사', 'Copy hub token');
  setTxt('#openVoiceSettingsFromToken .kub-lbl', '음성 · 목소리 · 통화 설정', 'Voice · Voices · Call Settings');
  setTxt('#tokenInputLabel', '허브 토큰 (AI 앱 커넥터 로그인에도 사용)', 'Hub token (also used for AI app connector login)');
  setPh('tokenInput', '허브 접속 토큰 입력', 'Enter hub access token');
@@ -19930,15 +19934,15 @@ function applyStaticLang() {
  setTxt('#testServicePeer .kub-lbl', '연결 테스트', 'Test Connection');
  const presetOpts = $('servicePreset') ? $('servicePreset').options : [];
  for (const o of presetOpts) {
-  if (o.value === 'pickle') o.textContent = t('📱 앱봇 (피클 · 부이 — 대화창 + Vault ID/PW)', '📱 App Bot (Pickle · Bui — chat + Vault ID/PW)');
+  if (o.value === 'pickle') o.textContent = t('📱 앱봇 (피클 · 부이 · 대화창 + Vault ID/PW)', '📱 App Bot (Pickle · Bui · chat + Vault ID/PW)');
   else if (o.value === 'mcp') o.textContent = t('💬 AI 앱 연결 (Claude · Cursor · MCP)', '💬 Connect AI App (Claude · Cursor · MCP)');
-  else if (o.value === 'grokbot') o.textContent = t('☁️ 클라우드 봇 — 그록봇 (GrokBot)', '☁️ Cloud Bot — GrokBot');
-  else if (o.value === 'muse') o.textContent = t('☁️ 클라우드 봇 — 뮤즈 (Muse)', '☁️ Cloud Bot — Muse');
+  else if (o.value === 'grokbot') o.textContent = t('☁️ 클라우드 봇 · 그록봇 (GrokBot)', '☁️ Cloud Bot · GrokBot');
+  else if (o.value === 'muse') o.textContent = t('☁️ 클라우드 봇 · 뮤즈 (Muse)', '☁️ Cloud Bot · Muse');
   else if (o.value === 'web') o.textContent = t('☁️ 기타 클라우드 · 웹 봇', '☁️ Other Cloud / Web Bot');
- else if (o.value === 'grok') o.textContent = t('고급 · API 직접 연동 — xAI Grok API', 'Advanced · Direct API — xAI Grok API');
- else if (o.value === 'openai') o.textContent = t('고급 · API 직접 연동 — OpenAI-compatible API', 'Advanced · Direct API — OpenAI-compatible API');
- else if (o.value === 'openrouter') o.textContent = t('고급 · API 직접 연동 — OpenRouter API', 'Advanced · Direct API — OpenRouter API');
- else if (o.value === 'webhook') o.textContent = t('고급 · API 직접 연동 — Webhook Bot', 'Advanced · Direct API — Webhook Bot');
+ else if (o.value === 'grok') o.textContent = t('고급 · API 직접 연동: xAI Grok API', 'Advanced · Direct API: xAI Grok API');
+ else if (o.value === 'openai') o.textContent = t('고급 · API 직접 연동: OpenAI-compatible API', 'Advanced · Direct API: OpenAI-compatible API');
+ else if (o.value === 'openrouter') o.textContent = t('고급 · API 직접 연동: OpenRouter API', 'Advanced · Direct API: OpenRouter API');
+ else if (o.value === 'webhook') o.textContent = t('고급 · API 직접 연동: Webhook Bot', 'Advanced · Direct API: Webhook Bot');
  }
  setTxt('#editSvcEndpointLabel', '연결 주소 (URL)', 'Connection URL');
  setTxt('#editSvcModelLabel', '모델명', 'Model');
@@ -20028,7 +20032,7 @@ function applyStaticLang() {
  setTxt('#telephonyCloseBtn', '닫기', 'Close');
  setTxt('#telephonySaveBtn', '저장', 'Save');
  setTxt('#hubbotSettingsTitle .kub-lbl', '허브봇 설정', 'HubBot Settings');
- setTxt('#hubbotSettingsDesc', '구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 1단계 기본 모드로 대화할 수 있습니다.', 'Connect a subscription or LLM API key so HubBot can route tasks and guide progress. Without a connection it still chats in Stage 1 basic mode.');
+ setTxt('#hubbotSettingsDesc', '구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 LLM 미연결 상태로 대화할 수 있습니다.', 'Connect a subscription or LLM API key so HubBot can route tasks and guide progress. Without a connection it still chats with no LLM connected.');
  setTxt('#hubbotTabSub', '제공자', 'Providers');
  setTxt('#hubbotTabKey', 'LLM API 키', 'LLM API Key');
  setTxt('#hubbotTabOps', '운영 동작', 'Operations');
@@ -20179,7 +20183,7 @@ function applyStaticLang() {
  setTxt('#hubbotDefaultGuidelinesHint', '모든 허브봇에 공통으로 적용되는 공용 지침입니다. 아래 목록은 읽기 전용이며 언제나 자동 적용됩니다.', 'Public guidelines that apply to every HubBot. This list is read-only and always active.');
  setTxt('#hubbotSeedDefaultGuidelinesBtn .kub-lbl', '기본 지침 불러오기', 'Load Default Guidelines');
  setTxt('#hubbotTestBtn .kub-lbl', '연결 테스트', 'Test connection');
- setTxt('#hubbotResetBtn', '기본 모드로 초기화', 'Reset to basic mode');
+ setTxt('#hubbotResetBtn', 'LLM 미연결로 초기화', 'Reset to LLM not connected');
  setTxt('#hubbotCloseBtn', '닫기', 'Close');
  setTxt('#hubbotSaveBtn', '저장', 'Save');
  if ($('ktmHubBotSettingsBtn')) $('ktmHubBotSettingsBtn').setAttribute('aria-label', t('허브봇 설정', 'HubBot Settings'));
@@ -20246,7 +20250,7 @@ function applyStaticLang() {
  setTxt('#bulkPrioNormal', '보통', 'Normal');
  setTxt('#bulkDeleteBtn .kub-lbl', '삭제', 'Delete');
  setAria('bulkClearBtn', '선택 해제', 'Clear selection');
- setAria('taskInspectorDrawer', '업무 상세 인스펙터', 'Task inspector drawer');
+ setAria('taskInspectorDrawer', '업무 상세', 'Task details');
  setAria('taskInspectorClose', '상세 패널 닫기', 'Close task inspector');
  setTxt('#taskInspectorJumpSource .kub-lbl', '원본 메시지로 이동', 'Jump to Source Message');
  setTxt('#taskInspectorTitleLbl', '제목', 'Title');
@@ -20404,13 +20408,13 @@ function applyStaticLang() {
  setTxt('#botAvSaveBtn', '저장', 'Save');
  setAria('botAvSaveBtn', '선택한 아바타 저장', 'Save bot avatar');
  setTxt('#ktmSplitTopicBtn .ktm-btn-lbl', '주제 분리', 'Split Topic');
- setAria('ktmSplitTopicBtn', '업무 주제로 분리', 'Split to Topic Room');
- setTitle('ktmSplitTopicBtn', '업무 주제로 분리', 'Split to Topic Room');
+ setAria('ktmSplitTopicBtn', '주제방으로 분리', 'Split to Topic Room');
+ setTitle('ktmSplitTopicBtn', '주제방으로 분리', 'Split to Topic Room');
  setTxt('#ktmConfirmTaskDoneBtn .ktm-btn-lbl', '완료 확인', 'Confirm done');
  setAria('ktmConfirmTaskDoneBtn', '완료 확인', 'Confirm done');
  setTitle('ktmConfirmTaskDoneBtn', '완료 확인', 'Confirm done');
- setTxt('#splitTopicDialogTitle .kub-lbl', '대화 → 업무 주제로 분리', 'Split Chat to Task Topic');
- setTxt('#splitTopicDialogDesc', '선택한 대화 맥락을 담아 전용 업무 주제방을 만들고 바로 이동합니다.', 'Create a dedicated task topic room with selected chat context and open it.');
+ setTxt('#splitTopicDialogTitle .kub-lbl', '대화 → 주제방으로 분리', 'Split Chat to Topic Room');
+ setTxt('#splitTopicDialogDesc', '선택한 대화 맥락을 담아 전용 주제방을 만들고 바로 이동합니다.', 'Create a dedicated topic room with selected chat context and open it.');
  setAria('splitTopicCloseX', '닫기', 'Close');
  setTxt('#splitTopicTitleLbl', '주제방 업무 제목', 'Topic room task title');
  setPh('splitTopicTitleInput', '예: 로그인 오류 원인 정리', 'e.g. Investigate login error');
@@ -20441,7 +20445,7 @@ function applyStaticLang() {
    const uiLbl = uiBtn.querySelector('.kub-lbl');
    if (uiLbl) uiLbl.textContent = adv ? t('고급 도구: 켬', 'Advanced tools: On') : t('고급 도구: 끔', 'Advanced tools: Off');
    const uiAria = adv
-    ? t('고급 도구 켜짐 (클릭하여 심플 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
+    ? t('고급 도구 켜짐 (클릭하여 기본 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
     : t('고급 도구 끔 (클릭하여 고급 모드로 전환)', 'Advanced tools off (click to switch to Advanced mode)');
    uiBtn.setAttribute('aria-label', uiAria);
    uiBtn.title = uiAria;
@@ -20455,10 +20459,10 @@ function applyStaticLang() {
     const cnt = Math.max(0, Number(pill.dataset && pill.dataset.count ? pill.dataset.count : 0) || 0);
     const displayNum = cnt > 99 ? '99+' : String(cnt);
     const fullLbl = pill.querySelector('.kub-lbl');
-    if (fullLbl) fullLbl.textContent = t('결정·막힘 ' + displayNum + '건', displayNum + ' decisions');
+    if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
     const pillAria = cnt > 0
-     ? t('결정·막힘 항목 ' + cnt + '건 열기', 'Open Inbox (' + cnt + ' decisions or blockers)')
-     : t('결정·막힘 인박스 열기', 'Open Inbox');
+     ? t('승인·막힘 항목 ' + cnt + '건 열기', 'Open Inbox (' + cnt + ' approvals or blockers)')
+     : t('승인·막힘 인박스 열기', 'Open Inbox');
     pill.setAttribute('aria-label', pillAria);
     pill.title = pillAria;
    }
@@ -24018,7 +24022,7 @@ function sideChatOwningBotId(cfg) {
  }
  return '';
 }
-// Mobile web "숨김 ON/OFF" toggle: reveal hidden rooms in the list (persisted in localStorage).
+// Mobile web hidden-rooms toggle: reveal hidden rooms in the list (persisted in localStorage).
 let showHiddenRooms = false;
 try { showHiddenRooms = localStorage.getItem('peers_bridge.showHiddenRooms') === '1'; } catch {}
 // Room list scroll preservation: while the user is actively scrolling/touching
@@ -24289,8 +24293,8 @@ function renderMessengerSidebar(opts) {
     qTaskVisibility.dataset.action = isHiddenCompletedTaskRow ? 'restore-task-room' : 'hide-task-room';
     const taskVisibilityLbl = isHiddenCompletedTaskRow ? t('목록에 다시 보이기', 'Restore to list') : t('목록에서 숨기기', 'Hide from list');
     qTaskVisibility.title = isHiddenCompletedTaskRow
-     ? t('완료 업무방 목록에 다시 보이기', 'Restore the completed task room to the list')
-     : t('완료 업무방 목록에서 숨기기', 'Hide the completed task room from the list');
+     ? t('완료 주제방 목록에 다시 보이기', 'Restore the completed topic room to the list')
+     : t('완료 주제방 목록에서 숨기기', 'Hide the completed topic room from the list');
     qTaskVisibility.setAttribute('aria-label', taskVisibilityLbl);
     qTaskVisibility.setAttribute('aria-pressed', String(isHiddenCompletedTaskRow));
     qTaskVisibility.addEventListener('click', ev => {
@@ -24339,7 +24343,7 @@ function renderMessengerSidebar(opts) {
   actsRow.append(toggle);
   const addBtn = el('button', 'ktm-sidechat-add-btn', '+');
   addBtn.type = 'button';
-  const addLbl = t(directEntry.cfg.name + '에 새 사이드 채팅(업무 주제방) 만들기', 'Create a new side chat (task topic room) with ' + directEntry.cfg.name);
+  const addLbl = t(directEntry.cfg.name + '에 새 사이드 채팅(주제방) 만들기', 'Create a new side chat (topic room) with ' + directEntry.cfg.name);
   addBtn.setAttribute('aria-label', addLbl);
   addBtn.title = addLbl;
   addBtn.addEventListener('click', ev => {
@@ -24634,15 +24638,15 @@ function renderMessengerSidebar(opts) {
  const totalCompletedTaskRooms = visibleCompletedTaskRooms.length + hiddenCompletedTaskRooms.length;
  if (taskItems.length || hiddenCompletedTaskRooms.length) {
   const taskSec = el('div','ktm-room-sec ktm-room-sec-task');
-  taskSec.append(el('span','ktm-room-sec-title',t('📋 업무 주제방','📋 Task Topic Rooms')));
+  taskSec.append(el('span','ktm-room-sec-title',t('📋 주제방','📋 Topic Rooms')));
   const taskSecActs = el('div','ktm-task-room-sec-acts');
   const autoHideBtn = el('button', 'ktm-task-room-chip', totalCompletedTaskRooms > 0 ? t('완료 자동숨김 (' + totalCompletedTaskRooms + ')', 'Auto-hide done (' + totalCompletedTaskRooms + ')') : t('완료 자동숨김', 'Auto-hide done'));
   autoHideBtn.type = 'button';
   autoHideBtn.id = 'ktmAutoHideCompletedBtn';
   autoHideBtn.setAttribute('aria-pressed', String(hiddenTaskRoomPrefs.auto_hide_completed));
   const autoHideLbl = hiddenTaskRoomPrefs.auto_hide_completed
-   ? t('완료 업무방 자동숨김 끄기', 'Turn off auto-hide for completed task rooms')
-   : t('완료 업무방 자동숨김 켜기', 'Turn on auto-hide for completed task rooms');
+   ? t('완료 주제방 자동숨김 끄기', 'Turn off auto-hide for completed topic rooms')
+   : t('완료 주제방 자동숨김 켜기', 'Turn on auto-hide for completed topic rooms');
   autoHideBtn.setAttribute('aria-label', autoHideLbl);
   autoHideBtn.title = autoHideLbl;
   autoHideBtn.addEventListener('click', () => {
@@ -24655,7 +24659,7 @@ function renderMessengerSidebar(opts) {
     saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: remainingHiddenIds });
    }
    renderMessengerRooms({ force: true });
-   showToast(nextAuto ? t('완료 업무방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed task rooms.') : t('완료 업무방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed task rooms.'), 'success');
+   showToast(nextAuto ? t('완료 주제방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed topic rooms.') : t('완료 주제방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed topic rooms.'), 'success');
   });
   taskSecActs.append(autoHideBtn);
   if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);
@@ -24906,7 +24910,7 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
   const showSplitTopic = Boolean(cfg && !isHistory && !cfg.isTaskRoom && (cfg.type === 'direct' || cfg.type === 'group' || cfg.type === 'all' || cfg.type === 'peer_pair'));
   splitTopicBtn.hidden = !showSplitTopic;
   const splitLbl = t('주제 분리', 'Split Topic');
-  const splitTitle = t('업무 주제로 분리', 'Split to Topic Room');
+  const splitTitle = t('주제방으로 분리', 'Split to Topic Room');
   setKtmBtnLabel(splitTopicBtn, splitLbl);
   splitTopicBtn.setAttribute('aria-label', splitTitle);
   splitTopicBtn.title = splitTitle;
@@ -25211,7 +25215,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  $('ktmHistoryFoot').hidden = !isHistory;
  if (!isHistory) {
   const me = mePeer();
-  $('ktmSenderTag').textContent = me ? t('보내는 사람: 나 (' + text(me.alias) + ')', 'Sender: Me (' + text(me.alias) + ')') : t('보내는 사람: Dashboard (답장 불가 — 좌측에서 "나" 등록)', 'Sender: Dashboard (no replies — register "Me" on the left)');
+  $('ktmSenderTag').textContent = me ? t('보내는 사람: 나 (' + text(me.alias) + ')', 'Sender: Me (' + text(me.alias) + ')') : t('보내는 사람: Dashboard (답장 불가 · 좌측에서 "나" 등록)', 'Sender: Dashboard (no replies · register "Me" on the left)');
   $('ktmInput').placeholder = cfg.type === 'direct' ? t('메시지 입력… (Enter 전송 · Shift+Enter 줄바꿈)', 'Type a message… (Enter to send · Shift+Enter newline)') : t('메시지 입력… (@이름 으로 대상 지정 · Enter 전송 · Shift+Enter 줄바꿈)', 'Type a message… (@name to target · Enter to send · Shift+Enter newline)');
   updateKtmTargetSummary(cfg);
  }
@@ -25714,7 +25718,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    if (!cfg.isTaskRoom && cfg.type !== 'history' && item.id != null && text(item.text).trim()) {
     const splitBtn = el('button', 'kt-act-btn kt-split-topic-btn');
     splitBtn.type = 'button';
-    const splitBtnLabel = t('이 메시지부터 업무 주제로 분리', 'Split to task topic from here');
+    const splitBtnLabel = t('이 메시지부터 주제방으로 분리', 'Split to topic room from here');
     splitBtn.title = splitBtnLabel;
     splitBtn.setAttribute('aria-label', splitBtnLabel);
     splitBtn.append(createKubaiIcon('board', { size: 'sm' }));
@@ -26218,7 +26222,7 @@ $('messengerDialog').addEventListener('close',() => {
  resetAutoReadBaseline();
  if (voiceCallState.active) void endVoiceCall({ silent: true });
 });
-// --- Mobile Web Room List: HubBot+pinned top strip, "더보기" vertical list, 숨김 ON/OFF ---
+// --- Mobile Web Room List: HubBot+pinned top strip, "더보기" vertical list, hidden-rooms toggle ---
 // Collapsed (default <= 760px): #ktmRoomList shows only HubBot + pinned rooms as the
 // horizontal top strip. Expanded (.is-mobile-rooms-open): full vertical scrollable list.
 let ktmMobileRoomsOpen = false;
@@ -26251,7 +26255,7 @@ function syncKtmHiddenToggleBtn() {
  const btn = $('ktmHiddenToggleBtn');
  if (!btn) return;
  btn.setAttribute('aria-pressed', String(showHiddenRooms));
- btn.textContent = showHiddenRooms ? t('숨김 ON', 'Hidden ON') : t('숨김 OFF', 'Hidden OFF');
+ btn.textContent = t('숨긴 방 보기', 'Show hidden rooms');
 }
 if ($('ktmHiddenToggleBtn')) {
  syncKtmHiddenToggleBtn();
@@ -27259,7 +27263,7 @@ function renderKtmBotPanel() {
  pane.append(head);
  const tabs = el('div', 'ktm-bot-panel-tabs');
  tabs.setAttribute('role', 'tablist');
- tabs.setAttribute('aria-label', t('봇 인스펙터 탭', 'Bot inspector tabs'));
+ tabs.setAttribute('aria-label', t('봇 관리 탭', 'Bot Manager tabs'));
  for (const def of botPanelTabDefs(model)) {
   const tab = el('button', 'ktm-bp-tab' + (botPanelState.activeTab === def.id ? ' is-active' : ''));
   tab.type = 'button';
@@ -27278,14 +27282,14 @@ function renderKtmBotPanel() {
  pane.append(tabs);
  const body = el('div', 'ktm-bot-panel-body');
  body.setAttribute('role', 'tabpanel');
- body.setAttribute('aria-label', t('봇 인스펙터 내용', 'Bot inspector content'));
+ body.setAttribute('aria-label', t('봇 관리 내용', 'Bot Manager content'));
  pane.append(body);
  if (botPanelState.loading) {
-  body.append(el('div', 'ktm-bp-empty', t('인스펙터 정보를 불러오는 중…', 'Loading inspector data…')));
+  body.append(el('div', 'ktm-bp-empty', t('봇 관리 정보를 불러오는 중…', 'Loading bot manager data…')));
   return;
  }
  if (!model) {
-  body.append(el('div', 'ktm-bp-empty', t('이 대화방에는 인스펙터 대상 봇이 없습니다.', 'No inspectable bot in this room.')));
+  body.append(el('div', 'ktm-bp-empty', t('이 대화방에는 봇 관리 대상 봇이 없습니다.', 'No bot to manage in this room.')));
   return;
  }
  if (botPanelState.activeTab === 'work') renderBotPanelWorkTab(body, model);
@@ -34418,7 +34422,7 @@ function ptApplyLabels() {
  const set = (id, ko, en) => { const n = $(id); if (n) n.textContent = t(ko, en); };
  set('peerTokensTitleText', '봇별 API 토큰', 'Per-bot API tokens');
  set('peerTokensBadge', '보안', 'Security');
- set('peerTokensNote', '봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.', 'Per-bot tokens cannot decide approvals (human only). If one leaks, revoke just this bot\'s token right away.');
+ set('peerTokensNote', '봇별 토큰은 승인(사람만 가능)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.', 'Per-bot tokens cannot decide approvals (human only). If one leaks, revoke just this bot\'s token right away.');
  set('peerTokensRotateNote', '봇 기기에 허브 토큰이 남아 있으면 폐기 후에도 다시 발급받을 수 있으니, 유출 시에는 허브 토큰도 함께 바꾸세요.', 'If the hub token remains on the bot machine, it can re-issue a token after revocation; rotate the hub token as well if compromised.');
  set('peerTokenLabelText', '토큰 이름 (선택)', 'Token label (optional)');
  set('peerTokenIssueBtn', '새 토큰 발급', 'Issue new token');
@@ -42579,7 +42583,7 @@ function hubBotUiState(raw) {
  return { available: Boolean(hb), showSidebarRow: Boolean(hb), showSettings: Boolean(hb), showWelcomeCta: Boolean(hb), snapshot: hb };
 }
 function hubBotModeLabel(hb) {
- return hb && hb.mode === 'autonomous' ? t('AI 자율', 'AI Auto') : t('기본 모드', 'Basic');
+ return hb && hb.mode === 'autonomous' ? t('AI 자율', 'AI Auto') : t('LLM 미연결', 'LLM not connected');
 }
 function hubBotModeStatusLine(hb) {
  if (!hb) return '';
@@ -42587,7 +42591,7 @@ function hubBotModeStatusLine(hb) {
   const brain = [text(hb.provider), text(hb.model)].filter(Boolean).join('/');
   return t('AI 자율', 'AI Auto') + (brain ? ' · ' + brain : '');
  }
- return t('기본 모드 (무키)', 'Basic mode (no key)');
+ return t('LLM 미연결 (무키)', 'LLM not connected (no key)');
 }
 function hubBotActivityLine(hb) {
  if (!hb) return '';
@@ -42779,7 +42783,7 @@ function hubBotSettingsSummaryText(cfg, hb) {
  const model = text(src.model || (snap && snap.model)).trim();
  const brain = [provider, model].filter(Boolean).join('/');
  if (mode === 'autonomous') return t('현재: AI 자율 운영', 'Current: AI autonomous') + (brain ? ' · ' + brain : '');
- return t('현재: 1단계 기본 모드', 'Current: Stage 1 basic mode') + (brain ? ' · ' + brain : '');
+ return t('현재: LLM 미연결', 'Current: LLM not connected') + (brain ? ' · ' + brain : '');
 }
 // --- HubBot decision model helpers (3-stage off/shadow/on) ---
 const HUBBOT_DECISION_MODES = Object.freeze(['off', 'shadow', 'on']);
@@ -44331,7 +44335,7 @@ async function installHubBotDecisionLocalModel(model, providerId) {
  }
 }
 async function resetHubBotConfig() {
- if (!window.confirm(t('허브봇 설정을 지우고 1단계 기본 모드로 돌아갈까요?', 'Clear HubBot settings and return to Stage 1 basic mode?'))) return;
+ if (!window.confirm(t('허브봇 설정을 지우고 LLM 미연결 상태로 돌아갈까요?', 'Clear HubBot settings and return to LLM not connected?'))) return;
  const btn = $('hubbotResetBtn');
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  try {
@@ -44341,7 +44345,7 @@ async function resetHubBotConfig() {
   stopHubBotAuthPolling();
   renderHubBotAuthCard();
   syncHubBotDialog();
-  setHubBotSettingsStatus(t('기본 모드로 초기화했습니다.', 'Reset to basic mode.'), 'success');
+  setHubBotSettingsStatus(t('LLM 미연결로 초기화했습니다.', 'Reset to LLM not connected.'), 'success');
   await refresh();
  } catch (error) {
   setHubBotSettingsStatus(error && error.message ? error.message : t('초기화하지 못했습니다.', 'Could not reset.'), 'error');
@@ -46833,7 +46837,7 @@ function hubBotTierProviderChoices(cfg, slot) {
   : (text(slot).trim().toLowerCase() === 'fallback' ? 'fallback' : 'primary');
  const noneLabel = forSlot === 'frontier'
   ? { ko: '사용 안 함 (기본 모델만 사용)', en: 'Off (primary model only)' }
-  : (forSlot === 'fallback' ? { ko: '미사용', en: 'Unused' } : { ko: '사용 안 함 (기본 모드)', en: 'Off (basic mode)' });
+  : (forSlot === 'fallback' ? { ko: '미사용', en: 'Unused' } : { ko: '사용 안 함 (LLM 미연결)', en: 'Off (LLM not connected)' });
  const out = [{ id: 'none', labelKo: noneLabel.ko, labelEn: noneLabel.en, baseUrl: '', model: '', savedModel: '', savedBaseUrl: '', connectionHint: '', connected: false, preserved: false }];
  for (const entry of hubBotConnectedLlmProviders(cfg, { forSlot })) {
   out.push({
@@ -54428,8 +54432,8 @@ function wireSecretVaultUi() {
  trigger.id = 'secretVaultBtn';
  trigger.setAttribute('aria-haspopup', 'dialog');
  trigger.setAttribute('aria-controls', 'secretVaultDialog');
- trigger.setAttribute('aria-label', vaultT('시크릿 볼트 열기', 'Open Secret Vault'));
- trigger.title = vaultT('시크릿 볼트', 'Secret Vault');
+ trigger.setAttribute('aria-label', vaultT('볼트 열기', 'Open Vault'));
+ trigger.title = vaultT('볼트', 'Vault');
  const iconSpan = vaultNode('span', 'kub-ico-slot', '');
  iconSpan.setAttribute('data-kub-ico', 'key');
  iconSpan.setAttribute('data-kub-size', 'sm');

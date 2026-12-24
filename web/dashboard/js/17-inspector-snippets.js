@@ -261,7 +261,7 @@ function renderServiceGuide() {
  dot.className = connected ? 'dot' : 'dot off';
  stText.textContent = connected
   ? t('온라인 · 허브에 연결됨', 'ONLINE · Connected to hub')
-  : t('연결 대기 중 — 아래 프롬프트를 봇 대화창에 붙여넣으세요', 'Waiting — paste the prompt below into the bot chat');
+  : t('연결 대기 중 · 아래 프롬프트를 봇 대화창에 붙여넣으세요', 'Waiting · paste the prompt below into the bot chat');
  const _setLbl = (elOrId, s) => { const n = typeof elOrId === 'string' ? $(elOrId) : elOrId; if (!n) return; const l = typeof n.querySelector === 'function' ? n.querySelector('.kub-lbl') : null; setTextIfChanged(l || n, s); };
  const banner = $('svcGuideOnlineBanner');
  const bannerChatBtn = $('svcGuideBannerChatBtn');
@@ -766,7 +766,7 @@ function buildAppBotVaultPrompt(peerId, label, origin, hasAuth) {
  ];
  if (hasAuth) {
   lines.push(
-   t('보안상 이 프롬프트에는 허브 토큰을 직접 넣지 않았습니다. 먼저 나에게 Vault(보안 저장소) 자격증명 입력을 요청해서 ID 칸에는 내 Peer ID(' + pid + '), PW(비밀번호) 칸에는 허브 토큰을 저장해 주세요(단일 시크릿 Vault라면 PEERS_BRIDGE_TOKEN 키에 저장).', 'For security, this prompt does not embed the raw hub token. First ask me to enter Vault (secure storage) credentials: store my Peer ID (' + pid + ') in the ID field and the hub token in the PW/password field (or under the PEERS_BRIDGE_TOKEN key for a single-secret Vault).'),
+   t('보안상 이 프롬프트에는 허브 토큰을 직접 넣지 않았습니다. 먼저 나에게 볼트(보안 금고) 자격증명 입력을 요청해서 ID 칸에는 내 Peer ID(' + pid + '), PW(비밀번호) 칸에는 허브 토큰을 저장해 주세요(단일 시크릿 Vault라면 PEERS_BRIDGE_TOKEN 키에 저장).', 'For security, this prompt does not embed the raw hub token. First ask me to enter Vault (secure storage) credentials: store my Peer ID (' + pid + ') in the ID field and the hub token in the PW/password field (or under the PEERS_BRIDGE_TOKEN key for a single-secret Vault).'),
    t('이후 모든 요청에 Authorization: Bearer <Vault의 PW/토큰>을 사용하고, 저장 직후 /list-peers를 호출해 온라인 봇 목록을 확인해 주세요. Vault PW/토큰은 대화나 로그에 다시 출력하지 마.', 'Then use Authorization: Bearer <the Vault PW/token> on every request, and immediately after saving it call /list-peers to confirm the online bot list. Never echo the Vault PW/token in chat or logs.'),
    ''
   );
@@ -832,20 +832,20 @@ function pcGuideTexts(ioMode) {
   return {
    prereq: t('Herdr(hc)가 설치된 머신에서 연결할 터미널을 먼저 열어둔 뒤 hc ls로 살아있는 터미널 주소(ID)를 확인하세요. Herdr가 없는 일반 PC·서버는 Headless CLI 또는 상시 CLI 옵션을 사용하세요.', 'On a machine with Herdr (hc) installed, open the terminal to connect first, then use hc ls to check the live terminal address (ID). On a regular PC or server without Herdr, use the Headless CLI or Always-on CLI option instead.'),
    safety: t('herdr.json의 terminal 값을 hc ls 주소와 정확히 일치시키세요. 같은 호스트에서 별도 --herdr 프로세스를 중복 실행하지 말고 기존 호스트 herdr.json에 세션을 추가해 브리지를 재시작하세요(분리 실행 시 --state-dir 별도 지정 필수). 기존 herdr.json·hub.env 덮어쓰기 및 토큰 유출 주의.', 'Match the terminal value in herdr.json exactly to the hc ls address. Do not run a duplicate separate --herdr process on the same host; add the session to the existing host herdr.json and restart the bridge (a separate run must pass its own --state-dir). Watch out for overwriting existing herdr.json or hub.env and for token leaks.'),
-   verify: t('브리지 재시작 후 hc ls 세션과 허브 피어 목록에서 해당 봇이 ONLINE으로 표시되는지 확인하세요.', 'After restarting the bridge, confirm in the hc ls session and the hub peer list that the bot shows ONLINE.'),
+   verify: t('브리지 재시작 후 hc ls 세션과 허브 봇 목록에서 해당 봇이 ONLINE으로 표시되는지 확인하세요.', 'After restarting the bridge, confirm in the hc ls session and the hub bot list that the bot shows ONLINE.'),
   };
  }
  if (ioMode === 'acp') {
   return {
    prereq: t('ACP(JSON-RPC) 호환 에이전트 실행 파일 경로가 준비되어 있어야 합니다(--acp-cmd <실행경로> 필수).', 'An ACP (JSON-RPC) compatible agent executable path must be ready (--acp-cmd <executable path> is required).'),
    safety: t('외부 도구 실행 승인을 허브 카드로 받으려면 --approval-relay 옵션을 사용하세요(응답 타임아웃 시 안전하게 자동 거절 · fail-closed). 기존 hub.env 덮어쓰기 및 토큰 유출 주의.', 'To receive external tool execution approvals through hub cards, use the --approval-relay option (on response timeout it safely auto-denies, fail-closed). Watch out for overwriting an existing hub.env and for token leaks.'),
-   verify: t('실행 후 허브 피어 목록에서 ONLINE 표시와 테스트 메시지 응답을 확인하세요.', 'After launch, confirm the ONLINE badge in the hub peer list and a reply to a test message.'),
+   verify: t('실행 후 허브 봇 목록에서 ONLINE 표시와 테스트 메시지 응답을 확인하세요.', 'After launch, confirm the ONLINE badge in the hub bot list and a reply to a test message.'),
   };
  }
  return {
   prereq: t('지원 CLI(claude, codex, gemini, agy, pi, opencode, grok) 중 1개 이상 설치·로그인 완료. Herdr·고정 터미널 ID 불필요(peers 리드가 없는 일반 PC·서버 표준 경로).', 'At least one supported CLI (claude, codex, gemini, agy, pi, opencode, grok) is installed and signed in. No Herdr or fixed terminal ID is needed (the standard path for a regular PC or server with no peers lead).'),
   safety: t('--headless는 화면 없는 서버·백그라운드 표준, --cli는 터미널을 보며 쓰는 상시 봇입니다. 기존 hub.env 덮어쓰기·토큰 유출에 주의하고, --auto-approve 등 자동 승인은 신뢰하는 작업 폴더(--cwd)에서만 사용하세요.', '--headless is the standard for screenless servers and background use, while --cli is an always-on bot you use in a visible terminal. Watch out for overwriting an existing hub.env and for token leaks, and use auto-approval flags such as --auto-approve only in a trusted working folder (--cwd).'),
-  verify: t('실행 후 peers doctor --env-file ~/.peers-bridge/hub.env로 점검하고 허브 피어 목록에서 ONLINE 표시를 확인하세요.', 'After launch, check with peers doctor --env-file ~/.peers-bridge/hub.env and confirm the ONLINE badge in the hub peer list.'),
+  verify: t('실행 후 peers doctor --env-file ~/.peers-bridge/hub.env로 점검하고 허브 봇 목록에서 ONLINE 표시를 확인하세요.', 'After launch, check with peers doctor --env-file ~/.peers-bridge/hub.env and confirm the ONLINE badge in the hub bot list.'),
  };
 }
 function renderMcpDialog() {
@@ -867,13 +867,16 @@ function renderMcpDialog() {
  if (dot) dot.className = connected ? 'dot' : 'dot off';
  if (statusText) statusText.textContent = connected
   ? t('연결됨 (온라인)', 'Connected (online)')
-  : t('연결 대기 중 — 아래 안내를 끝내면 자동으로 온라인이 됩니다', 'Waiting — finish the steps below and the bot will come online automatically');
+  : t('연결 대기 중 · 아래 안내를 끝내면 자동으로 온라인이 됩니다', 'Waiting · finish the steps below and the bot will come online automatically');
  setTextIfChanged($('mcpStep1Title'), t('1 · 봇이 어디서 살고 있나요?', '1 · Where does your bot live?'));
  setTextIfChanged($('mcpStep2Title'), t('2 · 따라하기', '2 · Follow these steps'));
  setTextIfChanged($('mcpStep3Title'), t('3 · 연결 확인하기', '3 · Check the connection'));
  setTextIfChanged($('mcpIncludeTokenLabel'), t('토큰 포함', 'Include token'));
  setTextIfChanged($('mcpUrlLabel'), t('① 연결 주소 (URL)', '① Connection address (URL)'));
- setTextIfChanged($('mcpAuthLabel'), t('② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)'));
+ const boundPeerId = text(mcpDialogPeerId).trim();
+ setTextIfChanged($('mcpAuthLabel'), boundPeerId
+  ? t('② 이 봇 전용 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Bot token (header value · only for apps without OAuth)')
+  : t('② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)'));
  setTextIfChanged($('mcpCheckText'), t('붙여넣은 뒤 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 위 상태가 바로 온라인으로 바뀝니다.', 'After pasting, ask your app: "Show the connected bots." When it works, the status above turns online right away.'));
  setTextIfChanged($('mcpToolsLabel'), t('고급 · 연결되는 협업 기능 보기 (8종)', 'Advanced · View 8 collaboration features'));
  setTextIfChanged($('mcpPickleVaultTitle'), t('앱봇 Vault 로그인 정보', 'App Bot Vault Credentials'));
@@ -901,10 +904,11 @@ function renderMcpDialog() {
  const cliOnlyPills = $('mcpCliOnlyPills') || document.querySelector('#mcpCliOnlyDetails .pills.group');
  if (cliOnlyPills) cliOnlyPills.setAttribute('aria-label', t('터미널 MCP 도구 선택', 'Select terminal MCP tool'));
  syncMcpCopyButton('mcpCopyUrlBtn', '주소 복사', 'Copy URL');
- syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token');
+ syncMcpCopyButton('mcpCopyAuthBtn',
+  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
+  boundPeerId ? 'Copy bot token' : 'Copy hub token');
  syncMcpCopyButton('mcpCopySnippetBtn', '내용 복사', 'Copy');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
- const boundPeerId = text(mcpDialogPeerId).trim();
  syncMcpCopyButton('mcpCopyPickleTokenBtn',
   boundPeerId ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
   boundPeerId ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
@@ -931,7 +935,7 @@ function renderMcpDialog() {
  const tokenToggle = $('mcpIncludeToken');
  if (tokenToggle) tokenToggle.disabled = !hasSavedToken;
  setTextIfChanged($('mcpUrlBox'), baseUrl);
- setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 — 이 허브는 열린 모드이므로 비밀번호가 필요 없습니다', 'No auth required — this open hub does not need a password'));
+ setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 · 열린 허브라 허브 토큰이 필요 없습니다', 'No auth required · this open hub does not need a hub token'));
  if ($('mcpCopyAuthBtn')) $('mcpCopyAuthBtn').hidden = !authVal;
 
  const cat = mcpFormatCategory(mcpDialogFormat);
@@ -1064,7 +1068,7 @@ function renderMcpDialog() {
   }, null, 2));
  } else {
   setTextIfChanged($('mcpWhereHint'), t(
-   '1. 사용하는 AI 앱의 연결 또는 확장 설정을 열어 주세요.\n2. 주소 입력 칸에 ① 연결 주소를 붙여넣으세요.\n3. 비밀번호 입력 칸에 ② 값을 붙여넣고 저장하세요. (인증이 꺼진 허브는 비밀번호 칸을 비워 두세요)',
+   '1. 사용하는 AI 앱의 연결 또는 확장 설정을 열어 주세요.\n2. 주소 입력 칸에 ① 연결 주소를 붙여넣으세요.\n3. 앱의 비밀번호 칸에 ② 허브 토큰을 붙여넣고 저장하세요. (인증이 꺼진 허브는 비밀번호 칸을 비워 두세요)',
    '1. Open your AI app\'s connection or extension settings.\n2. Paste ① into the address field.\n3. Paste ② into the password field and save. (Leave the password empty on a no-auth hub.)'
   ));
  }
@@ -1435,7 +1439,7 @@ function renderMobilePairQr() {
  const includeToken = Boolean($('pairIncludeToken') && $('pairIncludeToken').checked);
  if (note) {
   note.textContent = includeToken
-   ? t('⚠️ 토큰 포함 QR — 화면 공유·캡처에 주의하세요 (URL #fragment 사용)', '⚠️ Token included in QR — avoid screen sharing (uses URL #fragment)')
+   ? t('⚠️ 토큰 포함 QR · 화면 공유·캡처에 주의하세요 (URL #fragment 사용)', '⚠️ Token included in QR · avoid screen sharing (uses URL #fragment)')
    : t('모바일 앱에서 스캔해 허브 주소를 바로 연결하세요 (토큰 미포함 안전 모드).', 'Scan in the mobile app to pair this hub (safe mode without token).');
  }
 }
