@@ -258,6 +258,10 @@ def test_dashboard_detect_online_template_ids_hermes_agent_id_regression(tmp_pat
 def test_dashboard_install_wizard_unknown_target_never_falls_through_to_hermes(tmp_path):
     source = extract_inline_js()
     fn = extract_js_function(source, "buildInstallWizardSteps")
+    repo_helpers = "const OPENHUBBOT_REPO='insightflo/openhubbot';\n" + "\n".join(
+        extract_js_function(source, name)
+        for name in ("openHubBotReleaseRef", "openHubBotRawBase", "openHubBotBlobUrl", "openHubBotGitClone")
+    )
     runner = tmp_path / "wizard-check.js"
     runner.write_text(
         "const location={origin:'https://hub.example'};\n"
@@ -269,6 +273,8 @@ def test_dashboard_install_wizard_unknown_target_never_falls_through_to_hermes(t
         "function snippetHubToken(){return ''}\n"
         "function hubAuthorizationValue(){return ''}\n"
         "function hubEnvFileLines(){return ['CLAUDE_PEERS_BROKER_URL=https://hub.example']}\n"
+        + repo_helpers
+        + "\n"
         + fn
         + "\nconst unknown=buildInstallWizardSteps('unknown-target',false);\n"
         + "const hermes=buildInstallWizardSteps('hermes',false);\n"
@@ -281,7 +287,9 @@ def test_dashboard_install_wizard_unknown_target_never_falls_through_to_hermes(t
     assert "Hermes Gateway API Server" not in data["unknown"]
     assert "peers connect --hermes" not in data["unknown"]
     assert "Hermes Gateway API Server" in data["hermes"]
-    assert "peers --env-file ~/.config/peers-bridge/hub.env --name Hermes connect --hermes" in data["hermes"]
+    assert "peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes" in data["hermes"]
+    assert ".config/peers-bridge/hub.env" not in data["hermes"]
+    assert "insightflo/peers-bridge" not in data["hermes"]
     assert "docs/hermes-bot.md" in data["hermes"]
 
 

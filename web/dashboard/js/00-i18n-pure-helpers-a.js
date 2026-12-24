@@ -483,7 +483,7 @@ function assignableBotsWithHubBot() {
 }
 function hermesLegacyPluginUpdateCommand() {
  const origin = text(typeof location !== 'undefined' && location.origin ? location.origin : 'http://127.0.0.1:7899');
- const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';
+ const rawBase = openHubBotRawBase();
  return [
   'mkdir -p ~/.hermes/plugins/claude_peers_bridge',
   'cd ~/.hermes/plugins/claude_peers_bridge',

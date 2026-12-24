@@ -1347,6 +1347,24 @@ function shQuote(val) {
 function cleanSnippetLine(value) {
  return text(value).replace(/[\r\n]+/g, ' ').trim();
 }
+// GitHub install/clone/doc URLs pinned to the hub release tag (v<server_version>), main only before first snapshot.
+// ~/.peers-bridge paths and the 'peers-bridge' MCP key stay as-is for Go peers CLI compatibility.
+const OPENHUBBOT_REPO = 'insightflo/openhubbot';
+function openHubBotReleaseRef() {
+ const ver = text(typeof displayed !== 'undefined' && displayed && displayed.server_version).trim();
+ const m = /^v?(\d+\.\d+\.\d+)(?:[+-].*)?$/.exec(ver);
+ return m ? 'v' + m[1] : 'main';
+}
+function openHubBotRawBase() {
+ return 'https://raw.githubusercontent.com/' + OPENHUBBOT_REPO + '/' + openHubBotReleaseRef();
+}
+function openHubBotBlobUrl(path) {
+ return 'https://github.com/' + OPENHUBBOT_REPO + '/blob/' + openHubBotReleaseRef() + '/' + path;
+}
+function openHubBotGitClone(dest) {
+ const ref = openHubBotReleaseRef();
+ return 'git clone ' + (ref === 'main' ? '' : '--branch ' + ref + ' ') + 'https://github.com/' + OPENHUBBOT_REPO + '.git ' + dest;
+}
 function stripBearerPrefix(value) {
  return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
 }
@@ -1412,7 +1430,7 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
   'touch ~/.peers-bridge/hub.env &&',
   'chmod 600 ~/.peers-bridge/hub.env &&',
   envPrintf + ' &&',
-  'curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh | sh &&',
+  'curl -fsSL ' + openHubBotRawBase() + '/scripts/install.sh | sh &&',
   'PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")" &&',
   '"$PEERS_BIN" ' + cleanSnippetLine(connectArgs),
  );

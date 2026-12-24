@@ -127,7 +127,11 @@ class CliConnectGuidesTest(unittest.TestCase):
                     snippet.index(" > ~/.peers-bridge/hub.env &&"),
                     "chmod 600 must happen before credentials are written",
                 )
-                self.assertIn("https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh | sh", snippet)
+                self.assertRegex(
+                    snippet,
+                    r"curl -fsSL https://raw\.githubusercontent\.com/insightflo/openhubbot/(v\d+\.\d+\.\d+|main)/scripts/install\.sh \| sh &&",
+                )
+                self.assertNotIn("insightflo/peers-bridge", snippet)
                 self.assertIn('PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")" &&', snippet)
                 self.assertIn("connect --env-file ~/.peers-bridge/hub.env", snippet)
                 self.assertNotIn("/api/bundle/cli_bridge.py", snippet)
