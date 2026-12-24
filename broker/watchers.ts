@@ -43,6 +43,8 @@ export interface WatchersDeps {
   hubToken: string;
   validToken: (candidate: string) => boolean;
   verifyCloudflareAccess: (req: Request) => Promise<string | null>;
+  /** The auth gate already resolved this request to the hub operator. */
+  isHubAuthenticated: (req: Request) => boolean;
   normalizeRoomId: (value: unknown) => string | null;
   broadcast: (name: string, data: unknown) => void;
   onWatcherTriggered: (watcher: WatcherRow, prevPreview: string, nextPreview: string) => void;
@@ -95,7 +97,7 @@ const WATCHERS_FETCH_HEADERS = {
 class WatcherExtractionError extends Error {}
 
 export function createWatchersModule(deps: WatchersDeps) {
-  const { db, hubToken, validToken, verifyCloudflareAccess, normalizeRoomId, broadcast, onWatcherTriggered } = deps;
+  const { db, hubToken, validToken, verifyCloudflareAccess, isHubAuthenticated, normalizeRoomId, broadcast, onWatcherTriggered } = deps;
 
   // --- Schema (idempotent) ---
   // `hub_id` keeps the table multi-tenant ready (architecture gate): the
@@ -169,7 +171,9 @@ export function createWatchersModule(deps: WatchersDeps) {
   }
 
   async function hasWatchersManagementAuth(req: Request): Promise<boolean> {
-    return (hubToken.length > 0 && validToken(bearerTokenFromWatcherRequest(req))) || Boolean(await verifyCloudflareAccess(req));
+    return isHubAuthenticated(req)
+      || (hubToken.length > 0 && validToken(bearerTokenFromWatcherRequest(req)))
+      || Boolean(await verifyCloudflareAccess(req));
   }
 
   function broadcastWatchersUpdated(payload: Record<string, unknown>): void {

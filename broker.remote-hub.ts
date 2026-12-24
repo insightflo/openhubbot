@@ -41,7 +41,7 @@ import {
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
 import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
-import { SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper } from "./broker/sse_cookie";
+import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { createWebPushModule } from "./broker/web_push";
@@ -403,7 +403,7 @@ const peerTokens = createPeerTokensModule({
 });
 /** Label of the token `/register` auto-issues for `issue_peer_token: true`. */
 const REGISTER_BOOTSTRAP_TOKEN_LABEL = "register-bootstrap";
-// HttpOnly cookie for dashboard SSE + attachment GETs (broker/sse_cookie.ts).
+// HttpOnly dashboard session cookie (broker/sse_cookie.ts).
 // Peer cookies re-check the token row on every use, so revocation is immediate.
 const sseCookie = createSseCookieHelper({
   getHubToken: () => HUB_TOKEN,
@@ -425,6 +425,13 @@ function requestIsHttps(req: Request, url: URL): boolean {
 const requestCallers = new WeakMap<Request, PeerTokenCaller>();
 function requestCaller(req: Request): PeerTokenCaller | null {
   return requestCallers.get(req) ?? null;
+}
+// Which credential the gate accepted; CSRF rules apply to `cookie` only.
+type AuthSource = "bearer" | "query" | "cookie" | "cf_access";
+const requestAuthSources = new WeakMap<Request, AuthSource>();
+/** True when the gate resolved this request to the hub operator (Bearer or session cookie). */
+function isHubAuthenticated(req: Request): boolean {
+  return requestCaller(req)?.kind === "hub";
 }
 /** True when the request authenticated with a peer token of a non-human peer. */
 function isBotPeerTokenCaller(req: Request): boolean {
@@ -5768,7 +5775,8 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
   const reportHtmlRoute = /^\/reports\/(\d+)\/html$/.exec(sub);
   if (reportHtmlRoute && method === "GET") {
     const id = hubBotReportIdParam(reportHtmlRoute[1]);
-    const authed = (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req)))
+    const authed = isHubAuthenticated(req)
+      || (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req)))
       || Boolean(await verifyCloudflareAccess(req));
     const signed = verifyHubBotReportHtmlSignature(id, url);
     if (!authed && !signed) {
@@ -7297,7 +7305,9 @@ function doneTaskRoomIds(): string[] {
 }
 
 async function hasTaskRoomPrefsAuth(req: Request): Promise<boolean> {
-  return (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req))) || Boolean(await verifyCloudflareAccess(req));
+  return isHubAuthenticated(req)
+    || (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req)))
+    || Boolean(await verifyCloudflareAccess(req));
 }
 
 function hiddenRoomPrefsResponsePayload(
@@ -23305,6 +23315,7 @@ const telephony = createTelephonyModule({
   hubToken: HUB_TOKEN,
   validToken,
   verifyCloudflareAccess,
+  isHubAuthenticated,
   getAllowedMcpHosts,
   inferPublicOrigin,
   insertMessageRow,
@@ -23440,6 +23451,7 @@ const watchers = createWatchersModule({
   hubToken: HUB_TOKEN,
   validToken,
   verifyCloudflareAccess,
+  isHubAuthenticated,
   normalizeRoomId,
   broadcast: broadcastHubBotWatchersEvent,
   onWatcherTriggered: wakeHubBotForWatcherDelta,
@@ -23654,6 +23666,65 @@ async function requestLooksLikeOAuthClientRegistration(req: Request): Promise<bo
   return true;
 }
 
+/** CSRF check for cookie-authenticated mutations; returns the error code, or null to allow. */
+function cookieCsrfError(req: Request, url: URL): "csrf_origin_required" | "origin_mismatch" | null {
+  const origin = req.headers.get("Origin");
+  if (!origin) return "csrf_origin_required";
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== (requestIsHttps(req, url) ? "https:" : "http:")) return "origin_mismatch";
+    if (parsed.host.toLowerCase() !== (req.headers.get("Host") ?? "").trim().toLowerCase()) return "origin_mismatch";
+  } catch {
+    return "origin_mismatch";
+  }
+  const fetchSite = req.headers.get("Sec-Fetch-Site");
+  if (fetchSite !== null && fetchSite !== "same-origin") return "origin_mismatch";
+  return null;
+}
+
+/**
+ * `GET /api/auth/session`: always 200 so a signed-out dashboard logs no 401 on
+ * startup. Reports how the request authenticates, never any token, and slides
+ * a hub cookie session forward once it is past half its lifetime.
+ */
+async function authSessionProbeResponse(req: Request, url: URL): Promise<Response> {
+  const headers: Record<string, string> = { "Cache-Control": "no-store" };
+  const reply = (body: Record<string, unknown>) => Response.json({ ok: true, ...body }, { headers });
+  if (!HUB_TOKEN) return reply({ authenticated: true, auth_required: false, via: "open", expires_in: null });
+
+  const auth = req.headers.get("Authorization") ?? "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  let session: VerifiedCookie | null = null;
+  let caller: PeerTokenCaller | null = null;
+  if (bearer) {
+    caller = resolveTokenCaller(bearer);
+  } else {
+    session = sseCookie.verifyCookie(req.headers.get("Cookie"));
+    caller = session?.caller ?? null;
+  }
+  // Cloudflare Access identities carry no broker token; Bearer stays authoritative.
+  const cfUser = !caller && !bearer && extractCfJwt(req) ? await verifyCloudflareAccess(req) : null;
+  if (!caller && !cfUser) return reply({ authenticated: false, auth_required: true });
+
+  let exp = session?.exp ?? null;
+  if (session) {
+    const refreshed = sseCookie.maybeRefreshHubCookieHeader(session, requestIsHttps(req, url));
+    if (refreshed) {
+      headers["Set-Cookie"] = refreshed.header;
+      exp = refreshed.exp;
+    }
+  }
+  return reply({
+    authenticated: true,
+    auth_required: true,
+    via: session ? "cookie" : (caller ? "bearer" : "cf_access"),
+    kind: caller?.kind ?? "hub",
+    scope: session?.scope ?? (caller?.kind === "peer" ? "stream" : "api"),
+    exp,
+    expires_in: exp === null ? null : Math.max(0, exp - Math.floor(Date.now() / 1000)),
+  });
+}
+
 async function route(req: Request, url: URL): Promise<Response> {
   const rawPath = url.pathname;
   // `/dashboard/api/*` is the dashboard's prefixed view of the same API; attachments
@@ -23823,7 +23894,16 @@ async function route(req: Request, url: URL): Promise<Response> {
   // and the dashboard calls it after its token has already been forgotten.
   // It still goes through the same-origin check below.
   const authSessionClear = method === "DELETE" && path === "/api/auth/session";
-  if (HUB_TOKEN && !publicShell && !authSessionClear) {
+  // The startup probe answers 200 whether or not the caller is signed in.
+  const authSessionProbe = method === "GET" && path === "/api/auth/session";
+  // Cookie session boundary, computed from the raw path so the
+  // `/api/attachments` rewrite above cannot widen or narrow it.
+  const apiPrefix = rawPath.startsWith("/api/") || rawPath.startsWith("/dashboard/api/") || rawPath.startsWith("/board/api/");
+  const hubCookieApiAllowed = apiPrefix && !clientDirectAlias &&
+    path !== "/api/auth-token" && path !== "/api/auth/session" &&
+    !path.startsWith("/api/hubbot/internal/") && path !== "/mcp" && path !== "/api/webhooks/telephony" &&
+    !(path === "/api/stream" && method !== "GET");
+  if (HUB_TOKEN && !publicShell && !authSessionClear && !authSessionProbe) {
     const auth = req.headers.get("Authorization") ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     const sse = method === "GET" && (path === "/events" || path === "/api/stream");
@@ -23832,14 +23912,35 @@ async function route(req: Request, url: URL): Promise<Response> {
       && mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url)) !== null;
     // Downloads also accept the SSE-style query token (legacy mobile/CLI
     // clients; the web dashboard no longer sends it).
-    // CSRF boundary: the `ohb_sse` cookie is honoured ONLY on read-only GET
-    // SSE streams and GET attachment downloads. Every other route, and every
-    // POST/PATCH/PUT/DELETE, stays Bearer-only.
+    // Session cookie: a hub `api` session reaches the `/api/*` dashboard
+    // surface; a peer `stream` session only GET SSE streams and attachment
+    // downloads. Cookie mutations must also pass the CSRF check below.
     const cookieReadRoute = method === "GET" && (sse || attachmentDownload !== null);
-    const caller = resolveTokenCaller(bearer)
-      ?? ((sse || attachmentDownload) ? resolveTokenCaller(url.searchParams.get("token") ?? "") : null)
-      ?? (cookieReadRoute ? sseCookie.verifyCookie(req.headers.get("Cookie")) : null);
+    let caller: PeerTokenCaller | null = null;
+    let authSource: AuthSource | null = null;
+    if (bearer) {
+      // A presented Bearer is authoritative: an invalid or revoked one never
+      // falls back to `?token=` or the cookie.
+      caller = resolveTokenCaller(bearer);
+      if (caller) authSource = "bearer";
+    } else {
+      if (sse || attachmentDownload) {
+        caller = resolveTokenCaller(url.searchParams.get("token") ?? "");
+        if (caller) authSource = "query";
+      }
+      if (!caller && (cookieReadRoute || hubCookieApiAllowed)) {
+        const session = sseCookie.verifyCookie(req.headers.get("Cookie"));
+        const accepted = session && (session.caller.kind === "hub"
+          ? session.scope === "api"
+          : cookieReadRoute && session.scope === "stream");
+        if (accepted) {
+          caller = session.caller;
+          authSource = "cookie";
+        }
+      }
+    }
     if (caller) requestCallers.set(req, caller);
+    if (authSource) requestAuthSources.set(req, authSource);
     // Single fail-closed allowlist for per-peer tokens (broker/peer_tokens.ts):
     // any route not listed there, including future ones, is operator-only.
     // Uses the router's own `path`, so the gate and the router see one route.
@@ -23881,7 +23982,12 @@ async function route(req: Request, url: URL): Promise<Response> {
         if (mcpRoute) headers["WWW-Authenticate"] = mcpOAuth.wwwAuthenticate(req, url);
         return Response.json({ error: "unauthorized" }, { status: 401, headers });
       }
+      requestAuthSources.set(req, "cf_access");
     }
+  }
+  if (requestAuthSources.get(req) === "cookie" && method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    const rejected = cookieCsrfError(req, url);
+    if (rejected) return Response.json({ error: rejected }, { status: 403 });
   }
   if (api && req.headers.has("Origin")) {
     let sameHost = false;
@@ -23928,6 +24034,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         headers: { "Set-Cookie": sseCookie.clearCookieHeader(requestIsHttps(req, url)), "Cache-Control": "no-store" },
       });
     }
+    if (authSessionProbe) return await authSessionProbeResponse(req, url);
     if (method === "POST" && path === "/api/auth/session") {
       // Mint only from an explicit Bearer credential: never from an existing
       // cookie or a Cloudflare Access identity, so the cookie cannot renew itself.
@@ -23935,7 +24042,8 @@ async function route(req: Request, url: URL): Promise<Response> {
       const auth = req.headers.get("Authorization") ?? "";
       const bearerCaller = auth.startsWith("Bearer ") ? resolveTokenCaller(auth.slice(7)) : null;
       if (!bearerCaller) return Response.json({ error: "unauthorized" }, { status: 401 });
-      return Response.json({ ok: true, expires_in: SSE_COOKIE_MAX_AGE_SEC }, {
+      const expiresIn = bearerCaller.kind === "hub" ? HUB_SESSION_MAX_AGE_SEC : SSE_COOKIE_MAX_AGE_SEC;
+      return Response.json({ ok: true, expires_in: expiresIn }, {
         headers: {
           "Set-Cookie": sseCookie.issueCookieHeader(bearerCaller, requestIsHttps(req, url)),
           "Cache-Control": "no-store",

@@ -1,13 +1,15 @@
-"""HttpOnly ``ohb_sse`` cookie for dashboard SSE + attachment downloads.
+"""HttpOnly ``ohb_sse`` dashboard session cookie.
 
 The dashboard trades its Bearer token for a short-lived signed cookie via
-``POST /api/auth/session``. CSRF boundary: the cookie is accepted ONLY on
-``GET /api/stream``, ``GET /events`` and ``GET /attachments/:id``; every
-state-changing request and every other GET must stay Bearer-only.
+``POST /api/auth/session``. A hub cookie is an ``api`` session (dashboard
+``/api/*``, mutations only with an exact same ``Origin``); a peer cookie stays
+read-only (``GET /api/stream``, ``GET /events``, ``GET /attachments/:id``).
 """
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -62,6 +64,22 @@ def _start_broker(db_path: Path, attachment_dir: Path, hub_token: str) -> tuple[
             time.sleep(0.05)
     proc.terminate()
     raise RuntimeError("broker failed to start")
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _sign_cookie(hub_token: str, payload: dict, label: str = "ohb-session-cookie-v2") -> str:
+    """Build a cookie pair the way the broker does, to reach states time cannot."""
+    key = hmac.new(hub_token.encode(), label.encode(), hashlib.sha256).digest()
+    body = _b64(json.dumps(payload).encode())
+    return f"ohb_sse={body}.{_b64(hmac.new(key, body.encode(), hashlib.sha256).digest())}"
+
+
+def _payload(pair: str) -> dict:
+    body = pair.split("=", 1)[1].split(".", 1)[0]
+    return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
 
 
 def _stop_broker(proc: subprocess.Popen) -> None:
@@ -126,7 +144,8 @@ class SseCookieAuthTests(unittest.TestCase):
         status, resp_headers, body, set_cookies = self.raw(
             "POST", "/api/auth/session", bearer=bearer or self.hub_token, data=b"{}", headers=all_headers)
         self.assertEqual(200, status, body)
-        self.assertEqual({"ok": True, "expires_in": 3600}, json.loads(body))
+        expires_in = 604800 if (bearer or self.hub_token) == self.hub_token else 3600
+        self.assertEqual({"ok": True, "expires_in": expires_in}, json.loads(body))
         self.assertEqual("no-store", resp_headers.get("Cache-Control"))
         line = next(c for c in set_cookies if c.startswith("ohb_sse="))
         return line.split(";", 1)[0], line
@@ -162,13 +181,16 @@ class SseCookieAuthTests(unittest.TestCase):
         self.assertIn("httponly", attrs)
         self.assertIn("samesite=strict", attrs)
         self.assertIn("path=/", attrs)
-        self.assertIn("max-age=3600", attrs)
+        self.assertIn("max-age=604800", attrs)
         self.assertNotIn("secure", attrs, "plain http must not get Secure (local hubs)")
         value = pair.split("=", 1)[1]
         self.assertNotIn(self.hub_token, value)
         payload_b64 = value.split(".", 1)[0]
         payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
         self.assertEqual("hub", payload["k"])
+        self.assertEqual("api", payload["s"])
+        self.assertEqual(payload["iat"] + 7 * 86400, payload["exp"])
+        self.assertEqual(payload["iat"] + 30 * 86400, payload["max_exp"])
         self.assertNotIn(self.hub_token, json.dumps(payload))
 
     def test_https_forwarded_proto_adds_secure(self) -> None:
@@ -215,7 +237,19 @@ class SseCookieAuthTests(unittest.TestCase):
         bot = self.register_bot("CookiePeerBot")
         status, issued = self.json_req("POST", f"/api/peers/{bot}/tokens", {"label": "cookie"}, bearer=self.hub_token)
         self.assertEqual(201, status, issued)
-        pair, _ = self.mint(bearer=issued["token"])
+        pair, line = self.mint(bearer=issued["token"])
+        self.assertIn("Max-Age=3600", line)
+        self.assertEqual("stream", _payload(pair)["s"])
+        origin = {"Origin": self.base}
+        for method, path, body in (
+            ("GET", "/api/peers", None),
+            ("GET", "/dashboard/api/snapshot", None),
+            ("PATCH", "/api/settings", {"language": "en"}),
+            ("DELETE", f"/api/peers/{bot}", None),
+        ):
+            with self.subTest(method=method, path=path):
+                status, payload = self.json_req(method, path, body, cookie=pair, headers=origin)
+                self.assertEqual(401, status, payload)
         self.assertNotIn(issued["token"], pair)
         self.assertEqual(200, self.stream_status("/api/stream", pair))
         status, _ = self.json_req("DELETE", f"/api/peers/{bot}/tokens/{issued['record']['id']}", bearer=self.hub_token)
@@ -224,32 +258,220 @@ class SseCookieAuthTests(unittest.TestCase):
 
     # --- CSRF boundary ---
 
-    def test_cookie_alone_is_rejected_everywhere_else(self) -> None:
+    def probe(self, **kwargs) -> tuple[dict, list[str]]:
+        status, headers, body, set_cookies = self.raw("GET", "/api/auth/session", **kwargs)
+        self.assertEqual(200, status, body)
+        self.assertEqual("no-store", headers.get("Cache-Control"))
+        self.assertNotIn(self.hub_token.encode(), body)
+        return json.loads(body), set_cookies
+
+    def test_hub_cookie_reads_dashboard_api_but_not_auth_token(self) -> None:
+        pair, _ = self.mint()
+        for path in ("/api/peers", "/dashboard/api/snapshot", "/board/api/peers"):
+            with self.subTest(path=path):
+                status, payload = self.json_req("GET", path, cookie=pair)
+                self.assertEqual(200, status, payload)
+        for path in ("/api/auth-token", "/dashboard/api/auth-token"):
+            status, payload = self.json_req("GET", path, cookie=pair)
+            self.assertEqual(401, status, payload)
+
+    def test_cookie_mutation_requires_exact_origin(self) -> None:
+        pair, _ = self.mint()
+        host = self.base.split("://", 1)[1]
+        cases = [
+            ({}, "csrf_origin_required"),
+            ({"Origin": "null"}, "origin_mismatch"),
+            ({"Origin": "not a url"}, "origin_mismatch"),
+            ({"Origin": "http://evil.example"}, "origin_mismatch"),
+            ({"Origin": f"https://{host}"}, "origin_mismatch"),
+            ({"Origin": self.base, "X-Forwarded-Proto": "https"}, "origin_mismatch"),
+            ({"Origin": self.base, "Sec-Fetch-Site": "cross-site"}, "origin_mismatch"),
+            ({"Origin": self.base, "Sec-Fetch-Site": "same-site"}, "origin_mismatch"),
+        ]
+        for headers, error in cases:
+            with self.subTest(headers=headers):
+                status, payload = self.json_req("PATCH", "/api/settings", {"auto_task_enabled": True},
+                                                cookie=pair, headers=headers)
+                self.assertEqual((403, error), (status, payload.get("error")), payload)
+        for headers in (
+            {"Origin": self.base},
+            {"Origin": self.base, "Sec-Fetch-Site": "same-origin"},
+            {"Origin": f"https://{host}", "X-Forwarded-Proto": "https"},
+        ):
+            with self.subTest(allowed=headers):
+                status, payload = self.json_req("PATCH", "/api/settings", {"auto_task_enabled": True},
+                                                cookie=pair, headers=headers)
+                self.assertEqual(200, status, payload)
+
+    def test_hub_cookie_never_reaches_bot_or_internal_routes(self) -> None:
         pair, _ = self.mint()
         bot = self.register_bot("CsrfTargetBot")
         attachment = self.upload()
+        message = {"from_id": bot, "to_id": bot, "text": "csrf"}
         cases = [
-            ("POST", "/send-message", {"from_id": bot, "to_id": bot, "text": "csrf"}),
-            ("POST", "/api/send-message", {"from_id": bot, "to_id": bot, "text": "csrf"}),
-            ("PATCH", "/api/settings", {"language": "en"}),
-            ("DELETE", f"/api/peers/{bot}", None),
-            ("PUT", "/api/settings", {"language": "en"}),
-            ("GET", "/api/peers", None),
-            ("GET", "/api/auth-token", None),
+            ("POST", "/send-message", message),
             ("GET", "/snapshot", None),
-            ("GET", "/dashboard/api/snapshot", None),
-            ("HEAD", f"/attachments/{attachment}", None),
+            ("GET", "/api/hubbot/internal/context", None),
+            ("POST", "/api/hubbot/internal/post", {}),
+            ("POST", "/dashboard/api/hubbot/internal/settings", {}),
+            ("GET", "/mcp", None),
+            ("POST", "/mcp", {}),
+            ("POST", "/api/webhooks/telephony", {}),
             ("POST", "/api/stream", {}),
+            ("GET", "/tasks", None),
+            ("GET", "/rooms/hidden", None),
+            ("HEAD", f"/attachments/{attachment}", None),
             ("DELETE", f"/attachments/{attachment}", None),
         ]
         for method, path, body in cases:
             with self.subTest(method=method, path=path):
-                status, payload = self.json_req(method, path, body, cookie=pair)
+                status, payload = self.json_req(method, path, body, cookie=pair, headers={"Origin": self.base})
                 self.assertEqual(401, status, payload)
-        # The target bot still exists: the cookie-only DELETE did nothing.
-        status, peers = self.json_req("GET", "/api/peers", bearer=self.hub_token)
-        self.assertEqual(200, status)
-        self.assertIn(bot, [p["id"] for p in peers["peers"]])
+
+    def test_hub_cookie_attachment_upload_and_delete(self) -> None:
+        pair, _ = self.mint()
+        head = (f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="pic.png"\r\n'
+                f"Content-Type: image/png\r\n\r\n").encode()
+        data = head + PNG_BYTES + f"\r\n--{BOUNDARY}--\r\n".encode()
+        form = {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"}
+        status, _, raw, _ = self.raw("POST", "/api/attachments", cookie=pair, data=data, headers=form)
+        self.assertEqual(403, status, raw)
+        status, _, raw, _ = self.raw("POST", "/api/attachments", cookie=pair, data=data,
+                                     headers={**form, "Origin": self.base})
+        self.assertEqual(201, status, raw)
+        path = f"/api/attachments/{json.loads(raw)['id']}"
+        status, payload = self.json_req("DELETE", path, cookie=pair)
+        self.assertEqual(403, status, payload)
+        # The broker has no attachment DELETE route: 404 means the request passed auth and CSRF.
+        status, payload = self.json_req("DELETE", path, cookie=pair, headers={"Origin": self.base})
+        self.assertEqual(404, status, payload)
+
+    def test_bearer_is_authoritative_and_needs_no_origin(self) -> None:
+        pair, _ = self.mint()
+        status, _ = self.json_req("GET", "/api/peers", bearer="wrong", cookie=pair)
+        self.assertEqual(401, status)
+        self.assertEqual(401, self.raw("GET", f"/api/stream?token={self.hub_token}", bearer="wrong",
+                                       read_body=False)[0])
+        status, payload = self.json_req("PATCH", "/api/settings", {"auto_task_enabled": True},
+                                        bearer=self.hub_token, cookie="ohb_sse=stale.value")
+        self.assertEqual(200, status, payload)
+        status, payload = self.json_req("PATCH", "/api/settings", {"auto_task_enabled": True},
+                                        bearer=self.hub_token, headers={"Origin": "http://evil.example"})
+        self.assertEqual((403, "origin_mismatch"), (status, payload.get("error")))
+
+    def test_secondary_handler_gates_accept_hub_cookie(self) -> None:
+        pair, _ = self.mint()
+        origin = {"Origin": self.base}
+        status, report = self.json_req("POST", "/api/hubbot/reports",
+                                       {"title": "r", "body_html": "<p>cookie</p>"}, bearer=self.hub_token)
+        self.assertIn(status, (200, 201), report)
+        report_id = (report.get("report") or report)["id"]
+        for path in ("/api/rooms/hidden", "/api/hubbot/watchers", "/api/telephony/config",
+                     f"/api/hubbot/reports/{report_id}/html"):
+            with self.subTest(path=path):
+                self.assertEqual(401, self.raw("GET", path)[0])
+                status, _, body, _ = self.raw("GET", path, cookie=pair)
+                self.assertEqual(200, status, body)
+        for method, path, body in (
+            ("PUT", "/api/rooms/hidden", {"hidden_room_ids": []}),
+            ("POST", "/api/hubbot/watchers", {"name": "w", "url": "https://example.com/x", "enabled": False}),
+            ("PUT", "/api/telephony/config", {"enabled": False}),
+        ):
+            with self.subTest(method=method, path=path):
+                status, payload = self.json_req(method, path, body, cookie=pair)
+                self.assertEqual(403, status, payload)
+                status, payload = self.json_req(method, path, body, cookie=pair, headers=origin)
+                self.assertIn(status, (200, 201), payload)
+
+    # --- startup probe ---
+
+    def test_probe_reports_anonymous_without_401(self) -> None:
+        anonymous = {"ok": True, "authenticated": False, "auth_required": True}
+        pair, _ = self.mint()
+        now = int(time.time())
+        v1 = _sign_cookie(self.hub_token, {"k": "hub", "exp": now + 3600}, "ohb-sse-cookie-v1")
+        for name, kwargs in (
+            ("none", {}),
+            ("legacy v1", {"cookie": v1}),
+            ("garbage", {"cookie": "ohb_sse=a.b"}),
+            ("bad bearer with cookie", {"bearer": "wrong", "cookie": pair}),
+        ):
+            with self.subTest(name):
+                self.assertEqual((anonymous, []), self.probe(**kwargs))
+        self.assertEqual(401, self.stream_status("/api/stream", v1))
+        self.assertEqual(401, self.json_req("GET", "/api/peers", cookie=v1)[0])
+
+    def test_probe_describes_cookie_and_bearer(self) -> None:
+        pair, _ = self.mint()
+        body, set_cookies = self.probe(cookie=pair)
+        self.assertEqual([], set_cookies, "fresh session is not re-issued")
+        self.assertEqual(
+            {"ok": True, "authenticated": True, "auth_required": True, "via": "cookie",
+             "kind": "hub", "scope": "api", "exp": _payload(pair)["exp"]},
+            {k: v for k, v in body.items() if k != "expires_in"})
+        self.assertTrue(604700 < body["expires_in"] <= 604800)
+        body, set_cookies = self.probe(bearer=self.hub_token)
+        self.assertEqual(("bearer", "hub", None, []), (body["via"], body["kind"], body["exp"], set_cookies))
+
+    def test_sliding_refresh_and_absolute_cap(self) -> None:
+        now = int(time.time())
+        day = 86400
+
+        def cookie(iat: int, exp: int) -> str:
+            return _sign_cookie(self.hub_token,
+                                {"k": "hub", "s": "api", "iat": iat, "exp": exp, "max_exp": iat + 30 * day})
+
+        body, set_cookies = self.probe(cookie=cookie(now - 4 * day, now + 3 * day))
+        refreshed = _payload(set_cookies[0].split(";", 1)[0])
+        self.assertEqual(now - 4 * day, refreshed["iat"])
+        self.assertEqual(now + 26 * day, refreshed["max_exp"])
+        self.assertTrue(now + 7 * day <= refreshed["exp"] <= now + 7 * day + 30)
+        self.assertEqual(refreshed["exp"], body["exp"])
+        self.assertIn("HttpOnly", set_cookies[0])
+        self.assertIn("SameSite=Strict", set_cookies[0])
+        _, set_cookies = self.probe(cookie=cookie(now - 3 * day, now + 4 * day))
+        self.assertEqual([], set_cookies, "more than half the lifetime left")
+        body, set_cookies = self.probe(cookie=cookie(now - 28 * day, now + day))
+        self.assertEqual(now + 2 * day, body["exp"], "capped at iat + 30d")
+        self.assertEqual(now + 2 * day, _payload(set_cookies[0].split(";", 1)[0])["exp"])
+        body, set_cookies = self.probe(cookie=cookie(now - 29 * day, now + day))
+        self.assertEqual([], set_cookies, "already at the cap")
+        body, _ = self.probe(cookie=cookie(now - 31 * day, now + day))
+        self.assertFalse(body["authenticated"], "past the absolute cap")
+
+    def test_scope_and_kind_are_enforced(self) -> None:
+        exp = int(time.time()) + 3600
+        for name, payload in (
+            ("no scope", {"k": "hub", "exp": exp}),
+            ("unknown scope", {"k": "hub", "s": "admin", "exp": exp}),
+            ("peer claiming api", {"k": "peer", "s": "api", "p": "x", "t": 1, "exp": exp}),
+        ):
+            with self.subTest(name):
+                pair = _sign_cookie(self.hub_token, payload)
+                self.assertEqual(401, self.json_req("GET", "/api/peers", cookie=pair)[0])
+                self.assertEqual(401, self.stream_status("/api/stream", pair))
+
+    def test_hub_token_rotation_invalidates_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as other_dir:
+            db, att = Path(other_dir) / "peers.db", Path(other_dir) / "att"
+            old_token, new_token = secrets.token_hex(32), secrets.token_hex(32)
+            proc, base = _start_broker(db, att, old_token)
+            try:
+                _, _, _, set_cookies = self.raw(
+                    "POST", "/api/auth/session", bearer=old_token, data=b"{}",
+                    headers={"Content-Type": "application/json"}, base=base)
+                pair = next(c for c in set_cookies if c.startswith("ohb_sse=")).split(";", 1)[0]
+                self.assertEqual(200, self.json_req("GET", "/api/peers", cookie=pair, base=base)[0])
+            finally:
+                _stop_broker(proc)
+            proc, base = _start_broker(db, att, new_token)
+            try:
+                status, _, raw, _ = self.raw("GET", "/api/auth/session", cookie=pair, base=base)
+                self.assertEqual(200, status)
+                self.assertFalse(json.loads(raw)["authenticated"])
+                self.assertEqual(401, self.json_req("GET", "/api/peers", cookie=pair, base=base)[0])
+            finally:
+                _stop_broker(proc)
 
     def test_tampered_expired_and_foreign_cookies_are_rejected(self) -> None:
         pair, _ = self.mint()
@@ -283,6 +505,19 @@ class SseCookieAuthTests(unittest.TestCase):
             finally:
                 _stop_broker(proc)
         self.assertEqual(401, self.stream_status("/api/stream", foreign))
+
+
+class OpenHubProbeTests(unittest.TestCase):
+    def test_open_hub_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, base = _start_broker(Path(tmp) / "peers.db", Path(tmp) / "att", "")
+            try:
+                with urllib.request.urlopen(f"{base}/api/auth/session", timeout=10) as resp:
+                    self.assertEqual("no-store", resp.headers.get("Cache-Control"))
+                    self.assertEqual({"ok": True, "authenticated": True, "auth_required": False,
+                                      "via": "open", "expires_in": None}, json.loads(resp.read()))
+            finally:
+                _stop_broker(proc)
 
 
 class DashboardClientStaticTests(unittest.TestCase):
