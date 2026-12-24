@@ -47,6 +47,7 @@ import {
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
 import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
+import { SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper } from "./broker/sse_cookie";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -402,6 +403,24 @@ const peerTokens = createPeerTokensModule({
     return row ? (row.role ?? "") : null;
   },
 });
+// HttpOnly cookie for dashboard SSE + attachment GETs (broker/sse_cookie.ts).
+// Peer cookies re-check the token row on every use, so revocation is immediate.
+const sseCookie = createSseCookieHelper({
+  getHubToken: () => HUB_TOKEN,
+  lookupPeerToken: (peerId, tokenId) => {
+    const row = db.query(
+      `SELECT t.peer_id AS peer_id, t.id AS id, p.role AS role
+         FROM peer_api_tokens t JOIN peers p ON p.id = t.peer_id
+        WHERE t.hub_id = 'default' AND t.id = ? AND t.peer_id = ? AND t.revoked_at IS NULL`,
+    ).get(tokenId, peerId) as { peer_id: string; id: number; role: string | null } | null;
+    return row ? { kind: "peer", peerId: row.peer_id, tokenId: row.id, role: (row.role ?? "").toLowerCase() } : null;
+  },
+});
+function requestIsHttps(req: Request, url: URL): boolean {
+  if (url.protocol === "https:") return true;
+  const forwarded = (req.headers.get("X-Forwarded-Proto") ?? "").split(",")[0].trim().toLowerCase();
+  return forwarded === "https";
+}
 // Who presented the credential on this request; set once by the auth gate.
 const requestCallers = new WeakMap<Request, PeerTokenCaller>();
 function requestCaller(req: Request): PeerTokenCaller | null {
@@ -24765,16 +24784,26 @@ async function route(req: Request, url: URL): Promise<Response> {
       return oauthResp ?? Response.json({ error: "not_found" }, { status: 404 });
     }
   }
-  if (HUB_TOKEN && !publicShell) {
+  // Clearing the stream cookie needs no credential: it only expires `ohb_sse`,
+  // and the dashboard calls it after its token has already been forgotten.
+  // It still goes through the same-origin check below.
+  const authSessionClear = method === "DELETE" && path === "/api/auth/session";
+  if (HUB_TOKEN && !publicShell && !authSessionClear) {
     const auth = req.headers.get("Authorization") ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     const sse = method === "GET" && (path === "/events" || path === "/api/stream");
     const mcpRoute = rawPath === "/mcp" && path === "/mcp";
     const mcpAccessOk = mcpRoute
       && mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url)) !== null;
-    // Downloads also accept the SSE-style query token so the dashboard can embed them.
+    // Downloads also accept the SSE-style query token (legacy mobile/CLI
+    // clients; the web dashboard no longer sends it).
+    // CSRF boundary: the `ohb_sse` cookie is honoured ONLY on read-only GET
+    // SSE streams and GET attachment downloads. Every other route, and every
+    // POST/PATCH/PUT/DELETE, stays Bearer-only.
+    const cookieReadRoute = method === "GET" && (sse || attachmentDownload !== null);
     const caller = resolveTokenCaller(bearer)
-      ?? ((sse || attachmentDownload) ? resolveTokenCaller(url.searchParams.get("token") ?? "") : null);
+      ?? ((sse || attachmentDownload) ? resolveTokenCaller(url.searchParams.get("token") ?? "") : null)
+      ?? (cookieReadRoute ? sseCookie.verifyCookie(req.headers.get("Cookie")) : null);
     if (caller) requestCallers.set(req, caller);
     // Single fail-closed allowlist for per-peer tokens (broker/peer_tokens.ts):
     // any route not listed there, including future ones, is operator-only.
@@ -24846,6 +24875,25 @@ async function route(req: Request, url: URL): Promise<Response> {
   try {
     if (path.startsWith("/api/vault/")) {
       return await vault.handleRoute(req, url, path, method);
+    }
+    if (authSessionClear) {
+      return Response.json({ ok: true }, {
+        headers: { "Set-Cookie": sseCookie.clearCookieHeader(requestIsHttps(req, url)), "Cache-Control": "no-store" },
+      });
+    }
+    if (method === "POST" && path === "/api/auth/session") {
+      // Mint only from an explicit Bearer credential: never from an existing
+      // cookie or a Cloudflare Access identity, so the cookie cannot renew itself.
+      if (!HUB_TOKEN) return Response.json({ ok: true, cookie: false }, { headers: { "Cache-Control": "no-store" } });
+      const auth = req.headers.get("Authorization") ?? "";
+      const bearerCaller = auth.startsWith("Bearer ") ? resolveTokenCaller(auth.slice(7)) : null;
+      if (!bearerCaller) return Response.json({ error: "unauthorized" }, { status: 401 });
+      return Response.json({ ok: true, expires_in: SSE_COOKIE_MAX_AGE_SEC }, {
+        headers: {
+          "Set-Cookie": sseCookie.issueCookieHeader(bearerCaller, requestIsHttps(req, url)),
+          "Cache-Control": "no-store",
+        },
+      });
     }
     if (method === "GET" && path === "/api/guide") {
       const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
