@@ -103,13 +103,13 @@ function buildInstallWizardSteps(target, includeTok) {
   const legacyCliCmd = buildLegacyCliBotAgentSnippet({ cli: 'auto', label: 'Coding-CLI-Bot', includeToken: includeTok, origin });
   const legacyEnvLines = hubEnvFileLines(origin, tok);
   const legacyEnvCmd = [
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   'mkdir -p ~/.peers-bridge ~/.config/peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...legacyEnvLines,
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
   ].join('\n');
   const legacyCfgCmd = [
    "cat > ~/.config/peers-bridge/herdr.json <<'EOF'",
@@ -124,11 +124,11 @@ function buildInstallWizardSteps(target, includeTok) {
   const legacyHerdrCmd = [
    '# Legacy Python path for live Herdr (hc) terminal users only — prefer peers connect --herdr above when possible',
    tok === '<YOUR_HUB_TOKEN>' ? '# Replace <YOUR_HUB_TOKEN> with your real hub token before running.' : '',
-   'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
+   openHubBotGitClone('"$HOME/peers-bridge"'),
    legacyEnvCmd,
    legacyCfgCmd,
    'hc ls',
-   'python3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.config/peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
+   'python3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
   ].filter(line => line !== '').join('\n\n');
   const legacyFullCmd = [
    '# Legacy Python fallbacks — use these only when the unified peers binary cannot run in this environment',
@@ -193,14 +193,14 @@ function buildInstallWizardSteps(target, includeTok) {
   ].join('\n');
   const legacyOpenbotCmd = [
    '# Legacy Python openbot_bridge.py path — prefer peers connect --openbot above when possible',
-   'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   openHubBotGitClone('"$HOME/peers-bridge"'),
+   'mkdir -p ~/.peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...hubEnvFileLines(origin, tok, ['CLAUDE_PEERS_NAME=' + hostLabel]),
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
    'python3 "$HOME/peers-bridge/openbot_bridge.py"',
   ].join('\n');
   return [
@@ -220,7 +220,7 @@ function buildInstallWizardSteps(target, includeTok) {
     descKo: '앱 자체가 아직 없는 새 Linux 서버에서는 기존 설치 스크립트가 Xvfb·AppImage·로그인 준비까지 가장 빠르게 해결합니다. 설치 후에는 위 peers connect --openbot 경로를 사용하세요.',
     descEn: 'On a fresh Linux server without the app, the existing installer is still the fastest way to prepare Xvfb, the AppImage, and first login. After installation, prefer the peers connect --openbot path above.',
     cmds: [
-     { titleKo: '저장소 받기', titleEn: 'Clone repository', cmd: 'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge" && cd "$HOME/peers-bridge"' },
+     { titleKo: '저장소 받기', titleEn: 'Clone repository', cmd: openHubBotGitClone('"$HOME/peers-bridge"') + ' && cd "$HOME/peers-bridge"' },
      { titleKo: 'VNC 비밀번호 생성 (--vnc 사용 시 필수)', titleEn: 'Create VNC password (required for --vnc)', cmd: 'mkdir -p ~/.config/openbot && x11vnc -storepasswd ~/.config/openbot/vnc.passwd' },
      { titleKo: 'OpenBot 앱 설치 실행 (--vnc 선택)', titleEn: 'Install the OpenBot app (--vnc optional)', cmd: 'bash scripts/install-openbot-host-linux.sh --repo "$PWD" --name "' + hostLabel + '" --broker-url "' + origin + '"' + brokerAuthInstallerArg(tok) + ' --vnc' },
     ],
@@ -243,14 +243,14 @@ function buildInstallWizardSteps(target, includeTok) {
   const openbotCmd = buildPeersOpenBotSnippet({ label: 'OpenBot-Mac', includeToken: includeTok, origin });
   const doctorCmd = buildPeersDoctorCommand();
   const macEnv = [
-   'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   openHubBotGitClone('"$HOME/peers-bridge"'),
+   'mkdir -p ~/.peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...hubEnvFileLines(origin, tok, ['CLAUDE_PEERS_NAME=OpenBot-Mac']),
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
   ].join('\n');
   const plistCmd = [
    'mkdir -p ~/Library/LaunchAgents ~/Library/Logs',
@@ -315,29 +315,20 @@ function buildInstallWizardSteps(target, includeTok) {
    'hermes gateway restart',
   ].join('\n');
   const hermesConnectSetup = [
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   'mkdir -p ~/.peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...hubEnvFileLines(origin, tok, ['CLAUDE_PEERS_NAME=Hermes']),
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   'peers --env-file ~/.config/peers-bridge/hub.env --name Hermes connect --hermes',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   'peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes',
   ].join('\n');
   const hermesMultiProfile = [
    'hermes profile create <name> --clone   # clones the default profile including API_SERVER_KEY',
-   'peers --env-file ~/.config/peers-bridge/hub.env --name Hermes connect --hermes --profiles default,<name>',
+   'peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes --profiles default,<name>',
   ].join('\n');
-  const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';
-  const legacyHermesInstall = [
-   'mkdir -p ~/.hermes/plugins/claude_peers_bridge',
-   'cd ~/.hermes/plugins/claude_peers_bridge',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_bridge.py" -o bridge.py || curl -fsSL "' + rawBase + '/bridge.py" -o bridge.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_init.py" -o __init__.py || curl -fsSL "' + rawBase + '/__init__.py" -o __init__.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_schemas.py" -o schemas.py || curl -fsSL "' + rawBase + '/schemas.py" -o schemas.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_plugin.yaml" -o plugin.yaml || curl -fsSL "' + rawBase + '/plugin.yaml" -o plugin.yaml',
-   'python3 -m py_compile bridge.py && echo OK',
-  ].join('\n');
+  const legacyHermesInstall = hermesLegacyBundleLines(origin, !!tok).join('\n');
   return [
    {
     titleKo: '1단계 · Hermes Gateway API Server 켜기',
@@ -356,7 +347,7 @@ function buildInstallWizardSteps(target, includeTok) {
     cmds: [
      { titleKo: '허브 env 저장 후 멀티봇 브리지 실행', titleEn: 'Save hub env, then run the multi-bot bridge', cmd: hermesConnectSetup },
     ],
-    docLink: { labelKo: '📖 Hermes Bot Mode 전체 가이드', labelEn: '📖 Full Hermes Bot Mode Guide', href: 'https://github.com/insightflo/peers-bridge/blob/main/docs/hermes-bot.md' },
+    docLink: { labelKo: '📖 Hermes Bot Mode 전체 가이드', labelEn: '📖 Full Hermes Bot Mode Guide', href: openHubBotBlobUrl('docs/hermes-bot.md') },
     liveCheck: true,
    },
    {
@@ -368,7 +359,7 @@ function buildInstallWizardSteps(target, includeTok) {
      { titleKo: '멀티봇 프로필 복제·연결 예시', titleEn: 'Clone and connect multi-bot profiles', cmd: hermesMultiProfile },
     ],
     extraDetails: { summaryKo: '레거시 · Hermes 게이트웨이 플러그인 설치', summaryEn: 'Legacy · Hermes gateway plugin install', titleKo: '레거시 claude_peers_bridge 플러그인 다운로드', titleEn: 'Legacy claude_peers_bridge plugin download', cmd: legacyHermesInstall },
-    docLink: { labelKo: '📖 docs/hermes-bot.md', labelEn: '📖 docs/hermes-bot.md', href: 'https://github.com/insightflo/peers-bridge/blob/main/docs/hermes-bot.md' },
+    docLink: { labelKo: '📖 docs/hermes-bot.md', labelEn: '📖 docs/hermes-bot.md', href: openHubBotBlobUrl('docs/hermes-bot.md') },
     liveCheck: true,
    },
   ];
@@ -860,14 +851,14 @@ function renderOnboardingDialog() {
     legacyDetails.append(el('summary', '', t('레거시 · Python cli_bridge.py / herdr_bridge.py 경로', 'Legacy · Python cli_bridge.py / herdr_bridge.py paths')));
     const legacyWrap = el('div', 'wiz-subcmd-list');
     const legacyEnvCmd = [
-     'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
-     'mkdir -p ~/.config/peers-bridge',
-     'touch ~/.config/peers-bridge/hub.env',
-     'chmod 600 ~/.config/peers-bridge/hub.env',
-     "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+     openHubBotGitClone('"$HOME/peers-bridge"'),
+     'mkdir -p ~/.peers-bridge ~/.config/peers-bridge',
+     'touch ~/.peers-bridge/hub.env',
+     'chmod 600 ~/.peers-bridge/hub.env',
+     "cat > ~/.peers-bridge/hub.env <<'EOF'",
      ...hubEnvFileLines(origin, tok),
      'EOF',
-     'chmod 600 ~/.config/peers-bridge/hub.env',
+     'chmod 600 ~/.peers-bridge/hub.env',
     ].join('\n');
     renderSubCmdCards(legacyWrap, [
      {
@@ -878,7 +869,7 @@ function renderOnboardingDialog() {
      {
       titleKo: 'herdr_bridge.py (hc 필요)',
       titleEn: 'herdr_bridge.py (requires hc)',
-      cmd: legacyEnvCmd + '\n\nhc ls\n# ~/.config/peers-bridge/herdr.json 작성 후 실행:\npython3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.config/peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
+      cmd: legacyEnvCmd + '\n\nhc ls\n# ~/.config/peers-bridge/herdr.json 작성 후 실행:\npython3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
      },
     ]);
     legacyDetails.append(legacyWrap);
@@ -1123,7 +1114,6 @@ function applyStaticLang() {
  setTxt('#schedInspWakeupLabel', '자동 깨우기', 'Auto-wakeup');
  setTxt('#boardBackBtn .kub-lbl', '토폴로지', 'Topology');
  setTxt('#boardTitleText .kub-lbl', '업무 현황판', 'Task Board');
- setTxt('#boardAutoLabel', '모든 대화 자동 (끄면 /일·/task만)', 'Auto-track all (off: /task only)');
  setTxt('#boardNewBtn .kub-lbl', '새 업무', 'New Task');
  setPh('boardSearch', '업무 검색…', 'Search tasks…');
  setTxt('#colTitleQueued .kub-lbl', '대기', 'Queued');

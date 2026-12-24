@@ -253,6 +253,10 @@ const PEER_TOKEN_ALLOWED_ROUTES: readonly RouteRule[] = [
   ["GET", exact("/api/bundle/manifest")],
   ["GET", pattern("/api/bundle/:id")],
   ["*", exact("/mcp")],
+  // Mint the read-only `ohb_sse` cookie for the caller's own identity. The
+  // handler accepts only a Bearer credential (never a cookie); DELETE needs no
+  // credential and bypasses this gate in broker.remote-hub.ts.
+  ["POST", exact("/api/auth/session")],
   // Legacy JSON-RPC style bot endpoints (Go CLI, peers_client.py, bridges)
   ...[
     "/register", "/heartbeat", "/activity", "/unregister", "/set-summary", "/set-alias",

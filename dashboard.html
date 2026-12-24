@@ -812,6 +812,10 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .board-head-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .board-auto-toggle{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--border);border-radius:8px;background:var(--pills-bg);font-size:11.5px;color:var(--soft);cursor:pointer;user-select:none}
 .board-auto-toggle input{width:auto;margin:0;accent-color:var(--teal)}
+.board-auto-setting{display:flex;flex-direction:column;align-items:stretch;gap:6px;margin:0}
+.board-auto-setting .form-note{margin:0;line-height:1.45;overflow-wrap:anywhere}
+.board-settings-popover .board-auto-toggle{display:flex;align-items:flex-start;width:100%;white-space:normal;line-height:1.4;font-size:12px;font-weight:600;color:var(--text)}
+.board-settings-popover .board-auto-toggle input{margin-top:2px;flex-shrink:0}
 .board-search{width:170px;padding:6px 10px;font-size:12px;border-radius:8px}
 .board-filters{display:flex;align-items:center;gap:6px;padding:9px 24px;border-bottom:1px solid var(--border-subtle);background:var(--panel);overflow-x:auto;flex-shrink:0;scrollbar-width:none}
 .board-filters::-webkit-scrollbar{display:none}
@@ -2496,9 +2500,9 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .board-head-left h1{font-size:14px}
  .board-summary{display:none}
  .board-head-right{gap:5px}
- .board-auto-toggle{display:none}
  .board-search{width:auto;order:0;flex:1 1 130px;min-width:0;padding:5px 8px;font-size:11.5px}
  .bmf-btn,.board-export-btn,#boardNewBtn{padding:5px 8px;font-size:11.5px}
+ .board-settings-popover{position:fixed;top:auto;left:12px;right:12px;width:auto;max-height:calc(100dvh - 24px);overflow:auto}
  #boardNewBtn{padding:5px 10px}
  #boardViewSwitcher button{padding:4px 7px;font-size:11px}
  #boardViewSwitcher .kub-ico-slot{display:none}
@@ -4497,6 +4501,41 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 @media (max-width:640px){
  .mcp-pc-guide-row{grid-template-columns:minmax(0,1fr)}
 }
+
+/* --- Per-bot API tokens (Bot Inspector #peerTokensBox, js/44-peer-tokens.js) --- */
+/* Tokens only: --teal accent, .danger (--rose/--danger-border) for revoke,
+   notice tokens for the one-time reveal warning. Wraps cleanly at 360px. */
+.peer-tokens-box .svc-box-title{color:var(--text)}
+.peer-tokens-title{margin:0;font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px;color:var(--text)}
+.peer-tokens-badge{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
+.peer-tokens-note{margin:0;line-height:1.5}
+.peer-token-issue-row{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;min-width:0}
+.peer-token-label-field{flex:1 1 180px;display:grid;gap:5px;font-size:11px;color:var(--soft);min-width:0}
+.peer-token-issue-row>button{flex:0 0 auto;white-space:nowrap}
+.peer-token-reveal{display:grid;gap:8px;padding:10px;border:1px solid var(--teal);border-radius:8px;background:var(--panel);min-width:0}
+.peer-token-reveal-warn{margin:0;padding:6px 8px;border:1px solid var(--warn-border);border-radius:6px;background:var(--notice-bg);color:var(--notice-text);font-size:11px;font-weight:600;line-height:1.45}
+.peer-token-reveal-value{font:12px ui-monospace,SFMono-Regular,monospace;letter-spacing:.2px;color:var(--text);background:var(--input-bg);overflow-x:auto}
+.peer-token-reveal-acts{display:flex;gap:8px;flex-wrap:wrap}
+.peer-token-reveal-acts>button{flex:1 1 120px}
+.peer-token-list-title{margin:2px 0 0;font-size:11px;font-weight:700;color:var(--soft)}
+.peer-token-list{list-style:none;margin:0;padding:0;display:grid;gap:6px;min-width:0}
+.peer-token-row{display:grid;gap:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel);min-width:0}
+.peer-token-row.revoked{background:var(--panel-card-head)}
+.peer-token-row.revoked .peer-token-label,.peer-token-row.revoked .peer-token-prefix{color:var(--muted)}
+.peer-token-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.peer-token-label{font-size:12px;color:var(--text);overflow-wrap:anywhere;min-width:0}
+.peer-token-prefix{font:11px ui-monospace,SFMono-Regular,monospace;color:var(--soft);overflow-wrap:anywhere}
+.peer-token-state{margin-left:auto}
+.peer-token-state.ok{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
+.peer-token-state.revoked{color:var(--muted)}
+.peer-token-meta{margin:0;font-size:10.5px;color:var(--muted);overflow-wrap:anywhere}
+.peer-token-acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.peer-token-acts>button{padding:4px 10px;font-size:11px}
+.peer-token-empty{font-size:11px;color:var(--muted);padding:4px 0}
+@media (max-width:420px){
+ .peer-token-issue-row>button{flex:1 1 100%}
+ .peer-token-state{margin-left:0}
+}
 </style>
 </head>
 <body>
@@ -4576,7 +4615,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    <div class="switches"><div><div class="switch-label" id="switchRoutingLabel">연결선</div><div class="pills group" id="routing"><button type="button" data-value="bezier" aria-pressed="true">곡선</button><button type="button" data-value="rounded" aria-pressed="false">직각</button></div></div><div><div class="switch-label" id="switchMotionLabel">전송 표시</div><div class="pills group" id="motion"><button type="button" data-value="packet" aria-pressed="true">패킷</button><button type="button" data-value="pulse" aria-pressed="false">펄스</button></div></div><div><div class="switch-label" id="switchPairLinksLabel">대화선</div><div class="pills group" id="pairLinks"><button type="button" data-value="on" aria-pressed="true">켜짐</button><button type="button" data-value="off" aria-pressed="false">꺼짐</button></div></div><div title="실시간 메시지 도착 시 봇 옆에 60초간 말풍선 표시"><div class="switch-label" id="switchBubblesLabel">말풍선</div><div class="pills group" id="messageBubbles"><button type="button" data-value="on" aria-pressed="true">켜짐</button><button type="button" data-value="off" aria-pressed="false">꺼짐</button></div></div></div>
  </div>
  <div class="star-banner" id="starBanner" role="region" aria-label="GitHub Star recommendation" hidden>
-  <span class="star-banner-text" id="starBannerText"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">peers-bridge가 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.</span></span>
+  <span class="star-banner-text" id="starBannerText"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">OpenHubBot이 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.</span></span>
   <div class="star-banner-actions">
    <a id="starBannerGo" class="star-cta" href="https://github.com/insightflo/openhubbot" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">GitHub Star</span></a>
    <button type="button" id="starBannerAlready" class="star-ghost">이미 했어요</button>
@@ -4724,6 +4763,24 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      </form>
      <div class="inline-status" id="editStatus" role="status" hidden></div>
      <p class="form-note" id="hostDeleteNote" hidden></p>
+     <section id="peerTokensBox" class="svc-box peer-tokens-box" aria-labelledby="peerTokensTitle" hidden>
+      <div class="svc-box-title"><h4 id="peerTokensTitle" class="peer-tokens-title"><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span id="peerTokensTitleText">봇별 API 토큰</span></h4><span id="peerTokensBadge" class="badge peer-tokens-badge">보안</span></div>
+      <p class="svc-inline-note peer-tokens-note" id="peerTokensNote">봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.</p>
+      <p class="form-note peer-tokens-note" id="peerTokensRotateNote">봇 기기에 허브 토큰이 남아 있으면 폐기 후에도 다시 발급받을 수 있으니, 유출 시에는 허브 토큰도 함께 바꾸세요.</p>
+      <div class="peer-token-issue-row">
+       <label class="peer-token-label-field" for="peerTokenLabelInput"><span id="peerTokenLabelText">토큰 이름 (선택)</span><input id="peerTokenLabelInput" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="예: 노트북 브릿지"></label>
+       <button type="button" id="peerTokenIssueBtn" class="primary">새 토큰 발급</button>
+      </div>
+      <div id="peerTokenReveal" class="peer-token-reveal" role="group" aria-labelledby="peerTokenRevealWarn" hidden>
+       <p class="peer-token-reveal-warn" id="peerTokenRevealWarn">이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.</p>
+       <input id="peerTokenRevealValue" class="peer-token-reveal-value" type="text" readonly autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="발급된 토큰 값">
+       <p class="form-note peer-token-reveal-hint" id="peerTokenRevealHint">봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.</p>
+       <div class="peer-token-reveal-acts"><button type="button" id="peerTokenCopyBtn" class="primary">복사</button><button type="button" id="peerTokenDismissBtn">확인·숨기기</button></div>
+      </div>
+      <div class="inline-status" id="peerTokenStatus" role="status" aria-live="polite" hidden></div>
+      <p class="peer-token-list-title" id="peerTokenListTitle">발급된 토큰</p>
+      <ul id="peerTokenList" class="peer-token-list" aria-labelledby="peerTokenListTitle"></ul>
+     </section>
      <div id="forceConfirm" hidden><p class="form-note" id="forceNote">This peer is online. Force deletion disconnects it and discards its queued messages.</p><div class="group"><button type="button" class="danger" id="forceDelete">강제 삭제</button><button type="button" id="cancelDelete">취소</button></div></div>
     </div></section>
    </div>
@@ -4744,7 +4801,6 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    </div>
   </div>
   <div class="board-head-right">
-   <label class="board-auto-toggle" title="끄면 /일, /task 접두사 또는 업무 등록 버튼으로만 등록됩니다"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoLabel">모든 대화 자동 등록 (끄면 /일·/task만)</span></label>
    <input type="search" id="boardSearch" class="board-search" placeholder="업무 검색…" aria-label="업무 검색" autocomplete="off">
    <div id="boardMultiFilterWrap" class="bmf-wrap">
     <button type="button" id="boardMultiFilterBtn" class="bmf-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="boardMultiFilterPopover" aria-label="다중 조건 업무 필터 열기"><span class="kub-ico-slot" data-kub-ico="filter" data-kub-size="sm" aria-hidden="true"></span><span id="boardMultiFilterBtnLabel" class="kub-lbl">필터</span><span id="boardMultiFilterCount" class="bmf-badge" hidden>0</span></button>
@@ -4757,6 +4813,18 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      <div class="bmf-foot">
       <button type="button" id="boardMultiFilterClearBtn" class="bmf-clear-btn" aria-label="다중 필터 모두 초기화">초기화</button>
       <button type="button" id="boardMultiFilterCloseBtn" aria-label="다중 필터 닫기">닫기</button>
+     </div>
+    </div>
+   </div>
+   <div id="boardSettingsWrap" class="bmf-wrap board-settings-wrap">
+    <button type="button" id="boardSettingsBtn" class="bmf-btn board-settings-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="boardSettingsPopover" aria-label="현황판 설정 열기" title="현황판 설정"><span class="kub-ico-slot" data-kub-ico="gear" data-kub-size="sm" aria-hidden="true"></span><span id="boardSettingsBtnLabel" class="kub-lbl sr-only">설정</span></button>
+    <div id="boardSettingsPopover" class="bmf-popover board-settings-popover kub-pop-card" role="dialog" aria-label="현황판 설정" hidden>
+     <div id="boardAutoSetting" class="board-auto-setting">
+      <label class="board-auto-toggle" for="boardAutoToggle"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoToggleLabel">모든 대화를 업무로 자동 등록</span></label>
+      <p id="boardAutoHint" class="form-note">기본값 꺼짐 · 켜면 모든 대화방 메시지가 업무로 자동 등록되고, 끄면 /일·/task 명령만 업무로 등록됩니다.</p>
+     </div>
+     <div class="bmf-foot">
+      <button type="button" id="boardSettingsCloseBtn" aria-label="현황판 설정 닫기">닫기</button>
      </div>
     </div>
    </div>
@@ -5129,8 +5197,8 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
   <div class="svc-step-head"><span id="installApkTitle"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">안드로이드 네이티브 앱 (APK · 권장)</span></span><span class="badge ok" id="installApkBadge">Native App</span></div>
   <p class="svc-inline-note" id="installApkDesc">초절전 백그라운드 알림, 마크다운 표, 실시간 음성 통화를 지원하는 Android 전용 네이티브 앱입니다. 내려받은 APK 파일을 열어 바로 설치하세요.</p>
   <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-   <a id="installApkDownloadBtn" class="attachment" style="border-color:var(--primary-border);background:var(--primary-bg);color:var(--primary-text);font-weight:700;padding:7px 12px" href="https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="download" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">최신 Android 앱 (APK) 다운로드</span></a>
-   <a id="installApkReleasesLink" class="attachment" href="https://github.com/insightflo/peers-bridge/releases" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="tag" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전체 릴리스 보기</span></a>
+   <a id="installApkDownloadBtn" class="attachment" style="border-color:var(--primary-border);background:var(--primary-bg);color:var(--primary-text);font-weight:700;padding:7px 12px" href="https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="download" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">최신 Android 앱 (APK) 다운로드</span></a>
+   <a id="installApkReleasesLink" class="attachment" href="https://github.com/insightflo/openhubbot/releases" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="tag" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전체 릴리스 보기</span></a>
   </div>
   <div id="installMobileCreds" style="margin-top:10px;padding-top:9px;border-top:1px solid var(--ok-border);display:flex;gap:6px;flex-wrap:wrap;align-items:center">
    <span class="form-note" id="installMobileCredsNote" style="margin-right:auto"><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">앱 설치 후 바로 붙여넣기:</span></span>
@@ -5161,7 +5229,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
  </div>
  <div id="installStarBox" class="svc-step" hidden>
   <div class="svc-step-head"><span id="installStarTitle"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">GitHub Star로 응원해 주세요</span></span></div>
-  <p class="svc-inline-note" id="installStarDesc">peers-bridge가 유용하셨다면 GitHub 저장소에 Star를 눌러주세요. 이미 누르셨다면 제외할 수 있습니다.</p>
+  <p class="svc-inline-note" id="installStarDesc">OpenHubBot이 유용하셨다면 GitHub 저장소에 Star를 눌러주세요. 이미 누르셨다면 제외할 수 있습니다.</p>
   <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
    <a id="installStarGo" class="star-cta" href="https://github.com/insightflo/openhubbot" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">GitHub Star 하러 가기</span></a>
    <button type="button" id="installStarAlready" class="star-ghost">이미 했어요</button>
@@ -5185,8 +5253,8 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
   <div class="svc-step-head"><span><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">Android 앱 (APK)</span></span></div>
   <p class="svc-inline-note" id="updateApkDesc">최신 릴리스와 동일한 버전의 Android APK를 바로 내려받아 설치할 수 있습니다.</p>
   <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
-   <a id="updateApkLink" class="attachment" href="https://github.com/insightflo/peers-bridge/releases/latest" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="download" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">최신 Android APK 다운로드</span></a>
-   <a id="updateReleaseLink" class="attachment" href="https://github.com/insightflo/peers-bridge/releases" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="tag" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">릴리스 노트 보기</span></a>
+   <a id="updateApkLink" class="attachment" href="https://github.com/insightflo/openhubbot/releases/latest" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="download" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">최신 Android APK 다운로드</span></a>
+   <a id="updateReleaseLink" class="attachment" href="https://github.com/insightflo/openhubbot/releases" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="tag" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">릴리스 노트 보기</span></a>
   </div>
  </div>
  <div class="svc-step">
@@ -5198,7 +5266,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
  </div>
  <div id="updateStarBox" class="svc-step" hidden>
   <div class="svc-step-head"><span id="updateStarTitle"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">GitHub Star로 응원해 주세요</span></span></div>
-  <p class="svc-inline-note" id="updateStarDesc">오픈소스 peers-bridge가 도움이 되셨다면 Star로 응원해 주세요. 이미 하셨다면 숨길 수 있습니다.</p>
+  <p class="svc-inline-note" id="updateStarDesc">오픈소스 OpenHubBot이 도움이 되셨다면 Star로 응원해 주세요. 이미 하셨다면 숨길 수 있습니다.</p>
   <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
    <a id="updateStarGo" class="star-cta" href="https://github.com/insightflo/openhubbot" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">GitHub Star 하러 가기</span></a>
    <button type="button" id="updateStarAlready" class="star-ghost">이미 했어요</button>
@@ -7676,16 +7744,7 @@ function assignableBotsWithHubBot() {
 }
 function hermesLegacyPluginUpdateCommand() {
  const origin = text(typeof location !== 'undefined' && location.origin ? location.origin : 'http://127.0.0.1:7899');
- const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';
- return [
-  'mkdir -p ~/.hermes/plugins/claude_peers_bridge',
-  'cd ~/.hermes/plugins/claude_peers_bridge',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_bridge.py" -o bridge.py || curl -fsSL "' + rawBase + '/bridge.py" -o bridge.py',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_init.py" -o __init__.py || curl -fsSL "' + rawBase + '/__init__.py" -o __init__.py',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_schemas.py" -o schemas.py || curl -fsSL "' + rawBase + '/schemas.py" -o schemas.py',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_plugin.yaml" -o plugin.yaml || curl -fsSL "' + rawBase + '/plugin.yaml" -o plugin.yaml',
-  'python3 -m py_compile bridge.py && echo OK',
- ].join('\n');
+ return hermesLegacyBundleLines(origin, !!snippetHubToken(false)).join('\n');
 }
 function resolvedPeerAdapter(peer) {
  const explicitAdapter = text(peer && peer.client_adapter).trim();
@@ -12302,11 +12361,10 @@ function attachmentMaxBytes() {
  const raw = displayed && displayed.hub && displayed.hub.attachment_max_bytes;
  return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : DEFAULT_MAX_FILE_BYTES;
 }
-// Downloads accept the SSE-style query token so <a>, <img>, <video>, and <audio> work when a hub token is stored.
+// <a>, <img>, <video>, and <audio> downloads authenticate with the HttpOnly ohb_sse cookie (see syncStreamSession), never a URL token.
 function attachmentUrl(id, inline = false) {
  const params = [];
  if (inline) params.push('inline=1');
- if (token) params.push('token=' + encodeURIComponent(token));
  return API_BASE + '/attachments/' + encodeURIComponent(text(id)) + (params.length ? '?' + params.join('&') : '');
 }
 function fileSize(size) { const n = num(size); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
@@ -13658,6 +13716,19 @@ function loadOlderRoomHistory(roomId) {
   if (openDlg && openDlg.open && roomId === activeRoomId) renderMessengerMain(false, true);
  });
 }
+// EventSource and media tags cannot send Authorization, so trade the Bearer token for a
+// short-lived HttpOnly cookie that the hub accepts only on GET streams and attachment downloads.
+// API_BASE is always a same-origin path, so the browser attaches the cookie automatically.
+const STREAM_SESSION_REFRESH_MS = 30 * 60 * 1000;
+let streamSessionTimer = 0;
+async function syncStreamSession() {
+ const held = token;
+ try {
+  if (held) await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
+  else await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+ } catch (_) { /* Snapshot refresh reports connectivity errors. */ }
+ if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token) void syncStreamSession(); }, STREAM_SESSION_REFRESH_MS);
+}
 function bootstrap() {
  const epoch = ++generation;
  bootstrapInFlight = true;
@@ -13669,11 +13740,11 @@ function bootstrap() {
  deltaSync.resetBarrier = null;
  deltaSync.resyncing = false;
  if (source) source.close(); source = null; setConnection(false, 'CONNECTING');
- refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
+ syncStreamSession().then(() => refresh(epoch)).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
 }
 function connectLegacy(epoch) {
  deltaSync.mode = 'legacy';
- const stream = new EventSource(API_BASE + '/stream' + (token ? '?token=' + encodeURIComponent(token) : '')); source = stream;
+ const stream = new EventSource(API_BASE + '/stream'); source = stream;
  let hasOpenedStream = false;
  let wasDisconnected = false;
  stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return; if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch).catch(error => { if (epoch === generation) status('globalError', error.message); }); };
@@ -13714,7 +13785,6 @@ function deltaStreamUrl(baseSeq, epochValue) {
  params.set('mode', 'delta');
  params.set('last_event_id', String(Math.max(0, Number(baseSeq) || 0)));
  params.set('epoch', epochValue);
- if (token) params.set('token', token);
  return API_BASE + '/stream?' + params.toString();
 }
 function deltaSeqFromEvent(event, payload) {
@@ -16625,6 +16695,47 @@ function shQuote(val) {
 function cleanSnippetLine(value) {
  return text(value).replace(/[\r\n]+/g, ' ').trim();
 }
+// GitHub install/clone/doc URLs pinned to the hub release tag (v<server_version>), main only before first snapshot.
+// ~/.peers-bridge paths and the 'peers-bridge' MCP key stay as-is for Go peers CLI compatibility.
+const OPENHUBBOT_REPO = 'insightflo/openhubbot';
+function openHubBotReleaseRef() {
+ const ver = text(typeof displayed !== 'undefined' && displayed && displayed.server_version).trim();
+ const m = /^v?(\d+\.\d+\.\d+)(?:[+-].*)?$/.exec(ver);
+ return m ? 'v' + m[1] : 'main';
+}
+// Hub-served bundle download (BUNDLE_FILES in broker.remote-hub.ts: install.sh,
+// hermes_*.py/yaml, peers_client.py, ...). /api/bundle/* needs the hub Bearer
+// token, but it never touches argv: sed reads CLAUDE_PEERS_BROKER_AUTH from
+// hub.env, escapes \ and " for curl's config syntax, and pipes a
+// `header = "..."` line into `curl --config -`. With hub auth off there is no
+// header to send, so a plain curl is emitted.
+const HUB_ENV_FILE = '~/.peers-bridge/hub.env';
+function hubBundleCurl(origin, name, outFile, hasAuth) {
+ const url = shQuote(text(origin).replace(/\/+$/, '') + '/api/bundle/' + encodeURIComponent(name));
+ const out = outFile ? ' -o ' + outFile : '';
+ if (!hasAuth) return 'curl -fsSL' + out + ' ' + url;
+ return "sed -n 's/[\\\\\"]/\\\\&/g;s/^CLAUDE_PEERS_BROKER_AUTH=\\(.*\\)$/header = \"Authorization: Bearer \\1\"/p' "
+  + HUB_ENV_FILE + ' | curl -fsSL --config -' + out + ' ' + url;
+}
+// Legacy Hermes gateway plugin files, all served by the hub (hermes_* in BUNDLE_FILES).
+function hermesLegacyBundleLines(origin, hasAuth) {
+ const files = [['hermes_bridge.py', 'bridge.py'], ['hermes_init.py', '__init__.py'], ['hermes_schemas.py', 'schemas.py'], ['hermes_plugin.yaml', 'plugin.yaml']];
+ return [
+  '# Files come from this hub (/api/bundle); the token is read from ' + HUB_ENV_FILE + ', never placed on argv',
+  ...(hasAuth ? ['test -r ' + HUB_ENV_FILE + ' &&'] : []),
+  'mkdir -p ~/.hermes/plugins/claude_peers_bridge &&',
+  'cd ~/.hermes/plugins/claude_peers_bridge &&',
+  ...files.map(([name, out]) => hubBundleCurl(origin, name, out, hasAuth) + ' &&'),
+  'python3 -m py_compile bridge.py && echo OK',
+ ];
+}
+function openHubBotBlobUrl(path) {
+ return 'https://github.com/' + OPENHUBBOT_REPO + '/blob/' + openHubBotReleaseRef() + '/' + path;
+}
+function openHubBotGitClone(dest) {
+ const ref = openHubBotReleaseRef();
+ return 'git clone ' + (ref === 'main' ? '' : '--branch ' + ref + ' ') + 'https://github.com/' + OPENHUBBOT_REPO + '.git ' + dest;
+}
 function stripBearerPrefix(value) {
  return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
 }
@@ -16684,13 +16795,13 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
   lines.push('# Hub auth is off: CLAUDE_PEERS_BROKER_AUTH is intentionally omitted.');
  }
  lines.push(
-  '# 2) Install the unified peers Go binary (install.sh reads hub.env or falls back to SHA-256-verified GitHub Releases)',
+  '# 2) Fetch install.sh from this hub (/api/bundle) and install the unified peers Go binary (install.sh reads hub.env or falls back to SHA-256-verified GitHub Releases)',
   '# 3) Every stage is chained with && so any failure stops before launch',
   'mkdir -p ~/.peers-bridge &&',
   'touch ~/.peers-bridge/hub.env &&',
   'chmod 600 ~/.peers-bridge/hub.env &&',
   envPrintf + ' &&',
-  'curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh | sh &&',
+  hubBundleCurl(origin, 'install.sh', '', !!tok) + ' | sh &&',
   'PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")" &&',
   '"$PEERS_BIN" ' + cleanSnippetLine(connectArgs),
  );
@@ -18306,13 +18417,13 @@ function buildInstallWizardSteps(target, includeTok) {
   const legacyCliCmd = buildLegacyCliBotAgentSnippet({ cli: 'auto', label: 'Coding-CLI-Bot', includeToken: includeTok, origin });
   const legacyEnvLines = hubEnvFileLines(origin, tok);
   const legacyEnvCmd = [
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   'mkdir -p ~/.peers-bridge ~/.config/peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...legacyEnvLines,
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
   ].join('\n');
   const legacyCfgCmd = [
    "cat > ~/.config/peers-bridge/herdr.json <<'EOF'",
@@ -18327,11 +18438,11 @@ function buildInstallWizardSteps(target, includeTok) {
   const legacyHerdrCmd = [
    '# Legacy Python path for live Herdr (hc) terminal users only — prefer peers connect --herdr above when possible',
    tok === '<YOUR_HUB_TOKEN>' ? '# Replace <YOUR_HUB_TOKEN> with your real hub token before running.' : '',
-   'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
+   openHubBotGitClone('"$HOME/peers-bridge"'),
    legacyEnvCmd,
    legacyCfgCmd,
    'hc ls',
-   'python3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.config/peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
+   'python3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
   ].filter(line => line !== '').join('\n\n');
   const legacyFullCmd = [
    '# Legacy Python fallbacks — use these only when the unified peers binary cannot run in this environment',
@@ -18396,14 +18507,14 @@ function buildInstallWizardSteps(target, includeTok) {
   ].join('\n');
   const legacyOpenbotCmd = [
    '# Legacy Python openbot_bridge.py path — prefer peers connect --openbot above when possible',
-   'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   openHubBotGitClone('"$HOME/peers-bridge"'),
+   'mkdir -p ~/.peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...hubEnvFileLines(origin, tok, ['CLAUDE_PEERS_NAME=' + hostLabel]),
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
    'python3 "$HOME/peers-bridge/openbot_bridge.py"',
   ].join('\n');
   return [
@@ -18423,7 +18534,7 @@ function buildInstallWizardSteps(target, includeTok) {
     descKo: '앱 자체가 아직 없는 새 Linux 서버에서는 기존 설치 스크립트가 Xvfb·AppImage·로그인 준비까지 가장 빠르게 해결합니다. 설치 후에는 위 peers connect --openbot 경로를 사용하세요.',
     descEn: 'On a fresh Linux server without the app, the existing installer is still the fastest way to prepare Xvfb, the AppImage, and first login. After installation, prefer the peers connect --openbot path above.',
     cmds: [
-     { titleKo: '저장소 받기', titleEn: 'Clone repository', cmd: 'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge" && cd "$HOME/peers-bridge"' },
+     { titleKo: '저장소 받기', titleEn: 'Clone repository', cmd: openHubBotGitClone('"$HOME/peers-bridge"') + ' && cd "$HOME/peers-bridge"' },
      { titleKo: 'VNC 비밀번호 생성 (--vnc 사용 시 필수)', titleEn: 'Create VNC password (required for --vnc)', cmd: 'mkdir -p ~/.config/openbot && x11vnc -storepasswd ~/.config/openbot/vnc.passwd' },
      { titleKo: 'OpenBot 앱 설치 실행 (--vnc 선택)', titleEn: 'Install the OpenBot app (--vnc optional)', cmd: 'bash scripts/install-openbot-host-linux.sh --repo "$PWD" --name "' + hostLabel + '" --broker-url "' + origin + '"' + brokerAuthInstallerArg(tok) + ' --vnc' },
     ],
@@ -18446,14 +18557,14 @@ function buildInstallWizardSteps(target, includeTok) {
   const openbotCmd = buildPeersOpenBotSnippet({ label: 'OpenBot-Mac', includeToken: includeTok, origin });
   const doctorCmd = buildPeersDoctorCommand();
   const macEnv = [
-   'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   openHubBotGitClone('"$HOME/peers-bridge"'),
+   'mkdir -p ~/.peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...hubEnvFileLines(origin, tok, ['CLAUDE_PEERS_NAME=OpenBot-Mac']),
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
   ].join('\n');
   const plistCmd = [
    'mkdir -p ~/Library/LaunchAgents ~/Library/Logs',
@@ -18518,29 +18629,20 @@ function buildInstallWizardSteps(target, includeTok) {
    'hermes gateway restart',
   ].join('\n');
   const hermesConnectSetup = [
-   'mkdir -p ~/.config/peers-bridge',
-   'touch ~/.config/peers-bridge/hub.env',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+   'mkdir -p ~/.peers-bridge',
+   'touch ~/.peers-bridge/hub.env',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   "cat > ~/.peers-bridge/hub.env <<'EOF'",
    ...hubEnvFileLines(origin, tok, ['CLAUDE_PEERS_NAME=Hermes']),
    'EOF',
-   'chmod 600 ~/.config/peers-bridge/hub.env',
-   'peers --env-file ~/.config/peers-bridge/hub.env --name Hermes connect --hermes',
+   'chmod 600 ~/.peers-bridge/hub.env',
+   'peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes',
   ].join('\n');
   const hermesMultiProfile = [
    'hermes profile create <name> --clone   # clones the default profile including API_SERVER_KEY',
-   'peers --env-file ~/.config/peers-bridge/hub.env --name Hermes connect --hermes --profiles default,<name>',
+   'peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes --profiles default,<name>',
   ].join('\n');
-  const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';
-  const legacyHermesInstall = [
-   'mkdir -p ~/.hermes/plugins/claude_peers_bridge',
-   'cd ~/.hermes/plugins/claude_peers_bridge',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_bridge.py" -o bridge.py || curl -fsSL "' + rawBase + '/bridge.py" -o bridge.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_init.py" -o __init__.py || curl -fsSL "' + rawBase + '/__init__.py" -o __init__.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_schemas.py" -o schemas.py || curl -fsSL "' + rawBase + '/schemas.py" -o schemas.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_plugin.yaml" -o plugin.yaml || curl -fsSL "' + rawBase + '/plugin.yaml" -o plugin.yaml',
-   'python3 -m py_compile bridge.py && echo OK',
-  ].join('\n');
+  const legacyHermesInstall = hermesLegacyBundleLines(origin, !!tok).join('\n');
   return [
    {
     titleKo: '1단계 · Hermes Gateway API Server 켜기',
@@ -18559,7 +18661,7 @@ function buildInstallWizardSteps(target, includeTok) {
     cmds: [
      { titleKo: '허브 env 저장 후 멀티봇 브리지 실행', titleEn: 'Save hub env, then run the multi-bot bridge', cmd: hermesConnectSetup },
     ],
-    docLink: { labelKo: '📖 Hermes Bot Mode 전체 가이드', labelEn: '📖 Full Hermes Bot Mode Guide', href: 'https://github.com/insightflo/peers-bridge/blob/main/docs/hermes-bot.md' },
+    docLink: { labelKo: '📖 Hermes Bot Mode 전체 가이드', labelEn: '📖 Full Hermes Bot Mode Guide', href: openHubBotBlobUrl('docs/hermes-bot.md') },
     liveCheck: true,
    },
    {
@@ -18571,7 +18673,7 @@ function buildInstallWizardSteps(target, includeTok) {
      { titleKo: '멀티봇 프로필 복제·연결 예시', titleEn: 'Clone and connect multi-bot profiles', cmd: hermesMultiProfile },
     ],
     extraDetails: { summaryKo: '레거시 · Hermes 게이트웨이 플러그인 설치', summaryEn: 'Legacy · Hermes gateway plugin install', titleKo: '레거시 claude_peers_bridge 플러그인 다운로드', titleEn: 'Legacy claude_peers_bridge plugin download', cmd: legacyHermesInstall },
-    docLink: { labelKo: '📖 docs/hermes-bot.md', labelEn: '📖 docs/hermes-bot.md', href: 'https://github.com/insightflo/peers-bridge/blob/main/docs/hermes-bot.md' },
+    docLink: { labelKo: '📖 docs/hermes-bot.md', labelEn: '📖 docs/hermes-bot.md', href: openHubBotBlobUrl('docs/hermes-bot.md') },
     liveCheck: true,
    },
   ];
@@ -19063,14 +19165,14 @@ function renderOnboardingDialog() {
     legacyDetails.append(el('summary', '', t('레거시 · Python cli_bridge.py / herdr_bridge.py 경로', 'Legacy · Python cli_bridge.py / herdr_bridge.py paths')));
     const legacyWrap = el('div', 'wiz-subcmd-list');
     const legacyEnvCmd = [
-     'git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"',
-     'mkdir -p ~/.config/peers-bridge',
-     'touch ~/.config/peers-bridge/hub.env',
-     'chmod 600 ~/.config/peers-bridge/hub.env',
-     "cat > ~/.config/peers-bridge/hub.env <<'EOF'",
+     openHubBotGitClone('"$HOME/peers-bridge"'),
+     'mkdir -p ~/.peers-bridge ~/.config/peers-bridge',
+     'touch ~/.peers-bridge/hub.env',
+     'chmod 600 ~/.peers-bridge/hub.env',
+     "cat > ~/.peers-bridge/hub.env <<'EOF'",
      ...hubEnvFileLines(origin, tok),
      'EOF',
-     'chmod 600 ~/.config/peers-bridge/hub.env',
+     'chmod 600 ~/.peers-bridge/hub.env',
     ].join('\n');
     renderSubCmdCards(legacyWrap, [
      {
@@ -19081,7 +19183,7 @@ function renderOnboardingDialog() {
      {
       titleKo: 'herdr_bridge.py (hc 필요)',
       titleEn: 'herdr_bridge.py (requires hc)',
-      cmd: legacyEnvCmd + '\n\nhc ls\n# ~/.config/peers-bridge/herdr.json 작성 후 실행:\npython3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.config/peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
+      cmd: legacyEnvCmd + '\n\nhc ls\n# ~/.config/peers-bridge/herdr.json 작성 후 실행:\npython3 "$HOME/peers-bridge/herdr_bridge.py" --env-file ~/.peers-bridge/hub.env --config ~/.config/peers-bridge/herdr.json',
      },
     ]);
     legacyDetails.append(legacyWrap);
@@ -19326,7 +19428,6 @@ function applyStaticLang() {
  setTxt('#schedInspWakeupLabel', '자동 깨우기', 'Auto-wakeup');
  setTxt('#boardBackBtn .kub-lbl', '토폴로지', 'Topology');
  setTxt('#boardTitleText .kub-lbl', '업무 현황판', 'Task Board');
- setTxt('#boardAutoLabel', '모든 대화 자동 (끄면 /일·/task만)', 'Auto-track all (off: /task only)');
  setTxt('#boardNewBtn .kub-lbl', '새 업무', 'New Task');
  setPh('boardSearch', '업무 검색…', 'Search tasks…');
  setTxt('#colTitleQueued .kub-lbl', '대기', 'Queued');
@@ -25922,12 +26023,12 @@ if ($('ktmHiddenToggleBtn')) {
    ktmScopeWrap, ktmHubBotSettingsBtn, ktmToolbarEditBtn) are intentionally NOT listed
    so room-specific actions always stay visible. */
 const KTM_TOOLBAR_ITEMS = [
- { id: 'ktmAutoReadBtn', labelKo: '자동읽기', labelEn: 'Auto-read', icon: 'eye', defaultVisible: true },
+ { id: 'ktmAutoReadBtn', labelKo: '자동읽기', labelEn: 'Auto-read', icon: 'eye', defaultVisible: false },
  { id: 'ktmNotifyBtn', labelKo: '알림', labelEn: 'Notifications', icon: 'bell', defaultVisible: true },
  { id: 'ktmCallBtn', labelKo: '통화', labelEn: 'Call', icon: 'phone', defaultVisible: true },
  { id: 'ktmBotPanelBtn', labelKo: '봇 작업 패널', labelEn: 'Bot Panel', icon: 'panel', defaultVisible: true },
  { id: 'ktmRoomSearchToggle', labelKo: '대화방 내 검색', labelEn: 'Room Search', icon: 'search', defaultVisible: true },
- { id: 'ktmGoalToolbarBtn', labelKo: '목표 설정', labelEn: 'Goal', icon: 'target', defaultVisible: true },
+ { id: 'ktmGoalToolbarBtn', labelKo: '목표 설정', labelEn: 'Goal', icon: 'target', defaultVisible: false },
  { id: 'ktmMuteBtn', labelKo: '일시정지', labelEn: 'Pause', icon: 'pause', defaultVisible: false },
  { id: 'ktmSummarizeBtn', labelKo: '의견 정리', labelEn: 'Summarize', icon: 'doc', defaultVisible: false },
  { id: 'ktmInviteBtn', labelKo: '멤버 편집', labelEn: 'Edit Members', icon: 'users', defaultVisible: false },
@@ -25963,12 +26064,15 @@ function ktmSaveVisibleTools() {
  try { localStorage.setItem(KTM_VISIBLE_TOOLS_KEY, JSON.stringify(ktmVisibleTools)); } catch {}
 }
 function ktmApplyToolbarVisibility() {
+ let hiddenCnt = 0;
  for (const it of KTM_TOOLBAR_ITEMS) {
   const btn = $(it.id);
   if (!btn) continue;
-  if (ktmVisibleTools[it.id] === false) btn.setAttribute('data-tool-hidden', 'true');
+  if (ktmVisibleTools[it.id] === false) { btn.setAttribute('data-tool-hidden', 'true'); if (!btn.hidden) hiddenCnt++; }
   else btn.removeAttribute('data-tool-hidden');
  }
+ const eBtn = $('ktmToolbarEditBtn');
+ if (eBtn) { eBtn.title = t('도구 편집 (숨겨진 도구 ' + hiddenCnt + '개)', 'Edit tools (' + hiddenCnt + ' hidden)'); eBtn.setAttribute('aria-label', eBtn.title); }
 }
 function renderKtmToolbarEditList() {
  const list = $('ktmToolbarEditList');
@@ -32633,6 +32737,7 @@ function setBoardMode(open, pushUrl = true) {
  }
 }
 function renderBoardIfOpen() {
+ if (typeof syncBoardAutoSetting === 'function') syncBoardAutoSetting();
  if (boardOpen) renderBoard();
 }
 function handleBoardFilterChipClick(event) {
@@ -32732,8 +32837,6 @@ function renderBoard() {
   return;
  }
  if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;
- const autoCb = $('boardAutoToggle');
- if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
 
  if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').setAttribute('aria-pressed', String(boardViewMode === 'board'));
  if ($('boardViewListBtn')) $('boardViewListBtn').setAttribute('aria-pressed', String(boardViewMode === 'list'));
@@ -33324,11 +33427,6 @@ if ($('boardScheduleDropStrip')) {
   if (firstSlot) void createScheduleTimeblockFromTask(rawTask, botId, firstSlot.getAttribute('data-slot-iso'));
  });
 }
-$('boardAutoToggle').addEventListener('change',async () => {
- const enabled = $('boardAutoToggle').checked;
- try { await api('/api/settings', {method:'PATCH', body:JSON.stringify({auto_task_enabled: enabled})}); await refresh(); }
- catch { $('boardAutoToggle').checked = !enabled; }
-});
 if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').addEventListener('click', () => setBoardViewMode('board'));
 if ($('boardViewListBtn')) $('boardViewListBtn').addEventListener('click', () => setBoardViewMode('list'));
 if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => { if (typeof setScheduleMode === 'function') setScheduleMode(true); else setBoardViewMode('timeline'); });
@@ -33945,6 +34043,406 @@ $('taskForm').addEventListener('submit',async event => {
   saveBtn.disabled = false;
  }
 });
+// Board settings popover (#boardSettingsWrap): hosts the "auto-register all chats as tasks"
+// toggle (#boardAutoToggle). Lives next to the board filter button so it is reachable in both
+// simple and advanced modes, independent of hub-token state (no ui-adv-only gate).
+// Flow: SSE tick -> renderBoardIfOpen() -> syncBoardAutoSetting() keeps checkbox + KO/EN copy in sync;
+// toggle change -> PATCH /api/settings {auto_task_enabled} -> refresh(), rollback on error.
+// Caution: sync only writes DOM properties that actually changed, so SSE ticks never steal focus
+// or reset a click; while a PATCH is in flight the checkbox state is left alone.
+let boardAutoSettingInFlight = false;
+
+function setBoardSettingText(id, prop, value) {
+ const node = $(id);
+ if (node && node[prop] !== value) node[prop] = value;
+}
+function setBoardSettingAttr(id, name, value) {
+ const node = $(id);
+ if (node && node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+
+// Input: global `displayed` snapshot (auto_task_enabled, default false) + current UI language via t().
+function syncBoardAutoSetting() {
+ const cb = $('boardAutoToggle');
+ if (cb && displayed && !boardAutoSettingInFlight) {
+  const want = displayed.auto_task_enabled === true;
+  if (cb.checked !== want) cb.checked = want;
+ }
+ setBoardSettingText('boardAutoToggleLabel', 'textContent', t('모든 대화를 업무로 자동 등록', 'Auto-register all chats as tasks'));
+ setBoardSettingText('boardAutoHint', 'textContent', t('기본값 꺼짐 · 켜면 모든 대화방 메시지가 업무로 자동 등록되고, 끄면 /일·/task 명령만 업무로 등록됩니다.', 'Default OFF · ON auto-registers every chat-room message as a task; OFF registers tasks only from /일 or /task commands.'));
+ setBoardSettingAttr('boardSettingsBtn', 'aria-label', t('현황판 설정 열기', 'Open board settings'));
+ setBoardSettingAttr('boardSettingsBtn', 'title', t('현황판 설정', 'Board settings'));
+ setBoardSettingText('boardSettingsBtnLabel', 'textContent', t('설정', 'Settings'));
+ setBoardSettingAttr('boardSettingsPopover', 'aria-label', t('현황판 설정', 'Board settings'));
+ setBoardSettingText('boardSettingsCloseBtn', 'textContent', t('닫기', 'Close'));
+ setBoardSettingAttr('boardSettingsCloseBtn', 'aria-label', t('현황판 설정 닫기', 'Close board settings'));
+}
+
+// Mobile (<=760px): the popover is position:fixed spanning the viewport width (see CSS);
+// anchor its top just under the gear button so it never clips off the left edge.
+function placeBoardSettingsPopover() {
+ const pop = $('boardSettingsPopover'), btn = $('boardSettingsBtn');
+ if (!pop || !btn) return;
+ const mobile = window.matchMedia && window.matchMedia('(max-width:760px)').matches;
+ const top = Math.round(btn.getBoundingClientRect().bottom + 6);
+ pop.style.top = mobile ? top + 'px' : '';
+ pop.style.maxHeight = mobile ? Math.max(160, window.innerHeight - top - 12) + 'px' : '';
+}
+
+function setBoardSettingsOpen(open, restoreFocus = false) {
+ const pop = $('boardSettingsPopover'), btn = $('boardSettingsBtn');
+ if (!pop || !btn) return;
+ if (open) {
+  const bmf = $('boardMultiFilterPopover');
+  if (bmf && !bmf.hidden) { bmf.hidden = true; if ($('boardMultiFilterBtn')) $('boardMultiFilterBtn').setAttribute('aria-expanded', 'false'); }
+  const exp = $('boardExportMenu');
+  if (exp && !exp.hidden) { exp.hidden = true; if ($('boardExportBtn')) $('boardExportBtn').setAttribute('aria-expanded', 'false'); }
+  syncBoardAutoSetting();
+  pop.hidden = false;
+  placeBoardSettingsPopover();
+  btn.setAttribute('aria-expanded', 'true');
+  if ($('boardAutoToggle')) $('boardAutoToggle').focus();
+  return;
+ }
+ pop.hidden = true;
+ btn.setAttribute('aria-expanded', 'false');
+ if (restoreFocus && btn.isConnected) btn.focus();
+}
+function boardSettingsIsOpen() {
+ const pop = $('boardSettingsPopover');
+ return !!pop && !pop.hidden;
+}
+
+if ($('boardSettingsBtn')) $('boardSettingsBtn').addEventListener('click', () => setBoardSettingsOpen(!boardSettingsIsOpen()));
+if ($('boardSettingsCloseBtn')) $('boardSettingsCloseBtn').addEventListener('click', () => setBoardSettingsOpen(false, true));
+// Capture phase: the export button stops click propagation, so a bubbling listener would miss it.
+document.addEventListener('click', ev => {
+ const wrap = $('boardSettingsWrap');
+ if (boardSettingsIsOpen() && wrap && !wrap.contains(ev.target)) setBoardSettingsOpen(false);
+}, true);
+// Capture phase so Escape closes this popover before the global shortcut handler acts on it.
+document.addEventListener('keydown', ev => {
+ if (ev.key !== 'Escape' || !boardSettingsIsOpen()) return;
+ ev.preventDefault(); ev.stopPropagation();
+ setBoardSettingsOpen(false, true);
+}, true);
+window.addEventListener('resize', () => { if (boardSettingsIsOpen()) placeBoardSettingsPopover(); });
+
+if ($('boardAutoToggle')) {
+ $('boardAutoToggle').addEventListener('change', async () => {
+  const cb = $('boardAutoToggle');
+  const enabled = cb.checked;
+  boardAutoSettingInFlight = true;
+  try { await api('/api/settings', {method:'PATCH', body:JSON.stringify({auto_task_enabled: enabled})}); }
+  catch { cb.checked = !enabled; boardAutoSettingInFlight = false; return; }
+  boardAutoSettingInFlight = false;
+  // Saved on the server; refresh() pulls the new snapshot and the next sync confirms the state.
+  try { await refresh(); } catch {}
+ });
+}
+// 44-peer-tokens.js · Per-peer API token management inside the Bot Inspector (#editor).
+//
+// Purpose: lets the operator issue, list and revoke per-peer API tokens through
+// GET/POST/DELETE /api/peers/:id/tokens (backend: broker/peer_tokens.ts,
+// handlePeerTokensRoute in broker.remote-hub.ts).
+//
+// Flow: a MutationObserver watches #editor[hidden], #editId text and the
+// #workspace class list. fillEditor()/selectPeer() in 15-topology-sse.js already
+// touch those nodes on every selection change, so this module follows the
+// selected peer without editing that file. Every request captures a generation
+// number; a response whose generation is stale (peer switched, or a newer
+// request started) is dropped so peer A's slow reply never paints peer B.
+//
+// Security contract (do not weaken):
+// - The plaintext token from POST lives only in #peerTokenRevealValue.value
+//   (a DOM property, never an attribute, dataset, storage, URL or log line).
+// - It is wiped on dismiss, Escape, peer switch, editor hide and inspector
+//   collapse. A POST reply that arrives after the peer changed is discarded.
+// - Labels and prefixes are rendered with textContent / el() only (no HTML strings).
+const peerTokenUi = { peerId: '', gen: 0, tokens: [], confirmId: null, busy: false, lang: '', hubTokenMissing: false, forbidden: false };
+
+// Static copy for the box. Called on first sync and whenever the language flips.
+function ptApplyLabels() {
+ const set = (id, ko, en) => { const n = $(id); if (n) n.textContent = t(ko, en); };
+ set('peerTokensTitleText', '봇별 API 토큰', 'Per-bot API tokens');
+ set('peerTokensBadge', '보안', 'Security');
+ set('peerTokensNote', '봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.', 'Per-bot tokens cannot decide approvals (human only). If one leaks, revoke just this bot\'s token right away.');
+ set('peerTokensRotateNote', '봇 기기에 허브 토큰이 남아 있으면 폐기 후에도 다시 발급받을 수 있으니, 유출 시에는 허브 토큰도 함께 바꾸세요.', 'If the hub token remains on the bot machine, it can re-issue a token after revocation; rotate the hub token as well if compromised.');
+ set('peerTokenLabelText', '토큰 이름 (선택)', 'Token label (optional)');
+ set('peerTokenIssueBtn', '새 토큰 발급', 'Issue new token');
+ set('peerTokenRevealWarn', '이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.', 'This token is shown only once. You cannot see it again after closing.');
+ set('peerTokenRevealHint', '봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.', 'Set CLAUDE_PEERS_BROKER_AUTH= in ~/.peers-bridge/hub.env on the bot machine to this token and restart the bot.');
+ set('peerTokenCopyBtn', '복사', 'Copy');
+ set('peerTokenDismissBtn', '확인·숨기기', 'Done · Hide');
+ set('peerTokenListTitle', '발급된 토큰', 'Issued tokens');
+ const input = $('peerTokenLabelInput');
+ if (input) input.placeholder = t('예: 노트북 브릿지', 'e.g. laptop bridge');
+ const value = $('peerTokenRevealValue');
+ if (value) value.setAttribute('aria-label', t('발급된 토큰 값', 'Issued token value'));
+}
+
+// Wipes the one-time plaintext. Safe to call any time.
+function ptClearReveal() {
+ const value = $('peerTokenRevealValue');
+ if (value) value.value = '';
+ const card = $('peerTokenReveal');
+ if (card) card.hidden = true;
+}
+
+function ptInspectorVisible() {
+ const editor = $('editor');
+ const workspace = $('workspace');
+ return Boolean(editor && !editor.hidden && !(workspace && workspace.classList.contains('inspector-collapsed')));
+}
+
+function ptStatus(message, kind = 'error') { status('peerTokenStatus', message, kind); }
+
+function ptFormatTime(iso) {
+ if (!iso) return '';
+ const d = new Date(iso);
+ if (Number.isNaN(d.getTime())) return text(iso);
+ return d.toLocaleString(lang === 'en' ? 'en-US' : 'ko-KR', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+// Maps backend errors to an operator-readable note. 409/403 also lock the issue form.
+function ptErrorMessage(error) {
+ const code = error && error.status;
+ if (code === 409 && error.code === 'hub_token_required') {
+  peerTokenUi.hubTokenMissing = true;
+  return t('허브 토큰(CLAUDE_PEERS_HUB_TOKEN)이 설정되지 않아 봇별 토큰을 쓸 수 없습니다. 허브 토큰을 먼저 설정하세요.', 'Per-bot tokens need the hub token (CLAUDE_PEERS_HUB_TOKEN). Set the hub token first.');
+ }
+ if (code === 403) {
+  peerTokenUi.forbidden = true;
+  return t('봇별 토큰으로는 토큰을 관리할 수 없습니다. 허브(운영자) 토큰으로 접속하세요.', 'Tokens cannot be managed with a per-bot token. Sign in with the hub (operator) token.');
+ }
+ if (code === 404) return t('이미 폐기되었거나 찾을 수 없는 토큰입니다.', 'Token already revoked or not found.');
+ return (error && error.message) ? error.message : t('요청에 실패했습니다.', 'Request failed.');
+}
+
+function ptSyncControls() {
+ const locked = peerTokenUi.hubTokenMissing || peerTokenUi.forbidden;
+ const btn = $('peerTokenIssueBtn');
+ if (btn) btn.disabled = peerTokenUi.busy || locked;
+ const input = $('peerTokenLabelInput');
+ if (input) input.disabled = locked;
+}
+
+function ptRenderList() {
+ const list = $('peerTokenList');
+ if (!list) return;
+ const rows = [];
+ for (const tok of peerTokenUi.tokens) {
+  if (!tok || tok.id == null) continue;
+  const revoked = Boolean(tok.revoked_at);
+  const li = el('li', 'peer-token-row' + (revoked ? ' revoked' : ''));
+  const head = el('div', 'peer-token-head');
+  head.append(el('strong', 'peer-token-label', text(tok.label) || 'default'));
+  head.append(el('code', 'peer-token-prefix', text(tok.token_prefix) + '…'));
+  head.append(el('span', 'badge peer-token-state' + (revoked ? ' revoked' : ' ok'), revoked ? t('폐기됨', 'Revoked') : t('사용 중', 'Active')));
+  const meta = el('p', 'peer-token-meta');
+  const parts = [t('발급 ', 'Issued ') + ptFormatTime(tok.created_at)];
+  parts.push(tok.last_used_at ? t('최근 사용 ', 'Last used ') + ptFormatTime(tok.last_used_at) : t('아직 사용 안 됨', 'Never used'));
+  if (revoked) parts.push(t('폐기 ', 'Revoked ') + ptFormatTime(tok.revoked_at));
+  meta.textContent = parts.join(' · ');
+  li.append(head, meta);
+  if (!revoked) {
+   const acts = el('div', 'peer-token-acts');
+   const tokenId = Number(tok.id);
+   if (peerTokenUi.confirmId === tokenId) {
+    const confirmBtn = el('button', 'danger peer-token-revoke-confirm', t('폐기 확인', 'Confirm revoke'));
+    confirmBtn.type = 'button';
+    confirmBtn.disabled = peerTokenUi.busy;
+    confirmBtn.addEventListener('click', () => ptRevoke(tokenId));
+    const cancelBtn = el('button', 'peer-token-revoke-cancel', t('취소', 'Cancel'));
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', () => { peerTokenUi.confirmId = null; ptRenderList(); });
+    acts.append(confirmBtn, cancelBtn);
+   } else {
+    const revokeBtn = el('button', 'danger peer-token-revoke', t('폐기', 'Revoke'));
+    revokeBtn.type = 'button';
+    revokeBtn.disabled = peerTokenUi.busy;
+    revokeBtn.setAttribute('aria-label', t((text(tok.label) || 'default') + ' 토큰 폐기', 'Revoke token ' + (text(tok.label) || 'default')));
+    revokeBtn.addEventListener('click', () => { peerTokenUi.confirmId = tokenId; ptRenderList(); const next = list.querySelector('.peer-token-revoke-confirm'); if (next) next.focus(); });
+    acts.append(revokeBtn);
+   }
+   li.append(acts);
+  }
+  rows.push(li);
+ }
+ if (!rows.length && !peerTokenUi.hubTokenMissing && !peerTokenUi.forbidden) {
+  rows.push(el('li', 'peer-token-empty', t('아직 발급된 토큰이 없습니다.', 'No tokens issued yet.')));
+ }
+ list.replaceChildren(...rows);
+}
+
+// Request wrapper: returns null when the reply is stale (peer switched or superseded).
+async function ptRequest(path, options) {
+ const gen = ++peerTokenUi.gen;
+ const pid = peerTokenUi.peerId;
+ const body = await api(path, options);
+ if (gen !== peerTokenUi.gen || pid !== peerTokenUi.peerId) return null;
+ return body;
+}
+
+function ptPath(pid, tokenId) {
+ return '/api/peers/' + encodeURIComponent(pid) + '/tokens' + (tokenId != null ? '/' + encodeURIComponent(String(tokenId)) : '');
+}
+
+async function ptLoad() {
+ const pid = peerTokenUi.peerId;
+ if (!pid) return;
+ const gen = peerTokenUi.gen + 1;
+ try {
+  const body = await ptRequest(ptPath(pid), { method: 'GET' });
+  if (!body) return;
+  peerTokenUi.tokens = Array.isArray(body.tokens) ? body.tokens : [];
+  peerTokenUi.hubTokenMissing = false;
+  peerTokenUi.forbidden = false;
+  if (peerTokenUi.confirmId != null && !peerTokenUi.tokens.some(tok => Number(tok.id) === peerTokenUi.confirmId && !tok.revoked_at)) peerTokenUi.confirmId = null;
+  ptRenderList();
+  ptSyncControls();
+ } catch (error) {
+  if (gen !== peerTokenUi.gen || pid !== peerTokenUi.peerId) return;
+  peerTokenUi.tokens = [];
+  ptStatus(ptErrorMessage(error));
+  ptRenderList();
+  ptSyncControls();
+ }
+}
+
+async function ptIssue() {
+ const pid = peerTokenUi.peerId;
+ if (!pid || peerTokenUi.busy) return;
+ const input = $('peerTokenLabelInput');
+ const label = input ? input.value.trim().slice(0, 64) : '';
+ // gen is the value ptRequest will claim; finally only unlocks if this request still owns the box.
+ const gen = peerTokenUi.gen + 1;
+ peerTokenUi.busy = true;
+ try {
+  ptSyncControls();
+  ptStatus('');
+  ptClearReveal();
+  const body = await ptRequest(ptPath(pid), { method: 'POST', body: JSON.stringify({ label }) });
+  if (!body) return;
+  const value = $('peerTokenRevealValue');
+  // Never reveal into a panel the operator cannot see (editor hidden or inspector collapsed).
+  if (!ptInspectorVisible()) {
+   ptStatus(t('토큰이 발급되었지만 패널이 닫혀 있어 표시하지 않았습니다. 필요 없으면 목록에서 폐기하세요.', 'Token issued but not shown because the panel was closed. Revoke it from the list if unused.'));
+  } else if (value && typeof body.token === 'string' && body.token) {
+   value.value = body.token;
+   $('peerTokenReveal').hidden = false;
+   value.focus();
+   value.select();
+   ptStatus(t('새 토큰을 발급했습니다. 지금 복사해 두세요.', 'New token issued. Copy it now.'), 'success');
+  }
+  if (input) input.value = '';
+ } catch (error) {
+  if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) ptStatus(ptErrorMessage(error));
+ } finally {
+  // A stale reply (peer switched) must not unlock the new peer's in-flight request; ptResetForPeer already cleared busy.
+  if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.busy = false; ptSyncControls(); }
+ }
+ if (pid === peerTokenUi.peerId) await ptLoad();
+}
+
+async function ptRevoke(tokenId) {
+ const pid = peerTokenUi.peerId;
+ if (!pid || peerTokenUi.busy) return;
+ const gen = peerTokenUi.gen + 1;
+ peerTokenUi.busy = true;
+ try {
+  ptRenderList();
+  ptSyncControls();
+  const body = await ptRequest(ptPath(pid, tokenId), { method: 'DELETE' });
+  if (!body) return;
+  peerTokenUi.confirmId = null;
+  ptStatus(t('토큰을 폐기했습니다. 이 토큰은 더 이상 사용할 수 없습니다.', 'Token revoked. It can no longer be used.'), 'success');
+ } catch (error) {
+  if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.confirmId = null; ptStatus(ptErrorMessage(error)); }
+ } finally {
+  // A stale reply (peer switched) must not unlock the new peer's in-flight request; ptResetForPeer already cleared busy.
+  if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.busy = false; ptSyncControls(); }
+ }
+ if (pid === peerTokenUi.peerId) await ptLoad();
+}
+
+async function ptCopy() {
+ const value = $('peerTokenRevealValue');
+ if (!value || !value.value) return;
+ try {
+  await navigator.clipboard.writeText(value.value);
+  ptStatus(t('토큰을 복사했습니다.', 'Token copied.'), 'success');
+ } catch {
+  value.focus();
+  value.select();
+  ptStatus(t('복사 권한이 없어 값을 선택해 두었습니다. ⌘C / Ctrl+C로 복사하세요.', 'Clipboard blocked. The value is selected: press ⌘C / Ctrl+C.'), 'success');
+ }
+}
+
+function ptDismiss() {
+ ptClearReveal();
+ ptStatus('');
+ const btn = $('peerTokenIssueBtn');
+ if (btn && !btn.disabled) btn.focus();
+}
+
+// Switches the box to a new peer (or none). Bumping gen invalidates in-flight replies.
+function ptResetForPeer(pid) {
+ peerTokenUi.gen++;
+ peerTokenUi.peerId = pid;
+ peerTokenUi.tokens = [];
+ peerTokenUi.confirmId = null;
+ peerTokenUi.busy = false;
+ peerTokenUi.hubTokenMissing = false;
+ peerTokenUi.forbidden = false;
+ ptClearReveal();
+ ptStatus('');
+ const input = $('peerTokenLabelInput');
+ if (input) input.value = '';
+ const list = $('peerTokenList');
+ if (list) list.replaceChildren();
+ ptSyncControls();
+}
+
+// Single entry point driven by the observer. Cheap when nothing changed.
+function ptSyncWithEditor() {
+ const box = $('peerTokensBox');
+ if (!box) return;
+ if (peerTokenUi.lang !== lang) {
+  peerTokenUi.lang = lang;
+  ptApplyLabels();
+  if (peerTokenUi.peerId) ptRenderList();
+ }
+ const editor = $('editor');
+ const workspace = $('workspace');
+ if (workspace && workspace.classList.contains('inspector-collapsed')) ptClearReveal();
+ const peer = editor && !editor.hidden ? peers().find(p => p.id === selected) : null;
+ const pid = peer && !isHuman(peer) ? peer.id : '';
+ if (pid === peerTokenUi.peerId) return;
+ ptResetForPeer(pid);
+ box.hidden = !pid;
+ if (pid) ptLoad();
+}
+
+$('peerTokenIssueBtn').addEventListener('click', () => { ptIssue(); });
+$('peerTokenLabelInput').addEventListener('keydown', event => {
+ if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); ptIssue(); }
+});
+$('peerTokenCopyBtn').addEventListener('click', () => { ptCopy(); });
+$('peerTokenDismissBtn').addEventListener('click', ptDismiss);
+$('peerTokensBox').addEventListener('keydown', event => {
+ if (event.key !== 'Escape') return;
+ if (!$('peerTokenReveal').hidden) { event.preventDefault(); event.stopPropagation(); ptDismiss(); return; }
+ if (peerTokenUi.confirmId != null) { event.preventDefault(); event.stopPropagation(); peerTokenUi.confirmId = null; ptRenderList(); }
+});
+(() => {
+ const observer = new MutationObserver(ptSyncWithEditor);
+ if ($('editor')) observer.observe($('editor'), { attributes: true, attributeFilter: ['hidden'] });
+ if ($('editId')) observer.observe($('editId'), { childList: true, characterData: true, subtree: true });
+ if ($('workspace')) observer.observe($('workspace'), { attributes: true, attributeFilter: ['class'] });
+ window.addEventListener('pagehide', ptClearReveal);
+ ptSyncWithEditor();
+})();
 // --- PWA Service Worker & Web Push Notifications ---
 let swReg = null;
 function b64UrlToUint8Array(base64Url) {
@@ -34184,15 +34682,15 @@ function syncGithubStarUi() {
  if ($('installStarBox')) $('installStarBox').hidden = starred;
  if ($('updateStarBox')) $('updateStarBox').hidden = starred;
  const setT = (id, ko, en) => { setKubBtnLabel(id, t(ko, en)); };
- setT('starBannerText', 'peers-bridge가 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.', 'Enjoying peers-bridge? A GitHub Star helps support open-source development.');
+ setT('starBannerText', 'OpenHubBot이 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.', 'Finding OpenHubBot useful? A GitHub Star helps support open-source development.');
  setT('starBannerGo', 'GitHub Star', 'Star on GitHub');
  setT('starBannerAlready', '이미 했어요', 'Already starred');
  setT('installStarTitle', 'GitHub Star로 응원해 주세요', 'Support with a GitHub Star');
- setT('installStarDesc', 'peers-bridge가 유용하셨다면 GitHub 저장소에 Star를 눌러주세요. 이미 누르셨다면 제외할 수 있습니다.', 'If peers-bridge is useful, consider starring it on GitHub. Already starred? Dismiss anytime.');
+ setT('installStarDesc', 'OpenHubBot이 유용하셨다면 GitHub 저장소에 Star를 눌러주세요. 이미 누르셨다면 제외할 수 있습니다.', 'If OpenHubBot is useful, consider starring it on GitHub. Already starred? Dismiss anytime.');
  setT('installStarGo', 'GitHub Star 하러 가기', 'Star on GitHub');
  setT('installStarAlready', '이미 했어요', 'Already starred');
  setT('updateStarTitle', 'GitHub Star로 응원해 주세요', 'Support with a GitHub Star');
- setT('updateStarDesc', '오픈소스 peers-bridge가 도움이 되셨다면 Star로 응원해 주세요. 이미 하셨다면 숨길 수 있습니다.', 'Support open-source peers-bridge with a GitHub Star. Hide this if you already starred.');
+ setT('updateStarDesc', '오픈소스 OpenHubBot이 도움이 되셨다면 Star로 응원해 주세요. 이미 하셨다면 숨길 수 있습니다.', 'Support open-source OpenHubBot with a GitHub Star. Hide this if you already starred.');
  setT('updateStarGo', 'GitHub Star 하러 가기', 'Star on GitHub');
  setT('updateStarAlready', '이미 했어요', 'Already starred');
 }
@@ -34348,10 +34846,10 @@ function renderUpdateUi() {
   notesEl.hidden = !txt;
  }
  if ($('updateApkLink')) {
-  $('updateApkLink').href = (rel && rel.apk_url) ? rel.apk_url : `https://github.com/${info.repo || 'insightflo/peers-bridge'}/releases/latest`;
+  $('updateApkLink').href = (rel && rel.apk_url) ? rel.apk_url : `https://github.com/${info.repo || 'insightflo/openhubbot'}/releases/latest`;
  }
  if ($('updateReleaseLink')) {
-  $('updateReleaseLink').href = (rel && rel.html_url) ? rel.html_url : `https://github.com/${info.repo || 'insightflo/peers-bridge'}/releases`;
+  $('updateReleaseLink').href = (rel && rel.html_url) ? rel.html_url : `https://github.com/${info.repo || 'insightflo/openhubbot'}/releases`;
  }
  if ($('updateDeployBadge')) $('updateDeployBadge').textContent = info.deploy_mode || 'local';
  if ($('updateSelfRunWrap')) $('updateSelfRunWrap').hidden = !info.self_update_enabled;
