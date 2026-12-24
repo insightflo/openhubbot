@@ -20540,15 +20540,24 @@ function loadDashboardAsset(): DashboardAsset | null {
 function serveDashboard(req: Request, method: string): Response {
   const finish = (resp: Response): Response =>
     method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
+  // Anti-clickjacking/sniffing headers on every dashboard response (200/304/HEAD/fallback).
+  // frame-ancestors 'self' (not 'none'): the dashboard embeds same-origin report/preview iframes.
+  // script-src is intentionally not set here; hashing the inline scripts is a separate follow-up.
+  const securityHeaders = {
+    "Content-Security-Policy": "frame-ancestors 'self'",
+    "X-Frame-Options": "SAMEORIGIN",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+  };
   const asset = loadDashboardAsset();
   if (!asset) {
     return finish(new Response(FALLBACK_DASHBOARD_HTML, {
-      headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
+      headers: { "Content-Type": "text/html; charset=utf-8", ...securityHeaders },
     }));
   }
   const headers = new Headers({
     "Content-Type": "text/html; charset=utf-8",
-    "Referrer-Policy": "no-referrer",
+    ...securityHeaders,
     "Cache-Control": "no-cache",
     "ETag": asset.etag,
   });
