@@ -26,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD_ROUTING_PATH = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+ROUTE_OWNER_PATH = ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js"
 PURE_HELPERS_PATH = ROOT / "web" / "dashboard" / "js" / "00-i18n-pure-helpers-a.js"
 DASHBOARD_PATH = ROOT / "dashboard.html"
 
@@ -162,6 +163,7 @@ class BoardListDatetimeSortStaticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.board_js = BOARD_ROUTING_PATH.read_text(encoding="utf-8")
+        cls.route_owner_js = ROUTE_OWNER_PATH.read_text(encoding="utf-8")
         cls.helpers_js = PURE_HELPERS_PATH.read_text(encoding="utf-8")
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.new_helpers_js = "\n".join(
@@ -205,13 +207,16 @@ class BoardListDatetimeSortStaticTests(unittest.TestCase):
         )
 
     def test_route_and_layout_whitelists_accept_scheduled_sort(self) -> None:
-        for source in (self.board_js, self.html):
+        # Route parsing (parseWorkspaceRouteHash / canonicalWorkspaceBoardHash /
+        # applyWorkspaceBoardRoute) moved into 40-board-route-owner.js
+        # (Stage 5 split); the route-whitelist contract follows that module.
+        for source in (self.route_owner_js, self.html):
             self.assertIn(
                 "const sm = /^(title|status|priority|updated|scheduled)\\.(asc|desc)$/.exec(value);",
                 source,
             )
-        self.assertIn("String(values.sort || 'scheduled.asc')", self.board_js)
-        self.assertIn("src.sort !== 'scheduled.asc'", self.board_js)
+        self.assertIn("String(values.sort || 'scheduled.asc')", self.route_owner_js)
+        self.assertIn("src.sort !== 'scheduled.asc'", self.route_owner_js)
         self.assertIn("(key === 'title' || key === 'scheduled') ? 'asc' : 'desc'", self.board_js)
         self.assertIn(
             "['title', 'status', 'priority', 'updated', 'scheduled'].includes(rawSort.key) ? rawSort.key : 'scheduled'",
