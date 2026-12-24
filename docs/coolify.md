@@ -42,7 +42,7 @@ Save this as `docker-compose.yml` (or paste directly into Coolify → **Docker C
 ```yaml
 services:
   peers-bridge:
-    image: ghcr.io/insightflo/peers-bridge:latest
+    image: ghcr.io/insightflo/openhubbot:latest
     restart: unless-stopped
     ports:
       - "127.0.0.1:${CLAUDE_PEERS_PORT:-7899}:7899"
@@ -162,7 +162,7 @@ peers doctor --env-file ~/.peers-bridge/hub.env --json
 
 ## Safe Zero-Data-Loss Redeploys (무손실 업그레이드 · 재배포)
 
-Follow this sequence whenever upgrading `ghcr.io/insightflo/peers-bridge:latest`:
+Follow this sequence whenever upgrading `ghcr.io/insightflo/openhubbot:latest`:
 
 1. **Snapshot SQLite online first** (see [docs/storage-and-backup.md](./storage-and-backup.md)):
    ```bash

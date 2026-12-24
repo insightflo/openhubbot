@@ -97,7 +97,6 @@ class HubBotWebStaticTests(unittest.TestCase):
         for token in (
             'id="hubbotSettingsDialog"',
             'id="ktmHubBotSettingsBtn"',
-            "btn.id = 'hubbotSettingsMenuBtn'",
             'id="hubbotSettingsSummary"',
             'id="hubbotAuthStatus"',
             'role="tablist"',
@@ -121,14 +120,18 @@ class HubBotWebStaticTests(unittest.TestCase):
         self.assertIn("ktm-ico-gear", button)
         self.assertNotIn("setTxt('#ktmHubBotSettingsBtn", self.html)
         self.assertNotIn("setKubBtnLabel(btn, t('AI 두뇌 설정'", self.html)
-        self.assertIn("#hubbotSettingsMenuBtn .kub-lbl", self.html)
+        self.assertNotIn("hubbotSettingsMenuBtn", self.html)
+        self.assertNotIn("ensureHubBotMenuButton", self.html)
+        self.assertNotIn("AI 두뇌 설정", self.html)
+        self.assertNotIn("AI Brain Settings", self.html)
 
     def test_top_level_hubbot_settings_entry_buttons(self) -> None:
         app_start = self.html.index('<button type="button" id="hubbotAppBtn"')
         app_button = self.html[app_start : self.html.index("</button>", app_start)]
         self.assertIn('type="button"', app_button)
         self.assertIn('class="mob-secondary"', app_button)
-        self.assertIn('aria-label="허브봇 AI 두뇌 설정"', app_button)
+        self.assertIn('aria-label="허브봇 설정"', app_button)
+        self.assertNotIn('ui-adv-only', app_button)
         self.assertIn('aria-haspopup="dialog"', app_button)
         self.assertIn('aria-controls="hubbotSettingsDialog"', app_button)
         self.assertIn('id="hubbotAppBtnLabel"', app_button)
@@ -138,7 +141,7 @@ class HubBotWebStaticTests(unittest.TestCase):
         token_button = self.html[token_start : self.html.index("</button>", token_start)]
         self.assertIn('type="button"', token_button)
         self.assertIn('class="kub-lbl"', token_button)
-        self.assertIn("허브봇 AI 두뇌 설정", token_button)
+        self.assertIn("허브봇 설정", token_button)
 
         for wiring in (
             "openHubBotSettingsDialog($('hubbotAppBtn'))",
@@ -154,7 +157,7 @@ class HubBotWebStaticTests(unittest.TestCase):
         self.assertIn("'hubbotAppBtn'", autoclose_block)
 
         for marker in (
-            "setTxt('#hubbotAppBtnLabel', '허브봇 설정', 'HubBot')",
+            "setTxt('#hubbotAppBtnLabel', '허브봇 설정', 'HubBot Settings')",
             "setTitle('hubbotAppBtn'",
             "setAria('hubbotAppBtn'",
             "setTxt('#openHubBotSettingsFromToken .kub-lbl'",
@@ -171,7 +174,7 @@ class HubBotWebStaticTests(unittest.TestCase):
         pairs = (
             ("'허브봇과 시작하기', 'Start with HubBot'", True),
             ("'구독 연결 시작', 'Start subscription sign-in'", True),
-            ("'AI Brain Settings'", True),
+            ("'HubBot Settings'", True),
             ("'AI 자율', 'AI Auto'", True),
             ("'기본 모드 (무키)', 'Basic mode (no key)'", True),
             ("'코드 제출', 'Submit code'", True),
@@ -269,7 +272,8 @@ class HubBotWebStaticTests(unittest.TestCase):
         self.assertIn("normalizeHubBotSnapshot", snapshot_fn)
         self.assertIn("return normalizeHubBotSnapshot(fromLatest)", snapshot_fn)
         # HubBot UI must not be forced visible on hubs without snapshot.hubbot.
-        self.assertIn("menuBtn.hidden = !hb", self.html)
+        self.assertIn("if (host) host.hidden = !hb;", self.html)
+        self.assertIn("if (appBtn) appBtn.hidden = !hb;", self.html)
         self.assertIn("onboardBtn.hidden = !hb", self.html)
 
 

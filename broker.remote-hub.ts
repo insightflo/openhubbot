@@ -277,11 +277,26 @@ const WEAK_PLACEHOLDER_TOKENS = new Set([
   "secret",
   "my-secret",
   "my_secret",
+  // Shipped in .env.example; `cp .env.example .env && docker compose up -d`
+  // would otherwise expose 0.0.0.0 with a publicly known token.
+  "replace-with-long-random-token",
+  "your-token",
+  "your_token",
+  "hub-token",
+  "hub_token",
 ]);
+
+// Template slots copied verbatim from docs, e.g. `<YOUR_HUB_TOKEN>`,
+// `<HUB_TOKEN>`, `${CLAUDE_PEERS_HUB_TOKEN}` or `{{token}}`.
+const PLACEHOLDER_TEMPLATE_PATTERN = /^(<[^<>]*>|\$\{[^{}]*\}|\{\{[^{}]*\}\})$/;
+
+// Below this length a token is guessable enough to warn about on a public bind.
+const MIN_RECOMMENDED_HUB_TOKEN_LENGTH = 24;
 
 function isWeakPlaceholderToken(token: string): boolean {
   const normalized = token.trim().toLowerCase();
   if (!normalized) return true;
+  if (PLACEHOLDER_TEMPLATE_PATTERN.test(normalized)) return true;
   return WEAK_PLACEHOLDER_TOKENS.has(normalized);
 }
 
@@ -300,6 +315,16 @@ if (
     `  • (To intentionally bypass on a trusted isolated network, set CLAUDE_PEERS_ALLOW_INSECURE_PUBLIC=1)`,
   );
   process.exit(1);
+}
+if (
+  !isLoopbackHost(HOSTNAME) &&
+  HUB_TOKEN.trim().length > 0 &&
+  HUB_TOKEN.trim().length < MIN_RECOMMENDED_HUB_TOKEN_LENGTH
+) {
+  console.warn(
+    `[claude-peers broker] WARNING: CLAUDE_PEERS_HUB_TOKEN is only ${HUB_TOKEN.trim().length} characters while binding '${HOSTNAME}'. ` +
+    `Use at least ${MIN_RECOMMENDED_HUB_TOKEN_LENGTH} random characters, e.g. export CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)".`,
+  );
 }
 const CF_ACCESS_TEAM_DOMAIN = (process.env.CLAUDE_PEERS_CF_ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
 const CF_ACCESS_AUD = (process.env.CLAUDE_PEERS_CF_ACCESS_AUD ?? "").trim();
@@ -10077,7 +10102,7 @@ function ceoInboxRelayRoomId(messageId: number | null): string {
   return (row?.room_id ?? "").trim();
 }
 
-function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
+function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawFocusApprovalId: string | null = null) {
   const limit = ceoInboxLimit(rawLimit);
   const viewerId = (rawViewerId ?? "").trim();
   const generatedAt = new Date().toISOString();
@@ -10094,9 +10119,25 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
     `SELECT COUNT(*) AS n FROM human_approvals ${decideWhere}`,
   ).get(...decideParams) as { n: number } | null;
   const exactPendingCount = Number(decideCountRow?.n ?? 0) || 0;
-  const decideRows = db.query(
+  let decideRows = db.query(
     `SELECT * FROM human_approvals ${decideWhere} ORDER BY id ASC LIMIT ?`,
   ).all(...decideParams, limit) as HumanApprovalRow[];
+  const focusApprovalId = Number((rawFocusApprovalId ?? "").trim());
+  if (
+    Number.isInteger(focusApprovalId) &&
+    focusApprovalId > 0 &&
+    exactPendingCount > decideRows.length &&
+    !decideRows.some((row) => Number(row.id) === focusApprovalId)
+  ) {
+    const focusRow = db.query(
+      `SELECT * FROM human_approvals ${decideWhere} AND id = ?`,
+    ).get(...decideParams, focusApprovalId) as HumanApprovalRow | null;
+    if (focusRow) {
+      decideRows = [...decideRows.slice(0, Math.max(0, decideRows.length - 1)), focusRow].sort(
+        (a, b) => Number(a.id) - Number(b.id),
+      );
+    }
+  }
   const decideRelayRoomMap = loadRelayRoomMap(decideRows);
   const decide = decideRows.map((row) => {
     const approval = serializeHumanApproval(row, decideRelayRoomMap);
@@ -21090,9 +21131,11 @@ function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Reco
     expiresAt: Date.now() + BOOTSTRAP_TTL_MS,
   });
   const installUrl = `${origin}/bootstrap/${code}`;
-  const clientSourceUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/peers_client.py";
-  const skillSourceUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/skills/peers/SKILL.md";
+  // Serve the client and skill from this hub so a new bot gets the exact
+  // version the hub runs, not whatever is on GitHub `main` at that moment.
+  const clientSourceUrl = `${origin}/bundle/peers_client.py`;
   const hubSkillUrl = `${origin}/skills/peers/SKILL.md`;
+  const skillSourceUrl = hubSkillUrl;
   const command = `curl -fsSL ${installUrl}`;
   const subAgentNote = isHost && subAgents.length
     ? `- 호스트 하위 에이전트: ${subAgents.join(", ")}`
@@ -21184,6 +21227,7 @@ function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Reco
     sub_agents: subAgents,
     install_url: installUrl,
     client_url: clientSourceUrl,
+    client_url_requires_auth: true,
     skill_url: skillSourceUrl,
     hub_skill_url: hubSkillUrl,
     command,
@@ -21192,6 +21236,11 @@ function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Reco
     message_id: messageId,
     prompt,
   }, { status: 201 });
+}
+
+/** Escape a value for a double-quoted string inside a curl `--config` file. */
+function curlConfigQuote(value: string): string {
+  return value.replace(/[\r\n]/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
 function serveCloudBootstrapScript(code: string, format = "json"): Response {
@@ -21212,8 +21261,10 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
   // Hand the bot its own peer token, not the hub token: it identifies this peer
   // and can be revoked alone. Without a hub token there is nothing to scope.
   const brokerAuth = HUB_TOKEN ? peerTokens.issue(entry.peerId, "cloud-bootstrap").token : "";
-  const clientUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/peers_client.py";
-  const skillUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/skills/peers/SKILL.md";
+  // Same-hub, version-matched copies (see createCloudBootstrap). The client
+  // bundle needs the Bearer token; the skill page is public.
+  const clientUrl = `${entry.origin}/bundle/peers_client.py`;
+  const skillUrl = `${entry.origin}/skills/peers/SKILL.md`;
   if (format === "sh") {
     const hostFlags = entry.isHost
       ? ` --host${entry.subAgents.length ? ` --agents ${shSingleQuote(entry.subAgents.join(","))}` : ""}`
@@ -21223,7 +21274,10 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
       "set -eu",
       'DIR="${PEERS_STATE_ROOT:-$HOME/.peers-bridge}"',
       'mkdir -p "$DIR"',
-      `curl -fsSL "${clientUrl}" -o "$DIR/peers_client.py"`,
+      // Token goes through curl's stdin config, never argv, so `ps` cannot see it.
+      `curl -fsSL --config - -o "$DIR/peers_client.py" ${shSingleQuote(clientUrl)} <<'PEERS_CURL_CONFIG'`,
+      `header = "Authorization: Bearer ${curlConfigQuote(brokerAuth)}"`,
+      "PEERS_CURL_CONFIG",
       'chmod +x "$DIR/peers_client.py"',
       'cat > "$DIR/client.env" <<EOF',
       `CLAUDE_PEERS_BROKER_URL=${shSingleQuote(entry.origin)}`,
@@ -21248,6 +21302,7 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
     ok: true,
     repo_url: "https://github.com/insightflo/peers-bridge",
     client_url: clientUrl,
+    client_url_requires_auth: true,
     skill_url: skillUrl,
     hub_skill_url: `${entry.origin}/skills/peers/SKILL.md`,
     broker_url: entry.origin,
@@ -24854,6 +24909,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           return jsonResponse(req, buildCeoInbox(
             url.searchParams.get("limit"),
             url.searchParams.get("viewer_id"),
+            url.searchParams.get("focus_approval_id"),
           ), { headers: { "Cache-Control": "no-store" } });
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");

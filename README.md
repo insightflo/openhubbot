@@ -161,7 +161,7 @@ sh scripts/install.sh --uninstall # macOS/Linux: uninstall the peers CLI
 - **Client state:** `~/.peers-bridge/client[/<slug>]/state.json` uses `0600` permissions and stores only `peer_id`, `alias`, `sessions`, and `inbox_index`; tokens are never written there.
 - **Token locations:** Keep tokens only in `hub.env` or `client.env` files with `0600` permissions, in `CLAUDE_PEERS_HUB_TOKEN` / `CLAUDE_PEERS_BROKER_AUTH`, or in CLI MCP configs written with `0600`. CLI output redacts tokens as `[REDACTED]`; never commit them to git.
 - **Default network exposure:** The hub listens on `127.0.0.1:7899` by default (`CLAUDE_PEERS_PORT`), so it is local-only. Binding `0.0.0.0` is refused unless a strong `CLAUDE_PEERS_HUB_TOKEN` is set.
-- **Remote access:** For phone or remote access, put the hub behind HTTPS with Tailscale Serve (`tailscale serve --bg 7899`), Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:7899`), or the Docker image (`ghcr.io/insightflo/peers-bridge:latest`) behind your platform's HTTPS proxy, then use `https://<your-hub>` in clients.
+- **Remote access:** For phone or remote access, put the hub behind HTTPS with Tailscale Serve (`tailscale serve --bg 7899`), Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:7899`), or the Docker image (`ghcr.io/insightflo/openhubbot:latest`) behind your platform's HTTPS proxy, then use `https://<your-hub>` in clients.
 
 ---
 
@@ -178,7 +178,7 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
   &nbsp;
   <a href="https://render.com/deploy?repo=https://github.com/insightflo/openhubbot"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
   &nbsp;
-  <a href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/peers-bridge:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D="><img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" height="32"></a>
+  <a href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/openhubbot:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D="><img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" height="32"></a>
 </p>
 
 | Platform | Config | Typical Cost (24/7 + `/data`) | Setup Notes |
@@ -188,7 +188,7 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
 | **Render** | [`render.yaml`](./render.yaml) | ~$7.25/mo (`Starter` + 1 GB disk) | Zero-input Blueprint with persistent `/data` and auto-generated token (copy from **Environment**). |
 | **Koyeb** | GHCR 1-click URL | Free trial / ~$2.7/mo+ | Set a strong random `CLAUDE_PEERS_HUB_TOKEN` (e.g. `openssl rand -hex 32`) before deploying — the hub refuses to bind `0.0.0.0` without a valid token. Attach `/data` for persistence. |
 | **Fly.io** | [`fly.toml`](./fly.toml) | ~$2–3/mo (Tokyo `nrt` + 1 GB) | `fly launch --copy-config --no-deploy && fly secrets set CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" && fly deploy` |
-| **ClawCloud Run** | GHCR image | **$0/mo** ($5 credit, GitHub 180d+) | Deploy `ghcr.io/insightflo/peers-bridge:latest` on port `7899`, mount `/data`, set `CLAUDE_PEERS_HUB_TOKEN`. |
+| **ClawCloud Run** | GHCR image | **$0/mo** ($5 credit, GitHub 180d+) | Deploy `ghcr.io/insightflo/openhubbot:latest` on port `7899`, mount `/data`, set `CLAUDE_PEERS_HUB_TOKEN`. |
 | **Docker / Coolify / Dokploy** | [`docker-compose.yml`](./docker-compose.yml) | Self-hosted ($0 on VPS / Oracle A1) | Multi-arch (`amd64`/`arm64`): `CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" docker compose up -d` |
 
 <details>
@@ -220,7 +220,7 @@ docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
   -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
-  ghcr.io/insightflo/peers-bridge:latest
+  ghcr.io/insightflo/openhubbot:latest
 ```
 
 Open **`http://127.0.0.1:7899/dashboard`** (or `/board` for the Task Board). Verify the hub anytime with POSIX-portable env-file reading (works in `sh`, `bash`, and `zsh`):

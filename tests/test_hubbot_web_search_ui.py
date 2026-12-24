@@ -2,10 +2,11 @@
 
 Pins the #hubbotWebSearchSection card (Firecrawl default + Tavily) that lives
 at the end of the Key (API 키) panel in the HubBot settings dialog, plus the
-simple-mode More-menu swap: #toggleInspector (봇 관리) moves into the
-always-visible 연동 · 알림 section while #hubbotSettingsMenuBtn (AI 두뇌)
-becomes advanced-only. Behavioral coverage runs the real
-js/73-hubbot-web-search.js helpers under Node against a mock DOM.
+simple-mode More-menu contract: #toggleInspector (봇 관리) stays in the
+always-visible 연동 · 알림 section and the duplicate AI 두뇌 button is gone,
+leaving #hubbotAppBtn (허브봇 설정) as the single HubBot settings entry.
+Behavioral coverage runs the real js/73-hubbot-web-search.js helpers under
+Node against a mock DOM.
 """
 
 from __future__ import annotations
@@ -281,11 +282,21 @@ class HubBotWebSearchCardStaticTests(unittest.TestCase):
         self.assertLess(push_idx, insp_idx)
         self.assertLess(insp_idx, telephony_idx)
 
-        # #hubbotSettingsMenuBtn (AI 두뇌) is advanced-only in simple mode.
+        # The duplicate "AI 두뇌" More-menu button is removed; #hubbotAppBtn
+        # (허브봇 설정) is the single HubBot settings entry.
         drawer = DRAWER_JS_PATH.read_text(encoding="utf-8")
-        self.assertIn("btn = el('button', 'mob-secondary ui-adv-only');", drawer)
-        self.assertIn("btn.id = 'hubbotSettingsMenuBtn';", drawer)
-        self.assertIn("#hubbotSettingsMenuBtn .kub-lbl", self.html)
+        self.assertNotIn("hubbotSettingsMenuBtn", drawer)
+        self.assertNotIn("ensureHubBotMenuButton", drawer)
+        self.assertNotIn("hubbotSettingsMenuBtn", self.html)
+        self.assertNotIn("ensureHubBotMenuButton", self.html)
+        app_btn = re.search(
+            r'<button type="button" id="hubbotAppBtn"[^>]*class="([^"]*)"[^>]*>',
+            self.html,
+        )
+        self.assertIsNotNone(app_btn)
+        assert app_btn is not None
+        self.assertNotIn("ui-adv-only", app_btn.group(1).split())
+        self.assertEqual(self.html.count('id="hubbotAppBtn"'), 1)
 
 
 class HubBotWebSearchBehaviorTests(unittest.TestCase):

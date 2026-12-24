@@ -313,6 +313,25 @@ class CeoInboxApiTests(LiveCeoInboxTestCase):
                 for key in ("decide", "unblock", "respond", "activity", "total_action"):
                     self.assertIn(key, payload["counts"])
 
+    def test_focus_approval_id_included_when_decide_list_is_capped(self) -> None:
+        first = self._create_approval("oldest pending decision", target=self.ids["human"])
+        self._create_approval("middle pending decision 1", target=self.ids["human"])
+        self._create_approval("middle pending decision 2", target=self.ids["human"])
+        newest = self._create_approval("newest pending decision", target=self.ids["human"])
+
+        default = self._inbox(f"?limit=1&viewer_id={self.ids['human']}")
+        self.assertEqual(default["counts"]["decide"], 4)
+        self.assertEqual(len(default["decide"]), 1)
+        self.assertEqual(default["decide"][0]["id"], first["id"])
+
+        focused = self._inbox(
+            f"?limit=1&viewer_id={self.ids['human']}&focus_approval_id={newest['id']}"
+        )
+        self.assertEqual(focused["counts"]["decide"], 4)
+        self.assertEqual(len(focused["decide"]), 1)
+        self.assertEqual(focused["decide"][0]["id"], newest["id"])
+        self.assertEqual(focused["decide"][0]["key"], f"approval:{newest['id']}")
+
     def test_decide_exact_count_order_viewer_filter_and_respond_exclusion(self) -> None:
         room = "grp:ceo-inbox-decisions"
         first = self._create_approval("first pending decision", target=self.ids["human"])
