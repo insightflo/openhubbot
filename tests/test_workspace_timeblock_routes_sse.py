@@ -345,9 +345,28 @@ class BrokerTestCase(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         return payload
 
-    def settle_delta_publication(self, delay: float = 0.12) -> dict[str, Any]:
+    def settle_delta_publication(self, delay: float = 0.2, timeout: float = 5.0) -> dict[str, Any]:
+        """Return a snapshot once delta publication has gone quiet.
+
+        The broker coalesces snapshot publications into one trailing flush up to
+        CLAUDE_PEERS_SNAPSHOT_COALESCE_MS (150 ms) after the last mutation. A
+        fixed sleep shorter than that window let the flush land after the
+        "settled" read, so a later assertion saw one extra reset marker. Wait
+        for two reads, one coalesce window apart, that agree on event_seq.
+        """
+        deadline = time.monotonic() + timeout
         time.sleep(delay)
-        return self.snapshot()
+        current = self.snapshot()
+        while time.monotonic() < deadline:
+            time.sleep(delay)
+            following = self.snapshot()
+            if (
+                following["event_seq"] == current["event_seq"]
+                and following["stream_epoch"] == current["stream_epoch"]
+            ):
+                return following
+            current = following
+        return current
 
     def canonical_snapshot(self, data: dict[str, Any]) -> dict[str, Any]:
         canonical = json.loads(json.dumps(data))
@@ -655,7 +674,7 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         self.assertLess(byte_growth, snapshot_wire_bytes, "ring growth must be tiny row records/reset markers, not repeated full snapshots")
         self.assertLessEqual(bytes_after, 4 * 1024 * 1024)
 
-        heartbeat_before = self.snapshot()
+        heartbeat_before = self.settle_delta_publication()
         for _ in range(8):
             status, heartbeat = self.request("POST", "/heartbeat", {"id": bot})
             self.assertEqual(status, 200, heartbeat)
