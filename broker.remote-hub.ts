@@ -500,6 +500,17 @@ function bindPeerIdentity(
  */
 const TASK_PATCH_ACTOR_KEYS = ["actor", "updated_by", "by", "from_id"];
 const TASK_PATCH_ACTOR_ASSIGN_KEYS = ["actor", "updated_by", "by"];
+/**
+ * Human-confirmation flags a task patch body can carry. `ceo_confirmed: true`
+ * skips the CEO completion guard in handlePatchTask; only the dashboard
+ * (HUB_TOKEN) may assert it, so it is dropped from every peer-token body and
+ * the guard then runs on the token's bound actor.
+ */
+const TASK_PATCH_HUMAN_CONFIRM_KEYS = ["ceo_confirmed"];
+function stripPeerHumanConfirmation(body: Record<string, unknown>, boundPeerId: string | null): void {
+  if (!boundPeerId) return;
+  for (const key of TASK_PATCH_HUMAN_CONFIRM_KEYS) delete body[key];
+}
 /** Self-identity keys of heartbeat / activity / set-summary / poll-messages. */
 const PEER_SELF_KEYS = ["id", "peer_id"];
 /** Sender keys of /send-message and POST /api/messages. */
@@ -25736,6 +25747,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         // Assignees stay free (bots delegate to each other); only the actor
         // that the CEO completion guard reads is bound to the token's peer.
         const boundActor = bindPeerIdentity(req, body, TASK_PATCH_ACTOR_KEYS, TASK_PATCH_ACTOR_ASSIGN_KEYS);
+        stripPeerHumanConfirmation(body, boundActor);
         return Response.json(handlePatchTask(Number(taskRoute[1]), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }));
       }
       if (method === "PATCH" && scheduleRoute) {
@@ -26359,6 +26371,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             throw new RequestValidationError("id must be a positive integer");
           }
           const boundActor = bindPeerIdentity(req, body, TASK_PATCH_ACTOR_KEYS, TASK_PATCH_ACTOR_ASSIGN_KEYS);
+          stripPeerHumanConfirmation(body, boundActor);
           return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }) });
         case "/record-shared-state": {
           bindPeerIdentity(req, body, ["bot_id", "from_id"]);

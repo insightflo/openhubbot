@@ -1156,6 +1156,53 @@ class PeerTokenTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(self._task_row(task_id)["status"], "done")
 
+    def test_task_patch_ignores_peer_token_ceo_confirmed(self) -> None:
+        a = self._register_bot("TaskCeoConfirmA")
+        b = self._register_bot("TaskCeoConfirmB")
+        token = self._issue(a)
+        status, created = self.req("POST", "/api/tasks", {"title": "ceo confirm task", "assignee": a})
+        self.assertEqual(status, 201, created)
+        task_id = (created.get("task") or created)["id"]
+        routes = (
+            ("PATCH", f"/api/tasks/{task_id}", {}),
+            ("POST", "/update-task", {"id": task_id}),
+        )
+        # A peer token cannot self-assert CEO confirmation to complete CEO-created work.
+        for method, path, base in routes:
+            for extra in ({}, {"from_id": a}, {"updated_by": a}):
+                with self.subTest(path=path, extra=extra):
+                    status, payload = self.req(
+                        method, path, {**base, "status": "done", "ceo_confirmed": True, **extra}, token=token,
+                    )
+                    self.assertEqual(status, 403, payload)
+                    self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
+                    self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # The flag is dropped, not rejected: other fields in the same body still apply.
+        status, payload = self.req(
+            "PATCH", f"/api/tasks/{task_id}", {"status": "review", "ceo_confirmed": True}, token=token,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._task_row(task_id)["status"], "review")
+        # Auto-created work: ceo_confirmed does not let an unassigned bot finish it either.
+        db = sqlite3.connect(self.db_path)
+        try:
+            db.execute("UPDATE tasks SET auto_created = 1, assignees_json = ? WHERE id = ?", (json.dumps([b]), task_id))
+            db.commit()
+        finally:
+            db.close()
+        status, payload = self.req(
+            "POST", "/update-task", {"id": task_id, "status": "done", "ceo_confirmed": True}, token=token,
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload.get("error"), "not_assigned_bot", payload)
+        self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # HUB_TOKEN (dashboard) CEO confirmation still completes, even with a bot actor named.
+        status, payload = self.req(
+            "PATCH", f"/api/tasks/{task_id}", {"status": "done", "updated_by": a, "ceo_confirmed": True},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._task_row(task_id)["status"], "done")
+
     def test_mcp_binds_sender_to_token_peer(self) -> None:
         a = self._register_bot("McpBindA")
         b = self._register_bot("McpBindB")
