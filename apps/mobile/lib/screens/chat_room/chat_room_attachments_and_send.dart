@@ -429,6 +429,27 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
       }
     }
 
+    // External apps cannot send `Authorization: Bearer`, and the download URL
+    // carries the hub token in its query, so never hand it to them. (Demo
+    // attachments are public placeholders.)
+    if (authToken.trim().isNotEmpty && !widget.controller.isDemoMode) {
+      if (!mounted) return;
+      final s = AppStrings.of(context, widget.controller);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t(
+                '보호된 첨부파일은 외부 앱으로 열 수 없습니다. 웹 대시보드에서 확인해 주세요: ${att.name}',
+                'Protected attachments cannot open in an external app. Use the web dashboard: ${att.name}',
+              ),
+            ),
+          ),
+        );
+      return;
+    }
+
     final launcher =
         widget.attachmentLauncher ??
         (uri) => launchUrl(uri, mode: LaunchMode.externalApplication);

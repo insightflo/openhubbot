@@ -423,8 +423,14 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('gallery-item-att-11-0')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('room-gallery-sheet')), findsNothing);
-        expect(launchedUris.length, 1);
-        expect(launchedUris.single.toString(), contains('att-pdf-1'));
+        // The hub is token-authenticated: no external launch, guidance instead.
+        expect(launchedUris, isEmpty);
+        expect(
+          find.textContaining(
+            RegExp('보호된 첨부파일은 외부 앱으로|Protected attachments cannot open'),
+          ),
+          findsOneWidget,
+        );
 
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
