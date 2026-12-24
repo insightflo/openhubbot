@@ -21,7 +21,7 @@ SOURCE_JS = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
 ROUTE_OWNER_JS = ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js"
 DASHBOARD_PATH = ROOT / "dashboard.html"
 BUILD_SCRIPT = ROOT / "scripts" / "build_dashboard.mjs"
-ROOM_CONTROLS_JS = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+ROOM_CONTROLS_JS = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-main.js"
 
 MAX_MODULE_LINES = 2500
 
