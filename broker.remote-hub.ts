@@ -46,6 +46,7 @@ import {
 } from "./broker/vault";
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
+import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -22718,7 +22719,47 @@ const MCP_TOOLS = [
   },
 ];
 
-function resolveMcpBoundPeerId(req: Request, url: URL): string {
+function resolveOrCreateMcpAliasPeer(rawAliasInput: string): string {
+  const rawAlias = rawAliasInput.trim();
+  if (!rawAlias) {
+    throw new AliasValidationError("Alias must not be empty");
+  }
+  const existing = resolvePeer(rawAlias);
+  if (existing) {
+    return existing.id;
+  }
+  const validAlias = normalizeAlias(rawAlias);
+  if (!validAlias) {
+    throw new AliasValidationError("Alias must not be empty");
+  }
+  const conflict = findAliasConflict(validAlias);
+  if (conflict) {
+    return conflict.id;
+  }
+  const id = generateId();
+  const now = new Date().toISOString();
+  db.run(
+    `INSERT INTO peers (id, alias, alias_key, pid, cwd, summary, role,
+      managed, status, registered_at, last_seen, kind, host_id, agent_id)
+     VALUES (?, ?, ?, 0, ?, ?, ?, 1, 'online', ?, ?, 'peer', NULL, NULL)`,
+    [id, validAlias, aliasKey(validAlias), "", "MCP client", "mcp", now, now],
+  );
+  upsertServiceBot(id, {
+    adapter: "mcp",
+    provider: "mcp",
+    endpoint: "",
+    model: "",
+    api_key: "",
+    system_prompt: "",
+    driver: "",
+    sub_agents: "[]",
+    cloud_connected: 1,
+  });
+  broadcastSnapshot();
+  return id;
+}
+
+function resolveMcpBoundPeerId(req: Request, url: URL, oauthAlias = ""): string {
   const peerParam = (url.searchParams.get("peer") ?? "").trim();
   if (peerParam) {
     const resolved = resolveRecipient(peerParam) ?? resolvePeer(peerParam);
@@ -22727,43 +22768,13 @@ function resolveMcpBoundPeerId(req: Request, url: URL): string {
 
   const hasAliasParam = url.searchParams.has("alias") || url.searchParams.has("name");
   if (hasAliasParam) {
-    const rawAlias = (url.searchParams.get("alias") ?? url.searchParams.get("name") ?? "").trim();
-    if (!rawAlias) {
-      throw new AliasValidationError("Alias must not be empty");
-    }
-    const existing = resolvePeer(rawAlias);
-    if (existing) {
-      return existing.id;
-    }
-    const validAlias = normalizeAlias(rawAlias);
-    if (!validAlias) {
-      throw new AliasValidationError("Alias must not be empty");
-    }
-    const conflict = findAliasConflict(validAlias);
-    if (conflict) {
-      return conflict.id;
-    }
-    const id = generateId();
-    const now = new Date().toISOString();
-    db.run(
-      `INSERT INTO peers (id, alias, alias_key, pid, cwd, summary, role,
-        managed, status, registered_at, last_seen, kind, host_id, agent_id)
-       VALUES (?, ?, ?, 0, ?, ?, ?, 1, 'online', ?, ?, 'peer', NULL, NULL)`,
-      [id, validAlias, aliasKey(validAlias), "", "MCP client", "mcp", now, now],
-    );
-    upsertServiceBot(id, {
-      adapter: "mcp",
-      provider: "mcp",
-      endpoint: "",
-      model: "",
-      api_key: "",
-      system_prompt: "",
-      driver: "",
-      sub_agents: "[]",
-      cloud_connected: 1,
-    });
-    broadcastSnapshot();
-    return id;
+    return resolveOrCreateMcpAliasPeer(url.searchParams.get("alias") ?? url.searchParams.get("name") ?? "");
+  }
+  // OAuth-connected MCP sessions bind the peer alias chosen on the approval
+  // page (defaulting to the registered client_name), the same way `?alias=`
+  // binds static-token sessions. An explicit `?alias=` / `?peer=` still wins.
+  if (oauthAlias.trim()) {
+    return resolveOrCreateMcpAliasPeer(oauthAlias);
   }
 
   const headerPeer = (req.headers.get("X-Peers-Id") ?? req.headers.get("X-Peer-Id") ?? "").trim();
@@ -23071,7 +23082,8 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   }
   let boundPeerId = "";
   try {
-    boundPeerId = resolveMcpBoundPeerId(req, url);
+    const oauthAccess = mcpOAuth.accessInfoForRequest(req, url);
+    boundPeerId = resolveMcpBoundPeerId(req, url, oauthAccess?.alias ?? "");
   } catch (e) {
     if (e instanceof AliasValidationError || e instanceof PeerNotFoundError) {
       const reqId = (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "id" in parsed)
@@ -23994,6 +24006,25 @@ const telephony = createTelephonyModule({
   voiceOwnerScope: voice.voiceOwnerScope,
   utf8Bytes,
 });
+// OAuth 2.1 module for the hub MCP endpoint (broker/mcp_oauth.ts). Public
+// discovery/register/authorize/token/revoke routes are handled before the
+// Bearer gate; `/mcp` accepts either the static HUB_TOKEN or an OAuth access
+// token scoped to `<canonical origin>/mcp`.
+const mcpOAuth = createMcpOAuthModule({
+  db,
+  hubToken: HUB_TOKEN,
+  hubId: "default",
+  getRemoteAddr: (req) => {
+    try {
+      return brokerServer?.requestIP(req)?.address ?? "";
+    } catch {
+      return "";
+    }
+  },
+  fallbackOrigin: (req, url) => reportHtmlViewOrigin(req, url),
+});
+const mcpOAuthCleanupTimer = mcpOAuth.startCleanup();
+
 // HubBot URL watchers subsystem (broker/watchers.ts): zero-token periodic URL
 // change detection, created with this broker's runtime deps injected so the
 // module stays decoupled from broker.remote-hub.ts internals. A changed
@@ -24257,6 +24288,45 @@ self.addEventListener("notificationclick", (event) => {
 
 // --- Routing ---
 
+// Distinguish RFC 7591 dynamic client registration payloads from the legacy
+// authenticated peer `/register` body (pid/cwd/logical_name/...). Reads a
+// clone so the original request body stays untouched for the legacy handler.
+async function requestLooksLikeOAuthClientRegistration(req: Request): Promise<boolean> {
+  let raw = "";
+  try {
+    raw = await req.clone().text();
+  } catch {
+    return false;
+  }
+  if (raw.length > 64 * 1024) return false;
+  const contentType = (req.headers.get("Content-Type") ?? "").toLowerCase();
+  const keys = new Set<string>();
+  if (raw.trim()) {
+    if (contentType.includes("application/json") || raw.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const key of Object.keys(parsed as Record<string, unknown>)) keys.add(key);
+        }
+      } catch {
+        return false;
+      }
+    } else {
+      try {
+        for (const key of new URLSearchParams(raw).keys()) keys.add(key);
+      } catch {
+        return false;
+      }
+    }
+  }
+  const peerKeys = ["pid", "parent_pid", "cwd", "logical_name", "peer_id", "kind", "agents", "host_id", "agent_id"];
+  if (peerKeys.some((key) => keys.has(key))) return false;
+  const auth = req.headers.get("Authorization") ?? "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (validToken(bearer) && !keys.has("redirect_uris")) return false;
+  return true;
+}
+
 async function route(req: Request, url: URL): Promise<Response> {
   const rawPath = url.pathname;
   // `/dashboard/api/*` is the dashboard's prefixed view of the same API; attachments
@@ -24403,22 +24473,48 @@ async function route(req: Request, url: URL): Promise<Response> {
   const hubbotReportHtmlMatch = method === "GET" ? /^\/api\/hubbot\/reports\/(\d+)\/html$/.exec(path) : null;
   const hubbotReportHtmlSigBypass = Boolean(hubbotReportHtmlMatch)
     && verifyHubBotReportHtmlSignature(Number(hubbotReportHtmlMatch![1]), url);
+  // OAuth 2.1 public routes (discovery, dynamic registration, authorize, token,
+  // revoke). Exact method+path only; flag `CLAUDE_PEERS_MCP_OAUTH=0` disables
+  // every new route with a 404.
+  // With the flag off, `/register` keeps its pre-OAuth behaviour entirely
+  // (legacy Bearer-gated peer registration); the other OAuth paths 404.
+  if (isMcpOAuthPath(rawPath) && (mcpOAuth.enabled || rawPath !== "/register")) {
+    // `/register` predates OAuth: it is the authenticated peer-registration
+    // endpoint. Only route OAuth dynamic client registration payloads through
+    // the public OAuth handler; peer registration payloads keep the existing
+    // Bearer-gated `/register` path (including when the OAuth flag is off).
+    const oauthRequest = rawPath === "/register" && method === "POST"
+      ? await requestLooksLikeOAuthClientRegistration(req)
+      : true;
+    if (oauthRequest) {
+      if (!mcpOAuth.enabled) return Response.json({ error: "not_found" }, { status: 404 });
+      const oauthResp = await mcpOAuth.handlePublicRoute(req, rawPath, method, url);
+      return oauthResp ?? Response.json({ error: "not_found" }, { status: 404 });
+    }
+  }
   if (HUB_TOKEN && !publicShell) {
     const auth = req.headers.get("Authorization") ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     const sse = method === "GET" && (path === "/events" || path === "/api/stream");
+    const mcpRoute = rawPath === "/mcp" && path === "/mcp";
+    const mcpAccessOk = mcpRoute
+      && mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url)) !== null;
     // Downloads also accept the SSE-style query token so the dashboard can embed them.
     const caller = resolveTokenCaller(bearer)
       ?? ((sse || attachmentDownload) ? resolveTokenCaller(url.searchParams.get("token") ?? "") : null);
     if (caller) requestCallers.set(req, caller);
-    const tokenOk = caller !== null;
+    const tokenOk = caller !== null || mcpAccessOk;
     if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
       if (clientDirectAlias) {
-        return Response.json({ error: "unauthorized" }, { status: 401 });
+        const headers: Record<string, string> = {};
+        if (mcpRoute) headers["WWW-Authenticate"] = mcpOAuth.wwwAuthenticate(req, url);
+        return Response.json({ error: "unauthorized" }, { status: 401, headers });
       }
       const cfUser = api ? await verifyCloudflareAccess(req) : null;
       if (!cfUser) {
-        return Response.json({ error: "unauthorized" }, { status: 401 });
+        const headers: Record<string, string> = {};
+        if (mcpRoute) headers["WWW-Authenticate"] = mcpOAuth.wwwAuthenticate(req, url);
+        return Response.json({ error: "unauthorized" }, { status: 401, headers });
       }
     }
   }
@@ -26316,6 +26412,7 @@ function shutdownBroker(): void {
   if (hubBotWatchdogTimer) clearInterval(hubBotWatchdogTimer);
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);
+  mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
   wakeRetryTimers.clear();
   try {

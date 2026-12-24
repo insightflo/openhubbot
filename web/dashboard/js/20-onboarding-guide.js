@@ -73,8 +73,8 @@ function buildInstallWizardSteps(target, includeTok) {
    {
     titleKo: '1단계 · AI 앱 연결 설정 열기 (가장 쉬움)',
     titleEn: 'Step 1 · Open AI App Connection Settings (Easiest)',
-    descKo: 'Python 설치나 SSH 로그인 없이 URL + 인증 헤더 또는 JSON만 AI 앱(Claude · Cursor 등)에 붙여넣으면 8종 MCP 툴이 자동 활성화됩니다.',
-    descEn: 'No Python or SSH needed — paste one Streamable HTTP URL + header or JSON into Claude, Cursor, or another AI app to unlock all 8 MCP tools.',
+    descKo: 'Python 설치나 SSH 로그인 없이 URL + 인증 헤더 또는 JSON만 AI 앱(Claude · Cursor 등)에 붙여넣으면 8종 MCP 툴이 자동 활성화됩니다. Claude·ChatGPT 사용자 지정 커넥터는 주소만 넣고 로그인 페이지에서 허브 토큰을 입력해도 연결됩니다.',
+    descEn: 'No Python or SSH needed — paste one Streamable HTTP URL + header or JSON into Claude, Cursor, or another AI app to unlock all 8 MCP tools. Claude/ChatGPT custom connectors can also connect with just the URL and the hub token on the login page.',
     actionBtn: { labelKo: '💬 AI 앱 연결 창 열기', labelEn: '💬 Open AI App Connection', cls: 'primary', onClick: () => openMcpDialog(selected || '') },
     cmds: [
      { titleKo: '간단 주소 + 인증 비밀번호', titleEn: 'Simple URL + auth password', cmd: aiUrlCfg },
