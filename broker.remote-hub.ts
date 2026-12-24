@@ -31,7 +31,7 @@ import {
 import { RequestValidationError, assertPublicHttpUrl, fetchOgPreview, inspectLinkSafety } from "./broker/link_preview";
 import { WebFetchError, fetchWebPage } from "./broker/web_fetch";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
-import { createPeerTokensModule, type PeerTokenCaller } from "./broker/peer_tokens";
+import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
 import {
@@ -24540,6 +24540,12 @@ async function route(req: Request, url: URL): Promise<Response> {
     const caller = resolveTokenCaller(bearer)
       ?? ((sse || attachmentDownload) ? resolveTokenCaller(url.searchParams.get("token") ?? "") : null);
     if (caller) requestCallers.set(req, caller);
+    // Single fail-closed allowlist for per-peer tokens (broker/peer_tokens.ts):
+    // any route not listed there, including future ones, is operator-only.
+    // Uses the router's own `path`, so the gate and the router see one route.
+    if (caller?.kind === "peer" && !isPeerTokenAllowedRoute(method, path, caller.role)) {
+      return peerTokenForbiddenResponse();
+    }
     const tokenOk = caller !== null || mcpAccessOk;
     if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
       if (clientDirectAlias) {
