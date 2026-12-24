@@ -938,9 +938,9 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .board-head-left h1{font-size:14px}
  .board-summary{display:none}
  .board-head-right{gap:5px}
- .board-auto-toggle{display:none}
  .board-search{width:auto;order:0;flex:1 1 130px;min-width:0;padding:5px 8px;font-size:11.5px}
  .bmf-btn,.board-export-btn,#boardNewBtn{padding:5px 8px;font-size:11.5px}
+ .board-settings-popover{position:fixed;top:auto;left:12px;right:12px;width:auto;max-height:calc(100dvh - 24px);overflow:auto}
  #boardNewBtn{padding:5px 10px}
  #boardViewSwitcher button{padding:4px 7px;font-size:11px}
  #boardViewSwitcher .kub-ico-slot{display:none}

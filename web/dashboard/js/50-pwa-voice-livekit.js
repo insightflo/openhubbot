@@ -237,15 +237,15 @@ function syncGithubStarUi() {
  if ($('installStarBox')) $('installStarBox').hidden = starred;
  if ($('updateStarBox')) $('updateStarBox').hidden = starred;
  const setT = (id, ko, en) => { setKubBtnLabel(id, t(ko, en)); };
- setT('starBannerText', 'peers-bridge가 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.', 'Enjoying peers-bridge? A GitHub Star helps support open-source development.');
+ setT('starBannerText', 'OpenHubBot이 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.', 'Finding OpenHubBot useful? A GitHub Star helps support open-source development.');
  setT('starBannerGo', 'GitHub Star', 'Star on GitHub');
  setT('starBannerAlready', '이미 했어요', 'Already starred');
  setT('installStarTitle', 'GitHub Star로 응원해 주세요', 'Support with a GitHub Star');
- setT('installStarDesc', 'peers-bridge가 유용하셨다면 GitHub 저장소에 Star를 눌러주세요. 이미 누르셨다면 제외할 수 있습니다.', 'If peers-bridge is useful, consider starring it on GitHub. Already starred? Dismiss anytime.');
+ setT('installStarDesc', 'OpenHubBot이 유용하셨다면 GitHub 저장소에 Star를 눌러주세요. 이미 누르셨다면 제외할 수 있습니다.', 'If OpenHubBot is useful, consider starring it on GitHub. Already starred? Dismiss anytime.');
  setT('installStarGo', 'GitHub Star 하러 가기', 'Star on GitHub');
  setT('installStarAlready', '이미 했어요', 'Already starred');
  setT('updateStarTitle', 'GitHub Star로 응원해 주세요', 'Support with a GitHub Star');
- setT('updateStarDesc', '오픈소스 peers-bridge가 도움이 되셨다면 Star로 응원해 주세요. 이미 하셨다면 숨길 수 있습니다.', 'Support open-source peers-bridge with a GitHub Star. Hide this if you already starred.');
+ setT('updateStarDesc', '오픈소스 OpenHubBot이 도움이 되셨다면 Star로 응원해 주세요. 이미 하셨다면 숨길 수 있습니다.', 'Support open-source OpenHubBot with a GitHub Star. Hide this if you already starred.');
  setT('updateStarGo', 'GitHub Star 하러 가기', 'Star on GitHub');
  setT('updateStarAlready', '이미 했어요', 'Already starred');
 }
@@ -401,10 +401,10 @@ function renderUpdateUi() {
   notesEl.hidden = !txt;
  }
  if ($('updateApkLink')) {
-  $('updateApkLink').href = (rel && rel.apk_url) ? rel.apk_url : `https://github.com/${info.repo || 'insightflo/peers-bridge'}/releases/latest`;
+  $('updateApkLink').href = (rel && rel.apk_url) ? rel.apk_url : `https://github.com/${info.repo || 'insightflo/openhubbot'}/releases/latest`;
  }
  if ($('updateReleaseLink')) {
-  $('updateReleaseLink').href = (rel && rel.html_url) ? rel.html_url : `https://github.com/${info.repo || 'insightflo/peers-bridge'}/releases`;
+  $('updateReleaseLink').href = (rel && rel.html_url) ? rel.html_url : `https://github.com/${info.repo || 'insightflo/openhubbot'}/releases`;
  }
  if ($('updateDeployBadge')) $('updateDeployBadge').textContent = info.deploy_mode || 'local';
  if ($('updateSelfRunWrap')) $('updateSelfRunWrap').hidden = !info.self_update_enabled;

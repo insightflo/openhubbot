@@ -483,16 +483,7 @@ function assignableBotsWithHubBot() {
 }
 function hermesLegacyPluginUpdateCommand() {
  const origin = text(typeof location !== 'undefined' && location.origin ? location.origin : 'http://127.0.0.1:7899');
- const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';
- return [
-  'mkdir -p ~/.hermes/plugins/claude_peers_bridge',
-  'cd ~/.hermes/plugins/claude_peers_bridge',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_bridge.py" -o bridge.py || curl -fsSL "' + rawBase + '/bridge.py" -o bridge.py',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_init.py" -o __init__.py || curl -fsSL "' + rawBase + '/__init__.py" -o __init__.py',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_schemas.py" -o schemas.py || curl -fsSL "' + rawBase + '/schemas.py" -o schemas.py',
-  'curl -fsSL "' + origin + '/api/bundle/hermes_plugin.yaml" -o plugin.yaml || curl -fsSL "' + rawBase + '/plugin.yaml" -o plugin.yaml',
-  'python3 -m py_compile bridge.py && echo OK',
- ].join('\n');
+ return hermesLegacyBundleLines(origin, !!snippetHubToken(false)).join('\n');
 }
 function resolvedPeerAdapter(peer) {
  const explicitAdapter = text(peer && peer.client_adapter).trim();
