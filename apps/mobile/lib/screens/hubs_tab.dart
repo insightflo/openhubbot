@@ -1987,12 +1987,12 @@ class _HubsTabState extends State<HubsTab> {
               _buildQuickSheetTile(
                 tileKey: const Key('home-more-ceo-inbox-btn'),
                 icon: KubaiIconName.list,
-                title: s.t('확인할 일', 'Decision Inbox'),
+                title: s.t('인박스', 'Inbox'),
                 subtitle: s.t(
                   '승인 · 응답 · 차단 항목 처리',
                   'Resolve approvals, replies, and blockers',
                 ),
-                semanticLabel: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
+                semanticLabel: s.t('인박스', 'Inbox'),
                 isDark: isDark,
                 badgeCount: controller.inboxActionCount,
                 onTap: () =>

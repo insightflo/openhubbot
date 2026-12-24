@@ -1052,7 +1052,7 @@ Future<void> _runInboxGateway(
     expect(find.byKey(const Key('ceo-inbox-sheet')), findsOneWidget);
     expect(
       find.text(
-        language == AppLanguage.ko ? 'CEO 결정 인박스' : 'CEO Decision Inbox',
+        language == AppLanguage.ko ? '인박스' : 'Inbox',
       ),
       findsOneWidget,
     );

@@ -1,6 +1,6 @@
 // Stage 4 PR-1c: lightweight teal onboarding tour, the mobile counterpart of
-// Web `09-onboarding-tour.js`. Stop order and KO/EN copy must stay identical to
-// the Web file, so change both together.
+// Web `09-onboarding-tour.js`. Stop order and KO/EN copy follow the Web file,
+// except stop 3: the mobile Inbox lives elsewhere and has its own lanes.
 //
 // Flow: an entry point calls [showOnboardingSpotlightTour]; "Skip" persists
 // [kTourDismissedPrefKey], "Done" closes and runs `onComplete` (the caller opens
@@ -73,11 +73,11 @@ const List<_TourStop> _kTourStops = [
   ),
   (
     icon: Icons.inbox_outlined,
-    koTitle: '인박스에서 승인·요약 모아보기',
-    koBody: '승인·막힘·활동 피드·오늘 요약·공유 진척을 탭 4개로 한곳에서 확인합니다.',
-    enTitle: 'Review approvals & summaries in Inbox',
+    koTitle: '인박스에서 결정할 일 모아보기',
+    koBody: '봇·설정 탭의 빠른 동작 > 인박스에서 결정·막힘·회신·활동을 확인합니다.',
+    enTitle: 'Handle decisions in Inbox',
     enBody:
-        'Check approvals, activity feed, today summary, and shared progress in one 4-tab view.',
+        'Open Manage > Quick Actions > Inbox to check Decide, Unblock, Respond, and Activity.',
   ),
   (
     icon: Icons.smart_toy_outlined,

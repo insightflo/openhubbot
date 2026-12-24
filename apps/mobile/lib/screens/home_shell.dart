@@ -3402,7 +3402,7 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 6, 2),
                 child: KubaiSheetHeader(
-                  title: s.t('CEO 결정 인박스', 'CEO Decision Inbox'),
+                  title: s.t('인박스', 'Inbox'),
                   subtitle: snapshot == null
                       ? s.t(
                           '결정이 필요한 일부터 먼저 정리합니다.',

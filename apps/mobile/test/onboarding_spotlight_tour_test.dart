@@ -138,11 +138,11 @@ Future<void> _tap(WidgetTester tester, Key key) async {
   await tester.pumpAndSettle();
 }
 
-// Verbatim from Web `09-onboarding-tour.js` HBT_TOUR_STEPS.
+// From Web `09-onboarding-tour.js` HBT_TOUR_STEPS; stop 3 is mobile-specific.
 const _koStops = [
   ('현황판에서 업무를 한눈에', '보드·리스트·일정으로 모든 업무 상태를 확인합니다.'),
   ('대화방에서 봇과 협업', '허브봇과 1:1 또는 주제방에서 바로 지시하고 결과를 받습니다.'),
-  ('인박스에서 승인·요약 모아보기', '승인·막힘·활동 피드·오늘 요약·공유 진척을 탭 4개로 한곳에서 확인합니다.'),
+  ('인박스에서 결정할 일 모아보기', '봇·설정 탭의 빠른 동작 > 인박스에서 결정·막힘·회신·활동을 확인합니다.'),
   ('첫 봇 추가하기', '봇 추가 마법사로 PC·클라우드·앱봇을 연결하세요. 연결 전에 허브봇이 로컬 환경을 먼저 확인합니다.'),
 ];
 const _enStops = [
@@ -152,8 +152,8 @@ const _enStops = [
   ),
   ('Work with bots in Chat', 'Message HubBot directly or inside topic rooms.'),
   (
-    'Review approvals & summaries in Inbox',
-    'Check approvals, activity feed, today summary, and shared progress in one 4-tab view.',
+    'Handle decisions in Inbox',
+    'Open Manage > Quick Actions > Inbox to check Decide, Unblock, Respond, and Activity.',
   ),
   (
     'Add your first bot',
@@ -486,6 +486,40 @@ void main() {
     expect(find.byKey(spotlight), findsOneWidget);
     final icon = tester.getRect(navIcon(NavigationBar, KubaiIconName.board));
     expect((cutout(tester).center - icon.center).distance, lessThan(0.5));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('inbox path named in stop 3 copy exists', (tester) async {
+    _useSmallPhone(tester);
+    final controller = await _liveController(tester);
+    await pumpShell(tester, controller, buildLightTheme());
+    await tester.tap(find.byTooltip('봇·설정'));
+    await tester.pumpAndSettle();
+
+    const row = ValueKey('home-more-ceo-inbox-btn');
+    await tester.scrollUntilVisible(
+      find.byKey(row),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(HubsTab),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    expect(find.text('빠른 동작'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byKey(row), matching: find.text('인박스')),
+      findsOneWidget,
+    );
+    await _tap(tester, row);
+    final sheet = find.byKey(const ValueKey('ceo-inbox-sheet'));
+    for (final label in ['인박스', '결정', '막힘', '회신', '활동']) {
+      expect(
+        find.descendant(of: sheet, matching: find.text(label)),
+        findsOneWidget,
+      );
+    }
     expect(tester.takeException(), isNull);
   });
 
