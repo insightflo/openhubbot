@@ -465,6 +465,7 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
 
   // --- rate limiting + global failed-login backoff --------------------------
   const ipBuckets = new Map<string, { start: number; count: number }>();
+  let ipBucketsPrunedAt = 0;
   let loginFailures = 0;
   let loginBackoffUntil = 0;
 
@@ -485,6 +486,14 @@ export function createMcpOAuthModule(options: McpOAuthOptions): McpOAuthModule {
   }
 
   function rateLimit(scope: string, req: Request, atMs: number): { ok: boolean; retryAfter: number } {
+    // Prune expired buckets at most once per window so the Map cannot grow
+    // unbounded across many distinct client IPs.
+    if (atMs - ipBucketsPrunedAt >= RATE_LIMIT_WINDOW_MS) {
+      ipBucketsPrunedAt = atMs;
+      for (const [key, bucket] of ipBuckets) {
+        if (atMs - bucket.start >= RATE_LIMIT_WINDOW_MS) ipBuckets.delete(key);
+      }
+    }
     const ip = requestIp(req);
     const key = `${scope}:${ip}`;
     const bucket = ipBuckets.get(key);
@@ -671,7 +680,11 @@ button:active{transform:scale(.98)}
         "Content-Type": "text/html; charset=utf-8",
         "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${formActionExtra ? ` ${formActionExtra}` : ""}; frame-ancestors 'none'`,
         "X-Frame-Options": "DENY",
-        "Referrer-Policy": "no-referrer",
+        // same-origin (not no-referrer): the Fetch spec makes browsers send
+        // "Origin: null" on same-origin form POSTs under no-referrer, which the
+        // CSRF check on the approval POST would 403-reject. same-origin still
+        // strips the referrer on cross-origin redirects.
+        "Referrer-Policy": "same-origin",
       }),
     });
   }

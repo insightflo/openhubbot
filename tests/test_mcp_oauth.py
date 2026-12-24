@@ -662,7 +662,7 @@ class McpOAuthTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", csp)
         self.assertEqual(headers.get("x-frame-options"), "DENY")
         self.assertEqual(headers.get("cache-control"), "no-store")
-        self.assertEqual(headers.get("referrer-policy"), "no-referrer")
+        self.assertEqual(headers.get("referrer-policy"), "same-origin")
         self.assertNotIn("<b>Evil</b>", html)
         self.assertIn("&lt;b&gt;Evil&lt;/b&gt;", html)
         self.assertNotIn(self.token, html)
@@ -733,6 +733,54 @@ class McpOAuthTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
         self.assertNotIn("location", body.decode("utf-8", errors="replace"))
+
+    def test_authorize_page_referrer_policy_is_same_origin(self) -> None:
+        # Regression (round 2): the authorize page must NOT use
+        # Referrer-Policy: no-referrer. Per the Fetch spec, no-referrer makes
+        # Chrome/Firefox/Safari send "Origin: null" on the same-origin approval
+        # form POST, which the CSRF check 403-rejects. same-origin still strips
+        # the referrer on cross-origin redirects.
+        client = self._register(client_name="ReferrerPolicyBot")
+        status, headers, _ = self._authorize_get(
+            client["client_id"], "r" * 50, resource=f"{self.base_url}/mcp"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("referrer-policy"), "same-origin")
+        self.assertNotEqual(headers.get("referrer-policy"), "no-referrer")
+
+    def test_authorize_post_same_origin_origin_header_passes_csrf(self) -> None:
+        # A real browser POSTs the approval form with Origin: <base_url> when
+        # the page's referrer policy is same-origin; that must succeed (302 to
+        # the registered redirect_uri), while an explicit cross-origin Origin
+        # must stay 403-rejected.
+        client = self._register(client_name="OriginBot")
+        status, _, html = self._authorize_get(
+            client["client_id"], "p" * 50, resource=f"{self.base_url}/mcp"
+        )
+        self.assertEqual(status, 200)
+        nonce = re.search(r'name="nonce" value="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+        status, headers, _ = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Origin": self.base_url},
+            form={"nonce": nonce, "hub_token": self.token, "decision": "approve", "bot_name": "OriginBot"},
+        )
+        self.assertEqual(status, 302, headers)
+        location = headers.get("location", "")
+        self.assertTrue(location.startswith(REDIRECT_URI), location)
+        self.assertIn("code=", location)
+
+        # Explicit cross-origin Origin stays forbidden (never weakened).
+        status, _, html = self._authorize_get(
+            client["client_id"], "p" * 50, resource=f"{self.base_url}/mcp"
+        )
+        self.assertEqual(status, 200)
+        nonce = re.search(r'name="nonce" value="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+        status, _, _ = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Origin": "https://evil.example"},
+            form={"nonce": nonce, "hub_token": self.token, "decision": "approve"},
+        )
+        self.assertEqual(status, 403)
 
     # --- feature flag, rotation, logging -----------------------------------
     def test_flag_zero_disables_all_new_routes_with_404(self) -> None:
