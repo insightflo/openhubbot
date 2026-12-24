@@ -315,12 +315,31 @@
   });
  }
 
+ // Stage 4 PR-1b: 1-card entry + spotlight tour wiring. The chat room is a modal
+ // dialog that would cover the tour and its header targets, so the tour runs on
+ // the main shell and HubBot's welcome is only seeded in the background.
+ function startOnboardingTour(replay) {
+  if (typeof openHubBotTour !== 'function') return false;
+  closeGetStartedDialog(false);
+  if (replay && typeof resetHubBotTour === 'function') resetHubBotTour();
+  if (typeof maybeSeedHubBotWelcome === 'function') void maybeSeedHubBotWelcome();
+  return openHubBotTour({
+   startStep: 0,
+   force: true,
+   onComplete: () => { if (typeof openRegisterModal === 'function') openRegisterModal('service'); },
+  });
+ }
+ // Skipping onboarding also marks the tour skipped; replay clears it again.
+ function skipOnboardingTour() {
+  try { if (_r6Storage) _r6Storage.setItem('peers_bridge.tourDismissed', '1'); } catch {}
+ }
+
  // #68 / #158-#160 Unified 5-Step Guided Onboarding Checklist Card
  function runOnboardingCardStepAction(stepId) {
   if (stepId === 'hub_connected' || stepId === 'tunnel_ready') {
    openToken(false);
   } else if (stepId === 'first_bot_online') {
-   openOnboardingDialog(2);
+   openRegisterModal('service');
   } else if (stepId === 'first_test_msg') {
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
   } else if (stepId === 'rules_configured') {
@@ -348,6 +367,21 @@
    $('onboardingHubBotBtn').hidden = !hubBotSnapshot();
    $('onboardingHubBotBtn').textContent = t('허브봇과 시작하기', 'Start with HubBot');
    $('onboardingHubBotBtn').setAttribute('aria-label', t('허브봇과 시작하기', 'Start with HubBot'));
+  }
+  if ($('onboardingHubStatus')) {
+   const hubStep = computed.steps[0];
+   const hubTxt = hubStep.done ? t('허브 연결됨', 'Hub connected') : t('허브 연결 대기 중', 'Waiting for hub');
+   const botTxt = typeof hubBotSnapshot === 'function' && hubBotSnapshot() ? t('허브봇 사용 가능', 'HubBot ready') : t('허브봇 미연결', 'HubBot not available');
+   $('onboardingHubStatus').textContent = hubTxt + ' · ' + botTxt;
+   $('onboardingHubStatus').classList.toggle('is-waiting', !hubStep.done);
+  }
+  if ($('onboardingHeroHint')) {
+   $('onboardingHeroHint').textContent = t('허브·허브봇을 먼저 확인하고, 보드·대화방·인박스를 둘러본 뒤 첫 봇을 추가합니다.', 'Check your hub and HubBot, look around Board, Chat and Inbox, then add your first bot.');
+  }
+  for (const [id, ko, en] of [['onboardingStartTourBtn', '허브봇과 투어 시작', 'Start tour with HubBot'], ['onboardingReplayTourBtn', '투어 다시 보기', 'Replay tour']]) {
+   if (!$(id)) continue;
+   $(id).textContent = t(ko, en);
+   $(id).setAttribute('aria-label', t(ko, en));
   }
   if (prog) prog.textContent = computed.completedCount + ' / ' + computed.total;
   if ($('onboardingCardProgressTrack')) {
@@ -385,7 +419,10 @@
  }
  function markOnboardingMilestone(step) { onboardingStore.complete(step); renderOnboardingChecklistCard(); }
  if ($('onboardingReopenGuideBtn')) $('onboardingReopenGuideBtn').addEventListener('click', () => openOnboardingDialog(1));
- if ($('onboardingDismissBtn')) $('onboardingDismissBtn').addEventListener('click', () => { writeUnifiedOnboardingDismissed(_r6Storage, true); onboardingStore.dismiss(); renderOnboardingChecklistCard(); });
+ if ($('onboardingDismissBtn')) $('onboardingDismissBtn').addEventListener('click', () => { writeUnifiedOnboardingDismissed(_r6Storage, true); skipOnboardingTour(); onboardingStore.dismiss(); renderOnboardingChecklistCard(); });
+ if ($('onboardingStartTourBtn')) $('onboardingStartTourBtn').addEventListener('click', () => startOnboardingTour(false));
+ if ($('onboardingReplayTourBtn')) $('onboardingReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
+ if ($('gsReplayTourBtn')) $('gsReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
  renderOnboardingChecklistCard();
 
  // #69 Export / Import Local UI Preferences JSON Backup
@@ -781,7 +818,8 @@
    closeGetStartedDialog(false);
    if ($('tokenButton')) $('tokenButton').click();
   } else if (stepId === 'first_bot_online') {
-   if ($('gsQuickInput')) $('gsQuickInput').focus();
+   closeGetStartedDialog(false);
+   openRegisterModal('service');
   } else if (stepId === 'first_test_msg') {
    closeGetStartedDialog(false);
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
@@ -822,11 +860,8 @@
   if (tpl.registerKind === 'openbot') {
    openRegisterModal('openbot');
   } else if (tpl.registerKind === 'service') {
-   openRegisterModal('service');
-   if ($('servicePreset')) {
-    $('servicePreset').value = tpl.presetKey;
-    applyServicePreset(tpl.presetKey, true);
-   }
+   const shared = typeof botAddPreset === 'function' ? botAddPreset(tpl.id) : null;
+   openRegisterModal('service', shared ? shared.servicePreset : tpl.presetKey, true);
    if (customDraft && form) {
     const aliasEl = form.elements.namedItem('alias');
     const summaryEl = form.elements.namedItem('summary');
@@ -873,10 +908,15 @@
  function renderGetStartedDialog() {
   const dlg = $('getStartedDialog');
   if (!dlg) return;
+  // Local helpers: applyStaticLang() keeps its own copies function-scoped.
+  const setTxt = (sel, ko, en) => { const n = document.querySelector(sel); if (n) n.textContent = t(ko, en); };
+  const setPh = (id, ko, en) => { const n = $(id); if (n) n.placeholder = t(ko, en); };
   const computed = computeWorkspaceOnboardingSteps(buildWorkspaceOnboardingSnapshot());
   setTxt('#gsDialogTitle .kub-lbl', '시작하기', 'Get started');
   setTxt('#gsDialogSub', '워크스페이스 점검 · 1줄 봇 빌더 · 템플릿으로 바로 연결', 'Workspace checklist · 1-line bot builder · templates');
   setTxt('#gsSkipSetupBtn', '설정 건너뛰기', 'Skip setup');
+  setTxt('#gsReplayTourBtn', '투어 다시 보기', 'Replay tour');
+  if ($('gsReplayTourBtn')) $('gsReplayTourBtn').setAttribute('aria-label', t('투어 다시 보기', 'Replay tour'));
   setTxt(
    '#gsChecklistTitle',
    '워크스페이스 설정 (' + computed.completedCount + ' / ' + computed.total + ')',
@@ -918,7 +958,9 @@
   if (presetBox) {
    for (const chip of presetBox.querySelectorAll('button[data-gs-preset]')) {
     const p = GS_QUICK_PRESETS.find(item => item.id === chip.dataset.gsPreset);
-    if (p) setKubBtnLabel(chip, t(p.labelKo, p.labelEn));
+    const shared = typeof botAddPreset === 'function' ? botAddPreset(chip.dataset.gsPreset) : null;
+    const label = shared || p;
+    if (label) setKubBtnLabel(chip, t(label.labelKo, label.labelEn));
    }
   }
   setTxt('#gsQuickCreateBtn', '생성 및 프롬프트 복사', 'Create & Copy Prompt');
@@ -997,6 +1039,7 @@
  if ($('gsSkipSetupBtn')) {
   $('gsSkipSetupBtn').addEventListener('click', () => {
    writeUnifiedOnboardingDismissed(_r6Storage, true);
+   skipOnboardingTour();
    if (typeof onboardingStore !== 'undefined' && onboardingStore && typeof onboardingStore.dismiss === 'function') onboardingStore.dismiss();
    if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
    closeGetStartedDialog(true);

@@ -520,6 +520,46 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .osi-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;padding:1px 6px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:10.5px;font-weight:700;line-height:1.35;white-space:nowrap}
 .osi-cnt[hidden]{display:none!important}
 
+/* --- Stage 4 PR-1b: onboarding 1-card + Get started polish (single --teal accent) --- */
+#onboardingChecklistCard{--ob-fill:var(--teal);--ob-on-teal:#04211d;padding:14px 16px;gap:12px;border-radius:14px;border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
+:root[data-theme="light"] #onboardingChecklistCard,:root[data-theme="light"] #getStartedDialog{--ob-fill:var(--primary-bg);--ob-on-teal:#ffffff}
+#onboardingChecklistCard[hidden]{display:none}
+#onboardingChecklistCard #onboardingCardTitle{display:inline-flex;align-items:center;gap:6px}
+#onboardingChecklistCard .ob-card-head{flex-wrap:wrap}
+#onboardingChecklistCard .ob-hero{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px}
+#onboardingChecklistCard .ob-hero-text{display:grid;gap:3px;min-width:0;flex:1 1 260px}
+#onboardingChecklistCard .ob-hero-status{margin:0;font-size:14px;font-weight:700;line-height:1.35;color:var(--text);text-wrap:balance}
+#onboardingChecklistCard .ob-hero-status::before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:999px;background:var(--teal)}
+#onboardingChecklistCard .ob-hero-status.is-waiting::before{background:transparent;box-shadow:inset 0 0 0 2px var(--teal)}
+#onboardingChecklistCard .ob-hero-hint{margin:0;font-size:12px;line-height:1.5;color:var(--soft);text-wrap:pretty}
+#onboardingChecklistCard .ob-hero-acts{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#onboardingChecklistCard .ob-hero-acts button{min-height:36px;padding:7px 14px;border-radius:9px;font-size:12.5px;font-weight:700}
+#onboardingChecklistCard .ob-hero-cta{border:1px solid var(--teal);background:var(--ob-fill);color:var(--ob-on-teal)}
+#onboardingChecklistCard .ob-hero-replay{border:1px solid var(--border);background:transparent;color:var(--text)}
+#onboardingChecklistCard .ob-card-reopen,#onboardingChecklistCard .ob-card-dismiss{min-height:30px;padding:4px 10px;border-radius:9px;border:1px solid var(--border);background:transparent;color:var(--text)}
+#onboardingChecklistCard .ob-card-reopen[hidden]{display:none}
+#onboardingChecklistCard .ob-card-item{min-height:36px;border-radius:9px}
+#onboardingChecklistCard .ob-card-item-btn.is-active{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,transparent);color:var(--text)}
+#onboardingChecklistCard .ob-card-progress-fill{background:var(--teal)}
+#onboardingChecklistCard button:focus-visible,#getStartedDialog button:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+#getStartedDialog{--ob-fill:var(--teal);--ob-on-teal:#04211d}
+#getStartedDialog .gs-head{flex-wrap:wrap}
+#getStartedDialog .gs-panel,#getStartedDialog .gs-tpl-card{border-radius:14px}
+#getStartedDialog .gs-head-actions button{min-height:32px;border-radius:9px}
+#getStartedDialog .gs-step.is-active{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 10%,transparent);color:var(--text)}
+#getStartedDialog .gs-step.is-done{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));background:color-mix(in srgb,var(--teal) 6%,transparent);color:var(--text)}
+#getStartedDialog .gs-step.is-done .gs-step-sub{color:var(--soft)}
+#getStartedDialog .gs-step.is-done .gs-step-icon,#getStartedDialog .gs-step.is-active .gs-step-icon,#getStartedDialog .gs-step-act,#getStartedDialog .gs-primary-btn,#getStartedDialog .gs-tpl-tab[aria-selected="true"]{border-color:var(--teal);background:var(--ob-fill);color:var(--ob-on-teal)}
+#getStartedDialog .gs-progress-count{background:color-mix(in srgb,var(--teal) 14%,transparent);color:var(--text)}
+#getStartedDialog .gs-progress-fill{background:var(--teal)}
+#getStartedDialog .gs-preset-chip{border-color:var(--border);background:transparent;color:var(--text)}
+#getStartedDialog .gs-preset-chip.is-selected{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 14%,transparent)}
+#getStartedDialog .gs-quick-input:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+@media (max-width:560px){
+ #onboardingChecklistCard{position:relative;z-index:calc(var(--z-sticky) + 1);margin-left:10px;margin-right:10px;padding:12px}
+ #onboardingChecklistCard .ob-hero-acts,#onboardingChecklistCard .ob-hero-acts button{width:100%}
+}
+
 /* --- Stage 4 PR-1a: --teal spotlight tour overlay (js/09-onboarding-tour.js) --- */
 /* Pure CSS spotlight: the ring's huge box-shadow paints the dimmed cutout
    (existing --dialog-backdrop token; zero canvas/SVG/clip-path tricks). The

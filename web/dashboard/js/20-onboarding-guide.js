@@ -34,7 +34,7 @@ function buildInstallWizardSteps(target, includeTok) {
     titleEn: 'Step 1 · Register the App Bot (Pickle · Bui)',
     descKo: '먼저 앱봇을 허브에 등록하세요. 이미 등록했다면 다음 단계로 바로 넘어가면 됩니다.',
     descEn: 'Register the App Bot on the hub first. If it is already registered, continue to the next step.',
-    actionBtn: { labelKo: '+ 앱봇 등록 창 열기', labelEn: '+ Open App Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service'); const sel = $('servicePreset'); if (sel) { sel.value = 'pickle'; sel.dispatchEvent(new Event('change', { bubbles: true })); } } },
+    actionBtn: { labelKo: '+ 앱봇 등록 창 열기', labelEn: '+ Open App Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service', 'pickle'); } },
    },
    {
     titleKo: '2단계 · 토큰 없는 연결 글 + Vault ID/PW',
@@ -55,7 +55,7 @@ function buildInstallWizardSteps(target, includeTok) {
     titleEn: 'Step 1 · Register the Cloud Bot',
     descKo: 'Muse · GrokBot · 기타 웹 봇을 허브에 등록하세요. Muse처럼 전용 Linux 인스턴스가 제공되면 내 PC 설치 없이 봇 인스턴스에 실시간 브릿지를 바로 설치할 수 있습니다.',
     descEn: 'Register Muse, GrokBot, or another web bot on the hub. On a provided Linux instance such as Muse, install the real-time bridge directly on the bot instance—no PC bridge needed.',
-    actionBtn: { labelKo: '+ 클라우드 봇 등록 창 열기', labelEn: '+ Open Cloud Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service'); const sel = $('servicePreset'); if (sel) { sel.value = 'muse'; sel.dispatchEvent(new Event('change', { bubbles: true })); } } },
+    actionBtn: { labelKo: '+ 클라우드 봇 등록 창 열기', labelEn: '+ Open Cloud Bot Registration', cls: 'primary', onClick: () => { openRegisterModal('service', 'muse'); } },
    },
    {
     titleKo: '2단계 · 봇 자체 대화창에 프롬프트 붙여넣기',
@@ -772,8 +772,7 @@ function renderOnboardingDialog() {
     regBtn.type = 'button';
     regBtn.addEventListener('click', () => {
      $('onboardingDialog').close();
-     openRegisterModal('service');
-     const sel = $('servicePreset'); if (sel) { sel.value = 'pickle'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+     openRegisterModal('service', 'pickle');
     });
     acts.append(regBtn);
     frag.append(acts);
@@ -789,8 +788,7 @@ function renderOnboardingDialog() {
     regBtn.type = 'button';
     regBtn.addEventListener('click', () => {
      $('onboardingDialog').close();
-     openRegisterModal('service');
-     const sel = $('servicePreset'); if (sel) { sel.value = 'muse'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+     openRegisterModal('service', 'muse');
     });
     acts.append(regBtn);
     frag.append(acts);

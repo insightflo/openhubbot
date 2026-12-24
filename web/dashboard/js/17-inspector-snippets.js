@@ -533,10 +533,18 @@ $('registerForm').addEventListener('submit',event => {
   }
  });
 });
+// The single add-bot entrypoint: every "add bot" action passes (kind, preset)
+// here instead of drafting the form itself.
 function openRegisterModal(defaultKind) {
+ // Optional 2nd/3rd args: service preset key, force-fill form fields.
+ const servicePresetKey = arguments[1], forceFill = arguments[2];
  const rd = $('registerDialog'); if (!rd) return;
  status('registerStatus', '');
  setRegisterKind(defaultKind || registerKind || 'service');
+ if (servicePresetKey && registerKind === 'service' && $('servicePreset')) {
+  $('servicePreset').value = servicePresetKey;
+  applyServicePreset(servicePresetKey, Boolean(forceFill));
+ }
  if (!rd.open) rd.showModal();
  const focusTarget = registerKind === 'openbot'
   ? $('hostSelect')
