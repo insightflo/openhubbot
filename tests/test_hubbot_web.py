@@ -176,10 +176,10 @@ class HubBotWebStaticTests(unittest.TestCase):
             ("'구독 연결 시작', 'Start subscription sign-in'", True),
             ("'HubBot Settings'", True),
             ("'AI 자율', 'AI Auto'", True),
-            ("'기본 모드 (무키)', 'Basic mode (no key)'", True),
+            ("'LLM 미연결 (무키)', 'LLM not connected (no key)'", True),
             ("'코드 제출', 'Submit code'", True),
             ("'연결 테스트', 'Test connection'", True),
-            ("'기본 모드로 초기화', 'Reset to basic mode'", True),
+            ("'LLM 미연결로 초기화', 'Reset to LLM not connected'", True),
         )
         for needle, _ in pairs:
             with self.subTest(needle=needle):

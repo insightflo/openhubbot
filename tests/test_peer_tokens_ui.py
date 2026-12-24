@@ -73,7 +73,7 @@ class PeerTokensMarkupTest(unittest.TestCase):
     def test_korean_default_copy(self) -> None:
         for ko in ("봇별 API 토큰", "새 토큰 발급", "복사", "확인·숨기기",
                    "이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.",
-                   "봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다."):
+                   "봇별 토큰은 승인(사람만 가능)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다."):
             with self.subTest(ko=ko):
                 self.assertIn(ko, self.box)
 

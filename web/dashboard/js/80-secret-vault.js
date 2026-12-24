@@ -1169,8 +1169,8 @@ function wireSecretVaultUi() {
  trigger.id = 'secretVaultBtn';
  trigger.setAttribute('aria-haspopup', 'dialog');
  trigger.setAttribute('aria-controls', 'secretVaultDialog');
- trigger.setAttribute('aria-label', vaultT('시크릿 볼트 열기', 'Open Secret Vault'));
- trigger.title = vaultT('시크릿 볼트', 'Secret Vault');
+ trigger.setAttribute('aria-label', vaultT('볼트 열기', 'Open Vault'));
+ trigger.title = vaultT('볼트', 'Vault');
  const iconSpan = vaultNode('span', 'kub-ico-slot', '');
  iconSpan.setAttribute('data-kub-ico', 'key');
  iconSpan.setAttribute('data-kub-size', 'sm');

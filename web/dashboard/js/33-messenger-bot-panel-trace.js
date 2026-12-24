@@ -847,7 +847,7 @@ function renderKtmBotPanel() {
  pane.append(head);
  const tabs = el('div', 'ktm-bot-panel-tabs');
  tabs.setAttribute('role', 'tablist');
- tabs.setAttribute('aria-label', t('봇 인스펙터 탭', 'Bot inspector tabs'));
+ tabs.setAttribute('aria-label', t('봇 관리 탭', 'Bot Manager tabs'));
  for (const def of botPanelTabDefs(model)) {
   const tab = el('button', 'ktm-bp-tab' + (botPanelState.activeTab === def.id ? ' is-active' : ''));
   tab.type = 'button';
@@ -866,14 +866,14 @@ function renderKtmBotPanel() {
  pane.append(tabs);
  const body = el('div', 'ktm-bot-panel-body');
  body.setAttribute('role', 'tabpanel');
- body.setAttribute('aria-label', t('봇 인스펙터 내용', 'Bot inspector content'));
+ body.setAttribute('aria-label', t('봇 관리 내용', 'Bot Manager content'));
  pane.append(body);
  if (botPanelState.loading) {
-  body.append(el('div', 'ktm-bp-empty', t('인스펙터 정보를 불러오는 중…', 'Loading inspector data…')));
+  body.append(el('div', 'ktm-bp-empty', t('봇 관리 정보를 불러오는 중…', 'Loading bot manager data…')));
   return;
  }
  if (!model) {
-  body.append(el('div', 'ktm-bp-empty', t('이 대화방에는 인스펙터 대상 봇이 없습니다.', 'No inspectable bot in this room.')));
+  body.append(el('div', 'ktm-bp-empty', t('이 대화방에는 봇 관리 대상 봇이 없습니다.', 'No bot to manage in this room.')));
   return;
  }
  if (botPanelState.activeTab === 'work') renderBotPanelWorkTab(body, model);

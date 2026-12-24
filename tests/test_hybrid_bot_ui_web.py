@@ -35,9 +35,15 @@ SCHEDULE_AGENDA_INSPECTOR_JS_PATH = ROOT / "web" / "dashboard" / "js" / "85-sche
 SCHEDULE_SERIES_VOICE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "88-schedule-series-voice.js"
 SCHEDULE_SERIES_JS_PATH = ROOT / "web" / "dashboard" / "js" / "88-schedule-series-voice.js"
 UX_R3_R10_A_JS_PATH = ROOT / "web" / "dashboard" / "js" / "60-ux-r3-r10-a.js"
+UX_R5_RUNTIME_JS_PATH = ROOT / "web" / "dashboard" / "js" / "60-ux-r5-runtime.js"
 MESSENGER_COMPOSER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "37-messenger-composer.js"
 MESSENGER_CORE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
 MESSENGER_ROOM_CONTROLS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+MESSENGER_ROOM_MAIN_JS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-main.js"
+
+
+def _read_room_controls_bundle() -> str:
+    return MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8") + MESSENGER_ROOM_MAIN_JS_PATH.read_text(encoding="utf-8")
 INSPECTOR_SNIPPETS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "17-inspector-snippets.js"
 I18N_HELPERS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "00-i18n-pure-helpers-a.js"
 
@@ -144,7 +150,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertFalse(RAIL_MODULE_PATH.exists(), "34-messenger-live-bots-rail.js must be deleted")
         # ...its include directive is gone...
         self.assertNotIn("34-messenger-live-bots-rail.js", self.template)
-        self.assertEqual(self.template.count("<!-- @include"), 42, "template must wire exactly 42 include directives")
+        self.assertEqual(self.template.count("<!-- @include"), 45, "template must wire exactly 45 include directives")
         # ...and no rail marker survives in the built page or the CSS module.
         for marker in RAIL_MARKERS:
             with self.subTest(marker=marker):
@@ -162,7 +168,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
             directory = ROOT / "web" / "dashboard" / subdir
             self.assertTrue(directory.is_dir(), f"missing module directory: {directory}")
             modules.extend(sorted(p for p in directory.iterdir() if p.is_file()))
-        self.assertEqual(len(modules), 42, f"expected 42 modular sources, found {len(modules)}")
+        self.assertEqual(len(modules), 45, f"expected 45 modular sources, found {len(modules)}")
         data = HYBRID_CSS_PATH.read_bytes()
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")
@@ -573,7 +579,7 @@ console.log(JSON.stringify({
         self.assertLess(head_block.index('id="ktmNewGroup"'), head_block.index('id="ktmMobileMoreRoomsBtn"'))
 
     def test_hidden_toggle_button_in_sidebar_filters(self) -> None:
-        btn = re.search(r'<button[^>]*id="ktmHiddenToggleBtn"[^>]*>\s*\uc228\uae40 OFF\s*</button>', self.html)
+        btn = re.search(r'<button[^>]*id="ktmHiddenToggleBtn"[^>]*>\s*\uc228\uae34 \ubc29 \ubcf4\uae30\s*</button>', self.html)
         self.assertIsNotNone(btn)
         assert btn is not None
         self.assertIn('class="ktm-filter-pill ktm-hidden-toggle-btn"', btn.group(0))
@@ -597,11 +603,11 @@ console.log(JSON.stringify({
         self.assertIn("t('\ub354\ubcf4\uae30 (' + cnt + ')', 'More (' + cnt + ')')", self.html)
 
     def test_show_hidden_rooms_toggle_persisted(self) -> None:
-        # localStorage-backed \uc228\uae40 ON/OFF toggle, default off.
+        # localStorage-backed hidden-rooms toggle, default off.
         self.assertIn("localStorage.getItem('peers_bridge.showHiddenRooms') === '1'", self.html)
         self.assertIn("localStorage.setItem('peers_bridge.showHiddenRooms', showHiddenRooms ? '1' : '0')", self.html)
         self.assertIn('btn.setAttribute(\'aria-pressed\', String(showHiddenRooms));', self.html)
-        self.assertIn("t('\uc228\uae40 ON', 'Hidden ON')", self.html)
+        self.assertIn("t('\uc228\uae34 \ubc29 \ubcf4\uae30', 'Show hidden rooms')", self.html)
         # ON reveals hidden rooms inline (muted, with restore actions); OFF filters them.
         self.assertIn('showHiddenRooms ? 1 : 0,', self.html)
         self.assertIn(
@@ -658,9 +664,12 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
         cls.markup = SHELL_BOARD_SCHEDULE_MARKUP_PATH.read_text(encoding="utf-8")
         cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.route_js = (ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js").read_text(encoding="utf-8")
         cls.schedule_js = SCHEDULE_SERIES_JS_PATH.read_text(encoding="utf-8")
         cls.table_css = UX_R1_R10_CSS_PATH.read_text(encoding="utf-8")
-        cls.ux_js = UX_R3_R10_A_JS_PATH.read_text(encoding="utf-8")
+        # syncR5StaticLang() moved into 60-ux-r5-runtime.js (Stage 5 split);
+        # the boardViewTimeline lang-sync contract follows that module.
+        cls.ux_js = UX_R5_RUNTIME_JS_PATH.read_text(encoding="utf-8")
 
     def test_top_bar_duplicate_controls_hidden_without_removing_dom_contracts(self) -> None:
         for rule in (
@@ -699,8 +708,8 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         handler = "if (typeof setScheduleMode === 'function') setScheduleMode(true); else setBoardViewMode('timeline');"
         self.assertIn("addEventListener('click', () => { " + handler + " });", self.board_js)
         self.assertIn("renderBoardTimeline(visible, peerById, allTasks.length);", self.board_js)
-        self.assertIn("if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');", self.board_js)
-        self.assertIn("if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);", self.board_js)
+        self.assertIn("if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');", self.route_js)
+        self.assertIn("if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);", self.route_js)
         self.assertIn(handler, self.html)
 
     def test_schedule_space_has_matching_board_list_schedule_switcher(self) -> None:
@@ -954,6 +963,7 @@ class BoardFilterChipStabilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.route_js = (ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js").read_text(encoding="utf-8")
 
     def test_render_sig_skip_guard_and_delegated_click_behavior(self) -> None:
         render_fn = _extract_function(self.board_js, "renderBoard")
@@ -1166,6 +1176,7 @@ class SseActiveControlRenderDeferTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.route_js = (ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js").read_text(encoding="utf-8")
         cls.schedule_toolbar_js = SCHEDULE_AGENDA_INSPECTOR_JS_PATH.read_text(encoding="utf-8")
         cls.schedule_view_js = SCHEDULE_SERIES_VOICE_JS_PATH.read_text(encoding="utf-8")
 
@@ -1678,7 +1689,7 @@ class RoomListScrollPreservationTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
 
@@ -1748,7 +1759,7 @@ class MarkReadOnLeaveTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.js30 = MESSENGER_CORE_JS_PATH.read_text(encoding="utf-8")
-        cls.js32 = MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.js37 = MESSENGER_COMPOSER_JS_PATH.read_text(encoding="utf-8")
         cls.js17 = INSPECTOR_SNIPPETS_JS_PATH.read_text(encoding="utf-8")
 
@@ -1842,7 +1853,7 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.hybrid_css = _extract_hybrid_css(cls.html)
-        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.js50 = (ROOT / "web" / "dashboard" / "js" / "50-pwa-voice-livekit.js").read_text(encoding="utf-8")
 
     def _helper_body(self) -> str:
@@ -1962,7 +1973,7 @@ class PinTaskDedupFeedbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
-        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
 
@@ -2180,7 +2191,7 @@ class UnreadBadgeSidebarSyncTests(unittest.TestCase):
         cls.js10 = (ROOT / "web" / "dashboard" / "js" / "10-topology-canvas-a.js").read_text(encoding="utf-8")
         cls.js25 = (ROOT / "web" / "dashboard" / "js" / "25-command-palette-shortcuts.js").read_text(encoding="utf-8")
         cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
-        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
 
     def test_hubbot_sidebar_entry_computes_real_unread_and_pending_counts(self) -> None:
         hub_start = self.js32.index("// 0) Pinned built-in HubBot room")
@@ -2401,7 +2412,7 @@ class HubBotConceptAAvatarTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.js65 = (ROOT / "web" / "dashboard" / "js" / "65-ux-r3-r10-b.js").read_text(encoding="utf-8")
-        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.js15 = (ROOT / "web" / "dashboard" / "js" / "15-topology-sse.js").read_text(encoding="utf-8")
         cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
 
@@ -2487,7 +2498,7 @@ class ChatSendSmoothRegressionTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.js32 = MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.base_css = (ROOT / "web" / "dashboard" / "styles" / "00-tokens-base.css").read_text(encoding="utf-8")
         cls.hybrid_css_source = HYBRID_CSS_PATH.read_text(encoding="utf-8")
 
@@ -2556,7 +2567,7 @@ class ConnectedBotBannerRegressionTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.js32 = MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8")
+        cls.js32 = _read_room_controls_bundle()
         cls.js17 = INSPECTOR_SNIPPETS_JS_PATH.read_text(encoding="utf-8")
 
     def test_room_offline_banner_excludes_cloud_connected_peers(self) -> None:
@@ -2689,6 +2700,7 @@ class UnassignedUiHiddenPhase2Tests(unittest.TestCase):
         cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
         cls.markup = SHELL_BOARD_SCHEDULE_MARKUP_PATH.read_text(encoding="utf-8")
         cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.route_js = (ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js").read_text(encoding="utf-8")
 
     def test_unassigned_hide_rules_in_hybrid_css_and_dashboard(self) -> None:
         for rule in (

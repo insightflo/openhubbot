@@ -432,7 +432,7 @@ function hubBotTierProviderChoices(cfg, slot) {
   : (text(slot).trim().toLowerCase() === 'fallback' ? 'fallback' : 'primary');
  const noneLabel = forSlot === 'frontier'
   ? { ko: '사용 안 함 (기본 모델만 사용)', en: 'Off (primary model only)' }
-  : (forSlot === 'fallback' ? { ko: '미사용', en: 'Unused' } : { ko: '사용 안 함 (기본 모드)', en: 'Off (basic mode)' });
+  : (forSlot === 'fallback' ? { ko: '미사용', en: 'Unused' } : { ko: '사용 안 함 (LLM 미연결)', en: 'Off (LLM not connected)' });
  const out = [{ id: 'none', labelKo: noneLabel.ko, labelEn: noneLabel.en, baseUrl: '', model: '', savedModel: '', savedBaseUrl: '', connectionHint: '', connected: false, preserved: false }];
  for (const entry of hubBotConnectedLlmProviders(cfg, { forSlot })) {
   out.push({

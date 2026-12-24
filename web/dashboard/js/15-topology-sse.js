@@ -378,7 +378,7 @@ function refreshEditorLiveStatus() {
    notifyBtn.setAttribute('aria-pressed', String(notifyMuted));
    notifyBtn.classList.toggle('notify-muted', notifyMuted);
    notifyBtn.title = notifyMuted
-    ? t('이 봇의 알림이 꺼져 있습니다 — 클릭해 다시 켜기 (대화·작업은 계속 유지)','Alerts from this bot are muted — click to re-enable (chat & work continue)')
+    ? t('이 봇의 알림이 꺼져 있습니다 · 클릭해 다시 켜기 (대화·작업은 계속 유지)','Alerts from this bot are muted · click to re-enable (chat & work continue)')
     : t('이 봇의 알림만 끄거나 켭니다 (대화·작업은 계속 유지)','Mute or unmute alerts from this bot only (chat & work continue)');
   }
  }
@@ -505,7 +505,7 @@ function fillEditor() {
   $('editSvcEndpoint').value = text(svc.endpoint);
   $('editSvcModel').value = text(svc.model);
   $('editSvcApiKey').value = '';
-  $('editSvcApiKey').placeholder = svc.has_api_key ? t('저장됨 — 변경 시에만 입력','Saved — leave blank to keep') : t('API 키 또는 토큰 입력','Enter API key or token');
+  $('editSvcApiKey').placeholder = svc.has_api_key ? t('저장됨 · 바꿀 때만 입력','Saved · leave blank to keep') : t('API 키 또는 토큰 입력','Enter API key or token');
   $('editSvcSystemPrompt').value = text(svc.system_prompt);
   const showSubs = isWeb && (svc.provider === 'grokbot' || isHost(peer));
   $('editSvcSubAgentsField').hidden = !showSubs;
@@ -744,7 +744,7 @@ function renderHostPopoverContent() {
    } else if (isLive) {
     const regBtn = el('button','',t('+ 등록','+ Register'));
     regBtn.type = 'button';
-    regBtn.title = t('이 에이전트를 허브 피어로 등록해 1:1 대화가 가능하게 합니다', 'Register this agent as a hub peer for 1:1 chat');
+    regBtn.title = t('이 에이전트를 허브에 봇으로 등록해 1:1 대화를 엽니다', 'Register this agent as a hub bot for 1:1 chat');
     regBtn.addEventListener('click',async () => {
      regBtn.disabled = true; status('hostPopoverStatus','');
      try {
