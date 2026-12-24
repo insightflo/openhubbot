@@ -803,4 +803,21 @@ void main() {
       expect(find.textContaining('열 수 있는 앱이 없습니다'), findsOneWidget);
     },
   );
+
+  test('attachmentUrl never puts the token in the URL', () {
+    for (final token in ['secret', 'Bearer secret', '']) {
+      final client = HubApiClient(
+        baseUrl: 'https://hub.example.test',
+        token: token,
+      );
+      expect(
+        client.attachmentUrl('a b'),
+        'https://hub.example.test/attachments/a%20b?inline=1',
+      );
+      expect(
+        client.attachmentUrl('a b', inline: false),
+        'https://hub.example.test/attachments/a%20b',
+      );
+    }
+  });
 }
