@@ -4,6 +4,103 @@ part of '../chat_room_screen.dart';
 /// message action sheets, split-topic/task helpers, the full-message
 /// viewer, and the partial-copy sheet for `_ChatRoomScreenState`.
 extension _ChatRoomTimeline on _ChatRoomScreenState {
+  /// Coalesces sticky-date recomputations to at most one post-frame pass so
+  /// scrolling never triggers a setState per pixel.
+  void _scheduleStickyDateSync() {
+    if (_stickyDateSyncScheduled) return;
+    _stickyDateSyncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _stickyDateSyncScheduled = false;
+      if (!mounted) return;
+      _syncStickyDateFromLayout();
+    });
+  }
+
+  void _applyStickyDateState(
+    String dayKey,
+    String iso,
+    String label,
+    bool visible,
+  ) {
+    if (dayKey == _stickyDateKey &&
+        iso == _stickyDateIso &&
+        label == _stickyDateLabel &&
+        visible == _stickyDateVisible) {
+      return;
+    }
+    _mutate(() {
+      _stickyDateKey = dayKey;
+      _stickyDateIso = iso;
+      _stickyDateLabel = label;
+      _stickyDateVisible = visible;
+    });
+  }
+
+  void _syncStickyDateFromLayout() {
+    if (!mounted) return;
+    final timeline = _stickyTimeline;
+    final viewportObj = _timelineViewportKey.currentContext
+        ?.findRenderObject();
+    if (timeline.isEmpty ||
+        viewportObj is! RenderBox ||
+        !viewportObj.attached ||
+        !viewportObj.hasSize) {
+      _stickyTopItem = null;
+      _applyStickyDateState('', '', '', false);
+      return;
+    }
+    final viewportTop = viewportObj.localToGlobal(Offset.zero).dy;
+    TimelineMessage? topItem;
+    for (final item in timeline) {
+      final box = _messageItemKeys[item.primary.id]?.currentContext
+          ?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final top = box.localToGlobal(Offset.zero).dy;
+      if (top + box.size.height > viewportTop) {
+        topItem = item;
+        break;
+      }
+    }
+    if (topItem == null) {
+      _stickyTopItem = null;
+      _applyStickyDateState('', '', '', false);
+      return;
+    }
+    _stickyTopItem = topItem;
+    final dayKey = _dateKey(topItem.primary.sentAt);
+    if (dayKey.isEmpty) {
+      _applyStickyDateState('', '', '', false);
+      return;
+    }
+    TimelineMessage? anchor;
+    for (final item in timeline) {
+      if (_dateKey(item.primary.sentAt) == dayKey) {
+        anchor = item;
+        break;
+      }
+    }
+    final anchorItem = anchor ?? topItem;
+    bool show = false;
+    final anchorBox = _messageItemKeys[anchorItem.primary.id]?.currentContext
+        ?.findRenderObject();
+    if (anchorBox is! RenderBox ||
+        !anchorBox.attached ||
+        !anchorBox.hasSize) {
+      // The day's inline pill anchor is far above the built viewport (or not
+      // laid out), so the inline pill is definitely scrolled off-screen.
+      show = anchor == null ? false : true;
+    } else {
+      final anchorTop = anchorBox.localToGlobal(Offset.zero).dy;
+      // Inline pill + top padding is ~36dp tall; reveal the sticky pill once
+      // it has scrolled clear of the viewport's top edge.
+      show = anchorTop < viewportTop - 36.0;
+    }
+    final s = AppStrings.of(context, widget.controller);
+    final iso = anchorItem.primary.sentAt;
+    final label = _formatDateBadge(iso, s);
+    _applyStickyDateState(dayKey, iso, label, show);
+  }
+
   Widget _buildTimelineItem(
     BuildContext context, {
     required AppStrings s,
