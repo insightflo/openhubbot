@@ -1,8 +1,8 @@
-"""Wave 3 PR-7 (B3/B4): Unified Search & Inbox Switcher Tabs.
+"""Wave 3 PR-7b: Unified Search & 4-Tab Inbox Switcher.
 
 Pins the contract of ``web/dashboard/js/68-unified-search-inbox.js`` (wired via
 ``<!-- @include js/68-unified-search-inbox.js -->`` right after
-``js/65-ux-r3-r10-b.js``, module count 40 -> 41):
+``js/65-ux-r3-r10-b.js``, module count stays 41):
 
 Static:
   * module + CSS + template hygiene: line cap, trailing newline, zero
@@ -10,7 +10,7 @@ Static:
   * the osi CSS block keeps the single ``--teal`` accent (no legacy blue),
     declares no motion of its own (tabs ride the global button transition
     like ``.sv-tab``), and all 3 permanent hide contracts stay
-  * canonical glossary labels (KO/EN) for all five surfaces
+  * canonical glossary labels (KO/EN) for all seven surfaces
   * host hooks are only ever read through ``typeof`` guards, never redefined
 
 Behavior (Node VM harness over the shared fake DOM):
@@ -19,9 +19,14 @@ Behavior (Node VM harness over the shared fake DOM):
   * global -> cmd reverses cleanly with the query preserved
   * the room tab stays hidden while ``#messengerDialog`` is closed, appears
     once it opens, and transfers the query to ``#ktmRoomSearchInput``
-  * inbox <-> activity switching closes the source surface, opens the target,
-    and mirrors the live count pills (``#ceoInboxBadge`` / ``#activityFeedCount``)
-  * re-running init is idempotent (no duplicate switcher bars)
+  * inbox <-> activity <-> today <-> shared 4-tab switching closes the source
+    surface, opens the target, and mirrors the live count pills
+    (``#ceoInboxBadge`` / ``#activityFeedCount`` / ``#sharedStatesBadge``)
+  * the today tab carries no count pill (no badge source); the shared tab
+    mirrors ``#sharedStatesBadge`` with the same guarded hide semantics
+  * re-running init is idempotent across all 6 host containers (no duplicate
+    switcher bars) and anchors the bar below the header in the today dialog
+    and the shared states drawer
   * toggling ``document.documentElement.lang`` re-renders KO/EN labels
   * ArrowLeft/ArrowRight rove and activate; Escape/Enter/ArrowUp are never
     intercepted by the switcher
@@ -54,6 +59,8 @@ HOST_HOOKS = (
     "openKtmRoomSearch",
     "openCeoInboxDrawer", "closeCeoInboxDrawer",
     "openActivityFeedDialog", "closeActivityFeedDialog",
+    "openTodayOverviewDialog", "closeTodayOverviewDialog",
+    "openSharedStatesDrawer", "closeSharedStatesDrawer",
 )
 GLOSSARY_LABELS = (
     "명령", "Commands",
@@ -61,6 +68,8 @@ GLOSSARY_LABELS = (
     "방 내 검색", "In this room",
     "승인·막힘 인박스", "Approvals inbox",
     "활동 피드", "Activity feed",
+    "오늘 요약", "Today summary",
+    "공유 진척·결정", "Shared progress",
 )
 
 # The VM harness: shared fake DOM + the pieces it lacks (insertBefore,
@@ -145,6 +154,20 @@ const afTabs = doc.addElement('activityFeedTabs', 'div');
 afDlg.append(afTabs);
 const afCount = doc.addElement('activityFeedCount', 'span');
 afCount.textContent = '0';
+const todayDlg = doc.addElement('todayOverviewDialog', 'dialog');
+const todayHead = doc.createElement('header');
+todayDlg.append(todayHead);
+const todayBody = doc.addElement('todayOverviewBody', 'div');
+todayDlg.append(todayBody);
+const ssDrawer = doc.addElement('sharedStatesDrawer', 'aside');
+ssDrawer.hidden = true;
+const ssHead = doc.createElement('header');
+ssDrawer.append(ssHead);
+const ssFilters = doc.addElement('sharedStatesFilters', 'nav');
+ssDrawer.append(ssFilters);
+const ssBadge = doc.addElement('sharedStatesBadge', 'span');
+ssBadge.hidden = true;
+ssBadge.textContent = '0';
 const inputEvents = [];
 cmdInput.addEventListener('input', () => inputEvents.push('cmd:' + cmdInput.value));
 gsInput.addEventListener('input', () => inputEvents.push('global:' + gsInput.value));
@@ -171,10 +194,14 @@ function closeGlobalSearch(restoreFocus) {
  __fireObservers(gsDlg);
 }
 function openKtmRoomSearch() { roomBar.hidden = false; }
-function openCeoInboxDrawer() { drawer.hidden = false; __fireObservers(drawer); }
+function openCeoInboxDrawer() { if (ssDrawer && !ssDrawer.hidden) closeSharedStatesDrawer(false); drawer.hidden = false; __fireObservers(drawer); }
 function closeCeoInboxDrawer(restoreFocus) { drawer.hidden = true; __fireObservers(drawer); }
 function openActivityFeedDialog(trigger) { if (!afDlg.open) { afDlg.showModal(); __fireObservers(afDlg); } }
 function closeActivityFeedDialog(restoreFocus) { if (afDlg.open) { afDlg.close(); __fireObservers(afDlg); } }
+function openTodayOverviewDialog(trigger) { if (!todayDlg.open) { todayDlg.showModal(); __fireObservers(todayDlg); } }
+function closeTodayOverviewDialog(restoreFocus) { if (todayDlg.open) { todayDlg.close(); __fireObservers(todayDlg); } }
+function openSharedStatesDrawer() { if (!ssDrawer.hidden) return; if (!drawer.hidden) closeCeoInboxDrawer(false); ssDrawer.hidden = false; __fireObservers(ssDrawer); }
+function closeSharedStatesDrawer(restoreFocus) { if (ssDrawer.hidden) return; ssDrawer.hidden = true; __fireObservers(ssDrawer); }
 function __tabOf(host, target) {
  const tabs = host.querySelectorAll('[data-osi-target="' + target + '"]');
  return tabs.length ? tabs[0] : null;
@@ -433,29 +460,103 @@ console.log(JSON.stringify({
         self.assertEqual(result["drawerInboxSel"], "true")
         self.assertEqual(result["afInboxSelAfterReopen"], "true")
 
-    def test_reinit_is_idempotent(self) -> None:
+    def test_inbox_today_shared_switching_and_shared_badge_mirroring(self) -> None:
+        result = _run_vm(r"""
+ssBadge.textContent = '5';
+ssBadge.hidden = false;
+__fireObservers(ssBadge);
+openCeoInboxDrawer();
+const drawerSharedPill = __pillOf(drawer, 'shared').textContent;
+const drawerSharedPillHidden = __pillOf(drawer, 'shared').hidden;
+const afSharedPill = __pillOf(afDlg, 'shared').textContent;
+const todayHasNoPill = __pillOf(todayDlg, 'today') === null;
+const afTodayLbl = __labelOf(afDlg, 'today').textContent;
+const ssInboxLbl = __labelOf(ssDrawer, 'inbox').textContent;
+__tabOf(drawer, 'today').click();
+const drawerClosedForToday = drawer.hidden;
+const todayOpened = todayDlg.open;
+const todaySelInTodayBar = __tabOf(todayDlg, 'today').getAttribute('aria-selected');
+const todaySelInDrawerBar = __tabOf(drawer, 'today').getAttribute('aria-selected');
+__tabOf(todayDlg, 'shared').click();
+const todayClosedForShared = !todayDlg.open;
+const sharedOpened = !ssDrawer.hidden;
+const sharedSelInSharedBar = __tabOf(ssDrawer, 'shared').getAttribute('aria-selected');
+const sharedPillInShared = __pillOf(ssDrawer, 'shared').textContent;
+__tabOf(ssDrawer, 'inbox').click();
+const sharedClosedForInbox = ssDrawer.hidden;
+const inboxReopened = !drawer.hidden;
+ssBadge.hidden = true;
+__fireObservers(ssBadge);
+const pillHiddenWhenBadgeHidden = __pillOf(drawer, 'shared').hidden;
+console.log(JSON.stringify({
+ drawerSharedPill, drawerSharedPillHidden, afSharedPill, todayHasNoPill,
+ afTodayLbl, ssInboxLbl,
+ drawerClosedForToday, todayOpened, todaySelInTodayBar, todaySelInDrawerBar,
+ todayClosedForShared, sharedOpened, sharedSelInSharedBar, sharedPillInShared,
+ sharedClosedForInbox, inboxReopened, pillHiddenWhenBadgeHidden,
+ inboxSelAfterReopen: __tabOf(drawer, 'inbox').getAttribute('aria-selected'),
+ todayTabindexAfterReopen: __tabOf(todayDlg, 'today').getAttribute('tabindex'),
+}));
+""")
+        self.assertEqual(result["drawerSharedPill"], "5", "#sharedStatesBadge must mirror into every shared tab pill")
+        self.assertFalse(result["drawerSharedPillHidden"])
+        self.assertEqual(result["afSharedPill"], "5")
+        self.assertTrue(result["todayHasNoPill"], "the today tab must stay a plain label (no count source)")
+        self.assertEqual(result["afTodayLbl"], "오늘 요약")
+        self.assertEqual(result["ssInboxLbl"], "승인·막힘 인박스")
+        self.assertTrue(result["drawerClosedForToday"], "switching to today must close the inbox drawer without focus restore")
+        self.assertTrue(result["todayOpened"])
+        self.assertEqual(result["todaySelInTodayBar"], "true")
+        self.assertEqual(result["todaySelInDrawerBar"], "true")
+        self.assertTrue(result["todayClosedForShared"])
+        self.assertTrue(result["sharedOpened"])
+        self.assertEqual(result["sharedSelInSharedBar"], "true")
+        self.assertEqual(result["sharedPillInShared"], "5")
+        self.assertTrue(result["sharedClosedForInbox"])
+        self.assertTrue(result["inboxReopened"])
+        self.assertTrue(result["pillHiddenWhenBadgeHidden"], "shared pill must hide when #sharedStatesBadge hides")
+        self.assertEqual(result["inboxSelAfterReopen"], "true")
+        self.assertEqual(result["todayTabindexAfterReopen"], "-1")
+
+    def test_reinit_is_idempotent_across_all_four_inbox_containers(self) -> None:
         result = _run_vm(r"""
 initUnifiedSearchInboxSwitchers();
 initUnifiedSearchInboxSwitchers();
+const todayBar = todayDlg.querySelector('.osi-switcher');
+const ssBar = ssDrawer.querySelector('.osi-switcher');
 console.log(JSON.stringify({
  cmdBars: cmdDlg.querySelectorAll('.osi-switcher').length,
  gsBars: gsDlg.querySelectorAll('.osi-switcher').length,
  drawerBars: drawer.querySelectorAll('.osi-switcher').length,
  afBars: afDlg.querySelectorAll('.osi-switcher').length,
+ todayBars: todayDlg.querySelectorAll('.osi-switcher').length,
+ ssBars: ssDrawer.querySelectorAll('.osi-switcher').length,
  cmdTabs: cmdDlg.querySelectorAll('.osi-tab').length,
  drawerTabs: drawer.querySelectorAll('.osi-tab').length,
+ todayTabs: todayDlg.querySelectorAll('.osi-tab').length,
+ ssTabs: ssDrawer.querySelectorAll('.osi-tab').length,
  drawerBarBeforeTabs: drawer.children.indexOf(drawer.querySelector('.osi-switcher')) < drawer.children.indexOf(drawerTabs),
  afBarBeforeTabs: afDlg.children.indexOf(afDlg.querySelector('.osi-switcher')) < afDlg.children.indexOf(afTabs),
  cmdBarIsFirstChild: cmdDlg.firstElementChild === cmdDlg.querySelector('.osi-switcher'),
+ todayBarBelowHeaderAboveBody: todayDlg.children.indexOf(todayBar) > todayDlg.children.indexOf(todayHead) && todayDlg.children.indexOf(todayBar) < todayDlg.children.indexOf(todayBody),
+ ssBarBelowHeaderBeforeFilters: ssDrawer.children.indexOf(ssBar) > ssDrawer.children.indexOf(ssHead) && ssDrawer.children.indexOf(ssBar) < ssDrawer.children.indexOf(ssFilters),
+ todayAriaControls: __tabOf(todayDlg, 'today').getAttribute('aria-controls'),
+ ssAriaControls: __tabOf(ssDrawer, 'shared').getAttribute('aria-controls'),
 }));
 """)
-        for key in ("cmdBars", "gsBars", "drawerBars", "afBars"):
+        for key in ("cmdBars", "gsBars", "drawerBars", "afBars", "todayBars", "ssBars"):
             self.assertEqual(result[key], 1, f"duplicate switcher bars in {key}")
         self.assertEqual(result["cmdTabs"], 3)
-        self.assertEqual(result["drawerTabs"], 2)
+        self.assertEqual(result["drawerTabs"], 4)
+        self.assertEqual(result["todayTabs"], 4)
+        self.assertEqual(result["ssTabs"], 4)
         self.assertTrue(result["drawerBarBeforeTabs"])
         self.assertTrue(result["afBarBeforeTabs"])
         self.assertTrue(result["cmdBarIsFirstChild"])
+        self.assertTrue(result["todayBarBelowHeaderAboveBody"], "today switcher must sit between the header and #todayOverviewBody")
+        self.assertTrue(result["ssBarBelowHeaderBeforeFilters"], "shared switcher must sit below the header, above #sharedStatesFilters")
+        self.assertEqual(result["todayAriaControls"], "todayOverviewDialog")
+        self.assertEqual(result["ssAriaControls"], "sharedStatesDrawer")
 
     def test_lang_attribute_toggle_updates_labels(self) -> None:
         result = _run_vm(r"""
@@ -464,6 +565,8 @@ const koGlobal = __labelOf(gsDlg, 'global').textContent;
 const koRoom = __labelOf(cmdDlg, 'room').textContent;
 const koInbox = __labelOf(drawer, 'inbox').textContent;
 const koActivity = __labelOf(afDlg, 'activity').textContent;
+const koToday = __labelOf(todayDlg, 'today').textContent;
+const koShared = __labelOf(ssDrawer, 'shared').textContent;
 document.documentElement.lang = 'en';
 __fireObservers(document.documentElement);
 const enCmd = __labelOf(cmdDlg, 'cmd').textContent;
@@ -471,13 +574,16 @@ const enGlobal = __labelOf(gsDlg, 'global').textContent;
 const enRoom = __labelOf(cmdDlg, 'room').textContent;
 const enInbox = __labelOf(drawer, 'inbox').textContent;
 const enActivity = __labelOf(afDlg, 'activity').textContent;
+const enToday = __labelOf(todayDlg, 'today').textContent;
+const enShared = __labelOf(ssDrawer, 'shared').textContent;
 const enAria = gsDlg.querySelector('.osi-switcher').getAttribute('aria-label');
 document.documentElement.lang = 'ko';
 __fireObservers(document.documentElement);
 const backKoCmd = __labelOf(cmdDlg, 'cmd').textContent;
+const backKoToday = __labelOf(todayDlg, 'today').textContent;
 console.log(JSON.stringify({
- koCmd, koGlobal, koRoom, koInbox, koActivity,
- enCmd, enGlobal, enRoom, enInbox, enActivity, enAria, backKoCmd,
+ koCmd, koGlobal, koRoom, koInbox, koActivity, koToday, koShared,
+ enCmd, enGlobal, enRoom, enInbox, enActivity, enToday, enShared, enAria, backKoCmd, backKoToday,
 }));
 """)
         self.assertEqual(result["koCmd"], "명령")
@@ -485,13 +591,18 @@ console.log(JSON.stringify({
         self.assertEqual(result["koRoom"], "방 내 검색")
         self.assertEqual(result["koInbox"], "승인·막힘 인박스")
         self.assertEqual(result["koActivity"], "활동 피드")
+        self.assertEqual(result["koToday"], "오늘 요약")
+        self.assertEqual(result["koShared"], "공유 진척·결정")
         self.assertEqual(result["enCmd"], "Commands")
         self.assertEqual(result["enGlobal"], "Global search")
         self.assertEqual(result["enRoom"], "In this room")
         self.assertEqual(result["enInbox"], "Approvals inbox")
         self.assertEqual(result["enActivity"], "Activity feed")
+        self.assertEqual(result["enToday"], "Today summary")
+        self.assertEqual(result["enShared"], "Shared progress")
         self.assertEqual(result["enAria"], "Switch search")
         self.assertEqual(result["backKoCmd"], "명령")
+        self.assertEqual(result["backKoToday"], "오늘 요약")
 
     def test_arrow_keys_rove_and_activate_without_stealing_other_keys(self) -> None:
         result = _run_vm(r"""
