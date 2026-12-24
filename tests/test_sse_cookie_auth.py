@@ -298,5 +298,123 @@ class DashboardClientStaticTests(unittest.TestCase):
         self.assertLess(len(source.splitlines()), 2500)
 
 
+
+# Drives the real session/recovery block from 10-topology-canvas-a.js under node with fake
+# fetch, timers, clock, EventSource and document, so the sleep-wake guard is tested as code.
+SLEEP_WAKE_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const start = src.indexOf('const STREAM_SESSION_REFRESH_MS');
+const end = src.indexOf('function bootstrap()');
+if (start < 0 || end < start) throw new Error('session block not found');
+let now = 1000000; let timers = []; let tid = 0; const calls = []; const listeners = {};
+const ctx = {
+  API_BASE: '/api', token: 'tok', source: null, bootstrapInFlight: false, sessionStatus: 200,
+  EventSource: { CLOSED: 2 }, Date: { now: () => now }, Promise, Math, Boolean,
+  fetch: async (url, opts) => { calls.push({ method: opts.method, at: now }); return { status: ctx.sessionStatus, ok: ctx.sessionStatus < 300 }; },
+  setTimeout: (fn, ms) => { const id = ++tid; timers.push({ id, at: now + ms, fn }); return id; },
+  clearTimeout: id => { timers = timers.filter(t => t.id !== id); },
+  setInterval: () => 1,
+  setConnection: (ok, label) => { ctx.lastLabel = label || ''; },
+  bootstrapCount: 0,
+  document: { visibilityState: 'visible', addEventListener: (n, fn) => { listeners[n] = fn; } },
+};
+vm.createContext(ctx);
+vm.runInContext(src.slice(start, end) + '\nfunction bootstrap() { bootstrapCount += 1; }\nthis.api = { syncStreamSession, recoverClosedStream, resetStreamRecovery, streamRecovery, streamSession };', ctx);
+const api = ctx.api; const closed = { readyState: 2 };
+const flush = () => new Promise(r => setImmediate(r));
+async function advance(ms) {
+  now += ms;
+  for (;;) { const due = timers.filter(t => t.at <= now).sort((a, b) => a.at - b.at)[0]; if (!due) break; timers = timers.filter(t => t !== due); await due.fn(); await flush(); }
+  await flush();
+}
+const out = {};
+(async () => {
+  out.notClosed = api.recoverClosedStream({ readyState: 0 });
+  out.first = api.recoverClosedStream(closed); await advance(0);
+  out.afterFirst = { posts: calls.length, boots: ctx.bootstrapCount };
+  out.queuedDuringCooldown = api.recoverClosedStream(closed);
+  await advance(9999); out.before10s = { posts: calls.length, boots: ctx.bootstrapCount };
+  await advance(1); out.at10s = { posts: calls.length, boots: ctx.bootstrapCount };
+  for (let i = 0; i < 6; i++) { api.recoverClosedStream(closed); await advance(120000); }
+  out.cappedGap = api.streamRecovery.nextAt - calls[calls.length - 1].at;
+  api.resetStreamRecovery(); out.afterReset = { attempts: api.streamRecovery.attempts, nextAt: api.streamRecovery.nextAt };
+  ctx.sessionStatus = 401; const postsBefore = calls.length;
+  api.recoverClosedStream(closed); await advance(0);
+  out.revoked = api.streamSession.revoked; out.revokedLabel = ctx.lastLabel;
+  out.afterRevoked = api.recoverClosedStream(closed); await advance(600000);
+  out.postsAfterRevoke = calls.length - postsBefore;
+  ctx.sessionStatus = 200; api.streamSession.revoked = false; await api.syncStreamSession({ force: true });
+  const freshPosts = calls.length; out.freshSkip = await api.syncStreamSession(); out.freshNoPost = calls.length === freshPosts;
+  listeners.visibilitychange(); await flush(); out.visibleFreshPosts = calls.length - freshPosts;
+  ctx.document.visibilityState = 'hidden'; listeners.visibilitychange();
+  now += 26 * 60 * 1000; ctx.document.visibilityState = 'visible'; listeners.visibilitychange(); await flush();
+  out.visibleStalePosts = calls.length - freshPosts;
+  const p1 = api.syncStreamSession({ force: true }); const p2 = api.syncStreamSession(); out.dedupe = p1 === p2; await p1;
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class SleepWakeRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = CANVAS_JS.read_text(encoding="utf-8")
+
+    def test_canvas_js_passes_node_check(self) -> None:
+        result = subprocess.run(["node", "--check", str(CANVAS_JS)], capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_no_url_token_reintroduced(self) -> None:
+        self.assertNotIn("?token=", self.source)
+        self.assertNotRegex(self.source, r"[?&]token=")
+
+    def test_both_stream_error_handlers_invoke_recovery_and_onopen_resets(self) -> None:
+        legacy = self.source[self.source.index("function connectLegacy("):self.source.index("function deltaStreamUrl(")]
+        delta = self.source[self.source.index("function connectDelta("):self.source.index("function connect(epoch)")]
+        for name, body in (("legacy", legacy), ("delta", delta)):
+            onerror = re.search(r"stream\.onerror = [^\n]*", body)
+            onopen = re.search(r"stream\.onopen = [^\n]*", body)
+            self.assertIsNotNone(onerror, name)
+            self.assertIsNotNone(onopen, name)
+            self.assertIn("recoverClosedStream(stream)", onerror.group(0), name)
+            self.assertIn("resetStreamRecovery()", onopen.group(0), name)
+        self.assertIn("stream.readyState !== EventSource.CLOSED", self.source)
+
+    def test_visibilitychange_refreshes_stale_cookie(self) -> None:
+        self.assertIn("STREAM_SESSION_STALE_MS = 25 * 60 * 1000", self.source)
+        block = self.source[self.source.index("let pageHiddenAt"):self.source.index("function bootstrap()")]
+        self.assertIn("document.addEventListener('visibilitychange'", block)
+        self.assertIn("syncStreamSession({ force: true })", block)
+
+    def test_session_post_stays_bearer_only(self) -> None:
+        block = self.source[self.source.index("function syncStreamSession("):self.source.index("const STREAM_RECOVERY_MIN_MS")]
+        self.assertIn("Authorization: 'Bearer ' + held", block)
+        self.assertNotIn("localStorage", block)
+
+    def test_guard_behaviour_under_fake_clock(self) -> None:
+        result = subprocess.run(["node", "-e", SLEEP_WAKE_HARNESS, str(CANVAS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertFalse(out["notClosed"], "only CLOSED streams trigger recovery")
+        self.assertTrue(out["first"])
+        self.assertTrue(out["queuedDuringCooldown"], "a second CLOSED error queues one delayed retry")
+        self.assertEqual({"posts": 1, "boots": 1}, out["afterFirst"], "first recovery mints then bootstraps immediately")
+        self.assertEqual({"posts": 1, "boots": 1}, out["before10s"], "min 10s cooldown between attempts")
+        self.assertEqual({"posts": 2, "boots": 2}, out["at10s"])
+        self.assertEqual(60000, out["cappedGap"], "backoff caps at 60s")
+        self.assertEqual({"attempts": 0, "nextAt": 0}, out["afterReset"], "onopen reset clears backoff")
+        self.assertTrue(out["revoked"])
+        self.assertEqual("TOKEN REQUIRED", out["revokedLabel"])
+        self.assertFalse(out["afterRevoked"], "401 from POST /api/auth/session stops recovery")
+        self.assertEqual(1, out["postsAfterRevoke"], "no retry storm after revocation")
+        self.assertEqual("fresh", out["freshSkip"])
+        self.assertTrue(out["freshNoPost"])
+        self.assertEqual(0, out["visibleFreshPosts"], "fresh cookie is not re-minted on visible")
+        self.assertEqual(1, out["visibleStalePosts"], "visible after >25 min hidden re-mints cookie")
+        self.assertTrue(out["dedupe"], "concurrent mints share one request")
+
+
 if __name__ == "__main__":
     unittest.main()
