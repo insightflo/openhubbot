@@ -4664,8 +4664,8 @@ body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:non
        <button type="button" id="todayOverviewBtn" class="mob-secondary ui-adv-only" aria-label="오늘 요약 보기 (g h)" aria-haspopup="dialog" aria-controls="todayOverviewDialog" title="오늘 요약 (g h)" data-tip-ko="오늘 요약" data-tip-en="Today"><span class="kub-ico-slot" data-kub-ico="sun" aria-hidden="true"></span><span id="todayOverviewBtnLabel" class="btn-lbl kub-lbl">오늘</span></button>
        <button type="button" id="activityFeedBtn" class="activity-feed-btn mob-secondary ui-adv-only" aria-label="워크스페이스 활동 피드 열기" aria-haspopup="dialog" aria-controls="activityFeedDialog" title="활동 피드 (메시지 · 업무 · 승인 · 봇 상태)" data-tip-ko="활동 피드" data-tip-en="Activity Feed"><span class="kub-ico-slot" data-kub-ico="bolt" aria-hidden="true"></span><span id="activityFeedBtnLabel" class="btn-lbl kub-lbl">활동</span><span id="activityFeedBadge" class="unread-dot" hidden>0</span></button>
        <button type="button" id="exportBriefingBtn" class="mob-secondary ui-adv-only" aria-label="브리핑 마크다운 내보내기" title="실행 브리핑 복사/다운로드" data-tip-ko="브리핑" data-tip-en="Briefing"><span class="kub-ico-slot" data-kub-ico="doc" aria-hidden="true"></span><span id="exportBriefingBtnLabel" class="btn-lbl kub-lbl">브리핑</span></button>
-       <button type="button" id="getStartedBtn" class="get-started-btn mob-primary" aria-label="시작하기 3단 온보딩 열기" aria-haspopup="dialog" aria-controls="getStartedDialog" title="시작하기 (3단 온보딩 · 빠른 봇 생성 · 템플릿)" data-tip-ko="시작하기" data-tip-en="Get Started"><span class="kub-ico-slot btn-ico" data-kub-ico="rocket" aria-hidden="true"></span><span id="getStartedBtnLabel" class="btn-lbl kub-lbl">시작하기</span></button>
-       <button type="button" id="openOnboardingBtn" class="mob-secondary ui-adv-only" aria-label="빠른 시작 가이드 열기" title="처음 설치자 빠른 시작 가이드" data-tip-ko="시작 가이드" data-tip-en="Quick Start"><span class="kub-ico-slot" data-kub-ico="compass" aria-hidden="true"></span><span class="btn-lbl kub-lbl">시작</span></button>
+       <button type="button" id="getStartedBtn" hidden class="get-started-btn mob-primary" aria-label="시작하기 3단 온보딩 열기" aria-haspopup="dialog" aria-controls="getStartedDialog" title="시작하기 (3단 온보딩 · 빠른 봇 생성 · 템플릿)" data-tip-ko="시작하기" data-tip-en="Get Started"><span class="kub-ico-slot btn-ico" data-kub-ico="rocket" aria-hidden="true"></span><span id="getStartedBtnLabel" class="btn-lbl kub-lbl">시작하기</span></button>
+       <button type="button" id="openOnboardingBtn" hidden class="mob-secondary ui-adv-only" aria-label="빠른 시작 가이드 열기" title="처음 설치자 빠른 시작 가이드" data-tip-ko="시작 가이드" data-tip-en="Quick Start"><span class="kub-ico-slot" data-kub-ico="compass" aria-hidden="true"></span><span class="btn-lbl kub-lbl">시작</span></button>
        <button type="button" id="openCeoInboxBtn" class="ceo-inbox-launch mob-primary" aria-controls="ceoInboxDrawer" aria-expanded="false" aria-label="인박스 열기" title="인박스 열기" data-tip-ko="인박스" data-tip-en="Inbox"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="ktm-ico-duo" d="M4 5.5h16v10l-3 4H7l-3-4v-10z" fill="currentColor" fill-opacity="0.14"/><path d="M4 5.5h16v10l-3 4H7l-3-4v-10z"/><path d="M4 12.5h4l1.5 2h5l1.5-2h4"/><path d="M8 8.5h8"/></svg><span id="openCeoInboxLabel" class="btn-lbl kub-lbl"></span><span id="ceoInboxBadge" class="unread-dot" hidden>0</span></button>
        <button type="button" id="openSharedStatesBtn" class="ceo-inbox-launch mob-primary ui-adv-only" aria-controls="sharedStatesDrawer" aria-expanded="false" aria-label="공유 진척·결정 열기" title="공유 진척·결정 열기" data-tip-ko="공유 진척·결정" data-tip-en="Shared State"><span class="kub-ico-slot btn-ico" data-kub-ico="target" aria-hidden="true"></span><span id="openSharedStatesLabel" class="btn-lbl kub-lbl">공유 진척·결정</span><span id="sharedStatesBadge" class="unread-dot" hidden>0</span></button>
       </div>
@@ -4744,6 +4744,7 @@ body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:non
      <span id="onboardingProgress" class="kt-read-chip">0 / 5</span>
      <button type="button" id="onboardingHubBotBtn" class="ob-card-reopen hubbot-start-cta" aria-label="허브봇과 시작하기" hidden>허브봇과 시작하기</button>
      <button type="button" id="onboardingReopenGuideBtn" class="ob-card-reopen" aria-label="설정 가이드 다시 열기">가이드 다시 열기</button>
+     <button type="button" id="onboardingQuickStartBtn" class="ob-card-reopen" aria-label="빠른 시작">빠른 시작</button>
      <button type="button" id="onboardingDismissBtn" class="ob-card-dismiss" aria-label="시작 체크리스트 닫기">닫기</button>
     </div>
    </div>
@@ -16492,20 +16493,14 @@ function renderPeers() {
  const list = $('peerList'); list.replaceChildren(); const visible = filtered(); $('listCount').textContent = visible.length + ' of ' + peers().length;
  if (!visible.length) {
   const emptyWrap = el('div', 'empty');
-  emptyWrap.append(el('p', '', displayed ? t('표시할 봇이 없습니다. 시작하기에서 첫 봇을 연결해 보세요.', 'No peers match this view. Open Get Started to connect your first bot.') : t('봇 목록을 불러오는 중…', 'Waiting for peers…')));
+  emptyWrap.append(el('p', '', displayed ? t('표시할 봇이 없습니다. 첫 봇을 연결해 보세요.', 'No peers match this view. Connect your first bot.') : t('봇 목록을 불러오는 중…', 'Waiting for peers…')));
   if (displayed) {
    const acts = el('div', 'empty-state-acts');
-   const cta = el('button', 'get-started-btn empty-state-cta primary');
-   cta.append(createKubaiIcon('rocket', { size: 'sm' }), el('span', 'kub-lbl', t('시작하기 열기', 'Open Get Started')));
+   const cta = el('button', 'empty-state-cta primary', t('+ 새 봇 연결', '+ Connect Bot'));
    cta.type = 'button';
-   cta.setAttribute('aria-label', t('시작하기 온보딩 열기', 'Open Get Started onboarding'));
-   cta.addEventListener('click', () => { if (typeof openGetStartedDialog === 'function') openGetStartedDialog(cta); });
-   const guideCta = el('button', 'empty-state-cta', t(I18N['onboarding.empty.setup_guide'].ko, I18N['onboarding.empty.setup_guide'].en));
-   guideCta.type = 'button';
-   guideCta.setAttribute('aria-label', t('설정 가이드 열기', 'Open Setup Guide'));
-   guideCta.addEventListener('click', () => { if (typeof openOnboardingDialog === 'function') openOnboardingDialog(1); });
+   cta.addEventListener('click', () => openRegisterModal('peer'));
    const hbCta = createHubBotStartButton('primary');
-   acts.append(cta, guideCta);
+   acts.append(cta);
    if (hbCta) acts.append(hbCta);
    emptyWrap.append(acts);
   }
@@ -17524,6 +17519,13 @@ function setRegisterKind(kind) {
  $('registerForm').elements.namedItem('alias').required = !(openbot || hermes);
  $('svcEndpoint').required = service;
  if (!service) { $('svcModel').required = false; $('svcApiKey').required = false; }
+ // Fields are shared across kinds: drop untouched service-preset autofill so a
+ // non-service bot never registers under the preset's name and role.
+ const auto = !service && lastAutoServicePreset ? SERVICE_PRESETS[lastAutoServicePreset] : null;
+ if (auto) for (const key of ['alias', 'role', 'summary']) {
+  const field = $('registerForm').elements.namedItem(key);
+  if (field.value.trim() === auto[key]) field.value = '';
+ }
  const role = $('registerForm').elements.namedItem('role');
  if (openbot && !role.value.trim()) role.value = 'openbot';
  else if (!openbot && !service && !hermes && role.value.trim() === 'openbot') role.value = '';
@@ -19392,12 +19394,13 @@ function maybeAutoOpenOnboarding() {
  if (onboardingAutoChecked) return;
  onboardingAutoChecked = true;
  if (isOnboardingDismissed()) return;
+ if (typeof isHubBotTourDismissed === 'function' && isHubBotTourDismissed()) return;
  const nonHuman = peers().filter(p => !isHuman(p));
  if (nonHuman.length > 0) return;
- const blocked = ['tokenDialog', 'messengerDialog', 'registerDialog', 'onboardingDialog', 'svcGuideDialog', 'mcpDialog']
+ const blocked = ['tokenDialog', 'messengerDialog', 'registerDialog', 'onboardingDialog', 'getStartedDialog', 'svcGuideDialog', 'mcpDialog']
   .some(id => { const d = $(id); return d && d.open; });
  if (blocked) return;
- openOnboardingDialog(1);
+ if (typeof startOnboardingTour === 'function') startOnboardingTour(false);
 }
 function openOnboardingDialog(step = 1) {
  const dlg = $('onboardingDialog'); if (!dlg) return;
@@ -19714,9 +19717,9 @@ function renderOnboardingDialog() {
    } else {
     frag.append(el('p', 'svc-inline-note', t('API 키 기반 봇은 등록 즉시 ONLINE이 되며, Muse · GrokBot 등 클라우드 봇은 등록 직후 나오는 프롬프트를 봇 대화창에 붙여넣으면 바로 연결됩니다.', 'API & Webhook bots come ONLINE immediately. Cloud bots (Muse, GrokBot) open a single setup prompt to paste directly into the bot chat.')));
     const acts = el('div', 'group'); acts.style.margin = '10px 0 4px';
-    const regSvcBtn = el('button', 'primary', t('+ 서비스 봇 등록 창 열기', '+ Open Register Service Bot'));
+    const regSvcBtn = el('button', 'primary', t('+ 봇 등록 창 열기', '+ Open Register Bot'));
     regSvcBtn.type = 'button';
-    regSvcBtn.addEventListener('click', () => { $('onboardingDialog').close(); openRegisterModal('service'); });
+    regSvcBtn.addEventListener('click', () => { $('onboardingDialog').close(); openRegisterModal('peer'); });
     acts.append(regSvcBtn);
     frag.append(acts);
    }
@@ -24800,12 +24803,8 @@ function renderMessengerSidebar(opts) {
   } else {
    const addBotBtn = el('button', 'empty-state-cta primary', t('+ 새 봇 연결', '+ Connect Bot'));
    addBotBtn.type = 'button';
-   addBotBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('service'); });
-   const guideBtn = el('button', 'empty-state-cta', t(I18N['onboarding.empty.setup_guide'].ko, I18N['onboarding.empty.setup_guide'].en));
-   guideBtn.type = 'button';
-   guideBtn.setAttribute('aria-label', t('설정 가이드 열기', 'Open Setup Guide'));
-   guideBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); if (typeof openOnboardingDialog === 'function') openOnboardingDialog(1); });
-   acts.append(addBotBtn, guideBtn);
+   addBotBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('peer'); });
+   acts.append(addBotBtn);
   }
   emptyBox.append(acts);
   list.append(emptyBox);
@@ -24971,12 +24970,8 @@ function renderMessengerSidebar(opts) {
    const acts = el('div', 'empty-state-acts');
    const addBtn = el('button', 'empty-state-cta primary', t('+ 새 봇 연결', '+ Connect Bot'));
    addBtn.type = 'button';
-   addBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('service'); });
-   const guideBtn = el('button', 'empty-state-cta', t(I18N['onboarding.empty.setup_guide'].ko, I18N['onboarding.empty.setup_guide'].en));
-   guideBtn.type = 'button';
-   guideBtn.setAttribute('aria-label', t('설정 가이드 열기', 'Open Setup Guide'));
-   guideBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); if (typeof openOnboardingDialog === 'function') openOnboardingDialog(1); });
-   acts.append(addBtn, guideBtn);
+   addBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('peer'); });
+   acts.append(addBtn);
    emptyBox.append(acts);
    list.append(emptyBox);
   } else {
@@ -40584,7 +40579,7 @@ function syncR5StaticLang() {
   return openHubBotTour({
    startStep: 0,
    force: true,
-   onComplete: () => { if (typeof openRegisterModal === 'function') openRegisterModal('service'); },
+   onComplete: () => { if (typeof openRegisterModal === 'function') openRegisterModal('peer'); },
   });
  }
  // Skipping onboarding also marks the tour skipped; replay clears it again.
@@ -40597,7 +40592,7 @@ function syncR5StaticLang() {
   if (stepId === 'hub_connected' || stepId === 'tunnel_ready') {
    openToken(false);
   } else if (stepId === 'first_bot_online') {
-   openRegisterModal('service');
+   openRegisterModal('peer');
   } else if (stepId === 'first_test_msg') {
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
   } else if (stepId === 'rules_configured') {
@@ -40653,6 +40648,10 @@ function syncR5StaticLang() {
    $('onboardingReopenGuideBtn').textContent = t('가이드 다시 열기', 'Re-open Setup Guide');
    $('onboardingReopenGuideBtn').setAttribute('aria-label', t('설정 가이드 다시 열기', 'Re-open setup guide'));
   }
+  if ($('onboardingQuickStartBtn')) {
+   $('onboardingQuickStartBtn').textContent = t('빠른 시작', 'Quick start');
+   $('onboardingQuickStartBtn').setAttribute('aria-label', t('빠른 시작', 'Quick start'));
+  }
   if ($('onboardingDismissBtn')) {
    $('onboardingDismissBtn').textContent = t('닫기', 'Dismiss');
    $('onboardingDismissBtn').setAttribute('aria-label', t('시작 체크리스트 닫기', 'Dismiss onboarding checklist'));
@@ -40677,6 +40676,7 @@ function syncR5StaticLang() {
  }
  function markOnboardingMilestone(step) { onboardingStore.complete(step); renderOnboardingChecklistCard(); }
  if ($('onboardingReopenGuideBtn')) $('onboardingReopenGuideBtn').addEventListener('click', () => openOnboardingDialog(1));
+ if ($('onboardingQuickStartBtn')) $('onboardingQuickStartBtn').addEventListener('click', () => openGetStartedDialog($('onboardingQuickStartBtn')));
  if ($('onboardingDismissBtn')) $('onboardingDismissBtn').addEventListener('click', () => { writeUnifiedOnboardingDismissed(_r6Storage, true); skipOnboardingTour(); onboardingStore.dismiss(); renderOnboardingChecklistCard(); });
  if ($('onboardingStartTourBtn')) $('onboardingStartTourBtn').addEventListener('click', () => startOnboardingTour(false));
  if ($('onboardingReplayTourBtn')) $('onboardingReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
@@ -41077,7 +41077,7 @@ function syncR5StaticLang() {
    if ($('tokenButton')) $('tokenButton').click();
   } else if (stepId === 'first_bot_online') {
    closeGetStartedDialog(false);
-   openRegisterModal('service');
+   openRegisterModal('peer');
   } else if (stepId === 'first_test_msg') {
    closeGetStartedDialog(false);
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
@@ -41301,7 +41301,7 @@ function syncR5StaticLang() {
    if (typeof onboardingStore !== 'undefined' && onboardingStore && typeof onboardingStore.dismiss === 'function') onboardingStore.dismiss();
    if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
    closeGetStartedDialog(true);
-   showToast(t('온보딩 설정을 건너뛰었습니다. 상단 [시작하기]에서 언제든 다시 열 수 있습니다.', 'Skipped setup. You can reopen Get started anytime from the header.'), 'info');
+   showToast(t('온보딩 설정을 건너뛰었습니다.', 'Skipped setup.'), 'info');
   });
  }
  if ($('gsQuickPresetChips')) {
@@ -42980,6 +42980,7 @@ function hubBotTourStepAction(action) {
  if (act === 'done' || act === 'close') {
   const onComplete = hbtTourState.onComplete;
   const done = act === 'done';
+  if (done) hbtWriteDismissed(true);
   closeHubBotTour(true);
   if (done && typeof onComplete === 'function') { try { onComplete(); } catch {} }
   return true;

@@ -92,6 +92,21 @@ console.log(JSON.stringify({ ids, muse: botAddPreset('muse'), cli: botAddPreset(
         self.assertEqual((out["hook"]["kind"], out["hook"]["servicePreset"]), ("service", "webhook"))
         self.assertIsNone(out["none"])
 
+    def test_non_service_kind_drops_untouched_preset_autofill(self) -> None:
+        body = _block(_read("js/17-inspector-snippets.js"), "function setRegisterKind", "const submitBtn")
+        out = _node("""
+const nodes = {};
+const fields = { alias: { value: 'App Bot' }, role: { value: 'pickle' }, summary: { value: 'typed by user' } };
+const $ = id => id === 'registerForm' ? { elements: { namedItem: k => fields[k] } } : (nodes[id] ||= { value: '' });
+const SERVICE_PRESETS = { pickle: { alias: 'App Bot', role: 'pickle', summary: 'preset' } };
+const lastAutoServicePreset = 'pickle';
+let registerKind = 'service';
+""" + body + """}
+setRegisterKind('peer');
+console.log(JSON.stringify(Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.value]))));
+""")
+        self.assertEqual(out, {"alias": "", "role": "", "summary": "typed by user"})
+
     def test_start_replay_skip_and_register_handoff(self) -> None:
         wiring = _block(_read("js/65-ux-r3-r10-b.js"), "function startOnboardingTour", "// #68 / #158-#160")
         tour = _read("js/09-onboarding-tour.js")
@@ -128,7 +143,7 @@ console.log(JSON.stringify({ skipped, replayCleared, firstStep, calls, dismissed
         self.assertTrue(out["skipped"])
         self.assertTrue(out["replayCleared"])
         self.assertEqual(out["firstStep"], 0)
-        self.assertEqual(out["calls"].count("register:service"), 1)
+        self.assertEqual(out["calls"].count("register:peer"), 1)
         self.assertIn("welcome", out["calls"])
         self.assertTrue(out["dismissed"])
         self.assertEqual(out["keys"], ["peers_bridge.onboardingDismissed", "peers_bridge.tourDismissed"])

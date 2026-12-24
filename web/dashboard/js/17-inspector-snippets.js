@@ -389,6 +389,13 @@ function setRegisterKind(kind) {
  $('registerForm').elements.namedItem('alias').required = !(openbot || hermes);
  $('svcEndpoint').required = service;
  if (!service) { $('svcModel').required = false; $('svcApiKey').required = false; }
+ // Fields are shared across kinds: drop untouched service-preset autofill so a
+ // non-service bot never registers under the preset's name and role.
+ const auto = !service && lastAutoServicePreset ? SERVICE_PRESETS[lastAutoServicePreset] : null;
+ if (auto) for (const key of ['alias', 'role', 'summary']) {
+  const field = $('registerForm').elements.namedItem(key);
+  if (field.value.trim() === auto[key]) field.value = '';
+ }
  const role = $('registerForm').elements.namedItem('role');
  if (openbot && !role.value.trim()) role.value = 'openbot';
  else if (!openbot && !service && !hermes && role.value.trim() === 'openbot') role.value = '';
