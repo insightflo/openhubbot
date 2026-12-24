@@ -18,22 +18,29 @@ Rule: user-facing UI uses the KO / EN label. Code, API fields, CLI flags and env
 | 주제방 | Topic Room | 업무방, 업무 주제, 업무 주제방, task room, 채널 | A room created for one goal. Domain SSOT: 주제방 = goal group, 업무 = schedule item (see `docs/gates/architecture-gate.md`). |
 | 업무 | Task | 태스크, 작업 (as a noun for a board item), todo, 할 일 | A board card. 하위 할 일 / Subtask is allowed only for checklist items inside one 업무. 작업 is fine as a generic verb-noun ("작업 중"), not as the item name. |
 | 일정 | Schedule (one-off) | 예약 (alone), 루틴 | A single dated item on the timeline. |
-| 반복 일정 | Recurring schedule | 루틴, 반복 예약, routine (in UI) | A schedule with a recurrence rule. HubBot "routines" are recurring jobs: show them as 반복 일정 / Recurring schedule; keep `routine` in code and API. |
-| 승인 | Approval | 결재, 결정 (for approval cards), decision (for approval cards) | Human yes/no on a bot request. Buttons: 승인 / Approve and 거절 / Reject. 결정 stays only for the Shared State ledger ("CEO 결정 필요"), which is a different object. |
+| 루틴 | Routine | 반복 일정 (for a HubBot job), 반복 작업, 예약 작업 | A recurring job that HubBot actually runs at its set time (wakes, executes, leaves run history). UI: `web/dashboard/js/74-hubbot-routines.js` (`새 루틴`, `루틴 추가`). Code and API keep `routine`. Not the same object as 반복 일정. |
+| 반복 일정 | Recurring schedule | 루틴, 반복 예약, routine | A calendar-only recurrence rule (`schedule-series`). It only shows occurrences on the timeline; it never wakes a bot or creates run history. Real copy: `web/dashboard/js/88-schedule-series-voice.js:1267` `t('반복 일정을 만들었습니다.', 'Recurring series created.')` and `:1257` `t('반복 규칙을 확인해 주세요.', 'Please check the recurrence rule.')`; `web/dashboard/js/80-schedule-timeline-a.js:749` `캘린더 전용 반복 발생입니다. 실제 깨우기나 실행 기록은 만들지 않습니다.` |
+| 승인 | Approval | 결재, 결정 (for approval cards), decision (for approval cards) | Human yes/no on a bot request. Buttons are locked: 승인 / Approve and 거절 / Reject (not 반려, 거부, Deny). 결정 stays only for the Shared State ledger ("CEO 결정 필요"), which is a different object. |
 | 허브 토큰 | Hub token | 인증 비밀번호, 마스터 토큰, 비밀번호, 토큰 (alone), 현재 토큰 | Operator secret (`CLAUDE_PEERS_HUB_TOKEN`). OAuth first: AI apps that support OAuth sign in through the hub's approval page and never need this value. The header value is only for apps without OAuth. The OAuth page may say "허브 토큰(기존 비밀번호)" once, as a migration hint. |
 | 봇별 토큰 | Per-bot token | peer API token, 피어 토큰, 봇 API 토큰 | One token per bot, revocable on its own. It cannot decide approvals (human only) and cannot manage tokens. #267 uses "봇별 API 토큰 / Per-bot API tokens" as the section title: acceptable, keep. |
 | 볼트 | Vault | 시크릿 볼트, 보안 저장소, 보안 금고, Secret Vault | Encrypted secret store with leases. First mention on a screen may add "(보안 금고)" once. |
 | 허브봇 설정 | HubBot Settings | AI 두뇌, AI brain | One entry only. Never reintroduce a second "AI 두뇌" menu. |
 | 봇 관리 | Bot Manager | 봇 관리 모드, Bot Management, 봇 인스펙터, Inspector (in UI), 인스펙터 | Right-side bot panel. `Inspector` stays in code ids (`toggleInspector`, `taskInspectorDrawer`). 업무 상세 / Task details for the task drawer. |
-| 기본 모드 | Simple mode | 심플 모드, Simple / Advanced UI | Default UI with advanced tools hidden. See decision D1 below (name collision). |
+| 기본 모드 | Simple mode | 심플 모드, Simple / Advanced UI, Basic mode | Simple UI mode only (advanced tools hidden). Never used for HubBot's LLM state or the Bun runtime. Locked by D1. |
 | 고급 모드 | Advanced mode | 고급 도구 켜짐/끔 (as the mode name) | UI with technical tools (`peer`, `SSE`, IDs) visible. |
+| LLM 미연결 | LLM not connected | 기본 모드, Basic mode (for this state) | HubBot with no LLM provider connected. Today `web/dashboard/js/73-hubbot-web-search.js:557` shows `t('기본 모드', 'Basic mode')`. Locked by D1. |
+| Bun 런타임 | Bun runtime | Bun 기본 모드, Bun default mode | HubBot jobs running on the default Bun runtime. Today `web/dashboard/js/78-hubbot-jobs.js:187` shows `t('Bun 기본 모드', 'Bun default mode')`. Locked by D1. |
 | 실시간 연결 | Live connection | 브로커 SSE 스트림, SSE (in Simple mode), live stream | The browser's live update link to the hub. `SSE` allowed only in Advanced mode and diagnostics. |
 
-### Open decision for the operator
+### Locked decisions
 
-| ID | Question | Evidence | Recommendation |
+Decided in the Duet review of #269. Still reversible at the CEO merge review; until then, follow-up waves use these labels.
+
+| ID | Decision | Evidence | Labels |
 |---|---|---|---|
-| D1 | "기본 모드" already means "HubBot with no LLM connected" and "Bun default runtime". Using it for the Simple UI mode creates three meanings. | `web/dashboard/js/73-hubbot-web-search.js:557` `t('기본 모드', 'Basic mode')`; `web/dashboard/markup/10-dialogs-core.html:1090` `기본 모드로 초기화`; `web/dashboard/js/78-hubbot-jobs.js:187` `t('Bun 기본 모드', 'Bun default mode')` | Keep 기본 모드 / Simple mode for the UI mode (brief). Rename HubBot no-LLM state to "LLM 미연결 / No LLM connected" and Bun runtime to "Bun 런타임 / Bun runtime". Needs CEO yes/no before Wave 4. |
+| D1 | "기본 모드" had three meanings. Split them so each concept has one label. | `web/dashboard/js/73-hubbot-web-search.js:557` `t('기본 모드', 'Basic mode')`; `web/dashboard/markup/10-dialogs-core.html:1090` `기본 모드로 초기화`; `web/dashboard/js/78-hubbot-jobs.js:187` `t('Bun 기본 모드', 'Bun default mode')` | `기본 모드` / `Simple mode` = Simple UI mode only. `LLM 미연결` / `LLM not connected` = HubBot with no LLM. `Bun 런타임` / `Bun runtime` = default Bun runtime. |
+| D2 | Approval button verbs. | `web/dashboard/js/10-topology-canvas-a.js:913`, `web/dashboard/js/74-hubbot-routines.js:430` (`거절`); `web/dashboard/js/12-approval-forms.js:459` (`반려`); `broker/mcp_oauth.ts:861` (`거부 / Deny`) | `승인` / `Approve` and `거절` / `Reject` everywhere. `broker/mcp_oauth.ts:861` moves to `거절 / Reject` in the follow-up copy PR (W4). |
+| D3 | 루틴 and 반복 일정 are two different objects. Do not merge or rename one into the other. | `web/dashboard/js/74-hubbot-routines.js` (HubBot jobs that run); `web/dashboard/js/88-schedule-series-voice.js:1267`, `web/dashboard/js/80-schedule-timeline-a.js:749` (calendar-only series) | `루틴` / `Routine` = HubBot runs it. `반복 일정` / `Recurring schedule` = calendar display only. |
 
 ## 2. Drift audit (B5 terms · B6 copy)
 
@@ -63,12 +70,13 @@ Wave column: W4 = next UI copy PR (not yet opened). "Done in #NNN" = already han
 | `web/dashboard/markup/00-shell-board-schedule.html:546` | `<dt>연결 작업</dt>` (schedule inspector) | `<dt>연결 업무</dt>` | W4 |
 | `web/dashboard/js/33-messenger-bot-panel-trace.js:828` | `t('방 작업 보드', 'Room work board')` | `t('방 업무 보드', 'Room task board')` | W4 |
 | `docs/PLAY_STORE_RELEASE.md:139` · `:259` · `:268`, `docs/PRIVACY_POLICY.md:104` · `:141`, `docs/privacy.html:459` · `:461` | `태스크 보드`, `태스크` | `업무 보드`, `업무` (store listing / policy text: change together with the next store submission) | W5 (docs) |
-| `web/dashboard/js/74-hubbot-routines.js:835` · `:836` · `:932` (21 `t()` lines with 루틴 in this file) | `새 루틴`, `루틴 추가`, `루틴을 추가했습니다.` | `새 반복 일정`, `반복 일정 추가`, `반복 일정을 추가했습니다.` / `Recurring schedule` | W4 (after D1-style CEO check: "루틴" may be a deliberate HubBot term) |
+| `web/dashboard/js/73-hubbot-web-search.js:557` | `t('기본 모드', 'Basic mode')` (HubBot with no LLM) | `t('LLM 미연결', 'LLM not connected')` | W4 (D1) |
+| `web/dashboard/js/78-hubbot-jobs.js:187` · `:462` | `t('Bun 기본 모드', 'Bun default mode')`, `t('현재 Bun 기본 모드로 실행 중입니다.', 'Running in Bun default mode.')` | `t('Bun 런타임', 'Bun runtime')`, `t('현재 Bun 런타임으로 실행 중입니다.', 'Running on the Bun runtime.')` | W4 (D1) |
 | `web/dashboard/js/25-command-palette-shortcuts.js:261` | `t('의사결정 대기 항목 인박스 열기', 'Open the decision inbox')` | `t('승인·막힘 인박스 열기', 'Open approvals inbox')` | W4 |
 | `web/dashboard/js/65-ux-r3-r10-b.js:2122` · `:2126` · `:2127` and `web/dashboard/js/20-onboarding-guide.js:1902` · `:1904` · `:1905` | `결정·막힘 N건`, `결정·막힘 인박스 열기` / `N decisions` | `승인·막힘 N건`, `승인·막힘 인박스 열기` / `N approvals or blockers` (same string duplicated in two files: fix both) | W4 |
 | `web/dashboard/js/30-messenger-core.js:930` · `:961` | `결정·막힘·회신 필요 N건`, `decide: t('결정', 'Decide')` | `승인·막힘·회신 필요 N건`, `t('승인', 'Approve')` | W4 |
 | `web/dashboard/js/12-approval-forms.js:459` | `t('반려', 'Reject')` | `t('거절', 'Reject')` (matches `10-topology-canvas-a.js:913` and `74-hubbot-routines.js:430`) | W4 |
-| `broker/mcp_oauth.ts:861` | `거부 / Deny` (OAuth consent page) | `거절 / Reject` | W4 (broker owner; avoid while #268 touches `broker/**`) |
+| `broker/mcp_oauth.ts:861` | `거부 / Deny` (OAuth consent page) | `거절 / Reject` (D2) | W4: joins the follow-up copy PR (broker owner; avoid while #268 touches `broker/**`) |
 | `web/dashboard/js/20-onboarding-guide.js:1148` | `setTxt('#installCopyHubToken .kub-lbl', '현재 토큰 복사', 'Copy Hub Token')` (KO and EN disagree) | `'허브 토큰 복사', 'Copy hub token'` | W4 (after #265 merges; same file) |
 | `web/dashboard/js/20-onboarding-guide.js:1244` · `:1253` · `:1369`, `web/dashboard/js/17-inspector-snippets.js:302` · `:833` · `:837` | `'Copy Hub Token'` (Title Case) vs `'Hub token (…)'` at `20-onboarding-guide.js:1279` | Sentence case everywhere: `Copy hub token`, `Hub token` | W4 |
 | `web/dashboard/js/17-inspector-snippets.js:849` | `인증 없음 — 이 허브는 열린 모드이므로 비밀번호가 필요 없습니다` | `인증 없음 · 열린 허브라 허브 토큰이 필요 없습니다` | W4 |
@@ -79,7 +87,7 @@ Wave column: W4 = next UI copy PR (not yet opened). "Done in #NNN" = already han
 | `web/dashboard/js/20-onboarding-guide.js:1203` | `setTxt('#manageModeLabel', '봇 관리 모드', 'Bot Management')` | `'봇 관리', 'Bot Manager'` (matches `:1136`, `:1198`) | W4 (after #265/#266 merge; same file) |
 | `web/dashboard/js/25-command-palette-shortcuts.js:157` and `web/dashboard/js/33-messenger-bot-panel-trace.js:842` · `:1461` · `:1463` · `:1466` | `봇 인스펙터 패널`, `Bot Inspector Panel` | `봇 관리 패널`, `Bot Manager panel` | W4 |
 | `web/dashboard/markup/00-shell-board-schedule.html:332` and `web/dashboard/js/20-onboarding-guide.js:1693` | `aria-label="업무 상세 인스펙터"` | `업무 상세` / `Task details` | W4 |
-| `web/dashboard/js/25-command-palette-shortcuts.js:188` · `:199` and `web/dashboard/js/65-ux-r3-r10-b.js:2145` · `:2177`, `web/dashboard/js/20-onboarding-guide.js:1888` | `심플/고급 모드 전환`, `심플 모드로 전환했습니다`, `Toggle Simple / Advanced UI` | `기본/고급 모드 전환`, `기본 모드로 전환했습니다`, `Switch Simple / Advanced mode` (depends on D1) | W4 |
+| `web/dashboard/js/25-command-palette-shortcuts.js:188` · `:199` and `web/dashboard/js/65-ux-r3-r10-b.js:2145` · `:2177`, `web/dashboard/js/20-onboarding-guide.js:1888` | `심플/고급 모드 전환`, `심플 모드로 전환했습니다`, `Toggle Simple / Advanced UI` | `기본/고급 모드 전환`, `기본 모드로 전환했습니다`, `Switch Simple / Advanced mode` (D1 locked) | W4 |
 
 ### 2.2 Already handled by open PRs (do not duplicate)
 
@@ -155,7 +163,7 @@ Allowed exception: a lone `—` as an empty-value placeholder (for example `web/
 ## 3. Copy style rules (for future PRs)
 
 1. Short, plain Korean and English. One idea per label.
-2. No internal jargon in Simple mode: `peer`, `broker`, `SSE`, `ID`, `Inspector`, `routine` appear only in Advanced mode, diagnostics, CLI snippets or code.
+2. No internal jargon in Simple mode (the UI labels 루틴 / Routine are fine): `peer`, `broker`, `SSE`, `ID`, `Inspector`, `schedule-series` appear only in Advanced mode, diagnostics, CLI snippets or code.
 3. No em dash (`—`) in new UI copy. Use `·` to join items and `:` before an explanation. A lone `—` placeholder for "no value" is allowed.
 4. One action = one verb across buttons, menus and toasts:
    - 승인 / Approve, 거절 / Reject (not 반려, 거부, Deny)
