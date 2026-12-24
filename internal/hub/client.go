@@ -299,6 +299,7 @@ type Client struct {
 	usePeerToken     bool
 	hubAuth          string
 	peerTokenPending bool
+	peerTokenRevoked bool
 	stateMu          sync.Mutex
 }
 
@@ -398,8 +399,13 @@ func (c *Client) do(ctx context.Context, method, path string, body any, headers 
 		}
 		he := &HTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(b))}
 		last = he
-		// A rejected peer token (revoked, peer deleted) falls back to the hub
-		// token once and retries the same request (peer_token.go).
+		// Operator revocation: stop here. Never fall back to the hub token or
+		// re-issue, or revocation would be undone at once (peer_token.go).
+		if isPeerTokenRevokedResponse(resp.StatusCode, b) {
+			return nil, c.peerTokenRevokedError(he)
+		}
+		// Any other 401 on a peer token (unknown to the hub, peer deleted)
+		// falls back to the hub token once and retries the same request.
 		if resp.StatusCode == 401 && !retried401 && c.fallbackFromPeerToken(req.Header.Get("Authorization")) {
 			retried401 = true
 			retryAuth = c.authValue()
@@ -837,7 +843,11 @@ func firstNonEmpty(v ...string) string {
 
 func (c *Client) EnsureOnline(ctx context.Context) (string, error) {
 	if id := c.loadPeerID(); id != "" {
-		if hb, err := c.Heartbeat(ctx, id, "", ""); err == nil && hb.OK && !hb.Reregister {
+		hb, err := c.Heartbeat(ctx, id, "", "")
+		if errors.Is(err, ErrPeerTokenRevoked) {
+			return "", err
+		}
+		if err == nil && hb.OK && !hb.Reregister {
 			return id, nil
 		}
 	}
@@ -1825,11 +1835,18 @@ func (c *Client) StreamEvents(ctx context.Context, peerID string, onEvent func(E
 			_ = c.ClearPeerID()
 			return &HTTPError{StatusCode: 410, Status: resp.Status, Body: "peer_revoked"}
 		}
-		if err == nil && resp.StatusCode == 401 && c.fallbackFromPeerToken(req.Header.Get("Authorization")) {
-			// Rejected peer token: reconnect at once on the hub token.
-			_, _ = io.Copy(io.Discard, resp.Body)
+		if err == nil && resp.StatusCode == 401 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
-			continue
+			he := &HTTPError{StatusCode: 401, Status: resp.Status, Body: strings.TrimSpace(string(b))}
+			if isPeerTokenRevokedResponse(401, b) {
+				return c.peerTokenRevokedError(he)
+			}
+			if c.fallbackFromPeerToken(req.Header.Get("Authorization")) {
+				// Unknown peer token: reconnect at once on the hub token.
+				continue
+			}
+			err = he
 		}
 		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			backoff = time.Second

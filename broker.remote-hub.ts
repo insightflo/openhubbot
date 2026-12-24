@@ -24787,6 +24787,18 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     const tokenOk = caller !== null || mcpAccessOk;
     if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
+      // A peer token the operator revoked gets a distinct code so the Go CLI
+      // stops instead of falling back to the hub token and re-issuing itself.
+      // Only an existing, revoked row matches; unknown tokens (random strings,
+      // a reset hub DB) keep the generic 401 below and its auto-recovery.
+      const revokedCandidate = bearer
+        || ((sse || attachmentDownload) ? (url.searchParams.get("token") ?? "") : "");
+      if (peerTokens.looksLikePeerToken(revokedCandidate) && peerTokens.isRevokedToken(revokedCandidate)) {
+        return Response.json({
+          error: "peer_token_revoked",
+          message: "This peer token was revoked by the operator. Run 'peers connect --reissue-peer-token' to reconnect.",
+        }, { status: 401 });
+      }
       if (clientDirectAlias) {
         const headers: Record<string, string> = {};
         if (mcpRoute) headers["WWW-Authenticate"] = mcpOAuth.wwwAuthenticate(req, url);

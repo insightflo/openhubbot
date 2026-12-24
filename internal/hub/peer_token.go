@@ -8,9 +8,16 @@ package hub
 // to this peer (and revokes the previous auto-issued one), the client stores it
 // in its own state.json (0600, same file as peer_id) and swaps c.Auth to it, so
 // everything after registration — SSE, polling, heartbeats — runs on the peer
-// token. A later 401 on the peer token (revoked or peer deleted) clears the
-// saved token, falls back to the hub token and asks for a fresh one on the next
-// registration.
+// token. A plain 401 on the peer token (unknown to the hub, e.g. its DB was
+// reset, or the peer was deleted) clears the saved token, falls back to the hub
+// token and asks for a fresh one on the next registration.
+//
+// Operator revocation is different: the hub answers 401
+// `{"error":"peer_token_revoked"}` and the client returns ErrPeerTokenRevoked
+// WITHOUT falling back to the hub token or re-issuing, otherwise revoking a
+// bot's token would be undone by the bot within one request. The daemon stops;
+// only `peers connect --reissue-peer-token` clears the saved token and asks for
+// a new one.
 //
 // The token is never written to ~/.peers-bridge/hub.env and never exported to
 // child processes: it lives in state.json and in this struct only. Clone()
@@ -18,6 +25,9 @@ package hub
 // registering with the hub token as before.
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -31,6 +41,54 @@ const (
 	stateKeyPeerToken      = "peer_token"
 	stateKeyPeerTokenAlias = "peer_token_alias"
 )
+
+// PeerTokenRevokedCode is the hub's 401 error code for an operator-revoked
+// peer token.
+const PeerTokenRevokedCode = "peer_token_revoked"
+
+// ErrPeerTokenRevoked is returned (wrapped around the *HTTPError) when the hub
+// reports that the operator revoked this client's peer token. Callers must
+// stop: no hub-token fallback, no automatic re-issue.
+var ErrPeerTokenRevoked = errors.New("operator revoked this bot's peer token")
+
+// PeerTokenRevokedStopMessage is what a daemon logs when it stops on
+// ErrPeerTokenRevoked.
+const PeerTokenRevokedStopMessage = "operator revoked this bot's peer token; not auto-reissuing. Run 'peers connect --reissue-peer-token' to reconnect."
+
+// isPeerTokenRevokedResponse reports whether a 401 body carries the hub's
+// peer_token_revoked code. Any other 401 (unknown token, generic
+// "unauthorized") is not a revocation.
+func isPeerTokenRevokedResponse(status int, body []byte) bool {
+	if status != 401 || len(body) == 0 {
+		return false
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(body, &payload) == nil && payload.Error == PeerTokenRevokedCode
+}
+
+// peerTokenRevokedError marks the client as revoked and returns an error that
+// matches both ErrPeerTokenRevoked and the underlying *HTTPError (401).
+func (c *Client) peerTokenRevokedError(he *HTTPError) error {
+	c.mu.Lock()
+	c.peerTokenRevoked = true
+	c.peerTokenPending = false
+	c.mu.Unlock()
+	c.peerTokenLog(PeerTokenRevokedStopMessage)
+	return fmt.Errorf("%w: %w", ErrPeerTokenRevoked, he)
+}
+
+// PeerTokenRevoked reports whether the hub has told this client that its peer
+// token was revoked by the operator. It stays true for the client's lifetime.
+func (c *Client) PeerTokenRevoked() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.peerTokenRevoked
+}
 
 // Peer token modes reported by EnablePeerToken.
 const (
@@ -159,7 +217,7 @@ func (c *Client) UsingPeerToken() bool { return IsPeerToken(c.authValue()) }
 func (c *Client) PeerTokenReissueNeeded() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.usePeerToken && c.peerTokenPending && c.hubAuth != "" && c.Auth == c.hubAuth
+	return !c.peerTokenRevoked && c.usePeerToken && c.peerTokenPending && c.hubAuth != "" && c.Auth == c.hubAuth
 }
 
 // peerTokenIssuable reports whether a registration right now should ask the
@@ -167,7 +225,7 @@ func (c *Client) PeerTokenReissueNeeded() bool {
 func (c *Client) peerTokenIssuable() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.usePeerToken && c.hubAuth != "" && c.Auth == c.hubAuth
+	return !c.peerTokenRevoked && c.usePeerToken && c.hubAuth != "" && c.Auth == c.hubAuth
 }
 
 // adoptIssuedPeerToken saves and starts using a token returned by /register.
@@ -189,14 +247,15 @@ func (c *Client) adoptIssuedPeerToken(token string) {
 	c.peerTokenLog("hub_auth: peer-token (issued and saved to state.json; the hub token is only kept in memory as a fallback)")
 }
 
-// fallbackFromPeerToken handles a 401 for a request sent with `used`. When
+// fallbackFromPeerToken handles a plain (not peer_token_revoked) 401 for a
+// request sent with `used`. When
 // that was the active peer token and a hub token is available, it clears the
 // saved token, switches back to the hub token and marks a re-issue as
 // pending. It returns true when the request should be retried with the
 // current credential.
 func (c *Client) fallbackFromPeerToken(used string) bool {
 	c.mu.Lock()
-	if !c.usePeerToken || c.hubAuth == "" || !IsPeerToken(used) {
+	if c.peerTokenRevoked || !c.usePeerToken || c.hubAuth == "" || !IsPeerToken(used) {
 		c.mu.Unlock()
 		return false
 	}

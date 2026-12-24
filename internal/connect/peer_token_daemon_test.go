@@ -3,6 +3,7 @@ package connect
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -112,4 +113,151 @@ func TestDaemonReissuesAfterRejectedSavedPeerTokenBeforeSSE(t *testing.T) {
 	if len(regs) != 2 || regs[1]["issue_peer_token"] != true {
 		t.Fatalf("registers = %v", regs)
 	}
+}
+
+type revokedDaemonHub struct {
+	mu       sync.Mutex
+	auths    []string
+	paths    []string
+	revoked  string
+	active   chan struct{}
+	revokeAt chan struct{}
+}
+
+func (f *revokedDaemonHub) isRevoked() bool {
+	if f.revokeAt == nil {
+		return true
+	}
+	select {
+	case <-f.revokeAt:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *revokedDaemonHub) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		f.mu.Lock()
+		f.auths = append(f.auths, auth)
+		f.paths = append(f.paths, r.URL.Path)
+		f.mu.Unlock()
+		if auth == "Bearer "+f.revoked && f.isRevoked() {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":"peer_token_revoked","message":"revoked"}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/register":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "peer1", "peer_token": "ohb_pt_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"})
+		case "/events":
+			if f.active != nil {
+				select {
+				case f.active <- struct{}{}:
+				default:
+				}
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.(http.Flusher).Flush()
+			for !f.isRevoked() {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		default:
+			fmt.Fprint(w, `{"ok":true,"messages":[]}`)
+		}
+	})
+}
+
+func (f *revokedDaemonHub) assertNoHubTokenOrRegisterAfterRevoke(t *testing.T, allowRegisterBefore int) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	registers := 0
+	for i, a := range f.auths {
+		if a == "Bearer hubtok" {
+			t.Fatalf("request %s fell back to the hub token after revocation: %v", f.paths[i], f.paths)
+		}
+		if f.paths[i] == "/register" {
+			registers++
+		}
+	}
+	if registers > allowRegisterBefore {
+		t.Fatalf("re-registered after revocation: %v", f.paths)
+	}
+}
+
+func runRevokedDaemon(t *testing.T, f *revokedDaemonHub, hbInterval time.Duration) (error, []string) {
+	t.Helper()
+	ts := httptest.NewServer(f.handler())
+	defer ts.Close()
+	hc := hub.New(config.Config{BrokerURL: ts.URL, BrokerAuth: "hubtok", Name: "tester", StateDir: t.TempDir()})
+	if err := hc.SavePeerToken(f.revoked); err != nil {
+		t.Fatal(err)
+	}
+	if err := hc.SavePeerID("peer1"); err != nil {
+		t.Fatal(err)
+	}
+	hc.EnablePeerToken()
+	d := NewDaemon(hc, noopPeerTokenHandler{})
+	d.PollInterval = time.Hour
+	d.HeartbeatInterval = hbInterval
+	var logMu sync.Mutex
+	var logs []string
+	d.Logger = func(s string) { logMu.Lock(); logs = append(logs, s); logMu.Unlock() }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := d.Run(ctx)
+	if ctx.Err() != nil {
+		t.Fatal("daemon did not stop on peer_token_revoked")
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	return err, append([]string(nil), logs...)
+}
+
+func assertRevokedStopLog(t *testing.T, err error, logs []string) {
+	t.Helper()
+	if !errors.Is(err, hub.ErrPeerTokenRevoked) {
+		t.Fatalf("Run err = %v, want ErrPeerTokenRevoked", err)
+	}
+	n := 0
+	for _, l := range logs {
+		if l == hub.PeerTokenRevokedStopMessage {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("stop message logged %d times: %v", n, logs)
+	}
+}
+
+func TestDaemonStopsOnRevokedPeerTokenAtStart(t *testing.T) {
+	f := &revokedDaemonHub{revoked: "ohb_pt_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+	err, logs := runRevokedDaemon(t, f, time.Hour)
+	assertRevokedStopLog(t, err, logs)
+	f.assertNoHubTokenOrRegisterAfterRevoke(t, 1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.paths {
+		if p == "/unregister" || p == "/events" {
+			t.Fatalf("revoked daemon must not start SSE or unregister: %v", f.paths)
+		}
+	}
+}
+
+func TestDaemonStopsWhenHeartbeatSeesRevocation(t *testing.T) {
+	f := &revokedDaemonHub{
+		revoked:  "ohb_pt_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		active:   make(chan struct{}, 1),
+		revokeAt: make(chan struct{}),
+	}
+	go func() { <-f.active; close(f.revokeAt) }()
+	err, logs := runRevokedDaemon(t, f, 50*time.Millisecond)
+	assertRevokedStopLog(t, err, logs)
+	f.assertNoHubTokenOrRegisterAfterRevoke(t, 1)
 }

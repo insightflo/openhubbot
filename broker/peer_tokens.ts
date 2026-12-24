@@ -51,6 +51,13 @@ export interface PeerTokensModule {
    * label (operator-minted, `cloud-bootstrap`, ...) are left alone.
    */
   revokeByLabel(peerId: string, label: string): number;
+  /**
+   * True only when `candidate` is a well-formed peer token whose row on this
+   * hub exists and was revoked. Unknown or random tokens return false, so the
+   * gate can tell a revoked bot to stop without becoming an oracle for
+   * arbitrary strings (they still get the generic 401).
+   */
+  isRevokedToken(candidate: string): boolean;
   /** Resolve an active peer token to its caller, or null. */
   authenticate(candidate: string): Extract<PeerTokenCaller, { kind: "peer" }> | null;
   looksLikePeerToken(candidate: string): boolean;
@@ -138,6 +145,19 @@ export function createPeerTokensModule(deps: {
     return result.changes;
   }
 
+  function isRevokedToken(candidate: string): boolean {
+    const token = String(candidate ?? "").trim();
+    if (!looksLikePeerToken(token)) return false;
+    const hash = sha256Hex(token);
+    const row = db.query(
+      "SELECT token_hash FROM peer_api_tokens WHERE hub_id = ? AND token_hash = ? AND revoked_at IS NOT NULL",
+    ).get(hubId, hash) as { token_hash: string } | null;
+    if (!row) return false;
+    const expected = Buffer.from(row.token_hash, "hex");
+    const actual = Buffer.from(hash, "hex");
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  }
+
   function authenticate(candidate: string) {
     const token = String(candidate ?? "").trim();
     if (!looksLikePeerToken(token)) return null;
@@ -162,7 +182,7 @@ export function createPeerTokensModule(deps: {
     return { kind: "peer" as const, peerId: row.peer_id, tokenId: row.id, role: role.toLowerCase() };
   }
 
-  return { issue, list, revoke, revokeAllForPeer, revokeByLabel, authenticate, looksLikePeerToken };
+  return { issue, list, revoke, revokeAllForPeer, revokeByLabel, isRevokedToken, authenticate, looksLikePeerToken };
 }
 
 // ---------------------------------------------------------------------------

@@ -276,7 +276,7 @@ func (s *sseSupervisor) Run(runCtx context.Context, peerIDFn func() string, onEv
 			continue
 		}
 
-		if err != nil && (hub.IsHTTPStatus(err, 410) || strings.Contains(err.Error(), "410")) {
+		if err != nil && (errors.Is(err, hub.ErrPeerTokenRevoked) || hub.IsHTTPStatus(err, 410) || strings.Contains(err.Error(), "410")) {
 			return err
 		}
 
@@ -319,6 +319,7 @@ type Daemon struct {
 	OnWake               func(jump time.Duration)
 	SkipRegisterIfOnline bool
 	SkipUnregisterOnExit bool
+	revokedLogged        bool
 	lastInterruptSeq        int64
 	lastReconnectSeq        int64
 	lastReconnectAt         string
@@ -497,7 +498,27 @@ func (d *Daemon) SetSkipUnregisterOnExit(skip bool) {
 func (d *Daemon) shouldSkipUnregisterOnExit() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.SkipUnregisterOnExit
+	// A revoked peer token cannot unregister (401) and must not retry on the
+	// hub token, so skip the exit call entirely.
+	return d.SkipUnregisterOnExit || d.Hub.PeerTokenRevoked()
+}
+
+// stopOnPeerTokenRevoked reports whether err (or the client's sticky state)
+// means the operator revoked this bot's peer token. It logs the stop notice
+// once; the daemon then returns hub.ErrPeerTokenRevoked without re-registering
+// or falling back to the hub token.
+func (d *Daemon) stopOnPeerTokenRevoked(err error) bool {
+	if !errors.Is(err, hub.ErrPeerTokenRevoked) && !d.Hub.PeerTokenRevoked() {
+		return false
+	}
+	d.mu.Lock()
+	already := d.revokedLogged
+	d.revokedLogged = true
+	d.mu.Unlock()
+	if !already {
+		d.log(hub.PeerTokenRevokedStopMessage)
+	}
+	return true
 }
 
 func (d *Daemon) RegisterProcess(pid int, terminate, kill func() error) {
@@ -774,6 +795,9 @@ func (d *Daemon) heartbeatOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if d.Hub.PeerTokenRevoked() {
+		return hub.ErrPeerTokenRevoked
+	}
 	if hb.Reregister {
 		_ = d.Hub.ClearPeerID()
 		_, _ = d.Hub.Register(ctx)
@@ -794,13 +818,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 	registered := false
 	if d.SkipRegisterIfOnline && !d.Hub.PeerTokenReissueNeeded() {
 		if id := d.Hub.PeerID(); id != "" {
-			if hb, err := d.Hub.Heartbeat(ctx, id, "", ""); err == nil && hb != nil && !hb.Reregister {
+			hb, err := d.Hub.Heartbeat(ctx, id, "", "")
+			if d.stopOnPeerTokenRevoked(err) {
+				return hub.ErrPeerTokenRevoked
+			}
+			if err == nil && hb != nil && !hb.Reregister {
 				registered = true
 			}
 		}
 	}
 	if !registered {
 		if _, err := d.Hub.Register(ctx); err != nil {
+			if d.stopOnPeerTokenRevoked(err) {
+				return hub.ErrPeerTokenRevoked
+			}
 			return err
 		}
 	}
@@ -810,6 +841,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// starts on the peer token when the hub can issue one.
 	if d.Hub.PeerTokenReissueNeeded() {
 		if _, err := d.Hub.Register(ctx); err != nil {
+			if d.stopOnPeerTokenRevoked(err) {
+				return hub.ErrPeerTokenRevoked
+			}
 			return err
 		}
 	}
@@ -873,15 +907,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 	hb := time.NewTicker(d.HeartbeatInterval)
 	defer poll.Stop()
 	defer hb.Stop()
-	_ = d.pollOnceMode(runCtx, true)
+	if err := d.pollOnceMode(runCtx, true); d.stopOnPeerTokenRevoked(err) {
+		return hub.ErrPeerTokenRevoked
+	}
 	for {
 		if runCtx.Err() != nil {
 			return nil
+		}
+		// Any request (turn worker replies included) may have learned that the
+		// operator revoked the peer token: stop instead of retrying.
+		if d.stopOnPeerTokenRevoked(nil) {
+			return hub.ErrPeerTokenRevoked
 		}
 		select {
 		case <-runCtx.Done():
 			return nil
 		case err := <-sseErr:
+			if d.stopOnPeerTokenRevoked(err) {
+				return hub.ErrPeerTokenRevoked
+			}
 			if strings.Contains(err.Error(), "410") {
 				_ = d.Hub.ClearPeerID()
 				return err
@@ -905,10 +949,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 		case <-poll.C:
 			if err := d.pollOnceMode(runCtx, true); err != nil && runCtx.Err() == nil {
+				if d.stopOnPeerTokenRevoked(err) {
+					return hub.ErrPeerTokenRevoked
+				}
 				d.log("poll error: " + err.Error())
 			}
 		case <-hb.C:
 			if err := d.heartbeatOnce(runCtx); err != nil && runCtx.Err() == nil {
+				if d.stopOnPeerTokenRevoked(err) {
+					return hub.ErrPeerTokenRevoked
+				}
 				d.log("heartbeat error: " + err.Error())
 			}
 		}

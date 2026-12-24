@@ -1460,11 +1460,25 @@ func wantsHelpFlag(args []string) bool {
 // enableConnectPeerToken turns on per-peer token mode for a single-peer
 // bridge client when --use-peer-token / PEERS_USE_PEER_TOKEN=1 is set. It
 // never writes hub.env: the issued token is kept in the client's state.json.
-func enableConnectPeerToken(client *hub.Client, enabled bool, stderr io.Writer) {
+//
+// reissue (--reissue-peer-token) is the only way back after the operator
+// revoked the token: it clears the saved token first, so this start registers
+// with the hub token and asks for a fresh one. Without it a revoked token makes
+// the daemon stop (hub.ErrPeerTokenRevoked) and nothing is re-issued.
+func enableConnectPeerToken(client *hub.Client, enabled, reissue bool, stderr io.Writer) {
 	if !enabled || client == nil {
 		return
 	}
 	client.PeerTokenLogger = func(msg string) { fmt.Fprintln(stderr, "connect: "+msg) }
+	if reissue {
+		if hub.IsPeerToken(client.Auth) {
+			fmt.Fprintln(stderr, "connect: --reissue-peer-token: CLAUDE_PEERS_BROKER_AUTH is itself a peer token; set the hub token to re-issue")
+		} else if err := client.ClearPeerToken(); err != nil {
+			fmt.Fprintln(stderr, "connect: --reissue-peer-token: could not clear the saved peer token: "+err.Error())
+		} else {
+			fmt.Fprintln(stderr, "connect: --reissue-peer-token: cleared the saved peer token; registering with the hub token for a new one")
+		}
+	}
 	switch client.EnablePeerToken() {
 	case hub.PeerTokenModeActive:
 		fmt.Fprintln(stderr, "connect: hub_auth: peer-token (saved per-peer token in use)")
@@ -1504,10 +1518,14 @@ Examples:
   peers connect --herdr --session main
   peers connect --acp --acp-cmd my-acp-agent
   peers connect --headless claude --use-peer-token
+  peers connect --headless claude --reissue-peer-token
 
 Per-peer token (opt-in): --use-peer-token (or PEERS_USE_PEER_TOKEN=1) registers
 once with the hub token, then runs on a per-peer token the hub issues and the
 CLI saves in its state.json (0600). hub.env is never modified.
+If the operator revokes that token the bridge stops and does not re-issue one;
+--reissue-peer-token (implies --use-peer-token) clears the saved token and
+registers again with the hub token for a new one.
 `
 }
 
@@ -1784,7 +1802,7 @@ func cmdConnect(ctx context.Context, hc *hub.Client, cfg config.Config, args []s
 func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, args []string, stdout, stderr io.Writer) int {
 	var cli, mode, agent, terminal, sessionAlias, cdpEndpoint, cdpURL, endpoint, apiKey, model, systemPrompt, persona, cwd, configPath, openbotURLFlag, agentsCSV *string
 	var headless, headlessCmd, cliCmd *string
-	var autoApprove, once, openbotMode, herdrMode, grokbotMode, hermesMode, acpMode, serviceMode, setupMCP, setupMCPOnly, usePeerToken *bool
+	var autoApprove, once, openbotMode, herdrMode, grokbotMode, hermesMode, acpMode, serviceMode, setupMCP, setupMCPOnly, usePeerToken, reissuePeerToken *bool
 	var timeout, poll, hb *int
 	var grokTimeout *string
 	var herdrFlags herdrConnectFlags
@@ -1822,6 +1840,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 		setupMCP = f.Bool("setup-mcp", false, "configure MCP")
 		setupMCPOnly = f.Bool("setup-mcp-only", false, "configure MCP and exit")
 		usePeerToken = f.Bool("use-peer-token", false, "Register with the hub token once, then run on a per-peer token saved in state.json (env: PEERS_USE_PEER_TOKEN=1)")
+		reissuePeerToken = f.Bool("reissue-peer-token", false, "After an operator revoked the peer token: clear it and register with the hub token for a new one (implies --use-peer-token)")
 		timeout = f.Int("cli-timeout", 900, "timeout seconds")
 		grokTimeout = f.String("timeout", "", "Grok response timeout (seconds or Go duration)")
 		poll = f.Int("poll-interval", 5, "poll seconds")
@@ -1860,7 +1879,12 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	if !explicitConnect["use-peer-token"] {
 		*usePeerToken = config.ParseBoolEnv("PEERS_USE_PEER_TOKEN", *usePeerToken)
 	}
-	enablePeerToken := func(client *hub.Client) { enableConnectPeerToken(client, *usePeerToken, stderr) }
+	if *reissuePeerToken {
+		*usePeerToken = true
+	}
+	enablePeerToken := func(client *hub.Client) {
+		enableConnectPeerToken(client, *usePeerToken, *reissuePeerToken, stderr)
+	}
 	hostModeKeepsHubToken := func() {
 		if *usePeerToken {
 			fmt.Fprintln(stderr, "connect: --use-peer-token applies to single-peer bridges only; this host mode keeps the hub token")

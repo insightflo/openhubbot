@@ -1382,6 +1382,46 @@ class PeerTokenTests(unittest.TestCase):
             self.assertNotEqual(headers.get("cache-control"), "no-store")
             self.assertEqual(self._active_bootstrap_tokens(reg["id"]), [], flag)
 
+    def test_revoked_peer_token_returns_peer_token_revoked(self) -> None:
+        # Operator revocation must be distinguishable so the Go CLI stops
+        # instead of falling back to the hub token and re-issuing itself.
+        bot = self._register_bot("RevokedCodeBot")
+        token = self._issue(bot, "revoke-me")
+        status, listed = self.req("GET", f"/api/peers/{bot}/tokens")
+        self.assertEqual(status, 200, listed)
+        token_id = listed["tokens"][0]["id"]
+        status, _ = self.req("DELETE", f"/api/peers/{bot}/tokens/{token_id}")
+        self.assertEqual(status, 200)
+        for method, path, body in (
+            ("POST", "/heartbeat", {"id": bot}),
+            ("GET", "/api/peers", None),
+            ("POST", "/register", self._auto_body("RevokedCodeBot", 47199, issue_peer_token=True)),
+        ):
+            with self.subTest(method=method, path=path):
+                status, payload = self.req(method, path, body, token=token)
+                self.assertEqual(status, 401, payload)
+                self.assertEqual(payload.get("error"), "peer_token_revoked")
+                self.assertIn("--reissue-peer-token", payload.get("message", ""))
+                self.assertNotIn(token, json.dumps(payload))
+        # SSE query-token form reports the same code.
+        status, payload = self.req("GET", f"/events?token={token}", token=None)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload.get("error"), "peer_token_revoked")
+
+    def test_unknown_peer_token_is_not_reported_as_revoked(self) -> None:
+        # Zero oracle: a random well-formed token (or one from a reset hub DB)
+        # keeps the generic 401, which the CLI treats as recoverable.
+        import base64
+        for candidate in (
+            "ohb_pt_" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("="),
+            "ohb_pt_short",
+            "not-a-peer-token",
+        ):
+            with self.subTest(candidate=candidate[:12]):
+                status, payload = self.req("POST", "/heartbeat", {"id": "x"}, token=candidate)
+                self.assertEqual(status, 401, payload)
+                self.assertEqual(payload.get("error"), "unauthorized")
+
     def test_allowlist_function_unit(self) -> None:
         """Pure checks of isPeerTokenAllowedRoute without the HTTP stack."""
         script = r"""
