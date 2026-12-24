@@ -66,8 +66,9 @@ def _extract_scripts(html: str) -> list[str]:
 class SSEClient:
     """Small threaded SSE reader so stream assertions cannot hang forever."""
 
-    def __init__(self, url: str) -> None:
-        self.resp = urllib.request.urlopen(url, timeout=5.0)
+    def __init__(self, url: str, headers: dict[str, str] | None = None) -> None:
+        req = urllib.request.Request(url, headers=headers or {})
+        self.resp = urllib.request.urlopen(req, timeout=5.0)
         self.events: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._closed = False
         self._thread = threading.Thread(target=self._reader, daemon=True)
@@ -301,12 +302,12 @@ class ObjectThreadLiveTestCase(unittest.TestCase):
         return payload["task"]
 
     def open_dashboard_stream(self) -> SSEClient:
-        stream = SSEClient(f"{self.base}/api/stream?token={urllib.parse.quote(TOKEN)}")
+        stream = SSEClient(f"{self.base}/api/stream", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         return stream
 
     def open_alert_stream(self) -> SSEClient:
-        stream = SSEClient(f"{self.base}/api/stream?mode=alerts&token={urllib.parse.quote(TOKEN)}")
+        stream = SSEClient(f"{self.base}/api/stream?mode=alerts", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         return stream
 

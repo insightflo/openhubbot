@@ -382,9 +382,8 @@ class BrokerTestCase(unittest.TestCase):
         )
 
     def open_sse(self, suffix: str = "", headers: dict[str, str] | None = None) -> SSEClient:
-        sep = "&" if suffix.startswith("?") else "?"
-        url = f"{self.base}/api/stream{suffix}{sep}token={urllib.parse.quote(TOKEN)}" if suffix else f"{self.base}/api/stream?token={urllib.parse.quote(TOKEN)}"
-        stream = SSEClient(url, headers=headers)
+        auth = {"Authorization": f"Bearer {TOKEN}", **(headers or {})}
+        stream = SSEClient(f"{self.base}/api/stream{suffix}", headers=auth)
         self.streams.append(stream)
         return stream
 

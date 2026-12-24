@@ -152,8 +152,9 @@ class PeerTokenTests(unittest.TestCase):
             "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
         }, token=token)
         self.assertEqual(status, 200, init)
-        # SSE stream with the query-string token, as bots and the dashboard use it
-        with urllib.request.urlopen(f"{self.base}/events?id={bot}&token={token}", timeout=10) as resp:
+        # SSE stream with the Bearer header, as bots use it
+        request = urllib.request.Request(f"{self.base}/events?id={bot}", headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=10) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
 
@@ -1403,10 +1404,14 @@ class PeerTokenTests(unittest.TestCase):
                 self.assertEqual(payload.get("error"), "peer_token_revoked")
                 self.assertIn("--reissue-peer-token", payload.get("message", ""))
                 self.assertNotIn(token, json.dumps(payload))
-        # SSE query-token form reports the same code.
-        status, payload = self.req("GET", f"/events?token={token}", token=None)
+        # SSE with a revoked Bearer reports the same code.
+        status, payload = self.req("GET", f"/events?id={bot}", token=token)
         self.assertEqual(status, 401, payload)
         self.assertEqual(payload.get("error"), "peer_token_revoked")
+        # A query-string token is never read, so it gets the generic 401.
+        status, payload = self.req("GET", f"/events?id={bot}&token={token}", token=None)
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload.get("error"), "unauthorized")
 
     def test_unknown_peer_token_is_not_reported_as_revoked(self) -> None:
         # Zero oracle: a random well-formed token (or one from a reset hub DB)

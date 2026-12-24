@@ -508,9 +508,8 @@ class SseCookieAuthTests(unittest.TestCase):
         self.assertEqual(401, self.stream_status("/api/stream", foreign))
 
 
-class QueryTokenDeprecationLogTests(unittest.TestCase):
-    def test_query_token_warns_once_without_leaking_it(self) -> None:
-        marker = "[auth][deprecated] ?token="
+class QueryTokenRejectionTests(unittest.TestCase):
+    def test_query_token_is_rejected_without_leaking_it(self) -> None:
         hub_token = secrets.token_hex(32)
         with tempfile.TemporaryDirectory() as tmp:
             proc, base = _start_broker(Path(tmp) / "peers.db", Path(tmp) / "attachments", hub_token)
@@ -520,18 +519,13 @@ class QueryTokenDeprecationLogTests(unittest.TestCase):
 
                 self.assertEqual(200, get("/api/stream", bearer=hub_token,
                                           headers={"User-Agent": "bearer-client"}))
-                for _ in range(2):
-                    self.assertEqual(200, get(f"/api/stream?token={hub_token}",
-                                              headers={"User-Agent": "legacy\tclient " + "x" * 100}))
+                self.assertEqual(401, get(f"/api/stream?token={hub_token}",
+                                          headers={"User-Agent": "legacy-client"}))
                 proc.send_signal(signal.SIGTERM)
                 _, log = proc.communicate(timeout=5)
             finally:
                 _stop_broker(proc)
-        lines = [line for line in log.splitlines() if marker in line]
-        self.assertEqual(1, len(lines), "rate limited to one line; Bearer never warns")
-        fields = json.loads(lines[0][lines[0].index("{"):])
-        self.assertEqual({"method": "GET", "path": "/api/stream", "callerKind": "hub",
-                          "userAgent": ("legacyclient " + "x" * 100)[:80]}, fields)
+        self.assertNotIn("[auth][deprecated] ?token=", log)
         self.assertNotIn(hub_token, log)
 
 

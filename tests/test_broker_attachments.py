@@ -273,7 +273,7 @@ class BrokerAttachmentTests(unittest.TestCase):
         status, _, _ = self.raw("GET", f"/attachments/{uploaded['id']}", auth=False)
         self.assertEqual(401, status)
         status, _, _ = self.raw("GET", f"/attachments/{uploaded['id']}?token={TOKEN}", auth=False)
-        self.assertEqual(200, status)
+        self.assertEqual(401, status)
 
     def test_download_unknown_id_is_404(self) -> None:
         for path in ("/attachments/" + "0" * 32, "/attachments/not-an-id", "/attachments/..%2Fpeers.db"):

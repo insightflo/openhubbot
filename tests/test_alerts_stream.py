@@ -144,13 +144,8 @@ class AlertsStreamTests(unittest.TestCase):
                 parsed = {"raw": raw}
             return err.code, parsed
 
-    def _open_sse(self, path: str, *, query_auth: bool = False) -> SSEClient:
-        if query_auth:
-            sep = "&" if "?" in path else "?"
-            url = f"{self.base}{path}{sep}token={TOKEN}"
-            client = SSEClient(url)
-        else:
-            client = SSEClient(f"{self.base}{path}", headers={"Authorization": f"Bearer {TOKEN}"})
+    def _open_sse(self, path: str) -> SSEClient:
+        client = SSEClient(f"{self.base}{path}", headers={"Authorization": f"Bearer {TOKEN}"})
         self._streams.append(client)
         return client
 
@@ -199,7 +194,12 @@ class AlertsStreamTests(unittest.TestCase):
         self.assertEqual(status, 201)
         task_id = created_task["task"]["id"]
 
-        alert_stream = self._open_sse("/api/stream?mode=alerts", query_auth=True)
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            SSEClient(f"{self.base}/api/stream?mode=alerts&token={TOKEN}")
+        self.assertEqual(rejected.exception.code, 401)
+        rejected.exception.close()
+
+        alert_stream = self._open_sse("/api/stream?mode=alerts")
         ev_name, payload, raw_len = alert_stream.next_event()
         self.assertEqual(ev_name, "alert_init")
         self.assertLess(raw_len, 1024, f"alert_init payload should be tiny (<1KB), got {raw_len} bytes")

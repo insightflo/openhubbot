@@ -31,7 +31,7 @@ class ScheduleSsotSyncTests(BotScheduleTestCase):
 
     def test_scheduled_at_create_link_dedup_and_delta(self):
         bot = self.create_peer("scheduled-bot")
-        stream = SSEClient(f"{self.base}/api/stream?mode=delta&token={TOKEN}")
+        stream = SSEClient(f"{self.base}/api/stream?mode=delta", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         # Drain initial snapshot.
         stream.next_event(timeout=3)
@@ -74,7 +74,7 @@ class ScheduleSsotSyncTests(BotScheduleTestCase):
     def test_status_only_transition_appends_note_bumps_revision_and_emits_delta(self):
         bot = self.create_peer("transition-bot")
         row = self.create_schedule(bot, title="transition", theme="transition")
-        stream = SSEClient(f"{self.base}/api/stream?mode=delta&token={TOKEN}")
+        stream = SSEClient(f"{self.base}/api/stream?mode=delta", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         stream.next_event(timeout=3)
         common = {"bot_id": bot, "topic": "transition", "summary": "same summary", "schedule_id": row["id"]}
