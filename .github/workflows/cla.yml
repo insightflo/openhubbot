@@ -44,7 +44,7 @@ jobs:
       - name: Verify CLA signatures
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          CLA_ALLOWLIST: "insightflo"
+          CLA_ALLOWLIST: "insightflo,claude"
           CLA_CONTACT_EMAIL: "inflo@insightflo.si"
           CLA_SIGNATURES_BRANCH: "cla-signatures"
           CLA_SIGNATURES_PATH: "signatures.json"
