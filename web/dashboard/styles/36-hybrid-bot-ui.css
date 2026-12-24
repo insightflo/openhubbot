@@ -501,3 +501,21 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
  .peer-token-issue-row>button{flex:1 1 100%}
  .peer-token-state{margin-left:0}
 }
+
+/* --- Unified Search & Inbox switcher bars (js/68-unified-search-inbox.js) --- */
+/* Single --teal accent; reuses the sv-tab token pairs for AA contrast in both
+   themes. Tabs ride the global button motion (border/background fade, 150ms)
+   exactly like .sv-tab; reduced-motion is already covered globally
+   (00-tokens-base.css / 20-ux-r1-r10.css). No motion, blur, or new colors
+   are declared here. */
+.osi-switcher{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:7px 12px;border-bottom:1px solid var(--border-subtle);background:var(--panel-card-head);min-width:0}
+.osi-tab{display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:4px 10px;border:1px solid transparent;border-radius:999px;background:transparent;color:var(--soft);font-size:11.5px;font-weight:600;line-height:1.35}
+.osi-tab[hidden]{display:none!important}
+@media (hover: hover){
+ .osi-tab:hover{border-color:var(--teal);color:var(--text)}
+}
+.osi-tab[aria-selected="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
+.osi-tab:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+.osi-kbd{display:inline-flex;align-items:center;justify-content:center;padding:1px 5px;border:1px solid var(--border);border-radius:5px;background:var(--input-bg);color:var(--muted);font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;flex-shrink:0}
+.osi-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;padding:1px 6px;border:1px solid var(--border);border-radius:999px;background:var(--input-bg);color:var(--text);font-size:10.5px;font-weight:700;line-height:1.35;white-space:nowrap}
+.osi-cnt[hidden]{display:none!important}
