@@ -403,6 +403,8 @@ const peerTokens = createPeerTokensModule({
     return row ? (row.role ?? "") : null;
   },
 });
+/** Label of the token `/register` auto-issues for `issue_peer_token: true`. */
+const REGISTER_BOOTSTRAP_TOKEN_LABEL = "register-bootstrap";
 // HttpOnly cookie for dashboard SSE + attachment GETs (broker/sse_cookie.ts).
 // Peer cookies re-check the token row on every use, so revocation is immediate.
 const sseCookie = createSseCookieHelper({
@@ -24823,6 +24825,18 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     const tokenOk = caller !== null || mcpAccessOk;
     if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
+      // A peer token the operator revoked gets a distinct code so the Go CLI
+      // stops instead of falling back to the hub token and re-issuing itself.
+      // Only an existing, revoked row matches; unknown tokens (random strings,
+      // a reset hub DB) keep the generic 401 below and its auto-recovery.
+      const revokedCandidate = bearer
+        || ((sse || attachmentDownload) ? (url.searchParams.get("token") ?? "") : "");
+      if (peerTokens.looksLikePeerToken(revokedCandidate) && peerTokens.isRevokedToken(revokedCandidate)) {
+        return Response.json({
+          error: "peer_token_revoked",
+          message: "This peer token was revoked by the operator. Run 'peers connect --reissue-peer-token' to reconnect.",
+        }, { status: 401 });
+      }
       if (clientDirectAlias) {
         const headers: Record<string, string> = {};
         if (mcpRoute) headers["WWW-Authenticate"] = mcpOAuth.wwwAuthenticate(req, url);
@@ -26342,7 +26356,21 @@ async function route(req: Request, url: URL): Promise<Response> {
           // schedules the offline auto-hold parked for it.
           rearmOfflineHeldSchedulesForBot(registered.id);
           const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
-          return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } });
+          const payload: Record<string, unknown> = { ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } };
+          // Opt-in per-peer token issuance (`peers connect --use-peer-token`).
+          // Only a hub-token caller can ask; a peer-token caller already holds
+          // its token and never receives a new one here. The previous
+          // auto-issued token is revoked first, so each peer has at most one
+          // active `register-bootstrap` token. Operator-minted tokens are kept.
+          if (body.issue_peer_token === true && HUB_TOKEN && requestCaller(req)?.kind === "hub") {
+            const issued = db.transaction(() => {
+              peerTokens.revokeByLabel(registered.id, REGISTER_BOOTSTRAP_TOKEN_LABEL);
+              return peerTokens.issue(registered.id, REGISTER_BOOTSTRAP_TOKEN_LABEL);
+            })();
+            payload.peer_token = issued.token;
+            return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+          }
+          return Response.json(payload);
         }
         case "/heartbeat":
           bindPeerIdentity(req, body, PEER_SELF_KEYS);

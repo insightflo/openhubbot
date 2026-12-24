@@ -554,7 +554,7 @@ function syncHubBotPrimaryModelSummary(providerId, model) {
  }
  const connected = Boolean(provider) && provider !== 'none';
  const name = $('hubbotFastModelName');
- if (name) name.textContent = connected ? (modelName || provider) : t('기본 모드', 'Basic mode');
+ if (name) name.textContent = connected ? (modelName || provider) : t('LLM 미연결', 'LLM not connected');
  const meta = $('hubbotFastModelMeta');
  if (meta) meta.textContent = connected ? provider + (modelName ? ' · ' + modelName : '') : t('연결된 제공자가 없습니다.', 'No connected provider yet.');
  const pill = $('hubbotFastModelPill');
@@ -563,7 +563,7 @@ function syncHubBotPrimaryModelSummary(providerId, model) {
   pill.textContent = connected ? t('연결됨', 'Connected') : t('미연결', 'Not connected');
  }
  const state = $('hubbotFastModelState');
- if (state) state.textContent = connected ? t('현재 모델', 'Active model') : t('기본 모드', 'Basic mode');
+ if (state) state.textContent = connected ? t('현재 모델', 'Active model') : t('LLM 미연결', 'LLM not connected');
  const jump = $('hubbotModelsEditPrimaryBtn');
  if (jump) {
   jump.dataset.primaryProvider = connected ? activeId : '';

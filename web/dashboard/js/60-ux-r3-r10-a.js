@@ -272,7 +272,7 @@ function renderGlobalSearch() {
    body.append(snipEl);
   }
   const roomKindMeta = hit.roomKind === 'task'
-   ? t('업무방', 'task')
+   ? t('주제방', 'Topic room')
    : (hit.roomKind === 'direct'
     ? '1:1'
     : (hit.roomKind === 'all' ? t('전체', 'all') : (hit.roomKind === 'group' ? t('그룹', 'group') : t('대화방', 'room'))));
@@ -941,7 +941,7 @@ function enqueueTaskDescriptionPatch(taskId, transformFn) {
     if (inspectorTaskId === tid) renderTaskInspectorChecklist(liveTk);
    }
    renderBoard();
-   showToast((error && error.message) ? error.message : t('체크리스트 저장 실패 — 변경을 되돌렸습니다', 'Failed to save checklist — reverted'), 'warn');
+   showToast((error && error.message) ? error.message : t('체크리스트 저장 실패: 변경을 되돌렸습니다', 'Failed to save checklist: reverted'), 'warn');
   } finally {
    const rem = Math.max(0, (checklistPendingCount.get(tid) || 1) - 1);
    checklistPendingCount.set(tid, rem);

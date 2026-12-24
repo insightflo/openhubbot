@@ -69,7 +69,7 @@ function getCommandPaletteRegistry(ctx) {
    kubIcon: cfg.isTaskRoom ? 'board' : 'users',
    title: cfg.name,
    subtitle: cfg.members.map(id => displayName(id)).join(', ') || t('그룹 대화방', 'Group room'),
-   meta: unreadCnt > 0 ? t(unreadCnt + ' 안읽음', unreadCnt + ' unread') : (cfg.isTaskRoom ? t('업무방', 'Task') : t('그룹', 'Group')),
+   meta: unreadCnt > 0 ? t(unreadCnt + ' 안읽음', unreadCnt + ' unread') : (cfg.isTaskRoom ? t('주제방', 'Topic room') : t('그룹', 'Group')),
    keywords: 'room group task ' + grp.id + ' ' + cfg.members.map(id => displayName(id)).join(' '),
    run: () => { openMessengerRoom(grp.id); },
   });
@@ -154,7 +154,7 @@ function getCommandPaletteRegistry(ctx) {
   {
    id: 'act:toggle-bot-panel',
    kubIcon: 'panel',
-   title: t('봇 인스펙터 패널', 'Bot Inspector Panel'),
+   title: t('봇 관리 패널', 'Bot Manager panel'),
    subtitle: t('활성 대화방 봇의 작업·예약·승인·원장 확인', 'Inspect the active room bot\'s work, schedules, approvals, and ledger'),
    keywords: 'bot inspector panel trace waterfall 봇 인스펙터 패널 작업 예약 승인 원장 트레이스',
    run: () => {
@@ -185,10 +185,10 @@ function getCommandPaletteRegistry(ctx) {
   {
    id: 'act:toggle-ui-mode',
    kubIcon: 'swap',
-   title: t('심플/고급 모드 전환', 'Toggle Simple / Advanced UI'),
+   title: t('기본/고급 모드 전환', 'Switch Simple / Advanced mode'),
    subtitle: (typeof getUiMode === 'function' && getUiMode() === 'advanced')
-    ? t('현재: 고급 도구 켜짐 → 심플 모드로 전환', 'Current: Advanced tools On → Switch to Simple UI')
-    : t('현재: 심플 모드 → 고급 도구 켜기', 'Current: Simple UI → Enable Advanced tools'),
+    ? t('현재: 고급 도구 켜짐 → 기본 모드로 전환', 'Current: Advanced tools On → Switch to Simple mode')
+    : t('현재: 기본 모드 → 고급 도구 켜기', 'Current: Simple mode → Enable Advanced tools'),
    keywords: 'simple advanced ui mode toggle 심플 고급 모드 도구 전환',
    run: () => {
     if (typeof setUiMode === 'function') {
@@ -196,7 +196,7 @@ function getCommandPaletteRegistry(ctx) {
      showToast(
       next === 'advanced'
        ? t('고급 도구를 켰습니다', 'Advanced tools enabled')
-       : t('심플 모드로 전환했습니다', 'Switched to Simple mode'),
+       : t('기본 모드로 전환했습니다', 'Switched to Simple mode'),
       'success'
      );
     }
@@ -258,7 +258,7 @@ function getCommandPaletteRegistry(ctx) {
    id: 'act:open-ceo-inbox',
    kubIcon: 'inbox',
    title: t('CEO 인박스 열기', 'Open CEO Inbox'),
-   subtitle: t('의사결정 대기 항목 인박스 열기', 'Open the decision inbox'),
+   subtitle: t('승인·막힘 인박스 열기', 'Open approvals inbox'),
    keywords: 'ceo inbox approval decision 인박스 승인',
    run: () => { const btn = document.getElementById('openCeoInboxBtn'); if (btn) btn.click(); },
   });

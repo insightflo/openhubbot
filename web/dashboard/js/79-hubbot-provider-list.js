@@ -360,7 +360,7 @@ function hubBotEnsureProviderMasterShell() {
  if (shell) return shell;
  shell = el('section', 'hubbot-prov-master');
  shell.id = 'hubbotProviderMasterShell';
- shell.setAttribute('aria-label', t('AI 두뇌 제공자 선택', 'AI brain provider picker'));
+ shell.setAttribute('aria-label', t('허브봇 모델 제공자 선택', 'HubBot provider picker'));
  const def = el('div', 'hubbot-prov-default');
  def.id = 'hubbotProviderDefaultCard';
  const defIco = el('span', 'hubbot-prov-ico');
@@ -507,7 +507,7 @@ function renderHubBotProviderMaster(cfg, connMap, rows) {
  const activeRow = rows.find(row => row.id === activeId) || {
   id: activeId || 'none',
   kind: 'none',
-  title: activeId && activeId !== 'none' ? activeId : t('기본 모드', 'Basic mode'),
+  title: activeId && activeId !== 'none' ? activeId : t('LLM 미연결', 'LLM not connected'),
   desc: '',
  };
  const defIco = $('hubbotProviderDefaultIcon');

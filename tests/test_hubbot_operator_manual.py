@@ -200,6 +200,16 @@ class HubBotOperatorManualTests(unittest.TestCase):
         ):
             self.assertIn(env_name, self.manual)
 
+    def test_manual_documents_opt_in_peer_token_mode(self) -> None:
+        env_text = self._constant("ENV_AND_STATE")
+        self.assertIn("PEERS_USE_PEER_TOKEN", env_text)
+        self.assertIn("--use-peer-token", env_text)
+        self.assertIn("--reissue-peer-token", env_text)
+        self.assertIn("state.json", env_text)
+        self.assertIn('"PEERS_USE_PEER_TOKEN"', self.go_text)
+        self.assertIn('"use-peer-token"', self.go_text)
+        self.assertIn('"reissue-peer-token"', self.go_text)
+
     def test_manual_documents_vault_keys_secret_fields_and_mcp_tools(self) -> None:
         env_text = self._constant("ENV_AND_STATE")
         self.assertIn("CLAUDE_PEERS_VAULT_MASTER_KEY", env_text)

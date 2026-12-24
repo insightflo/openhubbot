@@ -456,7 +456,7 @@ function restoreApprovalFormDrafts(root) {
 
 function buildApprovalSecondaryActions(ap, card, prefix, submitBtn) {
  const actions = el('div', 'kt-approval-actions');
- const rejectBtn = el('button', 'kt-approval-reject', t('반려', 'Reject'));
+ const rejectBtn = el('button', 'kt-approval-reject', t('거절', 'Reject'));
  const reviseBtn = el('button', 'kt-approval-revise', t('수정 요청', 'Request revision'));
  const cancelBtn = el('button', 'kt-approval-cancel', t('취소', 'Cancel'));
  for (const btn of [rejectBtn, reviseBtn, cancelBtn]) btn.type = 'button';

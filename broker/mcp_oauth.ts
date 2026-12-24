@@ -858,7 +858,7 @@ button:active{transform:scale(.98)}
  <input id="bot_name" name="bot_name" type="text" maxlength="80" value="${escapeHtml(input.clientName)}" autocomplete="off">
  <div class="actions">
   <button type="submit" name="decision" value="approve" class="approve">승인 / Approve</button>
-  <button type="submit" name="decision" value="deny">거부 / Deny</button>
+  <button type="submit" name="decision" value="deny">거절 / Reject</button>
  </div>
 </form>
 <p class="hint">토큰은 저장되거나 로그에 남지 않습니다. The token is never stored or logged.</p>`;

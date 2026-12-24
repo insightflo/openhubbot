@@ -42,7 +42,7 @@ function syncTelephonySecretDisplay() {
  if (node) {
   if (telephonySecretVisible && telephonyRevealedSecret) node.textContent = telephonyRevealedSecret;
   else if (cfg.has_secret) node.textContent = text(cfg.secret_masked || '••••••••');
-  else node.textContent = t('아직 키가 없습니다 — 켜면 자동으로 발급됩니다', 'No key yet — one is created when you turn the bridge on');
+  else node.textContent = t('아직 키가 없습니다 · 켜면 자동으로 발급됩니다', 'No key yet · one is created when you turn the bridge on');
  }
  const state = $('telephonySecretStateBadge');
  if (state) state.textContent = telephonySecretVisible && telephonyRevealedSecret

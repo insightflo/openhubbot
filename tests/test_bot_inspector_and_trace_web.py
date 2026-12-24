@@ -220,7 +220,7 @@ class TopicRoomAttachmentRegressionTests(unittest.TestCase):
         self.assertIn('<label for="splitTopicTargetRoom">', self.dialogs_markup)
         self.assertIn('<select id="splitTopicTargetRoom">', self.dialogs_markup)
         self.assertIn('id="splitTopicTargetRoomLbl"', self.dialogs_markup)
-        self.assertIn('<option value="">새 업무 주제방 만들기</option>', self.dialogs_markup)
+        self.assertIn('<option value="">새 주제방 만들기</option>', self.dialogs_markup)
         self.assertLess(
             self.dialogs_markup.index('<label for="splitTopicTargetRoom">'),
             self.dialogs_markup.index('id="splitTopicScopeBar"'),
@@ -700,8 +700,8 @@ class BotInspectorStaticTests(unittest.TestCase):
         palette_js = (ROOT / "web" / "dashboard" / "js" / "25-command-palette-shortcuts.js").read_text(encoding="utf-8")
         self.assertIn("'act:toggle-bot-panel'", palette_js)
         self.assertIn("toggleKtmBotPanel", palette_js)
-        self.assertIn("봇 인스펙터 패널", palette_js)
-        self.assertIn("Bot Inspector Panel", palette_js)
+        self.assertIn("봇 관리 패널", palette_js)
+        self.assertIn("Bot Manager panel", palette_js)
 
     def test_wcag_aa_contrast_both_themes(self) -> None:
         m_dark = re.search(r":root\{([^}]+)\}", self.html)
