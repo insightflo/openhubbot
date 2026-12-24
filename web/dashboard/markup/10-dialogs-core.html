@@ -356,6 +356,10 @@
  <div id="savedTokenTools" class="svc-box" style="margin-bottom:12px" hidden>
   <div class="svc-box-title"><span id="savedTokenTitle"><span class="kub-ico-slot" data-kub-ico="smartphone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">모바일 앱 연결용 복사</span></span><span class="badge ok" id="savedTokenState">저장됨</span></div>
   <div class="group" style="margin-top:8px;flex-wrap:wrap"><button type="button" id="copyHubOrigin"><span class="kub-ico-slot" data-kub-ico="globe" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 주소 복사</span></button><button type="button" id="copySavedToken" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">현재 토큰 복사</span></button><button type="button" id="openVoiceSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="mic" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">음성 (STT·TTS·통화) 설정</span></button><button type="button" id="openTelephonySettingsFromToken"><span class="kub-ico-slot" data-kub-ico="phone" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">전화·문자(010) 연동</span></button><button type="button" id="openHubBotSettingsFromToken"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브봇 설정</span></button></div>
+  <div id="boardAutoSetting" class="board-auto-setting">
+   <label class="board-auto-toggle" for="boardAutoToggle" title="끄면 /일, /task 접두사 또는 업무 등록 버튼으로만 등록됩니다"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoLabel">모든 대화 자동 등록 (끄면 /일·/task만)</span></label>
+   <p id="boardAutoHint" class="form-note">기본값 꺼짐 · 켜면 모든 대화방 메시지가 업무로 자동 등록되고, 끄면 /일·/task 명령만 업무로 등록됩니다.</p>
+  </div>
   <div id="mobilePairBlock" class="mobile-pair-block">
    <div class="mobile-pair-head">
     <label class="mobile-pair-toggle" for="pairIncludeToken"><input type="checkbox" id="pairIncludeToken"><span id="pairIncludeTokenLabel">페어링 링크에 토큰 포함 (주의)</span></label>

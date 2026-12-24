@@ -1175,7 +1175,12 @@ function setBoardMode(open, pushUrl = true) {
   });
  }
 }
+function syncBoardAutoToggle() {
+ const autoCb = $('boardAutoToggle'); if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
+ if ($('boardAutoHint')) $('boardAutoHint').textContent = t('기본값 꺼짐 · 켜면 모든 대화방 메시지가 업무로 자동 등록되고, 끄면 /일·/task 명령만 업무로 등록됩니다.', 'Default OFF · ON auto-registers every chat-room message as a task; OFF registers tasks only from /일 or /task commands.');
+}
 function renderBoardIfOpen() {
+ syncBoardAutoToggle();
  if (boardOpen) renderBoard();
 }
 function handleBoardFilterChipClick(event) {
@@ -1275,8 +1280,7 @@ function renderBoard() {
   return;
  }
  if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;
- const autoCb = $('boardAutoToggle');
- if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
+ syncBoardAutoToggle();
 
  if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').setAttribute('aria-pressed', String(boardViewMode === 'board'));
  if ($('boardViewListBtn')) $('boardViewListBtn').setAttribute('aria-pressed', String(boardViewMode === 'list'));
