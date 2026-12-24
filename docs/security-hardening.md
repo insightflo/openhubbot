@@ -127,6 +127,21 @@ When protecting your hub behind **Cloudflare Tunnel + Cloudflare Access**:
 
 ---
 
+### 6. Give Each Bot Its Own Token (봇별 토큰)
+
+`CLAUDE_PEERS_HUB_TOKEN` is the operator credential. Instead of copying it to every bot host, mint a per-peer token for each bot. It works for normal bot traffic (`/register`, `/heartbeat`, inbox, SSE, attachments, `/mcp`), is stored only as a SHA-256 hash, and can be revoked on its own. A bot using its peer token can never decide approval cards (even if it claims `decided_by: "dashboard"`), read `/api/auth-token`, mint tokens or create cloud bootstraps. Cloud bootstrap (`/bootstrap/<code>`) now hands out a peer token automatically.
+
+```bash
+# Mint (the token is shown once; store it in the bot's chmod 600 client.env as CLAUDE_PEERS_BROKER_AUTH)
+curl -fsS -X POST "$HUB/api/peers/<peer_id>/tokens" --config - <<<"header = \"Authorization: Bearer $CLAUDE_PEERS_HUB_TOKEN\"" \
+  -H 'Content-Type: application/json' -d '{"label":"laptop"}'
+# List / revoke
+curl -fsS "$HUB/api/peers/<peer_id>/tokens" --config - <<<"header = \"Authorization: Bearer $CLAUDE_PEERS_HUB_TOKEN\""
+curl -fsS -X DELETE "$HUB/api/peers/<peer_id>/tokens/<token_id>" --config - <<<"header = \"Authorization: Bearer $CLAUDE_PEERS_HUB_TOKEN\""
+```
+
+Deleting a peer revokes its tokens. Bots that still use the hub token keep working unchanged; move them over one at a time, then rotate the hub token.
+
 ## Expected Output / Health Check (정상 동작 확인)
 
 ```bash
