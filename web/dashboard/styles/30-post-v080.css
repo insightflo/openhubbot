@@ -1281,3 +1281,19 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .topic-color-popover-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
 .topic-color-swatch-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
 .topic-color-swatch.is-auto{grid-column:span 2}
+/* In-chat approval form sheet: resolves "입력하기" inside #messengerDialog (over the chat pane only). */
+.ktm-approval-form-sheet{position:absolute;inset:0;z-index:32;display:flex;align-items:flex-end;justify-content:center;padding:12px}
+.ktm-approval-form-sheet[hidden]{display:none!important}
+.ktm-approval-form-sheet-scrim{position:absolute;inset:0;background:var(--dialog-backdrop);cursor:pointer}
+.ktm-approval-form-sheet-panel{position:relative;display:flex;flex-direction:column;width:min(560px,100%);max-height:78%;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--inspector-bg);color:var(--text);box-shadow:var(--kt-shadow);overflow:hidden;animation:ktm-ap-sheet-in 160ms ease-out}
+.ktm-approval-form-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border);background:var(--panel-card-head);font-size:13px;font-weight:700}
+.ktm-approval-form-sheet-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.ktm-approval-form-sheet-close{flex:0 0 auto;min-width:32px;min-height:32px;border:1px solid var(--border);border-radius:var(--r-xs);background:var(--btn-bg);color:var(--text);font-size:18px;line-height:1;cursor:pointer}
+.ktm-approval-form-sheet-close:hover{border-color:var(--teal)}
+.ktm-approval-form-sheet-close:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.ktm-approval-form-sheet-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scroll-behavior:smooth;padding:12px}
+.ktm-approval-form-sheet-body .kt-approval-card{margin:0;max-width:none;width:100%}
+@keyframes ktm-ap-sheet-in{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+@media (min-width:720px){.ktm-approval-form-sheet{align-items:center}}
+@media (max-width:640px){.ktm-approval-form-sheet{padding:0}.ktm-approval-form-sheet-panel{width:100%;max-height:78%;border-radius:var(--r-sm) var(--r-sm) 0 0}}
+@media (prefers-reduced-motion:reduce){.ktm-approval-form-sheet-panel{animation:none}.ktm-approval-form-sheet-body{scroll-behavior:auto}}

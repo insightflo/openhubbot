@@ -266,7 +266,9 @@ class McpOAuthTests(unittest.TestCase):
             client["client_id"], verifier, state=state, resource=effective_resource
         )
         self.assertEqual(status, 200, html)
-        self.assertIn("허브 토큰 (Hub token)", html)
+        self.assertIn("허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)", html)
+        self.assertIn("대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.", html)
+        self.assertIn("Enter the hub token you use to sign in to the dashboard", html)
         status, headers, _ = self._approve(html, bot_name=bot_name)
         self.assertEqual(status, 302, headers)
         location = headers.get("location", "")
@@ -820,6 +822,18 @@ class McpOAuthTests(unittest.TestCase):
         self.assertEqual(status, 200, peer)
         self.assertIn("id", peer)
         self.assertNotIn("client_id", peer)
+
+    def test_register_without_client_metadata_keeps_bearer_gate(self) -> None:
+        # A body with no RFC 7591 client metadata is not an OAuth registration:
+        # without a token it must get the hub's 401, not an OAuth 400.
+        for body in ({}, {"unrelated": 1}):
+            with self.subTest(body=body):
+                status, _, _ = self._req("POST", "/register", json_body=body)
+                self.assertEqual(status, 401)
+        # Client metadata without redirect_uris still reaches the OAuth handler.
+        status, _, data = self._json_req("POST", "/register", json_body={"client_name": "no-redirect"})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data.get("error"), "invalid_redirect_uri")
 
     def test_hub_token_rotation_invalidates_existing_oauth_tokens(self) -> None:
         client = self._register()

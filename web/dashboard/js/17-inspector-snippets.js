@@ -802,13 +802,13 @@ function renderMcpDialog() {
  setTextIfChanged($('mcpStep3Title'), t('3 · 연결 확인하기', '3 · Check the connection'));
  setTextIfChanged($('mcpIncludeTokenLabel'), t('토큰 포함', 'Include token'));
  setTextIfChanged($('mcpUrlLabel'), t('① 연결 주소 (URL)', '① Connection address (URL)'));
- setTextIfChanged($('mcpAuthLabel'), t('② 인증 비밀번호 (헤더 값)', '② Auth password (header value)'));
+ setTextIfChanged($('mcpAuthLabel'), t('② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)'));
  setTextIfChanged($('mcpCheckText'), t('붙여넣은 뒤 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 위 상태가 바로 온라인으로 바뀝니다.', 'After pasting, ask your app: "Show the connected bots." When it works, the status above turns online right away.'));
  setTextIfChanged($('mcpToolsLabel'), t('고급 · 연결되는 협업 기능 보기 (8종)', 'Advanced · View 8 collaboration features'));
  setTextIfChanged($('mcpPickleVaultTitle'), t('앱봇 Vault 로그인 정보', 'App Bot Vault Credentials'));
  setTextIfChanged($('mcpPickleVaultHint'), t('앱봇이 물어보면 아래 ID/PW를 복사해 알려 주세요. 토큰은 화면에 표시되지 않습니다.', 'When the App Bot asks, copy and share the ID/PW below. The hub token is never shown on screen.'));
  const connectorUrl = location.origin + '/mcp';
- setTextIfChanged($('mcpOAuthHint'), t('Claude·ChatGPT 사용자 지정 커넥터는 이제 주소 ' + connectorUrl + ' 만 넣으면 로그인 페이지에서 허브 토큰으로 바로 연결됩니다. 기존 헤더·JSON 방식도 계속 동작합니다.', 'Claude/ChatGPT custom connectors now connect with just ' + connectorUrl + ' and the hub token on the login page. Existing header and JSON options still work.'));
+ setTextIfChanged($('mcpOAuthHint'), t('Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소(' + connectorUrl + ')만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다. ② 허브 토큰 헤더는 OAuth를 지원하지 않는 앱에서만 필요합니다.', 'OAuth connectors such as Claude and ChatGPT only need ① the connection URL (' + connectorUrl + '); the login window then asks for your hub token (same as dashboard login). ② The hub token header is only needed for apps without OAuth support.'));
  const cliOnlySummary = $('mcpCliOnlySummary') || document.querySelector('#mcpCliOnlyDetails > summary');
  if (cliOnlySummary) setTextIfChanged(cliOnlySummary, t('고급 · 상시 실행 없이 터미널 MCP 도구만 추가 (Claude Code · Codex · Gemini · agy)', 'Advanced · Add terminal MCP tools only without always-on bot (Claude Code · Codex · Gemini · agy)'));
  if ($('mcpFormatTabs')) $('mcpFormatTabs').setAttribute('aria-label', t('봇 연결 유형 선택', 'Select bot connection type'));
@@ -830,7 +830,7 @@ function renderMcpDialog() {
  const cliOnlyPills = $('mcpCliOnlyPills') || document.querySelector('#mcpCliOnlyDetails .pills.group');
  if (cliOnlyPills) cliOnlyPills.setAttribute('aria-label', t('터미널 MCP 도구 선택', 'Select terminal MCP tool'));
  syncMcpCopyButton('mcpCopyUrlBtn', '주소 복사', 'Copy URL');
- syncMcpCopyButton('mcpCopyAuthBtn', '비밀번호 복사', 'Copy Password');
+ syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token');
  syncMcpCopyButton('mcpCopySnippetBtn', '내용 복사', 'Copy');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
  syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (허브 토큰)', 'Copy PW (Hub Token)');

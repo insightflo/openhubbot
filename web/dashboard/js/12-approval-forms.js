@@ -1,9 +1,17 @@
 // Track 3: Interactive approval forms (Mode B option chips + Mode C typed fields).
 // All DOM construction is pure createElement/textContent.
 const approvalFormDrafts = new Map();
-const APPROVAL_FORM_SURFACES = ['chat', 'inbox', 'banner', 'popover', 'trace', 'board'];
+// 'sheet' = the in-chat approval form sheet inside #messengerDialog. It gets its
+// own surface prefix so its input ids / radio names never collide with the same
+// approval card rendered inline in #ktmLog behind it.
+const APPROVAL_FORM_SURFACES = ['chat', 'inbox', 'banner', 'popover', 'trace', 'board', 'sheet'];
 let approvalRenderSurface = 'chat';
 const approvalFlushBoundNodes = new WeakSet();
+// In-chat approval form sheet state (see openInChatApprovalForm).
+let inChatApprovalFormId = '';
+let inChatApprovalFormSig = '';
+let inChatApprovalFormDeferred = false;
+let inChatApprovalFormReturnFocus = null;
 
 function approvalRequiresInput(ap) {
  return Boolean((Array.isArray(ap?.fields) && ap.fields.length > 0) || ap?.multi_select || (Array.isArray(ap?.options) && ap.options.length > 0));
@@ -218,6 +226,9 @@ function flushApprovalFormDeferredRefreshes() {
  } catch {}
  try {
   if (typeof flushCeoInboxDeferredRender === 'function') flushCeoInboxDeferredRender();
+ } catch {}
+ try {
+  if (inChatApprovalFormDeferred) syncInChatApprovalForm();
  } catch {}
 }
 
@@ -1143,8 +1154,16 @@ function approvalDecisionPayload(ap, card, selectedOption) {
  return null;
 }
 
+// "입력하기" entry point. While the chat dialog is open the form is resolved in
+// place (in-chat sheet); the dialog is never closed and the CEO inbox drawer is
+// never opened. Only non-chat callers fall back to the workspace inbox card.
 function focusApprovalFullCard(ap) {
  if (!ap || ap.id == null) return false;
+ const md = typeof document !== 'undefined' ? document.getElementById('messengerDialog') : null;
+ if (md && md.open) {
+  openInChatApprovalForm(ap);
+  return true;
+ }
  if (typeof focusWorkspaceApprovalCard === 'function') {
   try {
    focusWorkspaceApprovalCard(ap);
@@ -1157,3 +1176,172 @@ function focusApprovalFullCard(ap) {
  }
  return false;
 }
+
+// ---------------------------------------------------------------------------
+// In-chat approval form sheet (#ktmApprovalFormSheet inside #messengerDialog).
+// Purpose: let the CEO answer an approval that needs input ("입력하기") without
+// leaving the chat room. The sheet overlays only the chat pane; the dialog stays
+// open and #ceoInboxDrawer is never involved.
+// Flow: focusApprovalFullCard -> openInChatApprovalForm -> renderApprovalCard
+// (surface 'sheet') -> submit -> refresh() -> renderKtmApprovalBanner ->
+// syncInChatApprovalForm closes the sheet once the approval is no longer pending.
+// Caution: SSE refreshes must never wipe what the CEO is typing; re-renders are
+// deferred while an input inside the sheet has focus and flushed on focusout.
+// ---------------------------------------------------------------------------
+
+function isInChatApprovalFormOpen() {
+ const sheet = typeof document !== 'undefined' ? document.getElementById('ktmApprovalFormSheet') : null;
+ return Boolean(sheet && !sheet.hidden);
+}
+
+function inChatApprovalLookup(id) {
+ const key = text(id);
+ const list = typeof displayed !== 'undefined' && displayed && Array.isArray(displayed.approvals) ? displayed.approvals : [];
+ return list.find(item => item && text(item.id) === key) || null;
+}
+
+function inChatApprovalSig(ap) {
+ try { return JSON.stringify(ap); } catch { return text(ap && ap.id) + ':' + text(ap && ap.status); }
+}
+
+// Renders the full interactive card into the sheet body, carrying drafts over
+// from the previous render. The surface is restored afterwards so inline chat
+// cards keep their own 'chat' prefix.
+function renderInChatApprovalFormBody(ap) {
+ const body = document.getElementById('ktmApprovalFormSheetBody');
+ if (!body || !ap) return null;
+ captureApprovalFormDrafts(body);
+ const prevSurface = approvalRenderSurface;
+ setApprovalRenderSurface('sheet');
+ let card = null;
+ try {
+  card = typeof renderApprovalCard === 'function' ? renderApprovalCard(ap, 'sheet') : null;
+ } finally {
+  approvalRenderSurface = prevSurface;
+ }
+ body.replaceChildren();
+ if (card) body.append(card);
+ restoreApprovalFormDrafts(body);
+ bindApprovalFormDeferredFlush(body);
+ const title = document.getElementById('ktmApprovalFormSheetTitle');
+ if (title) {
+  const label = text(ap.title || ap.summary || '').trim();
+  title.textContent = t('승인 입력', 'Approval input') + ' #' + text(ap.id) + (label ? ' · ' + clipText(label, 40) : '');
+ }
+ inChatApprovalFormSig = inChatApprovalSig(ap);
+ inChatApprovalFormDeferred = false;
+ return card;
+}
+
+function focusInChatApprovalFormStart(card) {
+ const closeBtn = document.getElementById('ktmApprovalFormSheetClose');
+ const candidates = card ? [...card.querySelectorAll('input:not([type="hidden"]), textarea')] : [];
+ const first = candidates.find(node => !node.disabled && !node.closest('[hidden]'));
+ const target = first || card || closeBtn;
+ if (!target || typeof target.focus !== 'function') return;
+ if (target === card && !card.hasAttribute('tabindex')) card.tabIndex = -1;
+ try { target.focus({ preventScroll: true }); } catch { target.focus(); }
+}
+
+function openInChatApprovalForm(ap) {
+ if (!ap || ap.id == null || typeof document === 'undefined') return false;
+ const sheet = document.getElementById('ktmApprovalFormSheet');
+ const body = document.getElementById('ktmApprovalFormSheetBody');
+ if (!sheet || !body) return false;
+ const live = inChatApprovalLookup(ap.id) || ap;
+ if (sheet.hidden) inChatApprovalFormReturnFocus = document.activeElement || null;
+ if (typeof closeApprovalsPopover === 'function') closeApprovalsPopover(false);
+ if (inChatApprovalFormId && inChatApprovalFormId !== text(live.id)) captureApprovalFormDrafts(body);
+ inChatApprovalFormId = text(live.id);
+ const closeBtn = document.getElementById('ktmApprovalFormSheetClose');
+ if (closeBtn) closeBtn.setAttribute('aria-label', t('승인 입력 닫기', 'Close approval input'));
+ sheet.setAttribute('aria-label', t('승인 입력', 'Approval input'));
+ sheet.hidden = false;
+ const card = renderInChatApprovalFormBody(live);
+ body.scrollTop = 0;
+ focusInChatApprovalFormStart(card);
+ return true;
+}
+
+function closeInChatApprovalForm(restoreFocus = false) {
+ if (typeof document === 'undefined') return;
+ const sheet = document.getElementById('ktmApprovalFormSheet');
+ const body = document.getElementById('ktmApprovalFormSheetBody');
+ const wasOpen = Boolean(sheet && !sheet.hidden);
+ if (body) {
+  // Keep a half-typed draft only while the approval is still answerable.
+  const live = inChatApprovalFormId ? inChatApprovalLookup(inChatApprovalFormId) : null;
+  if (live && text(live.status) === 'pending') captureApprovalFormDrafts(body);
+  body.replaceChildren();
+ }
+ if (sheet) sheet.hidden = true;
+ inChatApprovalFormId = '';
+ inChatApprovalFormSig = '';
+ inChatApprovalFormDeferred = false;
+ const returnTo = inChatApprovalFormReturnFocus;
+ inChatApprovalFormReturnFocus = null;
+ if (!restoreFocus || !wasOpen) return;
+ const md = document.getElementById('messengerDialog');
+ if (md && !md.open) return;
+ const fallback = document.getElementById('ktmInput');
+ const target = returnTo && returnTo.isConnected && !returnTo.disabled && !returnTo.closest('[hidden]') ? returnTo : fallback;
+ if (target && typeof target.focus === 'function') {
+  try { target.focus({ preventScroll: true }); } catch { target.focus(); }
+ }
+}
+
+// Called after a decision/cancel for `apId` finished (success or 409): close the
+// sheet if it shows that approval and drop the draft for good.
+function finishInChatApprovalForm(apId) {
+ if (!inChatApprovalFormId || inChatApprovalFormId !== text(apId)) return;
+ closeInChatApprovalForm(true);
+ clearApprovalFormDraft(apId);
+}
+
+// Keeps the open sheet in sync with approval refreshes (SSE / refresh()).
+function syncInChatApprovalForm() {
+ if (!isInChatApprovalFormOpen() || !inChatApprovalFormId) return;
+ const md = document.getElementById('messengerDialog');
+ if (md && !md.open) { closeInChatApprovalForm(false); return; }
+ const sheet = document.getElementById('ktmApprovalFormSheet');
+ const body = document.getElementById('ktmApprovalFormSheetBody');
+ const ap = inChatApprovalLookup(inChatApprovalFormId);
+ if (!ap) return;
+ if (text(ap.status) !== 'pending') {
+  const hadFocus = Boolean(sheet && sheet.contains(document.activeElement));
+  closeInChatApprovalForm(hadFocus);
+  return;
+ }
+ if (isApprovalFormFocused(body)) {
+  inChatApprovalFormDeferred = true;
+  return;
+ }
+ inChatApprovalFormDeferred = false;
+ if (inChatApprovalSig(ap) === inChatApprovalFormSig) return;
+ renderInChatApprovalFormBody(ap);
+}
+
+(function wireInChatApprovalFormSheet() {
+ if (typeof document === 'undefined') return;
+ const closeBtn = document.getElementById('ktmApprovalFormSheetClose');
+ const scrim = document.getElementById('ktmApprovalFormSheetScrim');
+ const md = document.getElementById('messengerDialog');
+ const closeOnly = event => {
+  event.preventDefault();
+  event.stopPropagation();
+  closeInChatApprovalForm(true);
+ };
+ if (closeBtn) closeBtn.addEventListener('click', closeOnly);
+ if (scrim) scrim.addEventListener('click', closeOnly);
+ if (md) {
+  md.addEventListener('close', () => closeInChatApprovalForm(false));
+  // Fallback for Escape paths that reach the native dialog cancel (for example
+  // when an input swallowed the keydown): close only the sheet.
+  md.addEventListener('cancel', event => {
+   if (!isInChatApprovalFormOpen()) return;
+   event.preventDefault();
+   event.stopImmediatePropagation();
+   closeInChatApprovalForm(true);
+  });
+ }
+})();
