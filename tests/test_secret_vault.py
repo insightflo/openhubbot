@@ -528,12 +528,12 @@ console.log(JSON.stringify({ out, raw: JSON.stringify(out) }));
         auth_src = (REPO_ROOT / "hubbot_auth.ts").read_text(encoding="utf-8")
         voice_src = (REPO_ROOT / "broker" / "voice.ts").read_text(encoding="utf-8")
         update_sync_src = (REPO_ROOT / "broker" / "update_sync.ts").read_text(encoding="utf-8")
-        broker_src = (REPO_ROOT / "broker.remote-hub.ts").read_text(encoding="utf-8")
+        wake_hooks_src = (REPO_ROOT / "broker" / "wake_hooks.ts").read_text(encoding="utf-8")
         entry_src = (REPO_ROOT / "scripts" / "docker-entrypoint.sh").read_text(encoding="utf-8")
         self.assertGreaterEqual(auth_src.count("env: scrubVaultEnv("), 4)
         self.assertIn("env: scrubVaultEnv(process.env)", voice_src)
         self.assertIn("env: scrubVaultEnv(process.env)", update_sync_src)
-        self.assertGreaterEqual(broker_src.count("env: scrubVaultEnv(process.env)"), 1)
+        self.assertIn("env: scrubVaultEnv(process.env)", wake_hooks_src)
         self.assertIn(
             "env -u CLAUDE_PEERS_VAULT_ADMIN_KEY -u CLAUDE_PEERS_VAULT_MASTER_KEY /app/bin/peers-hubbot &",
             entry_src,
