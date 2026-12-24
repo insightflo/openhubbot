@@ -329,8 +329,7 @@ function upsertScheduleRouteRow(schedule) {
 function focusWorkspaceApprovalCard(approval) {
  if (!approval || approval.id == null) return false;
  const id = Number(approval.id);
- const md = document.getElementById('messengerDialog');
- if (md && md.open) md.close();
+ const md = document.getElementById('messengerDialog'); if (md && md.open) md.close();
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
  const item = {
