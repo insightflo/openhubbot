@@ -1519,8 +1519,9 @@ if ($('installCopyHubToken')) $('installCopyHubToken').addEventListener('click',
 });
 function saveToken(value) {
  token = value;
- try { if (value) localStorage.setItem('peers_bridge.token', value); else localStorage.removeItem('peers_bridge.token'); }
+ try { if (value) sessionStorage.setItem('peers_bridge.token', value); else sessionStorage.removeItem('peers_bridge.token'); }
  catch { status('globalError', 'Browser storage is unavailable. This token will last only for this page session.'); }
+ try { localStorage.removeItem('peers_bridge.token'); } catch {}
  tokenFlowSeq++;
  tokenFlowState.active = false;
  tokenDialogRequired = false;

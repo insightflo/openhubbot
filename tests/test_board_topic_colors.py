@@ -509,7 +509,7 @@ class BoardTopicColorLiveChromeTests(_BrokerMixin, unittest.TestCase):
         cls.cdp.command("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 820, "deviceScaleFactor": 1, "mobile": False}, session_id=cls.session)
         cls.cdp.command("Emulation.setTimezoneOverride", {"timezoneId": "Asia/Seoul"}, session_id=cls.session)
         injected = (
-            "localStorage.setItem('peers_bridge.token'," + json.dumps(TOKEN) + ");"
+            "sessionStorage.setItem('peers_bridge.token'," + json.dumps(TOKEN) + ");"
             "localStorage.setItem('peers_bridge.lang','ko');"
             "localStorage.setItem('peers_bridge.onboardingDismissed','1');"
             "localStorage.setItem('peers_bridge.boardViewMode','board');"

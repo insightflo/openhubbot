@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -294,8 +295,69 @@ class DashboardClientStaticTests(unittest.TestCase):
         self.assertNotIn("'?token=' + encodeURIComponent(token)", source)
         self.assertIn("/auth/session", source)
         self.assertRegex(source, re.compile(r"syncStreamSession\(\)\.then\(\(\) => refresh\(epoch\)\)"))
-        self.assertIn("localStorage.getItem('peers_bridge.token')", source, "localStorage bootstrap stays until follow-up")
+        self.assertIn("sessionStorage.getItem('peers_bridge.token')", source)
+        self.assertIn("localStorage.removeItem('peers_bridge.token')", source, "legacy token is scrubbed on migration")
+        self.assertNotIn("localStorage.setItem('peers_bridge.token'", source)
         self.assertLess(len(source.splitlines()), 2500)
+
+
+# Runs the real token bootstrap block and saveToken() under node with fake Web Storage.
+TOKEN_STORAGE_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm'); const assert = require('assert');
+const boot = fs.readFileSync(process.argv[1], 'utf8');
+const save = fs.readFileSync(process.argv[2], 'utf8');
+function slice(src, from, to) {
+  const start = src.indexOf(from), end = src.indexOf(to, start);
+  if (start < 0 || end < 0) throw new Error('block not found: ' + from);
+  return src.slice(start, end);
+}
+const code = slice(boot, "let token = '';", 'let pairLinks') + slice(save, 'function saveToken(', "$('tokenForm')")
+  + '\nthis.api = { saveToken, get token() { return token; } };';
+const KEY = 'peers_bridge.token';
+function storage(initial, broken) {
+  const data = new Map(initial === undefined ? [] : [[KEY, initial]]);
+  const guard = () => { if (broken) throw new Error('blocked'); };
+  return { data, getItem: k => { guard(); return data.has(k) ? data.get(k) : null; },
+    setItem: (k, v) => { guard(); data.set(k, String(v)); }, removeItem: k => { guard(); data.delete(k); } };
+}
+function load({ session, local, broken } = {}) {
+  const warnings = [];
+  const ctx = { sessionStorage: storage(session, broken), localStorage: storage(local, broken),
+    status: (id, message) => warnings.push(message), tokenFlowSeq: 0, tokenFlowState: {}, tokenDialogRequired: false,
+    $: () => ({ close() {} }), bootstrap() {}, showToast() {}, t: (ko, en) => en };
+  vm.createContext(ctx);
+  vm.runInContext(code, ctx);
+  return { ctx, warnings, api: ctx.api, session: () => ctx.sessionStorage.data.get(KEY), local: () => ctx.localStorage.data.get(KEY) };
+}
+let page = load({ session: 'fresh' });
+assert.strictEqual(page.api.token, 'fresh'); assert.strictEqual(page.local(), undefined);
+page = load({ local: 'legacy' });
+assert.strictEqual(page.api.token, 'legacy'); assert.strictEqual(page.session(), 'legacy'); assert.strictEqual(page.local(), undefined);
+page = load({ session: 'current', local: 'stale' });
+assert.strictEqual(page.api.token, 'current'); assert.strictEqual(page.session(), 'current'); assert.strictEqual(page.local(), undefined);
+page = load();
+page.ctx.localStorage.data.set(KEY, 'stale');
+page.api.saveToken('saved');
+assert.strictEqual(page.api.token, 'saved'); assert.strictEqual(page.session(), 'saved'); assert.strictEqual(page.local(), undefined);
+page.ctx.localStorage.data.set(KEY, 'stale');
+page.api.saveToken('');
+assert.strictEqual(page.api.token, ''); assert.strictEqual(page.session(), undefined); assert.strictEqual(page.local(), undefined);
+assert.deepStrictEqual(page.warnings, []);
+page = load({ broken: true });
+assert.strictEqual(page.api.token, ''); assert.strictEqual(page.warnings.length, 1);
+page.api.saveToken('memory-only');
+assert.strictEqual(page.api.token, 'memory-only'); assert.strictEqual(page.warnings.length, 2);
+assert.ok(page.warnings.every(w => w.startsWith('Browser storage is unavailable.')));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class DashboardTokenStorageTests(unittest.TestCase):
+    def test_token_migrates_to_session_storage_and_scrubs_local_storage(self) -> None:
+        saver = REPO_ROOT / "web" / "dashboard" / "js" / "17-inspector-snippets.js"
+        result = subprocess.run(["node", "-e", TOKEN_STORAGE_HARNESS, str(CANVAS_JS), str(saver)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
 
 
 

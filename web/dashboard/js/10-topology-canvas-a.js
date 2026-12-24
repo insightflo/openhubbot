@@ -389,7 +389,22 @@ async function uploadFiles(fileList, statusId) {
  for (const [index, file] of files.entries()) { status(statusId, 'Uploading ' + (index + 1) + '/' + files.length + ' · ' + text(file.name), 'progress'); const data = new FormData(); data.append('file', file); const result = await api('/api/attachments', {method: 'POST', body: data}); ids.push(result.id); }
  return ids;
 }
-let token = ''; try { token = localStorage.getItem('peers_bridge.token') || ''; } catch { status('globalError', 'Browser storage is unavailable. Tokens will be kept only for this page session.'); }
+// The hub token lives for one tab session only. A token left in localStorage by an older build is moved over once, then deleted.
+let token = '';
+{
+ let storageUnavailable = false;
+ try { token = sessionStorage.getItem('peers_bridge.token') || ''; } catch { storageUnavailable = true; }
+ const hadSessionToken = !!token;
+ try {
+  const legacy = localStorage.getItem('peers_bridge.token') || '';
+  if (legacy) {
+   token = token || legacy;
+   localStorage.removeItem('peers_bridge.token');
+   if (!hadSessionToken) { try { sessionStorage.setItem('peers_bridge.token', token); } catch { storageUnavailable = true; } }
+  }
+ } catch { storageUnavailable = true; }
+ if (storageUnavailable) status('globalError', 'Browser storage is unavailable. Tokens will be kept only for this page session.');
+}
 let pairLinks = 'on', messageBubbles = 'on';
 try {
  pairLinks = localStorage.getItem('peers_bridge.pairLinks') === 'off' ? 'off' : 'on';

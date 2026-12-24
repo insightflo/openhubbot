@@ -1258,10 +1258,11 @@ class ChromeHarness:
 (() => {
  try {
   localStorage.clear();
+  sessionStorage.clear();
   localStorage.setItem('peers_bridge.lang','en');
   localStorage.setItem('peers_bridge.onboardingDismissed','1');
   localStorage.setItem('peers_bridge.reducedMotion','1');
-  localStorage.setItem('peers_bridge.token', %s);
+  sessionStorage.setItem('peers_bridge.token', %s);
  } catch {}
  window.__esStats = {constructed:0, opens:0, errors:0, urls:[], instances:[], lastSeq:-1, lastEventType:'', events:[]};
  window.__chimeCount = 0;
