@@ -328,16 +328,7 @@ function buildInstallWizardSteps(target, includeTok) {
    'hermes profile create <name> --clone   # clones the default profile including API_SERVER_KEY',
    'peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes --profiles default,<name>',
   ].join('\n');
-  const rawBase = openHubBotRawBase();
-  const legacyHermesInstall = [
-   'mkdir -p ~/.hermes/plugins/claude_peers_bridge',
-   'cd ~/.hermes/plugins/claude_peers_bridge',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_bridge.py" -o bridge.py || curl -fsSL "' + rawBase + '/bridge.py" -o bridge.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_init.py" -o __init__.py || curl -fsSL "' + rawBase + '/__init__.py" -o __init__.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_schemas.py" -o schemas.py || curl -fsSL "' + rawBase + '/schemas.py" -o schemas.py',
-   'curl -fsSL "' + origin + '/api/bundle/hermes_plugin.yaml" -o plugin.yaml || curl -fsSL "' + rawBase + '/plugin.yaml" -o plugin.yaml',
-   'python3 -m py_compile bridge.py && echo OK',
-  ].join('\n');
+  const legacyHermesInstall = hermesLegacyBundleLines(origin, !!tok).join('\n');
   return [
    {
     titleKo: '1단계 · Hermes Gateway API Server 켜기',

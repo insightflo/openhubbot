@@ -1355,8 +1355,31 @@ function openHubBotReleaseRef() {
  const m = /^v?(\d+\.\d+\.\d+)(?:[+-].*)?$/.exec(ver);
  return m ? 'v' + m[1] : 'main';
 }
-function openHubBotRawBase() {
- return 'https://raw.githubusercontent.com/' + OPENHUBBOT_REPO + '/' + openHubBotReleaseRef();
+// Hub-served bundle download (BUNDLE_FILES in broker.remote-hub.ts: install.sh,
+// hermes_*.py/yaml, peers_client.py, ...). /api/bundle/* needs the hub Bearer
+// token, but it never touches argv: sed reads CLAUDE_PEERS_BROKER_AUTH from
+// hub.env, escapes \ and " for curl's config syntax, and pipes a
+// `header = "..."` line into `curl --config -`. With hub auth off there is no
+// header to send, so a plain curl is emitted.
+const HUB_ENV_FILE = '~/.peers-bridge/hub.env';
+function hubBundleCurl(origin, name, outFile, hasAuth) {
+ const url = shQuote(text(origin).replace(/\/+$/, '') + '/api/bundle/' + encodeURIComponent(name));
+ const out = outFile ? ' -o ' + outFile : '';
+ if (!hasAuth) return 'curl -fsSL' + out + ' ' + url;
+ return "sed -n 's/[\\\\\"]/\\\\&/g;s/^CLAUDE_PEERS_BROKER_AUTH=\\(.*\\)$/header = \"Authorization: Bearer \\1\"/p' "
+  + HUB_ENV_FILE + ' | curl -fsSL --config -' + out + ' ' + url;
+}
+// Legacy Hermes gateway plugin files, all served by the hub (hermes_* in BUNDLE_FILES).
+function hermesLegacyBundleLines(origin, hasAuth) {
+ const files = [['hermes_bridge.py', 'bridge.py'], ['hermes_init.py', '__init__.py'], ['hermes_schemas.py', 'schemas.py'], ['hermes_plugin.yaml', 'plugin.yaml']];
+ return [
+  '# Files come from this hub (/api/bundle); the token is read from ' + HUB_ENV_FILE + ', never placed on argv',
+  ...(hasAuth ? ['test -r ' + HUB_ENV_FILE + ' &&'] : []),
+  'mkdir -p ~/.hermes/plugins/claude_peers_bridge &&',
+  'cd ~/.hermes/plugins/claude_peers_bridge &&',
+  ...files.map(([name, out]) => hubBundleCurl(origin, name, out, hasAuth) + ' &&'),
+  'python3 -m py_compile bridge.py && echo OK',
+ ];
 }
 function openHubBotBlobUrl(path) {
  return 'https://github.com/' + OPENHUBBOT_REPO + '/blob/' + openHubBotReleaseRef() + '/' + path;
@@ -1424,13 +1447,13 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
   lines.push('# Hub auth is off: CLAUDE_PEERS_BROKER_AUTH is intentionally omitted.');
  }
  lines.push(
-  '# 2) Install the unified peers Go binary (install.sh reads hub.env or falls back to SHA-256-verified GitHub Releases)',
+  '# 2) Fetch install.sh from this hub (/api/bundle) and install the unified peers Go binary (install.sh reads hub.env or falls back to SHA-256-verified GitHub Releases)',
   '# 3) Every stage is chained with && so any failure stops before launch',
   'mkdir -p ~/.peers-bridge &&',
   'touch ~/.peers-bridge/hub.env &&',
   'chmod 600 ~/.peers-bridge/hub.env &&',
   envPrintf + ' &&',
-  'curl -fsSL ' + openHubBotRawBase() + '/scripts/install.sh | sh &&',
+  hubBundleCurl(origin, 'install.sh', '', !!tok) + ' | sh &&',
   'PEERS_BIN="$(command -v peers || echo "$HOME/.local/bin/peers")" &&',
   '"$PEERS_BIN" ' + cleanSnippetLine(connectArgs),
  );

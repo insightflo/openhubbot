@@ -5,6 +5,9 @@
 - A4: every hub.env reference uses the canonical ~/.peers-bridge/hub.env path
   (the Go peers CLI default), never ~/.config/peers-bridge/hub.env.
 - A7: the visible GitHub Star banner names OpenHubBot and links to its repo.
+- Duet amendment: install.sh and the legacy Hermes plugin files are fetched
+  from the hub's own /api/bundle/* (BUNDLE_FILES) with the Bearer token piped
+  through `curl --config -` (never argv); no raw.githubusercontent.com fallback.
 
 Intentionally NOT asserted away: the local ~/.peers-bridge directory, the
 'peers-bridge' MCP server key, localStorage keys, and the
@@ -116,7 +119,7 @@ class OnboardingRepoAndEnvPathTest(unittest.TestCase):
         source = (DASHBOARD_SRC / "js" / "15-topology-sse.js").read_text(encoding="utf-8")
         helpers = "\n".join(
             _extract_js_function(source, name)
-            for name in ("openHubBotReleaseRef", "openHubBotRawBase", "openHubBotBlobUrl", "openHubBotGitClone")
+            for name in ("openHubBotReleaseRef", "openHubBotBlobUrl", "openHubBotGitClone")
         )
         script = (
             "function text(v){return String(v ?? '');}\n"
@@ -124,11 +127,11 @@ class OnboardingRepoAndEnvPathTest(unittest.TestCase):
             "let displayed=null;\n"
             + helpers
             + "\nconst out={};\n"
-            "out.unknown=[openHubBotRawBase(), openHubBotGitClone('X')];\n"
+            "out.unknown=[openHubBotBlobUrl('a'), openHubBotGitClone('X')];\n"
             "displayed={server_version:'0.8.74+155'};\n"
-            "out.known=[openHubBotRawBase(), openHubBotBlobUrl('docs/hermes-bot.md'), openHubBotGitClone('X')];\n"
+            "out.known=[openHubBotBlobUrl('docs/hermes-bot.md'), openHubBotGitClone('X')];\n"
             "displayed={server_version:'garbage; rm -rf /'};\n"
-            "out.bad=[openHubBotRawBase()];\n"
+            "out.bad=[openHubBotBlobUrl('a')];\n"
             "console.log(JSON.stringify(out));\n"
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,16 +143,90 @@ class OnboardingRepoAndEnvPathTest(unittest.TestCase):
         self.assertEqual(
             out["known"],
             [
-                "https://raw.githubusercontent.com/insightflo/openhubbot/v0.8.74",
                 "https://github.com/insightflo/openhubbot/blob/v0.8.74/docs/hermes-bot.md",
                 "git clone --branch v0.8.74 https://github.com/insightflo/openhubbot.git X",
             ],
         )
         self.assertEqual(
             out["unknown"],
-            ["https://raw.githubusercontent.com/insightflo/openhubbot/main", "git clone https://github.com/insightflo/openhubbot.git X"],
+            ["https://github.com/insightflo/openhubbot/blob/main/a", "git clone https://github.com/insightflo/openhubbot.git X"],
         )
-        self.assertEqual(out["bad"], ["https://raw.githubusercontent.com/insightflo/openhubbot/main"])
+        self.assertEqual(out["bad"], ["https://github.com/insightflo/openhubbot/blob/main/a"])
+
+    def test_no_raw_github_fallback_in_dashboard(self) -> None:
+        offenders = [
+            str(p.relative_to(ROOT))
+            for p in _dashboard_sources()
+            if "raw.githubusercontent.com" in p.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(offenders, [], "raw GitHub fallback remains; use the hub's /api/bundle/*")
+
+    def test_requested_bundle_files_are_served_by_hub(self) -> None:
+        broker = (ROOT / "broker.remote-hub.ts").read_text(encoding="utf-8")
+        block = broker[broker.index("const BUNDLE_FILES") :]
+        block = block[: block.index("};")]
+        served = set(re.findall(r'^\s*"([^"]+)":\s*\{', block, re.M))
+        self.assertIn("install.sh", served)
+        requested: set[str] = set()
+        for path in TOUCHED_JS:
+            src = path.read_text(encoding="utf-8")
+            requested |= set(re.findall(r"/api/bundle/([A-Za-z0-9_.-]+)", src))
+            requested |= set(re.findall(r"hubBundleCurl\([^,]+,\s*'([^']+)'", src))
+            requested |= set(re.findall(r"\['(hermes_[A-Za-z0-9_.]+)',", src))
+        self.assertTrue({"install.sh", "hermes_bridge.py", "hermes_plugin.yaml"} <= requested, requested)
+        self.assertEqual(sorted(requested - served), [], "requested a file not in BUNDLE_FILES")
+
+    def test_hub_bundle_curl_keeps_token_off_argv(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required to evaluate dashboard helpers")
+        source = (DASHBOARD_SRC / "js" / "15-topology-sse.js").read_text(encoding="utf-8")
+        helpers = "\n".join(
+            _extract_js_function(source, name) for name in ("shQuote", "hubBundleCurl", "hermesLegacyBundleLines")
+        )
+        script = (
+            "function text(v){return String(v ?? '');}\n"
+            "const HUB_ENV_FILE='~/.peers-bridge/hub.env';\n"
+            + helpers
+            + "\nconsole.log(JSON.stringify({"
+            "auth: hubBundleCurl('https://hub.test/', 'install.sh', '', true),"
+            "noauth: hubBundleCurl('https://hub.test', 'install.sh', '', false),"
+            "hermes: hermesLegacyBundleLines('https://hub.test', true).join('\\n'),"
+            "hermesNoAuth: hermesLegacyBundleLines('https://hub.test', false).join('\\n')}));\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp) / "bundle.js"
+            runner.write_text(script, encoding="utf-8")
+            result = subprocess.run([node, str(runner)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            out = json.loads(result.stdout)
+            self.assertIn("| curl -fsSL --config - 'https://hub.test/api/bundle/install.sh'", out["auth"])
+            self.assertEqual(out["noauth"], "curl -fsSL 'https://hub.test/api/bundle/install.sh'")
+            for key in ("auth", "hermes"):
+                self.assertNotIn("-H ", out[key])
+                self.assertNotIn("--header", out[key])
+                self.assertNotIn("$CLAUDE_PEERS_BROKER_AUTH", out[key])
+            for name, dest in (
+                ("hermes_bridge.py", "bridge.py"),
+                ("hermes_init.py", "__init__.py"),
+                ("hermes_schemas.py", "schemas.py"),
+                ("hermes_plugin.yaml", "plugin.yaml"),
+            ):
+                self.assertIn(f"curl -fsSL --config - -o {dest} 'https://hub.test/api/bundle/{name}' &&", out["hermes"])
+                self.assertIn(f"curl -fsSL -o {dest} 'https://hub.test/api/bundle/{name}' &&", out["hermesNoAuth"])
+            self.assertTrue(out["hermes"].splitlines()[1].startswith("test -r ~/.peers-bridge/hub.env &&"))
+            self.assertNotIn("raw.githubusercontent.com", json.dumps(out))
+
+            # The sed stage must emit exactly one curl config header, escaping " and \.
+            sed_stage = out["auth"].split(" | curl", 1)[0].replace("~/.peers-bridge/hub.env", "hub.env")
+            Path(tmp, "hub.env").write_text(
+                'CLAUDE_PEERS_BROKER_URL=https://hub.test\nCLAUDE_PEERS_BROKER_AUTH=ab"c\\d\n', encoding="utf-8"
+            )
+            sh = shutil.which("sh")
+            if sh is not None:
+                rendered = subprocess.run([sh, "-c", sed_stage], cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                self.assertEqual(rendered.stdout, 'header = "Authorization: Bearer ab\\"c\\\\d"\n')
 
 
 if __name__ == "__main__":
