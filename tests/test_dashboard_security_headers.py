@@ -97,7 +97,7 @@ class DashboardSecurityHeadersTests(unittest.TestCase):
         self.assertNotIn("frame-ancestors 'none'", csp)
         self.assertEqual(headers.get("x-frame-options"), "SAMEORIGIN")
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
-        self.assertEqual(headers.get("referrer-policy"), "same-origin")
+        self.assertEqual(headers.get("referrer-policy"), "no-referrer")
 
     def test_get_dashboard_returns_html_with_security_headers(self) -> None:
         status, headers, body = self._req("GET", "/dashboard")

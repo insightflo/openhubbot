@@ -20541,13 +20541,13 @@ function serveDashboard(req: Request, method: string): Response {
   const finish = (resp: Response): Response =>
     method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
   // Anti-clickjacking/sniffing headers on every dashboard response (200/304/HEAD/fallback).
-  // frame-ancestors 'self' (not 'none'): the dashboard embeds same-origin report/preview iframes.
+  // frame-ancestors 'self' (not 'none'): leaves room for same-origin embedding (e.g. self-preview / split views).
   // script-src is intentionally not set here; hashing the inline scripts is a separate follow-up.
   const securityHeaders = {
     "Content-Security-Policy": "frame-ancestors 'self'",
     "X-Frame-Options": "SAMEORIGIN",
     "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "same-origin",
+    "Referrer-Policy": "no-referrer",
   };
   const asset = loadDashboardAsset();
   if (!asset) {
