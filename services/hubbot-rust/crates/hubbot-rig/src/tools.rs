@@ -11255,6 +11255,7 @@ fn stuck_cause_label_kr(cause: &str) -> &'static str {
         "assignee_offline" => "담당 봇 오프라인",
         "pending_approval" => "사람 승인 대기",
         "no_recent_reply" => "최근 응답 없음",
+        "no_recent_progress" => "진척 보고 없음",
         "scheduled_future" => "예약 대기",
         "completed" => "이미 완료",
         "cancelled" => "종료됨",
@@ -11559,6 +11560,12 @@ async fn execute_diagnose_stuck_task(
             || ["scheduled_at", "due_at"].iter().any(|key| {
                 parse_time(task.get(*key).and_then(Value::as_str)).is_some_and(|at| at > now)
             });
+        // An assignee who spoke last and then went quiet, with nothing planned
+        // ahead, is a stall even though nobody is waiting on a reply.
+        let no_recent_progress = last_from_assignee
+            && !has_fresh_assignee_activity
+            && !has_future_plan
+            && last_msg_age_minutes.is_some_and(|minutes| minutes >= stall_minutes);
         // The assignee speaking last means nobody is waiting on a reply.
         let no_recent_reply = if messages.is_empty() {
             !has_future_plan
@@ -11584,6 +11591,8 @@ async fn execute_diagnose_stuck_task(
             causes.push("scheduled_future");
         } else if !assignees.is_empty() && no_recent_reply {
             causes.push("no_recent_reply");
+        } else if !assignees.is_empty() && no_recent_progress {
+            causes.push("no_recent_progress");
         } else if causes.is_empty() {
             causes.push("on_track");
         }

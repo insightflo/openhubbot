@@ -13,6 +13,8 @@ use tokio_util::sync::DropGuard;
 const HEARTBEAT_LLM_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_MAX_TICK_MS: u64 = 5_000;
 const HEARTBEAT_MIN_TICK_MS: u64 = 10;
+/// A first answer still missing after this long earns one status check.
+const HEARTBEAT_QUIET_FIRST_WAIT: Duration = Duration::from_secs(90);
 
 const HEARTBEAT_SYSTEM_PROMPT: &str = "당신은 HubBot입니다. 지금 아래 요청을 처리하는 중인데 사용자가 한동안 아무 소식도 받지 못했습니다. \
 아래 실시간 상태에 있는 사실만 근거로, 지금 무엇을 하고 있고 무엇 때문에 시간이 걸리는지 자연스러운 한국어 메신저 말투 한 문장으로 알려 주세요. \
@@ -111,6 +113,7 @@ pub(super) fn spawn_progress_watchdog(
     tokio::spawn(async move {
         let mut attempts = 0_u64;
         let mut last_attempt_at: Option<Instant> = None;
+        let mut idle_wait_checked = false;
         while attempts < max_count {
             tokio::select! {
                 biased;
@@ -122,7 +125,11 @@ pub(super) fn spawn_progress_watchdog(
                 None => snapshot.last_user_visible_at.elapsed() >= initial,
                 Some(at) => at.max(snapshot.last_user_visible_at).elapsed() >= interval,
             };
-            if !due || token.is_cancelled() || is_idle_initial_wait(&snapshot) {
+            let elapsed = snapshot.started_at.elapsed();
+            if !due
+                || token.is_cancelled()
+                || is_suppressed_idle_wait(&snapshot, elapsed, idle_wait_checked)
+            {
                 continue;
             }
             // Before the loop has resolved its LLM settings there is nothing
@@ -131,6 +138,7 @@ pub(super) fn spawn_progress_watchdog(
                 continue;
             };
             attempts += 1;
+            idle_wait_checked |= is_idle_initial_wait(&snapshot);
             let started = Instant::now();
             attempt_heartbeat(
                 &progress,
@@ -165,6 +173,16 @@ fn is_idle_initial_wait(snapshot: &TurnLiveSnapshot) -> bool {
         && snapshot.waiting_on_bot.is_none()
         && snapshot.last_failover.is_none()
         && snapshot.retry_count == 0
+}
+
+/// An idle first wait stays quiet, except for a single check once it runs
+/// very long, so a hung first call does not leave the person with nothing.
+fn is_suppressed_idle_wait(
+    snapshot: &TurnLiveSnapshot,
+    elapsed: Duration,
+    already_checked: bool,
+) -> bool {
+    is_idle_initial_wait(snapshot) && (already_checked || elapsed < HEARTBEAT_QUIET_FIRST_WAIT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,5 +340,16 @@ mod tests {
         assert!(is_idle_initial_wait(&telemetry.snapshot()));
         telemetry.record_retry();
         assert!(!is_idle_initial_wait(&telemetry.snapshot()));
+    }
+
+    #[test]
+    fn idle_first_wait_gets_one_check_after_ninety_seconds() {
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", None);
+        telemetry.set_round(1, 12);
+        let snapshot = telemetry.snapshot();
+        let at = Duration::from_secs;
+        assert!(is_suppressed_idle_wait(&snapshot, at(89), false));
+        assert!(!is_suppressed_idle_wait(&snapshot, at(90), false));
+        assert!(is_suppressed_idle_wait(&snapshot, at(600), true));
     }
 }

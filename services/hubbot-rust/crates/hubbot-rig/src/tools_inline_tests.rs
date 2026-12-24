@@ -9253,9 +9253,28 @@ async fn diagnose_stuck_task_short_circuits_terminal_explicit_task() {
 #[tokio::test]
 async fn diagnose_stuck_task_only_flags_unanswered_requests() {
     let task = quiet_task_five("in_progress");
-    let replied = diagnose_task_five(task.clone(), old_message("bot-a"), Vec::new()).await;
-    assert_eq!(replied["primary_cause"], json!("on_track"));
-    assert_eq!(replied["stuck"], json!(false));
+    let message_minutes_ago = |minutes: i64| {
+        let sent_at = (Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+        json!([{"id": 1, "from_id": "bot-a", "text": "작업 중", "sent_at": sent_at}])
+    };
+
+    let recent = diagnose_task_five(task.clone(), message_minutes_ago(10), Vec::new()).await;
+    assert_eq!(recent["primary_cause"], json!("on_track"));
+    assert_eq!(recent["stuck"], json!(false));
+
+    let silent = diagnose_task_five(task.clone(), message_minutes_ago(4320), Vec::new()).await;
+    assert_eq!(silent["primary_cause"], json!("no_recent_progress"));
+    assert_eq!(silent["stuck"], json!(true));
+
+    let future = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let planned = diagnose_task_five(
+        task.clone(),
+        message_minutes_ago(4320),
+        vec![json!({"task_id": 5, "status": "pending", "scheduled_at": future})],
+    )
+    .await;
+    assert_eq!(planned["primary_cause"], json!("scheduled_future"));
+    assert_eq!(planned["stuck"], json!(false));
 
     let unanswered = diagnose_task_five(task, old_message("human"), Vec::new()).await;
     assert_eq!(unanswered["primary_cause"], json!("no_recent_reply"));
