@@ -31,6 +31,7 @@ import {
 import { RequestValidationError, assertPublicHttpUrl, fetchOgPreview, inspectLinkSafety } from "./broker/link_preview";
 import { WebFetchError, fetchWebPage } from "./broker/web_fetch";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
+import { createPeerTokensModule, type PeerTokenCaller } from "./broker/peer_tokens";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
 import {
@@ -364,6 +365,33 @@ const vault: VaultModule = createVaultModule({
   createLeaseApprovalCard: (input) => createVaultLeaseApprovalCard(input),
 });
 setVaultTraceSecretProvider(() => vault.collectSecretsForRedaction());
+// Per-peer API tokens (broker/peer_tokens.ts). Accepted like the hub token for
+// ordinary traffic, but they identify the calling peer so human-only actions
+// can refuse bots regardless of what the request body or headers claim.
+const peerTokens = createPeerTokensModule({
+  db,
+  hubId: "default",
+  getPeerRole: (peerId) => {
+    const row = db.query("SELECT role FROM peers WHERE id = ?").get(peerId) as { role: string | null } | null;
+    return row ? (row.role ?? "") : null;
+  },
+});
+// Who presented the credential on this request; set once by the auth gate.
+const requestCallers = new WeakMap<Request, PeerTokenCaller>();
+function requestCaller(req: Request): PeerTokenCaller | null {
+  return requestCallers.get(req) ?? null;
+}
+/** True when the request authenticated with a peer token of a non-human peer. */
+function isBotPeerTokenCaller(req: Request): boolean {
+  const caller = requestCaller(req);
+  return caller?.kind === "peer" && caller.role !== "human";
+}
+function peerTokenForbiddenResponse(): Response {
+  return Response.json(
+    { error: "peer_token_forbidden", message: "This action needs the hub token or a human operator; a bot peer token cannot do it" },
+    { status: 403 },
+  );
+}
 // NOTE: PRAGMA foreign_keys stays OFF (legacy default). The messages table declares
 // FK constraints to peers(id) but intentionally uses virtual senders (hubbot,
 // dashboard, all) that are never peer rows, so global enforcement breaks legacy
@@ -10850,6 +10878,9 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
   if (!Number.isInteger(id) || id <= 0) {
     return Response.json({ error: "not_found", message: "Approval not found" }, { status: 404 });
   }
+  // A bot holding its own peer token is never a human operator, whatever
+  // `decided_by` or `X-Peers-Id` it sends.
+  if (isBotPeerTokenCaller(req)) return humanOnlyApprovalResponse();
 
   let decidedByRaw = "";
   if (body.decided_by !== undefined && body.decided_by !== null) {
@@ -18148,6 +18179,7 @@ function deletePeerCascade(id: string) {
     }
     db.run("DELETE FROM peers WHERE host_id = ?", [id]);
     deletePeer.run(id);
+    for (const target of [id, ...childIds]) peerTokens.revokeAllForPeer(target);
   })();
 }
 
@@ -21001,6 +21033,37 @@ function handlePeerUpdateRequest(peerId: string, req: Request, url: URL): Respon
   return Response.json(triggerPeerUpdateById(peerId, inferPublicOrigin(req, url)));
 }
 
+async function handlePeerTokensRoute(req: Request, method: string, peerId: string, tokenIdRaw: string | undefined): Promise<Response> {
+  // Token management is an operator action: never through a peer token.
+  if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
+  if (!HUB_TOKEN) {
+    return Response.json(
+      { error: "hub_token_required", message: "Per-peer tokens need CLAUDE_PEERS_HUB_TOKEN to be set" },
+      { status: 409 },
+    );
+  }
+  const peer = getPeer(peerId);
+  if (!peer) throw new PeerNotFoundError(`Peer ${peerId} not found`);
+  if (method === "GET" && !tokenIdRaw) {
+    return Response.json({ ok: true, peer_id: peer.id, tokens: peerTokens.list(peer.id) });
+  }
+  if (method === "POST" && !tokenIdRaw) {
+    const body = await readJsonObject(req, { allowEmpty: true });
+    const label = typeof body.label === "string" ? body.label : "";
+    const issued = peerTokens.issue(peer.id, label);
+    return Response.json(
+      { ok: true, peer_id: peer.id, token: issued.token, record: issued.record },
+      { status: 201, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  if (method === "DELETE" && tokenIdRaw) {
+    const revoked = peerTokens.revoke(peer.id, Number(tokenIdRaw));
+    if (!revoked) return Response.json({ error: "not_found", message: "Active token not found" }, { status: 404 });
+    return Response.json({ ok: true, peer_id: peer.id, revoked_id: Number(tokenIdRaw) });
+  }
+  return Response.json({ error: "method_not_allowed" }, { status: 405 });
+}
+
 function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Record<string, unknown>): Response {
   const peer = getPeer(peerId);
   if (!peer) throw new PeerNotFoundError(`Peer ${peerId} not found`);
@@ -21146,6 +21209,9 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
   }
   // Strictly single-use: revoke immediately upon retrieval.
   cloudBootstrapTokens.delete(code);
+  // Hand the bot its own peer token, not the hub token: it identifies this peer
+  // and can be revoked alone. Without a hub token there is nothing to scope.
+  const brokerAuth = HUB_TOKEN ? peerTokens.issue(entry.peerId, "cloud-bootstrap").token : "";
   const clientUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/peers_client.py";
   const skillUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/skills/peers/SKILL.md";
   if (format === "sh") {
@@ -21161,7 +21227,7 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
       'chmod +x "$DIR/peers_client.py"',
       'cat > "$DIR/client.env" <<EOF',
       `CLAUDE_PEERS_BROKER_URL=${shSingleQuote(entry.origin)}`,
-      `CLAUDE_PEERS_BROKER_AUTH=${shSingleQuote(HUB_TOKEN)}`,
+      `CLAUDE_PEERS_BROKER_AUTH=${shSingleQuote(brokerAuth)}`,
       `CLAUDE_PEERS_NAME=${shSingleQuote(entry.alias)}`,
       "EOF",
       'chmod 600 "$DIR/client.env"',
@@ -21185,7 +21251,7 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
     skill_url: skillUrl,
     hub_skill_url: `${entry.origin}/skills/peers/SKILL.md`,
     broker_url: entry.origin,
-    broker_auth: HUB_TOKEN,
+    broker_auth: brokerAuth,
     peer_id: entry.peerId,
     alias: entry.alias,
     is_host: entry.isHost,
@@ -21853,10 +21919,22 @@ function removePeer(id: string, force: boolean): Response {
   return Response.json({ ok: true, id });
 }
 
-function validToken(candidate: string): boolean {
+function isHubToken(candidate: string): boolean {
   const actual = Buffer.from(candidate, "utf8");
   const expected = Buffer.from(HUB_TOKEN, "utf8");
   return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/** Resolve a presented credential: the hub token, an active peer token, or null. */
+function resolveTokenCaller(candidate: string): PeerTokenCaller | null {
+  if (!HUB_TOKEN) return null;
+  if (isHubToken(candidate)) return { kind: "hub" };
+  return peerTokens.authenticate(candidate);
+}
+
+/** Accepts the hub token or any active per-peer token. */
+function validToken(candidate: string): boolean {
+  return resolveTokenCaller(candidate) !== null;
 }
 
 type JwkKey = JsonWebKey & { kid?: string; kty?: string };
@@ -24275,7 +24353,10 @@ async function route(req: Request, url: URL): Promise<Response> {
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
     const sse = method === "GET" && (path === "/events" || path === "/api/stream");
     // Downloads also accept the SSE-style query token so the dashboard can embed them.
-    const tokenOk = validToken(bearer) || ((sse || attachmentDownload) && validToken(url.searchParams.get("token") ?? ""));
+    const caller = resolveTokenCaller(bearer)
+      ?? ((sse || attachmentDownload) ? resolveTokenCaller(url.searchParams.get("token") ?? "") : null);
+    if (caller) requestCallers.set(req, caller);
+    const tokenOk = caller !== null;
     if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
       if (clientDirectAlias) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
@@ -24654,6 +24735,8 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/peers/deleted":
           return Response.json({ deleted_peers: listDeletedPeers(50) });
         case "/api/auth-token":
+          // Handing the hub token to a peer-token caller would undo the scoping.
+          if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
           return Response.json(
             { token: HUB_TOKEN },
             { headers: { "Cache-Control": "no-store" } },
@@ -25021,8 +25104,13 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(updatePeerAvatar(pid, aBody as Record<string, unknown>));
       }
     }
+    const peerTokensRoute = /^\/api\/peers\/([^/]+)\/tokens(?:\/(\d+))?$/.exec(path);
+    if (peerTokensRoute) {
+      return handlePeerTokensRoute(req, method, decodeURIComponent(peerTokensRoute[1]), peerTokensRoute[2]);
+    }
     const peerBootstrapRoute = /^\/api\/peers\/([^/]+)\/cloud-bootstrap$/.exec(path);
     if (method === "POST" && peerBootstrapRoute) {
+      if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
       const bBody = await readJsonObject(req, { allowEmpty: true });
       return createCloudBootstrap(decodeURIComponent(peerBootstrapRoute[1]), req, url, bBody);
     }
