@@ -5447,12 +5447,12 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    <p class="svc-inline-note">ID: <code id="mcpPicklePeerIdValue"></code></p>
    <div class="group" style="flex-wrap:wrap">
     <button type="button" id="mcpCopyPicklePeerIdBtn"><span class="kub-ico-slot" data-kub-ico="id-card" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">ID 복사 (Peer ID)</span></button>
-    <button type="button" id="mcpCopyPickleTokenBtn" hidden><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">PW 복사 (허브 토큰)</span></button>
+    <button type="button" id="mcpCopyPickleTokenBtn" hidden><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">PW 복사 (이 봇 전용 토큰)</span></button>
    </div>
   </div>
   <p class="svc-inline-note" id="mcpCloudCopyNote" hidden></p>
   <div id="mcpCloudTokenBar" class="group" style="flex-wrap:wrap" hidden>
-   <button type="button" id="mcpCopyCloudTokenBtn"><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button>
+   <button type="button" id="mcpCopyCloudTokenBtn"><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">이 봇 전용 토큰 복사</span></button>
   </div>
   <div id="mcpSnippetStep" class="mcp-copy-grid" hidden>
    <div class="svc-step-head"><span id="mcpSnippetTitle">복사할 연결 내용</span><button type="button" id="mcpCopySnippetBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">내용 복사</span></button></div>
@@ -5484,6 +5484,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    </div>
   </details>
   <p class="form-note" id="mcpNoteText">앱봇 연결 글에는 토큰을 넣지 않고 Vault ID/PW 복사 버튼만 사용합니다.</p>
+  <button type="button" id="mcpIssuePeerTokenBtn" class="primary" hidden><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">이 봇 전용 토큰 만들기·복사</span></button>
  </div>
  <div class="svc-guide-foot">
   <button type="button" id="mcpDialogCloseBtn">닫기</button>
@@ -6800,7 +6801,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
   <pre class="svc-cmd-box" style="margin:0;white-space:pre-wrap;max-height:300px;overflow:auto"><code id="svcGuidePromptCmd"></code></pre>
   <div class="svc-cmd-actions">
    <a id="svcGuideSkillLink" class="attachment" href="/skills/peers/SKILL.md" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="doc" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">SKILL.md</span></a>
-   <button type="button" id="svcGuideCopyTokenBtn" hidden><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button>
+   <button type="button" id="svcGuideCopyTokenBtn" hidden><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">이 봇 전용 토큰 복사</span></button>
    <button type="button" class="primary" id="svcGuidePromptCopy"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">프롬프트 복사</span></button>
   </div>
  </section>
@@ -16801,19 +16802,32 @@ function openHubBotGitClone(dest) {
  return 'git clone ' + (ref === 'main' ? '' : '--branch ' + ref + ' ') + 'https://github.com/' + OPENHUBBOT_REPO + '.git ' + dest;
 }
 function stripBearerPrefix(value) {
- return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
+ return cleanSnippetLine(value).replace(/^Bearer(?:\s+|$)/i, '');
 }
-function snippetHubToken(includeToken) {
+function snippetHubToken(includeToken, tokenOverride) {
+ // Explicit tokenOverride (arguments.length >= 2 && tokenOverride !== undefined)
+ // completely bypasses effectiveMcpToken() so a peer-bound snippet can never
+ // fall back to the master hub token on empty/null/whitespace input.
+ if (arguments.length >= 2 && tokenOverride !== undefined) {
+  if (tokenOverride === null) return '<YOUR_PEER_TOKEN>';
+  const override = stripBearerPrefix(text(tokenOverride));
+  if (!override) return '';
+  if (includeToken) return override;
+  return override.includes('<YOUR_HUB_TOKEN>') ? '<YOUR_HUB_TOKEN>' : '<YOUR_PEER_TOKEN>';
+ }
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  if (!activeTok) return '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
-function hubAuthorizationValue(includeToken) {
- const tok = snippetHubToken(includeToken);
+function hubAuthorizationValue(includeToken, tokenOverride) {
+ const tok = arguments.length >= 2 ? snippetHubToken(includeToken, tokenOverride) : snippetHubToken(includeToken);
  return tok ? 'Bearer ' + tok : '';
 }
 function hubAuthPlaceholderHint(authVal) {
- return text(authVal).includes('<YOUR_HUB_TOKEN>')
+ const val = text(authVal);
+ if (val.includes('<YOUR_PEER_TOKEN>'))
+  return '# Replace <YOUR_PEER_TOKEN> with this bot dedicated token before running.\n';
+ return val.includes('<YOUR_HUB_TOKEN>')
   ? '# Replace <YOUR_HUB_TOKEN> with your real hub token before running.\n'
   : '';
 }
@@ -16846,7 +16860,26 @@ function buildGeminiAgyMcpSnippet(baseUrl, authVal) {
 function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  const origin = cleanSnippetLine(opts.origin || location.origin || 'http://127.0.0.1:7899').replace(/\/+$/, '');
  const includeToken = !opts || opts.includeToken !== false;
- const tok = snippetHubToken(includeToken);
+ // Per-peer token contract (PR-4e):
+ // - opts.token present: strictly bypass effectiveMcpToken(). null/undefined
+ //   emit <YOUR_PEER_TOKEN>; empty/whitespace omit auth; non-empty uses the
+ //   override (or <YOUR_PEER_TOKEN> when includeToken is false).
+ // - opts.requirePeerToken === true without a non-empty opts.token: emit
+ //   <YOUR_PEER_TOKEN>; never silently fall back to master.
+ const hasTokenOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ let tok;
+ if (hasTokenOpt) {
+  if (opts.token === null || opts.token === undefined) {
+   tok = '<YOUR_PEER_TOKEN>';
+  } else {
+   const cleaned = stripBearerPrefix(text(opts.token));
+   tok = cleaned ? snippetHubToken(includeToken, cleaned) : '';
+  }
+ } else if (opts && opts.requirePeerToken === true) {
+  tok = '<YOUR_PEER_TOKEN>';
+ } else {
+  tok = snippetHubToken(includeToken);
+ }
  const envLines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
  if (tok) envLines.push('CLAUDE_PEERS_BROKER_AUTH=' + tok);
  const envPrintf = "printf '%s\\n' " + envLines.map(shQuote).join(' ') + ' > ~/.peers-bridge/hub.env';
@@ -16855,6 +16888,8 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  ];
  if (tok === '<YOUR_HUB_TOKEN>') {
   lines.push('# Replace <YOUR_HUB_TOKEN> in the printf line below with your real hub token before running.');
+ } else if (tok === '<YOUR_PEER_TOKEN>') {
+  lines.push('# Replace <YOUR_PEER_TOKEN> in the printf line below with this bot dedicated token before running.');
  } else if (!tok) {
   lines.push('# Hub auth is off: CLAUDE_PEERS_BROKER_AUTH is intentionally omitted.');
  }
@@ -17173,13 +17208,13 @@ function renderServiceGuide() {
   if ($('svcGuidePromptDesc')) $('svcGuidePromptDesc').textContent = t('아래 프롬프트를 복사해 봇 대화창에 그대로 전송하세요. 보안을 위해 리터럴 토큰 파일 없이 custom.peers-bridge 서러게이트 커넥터 4요소(peers_api.py + 30초 폴링 워처 peers_inbox_watch.py + 15초 훅 + 감시 크론)로 연결합니다. 참고: Muse는 자체 보안검사로 외부 지시를 대부분 보류하므로, Muse에서 직접 실행한 결과를 다른 봇·대표님께 전파(발신 중심)하는 용도로 권장합니다.', 'Copy and send this prompt directly in the bot chat. It configures the token-file-free 4-element custom.peers-bridge surrogate connector (peers_api.py + 30s inbox polling watcher peers_inbox_watch.py + 15s hook + watchdog cron). Note: Because the built-in Muse security scan holds most external instructions, it works best outbound—running tasks inside Muse and relaying results to other bots or the operator.');
   if ($('svcGuideTokenHint')) {
    $('svcGuideTokenHint').textContent = hasSavedToken
-    ? t('보안상 프롬프트에는 토큰을 넣지 않습니다. custom.peers-bridge 서러게이트 커넥터 인증 설정 시 [허브 토큰 복사] 버튼을 사용하세요.', 'For security, no token is embedded in this prompt. Use [Copy Hub Token] below when configuring custom.peers-bridge surrogate auth.')
+    ? t('보안상 프롬프트에는 토큰을 넣지 않습니다. custom.peers-bridge 서러게이트 커넥터 인증 설정 시 [이 봇 전용 토큰 복사] 버튼을 사용하세요. 마스터 허브 토큰은 표시되지 않습니다.', 'For security, no token is embedded in this prompt. Use [Copy bot token] below when configuring custom.peers-bridge surrogate auth. The master hub token is never shown.')
     : t('이 허브는 인증이 꺼져 있어 토큰이 필요 없습니다.', 'Hub auth is off — no token is needed.');
   }
   const copyTokBtn = $('svcGuideCopyTokenBtn');
   if (copyTokBtn) {
    copyTokBtn.hidden = !hasSavedToken;
-   const nextTokLbl = t('허브 토큰 복사', 'Copy Hub Token');
+   const nextTokLbl = t('이 봇 전용 토큰 복사', 'Copy bot token');
    _setLbl(copyTokBtn, nextTokLbl);
    copyTokBtn.dataset.origLabel = nextTokLbl;
   }
@@ -17209,6 +17244,8 @@ function openServiceGuide(peerId) {
  renderServiceGuide();
  if (!dlg.open) dlg.showModal();
  ensureMcpTokenLoaded();
+ // PR-4e r2: no token is minted on dialog open. Issuance happens on demand
+ // only (copy buttons, the issue button, or the peer-token inspector panel).
 }
 function applyServicePreset(presetKey, forceFill = false) {
  const p = SERVICE_PRESETS[presetKey] || SERVICE_PRESETS.grok;
@@ -17514,6 +17551,75 @@ async function ensureMcpTokenLoaded() {
   }
  } catch {}
 }
+// PR-4e: per-peer onboarding tokens. Peer-bound dialogs and copy buttons mint a
+// token via the operator-only POST /api/peers/:id/tokens endpoint (label
+// "dashboard-onboarding") instead of exposing the master hub token. The
+// plaintext lives in the Map below for the page session only: it is never
+// written to localStorage, sessionStorage, URLs, or logs.
+// PR-4e r2: issuance is strictly on demand (no POST on dialog open). Before
+// minting, prior never-used dashboard-onboarding tokens for the same peer are
+// revoked best-effort so re-opening/copying cannot accumulate stale tokens.
+const peerOnboardingTokens = new Map();
+const peerOnboardingTokenInflight = new Map();
+function peerTokenFromResponse(res) {
+ const raw = res && typeof res === 'object'
+  ? (res.token || res.plaintext || (res.api_token ? res.api_token.token : ''))
+  : '';
+ return stripBearerPrefix(text(raw));
+}
+function notifyPeerTokenIssueFailure() {
+ if (typeof showToast === 'function') {
+  showToast(t(
+   '이 봇 전용 토큰 발급에 실패했습니다. 마스터 허브 토큰 대신 안내 자리만 표시됩니다. 허브 토큰(CLAUDE_PEERS_HUB_TOKEN) 설정과 이 봇의 등록 상태를 확인해 주세요.',
+   'Failed to issue this bot\'s dedicated token. A placeholder is shown instead of the master hub token. Check the hub token (CLAUDE_PEERS_HUB_TOKEN) setting and this bot\'s registration.'
+  ), 'warn');
+ }
+}
+async function ensurePeerTokenLoaded(peerId, opts = {}) {
+ const id = text(peerId).trim();
+ if (!id) return '';
+ if (peerOnboardingTokens.has(id)) return peerOnboardingTokens.get(id);
+ if (peerOnboardingTokenInflight.has(id)) return peerOnboardingTokenInflight.get(id);
+ // The in-flight promise is registered synchronously (before any await) so
+ // concurrent calls for the same peer dedupe into a single POST.
+ const request = (async () => {
+  if (typeof ensureMcpTokenLoaded === 'function') { try { await ensureMcpTokenLoaded(); } catch {} }
+  // Peer tokens need CLAUDE_PEERS_HUB_TOKEN on the hub; on an open (no-auth)
+  // hub snippets omit auth entirely, so do not issue or cache anything.
+  if (!stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) return '';
+  if (typeof api !== 'function') return '';
+  // Best-effort prune of prior never-used dashboard-onboarding tokens so a new
+  // mint does not stack stale rows. Tokens with any other label, revoked
+  // tokens, and used tokens (last_used_at set, a live bot may rely on them)
+  // are NEVER deleted. A failing GET/DELETE must not block issuing.
+  try {
+   const listRes = await api('/api/peers/' + encodeURIComponent(id) + '/tokens');
+   const rows = listRes && Array.isArray(listRes.tokens) ? listRes.tokens : [];
+   for (const row of rows) {
+    if (row && row.label === 'dashboard-onboarding' && !row.revoked_at && !row.last_used_at && row.id != null) {
+     try { await api('/api/peers/' + encodeURIComponent(id) + '/tokens/' + encodeURIComponent(String(row.id)), { method: 'DELETE' }); } catch {}
+    }
+   }
+  } catch {}
+  try {
+   const res = await api('/api/peers/' + encodeURIComponent(id) + '/tokens', { method: 'POST', body: JSON.stringify({ label: 'dashboard-onboarding' }) });
+   const tok = peerTokenFromResponse(res);
+   if (tok) {
+    peerOnboardingTokens.set(id, tok);
+    if (typeof renderMcpDialogIfOpen === 'function') renderMcpDialogIfOpen();
+    if (typeof renderServiceGuideIfOpen === 'function') renderServiceGuideIfOpen();
+    return tok;
+   }
+  } catch {}
+  if (!opts || !opts.silent) notifyPeerTokenIssueFailure();
+  return '';
+ })();
+ peerOnboardingTokenInflight.set(id, request);
+ try { return await request; } finally { peerOnboardingTokenInflight.delete(id); }
+}
+function cachedPeerTokenFor(peerId) {
+ return peerOnboardingTokens.get(text(peerId).trim()) || '';
+}
 function renderMcpFormatTabLabels() {
  const topLabels = {
   http: ['앱봇 (피클 · 부이)', 'App Bot (Pickle · Bui)'],
@@ -17713,16 +17819,30 @@ function renderMcpDialog() {
  syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token');
  syncMcpCopyButton('mcpCopySnippetBtn', '내용 복사', 'Copy');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
- syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (허브 토큰)', 'Copy PW (Hub Token)');
- syncMcpCopyButton('mcpCopyCloudTokenBtn', '허브 토큰 복사', 'Copy Hub Token');
+ const boundPeerId = text(mcpDialogPeerId).trim();
+ syncMcpCopyButton('mcpCopyPickleTokenBtn',
+  boundPeerId ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
+  boundPeerId ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
+ syncMcpCopyButton('mcpCopyCloudTokenBtn',
+  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
+  boundPeerId ? 'Copy bot token' : 'Copy Hub Token');
  renderMcpFormatTabLabels();
 
- const baseUrl = location.origin + '/mcp' + (peer ? ('?peer=' + encodeURIComponent(peer.id)) : '');
+ const baseUrl = location.origin + '/mcp' + (boundPeerId ? ('?peer=' + encodeURIComponent(boundPeerId)) : '');
  const activeTok = effectiveMcpToken();
  const rawTok = stripBearerPrefix(activeTok);
  const hasSavedToken = !!rawTok;
  const includeTokChecked = !!($('mcpIncludeToken') && $('mcpIncludeToken').checked);
- const authVal = hubAuthorizationValue(includeTokChecked);
+ // PR-4e: key strictly on boundPeerId (mcpDialogPeerId), NOT the displayed.peers
+ // lookup, so a paused/stale/missing peer row can NEVER leak the master token.
+ const peerTokenOverride = boundPeerId
+  ? (hasSavedToken
+   ? ((typeof cachedPeerTokenFor === 'function' ? cachedPeerTokenFor(boundPeerId) : '') || (includeTokChecked ? '<YOUR_PEER_TOKEN>' : '<YOUR_HUB_TOKEN>'))
+   : '')
+  : '';
+ const authVal = boundPeerId
+  ? hubAuthorizationValue(includeTokChecked, peerTokenOverride)
+  : hubAuthorizationValue(includeTokChecked);
  const tokenToggle = $('mcpIncludeToken');
  if (tokenToggle) tokenToggle.disabled = !hasSavedToken;
  setTextIfChanged($('mcpUrlBox'), baseUrl);
@@ -17764,9 +17884,12 @@ function renderMcpDialog() {
  if ($('mcpPicklePeerIdValue')) setTextIfChanged($('mcpPicklePeerIdValue'), peer ? peer.id : t('봇 등록 후 자동 부여됩니다', 'assigned after the bot is registered'));
  if ($('mcpCopyPicklePeerIdBtn')) $('mcpCopyPicklePeerIdBtn').disabled = !peer;
  if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').hidden = !hasSavedToken;
+ // PR-4e r2: on-demand issue button. Visible only for a bound peer with a
+ // saved hub token while no per-peer token is cached yet; hidden once issued.
+ if ($('mcpIssuePeerTokenBtn')) $('mcpIssuePeerTokenBtn').hidden = !(boundPeerId && hasSavedToken && !(typeof cachedPeerTokenFor === 'function' && cachedPeerTokenFor(boundPeerId)));
  if ($('mcpCloudCopyNote')) {
   $('mcpCloudCopyNote').hidden = !isCloudMode;
-  setTextIfChanged($('mcpCloudCopyNote'), (peer ? t('복사 참고: Peer ID = ' + peer.id, 'Copy note: Peer ID = ' + peer.id) : t('복사 참고: Peer ID는 봇 등록 후 자동 부여됩니다.', 'Copy note: the Peer ID is assigned after registration.')) + (hasSavedToken ? t(' · 보안상 프롬프트에는 토큰을 넣지 않습니다. 아래 [허브 토큰 복사] 버튼으로만 별도 복사하세요.', ' · For security, the prompt never embeds the token. Copy it separately via [Copy Hub Token] below.') : t(' · 이 허브는 토큰이 필요 없습니다.', ' · This hub does not need a token.')));
+  setTextIfChanged($('mcpCloudCopyNote'), (peer ? t('복사 참고: Peer ID = ' + peer.id, 'Copy note: Peer ID = ' + peer.id) : t('복사 참고: Peer ID는 봇 등록 후 자동 부여됩니다.', 'Copy note: the Peer ID is assigned after registration.')) + (hasSavedToken ? (peer ? t(' · 보안상 프롬프트에는 토큰을 넣지 않습니다. 아래 [이 봇 전용 토큰 복사] 버튼으로만 별도 복사하세요.', ' · For security, the prompt never embeds the token. Copy it separately via [Copy bot token] below.') : t(' · 보안상 프롬프트에는 토큰을 넣지 않습니다. 아래 [허브 토큰 복사] 버튼으로만 별도 복사하세요.', ' · For security, the prompt never embeds the token. Copy it separately via [Copy Hub Token] below.')) : t(' · 이 허브는 토큰이 필요 없습니다.', ' · This hub does not need a token.')));
  }
  if ($('mcpCloudTokenBar')) $('mcpCloudTokenBar').hidden = !(isCloudMode && hasSavedToken);
 
@@ -17786,7 +17909,9 @@ function renderMcpDialog() {
   ));
   setTextIfChanged($('mcpSnippetTitle'), t('클라우드 봇 대화창에 붙여넣는 설정 프롬프트 (토큰 없음)', 'Setup prompt to paste into the cloud bot chat (token-free)'));
   setTextIfChanged($('mcpSnippetBox'), buildCloudAgentPrompt(label, svc || {}, { includeToken: false, peerId: peer ? peer.id : '' }));
-  setTextIfChanged($('mcpCheckText'), t('봇이 인스턴스 브릿지 연결 확인 후 대표님(CEO)에게 설정 완료 메시지를 보내면 바로 온라인이 됩니다. 허브 토큰은 프롬프트가 아니라 [허브 토큰 복사] 버튼으로만 별도 전달하세요.', 'Once the bot verifies its bridge connection and sends a setup-complete message to the CEO, it comes online right away. Share the hub token separately via [Copy Hub Token], never inside the prompt.'));
+  setTextIfChanged($('mcpCheckText'), peer
+   ? t('봇이 인스턴스 브릿지 연결 확인 후 대표님(CEO)에게 설정 완료 메시지를 보내면 바로 온라인이 됩니다. 이 봇 전용 토큰은 프롬프트가 아니라 [이 봇 전용 토큰 복사] 버튼으로만 별도 전달하세요.', 'Once the bot verifies its bridge connection and sends a setup-complete message to the CEO, it comes online right away. Share this bot dedicated token separately via [Copy bot token], never inside the prompt.')
+   : t('봇이 인스턴스 브릿지 연결 확인 후 대표님(CEO)에게 설정 완료 메시지를 보내면 바로 온라인이 됩니다. 허브 토큰은 프롬프트가 아니라 [허브 토큰 복사] 버튼으로만 별도 전달하세요.', 'Once the bot verifies its bridge connection and sends a setup-complete message to the CEO, it comes online right away. Share the hub token separately via [Copy Hub Token], never inside the prompt.'));
  } else if (mcpDialogFormat === 'cli-bot') {
   let pcKind = mcpPcBotSelection || detectPcCliKind(peer);
   if (pcKind !== 'openbot' && !['auto','claude','codex','gemini','agy','pi','opencode','grok'].includes(pcKind)) pcKind = 'auto';
@@ -17810,13 +17935,14 @@ function renderMcpDialog() {
       ? t('ACP 상주 프로세스 연결 (--acp)', 'Connect a resident ACP process (--acp)')
       : t('코딩 CLI를 상시 자동응답 봇으로 실행하는 안전한 1-커맨드', 'Safe one-command launcher for an always-on coding CLI bot');
   const snippetOrigin = location.origin;
+  const launcherTokenOpt = boundPeerId ? { token: peerTokenOverride } : {};
   setTextIfChanged($('mcpSnippetTitle'), snippetTitle);
   setTextIfChanged($('mcpSnippetBox'),
-   ioMode === 'openbot' ? buildPeersOpenBotSnippet({ label: peer ? label : 'OpenBot-Host', includeToken: includeTokChecked, origin: snippetOrigin })
-   : ioMode === 'headless' ? buildPeersHeadlessSnippet({ cli: pcKind, label: peer ? label : 'Coding-CLI-Bot', includeToken: includeTokChecked, origin: snippetOrigin })
+   ioMode === 'openbot' ? buildPeersOpenBotSnippet({ label: peer ? label : 'OpenBot-Host', includeToken: includeTokChecked, origin: snippetOrigin, ...launcherTokenOpt })
+   : ioMode === 'headless' ? buildPeersHeadlessSnippet({ cli: pcKind, label: peer ? label : 'Coding-CLI-Bot', includeToken: includeTokChecked, origin: snippetOrigin, ...launcherTokenOpt })
    : ioMode === 'herdr' ? buildPeersHerdrLiveSessionCommand()
-   : ioMode === 'acp' ? buildPeersAcpSnippet({ label: peer ? label : 'ACP-Agent', includeToken: includeTokChecked, origin: snippetOrigin })
-   : buildCliBotAgentSnippet({ cli: pcKind, label: peer ? label : 'Coding-CLI-Bot', includeToken: includeTokChecked, origin: snippetOrigin }));
+   : ioMode === 'acp' ? buildPeersAcpSnippet({ label: peer ? label : 'ACP-Agent', includeToken: includeTokChecked, origin: snippetOrigin, ...launcherTokenOpt })
+   : buildCliBotAgentSnippet({ cli: pcKind, label: peer ? label : 'Coding-CLI-Bot', includeToken: includeTokChecked, origin: snippetOrigin, ...launcherTokenOpt }));
  } else if (mcpDialogFormat === 'claude') {
   setTextIfChanged($('mcpWhereHint'), t(
    '1. Claude Code를 사용하는 터미널을 열어 주세요.\n2. 아래 명령을 붙여넣고 Enter를 누르세요. 사용자 범위(--scope user)로 한 번만 등록됩니다.\n3. 연결된 봇 목록을 물어보면 완료입니다.',
@@ -17864,10 +17990,14 @@ function renderMcpDialog() {
    : t('이 허브는 인증이 꺼져 있어 토큰과 Vault 로그인이 필요 없습니다.', 'This hub has auth off, so no token or Vault login is needed.'));
  } else if (isCloudMode) {
   setTextIfChanged($('mcpNoteText'), hasSavedToken
-   ? t('보안을 위해 설정 프롬프트에는 허브 토큰을 넣지 않습니다. [허브 토큰 복사] 버튼으로만 별도 복사해 전달하세요.', 'For security, the setup prompt never embeds the hub token. Share it separately via the [Copy Hub Token] button.')
+   ? (peer
+    ? t('보안을 위해 설정 프롬프트에는 토큰을 넣지 않습니다. [이 봇 전용 토큰 복사] 버튼으로만 별도 복사해 전달하세요.', 'For security, the setup prompt never embeds the token. Share it separately via the [Copy bot token] button.')
+    : t('보안을 위해 설정 프롬프트에는 허브 토큰을 넣지 않습니다. [허브 토큰 복사] 버튼으로만 별도 복사해 전달하세요.', 'For security, the setup prompt never embeds the hub token. Share it separately via the [Copy Hub Token] button.'))
    : t('이 허브는 인증이 꺼져 있어 CLAUDE_PEERS_BROKER_AUTH 줄을 깔끔하게 생략합니다. Muse 전용 인스턴스는 30초 폴링 워처 + 15초 훅 브릿지(대기 토큰 0)를 권장합니다.', 'This hub has auth off, so CLAUDE_PEERS_BROKER_AUTH is omitted cleanly. On Muse\'s provided instance, use the 30s inbox polling watcher + 15s hook bridge (zero idle tokens).'));
  } else if (!authVal) {
   setTextIfChanged($('mcpNoteText'), t('이 허브는 인증이 꺼져 있어 Authorization 헤더와 CLAUDE_PEERS_BROKER_AUTH 줄을 깔끔하게 생략합니다.', 'This hub has auth off, so Authorization headers and the CLAUDE_PEERS_BROKER_AUTH line are omitted cleanly.'));
+ } else if (text(authVal).includes('<YOUR_PEER_TOKEN>')) {
+  setTextIfChanged($('mcpNoteText'), t('이 봇 전용 토큰은 아직 발급되지 않았습니다. 아래 [이 봇 전용 토큰 만들기·복사] 버튼을 누를 때만 새로 발급되며, 마스터 허브 토큰은 표시되지 않습니다.', 'This bot dedicated token is not issued yet. It is minted only when you press the [Issue & copy bot token] button below, and the master hub token is never shown.'));
  } else if (text(authVal).includes('<YOUR_HUB_TOKEN>')) {
   setTextIfChanged($('mcpNoteText'), t('저장된 토큰은 숨겨져 있습니다. 실행 전 <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꾸거나 [토큰 포함]을 켜세요.', 'Your saved token is hidden. Replace <YOUR_HUB_TOKEN> with the real hub token or turn on Include token before running.'));
  } else {
@@ -17948,6 +18078,10 @@ function openMcpDialog(peerId = '') {
  const dlg = $('mcpDialog');
  if (dlg && !dlg.open) dlg.showModal();
  ensureMcpTokenLoaded();
+ // PR-4e r2: no token is minted on dialog open. Opening this dialog must
+ // cause 0 POST /api/peers/:id/tokens requests; the per-peer token is minted
+ // on demand only via copy/issue buttons, and <YOUR_PEER_TOKEN> stays as a
+ // placeholder until then.
 }
 $('openMcpDialogBtn').addEventListener('click',() => { if (selected) openMcpDialog(selected); });
 for (const b of document.querySelectorAll('#mcpFormatTabs button[data-fmt], #mcpAiAppSubtabs button[data-fmt], #mcpCliOnlyDetails button[data-fmt]')) {
@@ -17967,17 +18101,42 @@ if ($('mcpCopyPicklePeerIdBtn')) $('mcpCopyPicklePeerIdBtn').addEventListener('c
  const peer = mcpDialogPeerId ? peers().find(p => p.id === mcpDialogPeerId) : null;
  if (peer) copyPlainText(peer.id, $('mcpCopyPicklePeerIdBtn'));
 });
+function copyPeerBoundToken(peerId, btn) {
+ // PR-4e: a peer-bound copy button copies ONLY the per-peer token. The master
+ // hub token stays in memory and is never copied for a bound peer, not even
+ // while the per-peer token is loading or after issuance failed.
+ return (async () => {
+  const pid = text(peerId).trim();
+  if (!pid || typeof ensurePeerTokenLoaded !== 'function') return false;
+  const tok = await ensurePeerTokenLoaded(pid, { silent: true });
+  if (tok) { await copyPlainText(tok, btn); return true; }
+  if (stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) {
+   showToast(t('이 봇 전용 토큰이 없어 복사하지 않았습니다. 마스터 허브 토큰은 노출되지 않습니다.', 'No bot-dedicated token is available, so nothing was copied. The master hub token is never exposed.'), 'warn');
+   return true;
+  }
+  showToast(t('설정된 허브 토큰이 없습니다 (로컬 무인증 모드)', 'No hub token configured (unauthenticated local hub)'));
+  return true;
+ })();
+}
 if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').addEventListener('click',async () => {
+ if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpCopyPickleTokenBtn')); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyPickleTokenBtn'));
  else showToast(t('설정된 허브 토큰이 없습니다 (로컬 무인증 모드)', 'No hub token configured (unauthenticated local hub)'));
 });
 if ($('mcpCopyCloudTokenBtn')) $('mcpCopyCloudTokenBtn').addEventListener('click',async () => {
+ if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpCopyCloudTokenBtn')); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyCloudTokenBtn'));
  else showToast(t('설정된 허브 토큰이 없습니다 (로컬 무인증 모드)', 'No hub token configured (unauthenticated local hub)'));
+});
+// PR-4e r2: one-click mint+copy for modes whose own copy buttons are hidden
+// (url/claude/codex/gemini/cli-bot). Mints on demand, re-renders the dialog so
+// <YOUR_PEER_TOKEN> is replaced, and copies the fresh token to the clipboard.
+if ($('mcpIssuePeerTokenBtn')) $('mcpIssuePeerTokenBtn').addEventListener('click',async () => {
+ if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpIssuePeerTokenBtn')); return; }
 });
 $('mcpDialogCloseX').addEventListener('click',() => $('mcpDialog').close());
 $('mcpDialogCloseBtn').addEventListener('click',() => $('mcpDialog').close());
@@ -18044,6 +18203,7 @@ $('svcGuideCloseBtn').addEventListener('click',() => $('svcGuideDialog').close()
 $('svcGuideDialog').addEventListener('click',event => { if (event.target === $('svcGuideDialog')) $('svcGuideDialog').close(); });
 $('svcGuidePromptCopy').addEventListener('click',() => copyTextWithFeedback($('svcGuidePromptCopy'), $('svcGuidePromptCmd').textContent));
 if ($('svcGuideCopyTokenBtn')) $('svcGuideCopyTokenBtn').addEventListener('click',async () => {
+ if (svcGuidePeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(svcGuidePeerId, $('svcGuideCopyTokenBtn')); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('svcGuideCopyTokenBtn'));
@@ -18383,9 +18543,18 @@ const installWizDone = new Set();
 function installWizardToken(include) {
  return snippetHubToken(include);
 }
-function hubEnvFileLines(origin, tok, extraLines = []) {
+function hubEnvFileLines(origin, tok, extraLines = [], opts = {}) {
+ // Backward-compatible hub.env writer for the multi-agent host wizard. When
+ // opts has a `token` key (even null/undefined/empty), never fall back to the
+ // positional `tok` so a peer-bound caller can never leak the master token.
+ const hasOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ const authTok = hasOpt
+  ? (opts.token === null || opts.token === undefined ? '' : stripBearerPrefix(text(opts.token)))
+  : text(tok);
  const lines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
- if (tok) lines.push('CLAUDE_PEERS_BROKER_AUTH=' + tok);
+ if (authTok) lines.push('CLAUDE_PEERS_BROKER_AUTH=' + authTok);
+ if (authTok === '<YOUR_HUB_TOKEN>') lines.push('# Replace <YOUR_HUB_TOKEN> with your real hub token before running.');
+ else if (authTok === '<YOUR_PEER_TOKEN>') lines.push('# Replace <YOUR_PEER_TOKEN> with this bot dedicated token before running.');
  return lines.concat(extraLines);
 }
 function brokerAuthInstallerArg(tok) {
@@ -19135,7 +19304,7 @@ function renderOnboardingDialog() {
     acts.append(mcpBtn, regBtn);
     frag.append(acts);
    } else if (onboardingChoice === 'appbot') {
-    frag.append(el('p', 'svc-inline-note', t('앱봇 (피클 · 부이)은 토큰 없는 연결 글을 대화창에 붙여넣는 방식입니다. 봇이 Vault ID/PW를 물어보면 Peer ID와 허브 토큰 복사 버튼으로 안전하게 알려 주세요.', 'App Bot (Pickle · Bui) uses a token-free setup message pasted into its chat. When the bot asks for Vault credentials, share the Peer ID and hub token only through the copy buttons.')));
+    frag.append(el('p', 'svc-inline-note', t('앱봇 (피클 · 부이)은 토큰 없는 연결 글을 대화창에 붙여넣는 방식입니다. 봇이 Vault ID/PW를 물어보면 Peer ID와 이 봇 전용 토큰 복사 버튼으로 안전하게 알려 주세요.', 'App Bot (Pickle · Bui) uses a token-free setup message pasted into its chat. When the bot asks for Vault credentials, share the Peer ID and this bot dedicated token only through the copy buttons.')));
     const acts = el('div', 'group'); acts.style.margin = '8px 0';
     const regBtn = el('button', 'primary', t('+ 앱봇 등록 창 열기', '+ Open App Bot Registration'));
     regBtn.type = 'button';
@@ -19617,8 +19786,9 @@ function applyStaticLang() {
  setTxt('#mcpPickleVaultHint', '앱봇이 물어보면 아래 ID/PW를 복사해 알려 주세요. 토큰은 화면에 표시되지 않습니다.', 'When the App Bot asks, copy and share the ID/PW below. The hub token is never shown on screen.');
  setTxt('#mcpCliOnlyDetails > summary', '고급 · 상시 실행 없이 터미널 MCP 도구만 추가 (Claude Code · Codex · Gemini · agy)', 'Advanced · Add terminal MCP tools only without always-on bot (Claude Code · Codex · Gemini · agy)');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
- syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (허브 토큰)', 'Copy PW (Hub Token)');
- syncMcpCopyButton('mcpCopyCloudTokenBtn', '허브 토큰 복사', 'Copy Hub Token');
+ syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (이 봇 전용 토큰)', 'Copy PW (bot token)');
+ syncMcpCopyButton('mcpCopyCloudTokenBtn', '이 봇 전용 토큰 복사', 'Copy bot token');
+ syncMcpCopyButton('mcpIssuePeerTokenBtn', '이 봇 전용 토큰 만들기·복사', 'Issue & copy bot token');
  if ($('mcpFormatTabs')) $('mcpFormatTabs').setAttribute('aria-label', t('봇 연결 유형 선택', 'Select bot connection type'));
  if ($('mcpAiAppSubtabs')) $('mcpAiAppSubtabs').setAttribute('aria-label', t('AI 앱 설정 형식 선택', 'Select AI app config format'));
  if ($('mcpPcBotPills')) $('mcpPcBotPills').setAttribute('aria-label', t('PC·서버 봇 종류 선택', 'Select PC or server bot type'));
@@ -19734,7 +19904,7 @@ function applyStaticLang() {
  setTxt('#svcGuidePromptTitle', '봇 대화창에 붙여넣어 연결하기', 'Paste into bot chat to connect');
  setTxt('#svcGuidePromptDesc', '아래 프롬프트를 복사해 봇 대화창에 그대로 전송하세요. 봇이 자체 환경에 클라이언트와 협업 스킬을 설치하고 허브에 바로 연결합니다.', 'Copy and send this prompt directly in the bot chat. The bot installs the client and collaboration skill in its own environment and connects to this hub.');
  setTxt('#svcGuidePromptCopy .kub-lbl', '프롬프트 복사', 'Copy Prompt');
- setTxt('#svcGuideCopyTokenBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token');
+ setTxt('#svcGuideCopyTokenBtn .kub-lbl', '이 봇 전용 토큰 복사', 'Copy bot token');
  setTxt('#svcGuideTestBtn .kub-lbl', '연결 확인', 'Check Status');
  setTxt('#svcGuideChatBtn .kub-lbl', '대화방 열기', 'Open Chat');
  setTxt('#svcGuideCloseBtn', '닫기', 'Close');

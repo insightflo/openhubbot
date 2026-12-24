@@ -5,9 +5,18 @@ const installWizDone = new Set();
 function installWizardToken(include) {
  return snippetHubToken(include);
 }
-function hubEnvFileLines(origin, tok, extraLines = []) {
+function hubEnvFileLines(origin, tok, extraLines = [], opts = {}) {
+ // Backward-compatible hub.env writer for the multi-agent host wizard. When
+ // opts has a `token` key (even null/undefined/empty), never fall back to the
+ // positional `tok` so a peer-bound caller can never leak the master token.
+ const hasOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ const authTok = hasOpt
+  ? (opts.token === null || opts.token === undefined ? '' : stripBearerPrefix(text(opts.token)))
+  : text(tok);
  const lines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
- if (tok) lines.push('CLAUDE_PEERS_BROKER_AUTH=' + tok);
+ if (authTok) lines.push('CLAUDE_PEERS_BROKER_AUTH=' + authTok);
+ if (authTok === '<YOUR_HUB_TOKEN>') lines.push('# Replace <YOUR_HUB_TOKEN> with your real hub token before running.');
+ else if (authTok === '<YOUR_PEER_TOKEN>') lines.push('# Replace <YOUR_PEER_TOKEN> with this bot dedicated token before running.');
  return lines.concat(extraLines);
 }
 function brokerAuthInstallerArg(tok) {
@@ -757,7 +766,7 @@ function renderOnboardingDialog() {
     acts.append(mcpBtn, regBtn);
     frag.append(acts);
    } else if (onboardingChoice === 'appbot') {
-    frag.append(el('p', 'svc-inline-note', t('앱봇 (피클 · 부이)은 토큰 없는 연결 글을 대화창에 붙여넣는 방식입니다. 봇이 Vault ID/PW를 물어보면 Peer ID와 허브 토큰 복사 버튼으로 안전하게 알려 주세요.', 'App Bot (Pickle · Bui) uses a token-free setup message pasted into its chat. When the bot asks for Vault credentials, share the Peer ID and hub token only through the copy buttons.')));
+    frag.append(el('p', 'svc-inline-note', t('앱봇 (피클 · 부이)은 토큰 없는 연결 글을 대화창에 붙여넣는 방식입니다. 봇이 Vault ID/PW를 물어보면 Peer ID와 이 봇 전용 토큰 복사 버튼으로 안전하게 알려 주세요.', 'App Bot (Pickle · Bui) uses a token-free setup message pasted into its chat. When the bot asks for Vault credentials, share the Peer ID and this bot dedicated token only through the copy buttons.')));
     const acts = el('div', 'group'); acts.style.margin = '8px 0';
     const regBtn = el('button', 'primary', t('+ 앱봇 등록 창 열기', '+ Open App Bot Registration'));
     regBtn.type = 'button';
@@ -1239,8 +1248,9 @@ function applyStaticLang() {
  setTxt('#mcpPickleVaultHint', '앱봇이 물어보면 아래 ID/PW를 복사해 알려 주세요. 토큰은 화면에 표시되지 않습니다.', 'When the App Bot asks, copy and share the ID/PW below. The hub token is never shown on screen.');
  setTxt('#mcpCliOnlyDetails > summary', '고급 · 상시 실행 없이 터미널 MCP 도구만 추가 (Claude Code · Codex · Gemini · agy)', 'Advanced · Add terminal MCP tools only without always-on bot (Claude Code · Codex · Gemini · agy)');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
- syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (허브 토큰)', 'Copy PW (Hub Token)');
- syncMcpCopyButton('mcpCopyCloudTokenBtn', '허브 토큰 복사', 'Copy Hub Token');
+ syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (이 봇 전용 토큰)', 'Copy PW (bot token)');
+ syncMcpCopyButton('mcpCopyCloudTokenBtn', '이 봇 전용 토큰 복사', 'Copy bot token');
+ syncMcpCopyButton('mcpIssuePeerTokenBtn', '이 봇 전용 토큰 만들기·복사', 'Issue & copy bot token');
  if ($('mcpFormatTabs')) $('mcpFormatTabs').setAttribute('aria-label', t('봇 연결 유형 선택', 'Select bot connection type'));
  if ($('mcpAiAppSubtabs')) $('mcpAiAppSubtabs').setAttribute('aria-label', t('AI 앱 설정 형식 선택', 'Select AI app config format'));
  if ($('mcpPcBotPills')) $('mcpPcBotPills').setAttribute('aria-label', t('PC·서버 봇 종류 선택', 'Select PC or server bot type'));
@@ -1356,7 +1366,7 @@ function applyStaticLang() {
  setTxt('#svcGuidePromptTitle', '봇 대화창에 붙여넣어 연결하기', 'Paste into bot chat to connect');
  setTxt('#svcGuidePromptDesc', '아래 프롬프트를 복사해 봇 대화창에 그대로 전송하세요. 봇이 자체 환경에 클라이언트와 협업 스킬을 설치하고 허브에 바로 연결합니다.', 'Copy and send this prompt directly in the bot chat. The bot installs the client and collaboration skill in its own environment and connects to this hub.');
  setTxt('#svcGuidePromptCopy .kub-lbl', '프롬프트 복사', 'Copy Prompt');
- setTxt('#svcGuideCopyTokenBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token');
+ setTxt('#svcGuideCopyTokenBtn .kub-lbl', '이 봇 전용 토큰 복사', 'Copy bot token');
  setTxt('#svcGuideTestBtn .kub-lbl', '연결 확인', 'Check Status');
  setTxt('#svcGuideChatBtn .kub-lbl', '대화방 열기', 'Open Chat');
  setTxt('#svcGuideCloseBtn', '닫기', 'Close');

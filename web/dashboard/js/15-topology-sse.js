@@ -1389,19 +1389,32 @@ function openHubBotGitClone(dest) {
  return 'git clone ' + (ref === 'main' ? '' : '--branch ' + ref + ' ') + 'https://github.com/' + OPENHUBBOT_REPO + '.git ' + dest;
 }
 function stripBearerPrefix(value) {
- return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
+ return cleanSnippetLine(value).replace(/^Bearer(?:\s+|$)/i, '');
 }
-function snippetHubToken(includeToken) {
+function snippetHubToken(includeToken, tokenOverride) {
+ // Explicit tokenOverride (arguments.length >= 2 && tokenOverride !== undefined)
+ // completely bypasses effectiveMcpToken() so a peer-bound snippet can never
+ // fall back to the master hub token on empty/null/whitespace input.
+ if (arguments.length >= 2 && tokenOverride !== undefined) {
+  if (tokenOverride === null) return '<YOUR_PEER_TOKEN>';
+  const override = stripBearerPrefix(text(tokenOverride));
+  if (!override) return '';
+  if (includeToken) return override;
+  return override.includes('<YOUR_HUB_TOKEN>') ? '<YOUR_HUB_TOKEN>' : '<YOUR_PEER_TOKEN>';
+ }
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  if (!activeTok) return '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
-function hubAuthorizationValue(includeToken) {
- const tok = snippetHubToken(includeToken);
+function hubAuthorizationValue(includeToken, tokenOverride) {
+ const tok = arguments.length >= 2 ? snippetHubToken(includeToken, tokenOverride) : snippetHubToken(includeToken);
  return tok ? 'Bearer ' + tok : '';
 }
 function hubAuthPlaceholderHint(authVal) {
- return text(authVal).includes('<YOUR_HUB_TOKEN>')
+ const val = text(authVal);
+ if (val.includes('<YOUR_PEER_TOKEN>'))
+  return '# Replace <YOUR_PEER_TOKEN> with this bot dedicated token before running.\n';
+ return val.includes('<YOUR_HUB_TOKEN>')
   ? '# Replace <YOUR_HUB_TOKEN> with your real hub token before running.\n'
   : '';
 }
@@ -1434,7 +1447,26 @@ function buildGeminiAgyMcpSnippet(baseUrl, authVal) {
 function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  const origin = cleanSnippetLine(opts.origin || location.origin || 'http://127.0.0.1:7899').replace(/\/+$/, '');
  const includeToken = !opts || opts.includeToken !== false;
- const tok = snippetHubToken(includeToken);
+ // Per-peer token contract (PR-4e):
+ // - opts.token present: strictly bypass effectiveMcpToken(). null/undefined
+ //   emit <YOUR_PEER_TOKEN>; empty/whitespace omit auth; non-empty uses the
+ //   override (or <YOUR_PEER_TOKEN> when includeToken is false).
+ // - opts.requirePeerToken === true without a non-empty opts.token: emit
+ //   <YOUR_PEER_TOKEN>; never silently fall back to master.
+ const hasTokenOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ let tok;
+ if (hasTokenOpt) {
+  if (opts.token === null || opts.token === undefined) {
+   tok = '<YOUR_PEER_TOKEN>';
+  } else {
+   const cleaned = stripBearerPrefix(text(opts.token));
+   tok = cleaned ? snippetHubToken(includeToken, cleaned) : '';
+  }
+ } else if (opts && opts.requirePeerToken === true) {
+  tok = '<YOUR_PEER_TOKEN>';
+ } else {
+  tok = snippetHubToken(includeToken);
+ }
  const envLines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
  if (tok) envLines.push('CLAUDE_PEERS_BROKER_AUTH=' + tok);
  const envPrintf = "printf '%s\\n' " + envLines.map(shQuote).join(' ') + ' > ~/.peers-bridge/hub.env';
@@ -1443,6 +1475,8 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  ];
  if (tok === '<YOUR_HUB_TOKEN>') {
   lines.push('# Replace <YOUR_HUB_TOKEN> in the printf line below with your real hub token before running.');
+ } else if (tok === '<YOUR_PEER_TOKEN>') {
+  lines.push('# Replace <YOUR_PEER_TOKEN> in the printf line below with this bot dedicated token before running.');
  } else if (!tok) {
   lines.push('# Hub auth is off: CLAUDE_PEERS_BROKER_AUTH is intentionally omitted.');
  }
