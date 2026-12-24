@@ -376,6 +376,13 @@ function setDisplayedMessages(mutator) {
   const next = mutator(msgs);
   $W.displayed = Object.assign({}, $W.displayed, { recent_messages: Array.isArray(next) ? next : msgs });
 }
+// A fixed sleep alone can sample the row mid-transition on a slow runner (e.g.
+// opacity 0.751758), so also wait for the row's own CSS transitions to finish.
+async function waitRowTransitions(rid) {
+  const item = roomItem(rid);
+  if (!item) return;
+  await Promise.allSettled(item.getAnimations().map(a => a.finished));
+}
 function settleSnapshot(rid) {
   const item = roomItem(rid);
   const wrap = item ? item.closest('.ktm-room-row-wrap') : null;
@@ -414,6 +421,7 @@ _STAGE1_ALL_JS = _PREAMBLE_JS + r"""
   // Let the 150ms opacity transition (.ktm-room-item{transition:opacity .15s}) finish
   // so the computed opacity rests at the settling value.
   await sleep(220);
+  await waitRowTransitions(rid);
   out.after = settleSnapshot(rid);
   out.stateEntry = $W.ktmRoomSettleState.size;
   // WCAG AA effective contrast (ancestor opacity composited) for pill, time and
@@ -433,6 +441,7 @@ _STAGE1_ALL_JS = _PREAMBLE_JS + r"""
   // The re-rendered row re-enters the settling state via ktmRoomListFlipPlay, so its
   // opacity transition restarts; wait it out before asserting the visuals.
   await sleep(220);
+  await waitRowTransitions(rid);
   out.survive = settleSnapshot(rid);
   const wrap = roomItem(rid).closest('.ktm-room-row-wrap');
   const bar = wrap ? wrap.querySelector('.ktm-read-settle-bar') : null;
@@ -466,6 +475,7 @@ _STAGE1_UNREAD_JS = _PREAMBLE_JS + r"""
   // and let the re-applied settling opacity transition settle before sampling.
   await Promise.resolve();
   await sleep(220);
+  await waitRowTransitions(rid);
   out.survive = settleSnapshot(rid);
   return out;
 })()
@@ -478,6 +488,7 @@ _SETTLING_HOVER_SETUP_JS = _PREAMBLE_JS + r"""
   $W.ktmRoomSettleBegin(rid);
   // Let the 150ms opacity transition finish before the pointer hovers the row.
   await sleep(220);
+  await waitRowTransitions(rid);
   const item = roomItem(rid);
   const setup = {
     settling: item.classList.contains('is-read-settling'),
@@ -507,6 +518,7 @@ _REGROWTH_JS = _PREAMBLE_JS + r"""
   const rid = '""" + ROOM_A + r"""';
   $W.ktmRoomSettleBegin(rid);
   await sleep(220);
+  await waitRowTransitions(rid);
   out.during = settleSnapshot(rid);
   // Unread regrowth: a NEW undelivered message arrives for the settling room.
   setDisplayedMessages(msgs => msgs.unshift({
@@ -520,6 +532,7 @@ _REGROWTH_JS = _PREAMBLE_JS + r"""
   openDialogAndRender('unread');
   $W.ktmRoomSettleBegin(rid);
   await sleep(220);
+  await waitRowTransitions(rid);
   out.duringUnreadView = settleSnapshot(rid);
   setDisplayedMessages(msgs => msgs.unshift({
     id: 9102, from_id: 'w7bota', to_id: 'me', text: 'unread view 새 안 읽은 메시지',
