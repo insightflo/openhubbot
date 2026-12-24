@@ -1114,7 +1114,6 @@ function applyStaticLang() {
  setTxt('#schedInspWakeupLabel', '자동 깨우기', 'Auto-wakeup');
  setTxt('#boardBackBtn .kub-lbl', '토폴로지', 'Topology');
  setTxt('#boardTitleText .kub-lbl', '업무 현황판', 'Task Board');
- setTxt('#boardAutoLabel', '모든 대화 자동 (끄면 /일·/task만)', 'Auto-track all (off: /task only)');
  setTxt('#boardNewBtn .kub-lbl', '새 업무', 'New Task');
  setPh('boardSearch', '업무 검색…', 'Search tasks…');
  setTxt('#colTitleQueued .kub-lbl', '대기', 'Queued');
