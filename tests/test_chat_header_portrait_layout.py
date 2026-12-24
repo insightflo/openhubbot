@@ -193,10 +193,10 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         attrs = self.dialog_attrs["ktmHubBotSettingsBtn"]
         self.assertIn("ktm-hubbot-settings-btn", attrs.get("class", "").split())
         self.assertIn("hidden", attrs)
-        self.assertEqual(attrs.get("aria-label"), "허브봇 AI 두뇌 설정")
+        self.assertEqual(attrs.get("aria-label"), "허브봇 설정")
         self.assertEqual(attrs.get("aria-haspopup"), "dialog")
         self.assertEqual(attrs.get("aria-controls"), "hubbotSettingsDialog")
-        self.assertEqual(attrs.get("title"), "AI 두뇌 · 구독 인증 · API 키 설정")
+        self.assertEqual(attrs.get("title"), "허브봇 설정 · 구독 인증 · API 키 설정")
 
         title_start = self.html.index('<div class="ktm-title-row">')
         acts_start = self.html.index('<div class="ktm-head-acts">', title_start)

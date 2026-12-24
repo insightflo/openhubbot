@@ -1443,9 +1443,9 @@ function applyStaticLang() {
  setTxt('#telephonyAppBtnLabel', '전화·문자', 'Phone · SMS');
  setTitle('telephonyAppBtn', '전화·문자(010) 연동 설정', 'Phone & SMS (010) bridge settings');
  setTxt('#openTelephonySettingsFromToken .kub-lbl', '전화·문자(010) 연동', 'Phone · SMS (010) Bridge');
- setTxt('#hubbotAppBtnLabel', '허브봇 설정', 'HubBot');
- setTitle('hubbotAppBtn', '허브봇 AI 두뇌 · 구독 인증 · API 키 설정', 'HubBot AI brain · subscription sign-in · API key settings');
- setTxt('#openHubBotSettingsFromToken .kub-lbl', '허브봇 AI 두뇌 설정', 'HubBot AI Brain Settings');
+ setTxt('#hubbotAppBtnLabel', '허브봇 설정', 'HubBot Settings');
+ setTitle('hubbotAppBtn', '허브봇 설정 · 구독 인증 · API 키 설정', 'HubBot Settings · subscription sign-in · API key settings');
+ setTxt('#openHubBotSettingsFromToken .kub-lbl', '허브봇 설정', 'HubBot Settings');
  setTxt('#telephonySettingsTitle .kub-lbl', '전화·문자(010) 연동 설정', 'Phone & SMS (010) Bridge');
  setTxt('#telephonySettingsDesc', '010 전화·문자 요약이 다른 봇을 깨우지 않고 조용한 운영 알림으로 도착합니다.', '010 call and text summaries arrive as quiet operator alerts without waking other bots.');
  setTxt('#telephonyEnableTitle', '전화·문자 연동', 'Phone · SMS Bridge');
@@ -1471,7 +1471,7 @@ function applyStaticLang() {
  setTxt('#telephonyClearBtn', '초기화', 'Reset');
  setTxt('#telephonyCloseBtn', '닫기', 'Close');
  setTxt('#telephonySaveBtn', '저장', 'Save');
- setTxt('#hubbotSettingsTitle .kub-lbl', '허브봇 AI 두뇌 설정', 'HubBot AI Brain Settings');
+ setTxt('#hubbotSettingsTitle .kub-lbl', '허브봇 설정', 'HubBot Settings');
  setTxt('#hubbotSettingsDesc', '구독 인증이나 LLM API 키를 연결하면 허브봇이 스스로 업무를 나누고 진행을 안내합니다. 연결하지 않아도 1단계 기본 모드로 대화할 수 있습니다.', 'Connect a subscription or LLM API key so HubBot can route tasks and guide progress. Without a connection it still chats in Stage 1 basic mode.');
  setTxt('#hubbotTabSub', '제공자', 'Providers');
  setTxt('#hubbotTabKey', 'LLM API 키', 'LLM API Key');
@@ -1626,9 +1626,7 @@ function applyStaticLang() {
  setTxt('#hubbotResetBtn', '기본 모드로 초기화', 'Reset to basic mode');
  setTxt('#hubbotCloseBtn', '닫기', 'Close');
  setTxt('#hubbotSaveBtn', '저장', 'Save');
- setTxt('#hubbotSettingsMenuBtn .kub-lbl', 'AI 두뇌', 'AI Brain');
- if ($('hubbotSettingsMenuBtn')) $('hubbotSettingsMenuBtn').setAttribute('aria-label', t('허브봇 AI 두뇌 설정', 'HubBot AI brain settings'));
- if ($('ktmHubBotSettingsBtn')) $('ktmHubBotSettingsBtn').setAttribute('aria-label', t('허브봇 AI 두뇌 설정', 'HubBot AI brain settings'));
+ if ($('ktmHubBotSettingsBtn')) $('ktmHubBotSettingsBtn').setAttribute('aria-label', t('허브봇 설정', 'HubBot Settings'));
  if ($('hubbotSettingsCloseX')) $('hubbotSettingsCloseX').setAttribute('aria-label', t('허브봇 설정 창 닫기', 'Close HubBot settings'));
  setTxt('#onboardingHubBotBtn', '허브봇과 시작하기', 'Start with HubBot');
  setAria('cmdPaletteBtn', '명령 팔레트 열기 (⌘K)', 'Open Command Palette (⌘K)');
@@ -1812,7 +1810,7 @@ function applyStaticLang() {
  setAria('toggleInspector', inspectorCollapsed ? '우측 봇 관리 패널 열기' : '우측 봇 관리 패널 닫기', inspectorCollapsed ? 'Open Bot Manager panel' : 'Close Bot Manager panel');
  setAria('pause', paused ? '화면 자동 새로고침 재개' : '화면 자동 새로고침 일시정지', paused ? 'Resume live view' : 'Pause live view');
  setAria('telephonyAppBtn', '전화·문자(010) 연동 설정', 'Phone & SMS (010) bridge settings');
- setAria('hubbotAppBtn', '허브봇 AI 두뇌 설정', 'HubBot AI brain settings');
+ setAria('hubbotAppBtn', '허브봇 설정', 'HubBot Settings');
  setAria('installAppBtn', '스마트폰·PC 앱 설치', 'Install mobile or desktop app');
  setAria('updateAppBtn', '앱·서버 버전 확인 및 업데이트', 'Check app & server updates');
  setAria('tokenButton', '허브 연결 설정', 'Hub access settings');

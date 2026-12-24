@@ -1003,9 +1003,8 @@ function applyHubBotHeaderVisibility(hb) {
  const btn = $('ktmHubBotSettingsBtn');
  if (!btn) return;
  btn.hidden = !hb;
- const label = t('AI 두뇌 설정', 'AI Brain Settings');
- btn.setAttribute('aria-label', label);
- btn.title = label;
+ btn.setAttribute('aria-label', t('허브봇 설정', 'HubBot Settings'));
+ btn.title = t('허브봇 설정 · 구독 인증 · API 키 설정', 'HubBot Settings · subscription & API key settings');
 }
 function hubBotPeer(hb) {
  if (!hb) return null;
@@ -1089,32 +1088,12 @@ async function maybeSeedHubBotWelcome() {
   hubBotWelcomeAttempted = false;
  }
 }
-function ensureHubBotMenuButton() {
- let btn = $('hubbotSettingsMenuBtn');
- if (btn) return btn;
- const grid = $('telephonyAppBtn') ? $('telephonyAppBtn').parentElement : null;
- if (!grid) return null;
- btn = el('button', 'mob-secondary ui-adv-only');
- btn.type = 'button';
- btn.id = 'hubbotSettingsMenuBtn';
- btn.hidden = true;
- btn.setAttribute('aria-haspopup', 'dialog');
- btn.setAttribute('aria-controls', 'hubbotSettingsDialog');
- btn.setAttribute('aria-label', t('허브봇 AI 두뇌 설정', 'HubBot AI brain settings'));
- btn.title = t('허브봇 AI 두뇌 · 구독 인증 · API 키 설정', 'HubBot AI brain · subscription & API key settings');
- btn.append(createKubaiIcon('bot', { size: 'sm' }), el('span', 'btn-lbl kub-lbl', t('AI 두뇌', 'AI Brain')));
- btn.addEventListener('click', () => {
-  if (typeof closeMoreToolsMenu === 'function') closeMoreToolsMenu(false);
-  void openHubBotSettingsDialog(btn);
- });
- const anchor = $('installAppBtn');
- grid.insertBefore(btn, anchor && anchor.parentElement === grid ? anchor : null);
- return btn;
-}
 function syncHubBotUi() {
  const hb = hubBotSnapshot();
- const menuBtn = ensureHubBotMenuButton();
- if (menuBtn) menuBtn.hidden = !hb;
+ const host = $('hubbotEntryHost');
+ if (host) host.hidden = !hb;
+ const appBtn = $('hubbotAppBtn');
+ if (appBtn) appBtn.hidden = !hb;
  const onboardBtn = $('onboardingHubBotBtn');
  if (onboardBtn) onboardBtn.hidden = !hb;
  const dlg = $('hubbotSettingsDialog');
