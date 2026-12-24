@@ -10,7 +10,7 @@ const int kMaxModuleLines = 2500;
 /// file is at or under [kMaxModuleLines].
 const Map<String, int> kLegacyLineCaps = <String, int>{
   'lib/models/hub_models.dart': 6579,
-  'lib/state/hub_controller.dart': 8018,
+  'lib/state/hub_controller.dart': 6962,
   'lib/screens/peers_tab.dart': 6042,
   'lib/screens/board_tab.dart': 5773,
   'lib/services/demo_hub_client.dart': 4962,
