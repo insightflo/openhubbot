@@ -528,9 +528,20 @@ class DashboardClientStaticTests(unittest.TestCase):
         self.assertNotIn("'token=' + encodeURIComponent(token)", source)
         self.assertNotIn("'?token=' + encodeURIComponent(token)", source)
         self.assertIn("/auth/session", source)
-        self.assertRegex(source, re.compile(r"syncStreamSession\(\)\.then\(\(\) => refresh\(epoch\)\)"))
-        self.assertIn("localStorage.getItem('peers_bridge.token')", source, "localStorage bootstrap stays until follow-up")
+        self.assertIn("method: 'GET', credentials: 'same-origin', cache: 'no-store'", source)
+        self.assertIn("async function clearStreamSession()", source)
+        self.assertIn("function migrateLegacyToken(", source)
+        self.assertIn("localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)", source)
         self.assertLess(len(source.splitlines()), 2500)
+
+    def test_hub_token_is_never_written_to_web_storage(self) -> None:
+        stored = re.compile(r"(?:local|session)Storage\.setItem\(\s*(?:'peers_bridge\.token'|LEGACY_TOKEN_STORAGE_KEY)"
+                            r"|(?:local|session)Storage\.setItem\([^;]*,\s*(?:token|legacy|resolvedHubToken)\s*\)")
+        for path in sorted((REPO_ROOT / "web").rglob("*.js")):
+            if "node_modules" in path.parts:
+                continue
+            with self.subTest(path=path.name):
+                self.assertEqual([], stored.findall(path.read_text(encoding="utf-8")))
 
 
 
@@ -544,9 +555,10 @@ const end = src.indexOf('function bootstrap()');
 if (start < 0 || end < start) throw new Error('session block not found');
 let now = 1000000; let timers = []; let tid = 0; const calls = []; const listeners = {};
 const ctx = {
-  API_BASE: '/api', token: 'tok', source: null, bootstrapInFlight: false, sessionStatus: 200,
+  API_BASE: '/api', token: 'tok', hubAuthRequired: true, hubSessionAuthenticated: false, hubSessionVia: '', authenticated: true, opened: 0, source: null, bootstrapInFlight: false, sessionStatus: 200,
   EventSource: { CLOSED: 2 }, Date: { now: () => now }, Promise, Math, Boolean,
-  fetch: async (url, opts) => { calls.push({ method: opts.method, at: now }); return { status: ctx.sessionStatus, ok: ctx.sessionStatus < 300 }; },
+  fetch: async (url, opts) => { calls.push({ method: opts.method, at: now }); return { status: ctx.sessionStatus, ok: ctx.sessionStatus < 300, json: async () => ({ authenticated: ctx.authenticated, auth_required: true, via: ctx.authenticated ? 'cookie' : undefined }) }; },
+  openToken: () => { ctx.opened += 1; },
   setTimeout: (fn, ms) => { const id = ++tid; timers.push({ id, at: now + ms, fn }); return id; },
   clearTimeout: id => { timers = timers.filter(t => t.id !== id); },
   setInterval: () => 1,
@@ -586,9 +598,79 @@ const out = {};
   now += 26 * 60 * 1000; ctx.document.visibilityState = 'visible'; listeners.visibilitychange(); await flush();
   out.visibleStalePosts = calls.length - freshPosts;
   const p1 = api.syncStreamSession({ force: true }); const p2 = api.syncStreamSession(); out.dedupe = p1 === p2; await p1;
+  // Cookie-only session: recovery probes with GET and never sends DELETE.
+  ctx.token = ''; api.resetStreamRecovery(); api.streamSession.revoked = false; calls.length = 0;
+  await api.syncStreamSession({ force: true });
+  out.cookieState = [ctx.hubSessionAuthenticated, ctx.hubSessionVia];
+  out.cookieRecover = api.recoverClosedStream(closed); await advance(0);
+  ctx.document.visibilityState = 'hidden'; listeners.visibilitychange();
+  now += 26 * 60 * 1000; ctx.document.visibilityState = 'visible'; listeners.visibilitychange(); await flush();
+  ctx.authenticated = false; api.resetStreamRecovery();
+  api.recoverClosedStream(closed); await advance(0);
+  out.cookieExpired = [ctx.hubSessionAuthenticated, api.streamSession.revoked, ctx.lastLabel, ctx.opened];
+  const probes = calls.length;
+  out.afterExpired = api.recoverClosedStream(closed); await advance(600000);
+  out.extraAfterExpired = calls.length - probes;
+  out.cookieMethods = [...new Set(calls.map(c => c.method))];
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e); process.exit(1); });
 """
+
+# Runs the real session block plus bootstrap() against a fake localStorage holding a legacy token.
+MIGRATION_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const cut = (a, b) => src.slice(src.indexOf(a), src.indexOf(b));
+const code = cut('const LEGACY_TOKEN_STORAGE_KEY', 'let pairLinks')
+  + cut('const STREAM_SESSION_REFRESH_MS', 'function connectLegacy(');
+async function run(mode) {
+  const store = { 'peers_bridge.token': 'legacy-tok' }; const calls = []; const seen = { opened: [], connected: 0 };
+  let signedIn = false;
+  const ctx = {
+    API_BASE: '/api', source: null, generation: 0, bootstrapInFlight: false, deltaSync: {}, Date, Promise, Math, Boolean,
+    localStorage: { getItem: k => (k in store ? store[k] : null), removeItem: k => { delete store[k]; }, setItem: () => { throw new Error('no writes'); } },
+    fetch: async (url, opts) => {
+      calls.push([opts.method, (opts.headers || {}).Authorization || '']);
+      if (opts.method === 'POST') {
+        if (mode === 'network') throw new Error('offline');
+        const status = Number(mode); signedIn = status === 200;
+        return { status, ok: status < 300 };
+      }
+      return { status: 200, ok: true, json: async () => ({ authenticated: signedIn, auth_required: true, via: signedIn ? 'cookie' : undefined }) };
+    },
+    setTimeout, clearTimeout, setInterval: () => 1, document: { addEventListener: () => {} }, EventSource: { CLOSED: 2 },
+    resetRoomHistoryCache: () => {}, setConnection: () => {}, status: () => {}, maybeAutoOpenOnboarding: () => {},
+    openToken: required => seen.opened.push(required), refresh: async () => {}, connect: () => { seen.connected += 1; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code + '\nbootstrap(); this.read = () => token;', ctx);
+  for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r));
+  return { kept: 'peers_bridge.token' in store, token: ctx.read(), calls, ...seen };
+}
+(async () => {
+  const out = {};
+  for (const mode of ['200', '401', '500', 'network']) out[mode] = await run(mode);
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class LegacyTokenMigrationTests(unittest.TestCase):
+    def test_legacy_token_moves_into_cookie_once(self) -> None:
+        result = subprocess.run(["node", "-e", MIGRATION_HARNESS, str(CANVAS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = json.loads(result.stdout)
+        exchange = [["POST", "Bearer legacy-tok"], ["GET", ""]]
+        for mode, kept, opened, connected in (
+            ("200", False, [], 1),
+            ("401", False, [True], 0),
+            ("500", True, [True], 0),
+            ("network", True, [True], 0),
+        ):
+            with self.subTest(mode=mode):
+                self.assertEqual({"kept": kept, "token": "", "calls": exchange,
+                                  "opened": opened, "connected": connected}, out[mode])
 
 
 class SleepWakeRecoveryTests(unittest.TestCase):
@@ -649,6 +731,13 @@ class SleepWakeRecoveryTests(unittest.TestCase):
         self.assertEqual(0, out["visibleFreshPosts"], "fresh cookie is not re-minted on visible")
         self.assertEqual(1, out["visibleStalePosts"], "visible after >25 min hidden re-mints cookie")
         self.assertTrue(out["dedupe"], "concurrent mints share one request")
+        # Cookie-only session: GET probes only; an unauthenticated probe stops recovery.
+        self.assertEqual([True, "cookie"], out["cookieState"])
+        self.assertTrue(out["cookieRecover"])
+        self.assertEqual([False, True, "TOKEN REQUIRED", 1], out["cookieExpired"])
+        self.assertFalse(out["afterExpired"])
+        self.assertEqual(0, out["extraAfterExpired"])
+        self.assertEqual(["GET"], out["cookieMethods"])
 
 
 if __name__ == "__main__":

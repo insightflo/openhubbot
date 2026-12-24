@@ -1520,7 +1520,6 @@ function initSharedStates() {
   if (sharedStatesState.open) { event.preventDefault(); closeSharedStatesDrawer(true); }
  });
  renderSharedStates();
- void refreshSharedStates();
 }
 initSharedStates();
 async function refreshCeoInbox({ silent = false } = {}) {
@@ -1654,7 +1653,7 @@ function initCeoInbox() {
  document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && ceoInboxState.open) closeCeoInboxDrawer();
  });
- scheduleCeoInboxRefresh(0);
+ // The first load runs from bootstrap(), after the session probe, so a signed-out page logs no 401.
 }
 initCeoInbox();
 function computeVisibleSidebarUnreadCount(details = null) {
@@ -2116,8 +2115,9 @@ function isHiddenTaskRoomsApiUnsupported(error) {
  return status === 404 || status === 405 || status === 501;
 }
 function ensureHiddenTaskRoomPrefsLoaded() {
- if (!token || hiddenTaskRoomPrefsLoadedFor === token) return;
- hiddenTaskRoomPrefsLoadedFor = token;
+ const authKey = token || (typeof hubSessionAuthenticated !== 'undefined' && hubSessionAuthenticated && hubAuthRequired ? 'cookie-session' : '');
+ if (!authKey || hiddenTaskRoomPrefsLoadedFor === authKey) return;
+ hiddenTaskRoomPrefsLoadedFor = authKey;
  const epoch = generation, revision = hiddenTaskRoomPrefsRevision, archivedRevision = archivedGroupRoomPrefsRevision;
  api('/api/rooms/hidden', { method: 'GET' }, epoch).then(res => {
   if (epoch !== generation || revision !== hiddenTaskRoomPrefsRevision || !res || !res.ok) return;

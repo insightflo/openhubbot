@@ -1397,7 +1397,8 @@ function snippetHubToken(includeToken, tokenOverride) {
   return override.includes('<YOUR_HUB_TOKEN>') ? '<YOUR_HUB_TOKEN>' : '<YOUR_PEER_TOKEN>';
  }
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
- if (!activeTok) return '';
+ // Cookie-only session: the hub needs auth but there is no token to embed.
+ if (!activeTok) return typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? '<YOUR_HUB_TOKEN>' : '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
 function hubAuthorizationValue(includeToken, tokenOverride) {

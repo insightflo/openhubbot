@@ -901,7 +901,7 @@
   const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
   let promptText = '';
   if (draft.botType === 'appbot') {
-   promptText = buildAppBotVaultPrompt('<YOUR_PEER_ID>', draft.alias, origin, Boolean(activeTok));
+   promptText = buildAppBotVaultPrompt('<YOUR_PEER_ID>', draft.alias, origin, typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : Boolean(activeTok));
   } else if (draft.botType === 'cloud') {
    promptText = buildCloudAgentPrompt(draft.alias, { provider: draft.presetKey }, { includeToken: false });
   } else if (draft.presetKey === 'openbot') {

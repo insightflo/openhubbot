@@ -662,6 +662,7 @@ async function fetchTtsChunkBlob(chunkText, ttsLang, opts, signal) {
  if (voice) ttsBody.voice = voice;
  const resp = await fetch('/api/voice/tts', {
   method: 'POST',
+  credentials: 'same-origin',
   headers,
   body: JSON.stringify(ttsBody),
   signal,
@@ -953,6 +954,7 @@ async function stopVoiceInput() {
     if (token) headers['Authorization'] = 'Bearer ' + token;
     const resp = await fetch('/api/voice/transcribe?language=' + encodeURIComponent(reqLang), {
      method: 'POST',
+     credentials: 'same-origin',
      headers,
      body: stoppedBlob,
     });

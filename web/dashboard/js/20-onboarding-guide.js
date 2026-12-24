@@ -42,7 +42,7 @@ function buildInstallWizardSteps(target, includeTok) {
     descKo: '연결 글에는 허브 토큰을 넣지 않습니다. 앱봇이 물어보면 Peer ID를 Vault ID로, 허브 토큰(PEERS_BRIDGE_TOKEN)을 Vault PW로 복사해 알려 주세요.',
     descEn: 'The setup prompt never embeds the hub token. When the App Bot asks, copy the Peer ID as the Vault ID and the hub token (PEERS_BRIDGE_TOKEN) as the Vault PW.',
     cmds: [
-     { titleKo: '앱봇 대화창에 붙여넣는 연결 글 예시 (토큰 없음)', titleEn: 'Token-free App Bot prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, !!stripBearerPrefix(effectiveMcpToken())) },
+     { titleKo: '앱봇 대화창에 붙여넣는 연결 글 예시 (토큰 없음)', titleEn: 'Token-free App Bot prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken())) },
     ],
     liveCheck: true,
    },
@@ -652,7 +652,7 @@ function renderOnboardingDialog() {
    const hubIco = el('span', 'ob-status-ico'); hubIco.setAttribute('aria-hidden', 'true'); hubIco.append(createKubaiIcon('check', { size: 'sm' }));
    hubMain.append(hubIco, (() => {
     const d = document.createElement('div');
-    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 저장됨', 'Auth token saved') : t('로컬 무인증 모드', 'Local open mode'))));
+    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 사용 중', 'Auth token in use') : (typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? t('세션 쿠키 연결됨', 'Session cookie active') : t('로컬 무인증 모드', 'Local open mode')))));
     return d;
    })());
    hubItem.append(hubMain);
@@ -779,7 +779,7 @@ function renderOnboardingDialog() {
     frag.append(acts);
     const list = el('div', 'wiz-subcmd-list');
     renderSubCmdCards(list, [
-     { titleKo: '연결 글 예시 (토큰 없음)', titleEn: 'Token-free setup prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, !!stripBearerPrefix(effectiveMcpToken())) },
+     { titleKo: '연결 글 예시 (토큰 없음)', titleEn: 'Token-free setup prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken())) },
     ]);
     frag.append(list);
    } else if (onboardingChoice === 'cloud') {

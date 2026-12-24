@@ -12717,7 +12717,11 @@ async function uploadFiles(fileList, statusId) {
  for (const [index, file] of files.entries()) { status(statusId, 'Uploading ' + (index + 1) + '/' + files.length + ' · ' + text(file.name), 'progress'); const data = new FormData(); data.append('file', file); const result = await api('/api/attachments', {method: 'POST', body: data}); ids.push(result.id); }
  return ids;
 }
-let token = ''; try { token = localStorage.getItem('peers_bridge.token') || ''; } catch { status('globalError', 'Browser storage is unavailable. Tokens will be kept only for this page session.'); }
+// The hub token lives in memory only; the HttpOnly session cookie carries sign-in across reloads.
+// LEGACY_TOKEN_STORAGE_KEY is read once to migrate older installs, never written.
+const LEGACY_TOKEN_STORAGE_KEY = 'peers_bridge.token';
+let token = ''; let hubAuthRequired = true; let hubSessionAuthenticated = false; let hubSessionVia = '';
+function clearLegacyTokenStorage() { try { localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY); } catch {} }
 let pairLinks = 'on', messageBubbles = 'on';
 try {
  pairLinks = localStorage.getItem('peers_bridge.pairLinks') === 'off' ? 'off' : 'on';
@@ -13512,8 +13516,9 @@ function clearSavedTokenCountdown(resetLabel = true) {
 function setConnection(connected, label) { live = connected; $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
 function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
- if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !live);
- if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('저장됨', 'Saved') : t('허브 인증됨', 'Hub Ready');
+ const cookieSession = hubSessionAuthenticated && hubAuthRequired;
+ if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !cookieSession && !live);
+ if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('세션 쿠키 연결됨', 'Session cookie active') : t('허브 인증됨', 'Hub Ready'));
  if ($('installCopyHubToken')) $('installCopyHubToken').hidden = !curTok && !live;
  if (typeof syncMobilePairUi === 'function') syncMobilePairUi();
 }
@@ -13573,8 +13578,8 @@ function renderTokenFlow() {
   if (step3Num) step3Num.textContent = '3';
   if (step3Title) setKubBtnLabel(step3Title, t('3단계 · 이 허브에 연결하시겠습니까?', 'Step 3 · Connect to this hub?'));
   if (step3Sub) step3Sub.textContent = (s.clearMode || !s.candidate)
-   ? t('저장된 토큰을 비우고 로컬 허브에 바로 연결합니다.', 'Clear the saved token and connect to this local hub now.')
-   : t('검증된 토큰을 이 브라우저에 저장하고 허브에 연결합니다.', 'Save the verified token in this browser and connect to this hub.');
+   ? t('로그인 정보를 비우고 로컬 허브에 바로 연결합니다.', 'Clear the sign-in and connect to this local hub now.')
+   : t('검증된 토큰으로 로그인 세션을 만들고 허브에 연결합니다. 토큰은 저장하지 않습니다.', 'Start a sign-in session with the verified token and connect. The token is not stored.');
  } else if (s.phase === 'testing') {
   if (step3) { step3.hidden = false; step3.className = 'token-step is-pending'; }
   if (step3Num) step3Num.textContent = '3';
@@ -13731,7 +13736,7 @@ async function api(path, options = {}, epoch = generation) {
  if (typeof recordNetSample === 'function') recordNetSample(Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - _netT0));
  if (epoch !== generation) throw new Error('Connection changed. Please retry.');
  let body = {}; try { body = await response.json(); } catch { if (response.ok) throw new Error('The hub returned an invalid JSON response.'); }
- if (!response.ok) { if (response.status === 401) { if (source) source.close(); source = null; setConnection(false, 'TOKEN REQUIRED'); openToken(true); } throw new ApiError(response.status, body || {}); }
+ if (!response.ok) { if (response.status === 401) { hubSessionAuthenticated = false; hubSessionVia = ''; if (source) source.close(); source = null; setConnection(false, 'TOKEN REQUIRED'); openToken(true); } throw new ApiError(response.status, body || {}); }
  return body;
 }
 function syncRecentMessagesIntoRoomCache(recent) {
@@ -13959,31 +13964,76 @@ const STREAM_SESSION_REFRESH_MS = 30 * 60 * 1000;
 // Treat a cookie older than this as stale on wake and re-mint it before the stream reconnects.
 const STREAM_SESSION_STALE_MS = 25 * 60 * 1000;
 let streamSessionTimer = 0;
-// mintedAt/token describe the last cookie the hub accepted; inflight dedupes concurrent mints;
-// revoked is set when POST /api/auth/session itself rejects the token, which stops auto-recovery.
-const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', revoked: false };
-// Resolves 'ok' | 'fresh' | 'cleared' | 'unauthorized' | 'error'. Non-forced calls skip the POST
+// One-time move of a token stored by an older dashboard into the HttpOnly cookie. The key is
+// dropped only once the hub has judged it (2xx, 401, 403); a network or server error keeps it.
+let legacyMigration = null;
+function readLegacyToken() { try { return localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY) || ''; } catch { return ''; } }
+function migrateLegacyToken(legacy) {
+ if (legacyMigration) return legacyMigration;
+ const run = (async () => {
+  try {
+   const res = await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + legacy, 'Content-Type': 'application/json' }, body: '{}' });
+   if (res.ok || res.status === 401 || res.status === 403) clearLegacyTokenStorage();
+  } catch (_) { /* Retried on the next bootstrap. */ }
+ })();
+ legacyMigration = run;
+ run.finally(() => { if (legacyMigration === run) legacyMigration = null; });
+ return run;
+}
+// Explicit logout only. Waits for any mint in flight so it cannot re-set the cookie afterwards.
+// Resolves false when the hub could not be told to expire the cookie.
+async function clearStreamSession() {
+ const pending = [streamSession.inflight, legacyMigration];
+ const forget = () => {
+  streamSession.seq += 1; streamSession.inflight = null; streamSession.inflightToken = '';
+  streamSession.token = ''; streamSession.mintedAt = 0;
+  hubSessionAuthenticated = false; hubSessionVia = '';
+ };
+ forget();
+ await Promise.all(pending);
+ try {
+  const res = await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+  return res.ok;
+ } catch (_) { return false; } finally { forget(); }
+}
+// mintedAt/token describe the last session the hub accepted; inflight dedupes concurrent calls;
+// revoked is set when the hub rejects the token or cookie, which stops auto-recovery.
+// seq is bumped on logout so a late response cannot restore the signed-in state.
+const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', revoked: false, seq: 0 };
+// With a token in memory: mint the cookie with Bearer. Without one: only probe the cookie
+// (never DELETE, or a reload would sign the user out).
+// Resolves 'ok' | 'fresh' | 'unauthorized' | 'error'. Non-forced calls skip the POST
 // when the same token minted a cookie recently; force always re-mints (sleep-wake recovery).
 function syncStreamSession(options) {
  const force = Boolean(options && options.force);
  const held = token;
- if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
+ const seq = streamSession.seq;
+ const current = () => seq === streamSession.seq && held === token;
+ if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token || (hubSessionAuthenticated && hubAuthRequired)) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
  if (streamSession.inflight && streamSession.inflightToken === held) return streamSession.inflight;
  if (!force && held && held === streamSession.token && Date.now() - streamSession.mintedAt < STREAM_SESSION_STALE_MS) return Promise.resolve('fresh');
  const run = (async () => {
   try {
    if (!held) {
-    await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
-    streamSession.token = ''; streamSession.mintedAt = 0;
-    return 'cleared';
+    const probe = await fetch(API_BASE + '/auth/session', { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+    if (!probe.ok) return 'error';
+    const body = await probe.json();
+    if (current()) {
+     const signedIn = Boolean(body.authenticated);
+     hubAuthRequired = Boolean(body.auth_required);
+     hubSessionAuthenticated = signedIn;
+     hubSessionVia = signedIn ? (body.via || '') : '';
+     streamSession.token = ''; streamSession.mintedAt = signedIn ? Date.now() : 0; streamSession.revoked = !signedIn;
+    }
+    return body.authenticated ? 'ok' : 'unauthorized';
    }
    const res = await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
    if (res.status === 401 || res.status === 403) {
-    if (held === token) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; }
+    if (current()) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; hubSessionAuthenticated = false; hubSessionVia = ''; }
     return 'unauthorized';
    }
    if (!res.ok) return 'error';
-   if (held === token) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; }
+   if (current()) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; hubSessionAuthenticated = true; hubSessionVia = 'cookie'; }
    return 'ok';
   } catch (_) { return 'error'; /* Snapshot refresh reports connectivity errors. */ }
  })();
@@ -13994,8 +14044,8 @@ function syncStreamSession(options) {
 // A CLOSED EventSource means the browser gave up (an expired ohb_sse cookie after a long sleep
 // returns 401, which EventSource never retries). Re-mint the cookie and bootstrap again, but
 // rate-limited: first try right away, then 10s, 20s, 40s, capped at 60s. onopen resets the
-// backoff; a 401/403 from POST /api/auth/session stops recovery until a new token or bootstrap
-// mints a cookie successfully, so a revoked token can never cause a reconnect storm.
+// backoff; a rejected POST or an unauthenticated probe stops recovery until a new token or
+// bootstrap succeeds, so a revoked token can never cause a reconnect storm.
 const STREAM_RECOVERY_MIN_MS = 10 * 1000;
 const STREAM_RECOVERY_MAX_MS = 60 * 1000;
 const streamRecovery = { attempts: 0, nextAt: 0, timer: 0 };
@@ -14005,14 +14055,14 @@ function resetStreamRecovery() {
 }
 function recoverClosedStream(stream) {
  if (!stream || stream.readyState !== EventSource.CLOSED) return false;
- if (!token || streamSession.revoked || streamRecovery.timer) return false;
+ if (!(token || (hubSessionAuthenticated && hubAuthRequired)) || streamSession.revoked || streamRecovery.timer) return false;
  const delay = Math.max(0, streamRecovery.nextAt - Date.now());
  streamRecovery.timer = setTimeout(async () => {
   streamRecovery.timer = 0;
   streamRecovery.nextAt = Date.now() + Math.min(STREAM_RECOVERY_MAX_MS, STREAM_RECOVERY_MIN_MS * 2 ** streamRecovery.attempts);
   streamRecovery.attempts += 1;
   const result = await syncStreamSession({ force: true });
-  if (result === 'unauthorized') { setConnection(false, 'TOKEN REQUIRED'); return; }
+  if (result === 'unauthorized') { setConnection(false, 'TOKEN REQUIRED'); if (!token) openToken(true); return; }
   if (source && source.readyState !== EventSource.CLOSED) return;
   if (!bootstrapInFlight) bootstrap();
  }, delay);
@@ -14025,7 +14075,7 @@ document.addEventListener('visibilitychange', () => {
  if (document.visibilityState !== 'visible') { pageHiddenAt = Date.now(); return; }
  const hiddenFor = pageHiddenAt ? Date.now() - pageHiddenAt : 0;
  pageHiddenAt = 0;
- if (!token || streamSession.revoked) return;
+ if (!(token || (hubSessionAuthenticated && hubAuthRequired)) || streamSession.revoked) return;
  if (hiddenFor > STREAM_SESSION_STALE_MS || Date.now() - streamSession.mintedAt > STREAM_SESSION_STALE_MS) void syncStreamSession({ force: true });
 });
 function bootstrap() {
@@ -14039,7 +14089,17 @@ function bootstrap() {
  deltaSync.resetBarrier = null;
  deltaSync.resyncing = false;
  if (source) source.close(); source = null; setConnection(false, 'CONNECTING');
- syncStreamSession().then(() => refresh(epoch)).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
+ const legacy = token ? '' : readLegacyToken();
+ const session = legacy ? migrateLegacyToken(legacy).then(() => syncStreamSession()) : syncStreamSession();
+ session.then(result => {
+  if (epoch !== generation) return;
+  if (result === 'unauthorized') {
+   if (source) source.close(); source = null;
+   setConnection(false, 'TOKEN REQUIRED'); status('globalError', ''); openToken(true);
+   return;
+  }
+  return refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); if (typeof scheduleCeoInboxRefresh === 'function') scheduleCeoInboxRefresh(0); if (typeof scheduleSharedStatesRefresh === 'function') scheduleSharedStatesRefresh(0); });
+ }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
 }
 function connectLegacy(epoch) {
  deltaSync.mode = 'legacy';
@@ -17044,7 +17104,8 @@ function snippetHubToken(includeToken, tokenOverride) {
   return override.includes('<YOUR_HUB_TOKEN>') ? '<YOUR_HUB_TOKEN>' : '<YOUR_PEER_TOKEN>';
  }
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
- if (!activeTok) return '';
+ // Cookie-only session: the hub needs auth but there is no token to embed.
+ if (!activeTok) return typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? '<YOUR_HUB_TOKEN>' : '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
 function hubAuthorizationValue(includeToken, tokenOverride) {
@@ -17427,8 +17488,7 @@ function renderServiceGuide() {
   if (safeUrl) { openLink.href = safeUrl; _setLbl(openLink, safeUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') + t(' 열기', ' Open')); }
  }
  if (isWeb) {
-  const activeTok = stripBearerPrefix(effectiveMcpToken());
-  const hasSavedToken = !!activeTok;
+  const hasSavedToken = typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken());
   const tokChk = $('svcGuideIncludeToken');
   if (tokChk) { tokChk.checked = false; tokChk.disabled = true; }
   if ($('svcGuideIncludeTokenWrap')) $('svcGuideIncludeTokenWrap').hidden = true;
@@ -17779,8 +17839,22 @@ let mcpDialogPeerId = '', mcpDialogFormat = 'url', resolvedHubToken = '', mcpPcB
 function effectiveMcpToken() {
  return token || resolvedHubToken || '';
 }
+// True when the hub needs auth and this page holds it, as a token or as a session.
+function hasHubAuthConfigured() {
+ return Boolean(stripBearerPrefix(effectiveMcpToken()) || (typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionAuthenticated !== 'undefined' && hubSessionAuthenticated));
+}
+// Signed in by cookie, so the page has no master token to copy or embed.
+function isCookieOnlyHubSession() {
+ return Boolean(!effectiveMcpToken() && typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie');
+}
+function promptForMasterToken() {
+ showToast(t('세션 쿠키로 연결 중이라 허브 토큰을 갖고 있지 않습니다. 토큰이 필요하면 다시 입력해 주세요.', 'Signed in with a session cookie, so this page holds no hub token. Enter it again to use it.'), 'warn');
+ openToken(false);
+}
 async function ensureMcpTokenLoaded() {
  if (effectiveMcpToken()) return;
+ // /api/auth-token is Bearer only: asking with a cookie returns 401 and forces a logout.
+ if (typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie') return;
  try {
   const res = await api('/api/auth-token');
   if (res && typeof res.token === 'string' && res.token.trim()) {
@@ -17829,7 +17903,7 @@ async function ensurePeerTokenLoaded(peerId, opts = {}) {
   if (typeof ensureMcpTokenLoaded === 'function') { try { await ensureMcpTokenLoaded(); } catch {} }
   // Peer tokens need CLAUDE_PEERS_HUB_TOKEN on the hub; on an open (no-auth)
   // hub snippets omit auth entirely, so do not issue or cache anything.
-  if (!stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) return '';
+  if (!(typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : Boolean(stripBearerPrefix(effectiveMcpToken())))) return '';
   if (typeof api !== 'function') return '';
   // Best-effort prune of prior never-used dashboard-onboarding tokens so a new
   // mint does not stack stale rows. Tokens with any other label, revoked
@@ -18078,7 +18152,7 @@ function renderMcpDialog() {
  const baseUrl = location.origin + '/mcp' + (boundPeerId ? ('?peer=' + encodeURIComponent(boundPeerId)) : '');
  const activeTok = effectiveMcpToken();
  const rawTok = stripBearerPrefix(activeTok);
- const hasSavedToken = !!rawTok;
+ const hasSavedToken = typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!rawTok;
  const includeTokChecked = !!($('mcpIncludeToken') && $('mcpIncludeToken').checked);
  // PR-4e: key strictly on boundPeerId (mcpDialogPeerId), NOT the displayed.peers
  // lookup, so a paused/stale/missing peer row can NEVER leak the master token.
@@ -18091,7 +18165,7 @@ function renderMcpDialog() {
   ? hubAuthorizationValue(includeTokChecked, peerTokenOverride)
   : hubAuthorizationValue(includeTokChecked);
  const tokenToggle = $('mcpIncludeToken');
- if (tokenToggle) tokenToggle.disabled = !hasSavedToken;
+ if (tokenToggle) tokenToggle.disabled = !rawTok;
  setTextIfChanged($('mcpUrlBox'), baseUrl);
  setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 · 열린 허브라 허브 토큰이 필요 없습니다', 'No auth required · this open hub does not need a hub token'));
  if ($('mcpCopyAuthBtn')) $('mcpCopyAuthBtn').hidden = !authVal;
@@ -18357,7 +18431,7 @@ function copyPeerBoundToken(peerId, btn) {
   if (!pid || typeof ensurePeerTokenLoaded !== 'function') return false;
   const tok = await ensurePeerTokenLoaded(pid, { silent: true });
   if (tok) { await copyPlainText(tok, btn); return true; }
-  if (stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) {
+  if (typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken())) {
    showToast(t('이 봇 전용 토큰이 없어 복사하지 않았습니다. 마스터 허브 토큰은 노출되지 않습니다.', 'No bot-dedicated token is available, so nothing was copied. The master hub token is never exposed.'), 'warn');
    return true;
   }
@@ -18367,6 +18441,7 @@ function copyPeerBoundToken(peerId, btn) {
 }
 if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').addEventListener('click',async () => {
  if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpCopyPickleTokenBtn')); return; }
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyPickleTokenBtn'));
@@ -18374,6 +18449,7 @@ if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').addEventListener('cli
 });
 if ($('mcpCopyCloudTokenBtn')) $('mcpCopyCloudTokenBtn').addEventListener('click',async () => {
  if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpCopyCloudTokenBtn')); return; }
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyCloudTokenBtn'));
@@ -18451,6 +18527,7 @@ $('svcGuideDialog').addEventListener('click',event => { if (event.target === $('
 $('svcGuidePromptCopy').addEventListener('click',() => copyTextWithFeedback($('svcGuidePromptCopy'), $('svcGuidePromptCmd').textContent));
 if ($('svcGuideCopyTokenBtn')) $('svcGuideCopyTokenBtn').addEventListener('click',async () => {
  if (svcGuidePeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(svcGuidePeerId, $('svcGuideCopyTokenBtn')); return; }
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('svcGuideCopyTokenBtn'));
@@ -18507,6 +18584,7 @@ $('flowPeer').addEventListener('change',() => selectPeer($('flowPeer').value,{sw
 $('tokenButton').addEventListener('click',() => openToken()); $('closeToken').addEventListener('click',() => $('tokenDialog').close());
 if ($('copyHubOrigin')) $('copyHubOrigin').addEventListener('click',() => copyPlainText(location.origin, $('copyHubOrigin')));
 if ($('copySavedToken')) $('copySavedToken').addEventListener('click', async () => {
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = effectiveMcpToken();
  if (!cur) {
@@ -18619,6 +18697,7 @@ function syncMobilePairUi() {
 }
 if ($('pairIncludeToken')) {
  $('pairIncludeToken').addEventListener('change', async () => {
+  if ($('pairIncludeToken').checked && isCookieOnlyHubSession()) { $('pairIncludeToken').checked = false; promptForMasterToken(); }
   if ($('pairIncludeToken').checked && !effectiveMcpToken()) await ensureMcpTokenLoaded();
   syncMobilePairUi();
  });
@@ -18651,6 +18730,7 @@ if ($('toggleMobilePairQrBtn')) {
 }
 if ($('installCopyHubOrigin')) $('installCopyHubOrigin').addEventListener('click',() => copyPlainText(location.origin, $('installCopyHubOrigin')));
 if ($('installCopyHubToken')) $('installCopyHubToken').addEventListener('click',async () => {
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = effectiveMcpToken();
  if (cur) {
@@ -18661,28 +18741,44 @@ if ($('installCopyHubToken')) $('installCopyHubToken').addEventListener('click',
  }
 });
 function saveToken(value) {
- token = value;
- try { if (value) localStorage.setItem('peers_bridge.token', value); else localStorage.removeItem('peers_bridge.token'); }
- catch { status('globalError', 'Browser storage is unavailable. This token will last only for this page session.'); }
+ token = value || '';
+ resolvedHubToken = '';
+ clearLegacyTokenStorage();
+ streamSession.token = ''; streamSession.mintedAt = 0; streamSession.revoked = false;
+ if (typeof hiddenTaskRoomPrefsLoadedFor !== 'undefined') hiddenTaskRoomPrefsLoadedFor = '';
  tokenFlowSeq++;
  tokenFlowState.active = false;
  tokenDialogRequired = false;
  $('tokenInput').value = '';
  $('tokenDialog').close();
- bootstrap();
- showToast(t('✅ 허브에 연결되었습니다', '✅ Connected to hub'));
+ if (value) {
+  bootstrap();
+  showToast(t('✅ 허브에 연결되었습니다', '✅ Connected to hub'));
+  return;
+ }
+ peerOnboardingTokens.clear();
+ generation++;
+ resetStreamRecovery();
+ if (source) source.close(); source = null;
+ setConnection(false, 'CONNECTING');
+ // bootstrap() probes the cookie, so it must run after the DELETE has finished.
+ clearStreamSession().then(cleared => {
+  if (!cleared) showToast(t('로그아웃하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.', 'Logout failed. Check your network and try again.'), 'warn');
+  bootstrap();
+ });
 }
 $('tokenForm').addEventListener('submit', event => {
  event.preventDefault();
  const candidate = $('tokenInput').value.trim();
- if (!candidate && tokenDialogRequired) {
+ if (!candidate && (tokenDialogRequired || (hubAuthRequired && hubSessionAuthenticated))) {
   status('tokenError', t('허브 토큰을 입력하세요.', 'Please enter the hub token.'));
   $('tokenInput').focus();
   return;
  }
  runTokenProbe(candidate, !candidate);
 });
-$('clearToken').addEventListener('click', () => runTokenProbe('', true));
+// Logout: a probe would succeed on the live cookie, so clear it directly.
+$('clearToken').addEventListener('click', () => saveToken(''));
 $('tokenFlowConfirmBtn').addEventListener('click', () => {
  if (tokenFlowState.phase !== 'ok') return;
  saveToken(tokenFlowState.candidate);
@@ -18873,7 +18969,7 @@ function buildInstallWizardSteps(target, includeTok) {
     descKo: '연결 글에는 허브 토큰을 넣지 않습니다. 앱봇이 물어보면 Peer ID를 Vault ID로, 허브 토큰(PEERS_BRIDGE_TOKEN)을 Vault PW로 복사해 알려 주세요.',
     descEn: 'The setup prompt never embeds the hub token. When the App Bot asks, copy the Peer ID as the Vault ID and the hub token (PEERS_BRIDGE_TOKEN) as the Vault PW.',
     cmds: [
-     { titleKo: '앱봇 대화창에 붙여넣는 연결 글 예시 (토큰 없음)', titleEn: 'Token-free App Bot prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, !!stripBearerPrefix(effectiveMcpToken())) },
+     { titleKo: '앱봇 대화창에 붙여넣는 연결 글 예시 (토큰 없음)', titleEn: 'Token-free App Bot prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken())) },
     ],
     liveCheck: true,
    },
@@ -19483,7 +19579,7 @@ function renderOnboardingDialog() {
    const hubIco = el('span', 'ob-status-ico'); hubIco.setAttribute('aria-hidden', 'true'); hubIco.append(createKubaiIcon('check', { size: 'sm' }));
    hubMain.append(hubIco, (() => {
     const d = document.createElement('div');
-    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 저장됨', 'Auth token saved') : t('로컬 무인증 모드', 'Local open mode'))));
+    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 사용 중', 'Auth token in use') : (typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? t('세션 쿠키 연결됨', 'Session cookie active') : t('로컬 무인증 모드', 'Local open mode')))));
     return d;
    })());
    hubItem.append(hubMain);
@@ -19610,7 +19706,7 @@ function renderOnboardingDialog() {
     frag.append(acts);
     const list = el('div', 'wiz-subcmd-list');
     renderSubCmdCards(list, [
-     { titleKo: '연결 글 예시 (토큰 없음)', titleEn: 'Token-free setup prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, !!stripBearerPrefix(effectiveMcpToken())) },
+     { titleKo: '연결 글 예시 (토큰 없음)', titleEn: 'Token-free setup prompt example', cmd: buildAppBotVaultPrompt('<YOUR_PEER_ID>', 'AppBot', origin, typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken())) },
     ]);
     frag.append(list);
    } else if (onboardingChoice === 'cloud') {
@@ -23482,7 +23578,6 @@ function initSharedStates() {
   if (sharedStatesState.open) { event.preventDefault(); closeSharedStatesDrawer(true); }
  });
  renderSharedStates();
- void refreshSharedStates();
 }
 initSharedStates();
 async function refreshCeoInbox({ silent = false } = {}) {
@@ -23616,7 +23711,7 @@ function initCeoInbox() {
  document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && ceoInboxState.open) closeCeoInboxDrawer();
  });
- scheduleCeoInboxRefresh(0);
+ // The first load runs from bootstrap(), after the session probe, so a signed-out page logs no 401.
 }
 initCeoInbox();
 function computeVisibleSidebarUnreadCount(details = null) {
@@ -24078,8 +24173,9 @@ function isHiddenTaskRoomsApiUnsupported(error) {
  return status === 404 || status === 405 || status === 501;
 }
 function ensureHiddenTaskRoomPrefsLoaded() {
- if (!token || hiddenTaskRoomPrefsLoadedFor === token) return;
- hiddenTaskRoomPrefsLoadedFor = token;
+ const authKey = token || (typeof hubSessionAuthenticated !== 'undefined' && hubSessionAuthenticated && hubAuthRequired ? 'cookie-session' : '');
+ if (!authKey || hiddenTaskRoomPrefsLoadedFor === authKey) return;
+ hiddenTaskRoomPrefsLoadedFor = authKey;
  const epoch = generation, revision = hiddenTaskRoomPrefsRevision, archivedRevision = archivedGroupRoomPrefsRevision;
  api('/api/rooms/hidden', { method: 'GET' }, epoch).then(res => {
   if (epoch !== generation || revision !== hiddenTaskRoomPrefsRevision || !res || !res.ok) return;
@@ -35628,6 +35724,7 @@ async function fetchTtsChunkBlob(chunkText, ttsLang, opts, signal) {
  if (voice) ttsBody.voice = voice;
  const resp = await fetch('/api/voice/tts', {
   method: 'POST',
+  credentials: 'same-origin',
   headers,
   body: JSON.stringify(ttsBody),
   signal,
@@ -35919,6 +36016,7 @@ async function stopVoiceInput() {
     if (token) headers['Authorization'] = 'Bearer ' + token;
     const resp = await fetch('/api/voice/transcribe?language=' + encodeURIComponent(reqLang), {
      method: 'POST',
+     credentials: 'same-origin',
      headers,
      body: stoppedBlob,
     });
@@ -37425,7 +37523,7 @@ async function toggleTurnCallMic() {
      const reqLang = voiceServerCfg.language || (lang === 'en' ? 'en' : 'ko');
      const headers = { 'Content-Type': blob.type || 'audio/webm' };
      if (token) headers['Authorization'] = 'Bearer ' + token;
-     const resp = await fetch('/api/voice/transcribe?language=' + encodeURIComponent(reqLang), { method: 'POST', headers, body: blob });
+     const resp = await fetch('/api/voice/transcribe?language=' + encodeURIComponent(reqLang), { method: 'POST', credentials: 'same-origin', headers, body: blob });
      const data = await resp.json().catch(() => ({}));
      if (!resp.ok || !data.ok) throw new Error(data.message || ('HTTP ' + resp.status));
      const transcript = text(data.text || '').trim();
@@ -41171,7 +41269,7 @@ function syncR5StaticLang() {
   const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
   let promptText = '';
   if (draft.botType === 'appbot') {
-   promptText = buildAppBotVaultPrompt('<YOUR_PEER_ID>', draft.alias, origin, Boolean(activeTok));
+   promptText = buildAppBotVaultPrompt('<YOUR_PEER_ID>', draft.alias, origin, typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : Boolean(activeTok));
   } else if (draft.botType === 'cloud') {
    promptText = buildCloudAgentPrompt(draft.alias, { provider: draft.presetKey }, { includeToken: false });
   } else if (draft.presetKey === 'openbot') {

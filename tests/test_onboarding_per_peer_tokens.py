@@ -103,6 +103,7 @@ var location = { origin: 'https://hub.test' };
 var currentTok = 'tok123';
 var effectiveMcpToken = () => currentTok;
 function ensureMcpTokenLoaded() {}
+function isCookieOnlyHubSession() { return false; }
 """
 
 
@@ -178,6 +179,44 @@ console.log(JSON.stringify(out));
         self.assertIn("peerOnboardingTokens = new Map()", PEER_TOKEN_BLOCK)
         self.assertIn("label: 'dashboard-onboarding'", PEER_TOKEN_BLOCK)
         self.assertIn("/api/peers/' + encodeURIComponent(id) + '/tokens'", PEER_TOKEN_BLOCK)
+
+
+class CookieOnlyPeerTokenTest(unittest.TestCase):
+    """A cookie session holds no master token but must still mint per-peer tokens."""
+
+    def test_cookie_only_mints_and_open_hub_does_not(self) -> None:
+        source = (DASHBOARD_SRC / "js" / "17-inspector-snippets.js").read_text(encoding="utf-8")
+        start = source.index("function hasHubAuthConfigured()")
+        helper = source[start:source.index("\n}\n", start) + 3]
+        out = run_node_json(
+            COMMON_MOCKS
+            + """
+let hubAuthRequired = true, hubSessionAuthenticated = true;
+const posts = [];
+function api(path, options) {
+ if (options && options.method === 'POST') posts.push(path);
+ return Promise.resolve({ tokens: [], token: 'ohb_pt_cookie' });
+}
+function showToast() {}
+function renderMcpDialogIfOpen() {}
+function renderServiceGuideIfOpen() {}
+"""
+            + helper
+            + PEER_TOKEN_BLOCK
+            + """
+(async () => {
+ currentTok = '';
+ const out = { configured: hasHubAuthConfigured(), master: effectiveMcpToken() };
+ out.cookie = await ensurePeerTokenLoaded('p-cookie');
+ hubAuthRequired = false;
+ out.open = await ensurePeerTokenLoaded('p-open');
+ out.posts = posts;
+ console.log(JSON.stringify(out));
+})();
+"""
+        )
+        self.assertEqual({"configured": True, "master": "", "cookie": "ohb_pt_cookie", "open": "",
+                          "posts": ["/api/peers/p-cookie/tokens"]}, out)
 
 
 class EnsurePeerTokenLoadedTest(unittest.TestCase):
