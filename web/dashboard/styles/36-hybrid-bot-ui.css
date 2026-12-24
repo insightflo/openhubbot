@@ -584,3 +584,22 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .hbt-tour-acts .hbt-tour-next{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text);font-weight:700}
 .hbt-tour-acts .hbt-tour-prev:disabled{opacity:.45;cursor:wait}
 .hbt-tour-acts button:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+
+/* --- Stage 4 PR-2: home three-axis strip (js/08-home-axis.js) --- */
+/* Sits under .canvas-head on the home topology surface. Colour rules skip
+   .chat-launch so the approved yellow Chat button keeps its own palette.
+   No motion of its own: the buttons ride the global button motion. */
+.home-axis-strip{display:flex;gap:8px;flex-shrink:0;min-width:0;margin:0 24px 8px}
+.home-axis-btn{display:inline-flex;flex:0 1 160px;align-items:center;justify-content:center;gap:6px;min-width:0;min-height:38px;padding:6px 14px;border-radius:10px;font-size:13px;font-weight:700;white-space:nowrap}
+.home-axis-btn:not(.chat-launch){border:1px solid var(--border);background:var(--panel);color:var(--text)}
+.home-axis-btn:not(.chat-launch)[aria-pressed="true"]{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}
+.home-axis-btn:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+@media (hover: hover){.home-axis-btn:not(.chat-launch):hover{border-color:var(--teal);background:var(--btn-active-bg);color:var(--btn-active-text)}}
+.home-axis-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border:1px solid var(--border);border-radius:999px;background:var(--panel);color:var(--soft);font:700 10px/1 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums}
+.home-axis-cnt[hidden]{display:none}
+.chat-launch .home-axis-cnt{border-color:currentColor;background:inherit;color:inherit}
+body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:none!important}
+@media (max-width:760px){
+ .home-axis-strip{gap:6px;margin:0 12px 6px}
+ .home-axis-btn{flex:1 1 0;min-height:36px;padding:4px 8px;font-size:12px}
+}
