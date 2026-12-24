@@ -30,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAT_DRAWERS_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html"
-ROOM_CONTROLS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+ROOM_CONTROLS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-main.js"
 SHORTCUTS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "25-command-palette-shortcuts.js"
 HUBBOT_REPORTS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "71-hubbot-reports.js"
 HUBBOT_JOBS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "78-hubbot-jobs.js"
