@@ -1089,6 +1089,73 @@ class PeerTokenTests(unittest.TestCase):
         self.assertEqual(status, 201, payload)
         self.assertEqual(payload["state"]["bot_id"], a)
 
+    def _task_row(self, task_id: int) -> dict:
+        rows = self._db_rows("SELECT status, updates_json FROM tasks WHERE id = ?", (task_id,))
+        self.assertEqual(len(rows), 1, rows)
+        return rows[0]
+
+    def test_task_patch_binds_from_id_and_defaults_actor(self) -> None:
+        a = self._register_bot("TaskPatchBindA")
+        b = self._register_bot("TaskPatchBindB")
+        token = self._issue(a)
+        # CEO-created task (hub token, no bot actor).
+        status, created = self.req("POST", "/api/tasks", {"title": "ceo task", "assignee": a})
+        self.assertEqual(status, 201, created)
+        task_id = (created.get("task") or created)["id"]
+        routes = (
+            ("PATCH", f"/api/tasks/{task_id}", {}),
+            ("POST", "/update-task", {"id": task_id}),
+        )
+        # Spoofed from_id (or any other actor field) naming another bot / the dashboard: 403.
+        for method, path, base in routes:
+            for spoof in ({"from_id": b}, {"from_id": "dashboard"}, {"by": b}, {"actor": b}, {"updated_by": b}):
+                with self.subTest(path=path, spoof=spoof):
+                    status, payload = self.req(method, path, {**base, "add_update": "spoof", **spoof}, token=token)
+                    self._assert_forbidden(status, payload)
+        self.assertNotIn("spoof", self._task_row(task_id)["updates_json"])
+        # Omitted actor fields: the log records A, never "dashboard".
+        for method, path, base in routes:
+            note = f"note-{secrets.token_hex(4)}"
+            with self.subTest(honest=path):
+                status, payload = self.req(method, path, {**base, "add_update": note}, token=token)
+                self.assertEqual(status, 200, payload)
+                updates = json.loads(self._task_row(task_id)["updates_json"])
+                entry = [u for u in updates if u.get("text") == note]
+                self.assertEqual(len(entry), 1, updates)
+                self.assertEqual(entry[0]["by"], a)
+        # Completion of a CEO-created task by the bot, even with no actor/by, is refused.
+        for method, path, base in routes:
+            for extra in ({}, {"from_id": a}):
+                with self.subTest(done=path, extra=extra):
+                    status, payload = self.req(method, path, {**base, "status": "done", **extra}, token=token)
+                    self.assertEqual(status, 403, payload)
+                    self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
+        self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # MCP update_task under a peer token hits the same guard.
+        status, payload = self._mcp(token, "update_task", {"task_id": task_id, "status": "done"})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["result"]["isError"], payload)
+        # The MCP tool error carries the ceo_confirmation_required message.
+        self.assertIn("사용자 확인으로만 완료", payload["result"]["content"][0]["text"])
+        self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # MCP update_task cannot spoof another bot either.
+        status, payload = self._mcp(token, "update_task", {"task_id": task_id, "from_id": b, "latest_update": "mcp spoof"})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["result"]["isError"], payload)
+        # Moving it to review is still allowed (via REST and MCP), logged as A.
+        status, payload = self._mcp(token, "update_task", {"task_id": task_id, "status": "review"})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["result"]["isError"], payload)
+        self.assertEqual(self._task_row(task_id)["status"], "review")
+        # HUB_TOKEN callers are unaffected: from_id is free, omitted actor = dashboard (CEO) and may complete.
+        status, payload = self.req("PATCH", f"/api/tasks/{task_id}", {"from_id": b, "add_update": "hub-note"})
+        self.assertEqual(status, 200, payload)
+        updates = json.loads(self._task_row(task_id)["updates_json"])
+        self.assertEqual([u["by"] for u in updates if u.get("text") == "hub-note"], [b])
+        status, payload = self.req("POST", "/update-task", {"id": task_id, "status": "done"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._task_row(task_id)["status"], "done")
+
     def test_mcp_binds_sender_to_token_peer(self) -> None:
         a = self._register_bot("McpBindA")
         b = self._register_bot("McpBindB")

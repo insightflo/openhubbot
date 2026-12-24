@@ -491,6 +491,15 @@ function bindPeerIdentity(
   for (const key of assignKeys) body[key] = boundPeerId;
   return boundPeerId;
 }
+/**
+ * Task patch (PATCH /api/tasks/:id, /update-task) actor claims. `from_id` is
+ * checked too because handlePatchTask logs it when `by` is absent. For a peer
+ * token the actor fields the CEO completion guard (`actor`, `updated_by`) and
+ * the update log (`by`) read are then forced to caller.peerId, so an omitted
+ * actor never reads as "dashboard" (human/CEO).
+ */
+const TASK_PATCH_ACTOR_KEYS = ["actor", "updated_by", "by", "from_id"];
+const TASK_PATCH_ACTOR_ASSIGN_KEYS = ["actor", "updated_by", "by"];
 /** Self-identity keys of heartbeat / activity / set-summary / poll-messages. */
 const PEER_SELF_KEYS = ["id", "peer_id"];
 /** Sender keys of /send-message and POST /api/messages. */
@@ -23162,7 +23171,10 @@ async function executeMcpTool(
       // Explicit JSON null is meaningful here: it clears an existing
       // deadline. Omit the key only when due_at was not supplied at all.
       if (args.due_at === null || typeof args.due_at === "string") patchBody.due_at = args.due_at;
-      return { ok: true, task: handlePatchTask(tid, patchBody) };
+      // Strict peer-token mode: the token's peer is the actor the CEO
+      // completion guard sees (patchBody only carries whitelisted fields, so
+      // the tool args cannot inject actor/updated_by).
+      return { ok: true, task: handlePatchTask(tid, patchBody, strictSender ? { actorId: boundPeerId } : undefined) };
     }
     case "record_shared_state": {
       const raw = strictSender ? resolveSender(args.bot_id) : (args.bot_id ?? boundPeerId);
@@ -25723,7 +25735,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (method === "PATCH" && taskRoute) {
         // Assignees stay free (bots delegate to each other); only the actor
         // that the CEO completion guard reads is bound to the token's peer.
-        const boundActor = bindPeerIdentity(req, body, ["actor", "updated_by", "by"], []);
+        const boundActor = bindPeerIdentity(req, body, TASK_PATCH_ACTOR_KEYS, TASK_PATCH_ACTOR_ASSIGN_KEYS);
         return Response.json(handlePatchTask(Number(taskRoute[1]), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }));
       }
       if (method === "PATCH" && scheduleRoute) {
@@ -26346,7 +26358,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!Number.isInteger(body.id) || Number(body.id) <= 0) {
             throw new RequestValidationError("id must be a positive integer");
           }
-          const boundActor = bindPeerIdentity(req, body, ["actor", "updated_by", "by"], []);
+          const boundActor = bindPeerIdentity(req, body, TASK_PATCH_ACTOR_KEYS, TASK_PATCH_ACTOR_ASSIGN_KEYS);
           return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }) });
         case "/record-shared-state": {
           bindPeerIdentity(req, body, ["bot_id", "from_id"]);
