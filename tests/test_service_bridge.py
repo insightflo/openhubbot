@@ -1105,7 +1105,11 @@ class TestServiceBridgeLiveBroker(unittest.TestCase):
             cfg_json = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(cfg_json["ok"])
         self.assertEqual(cfg_json["alias"], "MuseCloud")
-        self.assertEqual(cfg_json["broker_auth"], self.token)
+        # The bot gets its own peer token, never the hub token
+        self.assertNotEqual(cfg_json["broker_auth"], self.token)
+        self.assertTrue(cfg_json["broker_auth"].startswith("ohb_pt_"), cfg_json["broker_auth"])
+        boot_client = PeersClient(self.base, cfg_json["broker_auth"], name="MuseCloud", state_dir=state_dir)
+        self.assertEqual(boot_client.register(), pid)
         self.assertIn("peers_client.py", cfg_json["client_url"])
         self.assertIn("skills/peers/SKILL.md", cfg_json["skill_url"])
         # Client and skill come from this hub (version-matched), not GitHub main
@@ -1131,6 +1135,9 @@ class TestServiceBridgeLiveBroker(unittest.TestCase):
         self.assertEqual(len(curl_lines), 1)
         self.assertIn("--config -", curl_lines[0])
         self.assertNotIn(self.token, curl_lines[0])
+        # The script carries the bot's own peer token, never the hub token
+        self.assertNotIn(self.token, script)
+        self.assertIn("ohb_pt_", script)
         with tempfile.TemporaryDirectory() as boot_root:
             run_env = os.environ.copy()
             run_env["PEERS_STATE_ROOT"] = boot_root
