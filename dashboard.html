@@ -13720,15 +13720,79 @@ function loadOlderRoomHistory(roomId) {
 // short-lived HttpOnly cookie that the hub accepts only on GET streams and attachment downloads.
 // API_BASE is always a same-origin path, so the browser attaches the cookie automatically.
 const STREAM_SESSION_REFRESH_MS = 30 * 60 * 1000;
+// Timers freeze while a laptop sleeps, so the 30 min refresh can miss the cookie expiry.
+// Treat a cookie older than this as stale on wake and re-mint it before the stream reconnects.
+const STREAM_SESSION_STALE_MS = 25 * 60 * 1000;
 let streamSessionTimer = 0;
-async function syncStreamSession() {
+// mintedAt/token describe the last cookie the hub accepted; inflight dedupes concurrent mints;
+// revoked is set when POST /api/auth/session itself rejects the token, which stops auto-recovery.
+const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', revoked: false };
+// Resolves 'ok' | 'fresh' | 'cleared' | 'unauthorized' | 'error'. Non-forced calls skip the POST
+// when the same token minted a cookie recently; force always re-mints (sleep-wake recovery).
+function syncStreamSession(options) {
+ const force = Boolean(options && options.force);
  const held = token;
- try {
-  if (held) await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
-  else await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
- } catch (_) { /* Snapshot refresh reports connectivity errors. */ }
- if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token) void syncStreamSession(); }, STREAM_SESSION_REFRESH_MS);
+ if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
+ if (streamSession.inflight && streamSession.inflightToken === held) return streamSession.inflight;
+ if (!force && held && held === streamSession.token && Date.now() - streamSession.mintedAt < STREAM_SESSION_STALE_MS) return Promise.resolve('fresh');
+ const run = (async () => {
+  try {
+   if (!held) {
+    await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+    streamSession.token = ''; streamSession.mintedAt = 0;
+    return 'cleared';
+   }
+   const res = await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
+   if (res.status === 401 || res.status === 403) {
+    if (held === token) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; }
+    return 'unauthorized';
+   }
+   if (!res.ok) return 'error';
+   if (held === token) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; }
+   return 'ok';
+  } catch (_) { return 'error'; /* Snapshot refresh reports connectivity errors. */ }
+ })();
+ streamSession.inflight = run; streamSession.inflightToken = held;
+ run.finally(() => { if (streamSession.inflight === run) { streamSession.inflight = null; streamSession.inflightToken = ''; } });
+ return run;
 }
+// A CLOSED EventSource means the browser gave up (an expired ohb_sse cookie after a long sleep
+// returns 401, which EventSource never retries). Re-mint the cookie and bootstrap again, but
+// rate-limited: first try right away, then 10s, 20s, 40s, capped at 60s. onopen resets the
+// backoff; a 401/403 from POST /api/auth/session stops recovery until a new token or bootstrap
+// mints a cookie successfully, so a revoked token can never cause a reconnect storm.
+const STREAM_RECOVERY_MIN_MS = 10 * 1000;
+const STREAM_RECOVERY_MAX_MS = 60 * 1000;
+const streamRecovery = { attempts: 0, nextAt: 0, timer: 0 };
+function resetStreamRecovery() {
+ streamRecovery.attempts = 0; streamRecovery.nextAt = 0;
+ if (streamRecovery.timer) { clearTimeout(streamRecovery.timer); streamRecovery.timer = 0; }
+}
+function recoverClosedStream(stream) {
+ if (!stream || stream.readyState !== EventSource.CLOSED) return false;
+ if (!token || streamSession.revoked || streamRecovery.timer) return false;
+ const delay = Math.max(0, streamRecovery.nextAt - Date.now());
+ streamRecovery.timer = setTimeout(async () => {
+  streamRecovery.timer = 0;
+  streamRecovery.nextAt = Date.now() + Math.min(STREAM_RECOVERY_MAX_MS, STREAM_RECOVERY_MIN_MS * 2 ** streamRecovery.attempts);
+  streamRecovery.attempts += 1;
+  const result = await syncStreamSession({ force: true });
+  if (result === 'unauthorized') { setConnection(false, 'TOKEN REQUIRED'); return; }
+  if (source && source.readyState !== EventSource.CLOSED) return;
+  if (!bootstrapInFlight) bootstrap();
+ }, delay);
+ return true;
+}
+// Runs before the generic reconnectIfNeeded listener, so the in-flight mint is shared with the
+// bootstrap it triggers and the new EventSource already carries a fresh cookie.
+let pageHiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+ if (document.visibilityState !== 'visible') { pageHiddenAt = Date.now(); return; }
+ const hiddenFor = pageHiddenAt ? Date.now() - pageHiddenAt : 0;
+ pageHiddenAt = 0;
+ if (!token || streamSession.revoked) return;
+ if (hiddenFor > STREAM_SESSION_STALE_MS || Date.now() - streamSession.mintedAt > STREAM_SESSION_STALE_MS) void syncStreamSession({ force: true });
+});
 function bootstrap() {
  const epoch = ++generation;
  bootstrapInFlight = true;
@@ -13747,7 +13811,7 @@ function connectLegacy(epoch) {
  const stream = new EventSource(API_BASE + '/stream'); source = stream;
  let hasOpenedStream = false;
  let wasDisconnected = false;
- stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return; if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch).catch(error => { if (epoch === generation) status('globalError', error.message); }); };
+ stream.onopen = () => { if (epoch !== generation || source !== stream) return; resetStreamRecovery(); setConnection(true); status('globalError', ''); const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return; if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch).catch(error => { if (epoch === generation) status('globalError', error.message); }); };
  stream.addEventListener('snapshot', event => { if (epoch !== generation || source !== stream) return; try { accept(JSON.parse(event.data)); scheduleCeoInboxRefresh(); scheduleSharedStatesRefresh(); status('globalError', ''); } catch { status('globalError', 'Could not read a broker snapshot. Waiting for the next update.'); } });
  stream.addEventListener('shared_states_updated', () => { if (epoch === generation && source === stream) scheduleSharedStatesRefresh(); });
  stream.addEventListener('message', event => {
@@ -13777,7 +13841,7 @@ function connectLegacy(epoch) {
    renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();
   } catch { status('globalError', 'Could not read a message delivery event.'); }
  });
- stream.onerror = async () => { if (epoch !== generation || source !== stream) return; wasDisconnected = true; setConnection(false); if (probing) return; probing = true; try { await refresh(epoch); } catch (error) { if (epoch === generation) status('globalError', error.message); } finally { probing = false; } };
+ stream.onerror = async () => { if (epoch !== generation || source !== stream) return; wasDisconnected = true; setConnection(false); if (recoverClosedStream(stream)) return; if (probing) return; probing = true; try { await refresh(epoch); } catch (error) { if (epoch === generation) status('globalError', error.message); } finally { probing = false; } };
 }
 
 function deltaStreamUrl(baseSeq, epochValue) {
@@ -13928,8 +13992,8 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
  deltaSync.resetBarrier = null;
  const stream = new EventSource(deltaStreamUrl(baseSeq, baseEpoch));
  source = stream;
- stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); };
- stream.onerror = () => { if (epoch !== generation || source !== stream) return; setConnection(false); };
+ stream.onopen = () => { if (epoch !== generation || source !== stream) return; resetStreamRecovery(); setConnection(true); status('globalError', ''); };
+ stream.onerror = () => { if (epoch !== generation || source !== stream) return; setConnection(false); recoverClosedStream(stream); };
  const handleOrderedEvent = event => {
   if (epoch !== generation || source !== stream) return;
   let payload = null;
