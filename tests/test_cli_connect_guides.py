@@ -190,6 +190,27 @@ class CliConnectGuidesTest(unittest.TestCase):
         self.assertIn("Vault(보안 저장소) 자격증명", DASHBOARD)
         self.assertIn("PW(비밀번호) 칸에는 허브 토큰", DASHBOARD)
 
+    def test_mcp_dialog_uses_oauth_first_unified_hub_token_copy(self) -> None:
+        mcp_dialog = extract_html_block('<dialog id="mcpDialog"', '<dialog id="tokenDialog"')
+        url_only = mcp_dialog[mcp_dialog.index('<div id="mcpUrlOnlyBox"'):mcp_dialog.index('<div id="mcpPickleVaultBox"')]
+        # OAuth URL-only guidance sits inside the URL box, above the ① URL row.
+        self.assertIn('id="mcpOAuthHint"', url_only)
+        self.assertLess(url_only.index('id="mcpOAuthHint"'), url_only.index('id="mcpUrlLabel"'))
+        self.assertIn("① 연결 주소만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다", url_only)
+        self.assertEqual(mcp_dialog.count('id="mcpOAuthHint"'), 1)
+        self.assertIn("② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)", url_only)
+        self.assertIn('<span class="kub-lbl">허브 토큰 복사</span>', url_only)
+        # Every surface (static markup, inspector sync, onboarding i18n, guide snippet) is unified.
+        self.assertNotIn("인증 비밀번호", DASHBOARD)
+        self.assertNotIn("비밀번호 복사", DASHBOARD)
+        self.assertNotIn("Auth password", DASHBOARD)
+        self.assertNotIn("'Copy Password'", DASHBOARD)
+        self.assertIn("syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token')", DASHBOARD)
+        self.assertIn("setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token')", DASHBOARD)
+        self.assertIn("'② Hub token (header value · only for apps without OAuth)'", DASHBOARD)
+        self.assertIn("the login window then asks for your hub token (same as dashboard login)", DASHBOARD)
+        self.assertIn("허브 토큰 (AI 앱 커넥터 로그인에도 사용)", DASHBOARD)
+
     def test_zero_thinking_four_category_structure(self) -> None:
         mcp_dialog = extract_html_block('<dialog id="mcpDialog"', '<dialog id="tokenDialog"')
         tabs_match = re.search(r'<div class="pills group" id="mcpFormatTabs"[^>]*>(.*?)</div>', mcp_dialog, re.S)

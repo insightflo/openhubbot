@@ -67,17 +67,17 @@ function buildInstallWizardSteps(target, includeTok) {
   const aiJsonCfg = JSON.stringify({ mcpServers: { 'peers-bridge': aiServerCfg } }, null, 2);
   const aiUrlCfg = [
    '① ' + t('연결 주소 (URL)', 'Connection URL') + ': ' + origin + '/mcp',
-   '② ' + t('인증 비밀번호 (헤더 값)', 'Auth password (header value)') + ': ' + (aiAuth || t('인증 없음', 'No auth required')),
+   '② ' + t('허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', 'Hub token (header value · only for apps without OAuth)') + ': ' + (aiAuth || t('인증 없음', 'No auth required')),
   ].join('\n');
   return [
    {
     titleKo: '1단계 · AI 앱 연결 설정 열기 (가장 쉬움)',
     titleEn: 'Step 1 · Open AI App Connection Settings (Easiest)',
-    descKo: 'Python 설치나 SSH 로그인 없이 URL + 인증 헤더 또는 JSON만 AI 앱(Claude · Cursor 등)에 붙여넣으면 8종 MCP 툴이 자동 활성화됩니다. Claude·ChatGPT 사용자 지정 커넥터는 주소만 넣고 로그인 페이지에서 허브 토큰을 입력해도 연결됩니다.',
-    descEn: 'No Python or SSH needed — paste one Streamable HTTP URL + header or JSON into Claude, Cursor, or another AI app to unlock all 8 MCP tools. Claude/ChatGPT custom connectors can also connect with just the URL and the hub token on the login page.',
+    descKo: 'Python 설치나 SSH 로그인 없이 8종 MCP 툴을 연결합니다. Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다. OAuth를 지원하지 않는 앱(Cursor 등)만 ② 허브 토큰 헤더 또는 JSON을 붙여넣으세요.',
+    descEn: 'Connect all 8 MCP tools without Python or SSH. OAuth connectors such as Claude and ChatGPT only need ① the connection URL; the login window then asks for your hub token (same as dashboard login). Only apps without OAuth (Cursor, etc.) need ② the hub token header or JSON.',
     actionBtn: { labelKo: '💬 AI 앱 연결 창 열기', labelEn: '💬 Open AI App Connection', cls: 'primary', onClick: () => openMcpDialog(selected || '') },
     cmds: [
-     { titleKo: '간단 주소 + 인증 비밀번호', titleEn: 'Simple URL + auth password', cmd: aiUrlCfg },
+     { titleKo: '연결 주소 (OAuth 앱은 ①만) + 허브 토큰 헤더 (OAuth 미지원 앱용)', titleEn: 'Connection URL (OAuth apps need ① only) + hub token header (apps without OAuth)', cmd: aiUrlCfg },
      { titleKo: 'Cursor · Claude 데스크톱 JSON', titleEn: 'Cursor / Claude Desktop JSON', cmd: aiJsonCfg },
     ],
    },
@@ -1239,9 +1239,9 @@ function applyStaticLang() {
  setTxt('#mcpStep3Title', '3 · 연결 확인하기', '3 · Check the connection');
  setTxt('#mcpIncludeTokenLabel', '토큰 포함', 'Include token');
  setTxt('#mcpUrlLabel', '① 연결 주소 (URL)', '① Connection address (URL)');
- setTxt('#mcpAuthLabel', '② 인증 비밀번호 (헤더 값)', '② Auth password (header value)');
+ setTxt('#mcpAuthLabel', '② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)', '② Hub token (header value · only for apps without OAuth)');
  setTxt('#mcpCopyUrlBtn .kub-lbl', '주소 복사', 'Copy URL');
- setTxt('#mcpCopyAuthBtn .kub-lbl', '비밀번호 복사', 'Copy Password');
+ setTxt('#mcpCopyAuthBtn .kub-lbl', '허브 토큰 복사', 'Copy Hub Token');
  setTxt('#mcpCopySnippetBtn .kub-lbl', '내용 복사', 'Copy');
  setTxt('#mcpCheckText', '앱에 붙여넣은 뒤 "연결된 봇 목록 보여줘"라고 말해보세요. 성공하면 위 상태가 바로 온라인으로 바뀝니다.', 'After pasting, ask your app: "Show the connected bots." When it works, the status above turns online right away.');
  setTxt('#mcpToolsLabel', '고급 · 연결되는 협업 기능 보기 (8종)', 'Advanced · View 8 collaboration features');
@@ -1276,7 +1276,7 @@ function applyStaticLang() {
  setTxt('#copyHubOrigin .kub-lbl', '허브 주소 복사', 'Copy Hub URL');
  setTxt('#copySavedToken .kub-lbl', '현재 토큰 복사', 'Copy Current Token');
  setTxt('#openVoiceSettingsFromToken .kub-lbl', '음성 · 목소리 · 통화 설정', 'Voice · Voices · Call Settings');
- setTxt('#tokenInputLabel', '허브 접속 토큰', 'Hub access token');
+ setTxt('#tokenInputLabel', '허브 토큰 (AI 앱 커넥터 로그인에도 사용)', 'Hub token (also used for AI app connector login)');
  setPh('tokenInput', '허브 접속 토큰 입력', 'Enter hub access token');
  setTxt('#tokenSubmitBtn .kub-lbl', '연결 테스트 후 계속', 'Test & Continue');
  setTxt('#clearToken', '토큰 지우기', 'Clear token');
