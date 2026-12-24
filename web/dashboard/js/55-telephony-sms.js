@@ -978,7 +978,7 @@ async function toggleTurnCallMic() {
      const reqLang = voiceServerCfg.language || (lang === 'en' ? 'en' : 'ko');
      const headers = { 'Content-Type': blob.type || 'audio/webm' };
      if (token) headers['Authorization'] = 'Bearer ' + token;
-     const resp = await fetch('/api/voice/transcribe?language=' + encodeURIComponent(reqLang), { method: 'POST', headers, body: blob });
+     const resp = await fetch('/api/voice/transcribe?language=' + encodeURIComponent(reqLang), { method: 'POST', credentials: 'same-origin', headers, body: blob });
      const data = await resp.json().catch(() => ({}));
      if (!resp.ok || !data.ok) throw new Error(data.message || ('HTTP ' + resp.status));
      const transcript = text(data.text || '').trim();

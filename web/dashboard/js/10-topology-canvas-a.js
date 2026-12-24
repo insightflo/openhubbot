@@ -389,7 +389,11 @@ async function uploadFiles(fileList, statusId) {
  for (const [index, file] of files.entries()) { status(statusId, 'Uploading ' + (index + 1) + '/' + files.length + ' · ' + text(file.name), 'progress'); const data = new FormData(); data.append('file', file); const result = await api('/api/attachments', {method: 'POST', body: data}); ids.push(result.id); }
  return ids;
 }
-let token = ''; try { token = localStorage.getItem('peers_bridge.token') || ''; } catch { status('globalError', 'Browser storage is unavailable. Tokens will be kept only for this page session.'); }
+// The hub token lives in memory only; the HttpOnly session cookie carries sign-in across reloads.
+// LEGACY_TOKEN_STORAGE_KEY is read once to migrate older installs, never written.
+const LEGACY_TOKEN_STORAGE_KEY = 'peers_bridge.token';
+let token = ''; let hubAuthRequired = true; let hubSessionAuthenticated = false; let hubSessionVia = '';
+function clearLegacyTokenStorage() { try { localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY); } catch {} }
 let pairLinks = 'on', messageBubbles = 'on';
 try {
  pairLinks = localStorage.getItem('peers_bridge.pairLinks') === 'off' ? 'off' : 'on';
@@ -1184,8 +1188,10 @@ function clearSavedTokenCountdown(resetLabel = true) {
 function setConnection(connected, label) { live = connected; $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
 function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
- if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !live);
- if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('저장됨', 'Saved') : t('허브 인증됨', 'Hub Ready');
+ const cookieSession = hubSessionAuthenticated && hubAuthRequired;
+ if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !cookieSession && !live);
+ const expiring = cookieSession && hubSessionVia === 'cookie' && sessionExpiresInSec !== null ? sessionExpiryLabel(sessionExpiresInSec) : '';
+ if ($('savedTokenState')) $('savedTokenState').textContent = expiring ? t(expiring + ' 다시 로그인 필요', 'Sign in again in ' + expiring) : token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('로그인 세션 연결됨', 'Sign-in session active') : t('허브 인증됨', 'Hub Ready'));
  if ($('installCopyHubToken')) $('installCopyHubToken').hidden = !curTok && !live;
  if (typeof syncMobilePairUi === 'function') syncMobilePairUi();
 }
@@ -1245,8 +1251,8 @@ function renderTokenFlow() {
   if (step3Num) step3Num.textContent = '3';
   if (step3Title) setKubBtnLabel(step3Title, t('3단계 · 이 허브에 연결하시겠습니까?', 'Step 3 · Connect to this hub?'));
   if (step3Sub) step3Sub.textContent = (s.clearMode || !s.candidate)
-   ? t('저장된 토큰을 비우고 로컬 허브에 바로 연결합니다.', 'Clear the saved token and connect to this local hub now.')
-   : t('검증된 토큰을 이 브라우저에 저장하고 허브에 연결합니다.', 'Save the verified token in this browser and connect to this hub.');
+   ? t('로그인 정보를 비우고 로컬 허브에 바로 연결합니다.', 'Clear the sign-in and connect to this local hub now.')
+   : t('검증된 토큰으로 로그인 세션을 만들고 허브에 연결합니다. 토큰은 저장하지 않습니다.', 'Start a sign-in session with the verified token and connect. The token is not stored.');
  } else if (s.phase === 'testing') {
   if (step3) { step3.hidden = false; step3.className = 'token-step is-pending'; }
   if (step3Num) step3Num.textContent = '3';
@@ -1403,7 +1409,7 @@ async function api(path, options = {}, epoch = generation) {
  if (typeof recordNetSample === 'function') recordNetSample(Math.round(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - _netT0));
  if (epoch !== generation) throw new Error('Connection changed. Please retry.');
  let body = {}; try { body = await response.json(); } catch { if (response.ok) throw new Error('The hub returned an invalid JSON response.'); }
- if (!response.ok) { if (response.status === 401) { if (source) source.close(); source = null; setConnection(false, 'TOKEN REQUIRED'); openToken(true); } throw new ApiError(response.status, body || {}); }
+ if (!response.ok) { if (response.status === 401) { hubSessionAuthenticated = false; hubSessionVia = ''; if (source) source.close(); source = null; setConnection(false, 'TOKEN REQUIRED'); openToken(true); } throw new ApiError(response.status, body || {}); }
  return body;
 }
 function syncRecentMessagesIntoRoomCache(recent) {
@@ -1631,31 +1637,106 @@ const STREAM_SESSION_REFRESH_MS = 30 * 60 * 1000;
 // Treat a cookie older than this as stale on wake and re-mint it before the stream reconnects.
 const STREAM_SESSION_STALE_MS = 25 * 60 * 1000;
 let streamSessionTimer = 0;
-// mintedAt/token describe the last cookie the hub accepted; inflight dedupes concurrent mints;
-// revoked is set when POST /api/auth/session itself rejects the token, which stops auto-recovery.
-const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', revoked: false };
-// Resolves 'ok' | 'fresh' | 'cleared' | 'unauthorized' | 'error'. Non-forced calls skip the POST
+// The hub cookie stops sliding at its absolute cap, so warn once per exp before it signs the user out.
+const SESSION_EXPIRY_WARN_SEC = 3 * 86400;
+let sessionExpiryWarnedExp = 0; let sessionExpiresInSec = null;
+function sessionExpiryLabel(seconds) {
+ const days = Math.floor(seconds / 86400);
+ return days < 1 ? t('1일 이내', '<1d') : t(days + '일 후', days + 'd');
+}
+// body is a GET /api/auth/session reply; null means the session was replaced or ended.
+function trackSessionExpiry(body) {
+ const left = body && body.authenticated && body.auth_required && body.via === 'cookie' && Number.isFinite(body.expires_in) ? body.expires_in : 0;
+ if (!(left > 0 && left <= SESSION_EXPIRY_WARN_SEC)) { sessionExpiresInSec = null; sessionExpiryWarnedExp = 0; return; }
+ sessionExpiresInSec = left;
+ const exp = Number(body.exp) || -1;
+ if (sessionExpiryWarnedExp === exp) return;
+ sessionExpiryWarnedExp = exp;
+ const label = sessionExpiryLabel(left);
+ showToast(t('로그인 세션이 곧 만료됩니다 (' + label + '). 연결 설정에서 다시 로그인하세요.', 'Sign-in session expires soon (' + label + '). Sign in again in Hub Connection.'), 'warn');
+}
+// One-time move of a token stored by an older dashboard into the HttpOnly cookie. The key is
+// dropped only once the hub has judged it (2xx, 401, 403); a network or server error keeps it.
+let legacyMigration = null;
+function readLegacyToken() { try { return localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY) || ''; } catch { return ''; } }
+function migrateLegacyToken(legacy) {
+ if (legacyMigration) return legacyMigration;
+ const run = (async () => {
+  try {
+   const res = await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + legacy, 'Content-Type': 'application/json' }, body: '{}' });
+   if (res.ok || res.status === 401 || res.status === 403) clearLegacyTokenStorage();
+  } catch (_) { /* Retried on the next bootstrap. */ }
+ })();
+ legacyMigration = run;
+ run.finally(() => { if (legacyMigration === run) legacyMigration = null; });
+ return run;
+}
+// Explicit logout only. Waits for any mint in flight so it cannot re-set the cookie afterwards.
+// Resolves false when the hub could not be told to expire the cookie.
+async function clearStreamSession() {
+ const pending = [streamSession.inflight, legacyMigration, streamSession.clearInflight];
+ const clearSeq = ++streamSession.seq;
+ const forget = () => {
+  streamSession.inflight = null; streamSession.inflightToken = '';
+  streamSession.token = ''; streamSession.mintedAt = 0;
+  hubSessionAuthenticated = false; hubSessionVia = '';
+  trackSessionExpiry(null);
+ };
+ forget();
+ const run = (async () => {
+  await Promise.allSettled(pending);
+  try {
+   const res = await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+   return res.ok;
+  } catch (_) { return false; } finally { if (streamSession.seq === clearSeq) forget(); }
+ })();
+ streamSession.clearInflight = run;
+ run.finally(() => { if (streamSession.clearInflight === run) streamSession.clearInflight = null; });
+ return run;
+}
+// mintedAt/token describe the last session the hub accepted; inflight dedupes concurrent calls;
+// revoked is set when the hub rejects the token or cookie, which stops auto-recovery.
+// seq is bumped on login and logout so a late response cannot overwrite the newer state.
+const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', clearInflight: null, revoked: false, seq: 0 };
+// With a token in memory: mint the cookie with Bearer. Without one: only probe the cookie
+// (never DELETE, or a reload would sign the user out).
+// Resolves 'ok' | 'fresh' | 'unauthorized' | 'error'. Non-forced calls skip the POST
 // when the same token minted a cookie recently; force always re-mints (sleep-wake recovery).
 function syncStreamSession(options) {
  const force = Boolean(options && options.force);
  const held = token;
- if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
+ const seq = streamSession.seq;
+ const current = () => seq === streamSession.seq && held === token;
+ if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token || (hubSessionAuthenticated && hubAuthRequired)) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
  if (streamSession.inflight && streamSession.inflightToken === held) return streamSession.inflight;
  if (!force && held && held === streamSession.token && Date.now() - streamSession.mintedAt < STREAM_SESSION_STALE_MS) return Promise.resolve('fresh');
+ // The hub applies cookies in response order, so send only after older cookie writes have landed.
+ const earlier = [streamSession.clearInflight, legacyMigration, streamSession.inflight].filter(Boolean);
  const run = (async () => {
   try {
+   if (earlier.length) { await Promise.allSettled(earlier); if (!current()) return 'error'; }
    if (!held) {
-    await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
-    streamSession.token = ''; streamSession.mintedAt = 0;
-    return 'cleared';
+    const probe = await fetch(API_BASE + '/auth/session', { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+    if (!probe.ok) return 'error';
+    const body = await probe.json();
+    if (current()) {
+     const signedIn = Boolean(body.authenticated);
+     hubAuthRequired = Boolean(body.auth_required);
+     hubSessionAuthenticated = signedIn;
+     hubSessionVia = signedIn ? (body.via || '') : '';
+     streamSession.token = ''; streamSession.mintedAt = signedIn ? Date.now() : 0; streamSession.revoked = !signedIn;
+     trackSessionExpiry(body);
+     if (typeof syncSavedTokenTools === 'function') syncSavedTokenTools();
+    }
+    return body.authenticated ? 'ok' : 'unauthorized';
    }
    const res = await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
    if (res.status === 401 || res.status === 403) {
-    if (held === token) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; }
+    if (current()) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; hubSessionAuthenticated = false; hubSessionVia = ''; trackSessionExpiry(null); }
     return 'unauthorized';
    }
    if (!res.ok) return 'error';
-   if (held === token) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; }
+   if (current()) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; hubSessionAuthenticated = true; hubSessionVia = 'cookie'; trackSessionExpiry(null); }
    return 'ok';
   } catch (_) { return 'error'; /* Snapshot refresh reports connectivity errors. */ }
  })();
@@ -1666,8 +1747,8 @@ function syncStreamSession(options) {
 // A CLOSED EventSource means the browser gave up (an expired ohb_sse cookie after a long sleep
 // returns 401, which EventSource never retries). Re-mint the cookie and bootstrap again, but
 // rate-limited: first try right away, then 10s, 20s, 40s, capped at 60s. onopen resets the
-// backoff; a 401/403 from POST /api/auth/session stops recovery until a new token or bootstrap
-// mints a cookie successfully, so a revoked token can never cause a reconnect storm.
+// backoff; a rejected POST or an unauthenticated probe stops recovery until a new token or
+// bootstrap succeeds, so a revoked token can never cause a reconnect storm.
 const STREAM_RECOVERY_MIN_MS = 10 * 1000;
 const STREAM_RECOVERY_MAX_MS = 60 * 1000;
 const streamRecovery = { attempts: 0, nextAt: 0, timer: 0 };
@@ -1677,14 +1758,14 @@ function resetStreamRecovery() {
 }
 function recoverClosedStream(stream) {
  if (!stream || stream.readyState !== EventSource.CLOSED) return false;
- if (!token || streamSession.revoked || streamRecovery.timer) return false;
+ if (!(token || (hubSessionAuthenticated && hubAuthRequired)) || streamSession.revoked || streamRecovery.timer) return false;
  const delay = Math.max(0, streamRecovery.nextAt - Date.now());
  streamRecovery.timer = setTimeout(async () => {
   streamRecovery.timer = 0;
   streamRecovery.nextAt = Date.now() + Math.min(STREAM_RECOVERY_MAX_MS, STREAM_RECOVERY_MIN_MS * 2 ** streamRecovery.attempts);
   streamRecovery.attempts += 1;
   const result = await syncStreamSession({ force: true });
-  if (result === 'unauthorized') { setConnection(false, 'TOKEN REQUIRED'); return; }
+  if (result === 'unauthorized') { setConnection(false, 'TOKEN REQUIRED'); if (!token) openToken(true); return; }
   if (source && source.readyState !== EventSource.CLOSED) return;
   if (!bootstrapInFlight) bootstrap();
  }, delay);
@@ -1697,7 +1778,7 @@ document.addEventListener('visibilitychange', () => {
  if (document.visibilityState !== 'visible') { pageHiddenAt = Date.now(); return; }
  const hiddenFor = pageHiddenAt ? Date.now() - pageHiddenAt : 0;
  pageHiddenAt = 0;
- if (!token || streamSession.revoked) return;
+ if (!(token || (hubSessionAuthenticated && hubAuthRequired)) || streamSession.revoked) return;
  if (hiddenFor > STREAM_SESSION_STALE_MS || Date.now() - streamSession.mintedAt > STREAM_SESSION_STALE_MS) void syncStreamSession({ force: true });
 });
 function bootstrap() {
@@ -1711,7 +1792,17 @@ function bootstrap() {
  deltaSync.resetBarrier = null;
  deltaSync.resyncing = false;
  if (source) source.close(); source = null; setConnection(false, 'CONNECTING');
- syncStreamSession().then(() => refresh(epoch)).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
+ const legacy = token ? '' : readLegacyToken();
+ const session = legacy ? migrateLegacyToken(legacy).then(() => syncStreamSession()) : syncStreamSession();
+ session.then(result => {
+  if (epoch !== generation) return;
+  if (result === 'unauthorized') {
+   if (source) source.close(); source = null;
+   setConnection(false, 'TOKEN REQUIRED'); status('globalError', ''); openToken(true);
+   return;
+  }
+  return refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); if (typeof scheduleCeoInboxRefresh === 'function') scheduleCeoInboxRefresh(0); if (typeof scheduleSharedStatesRefresh === 'function') scheduleSharedStatesRefresh(0); });
+ }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
 }
 function connectLegacy(epoch) {
  deltaSync.mode = 'legacy';

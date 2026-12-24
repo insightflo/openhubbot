@@ -284,8 +284,7 @@ function renderServiceGuide() {
   if (safeUrl) { openLink.href = safeUrl; _setLbl(openLink, safeUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') + t(' 열기', ' Open')); }
  }
  if (isWeb) {
-  const activeTok = stripBearerPrefix(effectiveMcpToken());
-  const hasSavedToken = !!activeTok;
+  const hasSavedToken = typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken());
   const tokChk = $('svcGuideIncludeToken');
   if (tokChk) { tokChk.checked = false; tokChk.disabled = true; }
   if ($('svcGuideIncludeTokenWrap')) $('svcGuideIncludeTokenWrap').hidden = true;
@@ -636,8 +635,23 @@ let mcpDialogPeerId = '', mcpDialogFormat = 'url', resolvedHubToken = '', mcpPcB
 function effectiveMcpToken() {
  return token || resolvedHubToken || '';
 }
+// True when the hub needs auth and this page holds it, as a token or as a session.
+function hasHubAuthConfigured() {
+ return Boolean(stripBearerPrefix(effectiveMcpToken()) || (typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionAuthenticated !== 'undefined' && hubSessionAuthenticated));
+}
+// Signed in by cookie, so the page has no master token to copy or embed.
+function isCookieOnlyHubSession() {
+ return Boolean(!effectiveMcpToken() && typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie');
+}
+function promptForMasterToken() {
+ showToast(t('로그인 세션으로 연결 중이라 허브 토큰을 갖고 있지 않습니다. 토큰이 필요하면 다시 입력해 주세요.', 'Connected with a sign-in session, so this page holds no hub token. Enter it again to use it.'), 'warn');
+ openToken(false);
+}
 async function ensureMcpTokenLoaded() {
  if (effectiveMcpToken()) return;
+ // /api/auth-token is Bearer only: asking with a cookie, or before the probe has answered,
+ // returns 401 and forces a logout. Only open hubs and Cloudflare Access may ask.
+ if (typeof hubAuthRequired === 'undefined' || (hubAuthRequired && !(typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cf_access'))) return;
  try {
   const res = await api('/api/auth-token');
   if (res && typeof res.token === 'string' && res.token.trim()) {
@@ -686,7 +700,7 @@ async function ensurePeerTokenLoaded(peerId, opts = {}) {
   if (typeof ensureMcpTokenLoaded === 'function') { try { await ensureMcpTokenLoaded(); } catch {} }
   // Peer tokens need CLAUDE_PEERS_HUB_TOKEN on the hub; on an open (no-auth)
   // hub snippets omit auth entirely, so do not issue or cache anything.
-  if (!stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) return '';
+  if (!(typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : Boolean(stripBearerPrefix(effectiveMcpToken())))) return '';
   if (typeof api !== 'function') return '';
   // Best-effort prune of prior never-used dashboard-onboarding tokens so a new
   // mint does not stack stale rows. Tokens with any other label, revoked
@@ -935,7 +949,7 @@ function renderMcpDialog() {
  const baseUrl = location.origin + '/mcp' + (boundPeerId ? ('?peer=' + encodeURIComponent(boundPeerId)) : '');
  const activeTok = effectiveMcpToken();
  const rawTok = stripBearerPrefix(activeTok);
- const hasSavedToken = !!rawTok;
+ const hasSavedToken = typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!rawTok;
  const includeTokChecked = !!($('mcpIncludeToken') && $('mcpIncludeToken').checked);
  // PR-4e: key strictly on boundPeerId (mcpDialogPeerId), NOT the displayed.peers
  // lookup, so a paused/stale/missing peer row can NEVER leak the master token.
@@ -948,7 +962,7 @@ function renderMcpDialog() {
   ? hubAuthorizationValue(includeTokChecked, peerTokenOverride)
   : hubAuthorizationValue(includeTokChecked);
  const tokenToggle = $('mcpIncludeToken');
- if (tokenToggle) tokenToggle.disabled = !hasSavedToken;
+ if (tokenToggle) tokenToggle.disabled = !rawTok;
  setTextIfChanged($('mcpUrlBox'), baseUrl);
  setTextIfChanged($('mcpAuthBox'), authVal || t('인증 없음 · 열린 허브라 허브 토큰이 필요 없습니다', 'No auth required · this open hub does not need a hub token'));
  if ($('mcpCopyAuthBtn')) $('mcpCopyAuthBtn').hidden = !authVal;
@@ -1214,7 +1228,7 @@ function copyPeerBoundToken(peerId, btn) {
   if (!pid || typeof ensurePeerTokenLoaded !== 'function') return false;
   const tok = await ensurePeerTokenLoaded(pid, { silent: true });
   if (tok) { await copyPlainText(tok, btn); return true; }
-  if (stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) {
+  if (typeof hasHubAuthConfigured === 'function' ? hasHubAuthConfigured() : !!stripBearerPrefix(effectiveMcpToken())) {
    showToast(t('이 봇 전용 토큰이 없어 복사하지 않았습니다. 마스터 허브 토큰은 노출되지 않습니다.', 'No bot-dedicated token is available, so nothing was copied. The master hub token is never exposed.'), 'warn');
    return true;
   }
@@ -1224,6 +1238,7 @@ function copyPeerBoundToken(peerId, btn) {
 }
 if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').addEventListener('click',async () => {
  if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpCopyPickleTokenBtn')); return; }
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyPickleTokenBtn'));
@@ -1231,6 +1246,7 @@ if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').addEventListener('cli
 });
 if ($('mcpCopyCloudTokenBtn')) $('mcpCopyCloudTokenBtn').addEventListener('click',async () => {
  if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpCopyCloudTokenBtn')); return; }
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyCloudTokenBtn'));
@@ -1308,6 +1324,7 @@ $('svcGuideDialog').addEventListener('click',event => { if (event.target === $('
 $('svcGuidePromptCopy').addEventListener('click',() => copyTextWithFeedback($('svcGuidePromptCopy'), $('svcGuidePromptCmd').textContent));
 if ($('svcGuideCopyTokenBtn')) $('svcGuideCopyTokenBtn').addEventListener('click',async () => {
  if (svcGuidePeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(svcGuidePeerId, $('svcGuideCopyTokenBtn')); return; }
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('svcGuideCopyTokenBtn'));
@@ -1364,6 +1381,7 @@ $('flowPeer').addEventListener('change',() => selectPeer($('flowPeer').value,{sw
 $('tokenButton').addEventListener('click',() => openToken()); $('closeToken').addEventListener('click',() => $('tokenDialog').close());
 if ($('copyHubOrigin')) $('copyHubOrigin').addEventListener('click',() => copyPlainText(location.origin, $('copyHubOrigin')));
 if ($('copySavedToken')) $('copySavedToken').addEventListener('click', async () => {
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = effectiveMcpToken();
  if (!cur) {
@@ -1476,6 +1494,7 @@ function syncMobilePairUi() {
 }
 if ($('pairIncludeToken')) {
  $('pairIncludeToken').addEventListener('change', async () => {
+  if ($('pairIncludeToken').checked && isCookieOnlyHubSession()) { $('pairIncludeToken').checked = false; promptForMasterToken(); }
   if ($('pairIncludeToken').checked && !effectiveMcpToken()) await ensureMcpTokenLoaded();
   syncMobilePairUi();
  });
@@ -1508,6 +1527,7 @@ if ($('toggleMobilePairQrBtn')) {
 }
 if ($('installCopyHubOrigin')) $('installCopyHubOrigin').addEventListener('click',() => copyPlainText(location.origin, $('installCopyHubOrigin')));
 if ($('installCopyHubToken')) $('installCopyHubToken').addEventListener('click',async () => {
+ if (isCookieOnlyHubSession()) { promptForMasterToken(); return; }
  if (!effectiveMcpToken()) await ensureMcpTokenLoaded();
  const cur = effectiveMcpToken();
  if (cur) {
@@ -1518,28 +1538,47 @@ if ($('installCopyHubToken')) $('installCopyHubToken').addEventListener('click',
  }
 });
 function saveToken(value) {
- token = value;
- try { if (value) localStorage.setItem('peers_bridge.token', value); else localStorage.removeItem('peers_bridge.token'); }
- catch { status('globalError', 'Browser storage is unavailable. This token will last only for this page session.'); }
+ token = value || '';
+ resolvedHubToken = '';
+ clearLegacyTokenStorage();
+ // Retire older mints: their late responses must not touch state or be reused by dedupe.
+ streamSession.seq += 1; streamSession.inflightToken = '';
+ streamSession.token = ''; streamSession.mintedAt = 0; streamSession.revoked = false;
+ if (typeof hiddenTaskRoomPrefsLoadedFor !== 'undefined') hiddenTaskRoomPrefsLoadedFor = '';
  tokenFlowSeq++;
  tokenFlowState.active = false;
  tokenDialogRequired = false;
  $('tokenInput').value = '';
  $('tokenDialog').close();
- bootstrap();
- showToast(t('✅ 허브에 연결되었습니다', '✅ Connected to hub'));
+ if (value) {
+  bootstrap();
+  showToast(t('✅ 허브에 연결되었습니다', '✅ Connected to hub'));
+  return;
+ }
+ peerOnboardingTokens.clear();
+ generation++;
+ resetStreamRecovery();
+ if (source) source.close(); source = null;
+ setConnection(false, 'CONNECTING');
+ // bootstrap() probes the cookie, so it must run after the DELETE has finished.
+ clearStreamSession().then(cleared => {
+  if (token) return; // signed in again meanwhile; that login already bootstrapped
+  if (!cleared) showToast(t('로그아웃하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.', 'Logout failed. Check your network and try again.'), 'warn');
+  bootstrap();
+ });
 }
 $('tokenForm').addEventListener('submit', event => {
  event.preventDefault();
  const candidate = $('tokenInput').value.trim();
- if (!candidate && tokenDialogRequired) {
+ if (!candidate && (tokenDialogRequired || (hubAuthRequired && hubSessionAuthenticated))) {
   status('tokenError', t('허브 토큰을 입력하세요.', 'Please enter the hub token.'));
   $('tokenInput').focus();
   return;
  }
  runTokenProbe(candidate, !candidate);
 });
-$('clearToken').addEventListener('click', () => runTokenProbe('', true));
+// Logout: a probe would succeed on the live cookie, so clear it directly.
+$('clearToken').addEventListener('click', () => saveToken(''));
 $('tokenFlowConfirmBtn').addEventListener('click', () => {
  if (tokenFlowState.phase !== 'ok') return;
  saveToken(tokenFlowState.candidate);

@@ -27,6 +27,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 CANVAS_JS = REPO_ROOT / "web" / "dashboard" / "js" / "10-topology-canvas-a.js"
+SNIPPETS_JS = REPO_ROOT / "web" / "dashboard" / "js" / "17-inspector-snippets.js"
 BOUNDARY = "----ohbSseCookieBoundary"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 20 + b"payload"
 
@@ -528,9 +529,20 @@ class DashboardClientStaticTests(unittest.TestCase):
         self.assertNotIn("'token=' + encodeURIComponent(token)", source)
         self.assertNotIn("'?token=' + encodeURIComponent(token)", source)
         self.assertIn("/auth/session", source)
-        self.assertRegex(source, re.compile(r"syncStreamSession\(\)\.then\(\(\) => refresh\(epoch\)\)"))
-        self.assertIn("localStorage.getItem('peers_bridge.token')", source, "localStorage bootstrap stays until follow-up")
+        self.assertIn("method: 'GET', credentials: 'same-origin', cache: 'no-store'", source)
+        self.assertIn("async function clearStreamSession()", source)
+        self.assertIn("function migrateLegacyToken(", source)
+        self.assertIn("localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)", source)
         self.assertLess(len(source.splitlines()), 2500)
+
+    def test_hub_token_is_never_written_to_web_storage(self) -> None:
+        stored = re.compile(r"(?:local|session)Storage\.setItem\(\s*(?:'peers_bridge\.token'|LEGACY_TOKEN_STORAGE_KEY)"
+                            r"|(?:local|session)Storage\.setItem\([^;]*,\s*(?:token|legacy|resolvedHubToken)\s*\)")
+        for path in sorted((REPO_ROOT / "web").rglob("*.js")):
+            if "node_modules" in path.parts:
+                continue
+            with self.subTest(path=path.name):
+                self.assertEqual([], stored.findall(path.read_text(encoding="utf-8")))
 
 
 
@@ -544,9 +556,10 @@ const end = src.indexOf('function bootstrap()');
 if (start < 0 || end < start) throw new Error('session block not found');
 let now = 1000000; let timers = []; let tid = 0; const calls = []; const listeners = {};
 const ctx = {
-  API_BASE: '/api', token: 'tok', source: null, bootstrapInFlight: false, sessionStatus: 200,
+  API_BASE: '/api', token: 'tok', hubAuthRequired: true, hubSessionAuthenticated: false, hubSessionVia: '', authenticated: true, opened: 0, source: null, bootstrapInFlight: false, sessionStatus: 200,
   EventSource: { CLOSED: 2 }, Date: { now: () => now }, Promise, Math, Boolean,
-  fetch: async (url, opts) => { calls.push({ method: opts.method, at: now }); return { status: ctx.sessionStatus, ok: ctx.sessionStatus < 300 }; },
+  fetch: async (url, opts) => { calls.push({ method: opts.method, at: now }); return { status: ctx.sessionStatus, ok: ctx.sessionStatus < 300, json: async () => ({ authenticated: ctx.authenticated, auth_required: true, via: ctx.authenticated ? 'cookie' : undefined }) }; },
+  openToken: () => { ctx.opened += 1; },
   setTimeout: (fn, ms) => { const id = ++tid; timers.push({ id, at: now + ms, fn }); return id; },
   clearTimeout: id => { timers = timers.filter(t => t.id !== id); },
   setInterval: () => 1,
@@ -586,9 +599,215 @@ const out = {};
   now += 26 * 60 * 1000; ctx.document.visibilityState = 'visible'; listeners.visibilitychange(); await flush();
   out.visibleStalePosts = calls.length - freshPosts;
   const p1 = api.syncStreamSession({ force: true }); const p2 = api.syncStreamSession(); out.dedupe = p1 === p2; await p1;
+  // Cookie-only session: recovery probes with GET and never sends DELETE.
+  ctx.token = ''; api.resetStreamRecovery(); api.streamSession.revoked = false; calls.length = 0;
+  await api.syncStreamSession({ force: true });
+  out.cookieState = [ctx.hubSessionAuthenticated, ctx.hubSessionVia];
+  out.cookieRecover = api.recoverClosedStream(closed); await advance(0);
+  ctx.document.visibilityState = 'hidden'; listeners.visibilitychange();
+  now += 26 * 60 * 1000; ctx.document.visibilityState = 'visible'; listeners.visibilitychange(); await flush();
+  ctx.authenticated = false; api.resetStreamRecovery();
+  api.recoverClosedStream(closed); await advance(0);
+  out.cookieExpired = [ctx.hubSessionAuthenticated, api.streamSession.revoked, ctx.lastLabel, ctx.opened];
+  const probes = calls.length;
+  out.afterExpired = api.recoverClosedStream(closed); await advance(600000);
+  out.extraAfterExpired = calls.length - probes;
+  out.cookieMethods = [...new Set(calls.map(c => c.method))];
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e); process.exit(1); });
 """
+
+# Runs the real session block plus bootstrap() against a fake localStorage holding a legacy token.
+MIGRATION_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const cut = (a, b) => src.slice(src.indexOf(a), src.indexOf(b));
+const code = cut('const LEGACY_TOKEN_STORAGE_KEY', 'let pairLinks')
+  + cut('const STREAM_SESSION_REFRESH_MS', 'function connectLegacy(');
+async function run(mode) {
+  const store = { 'peers_bridge.token': 'legacy-tok' }; const calls = []; const seen = { opened: [], connected: 0 };
+  let signedIn = false;
+  const ctx = {
+    API_BASE: '/api', source: null, generation: 0, bootstrapInFlight: false, deltaSync: {}, Date, Promise, Math, Boolean,
+    localStorage: { getItem: k => (k in store ? store[k] : null), removeItem: k => { delete store[k]; }, setItem: () => { throw new Error('no writes'); } },
+    fetch: async (url, opts) => {
+      calls.push([opts.method, (opts.headers || {}).Authorization || '']);
+      if (opts.method === 'POST') {
+        if (mode === 'network') throw new Error('offline');
+        const status = Number(mode); signedIn = status === 200;
+        return { status, ok: status < 300 };
+      }
+      return { status: 200, ok: true, json: async () => ({ authenticated: signedIn, auth_required: true, via: signedIn ? 'cookie' : undefined }) };
+    },
+    setTimeout, clearTimeout, setInterval: () => 1, document: { addEventListener: () => {} }, EventSource: { CLOSED: 2 },
+    resetRoomHistoryCache: () => {}, setConnection: () => {}, status: () => {}, maybeAutoOpenOnboarding: () => {},
+    openToken: required => seen.opened.push(required), refresh: async () => {}, connect: () => { seen.connected += 1; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(code + '\nbootstrap(); this.read = () => token;', ctx);
+  for (let i = 0; i < 20; i++) await new Promise(r => setImmediate(r));
+  return { kept: 'peers_bridge.token' in store, token: ctx.read(), calls, ...seen };
+}
+(async () => {
+  const out = {};
+  for (const mode of ['200', '401', '500', 'network']) out[mode] = await run(mode);
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class LegacyTokenMigrationTests(unittest.TestCase):
+    def test_legacy_token_moves_into_cookie_once(self) -> None:
+        result = subprocess.run(["node", "-e", MIGRATION_HARNESS, str(CANVAS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = json.loads(result.stdout)
+        exchange = [["POST", "Bearer legacy-tok"], ["GET", ""]]
+        for mode, kept, opened, connected in (
+            ("200", False, [], 1),
+            ("401", False, [True], 0),
+            ("500", True, [True], 0),
+            ("network", True, [True], 0),
+        ):
+            with self.subTest(mode=mode):
+                self.assertEqual({"kept": kept, "token": "", "calls": exchange,
+                                  "opened": opened, "connected": connected}, out[mode])
+
+
+# Drives saveToken() with the real session block. Each fetch stays pending until answered, and
+# the fake cookie jar changes in answer order, as a browser applies Set-Cookie.
+TRANSITION_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const [src, snippets] = process.argv.slice(1).map(p => fs.readFileSync(p, 'utf8'));
+const cut = (s, a, b) => { const i = s.indexOf(a), j = s.indexOf(b, i); if (i < 0 || j < 0) throw new Error('missing ' + a); return s.slice(i, j); };
+const code = cut(src, 'const STREAM_SESSION_REFRESH_MS', 'const STREAM_RECOVERY_MIN_MS')
+  + cut(snippets, 'function saveToken(', "$('tokenForm')")
+  + cut(snippets, 'async function ensureMcpTokenLoaded(', '// PR-4e:');
+const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+function load() {
+  const env = { cookie: '', sent: [], pending: [], boots: 0, apiCalls: [] };
+  const ctx = {
+    API_BASE: '/api', LEGACY: '', token: '', resolvedHubToken: '', hubAuthRequired: true, hubSessionAuthenticated: false, hubSessionVia: '',
+    tokenFlowSeq: 0, tokenFlowState: {}, tokenDialogRequired: false, generation: 0, source: null,
+    peerOnboardingTokens: new Map(), $: () => ({ value: '', close: () => {} }), t: ko => ko, showToast: () => {},
+    clearLegacyTokenStorage: () => {}, resetStreamRecovery: () => {}, setConnection: () => {}, setInterval: () => 1,
+    effectiveMcpToken: () => ctx.token, api: async path => { env.apiCalls.push(path); return {}; },
+    fetch: (url, opts) => new Promise(resolve => {
+      const who = ((opts.headers || {}).Authorization || '').replace('Bearer ', '');
+      const label = who ? opts.method + ':' + who : opts.method;
+      env.sent.push(label);
+      env.pending.push({ label, answer: () => { if (opts.method !== 'GET') env.cookie = who; resolve({ ok: true, status: 200 }); } });
+    }),
+  };
+  vm.createContext(ctx);
+  ctx.boot = () => { env.boots += 1; void vm.runInContext('syncStreamSession()', ctx); };
+  vm.runInContext(code + '\nfunction bootstrap() { boot(); }\nthis.h = { saveToken, migrateLegacyToken, ensureMcpTokenLoaded, streamSession };', ctx);
+  // Answers the newest request first: the worst case for response ordering.
+  env.drain = async () => { await flush(); while (env.pending.length) { env.pending.pop().answer(); await flush(); } };
+  return { env, ctx, h: ctx.h };
+}
+(async () => {
+  const out = {};
+  {
+    const { env, ctx, h } = load();
+    h.migrateLegacyToken('legacy'); h.saveToken('new'); await env.drain();
+    out.migration = { sent: env.sent, cookie: env.cookie, held: h.streamSession.token, signedIn: ctx.hubSessionAuthenticated };
+  }
+  {
+    const { env, ctx, h } = load();
+    h.saveToken('old'); await env.drain(); env.sent.length = 0; env.boots = 0;
+    h.saveToken(''); h.saveToken('new'); await env.drain();
+    out.relogin = { sent: env.sent, cookie: env.cookie, signedIn: ctx.hubSessionAuthenticated, boots: env.boots };
+  }
+  {
+    const { env, ctx, h } = load();
+    await h.ensureMcpTokenLoaded(); out.preProbe = env.apiCalls.length;
+    ctx.hubSessionVia = 'cf_access'; await h.ensureMcpTokenLoaded(); out.cfAccess = env.apiCalls;
+  }
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class SessionTransitionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        result = subprocess.run(["node", "-e", TRANSITION_HARNESS, str(CANVAS_JS), str(SNIPPETS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        cls.out = json.loads(result.stdout)
+
+    def test_new_login_lands_after_legacy_migration(self) -> None:
+        self.assertEqual({"sent": ["POST:legacy", "POST:new"], "cookie": "new", "held": "new",
+                          "signedIn": True}, self.out["migration"])
+
+    def test_relogin_during_logout_keeps_new_session(self) -> None:
+        self.assertEqual({"sent": ["DELETE", "POST:new"], "cookie": "new", "signedIn": True,
+                          "boots": 1}, self.out["relogin"])
+
+    def test_auth_token_is_not_requested_before_the_probe(self) -> None:
+        self.assertEqual(0, self.out["preProbe"])
+        self.assertEqual(["/api/auth-token"], self.out["cfAccess"])
+
+
+# Drives the cookie probe and the saved-token label with a scripted GET /api/auth/session reply.
+EXPIRY_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); if (i < 0 || j < 0) throw new Error('missing ' + a); return src.slice(i, j); };
+const code = cut('function syncSavedTokenTools()', 'function renderTokenFlow()')
+  + cut('const STREAM_SESSION_REFRESH_MS', 'const STREAM_RECOVERY_MIN_MS');
+const DAY = 86400; const toasts = []; const label = { textContent: '' }; let reply = {};
+const ctx = {
+  API_BASE: '/api', token: '', hubAuthRequired: true, hubSessionAuthenticated: false, hubSessionVia: '', live: true,
+  tokenFlowState: {}, effectiveMcpToken: () => ctx.token, t: ko => ko, setInterval: () => 1,
+  $: id => (id === 'savedTokenState' ? label : null), showToast: message => toasts.push(message),
+  fetch: async (url, opts) => ({ ok: true, status: 200, json: async () => reply }),
+};
+vm.createContext(ctx);
+vm.runInContext(code + '\nthis.h = { syncStreamSession, clearStreamSession, warned: () => sessionExpiryWarnedExp };', ctx);
+async function probe(expiresIn, exp, extra) {
+  reply = { authenticated: true, auth_required: true, via: 'cookie', expires_in: expiresIn, exp, ...extra };
+  await ctx.h.syncStreamSession({ force: true });
+  return { toasts: toasts.length, warned: ctx.h.warned(), label: label.textContent };
+}
+(async () => {
+  const out = {};
+  out.far = await probe(6 * DAY, 100);
+  out.near = await probe(2 * DAY, 200);
+  out.repeat = await probe(2 * DAY - 1800, 200);
+  out.lastDay = await probe(3600, 200);
+  out.renewed = await probe(7 * DAY, 300);
+  out.again = await probe(3 * DAY, 400);
+  out.bearer = await probe(DAY, 500, { via: 'bearer' });
+  out.open = await probe(DAY, 600, { via: 'open', auth_required: false });
+  await probe(2 * DAY, 700); await ctx.h.clearStreamSession(); out.logout = ctx.h.warned();
+  await probe(2 * DAY, 800); ctx.token = 'new'; await ctx.h.syncStreamSession({ force: true }); out.relogin = ctx.h.warned();
+  out.message = toasts[0];
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class SessionExpiryNoticeTests(unittest.TestCase):
+    def test_cookie_session_warns_once_before_expiry(self) -> None:
+        result = subprocess.run(["node", "-e", EXPIRY_HARNESS, str(CANVAS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = json.loads(result.stdout)
+        idle = "로그인 세션 연결됨"
+        self.assertEqual({"toasts": 0, "warned": 0, "label": idle}, out["far"])
+        self.assertEqual({"toasts": 1, "warned": 200, "label": "2일 후 다시 로그인 필요"}, out["near"])
+        self.assertEqual(1, out["repeat"]["toasts"], "same exp never toasts twice")
+        self.assertEqual({"toasts": 1, "warned": 200, "label": "1일 이내 다시 로그인 필요"}, out["lastDay"])
+        self.assertEqual({"toasts": 1, "warned": 0, "label": idle}, out["renewed"])
+        self.assertEqual({"toasts": 2, "warned": 400, "label": "3일 후 다시 로그인 필요"}, out["again"])
+        for mode in ("bearer", "open"):
+            self.assertEqual((2, 0), (out[mode]["toasts"], out[mode]["warned"]), mode)
+        self.assertEqual(0, out["logout"])
+        self.assertEqual(0, out["relogin"])
+        self.assertIn("로그인 세션이 곧 만료됩니다 (2일 후)", out["message"])
 
 
 class SleepWakeRecoveryTests(unittest.TestCase):
@@ -649,6 +868,13 @@ class SleepWakeRecoveryTests(unittest.TestCase):
         self.assertEqual(0, out["visibleFreshPosts"], "fresh cookie is not re-minted on visible")
         self.assertEqual(1, out["visibleStalePosts"], "visible after >25 min hidden re-mints cookie")
         self.assertTrue(out["dedupe"], "concurrent mints share one request")
+        # Cookie-only session: GET probes only; an unauthenticated probe stops recovery.
+        self.assertEqual([True, "cookie"], out["cookieState"])
+        self.assertTrue(out["cookieRecover"])
+        self.assertEqual([False, True, "TOKEN REQUIRED", 1], out["cookieExpired"])
+        self.assertFalse(out["afterExpired"])
+        self.assertEqual(0, out["extraAfterExpired"])
+        self.assertEqual(["GET"], out["cookieMethods"])
 
 
 if __name__ == "__main__":

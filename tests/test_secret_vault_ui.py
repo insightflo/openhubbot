@@ -653,6 +653,16 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                 return
             if path.startswith("/api/"):
                 self._record("GET", path, None)
+            if path == "/api/auth/session":
+                body = json.dumps({"ok": True, "authenticated": True, "auth_required": False,
+                                   "via": "open", "expires_in": None}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if path == "/api/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
