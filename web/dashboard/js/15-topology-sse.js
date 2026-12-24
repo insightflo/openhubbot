@@ -1391,17 +1391,26 @@ function openHubBotGitClone(dest) {
 function stripBearerPrefix(value) {
  return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
 }
-function snippetHubToken(includeToken) {
+function snippetHubToken(includeToken, tokenOverride) {
+ // tokenOverride: peer-bound snippets pass the per-peer token (or a
+ // <YOUR_PEER_TOKEN> placeholder). When present it is used verbatim and the
+ // master hub token from effectiveMcpToken() is never consulted, so a
+ // peer-bound snippet can never leak the operator credential.
+ const override = stripBearerPrefix(text(tokenOverride));
+ if (override) return includeToken ? override : '<YOUR_HUB_TOKEN>';
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  if (!activeTok) return '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
-function hubAuthorizationValue(includeToken) {
- const tok = snippetHubToken(includeToken);
+function hubAuthorizationValue(includeToken, tokenOverride) {
+ const tok = snippetHubToken(includeToken, tokenOverride);
  return tok ? 'Bearer ' + tok : '';
 }
 function hubAuthPlaceholderHint(authVal) {
- return text(authVal).includes('<YOUR_HUB_TOKEN>')
+ const val = text(authVal);
+ if (val.includes('<YOUR_PEER_TOKEN>'))
+  return '# Replace <YOUR_PEER_TOKEN> with this bot dedicated token before running.\n';
+ return val.includes('<YOUR_HUB_TOKEN>')
   ? '# Replace <YOUR_HUB_TOKEN> with your real hub token before running.\n'
   : '';
 }
@@ -1434,7 +1443,25 @@ function buildGeminiAgyMcpSnippet(baseUrl, authVal) {
 function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  const origin = cleanSnippetLine(opts.origin || location.origin || 'http://127.0.0.1:7899').replace(/\/+$/, '');
  const includeToken = !opts || opts.includeToken !== false;
- const tok = snippetHubToken(includeToken);
+ // Per-peer token contract (PR-4e):
+ // - opts.token (non-empty string): write that exact token (a per-peer token or
+ //   a placeholder) to CLAUDE_PEERS_BROKER_AUTH; never call effectiveMcpToken().
+ // - opts.token === null or opts.requirePeerToken: unissued/unregistered peer,
+ //   emit the <YOUR_HUB_TOKEN> placeholder; never silently fall back to master.
+ const hasTokenOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ const requirePeerToken = !!opts && (opts.requirePeerToken === true || opts.token === null);
+ let tok;
+ if (requirePeerToken) {
+  tok = '<YOUR_HUB_TOKEN>';
+ } else if (hasTokenOpt && opts.token === '') {
+  // Explicit empty override: peer-bound context with hub auth off. Omit the
+  // CLAUDE_PEERS_BROKER_AUTH line entirely; never fall back to master.
+  tok = '';
+ } else if (hasTokenOpt) {
+  tok = snippetHubToken(includeToken, opts.token);
+ } else {
+  tok = snippetHubToken(includeToken);
+ }
  const envLines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
  if (tok) envLines.push('CLAUDE_PEERS_BROKER_AUTH=' + tok);
  const envPrintf = "printf '%s\\n' " + envLines.map(shQuote).join(' ') + ' > ~/.peers-bridge/hub.env';
@@ -1443,6 +1470,8 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  ];
  if (tok === '<YOUR_HUB_TOKEN>') {
   lines.push('# Replace <YOUR_HUB_TOKEN> in the printf line below with your real hub token before running.');
+ } else if (tok === '<YOUR_PEER_TOKEN>') {
+  lines.push('# Replace <YOUR_PEER_TOKEN> in the printf line below with this bot dedicated token before running.');
  } else if (!tok) {
   lines.push('# Hub auth is off: CLAUDE_PEERS_BROKER_AUTH is intentionally omitted.');
  }

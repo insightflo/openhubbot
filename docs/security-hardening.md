@@ -142,6 +142,8 @@ curl -fsS -X DELETE "$HUB/api/peers/<peer_id>/tokens/<token_id>" --config - <<<"
 
 Deleting a peer revokes its tokens. Bots that still use the hub token keep working unchanged; move them over one at a time, then rotate the hub token.
 
+**Dashboard onboarding snippets (PR-4e).** Peer-bound connect dialogs and their copy buttons (`Connect Bot` MCP dialog, `App Bot` Vault PW copy, `Cloud Bot` token copy, service-guide token copy) now mint a per-peer token through the operator-only `POST /api/peers/:id/tokens` endpoint with `label: "dashboard-onboarding"` instead of embedding or copying the master hub token. The plaintext token is held in an in-memory `Map` for the page session only: it is never written to `localStorage`, `sessionStorage`, URLs, or logs, and a cached token is reused across dialog re-renders so the endpoint is not spammed. While the token is loading, or when issuance fails (no `CLAUDE_PEERS_HUB_TOKEN`, unregistered peer, auth error), the snippet shows a `<YOUR_PEER_TOKEN>` placeholder or omits auth entirely on an open hub; it never falls back to the master hub token. Multi-agent host wizards (`herdr`/`hermes`/OpenBot host install) intentionally keep the existing hub-token flow because they target the machine, not a single registered peer.
+
 ## Expected Output / Health Check (정상 동작 확인)
 
 ```bash
