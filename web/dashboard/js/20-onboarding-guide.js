@@ -652,7 +652,7 @@ function renderOnboardingDialog() {
    const hubIco = el('span', 'ob-status-ico'); hubIco.setAttribute('aria-hidden', 'true'); hubIco.append(createKubaiIcon('check', { size: 'sm' }));
    hubMain.append(hubIco, (() => {
     const d = document.createElement('div');
-    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 사용 중', 'Auth token in use') : (typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? t('세션 쿠키 연결됨', 'Session cookie active') : t('로컬 무인증 모드', 'Local open mode')))));
+    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 사용 중', 'Auth token in use') : (typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? t('로그인 세션 연결됨', 'Sign-in session active') : t('로컬 무인증 모드', 'Local open mode')))));
     return d;
    })());
    hubItem.append(hubMain);

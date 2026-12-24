@@ -27,6 +27,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 CANVAS_JS = REPO_ROOT / "web" / "dashboard" / "js" / "10-topology-canvas-a.js"
+SNIPPETS_JS = REPO_ROOT / "web" / "dashboard" / "js" / "17-inspector-snippets.js"
 BOUNDARY = "----ohbSseCookieBoundary"
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 20 + b"payload"
 
@@ -671,6 +672,83 @@ class LegacyTokenMigrationTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual({"kept": kept, "token": "", "calls": exchange,
                                   "opened": opened, "connected": connected}, out[mode])
+
+
+# Drives saveToken() with the real session block. Each fetch stays pending until answered, and
+# the fake cookie jar changes in answer order, as a browser applies Set-Cookie.
+TRANSITION_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const [src, snippets] = process.argv.slice(1).map(p => fs.readFileSync(p, 'utf8'));
+const cut = (s, a, b) => { const i = s.indexOf(a), j = s.indexOf(b, i); if (i < 0 || j < 0) throw new Error('missing ' + a); return s.slice(i, j); };
+const code = cut(src, 'const STREAM_SESSION_REFRESH_MS', 'const STREAM_RECOVERY_MIN_MS')
+  + cut(snippets, 'function saveToken(', "$('tokenForm')")
+  + cut(snippets, 'async function ensureMcpTokenLoaded(', '// PR-4e:');
+const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
+function load() {
+  const env = { cookie: '', sent: [], pending: [], boots: 0, apiCalls: [] };
+  const ctx = {
+    API_BASE: '/api', LEGACY: '', token: '', resolvedHubToken: '', hubAuthRequired: true, hubSessionAuthenticated: false, hubSessionVia: '',
+    tokenFlowSeq: 0, tokenFlowState: {}, tokenDialogRequired: false, generation: 0, source: null,
+    peerOnboardingTokens: new Map(), $: () => ({ value: '', close: () => {} }), t: ko => ko, showToast: () => {},
+    clearLegacyTokenStorage: () => {}, resetStreamRecovery: () => {}, setConnection: () => {}, setInterval: () => 1,
+    effectiveMcpToken: () => ctx.token, api: async path => { env.apiCalls.push(path); return {}; },
+    fetch: (url, opts) => new Promise(resolve => {
+      const who = ((opts.headers || {}).Authorization || '').replace('Bearer ', '');
+      const label = who ? opts.method + ':' + who : opts.method;
+      env.sent.push(label);
+      env.pending.push({ label, answer: () => { if (opts.method !== 'GET') env.cookie = who; resolve({ ok: true, status: 200 }); } });
+    }),
+  };
+  vm.createContext(ctx);
+  ctx.boot = () => { env.boots += 1; void vm.runInContext('syncStreamSession()', ctx); };
+  vm.runInContext(code + '\nfunction bootstrap() { boot(); }\nthis.h = { saveToken, migrateLegacyToken, ensureMcpTokenLoaded, streamSession };', ctx);
+  // Answers the newest request first: the worst case for response ordering.
+  env.drain = async () => { await flush(); while (env.pending.length) { env.pending.pop().answer(); await flush(); } };
+  return { env, ctx, h: ctx.h };
+}
+(async () => {
+  const out = {};
+  {
+    const { env, ctx, h } = load();
+    h.migrateLegacyToken('legacy'); h.saveToken('new'); await env.drain();
+    out.migration = { sent: env.sent, cookie: env.cookie, held: h.streamSession.token, signedIn: ctx.hubSessionAuthenticated };
+  }
+  {
+    const { env, ctx, h } = load();
+    h.saveToken('old'); await env.drain(); env.sent.length = 0; env.boots = 0;
+    h.saveToken(''); h.saveToken('new'); await env.drain();
+    out.relogin = { sent: env.sent, cookie: env.cookie, signedIn: ctx.hubSessionAuthenticated, boots: env.boots };
+  }
+  {
+    const { env, ctx, h } = load();
+    await h.ensureMcpTokenLoaded(); out.preProbe = env.apiCalls.length;
+    ctx.hubSessionVia = 'cf_access'; await h.ensureMcpTokenLoaded(); out.cfAccess = env.apiCalls;
+  }
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class SessionTransitionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        result = subprocess.run(["node", "-e", TRANSITION_HARNESS, str(CANVAS_JS), str(SNIPPETS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        cls.out = json.loads(result.stdout)
+
+    def test_new_login_lands_after_legacy_migration(self) -> None:
+        self.assertEqual({"sent": ["POST:legacy", "POST:new"], "cookie": "new", "held": "new",
+                          "signedIn": True}, self.out["migration"])
+
+    def test_relogin_during_logout_keeps_new_session(self) -> None:
+        self.assertEqual({"sent": ["DELETE", "POST:new"], "cookie": "new", "signedIn": True,
+                          "boots": 1}, self.out["relogin"])
+
+    def test_auth_token_is_not_requested_before_the_probe(self) -> None:
+        self.assertEqual(0, self.out["preProbe"])
+        self.assertEqual(["/api/auth-token"], self.out["cfAccess"])
 
 
 class SleepWakeRecoveryTests(unittest.TestCase):

@@ -1190,7 +1190,7 @@ function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
  if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !cookieSession && !live);
- if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('세션 쿠키 연결됨', 'Session cookie active') : t('허브 인증됨', 'Hub Ready'));
+ if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('로그인 세션 연결됨', 'Sign-in session active') : t('허브 인증됨', 'Hub Ready'));
  if ($('installCopyHubToken')) $('installCopyHubToken').hidden = !curTok && !live;
  if (typeof syncMobilePairUi === 'function') syncMobilePairUi();
 }
@@ -1655,23 +1655,29 @@ function migrateLegacyToken(legacy) {
 // Explicit logout only. Waits for any mint in flight so it cannot re-set the cookie afterwards.
 // Resolves false when the hub could not be told to expire the cookie.
 async function clearStreamSession() {
- const pending = [streamSession.inflight, legacyMigration];
+ const pending = [streamSession.inflight, legacyMigration, streamSession.clearInflight];
+ const clearSeq = ++streamSession.seq;
  const forget = () => {
-  streamSession.seq += 1; streamSession.inflight = null; streamSession.inflightToken = '';
+  streamSession.inflight = null; streamSession.inflightToken = '';
   streamSession.token = ''; streamSession.mintedAt = 0;
   hubSessionAuthenticated = false; hubSessionVia = '';
  };
  forget();
- await Promise.all(pending);
- try {
-  const res = await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
-  return res.ok;
- } catch (_) { return false; } finally { forget(); }
+ const run = (async () => {
+  await Promise.allSettled(pending);
+  try {
+   const res = await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+   return res.ok;
+  } catch (_) { return false; } finally { if (streamSession.seq === clearSeq) forget(); }
+ })();
+ streamSession.clearInflight = run;
+ run.finally(() => { if (streamSession.clearInflight === run) streamSession.clearInflight = null; });
+ return run;
 }
 // mintedAt/token describe the last session the hub accepted; inflight dedupes concurrent calls;
 // revoked is set when the hub rejects the token or cookie, which stops auto-recovery.
-// seq is bumped on logout so a late response cannot restore the signed-in state.
-const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', revoked: false, seq: 0 };
+// seq is bumped on login and logout so a late response cannot overwrite the newer state.
+const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', clearInflight: null, revoked: false, seq: 0 };
 // With a token in memory: mint the cookie with Bearer. Without one: only probe the cookie
 // (never DELETE, or a reload would sign the user out).
 // Resolves 'ok' | 'fresh' | 'unauthorized' | 'error'. Non-forced calls skip the POST
@@ -1684,8 +1690,11 @@ function syncStreamSession(options) {
  if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token || (hubSessionAuthenticated && hubAuthRequired)) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
  if (streamSession.inflight && streamSession.inflightToken === held) return streamSession.inflight;
  if (!force && held && held === streamSession.token && Date.now() - streamSession.mintedAt < STREAM_SESSION_STALE_MS) return Promise.resolve('fresh');
+ // The hub applies cookies in response order, so send only after older cookie writes have landed.
+ const earlier = [streamSession.clearInflight, legacyMigration, streamSession.inflight].filter(Boolean);
  const run = (async () => {
   try {
+   if (earlier.length) { await Promise.allSettled(earlier); if (!current()) return 'error'; }
    if (!held) {
     const probe = await fetch(API_BASE + '/auth/session', { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
     if (!probe.ok) return 'error';

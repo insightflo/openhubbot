@@ -644,13 +644,14 @@ function isCookieOnlyHubSession() {
  return Boolean(!effectiveMcpToken() && typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie');
 }
 function promptForMasterToken() {
- showToast(t('세션 쿠키로 연결 중이라 허브 토큰을 갖고 있지 않습니다. 토큰이 필요하면 다시 입력해 주세요.', 'Signed in with a session cookie, so this page holds no hub token. Enter it again to use it.'), 'warn');
+ showToast(t('로그인 세션으로 연결 중이라 허브 토큰을 갖고 있지 않습니다. 토큰이 필요하면 다시 입력해 주세요.', 'Connected with a sign-in session, so this page holds no hub token. Enter it again to use it.'), 'warn');
  openToken(false);
 }
 async function ensureMcpTokenLoaded() {
  if (effectiveMcpToken()) return;
- // /api/auth-token is Bearer only: asking with a cookie returns 401 and forces a logout.
- if (typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie') return;
+ // /api/auth-token is Bearer only: asking with a cookie, or before the probe has answered,
+ // returns 401 and forces a logout. Only open hubs and Cloudflare Access may ask.
+ if (typeof hubAuthRequired === 'undefined' || (hubAuthRequired && !(typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cf_access'))) return;
  try {
   const res = await api('/api/auth-token');
   if (res && typeof res.token === 'string' && res.token.trim()) {
@@ -1540,6 +1541,8 @@ function saveToken(value) {
  token = value || '';
  resolvedHubToken = '';
  clearLegacyTokenStorage();
+ // Retire older mints: their late responses must not touch state or be reused by dedupe.
+ streamSession.seq += 1; streamSession.inflightToken = '';
  streamSession.token = ''; streamSession.mintedAt = 0; streamSession.revoked = false;
  if (typeof hiddenTaskRoomPrefsLoadedFor !== 'undefined') hiddenTaskRoomPrefsLoadedFor = '';
  tokenFlowSeq++;
@@ -1559,6 +1562,7 @@ function saveToken(value) {
  setConnection(false, 'CONNECTING');
  // bootstrap() probes the cookie, so it must run after the DELETE has finished.
  clearStreamSession().then(cleared => {
+  if (token) return; // signed in again meanwhile; that login already bootstrapped
   if (!cleared) showToast(t('로그아웃하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.', 'Logout failed. Check your network and try again.'), 'warn');
   bootstrap();
  });

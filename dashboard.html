@@ -13518,7 +13518,7 @@ function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
  if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !cookieSession && !live);
- if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('세션 쿠키 연결됨', 'Session cookie active') : t('허브 인증됨', 'Hub Ready'));
+ if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('로그인 세션 연결됨', 'Sign-in session active') : t('허브 인증됨', 'Hub Ready'));
  if ($('installCopyHubToken')) $('installCopyHubToken').hidden = !curTok && !live;
  if (typeof syncMobilePairUi === 'function') syncMobilePairUi();
 }
@@ -13983,23 +13983,29 @@ function migrateLegacyToken(legacy) {
 // Explicit logout only. Waits for any mint in flight so it cannot re-set the cookie afterwards.
 // Resolves false when the hub could not be told to expire the cookie.
 async function clearStreamSession() {
- const pending = [streamSession.inflight, legacyMigration];
+ const pending = [streamSession.inflight, legacyMigration, streamSession.clearInflight];
+ const clearSeq = ++streamSession.seq;
  const forget = () => {
-  streamSession.seq += 1; streamSession.inflight = null; streamSession.inflightToken = '';
+  streamSession.inflight = null; streamSession.inflightToken = '';
   streamSession.token = ''; streamSession.mintedAt = 0;
   hubSessionAuthenticated = false; hubSessionVia = '';
  };
  forget();
- await Promise.all(pending);
- try {
-  const res = await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
-  return res.ok;
- } catch (_) { return false; } finally { forget(); }
+ const run = (async () => {
+  await Promise.allSettled(pending);
+  try {
+   const res = await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+   return res.ok;
+  } catch (_) { return false; } finally { if (streamSession.seq === clearSeq) forget(); }
+ })();
+ streamSession.clearInflight = run;
+ run.finally(() => { if (streamSession.clearInflight === run) streamSession.clearInflight = null; });
+ return run;
 }
 // mintedAt/token describe the last session the hub accepted; inflight dedupes concurrent calls;
 // revoked is set when the hub rejects the token or cookie, which stops auto-recovery.
-// seq is bumped on logout so a late response cannot restore the signed-in state.
-const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', revoked: false, seq: 0 };
+// seq is bumped on login and logout so a late response cannot overwrite the newer state.
+const streamSession = { token: '', mintedAt: 0, inflight: null, inflightToken: '', clearInflight: null, revoked: false, seq: 0 };
 // With a token in memory: mint the cookie with Bearer. Without one: only probe the cookie
 // (never DELETE, or a reload would sign the user out).
 // Resolves 'ok' | 'fresh' | 'unauthorized' | 'error'. Non-forced calls skip the POST
@@ -14012,8 +14018,11 @@ function syncStreamSession(options) {
  if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token || (hubSessionAuthenticated && hubAuthRequired)) void syncStreamSession({ force: true }); }, STREAM_SESSION_REFRESH_MS);
  if (streamSession.inflight && streamSession.inflightToken === held) return streamSession.inflight;
  if (!force && held && held === streamSession.token && Date.now() - streamSession.mintedAt < STREAM_SESSION_STALE_MS) return Promise.resolve('fresh');
+ // The hub applies cookies in response order, so send only after older cookie writes have landed.
+ const earlier = [streamSession.clearInflight, legacyMigration, streamSession.inflight].filter(Boolean);
  const run = (async () => {
   try {
+   if (earlier.length) { await Promise.allSettled(earlier); if (!current()) return 'error'; }
    if (!held) {
     const probe = await fetch(API_BASE + '/auth/session', { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
     if (!probe.ok) return 'error';
@@ -17848,13 +17857,14 @@ function isCookieOnlyHubSession() {
  return Boolean(!effectiveMcpToken() && typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie');
 }
 function promptForMasterToken() {
- showToast(t('세션 쿠키로 연결 중이라 허브 토큰을 갖고 있지 않습니다. 토큰이 필요하면 다시 입력해 주세요.', 'Signed in with a session cookie, so this page holds no hub token. Enter it again to use it.'), 'warn');
+ showToast(t('로그인 세션으로 연결 중이라 허브 토큰을 갖고 있지 않습니다. 토큰이 필요하면 다시 입력해 주세요.', 'Connected with a sign-in session, so this page holds no hub token. Enter it again to use it.'), 'warn');
  openToken(false);
 }
 async function ensureMcpTokenLoaded() {
  if (effectiveMcpToken()) return;
- // /api/auth-token is Bearer only: asking with a cookie returns 401 and forces a logout.
- if (typeof hubAuthRequired !== 'undefined' && hubAuthRequired && typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cookie') return;
+ // /api/auth-token is Bearer only: asking with a cookie, or before the probe has answered,
+ // returns 401 and forces a logout. Only open hubs and Cloudflare Access may ask.
+ if (typeof hubAuthRequired === 'undefined' || (hubAuthRequired && !(typeof hubSessionVia !== 'undefined' && hubSessionVia === 'cf_access'))) return;
  try {
   const res = await api('/api/auth-token');
   if (res && typeof res.token === 'string' && res.token.trim()) {
@@ -18744,6 +18754,8 @@ function saveToken(value) {
  token = value || '';
  resolvedHubToken = '';
  clearLegacyTokenStorage();
+ // Retire older mints: their late responses must not touch state or be reused by dedupe.
+ streamSession.seq += 1; streamSession.inflightToken = '';
  streamSession.token = ''; streamSession.mintedAt = 0; streamSession.revoked = false;
  if (typeof hiddenTaskRoomPrefsLoadedFor !== 'undefined') hiddenTaskRoomPrefsLoadedFor = '';
  tokenFlowSeq++;
@@ -18763,6 +18775,7 @@ function saveToken(value) {
  setConnection(false, 'CONNECTING');
  // bootstrap() probes the cookie, so it must run after the DELETE has finished.
  clearStreamSession().then(cleared => {
+  if (token) return; // signed in again meanwhile; that login already bootstrapped
   if (!cleared) showToast(t('로그아웃하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.', 'Logout failed. Check your network and try again.'), 'warn');
   bootstrap();
  });
@@ -19579,7 +19592,7 @@ function renderOnboardingDialog() {
    const hubIco = el('span', 'ob-status-ico'); hubIco.setAttribute('aria-hidden', 'true'); hubIco.append(createKubaiIcon('check', { size: 'sm' }));
    hubMain.append(hubIco, (() => {
     const d = document.createElement('div');
-    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 사용 중', 'Auth token in use') : (typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? t('세션 쿠키 연결됨', 'Session cookie active') : t('로컬 무인증 모드', 'Local open mode')))));
+    d.append(el('strong', '', t('허브 정상 연결됨', 'Hub Connected')), el('small', '', location.origin + ' · ' + (effectiveMcpToken() ? t('인증 토큰 사용 중', 'Auth token in use') : (typeof hasHubAuthConfigured === 'function' && hasHubAuthConfigured() ? t('로그인 세션 연결됨', 'Sign-in session active') : t('로컬 무인증 모드', 'Local open mode')))));
     return d;
    })());
    hubItem.append(hubMain);
