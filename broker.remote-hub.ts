@@ -24271,6 +24271,15 @@ async function requestLooksLikeOAuthClientRegistration(req: Request): Promise<bo
   }
   const peerKeys = ["pid", "parent_pid", "cwd", "logical_name", "peer_id", "kind", "agents", "host_id", "agent_id"];
   if (peerKeys.some((key) => keys.has(key))) return false;
+  // Only a body that carries RFC 7591 client metadata is an OAuth client
+  // registration. An empty or unrecognised body stays on the Bearer-gated
+  // peer registration path, so an unauthenticated `POST /register {}` keeps
+  // answering 401 instead of an OAuth 400.
+  const oauthClientMetadataKeys = [
+    "redirect_uris", "client_name", "token_endpoint_auth_method", "grant_types", "response_types",
+    "scope", "client_uri", "logo_uri", "contacts", "software_id", "software_version",
+  ];
+  if (!oauthClientMetadataKeys.some((key) => keys.has(key))) return false;
   const auth = req.headers.get("Authorization") ?? "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (validToken(bearer) && !keys.has("redirect_uris")) return false;
