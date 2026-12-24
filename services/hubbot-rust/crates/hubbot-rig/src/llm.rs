@@ -17,7 +17,7 @@ use rig_core::providers::openai::wire::{Auth, OPENAI, OpenAIConfig, ZAI_CODING};
 use rig_core::streaming::CompletionStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,10 @@ const ENV_STREAMING: &str = "HUBBOT_LLM_STREAMING";
 const ENV_IDLE_TIMEOUT_SECS: &str = "HUBBOT_LLM_IDLE_TIMEOUT_SECS";
 const ENV_TIMEOUT_SECS: &str = "HUBBOT_LLM_TIMEOUT_SECS";
 const ENV_DEFERRED_TOOLS: &str = "HUBBOT_DEFERRED_TOOLS";
+/// Default cooldown window applied to a failed failover-chain provider so the
+/// next completion round inside the same engine skips the known-bad provider
+/// instead of paying its timeout/failure latency again.
+pub const DEFAULT_PROVIDER_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 8_192;
 /// Headroom added on top of an Anthropic `thinking.budget_tokens` budget so
 /// `max_tokens` always has room for the visible answer, not just the thinking.
@@ -897,6 +901,122 @@ fn llm_error_kind(error: &LlmError) -> &'static str {
     }
 }
 
+/// Identifies one provider endpoint in the cooldown registry. All three
+/// fields participate so an endpoint URL or model swap begins with a fresh
+/// circuit rather than inheriting an unrelated provider's cooldown.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProviderCooldownKey {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+impl ProviderCooldownKey {
+    pub fn new(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            base_url: base_url.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CooldownEntry {
+    until: Instant,
+    error_kind: &'static str,
+}
+
+/// Engine-scoped, cheaply shareable circuit-breaker state for LLM providers.
+/// The lock is never held across `.await`; each method is a short synchronous
+/// map operation.
+pub struct ProviderCooldownRegistry {
+    duration: Duration,
+    entries: Mutex<HashMap<ProviderCooldownKey, CooldownEntry>>,
+}
+
+impl ProviderCooldownRegistry {
+    pub fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_duration(duration: Duration) -> Self {
+        Self::new(duration)
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.duration
+    }
+
+    /// Returns the recorded error kind when `key` is still cooled down at
+    /// `now`, pruning an expired entry on observation.
+    pub fn is_cooled_down(&self, key: &ProviderCooldownKey, now: Instant) -> Option<&'static str> {
+        self.cooled_down_with_until(key, now)
+            .map(|(error_kind, _)| error_kind)
+    }
+
+    pub(crate) fn cooled_down_with_until(
+        &self,
+        key: &ProviderCooldownKey,
+        now: Instant,
+    ) -> Option<(&'static str, Instant)> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match entries.get(key) {
+            Some(entry) if now < entry.until => Some((entry.error_kind, entry.until)),
+            Some(_) => {
+                entries.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Records a provider failure. `Duration::ZERO` disables cooldown
+    /// tracking entirely, keeping the exact legacy failover order.
+    pub fn record_failure(
+        &self,
+        key: &ProviderCooldownKey,
+        error_kind: &'static str,
+        now: Instant,
+    ) {
+        if self.duration.is_zero() {
+            return;
+        }
+        let until = now.checked_add(self.duration).unwrap_or(now);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.insert(key.clone(), CooldownEntry { until, error_kind });
+    }
+
+    /// Clears cooldown for the provider that actually answered. Callers must
+    /// only invoke this for the responding client, never for skipped ones.
+    pub fn record_success(&self, key: &ProviderCooldownKey) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        entries.remove(key);
+    }
+}
+
+impl Default for ProviderCooldownRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_PROVIDER_FAILURE_COOLDOWN)
+    }
+}
+
 fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -945,6 +1065,109 @@ pub fn is_context_overflow_llm_error(error: &LlmError) -> bool {
         || lower.contains("error 413")
         || lower.contains("code: 413")
         || lower.contains("code 413")
+}
+
+fn contains_cooldown_status_code(lower: &str) -> bool {
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| {
+            if token == "408" || token == "529" {
+                return true;
+            }
+            token.len() == 3
+                && token.starts_with('5')
+                && token.chars().all(|ch| ch.is_ascii_digit())
+        })
+}
+
+/// Whether a failed provider attempt belongs in the cooldown circuit breaker.
+/// Only provider availability/rate-limit/timeout/transport failures qualify;
+/// client mistakes, prompt-specific overflow, cancellation, and unknown
+/// `Provider` text must keep trying normally.
+pub fn should_cooldown_error(error: &LlmError) -> bool {
+    match error {
+        LlmError::Timeout { .. } => true,
+        LlmError::Cancelled
+        | LlmError::UnsupportedProvider(_)
+        | LlmError::InvalidConfig(_)
+        | LlmError::EmptyMessages => false,
+        LlmError::Provider(message) => should_cooldown_provider_message(message, error),
+    }
+}
+
+fn should_cooldown_provider_message(message: &str, error: &LlmError) -> bool {
+    let lower = message.to_ascii_lowercase();
+    // Rate limits/quota win before context-overflow text so a shared proxy
+    // envelope mentioning the context window on a 429 still cools down.
+    let rate_limited = contains_ascii_word(&lower, "429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("too many requests")
+        || lower.contains("tokens per minute")
+        || lower.contains("requests per minute")
+        || contains_ascii_word(&lower, "tpm")
+        || contains_ascii_word(&lower, "rpm")
+        || lower.contains("quota")
+        || lower.contains("resource_exhausted")
+        || lower.contains("resource exhausted")
+        || lower.contains("throttl");
+    if rate_limited {
+        return true;
+    }
+    // Prompt/context overflow and reasoning-field rejections are request-specific
+    // client errors: retrying the same request cannot heal them.
+    if is_context_overflow_llm_error(error) || is_reasoning_rejection(error) {
+        return false;
+    }
+    const AVAILABILITY_MARKERS: [&str; 26] = [
+        "5xx",
+        "overloaded",
+        "overload",
+        "capacity",
+        "over capacity",
+        "at capacity",
+        "capacity exceeded",
+        "service unavailable",
+        "temporarily unavailable",
+        "server unavailable",
+        "internal server error",
+        "server error",
+        "bad gateway",
+        "gateway timeout",
+        "upstream timeout",
+        "timed out",
+        "timeout",
+        "try again later",
+        "retry later",
+        "transport error",
+        "network error",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "connection error",
+        "broken pipe",
+    ];
+    const TRANSPORT_MARKERS: [&str; 10] = [
+        "econnreset",
+        "econnrefused",
+        "etimedout",
+        "unexpected eof",
+        "dns error",
+        "dns resolution",
+        "failed to connect",
+        "connect error",
+        "transport",
+        "socket",
+    ];
+    contains_cooldown_status_code(&lower)
+        || AVAILABILITY_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+        || TRANSPORT_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+        || lower.contains("network")
 }
 
 /// Whether a provider error looks like an HTTP 400/422-style rejection of the
@@ -1016,6 +1239,8 @@ pub struct HubBotLlmClient {
     /// Ordered automatic-failover clients (the `fallback_models` chain, or
     /// the legacy flat `fallback_*` tier), tried in order after the primary.
     fallbacks: Vec<HubBotLlmClient>,
+    /// Shared provider failure cooldown state for this failover chain.
+    cooldowns: Arc<ProviderCooldownRegistry>,
 }
 
 impl ReasoningEffort {
@@ -1066,6 +1291,24 @@ impl ReasoningEffort {
             Self::XHigh | Self::Max => Some(16_384),
         }
     }
+}
+
+fn emit_failover_observer(
+    from: &HubBotLlmClient,
+    to: &HubBotLlmClient,
+    error_kind: &'static str,
+    fallback_index: usize,
+) {
+    let _ = LLM_FAILOVER_OBSERVER.try_with(|observer| {
+        observer(LlmFailoverEvent {
+            from_provider: from.provider.clone(),
+            from_model: from.model.clone(),
+            to_provider: to.provider.clone(),
+            to_model: to.model.clone(),
+            error_kind,
+            fallback_index,
+        })
+    });
 }
 
 impl HubBotLlmClient {
@@ -1169,6 +1412,7 @@ impl HubBotLlmClient {
             replay_cache: Arc::new(Mutex::new(VecDeque::new())),
             reasoning: ReasoningEffort::Auto,
             fallbacks: Vec::new(),
+            cooldowns: Arc::new(ProviderCooldownRegistry::default()),
         })
     }
 
@@ -1318,6 +1562,10 @@ impl HubBotLlmClient {
     /// error. `None` leaves the chain unchanged.
     pub fn with_fallback(mut self, fallback: Option<HubBotLlmClient>) -> Self {
         self.fallbacks.extend(fallback);
+        let registry = Arc::clone(&self.cooldowns);
+        for fallback in &mut self.fallbacks {
+            fallback.attach_cooldown_registry(&registry);
+        }
         self
     }
 
@@ -1325,7 +1573,38 @@ impl HubBotLlmClient {
     /// [`Self::complete`].
     pub fn with_fallbacks(mut self, fallbacks: Vec<HubBotLlmClient>) -> Self {
         self.fallbacks = fallbacks;
+        let registry = Arc::clone(&self.cooldowns);
+        for fallback in &mut self.fallbacks {
+            fallback.attach_cooldown_registry(&registry);
+        }
         self
+    }
+
+    /// Attach a shared cooldown registry to this client and recursively to
+    /// every fallback in its chain, independent of builder call order.
+    pub fn with_cooldown_registry(mut self, registry: Arc<ProviderCooldownRegistry>) -> Self {
+        self.attach_cooldown_registry(&registry);
+        self
+    }
+
+    fn attach_cooldown_registry(&mut self, registry: &Arc<ProviderCooldownRegistry>) {
+        self.cooldowns = Arc::clone(registry);
+        for fallback in &mut self.fallbacks {
+            fallback.attach_cooldown_registry(registry);
+        }
+    }
+
+    fn cooldown_key(&self) -> ProviderCooldownKey {
+        ProviderCooldownKey {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+        }
+    }
+
+    /// Shared cooldown registry attached to this client's failover chain.
+    pub fn cooldown_registry(&self) -> Arc<ProviderCooldownRegistry> {
+        Arc::clone(&self.cooldowns)
     }
 
     /// Whether at least one automatic-failover client is configured.
@@ -1382,58 +1661,161 @@ impl HubBotLlmClient {
         if cancellation.is_cancelled() {
             return Err(LlmError::Cancelled);
         }
-        let primary_error = match self
-            .complete_once(messages, tools, max_tokens, &cancellation)
-            .await
-        {
-            Ok(response) => return Ok(response),
-            // A cancelled turn is a client decision, never a provider
-            // failure: it must never trigger the failover chain.
-            Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
-            Err(error) => error,
-        };
+        // Single-provider clients keep their exact legacy behavior and never
+        // spend time recording or querying cooldown state.
         if self.fallbacks.is_empty() {
-            return Err(primary_error);
-        }
-        let mut previous_kind = llm_error_kind(&primary_error);
-        let mut failures = Vec::with_capacity(self.fallbacks.len());
-        let mut previous = self;
-        for (index, fallback) in self.fallbacks.iter().enumerate() {
-            // Secret-free failover notice: only the error kind is logged,
-            // never the provider message text.
-            tracing::warn!(
-                provider = %self.provider,
-                model = %self.model,
-                fallback_index = index + 1,
-                fallback_provider = %fallback.provider,
-                fallback_model = %fallback.model,
-                error_kind = previous_kind,
-                "LLM completion failed; failing over to the next fallback provider"
-            );
-            let _ = LLM_FAILOVER_OBSERVER.try_with(|observer| {
-                observer(LlmFailoverEvent {
-                    from_provider: previous.provider.clone(),
-                    from_model: previous.model.clone(),
-                    to_provider: fallback.provider.clone(),
-                    to_model: fallback.model.clone(),
-                    error_kind: previous_kind,
-                    fallback_index: index + 1,
-                })
-            });
-            previous = fallback;
-            match fallback
+            return match self
                 .complete_once(messages, tools, max_tokens, &cancellation)
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => Ok(response),
+                // A cancelled turn is a client decision, never a provider
+                // failure: it must never trigger the failover chain.
+                Err(LlmError::Cancelled) => Err(LlmError::Cancelled),
+                Err(error) => Err(error),
+            };
+        }
+        let chain: Vec<&HubBotLlmClient> =
+            std::iter::once(self).chain(self.fallbacks.iter()).collect();
+        let now = Instant::now();
+        let mut active: Vec<usize> = Vec::with_capacity(chain.len());
+        let mut cooled: Vec<(Instant, usize, &'static str)> = Vec::new();
+        for (index, client) in chain.iter().enumerate() {
+            match self
+                .cooldowns
+                .cooled_down_with_until(&client.cooldown_key(), now)
+            {
+                Some((error_kind, until)) => cooled.push((until, index, error_kind)),
+                None => active.push(index),
+            }
+        }
+        // Half-open probes run earliest-expiry first, with chain order as the
+        // deterministic tie-breaker.
+        cooled.sort_by_key(|(until, index, _)| (*until, *index));
+        let mut failures: Vec<Option<LlmError>> = vec![None; chain.len()];
+        let mut last_failure: Option<LlmError> = None;
+        let mut last_source: Option<(usize, &'static str)> = None;
+
+        // Phase 1: active/healthy providers in chain order.
+        for (position, &index) in active.iter().enumerate() {
+            let client = chain[index];
+            if position == 0 && index != 0 {
+                let primary = chain[0];
+                let recorded_kind = cooled
+                    .iter()
+                    .find(|(_, cooled_index, _)| *cooled_index == 0)
+                    .map(|(_, _, error_kind)| *error_kind)
+                    .unwrap_or("provider");
+                tracing::info!(
+                    provider = %primary.provider,
+                    model = %primary.model,
+                    fallback_provider = %client.provider,
+                    fallback_model = %client.model,
+                    fallback_index = index,
+                    error_kind = recorded_kind,
+                    "skipping cooled-down primary LLM provider; routing directly to fallback"
+                );
+                emit_failover_observer(primary, client, recorded_kind, index);
+            } else if let Some((previous_index, previous_kind)) = last_source
+                && previous_index != index
+            {
+                let previous = chain[previous_index];
+                tracing::warn!(
+                    provider = %previous.provider,
+                    model = %previous.model,
+                    fallback_index = index,
+                    fallback_provider = %client.provider,
+                    fallback_model = %client.model,
+                    error_kind = previous_kind,
+                    "LLM completion failed; failing over to the next fallback provider"
+                );
+                emit_failover_observer(previous, client, previous_kind, index);
+            }
+            match client
+                .complete_once(messages, tools, max_tokens, &cancellation)
+                .await
+            {
+                Ok(response) => {
+                    // Only the provider that actually answered clears its own
+                    // cooldown; skipped providers keep theirs untouched.
+                    self.cooldowns.record_success(&client.cooldown_key());
+                    return Ok(response);
+                }
                 Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
                 Err(error) => {
-                    previous_kind = llm_error_kind(&error);
-                    failures.push((fallback, error));
+                    let error_kind = llm_error_kind(&error);
+                    if should_cooldown_error(&error) {
+                        self.cooldowns.record_failure(
+                            &client.cooldown_key(),
+                            error_kind,
+                            Instant::now(),
+                        );
+                    }
+                    failures[index] = Some(error.clone());
+                    last_failure = Some(error);
+                    last_source = Some((index, error_kind));
                 }
             }
         }
-        Err(self.combine_failover_errors(&primary_error, &failures))
+
+        // Phase 2: fail-open half-open probe of providers that were already
+        // cooled down when this completion started. Never fail closed merely
+        // because every provider in the chain is cooled down.
+        for (probe_position, (_, index, recorded_kind)) in cooled.into_iter().enumerate() {
+            let client = chain[index];
+            match last_source {
+                Some((previous_index, previous_kind)) if previous_index != index => {
+                    let previous = chain[previous_index];
+                    tracing::warn!(
+                        provider = %previous.provider,
+                        model = %previous.model,
+                        fallback_index = index,
+                        fallback_provider = %client.provider,
+                        fallback_model = %client.model,
+                        error_kind = previous_kind,
+                        "LLM completion failed; probing a cooled-down provider (fail-open)"
+                    );
+                    emit_failover_observer(previous, client, previous_kind, index);
+                }
+                None => {
+                    if probe_position == 0 {
+                        tracing::info!(
+                            provider = %client.provider,
+                            model = %client.model,
+                            fallback_index = index,
+                            error_kind = recorded_kind,
+                            "all LLM providers are cooled down; probing earliest-expiry provider (fail-open)"
+                        );
+                    }
+                    emit_failover_observer(chain[0], client, recorded_kind, index);
+                }
+                Some(_) => {}
+            }
+            match client
+                .complete_once(messages, tools, max_tokens, &cancellation)
+                .await
+            {
+                Ok(response) => {
+                    self.cooldowns.record_success(&client.cooldown_key());
+                    return Ok(response);
+                }
+                Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
+                Err(error) => {
+                    let error_kind = llm_error_kind(&error);
+                    if should_cooldown_error(&error) {
+                        self.cooldowns.record_failure(
+                            &client.cooldown_key(),
+                            error_kind,
+                            Instant::now(),
+                        );
+                    }
+                    failures[index] = Some(error.clone());
+                    last_failure = Some(error);
+                    last_source = Some((index, error_kind));
+                }
+            }
+        }
+        Err(self.combine_failover_errors(&failures, last_failure.as_ref()))
     }
 
     /// Run exactly one provider attempt without tools and without walking the
@@ -1456,22 +1838,35 @@ impl HubBotLlmClient {
     }
 
     /// Combine the primary failure with every fallback failure (in chain
-    /// order) after the whole failover chain failed. A timeout from the last
-    /// fallback keeps its identity (callers key retry handling off it);
-    /// everything else collapses into one redacted provider error that names
-    /// the primary failure kind and each fallback failure in order.
+    /// order) after the whole failover chain failed. A timeout from the actual
+    /// last failed attempt in probe order keeps its identity (callers key
+    /// retry handling off it); everything else collapses into one redacted
+    /// provider error that names the primary failure kind and each fallback
+    /// failure in chain order. Primary may have been tried in Phase 2, so it
+    /// is read from the per-chain-index slots rather than assumed first.
     fn combine_failover_errors(
         &self,
-        primary: &LlmError,
-        failures: &[(&HubBotLlmClient, LlmError)],
+        failures: &[Option<LlmError>],
+        last_failure: Option<&LlmError>,
     ) -> LlmError {
-        if let Some((_, last @ LlmError::Timeout { .. })) = failures.last() {
+        if let Some(last @ LlmError::Timeout { .. }) = last_failure {
             return last.clone();
         }
+        let primary_kind = failures
+            .first()
+            .and_then(|failure| failure.as_ref())
+            .map(llm_error_kind)
+            .unwrap_or("provider");
         let summary = failures
             .iter()
+            .skip(1)
             .enumerate()
-            .map(|(index, (client, error))| {
+            .map(|(index, failure)| {
+                let client = &self.fallbacks[index];
+                let error = failure
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "not attempted".to_owned());
                 format!(
                     "#{} {}/{}: {error}",
                     index + 1,
@@ -1483,8 +1878,8 @@ impl HubBotLlmClient {
             .join("; ");
         self.redacted_provider_error(format!(
             "primary LLM ({}) and all {} fallback LLM completions failed: {summary}",
-            llm_error_kind(primary),
-            failures.len(),
+            primary_kind,
+            self.fallbacks.len(),
         ))
     }
 
@@ -3114,6 +3509,7 @@ mod tests {
     use super::*;
     use crate::test_support::MockHttpServer;
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -3589,6 +3985,597 @@ mod tests {
             "summaries must keep chain order: {message}"
         );
         assert!(!message.contains(API_SECRET), "{message}");
+    }
+
+    async fn capture_failover_events<F: std::future::Future>(
+        future: F,
+    ) -> (F::Output, Vec<LlmFailoverEvent>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let output = scope_failover_observer(
+            Arc::new(move |event| sink.lock().unwrap().push(event)),
+            future,
+        )
+        .await;
+        let events = events.lock().unwrap().clone();
+        (output, events)
+    }
+
+    #[test]
+    fn should_cooldown_error_matches_only_provider_availability_failures() {
+        for error in [
+            LlmError::Timeout { milliseconds: 100 },
+            LlmError::Provider("HTTP 503 service unavailable".to_owned()),
+            LlmError::Provider("HTTP 429 rate limit exceeded".to_owned()),
+            LlmError::Provider("HTTP 529 overloaded".to_owned()),
+            LlmError::Provider("HTTP 408 request timeout".to_owned()),
+            LlmError::Provider("rate limit: exceeded TPM".to_owned()),
+            LlmError::Provider("exceeded RPM".to_owned()),
+            LlmError::Provider("insufficient quota".to_owned()),
+            LlmError::Provider("context window overflow on HTTP 429 rate limit".to_owned()),
+            LlmError::Provider("overloaded_error".to_owned()),
+            LlmError::Provider("upstream at capacity".to_owned()),
+            LlmError::Provider("connection reset by peer".to_owned()),
+            LlmError::Provider("transport error: unexpected eof".to_owned()),
+        ] {
+            assert!(
+                should_cooldown_error(&error),
+                "should cool down on provider availability failure: {error}"
+            );
+        }
+        for error in [
+            LlmError::Cancelled,
+            LlmError::UnsupportedProvider("unknown".to_owned()),
+            LlmError::InvalidConfig("bad config".to_owned()),
+            LlmError::EmptyMessages,
+            LlmError::Provider("HTTP 400 bad request".to_owned()),
+            LlmError::Provider("HTTP 401 unauthorized".to_owned()),
+            LlmError::Provider("HTTP 403 forbidden".to_owned()),
+            LlmError::Provider("HTTP 404 not found".to_owned()),
+            LlmError::Provider("HTTP 405 method not allowed".to_owned()),
+            LlmError::Provider("HTTP 422 unprocessable entity".to_owned()),
+            LlmError::Provider(
+                "context_length_exceeded: maximum context length is 128000".to_owned(),
+            ),
+            LlmError::Provider("prompt is too long: 999 tokens".to_owned()),
+            LlmError::Provider("HTTP 413 payload too large".to_owned()),
+            LlmError::Provider("reasoning_effort is unsupported".to_owned()),
+            LlmError::Provider("HTTP 400 reasoning effort unsupported".to_owned()),
+            LlmError::Provider("something completely unknown happened".to_owned()),
+            LlmError::Provider("provider error: mystery".to_owned()),
+        ] {
+            assert!(
+                !should_cooldown_error(&error),
+                "must not cool down on client/unknown error: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_provider_statuses_classify_cooldown_eligibility() {
+        for (status, message, expected) in [
+            (503, "upstream over capacity", true),
+            (429, "rate limit exceeded", true),
+            (400, "invalid request", false),
+            (
+                400,
+                "context_length_exceeded: maximum context length is 128000",
+                false,
+            ),
+        ] {
+            let body = json!({"error": {"message": message}});
+            let server = MockHttpServer::start(move |_| (status, body.clone())).await;
+            let client = openai_client(server.url("/v1"), Duration::from_secs(5));
+            let error = client
+                .complete(
+                    &[LlmMessage::user("ping")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("non-2xx status must fail");
+            assert_eq!(
+                should_cooldown_error(&error),
+                expected,
+                "status {status}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn round_two_skips_cooled_primary_with_zero_http_and_observer_event() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let fallback = MockHttpServer::start(|_| (200, openai_reply("fallback reply"))).await;
+        let primary_base = primary.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let client = openai_client(primary_base.clone(), Duration::from_secs(5))
+            .with_fallback(Some(openai_client(
+                fallback.url("/v1"),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(Arc::clone(&registry));
+
+        let first = client
+            .complete(
+                &[LlmMessage::user("round one")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("round one fallback");
+        assert_eq!(first.text, "fallback reply");
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(fallback.requests().len(), 1);
+
+        let (second, events) = capture_failover_events(client.complete(
+            &[LlmMessage::user("round two")],
+            &[],
+            None,
+            CancellationToken::new(),
+        ))
+        .await;
+        assert_eq!(second.expect("round two fallback").text, "fallback reply");
+        assert_eq!(
+            primary.requests().len(),
+            1,
+            "round two must skip the cooled primary with zero HTTP requests"
+        );
+        assert_eq!(fallback.requests().len(), 2);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].error_kind, "provider");
+        assert_eq!(events[0].fallback_index, 1);
+        assert_eq!(events[0].from_provider, "openai");
+        assert_eq!(events[0].to_provider, "openai");
+        assert!(!format!("{events:?}").contains(API_SECRET));
+        assert_eq!(
+            registry.is_cooled_down(
+                &ProviderCooldownKey::new("openai", "glm-5.3", primary_base),
+                Instant::now(),
+            ),
+            Some("provider"),
+            "a skipped provider keeps its cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn cooldown_expiry_retries_primary_and_success_clears_it() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&primary_calls);
+        let primary = MockHttpServer::start(move |_| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (
+                    503,
+                    json!({"error": {"message": "temporarily unavailable"}}),
+                )
+            } else {
+                (200, openai_reply("primary recovered"))
+            }
+        })
+        .await;
+        let fallback = MockHttpServer::start(|_| (200, openai_reply("fallback reply"))).await;
+        let primary_base = primary.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_millis(200)));
+        let client = openai_client(primary_base.clone(), Duration::from_secs(5))
+            .with_fallback(Some(openai_client(
+                fallback.url("/v1"),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(Arc::clone(&registry));
+
+        client
+            .complete(
+                &[LlmMessage::user("one")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("fallback on first failure");
+        client
+            .complete(
+                &[LlmMessage::user("two")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("cached fallback during cooldown");
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(fallback.requests().len(), 2);
+
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let recovered = client
+            .complete(
+                &[LlmMessage::user("three")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("primary retried after expiry");
+        assert_eq!(recovered.text, "primary recovered");
+        assert_eq!(primary.requests().len(), 2);
+        assert_eq!(fallback.requests().len(), 2);
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "glm-5.3", primary_base),
+                    Instant::now(),
+                )
+                .is_none(),
+            "successful recovery must clear the primary cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_fallback_round_two_skips_both_cooled_primary_and_first_fallback() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let first =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "first down"}}))).await;
+        let second = MockHttpServer::start(|_| (200, openai_reply("backup reply"))).await;
+        let primary_base = primary.url("/v1");
+        let first_base = first.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let client = HubBotLlmClient::new(
+            "zai",
+            "glm-5.3-flash",
+            primary_base,
+            API_SECRET,
+            Duration::from_secs(5),
+        )
+        .expect("primary client")
+        .with_fallbacks(vec![
+            HubBotLlmClient::new(
+                "zai",
+                "glm-5.3",
+                first.url("/v1"),
+                API_SECRET,
+                Duration::from_secs(5),
+            )
+            .expect("first fallback"),
+            HubBotLlmClient::new(
+                "openai",
+                "gpt-backup",
+                second.url("/v1"),
+                API_SECRET,
+                Duration::from_secs(5),
+            )
+            .expect("second fallback"),
+        ])
+        .with_cooldown_registry(Arc::clone(&registry));
+
+        let round_one = client
+            .complete(
+                &[LlmMessage::user("round one")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("round one backup");
+        assert_eq!(round_one.text, "backup reply");
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(first.requests().len(), 1);
+        assert_eq!(second.requests().len(), 1);
+
+        let (round_two, events) = capture_failover_events(client.complete(
+            &[LlmMessage::user("round two")],
+            &[],
+            None,
+            CancellationToken::new(),
+        ))
+        .await;
+        assert_eq!(round_two.expect("round two backup").text, "backup reply");
+        assert_eq!(
+            primary.requests().len(),
+            1,
+            "cooled primary must not be hit in round two"
+        );
+        assert_eq!(
+            first.requests().len(),
+            1,
+            "cooled first fallback must not be hit in round two"
+        );
+        assert_eq!(second.requests().len(), 2);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].from_provider, "zai");
+        assert_eq!(events[0].from_model, "glm-5.3-flash");
+        assert_eq!(events[0].to_provider, "openai");
+        assert_eq!(events[0].to_model, "gpt-backup");
+        assert_eq!(events[0].error_kind, "provider");
+        assert_eq!(events[0].fallback_index, 2);
+        let now = Instant::now();
+        assert!(
+            registry
+                .is_cooled_down(&ProviderCooldownKey::new("zai", "glm-5.3", first_base), now,)
+                .is_some()
+        );
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "gpt-backup", second.url("/v1"),),
+                    now,
+                )
+                .is_none(),
+            "the answering fallback clears its own cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_open_all_cooled_probes_earliest_expiry_and_recovers() {
+        let primary = MockHttpServer::start(|_| (200, openai_reply("primary reply"))).await;
+        let fallback = MockHttpServer::start(|_| (200, openai_reply("fallback reply"))).await;
+        let primary_base = primary.url("/v1");
+        let fallback_base = fallback.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let now = Instant::now();
+        // Fallback expires first even though it is later in chain order, so a
+        // fail-closed or chain-order walk would probe the primary instead.
+        registry.record_failure(
+            &ProviderCooldownKey::new("openai", "glm-5.3", fallback_base.clone()),
+            "provider",
+            now,
+        );
+        registry.record_failure(
+            &ProviderCooldownKey::new("openai", "glm-5.3", primary_base.clone()),
+            "timeout",
+            now + Duration::from_millis(10),
+        );
+        let client = openai_client(primary_base, Duration::from_secs(5))
+            .with_fallback(Some(openai_client(
+                fallback_base.clone(),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(Arc::clone(&registry));
+
+        let (response, events) = capture_failover_events(client.complete(
+            &[LlmMessage::user("all cooled")],
+            &[],
+            None,
+            CancellationToken::new(),
+        ))
+        .await;
+        assert_eq!(response.expect("fail-open probe").text, "fallback reply");
+        assert_eq!(
+            primary.requests().len(),
+            0,
+            "earliest-expiry fallback must be probed before the cooled primary"
+        );
+        assert_eq!(fallback.requests().len(), 1);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].fallback_index, 1);
+        assert_eq!(events[0].error_kind, "provider");
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "glm-5.3", fallback_base),
+                    Instant::now(),
+                )
+                .is_none(),
+            "the recovered provider clears its cooldown"
+        );
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "glm-5.3", primary.url("/v1")),
+                    Instant::now(),
+                )
+                .is_some(),
+            "the skipped cooled provider keeps its cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_open_primary_in_phase_two_preserves_last_attempt_timeout() {
+        let (primary_url, primary_task) = start_hanging_server().await;
+        let fallback =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "service unavailable"}})))
+                .await;
+        let fallback_base = fallback.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let now = Instant::now();
+        // Fallback is probed first in Phase 2, the cooled primary last.
+        registry.record_failure(
+            &ProviderCooldownKey::new("openai", "glm-5.3", fallback_base),
+            "provider",
+            now,
+        );
+        registry.record_failure(
+            &ProviderCooldownKey::new("openai", "glm-5.3", primary_url.clone()),
+            "provider",
+            now + Duration::from_millis(10),
+        );
+        let client = openai_client(primary_url, Duration::from_millis(120))
+            .with_fallback(Some(openai_client(
+                fallback.url("/v1"),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(registry);
+        let error = client
+            .complete(
+                &[LlmMessage::user("all fail")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("every provider fails");
+        assert!(
+            matches!(error, LlmError::Timeout { .. }),
+            "last failed attempt in probe order was a primary timeout: {error}"
+        );
+        assert_eq!(fallback.requests().len(), 1);
+        primary_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_client_errors_never_cool_down_providers() {
+        // Mid-flight cancellation on the primary must not record a cooldown.
+        let (primary_url, primary_task) = start_hanging_server().await;
+        let fallback = MockHttpServer::start(|_| (200, openai_reply("fallback reply"))).await;
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let client = openai_client(primary_url.clone(), Duration::from_secs(30))
+            .with_fallback(Some(openai_client(
+                fallback.url("/v1"),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(Arc::clone(&registry));
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let cancelled = client
+            .complete(&[LlmMessage::user("cancel")], &[], None, token)
+            .await
+            .expect_err("cancelled primary");
+        assert_eq!(cancelled, LlmError::Cancelled);
+        assert_eq!(fallback.requests().len(), 0);
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "glm-5.3", primary_url),
+                    Instant::now(),
+                )
+                .is_none(),
+            "cancellation is not a provider failure"
+        );
+        primary_task.abort();
+
+        // Plain HTTP 400 must never cool down the primary either.
+        let bad_primary =
+            MockHttpServer::start(|_| (400, json!({"error": {"message": "invalid request"}})))
+                .await;
+        let ok_fallback = MockHttpServer::start(|_| (200, openai_reply("fallback reply"))).await;
+        let bad_primary_base = bad_primary.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let client = openai_client(bad_primary_base.clone(), Duration::from_secs(5))
+            .with_fallback(Some(openai_client(
+                ok_fallback.url("/v1"),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(Arc::clone(&registry));
+        for _ in 0..2 {
+            client
+                .complete(
+                    &[LlmMessage::user("bad request")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("fallback after client error");
+        }
+        assert_eq!(
+            bad_primary.requests().len(),
+            2,
+            "a plain 400 must be retried on the primary every round"
+        );
+        assert_eq!(ok_fallback.requests().len(), 2);
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "glm-5.3", bad_primary_base),
+                    Instant::now(),
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cooldown_registry_propagates_recursively_regardless_of_builder_order() {
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::from_secs(60)));
+        let nested_fallback = openai_client(
+            "http://nested.example/v1".to_owned(),
+            Duration::from_secs(5),
+        );
+        let fallback = openai_client(
+            "http://fallback.example/v1".to_owned(),
+            Duration::from_secs(5),
+        )
+        .with_fallback(Some(nested_fallback));
+        let registry_first = openai_client(
+            "http://primary.example/v1".to_owned(),
+            Duration::from_secs(5),
+        )
+        .with_cooldown_registry(Arc::clone(&registry))
+        .with_fallbacks(vec![fallback]);
+        assert!(Arc::ptr_eq(&registry_first.cooldowns, &registry));
+        assert!(Arc::ptr_eq(
+            &registry_first.fallbacks[0].cooldowns,
+            &registry
+        ));
+        assert!(Arc::ptr_eq(
+            &registry_first.fallbacks[0].fallbacks[0].cooldowns,
+            &registry
+        ));
+
+        let fallback_after = openai_client(
+            "http://fallback-two.example/v1".to_owned(),
+            Duration::from_secs(5),
+        )
+        .with_fallback(Some(openai_client(
+            "http://nested-two.example/v1".to_owned(),
+            Duration::from_secs(5),
+        )));
+        let fallback_first = openai_client(
+            "http://primary-two.example/v1".to_owned(),
+            Duration::from_secs(5),
+        )
+        .with_fallback(Some(fallback_after))
+        .with_cooldown_registry(Arc::clone(&registry));
+        assert!(Arc::ptr_eq(&fallback_first.cooldowns, &registry));
+        assert!(Arc::ptr_eq(
+            &fallback_first.fallbacks[0].cooldowns,
+            &registry
+        ));
+        assert!(Arc::ptr_eq(
+            &fallback_first.fallbacks[0].fallbacks[0].cooldowns,
+            &registry
+        ));
+    }
+
+    #[tokio::test]
+    async fn zero_cooldown_duration_keeps_legacy_always_try_primary_order() {
+        let primary =
+            MockHttpServer::start(|_| (503, json!({"error": {"message": "primary down"}}))).await;
+        let fallback = MockHttpServer::start(|_| (200, openai_reply("fallback reply"))).await;
+        let primary_base = primary.url("/v1");
+        let registry = Arc::new(ProviderCooldownRegistry::new(Duration::ZERO));
+        let client = openai_client(primary_base.clone(), Duration::from_secs(5))
+            .with_fallback(Some(openai_client(
+                fallback.url("/v1"),
+                Duration::from_secs(5),
+            )))
+            .with_cooldown_registry(Arc::clone(&registry));
+        for _ in 0..2 {
+            let response = client
+                .complete(
+                    &[LlmMessage::user("ping")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("fallback completion");
+            assert_eq!(response.text, "fallback reply");
+        }
+        assert_eq!(primary.requests().len(), 2);
+        assert_eq!(fallback.requests().len(), 2);
+        assert!(
+            registry
+                .is_cooled_down(
+                    &ProviderCooldownKey::new("openai", "glm-5.3", primary_base),
+                    Instant::now(),
+                )
+                .is_none(),
+            "Duration::ZERO disables cooldown tracking entirely"
+        );
     }
 
     #[test]
