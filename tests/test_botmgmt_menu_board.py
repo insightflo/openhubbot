@@ -76,6 +76,36 @@ class BotManagerMenuBoardTest(unittest.TestCase):
     def test_bundle_matches_source(self) -> None:
         _assert_handler_leaves_mode_before_opening(_toggle_inspector_handler(DASHBOARD_PATH.read_text(encoding="utf-8")), "dashboard.html")
 
+    def test_single_hubbot_settings_entry_in_more_menu(self) -> None:
+        markup = MARKUP_PATH.read_text(encoding="utf-8")
+        drawer = (ROOT / "web" / "dashboard" / "js" / "70-hubbot-drawer.js").read_text(encoding="utf-8")
+        bundle = DASHBOARD_PATH.read_text(encoding="utf-8")
+        for label, text in (("markup", markup), ("drawer", drawer), ("dashboard.html", bundle)):
+            with self.subTest(target=label):
+                self.assertNotIn("hubbotSettingsMenuBtn", text)
+                self.assertNotIn("ensureHubBotMenuButton", text)
+
+        # #hubbotAppBtn (허브봇 설정) is the only HubBot settings entry moved
+        # into the More menu and stays visible in both UI modes.
+        app_btn = re.search(r'<button[^>]*id="hubbotAppBtn"[^>]*>', markup)
+        self.assertIsNotNone(app_btn)
+        assert app_btn is not None
+        self.assertNotIn("ui-adv-only", app_btn.group(0))
+        self.assertEqual(bundle.count('id="hubbotAppBtn"'), 1)
+        self.assertIn("hubbotEntryGrid.insertBefore($('hubbotAppBtn')", bundle)
+
+        # syncHubBotUi clears hubbotEntryHost hidden and gates the button on HubBot.
+        self.assertIn("const host = $('hubbotEntryHost');", drawer)
+        self.assertIn("if (host) host.hidden = !hb;", drawer)
+        self.assertIn("const appBtn = $('hubbotAppBtn');", drawer)
+        self.assertIn("if (appBtn) appBtn.hidden = !hb;", drawer)
+
+        # Advanced toolbar entries no longer surface a duplicate "AI 두뇌" label.
+        self.assertNotIn('AI 두뇌 설정', bundle)
+        self.assertNotIn('AI Brain Settings', bundle)
+        self.assertNotIn('aria-label="AI 두뇌', bundle)
+        self.assertNotIn('title="AI 두뇌', bundle)
+
     def test_touched_module_under_line_cap(self) -> None:
         lines = SOURCE_JS.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), MAX_MODULE_LINES, "25-command-palette-shortcuts.js exceeds 2,500-line cap")
