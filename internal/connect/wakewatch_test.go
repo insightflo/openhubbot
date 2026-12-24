@@ -49,6 +49,30 @@ func (c *fakeWakeClock) Advance(wallDelta, monoDelta time.Duration) {
 	c.mu.Unlock()
 }
 
+// baselineMono returns a monoFn for WakeWatch plus a channel that closes once
+// the watch has sampled its baseline (only WakeWatch reads the monotonic clock,
+// and NewWakeWatch reads wall before mono). Run starts SSE before it builds the
+// watch, so advancing the fake clock on "SSE started" alone can put the jump into
+// the baseline and lose the wake.
+func (c *fakeWakeClock) baselineMono() (func() time.Duration, <-chan struct{}) {
+	taken := make(chan struct{})
+	var once sync.Once
+	return func() time.Duration {
+		v := c.Mono()
+		once.Do(func() { close(taken) })
+		return v
+	}, taken
+}
+
+func waitWakeBaseline(t *testing.T, taken <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-taken:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WakeWatch did not sample its baseline")
+	}
+}
+
 type wakeCaptureHandler struct {
 	mu   sync.Mutex
 	msgs []hub.Message
@@ -260,7 +284,8 @@ func TestDaemonWakeWatchRecoveryOnSleepJump(t *testing.T) {
 	d.WakeCheckInterval = 5 * time.Millisecond
 	d.WakeJumpThreshold = 15 * time.Second
 	d.nowFn = clk.Now
-	d.monoFn = clk.Mono
+	monoFn, baselineTaken := clk.baselineMono()
+	d.monoFn = monoFn
 
 	var logMu sync.Mutex
 	var logs []string
@@ -292,6 +317,8 @@ func TestDaemonWakeWatchRecoveryOnSleepJump(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("initial SSE stream did not connect")
 	}
+
+	waitWakeBaseline(t, baselineTaken)
 
 	// Queue a message that arrived while the machine slept.
 	queuedMu.Lock()
@@ -389,7 +416,8 @@ func TestDaemonWakeWatchResetsSSEBackoff(t *testing.T) {
 	d.WakeCheckInterval = 5 * time.Millisecond
 	d.WakeJumpThreshold = 15 * time.Second
 	d.nowFn = clk.Now
-	d.monoFn = clk.Mono
+	monoFn, baselineTaken := clk.baselineMono()
+	d.monoFn = monoFn
 	d.sseMinBackoff = 10 * time.Millisecond
 	d.sseMaxBackoff = 30 * time.Second
 	d.Logger = func(string) {}
@@ -445,6 +473,7 @@ func TestDaemonWakeWatchResetsSSEBackoff(t *testing.T) {
 	sup.backoff = 30 * time.Second
 	sup.mu.Unlock()
 
+	waitWakeBaseline(t, baselineTaken)
 	wakeStart := time.Now()
 	clk.Advance(90*time.Second, 5*time.Millisecond)
 
@@ -683,7 +712,8 @@ func TestDynamicOpenBotAndGrokBotWakeRecovery(t *testing.T) {
 		h.WakeCheckInterval = 5 * time.Millisecond
 		h.WakeJumpThreshold = 15 * time.Second
 		h.nowFn = clk.Now
-		h.monoFn = clk.Mono
+		monoFn, baselineTaken := clk.baselineMono()
+		h.monoFn = monoFn
 
 		var sseStarts int32
 		sseStarted := make(chan int32, 4)
@@ -706,6 +736,22 @@ func TestDynamicOpenBotAndGrokBotWakeRecovery(t *testing.T) {
 		case <-sseStarted:
 		case <-time.After(2 * time.Second):
 			t.Fatal("grokbot initial SSE did not start")
+		}
+		waitWakeBaseline(t, baselineTaken)
+		// Let the startup poll pass first, so only the wake poll can deliver the
+		// message queued below.
+		startupDeadline := time.Now().Add(2 * time.Second)
+		for {
+			mock.mu.Lock()
+			polls := mock.pollCount
+			mock.mu.Unlock()
+			if polls >= 1 {
+				break
+			}
+			if time.Now().After(startupDeadline) {
+				t.Fatal("grokbot startup poll did not run")
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 		_, baseHB, _, _, _, _, _ := mock.snapshot()
 		mock.setMessages(false, hub.Message{ID: 901, FromID: "human-1", FromKind: "human", ToID: testGrokChildID, RoomID: "room-wake", Text: "queued grok message"})
