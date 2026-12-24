@@ -1266,6 +1266,19 @@ const hubBotOpsHost: HubBotOpsHost = {
       created_at: approval.created_at,
     }));
   },
+  listFutureScheduledTaskIds(now: number): Set<number> {
+    const rows = db.query(
+      "SELECT task_id, status, scheduled_at FROM bot_schedules WHERE task_id IS NOT NULL AND status != 'done'",
+    ).all() as Array<{ task_id: number; status: string; scheduled_at: string }>;
+    const future = new Set<number>();
+    const due = new Set<number>();
+    for (const row of rows) {
+      const isFuture = row.status === "pending" && Date.parse(row.scheduled_at) > now;
+      (isFuture ? future : due).add(row.task_id);
+    }
+    for (const id of due) future.delete(id);
+    return future;
+  },
   listUnansweredRooms(): HubBotOpsUnansweredRoom[] {
     const cutoff = new Date(Date.now() - Math.max(1, UNANSWERED_THRESHOLD_MS)).toISOString();
     // A peer that is actively `working` with a fresh heartbeat is never "미응답":
@@ -2371,9 +2384,12 @@ const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_WORKSPACE_MAX_CHARS = 30;
 const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_SUMMARY_MAX_CHARS = 50;
 const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_MAX_CHARS = 24;
 const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_MAX_COUNT = 3;
-// Byte-pressure compaction shrinks the hint to its leading role clue only;
+// Byte-pressure compaction shrinks the hint to its leading role/domain clue only;
 // the full hint stays available whenever the peer list is under budget.
-const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS = 24;
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS = 96;
+// Tighter clips tried, in order, before the fleet falls back to the core
+// projection (which drops fields and then whole peers).
+const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_STEPS = [HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS, 64, 40, 24];
 // Bounded scan window for shared_states ownership matching; enough recent
 // history for every peer without an unbounded table read.
 const HUBBOT_INTERNAL_CONTEXT_PEER_HINT_TOPIC_SCAN_LIMIT = 300;
@@ -2420,19 +2436,22 @@ function internalContextPeerAliasHistory(raw: unknown): string[] {
   return history.slice(-HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX);
 }
 
-function compactInternalContextPeerForBudget(peer: Record<string, unknown>): Record<string, unknown> {
+function compactInternalContextPeerForBudget(
+  peer: Record<string, unknown>,
+  hintMaxChars = HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS,
+): Record<string, unknown> {
   const compact = { ...peer };
   // Identity fields (`id`, `alias`, `display_name`, `agent_name`, `name`,
   // `alias_history`) are NEVER stripped: HubBot target resolution must keep
   // resolving Korean display names and renamed-bot history even after budget
   // compaction. The bounded `capability_hint` survives alongside identity so
   // role/host/workspace ownership clues stay available after compaction.
-  // Under byte pressure the hint is clipped to its compact role clue instead
-  // of being dropped, so peer directories stay informative and bounded.
+  // Under byte pressure the hint is clipped to its compact role/domain clue
+  // instead of being dropped, so peer directories stay informative and bounded.
   if (typeof compact.capability_hint === "string" && compact.capability_hint.trim()) {
     compact.capability_hint = clipTaskSnippet(
       compact.capability_hint.trim(),
-      HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_MAX_CHARS,
+      hintMaxChars,
     );
   } else {
     delete compact.capability_hint;
@@ -2488,8 +2507,11 @@ function capInternalContextPeersByBytes(
   maxBytes = HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES,
 ): Array<Record<string, unknown>> {
   if (internalContextJsonBytes(peers) <= maxBytes) return peers;
-  const compacted = peers.map(compactInternalContextPeerForBudget);
-  if (internalContextJsonBytes(compacted) <= maxBytes) return compacted;
+  let compacted = peers;
+  for (const hintMaxChars of HUBBOT_INTERNAL_CONTEXT_PEER_HINT_COMPACT_STEPS) {
+    compacted = peers.map((peer) => compactInternalContextPeerForBudget(peer, hintMaxChars));
+    if (internalContextJsonBytes(compacted) <= maxBytes) return compacted;
+  }
   return capInternalContextArrayByBytes(peers.map(coreInternalContextPeer), maxBytes);
 }
 
@@ -2707,6 +2729,7 @@ function enforceHubBotInternalContextByteBudget(
   // Cross-room reference rows are the most expendable detail: drop them
   // before shrinking the active direct-room conversation.
   popTailWhileOver("recent_cross_room_activity", 0);
+  popTailWhileOver("recent_done_schedules", 0);
   popTailWhileOver("recent_messages", 6);
   popTailWhileOver("routines", 0);
   if (overBudget()) {
@@ -2799,7 +2822,7 @@ function enforceHubBotInternalContextByteBudget(
   }
 
   if (overBudget()) {
-    for (const key of ["schedules", "shared_states", "skills"]) {
+    for (const key of ["recent_done_schedules", "schedules", "shared_states", "skills"]) {
       const items = arrayAt(key);
       if (items?.length) {
         items.length = 0;
@@ -3053,11 +3076,11 @@ function buildHubBotPeerCapabilityHint(
   if (typeof peer.summary === "string" && peer.summary.trim()) {
     segments.push(clipTaskSnippet(peer.summary.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_SUMMARY_MAX_CHARS));
   }
+  if (topics.length) segments.push(`topics: ${topics.join(",")}`);
   if (typeof peer.host_name === "string" && peer.host_name.trim()) {
     segments.push(clipTaskSnippet(peer.host_name.trim(), HUBBOT_INTERNAL_CONTEXT_PEER_HINT_HOST_MAX_CHARS));
   }
   if (workspace) segments.push(workspace);
-  if (topics.length) segments.push(`topics: ${topics.join(",")}`);
   return clipTaskSnippet(segments.join(" | "), HUBBOT_INTERNAL_CONTEXT_PEER_CAPABILITY_HINT_MAX_CHARS);
 }
 
@@ -3503,6 +3526,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     custom_skills: hubBotSkills.listCustomSkills().map(slimInternalContextCustomSkill),
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
+    recent_done_schedules: compactInternalRecentDoneSchedules(),
     briefing: hubBotOps.computeBriefing(),
     recent_cross_room_activity: capInternalContextArrayByBytes(
       recentCrossRoomActivity(),
@@ -6922,7 +6946,10 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
   const rows = [...activeRows, ...terminalRows];
   const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id));
   const maxItems = 12;
-  const recentTerminalLimit = 3;
+  const recentTerminalLimit = 8;
+  // Only the newest few closed facts outrank open decisions; the rest of the
+  // recent ones are added after them so long rows cannot starve decided/blocked.
+  const guaranteedTerminalLimit = 3;
   const recentWindowMs = 24 * 60 * 60_000;
   const timestampMs = (value: string): number => {
     const parsed = Date.parse(value);
@@ -6949,7 +6976,7 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
 
   const reservedRecentTerminal: CompactSharedStateItem[] = [];
   for (const item of recentTerminalItems) {
-    if (reservedRecentTerminal.length >= recentTerminalLimit) break;
+    if (reservedRecentTerminal.length >= guaranteedTerminalLimit) break;
     if (fitsBudget([...reservedRecentTerminal, item])) reservedRecentTerminal.push(item);
   }
 
@@ -6970,6 +6997,12 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
 
   const selected = [...phaseA];
   for (const item of reservedRecentTerminal) {
+    if (!seenIds.has(item.id) && fitsBudget([...selected, item])) {
+      selected.push(item);
+      seenIds.add(item.id);
+    }
+  }
+  for (const item of recentTerminalItems.slice(0, recentTerminalLimit)) {
     if (!seenIds.has(item.id) && fitsBudget([...selected, item])) {
       selected.push(item);
       seenIds.add(item.id);
@@ -14124,6 +14157,33 @@ function compactInternalBotSchedules(limit = HUBBOT_INTERNAL_CONTEXT_SCHEDULES_L
   return compact;
 }
 
+const HUBBOT_INTERNAL_CONTEXT_DONE_SCHEDULES_LIMIT = 6;
+
+/**
+ * Schedules closed in the last 24h, newest first. Title and ids only: `why` /
+ * `details` can quote DM text and are never selected.
+ */
+function compactInternalRecentDoneSchedules(): Array<Record<string, unknown>> {
+  const cutoff = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+  const rows = db.query(
+    `SELECT id, title, bot_id, task_id, updated_at FROM bot_schedules
+      WHERE status = 'done' AND updated_at >= ?
+      ORDER BY updated_at DESC, id DESC LIMIT ?`,
+  ).all(cutoff, HUBBOT_INTERNAL_CONTEXT_DONE_SCHEDULES_LIMIT) as Array<{
+    id: number; title: string; bot_id: string; task_id: number | null; updated_at: string;
+  }>;
+  return rows.map((row) => {
+    const entry: Record<string, unknown> = {
+      id: row.id,
+      title: clipTaskSnippet(row.title, HUBBOT_INTERNAL_CONTEXT_SCHEDULE_TITLE_MAX_CHARS),
+      bot_id: row.bot_id,
+      updated_at: row.updated_at,
+    };
+    if (row.task_id != null) entry.task_id = row.task_id;
+    return entry;
+  });
+}
+
 function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
   normalizeMutationId(body);
   const result = upsertBotSchedule(body);
@@ -15217,11 +15277,46 @@ function summarizeSplitTaskTitle(raw: string, opts: { explicit?: boolean } = {})
   return capSplitTitleCodePoints(out, SPLIT_TITLE_MAX_CODE_POINTS);
 }
 
+// Bot execution receipts, confirmation cards and bare button replies: never a topic.
+const SPLIT_TITLE_RECEIPT_RE = /^(?:✅|❌|⚠|🔎|📥)\uFE0F?\s*(?:확인된\s*\d+\s*건|실행\s*전\s*확인이\s*필요합니다|대기\s*중이던\s*다음\s*주제)/u;
+const SPLIT_TITLE_BARE_REPLY_RE = /^(?:(?:✅|❌)\uFE0F?\s*)?(?:확인|취소)(?:\s*·.*)?$/u;
+
+function listHumanPeerIds(peerIds: string[]): Set<string> {
+  const unique = [...new Set(peerIds.map((raw) => (raw ?? "").trim()).filter(Boolean))];
+  const humans = new Set<string>();
+  const lookup: string[] = [];
+  for (const id of unique) {
+    if (id === "dashboard") humans.add(id);
+    else lookup.push(id);
+  }
+  if (lookup.length) {
+    const placeholders = lookup.map(() => "?").join(",");
+    const rows = db.query(
+      `SELECT id FROM peers WHERE id IN (${placeholders}) AND lower(COALESCE(role, '')) = 'human'`,
+    ).all(...lookup) as Array<{ id: string }>;
+    for (const row of rows) humans.add(row.id);
+  }
+  return humans;
+}
+
+function pickSplitTitleMessage(messages: MessageWithAttachments[]): MessageWithAttachments | undefined {
+  const substantive = messages.filter((message) => {
+    const text = (message.text ?? "").trim();
+    return Boolean(text)
+      && !SPLIT_TITLE_RECEIPT_RE.test(text)
+      && !SPLIT_TITLE_BARE_REPLY_RE.test(text)
+      && !isHubBotTransientFillerText(text);
+  });
+  const humanIds = listHumanPeerIds(substantive.map((message) => message.from_id));
+  const human = substantive.find((message) => humanIds.has((message.from_id ?? "").trim()));
+  return human ?? substantive[0] ?? messages[0];
+}
+
 function deriveSplitTaskTitle(rawTitle: unknown, contextMessages: MessageWithAttachments[]): string {
   if (typeof rawTitle === "string" && rawTitle.trim()) {
     return rawTitle.trim().slice(0, 140);
   }
-  const firstMsg = contextMessages[0];
+  const firstMsg = pickSplitTitleMessage(contextMessages);
   if (firstMsg && typeof firstMsg.text === "string" && firstMsg.text.trim()) {
     const lines = firstMsg.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     let candidate = lines[0] ?? "";

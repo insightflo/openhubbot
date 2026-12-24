@@ -93,6 +93,8 @@ INTERNAL_CONTEXT_KEYS = {
     "current_time",
     # Additive compact cross-bot shared-state ledger.
     "shared_states",
+    # Additive: schedules closed in the last 24h (issue #288).
+    "recent_done_schedules",
     "hub_version",
     "hub_capabilities",
     "custom_skills",
