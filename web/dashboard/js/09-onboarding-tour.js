@@ -201,6 +201,7 @@ function hubBotTourStepAction(action) {
  if (act === 'done' || act === 'close') {
   const onComplete = hbtTourState.onComplete;
   const done = act === 'done';
+  if (done) hbtWriteDismissed(true);
   closeHubBotTour(true);
   if (done && typeof onComplete === 'function') { try { onComplete(); } catch {} }
   return true;

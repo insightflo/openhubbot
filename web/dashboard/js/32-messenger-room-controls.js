@@ -626,12 +626,8 @@ function renderMessengerSidebar(opts) {
   } else {
    const addBotBtn = el('button', 'empty-state-cta primary', t('+ 새 봇 연결', '+ Connect Bot'));
    addBotBtn.type = 'button';
-   addBotBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('service'); });
-   const guideBtn = el('button', 'empty-state-cta', t(I18N['onboarding.empty.setup_guide'].ko, I18N['onboarding.empty.setup_guide'].en));
-   guideBtn.type = 'button';
-   guideBtn.setAttribute('aria-label', t('설정 가이드 열기', 'Open Setup Guide'));
-   guideBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); if (typeof openOnboardingDialog === 'function') openOnboardingDialog(1); });
-   acts.append(addBotBtn, guideBtn);
+   addBotBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('peer'); });
+   acts.append(addBotBtn);
   }
   emptyBox.append(acts);
   list.append(emptyBox);
@@ -797,12 +793,8 @@ function renderMessengerSidebar(opts) {
    const acts = el('div', 'empty-state-acts');
    const addBtn = el('button', 'empty-state-cta primary', t('+ 새 봇 연결', '+ Connect Bot'));
    addBtn.type = 'button';
-   addBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('service'); });
-   const guideBtn = el('button', 'empty-state-cta', t(I18N['onboarding.empty.setup_guide'].ko, I18N['onboarding.empty.setup_guide'].en));
-   guideBtn.type = 'button';
-   guideBtn.setAttribute('aria-label', t('설정 가이드 열기', 'Open Setup Guide'));
-   guideBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); if (typeof openOnboardingDialog === 'function') openOnboardingDialog(1); });
-   acts.append(addBtn, guideBtn);
+   addBtn.addEventListener('click', () => { closeMessengerIfOpenForNav(); openRegisterModal('peer'); });
+   acts.append(addBtn);
    emptyBox.append(acts);
    list.append(emptyBox);
   } else {

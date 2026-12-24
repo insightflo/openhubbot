@@ -576,12 +576,13 @@ function maybeAutoOpenOnboarding() {
  if (onboardingAutoChecked) return;
  onboardingAutoChecked = true;
  if (isOnboardingDismissed()) return;
+ if (typeof isHubBotTourDismissed === 'function' && isHubBotTourDismissed()) return;
  const nonHuman = peers().filter(p => !isHuman(p));
  if (nonHuman.length > 0) return;
- const blocked = ['tokenDialog', 'messengerDialog', 'registerDialog', 'onboardingDialog', 'svcGuideDialog', 'mcpDialog']
+ const blocked = ['tokenDialog', 'messengerDialog', 'registerDialog', 'onboardingDialog', 'getStartedDialog', 'svcGuideDialog', 'mcpDialog']
   .some(id => { const d = $(id); return d && d.open; });
  if (blocked) return;
- openOnboardingDialog(1);
+ if (typeof startOnboardingTour === 'function') startOnboardingTour(false);
 }
 function openOnboardingDialog(step = 1) {
  const dlg = $('onboardingDialog'); if (!dlg) return;
@@ -898,9 +899,9 @@ function renderOnboardingDialog() {
    } else {
     frag.append(el('p', 'svc-inline-note', t('API 키 기반 봇은 등록 즉시 ONLINE이 되며, Muse · GrokBot 등 클라우드 봇은 등록 직후 나오는 프롬프트를 봇 대화창에 붙여넣으면 바로 연결됩니다.', 'API & Webhook bots come ONLINE immediately. Cloud bots (Muse, GrokBot) open a single setup prompt to paste directly into the bot chat.')));
     const acts = el('div', 'group'); acts.style.margin = '10px 0 4px';
-    const regSvcBtn = el('button', 'primary', t('+ 서비스 봇 등록 창 열기', '+ Open Register Service Bot'));
+    const regSvcBtn = el('button', 'primary', t('+ 봇 등록 창 열기', '+ Open Register Bot'));
     regSvcBtn.type = 'button';
-    regSvcBtn.addEventListener('click', () => { $('onboardingDialog').close(); openRegisterModal('service'); });
+    regSvcBtn.addEventListener('click', () => { $('onboardingDialog').close(); openRegisterModal('peer'); });
     acts.append(regSvcBtn);
     frag.append(acts);
    }

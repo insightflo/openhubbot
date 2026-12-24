@@ -859,20 +859,14 @@ function renderPeers() {
  const list = $('peerList'); list.replaceChildren(); const visible = filtered(); $('listCount').textContent = visible.length + ' of ' + peers().length;
  if (!visible.length) {
   const emptyWrap = el('div', 'empty');
-  emptyWrap.append(el('p', '', displayed ? t('표시할 봇이 없습니다. 시작하기에서 첫 봇을 연결해 보세요.', 'No peers match this view. Open Get Started to connect your first bot.') : t('봇 목록을 불러오는 중…', 'Waiting for peers…')));
+  emptyWrap.append(el('p', '', displayed ? t('표시할 봇이 없습니다. 첫 봇을 연결해 보세요.', 'No peers match this view. Connect your first bot.') : t('봇 목록을 불러오는 중…', 'Waiting for peers…')));
   if (displayed) {
    const acts = el('div', 'empty-state-acts');
-   const cta = el('button', 'get-started-btn empty-state-cta primary');
-   cta.append(createKubaiIcon('rocket', { size: 'sm' }), el('span', 'kub-lbl', t('시작하기 열기', 'Open Get Started')));
+   const cta = el('button', 'empty-state-cta primary', t('+ 새 봇 연결', '+ Connect Bot'));
    cta.type = 'button';
-   cta.setAttribute('aria-label', t('시작하기 온보딩 열기', 'Open Get Started onboarding'));
-   cta.addEventListener('click', () => { if (typeof openGetStartedDialog === 'function') openGetStartedDialog(cta); });
-   const guideCta = el('button', 'empty-state-cta', t(I18N['onboarding.empty.setup_guide'].ko, I18N['onboarding.empty.setup_guide'].en));
-   guideCta.type = 'button';
-   guideCta.setAttribute('aria-label', t('설정 가이드 열기', 'Open Setup Guide'));
-   guideCta.addEventListener('click', () => { if (typeof openOnboardingDialog === 'function') openOnboardingDialog(1); });
+   cta.addEventListener('click', () => openRegisterModal('peer'));
    const hbCta = createHubBotStartButton('primary');
-   acts.append(cta, guideCta);
+   acts.append(cta);
    if (hbCta) acts.append(hbCta);
    emptyWrap.append(acts);
   }

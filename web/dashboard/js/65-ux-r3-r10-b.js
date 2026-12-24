@@ -326,7 +326,7 @@
   return openHubBotTour({
    startStep: 0,
    force: true,
-   onComplete: () => { if (typeof openRegisterModal === 'function') openRegisterModal('service'); },
+   onComplete: () => { if (typeof openRegisterModal === 'function') openRegisterModal('peer'); },
   });
  }
  // Skipping onboarding also marks the tour skipped; replay clears it again.
@@ -339,7 +339,7 @@
   if (stepId === 'hub_connected' || stepId === 'tunnel_ready') {
    openToken(false);
   } else if (stepId === 'first_bot_online') {
-   openRegisterModal('service');
+   openRegisterModal('peer');
   } else if (stepId === 'first_test_msg') {
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
   } else if (stepId === 'rules_configured') {
@@ -395,6 +395,10 @@
    $('onboardingReopenGuideBtn').textContent = t('가이드 다시 열기', 'Re-open Setup Guide');
    $('onboardingReopenGuideBtn').setAttribute('aria-label', t('설정 가이드 다시 열기', 'Re-open setup guide'));
   }
+  if ($('onboardingQuickStartBtn')) {
+   $('onboardingQuickStartBtn').textContent = t('빠른 시작', 'Quick start');
+   $('onboardingQuickStartBtn').setAttribute('aria-label', t('빠른 시작', 'Quick start'));
+  }
   if ($('onboardingDismissBtn')) {
    $('onboardingDismissBtn').textContent = t('닫기', 'Dismiss');
    $('onboardingDismissBtn').setAttribute('aria-label', t('시작 체크리스트 닫기', 'Dismiss onboarding checklist'));
@@ -419,6 +423,7 @@
  }
  function markOnboardingMilestone(step) { onboardingStore.complete(step); renderOnboardingChecklistCard(); }
  if ($('onboardingReopenGuideBtn')) $('onboardingReopenGuideBtn').addEventListener('click', () => openOnboardingDialog(1));
+ if ($('onboardingQuickStartBtn')) $('onboardingQuickStartBtn').addEventListener('click', () => openGetStartedDialog($('onboardingQuickStartBtn')));
  if ($('onboardingDismissBtn')) $('onboardingDismissBtn').addEventListener('click', () => { writeUnifiedOnboardingDismissed(_r6Storage, true); skipOnboardingTour(); onboardingStore.dismiss(); renderOnboardingChecklistCard(); });
  if ($('onboardingStartTourBtn')) $('onboardingStartTourBtn').addEventListener('click', () => startOnboardingTour(false));
  if ($('onboardingReplayTourBtn')) $('onboardingReplayTourBtn').addEventListener('click', () => startOnboardingTour(true));
@@ -819,7 +824,7 @@
    if ($('tokenButton')) $('tokenButton').click();
   } else if (stepId === 'first_bot_online') {
    closeGetStartedDialog(false);
-   openRegisterModal('service');
+   openRegisterModal('peer');
   } else if (stepId === 'first_test_msg') {
    closeGetStartedDialog(false);
    openMessengerRoom(firstUnreadRoomId() || activeRoomId || 'all');
@@ -1043,7 +1048,7 @@
    if (typeof onboardingStore !== 'undefined' && onboardingStore && typeof onboardingStore.dismiss === 'function') onboardingStore.dismiss();
    if (typeof renderOnboardingChecklistCard === 'function') renderOnboardingChecklistCard();
    closeGetStartedDialog(true);
-   showToast(t('온보딩 설정을 건너뛰었습니다. 상단 [시작하기]에서 언제든 다시 열 수 있습니다.', 'Skipped setup. You can reopen Get started anytime from the header.'), 'info');
+   showToast(t('온보딩 설정을 건너뛰었습니다.', 'Skipped setup.'), 'info');
   });
  }
  if ($('gsQuickPresetChips')) {
