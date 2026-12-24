@@ -4577,7 +4577,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      <div class="mtm-section">
       <div id="mtmTitleWorkspace" class="mtm-title">브리핑 · 시작</div>
       <div class="mtm-grid">
-       <button type="button" id="todayOverviewBtn" class="mob-secondary" aria-label="오늘 요약 보기 (g h)" aria-haspopup="dialog" aria-controls="todayOverviewDialog" title="오늘 요약 (g h)" data-tip-ko="오늘 요약" data-tip-en="Today"><span class="kub-ico-slot" data-kub-ico="sun" aria-hidden="true"></span><span id="todayOverviewBtnLabel" class="btn-lbl kub-lbl">오늘</span></button>
+       <button type="button" id="todayOverviewBtn" class="mob-secondary ui-adv-only" aria-label="오늘 요약 보기 (g h)" aria-haspopup="dialog" aria-controls="todayOverviewDialog" title="오늘 요약 (g h)" data-tip-ko="오늘 요약" data-tip-en="Today"><span class="kub-ico-slot" data-kub-ico="sun" aria-hidden="true"></span><span id="todayOverviewBtnLabel" class="btn-lbl kub-lbl">오늘</span></button>
        <button type="button" id="activityFeedBtn" class="activity-feed-btn mob-secondary ui-adv-only" aria-label="워크스페이스 활동 피드 열기" aria-haspopup="dialog" aria-controls="activityFeedDialog" title="활동 피드 (메시지 · 업무 · 승인 · 봇 상태)" data-tip-ko="활동 피드" data-tip-en="Activity Feed"><span class="kub-ico-slot" data-kub-ico="bolt" aria-hidden="true"></span><span id="activityFeedBtnLabel" class="btn-lbl kub-lbl">활동</span><span id="activityFeedBadge" class="unread-dot" hidden>0</span></button>
        <button type="button" id="exportBriefingBtn" class="mob-secondary ui-adv-only" aria-label="브리핑 마크다운 내보내기" title="실행 브리핑 복사/다운로드" data-tip-ko="브리핑" data-tip-en="Briefing"><span class="kub-ico-slot" data-kub-ico="doc" aria-hidden="true"></span><span id="exportBriefingBtnLabel" class="btn-lbl kub-lbl">브리핑</span></button>
        <button type="button" id="getStartedBtn" class="get-started-btn mob-primary" aria-label="시작하기 3단 온보딩 열기" aria-haspopup="dialog" aria-controls="getStartedDialog" title="시작하기 (3단 온보딩 · 빠른 봇 생성 · 템플릿)" data-tip-ko="시작하기" data-tip-en="Get Started"><span class="kub-ico-slot btn-ico" data-kub-ico="rocket" aria-hidden="true"></span><span id="getStartedBtnLabel" class="btn-lbl kub-lbl">시작하기</span></button>
@@ -41954,19 +41954,25 @@ if ($('simplePendingPill')) {
 }
 syncUiModeUi();
 
-// --- W3 PR-7 (B3/B4): Unified Search & Inbox Switcher Tabs ---
+// --- W3 PR-7b: Unified Search & 4-Tab Inbox Switcher ---
 // Additive module: injects one compact tab switcher bar into the command
-// palette, global search, CEO inbox drawer, and activity feed dialog so the
-// search surfaces (Commands / Global search / In this room) and the inbox
-// surfaces (Approvals inbox / Activity feed) stay a single tab apart. It only
-// reads the public open/close hooks of the host modules (zero host edits) and
-// syncs through MutationObservers only (no polling timers).
+// palette, global search, CEO inbox drawer, activity feed dialog, today
+// overview dialog, and shared states drawer so the search surfaces
+// (Commands / Global search / In this room) and the inbox surfaces
+// (Approvals inbox / Activity feed / Today summary / Shared progress) stay a
+// single tab apart. It only reads the public open/close hooks of the host
+// modules (zero host edits) and syncs through MutationObservers only (no
+// polling timers).
 const OSI_SEARCH_TARGETS = ['cmd', 'global', 'room'];
-const OSI_INBOX_TARGETS = ['inbox', 'activity'];
+const OSI_INBOX_TARGETS = ['inbox', 'activity', 'today', 'shared'];
 const OSI_SEARCH_LABELS = { cmd: ['명령', 'Commands'], global: ['전체 검색', 'Global search'], room: ['방 내 검색', 'In this room'] };
-const OSI_INBOX_LABELS = { inbox: ['승인·막힘 인박스', 'Approvals inbox'], activity: ['활동 피드', 'Activity feed'] };
+const OSI_INBOX_LABELS = { inbox: ['승인·막힘 인박스', 'Approvals inbox'], activity: ['활동 피드', 'Activity feed'], today: ['오늘 요약', 'Today summary'], shared: ['공유 진척·결정', 'Shared progress'] };
 const OSI_SEARCH_CONTROLS = { cmd: 'cmdPaletteDialog', global: 'globalSearchDialog', room: 'ktmRoomSearchBar' };
-const OSI_INBOX_CONTROLS = { inbox: 'ceoInboxDrawer', activity: 'activityFeedDialog' };
+const OSI_INBOX_CONTROLS = { inbox: 'ceoInboxDrawer', activity: 'activityFeedDialog', today: 'todayOverviewDialog', shared: 'sharedStatesDrawer' };
+// Only these inbox tabs get a live count pill; the today summary surface has
+// no badge of its own (its #todayOverviewExportBtn briefing action already
+// lives in the dialog header), so its tab stays a plain label.
+const OSI_COUNT_SOURCES = { inbox: 'ceoInboxBadge', activity: 'activityFeedCount', shared: 'sharedStatesBadge' };
 const osiSearchBars = [];
 const osiInboxBars = [];
 const osiTabOwners = new Map();
@@ -41991,8 +41997,11 @@ function osiCurrentSearchTarget() {
 }
 function osiRoomAvailable() { const mDlg = $('messengerDialog'); return Boolean(mDlg && mDlg.open); }
 function osiCurrentInboxTarget() {
- const drawer = $('ceoInboxDrawer'), afDlg = $('activityFeedDialog');
+ const drawer = $('ceoInboxDrawer'), ssDrawer = $('sharedStatesDrawer');
+ const todayDlg = $('todayOverviewDialog'), afDlg = $('activityFeedDialog');
  if (drawer && !drawer.hidden) return 'inbox';
+ if (ssDrawer && !ssDrawer.hidden) return 'shared';
+ if (todayDlg && todayDlg.open) return 'today';
  return afDlg && afDlg.open ? 'activity' : '';
 }
 function osiCurrentSearchQuery() {
@@ -42030,10 +42039,12 @@ function osiSyncInboxSwitcher() {
  }
 }
 function osiSyncInboxCounts() {
- const badge = $('ceoInboxBadge'), afCnt = $('activityFeedCount');
+ const badge = $('ceoInboxBadge'), afCnt = $('activityFeedCount'), ssBadge = $('sharedStatesBadge');
  const inboxRaw = badge ? String(badge.textContent || '').trim() : '';
  const inboxShown = Boolean(badge && !badge.hidden && inboxRaw !== '' && inboxRaw !== '0');
  const activityRaw = afCnt ? String(afCnt.textContent || '').trim() : '';
+ const sharedRaw = ssBadge ? String(ssBadge.textContent || '').trim() : '';
+ const sharedShown = Boolean(ssBadge && !ssBadge.hidden && sharedRaw !== '' && sharedRaw !== '0');
  for (const entry of osiInboxBars) {
   const pill = entry.pills.inbox;
   if (pill) {
@@ -42041,6 +42052,11 @@ function osiSyncInboxCounts() {
    if (pill.hidden !== !inboxShown) pill.hidden = !inboxShown;
   }
   osiSetText(entry.pills.activity, activityRaw === '' ? '0' : activityRaw);
+  const ssPill = entry.pills.shared;
+  if (ssPill) {
+   osiSetText(ssPill, sharedShown ? sharedRaw : '');
+   if (ssPill.hidden !== !sharedShown) ssPill.hidden = !sharedShown;
+  }
  }
 }
 function syncUnifiedSwitcherLabels() {
@@ -42092,14 +42108,28 @@ function osiActivateSearchTarget(target) {
  osiApplyQueryAndFocus(osiSearchInputFor(target), query);
  osiSyncSearchSwitcher();
 }
+// Close-order safety: always close the current surface with restoreFocus=false
+// before opening the target. #ceoInboxDrawer and #sharedStatesDrawer mutually
+// close each other inside their own open hooks, so the inbox <-> shared hop is
+// idempotent no matter which path fires first.
+function osiCloseInboxTarget(target) {
+ if (target === 'inbox') { if (typeof closeCeoInboxDrawer === 'function') closeCeoInboxDrawer(false); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = true; } }
+ else if (target === 'activity') { if (typeof closeActivityFeedDialog === 'function') closeActivityFeedDialog(false); else { const dlg = $('activityFeedDialog'); if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close(); } }
+ else if (target === 'today') { if (typeof closeTodayOverviewDialog === 'function') closeTodayOverviewDialog(false); else { const dlg = $('todayOverviewDialog'); if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close(); } }
+ else if (target === 'shared') { if (typeof closeSharedStatesDrawer === 'function') closeSharedStatesDrawer(false); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = true; } }
+}
+function osiOpenInboxTarget(target) {
+ if (target === 'inbox') { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; } }
+ else if (target === 'activity') { if (typeof openActivityFeedDialog === 'function') openActivityFeedDialog(null); else { const dlg = $('activityFeedDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
+ else if (target === 'today') { if (typeof openTodayOverviewDialog === 'function') openTodayOverviewDialog(); else { const dlg = $('todayOverviewDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
+ else if (target === 'shared') { if (typeof openSharedStatesDrawer === 'function') openSharedStatesDrawer(); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = false; } }
+}
 function osiActivateInboxTarget(target) {
- if (target !== 'inbox' && target !== 'activity') return;
+ if (OSI_INBOX_TARGETS.indexOf(target) < 0) return;
  if (osiCurrentInboxTarget() === target) return;
  const source = osiCurrentInboxTarget();
- if (source === 'inbox') { if (typeof closeCeoInboxDrawer === 'function') closeCeoInboxDrawer(false); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = true; } }
- else if (source === 'activity') { if (typeof closeActivityFeedDialog === 'function') closeActivityFeedDialog(false); else { const dlg = $('activityFeedDialog'); if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close(); } }
- if (target === 'inbox') { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; } }
- else { if (typeof openActivityFeedDialog === 'function') openActivityFeedDialog(null); else { const dlg = $('activityFeedDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
+ if (source) osiCloseInboxTarget(source);
+ osiOpenInboxTarget(target);
  osiSyncInboxSwitcher();
  osiSyncInboxCounts();
 }
@@ -42152,7 +42182,7 @@ function osiBuildBar(kind) {
    kbd.textContent = osiKbdHint(target);
    kbd.setAttribute('aria-hidden', 'true');
    tab.append(kbd);
-  } else {
+  } else if (OSI_COUNT_SOURCES[target]) {
    const pill = document.createElement('span');
    pill.className = 'osi-cnt';
    pill.hidden = true;
@@ -42190,6 +42220,11 @@ function initUnifiedSearchInboxSwitchers() {
  osiInjectSwitcher($('globalSearchDialog'), null, 'search');
  osiInjectSwitcher($('ceoInboxDrawer'), $('ceoInboxTabs'), 'inbox');
  osiInjectSwitcher($('activityFeedDialog'), $('activityFeedTabs'), 'inbox');
+ // #todayOverviewDialog: right below its <header>, above #todayOverviewBody
+ // (whose header keeps hosting #todayOverviewExportBtn -> exportExecutiveBriefing).
+ osiInjectSwitcher($('todayOverviewDialog'), $('todayOverviewBody'), 'inbox');
+ // #sharedStatesDrawer: right below its <header>, above the filter nav.
+ osiInjectSwitcher($('sharedStatesDrawer'), $('sharedStatesFilters'), 'inbox');
  syncUnifiedSwitcherLabels();
  osiSyncSearchSwitcher();
  osiSyncInboxSwitcher();
@@ -42199,8 +42234,11 @@ function initUnifiedSearchInboxSwitchers() {
  osiObserve($('messengerDialog'), { attributes: true, attributeFilter: ['open'] }, () => osiSyncSearchSwitcher());
  osiObserve($('ceoInboxDrawer'), { attributes: true, attributeFilter: ['hidden', 'class'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve($('activityFeedDialog'), { attributes: true, attributeFilter: ['open'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
+ osiObserve($('todayOverviewDialog'), { attributes: true, attributeFilter: ['open'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
+ osiObserve($('sharedStatesDrawer'), { attributes: true, attributeFilter: ['hidden', 'class'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve($('ceoInboxBadge'), { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['hidden'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve($('activityFeedCount'), { childList: true, characterData: true, subtree: true }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
+ osiObserve($('sharedStatesBadge'), { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['hidden'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve(document.documentElement, { attributes: true, attributeFilter: ['lang'] }, () => syncUnifiedSwitcherLabels());
 }
 initUnifiedSearchInboxSwitchers();
