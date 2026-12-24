@@ -459,6 +459,85 @@ void main() {
     );
 
     testWidgets(
+      'docked slot sits above the list, waits 64dp, never shifts or flickers',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+          tester.platformDispatcher.clearTextScaleFactorTestValue();
+        });
+        final now = DateTime.now();
+        final day1 = DateTime(now.year, now.month, now.day - 2, 9);
+        final day2 = DateTime(now.year, now.month, now.day - 1, 9);
+        final fake = _DateFakeHub(
+          messages: [
+            ..._dayMessages(startId: 1, day: day1, count: 16, tag: 'A'),
+            ..._dayMessages(startId: 100, day: day2, count: 16, tag: 'B'),
+          ],
+        );
+        final controller = await _createDateController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+        await _pumpChat(tester, controller, theme: buildLightTheme());
+
+        final sticky = find.byKey(const ValueKey('sticky-date-pill'));
+        final slot = find.byKey(const ValueKey('sticky-date-slot'));
+        final list = find.byType(ListView).first;
+        final position = tester.widget<ListView>(list).controller!.position;
+
+        // Opened at the bottom: docked, and still pinned to the bottom.
+        expect(sticky.hitTestable(), findsOneWidget);
+        expect(
+          tester.getRect(sticky).bottom,
+          lessThanOrEqualTo(tester.getRect(list).top),
+        );
+        expect(tester.getRect(slot).bottom, tester.getRect(list).top);
+        expect(position.pixels, closeTo(position.maxScrollExtent, 0.5));
+
+        // At the very top the inline pill is visible: no slot, no gap.
+        position.jumpTo(0);
+        await tester.pumpAndSettle();
+        expect(sticky, findsNothing);
+        expect(slot, findsNothing);
+        final collapsedTop = tester.getRect(list).top;
+
+        // Partially scrolled past (< 64dp): still hidden.
+        position.jumpTo(60);
+        await tester.pumpAndSettle();
+        expect(sticky, findsNothing);
+
+        // Fully past: docked, without moving the messages on screen.
+        final probe = find.byKey(const ValueKey('date-pill-1'));
+        final before = tester.getTopLeft(probe).dy - (80 - 60);
+        position.jumpTo(80);
+        await tester.pumpAndSettle();
+        expect(sticky.hitTestable(), findsOneWidget);
+        expect(tester.getRect(list).top, collapsedTop + 48);
+        expect(tester.getTopLeft(probe).dy, closeTo(before, 0.5));
+
+        // Sweep across the day boundary: every frame settles (no show/hide
+        // loop) and the slot never overlaps the list.
+        position.jumpTo(0);
+        await tester.pumpAndSettle();
+        for (var i = 0; i < 200; i++) {
+          if (position.pixels >= position.maxScrollExtent) break;
+          await tester.drag(list, const Offset(0, -24));
+          await tester.pumpAndSettle();
+          if (slot.evaluate().isNotEmpty) {
+            expect(tester.getRect(slot).bottom, tester.getRect(list).top);
+          }
+        }
+        expect(sticky.hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
       '360x640 light & dark render without overflow and meet AA contrast',
       (tester) async {
         tester.view.physicalSize = const Size(360, 640);

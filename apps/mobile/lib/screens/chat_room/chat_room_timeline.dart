@@ -4,6 +4,8 @@ part of '../chat_room_screen.dart';
 /// message action sheets, split-topic/task helpers, the full-message
 /// viewer, and the partial-copy sheet for `_ChatRoomScreenState`.
 extension _ChatRoomTimeline on _ChatRoomScreenState {
+  static const double _kStickyDateSlotHeight = 48.0;
+
   /// Coalesces sticky-date recomputations to at most one post-frame pass so
   /// scrolling never triggers a setState per pixel.
   void _scheduleStickyDateSync() {
@@ -28,6 +30,19 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
         visible == _stickyDateVisible) {
       return;
     }
+    if (visible != _stickyDateVisible) {
+      // A running programmatic animation has a fixed pixel target and would
+      // override the offset shift; wait for its ScrollEndNotification.
+      if (!_isUserDragging &&
+          _scrollCtrl.hasClients &&
+          _scrollCtrl.position.isScrollingNotifier.value) {
+        return;
+      }
+      // Consumed by [_StickySlotScrollPhysics] when the resized list lays out.
+      _stickySlotShift += visible
+          ? _kStickyDateSlotHeight
+          : -_kStickyDateSlotHeight;
+    }
     _mutate(() {
       _stickyDateKey = dayKey;
       _stickyDateIso = iso;
@@ -49,14 +64,20 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       _applyStickyDateState('', '', '', false);
       return;
     }
-    final viewportTop = viewportObj.localToGlobal(Offset.zero).dy;
+    final listTop = viewportObj.localToGlobal(Offset.zero).dy;
+    // Measure against the edges as they are with the slot collapsed / docked,
+    // not the current ones, so showing the slot can never flip the decision
+    // back (flicker at a day boundary).
+    final collapsedTop =
+        listTop - (_stickyDateVisible ? _kStickyDateSlotHeight : 0.0);
+    final dockedTop = collapsedTop + _kStickyDateSlotHeight;
     TimelineMessage? topItem;
     for (final item in timeline) {
       final box = _messageItemKeys[item.primary.id]?.currentContext
           ?.findRenderObject();
       if (box is! RenderBox || !box.attached || !box.hasSize) continue;
       final top = box.localToGlobal(Offset.zero).dy;
-      if (top + box.size.height > viewportTop) {
+      if (top + box.size.height > dockedTop) {
         topItem = item;
         break;
       }
@@ -91,14 +112,125 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       show = anchor == null ? false : true;
     } else {
       final anchorTop = anchorBox.localToGlobal(Offset.zero).dy;
-      // Inline pill + top padding is ~36dp tall; reveal the sticky pill once
-      // it has scrolled clear of the viewport's top edge.
-      show = anchorTop < viewportTop - 36.0;
+      // Item top padding (8) + inline pill (2 + 48 + 6) is 64dp; reveal the
+      // sticky pill only once all of it has scrolled past the top edge.
+      show = anchorTop < collapsedTop - 64.0;
     }
     final s = AppStrings.of(context, widget.controller);
     final iso = anchorItem.primary.sentAt;
     final label = _formatDateBadge(iso, s);
     _applyStickyDateState(dayKey, iso, label, show);
+  }
+
+  /// Date pill docked above the message list (never overlaid on it), so it
+  /// cannot cover cards or bubbles.
+  Widget _buildStickyDateSlot(
+    BuildContext context, {
+    required AppStrings s,
+    required bool isDark,
+    required List<TimelineMessage> timeline,
+    required int leadingOffset,
+    required int totalListItems,
+  }) {
+    final fg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+    return SizedBox(
+      key: const ValueKey('sticky-date-slot'),
+      height: _kStickyDateSlotHeight,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Center(
+          child: Semantics(
+            button: true,
+            label: '$_stickyDateLabel · ${s.t('날짜로 이동', 'Jump to date')}',
+            child: Tooltip(
+              message: s.t('날짜로 이동', 'Jump to date'),
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  key: const ValueKey('sticky-date-pill'),
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () => unawaited(
+                    _openJumpToDateSheet(
+                      s,
+                      timeline,
+                      leadingOffset: leadingOffset,
+                      totalItems: totalListItems,
+                    ),
+                  ),
+                  // Long-press keeps opening actions for the topmost visible
+                  // message.
+                  onLongPress: () {
+                    final top = _stickyTopItem;
+                    if (top != null) {
+                      _showMessageActions(context, top);
+                    }
+                  },
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    child: Align(
+                      widthFactor: 1.0,
+                      alignment: Alignment.center,
+                      child: Container(
+                        key: const ValueKey('sticky-date-pill-chip'),
+                        constraints: const BoxConstraints(minHeight: 32),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 13,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isDark
+                              ? AppColors.darkCard
+                              : AppColors.lightCard,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: isDark
+                                ? AppColors.darkBorder
+                                : AppColors.lightBorder,
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.calendar_today_rounded,
+                              size: 12,
+                              color: fg,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                _stickyDateLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: fg,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.expand_more_rounded,
+                              size: 15,
+                              color: fg,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _buildTimelineItem(
@@ -3391,6 +3523,46 @@ class _CachedInlineAttachmentImageState
         }
         return _loading();
       },
+    );
+  }
+}
+
+/// The docked date slot resizes the top-anchored message list from its top
+/// edge. Shifting the offset by the same amount during that layout keeps
+/// messages where they are on screen (and a bottom-pinned list pinned), even
+/// if a `jumpTo` computed from the old extents ran just before.
+class _StickySlotScrollPhysics extends ScrollPhysics {
+  const _StickySlotScrollPhysics(this.takeShift, {super.parent});
+
+  /// Returns the pending offset shift and clears it.
+  final double Function() takeShift;
+
+  @override
+  _StickySlotScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      _StickySlotScrollPhysics(takeShift, parent: buildParent(ancestor));
+
+  @override
+  double adjustPositionForNewDimensions({
+    required ScrollMetrics oldPosition,
+    required ScrollMetrics newPosition,
+    required bool isScrolling,
+    required double velocity,
+  }) {
+    final shift = oldPosition.viewportDimension == newPosition.viewportDimension
+        ? 0.0
+        : takeShift();
+    if (shift == 0.0) {
+      return super.adjustPositionForNewDimensions(
+        oldPosition: oldPosition,
+        newPosition: newPosition,
+        isScrolling: isScrolling,
+        velocity: velocity,
+      );
+    }
+    return clampDouble(
+      newPosition.pixels + shift,
+      newPosition.minScrollExtent,
+      newPosition.maxScrollExtent,
     );
   }
 }
