@@ -14,11 +14,15 @@ import 'package:peers_bridge_mobile/screens/hubs_tab.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
+import 'package:peers_bridge_mobile/widgets/kubai_icon.dart';
 import 'package:peers_bridge_mobile/widgets/onboarding_spotlight_tour.dart';
 
 /// Minimal live hub with a human operator and no bots, so both the empty-bot
 /// banner and the setup checklist are visible.
-HubApiClient _fakeClient(HubProfile profile, List<StreamController<List<int>>> sse) {
+HubApiClient _fakeClient(
+  HubProfile profile,
+  List<StreamController<List<int>>> sse,
+) {
   http.StreamedResponse json(Object data) => http.StreamedResponse(
     Stream.value(utf8.encode(jsonEncode(data))),
     200,
@@ -142,7 +146,10 @@ const _koStops = [
   ('첫 봇 추가하기', '봇 추가 마법사로 PC·클라우드·앱봇을 연결하세요. 연결 전에 허브봇이 로컬 환경을 먼저 확인합니다.'),
 ];
 const _enStops = [
-  ('Track tasks on the Board', 'View all tasks across Board, List, and Schedule.'),
+  (
+    'Track tasks on the Board',
+    'View all tasks across Board, List, and Schedule.',
+  ),
   ('Work with bots in Chat', 'Message HubBot directly or inside topic rooms.'),
   (
     'Review approvals & summaries in Inbox',
@@ -286,7 +293,10 @@ void main() {
     expect(find.byKey(_dialog), findsNothing);
 
     const tourBtn = ValueKey('home-empty-bot-tour-btn');
-    expect(tester.getSize(find.byKey(tourBtn)).height, greaterThanOrEqualTo(48));
+    expect(
+      tester.getSize(find.byKey(tourBtn)).height,
+      greaterThanOrEqualTo(48),
+    );
     await _tap(tester, tourBtn);
     for (var i = 0; i < 4; i++) {
       await _tap(tester, _next);
@@ -323,7 +333,10 @@ void main() {
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    expect(tester.getSize(find.byKey(tourBtn)).height, greaterThanOrEqualTo(48));
+    expect(
+      tester.getSize(find.byKey(tourBtn)).height,
+      greaterThanOrEqualTo(48),
+    );
     await _tap(tester, tourBtn);
     for (var i = 0; i < 4; i++) {
       await _tap(tester, _next);
@@ -332,6 +345,147 @@ void main() {
       find.byKey(const ValueKey('get-started-checklist-section')),
       findsOneWidget,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  const spotlight = ValueKey('onboarding-tour-spotlight');
+
+  Rect cutout(WidgetTester tester) =>
+      (tester.widget<CustomPaint>(find.byKey(spotlight)).painter!
+              as OnboardingSpotlightPainter)
+          .targetRect;
+
+  Future<void> pumpShell(
+    WidgetTester tester,
+    HubController controller,
+    ThemeData theme,
+  ) async {
+    await tester.pumpWidget(
+      ListenableBuilder(
+        listenable: controller,
+        builder: (_, _) => MaterialApp(
+          theme: theme,
+          home: HomeShell(controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  // Stop order: board, chats, inbox (inside manage), first bot (manage).
+  const stopIcons = [
+    KubaiIconName.board,
+    KubaiIconName.chat,
+    KubaiIconName.tune,
+    KubaiIconName.tune,
+  ];
+
+  Finder navIcon(Type nav, KubaiIconName name) => find.descendant(
+    of: find.byType(nav),
+    matching: find.byWidgetPredicate(
+      (w) => w is KubaiDuoIcon && w.name == name,
+    ),
+  );
+
+  for (final (name, theme) in [
+    ('light', buildLightTheme),
+    ('dark', buildDarkTheme),
+  ]) {
+    testWidgets('spotlights real bottom tabs at 360x640@1.3x ($name)', (
+      tester,
+    ) async {
+      _useSmallPhone(tester);
+      final controller = await _liveController(tester);
+      await pumpShell(tester, controller, theme());
+      await _tap(tester, const ValueKey('home-empty-bot-tour-btn'));
+
+      const viewport = Rect.fromLTWH(0, 0, 360, 640);
+      for (var i = 0; i < 4; i++) {
+        expect(tester.takeException(), isNull);
+        final target = cutout(tester);
+        final icon = tester.getRect(navIcon(NavigationBar, stopIcons[i]));
+        final callout = tester.getRect(find.byKey(_dialog));
+        // ignore: avoid_print
+        print(
+          '[$name] stop ${i + 1}: icon=$icon cutout=$target '
+          'callout=$callout',
+        );
+        expect((target.center - icon.center).distance, lessThan(0.5));
+        expect(target.contains(icon.topLeft), isTrue);
+        expect(callout.bottom, lessThanOrEqualTo(target.top - 12));
+        expect(callout.left, greaterThanOrEqualTo(viewport.left + 12));
+        expect(callout.top, greaterThanOrEqualTo(viewport.top + 12));
+        expect(callout.right, lessThanOrEqualTo(viewport.right - 12));
+        for (final key in [_skip, _prev, _next]) {
+          expect(
+            tester.getSize(find.byKey(key)).height,
+            greaterThanOrEqualTo(48),
+          );
+        }
+        if (i < 3) await _tap(tester, _next);
+      }
+
+      // Tapping the backdrop closes without persisting.
+      await tester.tapAt(const Offset(4, 4));
+      await tester.pumpAndSettle();
+      expect(find.byKey(_dialog), findsNothing);
+      expect(await isOnboardingTourDismissed(), isFalse);
+    });
+  }
+
+  testWidgets('spotlight sits beside the rail and follows a resize', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 700);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final controller = await _liveController(tester);
+    await pumpShell(tester, controller, buildLightTheme());
+    await _tap(tester, const ValueKey('home-empty-bot-tour-btn'));
+
+    for (var i = 0; i < 4; i++) {
+      final target = cutout(tester);
+      final icon = tester.getRect(navIcon(NavigationRail, stopIcons[i]));
+      final callout = tester.getRect(find.byKey(_dialog));
+      // ignore: avoid_print
+      print('[rail] stop ${i + 1}: cutout=$target callout=$callout');
+      expect((target.center - icon.center).distance, lessThan(0.5));
+      expect(callout.left, greaterThanOrEqualTo(target.right + 12));
+      expect(callout.bottom, lessThanOrEqualTo(700 - 12));
+      if (i < 3) await _tap(tester, _next);
+    }
+
+    tester.view.physicalSize = const Size(400, 800);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final icon = tester.getRect(navIcon(NavigationBar, KubaiIconName.tune));
+    expect((cutout(tester).center - icon.center).distance, lessThan(0.5));
+  });
+
+  testWidgets('replay button under HomeShell anchors to the tabs', (
+    tester,
+  ) async {
+    _useSmallPhone(tester);
+    final controller = await _liveController(tester);
+    await pumpShell(tester, controller, buildDarkTheme());
+    await tester.tap(find.byTooltip('봇·설정'));
+    await tester.pumpAndSettle();
+
+    const tourBtn = ValueKey('hubs-onboarding-tour-btn');
+    await tester.scrollUntilVisible(
+      find.byKey(tourBtn),
+      200,
+      scrollable: find
+          .descendant(
+            of: find.byType(HubsTab),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await _tap(tester, tourBtn);
+    expect(find.byKey(spotlight), findsOneWidget);
+    final icon = tester.getRect(navIcon(NavigationBar, KubaiIconName.board));
+    expect((cutout(tester).center - icon.center).distance, lessThan(0.5));
     expect(tester.takeException(), isNull);
   });
 
