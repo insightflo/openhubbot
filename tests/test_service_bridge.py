@@ -1108,6 +1108,11 @@ class TestServiceBridgeLiveBroker(unittest.TestCase):
         self.assertEqual(cfg_json["broker_auth"], self.token)
         self.assertIn("peers_client.py", cfg_json["client_url"])
         self.assertIn("skills/peers/SKILL.md", cfg_json["skill_url"])
+        # Client and skill come from this hub (version-matched), not GitHub main
+        self.assertTrue(cfg_json["client_url"].startswith(self.base + "/bundle/"), cfg_json["client_url"])
+        self.assertTrue(cfg_json["skill_url"].startswith(self.base + "/"), cfg_json["skill_url"])
+        self.assertTrue(cfg_json["client_url_requires_auth"])
+        self.assertNotIn("raw.githubusercontent.com", json.dumps(boot))
 
         # Second fetch is rejected with 410 Gone (strictly single-use)
         try:
@@ -1115,6 +1120,24 @@ class TestServiceBridgeLiveBroker(unittest.TestCase):
             self.fail("Expected 410 on second bootstrap fetch")
         except urllib.error.HTTPError as exc:
             self.assertEqual(exc.code, 410)
+
+        # Shell format downloads the hub's own client copy with the token on curl stdin
+        boot_sh = self.hub.post_json(f"/api/peers/{pid}/cloud-bootstrap", {"send": False})
+        with urllib.request.urlopen(boot_sh["install_url"] + "?format=sh", timeout=5) as resp:
+            script = resp.read().decode("utf-8")
+        self.assertIn(f"'{self.base}/bundle/peers_client.py'", script)
+        self.assertNotIn("raw.githubusercontent.com", script)
+        curl_lines = [line for line in script.splitlines() if line.startswith("curl ")]
+        self.assertEqual(len(curl_lines), 1)
+        self.assertIn("--config -", curl_lines[0])
+        self.assertNotIn(self.token, curl_lines[0])
+        with tempfile.TemporaryDirectory() as boot_root:
+            run_env = os.environ.copy()
+            run_env["PEERS_STATE_ROOT"] = boot_root
+            res = subprocess.run(["sh", "-c", script], env=run_env, capture_output=True, text=True, timeout=60)
+            downloaded = Path(boot_root, "peers_client.py")
+            self.assertTrue(downloaded.exists(), res.stderr)
+            self.assertEqual(downloaded.read_bytes(), (Path(__file__).resolve().parents[1] / "peers_client.py").read_bytes())
 
         # GrokBot multi-agent host creation + PeersClient --host adoption brings children online
         gb = self.hub.post_json("/api/peers", {

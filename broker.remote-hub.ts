@@ -21027,9 +21027,11 @@ function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Reco
     expiresAt: Date.now() + BOOTSTRAP_TTL_MS,
   });
   const installUrl = `${origin}/bootstrap/${code}`;
-  const clientSourceUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/peers_client.py";
-  const skillSourceUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/skills/peers/SKILL.md";
+  // Serve the client and skill from this hub so a new bot gets the exact
+  // version the hub runs, not whatever is on GitHub `main` at that moment.
+  const clientSourceUrl = `${origin}/bundle/peers_client.py`;
   const hubSkillUrl = `${origin}/skills/peers/SKILL.md`;
+  const skillSourceUrl = hubSkillUrl;
   const command = `curl -fsSL ${installUrl}`;
   const subAgentNote = isHost && subAgents.length
     ? `- 호스트 하위 에이전트: ${subAgents.join(", ")}`
@@ -21121,6 +21123,7 @@ function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Reco
     sub_agents: subAgents,
     install_url: installUrl,
     client_url: clientSourceUrl,
+    client_url_requires_auth: true,
     skill_url: skillSourceUrl,
     hub_skill_url: hubSkillUrl,
     command,
@@ -21129,6 +21132,11 @@ function createCloudBootstrap(peerId: string, req: Request, url: URL, body: Reco
     message_id: messageId,
     prompt,
   }, { status: 201 });
+}
+
+/** Escape a value for a double-quoted string inside a curl `--config` file. */
+function curlConfigQuote(value: string): string {
+  return value.replace(/[\r\n]/g, "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
 function serveCloudBootstrapScript(code: string, format = "json"): Response {
@@ -21146,8 +21154,10 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
   }
   // Strictly single-use: revoke immediately upon retrieval.
   cloudBootstrapTokens.delete(code);
-  const clientUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/peers_client.py";
-  const skillUrl = "https://raw.githubusercontent.com/insightflo/peers-bridge/main/skills/peers/SKILL.md";
+  // Same-hub, version-matched copies (see createCloudBootstrap). The client
+  // bundle needs the Bearer token; the skill page is public.
+  const clientUrl = `${entry.origin}/bundle/peers_client.py`;
+  const skillUrl = `${entry.origin}/skills/peers/SKILL.md`;
   if (format === "sh") {
     const hostFlags = entry.isHost
       ? ` --host${entry.subAgents.length ? ` --agents ${shSingleQuote(entry.subAgents.join(","))}` : ""}`
@@ -21157,7 +21167,10 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
       "set -eu",
       'DIR="${PEERS_STATE_ROOT:-$HOME/.peers-bridge}"',
       'mkdir -p "$DIR"',
-      `curl -fsSL "${clientUrl}" -o "$DIR/peers_client.py"`,
+      // Token goes through curl's stdin config, never argv, so `ps` cannot see it.
+      `curl -fsSL --config - -o "$DIR/peers_client.py" ${shSingleQuote(clientUrl)} <<'PEERS_CURL_CONFIG'`,
+      `header = "Authorization: Bearer ${curlConfigQuote(HUB_TOKEN)}"`,
+      "PEERS_CURL_CONFIG",
       'chmod +x "$DIR/peers_client.py"',
       'cat > "$DIR/client.env" <<EOF',
       `CLAUDE_PEERS_BROKER_URL=${shSingleQuote(entry.origin)}`,
@@ -21182,6 +21195,7 @@ function serveCloudBootstrapScript(code: string, format = "json"): Response {
     ok: true,
     repo_url: "https://github.com/insightflo/peers-bridge",
     client_url: clientUrl,
+    client_url_requires_auth: true,
     skill_url: skillUrl,
     hub_skill_url: `${entry.origin}/skills/peers/SKILL.md`,
     broker_url: entry.origin,
