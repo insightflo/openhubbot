@@ -13518,7 +13518,8 @@ function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
  if ($('savedTokenTools')) $('savedTokenTools').hidden = tokenFlowState.active || (!curTok && !cookieSession && !live);
- if ($('savedTokenState')) $('savedTokenState').textContent = token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('로그인 세션 연결됨', 'Sign-in session active') : t('허브 인증됨', 'Hub Ready'));
+ const expiring = cookieSession && hubSessionVia === 'cookie' && sessionExpiresInSec !== null ? sessionExpiryLabel(sessionExpiresInSec) : '';
+ if ($('savedTokenState')) $('savedTokenState').textContent = expiring ? t(expiring + ' 다시 로그인 필요', 'Sign in again in ' + expiring) : token ? t('이 탭에서만 보관', 'Held in this tab') : (cookieSession && !curTok ? t('로그인 세션 연결됨', 'Sign-in session active') : t('허브 인증됨', 'Hub Ready'));
  if ($('installCopyHubToken')) $('installCopyHubToken').hidden = !curTok && !live;
  if (typeof syncMobilePairUi === 'function') syncMobilePairUi();
 }
@@ -13964,6 +13965,24 @@ const STREAM_SESSION_REFRESH_MS = 30 * 60 * 1000;
 // Treat a cookie older than this as stale on wake and re-mint it before the stream reconnects.
 const STREAM_SESSION_STALE_MS = 25 * 60 * 1000;
 let streamSessionTimer = 0;
+// The hub cookie stops sliding at its absolute cap, so warn once per exp before it signs the user out.
+const SESSION_EXPIRY_WARN_SEC = 3 * 86400;
+let sessionExpiryWarnedExp = 0; let sessionExpiresInSec = null;
+function sessionExpiryLabel(seconds) {
+ const days = Math.floor(seconds / 86400);
+ return days < 1 ? t('1일 이내', '<1d') : t(days + '일 후', days + 'd');
+}
+// body is a GET /api/auth/session reply; null means the session was replaced or ended.
+function trackSessionExpiry(body) {
+ const left = body && body.authenticated && body.auth_required && body.via === 'cookie' && Number.isFinite(body.expires_in) ? body.expires_in : 0;
+ if (!(left > 0 && left <= SESSION_EXPIRY_WARN_SEC)) { sessionExpiresInSec = null; sessionExpiryWarnedExp = 0; return; }
+ sessionExpiresInSec = left;
+ const exp = Number(body.exp) || -1;
+ if (sessionExpiryWarnedExp === exp) return;
+ sessionExpiryWarnedExp = exp;
+ const label = sessionExpiryLabel(left);
+ showToast(t('로그인 세션이 곧 만료됩니다 (' + label + '). 연결 설정에서 다시 로그인하세요.', 'Sign-in session expires soon (' + label + '). Sign in again in Hub Connection.'), 'warn');
+}
 // One-time move of a token stored by an older dashboard into the HttpOnly cookie. The key is
 // dropped only once the hub has judged it (2xx, 401, 403); a network or server error keeps it.
 let legacyMigration = null;
@@ -13989,6 +14008,7 @@ async function clearStreamSession() {
   streamSession.inflight = null; streamSession.inflightToken = '';
   streamSession.token = ''; streamSession.mintedAt = 0;
   hubSessionAuthenticated = false; hubSessionVia = '';
+  trackSessionExpiry(null);
  };
  forget();
  const run = (async () => {
@@ -14033,16 +14053,18 @@ function syncStreamSession(options) {
      hubSessionAuthenticated = signedIn;
      hubSessionVia = signedIn ? (body.via || '') : '';
      streamSession.token = ''; streamSession.mintedAt = signedIn ? Date.now() : 0; streamSession.revoked = !signedIn;
+     trackSessionExpiry(body);
+     if (typeof syncSavedTokenTools === 'function') syncSavedTokenTools();
     }
     return body.authenticated ? 'ok' : 'unauthorized';
    }
    const res = await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
    if (res.status === 401 || res.status === 403) {
-    if (current()) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; hubSessionAuthenticated = false; hubSessionVia = ''; }
+    if (current()) { streamSession.revoked = true; streamSession.token = ''; streamSession.mintedAt = 0; hubSessionAuthenticated = false; hubSessionVia = ''; trackSessionExpiry(null); }
     return 'unauthorized';
    }
    if (!res.ok) return 'error';
-   if (current()) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; hubSessionAuthenticated = true; hubSessionVia = 'cookie'; }
+   if (current()) { streamSession.token = held; streamSession.mintedAt = Date.now(); streamSession.revoked = false; hubSessionAuthenticated = true; hubSessionVia = 'cookie'; trackSessionExpiry(null); }
    return 'ok';
   } catch (_) { return 'error'; /* Snapshot refresh reports connectivity errors. */ }
  })();

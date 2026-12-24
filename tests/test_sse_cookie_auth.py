@@ -751,6 +751,65 @@ class SessionTransitionTests(unittest.TestCase):
         self.assertEqual(["/api/auth-token"], self.out["cfAccess"])
 
 
+# Drives the cookie probe and the saved-token label with a scripted GET /api/auth/session reply.
+EXPIRY_HARNESS = r"""
+const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i); if (i < 0 || j < 0) throw new Error('missing ' + a); return src.slice(i, j); };
+const code = cut('function syncSavedTokenTools()', 'function renderTokenFlow()')
+  + cut('const STREAM_SESSION_REFRESH_MS', 'const STREAM_RECOVERY_MIN_MS');
+const DAY = 86400; const toasts = []; const label = { textContent: '' }; let reply = {};
+const ctx = {
+  API_BASE: '/api', token: '', hubAuthRequired: true, hubSessionAuthenticated: false, hubSessionVia: '', live: true,
+  tokenFlowState: {}, effectiveMcpToken: () => ctx.token, t: ko => ko, setInterval: () => 1,
+  $: id => (id === 'savedTokenState' ? label : null), showToast: message => toasts.push(message),
+  fetch: async (url, opts) => ({ ok: true, status: 200, json: async () => reply }),
+};
+vm.createContext(ctx);
+vm.runInContext(code + '\nthis.h = { syncStreamSession, clearStreamSession, warned: () => sessionExpiryWarnedExp };', ctx);
+async function probe(expiresIn, exp, extra) {
+  reply = { authenticated: true, auth_required: true, via: 'cookie', expires_in: expiresIn, exp, ...extra };
+  await ctx.h.syncStreamSession({ force: true });
+  return { toasts: toasts.length, warned: ctx.h.warned(), label: label.textContent };
+}
+(async () => {
+  const out = {};
+  out.far = await probe(6 * DAY, 100);
+  out.near = await probe(2 * DAY, 200);
+  out.repeat = await probe(2 * DAY - 1800, 200);
+  out.lastDay = await probe(3600, 200);
+  out.renewed = await probe(7 * DAY, 300);
+  out.again = await probe(3 * DAY, 400);
+  out.bearer = await probe(DAY, 500, { via: 'bearer' });
+  out.open = await probe(DAY, 600, { via: 'open', auth_required: false });
+  await probe(2 * DAY, 700); await ctx.h.clearStreamSession(); out.logout = ctx.h.warned();
+  await probe(2 * DAY, 800); ctx.token = 'new'; await ctx.h.syncStreamSession({ force: true }); out.relogin = ctx.h.warned();
+  out.message = toasts[0];
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+
+
+class SessionExpiryNoticeTests(unittest.TestCase):
+    def test_cookie_session_warns_once_before_expiry(self) -> None:
+        result = subprocess.run(["node", "-e", EXPIRY_HARNESS, str(CANVAS_JS)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = json.loads(result.stdout)
+        idle = "로그인 세션 연결됨"
+        self.assertEqual({"toasts": 0, "warned": 0, "label": idle}, out["far"])
+        self.assertEqual({"toasts": 1, "warned": 200, "label": "2일 후 다시 로그인 필요"}, out["near"])
+        self.assertEqual(1, out["repeat"]["toasts"], "same exp never toasts twice")
+        self.assertEqual({"toasts": 1, "warned": 200, "label": "1일 이내 다시 로그인 필요"}, out["lastDay"])
+        self.assertEqual({"toasts": 1, "warned": 0, "label": idle}, out["renewed"])
+        self.assertEqual({"toasts": 2, "warned": 400, "label": "3일 후 다시 로그인 필요"}, out["again"])
+        for mode in ("bearer", "open"):
+            self.assertEqual((2, 0), (out[mode]["toasts"], out[mode]["warned"]), mode)
+        self.assertEqual(0, out["logout"])
+        self.assertEqual(0, out["relogin"])
+        self.assertIn("로그인 세션이 곧 만료됩니다 (2일 후)", out["message"])
+
+
 class SleepWakeRecoveryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
