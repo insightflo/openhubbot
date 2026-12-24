@@ -1264,15 +1264,24 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     return DateFormat('HH:mm').format(dt);
   }
 
-  String _formatDateBadge(String iso, AppStrings s) {
+  String _formatDateBadge(String iso, AppStrings s, {DateTime? now}) {
     try {
       final dt = DateTime.parse(iso).toLocal();
+      final ref = (now ?? DateTime.now()).toLocal();
+      bool sameDay(DateTime a, DateTime b) =>
+          a.year == b.year && a.month == b.month && a.day == b.day;
+      final yesterday = DateTime(ref.year, ref.month, ref.day - 1);
       if (s.isEnglish) {
+        final short = DateFormat('EEE, MMM d').format(dt);
+        if (sameDay(dt, ref)) return 'Today · $short';
+        if (sameDay(dt, yesterday)) return 'Yesterday · $short';
         return DateFormat('EEE, MMM d, y').format(dt);
       }
       const weekdays = ['월', '화', '수', '목', '금', '토', '일'];
       final wd = weekdays[(dt.weekday - 1).clamp(0, 6)];
-      return '${dt.year}년 ${dt.month}월 ${dt.day}일 $wd요일';
+      if (sameDay(dt, ref)) return '오늘 · ${dt.month}월 ${dt.day}일 ($wd)';
+      if (sameDay(dt, yesterday)) return '어제 · ${dt.month}월 ${dt.day}일 ($wd)';
+      return '${dt.year}년 ${dt.month}월 ${dt.day}일 ($wd)';
     } catch (_) {
       return '';
     }

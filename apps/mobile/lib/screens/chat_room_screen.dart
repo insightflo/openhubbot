@@ -438,6 +438,16 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   String _searchQuery = '';
   int _searchMatchIndex = 0;
   final Map<int, GlobalKey> _messageItemKeys = {};
+  final GlobalKey _timelineViewportKey = GlobalKey();
+  // Sticky top date pill state. Only the day key / label / visibility change
+  // triggers a rebuild; per-pixel scrolling never calls setState.
+  String _stickyDateKey = '';
+  String _stickyDateIso = '';
+  String _stickyDateLabel = '';
+  bool _stickyDateVisible = false;
+  bool _stickyDateSyncScheduled = false;
+  List<TimelineMessage> _stickyTimeline = const [];
+  TimelineMessage? _stickyTopItem;
   int _jumpGeneration = 0;
   int? _pendingJumpMessageId;
 
@@ -1610,6 +1620,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       _didInitialHighlightJump = false;
       _approvalFocusInProgress = false;
       _messageItemKeys.clear();
+      _stickyDateKey = '';
+      _stickyDateIso = '';
+      _stickyDateLabel = '';
+      _stickyDateVisible = false;
+      _stickyTopItem = null;
       _showScrollToBottom = false;
       _pendingNewCount = 0;
       _initialScrollDone = false;
@@ -2405,6 +2420,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
+    _scheduleStickyDateSync();
     final pos = _scrollCtrl.position;
     if (_initialScrollDone && !_autoLoadingOlder && pos.pixels <= 80) {
       final totalLoaded = widget.controller.timelineForRoom(widget.roomId).length;
@@ -2805,6 +2821,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         _optimisticMessages.length +
         visibleTyping.length +
         (extraTypingCount > 0 ? 1 : 0);
+    _stickyTimeline = timeline;
+    if (hasTimelineOrTyping) _scheduleStickyDateSync();
 
     final searchMatches = _searchOpen
         ? _computeSearchMatches(fullTimeline)
@@ -4417,6 +4435,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       NotificationListener<ScrollNotification>(
                         onNotification: _handleChatListScrollNotification,
                         child: ListView.builder(
+                          key: _timelineViewportKey,
                           controller: _scrollCtrl,
                           physics: const AlwaysScrollableScrollPhysics(),
                           keyboardDismissBehavior:
@@ -4585,6 +4604,162 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           },
                         ),
                       ),
+                      if (hasTimelineOrTyping && _stickyDateLabel.isNotEmpty)
+                        Positioned(
+                          top: 8,
+                          left: 0,
+                          right: 0,
+                          child: IgnorePointer(
+                            ignoring: !_stickyDateVisible,
+                            child: AnimatedOpacity(
+                              opacity: _stickyDateVisible ? 1.0 : 0.0,
+                              duration: const Duration(milliseconds: 160),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Center(
+                                  child: Semantics(
+                                    button: true,
+                                    label:
+                                        '$_stickyDateLabel · ${s.t('날짜로 이동', 'Jump to date')}',
+                                    child: Tooltip(
+                                      message: s.t(
+                                        '날짜로 이동',
+                                        'Jump to date',
+                                      ),
+                                      child: Material(
+                                        color: Colors.transparent,
+                                        child: InkWell(
+                                          key: const ValueKey(
+                                            'sticky-date-pill',
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                          onTap: () => unawaited(
+                                            _openJumpToDateSheet(
+                                              s,
+                                              timeline,
+                                              leadingOffset: leadingOffset,
+                                              totalItems: totalListItems,
+                                            ),
+                                          ),
+                                          // Long-pressing the floating pill
+                                          // forwards to the topmost visible
+                                          // message underneath so the pill
+                                          // never steals a message long-press.
+                                          onLongPress: () {
+                                            final top = _stickyTopItem;
+                                            if (top != null) {
+                                              _showMessageActions(context, top);
+                                            }
+                                          },
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              minWidth: 48,
+                                              minHeight: 48,
+                                            ),
+                                            child: Align(
+                                              widthFactor: 1.0,
+                                              alignment: Alignment.center,
+                                              child: Container(
+                                                key: const ValueKey(
+                                                  'sticky-date-pill-chip',
+                                                ),
+                                                constraints: const BoxConstraints(
+                                                  minHeight: 32,
+                                                ),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 13,
+                                                      vertical: 5,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: isDark
+                                                      ? AppColors.darkCard
+                                                      : AppColors.lightCard,
+                                                  borderRadius:
+                                                      BorderRadius.circular(999),
+                                                  border: Border.all(
+                                                    color: isDark
+                                                        ? AppColors.darkBorder
+                                                        : AppColors.lightBorder,
+                                                    width: 0.8,
+                                                  ),
+                                                  boxShadow: [
+                                                    BoxShadow(
+                                                      color: isDark
+                                                          ? Colors.black
+                                                                .withValues(
+                                                                  alpha: 0.36,
+                                                                )
+                                                          : const Color(
+                                                              0xFF0F172A,
+                                                            ).withValues(
+                                                              alpha: 0.14,
+                                                            ),
+                                                      blurRadius: 6,
+                                                      offset: const Offset(0, 2),
+                                                    ),
+                                                  ],
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    Icon(
+                                                      Icons
+                                                          .calendar_today_rounded,
+                                                      size: 12,
+                                                      color: isDark
+                                                          ? AppColors.darkSoft
+                                                          : AppColors
+                                                                .slateLightText,
+                                                    ),
+                                                    const SizedBox(width: 5),
+                                                    Flexible(
+                                                      child: Text(
+                                                        _stickyDateLabel,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: isDark
+                                                              ? AppColors
+                                                                    .darkSoft
+                                                              : AppColors
+                                                                    .slateLightText,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 2),
+                                                    Icon(
+                                                      Icons
+                                                          .expand_more_rounded,
+                                                      size: 15,
+                                                      color: isDark
+                                                          ? AppColors.darkSoft
+                                                          : AppColors
+                                                                .slateLightText,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       Positioned(
                         right: 14,
                         bottom: 14,
