@@ -6,11 +6,13 @@ function installWizardToken(include) {
  return snippetHubToken(include);
 }
 function hubEnvFileLines(origin, tok, extraLines = [], opts = {}) {
- // Backward-compatible hub.env writer for the multi-agent host wizard. The
- // optional opts.token override lets a peer-bound caller pass a per-peer
- // token (or placeholder) instead of the master hub token; the default
- // signature and output are unchanged for existing callers.
- const authTok = text(opts && opts.token !== undefined ? opts.token : tok);
+ // Backward-compatible hub.env writer for the multi-agent host wizard. When
+ // opts has a `token` key (even null/undefined/empty), never fall back to the
+ // positional `tok` so a peer-bound caller can never leak the master token.
+ const hasOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ const authTok = hasOpt
+  ? (opts.token === null || opts.token === undefined ? '' : stripBearerPrefix(text(opts.token)))
+  : text(tok);
  const lines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
  if (authTok) lines.push('CLAUDE_PEERS_BROKER_AUTH=' + authTok);
  if (authTok === '<YOUR_HUB_TOKEN>') lines.push('# Replace <YOUR_HUB_TOKEN> with your real hub token before running.');

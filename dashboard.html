@@ -16673,21 +16673,25 @@ function openHubBotGitClone(dest) {
  return 'git clone ' + (ref === 'main' ? '' : '--branch ' + ref + ' ') + 'https://github.com/' + OPENHUBBOT_REPO + '.git ' + dest;
 }
 function stripBearerPrefix(value) {
- return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
+ return cleanSnippetLine(value).replace(/^Bearer(?:\s+|$)/i, '');
 }
 function snippetHubToken(includeToken, tokenOverride) {
- // tokenOverride: peer-bound snippets pass the per-peer token (or a
- // <YOUR_PEER_TOKEN> placeholder). When present it is used verbatim and the
- // master hub token from effectiveMcpToken() is never consulted, so a
- // peer-bound snippet can never leak the operator credential.
- const override = stripBearerPrefix(text(tokenOverride));
- if (override) return includeToken ? override : '<YOUR_HUB_TOKEN>';
+ // Explicit tokenOverride (arguments.length >= 2 && tokenOverride !== undefined)
+ // completely bypasses effectiveMcpToken() so a peer-bound snippet can never
+ // fall back to the master hub token on empty/null/whitespace input.
+ if (arguments.length >= 2 && tokenOverride !== undefined) {
+  if (tokenOverride === null) return '<YOUR_PEER_TOKEN>';
+  const override = stripBearerPrefix(text(tokenOverride));
+  if (!override) return '';
+  if (includeToken) return override;
+  return override.includes('<YOUR_HUB_TOKEN>') ? '<YOUR_HUB_TOKEN>' : '<YOUR_PEER_TOKEN>';
+ }
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  if (!activeTok) return '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
 function hubAuthorizationValue(includeToken, tokenOverride) {
- const tok = snippetHubToken(includeToken, tokenOverride);
+ const tok = arguments.length >= 2 ? snippetHubToken(includeToken, tokenOverride) : snippetHubToken(includeToken);
  return tok ? 'Bearer ' + tok : '';
 }
 function hubAuthPlaceholderHint(authVal) {
@@ -16728,21 +16732,22 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  const origin = cleanSnippetLine(opts.origin || location.origin || 'http://127.0.0.1:7899').replace(/\/+$/, '');
  const includeToken = !opts || opts.includeToken !== false;
  // Per-peer token contract (PR-4e):
- // - opts.token (non-empty string): write that exact token (a per-peer token or
- //   a placeholder) to CLAUDE_PEERS_BROKER_AUTH; never call effectiveMcpToken().
- // - opts.token === null or opts.requirePeerToken: unissued/unregistered peer,
- //   emit the <YOUR_HUB_TOKEN> placeholder; never silently fall back to master.
+ // - opts.token present: strictly bypass effectiveMcpToken(). null/undefined
+ //   emit <YOUR_PEER_TOKEN>; empty/whitespace omit auth; non-empty uses the
+ //   override (or <YOUR_PEER_TOKEN> when includeToken is false).
+ // - opts.requirePeerToken === true without a non-empty opts.token: emit
+ //   <YOUR_PEER_TOKEN>; never silently fall back to master.
  const hasTokenOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
- const requirePeerToken = !!opts && (opts.requirePeerToken === true || opts.token === null);
  let tok;
- if (requirePeerToken) {
-  tok = '<YOUR_HUB_TOKEN>';
- } else if (hasTokenOpt && opts.token === '') {
-  // Explicit empty override: peer-bound context with hub auth off. Omit the
-  // CLAUDE_PEERS_BROKER_AUTH line entirely; never fall back to master.
-  tok = '';
- } else if (hasTokenOpt) {
-  tok = snippetHubToken(includeToken, opts.token);
+ if (hasTokenOpt) {
+  if (opts.token === null || opts.token === undefined) {
+   tok = '<YOUR_PEER_TOKEN>';
+  } else {
+   const cleaned = stripBearerPrefix(text(opts.token));
+   tok = cleaned ? snippetHubToken(includeToken, cleaned) : '';
+  }
+ } else if (opts && opts.requirePeerToken === true) {
+  tok = '<YOUR_PEER_TOKEN>';
  } else {
   tok = snippetHubToken(includeToken);
  }
@@ -17668,25 +17673,28 @@ function renderMcpDialog() {
  syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token');
  syncMcpCopyButton('mcpCopySnippetBtn', '내용 복사', 'Copy');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
+ const boundPeerId = text(mcpDialogPeerId).trim();
  syncMcpCopyButton('mcpCopyPickleTokenBtn',
-  peer ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
-  peer ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
+  boundPeerId ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
+  boundPeerId ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
  syncMcpCopyButton('mcpCopyCloudTokenBtn',
-  peer ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
-  peer ? 'Copy bot token' : 'Copy Hub Token');
+  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
+  boundPeerId ? 'Copy bot token' : 'Copy Hub Token');
  renderMcpFormatTabLabels();
 
- const baseUrl = location.origin + '/mcp' + (peer ? ('?peer=' + encodeURIComponent(peer.id)) : '');
+ const baseUrl = location.origin + '/mcp' + (boundPeerId ? ('?peer=' + encodeURIComponent(boundPeerId)) : '');
  const activeTok = effectiveMcpToken();
  const rawTok = stripBearerPrefix(activeTok);
  const hasSavedToken = !!rawTok;
  const includeTokChecked = !!($('mcpIncludeToken') && $('mcpIncludeToken').checked);
- // PR-4e: a peer-bound dialog never embeds the master hub token. Use the cached
- // per-peer token, or a placeholder while it loads / when issuance failed.
- const peerTokenOverride = (peer && hasSavedToken && typeof cachedPeerTokenFor === 'function')
-  ? (cachedPeerTokenFor(peer.id) || (includeTokChecked ? '<YOUR_PEER_TOKEN>' : '<YOUR_HUB_TOKEN>'))
+ // PR-4e: key strictly on boundPeerId (mcpDialogPeerId), NOT the displayed.peers
+ // lookup, so a paused/stale/missing peer row can NEVER leak the master token.
+ const peerTokenOverride = boundPeerId
+  ? (hasSavedToken
+   ? ((typeof cachedPeerTokenFor === 'function' ? cachedPeerTokenFor(boundPeerId) : '') || (includeTokChecked ? '<YOUR_PEER_TOKEN>' : '<YOUR_HUB_TOKEN>'))
+   : '')
   : '';
- const authVal = peerTokenOverride
+ const authVal = boundPeerId
   ? hubAuthorizationValue(includeTokChecked, peerTokenOverride)
   : hubAuthorizationValue(includeTokChecked);
  const tokenToggle = $('mcpIncludeToken');
@@ -17778,7 +17786,7 @@ function renderMcpDialog() {
       ? t('ACP 상주 프로세스 연결 (--acp)', 'Connect a resident ACP process (--acp)')
       : t('코딩 CLI를 상시 자동응답 봇으로 실행하는 안전한 1-커맨드', 'Safe one-command launcher for an always-on coding CLI bot');
   const snippetOrigin = location.origin;
-  const launcherTokenOpt = peer ? { token: peerTokenOverride } : {};
+  const launcherTokenOpt = boundPeerId ? { token: peerTokenOverride } : {};
   setTextIfChanged($('mcpSnippetTitle'), snippetTitle);
   setTextIfChanged($('mcpSnippetBox'),
    ioMode === 'openbot' ? buildPeersOpenBotSnippet({ label: peer ? label : 'OpenBot-Host', includeToken: includeTokChecked, origin: snippetOrigin, ...launcherTokenOpt })
@@ -18378,11 +18386,13 @@ function installWizardToken(include) {
  return snippetHubToken(include);
 }
 function hubEnvFileLines(origin, tok, extraLines = [], opts = {}) {
- // Backward-compatible hub.env writer for the multi-agent host wizard. The
- // optional opts.token override lets a peer-bound caller pass a per-peer
- // token (or placeholder) instead of the master hub token; the default
- // signature and output are unchanged for existing callers.
- const authTok = text(opts && opts.token !== undefined ? opts.token : tok);
+ // Backward-compatible hub.env writer for the multi-agent host wizard. When
+ // opts has a `token` key (even null/undefined/empty), never fall back to the
+ // positional `tok` so a peer-bound caller can never leak the master token.
+ const hasOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
+ const authTok = hasOpt
+  ? (opts.token === null || opts.token === undefined ? '' : stripBearerPrefix(text(opts.token)))
+  : text(tok);
  const lines = ['CLAUDE_PEERS_BROKER_URL=' + origin];
  if (authTok) lines.push('CLAUDE_PEERS_BROKER_AUTH=' + authTok);
  if (authTok === '<YOUR_HUB_TOKEN>') lines.push('# Replace <YOUR_HUB_TOKEN> with your real hub token before running.');

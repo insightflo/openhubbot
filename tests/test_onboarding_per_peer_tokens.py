@@ -134,7 +134,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["masterAuth"], "Bearer tok123")
         self.assertEqual(out["override"], "ohb_pt_peer1")
         self.assertEqual(out["overrideBearer"], "ohb_pt_peer1")
-        self.assertEqual(out["overridePlaceholder"], "<YOUR_HUB_TOKEN>")
+        self.assertEqual(out["overridePlaceholder"], "<YOUR_PEER_TOKEN>")
         self.assertEqual(out["overrideAuth"], "Bearer ohb_pt_peer1")
         self.assertIn("# Replace <YOUR_PEER_TOKEN> with this bot dedicated token before running.", out["peerPlaceholderHint"])
         self.assertIn("# Replace <YOUR_HUB_TOKEN> with your real hub token before running.", out["hubPlaceholderHint"])
@@ -146,7 +146,7 @@ console.log(JSON.stringify(out));
         self.assertNotIn("tok123", out["launcherPeerPlaceholder"])
         for key in ("launcherNull", "launcherRequire"):
             with self.subTest(launcher=key):
-                self.assertIn("CLAUDE_PEERS_BROKER_AUTH=<YOUR_HUB_TOKEN>", out[key])
+                self.assertIn("CLAUDE_PEERS_BROKER_AUTH=<YOUR_PEER_TOKEN>", out[key])
                 self.assertNotIn("tok123", out[key])
         for key in ("launcherEmpty", "launcherNoAuth"):
             with self.subTest(launcher=key):
@@ -154,7 +154,7 @@ console.log(JSON.stringify(out));
                 self.assertIn("intentionally omitted", out[key])
                 self.assertNotIn("tok123", out[key])
         # Unchecked include-token with an override still shows a placeholder, never plaintext.
-        self.assertIn("CLAUDE_PEERS_BROKER_AUTH=<YOUR_HUB_TOKEN>", out["launcherUnchecked"])
+        self.assertIn("CLAUDE_PEERS_BROKER_AUTH=<YOUR_PEER_TOKEN>", out["launcherUnchecked"])
         self.assertNotIn("ohb_pt_peer1", out["launcherUnchecked"])
         # No override + master: unchanged legacy behavior.
         self.assertIn("CLAUDE_PEERS_BROKER_AUTH=tok123", out["launcherMaster"])
@@ -567,6 +567,73 @@ class StaticGateTest(unittest.TestCase):
             [node, "scripts/build_dashboard.mjs", "--check"], cwd=ROOT, capture_output=True, text=True
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class Gate3RegressionTest(unittest.TestCase):
+    """Regressions found by Gate 3 security audit."""
+
+    def test_missing_peer_row_with_bound_id_never_leaks_master(self) -> None:
+        src = TOUCHED_JS["17-inspector-snippets.js"]
+        self.assertIn("const boundPeerId = text(mcpDialogPeerId).trim();", src)
+        self.assertIn("const peerTokenOverride = boundPeerId", src)
+        self.assertIn("const launcherTokenOpt = boundPeerId ? { token: peerTokenOverride } : {};", src)
+        # No remaining peer-lookup gate around authVal / peerTokenOverride.
+        fn_block = src[src.index("function renderMcpDialog()"):src.index("function renderMcpDialogIfOpen()")]
+        self.assertNotIn("const peerTokenOverride = (peer", fn_block)
+        self.assertNotIn("const launcherTokenOpt = peer ?", fn_block)
+
+    def test_override_edge_cases_never_fall_back_to_master(self) -> None:
+        helpers = extract_js_block("function stripBearerPrefix(", "function buildCliBotAgentSnippet(")
+        env_fn = extract_js_block("function hubEnvFileLines(", "function brokerAuthInstallerArg(")
+        script = (
+            "const text = v => (v == null ? '' : String(v));\n"
+            "const cleanSnippetLine = v => text(v).replace(/[\\r\\n]+/g, ' ').trim();\n"
+            "const shQuote = s => \"'\" + String(s).replace(/'/g, \"'\\\\''\") + \"'\";\n"
+            "const hubBundleCurl = () => 'curl -fsS https://hub.example/api/bundle/install.sh';\n"
+            "const location = { origin: 'https://hub.example' };\n"
+            "const effectiveMcpToken = () => 'MASTER_SECRET_TOK';\n"
+            + helpers + "\n" + env_fn + "\n"
+            "const out = {\n"
+            "  stripBearerOnly: stripBearerPrefix('Bearer '),\n"
+            "  authBearerOnly: hubAuthorizationValue(true, 'Bearer '),\n"
+            "  snipEmpty: snippetHubToken(true, ''),\n"
+            "  snipSpaces: snippetHubToken(true, '   '),\n"
+            "  snipNull: snippetHubToken(true, null),\n"
+            "  snipFalsePeer: snippetHubToken(false, 'pt_123'),\n"
+            "  snipFalsePeerPh: snippetHubToken(false, '<YOUR_PEER_TOKEN>'),\n"
+            "  snipNoOverride: snippetHubToken(true),\n"
+            "  launchUndef: buildUnifiedPeersLauncher({ token: undefined }, 'connect'),\n"
+            "  launchSpaces: buildUnifiedPeersLauncher({ token: '   ' }, 'connect'),\n"
+            "  launchNull: buildUnifiedPeersLauncher({ token: null }, 'connect'),\n"
+            "  launchReqWithTok: buildUnifiedPeersLauncher({ requirePeerToken: true, token: 'pt_123' }, 'connect'),\n"
+            "  launchReqNoTok: buildUnifiedPeersLauncher({ requirePeerToken: true }, 'connect'),\n"
+            "  envUndef: hubEnvFileLines('https://hub.example', 'MASTER_SECRET_TOK', [], { token: undefined }),\n"
+            "  envNull: hubEnvFileLines('https://hub.example', 'MASTER_SECRET_TOK', [], { token: null }),\n"
+            "  envEmpty: hubEnvFileLines('https://hub.example', 'MASTER_SECRET_TOK', [], { token: '' }),\n"
+            "  envPositional: hubEnvFileLines('https://hub.example', 'HUB_DEFAULT'),\n"
+            "};\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        out = run_node_json(script)
+        self.assertEqual(out["stripBearerOnly"], "")
+        self.assertEqual(out["authBearerOnly"], "")
+        self.assertEqual(out["snipEmpty"], "")
+        self.assertEqual(out["snipSpaces"], "")
+        self.assertEqual(out["snipNull"], "<YOUR_PEER_TOKEN>")
+        self.assertEqual(out["snipFalsePeer"], "<YOUR_PEER_TOKEN>")
+        self.assertEqual(out["snipFalsePeerPh"], "<YOUR_PEER_TOKEN>")
+        self.assertEqual(out["snipNoOverride"], "MASTER_SECRET_TOK")
+        for key in ("launchUndef", "launchSpaces", "launchNull", "launchReqWithTok", "launchReqNoTok"):
+            self.assertNotIn("MASTER_SECRET_TOK", out[key], msg=key)
+        self.assertIn("<YOUR_PEER_TOKEN>", out["launchUndef"])
+        self.assertNotIn("CLAUDE_PEERS_BROKER_AUTH=", out["launchSpaces"])
+        self.assertIn("<YOUR_PEER_TOKEN>", out["launchNull"])
+        self.assertIn("pt_123", out["launchReqWithTok"])
+        self.assertIn("<YOUR_PEER_TOKEN>", out["launchReqNoTok"])
+        self.assertNotIn("MASTER_SECRET_TOK", "\n".join(out["envUndef"]))
+        self.assertNotIn("MASTER_SECRET_TOK", "\n".join(out["envNull"]))
+        self.assertNotIn("MASTER_SECRET_TOK", "\n".join(out["envEmpty"]))
+        self.assertIn("CLAUDE_PEERS_BROKER_AUTH=HUB_DEFAULT", out["envPositional"])
 
 
 if __name__ == "__main__":

@@ -1389,21 +1389,25 @@ function openHubBotGitClone(dest) {
  return 'git clone ' + (ref === 'main' ? '' : '--branch ' + ref + ' ') + 'https://github.com/' + OPENHUBBOT_REPO + '.git ' + dest;
 }
 function stripBearerPrefix(value) {
- return cleanSnippetLine(value).replace(/^Bearer\s+/i, '');
+ return cleanSnippetLine(value).replace(/^Bearer(?:\s+|$)/i, '');
 }
 function snippetHubToken(includeToken, tokenOverride) {
- // tokenOverride: peer-bound snippets pass the per-peer token (or a
- // <YOUR_PEER_TOKEN> placeholder). When present it is used verbatim and the
- // master hub token from effectiveMcpToken() is never consulted, so a
- // peer-bound snippet can never leak the operator credential.
- const override = stripBearerPrefix(text(tokenOverride));
- if (override) return includeToken ? override : '<YOUR_HUB_TOKEN>';
+ // Explicit tokenOverride (arguments.length >= 2 && tokenOverride !== undefined)
+ // completely bypasses effectiveMcpToken() so a peer-bound snippet can never
+ // fall back to the master hub token on empty/null/whitespace input.
+ if (arguments.length >= 2 && tokenOverride !== undefined) {
+  if (tokenOverride === null) return '<YOUR_PEER_TOKEN>';
+  const override = stripBearerPrefix(text(tokenOverride));
+  if (!override) return '';
+  if (includeToken) return override;
+  return override.includes('<YOUR_HUB_TOKEN>') ? '<YOUR_HUB_TOKEN>' : '<YOUR_PEER_TOKEN>';
+ }
  const activeTok = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  if (!activeTok) return '';
  return includeToken ? activeTok : '<YOUR_HUB_TOKEN>';
 }
 function hubAuthorizationValue(includeToken, tokenOverride) {
- const tok = snippetHubToken(includeToken, tokenOverride);
+ const tok = arguments.length >= 2 ? snippetHubToken(includeToken, tokenOverride) : snippetHubToken(includeToken);
  return tok ? 'Bearer ' + tok : '';
 }
 function hubAuthPlaceholderHint(authVal) {
@@ -1444,21 +1448,22 @@ function buildUnifiedPeersLauncher(opts = {}, connectArgs = '') {
  const origin = cleanSnippetLine(opts.origin || location.origin || 'http://127.0.0.1:7899').replace(/\/+$/, '');
  const includeToken = !opts || opts.includeToken !== false;
  // Per-peer token contract (PR-4e):
- // - opts.token (non-empty string): write that exact token (a per-peer token or
- //   a placeholder) to CLAUDE_PEERS_BROKER_AUTH; never call effectiveMcpToken().
- // - opts.token === null or opts.requirePeerToken: unissued/unregistered peer,
- //   emit the <YOUR_HUB_TOKEN> placeholder; never silently fall back to master.
+ // - opts.token present: strictly bypass effectiveMcpToken(). null/undefined
+ //   emit <YOUR_PEER_TOKEN>; empty/whitespace omit auth; non-empty uses the
+ //   override (or <YOUR_PEER_TOKEN> when includeToken is false).
+ // - opts.requirePeerToken === true without a non-empty opts.token: emit
+ //   <YOUR_PEER_TOKEN>; never silently fall back to master.
  const hasTokenOpt = !!opts && Object.prototype.hasOwnProperty.call(opts, 'token');
- const requirePeerToken = !!opts && (opts.requirePeerToken === true || opts.token === null);
  let tok;
- if (requirePeerToken) {
-  tok = '<YOUR_HUB_TOKEN>';
- } else if (hasTokenOpt && opts.token === '') {
-  // Explicit empty override: peer-bound context with hub auth off. Omit the
-  // CLAUDE_PEERS_BROKER_AUTH line entirely; never fall back to master.
-  tok = '';
- } else if (hasTokenOpt) {
-  tok = snippetHubToken(includeToken, opts.token);
+ if (hasTokenOpt) {
+  if (opts.token === null || opts.token === undefined) {
+   tok = '<YOUR_PEER_TOKEN>';
+  } else {
+   const cleaned = stripBearerPrefix(text(opts.token));
+   tok = cleaned ? snippetHubToken(includeToken, cleaned) : '';
+  }
+ } else if (opts && opts.requirePeerToken === true) {
+  tok = '<YOUR_PEER_TOKEN>';
  } else {
   tok = snippetHubToken(includeToken);
  }

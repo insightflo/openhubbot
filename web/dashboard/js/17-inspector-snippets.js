@@ -887,25 +887,28 @@ function renderMcpDialog() {
  syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token');
  syncMcpCopyButton('mcpCopySnippetBtn', '내용 복사', 'Copy');
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
+ const boundPeerId = text(mcpDialogPeerId).trim();
  syncMcpCopyButton('mcpCopyPickleTokenBtn',
-  peer ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
-  peer ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
+  boundPeerId ? 'PW 복사 (이 봇 전용 토큰)' : 'PW 복사 (허브 토큰)',
+  boundPeerId ? 'Copy PW (bot token)' : 'Copy PW (Hub Token)');
  syncMcpCopyButton('mcpCopyCloudTokenBtn',
-  peer ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
-  peer ? 'Copy bot token' : 'Copy Hub Token');
+  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',
+  boundPeerId ? 'Copy bot token' : 'Copy Hub Token');
  renderMcpFormatTabLabels();
 
- const baseUrl = location.origin + '/mcp' + (peer ? ('?peer=' + encodeURIComponent(peer.id)) : '');
+ const baseUrl = location.origin + '/mcp' + (boundPeerId ? ('?peer=' + encodeURIComponent(boundPeerId)) : '');
  const activeTok = effectiveMcpToken();
  const rawTok = stripBearerPrefix(activeTok);
  const hasSavedToken = !!rawTok;
  const includeTokChecked = !!($('mcpIncludeToken') && $('mcpIncludeToken').checked);
- // PR-4e: a peer-bound dialog never embeds the master hub token. Use the cached
- // per-peer token, or a placeholder while it loads / when issuance failed.
- const peerTokenOverride = (peer && hasSavedToken && typeof cachedPeerTokenFor === 'function')
-  ? (cachedPeerTokenFor(peer.id) || (includeTokChecked ? '<YOUR_PEER_TOKEN>' : '<YOUR_HUB_TOKEN>'))
+ // PR-4e: key strictly on boundPeerId (mcpDialogPeerId), NOT the displayed.peers
+ // lookup, so a paused/stale/missing peer row can NEVER leak the master token.
+ const peerTokenOverride = boundPeerId
+  ? (hasSavedToken
+   ? ((typeof cachedPeerTokenFor === 'function' ? cachedPeerTokenFor(boundPeerId) : '') || (includeTokChecked ? '<YOUR_PEER_TOKEN>' : '<YOUR_HUB_TOKEN>'))
+   : '')
   : '';
- const authVal = peerTokenOverride
+ const authVal = boundPeerId
   ? hubAuthorizationValue(includeTokChecked, peerTokenOverride)
   : hubAuthorizationValue(includeTokChecked);
  const tokenToggle = $('mcpIncludeToken');
@@ -997,7 +1000,7 @@ function renderMcpDialog() {
       ? t('ACP 상주 프로세스 연결 (--acp)', 'Connect a resident ACP process (--acp)')
       : t('코딩 CLI를 상시 자동응답 봇으로 실행하는 안전한 1-커맨드', 'Safe one-command launcher for an always-on coding CLI bot');
   const snippetOrigin = location.origin;
-  const launcherTokenOpt = peer ? { token: peerTokenOverride } : {};
+  const launcherTokenOpt = boundPeerId ? { token: peerTokenOverride } : {};
   setTextIfChanged($('mcpSnippetTitle'), snippetTitle);
   setTextIfChanged($('mcpSnippetBox'),
    ioMode === 'openbot' ? buildPeersOpenBotSnippet({ label: peer ? label : 'OpenBot-Host', includeToken: includeTokChecked, origin: snippetOrigin, ...launcherTokenOpt })
