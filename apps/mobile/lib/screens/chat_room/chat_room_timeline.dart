@@ -18,6 +18,8 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     });
   }
 
+  bool get _stickySlotWillShift => !_landedAtUnreadDivider || _isUserDragging;
+
   void _applyStickyDateState(
     String dayKey,
     String iso,
@@ -41,7 +43,7 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       // Consumed by [_StickySlotScrollPhysics] when the resized list lays out.
       // Not while resting on the unread landing: keeping the offset moves the
       // divider down with the list top instead of sliding it under the slot.
-      if (!_landedAtUnreadDivider || _isUserDragging) {
+      if (_stickySlotWillShift) {
         _stickySlotShift += visible
             ? _kStickyDateSlotHeight
             : -_kStickyDateSlotHeight;
@@ -69,12 +71,17 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
       return;
     }
     final listTop = viewportObj.localToGlobal(Offset.zero).dy;
-    // Measure against the edges as they are with the slot collapsed / docked,
-    // not the current ones, so showing the slot can never flip the decision
-    // back (flicker at a day boundary).
-    final collapsedTop =
-        listTop - (_stickyDateVisible ? _kStickyDateSlotHeight : 0.0);
-    final dockedTop = collapsedTop + _kStickyDateSlotHeight;
+    final willShift = _stickySlotWillShift;
+    // When shifting, measure against the invariant collapsed/docked edges so
+    // showing the slot cannot flip the decision back (flicker at a boundary).
+    // When shift is suppressed (resting on unread landing), measure against
+    // the live [listTop] so both states evaluate the exact same scroll offset.
+    final collapsedTop = willShift
+        ? listTop - (_stickyDateVisible ? _kStickyDateSlotHeight : 0.0)
+        : listTop;
+    final dockedTop = willShift
+        ? collapsedTop + _kStickyDateSlotHeight
+        : listTop;
     TimelineMessage? topItem;
     for (final item in timeline) {
       final box = _messageItemKeys[item.primary.id]?.currentContext
