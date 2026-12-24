@@ -374,7 +374,15 @@ class _PeersTabState extends State<PeersTab> {
         onEdit: () {
           Navigator.of(sheetCtx).pop();
           if (!parentContext.mounted) return;
-          _showEditPeerSheet(parentContext, controller, peer);
+          _showEditPeerSheet(
+            parentContext,
+            controller,
+            peer,
+            onOpenConnectionGuide: () {
+              if (!parentContext.mounted) return;
+              _showMcpConfigSheet(parentContext, controller, peer);
+            },
+          );
         },
         onDiagnostics: () {
           Navigator.of(sheetCtx).pop();
@@ -1825,8 +1833,9 @@ class _PeersTabState extends State<PeersTab> {
   static Future<void> _showEditPeerSheet(
     BuildContext context,
     HubController controller,
-    PeerInfo peer,
-  ) async {
+    PeerInfo peer, {
+    VoidCallback? onOpenConnectionGuide,
+  }) async {
     final s = AppStrings.of(context, controller);
     await showModalBottomSheet<void>(
       context: context,
@@ -1835,6 +1844,7 @@ class _PeersTabState extends State<PeersTab> {
         s: s,
         controller: controller,
         peer: peer,
+        onOpenConnectionGuide: onOpenConnectionGuide,
         onSave:
             ({
               required String alias,
@@ -4649,18 +4659,27 @@ class _PeerQuickActionSheet extends StatelessWidget {
                     label: s.t('아바타 꾸미기', 'Customize Avatar'),
                     onTap: onOpenAvatar,
                   ),
-                if (peer.needsMcpSetup)
+                if (!peer.isHuman && !peer.isHost)
                   Tooltip(
-                    message: s.t('앱 연결 방법', 'Connect App'),
+                    message: s.t(
+                      '연결 방식 · 재연결 가이드',
+                      'Connection mode & reconnect guide',
+                    ),
                     child: KubaiMenuRow(
                       key: ValueKey('peer-mcp-${peer.id}'),
                       icon: KubaiIconName.plug,
                       accentColor: accentFg,
-                      semanticLabel: s.t('앱 연결 방법', 'Connect App'),
-                      label: s.t('앱 연결 방법', 'Connect App'),
+                      semanticLabel: s.t(
+                        '연결 방식 · 재연결 가이드',
+                        'Connection mode & reconnect guide',
+                      ),
+                      label: s.t(
+                        '연결 방식 · 재연결 가이드',
+                        'Connection mode & reconnect guide',
+                      ),
                       subtitle: s.t(
-                        'MCP·CLI 연결 가이드',
-                        'MCP · CLI connection guide',
+                        '앱봇 · 클라우드 · PC(OpenBot/CLI) · MCP',
+                        'App bot · Cloud · PC (OpenBot/CLI) · MCP',
                       ),
                       onTap: onOpenMcp,
                     ),
@@ -5517,11 +5536,17 @@ class _EditPeerSheet extends StatefulWidget {
     required this.controller,
     required this.peer,
     required this.onSave,
+    this.onOpenConnectionGuide,
   });
 
   final AppStrings s;
   final HubController controller;
   final PeerInfo peer;
+
+  /// Opens the connection-mode guide sheet (`_showMcpConfigSheet`) for this
+  /// bot. Transport switching is a re-run of the guide command/prompt, so the
+  /// edit sheet hands over to the guide instead of editing transport fields.
+  final VoidCallback? onOpenConnectionGuide;
   final Future<void> Function({
     required String alias,
     required String summary,
@@ -5923,6 +5948,45 @@ class _EditPeerSheetState extends State<_EditPeerSheet> {
                   ),
                 ),
               ),
+              if (!widget.peer.isHost &&
+                  !widget.peer.isHuman &&
+                  widget.onOpenConnectionGuide != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  s.t(
+                    '연결 방식 바꾸기는 가이드의 명령·프롬프트를 다시 실행해 진행합니다. 여기 수정(서버 PATCH)은 이름·설명·태그·목소리만 반영됩니다.',
+                    'To change the connection mode, re-run the guide command or prompt. This edit (server PATCH) only updates name, summary, tag, and voice.',
+                  ),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.4,
+                    color: Theme.of(
+                      context,
+                    ).colorScheme.onSurface.withValues(alpha: 0.72),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('edit-peer-connection-guide-btn'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48),
+                    ),
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      widget.onOpenConnectionGuide!();
+                    },
+                    icon: const Icon(Icons.cable, size: 18),
+                    label: Text(
+                      s.t(
+                        '연결 방식 변경 · 가이드 보기',
+                        'Change connection mode · View guide',
+                      ),
+                    ),
+                  ),
+                ),
+              ],
               if (!widget.peer.isHost) _buildVoicePicker(context, s),
               if (_error != null) ...[
                 const SizedBox(height: 10),
