@@ -26023,12 +26023,12 @@ if ($('ktmHiddenToggleBtn')) {
    ktmScopeWrap, ktmHubBotSettingsBtn, ktmToolbarEditBtn) are intentionally NOT listed
    so room-specific actions always stay visible. */
 const KTM_TOOLBAR_ITEMS = [
- { id: 'ktmAutoReadBtn', labelKo: '자동읽기', labelEn: 'Auto-read', icon: 'eye', defaultVisible: true },
+ { id: 'ktmAutoReadBtn', labelKo: '자동읽기', labelEn: 'Auto-read', icon: 'eye', defaultVisible: false },
  { id: 'ktmNotifyBtn', labelKo: '알림', labelEn: 'Notifications', icon: 'bell', defaultVisible: true },
  { id: 'ktmCallBtn', labelKo: '통화', labelEn: 'Call', icon: 'phone', defaultVisible: true },
  { id: 'ktmBotPanelBtn', labelKo: '봇 작업 패널', labelEn: 'Bot Panel', icon: 'panel', defaultVisible: true },
  { id: 'ktmRoomSearchToggle', labelKo: '대화방 내 검색', labelEn: 'Room Search', icon: 'search', defaultVisible: true },
- { id: 'ktmGoalToolbarBtn', labelKo: '목표 설정', labelEn: 'Goal', icon: 'target', defaultVisible: true },
+ { id: 'ktmGoalToolbarBtn', labelKo: '목표 설정', labelEn: 'Goal', icon: 'target', defaultVisible: false },
  { id: 'ktmMuteBtn', labelKo: '일시정지', labelEn: 'Pause', icon: 'pause', defaultVisible: false },
  { id: 'ktmSummarizeBtn', labelKo: '의견 정리', labelEn: 'Summarize', icon: 'doc', defaultVisible: false },
  { id: 'ktmInviteBtn', labelKo: '멤버 편집', labelEn: 'Edit Members', icon: 'users', defaultVisible: false },
@@ -26064,12 +26064,15 @@ function ktmSaveVisibleTools() {
  try { localStorage.setItem(KTM_VISIBLE_TOOLS_KEY, JSON.stringify(ktmVisibleTools)); } catch {}
 }
 function ktmApplyToolbarVisibility() {
+ let hiddenCnt = 0;
  for (const it of KTM_TOOLBAR_ITEMS) {
   const btn = $(it.id);
   if (!btn) continue;
-  if (ktmVisibleTools[it.id] === false) btn.setAttribute('data-tool-hidden', 'true');
+  if (ktmVisibleTools[it.id] === false) { btn.setAttribute('data-tool-hidden', 'true'); if (!btn.hidden) hiddenCnt++; }
   else btn.removeAttribute('data-tool-hidden');
  }
+ const eBtn = $('ktmToolbarEditBtn');
+ if (eBtn) { eBtn.title = t('도구 편집 (숨겨진 도구 ' + hiddenCnt + '개)', 'Edit tools (' + hiddenCnt + ' hidden)'); eBtn.setAttribute('aria-label', eBtn.title); }
 }
 function renderKtmToolbarEditList() {
  const list = $('ktmToolbarEditList');
