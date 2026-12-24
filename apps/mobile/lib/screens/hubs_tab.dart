@@ -2162,8 +2162,8 @@ class _HubsTabState extends State<HubsTab> {
                   ),
                   subtitle: Text(
                     s.t(
-                      '항상 상단바에 CEO 인박스와 고급 제어 표시',
-                      'Always keep CEO Inbox and power controls in the top bar',
+                      '인박스는 봇·설정 > 빠른 동작 > 인박스에서 확인합니다',
+                      'Open Inbox from Manage > Quick Actions > Inbox',
                     ),
                     style: const TextStyle(fontSize: 12),
                   ),
