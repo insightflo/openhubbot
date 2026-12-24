@@ -461,10 +461,12 @@ void main() {
     await tester.tap(find.textContaining('report.pdf'));
     await tester.pumpAndSettle();
 
-    expect(launched, hasLength(1));
-    expect(launched.single.path, '/attachments/att-file');
-    expect(launched.single.queryParameters['inline'], isNull);
-    expect(launched.single.queryParameters['token'], 'secret');
+    // A token-authenticated attachment must never reach an external app.
+    expect(launched, isEmpty);
+    expect(
+      find.textContaining('보호된 첨부파일은 외부 앱으로 열 수 없습니다'),
+      findsOneWidget,
+    );
   });
 
   testWidgets(

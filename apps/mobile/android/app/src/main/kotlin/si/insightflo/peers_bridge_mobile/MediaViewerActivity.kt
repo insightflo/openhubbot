@@ -7,24 +7,33 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.MediaController
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.VideoView
+import java.net.HttpURLConnection
+import java.net.URL
 import org.json.JSONObject
 
 /**
  * Full-screen authenticated media player / viewer for peers-bridge Android app.
  *
- * Syncs the hub's Cloudflare Access `Cookie` into Android's [CookieManager]
- * before loading `<video>`, `<audio>`, or `<img>`, so media attachments play
- * smoothly right inside the app even behind Cloudflare Access or proxy auth.
+ * Video and audio play in a native [VideoView] that sends the hub credential
+ * headers itself (including on Range requests while seeking). Images and HTML
+ * render in a [WebView] whose hub attachment requests are re-issued with the
+ * same headers. Credential scoping rules live in [MediaAuth].
  */
 class MediaViewerActivity : Activity() {
     companion object {
@@ -40,12 +49,17 @@ class MediaViewerActivity : Activity() {
     }
 
     private var webView: WebView? = null
+    private var videoView: VideoView? = null
+    private var mediaController: MediaController? = null
+    private var resumePositionMs = 0
+    private var autoPlayPending = true
+    private var mediaUrl = ""
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val mediaUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
+        mediaUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
         val downloadUrl = intent.getStringExtra(EXTRA_DOWNLOAD_URL).orEmpty().trim().ifEmpty { mediaUrl }
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifEmpty { "미디어 보기" }
         val kind = intent.getStringExtra(EXTRA_KIND).orEmpty().ifEmpty { "video" }
@@ -140,6 +154,13 @@ class MediaViewerActivity : Activity() {
         topBar.addView(saveBtn)
         root.addView(topBar)
 
+        val credentials = MediaAuth.credentialHeaders(cookie, authToken, cfClientId, cfClientSecret)
+
+        if (kind == "video" || kind == "audio") {
+            showNativePlayer(root, kind, title, credentials, userAgent)
+            return
+        }
+
         val wv = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0A0F18"))
             settings.javaScriptEnabled = true
@@ -153,7 +174,14 @@ class MediaViewerActivity : Activity() {
                 settings.userAgentString = userAgent
             }
             webChromeClient = WebChromeClient()
-            webViewClient = WebViewClient()
+            val webViewUserAgent = settings.userAgentString.orEmpty()
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): WebResourceResponse? =
+                    fetchWithCredentials(request, credentials, webViewUserAgent)
+            }
             setDownloadListener { dlUrl, _, _, mime, _ ->
                 enqueueDownload(dlUrl.ifBlank { downloadUrl }, title, cookie, authToken, cfClientId, cfClientSecret, userAgent, mime)
             }
@@ -172,50 +200,6 @@ class MediaViewerActivity : Activity() {
         val safeSrc = JSONObject.quote(mediaUrl)
         val safeTitle = JSONObject.quote(title)
         val html = when (kind) {
-            "video" -> """
-<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-  html,body{margin:0;height:100%;background:#0a0f18;display:flex;align-items:center;justify-content:center;color:#e8eef8;font-family:sans-serif}
-  video{width:100%;max-height:100vh;background:#000;outline:none}
-  .err{display:none;padding:20px;text-align:center;color:#fb7185;font-size:14px}
-</style>
-</head>
-<body>
-  <video id="v" controls autoplay playsinline preload="auto"></video>
-  <div id="e" class="err">영상을 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요.</div>
-  <script>
-    const v = document.getElementById('v');
-    v.src = $safeSrc;
-    v.onerror = () => { v.style.display='none'; document.getElementById('e').style.display='block'; };
-  </script>
-</body>
-</html>
-""".trimIndent()
-            "audio" -> """
-<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-  html,body{margin:0;height:100%;background:#0a0f18;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:#e8eef8;font-family:sans-serif;padding:24px;box-sizing:border-box}
-  audio{width:100%;max-width:420px}
-</style>
-</head>
-<body>
-  <div id="t"></div>
-  <audio id="a" controls autoplay></audio>
-  <script>
-    document.getElementById('t').textContent = $safeTitle;
-    document.getElementById('a').src = $safeSrc;
-  </script>
-</body>
-</html>
-""".trimIndent()
             "image" -> """
 <!doctype html>
 <html>
@@ -243,11 +227,141 @@ class MediaViewerActivity : Activity() {
         if (html.isNotEmpty()) {
             wv.loadDataWithBaseURL("$origin/", html, "text/html", "utf-8", null)
         } else {
-            val extraHeaders = mutableMapOf<String, String>()
-            if (cfClientId.isNotEmpty()) extraHeaders["CF-Access-Client-Id"] = cfClientId
-            if (cfClientSecret.isNotEmpty()) extraHeaders["CF-Access-Client-Secret"] = cfClientSecret
-            wv.loadUrl(mediaUrl, extraHeaders)
+            // No loadUrl headers: WebView would replay them across cross-origin
+            // redirects. shouldInterceptRequest adds them per hub request.
+            wv.loadUrl(mediaUrl)
         }
+    }
+
+    private fun showNativePlayer(
+        root: LinearLayout,
+        kind: String,
+        title: String,
+        credentials: Map<String, String>,
+        userAgent: String,
+    ) {
+        val headers = LinkedHashMap(credentials)
+        if (userAgent.isNotEmpty()) headers["User-Agent"] = userAgent
+        // MediaPlayer replays custom headers on redirects; refuse other hosts.
+        headers["android-allow-cross-domain-redirect"] = "false"
+
+        val stage = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val video = VideoView(this)
+        stage.addView(
+            video,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+        val message = TextView(this).apply {
+            text = if (kind == "audio") title else ""
+            setTextColor(Color.parseColor("#E8EEF8"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(48, 48, 48, 48)
+        }
+        stage.addView(
+            message,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            ),
+        )
+        root.addView(stage)
+        setContentView(root)
+        root.requestApplyInsets()
+
+        val controller = MediaController(this)
+        controller.setAnchorView(stage)
+        video.setMediaController(controller)
+        video.setOnPreparedListener {
+            if (resumePositionMs > 0) video.seekTo(resumePositionMs)
+            if (autoPlayPending) {
+                autoPlayPending = false
+                video.start()
+            }
+            if (kind == "audio") controller.show(0)
+        }
+        video.setOnErrorListener { _, _, _ ->
+            controller.hide()
+            video.visibility = View.INVISIBLE
+            message.setTextColor(Color.parseColor("#FB7185"))
+            message.text = if (kind == "audio") {
+                "오디오를 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요."
+            } else {
+                "영상을 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요."
+            }
+            true
+        }
+        videoView = video
+        mediaController = controller
+        video.setVideoURI(Uri.parse(mediaUrl), headers)
+        video.requestFocus()
+    }
+
+    /**
+     * Re-issues a WebView GET for a hub attachment with credential headers.
+     * Returns null (WebView loads it itself, without the Bearer token) for any
+     * other URL, any redirect leaving the hub's attachments, or on failure.
+     */
+    private fun fetchWithCredentials(
+        request: WebResourceRequest,
+        credentials: Map<String, String>,
+        userAgent: String,
+    ): WebResourceResponse? {
+        if (credentials.isEmpty() || !request.method.equals("GET", ignoreCase = true)) return null
+        var currentUrl = request.url.toString()
+        try {
+            for (hop in 0 until 6) {
+                if (!MediaAuth.isProtectedUrl(currentUrl, mediaUrl)) return null
+                val target = URL(currentUrl)
+                val conn = target.openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 20_000
+                conn.readTimeout = 60_000
+                request.requestHeaders["Accept"]?.let { conn.setRequestProperty("Accept", it) }
+                conn.setRequestProperty("User-Agent", userAgent)
+                for ((name, value) in credentials) conn.setRequestProperty(name, value)
+                // Prefer the WebView jar, which holds refreshed session cookies.
+                CookieManager.getInstance().getCookie(currentUrl)
+                    ?.let { conn.setRequestProperty("Cookie", it) }
+
+                val status = conn.responseCode
+                if (status in 300..399) {
+                    val location = conn.getHeaderField("Location").orEmpty().trim()
+                    conn.disconnect()
+                    if (location.isEmpty()) return null
+                    currentUrl = URL(target, location).toString()
+                    continue
+                }
+                val contentType = conn.contentType.orEmpty()
+                val mime = contentType.substringBefore(";").trim().ifEmpty { "application/octet-stream" }
+                val charset = contentType.substringAfter("charset=", "")
+                    .substringBefore(";").trim().trim('"').ifEmpty { null }
+                val responseHeaders = LinkedHashMap<String, String>()
+                for ((name, values) in conn.headerFields) {
+                    if (name != null) responseHeaders[name] = values.joinToString(", ")
+                }
+                val stream = (if (status >= 400) conn.errorStream else conn.inputStream)
+                    ?: "".byteInputStream()
+                return WebResourceResponse(
+                    mime,
+                    charset,
+                    status,
+                    conn.responseMessage.orEmpty().ifEmpty { "OK" },
+                    responseHeaders,
+                    stream,
+                )
+            }
+        } catch (_: Exception) {
+            // Never log: URLs may carry a query token.
+        }
+        return null
     }
 
     private fun enqueueDownload(
@@ -261,15 +375,17 @@ class MediaViewerActivity : Activity() {
         mimeType: String = "",
     ) {
         Toast.makeText(this, "다운로드 중: $filename", Toast.LENGTH_SHORT).show()
+        // HTML attachments can trigger downloads from third-party URLs.
+        val trusted = MediaAuth.sameOrigin(url, mediaUrl)
         AttachmentDownloader.downloadAsync(
             context = this,
             url = url,
             filename = filename,
             mimeType = mimeType,
-            cookie = cookie,
-            authToken = authToken,
-            cfClientId = cfClientId,
-            cfClientSecret = cfClientSecret,
+            cookie = if (trusted) cookie else "",
+            authToken = if (trusted) authToken else "",
+            cfClientId = if (trusted) cfClientId else "",
+            cfClientSecret = if (trusted) cfClientSecret else "",
             userAgent = userAgent,
         ) { res ->
             if (res.ok) {
@@ -281,6 +397,12 @@ class MediaViewerActivity : Activity() {
     }
 
     private fun pauseMediaPlayback() {
+        videoView?.let { video ->
+            val position = video.currentPosition
+            if (position > 0) resumePositionMs = position
+            video.pause()
+            mediaController?.hide()
+        }
         val wv = webView ?: return
         try {
             wv.onPause()
@@ -314,6 +436,9 @@ class MediaViewerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        videoView?.stopPlayback()
+        videoView = null
+        mediaController = null
         webView?.let {
             try {
                 it.stopLoading()
