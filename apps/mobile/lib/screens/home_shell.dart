@@ -53,6 +53,18 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
+  // Onboarding spotlight targets. Only one nav branch (bar or rail) is built,
+  // so each key is mounted at most once.
+  final _boardTourKey = GlobalKey(debugLabel: 'tour-board');
+  final _chatsTourKey = GlobalKey(debugLabel: 'tour-chats');
+  final _manageTourKey = GlobalKey(debugLabel: 'tour-manage');
+  // Stop order: board, chats, inbox (inside manage), first bot (manage).
+  late final List<GlobalKey> _tourKeys = [
+    _boardTourKey,
+    _chatsTourKey,
+    _manageTourKey,
+    _manageTourKey,
+  ];
   bool _hasExplicitTabOverride = false;
   bool _appliedPersistedDefaultTab = false;
   StreamSubscription<String>? _localNotifSub;
@@ -705,7 +717,10 @@ class _HomeShellState extends State<HomeShell> {
         isPlayStore && c.hasPlayStoreUpdate && !c.updateBannerDismissed;
     final showAnyUpdateBanner = showDirectUpdateBanner || showPlayUpdateBanner;
 
-    final bodyContent = Column(
+    // Lets the tour replay buttons inside the tab pages anchor to the tabs.
+    final bodyContent = OnboardingTourTargets(
+      targetKeys: _tourKeys,
+      child: Column(
       children: [
         if (c.isDemoMode)
           Container(
@@ -988,6 +1003,7 @@ class _HomeShellState extends State<HomeShell> {
                         context,
                         isKo: s.isKorean,
                         force: true,
+                        targetKeys: _tourKeys,
                         onComplete: () {
                           if (!mounted) return;
                           showGetStartedOnboardingSheet(
@@ -1043,6 +1059,7 @@ class _HomeShellState extends State<HomeShell> {
           ),
         ),
       ],
+      ),
     );
 
     final chatsBadgeIcon = Badge(
@@ -1110,6 +1127,31 @@ class _HomeShellState extends State<HomeShell> {
         size: 22,
         active: true,
       ),
+    );
+    // Keys whichever of icon / selectedIcon is showing, never both: the bar
+    // can keep the pair mounted together while it cross-fades.
+    Widget tourIcon(int tab, GlobalKey key, Widget icon, {bool sel = false}) =>
+        (_tabIndex == tab) == sel ? KeyedSubtree(key: key, child: icon) : icon;
+    final chatsIcon = tourIcon(0, _chatsTourKey, chatsBadgeIcon);
+    final chatsSelectedIcon = tourIcon(
+      0,
+      _chatsTourKey,
+      chatsSelectedBadgeIcon,
+      sel: true,
+    );
+    final boardIcon = tourIcon(1, _boardTourKey, boardBadgeIcon);
+    final boardSelectedIcon = tourIcon(
+      1,
+      _boardTourKey,
+      boardSelectedBadgeIcon,
+      sel: true,
+    );
+    final manageIcon = tourIcon(2, _manageTourKey, manageBadgeIcon);
+    final manageSelectedIcon = tourIcon(
+      2,
+      _manageTourKey,
+      manageSelectedBadgeIcon,
+      sel: true,
     );
     final isLive = c.connectionState == HubConnectionState.live;
     final showReconnectBtn =
@@ -1304,18 +1346,18 @@ class _HomeShellState extends State<HomeShell> {
                       onDestinationSelected: _selectTab,
                       destinations: [
                         NavigationRailDestination(
-                          icon: chatsBadgeIcon,
-                          selectedIcon: chatsSelectedBadgeIcon,
+                          icon: chatsIcon,
+                          selectedIcon: chatsSelectedIcon,
                           label: Text(s.t('대화방', 'Chats')),
                         ),
                         NavigationRailDestination(
-                          icon: boardBadgeIcon,
-                          selectedIcon: boardSelectedBadgeIcon,
+                          icon: boardIcon,
+                          selectedIcon: boardSelectedIcon,
                           label: Text(s.t('현황판', 'Board')),
                         ),
                         NavigationRailDestination(
-                          icon: manageBadgeIcon,
-                          selectedIcon: manageSelectedBadgeIcon,
+                          icon: manageIcon,
+                          selectedIcon: manageSelectedIcon,
                           label: Text(s.t('봇·설정', 'Manage')),
                         ),
                       ],
@@ -1369,20 +1411,20 @@ class _HomeShellState extends State<HomeShell> {
                     onDestinationSelected: _selectTab,
                     destinations: [
                       NavigationDestination(
-                        icon: chatsBadgeIcon,
-                        selectedIcon: chatsSelectedBadgeIcon,
+                        icon: chatsIcon,
+                        selectedIcon: chatsSelectedIcon,
                         label: s.t('대화방', 'Chats'),
                         tooltip: s.t('대화방', 'Chats'),
                       ),
                       NavigationDestination(
-                        icon: boardBadgeIcon,
-                        selectedIcon: boardSelectedBadgeIcon,
+                        icon: boardIcon,
+                        selectedIcon: boardSelectedIcon,
                         label: s.t('현황판', 'Board'),
                         tooltip: s.t('현황판', 'Board'),
                       ),
                       NavigationDestination(
-                        icon: manageBadgeIcon,
-                        selectedIcon: manageSelectedBadgeIcon,
+                        icon: manageIcon,
+                        selectedIcon: manageSelectedIcon,
                         label: s.t('봇·설정', 'Manage'),
                         tooltip: s.t('봇·설정', 'Manage'),
                       ),
@@ -3360,7 +3402,7 @@ class _CeoInboxSheetState extends State<_CeoInboxSheet> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 6, 2),
                 child: KubaiSheetHeader(
-                  title: s.t('CEO 결정 인박스', 'CEO Decision Inbox'),
+                  title: s.t('인박스', 'Inbox'),
                   subtitle: snapshot == null
                       ? s.t(
                           '결정이 필요한 일부터 먼저 정리합니다.',
