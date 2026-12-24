@@ -12302,11 +12302,10 @@ function attachmentMaxBytes() {
  const raw = displayed && displayed.hub && displayed.hub.attachment_max_bytes;
  return Number.isFinite(Number(raw)) && Number(raw) > 0 ? Number(raw) : DEFAULT_MAX_FILE_BYTES;
 }
-// Downloads accept the SSE-style query token so <a>, <img>, <video>, and <audio> work when a hub token is stored.
+// <a>, <img>, <video>, and <audio> downloads authenticate with the HttpOnly ohb_sse cookie (see syncStreamSession), never a URL token.
 function attachmentUrl(id, inline = false) {
  const params = [];
  if (inline) params.push('inline=1');
- if (token) params.push('token=' + encodeURIComponent(token));
  return API_BASE + '/attachments/' + encodeURIComponent(text(id)) + (params.length ? '?' + params.join('&') : '');
 }
 function fileSize(size) { const n = num(size); return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
@@ -13658,6 +13657,19 @@ function loadOlderRoomHistory(roomId) {
   if (openDlg && openDlg.open && roomId === activeRoomId) renderMessengerMain(false, true);
  });
 }
+// EventSource and media tags cannot send Authorization, so trade the Bearer token for a
+// short-lived HttpOnly cookie that the hub accepts only on GET streams and attachment downloads.
+// API_BASE is always a same-origin path, so the browser attaches the cookie automatically.
+const STREAM_SESSION_REFRESH_MS = 30 * 60 * 1000;
+let streamSessionTimer = 0;
+async function syncStreamSession() {
+ const held = token;
+ try {
+  if (held) await fetch(API_BASE + '/auth/session', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { Authorization: 'Bearer ' + held, 'Content-Type': 'application/json' }, body: '{}' });
+  else await fetch(API_BASE + '/auth/session', { method: 'DELETE', credentials: 'same-origin', cache: 'no-store' });
+ } catch (_) { /* Snapshot refresh reports connectivity errors. */ }
+ if (!streamSessionTimer) streamSessionTimer = setInterval(() => { if (token) void syncStreamSession(); }, STREAM_SESSION_REFRESH_MS);
+}
 function bootstrap() {
  const epoch = ++generation;
  bootstrapInFlight = true;
@@ -13669,11 +13681,11 @@ function bootstrap() {
  deltaSync.resetBarrier = null;
  deltaSync.resyncing = false;
  if (source) source.close(); source = null; setConnection(false, 'CONNECTING');
- refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
+ syncStreamSession().then(() => refresh(epoch)).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
 }
 function connectLegacy(epoch) {
  deltaSync.mode = 'legacy';
- const stream = new EventSource(API_BASE + '/stream' + (token ? '?token=' + encodeURIComponent(token) : '')); source = stream;
+ const stream = new EventSource(API_BASE + '/stream'); source = stream;
  let hasOpenedStream = false;
  let wasDisconnected = false;
  stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return; if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch).catch(error => { if (epoch === generation) status('globalError', error.message); }); };
@@ -13714,7 +13726,6 @@ function deltaStreamUrl(baseSeq, epochValue) {
  params.set('mode', 'delta');
  params.set('last_event_id', String(Math.max(0, Number(baseSeq) || 0)));
  params.set('epoch', epochValue);
- if (token) params.set('token', token);
  return API_BASE + '/stream?' + params.toString();
 }
 function deltaSeqFromEvent(event, payload) {
