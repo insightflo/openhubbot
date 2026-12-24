@@ -167,12 +167,13 @@ Future<void> _pumpChat(
   HubController controller, {
   Future<List<PendingAttachment>> Function()? attachmentPicker,
   Future<bool> Function(Uri uri)? attachmentLauncher,
+  String roomId = 'direct:bot01',
 }) async {
   await tester.pumpWidget(
     MaterialApp(
       home: ChatRoomScreen(
         controller: controller,
-        roomId: 'direct:bot01',
+        roomId: roomId,
         attachmentPicker: attachmentPicker,
         attachmentLauncher: attachmentLauncher,
       ),
@@ -463,11 +464,75 @@ void main() {
 
     // A token-authenticated attachment must never reach an external app.
     expect(launched, isEmpty);
-    expect(
-      find.textContaining('보호된 첨부파일은 외부 앱으로 열 수 없습니다'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('보호된 첨부파일은 외부 앱으로 열 수 없습니다'), findsOneWidget);
   });
+
+  for (final demo in [false, true]) {
+    testWidgets(
+      '${demo ? 'demo' : 'tokenless'} hub still launches attachments externally',
+      (tester) async {
+        final server = FakeHubServer()
+          ..roomMessages = [
+            {
+              'id': 54,
+              'from_id': 'bot01',
+              'to_id': 'op01',
+              'from_display_name': '리서처',
+              'text': '',
+              'sent_at': '2026-12-06T08:00:00Z',
+              'room_id': 'direct:bot01',
+              'attachments': [
+                {
+                  'id': 'att-open',
+                  'name': 'open.pdf',
+                  'size': 123,
+                  'mime': 'application/pdf',
+                },
+              ],
+            },
+          ];
+        // Demo mode needs the real demo client (seeded attachment, own token),
+        // so it cannot use the fake-server client factory.
+        final HubController controller;
+        if (demo) {
+          SharedPreferences.setMockInitialValues({});
+          controller = HubController(enableNotifications: false);
+          addTearDown(controller.dispose);
+          await controller.init();
+          await controller.enterDemoMode();
+        } else {
+          controller = await _connectedController(server);
+          await controller.addAndActivateHub(
+            url: 'https://hub.example.com',
+            token: '',
+            name: '토큰 없는 허브',
+          );
+        }
+        final launched = <Uri>[];
+        await _pumpChat(
+          tester,
+          controller,
+          roomId: demo ? 'direct:builder' : 'direct:bot01',
+          attachmentPicker: () async => const [],
+          attachmentLauncher: (uri) async {
+            launched.add(uri);
+            return true;
+          },
+        );
+
+        await tester.tap(
+          find.textContaining(demo ? 'release-checklist.md' : 'open.pdf'),
+        );
+        await tester.pumpAndSettle();
+
+        expect(launched, hasLength(1));
+        expect(
+          launched.single.path,
+          '/attachments/${demo ? 'demo_att_checklist' : 'att-open'}',
+        );
+      },
+    );
+  }
 
   testWidgets(
     'Android non-media file attachment downloads natively with auth headers and offers Open action',
@@ -537,7 +602,10 @@ void main() {
       await tester.pumpAndSettle();
 
       // Downloads and immediately opens the file without needing a second tap.
-      expect(calls.map((c) => c.method), ['downloadFile', 'openDownloadedFile']);
+      expect(calls.map((c) => c.method), [
+        'downloadFile',
+        'openDownloadedFile',
+      ]);
       final dlArgs = Map<Object?, Object?>.from(calls.first.arguments as Map);
       expect(dlArgs['filename'], 'summary.pdf');
       expect(dlArgs['authToken'], 'secret');
@@ -546,7 +614,10 @@ void main() {
       expect(openArgs['uri'], 'content://media/external/downloads/123');
       expect(openArgs['mimeType'], 'application/pdf');
       expect(openArgs['filename'], 'summary.pdf');
-      expect(find.textContaining('다운로드 완료 (Downloads): summary.pdf'), findsOneWidget);
+      expect(
+        find.textContaining('다운로드 완료 (Downloads): summary.pdf'),
+        findsOneWidget,
+      );
 
       // Tapping the SnackBar Open action reopens the file.
       await tester.tap(find.text('열기'));
@@ -644,7 +715,10 @@ void main() {
       await tester.tap(find.textContaining('api_key.txt'));
       await tester.pumpAndSettle();
 
-      expect(calls.map((c) => c.method), ['downloadFile', 'readDownloadedText']);
+      expect(calls.map((c) => c.method), [
+        'downloadFile',
+        'readDownloadedText',
+      ]);
       expect(find.text('SAMPLE_API_KEY=demo-123456'), findsOneWidget);
       expect(find.text('Downloads에 저장됨'), findsOneWidget);
 
@@ -726,10 +800,7 @@ void main() {
       await tester.tap(find.textContaining('archive.7z'));
       await tester.pumpAndSettle();
 
-      expect(
-        find.textContaining('열 수 있는 앱이 없습니다'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('열 수 있는 앱이 없습니다'), findsOneWidget);
     },
   );
 }

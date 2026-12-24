@@ -23,8 +23,10 @@ import android.widget.MediaController
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
+import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import org.json.JSONObject
 
 /**
@@ -34,6 +36,10 @@ import org.json.JSONObject
  * headers itself (including on Range requests while seeking). Images and HTML
  * render in a [WebView] whose hub attachment requests are re-issued with the
  * same headers. Credential scoping rules live in [MediaAuth].
+ *
+ * HTML (and any other "file") attachments are untrusted: they run in a CSP
+ * sandbox (opaque origin, so no cookies or storage), get no hub cookies in the
+ * WebView jar, and may only GET hub attachments.
  */
 class MediaViewerActivity : Activity() {
     companion object {
@@ -46,6 +52,13 @@ class MediaViewerActivity : Activity() {
         const val EXTRA_USER_AGENT = "user_agent"
         const val EXTRA_CF_CLIENT_ID = "cf_client_id"
         const val EXTRA_CF_CLIENT_SECRET = "cf_client_secret"
+
+        private const val SANDBOX_CSP = "sandbox allow-scripts allow-downloads allow-modals"
+        private const val MAX_MEDIA_REDIRECTS = 3
+        private val SKIPPED_RESPONSE_HEADERS = setOf(
+            "set-cookie", "set-cookie2", "transfer-encoding", "connection", "keep-alive",
+            "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
+        )
     }
 
     private var webView: WebView? = null
@@ -53,14 +66,21 @@ class MediaViewerActivity : Activity() {
     private var mediaController: MediaController? = null
     private var resumePositionMs = 0
     private var autoPlayPending = true
+    private var videoPrepared = false
+    private var videoFailed = false
+    private var resumed = false
+    private var isAudio = false
     private var mediaUrl = ""
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        mediaUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
-        val downloadUrl = intent.getStringExtra(EXTRA_DOWNLOAD_URL).orEmpty().trim().ifEmpty { mediaUrl }
+        // Auth travels only in headers; the token never stays in a URL.
+        mediaUrl = MediaAuth.stripTokenQueryParam(intent.getStringExtra(EXTRA_URL).orEmpty().trim())
+        val downloadUrl = MediaAuth.stripTokenQueryParam(
+            intent.getStringExtra(EXTRA_DOWNLOAD_URL).orEmpty().trim(),
+        ).ifEmpty { mediaUrl }
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifEmpty { "미디어 보기" }
         val kind = intent.getStringExtra(EXTRA_KIND).orEmpty().ifEmpty { "video" }
         val cookie = intent.getStringExtra(EXTRA_COOKIE).orEmpty().trim()
@@ -74,10 +94,13 @@ class MediaViewerActivity : Activity() {
             return
         }
 
+        val isHtmlDoc = kind != "video" && kind != "audio" && kind != "image"
+
         // Sync Cloudflare Access / session cookies into WebView CookieManager for the hub origin.
+        // Only for our own image page: the other viewers send the Cookie header themselves.
         val uri = Uri.parse(mediaUrl)
         val origin = "${uri.scheme ?: "https"}://${uri.authority.orEmpty()}"
-        if (cookie.isNotEmpty() && origin.isNotEmpty()) {
+        if (kind == "image" && cookie.isNotEmpty() && origin.isNotEmpty()) {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
             for (part in cookie.split(";")) {
@@ -164,7 +187,9 @@ class MediaViewerActivity : Activity() {
         val wv = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0A0F18"))
             settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
+            settings.domStorageEnabled = !isHtmlDoc
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.mediaPlaybackRequiresUserGesture = false
             settings.builtInZoomControls = (kind == "image")
             settings.displayZoomControls = false
@@ -179,8 +204,19 @@ class MediaViewerActivity : Activity() {
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest,
-                ): WebResourceResponse? =
-                    fetchWithCredentials(request, credentials, webViewUserAgent)
+                ): WebResourceResponse? {
+                    if (isHtmlDoc) {
+                        val url = request.url.toString()
+                        // Anything else on the hub would reach other APIs with ambient cookies.
+                        if (MediaAuth.targetsHubOrigin(url, mediaUrl) &&
+                            (!request.method.equals("GET", ignoreCase = true) ||
+                                !MediaAuth.isProtectedUrl(url, mediaUrl))
+                        ) {
+                            return blockedResponse()
+                        }
+                    }
+                    return fetchWithCredentials(request, credentials, webViewUserAgent, isHtmlDoc)
+                }
             }
             setDownloadListener { dlUrl, _, _, mime, _ ->
                 enqueueDownload(dlUrl.ifBlank { downloadUrl }, title, cookie, authToken, cfClientId, cfClientSecret, userAgent, mime)
@@ -191,7 +227,7 @@ class MediaViewerActivity : Activity() {
                 1f,
             )
         }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
         webView = wv
         root.addView(wv)
         setContentView(root)
@@ -279,64 +315,143 @@ class MediaViewerActivity : Activity() {
         val controller = MediaController(this)
         controller.setAnchorView(stage)
         video.setMediaController(controller)
+        isAudio = kind == "audio"
         video.setOnPreparedListener {
+            videoPrepared = true
             if (resumePositionMs > 0) video.seekTo(resumePositionMs)
-            if (autoPlayPending) {
+            if (autoPlayPending && resumed) {
                 autoPlayPending = false
                 video.start()
             }
             if (kind == "audio") controller.show(0)
         }
-        video.setOnErrorListener { _, _, _ ->
+        val showError = { text: String ->
+            videoFailed = true
             controller.hide()
             video.visibility = View.INVISIBLE
             message.setTextColor(Color.parseColor("#FB7185"))
-            message.text = if (kind == "audio") {
-                "오디오를 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요."
-            } else {
-                "영상을 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요."
-            }
+            message.text = text
+        }
+        val playbackError = if (kind == "audio") {
+            "오디오를 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요."
+        } else {
+            "영상을 재생하지 못했습니다. 우측 상단 '저장' 버튼을 눌러 기기에 저장해 보세요."
+        }
+        video.setOnErrorListener { _, _, _ ->
+            showError(playbackError)
             true
         }
         videoView = video
         mediaController = controller
-        video.setVideoURI(Uri.parse(mediaUrl), headers)
-        video.requestFocus()
+        // MediaPlayer's redirect guard ignores the port, so resolve redirects first.
+        val preflightHeaders = LinkedHashMap(headers)
+        preflightHeaders.remove("android-allow-cross-domain-redirect")
+        Thread {
+            val finalUrl = resolveMediaRedirects(mediaUrl, preflightHeaders)
+            runOnUiThread {
+                if (isFinishing || isDestroyed || videoView !== video) return@runOnUiThread
+                if (finalUrl == null) {
+                    showError("안전하게 연결할 수 없어 재생을 중단했습니다.")
+                } else {
+                    val playHeaders =
+                        if (MediaAuth.sameOrigin(finalUrl, mediaUrl)) headers else emptyMap<String, String>()
+                    video.setVideoURI(Uri.parse(finalUrl), playHeaders)
+                    video.requestFocus()
+                }
+            }
+        }.start()
     }
 
     /**
+     * Follows up to [MAX_MEDIA_REDIRECTS] same-origin redirects. Returns null if
+     * one leaves the hub origin, the chain is too long, or the request fails.
+     */
+    private fun resolveMediaRedirects(start: String, headers: Map<String, String>): String? {
+        var currentUrl = start
+        for (hop in 0..MAX_MEDIA_REDIRECTS) {
+            var conn: HttpURLConnection? = null
+            try {
+                val target = URL(currentUrl)
+                conn = target.openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 20_000
+                conn.readTimeout = 20_000
+                for ((name, value) in headers) conn.setRequestProperty(name, value)
+                conn.setRequestProperty("Range", "bytes=0-0")
+                if (conn.responseCode !in 300..399) return currentUrl
+                val location = conn.getHeaderField("Location").orEmpty().trim()
+                if (location.isEmpty()) return null
+                val next = MediaAuth.stripTokenQueryParam(URL(target, location).toString())
+                if (!MediaAuth.sameOrigin(next, mediaUrl)) return null
+                currentUrl = next
+            } catch (_: Exception) {
+                // Never log: URLs may carry a query token.
+                return null
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun blockedResponse(status: Int = 403, reason: String = "Forbidden"): WebResourceResponse =
+        WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            status,
+            reason,
+            emptyMap<String, String>(),
+            ByteArrayInputStream(ByteArray(0)),
+        )
+
+    /**
      * Re-issues a WebView GET for a hub attachment with credential headers.
-     * Returns null (WebView loads it itself, without the Bearer token) for any
-     * other URL, any redirect leaving the hub's attachments, or on failure.
+     * Returns null (WebView loads it itself, without the Bearer token) only for
+     * requests that are not hub attachment GETs. Once a request is one, failures
+     * and redirects leaving the attachments are answered here, so the WebView
+     * never repeats it unauthenticated or outside the sandbox.
      */
     private fun fetchWithCredentials(
         request: WebResourceRequest,
         credentials: Map<String, String>,
         userAgent: String,
+        isHtmlDoc: Boolean,
     ): WebResourceResponse? {
-        if (credentials.isEmpty() || !request.method.equals("GET", ignoreCase = true)) return null
+        // HTML is always fetched here, even without credentials, to add the sandbox.
+        if (credentials.isEmpty() && !isHtmlDoc) return null
+        if (!request.method.equals("GET", ignoreCase = true)) return null
         var currentUrl = request.url.toString()
-        try {
-            for (hop in 0 until 6) {
-                if (!MediaAuth.isProtectedUrl(currentUrl, mediaUrl)) return null
+        if (!MediaAuth.isProtectedUrl(currentUrl, mediaUrl)) return null
+        for (hop in 0 until 6) {
+            var conn: HttpURLConnection? = null
+            var transferred = false
+            try {
                 val target = URL(currentUrl)
-                val conn = target.openConnection() as HttpURLConnection
+                conn = target.openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 20_000
                 conn.readTimeout = 60_000
                 request.requestHeaders["Accept"]?.let { conn.setRequestProperty("Accept", it) }
-                conn.setRequestProperty("User-Agent", userAgent)
+                if (userAgent.isNotEmpty()) conn.setRequestProperty("User-Agent", userAgent)
                 for ((name, value) in credentials) conn.setRequestProperty(name, value)
-                // Prefer the WebView jar, which holds refreshed session cookies.
-                CookieManager.getInstance().getCookie(currentUrl)
-                    ?.let { conn.setRequestProperty("Cookie", it) }
+                if (!isHtmlDoc) {
+                    // Prefer the WebView jar, which holds refreshed session cookies.
+                    CookieManager.getInstance().getCookie(currentUrl)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { conn.setRequestProperty("Cookie", it) }
+                }
 
                 val status = conn.responseCode
+                // WebResourceResponse rejects 3xx statuses (304 included), and we
+                // send no conditional headers, so 304 is treated as a failure.
+                if (status == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                    return blockedResponse(502, "Unexpected Not Modified")
+                }
                 if (status in 300..399) {
                     val location = conn.getHeaderField("Location").orEmpty().trim()
-                    conn.disconnect()
-                    if (location.isEmpty()) return null
+                    if (location.isEmpty()) return blockedResponse()
                     currentUrl = URL(target, location).toString()
+                    if (!MediaAuth.isProtectedUrl(currentUrl, mediaUrl)) return blockedResponse()
                     continue
                 }
                 val contentType = conn.contentType.orEmpty()
@@ -344,12 +459,27 @@ class MediaViewerActivity : Activity() {
                 val charset = contentType.substringAfter("charset=", "")
                     .substringBefore(";").trim().trim('"').ifEmpty { null }
                 val responseHeaders = LinkedHashMap<String, String>()
+                var upstreamCsp = ""
                 for ((name, values) in conn.headerFields) {
-                    if (name != null) responseHeaders[name] = values.joinToString(", ")
+                    if (name == null) continue
+                    val lower = name.lowercase(Locale.ROOT)
+                    if (lower in SKIPPED_RESPONSE_HEADERS) continue
+                    // CORS grants would let the sandboxed page read hub responses.
+                    if (isHtmlDoc && lower.startsWith("access-control-")) continue
+                    if (isHtmlDoc && lower == "content-security-policy") {
+                        upstreamCsp = values.joinToString(", ")
+                        continue
+                    }
+                    responseHeaders[name] = values.joinToString(", ")
                 }
-                val stream = (if (status >= 400) conn.errorStream else conn.inputStream)
-                    ?: "".byteInputStream()
-                return WebResourceResponse(
+                if (isHtmlDoc) {
+                    // Comma-separated policies are all enforced.
+                    responseHeaders["Content-Security-Policy"] =
+                        if (upstreamCsp.isEmpty()) SANDBOX_CSP else "$upstreamCsp, $SANDBOX_CSP"
+                }
+                val body = if (status >= 400) conn.errorStream else conn.inputStream
+                val stream = body ?: ByteArrayInputStream(ByteArray(0))
+                val response = WebResourceResponse(
                     mime,
                     charset,
                     status,
@@ -357,11 +487,17 @@ class MediaViewerActivity : Activity() {
                     responseHeaders,
                     stream,
                 )
+                // The WebView now owns the stream; disconnecting would cut it off.
+                transferred = body != null
+                return response
+            } catch (_: Exception) {
+                // Never log: URLs may carry a query token.
+                return blockedResponse(502, "Bad Gateway")
+            } finally {
+                if (!transferred) conn?.disconnect()
             }
-        } catch (_: Exception) {
-            // Never log: URLs may carry a query token.
         }
-        return null
+        return blockedResponse()
     }
 
     private fun enqueueDownload(
@@ -375,11 +511,12 @@ class MediaViewerActivity : Activity() {
         mimeType: String = "",
     ) {
         Toast.makeText(this, "다운로드 중: $filename", Toast.LENGTH_SHORT).show()
-        // HTML attachments can trigger downloads from third-party URLs.
-        val trusted = MediaAuth.sameOrigin(url, mediaUrl)
+        // HTML attachments can trigger downloads from any URL, hub APIs included.
+        val cleanUrl = MediaAuth.stripTokenQueryParam(url)
+        val trusted = MediaAuth.isProtectedUrl(cleanUrl, mediaUrl)
         AttachmentDownloader.downloadAsync(
             context = this,
-            url = url,
+            url = if (trusted) cleanUrl else url,
             filename = filename,
             mimeType = mimeType,
             cookie = if (trusted) cookie else "",
@@ -418,6 +555,7 @@ class MediaViewerActivity : Activity() {
     }
 
     override fun onPause() {
+        resumed = false
         pauseMediaPlayback()
         super.onPause()
     }
@@ -429,9 +567,22 @@ class MediaViewerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         try {
             webView?.onResume()
         } catch (_: Throwable) {
+        }
+        val video = videoView ?: return
+        if (videoFailed) return
+        // Stays paused unless it never started; a recreated surface re-seeks in onPrepared.
+        if (resumePositionMs > 0) video.seekTo(resumePositionMs)
+        if (videoPrepared && autoPlayPending) {
+            autoPlayPending = false
+            video.start()
+        }
+        if (isAudio && videoPrepared) {
+            // Posted so the controller's anchor window is attached.
+            video.post { if (resumed && videoView === video) mediaController?.show(0) }
         }
     }
 
