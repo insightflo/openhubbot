@@ -232,6 +232,7 @@
       <div id="peerTokenReveal" class="peer-token-reveal" role="group" aria-labelledby="peerTokenRevealWarn" hidden>
        <p class="peer-token-reveal-warn" id="peerTokenRevealWarn">이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.</p>
        <input id="peerTokenRevealValue" class="peer-token-reveal-value" type="text" readonly autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="발급된 토큰 값">
+       <p class="form-note peer-token-reveal-hint" id="peerTokenRevealHint">봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.</p>
        <div class="peer-token-reveal-acts"><button type="button" id="peerTokenCopyBtn" class="primary">복사</button><button type="button" id="peerTokenDismissBtn">확인·숨기기</button></div>
       </div>
       <div class="inline-status" id="peerTokenStatus" role="status" aria-live="polite" hidden></div>

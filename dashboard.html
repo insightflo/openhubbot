@@ -4769,6 +4769,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
       <div id="peerTokenReveal" class="peer-token-reveal" role="group" aria-labelledby="peerTokenRevealWarn" hidden>
        <p class="peer-token-reveal-warn" id="peerTokenRevealWarn">이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.</p>
        <input id="peerTokenRevealValue" class="peer-token-reveal-value" type="text" readonly autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="발급된 토큰 값">
+       <p class="form-note peer-token-reveal-hint" id="peerTokenRevealHint">봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.</p>
        <div class="peer-token-reveal-acts"><button type="button" id="peerTokenCopyBtn" class="primary">복사</button><button type="button" id="peerTokenDismissBtn">확인·숨기기</button></div>
       </div>
       <div class="inline-status" id="peerTokenStatus" role="status" aria-live="polite" hidden></div>
@@ -34026,6 +34027,7 @@ function ptApplyLabels() {
  set('peerTokenLabelText', '토큰 이름 (선택)', 'Token label (optional)');
  set('peerTokenIssueBtn', '새 토큰 발급', 'Issue new token');
  set('peerTokenRevealWarn', '이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.', 'This token is shown only once. You cannot see it again after closing.');
+ set('peerTokenRevealHint', '봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.', 'Set CLAUDE_PEERS_BROKER_AUTH= in ~/.peers-bridge/hub.env on the bot machine to this token and restart the bot.');
  set('peerTokenCopyBtn', '복사', 'Copy');
  set('peerTokenDismissBtn', '확인·숨기기', 'Done · Hide');
  set('peerTokenListTitle', '발급된 토큰', 'Issued tokens');
@@ -34169,12 +34171,13 @@ async function ptIssue() {
  if (!pid || peerTokenUi.busy) return;
  const input = $('peerTokenLabelInput');
  const label = input ? input.value.trim().slice(0, 64) : '';
- peerTokenUi.busy = true;
- ptSyncControls();
- ptStatus('');
- ptClearReveal();
+ // gen is the value ptRequest will claim; finally only unlocks if this request still owns the box.
  const gen = peerTokenUi.gen + 1;
+ peerTokenUi.busy = true;
  try {
+  ptSyncControls();
+  ptStatus('');
+  ptClearReveal();
   const body = await ptRequest(ptPath(pid), { method: 'POST', body: JSON.stringify({ label }) });
   if (!body) return;
   const value = $('peerTokenRevealValue');
@@ -34192,8 +34195,8 @@ async function ptIssue() {
  } catch (error) {
   if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) ptStatus(ptErrorMessage(error));
  } finally {
-  peerTokenUi.busy = false;
-  ptSyncControls();
+  // A stale reply (peer switched) must not unlock the new peer's in-flight request; ptResetForPeer already cleared busy.
+  if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.busy = false; ptSyncControls(); }
  }
  if (pid === peerTokenUi.peerId) await ptLoad();
 }
@@ -34201,11 +34204,11 @@ async function ptIssue() {
 async function ptRevoke(tokenId) {
  const pid = peerTokenUi.peerId;
  if (!pid || peerTokenUi.busy) return;
- peerTokenUi.busy = true;
- ptRenderList();
- ptSyncControls();
  const gen = peerTokenUi.gen + 1;
+ peerTokenUi.busy = true;
  try {
+  ptRenderList();
+  ptSyncControls();
   const body = await ptRequest(ptPath(pid, tokenId), { method: 'DELETE' });
   if (!body) return;
   peerTokenUi.confirmId = null;
@@ -34213,8 +34216,8 @@ async function ptRevoke(tokenId) {
  } catch (error) {
   if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.confirmId = null; ptStatus(ptErrorMessage(error)); }
  } finally {
-  peerTokenUi.busy = false;
-  ptSyncControls();
+  // A stale reply (peer switched) must not unlock the new peer's in-flight request; ptResetForPeer already cleared busy.
+  if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.busy = false; ptSyncControls(); }
  }
  if (pid === peerTokenUi.peerId) await ptLoad();
 }

@@ -126,6 +126,41 @@ class PeerTokensModuleTest(unittest.TestCase):
         self.assertLess(issue.index("if (!ptInspectorVisible()) {"), issue.index("value.value = body.token;"))
         self.assertIn("inspector-collapsed", _function_body(self.js, "ptInspectorVisible"))
 
+    def test_busy_unlock_guarded_by_gen_and_peer(self) -> None:
+        guard = "if (gen === peerTokenUi.gen && pid === peerTokenUi.peerId) { peerTokenUi.busy = false; ptSyncControls(); }"
+        for name in ("ptIssue", "ptRevoke"):
+            with self.subTest(fn=name):
+                body = _function_body(self.js, name)
+                fin = body.split("} finally {", 1)[1]
+                self.assertIn(guard, fin)
+                # No unguarded unlock anywhere in the function.
+                self.assertEqual(body.count("peerTokenUi.busy = false;"), 1)
+                # gen is captured before busy is set, and everything after busy=true runs inside try.
+                self.assertLess(body.index("const gen = peerTokenUi.gen + 1;"), body.index("peerTokenUi.busy = true;"))
+                between = body.split("peerTokenUi.busy = true;", 1)[1].split("try {", 1)[0]
+                self.assertEqual(between.strip(), "")
+        reset = _function_body(self.js, "ptResetForPeer")
+        self.assertIn("peerTokenUi.busy = false;", reset)
+        self.assertIn("ptSyncControls();", reset)
+        self.assertLess(reset.index("peerTokenUi.gen++;"), reset.index("ptSyncControls();"))
+        self.assertIn("btn.disabled = peerTokenUi.busy || locked;", _function_body(self.js, "ptSyncControls"))
+
+    def test_reveal_hub_env_hint(self) -> None:
+        box = _box_markup(MARKUP_PATH.read_text(encoding="utf-8"))
+        hint = re.search(r'<p class="form-note peer-token-reveal-hint" id="peerTokenRevealHint">([^<]*)</p>', box)
+        self.assertIsNotNone(hint)
+        reveal = box.split('<div id="peerTokenReveal"', 1)[1].split("</div>\n", 1)[0]
+        self.assertIn('id="peerTokenRevealHint"', reveal)
+        self.assertLess(box.index('id="peerTokenRevealValue"'), box.index('id="peerTokenRevealHint"'))
+        for needle in ("~/.peers-bridge/hub.env", "CLAUDE_PEERS_BROKER_AUTH="):
+            self.assertIn(needle, hint.group(1))
+        labels = _function_body(self.js, "ptApplyLabels")
+        self.assertIn(
+            "set('peerTokenRevealHint', '봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.', "
+            "'Set CLAUDE_PEERS_BROKER_AUTH= in ~/.peers-bridge/hub.env on the bot machine to this token and restart the bot.');",
+            labels,
+        )
+
     def test_plaintext_only_in_reveal_input_and_cleared(self) -> None:
         self.assertEqual(len(re.findall(r"body\.token\b", self.js)), 3)
         self.assertEqual(len(re.findall(r"value\.value = body\.token", self.js)), 1)
@@ -185,7 +220,8 @@ class PeerTokensModuleTest(unittest.TestCase):
         pairs = re.findall(r"set\('([A-Za-z]+)', '([^']*)', '((?:[^'\\]|\\.)*)'\);", labels)
         ids = {p[0] for p in pairs}
         for anchor in ("peerTokensTitleText", "peerTokensNote", "peerTokenIssueBtn", "peerTokenRevealWarn",
-                       "peerTokenCopyBtn", "peerTokenDismissBtn", "peerTokenLabelText", "peerTokenListTitle"):
+                       "peerTokenCopyBtn", "peerTokenDismissBtn", "peerTokenLabelText", "peerTokenListTitle",
+                       "peerTokenRevealHint"):
             self.assertIn(anchor, ids)
         markup = _box_markup(MARKUP_PATH.read_text(encoding="utf-8"))
         for anchor, ko, en in pairs:
