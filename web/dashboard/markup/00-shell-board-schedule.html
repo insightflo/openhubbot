@@ -74,7 +74,7 @@
    <div class="switches"><div><div class="switch-label" id="switchRoutingLabel">연결선</div><div class="pills group" id="routing"><button type="button" data-value="bezier" aria-pressed="true">곡선</button><button type="button" data-value="rounded" aria-pressed="false">직각</button></div></div><div><div class="switch-label" id="switchMotionLabel">전송 표시</div><div class="pills group" id="motion"><button type="button" data-value="packet" aria-pressed="true">패킷</button><button type="button" data-value="pulse" aria-pressed="false">펄스</button></div></div><div><div class="switch-label" id="switchPairLinksLabel">대화선</div><div class="pills group" id="pairLinks"><button type="button" data-value="on" aria-pressed="true">켜짐</button><button type="button" data-value="off" aria-pressed="false">꺼짐</button></div></div><div title="실시간 메시지 도착 시 봇 옆에 60초간 말풍선 표시"><div class="switch-label" id="switchBubblesLabel">말풍선</div><div class="pills group" id="messageBubbles"><button type="button" data-value="on" aria-pressed="true">켜짐</button><button type="button" data-value="off" aria-pressed="false">꺼짐</button></div></div></div>
  </div>
  <div class="star-banner" id="starBanner" role="region" aria-label="GitHub Star recommendation" hidden>
-  <span class="star-banner-text" id="starBannerText"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">peers-bridge가 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.</span></span>
+  <span class="star-banner-text" id="starBannerText"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">OpenHubBot이 도움이 되셨나요? GitHub Star 하나가 오픈소스 개발에 큰 힘이 됩니다.</span></span>
   <div class="star-banner-actions">
    <a id="starBannerGo" class="star-cta" href="https://github.com/insightflo/openhubbot" target="_blank" rel="noopener noreferrer"><span class="kub-ico-slot" data-kub-ico="star" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">GitHub Star</span></a>
    <button type="button" id="starBannerAlready" class="star-ghost">이미 했어요</button>
@@ -222,6 +222,24 @@
      </form>
      <div class="inline-status" id="editStatus" role="status" hidden></div>
      <p class="form-note" id="hostDeleteNote" hidden></p>
+     <section id="peerTokensBox" class="svc-box peer-tokens-box" aria-labelledby="peerTokensTitle" hidden>
+      <div class="svc-box-title"><h4 id="peerTokensTitle" class="peer-tokens-title"><span class="kub-ico-slot" data-kub-ico="key" data-kub-size="sm" aria-hidden="true"></span><span id="peerTokensTitleText">봇별 API 토큰</span></h4><span id="peerTokensBadge" class="badge peer-tokens-badge">보안</span></div>
+      <p class="svc-inline-note peer-tokens-note" id="peerTokensNote">봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.</p>
+      <p class="form-note peer-tokens-note" id="peerTokensRotateNote">봇 기기에 허브 토큰이 남아 있으면 폐기 후에도 다시 발급받을 수 있으니, 유출 시에는 허브 토큰도 함께 바꾸세요.</p>
+      <div class="peer-token-issue-row">
+       <label class="peer-token-label-field" for="peerTokenLabelInput"><span id="peerTokenLabelText">토큰 이름 (선택)</span><input id="peerTokenLabelInput" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="예: 노트북 브릿지"></label>
+       <button type="button" id="peerTokenIssueBtn" class="primary">새 토큰 발급</button>
+      </div>
+      <div id="peerTokenReveal" class="peer-token-reveal" role="group" aria-labelledby="peerTokenRevealWarn" hidden>
+       <p class="peer-token-reveal-warn" id="peerTokenRevealWarn">이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.</p>
+       <input id="peerTokenRevealValue" class="peer-token-reveal-value" type="text" readonly autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="발급된 토큰 값">
+       <p class="form-note peer-token-reveal-hint" id="peerTokenRevealHint">봇 기기의 ~/.peers-bridge/hub.env에서 CLAUDE_PEERS_BROKER_AUTH= 값을 이 토큰으로 바꾸고 봇을 다시 시작하세요.</p>
+       <div class="peer-token-reveal-acts"><button type="button" id="peerTokenCopyBtn" class="primary">복사</button><button type="button" id="peerTokenDismissBtn">확인·숨기기</button></div>
+      </div>
+      <div class="inline-status" id="peerTokenStatus" role="status" aria-live="polite" hidden></div>
+      <p class="peer-token-list-title" id="peerTokenListTitle">발급된 토큰</p>
+      <ul id="peerTokenList" class="peer-token-list" aria-labelledby="peerTokenListTitle"></ul>
+     </section>
      <div id="forceConfirm" hidden><p class="form-note" id="forceNote">This peer is online. Force deletion disconnects it and discards its queued messages.</p><div class="group"><button type="button" class="danger" id="forceDelete">강제 삭제</button><button type="button" id="cancelDelete">취소</button></div></div>
     </div></section>
    </div>
@@ -242,7 +260,6 @@
    </div>
   </div>
   <div class="board-head-right">
-   <label class="board-auto-toggle" title="끄면 /일, /task 접두사 또는 업무 등록 버튼으로만 등록됩니다"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoLabel">모든 대화 자동 등록 (끄면 /일·/task만)</span></label>
    <input type="search" id="boardSearch" class="board-search" placeholder="업무 검색…" aria-label="업무 검색" autocomplete="off">
    <div id="boardMultiFilterWrap" class="bmf-wrap">
     <button type="button" id="boardMultiFilterBtn" class="bmf-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="boardMultiFilterPopover" aria-label="다중 조건 업무 필터 열기"><span class="kub-ico-slot" data-kub-ico="filter" data-kub-size="sm" aria-hidden="true"></span><span id="boardMultiFilterBtnLabel" class="kub-lbl">필터</span><span id="boardMultiFilterCount" class="bmf-badge" hidden>0</span></button>
@@ -255,6 +272,18 @@
      <div class="bmf-foot">
       <button type="button" id="boardMultiFilterClearBtn" class="bmf-clear-btn" aria-label="다중 필터 모두 초기화">초기화</button>
       <button type="button" id="boardMultiFilterCloseBtn" aria-label="다중 필터 닫기">닫기</button>
+     </div>
+    </div>
+   </div>
+   <div id="boardSettingsWrap" class="bmf-wrap board-settings-wrap">
+    <button type="button" id="boardSettingsBtn" class="bmf-btn board-settings-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="boardSettingsPopover" aria-label="현황판 설정 열기" title="현황판 설정"><span class="kub-ico-slot" data-kub-ico="gear" data-kub-size="sm" aria-hidden="true"></span><span id="boardSettingsBtnLabel" class="kub-lbl sr-only">설정</span></button>
+    <div id="boardSettingsPopover" class="bmf-popover board-settings-popover kub-pop-card" role="dialog" aria-label="현황판 설정" hidden>
+     <div id="boardAutoSetting" class="board-auto-setting">
+      <label class="board-auto-toggle" for="boardAutoToggle"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoToggleLabel">모든 대화를 업무로 자동 등록</span></label>
+      <p id="boardAutoHint" class="form-note">기본값 꺼짐 · 켜면 모든 대화방 메시지가 업무로 자동 등록되고, 끄면 /일·/task 명령만 업무로 등록됩니다.</p>
+     </div>
+     <div class="bmf-foot">
+      <button type="button" id="boardSettingsCloseBtn" aria-label="현황판 설정 닫기">닫기</button>
      </div>
     </div>
    </div>

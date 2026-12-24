@@ -1176,6 +1176,7 @@ function setBoardMode(open, pushUrl = true) {
  }
 }
 function renderBoardIfOpen() {
+ if (typeof syncBoardAutoSetting === 'function') syncBoardAutoSetting();
  if (boardOpen) renderBoard();
 }
 function handleBoardFilterChipClick(event) {
@@ -1275,8 +1276,6 @@ function renderBoard() {
   return;
  }
  if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;
- const autoCb = $('boardAutoToggle');
- if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
 
  if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').setAttribute('aria-pressed', String(boardViewMode === 'board'));
  if ($('boardViewListBtn')) $('boardViewListBtn').setAttribute('aria-pressed', String(boardViewMode === 'list'));
@@ -1867,11 +1866,6 @@ if ($('boardScheduleDropStrip')) {
   if (firstSlot) void createScheduleTimeblockFromTask(rawTask, botId, firstSlot.getAttribute('data-slot-iso'));
  });
 }
-$('boardAutoToggle').addEventListener('change',async () => {
- const enabled = $('boardAutoToggle').checked;
- try { await api('/api/settings', {method:'PATCH', body:JSON.stringify({auto_task_enabled: enabled})}); await refresh(); }
- catch { $('boardAutoToggle').checked = !enabled; }
-});
 if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').addEventListener('click', () => setBoardViewMode('board'));
 if ($('boardViewListBtn')) $('boardViewListBtn').addEventListener('click', () => setBoardViewMode('list'));
 if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => { if (typeof setScheduleMode === 'function') setScheduleMode(true); else setBoardViewMode('timeline'); });
