@@ -198,14 +198,14 @@
 <dialog id="splitTopicDialog" class="svc-guide-dialog split-topic-dialog" aria-labelledby="splitTopicDialogTitle">
  <div class="svc-guide-head">
   <div>
-   <h2 id="splitTopicDialogTitle"><span class="kub-ico-slot" data-kub-ico="board" aria-hidden="true"></span><span class="kub-lbl">대화 → 업무 주제로 분리</span></h2>
-   <p class="form-note" id="splitTopicDialogDesc">선택한 대화 맥락을 담아 전용 업무 주제방을 만들고 바로 이동합니다.</p>
+   <h2 id="splitTopicDialogTitle"><span class="kub-ico-slot" data-kub-ico="board" aria-hidden="true"></span><span class="kub-lbl">대화 → 주제방으로 분리</span></h2>
+   <p class="form-note" id="splitTopicDialogDesc">선택한 대화 맥락을 담아 전용 주제방을 만들고 바로 이동합니다.</p>
   </div>
   <button type="button" id="splitTopicCloseX" aria-label="닫기">×</button>
  </div>
  <form id="splitTopicForm" class="form">
   <label for="splitTopicTitleInput"><span id="splitTopicTitleLbl">주제방 업무 제목</span><input type="text" id="splitTopicTitleInput" maxlength="120" required autocomplete="off" placeholder="예: 로그인 오류 원인 정리"></label>
-  <label for="splitTopicTargetRoom"><span id="splitTopicTargetRoomLbl">연결 대상</span><select id="splitTopicTargetRoom"><option value="">새 업무 주제방 만들기</option></select></label>
+  <label for="splitTopicTargetRoom"><span id="splitTopicTargetRoomLbl">연결 대상</span><select id="splitTopicTargetRoom"><option value="">새 주제방 만들기</option></select></label>
   <div class="field-label"><span id="splitTopicScopeLbl">가져갈 대화 맥락</span></div>
   <div id="splitTopicScopeBar" class="split-topic-scope-bar" role="radiogroup" aria-labelledby="splitTopicScopeLbl">
    <button type="button" id="splitTopicScopeFromMsg" class="split-topic-scope-btn" role="radio" data-scope="from_message" aria-checked="false" hidden>이 메시지부터</button>
@@ -981,7 +981,7 @@
    <p class="hubbot-card-note" id="hubbotJobsIntro">허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.</p>
    <div id="hubbotJobsHeader" class="hubbot-jobs-head" aria-live="polite">
     <div class="hubbot-jobs-status-row">
-     <span id="hubbotJobsRuntimePill" class="hubbot-job-runtime-pill is-bun">Bun 기본 모드</span>
+     <span id="hubbotJobsRuntimePill" class="hubbot-job-runtime-pill is-bun">Bun 런타임</span>
      <span id="hubbotJobsCounters" class="hubbot-jobs-counters">실행 중 0 · 대기 0 · 전체 0</span>
      <button type="button" id="hubbotJobsRefreshBtn" aria-label="백그라운드 작업 새로고침"><span class="kub-ico-slot" data-kub-ico="refresh" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">새로고침</span></button>
     </div>
@@ -1000,7 +1000,7 @@
     <div class="hubbot-card-head"><strong id="hubbotFastModelTitle" class="hubbot-card-title">단순·일반 작업용 모델 (기본 모델)</strong><span id="hubbotFastModelState" class="hubbot-card-state">현재 모델</span></div>
     <div id="hubbotFastModelSummary" class="hubbot-model-summary" role="group" aria-label="현재 기본 모델">
      <span id="hubbotFastModelIcon" class="hubbot-prov-ico" aria-hidden="true"></span>
-     <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">기본 모드</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
+     <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">LLM 미연결</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
      <span id="hubbotFastModelPill" class="hubbot-prov-row-pill is-off">미연결</span>
      <button type="button" id="hubbotModelsEditPrimaryBtn" class="hubbot-model-edit">제공자 관리</button>
     </div>
@@ -1158,7 +1158,7 @@
 </dialog>
 <dialog id="secretVaultDialog" class="sv-dialog sv-vault-dialog" aria-labelledby="secretVaultTitle">
  <div class="sv-head">
-  <h2 id="secretVaultTitle">🔐 시크릿 볼트</h2>
+  <h2 id="secretVaultTitle">🔐 볼트</h2>
   <div class="sv-head-actions">
    <span id="secretVaultStateBadge" class="sv-badge sv-state-badge" hidden></span>
    <button type="button" id="secretVaultCloseBtn" class="sv-icon-btn" aria-label="닫기">×</button>

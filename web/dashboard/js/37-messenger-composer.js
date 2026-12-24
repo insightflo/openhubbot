@@ -1690,7 +1690,7 @@ async function dispatchOptimisticMessage(entry) {
    offlineOutboxStore.enqueue({ id: entry.clientId, roomId: entry.roomId, text: entry.text, sendTargets: entry.sendTargets, replyToId: entry.replyToId, createTask: entry.createTask });
    optimisticRemove(optimisticMessages, entry.roomId, entry.clientId);
    if (typeof renderKtmOutboxBar === 'function') renderKtmOutboxBar();
-   showToast(t('📡 오프라인 상태 — 발신 대기열에 저장했습니다', '📡 Offline — queued in outbox'), 'warn');
+   showToast(t('📡 오프라인 · 발신 대기열에 저장했습니다', '📡 Offline · queued in outbox'), 'warn');
    renderMessenger(false);
    return;
   }

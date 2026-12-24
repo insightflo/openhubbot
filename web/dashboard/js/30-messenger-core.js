@@ -718,7 +718,7 @@ function roomConfig(roomId) {
   } else if (tid) {
    label = t('업무 #' + tid, 'Task #' + tid);
   } else {
-   label = t('업무 주제방', 'Task Topic Room');
+   label = t('주제방', 'Topic room');
   }
   return {
    id:roomId,
@@ -927,7 +927,7 @@ function updateCeoInboxBadge(counts) {
  const total = num(counts && counts.total_action);
  badge.hidden = total === 0;
  badge.textContent = total > 99 ? '99+' : String(total);
- badge.title = total > 0 ? t('결정·막힘·회신 필요 ' + total + '건', total + ' decisions, blockers, or replies need attention') : '';
+ badge.title = total > 0 ? t('승인·막힘·회신 필요 ' + total + '건', total + ' approvals, blockers, or replies need attention') : '';
  const btn = $('openCeoInboxBtn');
  if (btn) btn.setAttribute('aria-label', total > 0 ? t('인박스 열기 (확인 필요 ' + total + '건)', 'Open Inbox (' + total + ' need attention)') : t('인박스 열기', 'Open Inbox'));
  if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
@@ -958,7 +958,7 @@ function syncCeoInboxText() {
   clearAllBtn.title = clearAllLabel;
  }
  const lanes = {
-  decide: t('결정', 'Decide'),
+  decide: t('승인', 'Approve'),
   unblock: t('막힘', 'Unblock'),
   respond: t('회신', 'Respond'),
   activity: t('활동', 'Activity'),
@@ -2180,7 +2180,7 @@ function hideCompletedTaskRoom(roomId) {
  const ids = hiddenTaskRoomPrefs.hidden_room_ids.slice();
  if (!ids.includes(roomId)) ids.push(roomId);
  saveHiddenTaskRoomPrefs({ hidden_room_ids: ids });
- showToast(t('완료 업무방을 목록에서 숨겼습니다.', 'Hid the completed task room from the list.'), 'success');
+ showToast(t('완료 주제방을 목록에서 숨겼습니다.', 'Hid the completed topic room from the list.'), 'success');
 }
 function restoreCompletedTaskRoom(roomId) {
  if (!isCompletedTaskRoom(roomId)) return;
@@ -2190,7 +2190,7 @@ function restoreCompletedTaskRoom(roomId) {
  }
  ids.delete(roomId);
  saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [...ids] });
- showToast(t('완료 업무방을 목록에 다시 보이게 했습니다.', 'Restored the completed task room to the list.'), 'success');
+ showToast(t('완료 주제방을 목록에 다시 보이게 했습니다.', 'Restored the completed topic room to the list.'), 'success');
 }
 function syncTaskRoomHideHeaderBtn(cfg) {
  const btn = $('ktmHideTaskRoomBtn');
@@ -2206,8 +2206,8 @@ function syncTaskRoomHideHeaderBtn(cfg) {
  btn.setAttribute('aria-label', label);
  btn.setAttribute('aria-pressed', String(hidden));
  btn.title = hidden
-  ? t('완료 업무방 목록에 다시 보이기', 'Restore the completed task room to the list')
-  : t('완료 업무방 목록에서 숨기기', 'Hide the completed task room from the list');
+  ? t('완료 주제방 목록에 다시 보이기', 'Restore the completed topic room to the list')
+  : t('완료 주제방 목록에서 숨기기', 'Hide the completed topic room from the list');
 }
 function syncGroupRoomArchiveHeaderBtn(cfg) {
  const btn = $('ktmArchiveGroupRoomBtn');

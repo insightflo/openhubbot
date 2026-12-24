@@ -2268,7 +2268,7 @@ function renderSplitTopicTargetRooms() {
  select.replaceChildren();
  const emptyOpt = document.createElement('option');
  emptyOpt.value = '';
- emptyOpt.textContent = t('새 업무 주제방 만들기', 'Create new topic room');
+ emptyOpt.textContent = t('새 주제방 만들기', 'Create new topic room');
  select.append(emptyOpt);
  const rows = splitTopicTargetRoomRows();
  for (const row of rows) {

@@ -2119,12 +2119,12 @@ function syncSimplePendingPill(explicitCount) {
  pill.hidden = !show;
  const displayNum = count > 99 ? '99+' : String(count);
  const fullLbl = $('simplePendingPillLabel');
- if (fullLbl) fullLbl.textContent = t('결정·막힘 ' + displayNum + '건', displayNum + ' decisions');
+ if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
  const shortLbl = $('simplePendingPillShort');
  if (shortLbl) shortLbl.textContent = displayNum;
  const aria = count > 0
-  ? t('결정·막힘 항목 ' + count + '건 열기', 'Open Inbox (' + count + ' decisions or blockers)')
-  : t('결정·막힘 인박스 열기', 'Open Inbox');
+  ? t('승인·막힘 항목 ' + count + '건 열기', 'Open Inbox (' + count + ' approvals or blockers)')
+  : t('승인·막힘 인박스 열기', 'Open Inbox');
  pill.setAttribute('aria-label', aria);
  pill.title = aria;
 }
@@ -2142,7 +2142,7 @@ function syncUiModeUi() {
   const lblNode = btn.querySelector('.kub-lbl');
   if (lblNode) lblNode.textContent = adv ? t('고급 도구: 켬', 'Advanced tools: On') : t('고급 도구: 끔', 'Advanced tools: Off');
   const aria = adv
-   ? t('고급 도구 켜짐 (클릭하여 심플 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
+   ? t('고급 도구 켜짐 (클릭하여 기본 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
    : t('고급 도구 끔 (클릭하여 고급 모드로 전환)', 'Advanced tools off (click to switch to Advanced mode)');
   btn.setAttribute('aria-label', aria);
   btn.title = aria;
@@ -2174,7 +2174,7 @@ if ($('uiModeToggleBtn')) {
    showToast(
     next === 'advanced'
      ? t('고급 도구를 켰습니다', 'Advanced tools enabled')
-     : t('심플 모드로 전환했습니다', 'Switched to Simple mode'),
+     : t('기본 모드로 전환했습니다', 'Switched to Simple mode'),
     'success'
    );
   }

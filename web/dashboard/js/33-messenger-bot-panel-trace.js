@@ -224,10 +224,10 @@ function humanizeTraceToolPurpose(name, summary) {
   create_and_assign_task: ['하위 업무 생성·배정', 'Create and assign task'],
   update_task: ['업무 내용 갱신', 'Update task'],
   reassign_task: ['업무 담당 재배정', 'Reassign task'],
-  hide_task_room: ['업무방 숨기기', 'Hide task room'],
-  hide_done_task_rooms: ['완료 업무방 정리', 'Hide completed task rooms'],
-  update_peer: ['피어 정보 갱신', 'Update peer'],
-  interrupt_peer: ['피어 작업 중단', 'Interrupt peer'],
+  hide_task_room: ['주제방 숨기기', 'Hide topic room'],
+  hide_done_task_rooms: ['완료 주제방 정리', 'Hide completed topic rooms'],
+  update_peer: ['봇 정보 갱신', 'Update bot'],
+  interrupt_peer: ['봇 작업 중단', 'Interrupt bot'],
   reconnect_bot: ['봇 재연결', 'Reconnect bot'],
   create_room: ['대화방 생성', 'Create room'],
   create_routine: ['루틴 생성', 'Create routine'],
@@ -825,7 +825,7 @@ function renderKtmBotPanel() {
  title.append(el('span', 'ktm-bp-name', model ? model.name : '—'));
  const statusTxt = model
   ? (isRoomModel
-   ? t('방 작업 보드', 'Room work board')
+   ? t('방 업무 보드', 'Room task board')
    : (model.degraded
     ? t('API 연결 끊김', 'API degraded')
     : (model.online
@@ -839,7 +839,7 @@ function renderKtmBotPanel() {
  head.append(av, title);
  const closeBtn = el('button', 'ktm-bp-close', '×');
  closeBtn.type = 'button';
- const closeLbl = t('봇 인스펙터 패널 닫기', 'Close bot inspector panel');
+ const closeLbl = t('봇 관리 패널 닫기', 'Close bot manager panel');
  closeBtn.setAttribute('aria-label', closeLbl);
  closeBtn.title = closeLbl;
  closeBtn.addEventListener('click', () => closeKtmBotPanel(true));
@@ -1026,7 +1026,7 @@ function renderBotPanelLedgerTab(body, model) {
 function openKtmBotPanel(triggerEl = null) {
  const target = botPanelTargetForRoom(activeRoomId);
  if (!target) {
-  showToast(t('봇 1:1·업무 주제·그룹 대화방에서만 인스펙터 패널을 열 수 있습니다.', 'The inspector panel is available in bot, task topic, and group rooms.'), 'warn');
+  showToast(t('봇 1:1·주제방·그룹 대화방에서만 봇 관리 패널을 열 수 있습니다.', 'The bot manager panel is available in bot, topic room, and group rooms.'), 'warn');
   return;
  }
  botPanelState.open = true;
@@ -1458,12 +1458,12 @@ function syncBotPanelTraceStaticLang() {
  const setNodeAria = (id, ko, en) => { const n = $(id); if (n) { n.setAttribute('aria-label', t(ko, en)); n.title = t(ko, en); } };
  const btn = $('ktmBotPanelBtn');
  if (btn) {
-  const lbl = t('봇 인스펙터 패널', 'Bot inspector panel');
+  const lbl = t('봇 관리 패널', 'Bot manager panel');
   btn.setAttribute('aria-label', lbl);
-  btn.title = t('봇 인스펙터 패널 (작업·예약·승인·원장)', 'Bot inspector panel (work · schedules · approvals · ledger)');
+  btn.title = t('봇 관리 패널 (작업·예약·승인·원장)', 'Bot manager panel (work · schedules · approvals · ledger)');
  }
  const panel = $('ktmBotPanel');
- if (panel) panel.setAttribute('aria-label', t('봇 인스펙터', 'Bot inspector'));
+ if (panel) panel.setAttribute('aria-label', t('봇 관리', 'Bot manager'));
  setNodeTxt('ktmWorkStepTitle', '업무 단계', 'Work Steps');
  setNodeAria('ktmWorkStepCloseBtn', '업무 단계 창 닫기', 'Close work steps dialog');
  setNodeTxt('ktmWorkStepTraceBtn', '트레이스 보기', 'View trace');

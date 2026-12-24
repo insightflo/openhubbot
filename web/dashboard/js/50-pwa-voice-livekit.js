@@ -1239,7 +1239,7 @@ async function openVoiceSettingsDialog() {
  if ($('voiceLkSecret')) {
   $('voiceLkSecret').value = '';
   $('voiceLkSecret').placeholder = voiceServerCfg.api_secret_set
-   ? t('저장됨 — 변경 시에만 입력', 'Saved — enter only to replace')
+   ? t('저장됨 · 바꿀 때만 입력', 'Saved · enter only to replace')
    : 'API Secret';
  }
  if ($('voiceLkModel')) $('voiceLkModel').value = voiceServerCfg.model || 'deepgram/nova-3';
