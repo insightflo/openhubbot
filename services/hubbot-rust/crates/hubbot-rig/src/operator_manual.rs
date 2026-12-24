@@ -176,6 +176,8 @@ env 파일 탐색 순서:
 - PEERS_STATE_DIR 또는 CLAUDE_PEERS_STATE_DIR: 로컬 상태 디렉터리
 - CLAUDE_PEERS_VAULT_MASTER_KEY: Vault 마스터 키(AES-256-GCM). 64자리 16진수 또는 32바이트 base64로 지정하며, 비어 있으면 <db_dir>/.vault.key 파일(권한 0o600)을 사용합니다.
 - CLAUDE_PEERS_VAULT_ADMIN_KEY: 사람 Vault 잠금 해제용 관리자 키(최소 16자). HUB_TOKEN·마스터 키와 반드시 달라야 하며, 사람 Vault Admin unlock에 필요합니다.
+- CLAUDE_PEERS_PUBLIC_URL: 공개 허브 주소(예: https://<hub-host>). OAuth issuer·resource와 공유 링크의 기준 origin으로 사용합니다.
+- CLAUDE_PEERS_MCP_OAUTH: 허브 /mcp OAuth 2.1(Claude·ChatGPT 사용자 지정 커넥터용 동적 등록·PKCE) 활성화 플래그. HUB_TOKEN이 있으면 기본 켜짐이며 0이면 새 OAuth 경로가 404가 됩니다.
 
 보안·격리:
 - env 파일은 소유자만 읽도록 chmod 600으로 설정합니다. 예: chmod 600 ~/.peers-bridge/hub.env
