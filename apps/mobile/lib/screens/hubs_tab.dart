@@ -17,6 +17,7 @@ import '../widgets/app_sheet.dart';
 import '../widgets/bot_avatar.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/kubai_icon.dart';
+import '../widgets/onboarding_spotlight_tour.dart';
 import '../widgets/pure_qr_painter.dart';
 import '../widgets/telephony_settings_sheet.dart';
 import '../widgets/voice_settings_sheet.dart';
@@ -46,6 +47,7 @@ const Set<String> kBackupAllowlistedPrefKeys = <String>{
   'peers_bridge.auto_read_tts.v1',
   'peers_bridge.quietHours',
   'peers_bridge.onboardingDismissed',
+  kTourDismissedPrefKey,
   'peers_bridge.pinnedRooms',
   'peers_bridge.roomFolders',
   'peers_bridge.boardView',
@@ -3073,6 +3075,16 @@ class _HubsTabState extends State<HubsTab> {
     );
   }
 
+  void _openGetStarted() {
+    if (!mounted) return;
+    showGetStartedOnboardingSheet(
+      context,
+      controller,
+      onOpenTab: widget.onOpenTab,
+      onDismissed: _dismissOnboarding,
+    );
+  }
+
   Widget _buildOnboardingChecklistCard(BuildContext context, AppStrings s) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
@@ -3358,6 +3370,24 @@ class _HubsTabState extends State<HubsTab> {
                   );
                 },
               ),
+            ),
+            const SizedBox(height: 6),
+            TextButton.icon(
+              key: const ValueKey('hubs-onboarding-tour-btn'),
+              style: TextButton.styleFrom(
+                foregroundColor: accentFg,
+                minimumSize: const Size(48, 48),
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: () => showOnboardingSpotlightTour(
+                context,
+                isKo: s.isKorean,
+                force: true,
+                onComplete: _openGetStarted,
+              ),
+              icon: const Icon(Icons.tour_outlined, size: 17),
+              label: Text(s.t('화면 안내 투어', 'Replay tour')),
             ),
           ],
         ),
@@ -4667,6 +4697,14 @@ class _GetStartedOnboardingSheetState
     }
   }
 
+  /// Scrolls the sheet to the bot template picker.
+  void _showTemplates() {
+    final target = _templatesSectionKey.currentContext;
+    if (target != null) {
+      Scrollable.ensureVisible(target, alignment: 0.1);
+    }
+  }
+
   /// Tapping a card selects and expands it; tapping the already-selected
   /// card collapses it again. Selection feedback stays inline in the sheet
   /// (the expanded detail container) instead of a SnackBar that renders
@@ -4839,12 +4877,7 @@ class _GetStartedOnboardingSheetState
                     'Connect your first bot with a 1-click template below.',
                   ),
             ctaLabel: s.t('템플릿 선택', 'Pick Template'),
-            onCta: () {
-              final target = _templatesSectionKey.currentContext;
-              if (target != null) {
-                Scrollable.ensureVisible(target, alignment: 0.1);
-              }
-            },
+            onCta: _showTemplates,
           ),
           (
             done: hasMessage,
@@ -4978,6 +5011,32 @@ class _GetStartedOnboardingSheetState
                                       fontFeatures: [
                                         FontFeature.tabularFigures(),
                                       ],
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    key: const ValueKey(
+                                      'get-started-replay-tour-btn',
+                                    ),
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: accentFg,
+                                      minimumSize: const Size(48, 48),
+                                      visualDensity: VisualDensity.standard,
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.padded,
+                                    ),
+                                    onPressed: () =>
+                                        showOnboardingSpotlightTour(
+                                          context,
+                                          isKo: s.isKorean,
+                                          force: true,
+                                          onComplete: _showTemplates,
+                                        ),
+                                    icon: const Icon(
+                                      Icons.tour_outlined,
+                                      size: 16,
+                                    ),
+                                    label: Text(
+                                      s.t('투어 다시 보기', 'Replay tour'),
                                     ),
                                   ),
                                   Semantics(

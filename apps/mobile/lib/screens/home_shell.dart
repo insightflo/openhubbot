@@ -17,6 +17,7 @@ import '../widgets/approval_form_widget.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
+import '../widgets/onboarding_spotlight_tour.dart';
 import '../widgets/post_auth_connect_dialog.dart';
 import 'board_tab.dart';
 import 'chat_room_screen.dart';
@@ -969,27 +970,59 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                   ],
                 ),
-                Semantics(
-                  button: true,
-                  label: s.t('시작 가이드 열기', 'Open Get Started'),
-                  child: Tooltip(
-                    message: s.t('시작 가이드', 'Get Started'),
-                    child: FilledButton.tonalIcon(
-                      key: const ValueKey('home-empty-bot-get-started-btn'),
-                      style: FilledButton.styleFrom(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    TextButton.icon(
+                      key: const ValueKey('home-empty-bot-tour-btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: isDark
+                            ? AppColors.teal
+                            : AppColors.chatUnreadLight,
                         minimumSize: const Size(48, 48),
                         visualDensity: VisualDensity.standard,
                         tapTargetSize: MaterialTapTargetSize.padded,
                       ),
-                      onPressed: () => showGetStartedOnboardingSheet(
+                      onPressed: () => showOnboardingSpotlightTour(
                         context,
-                        c,
-                        onOpenTab: (i) => _selectTab(i),
+                        isKo: s.isKorean,
+                        force: true,
+                        onComplete: () {
+                          if (!mounted) return;
+                          showGetStartedOnboardingSheet(
+                            this.context,
+                            c,
+                            onOpenTab: (i) => _selectTab(i),
+                          );
+                        },
                       ),
-                      icon: const Icon(Icons.rocket_launch_rounded, size: 16),
-                      label: Text(s.t('시작 가이드', 'Get Started')),
+                      icon: const Icon(Icons.tour_outlined, size: 16),
+                      label: Text(s.t('화면 안내 투어', 'Start tour')),
                     ),
-                  ),
+                    Semantics(
+                      button: true,
+                      label: s.t('시작 가이드 열기', 'Open Get Started'),
+                      child: Tooltip(
+                        message: s.t('시작 가이드', 'Get Started'),
+                        child: FilledButton.tonalIcon(
+                          key: const ValueKey('home-empty-bot-get-started-btn'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            visualDensity: VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.padded,
+                          ),
+                          onPressed: () => showGetStartedOnboardingSheet(
+                            context,
+                            c,
+                            onOpenTab: (i) => _selectTab(i),
+                          ),
+                          icon: const Icon(Icons.rocket_launch_rounded, size: 16),
+                          label: Text(s.t('시작 가이드', 'Get Started')),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
