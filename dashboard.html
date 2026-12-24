@@ -4556,8 +4556,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .osi-cnt[hidden]{display:none!important}
 
 /* --- Stage 4 PR-1b: onboarding 1-card + Get started polish (single --teal accent) --- */
-#onboardingChecklistCard{--ob-fill:var(--teal);--ob-on-teal:#04211d;padding:14px 16px;gap:12px;border-radius:14px;border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
-:root[data-theme="light"] #onboardingChecklistCard,:root[data-theme="light"] #getStartedDialog{--ob-fill:var(--primary-bg);--ob-on-teal:#ffffff}
+#onboardingChecklistCard{--ob-fill:var(--send-btn-bg);--ob-on-teal:var(--send-btn-text);padding:14px 16px;gap:12px;border-radius:14px;border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
 #onboardingChecklistCard[hidden]{display:none}
 #onboardingChecklistCard #onboardingCardTitle{display:inline-flex;align-items:center;gap:6px}
 #onboardingChecklistCard .ob-card-head{flex-wrap:wrap}
@@ -4577,7 +4576,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 #onboardingChecklistCard .ob-card-item-btn.is-active{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,transparent);color:var(--text)}
 #onboardingChecklistCard .ob-card-progress-fill{background:var(--teal)}
 #onboardingChecklistCard button:focus-visible,#getStartedDialog button:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
-#getStartedDialog{--ob-fill:var(--teal);--ob-on-teal:#04211d}
+#getStartedDialog{--ob-fill:var(--send-btn-bg);--ob-on-teal:var(--send-btn-text)}
 #getStartedDialog .gs-head{flex-wrap:wrap}
 #getStartedDialog .gs-panel,#getStartedDialog .gs-tpl-card{border-radius:14px}
 #getStartedDialog .gs-head-actions button{min-height:32px;border-radius:9px}
