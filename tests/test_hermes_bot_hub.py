@@ -233,7 +233,11 @@ def test_dashboard_hermes_onboarding_detection_and_references():
         "hermes_schemas.py",
         "hermes_plugin.yaml",
     ):
-        assert f"/api/bundle/{bundle_key}" in src
+        # Hub-served via hubBundleCurl (curl --config -), never a raw GitHub fallback.
+        assert f"['{bundle_key}'," in src
+    assert "'/api/bundle/' + encodeURIComponent(name)" in src
+    assert "curl -fsSL --config -" in src
+    assert "raw.githubusercontent.com" not in src
 
 
 def test_dashboard_detect_online_template_ids_hermes_agent_id_regression(tmp_path):
@@ -258,6 +262,21 @@ def test_dashboard_detect_online_template_ids_hermes_agent_id_regression(tmp_pat
 def test_dashboard_install_wizard_unknown_target_never_falls_through_to_hermes(tmp_path):
     source = extract_inline_js()
     fn = extract_js_function(source, "buildInstallWizardSteps")
+    # shQuote is stubbed: its /'/g regex literal confuses extract_js_function.
+    repo_helpers = (
+        "const OPENHUBBOT_REPO='insightflo/openhubbot';\n"
+        "const HUB_ENV_FILE='~/.peers-bridge/hub.env';\n"
+        "function shQuote(v){return \"'\" + String(v).split(\"'\").join(\"'\\\\''\") + \"'\";}\n"
+    ) + "\n".join(
+        extract_js_function(source, name)
+        for name in (
+            "openHubBotReleaseRef",
+            "openHubBotBlobUrl",
+            "openHubBotGitClone",
+            "hubBundleCurl",
+            "hermesLegacyBundleLines",
+        )
+    )
     runner = tmp_path / "wizard-check.js"
     runner.write_text(
         "const location={origin:'https://hub.example'};\n"
@@ -269,6 +288,8 @@ def test_dashboard_install_wizard_unknown_target_never_falls_through_to_hermes(t
         "function snippetHubToken(){return ''}\n"
         "function hubAuthorizationValue(){return ''}\n"
         "function hubEnvFileLines(){return ['CLAUDE_PEERS_BROKER_URL=https://hub.example']}\n"
+        + repo_helpers
+        + "\n"
         + fn
         + "\nconst unknown=buildInstallWizardSteps('unknown-target',false);\n"
         + "const hermes=buildInstallWizardSteps('hermes',false);\n"
@@ -281,8 +302,12 @@ def test_dashboard_install_wizard_unknown_target_never_falls_through_to_hermes(t
     assert "Hermes Gateway API Server" not in data["unknown"]
     assert "peers connect --hermes" not in data["unknown"]
     assert "Hermes Gateway API Server" in data["hermes"]
-    assert "peers --env-file ~/.config/peers-bridge/hub.env --name Hermes connect --hermes" in data["hermes"]
+    assert "peers --env-file ~/.peers-bridge/hub.env --name Hermes connect --hermes" in data["hermes"]
+    assert ".config/peers-bridge/hub.env" not in data["hermes"]
+    assert "insightflo/peers-bridge" not in data["hermes"]
     assert "docs/hermes-bot.md" in data["hermes"]
+    assert "https://hub.example/api/bundle/hermes_bridge.py" in data["hermes"]
+    assert "raw.githubusercontent.com" not in data["hermes"]
 
 
 def test_dashboard_adapter_precedence_legacy_plugin_before_hermes_role():
