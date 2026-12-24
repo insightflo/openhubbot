@@ -5954,8 +5954,8 @@ class _EditPeerSheetState extends State<_EditPeerSheet> {
                 const SizedBox(height: 10),
                 Text(
                   s.t(
-                    '연결 방식 바꾸기는 가이드의 명령·프롬프트를 다시 실행해 진행합니다. 여기 수정(서버 PATCH)은 이름·설명·태그·목소리만 반영됩니다.',
-                    'To change the connection mode, re-run the guide command or prompt. This edit (server PATCH) only updates name, summary, tag, and voice.',
+                    '연결 방식 바꾸기는 가이드의 명령·프롬프트를 다시 실행해 진행합니다. 여기 수정은 이름·설명·태그·목소리만 반영됩니다.',
+                    'To change the connection mode, re-run the guide command or prompt. This edit only updates name, summary, tag, and voice.',
                   ),
                   style: TextStyle(
                     fontSize: 12.5,

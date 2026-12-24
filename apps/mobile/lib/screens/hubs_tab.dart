@@ -2162,8 +2162,8 @@ class _HubsTabState extends State<HubsTab> {
                   ),
                   subtitle: Text(
                     s.t(
-                      '항상 상단바에 CEO 인박스와 고급 제어 표시',
-                      'Always keep CEO Inbox and power controls in the top bar',
+                      '고급 모드 설정을 저장합니다 (현재 모바일 앱 화면 변화 없음)',
+                      'Saves advanced mode preference (no visual change in mobile app yet)',
                     ),
                     style: const TextStyle(fontSize: 12),
                   ),

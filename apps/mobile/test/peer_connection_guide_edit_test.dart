@@ -283,9 +283,9 @@ void main() {
         expect(guideBtn, findsOneWidget);
         // 48dp minimum touch target.
         expect(tester.getSize(guideBtn).height, greaterThanOrEqualTo(48));
-        // Helper note explains transport switching vs server PATCH scope.
+        // Helper note explains transport switching vs edit scope.
         expect(
-          find.textContaining('여기 수정(서버 PATCH)은 이름·설명·태그·목소리만 반영됩니다.'),
+          find.textContaining('여기 수정은 이름·설명·태그·목소리만 반영됩니다.'),
           findsOneWidget,
         );
 
