@@ -15122,7 +15122,15 @@ async fn fast_turn_emits_no_heartbeat() {
 async fn slow_job_heartbeat_uses_the_failover_provider_and_records_usage() {
     let primary = MockHttpServer::start(|_| (500, json!({"error": {"message": "down"}}))).await;
     let backup_line = format!("[runtime meter: x] {HEARTBEAT_LINE}\n키 {TEST_SECRET}");
-    let backup = heartbeat_llm(700, 0, (200, openai_response_text(&backup_line))).await;
+    // Slow first-round answer with no tool call: only the failover ends the silence.
+    let backup = MockHttpServer::start(move |request| {
+        if request.body.contains(HEARTBEAT_MARKER) {
+            return (200, openai_response_text(&backup_line));
+        }
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(700)));
+        (200, openai_response_text("최종 결과입니다."))
+    })
+    .await;
     let broker = heartbeat_broker(json!({
         "provider": "openai",
         "auth_type": "api_key",
@@ -15162,8 +15170,8 @@ async fn slow_job_heartbeat_uses_the_failover_provider_and_records_usage() {
     let receipt = record.receipt.expect("receipt");
     assert_eq!(
         receipt.input_tokens,
-        Some(3),
-        "two rounds plus one heartbeat: {receipt:?}"
+        Some(2),
+        "one round plus one heartbeat: {receipt:?}"
     );
 }
 
@@ -15797,4 +15805,40 @@ async fn idle_first_round_wait_emits_no_heartbeat() {
     assert!(response.text.contains("최종 결과입니다."), "{response:?}");
     assert_eq!(heartbeat_requests(&llm), 0);
     assert!(room_posts(&broker).is_empty());
+}
+
+#[test]
+fn done_reserve_never_evicts_blocked_items() {
+    let redactor = SecretRedactor::new([TEST_SECRET]);
+    let render = |open: &[&str]| {
+        let mut states = open
+            .iter()
+            .enumerate()
+            .map(|(id, status)| json!({"id": id, "status": status, "topic": "무관"}))
+            .collect::<Vec<_>>();
+        states.push(json!({"id": 90, "status": "done", "topic": "끝난 일"}));
+        format_shared_states_context_block(&states, &RoomFocus::default(), "UTC", &redactor)
+    };
+    let block = render(&["blocked"; 12]);
+    assert_eq!(block.matches("[막힘]").count(), 12, "{block}");
+    let mixed = [["blocked"; 6], ["in_progress"; 6]].concat();
+    let block = render(&mixed);
+    assert_eq!(block.matches("[막힘]").count(), 6, "{block}");
+    assert_eq!(block.matches("[진행중]").count(), 5, "{block}");
+    assert!(block.contains("[#90][완료]"), "{block}");
+}
+
+#[test]
+fn room_focus_matches_string_task_id_and_title_tags() {
+    let focus = RoomFocus::for_room(Some("task:204"), &[]);
+    for entry in [
+        json!({"task_id": "204"}),
+        json!({"title": "루틴 #204"}),
+        json!({"theme": "#204 발행"}),
+    ] {
+        assert!(focus.matches(&entry), "{entry}");
+    }
+    for entry in [json!({"task_id": "2040"}), json!({"title": "루틴 #2040"})] {
+        assert!(!focus.matches(&entry), "{entry}");
+    }
 }

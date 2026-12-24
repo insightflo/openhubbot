@@ -157,11 +157,14 @@ pub(super) fn spawn_progress_watchdog(
 }
 
 /// Still waiting on the very first model answer: nothing a person can use yet.
+/// A failover or retry is an outage worth reporting, so it is not idle.
 fn is_idle_initial_wait(snapshot: &TurnLiveSnapshot) -> bool {
     snapshot.round <= 1
         && snapshot.current_tool.is_none()
         && snapshot.last_tool.is_none()
         && snapshot.waiting_on_bot.is_none()
+        && snapshot.last_failover.is_none()
+        && snapshot.retry_count == 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -259,7 +262,7 @@ fn heartbeat_facts(snapshot: &TurnLiveSnapshot, request_text: &str) -> String {
     }
     if let Some(failover) = &snapshot.last_failover {
         facts.push_str(&format!(
-            "\n- AI 모델 오류로 예비 모델로 전환함: {} -> {} ({})",
+            "\n- 오류로 예비 연결로 전환함: {} -> {} ({})",
             failover.from_provider, failover.to_provider, failover.error_kind
         ));
     }
@@ -298,5 +301,26 @@ mod tests {
         let facts = heartbeat_facts(&telemetry.snapshot(), "확인");
         assert!(!facts.contains("라운드"), "{facts}");
         assert!(!facts.contains("응답 대기"), "{facts}");
+
+        telemetry.record_failover(crate::llm::LlmFailoverEvent {
+            from_provider: "openai".to_owned(),
+            from_model: "test-model".to_owned(),
+            to_provider: "backup".to_owned(),
+            to_model: "backup-model".to_owned(),
+            error_kind: "server",
+            fallback_index: 1,
+        });
+        let facts = heartbeat_facts(&telemetry.snapshot(), "확인");
+        assert!(facts.contains("예비 연결로 전환함"), "{facts}");
+        assert!(!facts.contains("AI 모델"), "{facts}");
+    }
+
+    #[test]
+    fn round_one_retry_is_not_an_idle_wait() {
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", None);
+        telemetry.set_round(1, 12);
+        assert!(is_idle_initial_wait(&telemetry.snapshot()));
+        telemetry.record_retry();
+        assert!(!is_idle_initial_wait(&telemetry.snapshot()));
     }
 }

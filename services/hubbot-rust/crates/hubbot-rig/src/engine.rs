@@ -3021,7 +3021,10 @@ impl RoomFocus {
         let Some(task_id) = self.task_id else {
             return false;
         };
-        if entry.get("task_id").and_then(Value::as_i64) == Some(task_id) {
+        let entry_task_id = entry
+            .get("task_id")
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()));
+        if entry_task_id == Some(task_id) {
             return true;
         }
         if entry
@@ -3032,13 +3035,15 @@ impl RoomFocus {
             return true;
         }
         let tag = format!("#{task_id}");
-        ["topic", "summary", "next_action"].iter().any(|key| {
-            entry.get(*key).and_then(Value::as_str).is_some_and(|text| {
-                text.match_indices(&tag).any(|(at, _)| {
-                    !text[at + tag.len()..].starts_with(|ch: char| ch.is_ascii_digit())
+        ["topic", "summary", "next_action", "title", "theme"]
+            .iter()
+            .any(|key| {
+                entry.get(*key).and_then(Value::as_str).is_some_and(|text| {
+                    text.match_indices(&tag).any(|(at, _)| {
+                        !text[at + tag.len()..].starts_with(|ch: char| ch.is_ascii_digit())
+                    })
                 })
             })
-        })
     }
 }
 
@@ -3165,9 +3170,11 @@ fn format_shared_states_context_block(
             .count();
         overflow.truncate(DONE_RESERVE.saturating_sub(kept));
         for done in overflow {
-            if let Some(at) = sorted.iter().rposition(|state| {
-                !matches!(status_of(state), "decided" | "done") && !tied_closed(state)
-            }) {
+            // Blocked items are never traded away for a completed one.
+            if let Some(at) = sorted
+                .iter()
+                .rposition(|state| !matches!(status_of(state), "decided" | "done" | "blocked"))
+            {
                 sorted.remove(at);
                 sorted.push(done);
             }
@@ -12636,9 +12643,9 @@ fn peer_owner_hint(peer: &PeerInfo, redactor: &SecretRedactor) -> Option<String>
     [&peer.capability_hint, &peer.role, &peer.summary]
         .into_iter()
         .flatten()
-        .map(|value| crate::live_turn::clean_fragment(value, usize::MAX))
+        .map(|value| crate::live_turn::clean_fragment(&redactor.redact(value), usize::MAX))
         .find(|value| !value.is_empty() && !generic(value))
-        .map(|value| clip_chars(&redactor.redact(&value), 120))
+        .map(|value| clip_chars(&value, 120))
 }
 
 fn peer_prompt_lines(peers: &[PeerInfo], redactor: &SecretRedactor) -> (String, String) {
