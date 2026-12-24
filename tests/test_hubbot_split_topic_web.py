@@ -36,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = REPO_ROOT / "dashboard.html"
 HELPERS_JS_PATH = REPO_ROOT / "web" / "dashboard" / "js" / "00-i18n-pure-helpers-a.js"
 BOARD_ROUTING_JS_PATH = REPO_ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+ROOM_CONTROLS_JS_PATH = REPO_ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
 ROOM_MAIN_JS_PATH = REPO_ROOT / "web" / "dashboard" / "js" / "32-messenger-room-main.js"
 MESSENGER_VISUALS_JS_PATH = REPO_ROOT / "web" / "dashboard" / "js" / "35-messenger-visuals.js"
 BOT_PEERS_JS_PATH = REPO_ROOT / "web" / "dashboard" / "js" / "10-topology-canvas-a.js"
@@ -45,6 +46,7 @@ MODIFIED_WEB_JS = (
     HELPERS_JS_PATH,
     BOARD_ROUTING_JS_PATH,
     ROOM_CONTROLS_JS_PATH,
+    ROOM_MAIN_JS_PATH,
     MESSENGER_VISUALS_JS_PATH,
 )
 
