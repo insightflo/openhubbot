@@ -56,6 +56,9 @@ pub struct PeerInfo {
     #[serde(default)]
     pub agent_id: Option<String>,
     pub role: Option<String>,
+    /// Broker-built bounded ownership/domain hint for this bot (Issue #288).
+    #[serde(default)]
+    pub capability_hint: Option<String>,
     pub peer_category: Option<String>,
     pub external: Option<bool>,
     pub is_external: Option<bool>,
@@ -11252,10 +11255,49 @@ fn stuck_cause_label_kr(cause: &str) -> &'static str {
         "assignee_offline" => "담당 봇 오프라인",
         "pending_approval" => "사람 승인 대기",
         "no_recent_reply" => "최근 응답 없음",
+        "scheduled_future" => "예약 대기",
+        "completed" => "이미 완료",
+        "cancelled" => "종료됨",
         "active_working" => "정상 작업 중",
         "on_track" => "정상 진행 중",
         _ => "확인 필요",
     }
+}
+
+/// Cause for a task that no longer needs diagnosing, if its status is terminal.
+fn terminal_task_cause(status: &str) -> Option<&'static str> {
+    match status.to_ascii_lowercase().as_str() {
+        "done" | "completed" => Some("completed"),
+        "cancelled" => Some("cancelled"),
+        _ => None,
+    }
+}
+
+/// True when the task's linked `pending` timeline slots are all still ahead of
+/// `now` (at least one). An overdue pending slot means work should already have
+/// started, so the task is not merely waiting for its schedule.
+fn awaits_future_slot(schedules: &[Value], task_id: i64, now: DateTime<Utc>) -> bool {
+    let mut has_future = false;
+    for slot in schedules {
+        let linked = slot.get("task_id").and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str()?.trim().parse().ok())
+        });
+        let pending = slot
+            .get("status")
+            .and_then(Value::as_str)
+            .is_none_or(|status| status.eq_ignore_ascii_case("pending"));
+        if linked != Some(task_id) || !pending {
+            continue;
+        }
+        match parse_time(slot.get("scheduled_at").and_then(Value::as_str)) {
+            Some(at) if at > now => has_future = true,
+            Some(_) => return false,
+            None => {}
+        }
+    }
+    has_future
 }
 
 async fn execute_diagnose_stuck_task(
@@ -11369,6 +11411,22 @@ async fn execute_diagnose_stuck_task(
             .and_then(Value::as_str)
             .unwrap_or("queued")
             .to_owned();
+        if let Some(cause) = terminal_task_cause(&status) {
+            summary_items.push(format!(
+                "#{id} {} ({})",
+                clip_chars(&title, 30),
+                stuck_cause_label_kr(cause)
+            ));
+            diagnoses.push(json!({
+                "task_id": id,
+                "title": title,
+                "status": status,
+                "causes": [cause],
+                "primary_cause": cause,
+                "stuck": false,
+            }));
+            continue;
+        }
         let assignees = task_assignee_ids(task);
         let hubbot_owned = assignees
             .iter()
@@ -11495,15 +11553,20 @@ async fn execute_diagnose_stuck_task(
             latest_assignee_age_minutes.is_some_and(|minutes| minutes < 30);
         let unanswered_request_is_stale = !last_from_assignee
             && last_msg_age_minutes.is_some_and(|minutes| minutes >= stall_minutes);
-        let no_recent_reply = messages.is_empty()
-            || (!has_fresh_assignee_activity
-                && (last_from_assignee
-                    || unanswered_request_is_stale
-                    || last_msg_age_minutes.is_none()));
-        let healthy_on_track = !assignees.is_empty()
-            && !any_offline
-            && linked_approvals.is_empty()
-            && has_fresh_assignee_activity;
+        let scheduled_future = awaits_future_slot(&ctx.schedules, id, now);
+        // A silent room is expected while the work is still planned for later.
+        let has_future_plan = scheduled_future
+            || ["scheduled_at", "due_at"].iter().any(|key| {
+                parse_time(task.get(*key).and_then(Value::as_str)).is_some_and(|at| at > now)
+            });
+        // The assignee speaking last means nobody is waiting on a reply.
+        let no_recent_reply = if messages.is_empty() {
+            !has_future_plan
+        } else {
+            !has_fresh_assignee_activity
+                && !last_from_assignee
+                && (unanswered_request_is_stale || last_msg_age_minutes.is_none())
+        };
 
         let mut causes: Vec<&'static str> = Vec::new();
         if assignees.is_empty() {
@@ -11517,19 +11580,18 @@ async fn execute_diagnose_stuck_task(
         }
         if any_active_working {
             causes.push("active_working");
+        } else if scheduled_future {
+            causes.push("scheduled_future");
         } else if !assignees.is_empty() && no_recent_reply {
             causes.push("no_recent_reply");
-        } else if healthy_on_track {
+        } else if causes.is_empty() {
             causes.push("on_track");
         }
-        if causes.is_empty() {
-            causes.push(if no_recent_reply {
-                "no_recent_reply"
-            } else {
-                "on_track"
-            });
-        }
         let primary_cause = causes[0];
+        let stuck = !matches!(
+            primary_cause,
+            "active_working" | "scheduled_future" | "on_track"
+        );
 
         summary_items.push(format!(
             "#{id} {} ({})",
@@ -11548,6 +11610,7 @@ async fn execute_diagnose_stuck_task(
             "pending_approvals": linked_approvals,
             "causes": causes,
             "primary_cause": primary_cause,
+            "stuck": stuck,
         }));
     }
 

@@ -9192,3 +9192,108 @@ async fn register_host_agent_refuses_unresolvable_or_conflicting_alias_without_p
         );
     }
 }
+
+/// Diagnose task #5 with one quiet room transcript (Issue #288).
+async fn diagnose_task_five(task: Value, messages: Value, schedules: Vec<Value>) -> Value {
+    let (client, _server) = client_and_server(move |request| {
+        if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [task.clone()], "counts": {}}))
+        } else if request.path.starts_with("/api/rooms/task%3A5") {
+            (
+                200,
+                json!({"messages": messages.clone(), "has_more": false}),
+            )
+        } else {
+            (404, json!({"ok": false}))
+        }
+    })
+    .await;
+    let ctx = BrokerContext {
+        peers: vec![json!({"id": "bot-a", "status": "online", "activity": "idle"})],
+        schedules,
+        ..BrokerContext::default()
+    };
+    let result = execute_broker_action(
+        &HubBotAction::DiagnoseStuckTask {
+            task_id: Some(5),
+            bot_id: None,
+            query: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    result.data["diagnoses"][0].clone()
+}
+
+fn quiet_task_five(status: &str) -> Value {
+    json!({"id": 5, "title": "발행", "status": status, "assignees": ["bot-a"]})
+}
+
+fn old_message(from: &str) -> Value {
+    json!([{"id": 1, "from_id": from, "text": "확인", "sent_at": "2026-01-01T00:00:00Z"}])
+}
+
+#[tokio::test]
+async fn diagnose_stuck_task_short_circuits_terminal_explicit_task() {
+    for (status, cause) in [
+        ("done", "completed"),
+        ("completed", "completed"),
+        ("cancelled", "cancelled"),
+    ] {
+        let diagnosis =
+            diagnose_task_five(quiet_task_five(status), old_message("human"), Vec::new()).await;
+        assert_eq!(diagnosis["primary_cause"], json!(cause), "{status}");
+        assert_eq!(diagnosis["stuck"], json!(false), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn diagnose_stuck_task_only_flags_unanswered_requests() {
+    let task = quiet_task_five("in_progress");
+    let replied = diagnose_task_five(task.clone(), old_message("bot-a"), Vec::new()).await;
+    assert_eq!(replied["primary_cause"], json!("on_track"));
+    assert_eq!(replied["stuck"], json!(false));
+
+    let unanswered = diagnose_task_five(task, old_message("human"), Vec::new()).await;
+    assert_eq!(unanswered["primary_cause"], json!("no_recent_reply"));
+    assert_eq!(unanswered["stuck"], json!(true));
+}
+
+#[tokio::test]
+async fn diagnose_stuck_task_honors_future_plans() {
+    let future = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let slot = |at: &str, status: &str| json!({"task_id": 5, "status": status, "scheduled_at": at});
+    let task = quiet_task_five("queued");
+
+    let planned = diagnose_task_five(
+        task.clone(),
+        old_message("human"),
+        vec![slot(&future, "pending")],
+    )
+    .await;
+    assert_eq!(planned["primary_cause"], json!("scheduled_future"));
+    assert_eq!(planned["stuck"], json!(false));
+
+    let overdue = diagnose_task_five(
+        task.clone(),
+        old_message("human"),
+        vec![
+            slot(&future, "pending"),
+            slot("2026-01-01T00:00:00Z", "pending"),
+        ],
+    )
+    .await;
+    assert_eq!(overdue["primary_cause"], json!("no_recent_reply"));
+
+    for key in ["scheduled_at", "due_at"] {
+        let mut dated = task.clone();
+        dated[key] = json!(future);
+        let silent = diagnose_task_five(dated, json!([]), Vec::new()).await;
+        assert_eq!(silent["primary_cause"], json!("on_track"), "{key}");
+    }
+    let undated = diagnose_task_five(task, json!([]), Vec::new()).await;
+    assert_eq!(undated["primary_cause"], json!("no_recent_reply"));
+}

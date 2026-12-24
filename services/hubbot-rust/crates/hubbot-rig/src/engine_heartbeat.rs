@@ -17,6 +17,7 @@ const HEARTBEAT_MIN_TICK_MS: u64 = 10;
 const HEARTBEAT_SYSTEM_PROMPT: &str = "당신은 HubBot입니다. 지금 아래 요청을 처리하는 중인데 사용자가 한동안 아무 소식도 받지 못했습니다. \
 아래 실시간 상태에 있는 사실만 근거로, 지금 무엇을 하고 있고 무엇 때문에 시간이 걸리는지 자연스러운 한국어 메신저 말투 한 문장으로 알려 주세요. \
 상태에 없는 결과나 완료 예상 시각을 지어내지 말고, 직전에 보낸 말을 반복하지 마세요. 내부 식별자, 도구 이름 원문, 대괄호는 쓰지 마세요. \
+\"라운드\", \"AI 모델\", \"응답 대기\", \"spill\" 같은 내부 처리 용어는 절대 쓰지 마세요. \
 알릴 만한 내용이 없으면 정확히 [SILENT]만 출력하세요.";
 
 /// Heartbeat timing. `initial_ms == 0` or `max_count == 0` disables it.
@@ -121,7 +122,7 @@ pub(super) fn spawn_progress_watchdog(
                 None => snapshot.last_user_visible_at.elapsed() >= initial,
                 Some(at) => at.max(snapshot.last_user_visible_at).elapsed() >= interval,
             };
-            if !due || token.is_cancelled() {
+            if !due || token.is_cancelled() || is_idle_initial_wait(&snapshot) {
                 continue;
             }
             // Before the loop has resolved its LLM settings there is nothing
@@ -153,6 +154,14 @@ pub(super) fn spawn_progress_watchdog(
         }
     });
     Some(guard)
+}
+
+/// Still waiting on the very first model answer: nothing a person can use yet.
+fn is_idle_initial_wait(snapshot: &TurnLiveSnapshot) -> bool {
+    snapshot.round <= 1
+        && snapshot.current_tool.is_none()
+        && snapshot.last_tool.is_none()
+        && snapshot.waiting_on_bot.is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,16 +243,8 @@ fn heartbeat_facts(snapshot: &TurnLiveSnapshot, request_text: &str) -> String {
         "사용자 요청: {request_text}\n실시간 상태:\n- 경과 시간: {}초",
         snapshot.started_at.elapsed().as_secs()
     );
-    if snapshot.round > 0 {
-        facts.push_str(&format!(
-            "\n- 처리 라운드: {}/{}",
-            snapshot.round, snapshot.max_rounds
-        ));
-    }
     if let Some(tool) = &snapshot.current_tool {
         facts.push_str(&format!("\n- 지금 단계: {}", tool_phase_label(tool)));
-    } else if snapshot.llm_in_flight {
-        facts.push_str("\n- 지금 단계: AI 모델 응답 대기");
     }
     if let Some(tool) = &snapshot.last_tool {
         let outcome = if snapshot.last_tool_ok == Some(false) {
@@ -280,4 +281,22 @@ fn heartbeat_facts(snapshot: &TurnLiveSnapshot, request_text: &str) -> String {
         ));
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_prompt_and_facts_carry_no_meta_status() {
+        for term in ["\"라운드\"", "\"AI 모델\"", "\"응답 대기\"", "\"spill\""] {
+            assert!(HEARTBEAT_SYSTEM_PROMPT.contains(term), "{term}");
+        }
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", None);
+        telemetry.set_round(3, 12);
+        telemetry.set_llm_in_flight(true);
+        let facts = heartbeat_facts(&telemetry.snapshot(), "확인");
+        assert!(!facts.contains("라운드"), "{facts}");
+        assert!(!facts.contains("응답 대기"), "{facts}");
+    }
 }

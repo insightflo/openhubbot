@@ -29,14 +29,19 @@ fn shared_states_context_sorts_redacts_localizes_and_caps() {
         {"id": 8, "status": "decided", "topic": "newer id", "summary": "ok", "updated_at": "2026-12-16T00:22:20Z"},
         {"id": 9, "status": "blocked", "topic": "blocked", "summary": "wait"}
     ]);
-    let block =
-        format_shared_states_context_block(states.as_array().unwrap(), "Asia/Seoul", &redactor);
+    let focus = RoomFocus::default();
+    let block = format_shared_states_context_block(
+        states.as_array().unwrap(),
+        &focus,
+        "Asia/Seoul",
+        &redactor,
+    );
     assert!(block.starts_with("[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]"));
     assert!(block.find("[#8]").unwrap() < block.find("[#2]").unwrap());
     assert!(block.find("[#2]").unwrap() < block.find("[#9]").unwrap());
     assert!(block.contains("2026-12-16 09:22 KST"));
     assert!(!block.contains(TEST_SECRET));
-    assert!(format_shared_states_context_block(&[], "UTC", &redactor).is_empty());
+    assert!(format_shared_states_context_block(&[], &focus, "UTC", &redactor).is_empty());
 }
 
 #[test]
@@ -15036,6 +15041,11 @@ async fn heartbeat_llm(
 ) -> MockHttpServer {
     MockHttpServer::start(move |request| {
         let is_heartbeat = request.body.contains(HEARTBEAT_MARKER);
+        // Idle first-round waits are silent, so the slow round follows a tool call.
+        let first_round = !is_heartbeat && !request.body.contains("\"role\":\"tool\"");
+        if first_round {
+            return (200, openai_response_tool(&[("list_tasks", json!({}))]));
+        }
         let delay = if is_heartbeat {
             heartbeat_delay_ms
         } else {
@@ -15152,8 +15162,8 @@ async fn slow_job_heartbeat_uses_the_failover_provider_and_records_usage() {
     let receipt = record.receipt.expect("receipt");
     assert_eq!(
         receipt.input_tokens,
-        Some(2),
-        "one round plus one heartbeat: {receipt:?}"
+        Some(3),
+        "two rounds plus one heartbeat: {receipt:?}"
     );
 }
 
@@ -15503,6 +15513,7 @@ async fn heartbeat_cancelled_during_generation_never_posts_before_close() {
     progress
         .telemetry()
         .set_heartbeat_config(test_config(&llm.url("/v1")));
+    progress.telemetry().set_round(2, 12);
     let usage = crate::llm::new_shared_usage_accumulator();
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -15547,11 +15558,15 @@ async fn child_job_of_bot_report_digestion_gets_no_heartbeat() {
         let llm = MockHttpServer::start(|request| {
             if request.body.contains(HEARTBEAT_MARKER) {
                 (200, openai_response_text(HEARTBEAT_LINE))
-            } else if request.body.contains("\"role\":\"tool\"") {
-                (200, openai_response_text("최종 결과입니다."))
             } else if request.body.contains("제목: 후속점검-자식") {
+                // Idle first-round waits are silent, so wait after a tool call.
+                if !request.body.contains("\"role\":\"tool\"") {
+                    return (200, openai_response_tool(&[("list_tasks", json!({}))]));
+                }
                 tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
                 (200, openai_response_text("자식 작업 결과입니다."))
+            } else if request.body.contains("\"role\":\"tool\"") {
+                (200, openai_response_text("최종 결과입니다."))
             } else {
                 (
                     200,
@@ -15696,4 +15711,90 @@ async fn slim_context_host_registration_stages_and_executes_with_live_derived_al
     let body: Value = serde_json::from_str(&post.body).expect("peer body");
     assert_eq!(body["alias"], "튜브");
     assert_eq!(body["agent_id"], AGENT_ID);
+}
+
+// ---- Issue #288: owner hints, closed facts, quiet heartbeats ----
+
+#[test]
+fn peer_prompt_lines_show_bounded_owner_hints() {
+    let redactor = SecretRedactor::new([TEST_SECRET]);
+    let peers = parse_peer_infos(&[
+        json!({"id": "a", "display_name": "링크봇", "role": "bot", "capability_hint": "링크드인\n발행 담당"}),
+        json!({"id": "b", "display_name": "요약봇", "role": "bot", "summary": format!("{TEST_SECRET} {}", "가".repeat(300))}),
+        json!({"id": "c", "display_name": "빈봇", "role": "bot", "capability_hint": "  "}),
+    ]);
+    let (agents, _) = peer_prompt_lines(&peers, &redactor);
+    let lines = agents.lines().collect::<Vec<_>>();
+    assert!(lines[1].ends_with(" | 담당=링크드인 발행 담당"), "{agents}");
+    let hint = lines[2].split("담당=").nth(1).expect("summary fallback");
+    assert!(hint.chars().count() <= 121, "{agents}");
+    assert!(!agents.contains(TEST_SECRET), "{agents}");
+    assert!(!lines[3].contains("담당="), "{agents}");
+}
+
+#[test]
+fn closed_facts_keep_room_items_ahead_of_open_backlog() {
+    let redactor = SecretRedactor::new([TEST_SECRET]);
+    let mut states = (1..=20)
+        .map(|id| json!({"id": id, "status": "in_progress", "topic": "무관", "summary": "진행"}))
+        .collect::<Vec<_>>();
+    states.push(json!({"id": 90, "status": "done", "topic": "발행 #204", "summary": "끝"}));
+    states.push(json!({"id": 91, "status": "done", "topic": "다른 건 #2040", "summary": "끝"}));
+    let mut context = BrokerContext {
+        tasks: vec![json!({"id": 204, "assignees": ["bot-link"]})],
+        shared_states: states,
+        ..BrokerContext::default()
+    };
+    let block = format_closed_facts_context_block(&context, Some("task:204"), "UTC", &redactor);
+    let lines = block.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 13, "{block}");
+    assert!(lines[1].starts_with("- [#90][완료]"), "{block}");
+    assert!(
+        block.contains("[#91][완료]"),
+        "done slots are reserved: {block}"
+    );
+    assert!(!block.contains("최근 완료 일정"), "{block}");
+
+    context.recent_done_schedules = (1..=8)
+        .map(|id| json!({"id": id, "title": format!("루틴 {id}"), "updated_at": "2026-12-24T00:53:00Z"}))
+        .collect();
+    context.recent_done_schedules.push(
+        json!({"id": 204, "task_id": 204, "title": "링크드인 루틴", "completed_at": "2026-12-24T00:53:00Z"}),
+    );
+    let block =
+        format_closed_facts_context_block(&context, Some("task:204"), "Asia/Seoul", &redactor);
+    let done = block
+        .lines()
+        .skip_while(|line| !line.starts_with("[최근 완료 일정"))
+        .skip(1)
+        .collect::<Vec<_>>();
+    assert_eq!(done.len(), 6, "{block}");
+    assert_eq!(done[0], "- done #204 링크드인 루틴 (2026-12-24 09:53 KST)");
+}
+
+#[test]
+fn recent_done_schedules_is_an_optional_context_field() {
+    let legacy: BrokerContext =
+        serde_json::from_value(json!({"config": {}})).expect("legacy context");
+    assert!(legacy.recent_done_schedules.is_empty());
+    let current: BrokerContext =
+        serde_json::from_value(json!({"config": {}, "recent_done_schedules": [{"id": 1}]}))
+            .expect("context");
+    assert_eq!(current.recent_done_schedules.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_first_round_wait_emits_no_heartbeat() {
+    let llm = MockHttpServer::start(|request| {
+        if request.body.contains(HEARTBEAT_MARKER) {
+            return (200, openai_response_text(HEARTBEAT_LINE));
+        }
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(400)));
+        (200, openai_response_text("최종 결과입니다."))
+    })
+    .await;
+    let (response, broker) = run_heartbeat_turn(&llm, (40, 20, 4), |_| {}).await;
+    assert!(response.text.contains("최종 결과입니다."), "{response:?}");
+    assert_eq!(heartbeat_requests(&llm), 0);
+    assert!(room_posts(&broker).is_empty());
 }
