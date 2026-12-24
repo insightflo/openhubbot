@@ -447,6 +447,56 @@ function assertBodyPeerClaims(body: Record<string, unknown>, keys: string[], bou
   }
   return present;
 }
+/**
+ * A peer-token request may only claim its own identity in the
+ * `X-Peers-Id` / `X-Peer-Id` headers. Checked once in the auth gate for every
+ * peer-token route, so no handler that reads the header can be spoofed.
+ */
+function assertHeaderPeerClaim(req: Request, boundPeerId: string): void {
+  for (const headerName of ["X-Peers-Id", "X-Peer-Id"]) {
+    const value = (req.headers.get(headerName) ?? "").trim();
+    if (value && value !== boundPeerId) throw new PeerTokenIdentityError(`${headerName} does not match this peer token`);
+  }
+}
+/**
+ * Bind the caller/sender/self identity of a peer-token request.
+ *
+ * Every present claim in `claimKeys` (empty string / null / undefined count as
+ * absent) must be exactly `caller.peerId`; anything else, including a
+ * non-string value, throws `PeerTokenIdentityError` (403). Then each key in
+ * `assignKeys` (default: the first claim key) is overwritten with the bound
+ * id, so an omitted sender never falls back to `dashboard` / `human` / another
+ * peer. Only caller identity goes through here: targets such as `to_id` or a
+ * task `assignee` must never be passed as claim keys.
+ *
+ * @returns the bound peer id, or `null` for hub-token / unauthenticated
+ *          callers, whose body is left untouched.
+ */
+function bindPeerIdentity(
+  req: Request,
+  body: Record<string, unknown>,
+  claimKeys: string[],
+  assignKeys: string[] = claimKeys.slice(0, 1),
+): string | null {
+  const boundPeerId = boundPeerIdFor(req);
+  if (!boundPeerId) return null;
+  assertHeaderPeerClaim(req, boundPeerId);
+  for (const key of claimKeys) {
+    const raw = body[key];
+    if (raw === undefined || raw === null || raw === "") continue;
+    if (typeof raw !== "string" || raw.trim() !== boundPeerId) {
+      throw new PeerTokenIdentityError(`${key} does not match this peer token`);
+    }
+  }
+  for (const key of assignKeys) body[key] = boundPeerId;
+  return boundPeerId;
+}
+/** Self-identity keys of heartbeat / activity / set-summary / poll-messages. */
+const PEER_SELF_KEYS = ["id", "peer_id"];
+/** Sender keys of /send-message and POST /api/messages. */
+const SENDER_KEYS = ["from_id", "sender_id"];
+/** Every key `normalizeChatRoomCreator` reads as the room creator. */
+const ROOM_CREATOR_KEYS = ["created_by", "actor", "by", "from_id", "updated_by"];
 // NOTE: PRAGMA foreign_keys stays OFF (legacy default). The messages table declares
 // FK constraints to peers(id) but intentionally uses virtual senders (hubbot,
 // dashboard, all) that are never peer rows, so global enforcement breaks legacy
@@ -11507,9 +11557,17 @@ function handleCancelHumanApproval(id: number, body: Record<string, unknown>, re
 
   const requesterPeer = getPeer(existing.requester_id);
   const headerValues: string[] = [];
-  for (const headerName of ["X-Peers-Id", "X-Peer-Id"]) {
-    const headerValue = (req.headers.get(headerName) ?? "").trim();
-    if (headerValue) headerValues.push(headerValue);
+  // A peer token is its own actor: `decided_by` / headers may only repeat it,
+  // and the checks below then let it cancel only its own request (or its
+  // child's, as the parent host) unless the token's peer is a human.
+  const boundPeerId = bindPeerIdentity(req, body, ["decided_by"], []);
+  if (boundPeerId) {
+    headerValues.push(boundPeerId);
+  } else {
+    for (const headerName of ["X-Peers-Id", "X-Peer-Id"]) {
+      const headerValue = (req.headers.get(headerName) ?? "").trim();
+      if (headerValue) headerValues.push(headerValue);
+    }
   }
 
   let decidedByRaw = "";
@@ -22907,8 +22965,45 @@ function resolveMcpBoundPeerId(req: Request, url: URL, oauthAlias = ""): string 
   return resolved ? resolved.id : headerPeer;
 }
 
-async function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId: string, vaultBotKey = ""): Promise<unknown> {
+/**
+ * `/mcp?peer=` / `?alias=` / `?name=` on a peer-token session must name the
+ * token's own peer (by id, or by its current alias case-insensitively).
+ */
+function assertMcpUrlPeerClaims(url: URL, tokenPeerId: string): void {
+  const own = getPeer(tokenPeerId);
+  const ownAlias = (own?.alias ?? "").trim().toLowerCase();
+  for (const key of ["peer", "alias", "name"]) {
+    if (!url.searchParams.has(key)) continue;
+    const value = (url.searchParams.get(key) ?? "").trim();
+    if (!value || value === tokenPeerId || (ownAlias && value.toLowerCase() === ownAlias)) continue;
+    throw new PeerTokenIdentityError(`?${key}= does not match this peer token`);
+  }
+}
+
+async function executeMcpTool(
+  name: string,
+  args: Record<string, unknown>,
+  boundPeerId: string,
+  vaultBotKey = "",
+  strictSender = false,
+): Promise<unknown> {
   const resolveSender = (explicit: unknown): string => {
+    // Peer-token session: the sender is the token's peer, full stop. An
+    // explicit id that resolves anywhere else is a spoof, not a fallback.
+    if (strictSender) {
+      if (explicit === undefined || explicit === null || explicit === "") return boundPeerId;
+      const claimed = typeof explicit === "string" ? explicit.trim() : "";
+      let resolvedId = claimed;
+      if (claimed && claimed !== boundPeerId) {
+        try {
+          resolvedId = (resolveRecipient(claimed) ?? resolvePeer(claimed))?.id ?? claimed;
+        } catch {
+          resolvedId = claimed;
+        }
+      }
+      if (resolvedId !== boundPeerId) throw new PeerTokenIdentityError("from_id does not match this peer token");
+      return boundPeerId;
+    }
     const raw = typeof explicit === "string" && explicit.trim() ? explicit.trim() : boundPeerId;
     if (!raw) return "";
     const p = resolveRecipient(raw) ?? resolvePeer(raw);
@@ -23070,7 +23165,7 @@ async function executeMcpTool(name: string, args: Record<string, unknown>, bound
       return { ok: true, task: handlePatchTask(tid, patchBody) };
     }
     case "record_shared_state": {
-      const raw = args.bot_id ?? boundPeerId;
+      const raw = strictSender ? resolveSender(args.bot_id) : (args.bot_id ?? boundPeerId);
       const bot_id = raw ? sharedStateBotId(raw) : "hub";
       return recordSharedState({ ...args, bot_id });
     }
@@ -23107,6 +23202,8 @@ async function executeMcpTool(name: string, args: Record<string, unknown>, bound
       if (typeof args.name === "string") roomBody.name = args.name;
       if (typeof args.id === "string" && args.id.trim()) roomBody.id = args.id.trim();
       if (args.bot_relay === true) roomBody.bot_relay = true;
+      // A peer-token room is created by that peer, not by "dashboard".
+      if (strictSender) roomBody.created_by = boundPeerId;
       return createOrUpsertChatRoom(roomBody);
     }
     default:
@@ -23114,7 +23211,7 @@ async function executeMcpTool(name: string, args: Record<string, unknown>, bound
   }
 }
 
-async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string, vaultBotKey = ""): Promise<{ response: Record<string, unknown> | null; sessionId?: string }> {
+async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string, vaultBotKey = "", strictSender = false): Promise<{ response: Record<string, unknown> | null; sessionId?: string }> {
   const id = "id" in msg ? msg.id : undefined;
   const method = typeof msg.method === "string" ? msg.method : "";
   const params = (msg.params && typeof msg.params === "object" && !Array.isArray(msg.params))
@@ -23156,7 +23253,7 @@ async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: st
           : {};
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
         try {
-          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey);
+          const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender);
           return {
             response: ok({
               content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
@@ -23205,10 +23302,21 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400 });
   }
   let boundPeerId = "";
+  // A peer token already names the MCP sender. `?peer=` / `?alias=` may only
+  // repeat it (no alias-peer auto-creation), and every tool's explicit
+  // from_id / peer_id / bot_id must match it (strict sender, see executeMcpTool).
+  const tokenPeerId = boundPeerIdFor(req);
+  const strictSender = Boolean(tokenPeerId);
   try {
-    const oauthAccess = mcpOAuth.accessInfoForRequest(req, url);
-    boundPeerId = resolveMcpBoundPeerId(req, url, oauthAccess?.alias ?? "");
+    if (tokenPeerId) {
+      assertMcpUrlPeerClaims(url, tokenPeerId);
+      boundPeerId = tokenPeerId;
+    } else {
+      const oauthAccess = mcpOAuth.accessInfoForRequest(req, url);
+      boundPeerId = resolveMcpBoundPeerId(req, url, oauthAccess?.alias ?? "");
+    }
   } catch (e) {
+    if (e instanceof PeerTokenIdentityError) return peerTokenForbiddenResponse(e.message);
     if (e instanceof AliasValidationError || e instanceof PeerNotFoundError) {
       const reqId = (parsed && typeof parsed === "object" && !Array.isArray(parsed) && "id" in parsed)
         ? ((parsed as Record<string, unknown>).id ?? null)
@@ -23240,7 +23348,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
     const responses: Record<string, unknown>[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey);
+      const r = await handleMcpRpcMessage(item as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender);
       if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
       if (r.response) responses.push(r.response);
     }
@@ -23250,7 +23358,7 @@ async function handleMcpRequest(req: Request, url: URL): Promise<Response> {
   if (!parsed || typeof parsed !== "object") {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, { status: 400 });
   }
-  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey);
+  const r = await handleMcpRpcMessage(parsed as Record<string, unknown>, boundPeerId, mcpVaultBotKey, strictSender);
   if (r.sessionId) headers["Mcp-Session-Id"] = r.sessionId;
   if (!r.response) return new Response(null, { status: 202, headers });
   return new Response(JSON.stringify(r.response), { status: 200, headers });
@@ -24642,6 +24750,16 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (caller?.kind === "peer" && !isPeerTokenAllowedRoute(method, path, caller.role)) {
       return peerTokenForbiddenResponse();
     }
+    // A peer token proves the caller; an `X-Peers-Id` naming someone else is
+    // a spoof on every route (handlers read it as the actor/sender hint).
+    if (caller?.kind === "peer") {
+      try {
+        assertHeaderPeerClaim(req, caller.peerId);
+      } catch (e) {
+        if (e instanceof PeerTokenIdentityError) return peerTokenForbiddenResponse(e.message);
+        throw e;
+      }
+    }
     const tokenOk = caller !== null || mcpAccessOk;
     if (!tokenOk && !telephonyWebhookSecretBypass && !hubbotReportHtmlSigBypass) {
       if (clientDirectAlias) {
@@ -24753,6 +24871,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     const sharedStateRoute = /^\/api\/shared-states\/(\d+)$/.exec(path);
     if (method === "POST" && path === "/api/shared-states") {
       const body = await readJsonObject(req);
+      // A peer token records shared state only as itself.
+      bindPeerIdentity(req, body, ["bot_id", "from_id"]);
       const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
       const result = recordSharedState({ ...body, bot_id: rawBot });
       return Response.json({ ok: true, ...result }, { status: 201 });
@@ -25574,7 +25694,10 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(patchPeer(decodeURIComponent(peerRoute[1]), body));
       }
       if (method === "PATCH" && roomRoute) {
-        return Response.json(patchChatRoom(decodeURIComponent(roomRoute[1]), body, { actorId: peerActorIdFromRequest(req) }));
+        // Same actor binding as POST /update-room: the room stays shared, the
+        // actor is the token's peer (never human/CEO by omission).
+        const boundActor = bindPeerIdentity(req, body, ["actor", "updated_by", "by"], []);
+        return Response.json(patchChatRoom(decodeURIComponent(roomRoute[1]), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }));
       }
       if (method === "PATCH" && path === "/api/topic-colors") {
         return Response.json(patchTopicColor(body));
@@ -25598,7 +25721,10 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(result, { status: 201 });
       }
       if (method === "PATCH" && taskRoute) {
-        return Response.json(handlePatchTask(Number(taskRoute[1]), body, { actorId: peerActorIdFromRequest(req) }));
+        // Assignees stay free (bots delegate to each other); only the actor
+        // that the CEO completion guard reads is bound to the token's peer.
+        const boundActor = bindPeerIdentity(req, body, ["actor", "updated_by", "by"], []);
+        return Response.json(handlePatchTask(Number(taskRoute[1]), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }));
       }
       if (method === "PATCH" && scheduleRoute) {
         const result = handlePatchBotSchedule(Number(scheduleRoute[1]), body);
@@ -25631,6 +25757,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           return Response.json(ensureObjectThreadRoom(kindRaw as "task" | "schedule" | "approval", id), { status: 200 });
         }
         case "/api/rooms":
+          bindPeerIdentity(req, body, ROOM_CREATOR_KEYS);
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
         case "/api/schedule-series": {
           const result = handlePostScheduleSeries(body);
@@ -25640,11 +25767,16 @@ async function route(req: Request, url: URL): Promise<Response> {
           const result = handlePostBotSchedule(body);
           return Response.json(result.payload, { status: result.status });
         }
-        case "/api/tasks":
-          return Response.json(handleCreateTask(body), { status: 201 });
+        case "/api/tasks": {
+          // created_by would otherwise default to "dashboard" (human/CEO).
+          const boundCreator = bindPeerIdentity(req, body, ["created_by", "from_id"], ["created_by"]);
+          return Response.json(handleCreateTask(body, boundCreator ?? undefined), { status: 201 });
+        }
         case "/api/tasks/split-from-room":
           return handleSplitTaskFromRoom(body);
         case "/api/approvals": {
+          // A bot asks for approval only as itself (never as hubbot / another bot).
+          bindPeerIdentity(req, body, ["requester_id"]);
           const result = handleCreateHumanApproval(body);
           return Response.json({ ok: true, approval: result.approval }, { status: 201 });
         }
@@ -25659,6 +25791,9 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/system/update":
           return await handleSystemUpdate();
         case "/api/messages": {
+          // Without this a peer token that omits from_id would post as
+          // "dashboard" (human/CEO); to_id / to_ids stay free.
+          bindPeerIdentity(req, body, SENDER_KEYS);
           if (typeof body.text !== "string") {
             throw new RequestValidationError("to_id and text must be strings");
           }
@@ -26090,6 +26225,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           return Response.json({ ok: true, id, from_id: fromId, from_alias: fromAlias, to_id: target.id, to_alias: target.alias, room_id: effectiveRoomId, reply_to_id: effectiveReplyToId }, { status: 201 });
         }
         case "/api/ack-messages":
+          bindPeerIdentity(req, body, ["peer_id", "id"], ["peer_id"]);
           return Response.json(handleAckMessages(body));
         case "/api/messages/read": {
           if (!Array.isArray(body.ids) || body.ids.length > 100) {
@@ -26128,10 +26264,13 @@ async function route(req: Request, url: URL): Promise<Response> {
           return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } });
         }
         case "/heartbeat":
+          bindPeerIdentity(req, body, PEER_SELF_KEYS);
           return Response.json(handleHeartbeat(body));
         case "/activity":
+          bindPeerIdentity(req, body, PEER_SELF_KEYS);
           return Response.json(handleActivity(body));
         case "/set-summary":
+          bindPeerIdentity(req, body, PEER_SELF_KEYS);
           handleSetSummary(body);
           return Response.json({ ok: true });
         case "/set-alias": {
@@ -26148,8 +26287,12 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/list-peers":
           return Response.json(handleListPeers(body));
         case "/send-message":
+          // Sender is the token's peer; to_id stays free for bot-to-bot messaging.
+          bindPeerIdentity(req, body, SENDER_KEYS);
           return Response.json(handleSendMessage(body));
         case "/api/proactive": {
+          // peer_id / reply_to_peer_id are sender hints here, not targets.
+          bindPeerIdentity(req, body, ["from_id", "peer_id", "reply_to_peer_id"]);
           const rawFrom = typeof body.from_id === "string" ? body.from_id.trim() : "";
           const rawText = typeof body.text === "string" ? body.text : "";
           if (!rawFrom || !rawText.trim()) {
@@ -26180,6 +26323,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           );
         }
         case "/poll-messages":
+          bindPeerIdentity(req, body, PEER_SELF_KEYS);
           return Response.json(handlePollMessages(body));
         case "/mark-message-delivered":
           if (!Number.isInteger(body.id) || body.id <= 0) {
@@ -26196,13 +26340,16 @@ async function route(req: Request, url: URL): Promise<Response> {
           return Response.json({ tasks: listTasks(lim, st, asg), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() });
         }
         case "/create-task":
+          bindPeerIdentity(req, body, ["created_by", "from_id"], ["created_by", "from_id"]);
           return Response.json(handleCreateTask(body, typeof body.from_id === "string" && body.from_id.trim() ? body.from_id.trim() : "peer"), { status: 201 });
         case "/update-task":
           if (!Number.isInteger(body.id) || Number(body.id) <= 0) {
             throw new RequestValidationError("id must be a positive integer");
           }
-          return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body, { actorId: peerActorIdFromRequest(req) }) });
+          const boundActor = bindPeerIdentity(req, body, ["actor", "updated_by", "by"], []);
+          return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }) });
         case "/record-shared-state": {
+          bindPeerIdentity(req, body, ["bot_id", "from_id"]);
           const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
           return Response.json({ ok: true, ...recordSharedState({ ...body, bot_id: rawBot }) }, { status: 201 });
         }
@@ -26225,6 +26372,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           return queryRoomMessagesResponse(req, decodedRoom, limit, beforeId);
         }
         case "/create-room":
+          bindPeerIdentity(req, body, ROOM_CREATOR_KEYS);
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
         case "/update-room": {
           const rawRoomId = typeof body.id === "string" ? body.id.trim() : "";
