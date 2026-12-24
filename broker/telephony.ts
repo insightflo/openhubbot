@@ -22,6 +22,8 @@ export interface TelephonyDeps {
   hubToken: string;
   validToken: (candidate: string) => boolean;
   verifyCloudflareAccess: (req: Request) => Promise<string | null>;
+  /** The auth gate already resolved this request to the hub operator. */
+  isHubAuthenticated: (req: Request) => boolean;
   getAllowedMcpHosts: () => string[];
   inferPublicOrigin: (req: Request, url: URL) => string;
   insertMessageRow: (
@@ -80,6 +82,7 @@ export function createTelephonyModule(deps: TelephonyDeps) {
     hubToken: HUB_TOKEN,
     validToken,
     verifyCloudflareAccess,
+    isHubAuthenticated,
     getAllowedMcpHosts,
     inferPublicOrigin,
     insertMessageRow,
@@ -283,7 +286,9 @@ function telephonyJsonResponse(body: unknown, init?: ResponseInit): Response {
 }
 
 async function hasTelephonyManagementAuth(req: Request): Promise<boolean> {
-  return (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req))) || Boolean(await verifyCloudflareAccess(req));
+  return isHubAuthenticated(req)
+    || (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req)))
+    || Boolean(await verifyCloudflareAccess(req));
 }
 
 function writeStoredTelephonyConfig(config: TelephonyConfigStored): void {
