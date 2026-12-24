@@ -3706,6 +3706,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ceo-inbox-empty{margin:28px 10px;padding:24px 14px;border:1px dashed var(--border);border-radius:14px;color:var(--muted);text-align:center;line-height:1.5}
 .ceo-inbox-status{padding:8px 14px;border-top:1px solid var(--border);min-height:32px;font-size:11.5px;color:var(--muted);background:var(--chrome-bg)}
 .ceo-inbox-drawer .kt-approval-card{margin:0}
+.ceo-inbox-drawer .kt-approval-card.is-focus-target{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 28%,transparent)}
 .ceo-inbox-respond-bar{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--panel-2);min-width:0}
 .ceo-inbox-clear-all-btn{min-height:32px;min-width:0;padding:5px 11px;border-radius:8px;border:1px solid var(--border);background:var(--btn-bg);color:var(--text);font-size:11.5px;font-weight:700;line-height:1.2;transition:transform .14s ease-out,opacity .14s ease-out}
 .ceo-inbox-clear-all-btn:hover{border-color:var(--accent);background:var(--card-selected-bg);color:var(--text)}
@@ -13001,6 +13002,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   }
  } catch (error) {
   if (error && error.status === 409) {
+   if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
    try { await refresh(); } catch {}
    try { await refreshCeoInbox(); } catch {}
@@ -13011,6 +13013,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   for (const inp of inputs) inp.disabled = false;
   return;
  }
+ if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
  if (typeof clearApprovalSecretInputs === 'function') clearApprovalSecretInputs(card || (typeof document !== 'undefined' ? document : null));
  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
@@ -13028,9 +13031,11 @@ async function submitApprovalCancel(ap, card = null) {
    method: 'POST',
    body: JSON.stringify({ decided_by: (mePeer() && mePeer().id) || 'dashboard' }),
   });
+  if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
   if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  } catch (error) {
   if (error && error.status === 409) {
+   if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    try { await refresh(); } catch {}
    try { await refreshCeoInbox(); } catch {}
    return;
@@ -21976,7 +21981,38 @@ const ceoInboxState = {
  open: false,
  refreshTimer: null,
  refreshInFlight: null,
+ focusApproval: null,
+ focusApprovalNeedsScroll: false,
+ focusApprovalSettled: false,
 };
+function clearCeoInboxFocusApproval(id) {
+ const current = ceoInboxState.focusApproval;
+ if (!current || current.id == null) return false;
+ if (id != null && Number(current.id) !== Number(id)) return false;
+ ceoInboxState.focusApproval = null;
+ ceoInboxState.focusApprovalNeedsScroll = false;
+ ceoInboxState.focusApprovalSettled = false;
+ return true;
+}
+function ceoInboxReconcileFocusRefresh(data, sentFocusId, hasFocusApproval) {
+ if (sentFocusId == null || !hasFocusApproval) return { clearFocus: false, settled: false };
+ const decideRows = data && Array.isArray(data.decide) ? data.decide : [];
+ const present = decideRows.some(row => row && Number(row.id) === Number(sentFocusId));
+ return present ? { clearFocus: false, settled: true } : { clearFocus: true, settled: false };
+}
+function ceoInboxFocusSelection(items, focusApproval, settled = false) {
+ const list = Array.isArray(items) ? items.slice() : [];
+ if (!focusApproval || focusApproval.id == null) return { items: list, focus: null };
+ const focusId = Number(focusApproval.id);
+ const matching = list.findIndex(row => Number(row && row.id) === focusId);
+ if (matching >= 0 && text(list[matching].status || 'pending') !== 'pending') return { items: list, focus: null };
+ if (matching < 0) {
+  if (settled) return { items: list, focus: null };
+  return { items: [focusApproval, ...list], focus: focusApproval };
+ }
+ if (matching > 0) return { items: [list[matching], ...list.slice(0, matching), ...list.slice(matching + 1)], focus: focusApproval };
+ return { items: list, focus: focusApproval };
+}
 function ceoInboxViewerId() {
  const me = typeof mePeer === 'function' ? mePeer() : null;
  return me && me.id ? String(me.id) : '';
@@ -22092,6 +22128,9 @@ function closeCeoInboxDrawer(restoreFocus = true) {
  const drawer = $('ceoInboxDrawer');
  const btn = $('openCeoInboxBtn');
  ceoInboxState.open = false;
+ ceoInboxState.focusApproval = null;
+ ceoInboxState.focusApprovalNeedsScroll = false;
+ ceoInboxState.focusApprovalSettled = false;
  if (drawer) {
   drawer.classList.remove('is-open');
   drawer.hidden = true;
@@ -22296,7 +22335,17 @@ function renderCeoInboxItems() {
  list.replaceChildren();
  const data = ceoInboxState.data || {};
  const lane = ceoInboxState.lane;
- const items = Array.isArray(data[lane]) ? data[lane] : [];
+ let items = Array.isArray(data[lane]) ? data[lane] : [];
+ if (lane === 'decide' && ceoInboxState.focusApproval && text(ceoInboxState.focusApproval.status || 'pending') !== 'pending') {
+  ceoInboxState.focusApproval = null;
+  ceoInboxState.focusApprovalNeedsScroll = false;
+ }
+ if (lane === 'decide' && ceoInboxState.focusApproval) {
+  const selection = ceoInboxFocusSelection(items, ceoInboxState.focusApproval, ceoInboxState.focusApprovalSettled);
+  items = selection.items;
+  if (!selection.focus) clearCeoInboxFocusApproval();
+ }
+ const focusCardId = lane === 'decide' && ceoInboxState.focusApproval ? Number(ceoInboxState.focusApproval.id) : null;
  const showRespondClearAll = lane === 'respond' && items.length > 0;
  const respondBar = $('ceoInboxRespondBar');
  if (respondBar) respondBar.hidden = !showRespondClearAll;
@@ -22314,6 +22363,10 @@ function renderCeoInboxItems() {
    if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('inbox');
    const card = renderApprovalCard({...item, status: item.status || 'pending'});
    if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('chat');
+   if (card && focusCardId !== null && Number(item.id) === focusCardId) {
+    if (card.classList && typeof card.classList.add === 'function') card.classList.add('is-focus-target');
+    card.tabIndex = -1;
+   }
    if (card) list.append(card);
    continue;
   }
@@ -22360,6 +22413,24 @@ function renderCeoInboxItems() {
   list.append(btn);
  }
  restoreCeoInboxApprovalDrafts();
+ if (focusCardId !== null && ceoInboxState.focusApprovalNeedsScroll && !ceoInboxState.loading) {
+  const focusId = focusCardId;
+  ceoInboxState.focusApprovalNeedsScroll = false;
+  requestAnimationFrame(() => {
+   const currentFocus = ceoInboxState.focusApproval;
+   if (!currentFocus || Number(currentFocus.id) !== focusId) return;
+   const card = list.querySelector('[data-approval-id="' + focusId + '"]');
+   if (!card) return;
+   card.tabIndex = -1;
+   if (card.classList && typeof card.classList.add === 'function') card.classList.add('is-focus-target');
+   if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+   const field = typeof card.querySelector === 'function' ? card.querySelector('input:not([type="hidden"]), textarea') : null;
+   const target = field || card;
+   if (target && typeof target.focus === 'function') {
+    try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+   }
+  });
+ }
 }
 function renderCeoInbox() {
  syncCeoInboxText();
@@ -22573,8 +22644,20 @@ async function refreshCeoInbox({ silent = false } = {}) {
  params.set('limit', '50');
  const viewerId = ceoInboxViewerId();
  if (viewerId) params.set('viewer_id', viewerId);
+ const focusApproval = ceoInboxState.focusApproval;
+ let sentFocusId = null;
+ if (focusApproval && focusApproval.id != null && text(focusApproval.status || 'pending') === 'pending') {
+  sentFocusId = Number(focusApproval.id);
+  params.set('focus_approval_id', String(focusApproval.id));
+ }
  const promise = api('/api/inbox?' + params.toString()).then(data => {
   ceoInboxState.data = data && typeof data === 'object' ? data : null;
+  if (sentFocusId != null) {
+   const current = ceoInboxState.focusApproval;
+   const reconciliation = ceoInboxReconcileFocusRefresh(ceoInboxState.data, sentFocusId, Boolean(current && current.id != null && Number(current.id) === sentFocusId));
+   if (reconciliation.clearFocus) clearCeoInboxFocusApproval(sentFocusId);
+   else if (reconciliation.settled) ceoInboxState.focusApprovalSettled = true;
+  }
  }).catch(() => {
   if (!ceoInboxState.data) updateCeoInboxBadge({total_action: 0});
  }).finally(() => {
@@ -31480,7 +31563,6 @@ function focusWorkspaceApprovalCard(approval) {
  const id = Number(approval.id);
  const md = document.getElementById('messengerDialog'); if (md && md.open) md.close();
  ceoInboxState.lane = 'decide';
- openCeoInboxDrawer();
  const item = {
   key: 'approval:' + id,
   id,
@@ -31503,14 +31585,11 @@ function focusWorkspaceApprovalCard(approval) {
  if (!ceoInboxState.data || typeof ceoInboxState.data !== 'object') ceoInboxState.data = { decide: [] };
  if (!Array.isArray(ceoInboxState.data.decide)) ceoInboxState.data.decide = [];
  if (!ceoInboxState.data.decide.some(row => Number(row && row.id) === id)) ceoInboxState.data.decide.unshift(item);
+ ceoInboxState.focusApproval = item;
+ ceoInboxState.focusApprovalNeedsScroll = true;
+ ceoInboxState.focusApprovalSettled = false;
+ openCeoInboxDrawer();
  renderCeoInbox();
- requestAnimationFrame(() => {
-  const card = document.querySelector('#ceoInboxList [data-approval-id="' + id + '"]');
-  if (!card) return;
-  card.tabIndex = -1;
-  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  try { card.focus({ preventScroll: true }); } catch { try { card.focus(); } catch {} }
- });
  return true;
 }
 async function openWorkspaceObjectRoute(route, generation) {

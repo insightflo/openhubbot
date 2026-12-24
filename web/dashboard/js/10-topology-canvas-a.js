@@ -992,6 +992,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   }
  } catch (error) {
   if (error && error.status === 409) {
+   if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
    try { await refresh(); } catch {}
    try { await refreshCeoInbox(); } catch {}
@@ -1002,6 +1003,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   for (const inp of inputs) inp.disabled = false;
   return;
  }
+ if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
  if (typeof clearApprovalSecretInputs === 'function') clearApprovalSecretInputs(card || (typeof document !== 'undefined' ? document : null));
  if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
@@ -1019,9 +1021,11 @@ async function submitApprovalCancel(ap, card = null) {
    method: 'POST',
    body: JSON.stringify({ decided_by: (mePeer() && mePeer().id) || 'dashboard' }),
   });
+  if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
   if (typeof clearApprovalFormDraft === 'function') clearApprovalFormDraft(ap.id);
  } catch (error) {
   if (error && error.status === 409) {
+   if (typeof clearCeoInboxFocusApproval === 'function') clearCeoInboxFocusApproval(ap.id);
    try { await refresh(); } catch {}
    try { await refreshCeoInbox(); } catch {}
    return;
