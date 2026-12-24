@@ -23,7 +23,7 @@ Central index for self-hosting an OpenHubBot (formerly `peers-bridge`) hub, conn
 | Guide | Summary |
 | :--- | :--- |
 | [Local Hub](./local-hub.md) | Run `$0` self-hosted hubs on macOS, Linux, or Windows via Bun or Docker, plus LAN, Tailscale Serve, and Cloudflare Tunnel exposure. |
-| [Coolify & Docker](./coolify.md) | Deploy the multi-arch GHCR container (`ghcr.io/insightflo/peers-bridge:latest`) behind Coolify/Dokploy with persistent `/data` volumes and HTTPS. |
+| [Coolify & Docker](./coolify.md) | Deploy the multi-arch GHCR container (`ghcr.io/insightflo/openhubbot:latest`) behind Coolify/Dokploy with persistent `/data` volumes and HTTPS. |
 | [Ollama & Open WebUI](./ollama-openwebui.md) | Connect local OpenAI-compatible models, Ollama runtimes, and Open WebUI workflows to your hub. |
 
 ## 3. Bot Connections

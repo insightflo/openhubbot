@@ -155,7 +155,7 @@ sh scripts/install.sh --uninstall # macOS/Linux: peers CLI 제거
 - **클라이언트 상태:** `~/.peers-bridge/client[/<slug>]/state.json`은 `0600` 권한으로 저장되며 `peer_id`, `alias`, `sessions`, `inbox_index`만 저장합니다. 토큰은 절대 이 파일에 기록하지 않습니다.
 - **토큰 보관 위치:** 토큰은 `0600` 권한의 `hub.env` 또는 `client.env`, `CLAUDE_PEERS_HUB_TOKEN` / `CLAUDE_PEERS_BROKER_AUTH` 환경 변수, `0600`으로 작성된 CLI MCP 설정에만 보관합니다. CLI 출력에서는 `[REDACTED]`로 가려지며 git에 커밋하면 안 됩니다.
 - **기본 네트워크 노출:** 허브는 기본적으로 `127.0.0.1:7899`(`CLAUDE_PEERS_PORT`)에 바인딩되어 로컬에서만 접근할 수 있습니다. 강력한 `CLAUDE_PEERS_HUB_TOKEN`이 없으면 `0.0.0.0` 바인딩이 거부됩니다.
-- **원격 접속:** 폰이나 원격 기기에서 쓰려면 Tailscale Serve(`tailscale serve --bg 7899`), Cloudflare Tunnel(`cloudflared tunnel --url http://127.0.0.1:7899`), 또는 HTTPS 플랫폼·프록시 뒤의 Docker 이미지(`ghcr.io/insightflo/peers-bridge:latest`)로 허브를 HTTPS로 노출하고 클라이언트에는 `https://<your-hub>`를 사용하세요.
+- **원격 접속:** 폰이나 원격 기기에서 쓰려면 Tailscale Serve(`tailscale serve --bg 7899`), Cloudflare Tunnel(`cloudflared tunnel --url http://127.0.0.1:7899`), 또는 HTTPS 플랫폼·프록시 뒤의 Docker 이미지(`ghcr.io/insightflo/openhubbot:latest`)로 허브를 HTTPS로 노출하고 클라이언트에는 `https://<your-hub>`를 사용하세요.
 
 ---
 
@@ -172,7 +172,7 @@ sh scripts/install.sh --uninstall # macOS/Linux: peers CLI 제거
   &nbsp;
   <a href="https://render.com/deploy?repo=https://github.com/insightflo/openhubbot"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
   &nbsp;
-  <a href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/peers-bridge:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D="><img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" height="32"></a>
+  <a href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/openhubbot:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D="><img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" height="32"></a>
 </p>
 
 | 플랫폼 | 설정 파일 | 예상 비용 (24/7 + `/data`) | 설정 안내 |
@@ -182,7 +182,7 @@ sh scripts/install.sh --uninstall # macOS/Linux: peers CLI 제거
 | **Render** | [`render.yaml`](./render.yaml) | 월 ~$7.25 (`Starter` + 1 GB) | 클릭만으로 토큰·HTTPS·`/data` 디스크까지 자동 구성. 배포 후 **Environment** 탭에서 토큰 복사. |
 | **Koyeb** | GHCR 1클릭 URL | 무료(체험) / 월 ~$2.7+ | 배포 전 `CLAUDE_PEERS_HUB_TOKEN`에 강력한 무작위 값(예: `openssl rand -hex 32`)을 설정하세요 — 유효한 토큰이 없으면 허브가 `0.0.0.0` 바인딩을 거부합니다. 영구 저장 시 `/data` 볼륨을 연결하세요. |
 | **Fly.io** | [`fly.toml`](./fly.toml) | 월 ~$2~$3 (도쿄 `nrt` + 1 GB) | `fly launch --copy-config --no-deploy && fly secrets set CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" && fly deploy` |
-| **ClawCloud Run** | GHCR 이미지 | **$0/월** (GitHub 180일+ $5 크레딧) | `ghcr.io/insightflo/peers-bridge:latest` (포트 `7899`) + `/data` 볼륨 + `CLAUDE_PEERS_HUB_TOKEN` 지정. |
+| **ClawCloud Run** | GHCR 이미지 | **$0/월** (GitHub 180일+ $5 크레딧) | `ghcr.io/insightflo/openhubbot:latest` (포트 `7899`) + `/data` 볼륨 + `CLAUDE_PEERS_HUB_TOKEN` 지정. |
 | **Docker / Coolify / Dokploy** | [`docker-compose.yml`](./docker-compose.yml) | 셀프호스트 (Oracle A1 무료 VM 등) | 멀티아키텍처(`amd64`/`arm64`): `CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" docker compose up -d` |
 
 <details>
@@ -214,7 +214,7 @@ docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
   -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
-  ghcr.io/insightflo/peers-bridge:latest
+  ghcr.io/insightflo/openhubbot:latest
 ```
 
 브라우저에서 **`http://127.0.0.1:7899/dashboard`**(업무 현황판은 `/board`)를 열면 바로 사용할 수 있습니다. POSIX 호환 셸(`sh`, `bash`, `zsh`)에서 env 파일을 읽어 허브 상태를 언제든 확인할 수 있습니다:

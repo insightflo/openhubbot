@@ -63,7 +63,7 @@ docker run -d --name peers-bridge --restart unless-stopped \
   -e CLAUDE_PEERS_HOST=0.0.0.0 \
   -e CLAUDE_PEERS_DB=/data/peers.db \
   -e CLAUDE_PEERS_ATTACHMENT_DIR=/data/attachments \
-  ghcr.io/insightflo/peers-bridge:latest
+  ghcr.io/insightflo/openhubbot:latest
 ```
 
 ### 3. Expose Over Private HTTPS with Tailscale Serve

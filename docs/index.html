@@ -1273,7 +1273,7 @@ bun broker.remote-hub.ts</pre>
                   <a class="deploy-chip" href="https://railway.com/new?repo=https://github.com/insightflo/openhubbot" target="_blank" rel="noopener noreferrer">Railway <small>~$1-3/mo</small></a>
                   <a class="deploy-chip" href="https://zeabur.com/templates?template=https://raw.githubusercontent.com/insightflo/openhubbot/main/zeabur.yaml" target="_blank" rel="noopener noreferrer">Zeabur <small>자동 토큰</small></a>
                   <a class="deploy-chip" href="https://render.com/deploy?repo=https://github.com/insightflo/openhubbot" target="_blank" rel="noopener noreferrer">Render <small>자동 디스크</small></a>
-                  <a class="deploy-chip" href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/peers-bridge:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D=" target="_blank" rel="noopener noreferrer">Koyeb <small>Docker</small></a>
+                  <a class="deploy-chip" href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/openhubbot:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D=" target="_blank" rel="noopener noreferrer">Koyeb <small>Docker</small></a>
                   <a class="deploy-chip" href="https://github.com/insightflo/openhubbot/blob/main/fly.toml" target="_blank" rel="noopener noreferrer">Fly.io <small>~$2-3/mo</small></a>
                   <a class="deploy-chip" href="https://run.claw.cloud/" target="_blank" rel="noopener noreferrer">ClawCloud <small>$0/mo GHCR</small></a>
                   <a class="deploy-chip" href="https://github.com/insightflo/openhubbot/blob/main/docs/coolify.md" target="_blank" rel="noopener noreferrer">Coolify <small>Self-hosted</small></a>
@@ -1290,12 +1290,12 @@ bun broker.remote-hub.ts</pre>
               <div id="s1-panel-docker" role="tabpanel" aria-labelledby="s1-tab-docker" data-s1-panel="docker" hidden>
                 <p data-i18n="s1_docker_desc">이미 Docker가 있다면 빌드 없이 공식 멀티아키텍처 이미지로 바로 시작할 수 있습니다.</p>
                 <div class="code-card">
-                  <button type="button" class="copy-btn" data-copy='docker run -d --name peers-bridge --restart unless-stopped -p 127.0.0.1:7899:7899 -v peers_data:/data -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" ghcr.io/insightflo/peers-bridge:latest' data-i18n="copy">복사</button>
+                  <button type="button" class="copy-btn" data-copy='docker run -d --name peers-bridge --restart unless-stopped -p 127.0.0.1:7899:7899 -v peers_data:/data -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" ghcr.io/insightflo/openhubbot:latest' data-i18n="copy">복사</button>
                   <pre>docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
   -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
-  ghcr.io/insightflo/peers-bridge:latest</pre>
+  ghcr.io/insightflo/openhubbot:latest</pre>
                 </div>
               </div>
 

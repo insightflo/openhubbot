@@ -122,7 +122,7 @@ const kDeployProviders = <DeployProvider>[
       'Enter the generated HTTPS URL and token in the app to connect.',
     ],
     deployUrl:
-        'https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/peers-bridge:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D=',
+        'https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/openhubbot:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D=',
   ),
   DeployProvider(
     id: 'clawcloud',
@@ -135,12 +135,12 @@ const kDeployProviders = <DeployProvider>[
     summaryEn:
         'GitHub accounts 180+ days old receive \$5/mo in free credit — enough for 24/7 hosting in Singapore or Tokyo.',
     steps: [
-      'ClawCloud Run → App Launchpad에서 이미지 ghcr.io/insightflo/peers-bridge:latest 를 입력합니다.',
+      'ClawCloud Run → App Launchpad에서 이미지 ghcr.io/insightflo/openhubbot:latest 를 입력합니다.',
       '포트 7899(Public Access ON), Local Storage /data, 환경변수 CLAUDE_PEERS_HUB_TOKEN을 지정하세요.',
       '발급된 HTTPS 주소와 토큰을 앱에 입력하면 24시간 무료 허브 완성!',
     ],
     stepsEn: [
-      'Open ClawCloud Run → App Launchpad and enter image ghcr.io/insightflo/peers-bridge:latest.',
+      'Open ClawCloud Run → App Launchpad and enter image ghcr.io/insightflo/openhubbot:latest.',
       'Set port 7899 (Public Access ON), Local Storage /data, and env var CLAUDE_PEERS_HUB_TOKEN.',
       'Enter the generated HTTPS URL and token in the app for a 24/7 free hub!',
     ],
