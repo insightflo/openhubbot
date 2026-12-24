@@ -186,15 +186,12 @@ class HubApiClient {
     return query == null ? parsed : parsed.replace(queryParameters: query);
   }
 
+  /// Never carries credentials: callers must authenticate with [imageHeaders]
+  /// (or native request headers), not the URL.
   String attachmentUrl(String attachmentId, {bool inline = true}) {
-    final cleanToken = token.trim().replaceFirst(RegExp(r'^Bearer\s+'), '');
-    final query = <String, String>{
-      if (inline) 'inline': '1',
-      if (cleanToken.isNotEmpty) 'token': cleanToken,
-    };
     return _uri(
       '/attachments/${Uri.encodeComponent(attachmentId)}',
-      query,
+      inline ? const {'inline': '1'} : null,
     ).toString();
   }
 
