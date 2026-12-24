@@ -649,7 +649,7 @@ class BotInspectorStaticTests(unittest.TestCase):
         rooms_js = ROOMS_MODULE_PATH.read_text(encoding="utf-8")
         for ko, en in (
             ("'사이드 채팅 ' + children.length + '건'", "children.length + ' side chats'"),
-            ("'에 새 사이드 채팅(업무 주제방) 만들기'", "'Create a new side chat (task topic room) with ' + directEntry.cfg.name"),
+            ("'에 새 사이드 채팅(주제방) 만들기'", "'Create a new side chat (topic room) with ' + directEntry.cfg.name"),
         ):
             with self.subTest(sidechat_label=ko):
                 self.assertIn(ko, rooms_js)

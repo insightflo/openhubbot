@@ -573,7 +573,7 @@ console.log(JSON.stringify({
         self.assertLess(head_block.index('id="ktmNewGroup"'), head_block.index('id="ktmMobileMoreRoomsBtn"'))
 
     def test_hidden_toggle_button_in_sidebar_filters(self) -> None:
-        btn = re.search(r'<button[^>]*id="ktmHiddenToggleBtn"[^>]*>\s*\uc228\uae40 OFF\s*</button>', self.html)
+        btn = re.search(r'<button[^>]*id="ktmHiddenToggleBtn"[^>]*>\s*\uc228\uae34 \ubc29 \ubcf4\uae30\s*</button>', self.html)
         self.assertIsNotNone(btn)
         assert btn is not None
         self.assertIn('class="ktm-filter-pill ktm-hidden-toggle-btn"', btn.group(0))
@@ -597,11 +597,11 @@ console.log(JSON.stringify({
         self.assertIn("t('\ub354\ubcf4\uae30 (' + cnt + ')', 'More (' + cnt + ')')", self.html)
 
     def test_show_hidden_rooms_toggle_persisted(self) -> None:
-        # localStorage-backed \uc228\uae40 ON/OFF toggle, default off.
+        # localStorage-backed hidden-rooms toggle, default off.
         self.assertIn("localStorage.getItem('peers_bridge.showHiddenRooms') === '1'", self.html)
         self.assertIn("localStorage.setItem('peers_bridge.showHiddenRooms', showHiddenRooms ? '1' : '0')", self.html)
         self.assertIn('btn.setAttribute(\'aria-pressed\', String(showHiddenRooms));', self.html)
-        self.assertIn("t('\uc228\uae40 ON', 'Hidden ON')", self.html)
+        self.assertIn("t('\uc228\uae34 \ubc29 \ubcf4\uae30', 'Show hidden rooms')", self.html)
         # ON reveals hidden rooms inline (muted, with restore actions); OFF filters them.
         self.assertIn('showHiddenRooms ? 1 : 0,', self.html)
         self.assertIn(

@@ -101,7 +101,7 @@ function hubBotUiState(raw) {
  return { available: Boolean(hb), showSidebarRow: Boolean(hb), showSettings: Boolean(hb), showWelcomeCta: Boolean(hb), snapshot: hb };
 }
 function hubBotModeLabel(hb) {
- return hb && hb.mode === 'autonomous' ? t('AI 자율', 'AI Auto') : t('기본 모드', 'Basic');
+ return hb && hb.mode === 'autonomous' ? t('AI 자율', 'AI Auto') : t('LLM 미연결', 'LLM not connected');
 }
 function hubBotModeStatusLine(hb) {
  if (!hb) return '';
@@ -109,7 +109,7 @@ function hubBotModeStatusLine(hb) {
   const brain = [text(hb.provider), text(hb.model)].filter(Boolean).join('/');
   return t('AI 자율', 'AI Auto') + (brain ? ' · ' + brain : '');
  }
- return t('기본 모드 (무키)', 'Basic mode (no key)');
+ return t('LLM 미연결 (무키)', 'LLM not connected (no key)');
 }
 function hubBotActivityLine(hb) {
  if (!hb) return '';
@@ -301,7 +301,7 @@ function hubBotSettingsSummaryText(cfg, hb) {
  const model = text(src.model || (snap && snap.model)).trim();
  const brain = [provider, model].filter(Boolean).join('/');
  if (mode === 'autonomous') return t('현재: AI 자율 운영', 'Current: AI autonomous') + (brain ? ' · ' + brain : '');
- return t('현재: 1단계 기본 모드', 'Current: Stage 1 basic mode') + (brain ? ' · ' + brain : '');
+ return t('현재: LLM 미연결', 'Current: LLM not connected') + (brain ? ' · ' + brain : '');
 }
 // --- HubBot decision model helpers (3-stage off/shadow/on) ---
 const HUBBOT_DECISION_MODES = Object.freeze(['off', 'shadow', 'on']);
@@ -1853,7 +1853,7 @@ async function installHubBotDecisionLocalModel(model, providerId) {
  }
 }
 async function resetHubBotConfig() {
- if (!window.confirm(t('허브봇 설정을 지우고 1단계 기본 모드로 돌아갈까요?', 'Clear HubBot settings and return to Stage 1 basic mode?'))) return;
+ if (!window.confirm(t('허브봇 설정을 지우고 LLM 미연결 상태로 돌아갈까요?', 'Clear HubBot settings and return to LLM not connected?'))) return;
  const btn = $('hubbotResetBtn');
  if (btn) { btn.disabled = true; btn.setAttribute('aria-busy', 'true'); }
  try {
@@ -1863,7 +1863,7 @@ async function resetHubBotConfig() {
   stopHubBotAuthPolling();
   renderHubBotAuthCard();
   syncHubBotDialog();
-  setHubBotSettingsStatus(t('기본 모드로 초기화했습니다.', 'Reset to basic mode.'), 'success');
+  setHubBotSettingsStatus(t('LLM 미연결로 초기화했습니다.', 'Reset to LLM not connected.'), 'success');
   await refresh();
  } catch (error) {
   setHubBotSettingsStatus(error && error.message ? error.message : t('초기화하지 못했습니다.', 'Could not reset.'), 'error');

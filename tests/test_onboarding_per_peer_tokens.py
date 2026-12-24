@@ -478,6 +478,7 @@ out.globalCliSnippet = nodes.mcpSnippetBox.textContent;
 out.globalAuthBox = nodes.mcpAuthBox.textContent;
 out.globalPickleLabel = label('mcpCopyPickleTokenBtn');
 out.globalCloudLabel = label('mcpCopyCloudTokenBtn');
+out.globalAuthBtnLabel = label('mcpCopyAuthBtn');
 
 console.log(JSON.stringify(out));
 """
@@ -522,7 +523,8 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["cachedCloudLabel"], ["mcpCopyCloudTokenBtn", "이 봇 전용 토큰 복사", "Copy bot token"])
         self.assertEqual(out["globalPickleLabel"], ["mcpCopyPickleTokenBtn", "PW 복사 (허브 토큰)", "Copy PW (Hub Token)"])
         self.assertEqual(out["globalCloudLabel"], ["mcpCopyCloudTokenBtn", "허브 토큰 복사", "Copy Hub Token"])
-        self.assertEqual(out["authBtnLabel"], ["mcpCopyAuthBtn", "허브 토큰 복사", "Copy Hub Token"])
+        self.assertEqual(out["authBtnLabel"], ["mcpCopyAuthBtn", "이 봇 전용 토큰 복사", "Copy bot token"])
+        self.assertEqual(out["globalAuthBtnLabel"], ["mcpCopyAuthBtn", "허브 토큰 복사", "Copy hub token"])
 
 
 class PeerBoundCopyButtonTest(unittest.TestCase):
@@ -800,8 +802,13 @@ class StaticGateTest(unittest.TestCase):
 
     def test_global_hub_token_surfaces_unchanged(self) -> None:
         # Multi-agent host wizard / global surfaces keep the hub-token flow.
-        self.assertIn("syncMcpCopyButton('mcpCopyAuthBtn', '허브 토큰 복사', 'Copy Hub Token')", DASHBOARD)
-        self.assertIn("setTxt('#installCopyHubToken .kub-lbl', '현재 토큰 복사', 'Copy Hub Token')", DASHBOARD)
+        self.assertIn(
+            "syncMcpCopyButton('mcpCopyAuthBtn',\n"
+            "  boundPeerId ? '이 봇 전용 토큰 복사' : '허브 토큰 복사',\n"
+            "  boundPeerId ? 'Copy bot token' : 'Copy hub token');",
+            DASHBOARD,
+        )
+        self.assertIn("setTxt('#installCopyHubToken .kub-lbl', '허브 토큰 복사', 'Copy hub token')", DASHBOARD)
         self.assertIn("PW 복사 (허브 토큰)", DASHBOARD)
         # openHostInstallWizard still loads the master token for host install flows.
         self.assertIn("openHostInstallWizard", DASHBOARD)
