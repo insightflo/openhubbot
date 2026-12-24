@@ -39,9 +39,13 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
         return;
       }
       // Consumed by [_StickySlotScrollPhysics] when the resized list lays out.
-      _stickySlotShift += visible
-          ? _kStickyDateSlotHeight
-          : -_kStickyDateSlotHeight;
+      // Not while resting on the unread landing: keeping the offset moves the
+      // divider down with the list top instead of sliding it under the slot.
+      if (!_landedAtUnreadDivider || _isUserDragging) {
+        _stickySlotShift += visible
+            ? _kStickyDateSlotHeight
+            : -_kStickyDateSlotHeight;
+      }
     }
     _mutate(() {
       _stickyDateKey = dayKey;
@@ -3531,7 +3535,7 @@ class _CachedInlineAttachmentImageState
 /// edge. Shifting the offset by the same amount during that layout keeps
 /// messages where they are on screen (and a bottom-pinned list pinned), even
 /// if a `jumpTo` computed from the old extents ran just before.
-class _StickySlotScrollPhysics extends ScrollPhysics {
+class _StickySlotScrollPhysics extends AlwaysScrollableScrollPhysics {
   const _StickySlotScrollPhysics(this.takeShift, {super.parent});
 
   /// Returns the pending offset shift and clears it.

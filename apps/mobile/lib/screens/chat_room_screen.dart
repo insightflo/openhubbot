@@ -452,7 +452,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     final shift = _stickySlotShift;
     _stickySlotShift = 0;
     return shift;
-  }, parent: const AlwaysScrollableScrollPhysics());
+  });
   List<TimelineMessage> _stickyTimeline = const [];
   TimelineMessage? _stickyTopItem;
   int _jumpGeneration = 0;

@@ -875,7 +875,12 @@ Middle text
         // table toolbar (it must not sit under the app bar band).
         await tester.drag(find.byType(ListView).first, const Offset(0, 2000));
         await tester.pumpAndSettle();
-        await tester.ensureVisible(csvBtn);
+        // Center the toolbar: at the very top edge the date slot that docks
+        // once the list scrolls would take that strip.
+        await Scrollable.ensureVisible(
+          tester.element(csvBtn),
+          alignment: 0.5,
+        );
         await tester.pumpAndSettle();
         expect(csvBtn, findsOneWidget);
         expect(tester.getSize(csvBtn).width, greaterThanOrEqualTo(48.0));
