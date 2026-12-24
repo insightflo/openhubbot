@@ -1268,6 +1268,120 @@ class PeerTokenTests(unittest.TestCase):
         self.assertEqual(status, 201, payload)
         self.assertEqual((payload.get("task") or payload)["created_by"], b)
 
+    # ------------------------------------------------------------------
+    # Opt-in per-peer token issuance on /register (`peers connect --use-peer-token`)
+    # ------------------------------------------------------------------
+
+    def _register_raw(self, body: dict, *, token: str) -> tuple[int, dict, dict[str, str]]:
+        """POST /register and also return the response headers."""
+        conn = __import__("http.client").client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", "/register", body=json.dumps(body).encode("utf-8"), headers={
+                "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+            })
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, (json.loads(raw) if raw else {}), headers
+        finally:
+            conn.close()
+
+    def _auto_body(self, name: str, pid: int, **extra) -> dict:
+        return {"pid": pid, "cwd": "/tmp/auto-token", "git_root": None, "tty": None,
+                "summary": f"{name} worker", "logical_name": name, **extra}
+
+    def _active_bootstrap_tokens(self, peer_id: str) -> list[dict]:
+        return self._db_rows(
+            "SELECT id FROM peer_api_tokens WHERE peer_id = ? AND label = 'register-bootstrap' AND revoked_at IS NULL",
+            (peer_id,),
+        )
+
+    def test_register_issue_peer_token_returns_no_store_token(self) -> None:
+        status, reg, headers = self._register_raw(
+            self._auto_body("AutoTokA", 47101, issue_peer_token=True), token=self.hub_token,
+        )
+        self.assertEqual(status, 200, reg)
+        token = reg.get("peer_token")
+        self.assertIsInstance(token, str)
+        self.assertTrue(token.startswith("ohb_pt_"), token)
+        self.assertEqual(headers.get("cache-control"), "no-store")
+        self.assertNotIn(self.hub_token, json.dumps(reg))
+        status, _ = self.req("POST", "/heartbeat", {"id": reg["id"]}, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self._active_bootstrap_tokens(reg["id"])), 1)
+
+    def test_register_reissue_keeps_exactly_one_active_bootstrap_token(self) -> None:
+        # Dashboard-managed peer: re-registering keeps the same row, so the
+        # previous auto token must be revoked by label, not left active.
+        status, created = self.req("POST", "/api/peers", {"alias": "AutoTokB", "summary": "managed bot"})
+        self.assertEqual(status, 201, created)
+        peer_id = str(created["id"])
+        body = self._auto_body("AutoTokB", 47102, issue_peer_token=True, peer_id=peer_id, bridge_mode="cloud")
+        status, first, _ = self._register_raw(body, token=self.hub_token)
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["id"], peer_id)
+        # An operator-minted token must survive the auto re-issue.
+        manual = self._issue(peer_id, "operator")
+        status, second, _ = self._register_raw(body, token=self.hub_token)
+        self.assertEqual(status, 200, second)
+        self.assertEqual(second["id"], peer_id)
+        self.assertNotEqual(second["peer_token"], first["peer_token"])
+        self.assertEqual(len(self._active_bootstrap_tokens(peer_id)), 1)
+        status, _ = self.req("POST", "/heartbeat", {"id": peer_id}, token=first["peer_token"])
+        self.assertEqual(status, 401)
+        status, _ = self.req("POST", "/heartbeat", {"id": peer_id}, token=second["peer_token"])
+        self.assertEqual(status, 200)
+        status, _ = self.req("POST", "/heartbeat", {"id": peer_id}, token=manual)
+        self.assertEqual(status, 200)
+
+    def test_register_reissue_for_unmanaged_peer_leaves_one_active_token(self) -> None:
+        # Unmanaged peer: the same pid+cwd re-register collapses into a new row
+        # and the old row's tokens are revoked with it.
+        body = self._auto_body("AutoTokE", 47105, issue_peer_token=True)
+        status, first, _ = self._register_raw(body, token=self.hub_token)
+        self.assertEqual(status, 200, first)
+        status, second, _ = self._register_raw(body, token=self.hub_token)
+        self.assertEqual(status, 200, second)
+        active = self._db_rows(
+            "SELECT peer_id FROM peer_api_tokens WHERE label = 'register-bootstrap' AND revoked_at IS NULL "
+            "AND peer_id IN (?, ?)", (first["id"], second["id"]),
+        )
+        self.assertEqual([row["peer_id"] for row in active], [second["id"]])
+        status, _ = self.req("POST", "/heartbeat", {"id": first["id"]}, token=first["peer_token"])
+        self.assertEqual(status, 401)
+        status, _ = self.req("POST", "/heartbeat", {"id": second["id"]}, token=second["peer_token"])
+        self.assertEqual(status, 200)
+
+    def test_peer_token_register_never_gets_a_new_peer_token(self) -> None:
+        status, first, _ = self._register_raw(
+            self._auto_body("AutoTokC", 47103, issue_peer_token=True), token=self.hub_token,
+        )
+        self.assertEqual(status, 200, first)
+        token = first["peer_token"]
+        status, again, headers = self._register_raw(
+            self._auto_body("AutoTokC", 47103, issue_peer_token=True, peer_id=first["id"]), token=token,
+        )
+        self.assertEqual(status, 200, again)
+        self.assertEqual(again["id"], first["id"])
+        self.assertNotIn("peer_token", again)
+        self.assertNotEqual(headers.get("cache-control"), "no-store")
+        # The caller's own token stays the one active auto token.
+        rows = self._active_bootstrap_tokens(first["id"])
+        self.assertEqual(len(rows), 1)
+        status, _ = self.req("POST", "/heartbeat", {"id": first["id"]}, token=token)
+        self.assertEqual(status, 200)
+
+    def test_register_without_issue_flag_is_unchanged(self) -> None:
+        for flag in (None, False, "true", 1):
+            extra = {} if flag is None else {"issue_peer_token": flag}
+            status, reg, headers = self._register_raw(
+                self._auto_body(f"AutoTokD{secrets.randbelow(1_000_000)}", 47104, **extra), token=self.hub_token,
+            )
+            self.assertEqual(status, 200, reg)
+            self.assertNotIn("peer_token", reg, flag)
+            self.assertNotEqual(headers.get("cache-control"), "no-store")
+            self.assertEqual(self._active_bootstrap_tokens(reg["id"]), [], flag)
+
     def test_allowlist_function_unit(self) -> None:
         """Pure checks of isPeerTokenAllowedRoute without the HTTP stack."""
         script = r"""

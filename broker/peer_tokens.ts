@@ -44,6 +44,13 @@ export interface PeerTokensModule {
   revoke(peerId: string, tokenId: number): boolean;
   /** Revoke every active token of a peer (e.g. when the peer is deleted). */
   revokeAllForPeer(peerId: string): number;
+  /**
+   * Revoke the peer's active tokens that carry exactly `label`. Used before
+   * re-issuing an auto token (label `register-bootstrap`) so a peer never
+   * accumulates more than one active auto-issued token. Tokens with any other
+   * label (operator-minted, `cloud-bootstrap`, ...) are left alone.
+   */
+  revokeByLabel(peerId: string, label: string): number;
   /** Resolve an active peer token to its caller, or null. */
   authenticate(candidate: string): Extract<PeerTokenCaller, { kind: "peer" }> | null;
   looksLikePeerToken(candidate: string): boolean;
@@ -124,6 +131,13 @@ export function createPeerTokensModule(deps: {
     return result.changes;
   }
 
+  function revokeByLabel(peerId: string, label: string): number {
+    const result = db.query(
+      "UPDATE peer_api_tokens SET revoked_at = ? WHERE hub_id = ? AND peer_id = ? AND label = ? AND revoked_at IS NULL",
+    ).run(now().toISOString(), hubId, peerId, label);
+    return result.changes;
+  }
+
   function authenticate(candidate: string) {
     const token = String(candidate ?? "").trim();
     if (!looksLikePeerToken(token)) return null;
@@ -148,7 +162,7 @@ export function createPeerTokensModule(deps: {
     return { kind: "peer" as const, peerId: row.peer_id, tokenId: row.id, role: role.toLowerCase() };
   }
 
-  return { issue, list, revoke, revokeAllForPeer, authenticate, looksLikePeerToken };
+  return { issue, list, revoke, revokeAllForPeer, revokeByLabel, authenticate, looksLikePeerToken };
 }
 
 // ---------------------------------------------------------------------------

@@ -293,6 +293,13 @@ type Client struct {
 	backendStatus     string
 	backendError      string
 	heartbeatObserver func(*HeartbeatResponse)
+	// PeerTokenLogger, when set, receives peer-token mode notices (never the token).
+	PeerTokenLogger func(string)
+	// Per-peer token mode (peer_token.go). Auth is swapped under mu.
+	usePeerToken     bool
+	hubAuth          string
+	peerTokenPending bool
+	stateMu          sync.Mutex
 }
 
 func New(cfg config.Config) *Client {
@@ -313,8 +320,8 @@ func (c *Client) headers(jsonBody bool) http.Header {
 	if jsonBody {
 		h.Set("Content-Type", "application/json")
 	}
-	if c.Auth != "" {
-		h.Set("Authorization", c.Auth)
+	if auth := c.authValue(); auth != "" {
+		h.Set("Authorization", auth)
 	}
 	return h
 }
@@ -347,6 +354,8 @@ func (c *Client) do(ctx context.Context, method, path string, body any, headers 
 		rdr = bytes.NewReader(b)
 	}
 	var last error
+	retryAuth := ""
+	retried401 := false
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 && rdr != nil {
 			if rb, ok := rdr.(*bytes.Reader); ok {
@@ -364,6 +373,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, headers 
 		}
 		if len(req.Header) == 0 {
 			req.Header = c.headers(body != nil)
+		}
+		if retryAuth != "" {
+			req.Header.Set("Authorization", retryAuth)
 		}
 		resp, err := c.http().Do(req)
 		if err != nil {
@@ -386,6 +398,19 @@ func (c *Client) do(ctx context.Context, method, path string, body any, headers 
 		}
 		he := &HTTPError{StatusCode: resp.StatusCode, Status: resp.Status, Body: strings.TrimSpace(string(b))}
 		last = he
+		// A rejected peer token (revoked, peer deleted) falls back to the hub
+		// token once and retries the same request (peer_token.go).
+		if resp.StatusCode == 401 && !retried401 && c.fallbackFromPeerToken(req.Header.Get("Authorization")) {
+			retried401 = true
+			retryAuth = c.authValue()
+			if rdr != nil {
+				if rb, ok := rdr.(*bytes.Reader); ok {
+					_, _ = rb.Seek(0, io.SeekStart)
+				}
+			}
+			attempt--
+			continue
+		}
 		if (resp.StatusCode == 502 || resp.StatusCode == 503 || resp.StatusCode == 504) && attempt < 2 {
 			if !sleepContext(ctx, time.Duration(400*(attempt+1))*time.Millisecond) {
 				return nil, ctx.Err()
@@ -506,7 +531,7 @@ func (c *Client) loadPeerID() string {
 func (c *Client) Clone() *Client {
 	backendStatus, backendError := c.BackendHealth()
 	clone := &Client{
-		BaseURL: c.BaseURL, Auth: c.Auth, Name: c.Name, Summary: c.Summary,
+		BaseURL: c.BaseURL, Auth: c.masterAuth(), Name: c.Name, Summary: c.Summary,
 		StateDir: c.StateDir, Kind: c.Kind, Role: c.Role, HostID: c.HostID,
 		AgentID: c.AgentID, Agents: c.AgentsSnapshot(), PID: c.PID, HTTP: c.HTTP,
 	}
@@ -586,6 +611,8 @@ func (c *Client) SavePeerID(id string) error {
 	c.mu.Lock()
 	c.peerID = id
 	c.mu.Unlock()
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	st := c.loadState()
 	st["peer_id"] = id
 	st["alias"] = c.Name
@@ -643,8 +670,13 @@ func (c *Client) registerPayload(saved string) map[string]any {
 func (c *Client) Register(ctx context.Context) (string, error) {
 	saved := c.loadPeerID()
 	payload := c.registerPayload(saved)
+	issuePeerToken := c.peerTokenIssuable()
+	if issuePeerToken {
+		payload["issue_peer_token"] = true
+	}
 	var res struct {
-		ID string `json:"id"`
+		ID        string `json:"id"`
+		PeerToken string `json:"peer_token"`
 	}
 	err := c.JSON(ctx, "POST", "/register", payload, &res)
 	if err != nil && IsHTTPStatus(err, 409) {
@@ -669,6 +701,9 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 	}
 	if strings.TrimSpace(res.ID) == "" {
 		return "", errors.New("register returned no peer id")
+	}
+	if issuePeerToken {
+		c.adoptIssuedPeerToken(res.PeerToken)
 	}
 	if err := c.SavePeerID(res.ID); err != nil {
 		return "", err
@@ -1202,8 +1237,8 @@ func (c *Client) uploadAttachmentStream(ctx context.Context, fromID, filename, m
 	}
 	req.Header.Set("User-Agent", "peers-go/"+version.Version)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	if c.Auth != "" {
-		req.Header.Set("Authorization", c.Auth)
+	if auth := c.authValue(); auth != "" {
+		req.Header.Set("Authorization", auth)
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
@@ -1789,6 +1824,12 @@ func (c *Client) StreamEvents(ctx context.Context, peerID string, onEvent func(E
 			resp.Body.Close()
 			_ = c.ClearPeerID()
 			return &HTTPError{StatusCode: 410, Status: resp.Status, Body: "peer_revoked"}
+		}
+		if err == nil && resp.StatusCode == 401 && c.fallbackFromPeerToken(req.Header.Get("Authorization")) {
+			// Rejected peer token: reconnect at once on the hub token.
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			continue
 		}
 		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			backoff = time.Second

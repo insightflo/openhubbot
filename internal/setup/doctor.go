@@ -58,9 +58,12 @@ type DoctorOptions struct {
 	CDPEndpoint   string
 	EnvFile       string
 	AttachmentDir string
-	JSON          bool
-	HTTPClient    *http.Client
-	Now           func() time.Time
+	// StateDir is the peer's local state directory; a per-peer token saved
+	// there (peers connect --use-peer-token) is reported as hub_auth peer-token.
+	StateDir   string
+	JSON       bool
+	HTTPClient *http.Client
+	Now        func() time.Time
 }
 
 func (r Report) String() string {
@@ -101,6 +104,39 @@ func Redact(s, auth string) string {
 	return out
 }
 
+// PeerTokenHubEnvHint is printed by `peers doctor` and `peers connect` when a
+// per-peer token is in use.
+const PeerTokenHubEnvHint = "this bot runs on a per-peer token; once every bot on this machine does, you can remove the master hub token (CLAUDE_PEERS_BROKER_AUTH / CLAUDE_PEERS_HUB_TOKEN) from ~/.peers-bridge/hub.env"
+
+// peerTokenSavedIn reports whether stateDir/state.json holds a per-peer token.
+// Kept local (no internal/hub import) and read-only.
+func peerTokenSavedIn(stateDir string) bool {
+	if strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(config.ExpandPath(stateDir), "state.json"))
+	if err != nil {
+		return false
+	}
+	var st struct {
+		PeerToken string `json:"peer_token"`
+	}
+	if json.Unmarshal(b, &st) != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(st.PeerToken), peerTokenPrefix)
+}
+
+const peerTokenPrefix = "ohb_pt_"
+
+func isPeerTokenAuth(auth string) bool {
+	v := strings.TrimSpace(auth)
+	if strings.HasPrefix(strings.ToLower(v), "bearer ") {
+		v = strings.TrimSpace(v[7:])
+	}
+	return strings.HasPrefix(v, peerTokenPrefix)
+}
+
 func Doctor(ctx context.Context, brokerURL, auth, cdpEndpoint string, jsonOut bool) (string, bool) {
 	return DoctorWithOptions(ctx, DoctorOptions{
 		BrokerURL:   brokerURL,
@@ -125,6 +161,11 @@ func DoctorWithOptions(ctx context.Context, opts DoctorOptions) (string, bool) {
 	rep.HubAuth = "missing"
 	if strings.TrimSpace(auth) != "" {
 		rep.HubAuth = "configured"
+	}
+	configuredPeerToken := isPeerTokenAuth(auth)
+	savedPeerToken := peerTokenSavedIn(opts.StateDir)
+	if configuredPeerToken || savedPeerToken {
+		rep.HubAuth = "peer-token"
 	}
 
 	hc := opts.HTTPClient
@@ -217,6 +258,14 @@ func DoctorWithOptions(ctx context.Context, opts DoctorOptions) (string, bool) {
 		ef, envCheck := checkEnvFile(config.ExpandPath(strings.TrimSpace(opts.EnvFile)), auth)
 		rep.EnvFile = ef
 		rep.Checks = append(rep.Checks, envCheck)
+	}
+
+	if configuredPeerToken || savedPeerToken {
+		detail := "saved in state.json"
+		if configuredPeerToken {
+			detail = "configured as broker auth"
+		}
+		rep.Checks = append(rep.Checks, Check{Name: "peer_token", Status: "ok", Detail: detail, Next: PeerTokenHubEnvHint})
 	}
 
 	rep.Checks = append(rep.Checks, checkAttachmentDir(opts.AttachmentDir))

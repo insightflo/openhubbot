@@ -777,6 +777,10 @@ func (d *Daemon) heartbeatOnce(ctx context.Context) error {
 	if hb.Reregister {
 		_ = d.Hub.ClearPeerID()
 		_, _ = d.Hub.Register(ctx)
+	} else if d.Hub.PeerTokenReissueNeeded() {
+		// --use-peer-token: the saved peer token was rejected (401) and the
+		// client fell back to the hub token; register again for a fresh one.
+		_, _ = d.Hub.Register(ctx)
 	}
 	if hb.UpdateRequested && d.UpdateRequest != nil {
 		d.UpdateRequest()
@@ -788,7 +792,7 @@ func (d *Daemon) heartbeatOnce(ctx context.Context) error {
 func (d *Daemon) Run(ctx context.Context) error {
 	d.ensureDefaults()
 	registered := false
-	if d.SkipRegisterIfOnline {
+	if d.SkipRegisterIfOnline && !d.Hub.PeerTokenReissueNeeded() {
 		if id := d.Hub.PeerID(); id != "" {
 			if hb, err := d.Hub.Heartbeat(ctx, id, "", ""); err == nil && hb != nil && !hb.Reregister {
 				registered = true
@@ -796,6 +800,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	if !registered {
+		if _, err := d.Hub.Register(ctx); err != nil {
+			return err
+		}
+	}
+	// --use-peer-token: Register swaps Hub.Auth to the issued peer token. If a
+	// saved token was rejected during that registration (401 fallback), one
+	// more registration gets a fresh token, so the SSE stream below always
+	// starts on the peer token when the hub can issue one.
+	if d.Hub.PeerTokenReissueNeeded() {
 		if _, err := d.Hub.Register(ctx); err != nil {
 			return err
 		}

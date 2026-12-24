@@ -1128,6 +1128,7 @@ func cmdDoctorWithIO(ctx context.Context, cfg config.Config, args []string, stdo
 		BrokerAuth:  cfg.BrokerAuth,
 		CDPEndpoint: *cdpEndpoint,
 		EnvFile:     cfg.EnvFile,
+		StateDir:    cfg.StateDir,
 		JSON:        *js,
 	})
 	fmt.Fprintln(stdout, out)
@@ -1456,6 +1457,25 @@ func wantsHelpFlag(args []string) bool {
 	return false
 }
 
+// enableConnectPeerToken turns on per-peer token mode for a single-peer
+// bridge client when --use-peer-token / PEERS_USE_PEER_TOKEN=1 is set. It
+// never writes hub.env: the issued token is kept in the client's state.json.
+func enableConnectPeerToken(client *hub.Client, enabled bool, stderr io.Writer) {
+	if !enabled || client == nil {
+		return
+	}
+	client.PeerTokenLogger = func(msg string) { fmt.Fprintln(stderr, "connect: "+msg) }
+	switch client.EnablePeerToken() {
+	case hub.PeerTokenModeActive:
+		fmt.Fprintln(stderr, "connect: hub_auth: peer-token (saved per-peer token in use)")
+		fmt.Fprintln(stderr, "connect: "+setup.PeerTokenHubEnvHint)
+	case hub.PeerTokenModeIssue:
+		fmt.Fprintln(stderr, "connect: --use-peer-token: registering with the hub token to get a per-peer token")
+	default:
+		fmt.Fprintln(stderr, "connect: --use-peer-token: no hub token and no saved peer token; set CLAUDE_PEERS_BROKER_AUTH for the first registration")
+	}
+}
+
 func connectUsageText() string {
 	return `Usage: peers connect [flags]
 
@@ -1483,6 +1503,11 @@ Examples:
   peers connect --headless custom --headless-cmd 'my-agent --channel peers --prompt {prompt}'
   peers connect --herdr --session main
   peers connect --acp --acp-cmd my-acp-agent
+  peers connect --headless claude --use-peer-token
+
+Per-peer token (opt-in): --use-peer-token (or PEERS_USE_PEER_TOKEN=1) registers
+once with the hub token, then runs on a per-peer token the hub issues and the
+CLI saves in its state.json (0600). hub.env is never modified.
 `
 }
 
@@ -1759,7 +1784,7 @@ func cmdConnect(ctx context.Context, hc *hub.Client, cfg config.Config, args []s
 func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, args []string, stdout, stderr io.Writer) int {
 	var cli, mode, agent, terminal, sessionAlias, cdpEndpoint, cdpURL, endpoint, apiKey, model, systemPrompt, persona, cwd, configPath, openbotURLFlag, agentsCSV *string
 	var headless, headlessCmd, cliCmd *string
-	var autoApprove, once, openbotMode, herdrMode, grokbotMode, hermesMode, acpMode, serviceMode, setupMCP, setupMCPOnly *bool
+	var autoApprove, once, openbotMode, herdrMode, grokbotMode, hermesMode, acpMode, serviceMode, setupMCP, setupMCPOnly, usePeerToken *bool
 	var timeout, poll, hb *int
 	var grokTimeout *string
 	var herdrFlags herdrConnectFlags
@@ -1796,6 +1821,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 		serviceMode = f.Bool("service", false, "service mode")
 		setupMCP = f.Bool("setup-mcp", false, "configure MCP")
 		setupMCPOnly = f.Bool("setup-mcp-only", false, "configure MCP and exit")
+		usePeerToken = f.Bool("use-peer-token", false, "Register with the hub token once, then run on a per-peer token saved in state.json (env: PEERS_USE_PEER_TOKEN=1)")
 		timeout = f.Int("cli-timeout", 900, "timeout seconds")
 		grokTimeout = f.String("timeout", "", "Grok response timeout (seconds or Go duration)")
 		poll = f.Int("poll-interval", 5, "poll seconds")
@@ -1831,6 +1857,15 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	acpFlagErr := applyACPFlagEnvFallbacks(explicitConnect, &acpFlags)
 	applyAsyncFlagEnvFallbacks(explicitConnect, &asyncFlags)
 	applyHeadlessFlagEnvFallbacks(explicitConnect, headless, headlessCmd, cliCmd)
+	if !explicitConnect["use-peer-token"] {
+		*usePeerToken = config.ParseBoolEnv("PEERS_USE_PEER_TOKEN", *usePeerToken)
+	}
+	enablePeerToken := func(client *hub.Client) { enableConnectPeerToken(client, *usePeerToken, stderr) }
+	hostModeKeepsHubToken := func() {
+		if *usePeerToken {
+			fmt.Fprintln(stderr, "connect: --use-peer-token applies to single-peer bridges only; this host mode keeps the hub token")
+		}
+	}
 	cliSelection, cliSelectionErr := resolveConnectCLISelection(*cli, *headless, *headlessCmd, *cliCmd, explicitConnect["cli"], explicitConnect["headless"])
 	if cliSelectionErr != nil {
 		fmt.Fprintf(stderr, "%v\n", cliSelectionErr)
@@ -1878,6 +1913,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	pollDur := time.Duration(*poll) * time.Second
 	hbDur := time.Duration(*hb) * time.Second
 	if *configPath != "" {
+		hostModeKeepsHubToken()
 		switch *mode {
 		case "openbot":
 			cfgHost, err := connect.LoadOpenBotHostConfig(*configPath)
@@ -1961,6 +1997,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 			}
 			client := connect.NewHermesClient(hermesAPIURL, hermesAPIKey, *selected)
 			singleHC := newSingleHermesHubClient(hc)
+			enablePeerToken(singleHC)
 			ag := &connect.HermesAgent{Hub: singleHC, Client: client, Profile: profileName, Alias: cfg.Name, Timeout: turnTimeout, Activity: activity, Logger: func(msg string) { fmt.Fprintln(os.Stderr, msg) }}
 			d := connect.NewDaemon(singleHC, wrapConnectHandler(singleHC, ag, activity, asyncCfg, false))
 			wireDaemon(ctx, singleHC, d)
@@ -1972,6 +2009,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 			return 0
 		}
 
+		hostModeKeepsHubToken()
 		globalArgs, _ := extractGlobalArgs(os.Args[1:])
 		globalSet := map[string]bool{}
 		for _, arg := range globalArgs {
@@ -2028,6 +2066,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	}
 	if *mode == "service" {
 		svc := connect.NewOpenAIService(connect.ServiceBridgeConfig{Endpoint: *endpoint, APIKey: *apiKey, Model: *model, Name: cfg.Name})
+		enablePeerToken(hc)
 		ag := &connect.ServiceAgent{Hub: hc, Service: svc, SystemPrompt: *systemPrompt}
 		d := connect.NewDaemon(hc, wrapConnectHandler(hc, ag, activity, asyncCfg, true))
 		wireDaemon(ctx, hc, d)
@@ -2040,6 +2079,9 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	}
 	if *mode == "openbot" {
 		ob := newConnectOpenBotClient(*openbotURLFlag)
+		if strings.TrimSpace(*agentsCSV) != "" || strings.TrimSpace(*agent) == "" {
+			hostModeKeepsHubToken()
+		}
 		if strings.TrimSpace(*agentsCSV) != "" {
 			cfgHost, err := connect.OpenBotConfigFromAgentsCSV(cfg.Name+"-host", *agentsCSV)
 			if err != nil {
@@ -2056,6 +2098,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 			}
 			return 0
 		}
+		enablePeerToken(hc)
 		ag := &connect.OpenBotAgent{Hub: hc, Client: ob, AgentRef: *agent, Alias: cfg.Name, Activity: activity}
 		d := connect.NewDaemon(hc, wrapConnectHandler(hc, ag, activity, asyncCfg, false))
 		wireDaemon(ctx, hc, d)
@@ -2072,6 +2115,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 			herdrCLI = *cli
 		}
 		replyTimeout := time.Duration(*timeout) * time.Second
+		enablePeerToken(hc)
 		ag := &connect.HerdrAgent{
 			Hub:            hc,
 			Runner:         connect.NewHcRunner(herdrFlags.hcBin),
@@ -2149,6 +2193,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 		if !explicit["heartbeat-interval"] {
 			hbDur = connect.DefaultGrokBotHeartbeatSec
 		}
+		hostModeKeepsHubToken()
 		globalArgs, _ := extractGlobalArgs(os.Args[1:])
 		globalSet := map[string]bool{}
 		for _, arg := range globalArgs {
@@ -2210,6 +2255,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 		if *cwd == "" {
 			*cwd, _ = os.Getwd()
 		}
+		enablePeerToken(hc)
 		ag := &connect.ACPAgent{
 			Hub:             hc,
 			Command:         strings.TrimSpace(acpFlags.cmd),
@@ -2249,6 +2295,7 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
 	}
+	enablePeerToken(hc)
 	ag := &connect.CLIAgent{Hub: hc, CLI: *cli, CustomCmd: cliSelection.CustomCmd, Alias: cfg.Name, Cwd: *cwd, Model: *model, Persona: *persona, AutoApprove: *autoApprove, Timeout: time.Duration(*timeout) * time.Second, State: connect.NewStateStore(cfg.StateDir), Activity: activity}
 	if hc != nil {
 		if verr := connect.VerifyCLIBackend(*cli, cliSelection.CustomCmd); verr != nil {
