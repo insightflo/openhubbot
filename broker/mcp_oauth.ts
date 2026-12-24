@@ -842,8 +842,8 @@ button:active{transform:scale(.98)}
     scope: string;
   }): Response {
     const body = `<h1>허브 연결 승인</h1>
-<p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 허브 토큰을 입력하고 승인하세요.</p>
-<p lang="en">An AI app below wants to connect to this hub's MCP endpoint. Enter the hub token to approve.</p>
+<p>아래 AI 앱이 이 허브의 MCP 엔드포인트에 연결하려고 합니다. 대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.</p>
+<p lang="en">An AI app below wants to connect to this hub's MCP endpoint. Enter the hub token you use to sign in to the dashboard (your existing password) to approve.</p>
 <div class="kv">
  <div><span>앱 / App</span><span>${escapeHtml(input.clientName)}</span></div>
  <div><span>연결 대상 / Redirect host</span><span>${escapeHtml(input.redirectHost)}</span></div>
@@ -852,7 +852,7 @@ button:active{transform:scale(.98)}
 </div>
 <form method="post" action="/oauth/authorize" autocomplete="off">
  <input type="hidden" name="nonce" value="${escapeHtml(input.nonce)}">
- <label for="hub_token">허브 토큰 (Hub token)</label>
+ <label for="hub_token">허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)</label>
  <input id="hub_token" name="hub_token" type="password" required autocomplete="off" spellcheck="false">
  <label for="bot_name">봇 이름 (Bot name)</label>
  <input id="bot_name" name="bot_name" type="text" maxlength="80" value="${escapeHtml(input.clientName)}" autocomplete="off">

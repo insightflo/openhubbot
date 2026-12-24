@@ -295,9 +295,10 @@
    <label id="mcpIncludeTokenWrap" class="check mcp-token-check" style="margin:0"><input type="checkbox" id="mcpIncludeToken" checked><span id="mcpIncludeTokenLabel">토큰 포함</span></label>
   </div>
   <div id="mcpUrlOnlyBox" class="mcp-copy-grid">
+   <p class="svc-inline-note" id="mcpOAuthHint">Claude·ChatGPT 등 OAuth 커넥터는 ① 연결 주소만 입력하면 로그인 창에서 허브 토큰(대시보드 접속과 동일)으로 바로 연결됩니다. ② 허브 토큰 헤더는 OAuth를 지원하지 않는 앱에서만 필요합니다.</p>
    <div class="svc-step-head"><span id="mcpUrlLabel">① 연결 주소 (URL)</span><button type="button" id="mcpCopyUrlBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">주소 복사</span></button></div>
    <div id="mcpUrlBox" class="svc-cmd-box"></div>
-   <div class="svc-step-head"><span id="mcpAuthLabel">② 인증 비밀번호 (헤더 값)</span><button type="button" id="mcpCopyAuthBtn"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">비밀번호 복사</span></button></div>
+   <div class="svc-step-head"><span id="mcpAuthLabel">② 허브 토큰 (OAuth 미지원 앱용 · 헤더 값)</span><button type="button" id="mcpCopyAuthBtn"><span class="kub-ico-slot" data-kub-ico="copy" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">허브 토큰 복사</span></button></div>
    <div id="mcpAuthBox" class="svc-cmd-box"></div>
   </div>
   <div id="mcpPickleVaultBox" class="mcp-copy-grid" hidden>
@@ -343,7 +344,6 @@
    </div>
   </details>
   <p class="form-note" id="mcpNoteText">앱봇 연결 글에는 토큰을 넣지 않고 Vault ID/PW 복사 버튼만 사용합니다.</p>
-  <p class="svc-inline-note" id="mcpOAuthHint">Claude/ChatGPT 사용자 지정 커넥터는 주소만 넣고 로그인 페이지에서 허브 토큰으로 연결할 수 있습니다. 기존 헤더·JSON 방식도 계속 동작합니다.</p>
  </div>
  <div class="svc-guide-foot">
   <button type="button" id="mcpDialogCloseBtn">닫기</button>
@@ -371,7 +371,7 @@
   </div>
  </div>
  <form id="tokenForm" class="form">
-  <label><span id="tokenInputLabel">Hub token</span><div class="token-input-wrap"><input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="허브 접속 토큰 입력"><button type="button" id="tokenInputRevealBtn" class="token-reveal-btn" aria-pressed="false" aria-label="토큰 표시" title="토큰 표시"><svg class="token-reveal-ico ico-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg><svg class="token-reveal-ico ico-eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.88 5.09A10.4 10.4 0 0 1 12 5c6.2 0 10 7 10 7a18.2 18.2 0 0 1-3.15 4.2"/><path d="M6.61 6.61A18.2 18.2 0 0 0 2 12s3.8 7 10 7c1.6 0 3.07-.36 4.39-1"/></svg></button></div></label>
+  <label><span id="tokenInputLabel">Hub token (also used for AI app connector login)</span><div class="token-input-wrap"><input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="허브 접속 토큰 입력"><button type="button" id="tokenInputRevealBtn" class="token-reveal-btn" aria-pressed="false" aria-label="토큰 표시" title="토큰 표시"><svg class="token-reveal-ico ico-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg><svg class="token-reveal-ico ico-eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.88 5.09A10.4 10.4 0 0 1 12 5c6.2 0 10 7 10 7a18.2 18.2 0 0 1-3.15 4.2"/><path d="M6.61 6.61A18.2 18.2 0 0 0 2 12s3.8 7 10 7c1.6 0 3.07-.36 4.39-1"/></svg></button></div></label>
   <div class="inline-status error" id="tokenError" role="alert" hidden></div>
   <button type="submit" id="tokenSubmitBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">Test &amp; Continue</span></button>
  </form>

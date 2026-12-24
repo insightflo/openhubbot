@@ -266,7 +266,9 @@ class McpOAuthTests(unittest.TestCase):
             client["client_id"], verifier, state=state, resource=effective_resource
         )
         self.assertEqual(status, 200, html)
-        self.assertIn("허브 토큰 (Hub token)", html)
+        self.assertIn("허브 토큰 (대시보드 접속과 동일) / Hub token (same as dashboard login)", html)
+        self.assertIn("대시보드 접속 때 사용하는 허브 토큰(기존 비밀번호)을 입력하고 승인하세요.", html)
+        self.assertIn("Enter the hub token you use to sign in to the dashboard", html)
         status, headers, _ = self._approve(html, bot_name=bot_name)
         self.assertEqual(status, 302, headers)
         location = headers.get("location", "")
