@@ -28,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
 ROOM_CONTROLS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+ROOM_MAIN_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-main.js"
 UX_A_PATH = ROOT / "web" / "dashboard" / "js" / "60-ux-r3-r10-a.js"
 PALETTE_PATH = ROOT / "web" / "dashboard" / "js" / "25-command-palette-shortcuts.js"
 I18N_PATH = ROOT / "web" / "dashboard" / "js" / "00-i18n-pure-helpers-a.js"
@@ -43,7 +44,7 @@ class RoomListAllRoomRemovedTest(unittest.TestCase):
     """1) The pinned 'all' broadcast entry is gone from the room list."""
 
     def setUp(self) -> None:
-        self.src = _read(ROOM_CONTROLS_PATH)
+        self.src = _read(ROOM_CONTROLS_PATH) + _read(ROOM_MAIN_PATH)
 
     def test_no_pinned_all_room_entry(self) -> None:
         self.assertNotIn("id: allCfg.id", self.src)
