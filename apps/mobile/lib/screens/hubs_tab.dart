@@ -2162,8 +2162,8 @@ class _HubsTabState extends State<HubsTab> {
                   ),
                   subtitle: Text(
                     s.t(
-                      '인박스는 봇·설정 > 빠른 동작 > 인박스에서 확인합니다',
-                      'Open Inbox from Manage > Quick Actions > Inbox',
+                      '고급 모드 설정을 저장합니다 (현재 모바일 앱 화면 변화 없음)',
+                      'Saves advanced mode preference (no visual change in mobile app yet)',
                     ),
                     style: const TextStyle(fontSize: 12),
                   ),
