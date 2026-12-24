@@ -355,6 +355,7 @@ function focusWorkspaceApprovalCard(approval) {
  if (!ceoInboxState.data.decide.some(row => Number(row && row.id) === id)) ceoInboxState.data.decide.unshift(item);
  ceoInboxState.focusApproval = item;
  ceoInboxState.focusApprovalNeedsScroll = true;
+ ceoInboxState.focusApprovalSettled = false;
  openCeoInboxDrawer();
  renderCeoInbox();
  return true;
