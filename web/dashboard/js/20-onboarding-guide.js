@@ -1250,6 +1250,7 @@ function applyStaticLang() {
  syncMcpCopyButton('mcpCopyPicklePeerIdBtn', 'ID 복사 (Peer ID)', 'Copy ID (Peer ID)');
  syncMcpCopyButton('mcpCopyPickleTokenBtn', 'PW 복사 (이 봇 전용 토큰)', 'Copy PW (bot token)');
  syncMcpCopyButton('mcpCopyCloudTokenBtn', '이 봇 전용 토큰 복사', 'Copy bot token');
+ syncMcpCopyButton('mcpIssuePeerTokenBtn', '이 봇 전용 토큰 만들기·복사', 'Issue & copy bot token');
  if ($('mcpFormatTabs')) $('mcpFormatTabs').setAttribute('aria-label', t('봇 연결 유형 선택', 'Select bot connection type'));
  if ($('mcpAiAppSubtabs')) $('mcpAiAppSubtabs').setAttribute('aria-label', t('AI 앱 설정 형식 선택', 'Select AI app config format'));
  if ($('mcpPcBotPills')) $('mcpPcBotPills').setAttribute('aria-label', t('PC·서버 봇 종류 선택', 'Select PC or server bot type'));

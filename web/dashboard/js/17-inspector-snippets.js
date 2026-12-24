@@ -329,7 +329,8 @@ function openServiceGuide(peerId) {
  renderServiceGuide();
  if (!dlg.open) dlg.showModal();
  ensureMcpTokenLoaded();
- if (svcGuidePeerId && typeof ensurePeerTokenLoaded === 'function') void ensurePeerTokenLoaded(svcGuidePeerId);
+ // PR-4e r2: no token is minted on dialog open. Issuance happens on demand
+ // only (copy buttons, the issue button, or the peer-token inspector panel).
 }
 function applyServicePreset(presetKey, forceFill = false) {
  const p = SERVICE_PRESETS[presetKey] || SERVICE_PRESETS.grok;
@@ -640,6 +641,9 @@ async function ensureMcpTokenLoaded() {
 // "dashboard-onboarding") instead of exposing the master hub token. The
 // plaintext lives in the Map below for the page session only: it is never
 // written to localStorage, sessionStorage, URLs, or logs.
+// PR-4e r2: issuance is strictly on demand (no POST on dialog open). Before
+// minting, prior never-used dashboard-onboarding tokens for the same peer are
+// revoked best-effort so re-opening/copying cannot accumulate stale tokens.
 const peerOnboardingTokens = new Map();
 const peerOnboardingTokenInflight = new Map();
 function peerTokenFromResponse(res) {
@@ -669,6 +673,19 @@ async function ensurePeerTokenLoaded(peerId, opts = {}) {
   // hub snippets omit auth entirely, so do not issue or cache anything.
   if (!stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '')) return '';
   if (typeof api !== 'function') return '';
+  // Best-effort prune of prior never-used dashboard-onboarding tokens so a new
+  // mint does not stack stale rows. Tokens with any other label, revoked
+  // tokens, and used tokens (last_used_at set, a live bot may rely on them)
+  // are NEVER deleted. A failing GET/DELETE must not block issuing.
+  try {
+   const listRes = await api('/api/peers/' + encodeURIComponent(id) + '/tokens');
+   const rows = listRes && Array.isArray(listRes.tokens) ? listRes.tokens : [];
+   for (const row of rows) {
+    if (row && row.label === 'dashboard-onboarding' && !row.revoked_at && !row.last_used_at && row.id != null) {
+     try { await api('/api/peers/' + encodeURIComponent(id) + '/tokens/' + encodeURIComponent(String(row.id)), { method: 'DELETE' }); } catch {}
+    }
+   }
+  } catch {}
   try {
    const res = await api('/api/peers/' + encodeURIComponent(id) + '/tokens', { method: 'POST', body: JSON.stringify({ label: 'dashboard-onboarding' }) });
    const tok = peerTokenFromResponse(res);
@@ -952,6 +969,9 @@ function renderMcpDialog() {
  if ($('mcpPicklePeerIdValue')) setTextIfChanged($('mcpPicklePeerIdValue'), peer ? peer.id : t('봇 등록 후 자동 부여됩니다', 'assigned after the bot is registered'));
  if ($('mcpCopyPicklePeerIdBtn')) $('mcpCopyPicklePeerIdBtn').disabled = !peer;
  if ($('mcpCopyPickleTokenBtn')) $('mcpCopyPickleTokenBtn').hidden = !hasSavedToken;
+ // PR-4e r2: on-demand issue button. Visible only for a bound peer with a
+ // saved hub token while no per-peer token is cached yet; hidden once issued.
+ if ($('mcpIssuePeerTokenBtn')) $('mcpIssuePeerTokenBtn').hidden = !(boundPeerId && hasSavedToken && !(typeof cachedPeerTokenFor === 'function' && cachedPeerTokenFor(boundPeerId)));
  if ($('mcpCloudCopyNote')) {
   $('mcpCloudCopyNote').hidden = !isCloudMode;
   setTextIfChanged($('mcpCloudCopyNote'), (peer ? t('복사 참고: Peer ID = ' + peer.id, 'Copy note: Peer ID = ' + peer.id) : t('복사 참고: Peer ID는 봇 등록 후 자동 부여됩니다.', 'Copy note: the Peer ID is assigned after registration.')) + (hasSavedToken ? (peer ? t(' · 보안상 프롬프트에는 토큰을 넣지 않습니다. 아래 [이 봇 전용 토큰 복사] 버튼으로만 별도 복사하세요.', ' · For security, the prompt never embeds the token. Copy it separately via [Copy bot token] below.') : t(' · 보안상 프롬프트에는 토큰을 넣지 않습니다. 아래 [허브 토큰 복사] 버튼으로만 별도 복사하세요.', ' · For security, the prompt never embeds the token. Copy it separately via [Copy Hub Token] below.')) : t(' · 이 허브는 토큰이 필요 없습니다.', ' · This hub does not need a token.')));
@@ -1062,7 +1082,7 @@ function renderMcpDialog() {
  } else if (!authVal) {
   setTextIfChanged($('mcpNoteText'), t('이 허브는 인증이 꺼져 있어 Authorization 헤더와 CLAUDE_PEERS_BROKER_AUTH 줄을 깔끔하게 생략합니다.', 'This hub has auth off, so Authorization headers and the CLAUDE_PEERS_BROKER_AUTH line are omitted cleanly.'));
  } else if (text(authVal).includes('<YOUR_PEER_TOKEN>')) {
-  setTextIfChanged($('mcpNoteText'), t('이 봇 전용 토큰이 아직 준비되지 않았습니다. 발급이 끝나면 자동으로 채워지며, 마스터 허브 토큰은 표시되지 않습니다. 바로 필요하면 [이 봇 전용 토큰 복사] 버튼을 눌러 발급을 다시 시도하세요.', 'This bot dedicated token is not ready yet. It fills in automatically once issued, and the master hub token is never shown. Press [Copy bot token] to retry issuing it right away.'));
+  setTextIfChanged($('mcpNoteText'), t('이 봇 전용 토큰은 아직 발급되지 않았습니다. 아래 [이 봇 전용 토큰 만들기·복사] 버튼을 누를 때만 새로 발급되며, 마스터 허브 토큰은 표시되지 않습니다.', 'This bot dedicated token is not issued yet. It is minted only when you press the [Issue & copy bot token] button below, and the master hub token is never shown.'));
  } else if (text(authVal).includes('<YOUR_HUB_TOKEN>')) {
   setTextIfChanged($('mcpNoteText'), t('저장된 토큰은 숨겨져 있습니다. 실행 전 <YOUR_HUB_TOKEN>을 실제 허브 토큰으로 바꾸거나 [토큰 포함]을 켜세요.', 'Your saved token is hidden. Replace <YOUR_HUB_TOKEN> with the real hub token or turn on Include token before running.'));
  } else {
@@ -1143,7 +1163,10 @@ function openMcpDialog(peerId = '') {
  const dlg = $('mcpDialog');
  if (dlg && !dlg.open) dlg.showModal();
  ensureMcpTokenLoaded();
- if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') void ensurePeerTokenLoaded(mcpDialogPeerId);
+ // PR-4e r2: no token is minted on dialog open. Opening this dialog must
+ // cause 0 POST /api/peers/:id/tokens requests; the per-peer token is minted
+ // on demand only via copy/issue buttons, and <YOUR_PEER_TOKEN> stays as a
+ // placeholder until then.
 }
 $('openMcpDialogBtn').addEventListener('click',() => { if (selected) openMcpDialog(selected); });
 for (const b of document.querySelectorAll('#mcpFormatTabs button[data-fmt], #mcpAiAppSubtabs button[data-fmt], #mcpCliOnlyDetails button[data-fmt]')) {
@@ -1193,6 +1216,12 @@ if ($('mcpCopyCloudTokenBtn')) $('mcpCopyCloudTokenBtn').addEventListener('click
  const cur = stripBearerPrefix(effectiveMcpToken());
  if (cur) copyPlainText(cur, $('mcpCopyCloudTokenBtn'));
  else showToast(t('설정된 허브 토큰이 없습니다 (로컬 무인증 모드)', 'No hub token configured (unauthenticated local hub)'));
+});
+// PR-4e r2: one-click mint+copy for modes whose own copy buttons are hidden
+// (url/claude/codex/gemini/cli-bot). Mints on demand, re-renders the dialog so
+// <YOUR_PEER_TOKEN> is replaced, and copies the fresh token to the clipboard.
+if ($('mcpIssuePeerTokenBtn')) $('mcpIssuePeerTokenBtn').addEventListener('click',async () => {
+ if (mcpDialogPeerId && typeof ensurePeerTokenLoaded === 'function') { await copyPeerBoundToken(mcpDialogPeerId, $('mcpIssuePeerTokenBtn')); return; }
 });
 $('mcpDialogCloseX').addEventListener('click',() => $('mcpDialog').close());
 $('mcpDialogCloseBtn').addEventListener('click',() => $('mcpDialog').close());

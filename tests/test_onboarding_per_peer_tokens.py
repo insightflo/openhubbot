@@ -18,6 +18,16 @@ Contract under test:
      (installCopyHubToken, no-peer MCP dialog) keep the master-token flow.
   5. Static gates: zero innerHTML/eval(/state.peers, no new em dashes, module
      line caps, KO/EN label parity, storage never written.
+
+PR-4e r2 additions:
+  6. Opening openMcpDialog()/openServiceGuide() mints nothing: 0
+     POST /api/peers/:id/tokens (and 0 token requests at all) until the
+     operator presses a copy/issue button.
+  7. Before each mint, ensurePeerTokenLoaded lists existing tokens (GET) and
+     best-effort revokes ONLY never-used, non-revoked dashboard-onboarding
+     rows (DELETE), then sends exactly one POST.
+  8. The on-demand #mcpIssuePeerTokenBtn is visible only while a peer is
+     bound, a hub token is saved, and no per-peer token is cached yet.
 """
 
 from __future__ import annotations
@@ -81,6 +91,8 @@ SVC_HANDLER_BLOCK = extract_js_block(
     "if ($('svcGuideCopyTokenBtn')) $('svcGuideCopyTokenBtn').addEventListener",
     "if ($('svcGuideIncludeToken'))",
 )
+OPEN_MCP_BLOCK = extract_js_block("function openMcpDialog", "$('openMcpDialogBtn').addEventListener")
+OPEN_SVC_BLOCK = extract_js_block("function openServiceGuide", "function applyServicePreset")
 
 COMMON_MOCKS = """
 function text(value) { return String(value ?? ''); }
@@ -188,6 +200,8 @@ const peerResponses = {
 function api(path, options) {
  apiCalls.push({ path, method: options && options.method, body: options && options.body });
  if (apiFail) return Promise.reject(new Error('409 hub_token_required'));
+ // No-method calls are the r2 pre-mint token listing (GET).
+ if (!(options && options.method)) return Promise.resolve({ tokens: [] });
  const seg = path.split('/');
  return Promise.resolve(peerResponses[seg[3]] || { ok: true, peer_id: seg[3], token: 'ohb_pt_' + seg[3] });
 }
@@ -236,8 +250,13 @@ const out = {};
         self.assertEqual(out["emptyIdWhitespace"], "")
 
         # Exactly one POST per peer: issue(p1) + issue(p2, deduped) + p-plain + p-bearer + p3 (failed retry) + p3 (retry).
-        posts = [c for c in out["apiCalls"]]
-        self.assertTrue(all(c["method"] == "POST" for c in posts), posts)
+        # r2: each mint first lists prior tokens (GET /api/peers/:id/tokens) so
+        # never-used dashboard-onboarding rows can be pruned before the POST.
+        posts = [c for c in out["apiCalls"] if c.get("method") == "POST"]
+        gets = [c for c in out["apiCalls"] if not c.get("method")]
+        deletes = [c for c in out["apiCalls"] if c.get("method") == "DELETE"]
+        self.assertEqual(deletes, [], "no prior tokens exist in this mock, so nothing is revoked")
+        self.assertEqual([c["path"] for c in posts], [c["path"] for c in gets], "each mint lists (GET) exactly once before its POST")
         self.assertEqual(posts[0]["path"], "/api/peers/p1/tokens")
         self.assertIn('"label":"dashboard-onboarding"', posts[0]["body"])
         paths = [c["path"] for c in posts]
@@ -247,6 +266,7 @@ const out = {};
         self.assertEqual(paths.count("/api/peers/p-bearer/tokens"), 1)
         self.assertEqual(paths.count("/api/peers/p3/tokens"), 2, "failure is not cached; retry may POST again")
         self.assertNotIn("/api/peers/p4/tokens", paths, "open hub (no master token) must not issue")
+        self.assertNotIn("/api/peers/p4/tokens", [c["path"] for c in gets], "open hub (no master token) must not even list")
 
         self.assertEqual(out["failure"], "")
         self.assertEqual(out["failureCached"], "")
@@ -257,6 +277,84 @@ const out = {};
         self.assertGreater(out["mcpRerenders"], 0, "a cached token re-renders the open MCP dialog")
         self.assertGreater(out["svcRerenders"], 0, "a cached token re-renders the open service guide")
         # No master token ever leaked into any recorded value.
+        self.assertNotIn("tok123", json.dumps(out))
+
+    def test_prunes_only_unused_prior_onboarding_tokens_before_mint(self) -> None:
+        """r2: GET list -> DELETE only never-used dashboard-onboarding rows -> 1 POST."""
+        script = (
+            COMMON_MOCKS
+            + """
+const apiCalls = [];
+const priorTokens = {
+ 'p-cli': [
+  { id: 11, label: 'dashboard-onboarding', revoked_at: null, last_used_at: null },
+  { id: 12, label: 'dashboard-onboarding', revoked_at: '2025-01-01T00:00:00Z', last_used_at: null },
+  { id: 13, label: 'dashboard-onboarding', revoked_at: null, last_used_at: '2025-01-02T00:00:00Z' },
+  { id: 14, label: 'manual', revoked_at: null, last_used_at: null },
+  { id: 15, label: 'register-bootstrap', revoked_at: null, last_used_at: null },
+  { id: null, label: 'dashboard-onboarding', revoked_at: null, last_used_at: null },
+ ],
+ 'p-del-fail': [{ id: 21, label: 'dashboard-onboarding', revoked_at: null, last_used_at: null }],
+};
+let delFail = false;
+function api(path, options) {
+ const method = (options && options.method) || 'GET';
+ apiCalls.push({ path, method, body: options && options.body });
+ if (method === 'GET') return Promise.resolve({ tokens: priorTokens[path.split('/')[3]] || [] });
+ if (method === 'DELETE') {
+  if (delFail) return Promise.reject(new Error('500 transient'));
+  return Promise.resolve({ ok: true });
+ }
+ return Promise.resolve({ token: 'ohb_pt_' + path.split('/')[3] });
+}
+const toasts = [];
+function showToast(message, kind) { toasts.push([String(message), kind]); }
+function renderMcpDialogIfOpen() {}
+function renderServiceGuideIfOpen() {}
+"""
+            + PEER_TOKEN_BLOCK
+            + """
+const out = {};
+(async () => {
+ out.pruned = await ensurePeerTokenLoaded('p-cli');
+ out.prunedCached = cachedPeerTokenFor('p-cli');
+ out.cachedSecond = await ensurePeerTokenLoaded('p-cli');
+ out.apiAfterCache = apiCalls.length;
+ delFail = true;
+ out.deleteFailureStillIssues = await ensurePeerTokenLoaded('p-del-fail');
+ out.apiCalls = apiCalls;
+ out.toasts = toasts;
+ console.log(JSON.stringify(out));
+})();
+"""
+        )
+        out = run_node_json(script)
+        calls = out["apiCalls"]
+        gets = [c for c in calls if c["method"] == "GET"]
+        deletes = [c for c in calls if c["method"] == "DELETE"]
+        posts = [c for c in calls if c["method"] == "POST"]
+
+        # One listing per mint, exactly one POST per mint, in strict order.
+        self.assertEqual([c["path"] for c in gets], ["/api/peers/p-cli/tokens", "/api/peers/p-del-fail/tokens"])
+        self.assertEqual([c["path"] for c in posts], ["/api/peers/p-cli/tokens", "/api/peers/p-del-fail/tokens"])
+        self.assertIn('"label":"dashboard-onboarding"', posts[0]["body"])
+        self.assertLess(calls.index(gets[0]), calls.index(deletes[0]))
+        self.assertLess(calls.index(deletes[0]), calls.index(posts[0]))
+
+        # ONLY the never-used, non-revoked dashboard-onboarding row is revoked.
+        delete_paths = [c["path"] for c in deletes]
+        self.assertEqual(delete_paths, ["/api/peers/p-cli/tokens/11", "/api/peers/p-del-fail/tokens/21"])
+        for kept in (12, 13, 14, 15):
+            with self.subTest(kept_row=kept):
+                self.assertNotIn(f"/api/peers/p-cli/tokens/{kept}", delete_paths)
+
+        self.assertEqual(out["pruned"], "ohb_pt_p-cli")
+        self.assertEqual(out["prunedCached"], "ohb_pt_p-cli")
+        self.assertEqual(out["cachedSecond"], "ohb_pt_p-cli")
+        self.assertEqual(out["apiAfterCache"], 3, "cached token: GET + DELETE + POST only, no re-issue")
+        # A transient DELETE failure must not block issuing.
+        self.assertEqual(out["deleteFailureStillIssues"], "ohb_pt_p-del-fail")
+        self.assertEqual(out["toasts"], [], "best-effort DELETE failure stays silent when issuance succeeds")
         self.assertNotIn("tok123", json.dumps(out))
 
 
@@ -300,7 +398,7 @@ const ids = ['mcpDialog','mcpDialogTitle','mcpDialogDesc','mcpStatusPill','mcpSt
  'mcpUrlLabel','mcpAuthLabel','mcpUrlBox','mcpAuthBox','mcpCopyAuthBtn','mcpAdvancedTools','mcpAiAppSubtabs',
  'mcpPcBotPills','mcpPcBotExtraPills','mcpPcIoModePills','mcpPcIoModeHint','mcpPcGuideCard',
  'mcpPcGuidePrereqLabel','mcpPcGuideSafetyLabel','mcpPcGuideVerifyLabel','mcpPcGuidePrereq','mcpPcGuideSafety',
- 'mcpPcGuideVerify','mcpWhereHint','mcpCheckText','mcpNoteText','mcpCliOnlyDetails','mcpCliOnlySummary',
+ 'mcpPcGuideVerify','mcpWhereHint','mcpCheckText','mcpNoteText','mcpIssuePeerTokenBtn','mcpCliOnlyDetails','mcpCliOnlySummary',
  'mcpCliOnlyPills','mcpUrlOnlyBox','mcpSnippetStep','mcpSnippetTitle','mcpSnippetBox','mcpPickleVaultBox',
  'mcpPickleVaultTitle','mcpPickleVaultHint','mcpPicklePeerIdValue','mcpCopyPicklePeerIdBtn',
  'mcpCopyPickleTokenBtn','mcpCloudCopyNote','mcpCloudTokenBar','mcpCopyCloudTokenBtn','mcpCopyUrlBtn',
@@ -334,6 +432,7 @@ const label = (id) => labelLog.filter(x => x[0] === id).pop();
 peerOnboardingTokens.set('p-cli', 'ohb_pt_peer1');
 nodes.mcpIncludeToken.checked = true;
 renderMcpDialog();
+out.issueBtnHiddenCached = nodes.mcpIssuePeerTokenBtn.hidden;
 out.cachedCliSnippet = nodes.mcpSnippetBox.textContent;
 out.cachedAuthBox = nodes.mcpAuthBox.textContent;
 out.cachedPickleLabel = label('mcpCopyPickleTokenBtn');
@@ -347,6 +446,7 @@ out.cachedClaudeSnippet = nodes.mcpSnippetBox.textContent;
 peerOnboardingTokens.delete('p-cli');
 mcpDialogFormat = 'cli-bot';
 renderMcpDialog();
+out.issueBtnHiddenLoading = nodes.mcpIssuePeerTokenBtn.hidden;
 out.loadingCliSnippet = nodes.mcpSnippetBox.textContent;
 out.loadingAuthBox = nodes.mcpAuthBox.textContent;
 out.loadingNote = nodes.mcpNoteText.textContent;
@@ -365,6 +465,7 @@ nodes.mcpIncludeToken.checked = true;
 currentTok = '';
 mcpDialogFormat = 'cli-bot';
 renderMcpDialog();
+out.issueBtnHiddenNoAuth = nodes.mcpIssuePeerTokenBtn.hidden;
 out.noAuthCliSnippet = nodes.mcpSnippetBox.textContent;
 currentTok = 'tok123';
 
@@ -372,6 +473,7 @@ currentTok = 'tok123';
 mcpDialogPeerId = '';
 mcpDialogFormat = 'cli-bot';
 renderMcpDialog();
+out.issueBtnHiddenGlobal = nodes.mcpIssuePeerTokenBtn.hidden;
 out.globalCliSnippet = nodes.mcpSnippetBox.textContent;
 out.globalAuthBox = nodes.mcpAuthBox.textContent;
 out.globalPickleLabel = label('mcpCopyPickleTokenBtn');
@@ -392,9 +494,17 @@ console.log(JSON.stringify(out));
         self.assertNotIn("tok123", out["loadingCliSnippet"])
         self.assertIn("Replace <YOUR_PEER_TOKEN>", out["loadingCliSnippet"])
         self.assertEqual(out["loadingAuthBox"], "Bearer <YOUR_PEER_TOKEN>")
-        self.assertIn("not ready yet", out["loadingNote"])
+        self.assertIn("not issued yet", out["loadingNote"])
+        self.assertIn("minted only when you press", out["loadingNote"])
+        self.assertIn("[Issue & copy bot token]", out["loadingNote"])
         self.assertIn("Bearer <YOUR_PEER_TOKEN>", out["loadingClaudeSnippet"])
         self.assertNotIn("tok123", out["loadingClaudeSnippet"])
+
+        # r2 on-demand issue button: visible only while no token is cached.
+        self.assertTrue(out["issueBtnHiddenCached"], "issue button hidden once the token is cached")
+        self.assertFalse(out["issueBtnHiddenLoading"], "issue button visible while no token is cached yet")
+        self.assertTrue(out["issueBtnHiddenNoAuth"], "issue button hidden on an open hub (no saved token)")
+        self.assertTrue(out["issueBtnHiddenGlobal"], "issue button hidden when no peer is bound")
 
         self.assertIn("CLAUDE_PEERS_BROKER_AUTH=<YOUR_HUB_TOKEN>", out["uncheckedCliSnippet"])
         self.assertNotIn("ohb_pt_peer1", out["uncheckedCliSnippet"])
@@ -429,6 +539,8 @@ let apiFail = false;
 function api(path, options) {
  apiCalls.push({ path, method: options && options.method, body: options && options.body });
  if (apiFail) return Promise.reject(new Error('409 hub_token_required'));
+ // No-method calls are the r2 pre-mint token listing (GET).
+ if (!(options && options.method)) return Promise.resolve({ tokens: [] });
  return Promise.resolve({ ok: true, peer_id: 'x', token: 'ohb_pt_peer1' });
 }
 async function copyPlainText(value) { copied.push(String(value)); return true; }
@@ -446,7 +558,7 @@ function makeNode(id) {
  };
 }
 const nodes = {};
-for (const id of ['mcpCopyUrlBtn','mcpCopyAuthBtn','mcpCopySnippetBtn','mcpCopyPicklePeerIdBtn','mcpCopyPickleTokenBtn','mcpCopyCloudTokenBtn','svcGuideCopyTokenBtn']) nodes[id] = makeNode(id);
+for (const id of ['mcpCopyUrlBtn','mcpCopyAuthBtn','mcpCopySnippetBtn','mcpCopyPicklePeerIdBtn','mcpCopyPickleTokenBtn','mcpCopyCloudTokenBtn','mcpIssuePeerTokenBtn','svcGuideCopyTokenBtn']) nodes[id] = makeNode(id);
 function $(id) { return nodes[id] || null; }
 let mcpDialogPeerId = 'p-cli';
 let svcGuidePeerId = '';
@@ -463,7 +575,7 @@ const out = {};
  out.firstCopy = copied.slice();
  await handlers.mcpCopyPickleTokenBtn.click();
  out.secondCopy = copied.slice();
- out.apiAfterTwoClicks = apiCalls.length;
+ out.apiAfterTwoClicks = apiCalls.filter(c => c && c.method === 'POST').length;
  await handlers.mcpCopyCloudTokenBtn.click();
  out.cloudCopy = copied.slice();
  apiFail = true;
@@ -480,15 +592,22 @@ const out = {};
  mcpDialogPeerId = '';
  await handlers.mcpCopyPickleTokenBtn.click();
  out.globalCopy = copied.slice();
+ // r2: the on-demand issue button mints + copies the per-peer token.
+ mcpDialogPeerId = 'p-cli';
+ await handlers.mcpIssuePeerTokenBtn.click();
+ out.issueBtnCopy = copied.slice();
+ out.issueBtnPostCount = apiCalls.filter(c => c && c.method === 'POST' && c.path === '/api/peers/p-cli/tokens').length;
  out.apiCalls = apiCalls;
  console.log(JSON.stringify(out));
 })();
 """
         )
         out = run_node_json(script)
-        posts = out["apiCalls"]
+        posts = [c for c in out["apiCalls"] if c.get("method") == "POST"]
+        gets = [c for c in out["apiCalls"] if not c.get("method")]
         self.assertTrue(posts, "peer-bound copy must POST /api/peers/:id/tokens")
         self.assertTrue(all(c["method"] == "POST" for c in posts))
+        self.assertEqual([c["path"] for c in gets], [c["path"] for c in posts], "each copy-mint lists prior tokens (GET) before its POST")
         self.assertEqual(posts[0]["path"], "/api/peers/p-cli/tokens")
         self.assertIn('"label":"dashboard-onboarding"', posts[0]["body"])
 
@@ -507,6 +626,108 @@ const out = {};
 
         # Global (no peer bound) context keeps the legacy master-token copy.
         self.assertEqual(out["globalCopy"][4], "tok123")
+
+        # r2 issue button: mints on demand, copies ONLY the per-peer token,
+        # reuses the session cache (no extra POST), never the master token.
+        self.assertEqual(out["issueBtnCopy"][5], "ohb_pt_peer1")
+        self.assertNotIn("tok123", out["issueBtnCopy"][5])
+        self.assertEqual(out["issueBtnPostCount"], 1, "issue button click must not mint twice (cache reuse)")
+
+
+class DialogOpenOnDemandIssuanceTest(unittest.TestCase):
+    """r2: opening a peer-bound dialog mints nothing until the operator asks."""
+
+    def test_open_mcp_dialog_mints_nothing(self) -> None:
+        script = (
+            COMMON_MOCKS
+            + """
+const apiCalls = [];
+function api(path, options) {
+ apiCalls.push({ path, method: (options && options.method) || 'GET', body: options && options.body });
+ return Promise.resolve({ tokens: [], token: 'ohb_pt_should_not_mint' });
+}
+const toasts = [];
+function showToast(message, kind) { toasts.push([String(message), kind]); }
+let mcpRenders = 0, svcRenders = 0;
+function renderMcpDialog() { mcpRenders++; }
+function renderServiceGuide() { svcRenders++; }
+function renderMcpDialogIfOpen() {}
+function renderServiceGuideIfOpen() {}
+function defaultMcpFormatForPeer() { return 'cli-bot'; }
+function status() {}
+function peers() {
+ return [
+  { id: 'p-cli', alias: 'Claude-Code', role: 'claude-code', client_adapter: 'peers' },
+  { id: 'svc-1', alias: 'Muse', role: 'muse', service_config: { adapter: 'web', provider: 'muse' } },
+ ];
+}
+const shown = [];
+function makeNode(id) {
+ return {
+  id,
+  dataset: {},
+  hidden: false,
+  open: false,
+  checked: true,
+  disabled: false,
+  textContent: '',
+  classList: { contains() { return false; }, add() {}, remove() {}, toggle() {} },
+  addEventListener() {},
+  showModal() { shown.push(id); },
+  setAttribute() {},
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+ };
+}
+const nodes = {};
+for (const id of ['mcpDialog','svcGuideDialog','svcGuideIncludeToken','openMcpDialogBtn']) nodes[id] = makeNode(id);
+function $(id) { return nodes[id] || null; }
+let mcpDialogPeerId = '';
+let mcpDialogFormat = 'url';
+let mcpPcBotSelection = '';
+let svcGuidePeerId = '';
+"""
+            + OPEN_SVC_BLOCK
+            + "\n"
+            + PEER_TOKEN_BLOCK
+            + "\n"
+            + OPEN_MCP_BLOCK
+            + "\n"
+            + """
+const out = {};
+(async () => {
+ openMcpDialog('p-cli');
+ await new Promise(resolve => setTimeout(resolve, 5));
+ out.apiAfterMcpOpen = apiCalls.slice();
+ out.mcpRenders = mcpRenders;
+ out.mcpDialogShown = shown.slice();
+ out.mcpDialogPeerId = mcpDialogPeerId;
+ out.mcpDialogFormat = mcpDialogFormat;
+ openServiceGuide('svc-1');
+ await new Promise(resolve => setTimeout(resolve, 5));
+ out.apiAfterSvcOpen = apiCalls.slice();
+ out.svcRenders = svcRenders;
+ out.shown = shown;
+ out.svcPeerId = svcGuidePeerId;
+ out.apiCalls = apiCalls;
+ out.toasts = toasts;
+ console.log(JSON.stringify(out));
+})();
+"""
+        )
+        out = run_node_json(script)
+        self.assertEqual(out["apiCalls"], [], "dialog open must trigger 0 /api/peers/:id/tokens requests (GET, DELETE, or POST)")
+        self.assertEqual(out["apiAfterMcpOpen"], [])
+        self.assertEqual(out["apiAfterSvcOpen"], [])
+        self.assertEqual(out["toasts"], [])
+        # The dialogs still opened and rendered for the right peers.
+        self.assertEqual(out["mcpDialogPeerId"], "p-cli")
+        self.assertEqual(out["mcpDialogFormat"], "cli-bot")
+        self.assertEqual(out["svcPeerId"], "svc-1")
+        self.assertGreaterEqual(out["mcpRenders"], 1)
+        self.assertGreaterEqual(out["svcRenders"], 1)
+        self.assertEqual(out["shown"], ["mcpDialog", "svcGuideDialog"])
+        self.assertNotIn("ohb_pt_should_not_mint", json.dumps(out))
 
 
 class StaticGateTest(unittest.TestCase):
@@ -534,6 +755,7 @@ class StaticGateTest(unittest.TestCase):
         for ko, en in (
             ("이 봇 전용 토큰 복사", "Copy bot token"),
             ("PW 복사 (이 봇 전용 토큰)", "Copy PW (bot token)"),
+            ("이 봇 전용 토큰 만들기·복사", "Issue & copy bot token"),
         ):
             with self.subTest(ko=ko):
                 self.assertIn(ko, DASHBOARD)
@@ -544,6 +766,37 @@ class StaticGateTest(unittest.TestCase):
         self.assertIn("이 봇 전용 토큰이 없어 복사하지 않았습니다", DASHBOARD)
         self.assertIn("The master hub token is never exposed", DASHBOARD)
         self.assertIn("<YOUR_PEER_TOKEN>", DASHBOARD)
+        # r2 on-demand issuance notice exists in both languages.
+        self.assertIn("이 봇 전용 토큰은 아직 발급되지 않았습니다", DASHBOARD)
+        self.assertIn("버튼을 누를 때만 새로 발급되며", DASHBOARD)
+        self.assertIn("not issued yet", DASHBOARD)
+        self.assertIn("minted only when you press", DASHBOARD)
+
+    def test_issue_button_markup_is_minimal_and_hidden(self) -> None:
+        # Exactly one issue button, hidden by default, outside #mcpUrlOnlyBox.
+        self.assertEqual(DASHBOARD.count('id="mcpIssuePeerTokenBtn"'), 1)
+        button_html = '<button type="button" id="mcpIssuePeerTokenBtn" class="primary" hidden>'
+        self.assertIn(button_html, DASHBOARD)
+        mcp_dialog = DASHBOARD[DASHBOARD.index('<dialog id="mcpDialog"'):DASHBOARD.index('<dialog id="tokenDialog"')]
+        url_only = mcp_dialog[mcp_dialog.index('<div id="mcpUrlOnlyBox"'):mcp_dialog.index('<div id="mcpPickleVaultBox"')]
+        self.assertNotIn('mcpIssuePeerTokenBtn', url_only, "#mcpUrlOnlyBox markup must stay untouched")
+        self.assertLess(mcp_dialog.index('id="mcpNoteText"'), mcp_dialog.index('id="mcpIssuePeerTokenBtn"'), "issue button sits right after #mcpNoteText")
+        # The copy label of #mcpCopyAuthBtn is untouched (deferred to W4-B).
+        self.assertIn('<button type="button" id="mcpCopyAuthBtn"><span class="kub-ico-slot" data-kub-ico="copy"', DASHBOARD)
+
+    def test_dialog_open_functions_never_mint(self) -> None:
+        src = TOUCHED_JS["17-inspector-snippets.js"]
+        for name, start, end in (
+            ("openServiceGuide", "function openServiceGuide", "function applyServicePreset"),
+            ("openMcpDialog", "function openMcpDialog", "$('openMcpDialogBtn').addEventListener"),
+        ):
+            with self.subTest(fn=name):
+                block = src[src.index(start):src.index(end, src.index(start))]
+                self.assertNotIn("ensurePeerTokenLoaded", block, f"{name} must not mint on open")
+                self.assertNotIn("'/tokens'", block, f"{name} must not touch the token endpoint at all")
+        # The on-demand issue button click handler mints via the shared helper.
+        issue_handler = src[src.index("if ($('mcpIssuePeerTokenBtn')) $('mcpIssuePeerTokenBtn').addEventListener"):]
+        self.assertIn("copyPeerBoundToken(mcpDialogPeerId", issue_handler)
 
     def test_global_hub_token_surfaces_unchanged(self) -> None:
         # Multi-agent host wizard / global surfaces keep the hub-token flow.
@@ -558,6 +811,11 @@ class StaticGateTest(unittest.TestCase):
         self.assertIn("dashboard-onboarding", SECURITY_DOC)
         self.assertIn("never falls back to the master hub token", SECURITY_DOC)
         self.assertIn("localStorage", SECURITY_DOC)
+        # r2: on-demand issuance + never-used token revocation are documented.
+        self.assertIn("Issuance is strictly on demand", SECURITY_DOC)
+        self.assertIn("0 `POST /api/peers/:id/tokens` requests", SECURITY_DOC)
+        self.assertIn("never-used", SECURITY_DOC)
+        self.assertIn("DELETE", SECURITY_DOC)
 
     def test_dashboard_build_is_current(self) -> None:
         node = shutil.which("node")
