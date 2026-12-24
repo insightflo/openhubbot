@@ -466,3 +466,38 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 @media (max-width:640px){
  .mcp-pc-guide-row{grid-template-columns:minmax(0,1fr)}
 }
+
+/* --- Per-bot API tokens (Bot Inspector #peerTokensBox, js/44-peer-tokens.js) --- */
+/* Tokens only: --teal accent, .danger (--rose/--danger-border) for revoke,
+   notice tokens for the one-time reveal warning. Wraps cleanly at 360px. */
+.peer-tokens-box .svc-box-title{color:var(--text)}
+.peer-tokens-title{margin:0;font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px;color:var(--text)}
+.peer-tokens-badge{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
+.peer-tokens-note{margin:0;line-height:1.5}
+.peer-token-issue-row{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;min-width:0}
+.peer-token-label-field{flex:1 1 180px;display:grid;gap:5px;font-size:11px;color:var(--soft);min-width:0}
+.peer-token-issue-row>button{flex:0 0 auto;white-space:nowrap}
+.peer-token-reveal{display:grid;gap:8px;padding:10px;border:1px solid var(--teal);border-radius:8px;background:var(--panel);min-width:0}
+.peer-token-reveal-warn{margin:0;padding:6px 8px;border:1px solid var(--warn-border);border-radius:6px;background:var(--notice-bg);color:var(--notice-text);font-size:11px;font-weight:600;line-height:1.45}
+.peer-token-reveal-value{font:12px ui-monospace,SFMono-Regular,monospace;letter-spacing:.2px;color:var(--text);background:var(--input-bg);overflow-x:auto}
+.peer-token-reveal-acts{display:flex;gap:8px;flex-wrap:wrap}
+.peer-token-reveal-acts>button{flex:1 1 120px}
+.peer-token-list-title{margin:2px 0 0;font-size:11px;font-weight:700;color:var(--soft)}
+.peer-token-list{list-style:none;margin:0;padding:0;display:grid;gap:6px;min-width:0}
+.peer-token-row{display:grid;gap:4px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--panel);min-width:0}
+.peer-token-row.revoked{background:var(--panel-card-head)}
+.peer-token-row.revoked .peer-token-label,.peer-token-row.revoked .peer-token-prefix{color:var(--muted)}
+.peer-token-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.peer-token-label{font-size:12px;color:var(--text);overflow-wrap:anywhere;min-width:0}
+.peer-token-prefix{font:11px ui-monospace,SFMono-Regular,monospace;color:var(--soft);overflow-wrap:anywhere}
+.peer-token-state{margin-left:auto}
+.peer-token-state.ok{color:var(--teal);border-color:color-mix(in srgb,var(--teal) 45%,var(--border))}
+.peer-token-state.revoked{color:var(--muted)}
+.peer-token-meta{margin:0;font-size:10.5px;color:var(--muted);overflow-wrap:anywhere}
+.peer-token-acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.peer-token-acts>button{padding:4px 10px;font-size:11px}
+.peer-token-empty{font-size:11px;color:var(--muted);padding:4px 0}
+@media (max-width:420px){
+ .peer-token-issue-row>button{flex:1 1 100%}
+ .peer-token-state{margin-left:0}
+}

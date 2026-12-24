@@ -373,6 +373,9 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
             if path.startswith("/api/"):
                 self._record("POST", path, body)
 
+            if path == "/api/auth/session":
+                self._json({"ok": True, "expires_in": 3600})
+                return
             if path == "/api/vault/unlock":
                 if str(body.get("admin_key") or "") != VAULT_ADMIN_KEY:
                     self._json({"error": "invalid_admin_key"}, status=403)
@@ -559,6 +562,9 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
             path = urlparse(self.path).path
             if path.startswith("/api/"):
                 self._record("DELETE", path, None)
+            if path == "/api/auth/session":
+                self._json({"ok": True})
+                return
             match = re.fullmatch(r"/api/vault/entries/(\d+)", path)
             if match:
                 if not self._require_admin():
