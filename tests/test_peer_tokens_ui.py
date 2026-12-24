@@ -221,9 +221,13 @@ class PeerTokensModuleTest(unittest.TestCase):
         ids = {p[0] for p in pairs}
         for anchor in ("peerTokensTitleText", "peerTokensNote", "peerTokenIssueBtn", "peerTokenRevealWarn",
                        "peerTokenCopyBtn", "peerTokenDismissBtn", "peerTokenLabelText", "peerTokenListTitle",
-                       "peerTokenRevealHint"):
+                       "peerTokenRevealHint", "peerTokensRotateNote"):
             self.assertIn(anchor, ids)
+        rotate = dict((p[0], (p[1], p[2])) for p in pairs)["peerTokensRotateNote"]
+        self.assertIn("허브 토큰도 함께 바꾸세요", rotate[0])
+        self.assertIn("rotate the hub token as well if compromised", rotate[1])
         markup = _box_markup(MARKUP_PATH.read_text(encoding="utf-8"))
+        self.assertIn('id="peerTokensRotateNote"', markup)
         for anchor, ko, en in pairs:
             with self.subTest(anchor=anchor):
                 self.assertTrue(ko.strip() and en.strip())

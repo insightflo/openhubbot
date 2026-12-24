@@ -25,6 +25,7 @@ function ptApplyLabels() {
  set('peerTokensTitleText', '봇별 API 토큰', 'Per-bot API tokens');
  set('peerTokensBadge', '보안', 'Security');
  set('peerTokensNote', '봇별 토큰은 승인 결정(인간 전용)에 사용할 수 없으며, 유출 시 이 봇 토큰만 즉시 폐기할 수 있습니다.', 'Per-bot tokens cannot decide approvals (human only). If one leaks, revoke just this bot\'s token right away.');
+ set('peerTokensRotateNote', '봇 기기에 허브 토큰이 남아 있으면 폐기 후에도 다시 발급받을 수 있으니, 유출 시에는 허브 토큰도 함께 바꾸세요.', 'If the hub token remains on the bot machine, it can re-issue a token after revocation; rotate the hub token as well if compromised.');
  set('peerTokenLabelText', '토큰 이름 (선택)', 'Token label (optional)');
  set('peerTokenIssueBtn', '새 토큰 발급', 'Issue new token');
  set('peerTokenRevealWarn', '이 토큰은 지금 한 번만 표시됩니다. 닫으면 다시 볼 수 없습니다.', 'This token is shown only once. You cannot see it again after closing.');
