@@ -13,10 +13,13 @@ use tokio_util::sync::DropGuard;
 const HEARTBEAT_LLM_TIMEOUT: Duration = Duration::from_secs(8);
 const HEARTBEAT_MAX_TICK_MS: u64 = 5_000;
 const HEARTBEAT_MIN_TICK_MS: u64 = 10;
+/// A first answer still missing after this long earns one status check.
+const HEARTBEAT_QUIET_FIRST_WAIT: Duration = Duration::from_secs(90);
 
 const HEARTBEAT_SYSTEM_PROMPT: &str = "당신은 HubBot입니다. 지금 아래 요청을 처리하는 중인데 사용자가 한동안 아무 소식도 받지 못했습니다. \
 아래 실시간 상태에 있는 사실만 근거로, 지금 무엇을 하고 있고 무엇 때문에 시간이 걸리는지 자연스러운 한국어 메신저 말투 한 문장으로 알려 주세요. \
 상태에 없는 결과나 완료 예상 시각을 지어내지 말고, 직전에 보낸 말을 반복하지 마세요. 내부 식별자, 도구 이름 원문, 대괄호는 쓰지 마세요. \
+\"라운드\", \"AI 모델\", \"응답 대기\", \"spill\" 같은 내부 처리 용어는 절대 쓰지 마세요. \
 알릴 만한 내용이 없으면 정확히 [SILENT]만 출력하세요.";
 
 /// Heartbeat timing. `initial_ms == 0` or `max_count == 0` disables it.
@@ -110,6 +113,7 @@ pub(super) fn spawn_progress_watchdog(
     tokio::spawn(async move {
         let mut attempts = 0_u64;
         let mut last_attempt_at: Option<Instant> = None;
+        let mut idle_wait_checked = false;
         while attempts < max_count {
             tokio::select! {
                 biased;
@@ -121,7 +125,11 @@ pub(super) fn spawn_progress_watchdog(
                 None => snapshot.last_user_visible_at.elapsed() >= initial,
                 Some(at) => at.max(snapshot.last_user_visible_at).elapsed() >= interval,
             };
-            if !due || token.is_cancelled() {
+            let elapsed = snapshot.started_at.elapsed();
+            if !due
+                || token.is_cancelled()
+                || is_suppressed_idle_wait(&snapshot, elapsed, idle_wait_checked)
+            {
                 continue;
             }
             // Before the loop has resolved its LLM settings there is nothing
@@ -130,6 +138,7 @@ pub(super) fn spawn_progress_watchdog(
                 continue;
             };
             attempts += 1;
+            idle_wait_checked |= is_idle_initial_wait(&snapshot);
             let started = Instant::now();
             attempt_heartbeat(
                 &progress,
@@ -153,6 +162,27 @@ pub(super) fn spawn_progress_watchdog(
         }
     });
     Some(guard)
+}
+
+/// Still waiting on the very first model answer: nothing a person can use yet.
+/// A failover or retry is an outage worth reporting, so it is not idle.
+fn is_idle_initial_wait(snapshot: &TurnLiveSnapshot) -> bool {
+    snapshot.round <= 1
+        && snapshot.current_tool.is_none()
+        && snapshot.last_tool.is_none()
+        && snapshot.waiting_on_bot.is_none()
+        && snapshot.last_failover.is_none()
+        && snapshot.retry_count == 0
+}
+
+/// An idle first wait stays quiet, except for a single check once it runs
+/// very long, so a hung first call does not leave the person with nothing.
+fn is_suppressed_idle_wait(
+    snapshot: &TurnLiveSnapshot,
+    elapsed: Duration,
+    already_checked: bool,
+) -> bool {
+    is_idle_initial_wait(snapshot) && (already_checked || elapsed < HEARTBEAT_QUIET_FIRST_WAIT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,16 +264,8 @@ fn heartbeat_facts(snapshot: &TurnLiveSnapshot, request_text: &str) -> String {
         "사용자 요청: {request_text}\n실시간 상태:\n- 경과 시간: {}초",
         snapshot.started_at.elapsed().as_secs()
     );
-    if snapshot.round > 0 {
-        facts.push_str(&format!(
-            "\n- 처리 라운드: {}/{}",
-            snapshot.round, snapshot.max_rounds
-        ));
-    }
     if let Some(tool) = &snapshot.current_tool {
         facts.push_str(&format!("\n- 지금 단계: {}", tool_phase_label(tool)));
-    } else if snapshot.llm_in_flight {
-        facts.push_str("\n- 지금 단계: AI 모델 응답 대기");
     }
     if let Some(tool) = &snapshot.last_tool {
         let outcome = if snapshot.last_tool_ok == Some(false) {
@@ -258,7 +280,7 @@ fn heartbeat_facts(snapshot: &TurnLiveSnapshot, request_text: &str) -> String {
     }
     if let Some(failover) = &snapshot.last_failover {
         facts.push_str(&format!(
-            "\n- AI 모델 오류로 예비 모델로 전환함: {} -> {} ({})",
+            "\n- 오류로 예비 연결로 전환함: {} -> {} ({})",
             failover.from_provider, failover.to_provider, failover.error_kind
         ));
     }
@@ -280,4 +302,54 @@ fn heartbeat_facts(snapshot: &TurnLiveSnapshot, request_text: &str) -> String {
         ));
     }
     facts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_prompt_and_facts_carry_no_meta_status() {
+        for term in ["\"라운드\"", "\"AI 모델\"", "\"응답 대기\"", "\"spill\""] {
+            assert!(HEARTBEAT_SYSTEM_PROMPT.contains(term), "{term}");
+        }
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", None);
+        telemetry.set_round(3, 12);
+        telemetry.set_llm_in_flight(true);
+        let facts = heartbeat_facts(&telemetry.snapshot(), "확인");
+        assert!(!facts.contains("라운드"), "{facts}");
+        assert!(!facts.contains("응답 대기"), "{facts}");
+
+        telemetry.record_failover(crate::llm::LlmFailoverEvent {
+            from_provider: "openai".to_owned(),
+            from_model: "test-model".to_owned(),
+            to_provider: "backup".to_owned(),
+            to_model: "backup-model".to_owned(),
+            error_kind: "server",
+            fallback_index: 1,
+        });
+        let facts = heartbeat_facts(&telemetry.snapshot(), "확인");
+        assert!(facts.contains("예비 연결로 전환함"), "{facts}");
+        assert!(!facts.contains("AI 모델"), "{facts}");
+    }
+
+    #[test]
+    fn round_one_retry_is_not_an_idle_wait() {
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", None);
+        telemetry.set_round(1, 12);
+        assert!(is_idle_initial_wait(&telemetry.snapshot()));
+        telemetry.record_retry();
+        assert!(!is_idle_initial_wait(&telemetry.snapshot()));
+    }
+
+    #[test]
+    fn idle_first_wait_gets_one_check_after_ninety_seconds() {
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", None);
+        telemetry.set_round(1, 12);
+        let snapshot = telemetry.snapshot();
+        let at = Duration::from_secs;
+        assert!(is_suppressed_idle_wait(&snapshot, at(89), false));
+        assert!(!is_suppressed_idle_wait(&snapshot, at(90), false));
+        assert!(is_suppressed_idle_wait(&snapshot, at(600), true));
+    }
 }

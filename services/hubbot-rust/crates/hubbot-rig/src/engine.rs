@@ -2978,8 +2978,143 @@ fn format_hub_capabilities_context_block(
     }
 }
 
+/// What the active `task:<id>` room is about, used to keep its closed facts
+/// ahead of unrelated open items.
+#[derive(Default)]
+struct RoomFocus {
+    task_id: Option<i64>,
+    assignees: Vec<String>,
+}
+
+impl RoomFocus {
+    fn for_room(room_id: Option<&str>, tasks: &[Value]) -> Self {
+        let Some(task_id) = room_id
+            .and_then(|room| room.strip_prefix("task:"))
+            .and_then(|raw| raw.parse::<i64>().ok())
+        else {
+            return Self::default();
+        };
+        let assignees = tasks
+            .iter()
+            .find(|task| task.get("id").and_then(Value::as_i64) == Some(task_id))
+            .and_then(|task| task.get("assignees").and_then(Value::as_array))
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("id").and_then(Value::as_str))
+                    })
+                    // HubBot owns too much to count as a room-specific tie.
+                    .filter(|id| !id.eq_ignore_ascii_case(HUBBOT_ID))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            task_id: Some(task_id),
+            assignees,
+        }
+    }
+
+    fn matches(&self, entry: &Value) -> bool {
+        let Some(task_id) = self.task_id else {
+            return false;
+        };
+        let entry_task_id = entry
+            .get("task_id")
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()));
+        if entry_task_id == Some(task_id) {
+            return true;
+        }
+        if entry
+            .get("bot_id")
+            .and_then(Value::as_str)
+            .is_some_and(|bot| self.assignees.iter().any(|id| id.eq_ignore_ascii_case(bot)))
+        {
+            return true;
+        }
+        let tag = format!("#{task_id}");
+        ["topic", "summary", "next_action", "title", "theme"]
+            .iter()
+            .any(|key| {
+                entry.get(*key).and_then(Value::as_str).is_some_and(|text| {
+                    text.match_indices(&tag).any(|(at, _)| {
+                        !text[at + tag.len()..].starts_with(|ch: char| ch.is_ascii_digit())
+                    })
+                })
+            })
+    }
+}
+
+/// Shared-ledger facts followed by recently completed timeline slots.
+fn format_closed_facts_context_block(
+    context: &BrokerContext,
+    room_id: Option<&str>,
+    user_tz: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    let focus = RoomFocus::for_room(room_id, &context.tasks);
+    [
+        format_shared_states_context_block(&context.shared_states, &focus, user_tz, redactor),
+        format_recent_done_schedules_block(
+            &context.recent_done_schedules,
+            &focus,
+            user_tz,
+            redactor,
+        ),
+    ]
+    .into_iter()
+    .filter(|block| !block.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn format_recent_done_schedules_block(
+    schedules: &[Value],
+    focus: &RoomFocus,
+    user_tz: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    if schedules.is_empty() {
+        return String::new();
+    }
+    let mut sorted = schedules.iter().collect::<Vec<_>>();
+    // Stable: the broker's order is kept inside each group.
+    sorted.sort_by_key(|entry| !focus.matches(entry));
+    let mut lines = vec!["[최근 완료 일정 (종료 확정 · 재확인 불필요)]".to_owned()];
+    for entry in sorted.into_iter().take(6) {
+        let text = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let mut line = "- done".to_owned();
+        if let Some(id) = entry.get("id").and_then(Value::as_i64) {
+            line.push_str(&format!(" #{id}"));
+        }
+        let title = text("title").or_else(|| text("theme")).unwrap_or("일정");
+        line.push(' ');
+        line.push_str(&clip_chars(
+            &crate::live_turn::clean_fragment(&redactor.redact(title), usize::MAX),
+            60,
+        ));
+        if let Some(at) = ["completed_at", "updated_at", "scheduled_at"]
+            .into_iter()
+            .find_map(text)
+        {
+            line.push_str(&format!(" ({})", format_iso_in_user_tz(at, user_tz)));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
 fn format_shared_states_context_block(
     states: &[Value],
+    focus: &RoomFocus,
     user_tz: &str,
     redactor: &SecretRedactor,
 ) -> String {
@@ -3016,8 +3151,40 @@ fn format_shared_states_context_block(
             })
             .then_with(|| id_number(b).total_cmp(&id_number(a)))
     });
+    fn status_of(state: &Value) -> &str {
+        state.get("status").and_then(Value::as_str).unwrap_or("")
+    }
+    // Closed facts about this room's task lead, so open items cannot crowd them out.
+    let tied_closed =
+        |state: &Value| matches!(status_of(state), "decided" | "done") && focus.matches(state);
+    sorted.sort_by_key(|state| !tied_closed(state));
+    // Reserve a few slots for completed items behind a long open backlog.
+    const LIMIT: usize = 12;
+    const DONE_RESERVE: usize = 3;
+    if sorted.len() > LIMIT {
+        let mut overflow = sorted.split_off(LIMIT);
+        overflow.retain(|state| status_of(state) == "done");
+        let kept = sorted
+            .iter()
+            .filter(|state| status_of(state) == "done")
+            .count();
+        overflow.truncate(DONE_RESERVE.saturating_sub(kept));
+        for done in overflow {
+            // Blocked items are never traded away for a completed one.
+            if let Some(at) = sorted
+                .iter()
+                .rposition(|state| !matches!(status_of(state), "decided" | "done" | "blocked"))
+            {
+                sorted.remove(at);
+                sorted.push(done);
+            }
+        }
+    }
     let mut lines = vec!["[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]".to_owned()];
-    for state in sorted.into_iter().take(12) {
+    for state in sorted {
+        if lines.len() > LIMIT {
+            break;
+        }
         let field = |key: &str| state.get(key).and_then(Value::as_str).unwrap_or("");
         let status = field("status");
         let status_ko = match status {
@@ -9895,7 +10062,8 @@ impl HubBotEngine {
                 ));
             }
         }
-        let (agent_lines, host_lines) = peer_prompt_lines(peers);
+        let (agent_lines, host_lines) =
+            peer_prompt_lines(peers, &secret_redactor_for_config(&context.config));
         build_system_prompt(&SystemPromptInput {
             voice_call,
             fleet_summary: fleet_summary(peers),
@@ -9947,8 +10115,9 @@ impl HubBotEngine {
                 let tz = context
                     .effective_user_timezone()
                     .unwrap_or_else(|| "UTC".to_owned());
-                format_shared_states_context_block(
-                    &context.shared_states,
+                format_closed_facts_context_block(
+                    context,
+                    context.turn_room_id.as_deref(),
                     &tz,
                     &secret_redactor_for_config(&context.config),
                 )
@@ -12464,17 +12633,35 @@ fn fleet_summary(peers: &[PeerInfo]) -> String {
     format!("피어 전체 {}대 · 온라인 {}대", peers.len(), online)
 }
 
-fn peer_prompt_lines(peers: &[PeerInfo]) -> (String, String) {
+/// Short ownership/domain hint so Round-0 routing knows which bot owns what.
+fn peer_owner_hint(peer: &PeerInfo, redactor: &SecretRedactor) -> Option<String> {
+    let generic = |value: &str| {
+        ["agent", "bot", "host", "openbot"]
+            .iter()
+            .any(|word| value.trim().eq_ignore_ascii_case(word))
+    };
+    [&peer.capability_hint, &peer.role, &peer.summary]
+        .into_iter()
+        .flatten()
+        .map(|value| crate::live_turn::clean_fragment(&redactor.redact(value), usize::MAX))
+        .find(|value| !value.is_empty() && !generic(value))
+        .map(|value| clip_chars(&value, 120))
+}
+
+fn peer_prompt_lines(peers: &[PeerInfo], redactor: &SecretRedactor) -> (String, String) {
     let mut agents = Vec::new();
     let mut hosts = Vec::new();
     for peer in peers {
-        let line = format!(
+        let mut line = format!(
             "- {}: status={} activity={} tasks={}",
             peer.display_label(),
             peer.status.as_deref().unwrap_or("unknown"),
             peer.activity.as_deref().unwrap_or("unknown"),
             peer.active_tasks
         );
+        if let Some(hint) = peer_owner_hint(peer, redactor) {
+            line.push_str(&format!(" | 담당={hint}"));
+        }
         let category = format!(
             "{} {} {}",
             peer.kind.as_deref().unwrap_or_default(),
@@ -13255,7 +13442,8 @@ fn build_routine_system_prompt(
         if !summary.trim().is_empty() {
             sections.push(format!("[현재 함대 요약]\n{summary}"));
         }
-        let (agent_lines, host_lines) = peer_prompt_lines(peers);
+        let (agent_lines, host_lines) =
+            peer_prompt_lines(peers, &secret_redactor_for_config(&context.config));
         if !agent_lines.trim().is_empty() {
             sections.push(format!("[에이전트 봇]\n{agent_lines}"));
         }
@@ -13283,8 +13471,12 @@ fn build_routine_system_prompt(
                 sections.push(cross_room_activity);
             }
         }
-        let shared_states =
-            format_shared_states_context_block(&context.shared_states, routine_tz, &redactor);
+        let shared_states = format_closed_facts_context_block(
+            context,
+            Some(&resolve_routine_report_room_id(Some(&meta.report_room_id))),
+            routine_tz,
+            &redactor,
+        );
         if !shared_states.trim().is_empty() {
             sections.push(shared_states);
         }

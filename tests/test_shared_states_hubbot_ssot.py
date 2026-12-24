@@ -28,7 +28,8 @@ def test_ts_shared_state_formatter_contract_and_prompt_injection():
         ".take(12)",
         "[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]",
         "shared_states_block: if include_long_context_details",
-        "format_shared_states_context_block(&context.shared_states, routine_tz, &redactor)",
+        "format_closed_facts_context_block(",
+        "format_shared_states_context_block(&context.shared_states, &focus, user_tz, redactor)",
         "build_routine_system_prompt(meta, context, peers,",
     ):
         assert engine_fragment in RUST_ENGINE
@@ -39,7 +40,8 @@ def test_ts_shared_state_formatter_contract_and_prompt_injection():
 def test_rust_context_and_both_prompt_paths_are_wired():
     broker = (ROOT / "services/hubbot-rust/crates/hubbot-rig/src/broker_client.rs").read_text()
     engine = (ROOT / "services/hubbot-rust/crates/hubbot-rig/src/engine.rs").read_text()
-    assert engine.count("format_shared_states_context_block(") >= 3
+    assert engine.count("format_closed_facts_context_block(") >= 3
+    assert engine.count("format_shared_states_context_block(") >= 2
     assert "shared_states: Vec<Value>" in broker
     assert "raw.shared_states" in broker
     assert "pub shared_states_block: String" in RUST_GUIDELINES
