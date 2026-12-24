@@ -412,11 +412,40 @@ function isBotPeerTokenCaller(req: Request): boolean {
   const caller = requestCaller(req);
   return caller?.kind === "peer" && caller.role !== "human";
 }
-function peerTokenForbiddenResponse(): Response {
-  return Response.json(
-    { error: "peer_token_forbidden", message: "This action needs the hub token or a human operator; a bot peer token cannot do it" },
-    { status: 403 },
-  );
+function peerTokenForbiddenResponse(
+  message = "This action needs the hub token or a human operator; a bot peer token cannot do it",
+): Response {
+  return Response.json({ error: "peer_token_forbidden", message }, { status: 403 });
+}
+/**
+ * Thrown when a peer-token request names (or would mutate) a peer other than
+ * the token's own `caller.peerId`. The router maps it to
+ * `403 peer_token_forbidden`. The hub token never reaches these checks.
+ */
+class PeerTokenIdentityError extends Error {
+  constructor(message = "A peer token may only act on its own peer identity") {
+    super(message);
+  }
+}
+/** Peer id the request is bound to: set only for peer-token callers. */
+function boundPeerIdFor(req: Request): string | null {
+  const caller = requestCaller(req);
+  return caller?.kind === "peer" ? caller.peerId : null;
+}
+/**
+ * Every non-empty string claim in `keys` must equal `boundPeerId`; returns
+ * whether at least one claim was present. Non-string values are ignored here
+ * because the handlers already treat them as absent.
+ */
+function assertBodyPeerClaims(body: Record<string, unknown>, keys: string[], boundPeerId: string): boolean {
+  let present = false;
+  for (const key of keys) {
+    const raw = body[key];
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    present = true;
+    if (raw.trim() !== boundPeerId) throw new PeerTokenIdentityError(`${key} does not match this peer token`);
+  }
+  return present;
 }
 // NOTE: PRAGMA foreign_keys stays OFF (legacy default). The messages table declares
 // FK constraints to peers(id) but intentionally uses virtual senders (hubbot,
@@ -18476,7 +18505,73 @@ async function serveBundleFile(name: string): Promise<Response> {
   });
 }
 
-function handleRegister(body: RegisterWithAliasRequest): RegisterResponse & { alias: string | null } {
+/**
+ * `/register` for a peer-token caller: the token already names the peer, so
+ * the only row this may touch is `boundPeerId`'s own. Unlike the hub-token
+ * path it never adopts a row by alias / alias history / host+agent, never
+ * collapses a pid+cwd match (that path ends in `deletePeerCascade` of
+ * whatever row matched), and never inserts a new row. It is the same
+ * in-place refresh the `peer_id` branch of `handleRegister` does, minus the
+ * managed/offline/cloud preconditions, which exist to stop one caller from
+ * stealing another's row and are moot when the token proves ownership.
+ *
+ * Multi-agent hosts: a host's peer token refreshes the host row and its
+ * `agents` (host_agents rows keyed by the host id). Child peer rows that
+ * carry `host_id` are registered by the Go hosts with the hub token and are
+ * not reachable from a peer token; a peer token cannot attach itself to a
+ * different host (`host_id` must match its current one).
+ */
+function handleBoundPeerRegister(
+  body: RegisterWithAliasRequest,
+  boundPeerId: string,
+): RegisterResponse & { alias: string | null } {
+  const raw = body as unknown as Record<string, unknown>;
+  assertBodyPeerClaims(raw, ["peer_id", "id"], boundPeerId);
+  if (isRevoked(boundPeerId)) throw new PeerRevokedError();
+  const own = getPeer(boundPeerId);
+  if (!own) throw new PeerTokenIdentityError("This peer token's peer is not registered");
+  const requestedKind = normalizeKind(body.kind);
+  const agents = normalizeAgents(body.agents);
+  const hostId = normalizeHostId(body.host_id);
+  const agentId = normalizeAgentId(body.agent_id);
+  const backendStatus = normalizeBackendStatus(body.backend_status);
+  if (agents && requestedKind !== "openbot-host") {
+    throw new RequestValidationError("agents may only be reported by kind openbot-host");
+  }
+  if (hostId && hostId !== (own.host_id ?? null)) {
+    throw new PeerTokenIdentityError("host_id does not match this peer token's peer");
+  }
+  // Same kind-compatibility rule as the hub path (a host may adopt a legacy
+  // "peer" row, never the reverse, so children never lose their host). An
+  // incompatible request keeps the row's current kind instead of minting a
+  // new row the token would not match.
+  const kind: PeerKind = own.kind === requestedKind || (own.kind === "peer" && requestedKind === "openbot-host")
+    ? requestedKind
+    : own.kind;
+  const nextAgentId = agentId ?? own.agent_id ?? null;
+  const now = new Date().toISOString();
+  const nextSummary = body.bridge_mode === "cloud" && own.summary ? own.summary : (body.summary ?? "");
+  db.run(`UPDATE peers SET status = 'online', pid = ?, cwd = ?, git_root = ?,
+    tty = ?, summary = ?, last_seen = ?, kind = ?, host_id = ?, agent_id = ? WHERE id = ?`, [
+    body.pid, body.cwd, body.git_root ?? null, body.tty ?? null,
+    nextSummary, now, kind, own.host_id ?? null, nextAgentId, own.id,
+  ]);
+  if (kind === "openbot-host") {
+    if (agents) replaceHostAgents(own.id, agents);
+    setHostChildrenStatus(own.id, "online");
+  }
+  if (body.bridge_mode === "cloud") setServiceCloudConnected(own.id, true);
+  applyClientMeta(own.id, raw);
+  applyHostCapabilities(own.id, kind, raw);
+  applyBackendHealth(own.id, backendStatus, body.backend_error);
+  broadcastSnapshot();
+  return { id: own.id, alias: own.alias };
+}
+
+function handleRegister(
+  body: RegisterWithAliasRequest,
+  opts?: { boundPeerId?: string | null },
+): RegisterResponse & { alias: string | null } {
   cleanStalePeers();
   const requestedId = typeof (body as unknown as Record<string, unknown>).peer_id === "string"
     ? String((body as unknown as Record<string, unknown>).peer_id).trim().toLowerCase()
@@ -18485,6 +18580,7 @@ function handleRegister(body: RegisterWithAliasRequest): RegisterResponse & { al
   if (requestedId === HUBBOT_ID || requestedId === HUBBOT_ROOM_ID || requestedAlias === HUBBOT_ID || requestedAlias === HUBBOT_NAME.toLowerCase()) {
     throw new RequestValidationError("hubbot is a reserved built-in peer identifier");
   }
+  if (opts?.boundPeerId) return handleBoundPeerRegister(body, opts.boundPeerId);
   const id = generateId();
   const now = new Date().toISOString();
   const alias = normalizeAlias(body.logical_name);
@@ -26024,7 +26120,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/voice/worker-heartbeat":
           return voice.recordVoiceWorkerHeartbeat(body);
         case "/register": {
-          const registered = handleRegister(body);
+          const registered = handleRegister(body, { boundPeerId: boundPeerIdFor(req) });
           // A successful registration means the peer is online now: revive any
           // schedules the offline auto-hold parked for it.
           rearmOfflineHeldSchedulesForBot(registered.id);
@@ -26038,8 +26134,17 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/set-summary":
           handleSetSummary(body);
           return Response.json({ ok: true });
-        case "/set-alias":
+        case "/set-alias": {
+          // A peer token may rename only its own peer.
+          const boundPeerId = boundPeerIdFor(req);
+          if (boundPeerId) {
+            if (!assertBodyPeerClaims(body, ["id", "peer_id"], boundPeerId)) {
+              throw new PeerTokenIdentityError("id is required and must match this peer token");
+            }
+            body.id = boundPeerId;
+          }
           return Response.json(handleSetAlias(body));
+        }
         case "/list-peers":
           return Response.json(handleListPeers(body));
         case "/send-message":
@@ -26124,16 +26229,39 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/update-room": {
           const rawRoomId = typeof body.id === "string" ? body.id.trim() : "";
           if (!rawRoomId) throw new RequestValidationError("id is required");
-          return Response.json(patchChatRoom(rawRoomId, body, { actorId: peerActorIdFromRequest(req) }));
+          // Rooms are shared between their member bots, so a peer token may
+          // still patch any room; only the actor identity is bound. Without
+          // this a bot that omitted (or spoofed) `actor` / `X-Peers-Id` would
+          // read as human/CEO and pass the user-created-room completion guard.
+          const boundPeerId = boundPeerIdFor(req);
+          if (boundPeerId) {
+            assertBodyPeerClaims(body, ["actor", "updated_by"], boundPeerId);
+            const headerActor = peerActorIdFromRequest(req);
+            if (headerActor && headerActor !== boundPeerId) {
+              throw new PeerTokenIdentityError("X-Peers-Id does not match this peer token");
+            }
+          }
+          return Response.json(patchChatRoom(rawRoomId, body, { actorId: boundPeerId ?? peerActorIdFromRequest(req) }));
         }
-        case "/unregister":
+        case "/unregister": {
+          // A peer token may unregister only its own peer, and must name it:
+          // a missing id never falls back to some other lookup.
+          const boundPeerId = boundPeerIdFor(req);
+          if (boundPeerId) {
+            if (!assertBodyPeerClaims(body, ["id", "peer_id"], boundPeerId)) {
+              throw new PeerTokenIdentityError("id is required and must match this peer token");
+            }
+            body.id = boundPeerId;
+          }
           handleUnregister(body);
           return Response.json({ ok: true });
+        }
       }
     }
     return Response.json({ error: "not found" }, { status: 404 });
   } catch (e) {
     if (e instanceof PeerRevokedError) return Response.json({ error: "peer_revoked" }, { status: 410 });
+    if (e instanceof PeerTokenIdentityError) return peerTokenForbiddenResponse(e.message);
     if (e instanceof AliasConflictError) {
       return Response.json({ error: "alias_conflict", alias: e.alias }, { status: 409 });
     }
