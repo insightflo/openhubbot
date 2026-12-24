@@ -38,11 +38,12 @@ use crate::live_turn::{
     self, LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, tool_phase_label,
 };
 use crate::llm::{
-    HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
-    LlmTurnResponse, SharedTraceRecorder, SharedUsageAccumulator, TraceSpanEnrichment, TurnTrace,
-    UsageReceipt, finish_shared_trace, finish_shared_usage, is_context_overflow_llm_error,
-    lock_trace_recorder, new_shared_usage_accumulator, new_trace_recorder,
-    record_shared_llm_response, record_shared_tool_calls, trace_elapsed_ms,
+    DEFAULT_PROVIDER_FAILURE_COOLDOWN, HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall,
+    LlmToolDef, LlmToolResult, LlmTurnResponse, ProviderCooldownRegistry, SharedTraceRecorder,
+    SharedUsageAccumulator, TraceSpanEnrichment, TurnTrace, UsageReceipt, finish_shared_trace,
+    finish_shared_usage, is_context_overflow_llm_error, lock_trace_recorder,
+    new_shared_usage_accumulator, new_trace_recorder, record_shared_llm_response,
+    record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::redact::SecretRedactor;
 use crate::skills::{CustomSkillPrompt, render_active_skills_with_custom};
@@ -76,6 +77,27 @@ use tokio::task::{JoinHandle, JoinSet};
 pub use tokio_util::sync::CancellationToken;
 
 const FOREGROUND_MAX_TOOL_ROUNDS: usize = 12;
+const ENV_LLM_FAILURE_COOLDOWN_MS: &str = "HUBBOT_LLM_FAILURE_COOLDOWN_MS";
+
+/// Load the provider failure cooldown once per engine so unit tests never
+/// mutate process environment variables. Missing/invalid values use the
+/// default 60s; `0` explicitly disables cooldown skipping.
+fn llm_failure_cooldown_from_env() -> Duration {
+    match std::env::var(ENV_LLM_FAILURE_COOLDOWN_MS) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(milliseconds) => Duration::from_millis(milliseconds),
+            Err(error) => {
+                tracing::warn!(
+                    env = ENV_LLM_FAILURE_COOLDOWN_MS,
+                    %error,
+                    "ignoring invalid LLM failure cooldown override"
+                );
+                DEFAULT_PROVIDER_FAILURE_COOLDOWN
+            }
+        },
+        Err(_) => DEFAULT_PROVIDER_FAILURE_COOLDOWN,
+    }
+}
 const BACKGROUND_JOB_MAX_TOOL_ROUNDS: usize = 16;
 const MAX_ROUTINE_TOOL_ROUNDS: usize = 8;
 const HUBBOT_ROUTINE_MAX_OUTREACH: usize = 3;
@@ -5294,6 +5316,9 @@ struct BackgroundRuntime {
     defect_sink: DefectReportSink,
     /// Heartbeat timing inherited from the spawning engine.
     heartbeat: HeartbeatSettings,
+    /// Shared LLM provider cooldown registry inherited from the engine so
+    /// background jobs and consecutive rounds skip known-bad providers too.
+    llm_cooldowns: Arc<ProviderCooldownRegistry>,
 }
 
 /// Synchronous adapter exposed to `tools.rs` for job actions.
@@ -5477,6 +5502,9 @@ pub struct HubBotEngine {
     /// operations room (`direct:hubbot`); `0` until the first such turn.
     /// Drives the [`DIRECT_CONVERSATION_ACTIVE_WINDOW_MS`] interrupt window.
     last_human_direct_activity_ms: Arc<AtomicI64>,
+    /// Shared provider failure cooldown circuit breaker across foreground
+    /// rounds, routines, and background jobs in this engine instance.
+    llm_cooldowns: Arc<ProviderCooldownRegistry>,
 }
 
 impl HubBotEngine {
@@ -5645,6 +5673,9 @@ impl HubBotEngine {
             activation_store: Self::activation_gate_in_memory_store(),
             deferred_queue: DeferredReportQueue::open_in_memory(),
             last_human_direct_activity_ms: Arc::new(AtomicI64::new(0)),
+            llm_cooldowns: Arc::new(ProviderCooldownRegistry::new(
+                llm_failure_cooldown_from_env(),
+            )),
         }
     }
 
@@ -5880,6 +5911,7 @@ impl HubBotEngine {
             self.pool.clone(),
             self.extended_tools,
             self.defect_sink.clone(),
+            Arc::clone(&self.llm_cooldowns),
             entry,
             OutreachFollowupTimerPlan {
                 delay,
@@ -6033,6 +6065,7 @@ impl HubBotEngine {
                 self.pool.clone(),
                 self.extended_tools,
                 self.defect_sink.clone(),
+                Arc::clone(&self.llm_cooldowns),
                 entry,
                 OutreachFollowupTimerPlan {
                     delay: Duration::from_millis(delay_ms),
@@ -6718,7 +6751,7 @@ impl HubBotEngine {
         let Some(config) = active_config else {
             return WatchdogTriageResponse::quiet_error("LLM config unavailable");
         };
-        let llm = match HubBotLlmClient::from_config(&config) {
+        let llm = match self.build_llm_client(&config, false) {
             Ok(client) => client,
             Err(error) => return WatchdogTriageResponse::quiet_error(error.to_string()),
         };
@@ -6794,10 +6827,11 @@ impl HubBotEngine {
             _ => self.resolve_digestion_config().await,
         };
 
-        let Some(llm) = active_config
-            .as_ref()
-            .and_then(|cfg| HubBotLlmClient::from_config(cfg).ok())
-        else {
+        let Some(llm) = active_config.as_ref().and_then(|cfg| {
+            HubBotLlmClient::from_config(cfg)
+                .map(|client| client.with_cooldown_registry(Arc::clone(&self.llm_cooldowns)))
+                .ok()
+        }) else {
             return RoutineRunResponse {
                 ok: false,
                 started: false,
@@ -7396,6 +7430,7 @@ impl HubBotEngine {
             outreach_followups: self.outreach_followup_state(),
             defect_sink: self.defect_sink.clone(),
             heartbeat: self.progress_heartbeat,
+            llm_cooldowns: Arc::clone(&self.llm_cooldowns),
         };
         Ok(spawn_background_job_with_runtime(&runtime, input)?)
     }
@@ -8751,6 +8786,7 @@ impl HubBotEngine {
                     outreach_followups: self.outreach_followup_state(),
                     defect_sink: self.defect_sink.clone(),
                     heartbeat: self.progress_heartbeat,
+                    llm_cooldowns: Arc::clone(&self.llm_cooldowns),
                 },
                 batch_id,
                 source_room_id: Some(request.reply_room_id().to_owned()),
@@ -9671,7 +9707,8 @@ impl HubBotEngine {
         config: &HubBotConfig,
         voice_call: bool,
     ) -> Result<HubBotLlmClient, LlmError> {
-        let client = HubBotLlmClient::from_config(config)?;
+        let client = HubBotLlmClient::from_config(config)?
+            .with_cooldown_registry(Arc::clone(&self.llm_cooldowns));
         if voice_call {
             // Voice turns get a generous per-request HTTP timeout so a slow
             // reasoning or tool round is never severed mid-flight; slow turns
@@ -10135,6 +10172,7 @@ impl HubBotEngine {
                 outreach_followups: self.outreach_followup_state(),
                 defect_sink: self.defect_sink.clone(),
                 heartbeat: self.progress_heartbeat,
+                llm_cooldowns: Arc::clone(&self.llm_cooldowns),
             },
             batch_id: None,
             source_room_id: Some(request.reply_room_id().to_owned()),
@@ -10607,6 +10645,7 @@ impl BackgroundRuntime {
             self.pool.clone(),
             self.extended_tools,
             self.defect_sink.clone(),
+            Arc::clone(&self.llm_cooldowns),
             entry,
             OutreachFollowupTimerPlan {
                 delay,
@@ -10767,12 +10806,14 @@ struct OutreachFollowupTimerPlan {
 
 /// Insert one pending entry (bounded, evicting the oldest when full) and arm
 /// the single auto-wakeup timer for it. Exactly one timer per outreach.
+#[allow(clippy::too_many_arguments)]
 fn spawn_outreach_followup_timer(
     state: OutreachFollowupState,
     broker: Arc<BrokerClient>,
     pool: WorkSessionPool,
     extended_tools: bool,
     defect_sink: DefectReportSink,
+    llm_cooldowns: Arc<ProviderCooldownRegistry>,
     entry: PendingOutreachFollowup,
     plan: OutreachFollowupTimerPlan,
 ) {
@@ -10819,6 +10860,7 @@ fn spawn_outreach_followup_timer(
             pool,
             extended_tools,
             defect_sink,
+            llm_cooldowns,
             outreach_message_id,
         )
         .await;
@@ -10836,6 +10878,7 @@ async fn run_outreach_followup_wakeup(
     pool: WorkSessionPool,
     extended_tools: bool,
     defect_sink: DefectReportSink,
+    llm_cooldowns: Arc<ProviderCooldownRegistry>,
     outreach_message_id: i64,
 ) {
     let Some(entry) = lock_mutex(&state.pending).remove(&outreach_message_id) else {
@@ -10881,6 +10924,7 @@ async fn run_outreach_followup_wakeup(
         outreach_followups: state,
         defect_sink,
         heartbeat: HeartbeatSettings::from_env(),
+        llm_cooldowns,
     };
     match spawn_background_job_with_runtime(&runtime, input) {
         Ok(job) => tracing::info!(
@@ -11101,7 +11145,7 @@ async fn run_background_job_inner(
     );
     let mut peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
-        Ok(client) => client,
+        Ok(client) => client.with_cooldown_registry(Arc::clone(&runtime.llm_cooldowns)),
         Err(error) => return Err(error.to_string()),
     };
 
