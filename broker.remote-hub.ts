@@ -276,11 +276,26 @@ const WEAK_PLACEHOLDER_TOKENS = new Set([
   "secret",
   "my-secret",
   "my_secret",
+  // Shipped in .env.example; `cp .env.example .env && docker compose up -d`
+  // would otherwise expose 0.0.0.0 with a publicly known token.
+  "replace-with-long-random-token",
+  "your-token",
+  "your_token",
+  "hub-token",
+  "hub_token",
 ]);
+
+// Template slots copied verbatim from docs, e.g. `<YOUR_HUB_TOKEN>`,
+// `<HUB_TOKEN>`, `${CLAUDE_PEERS_HUB_TOKEN}` or `{{token}}`.
+const PLACEHOLDER_TEMPLATE_PATTERN = /^(<[^<>]*>|\$\{[^{}]*\}|\{\{[^{}]*\}\})$/;
+
+// Below this length a token is guessable enough to warn about on a public bind.
+const MIN_RECOMMENDED_HUB_TOKEN_LENGTH = 24;
 
 function isWeakPlaceholderToken(token: string): boolean {
   const normalized = token.trim().toLowerCase();
   if (!normalized) return true;
+  if (PLACEHOLDER_TEMPLATE_PATTERN.test(normalized)) return true;
   return WEAK_PLACEHOLDER_TOKENS.has(normalized);
 }
 
@@ -299,6 +314,16 @@ if (
     `  • (To intentionally bypass on a trusted isolated network, set CLAUDE_PEERS_ALLOW_INSECURE_PUBLIC=1)`,
   );
   process.exit(1);
+}
+if (
+  !isLoopbackHost(HOSTNAME) &&
+  HUB_TOKEN.trim().length > 0 &&
+  HUB_TOKEN.trim().length < MIN_RECOMMENDED_HUB_TOKEN_LENGTH
+) {
+  console.warn(
+    `[claude-peers broker] WARNING: CLAUDE_PEERS_HUB_TOKEN is only ${HUB_TOKEN.trim().length} characters while binding '${HOSTNAME}'. ` +
+    `Use at least ${MIN_RECOMMENDED_HUB_TOKEN_LENGTH} random characters, e.g. export CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)".`,
+  );
 }
 const CF_ACCESS_TEAM_DOMAIN = (process.env.CLAUDE_PEERS_CF_ACCESS_TEAM_DOMAIN ?? "").trim().replace(/\/+$/, "");
 const CF_ACCESS_AUD = (process.env.CLAUDE_PEERS_CF_ACCESS_AUD ?? "").trim();

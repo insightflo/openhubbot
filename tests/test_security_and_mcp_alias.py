@@ -108,6 +108,14 @@ def _stop_broker_fast(proc: subprocess.Popen[str]) -> float:
     return elapsed
 
 
+def _stop_broker_fast_keep_streams(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=2.0)
+    if proc.stdout:
+        proc.stdout.close()
+
+
 class NonLoopbackAuthGuardTests(unittest.TestCase):
     def test_non_loopback_without_token_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -134,6 +142,11 @@ class NonLoopbackAuthGuardTests(unittest.TestCase):
             "change-me-to-a-long-random-token",
             "Change-Me",
             "<your_hub_token>",
+            "replace-with-long-random-token",
+            "<YOUR_HUB_TOKEN>",
+            "<HUB_TOKEN>",
+            "${CLAUDE_PEERS_HUB_TOKEN}",
+            "{{hub_token}}",
         ]
         for bad_token in placeholders:
             with self.subTest(token=bad_token), tempfile.TemporaryDirectory() as tmp:
@@ -149,6 +162,42 @@ class NonLoopbackAuthGuardTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("CLAUDE_PEERS_HUB_TOKEN", res.stderr)
                 self.assertIn("openssl rand -hex 32", res.stderr)
+
+    def test_env_example_token_is_refused_on_public_bind(self) -> None:
+        env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        shipped = ""
+        for line in env_example.splitlines():
+            if line.startswith("CLAUDE_PEERS_HUB_TOKEN="):
+                shipped = line.split("=", 1)[1].strip()
+                break
+        self.assertTrue(shipped, ".env.example must ship a CLAUDE_PEERS_HUB_TOKEN placeholder line")
+        with tempfile.TemporaryDirectory() as tmp:
+            port = _free_port()
+            env = _clean_env(port, Path(tmp) / "peers.db", host="0.0.0.0", token=shipped)
+            res = subprocess.run(
+                ["bun", str(BROKER_PATH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("placeholder", res.stderr)
+
+    def test_non_loopback_with_short_token_starts_with_warning(self) -> None:
+        token = secrets.token_hex(6)  # 12 characters
+        with tempfile.TemporaryDirectory() as tmp:
+            port = _free_port()
+            proc = _start_broker(port, Path(tmp) / "peers.db", host="0.0.0.0", token=token)
+            try:
+                status, _ = _http_json(f"http://127.0.0.1:{port}/health", token=token)
+                self.assertEqual(status, 200)
+            finally:
+                _stop_broker_fast_keep_streams(proc)
+            stderr = proc.stderr.read() if proc.stderr else ""
+            if proc.stderr:
+                proc.stderr.close()
+            self.assertIn("only 12 characters", stderr)
 
     def test_non_loopback_with_strong_token_starts_and_exits_promptly(self) -> None:
         token = secrets.token_hex(32)

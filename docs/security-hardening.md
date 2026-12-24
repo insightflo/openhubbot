@@ -16,7 +16,7 @@ Laptop / Workstation / Home Server (NO inbound ports open, behind NAT/firewall)
 ```
 
 - **Zero inbound attack surface on workers**: Coding CLIs, OpenBot hosts, and Hermes machines never listen on public interfaces or require router port forwarding.
-- **Fail-closed hub binding**: `broker.remote-hub.ts` refuses to bind `0.0.0.0` unless a strong `CLAUDE_PEERS_HUB_TOKEN` is configured.
+- **Fail-closed hub binding**: `broker.remote-hub.ts` refuses to bind `0.0.0.0` unless a strong `CLAUDE_PEERS_HUB_TOKEN` is configured Unedited placeholders (including the `.env.example` value and template slots such as `<YOUR_HUB_TOKEN>`) are refused, and tokens shorter than 24 characters log a startup warning.
 - **Opt-in remote self-update**: `POST /api/system/update` is disabled (`HTTP 403`) by default unless `CLAUDE_PEERS_ALLOW_SELF_UPDATE=1` is explicitly enabled. Keep it disabled (`0`) on shared or internet-facing hubs.
 
 ---
