@@ -1,0 +1,227 @@
+"""HubBot approval decisions must reach HubBot (delivered=1 + turn dispatched).
+
+Regression for approvals requested by the virtual `hubbot` peer inside topic
+rooms (e.g. `task:201`): the decision row used to stay `delivered=0` forever
+because HubBot never polls `/poll-messages`, and no HubBot turn ever ran. The
+decision now goes through the human→HubBot intake (`handleHubBotSendMessage`):
+one row, same room, `delivered=1`, and a `/internal/turn` call. Approvals from
+regular bots keep the legacy poll-based delivery.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from tests.test_hubbot_topic_room import (
+    BROKER_PATH,
+    MOCK_CLI_STATUS_JSON,
+    REPO_ROOT,
+    RustSidecarStub,
+    _free_port,
+    _wait_for,
+)
+
+TOKEN = "test-hubbot-approval-delivery-token"
+
+
+class HubBotApprovalDecisionDeliveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        bun = shutil.which("bun")
+        if bun is None:
+            raise unittest.SkipTest("bun is required for live broker tests")
+        cls.sidecar = RustSidecarStub("승인 확인했어요. 진행할게요.")
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name).resolve()
+        cls.db_path = cls.root / "peers.db"
+        cls.port = _free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = os.environ.copy()
+        env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(cls.port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(cls.db_path),
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_RUST_URL": cls.sidecar.base_url,
+                "HUBBOT_INPUT_COALESCE_MS": "0",
+                "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+                "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+                "HUBBOT_CLI_PROBE_MOCK": MOCK_CLI_STATUS_JSON,
+            }
+        )
+        cls.broker = subprocess.Popen(
+            [bun, str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            _wait_for(cls._health_ok, timeout=10.0, description="broker health")
+        except Exception:
+            cls._stop_broker()
+            cls.sidecar.close()
+            cls.tmp.cleanup()
+            raise
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._stop_broker()
+        cls.sidecar.close()
+        cls.tmp.cleanup()
+
+    @classmethod
+    def _stop_broker(cls) -> None:
+        if getattr(cls, "broker", None) is not None and cls.broker.poll() is None:
+            cls.broker.terminate()
+            try:
+                cls.broker.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                cls.broker.kill()
+                cls.broker.wait(timeout=2)
+
+    @classmethod
+    def _health_ok(cls) -> bool:
+        try:
+            with urllib.request.urlopen(f"{cls.base}/health", timeout=0.4) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def _req(self, method: str, path: str, body: dict | None = None, expected: int | None = None) -> dict:
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                status, payload = resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            status, payload = exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+        if expected is not None:
+            self.assertEqual(status, expected, payload)
+        return payload
+
+    def _row(self, message_id: int) -> dict:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            return dict(row) if row else {}
+        finally:
+            conn.close()
+
+    def _rows_with_text(self, needle: str) -> list[dict]:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in conn.execute("SELECT * FROM messages WHERE text LIKE ?", (f"%{needle}%",))]
+        finally:
+            conn.close()
+
+    def _create_peer(self, alias: str, role: str) -> str:
+        payload = self._req(
+            "POST",
+            "/api/peers",
+            {"alias": alias, "kind": "peer", "role": role, "summary": f"{alias} test peer"},
+            expected=201,
+        )
+        return str(payload["id"])
+
+    def _create_task_room(self, title: str) -> str:
+        payload = self._req("POST", "/api/tasks", {"title": title, "description": title}, expected=201)
+        return f"task:{int(payload['task']['id'])}"
+
+    def _create_approval(self, requester_id: str, title: str, room: str, task_room: str | None = None) -> dict:
+        body: dict[str, object] = {"requester_id": requester_id, "title": title, "summary": title, "source_room_id": room}
+        if task_room:
+            body["task_id"] = int(task_room.split(":", 1)[1])
+        return self._req("POST", "/api/approvals", body, expected=201)["approval"]
+
+    def _turns_for(self, needle: str) -> list[dict]:
+        return [t for t in self.sidecar.turns() if needle in str(t.get("text", ""))]
+
+    def test_hubbot_approval_in_task_room_decided_by_human_peer(self) -> None:
+        human = self._create_peer("Owner", "human")
+        task_room = self._create_task_room("HubBot 승인 전달 태스크")
+        approval = self._create_approval("hubbot", "배포 진행 승인 (task)", "direct:hubbot", task_room)
+        self.assertEqual(approval["relay_room_id"], task_room)
+
+        decided = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"decision": "approved", "note": "진행해요", "decided_by": human},
+            expected=200,
+        )
+        reply = self._row(int(decided["message_id"]))
+        self.assertEqual(reply["room_id"], task_room)
+        self.assertEqual(reply["to_id"], "hubbot")
+        self.assertEqual(reply["from_id"], human)
+        self.assertEqual(reply["delivered"], 1)
+        self.assertEqual(reply["reply_to_id"], approval["relay_message_id"])
+        self.assertIsNotNone(reply["unanswered_cleared_at"])
+        marker = f"[승인 완료 #{approval['id']}]"
+        self.assertIn(marker, reply["text"])
+        # Exactly one decision row (no double insert).
+        self.assertEqual(len(self._rows_with_text(marker)), 1)
+
+        turn = _wait_for(lambda: self._turns_for(marker), description="HubBot turn for approval")[0]
+        self.assertEqual(turn.get("scope_room_id"), task_room)
+        self.assertEqual(turn.get("message_id"), reply["id"])
+        hubbot_reply = _wait_for(
+            lambda: [r for r in self._rows_with_text("승인 확인했어요") if r["reply_to_id"] == reply["id"]],
+            description="HubBot reply row",
+        )[0]
+        self.assertEqual(hubbot_reply["room_id"], task_room)
+        self.assertEqual(hubbot_reply["from_id"], "hubbot")
+
+    def test_hubbot_approval_direct_room_decided_by_dashboard(self) -> None:
+        approval = self._create_approval("hubbot", "직접 승인 카드 (dashboard)", "direct:hubbot")
+        decided = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"decision": "rejected", "decided_by": "dashboard"},
+            expected=200,
+        )
+        reply = self._row(int(decided["message_id"]))
+        self.assertEqual(reply["room_id"], "direct:hubbot")
+        self.assertEqual(reply["to_id"], "hubbot")
+        self.assertEqual(reply["delivered"], 1)
+        marker = f"[거절됨 #{approval['id']}]"
+        self.assertIn(marker, reply["text"])
+        self.assertEqual(len(self._rows_with_text(marker)), 1)
+        turn = _wait_for(lambda: self._turns_for(marker), description="HubBot turn for dashboard decision")[0]
+        self.assertEqual(turn.get("scope_room_id"), "direct:hubbot")
+
+    def test_regular_bot_approval_keeps_legacy_poll_delivery(self) -> None:
+        human = self._create_peer("Owner2", "human")
+        bot = self._create_peer("LegacyBot", "bot")
+        approval = self._create_approval(bot, "일반 봇 승인 카드", "")
+        decided = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"decision": "approved", "decided_by": human},
+            expected=200,
+        )
+        reply = self._row(int(decided["message_id"]))
+        self.assertEqual(reply["to_id"], bot)
+        self.assertEqual(reply["delivered"], 0)
+        self.assertIsNotNone(reply["unanswered_cleared_at"])
+        marker = f"[승인 완료 #{approval['id']}]"
+        self.assertEqual(self._turns_for(marker), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

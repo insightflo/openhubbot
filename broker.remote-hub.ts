@@ -11363,6 +11363,34 @@ function applyHumanApprovalDecision(
     replyRoomId = approval.source_room_id;
   }
   const finalReplyRoomId = replyRoomId ?? `direct:${approval.requester_id}`;
+  if (isHubBotTargetId(approval.requester_id)) {
+    // HubBot is a virtual peer that never polls /poll-messages, so the legacy
+    // insertMessageRow + notifyMessage path left the decision row at
+    // delivered=0 forever and no HubBot turn ever ran. Route the decision
+    // through the same human→HubBot intake used by chat (single row insert,
+    // delivered=1, dashboard/SSE broadcast, coalesced turn dispatch). Topic
+    // rooms (task:/grp:) keep the reply in the same room; anything else lands
+    // in direct:hubbot like any other HubBot DM. `fromId` is always a verified
+    // human peer or "dashboard" here, so it never self-loops into HubBot.
+    const hubBotResult = handleHubBotSendMessage({
+      from_id: fromId,
+      from_alias: fromAlias,
+      from_role: "human",
+      text: replyText,
+      attachments: [],
+      reply_to_id: approval.relay_message_id,
+      source_room_id: finalReplyRoomId,
+    });
+    if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {
+      // Match the legacy row: the decision itself never counts as unanswered.
+      db.run(
+        "UPDATE messages SET unanswered_cleared_at = ? WHERE id = ? AND unanswered_cleared_at IS NULL",
+        [decidedAt, hubBotResult.message_id],
+      );
+      return { ok: true, status: 200, approval, message_id: hubBotResult.message_id };
+    }
+    console.warn(`[approvals] HubBot decision delivery failed for #${approval.id}: ${hubBotResult.error ?? "unknown"}; falling back to legacy insert`);
+  }
   const replyId = insertMessageRow(
     fromId,
     approval.requester_id,
