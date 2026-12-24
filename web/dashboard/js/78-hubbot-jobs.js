@@ -184,7 +184,7 @@ function hubBotRuntimeBadgeInfo(rt) {
  if (isRust) {
   return { state: 'fallback', className: 'is-fallback', label: t('Bun 폴백 대기', 'Bun fallback standby') };
  }
- return { state: 'bun', className: 'is-bun', label: t('Bun 기본 모드', 'Bun default mode') };
+ return { state: 'bun', className: 'is-bun', label: t('Bun 런타임', 'Bun runtime') };
 }
 function isHubBotJobActive(job) {
  return Boolean(job && (job.status === 'queued' || job.status === 'running'));
@@ -459,7 +459,7 @@ function renderHubBotJobs() {
  const runtimeMode = hubBotRuntimeCache ? hubBotRuntimeCache.runtime : 'bun';
  if (runtimeMode !== 'rust' && !hubBotJobsCache.length) {
   const empty = el('div', 'hubbot-ops-empty');
-  empty.append(el('p', 'hubbot-jobs-empty-title', t('현재 Bun 기본 모드로 실행 중입니다.', 'Running in Bun default mode.')));
+  empty.append(el('p', 'hubbot-jobs-empty-title', t('현재 Bun 런타임으로 실행 중입니다.', 'Running on the Bun runtime.')));
   empty.append(el('p', 'hubbot-jobs-empty-body', t('Rust 사이드카 런타임(HUBBOT_RUNTIME=rust)이 활성화되지 않아 백그라운드 작업 풀이 대기 상태입니다.', 'The background job pool is inactive until the Rust sidecar runtime (HUBBOT_RUNTIME=rust) is enabled.')));
   empty.append(buildRefreshCta('런타임 및 작업 상태 새로고침', 'Refresh runtime and job status'));
   host.append(empty);

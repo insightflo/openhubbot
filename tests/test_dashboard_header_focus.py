@@ -523,7 +523,7 @@ class DashboardHeaderFocusTests(unittest.TestCase):
 
         # 5. Command Palette toggle action wired
         self.assertIn("id: 'act:toggle-ui-mode'", self.html)
-        self.assertIn("t('심플/고급 모드 전환', 'Toggle Simple / Advanced UI')", self.html)
+        self.assertIn("t('기본/고급 모드 전환', 'Switch Simple / Advanced mode')", self.html)
 
         # 6. #simplePendingPill strictly OUTSIDE .top-actions, inside .topline, hidden by default
         self.assertNotIn("simplePendingPill", self.parsed.all_header_ids)
@@ -733,7 +733,7 @@ console.log(JSON.stringify({
         self.assertNotRegex(res["advEnLbl"], r"[가-힣]")
         self.assertEqual(res["simpleEnLbl"], "Advanced tools: Off")
         self.assertNotRegex(res["simpleEnLbl"], r"[가-힣]")
-        self.assertEqual(res["simpleEnPill"], "2 decisions")
+        self.assertEqual(res["simpleEnPill"], "2 approvals or blockers")
         self.assertNotRegex(res["simpleEnPill"], r"[가-힣]")
         self.assertTrue(res["explicitExpandedInSimple"])
         self.assertTrue(res["slotIntact"])
@@ -750,9 +750,9 @@ console.log(JSON.stringify({
         self.assertEqual(res["decideUnblockBadge"], "53")
         self.assertFalse(res["decideUnblockHidden"])
         self.assertEqual(res["decideUnblockCount"], "3")
-        self.assertEqual(res["decideUnblockKoLbl"], "결정·막힘 3건")
+        self.assertEqual(res["decideUnblockKoLbl"], "승인·막힘 3건")
         self.assertEqual(res["decideUnblockShort"], "3")
-        self.assertEqual(res["decideUnblockEnLbl"], "3 decisions")
+        self.assertEqual(res["decideUnblockEnLbl"], "3 approvals or blockers")
         self.assertNotRegex(res["decideUnblockEnLbl"], r"[가-힣]")
         self.assertNotRegex(res["decideUnblockEnAria"], r"[가-힣]")
 

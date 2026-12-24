@@ -270,8 +270,8 @@ class HubBotJobsStaticTests(unittest.TestCase):
             "Rust engine healthy",
             "Bun 폴백 대기",
             "Bun fallback standby",
-            "Bun 기본 모드",
-            "Bun default mode",
+            "Bun 런타임",
+            "Bun runtime",
             "지시 전송",
             "Send steer",
             "취소",
@@ -417,14 +417,14 @@ console.log(JSON.stringify({ ko, en }));
         self.assertEqual(result["ko"]["healthy"]["className"], "is-healthy")
         self.assertEqual(result["ko"]["fallback"]["label"], "Bun 폴백 대기")
         self.assertEqual(result["ko"]["fallback"]["className"], "is-fallback")
-        self.assertEqual(result["ko"]["bun"]["label"], "Bun 기본 모드")
+        self.assertEqual(result["ko"]["bun"]["label"], "Bun 런타임")
         self.assertEqual(result["ko"]["bun"]["className"], "is-bun")
         self.assertEqual(result["ko"]["rigOnly"]["label"], "Rust 엔진 정상")
         self.assertEqual(result["ko"]["rustOnlyUnhealthy"]["label"], "Bun 폴백 대기")
 
         self.assertEqual(result["en"]["healthy"]["label"], "Rust engine healthy")
         self.assertEqual(result["en"]["fallback"]["label"], "Bun fallback standby")
-        self.assertEqual(result["en"]["bun"]["label"], "Bun default mode")
+        self.assertEqual(result["en"]["bun"]["label"], "Bun runtime")
 
     def test_counts_filters_status_labels_and_duration(self) -> None:
         result = self._run(
@@ -793,7 +793,7 @@ const collectTags = (root, tag) => {
  return out;
 };
 
-// 1. Bun default mode empty state
+// 1. Bun runtime empty state
 hubBotJobsAvailable = true;
 hubBotRuntimeCache = normalizeHubBotRuntime({ runtime: 'bun', rust_healthy: false });
 hubBotJobsCache = [];
@@ -847,7 +847,7 @@ const filtered = {
 console.log(JSON.stringify({ bunEmpty, rustEmpty, populated, filtered }));
 """
         )
-        self.assertEqual(result["bunEmpty"]["pillText"], "Bun 기본 모드")
+        self.assertEqual(result["bunEmpty"]["pillText"], "Bun 런타임")
         self.assertIn("is-bun", result["bunEmpty"]["pillClass"])
         self.assertTrue(result["bunEmpty"]["tabCountHidden"])
         self.assertEqual(result["bunEmpty"]["ctaCount"], 1)

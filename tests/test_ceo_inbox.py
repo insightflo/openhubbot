@@ -662,7 +662,7 @@ class CeoInboxDashboardStaticTests(unittest.TestCase):
         )
         for label in (
             "t('인박스', 'Inbox')",
-            "t('결정', 'Decide')",
+            "decide: t('승인', 'Approve')",
             "t('막힘', 'Unblock')",
             "t('회신', 'Respond')",
             "t('활동', 'Activity')",

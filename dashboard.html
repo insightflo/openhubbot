@@ -5338,14 +5338,14 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 <dialog id="splitTopicDialog" class="svc-guide-dialog split-topic-dialog" aria-labelledby="splitTopicDialogTitle">
  <div class="svc-guide-head">
   <div>
-   <h2 id="splitTopicDialogTitle"><span class="kub-ico-slot" data-kub-ico="board" aria-hidden="true"></span><span class="kub-lbl">대화 → 업무 주제로 분리</span></h2>
-   <p class="form-note" id="splitTopicDialogDesc">선택한 대화 맥락을 담아 전용 업무 주제방을 만들고 바로 이동합니다.</p>
+   <h2 id="splitTopicDialogTitle"><span class="kub-ico-slot" data-kub-ico="board" aria-hidden="true"></span><span class="kub-lbl">대화 → 주제방으로 분리</span></h2>
+   <p class="form-note" id="splitTopicDialogDesc">선택한 대화 맥락을 담아 전용 주제방을 만들고 바로 이동합니다.</p>
   </div>
   <button type="button" id="splitTopicCloseX" aria-label="닫기">×</button>
  </div>
  <form id="splitTopicForm" class="form">
   <label for="splitTopicTitleInput"><span id="splitTopicTitleLbl">주제방 업무 제목</span><input type="text" id="splitTopicTitleInput" maxlength="120" required autocomplete="off" placeholder="예: 로그인 오류 원인 정리"></label>
-  <label for="splitTopicTargetRoom"><span id="splitTopicTargetRoomLbl">연결 대상</span><select id="splitTopicTargetRoom"><option value="">새 업무 주제방 만들기</option></select></label>
+  <label for="splitTopicTargetRoom"><span id="splitTopicTargetRoomLbl">연결 대상</span><select id="splitTopicTargetRoom"><option value="">새 주제방 만들기</option></select></label>
   <div class="field-label"><span id="splitTopicScopeLbl">가져갈 대화 맥락</span></div>
   <div id="splitTopicScopeBar" class="split-topic-scope-bar" role="radiogroup" aria-labelledby="splitTopicScopeLbl">
    <button type="button" id="splitTopicScopeFromMsg" class="split-topic-scope-btn" role="radio" data-scope="from_message" aria-checked="false" hidden>이 메시지부터</button>
@@ -6121,7 +6121,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
    <p class="hubbot-card-note" id="hubbotJobsIntro">허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.</p>
    <div id="hubbotJobsHeader" class="hubbot-jobs-head" aria-live="polite">
     <div class="hubbot-jobs-status-row">
-     <span id="hubbotJobsRuntimePill" class="hubbot-job-runtime-pill is-bun">Bun 기본 모드</span>
+     <span id="hubbotJobsRuntimePill" class="hubbot-job-runtime-pill is-bun">Bun 런타임</span>
      <span id="hubbotJobsCounters" class="hubbot-jobs-counters">실행 중 0 · 대기 0 · 전체 0</span>
      <button type="button" id="hubbotJobsRefreshBtn" aria-label="백그라운드 작업 새로고침"><span class="kub-ico-slot" data-kub-ico="refresh" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">새로고침</span></button>
     </div>
@@ -6140,7 +6140,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
     <div class="hubbot-card-head"><strong id="hubbotFastModelTitle" class="hubbot-card-title">단순·일반 작업용 모델 (기본 모델)</strong><span id="hubbotFastModelState" class="hubbot-card-state">현재 모델</span></div>
     <div id="hubbotFastModelSummary" class="hubbot-model-summary" role="group" aria-label="현재 기본 모델">
      <span id="hubbotFastModelIcon" class="hubbot-prov-ico" aria-hidden="true"></span>
-     <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">기본 모드</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
+     <span class="hubbot-model-summary-main"><span id="hubbotFastModelName" class="hubbot-model-summary-title">LLM 미연결</span><span id="hubbotFastModelMeta" class="hubbot-model-summary-sub">연결된 제공자가 없습니다.</span></span>
      <span id="hubbotFastModelPill" class="hubbot-prov-row-pill is-off">미연결</span>
      <button type="button" id="hubbotModelsEditPrimaryBtn" class="hubbot-model-edit">제공자 관리</button>
     </div>
@@ -6298,7 +6298,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 </dialog>
 <dialog id="secretVaultDialog" class="sv-dialog sv-vault-dialog" aria-labelledby="secretVaultTitle">
  <div class="sv-head">
-  <h2 id="secretVaultTitle">🔐 시크릿 볼트</h2>
+  <h2 id="secretVaultTitle">🔐 볼트</h2>
   <div class="sv-head-actions">
    <span id="secretVaultStateBadge" class="sv-badge sv-state-badge" hidden></span>
    <button type="button" id="secretVaultCloseBtn" class="sv-icon-btn" aria-label="닫기">×</button>
@@ -10657,8 +10657,8 @@ function computeWorkspaceOnboardingSteps(ws = {}) {
    done: hubConnected,
    titleKo: '허브 연결됨',
    titleEn: 'Hub Connected',
-   subtitleKo: hubConnected ? (hostLabel + ' live') : '브로커 SSE 스트림 연결 대기 중',
-   subtitleEn: hubConnected ? (hostLabel + ' live') : 'Waiting for broker SSE stream',
+   subtitleKo: hubConnected ? (hostLabel + ' live') : '실시간 연결 대기 중',
+   subtitleEn: hubConnected ? (hostLabel + ' live') : 'Waiting for live connection',
    actionLabelKo: '다시 연결',
    actionLabelEn: 'Reconnect',
   },
@@ -14521,7 +14521,7 @@ function restoreApprovalFormDrafts(root) {
 
 function buildApprovalSecondaryActions(ap, card, prefix, submitBtn) {
  const actions = el('div', 'kt-approval-actions');
- const rejectBtn = el('button', 'kt-approval-reject', t('반려', 'Reject'));
+ const rejectBtn = el('button', 'kt-approval-reject', t('거절', 'Reject'));
  const reviseBtn = el('button', 'kt-approval-revise', t('수정 요청', 'Request revision'));
  const cancelBtn = el('button', 'kt-approval-cancel', t('취소', 'Cancel'));
  for (const btn of [rejectBtn, reviseBtn, cancelBtn]) btn.type = 'button';
@@ -20449,7 +20449,7 @@ function getCommandPaletteRegistry(ctx) {
    kubIcon: cfg.isTaskRoom ? 'board' : 'users',
    title: cfg.name,
    subtitle: cfg.members.map(id => displayName(id)).join(', ') || t('그룹 대화방', 'Group room'),
-   meta: unreadCnt > 0 ? t(unreadCnt + ' 안읽음', unreadCnt + ' unread') : (cfg.isTaskRoom ? t('업무방', 'Task') : t('그룹', 'Group')),
+   meta: unreadCnt > 0 ? t(unreadCnt + ' 안읽음', unreadCnt + ' unread') : (cfg.isTaskRoom ? t('주제방', 'Topic room') : t('그룹', 'Group')),
    keywords: 'room group task ' + grp.id + ' ' + cfg.members.map(id => displayName(id)).join(' '),
    run: () => { openMessengerRoom(grp.id); },
   });
@@ -20534,7 +20534,7 @@ function getCommandPaletteRegistry(ctx) {
   {
    id: 'act:toggle-bot-panel',
    kubIcon: 'panel',
-   title: t('봇 인스펙터 패널', 'Bot Inspector Panel'),
+   title: t('봇 관리 패널', 'Bot Manager panel'),
    subtitle: t('활성 대화방 봇의 작업·예약·승인·원장 확인', 'Inspect the active room bot\'s work, schedules, approvals, and ledger'),
    keywords: 'bot inspector panel trace waterfall 봇 인스펙터 패널 작업 예약 승인 원장 트레이스',
    run: () => {
@@ -20565,10 +20565,10 @@ function getCommandPaletteRegistry(ctx) {
   {
    id: 'act:toggle-ui-mode',
    kubIcon: 'swap',
-   title: t('심플/고급 모드 전환', 'Toggle Simple / Advanced UI'),
+   title: t('기본/고급 모드 전환', 'Switch Simple / Advanced mode'),
    subtitle: (typeof getUiMode === 'function' && getUiMode() === 'advanced')
-    ? t('현재: 고급 도구 켜짐 → 심플 모드로 전환', 'Current: Advanced tools On → Switch to Simple UI')
-    : t('현재: 심플 모드 → 고급 도구 켜기', 'Current: Simple UI → Enable Advanced tools'),
+    ? t('현재: 고급 도구 켜짐 → 기본 모드로 전환', 'Current: Advanced tools On → Switch to Simple mode')
+    : t('현재: 기본 모드 → 고급 도구 켜기', 'Current: Simple mode → Enable Advanced tools'),
    keywords: 'simple advanced ui mode toggle 심플 고급 모드 도구 전환',
    run: () => {
     if (typeof setUiMode === 'function') {
@@ -20576,7 +20576,7 @@ function getCommandPaletteRegistry(ctx) {
      showToast(
       next === 'advanced'
        ? t('고급 도구를 켰습니다', 'Advanced tools enabled')
-       : t('심플 모드로 전환했습니다', 'Switched to Simple mode'),
+       : t('기본 모드로 전환했습니다', 'Switched to Simple mode'),
       'success'
      );
     }
@@ -20638,7 +20638,7 @@ function getCommandPaletteRegistry(ctx) {
    id: 'act:open-ceo-inbox',
    kubIcon: 'inbox',
    title: t('CEO 인박스 열기', 'Open CEO Inbox'),
-   subtitle: t('의사결정 대기 항목 인박스 열기', 'Open the decision inbox'),
+   subtitle: t('승인·막힘 인박스 열기', 'Open approvals inbox'),
    keywords: 'ceo inbox approval decision 인박스 승인',
    run: () => { const btn = document.getElementById('openCeoInboxBtn'); if (btn) btn.click(); },
   });
@@ -22215,7 +22215,7 @@ function roomConfig(roomId) {
   } else if (tid) {
    label = t('업무 #' + tid, 'Task #' + tid);
   } else {
-   label = t('업무 주제방', 'Task Topic Room');
+   label = t('주제방', 'Topic room');
   }
   return {
    id:roomId,
@@ -22424,7 +22424,7 @@ function updateCeoInboxBadge(counts) {
  const total = num(counts && counts.total_action);
  badge.hidden = total === 0;
  badge.textContent = total > 99 ? '99+' : String(total);
- badge.title = total > 0 ? t('결정·막힘·회신 필요 ' + total + '건', total + ' decisions, blockers, or replies need attention') : '';
+ badge.title = total > 0 ? t('승인·막힘·회신 필요 ' + total + '건', total + ' approvals, blockers, or replies need attention') : '';
  const btn = $('openCeoInboxBtn');
  if (btn) btn.setAttribute('aria-label', total > 0 ? t('인박스 열기 (확인 필요 ' + total + '건)', 'Open Inbox (' + total + ' need attention)') : t('인박스 열기', 'Open Inbox'));
  if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
@@ -22455,7 +22455,7 @@ function syncCeoInboxText() {
   clearAllBtn.title = clearAllLabel;
  }
  const lanes = {
-  decide: t('결정', 'Decide'),
+  decide: t('승인', 'Approve'),
   unblock: t('막힘', 'Unblock'),
   respond: t('회신', 'Respond'),
   activity: t('활동', 'Activity'),
@@ -23677,7 +23677,7 @@ function hideCompletedTaskRoom(roomId) {
  const ids = hiddenTaskRoomPrefs.hidden_room_ids.slice();
  if (!ids.includes(roomId)) ids.push(roomId);
  saveHiddenTaskRoomPrefs({ hidden_room_ids: ids });
- showToast(t('완료 업무방을 목록에서 숨겼습니다.', 'Hid the completed task room from the list.'), 'success');
+ showToast(t('완료 주제방을 목록에서 숨겼습니다.', 'Hid the completed topic room from the list.'), 'success');
 }
 function restoreCompletedTaskRoom(roomId) {
  if (!isCompletedTaskRoom(roomId)) return;
@@ -23687,7 +23687,7 @@ function restoreCompletedTaskRoom(roomId) {
  }
  ids.delete(roomId);
  saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [...ids] });
- showToast(t('완료 업무방을 목록에 다시 보이게 했습니다.', 'Restored the completed task room to the list.'), 'success');
+ showToast(t('완료 주제방을 목록에 다시 보이게 했습니다.', 'Restored the completed topic room to the list.'), 'success');
 }
 function syncTaskRoomHideHeaderBtn(cfg) {
  const btn = $('ktmHideTaskRoomBtn');
@@ -23703,8 +23703,8 @@ function syncTaskRoomHideHeaderBtn(cfg) {
  btn.setAttribute('aria-label', label);
  btn.setAttribute('aria-pressed', String(hidden));
  btn.title = hidden
-  ? t('완료 업무방 목록에 다시 보이기', 'Restore the completed task room to the list')
-  : t('완료 업무방 목록에서 숨기기', 'Hide the completed task room from the list');
+  ? t('완료 주제방 목록에 다시 보이기', 'Restore the completed topic room to the list')
+  : t('완료 주제방 목록에서 숨기기', 'Hide the completed topic room from the list');
 }
 function syncGroupRoomArchiveHeaderBtn(cfg) {
  const btn = $('ktmArchiveGroupRoomBtn');
@@ -26448,10 +26448,10 @@ function humanizeTraceToolPurpose(name, summary) {
   create_and_assign_task: ['하위 업무 생성·배정', 'Create and assign task'],
   update_task: ['업무 내용 갱신', 'Update task'],
   reassign_task: ['업무 담당 재배정', 'Reassign task'],
-  hide_task_room: ['업무방 숨기기', 'Hide task room'],
-  hide_done_task_rooms: ['완료 업무방 정리', 'Hide completed task rooms'],
-  update_peer: ['피어 정보 갱신', 'Update peer'],
-  interrupt_peer: ['피어 작업 중단', 'Interrupt peer'],
+  hide_task_room: ['주제방 숨기기', 'Hide topic room'],
+  hide_done_task_rooms: ['완료 주제방 정리', 'Hide completed topic rooms'],
+  update_peer: ['봇 정보 갱신', 'Update bot'],
+  interrupt_peer: ['봇 작업 중단', 'Interrupt bot'],
   reconnect_bot: ['봇 재연결', 'Reconnect bot'],
   create_room: ['대화방 생성', 'Create room'],
   create_routine: ['루틴 생성', 'Create routine'],
@@ -27049,7 +27049,7 @@ function renderKtmBotPanel() {
  title.append(el('span', 'ktm-bp-name', model ? model.name : '—'));
  const statusTxt = model
   ? (isRoomModel
-   ? t('방 작업 보드', 'Room work board')
+   ? t('방 업무 보드', 'Room task board')
    : (model.degraded
     ? t('API 연결 끊김', 'API degraded')
     : (model.online
@@ -27063,7 +27063,7 @@ function renderKtmBotPanel() {
  head.append(av, title);
  const closeBtn = el('button', 'ktm-bp-close', '×');
  closeBtn.type = 'button';
- const closeLbl = t('봇 인스펙터 패널 닫기', 'Close bot inspector panel');
+ const closeLbl = t('봇 관리 패널 닫기', 'Close bot manager panel');
  closeBtn.setAttribute('aria-label', closeLbl);
  closeBtn.title = closeLbl;
  closeBtn.addEventListener('click', () => closeKtmBotPanel(true));
@@ -27250,7 +27250,7 @@ function renderBotPanelLedgerTab(body, model) {
 function openKtmBotPanel(triggerEl = null) {
  const target = botPanelTargetForRoom(activeRoomId);
  if (!target) {
-  showToast(t('봇 1:1·업무 주제·그룹 대화방에서만 인스펙터 패널을 열 수 있습니다.', 'The inspector panel is available in bot, task topic, and group rooms.'), 'warn');
+  showToast(t('봇 1:1·주제방·그룹 대화방에서만 봇 관리 패널을 열 수 있습니다.', 'The bot manager panel is available in bot, topic room, and group rooms.'), 'warn');
   return;
  }
  botPanelState.open = true;
@@ -27682,12 +27682,12 @@ function syncBotPanelTraceStaticLang() {
  const setNodeAria = (id, ko, en) => { const n = $(id); if (n) { n.setAttribute('aria-label', t(ko, en)); n.title = t(ko, en); } };
  const btn = $('ktmBotPanelBtn');
  if (btn) {
-  const lbl = t('봇 인스펙터 패널', 'Bot inspector panel');
+  const lbl = t('봇 관리 패널', 'Bot manager panel');
   btn.setAttribute('aria-label', lbl);
-  btn.title = t('봇 인스펙터 패널 (작업·예약·승인·원장)', 'Bot inspector panel (work · schedules · approvals · ledger)');
+  btn.title = t('봇 관리 패널 (작업·예약·승인·원장)', 'Bot manager panel (work · schedules · approvals · ledger)');
  }
  const panel = $('ktmBotPanel');
- if (panel) panel.setAttribute('aria-label', t('봇 인스펙터', 'Bot inspector'));
+ if (panel) panel.setAttribute('aria-label', t('봇 관리', 'Bot manager'));
  setNodeTxt('ktmWorkStepTitle', '업무 단계', 'Work Steps');
  setNodeAria('ktmWorkStepCloseBtn', '업무 단계 창 닫기', 'Close work steps dialog');
  setNodeTxt('ktmWorkStepTraceBtn', '트레이스 보기', 'View trace');
@@ -31533,7 +31533,7 @@ async function dispatchOptimisticMessage(entry) {
    offlineOutboxStore.enqueue({ id: entry.clientId, roomId: entry.roomId, text: entry.text, sendTargets: entry.sendTargets, replyToId: entry.replyToId, createTask: entry.createTask });
    optimisticRemove(optimisticMessages, entry.roomId, entry.clientId);
    if (typeof renderKtmOutboxBar === 'function') renderKtmOutboxBar();
-   showToast(t('📡 오프라인 상태 — 발신 대기열에 저장했습니다', '📡 Offline — queued in outbox'), 'warn');
+   showToast(t('📡 오프라인 · 발신 대기열에 저장했습니다', '📡 Offline · queued in outbox'), 'warn');
    renderMessenger(false);
    return;
   }
@@ -33893,7 +33893,7 @@ function renderSplitTopicTargetRooms() {
  select.replaceChildren();
  const emptyOpt = document.createElement('option');
  emptyOpt.value = '';
- emptyOpt.textContent = t('새 업무 주제방 만들기', 'Create new topic room');
+ emptyOpt.textContent = t('새 주제방 만들기', 'Create new topic room');
  select.append(emptyOpt);
  const rows = splitTopicTargetRoomRows();
  for (const row of rows) {
@@ -35748,7 +35748,7 @@ async function openVoiceSettingsDialog() {
  if ($('voiceLkSecret')) {
   $('voiceLkSecret').value = '';
   $('voiceLkSecret').placeholder = voiceServerCfg.api_secret_set
-   ? t('저장됨 — 변경 시에만 입력', 'Saved — enter only to replace')
+   ? t('저장됨 · 바꿀 때만 입력', 'Saved · enter only to replace')
    : 'API Secret';
  }
  if ($('voiceLkModel')) $('voiceLkModel').value = voiceServerCfg.model || 'deepgram/nova-3';
@@ -36031,7 +36031,7 @@ function syncTelephonySecretDisplay() {
  if (node) {
   if (telephonySecretVisible && telephonyRevealedSecret) node.textContent = telephonyRevealedSecret;
   else if (cfg.has_secret) node.textContent = text(cfg.secret_masked || '••••••••');
-  else node.textContent = t('아직 키가 없습니다 — 켜면 자동으로 발급됩니다', 'No key yet — one is created when you turn the bridge on');
+  else node.textContent = t('아직 키가 없습니다 · 켜면 자동으로 발급됩니다', 'No key yet · one is created when you turn the bridge on');
  }
  const state = $('telephonySecretStateBadge');
  if (state) state.textContent = telephonySecretVisible && telephonyRevealedSecret
@@ -37617,7 +37617,7 @@ function renderGlobalSearch() {
    body.append(snipEl);
   }
   const roomKindMeta = hit.roomKind === 'task'
-   ? t('업무방', 'task')
+   ? t('주제방', 'Topic room')
    : (hit.roomKind === 'direct'
     ? '1:1'
     : (hit.roomKind === 'all' ? t('전체', 'all') : (hit.roomKind === 'group' ? t('그룹', 'group') : t('대화방', 'room'))));
@@ -38286,7 +38286,7 @@ function enqueueTaskDescriptionPatch(taskId, transformFn) {
     if (inspectorTaskId === tid) renderTaskInspectorChecklist(liveTk);
    }
    renderBoard();
-   showToast((error && error.message) ? error.message : t('체크리스트 저장 실패 — 변경을 되돌렸습니다', 'Failed to save checklist — reverted'), 'warn');
+   showToast((error && error.message) ? error.message : t('체크리스트 저장 실패: 변경을 되돌렸습니다', 'Failed to save checklist: reverted'), 'warn');
   } finally {
    const rem = Math.max(0, (checklistPendingCount.get(tid) || 1) - 1);
    checklistPendingCount.set(tid, rem);
@@ -41931,12 +41931,12 @@ function syncSimplePendingPill(explicitCount) {
  pill.hidden = !show;
  const displayNum = count > 99 ? '99+' : String(count);
  const fullLbl = $('simplePendingPillLabel');
- if (fullLbl) fullLbl.textContent = t('결정·막힘 ' + displayNum + '건', displayNum + ' decisions');
+ if (fullLbl) fullLbl.textContent = t('승인·막힘 ' + displayNum + '건', displayNum + ' approvals or blockers');
  const shortLbl = $('simplePendingPillShort');
  if (shortLbl) shortLbl.textContent = displayNum;
  const aria = count > 0
-  ? t('결정·막힘 항목 ' + count + '건 열기', 'Open Inbox (' + count + ' decisions or blockers)')
-  : t('결정·막힘 인박스 열기', 'Open Inbox');
+  ? t('승인·막힘 항목 ' + count + '건 열기', 'Open Inbox (' + count + ' approvals or blockers)')
+  : t('승인·막힘 인박스 열기', 'Open Inbox');
  pill.setAttribute('aria-label', aria);
  pill.title = aria;
 }
@@ -41954,7 +41954,7 @@ function syncUiModeUi() {
   const lblNode = btn.querySelector('.kub-lbl');
   if (lblNode) lblNode.textContent = adv ? t('고급 도구: 켬', 'Advanced tools: On') : t('고급 도구: 끔', 'Advanced tools: Off');
   const aria = adv
-   ? t('고급 도구 켜짐 (클릭하여 심플 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
+   ? t('고급 도구 켜짐 (클릭하여 기본 모드로 전환)', 'Advanced tools on (click to switch to Simple mode)')
    : t('고급 도구 끔 (클릭하여 고급 모드로 전환)', 'Advanced tools off (click to switch to Advanced mode)');
   btn.setAttribute('aria-label', aria);
   btn.title = aria;
@@ -41986,7 +41986,7 @@ if ($('uiModeToggleBtn')) {
    showToast(
     next === 'advanced'
      ? t('고급 도구를 켰습니다', 'Advanced tools enabled')
-     : t('심플 모드로 전환했습니다', 'Switched to Simple mode'),
+     : t('기본 모드로 전환했습니다', 'Switched to Simple mode'),
     'success'
    );
   }
@@ -46479,7 +46479,7 @@ function syncHubBotPrimaryModelSummary(providerId, model) {
  }
  const connected = Boolean(provider) && provider !== 'none';
  const name = $('hubbotFastModelName');
- if (name) name.textContent = connected ? (modelName || provider) : t('기본 모드', 'Basic mode');
+ if (name) name.textContent = connected ? (modelName || provider) : t('LLM 미연결', 'LLM not connected');
  const meta = $('hubbotFastModelMeta');
  if (meta) meta.textContent = connected ? provider + (modelName ? ' · ' + modelName : '') : t('연결된 제공자가 없습니다.', 'No connected provider yet.');
  const pill = $('hubbotFastModelPill');
@@ -46488,7 +46488,7 @@ function syncHubBotPrimaryModelSummary(providerId, model) {
   pill.textContent = connected ? t('연결됨', 'Connected') : t('미연결', 'Not connected');
  }
  const state = $('hubbotFastModelState');
- if (state) state.textContent = connected ? t('현재 모델', 'Active model') : t('기본 모드', 'Basic mode');
+ if (state) state.textContent = connected ? t('현재 모델', 'Active model') : t('LLM 미연결', 'LLM not connected');
  const jump = $('hubbotModelsEditPrimaryBtn');
  if (jump) {
   jump.dataset.primaryProvider = connected ? activeId : '';
@@ -47993,7 +47993,7 @@ function hubBotRuntimeBadgeInfo(rt) {
  if (isRust) {
   return { state: 'fallback', className: 'is-fallback', label: t('Bun 폴백 대기', 'Bun fallback standby') };
  }
- return { state: 'bun', className: 'is-bun', label: t('Bun 기본 모드', 'Bun default mode') };
+ return { state: 'bun', className: 'is-bun', label: t('Bun 런타임', 'Bun runtime') };
 }
 function isHubBotJobActive(job) {
  return Boolean(job && (job.status === 'queued' || job.status === 'running'));
@@ -48268,7 +48268,7 @@ function renderHubBotJobs() {
  const runtimeMode = hubBotRuntimeCache ? hubBotRuntimeCache.runtime : 'bun';
  if (runtimeMode !== 'rust' && !hubBotJobsCache.length) {
   const empty = el('div', 'hubbot-ops-empty');
-  empty.append(el('p', 'hubbot-jobs-empty-title', t('현재 Bun 기본 모드로 실행 중입니다.', 'Running in Bun default mode.')));
+  empty.append(el('p', 'hubbot-jobs-empty-title', t('현재 Bun 런타임으로 실행 중입니다.', 'Running on the Bun runtime.')));
   empty.append(el('p', 'hubbot-jobs-empty-body', t('Rust 사이드카 런타임(HUBBOT_RUNTIME=rust)이 활성화되지 않아 백그라운드 작업 풀이 대기 상태입니다.', 'The background job pool is inactive until the Rust sidecar runtime (HUBBOT_RUNTIME=rust) is enabled.')));
   empty.append(buildRefreshCta('런타임 및 작업 상태 새로고침', 'Refresh runtime and job status'));
   host.append(empty);
@@ -49280,7 +49280,7 @@ function hubBotEnsureProviderMasterShell() {
  if (shell) return shell;
  shell = el('section', 'hubbot-prov-master');
  shell.id = 'hubbotProviderMasterShell';
- shell.setAttribute('aria-label', t('AI 두뇌 제공자 선택', 'AI brain provider picker'));
+ shell.setAttribute('aria-label', t('허브봇 모델 제공자 선택', 'HubBot provider picker'));
  const def = el('div', 'hubbot-prov-default');
  def.id = 'hubbotProviderDefaultCard';
  const defIco = el('span', 'hubbot-prov-ico');
@@ -49427,7 +49427,7 @@ function renderHubBotProviderMaster(cfg, connMap, rows) {
  const activeRow = rows.find(row => row.id === activeId) || {
   id: activeId || 'none',
   kind: 'none',
-  title: activeId && activeId !== 'none' ? activeId : t('기본 모드', 'Basic mode'),
+  title: activeId && activeId !== 'none' ? activeId : t('LLM 미연결', 'LLM not connected'),
   desc: '',
  };
  const defIco = $('hubbotProviderDefaultIcon');
