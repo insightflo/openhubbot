@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_JS = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+ROUTE_OWNER_JS = ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js"
 DASHBOARD_PATH = ROOT / "dashboard.html"
 BUILD_SCRIPT = ROOT / "scripts" / "build_dashboard.mjs"
 ROOM_CONTROLS_JS = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
@@ -51,7 +52,9 @@ class ApprovalFillinBehindModalTest(unittest.TestCase):
         )
 
     def test_source_closes_modal_messenger_before_drawer(self) -> None:
-        self._assert_closes_modal_before_drawer(SOURCE_JS.read_text(encoding="utf-8"), "source")
+        # focusWorkspaceApprovalCard() moved into 40-board-route-owner.js
+        # (Stage 5 split); the source contract follows that module.
+        self._assert_closes_modal_before_drawer(ROUTE_OWNER_JS.read_text(encoding="utf-8"), "source")
 
     def test_bundle_matches_source(self) -> None:
         self._assert_closes_modal_before_drawer(DASHBOARD_PATH.read_text(encoding="utf-8"), "dashboard.html")
