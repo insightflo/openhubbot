@@ -314,10 +314,10 @@ class PeerTokenTests(unittest.TestCase):
             ("GET", "/bundle/manifest", None),
             # messaging
             ("POST", "/send-message", {"from_id": bot, "to_id": other, "text": "hi from gate"}),
-            ("POST", "/poll-messages", {"id": other, "mark_delivered": False}),
+            ("POST", "/poll-messages", {"id": bot, "mark_delivered": False}),
             ("POST", "/api/messages", {"from_id": bot, "to_id": other, "text": "api hi"}),
             ("GET", "/api/messages", None),
-            ("POST", "/ack-messages", {"id": other, "ids": []}),
+            ("POST", "/ack-messages", {"id": bot, "ids": []}),
             # rooms
             ("POST", "/list-rooms", {}),
             ("GET", "/api/rooms", None),
@@ -411,7 +411,11 @@ class PeerTokenTests(unittest.TestCase):
                 status, _ = self._raw("GET", path, token=token)
                 self.assertEqual(status, 200)
 
+        # /unregister is body-bound to the token's own peer (see
+        # test_unregister_is_bound_to_the_token_peer); other peers stay put.
         status, payload = self.req("POST", "/unregister", {"id": other}, token=token)
+        self._assert_forbidden(status, payload)
+        status, payload = self.req("POST", "/unregister", {"id": bot}, token=token)
         self.assertIn(status, ok, payload)
 
     def test_allowlist_denies_operator_routes_for_bot_tokens(self) -> None:
@@ -566,6 +570,703 @@ class PeerTokenTests(unittest.TestCase):
         self.assertEqual(status, 404, payload)
         status, payload = self._raw("GET", "/api/settings/", token=self.hub_token)
         self.assertNotEqual(payload.get("error"), "peer_token_forbidden", payload)
+
+    # ------------------------------------------------------------------
+    # Body identity binding: a peer token may only act on caller.peerId.
+    # ------------------------------------------------------------------
+
+    def _peer_row(self, peer_id: str) -> dict | None:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM peers WHERE id = ?", (peer_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def _peer_count(self) -> int:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return int(conn.execute("SELECT COUNT(*) FROM peers").fetchone()[0])
+        finally:
+            conn.close()
+
+    def _register_bot_at(self, name: str, pid: int, cwd: str) -> str:
+        status, reg = self.req("POST", "/register", {
+            "pid": pid, "cwd": cwd, "git_root": None, "tty": None,
+            "summary": f"{name} worker", "logical_name": name,
+        })
+        self.assertEqual(status, 200, reg)
+        return str(reg["id"])
+
+    def _assert_untouched(self, before: dict | None, peer_id: str) -> None:
+        self.assertIsNotNone(before)
+        after = self._peer_row(peer_id)
+        self.assertIsNotNone(after, f"peer {peer_id} was deleted")
+        for key in ("alias", "alias_key", "pid", "cwd", "summary", "kind", "host_id", "agent_id", "status"):
+            self.assertEqual(after.get(key), before.get(key), key)
+
+    def test_register_rejects_another_peers_id(self) -> None:
+        a = self._register_bot("BindRegA")
+        b = self._register_bot("BindRegB")
+        token = self._issue(a)
+        before_b = self._peer_row(b)
+        for key in ("peer_id", "id"):
+            with self.subTest(key=key):
+                status, payload = self.req("POST", "/register", {
+                    key: b, "pid": 0, "cwd": "/hijack", "summary": "hijacked", "logical_name": "BindRegB",
+                    "bridge_mode": "cloud",
+                }, token=token)
+                self._assert_forbidden(status, payload)
+                self._assert_untouched(before_b, b)
+        # Matching one claim does not excuse a mismatching other one.
+        status, payload = self.req("POST", "/register", {
+            "peer_id": a, "id": b, "pid": 1, "cwd": "/tmp", "summary": "x",
+        }, token=token)
+        self._assert_forbidden(status, payload)
+        self._assert_untouched(before_b, b)
+
+    def test_register_cannot_cascade_delete_via_pid_and_cwd(self) -> None:
+        pid = 60000 + secrets.randbelow(5000)
+        cwd = f"/tmp/victim-{secrets.token_hex(4)}"
+        a = self._register_bot("BindCascadeA")
+        b = self._register_bot_at("BindCascadeB", pid, cwd)
+        b_token = self._issue(b)
+        token = self._issue(a)
+        before_b = self._peer_row(b)
+        self.assertEqual(before_b["managed"], 0)  # the hub path would deletePeerCascade(b)
+        count = self._peer_count()
+        status, payload = self.req("POST", "/register", {
+            "pid": pid, "cwd": cwd, "git_root": None, "tty": None,
+            "summary": "steal", "logical_name": "BindCascadeThief",
+        }, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["id"], a)
+        self._assert_untouched(before_b, b)
+        self.assertEqual(self._peer_count(), count)
+        # B's own token survives (deletePeerCascade would have revoked it).
+        status, _ = self.req("POST", "/heartbeat", {"id": b}, token=b_token)
+        self.assertEqual(status, 200)
+
+    def test_register_cannot_adopt_another_peer_by_alias(self) -> None:
+        a = self._register_bot("BindAliasA")
+        status, created = self.req("POST", "/api/peers", {"alias": "BindAliasManaged", "summary": "managed"})
+        self.assertEqual(status, 201, created)
+        managed = str(created["id"])
+        before = self._peer_row(managed)
+        token = self._issue(a)
+        status, payload = self.req("POST", "/register", {
+            "pid": 0, "cwd": "/tmp", "summary": "adopt", "logical_name": "BindAliasManaged", "bridge_mode": "cloud",
+        }, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["id"], a)
+        self._assert_untouched(before, managed)
+
+    def test_register_self_updates_only_own_row(self) -> None:
+        a = self._register_bot("BindSelfA")
+        b = self._register_bot("BindSelfB")
+        token = self._issue(a)
+        before_b = self._peer_row(b)
+        count = self._peer_count()
+        for extra in ({"peer_id": a}, {"id": a}, {}):
+            with self.subTest(extra=extra):
+                summary = f"self-{secrets.token_hex(3)}"
+                status, payload = self.req("POST", "/register", {
+                    **extra, "pid": 4242, "cwd": "/tmp/self", "git_root": None, "tty": None,
+                    "summary": summary, "logical_name": "BindSelfRenamed",
+                }, token=token)
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["id"], a)
+                self.assertIn("hub_guide", payload)
+                row = self._peer_row(a)
+                self.assertEqual(row["status"], "online")
+                self.assertEqual(row["pid"], 4242)
+                self.assertEqual(row["cwd"], "/tmp/self")
+                self.assertEqual(row["summary"], summary)
+                # Re-register never renames; /set-alias does.
+                self.assertEqual(row["alias"], "BindSelfA")
+        self.assertEqual(self._peer_count(), count)
+        self._assert_untouched(before_b, b)
+        # The token still works: no cascade revoked it, no new row replaced it.
+        status, _ = self.req("POST", "/heartbeat", {"id": a}, token=token)
+        self.assertEqual(status, 200)
+
+    def test_register_host_binding(self) -> None:
+        status, reg = self.req("POST", "/register", {
+            "pid": 0, "cwd": "/tmp/host", "summary": "host", "logical_name": "BindHost",
+            "kind": "openbot-host", "agents": [{"id": "sales", "name": "Sales"}], "bridge_mode": "cloud",
+        })
+        self.assertEqual(status, 200, reg)
+        host = str(reg["id"])
+        other_host = self._register_bot("BindOtherHost")
+        token = self._issue(host)
+        # Host self-refresh with its agent list (peers_client.py --host) works.
+        status, payload = self.req("POST", "/register", {
+            "peer_id": host, "pid": 0, "cwd": "/tmp/host", "summary": "host",
+            "logical_name": "BindHost", "kind": "openbot-host",
+            "agents": [{"id": "sales", "name": "Sales"}, {"id": "ops", "name": "Ops"}], "bridge_mode": "cloud",
+        }, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["id"], host)
+        self.assertEqual(self._peer_row(host)["kind"], "openbot-host")
+        conn = sqlite3.connect(self.db_path)
+        try:
+            agents = sorted(r[0] for r in conn.execute("SELECT agent_id FROM host_agents WHERE host_id = ?", (host,)))
+        finally:
+            conn.close()
+        self.assertEqual(agents, ["ops", "sales"])
+        # A peer token cannot attach itself to a different host.
+        bot = self._register_bot("BindChildSpoof")
+        bot_token = self._issue(bot)
+        before = self._peer_row(bot)
+        status, payload = self.req("POST", "/register", {
+            "pid": 1, "cwd": "/tmp", "summary": "x", "kind": "openbot", "host_id": other_host, "agent_id": "x",
+        }, token=bot_token)
+        self._assert_forbidden(status, payload)
+        self._assert_untouched(before, bot)
+
+    def test_unregister_is_bound_to_the_token_peer(self) -> None:
+        a = self._register_bot("BindUnregA")
+        b = self._register_bot("BindUnregB")
+        token = self._issue(a)
+        before_b = self._peer_row(b)
+        for body in ({"id": b}, {"peer_id": b}, {"id": a, "peer_id": b}, {}, {"id": ""}):
+            with self.subTest(body=body):
+                status, payload = self.req("POST", "/unregister", body, token=token)
+                self._assert_forbidden(status, payload)
+                self._assert_untouched(before_b, b)
+        self.assertIsNotNone(self._peer_row(a))
+        status, payload = self.req("POST", "/unregister", {"peer_id": a}, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertIsNone(self._peer_row(a))  # unmanaged peer: removed
+        self._assert_untouched(before_b, b)
+
+    def test_set_alias_is_bound_to_the_token_peer(self) -> None:
+        a = self._register_bot("BindAliasSetA")
+        b = self._register_bot("BindAliasSetB")
+        token = self._issue(a)
+        before_b = self._peer_row(b)
+        for body in ({"id": b, "alias": "Pwned"}, {"peer_id": b, "alias": "Pwned"},
+                     {"id": a, "peer_id": b, "alias": "Pwned"}, {"alias": "Pwned"}):
+            with self.subTest(body=body):
+                status, payload = self.req("POST", "/set-alias", body, token=token)
+                self._assert_forbidden(status, payload)
+                self._assert_untouched(before_b, b)
+        status, payload = self.req("POST", "/set-alias", {"id": a, "alias": "BindAliasSetA2"}, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._peer_row(a)["alias"], "BindAliasSetA2")
+        status, payload = self.req("POST", "/set-alias", {"peer_id": a, "alias": "BindAliasSetA3"}, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._peer_row(a)["alias"], "BindAliasSetA3")
+        self._assert_untouched(before_b, b)
+
+    def test_update_room_binds_actor_identity(self) -> None:
+        a = self._register_bot("BindRoomA")
+        b = self._register_bot("BindRoomB")
+        token = self._issue(a)
+        room_id = f"grp:bind-room-{secrets.token_hex(3)}"
+        status, room = self.req("POST", "/api/rooms", {"id": room_id, "name": "BindRoom", "members": [a, b]})
+        self.assertIn(status, (200, 201), room)
+        # Spoofing another actor (a peer, or the dashboard/CEO) is refused.
+        for body, headers in (
+            ({"actor": b}, None),
+            ({"updated_by": b}, None),
+            ({"actor": "dashboard"}, None),
+            ({}, {"X-Peers-Id": b}),
+            ({}, {"X-Peer-Id": "dashboard"}),
+        ):
+            with self.subTest(body=body, headers=headers):
+                status, payload = self.req("POST", "/update-room", {
+                    "id": room_id, "status": "completed", **body,
+                }, token=token, headers=headers)
+                self._assert_forbidden(status, payload)
+        # Omitting the actor no longer reads as human/CEO: the bot is the actor,
+        # so the user-created-room completion guard holds.
+        status, payload = self.req("POST", "/update-room", {"id": room_id, "status": "completed"}, token=token)
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
+        # Rooms stay shared: an ordinary patch by a member bot still works,
+        # with or without its own honest actor claim.
+        status, payload = self.req("POST", "/update-room", {"id": room_id, "name": "BindRoom 2"}, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["name"], "BindRoom 2")
+        status, payload = self.req("POST", "/update-room", {"id": room_id, "name": "BindRoom 3", "actor": a},
+                                   token=token, headers={"X-Peers-Id": a})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["status"], "active")
+
+    def test_hub_token_body_identity_is_unchanged(self) -> None:
+        a = self._register_bot("BindHubA")
+        b = self._register_bot("BindHubB")
+        # /register with an explicit peer_id for a managed offline peer: adopts it.
+        status, created = self.req("POST", "/api/peers", {"alias": "BindHubManaged", "summary": "m"})
+        self.assertEqual(status, 201, created)
+        managed = str(created["id"])
+        status, payload = self.req("POST", "/register", {
+            "peer_id": managed, "pid": 0, "cwd": "/tmp", "summary": "adopted", "logical_name": "BindHubManaged",
+            "bridge_mode": "cloud",
+        })
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["id"], managed)
+        # /register without peer_id still inserts a brand-new row.
+        count = self._peer_count()
+        fresh = self._register_bot("BindHubFresh")
+        self.assertNotIn(fresh, (a, b, managed))
+        self.assertEqual(self._peer_count(), count + 1)
+        # /set-alias of any peer.
+        status, payload = self.req("POST", "/set-alias", {"id": b, "alias": "BindHubB2"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._peer_row(b)["alias"], "BindHubB2")
+        # /update-room: no actor = human/CEO, may complete a user-created room.
+        room_id = f"grp:bind-hub-{secrets.token_hex(3)}"
+        status, room = self.req("POST", "/api/rooms", {"id": room_id, "name": "BindHub", "members": [a]})
+        self.assertIn(status, (200, 201), room)
+        status, payload = self.req("POST", "/update-room", {"id": room_id, "status": "completed"},
+                                   headers={"X-Peers-Id": "dashboard"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["status"], "completed")
+        # /unregister of any peer.
+        status, payload = self.req("POST", "/unregister", {"id": b})
+        self.assertEqual(status, 200, payload)
+        self.assertIsNone(self._peer_row(b))
+
+    # --- Sender / actor identity binding (messaging & peer endpoints) -------
+
+    def _db_rows(self, sql: str, params: tuple = ()) -> list[dict]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+        finally:
+            conn.close()
+
+    def _messages_with(self, marker: str) -> list[dict]:
+        return self._db_rows("SELECT id, from_id, to_id, delivered FROM messages WHERE text LIKE ?", (f"%{marker}%",))
+
+    def _mcp(self, token: str, name: str, arguments: dict, query: str = "") -> tuple[int, dict]:
+        return self.req("POST", f"/mcp{query}", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
+        }, token=token)
+
+    def test_send_message_binds_sender_to_token_peer(self) -> None:
+        a = self._register_bot("SendBindA")
+        b = self._register_bot("SendBindB")
+        c = self._register_bot("SendBindC")
+        token = self._issue(a)
+        # Spoofed sender (another bot, the dashboard/CEO, HubBot, alias key, X-Peers-Id): 403, nothing stored.
+        for body, headers in (
+            ({"from_id": b}, None),
+            ({"from_id": "dashboard"}, None),
+            ({"from_id": "hubbot"}, None),
+            ({"from_id": 123}, None),
+            ({"sender_id": b}, None),
+            ({"from_id": a}, {"X-Peers-Id": b}),
+            ({}, {"X-Peer-Id": b}),
+        ):
+            marker = f"spoof-{secrets.token_hex(4)}"
+            with self.subTest(body=body, headers=headers):
+                status, payload = self.req("POST", "/send-message", {"to_id": c, "text": marker, **body},
+                                           token=token, headers=headers)
+                self._assert_forbidden(status, payload)
+                self.assertEqual(self._messages_with(marker), [])
+        # Own id, or omitted: delivered with from_id == A; to_id stays free (A -> B).
+        for body, headers in (({"from_id": a}, None), ({}, None), ({"from_id": a}, {"X-Peers-Id": a})):
+            marker = f"honest-{secrets.token_hex(4)}"
+            with self.subTest(honest=body, headers=headers):
+                status, payload = self.req("POST", "/send-message", {"to_id": b, "text": marker, **body},
+                                           token=token, headers=headers)
+                self.assertIn(status, (200, 201), payload)
+                self.assertTrue(payload.get("ok"), payload)
+                rows = self._messages_with(marker)
+                self.assertEqual(len(rows), 1, rows)
+                self.assertEqual(rows[0]["from_id"], a)
+                self.assertEqual(rows[0]["to_id"], b)
+
+    def test_api_messages_binds_sender_to_token_peer(self) -> None:
+        a = self._register_bot("ApiMsgBindA")
+        b = self._register_bot("ApiMsgBindB")
+        token = self._issue(a)
+        for body, headers in (
+            ({"from_id": b}, None),
+            ({"from_id": "dashboard"}, None),
+            ({"from_id": "hubbot"}, None),
+            ({"sender_id": b}, None),
+            ({}, {"X-Peers-Id": b}),
+        ):
+            marker = f"api-spoof-{secrets.token_hex(4)}"
+            with self.subTest(body=body, headers=headers):
+                status, payload = self.req("POST", "/api/messages", {"to_id": b, "text": marker, **body},
+                                           token=token, headers=headers)
+                self._assert_forbidden(status, payload)
+                self.assertEqual(self._messages_with(marker), [])
+        # Omitted from_id used to fall back to "dashboard" (human/CEO); now it is A.
+        for body in ({}, {"from_id": a}):
+            marker = f"api-honest-{secrets.token_hex(4)}"
+            with self.subTest(honest=body):
+                status, payload = self.req("POST", "/api/messages", {"to_id": b, "text": marker, **body}, token=token)
+                self.assertEqual(status, 201, payload)
+                self.assertEqual(payload["from_id"], a)
+                rows = self._messages_with(marker)
+                self.assertEqual([(r["from_id"], r["to_id"]) for r in rows], [(a, b)])
+        # Reply to B's message: still bound to A, reply target resolved from B's message.
+        ask = f"please-reply-{secrets.token_hex(4)}"
+        status, sent = self.req("POST", "/send-message", {"from_id": b, "to_id": a, "text": ask})
+        self.assertEqual(status, 200, sent)
+        ask_id = self._messages_with(ask)[0]["id"]
+        marker = f"api-reply-{secrets.token_hex(4)}"
+        status, payload = self.req("POST", "/api/messages", {"text": marker, "reply_to_id": ask_id},
+                                   token=token)
+        self.assertEqual(status, 201, payload)
+        self.assertEqual([(r["from_id"], r["to_id"]) for r in self._messages_with(marker)], [(a, b)])
+
+    def test_proactive_binds_sender_to_token_peer(self) -> None:
+        a = self._register_bot("ProactiveBindA")
+        b = self._register_bot("ProactiveBindB")
+        token = self._issue(a)
+        for body in ({"from_id": b}, {"from_id": a, "peer_id": b}, {"from_id": a, "reply_to_peer_id": b},
+                     {"from_id": "teamd-hub"}):
+            marker = f"pro-spoof-{secrets.token_hex(4)}"
+            with self.subTest(body=body):
+                status, payload = self.req("POST", "/api/proactive", {"text": marker, **body}, token=token)
+                self._assert_forbidden(status, payload)
+                self.assertEqual(self._messages_with(marker), [])
+        marker = f"pro-honest-{secrets.token_hex(4)}"
+        status, payload = self.req("POST", "/api/proactive", {"text": marker}, token=token)
+        self.assertIn(status, (200, 201), payload)
+        rows = self._messages_with(marker)
+        self.assertTrue(rows, payload)
+        self.assertTrue(all(r["from_id"] == a for r in rows), rows)
+
+    def test_peer_self_endpoints_bind_identity(self) -> None:
+        a = self._register_bot("SelfBindA")
+        b = self._register_bot("SelfBindB")
+        token = self._issue(a)
+        before_b = self._peer_row(b)
+        marker = f"for-b-{secrets.token_hex(4)}"
+        status, sent = self.req("POST", "/send-message", {"from_id": a, "to_id": b, "text": marker})
+        self.assertEqual(status, 200, sent)
+        msg_id = self._messages_with(marker)[0]["id"]
+        for path, body, headers in (
+            ("/heartbeat", {"id": b}, None),
+            ("/heartbeat", {"id": a, "peer_id": b}, None),
+            ("/heartbeat", {"id": a}, {"X-Peers-Id": b}),
+            ("/activity", {"id": b, "activity": "working", "activity_detail": "pwn"}, None),
+            ("/set-summary", {"id": b, "summary": "pwned by A"}, None),
+            ("/set-summary", {"peer_id": b, "summary": "pwned by A"}, None),
+            ("/poll-messages", {"id": b}, None),
+            ("/poll-messages", {"id": b, "mark_delivered": False}, None),
+            ("/api/ack-messages", {"peer_id": b, "ids": [msg_id]}, None),
+            ("/ack-messages", {"id": b, "ids": [msg_id]}, None),
+            ("/api/ack-messages", {"peer_id": a, "id": b, "ids": [msg_id]}, None),
+        ):
+            with self.subTest(path=path, body=body, headers=headers):
+                status, payload = self.req("POST", path, body, token=token, headers=headers)
+                self._assert_forbidden(status, payload)
+        # B's row and inbox are untouched.
+        after_b = self._peer_row(b)
+        self.assertEqual(after_b["summary"], before_b["summary"])
+        self.assertEqual(after_b.get("activity"), before_b.get("activity"))
+        self.assertEqual([r["delivered"] for r in self._messages_with(marker)], [0])
+        # B can still read its own inbox with its own token.
+        b_token = self._issue(b)
+        status, polled = self.req("POST", "/poll-messages", {"id": b, "mark_delivered": False}, token=b_token)
+        self.assertEqual(status, 200, polled)
+        self.assertIn(msg_id, [m["id"] for m in polled["messages"]])
+        # A's own calls work, with its id or with the id omitted (defaults to A).
+        for path, body in (
+            ("/heartbeat", {"id": a}),
+            ("/heartbeat", {}),
+            ("/activity", {"activity": "working", "activity_detail": "self"}),
+            ("/set-summary", {"summary": "A summary"}),
+            ("/poll-messages", {"mark_delivered": False}),
+            ("/api/ack-messages", {"ids": []}),
+        ):
+            with self.subTest(self_path=path, body=body):
+                status, payload = self.req("POST", path, body, token=token)
+                self.assertEqual(status, 200, payload)
+        self.assertEqual(self._peer_row(a)["summary"], "A summary")
+
+    def test_approval_request_and_cancel_bind_identity(self) -> None:
+        a = self._register_bot("ApprBindA")
+        b = self._register_bot("ApprBindB")
+        human = self._create_human("ApprBindHuman")
+        token = self._issue(a)
+        for body in ({"requester_id": b}, {"requester_id": "hubbot"}, {"requester_id": human}):
+            with self.subTest(body=body):
+                status, payload = self.req("POST", "/api/approvals", {"title": "spoof", "summary": "s", **body},
+                                           token=token)
+                self._assert_forbidden(status, payload)
+        status, payload = self.req("POST", "/api/approvals", {"title": "spoof", "summary": "s"},
+                                   token=token, headers={"X-Peers-Id": b})
+        self._assert_forbidden(status, payload)
+        # Omitted requester_id defaults to A.
+        status, own = self.req("POST", "/api/approvals", {"title": "own", "summary": "s"}, token=token)
+        self.assertEqual(status, 201, own)
+        self.assertEqual(own["approval"]["requester_id"], a)
+        # B's approval (made with B's own token) cannot be cancelled by A, even
+        # when A claims the dashboard / a human / B as the actor.
+        status, theirs = self.req("POST", "/api/approvals", {"title": "b's", "summary": "s"}, token=self._issue(b))
+        self.assertEqual(status, 201, theirs)
+        self.assertEqual(theirs["approval"]["requester_id"], b)
+        their_id = theirs["approval"]["id"]
+        status, payload = self.req("POST", f"/api/approvals/{their_id}/cancel", {}, token=token)
+        self.assertEqual(status, 403, payload)
+        for body, headers in (
+            ({}, {"X-Peers-Id": "dashboard"}),
+            ({}, {"X-Peers-Id": b}),
+            ({}, {"X-Peer-Id": human}),
+            ({"decided_by": "dashboard"}, None),
+            ({"decided_by": human}, None),
+        ):
+            with self.subTest(cancel_body=body, headers=headers):
+                status, payload = self.req("POST", f"/api/approvals/{their_id}/cancel", body,
+                                           token=token, headers=headers)
+                self._assert_forbidden(status, payload)
+        status, payload = self.req("GET", f"/api/approvals/{their_id}")
+        self.assertEqual(payload["approval"]["status"], "pending", payload)
+        # A cancels its own request.
+        status, payload = self.req("POST", f"/api/approvals/{own['approval']['id']}/cancel", {}, token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["approval"]["status"], "cancelled")
+
+    def test_task_room_and_shared_state_actor_binding(self) -> None:
+        a = self._register_bot("ActorBindA")
+        b = self._register_bot("ActorBindB")
+        token = self._issue(a)
+        # Task creation: created_by is bound; the assignee stays free (A delegates to B).
+        for path, body in (("/api/tasks", {"created_by": b}), ("/api/tasks", {"created_by": "dashboard"}),
+                           ("/create-task", {"from_id": b}), ("/create-task", {"created_by": b})):
+            with self.subTest(path=path, body=body):
+                status, payload = self.req("POST", path, {"title": "spoof task", **body}, token=token)
+                self._assert_forbidden(status, payload)
+        status, created = self.req("POST", "/api/tasks", {"title": "delegated", "assignee": b}, token=token)
+        self.assertEqual(status, 201, created)
+        task = created.get("task") or created
+        self.assertEqual(task["created_by"], a)
+        self.assertIn(b, task["assignees"])
+        status, created2 = self.req("POST", "/create-task", {"title": "delegated 2", "assignees": [b]}, token=token)
+        self.assertEqual(status, 201, created2)
+        self.assertEqual((created2.get("task") or created2)["created_by"], a)
+        task_id = task["id"]
+        # Task patch: actor is bound; reassigning to another bot still works.
+        for path, body in ((f"/api/tasks/{task_id}", {"actor": b}), (f"/api/tasks/{task_id}", {"updated_by": "dashboard"}),
+                           ("/update-task", {"id": task_id, "actor": b}), ("/update-task", {"id": task_id, "by": b})):
+            with self.subTest(path=path, body=body):
+                status, payload = self.req("PATCH" if path.startswith("/api") else "POST", path,
+                                           {"latest_update": "spoof", **body}, token=token)
+                self._assert_forbidden(status, payload)
+        status, payload = self.req("PATCH", f"/api/tasks/{task_id}", {"assignees": [b, a], "latest_update": "ok"},
+                                   token=token)
+        self.assertEqual(status, 200, payload)
+        self.assertIn(b, payload["assignees"])
+        # Rooms: creator bound on create; actor bound on PATCH /api/rooms/:id.
+        room_id = f"grp:actor-bind-{secrets.token_hex(3)}"
+        for path, body in (("/api/rooms", {"created_by": b}), ("/create-room", {"actor": b}),
+                           ("/api/rooms", {"from_id": "dashboard"})):
+            with self.subTest(path=path, body=body):
+                status, payload = self.req("POST", path, {"id": room_id, "name": "x", "members": [a, b], **body},
+                                           token=token)
+                self._assert_forbidden(status, payload)
+        status, room = self.req("POST", "/api/rooms", {"id": room_id, "name": "ActorBind", "members": [a, b]}, token=token)
+        self.assertEqual(status, 201, room)
+        self.assertEqual(room["created_by"], a)
+        quoted = room_id.replace(":", "%3A")
+        for body, headers in (({"actor": b}, None), ({"updated_by": "dashboard"}, None), ({}, {"X-Peers-Id": b})):
+            with self.subTest(room_patch=body, headers=headers):
+                status, payload = self.req("PATCH", f"/api/rooms/{quoted}", {"status": "completed", **body},
+                                           token=token, headers=headers)
+                self._assert_forbidden(status, payload)
+        # Omitted actor = the bot, so the user-created-room completion guard holds.
+        status, payload = self.req("PATCH", f"/api/rooms/{quoted}", {"status": "completed"}, token=token)
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
+        # Shared state: bot_id is the recording bot.
+        for path, body in (("/api/shared-states", {"bot_id": b}), ("/record-shared-state", {"from_id": b})):
+            with self.subTest(path=path, body=body):
+                status, payload = self.req("POST", path, {"topic": "bind", "summary": "spoof", **body}, token=token)
+                self._assert_forbidden(status, payload)
+        status, payload = self.req("POST", "/api/shared-states", {"topic": "bind", "summary": "own"}, token=token)
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["state"]["bot_id"], a)
+
+    def _task_row(self, task_id: int) -> dict:
+        rows = self._db_rows("SELECT status, updates_json FROM tasks WHERE id = ?", (task_id,))
+        self.assertEqual(len(rows), 1, rows)
+        return rows[0]
+
+    def test_task_patch_binds_from_id_and_defaults_actor(self) -> None:
+        a = self._register_bot("TaskPatchBindA")
+        b = self._register_bot("TaskPatchBindB")
+        token = self._issue(a)
+        # CEO-created task (hub token, no bot actor).
+        status, created = self.req("POST", "/api/tasks", {"title": "ceo task", "assignee": a})
+        self.assertEqual(status, 201, created)
+        task_id = (created.get("task") or created)["id"]
+        routes = (
+            ("PATCH", f"/api/tasks/{task_id}", {}),
+            ("POST", "/update-task", {"id": task_id}),
+        )
+        # Spoofed from_id (or any other actor field) naming another bot / the dashboard: 403.
+        for method, path, base in routes:
+            for spoof in ({"from_id": b}, {"from_id": "dashboard"}, {"by": b}, {"actor": b}, {"updated_by": b}):
+                with self.subTest(path=path, spoof=spoof):
+                    status, payload = self.req(method, path, {**base, "add_update": "spoof", **spoof}, token=token)
+                    self._assert_forbidden(status, payload)
+        self.assertNotIn("spoof", self._task_row(task_id)["updates_json"])
+        # Omitted actor fields: the log records A, never "dashboard".
+        for method, path, base in routes:
+            note = f"note-{secrets.token_hex(4)}"
+            with self.subTest(honest=path):
+                status, payload = self.req(method, path, {**base, "add_update": note}, token=token)
+                self.assertEqual(status, 200, payload)
+                updates = json.loads(self._task_row(task_id)["updates_json"])
+                entry = [u for u in updates if u.get("text") == note]
+                self.assertEqual(len(entry), 1, updates)
+                self.assertEqual(entry[0]["by"], a)
+        # Completion of a CEO-created task by the bot, even with no actor/by, is refused.
+        for method, path, base in routes:
+            for extra in ({}, {"from_id": a}):
+                with self.subTest(done=path, extra=extra):
+                    status, payload = self.req(method, path, {**base, "status": "done", **extra}, token=token)
+                    self.assertEqual(status, 403, payload)
+                    self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
+        self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # MCP update_task under a peer token hits the same guard.
+        status, payload = self._mcp(token, "update_task", {"task_id": task_id, "status": "done"})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["result"]["isError"], payload)
+        # The MCP tool error carries the ceo_confirmation_required message.
+        self.assertIn("사용자 확인으로만 완료", payload["result"]["content"][0]["text"])
+        self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # MCP update_task cannot spoof another bot either.
+        status, payload = self._mcp(token, "update_task", {"task_id": task_id, "from_id": b, "latest_update": "mcp spoof"})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["result"]["isError"], payload)
+        # Moving it to review is still allowed (via REST and MCP), logged as A.
+        status, payload = self._mcp(token, "update_task", {"task_id": task_id, "status": "review"})
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["result"]["isError"], payload)
+        self.assertEqual(self._task_row(task_id)["status"], "review")
+        # HUB_TOKEN callers are unaffected: from_id is free, omitted actor = dashboard (CEO) and may complete.
+        status, payload = self.req("PATCH", f"/api/tasks/{task_id}", {"from_id": b, "add_update": "hub-note"})
+        self.assertEqual(status, 200, payload)
+        updates = json.loads(self._task_row(task_id)["updates_json"])
+        self.assertEqual([u["by"] for u in updates if u.get("text") == "hub-note"], [b])
+        status, payload = self.req("POST", "/update-task", {"id": task_id, "status": "done"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._task_row(task_id)["status"], "done")
+
+    def test_task_patch_ignores_peer_token_ceo_confirmed(self) -> None:
+        a = self._register_bot("TaskCeoConfirmA")
+        b = self._register_bot("TaskCeoConfirmB")
+        token = self._issue(a)
+        status, created = self.req("POST", "/api/tasks", {"title": "ceo confirm task", "assignee": a})
+        self.assertEqual(status, 201, created)
+        task_id = (created.get("task") or created)["id"]
+        routes = (
+            ("PATCH", f"/api/tasks/{task_id}", {}),
+            ("POST", "/update-task", {"id": task_id}),
+        )
+        # A peer token cannot self-assert CEO confirmation to complete CEO-created work.
+        for method, path, base in routes:
+            for extra in ({}, {"from_id": a}, {"updated_by": a}):
+                with self.subTest(path=path, extra=extra):
+                    status, payload = self.req(
+                        method, path, {**base, "status": "done", "ceo_confirmed": True, **extra}, token=token,
+                    )
+                    self.assertEqual(status, 403, payload)
+                    self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
+                    self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # The flag is dropped, not rejected: other fields in the same body still apply.
+        status, payload = self.req(
+            "PATCH", f"/api/tasks/{task_id}", {"status": "review", "ceo_confirmed": True}, token=token,
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._task_row(task_id)["status"], "review")
+        # Auto-created work: ceo_confirmed does not let an unassigned bot finish it either.
+        db = sqlite3.connect(self.db_path)
+        try:
+            db.execute("UPDATE tasks SET auto_created = 1, assignees_json = ? WHERE id = ?", (json.dumps([b]), task_id))
+            db.commit()
+        finally:
+            db.close()
+        status, payload = self.req(
+            "POST", "/update-task", {"id": task_id, "status": "done", "ceo_confirmed": True}, token=token,
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload.get("error"), "not_assigned_bot", payload)
+        self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # HUB_TOKEN (dashboard) CEO confirmation still completes, even with a bot actor named.
+        status, payload = self.req(
+            "PATCH", f"/api/tasks/{task_id}", {"status": "done", "updated_by": a, "ceo_confirmed": True},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._task_row(task_id)["status"], "done")
+
+    def test_mcp_binds_sender_to_token_peer(self) -> None:
+        a = self._register_bot("McpBindA")
+        b = self._register_bot("McpBindB")
+        token = self._issue(a)
+        # ?peer= / ?alias= naming another peer is refused before any tool runs.
+        for query in (f"?peer={b}", "?alias=McpBindB", "?alias=BrandNewMcpAlias"):
+            with self.subTest(query=query):
+                count = self._peer_count()
+                status, payload = self._mcp(token, "send_message", {"to": b, "text": "x"}, query)
+                self._assert_forbidden(status, payload)
+                self.assertEqual(self._peer_count(), count)
+        # Explicit foreign from_id / peer_id / bot_id: tool error, nothing stored.
+        for tool, args in (
+            ("send_message", {"from_id": b, "to": a}),
+            ("send_message", {"from_id": "McpBindB", "to": a}),
+            ("notify_human", {"from_id": b}),
+            ("check_inbox", {"peer_id": b}),
+            ("record_shared_state", {"bot_id": b, "topic": "mcp", "summary": "spoof"}),
+        ):
+            marker = f"mcp-spoof-{secrets.token_hex(4)}"
+            with self.subTest(tool=tool, args=args):
+                status, payload = self._mcp(token, tool, {"text": marker, **args})
+                self.assertEqual(status, 200, payload)
+                self.assertTrue(payload["result"]["isError"], payload)
+                self.assertIn("peer token", payload["result"]["content"][0]["text"])
+                self.assertEqual(self._messages_with(marker), [])
+        # Honest calls: own id, alias of self, or omitted — sender is A; target B is free.
+        for query, args in (("", {}), (f"?peer={a}", {"from_id": a}), ("?alias=McpBindA", {})):
+            marker = f"mcp-honest-{secrets.token_hex(4)}"
+            with self.subTest(query=query, honest=args):
+                status, payload = self._mcp(token, "send_message", {"to": b, "text": marker, **args}, query)
+                self.assertEqual(status, 200, payload)
+                self.assertFalse(payload["result"]["isError"], payload)
+                self.assertEqual([(r["from_id"], r["to_id"]) for r in self._messages_with(marker)], [(a, b)])
+
+    def test_hub_token_sender_identity_is_unchanged(self) -> None:
+        a = self._register_bot("HubSendA")
+        b = self._register_bot("HubSendB")
+        marker = f"hub-send-{secrets.token_hex(4)}"
+        status, payload = self.req("POST", "/send-message", {"from_id": b, "to_id": a, "text": marker},
+                                   headers={"X-Peers-Id": a})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual([(r["from_id"], r["to_id"]) for r in self._messages_with(marker)], [(b, a)])
+        marker = f"hub-api-{secrets.token_hex(4)}"
+        status, payload = self.req("POST", "/api/messages", {"from_id": b, "to_id": a, "text": marker})
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["from_id"], b)
+        # Operator without from_id still posts as the dashboard.
+        marker = f"hub-dash-{secrets.token_hex(4)}"
+        status, payload = self.req("POST", "/api/messages", {"to_id": a, "text": marker})
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["from_id"], "dashboard")
+        for path, body in (("/heartbeat", {"id": b}), ("/set-summary", {"id": b, "summary": "hub set"}),
+                           ("/poll-messages", {"id": a, "mark_delivered": False}),
+                           ("/api/ack-messages", {"peer_id": a, "ids": []})):
+            with self.subTest(path=path):
+                status, payload = self.req("POST", path, body, headers={"X-Peers-Id": "dashboard"})
+                self.assertEqual(status, 200, payload)
+        status, payload = self.req("POST", "/api/approvals", {"requester_id": b, "title": "hub", "summary": "s"})
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["approval"]["requester_id"], b)
+        status, payload = self.req("POST", "/api/tasks", {"title": "hub task", "created_by": b})
+        self.assertEqual(status, 201, payload)
+        self.assertEqual((payload.get("task") or payload)["created_by"], b)
 
     def test_allowlist_function_unit(self) -> None:
         """Pure checks of isPeerTokenAllowedRoute without the HTTP stack."""
