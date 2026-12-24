@@ -10049,7 +10049,7 @@ function ceoInboxRelayRoomId(messageId: number | null): string {
   return (row?.room_id ?? "").trim();
 }
 
-function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
+function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null, rawFocusApprovalId: string | null = null) {
   const limit = ceoInboxLimit(rawLimit);
   const viewerId = (rawViewerId ?? "").trim();
   const generatedAt = new Date().toISOString();
@@ -10066,9 +10066,25 @@ function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
     `SELECT COUNT(*) AS n FROM human_approvals ${decideWhere}`,
   ).get(...decideParams) as { n: number } | null;
   const exactPendingCount = Number(decideCountRow?.n ?? 0) || 0;
-  const decideRows = db.query(
+  let decideRows = db.query(
     `SELECT * FROM human_approvals ${decideWhere} ORDER BY id ASC LIMIT ?`,
   ).all(...decideParams, limit) as HumanApprovalRow[];
+  const focusApprovalId = Number((rawFocusApprovalId ?? "").trim());
+  if (
+    Number.isInteger(focusApprovalId) &&
+    focusApprovalId > 0 &&
+    exactPendingCount > decideRows.length &&
+    !decideRows.some((row) => Number(row.id) === focusApprovalId)
+  ) {
+    const focusRow = db.query(
+      `SELECT * FROM human_approvals ${decideWhere} AND id = ?`,
+    ).get(...decideParams, focusApprovalId) as HumanApprovalRow | null;
+    if (focusRow) {
+      decideRows = [...decideRows.slice(0, Math.max(0, decideRows.length - 1)), focusRow].sort(
+        (a, b) => Number(a.id) - Number(b.id),
+      );
+    }
+  }
   const decideRelayRoomMap = loadRelayRoomMap(decideRows);
   const decide = decideRows.map((row) => {
     const approval = serializeHumanApproval(row, decideRelayRoomMap);
@@ -24771,6 +24787,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           return jsonResponse(req, buildCeoInbox(
             url.searchParams.get("limit"),
             url.searchParams.get("viewer_id"),
+            url.searchParams.get("focus_approval_id"),
           ), { headers: { "Cache-Control": "no-store" } });
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");

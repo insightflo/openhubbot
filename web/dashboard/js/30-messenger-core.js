@@ -874,6 +874,8 @@ const ceoInboxState = {
  open: false,
  refreshTimer: null,
  refreshInFlight: null,
+ focusApproval: null,
+ focusApprovalNeedsScroll: false,
 };
 function ceoInboxViewerId() {
  const me = typeof mePeer === 'function' ? mePeer() : null;
@@ -990,6 +992,8 @@ function closeCeoInboxDrawer(restoreFocus = true) {
  const drawer = $('ceoInboxDrawer');
  const btn = $('openCeoInboxBtn');
  ceoInboxState.open = false;
+ ceoInboxState.focusApproval = null;
+ ceoInboxState.focusApprovalNeedsScroll = false;
  if (drawer) {
   drawer.classList.remove('is-open');
   drawer.hidden = true;
@@ -1194,7 +1198,25 @@ function renderCeoInboxItems() {
  list.replaceChildren();
  const data = ceoInboxState.data || {};
  const lane = ceoInboxState.lane;
- const items = Array.isArray(data[lane]) ? data[lane] : [];
+ let items = Array.isArray(data[lane]) ? data[lane] : [];
+ if (lane === 'decide' && ceoInboxState.focusApproval && text(ceoInboxState.focusApproval.status || 'pending') !== 'pending') {
+  ceoInboxState.focusApproval = null;
+  ceoInboxState.focusApprovalNeedsScroll = false;
+ }
+ const activeFocus = lane === 'decide' && ceoInboxState.focusApproval ? ceoInboxState.focusApproval : null;
+ if (lane === 'decide' && activeFocus) {
+  const focusId = Number(activeFocus.id);
+  const matching = items.findIndex(row => Number(row && row.id) === focusId);
+  if (matching >= 0 && text(items[matching].status || 'pending') !== 'pending') {
+   ceoInboxState.focusApproval = null;
+   ceoInboxState.focusApprovalNeedsScroll = false;
+  } else if (matching < 0) {
+   items = [activeFocus, ...items];
+  } else if (matching > 0) {
+   items = [items[matching], ...items.slice(0, matching), ...items.slice(matching + 1)];
+  }
+ }
+ const focusCardId = lane === 'decide' && ceoInboxState.focusApproval ? Number(ceoInboxState.focusApproval.id) : null;
  const showRespondClearAll = lane === 'respond' && items.length > 0;
  const respondBar = $('ceoInboxRespondBar');
  if (respondBar) respondBar.hidden = !showRespondClearAll;
@@ -1212,6 +1234,10 @@ function renderCeoInboxItems() {
    if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('inbox');
    const card = renderApprovalCard({...item, status: item.status || 'pending'});
    if (typeof setApprovalRenderSurface === 'function') setApprovalRenderSurface('chat');
+   if (card && focusCardId !== null && Number(item.id) === focusCardId) {
+    if (card.classList && typeof card.classList.add === 'function') card.classList.add('is-focus-target');
+    card.tabIndex = -1;
+   }
    if (card) list.append(card);
    continue;
   }
@@ -1258,6 +1284,24 @@ function renderCeoInboxItems() {
   list.append(btn);
  }
  restoreCeoInboxApprovalDrafts();
+ if (focusCardId !== null && ceoInboxState.focusApprovalNeedsScroll && !ceoInboxState.loading) {
+  const focusId = focusCardId;
+  ceoInboxState.focusApprovalNeedsScroll = false;
+  requestAnimationFrame(() => {
+   const currentFocus = ceoInboxState.focusApproval;
+   if (!currentFocus || Number(currentFocus.id) !== focusId) return;
+   const card = list.querySelector('[data-approval-id="' + focusId + '"]');
+   if (!card) return;
+   card.tabIndex = -1;
+   if (card.classList && typeof card.classList.add === 'function') card.classList.add('is-focus-target');
+   if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+   const field = typeof card.querySelector === 'function' ? card.querySelector('input:not([type="hidden"]), textarea') : null;
+   const target = field || card;
+   if (target && typeof target.focus === 'function') {
+    try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+   }
+  });
+ }
 }
 function renderCeoInbox() {
  syncCeoInboxText();
@@ -1471,6 +1515,10 @@ async function refreshCeoInbox({ silent = false } = {}) {
  params.set('limit', '50');
  const viewerId = ceoInboxViewerId();
  if (viewerId) params.set('viewer_id', viewerId);
+ const focusApproval = ceoInboxState.focusApproval;
+ if (focusApproval && focusApproval.id != null && text(focusApproval.status || 'pending') === 'pending') {
+  params.set('focus_approval_id', String(focusApproval.id));
+ }
  const promise = api('/api/inbox?' + params.toString()).then(data => {
   ceoInboxState.data = data && typeof data === 'object' ? data : null;
  }).catch(() => {

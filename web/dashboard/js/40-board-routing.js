@@ -332,7 +332,6 @@ function focusWorkspaceApprovalCard(approval) {
  const md = document.getElementById('messengerDialog');
  if (md && md.open) md.close();
  ceoInboxState.lane = 'decide';
- openCeoInboxDrawer();
  const item = {
   key: 'approval:' + id,
   id,
@@ -355,14 +354,10 @@ function focusWorkspaceApprovalCard(approval) {
  if (!ceoInboxState.data || typeof ceoInboxState.data !== 'object') ceoInboxState.data = { decide: [] };
  if (!Array.isArray(ceoInboxState.data.decide)) ceoInboxState.data.decide = [];
  if (!ceoInboxState.data.decide.some(row => Number(row && row.id) === id)) ceoInboxState.data.decide.unshift(item);
+ ceoInboxState.focusApproval = item;
+ ceoInboxState.focusApprovalNeedsScroll = true;
+ openCeoInboxDrawer();
  renderCeoInbox();
- requestAnimationFrame(() => {
-  const card = document.querySelector('#ceoInboxList [data-approval-id="' + id + '"]');
-  if (!card) return;
-  card.tabIndex = -1;
-  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  try { card.focus({ preventScroll: true }); } catch { try { card.focus(); } catch {} }
- });
  return true;
 }
 async function openWorkspaceObjectRoute(route, generation) {
