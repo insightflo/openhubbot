@@ -802,7 +802,7 @@ dialog.pwa-file-dialog[open]{display:flex}
 .mob-only{display:none!important}.top-actions .mob-primary{display:inline-flex;align-items:center;gap:5px}.btn-ico{display:inline-flex;align-items:center;justify-content:center;line-height:1}.mob-tip{position:fixed;z-index:9999;pointer-events:none;padding:6px 11px;border-radius:999px;background:var(--chrome-bg);color:var(--text);border:1px solid var(--cyan);box-shadow:0 8px 24px rgba(0,0,0,.45);font-size:12px;font-weight:600;white-space:nowrap;transform:translateX(-50%);transition:opacity .15s}.mob-sheet{width:min(440px,100%);max-width:100%;margin:auto auto 0 auto;border-radius:18px 18px 0 0;padding:14px 16px calc(16px + env(safe-area-inset-bottom,0px));max-height:82dvh;overflow-y:auto}.mob-sheet-handle{width:38px;height:4px;border-radius:999px;background:var(--border);margin:0 auto 12px}.mob-sheet-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.mob-sheet-head h2{margin:0;font-size:15px}.mob-sheet-grid{display:grid;grid-template-columns:1fr;gap:6px}.mob-sheet-item{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 12px;border-radius:10px;background:var(--panel-card-head);border:1px solid var(--border);color:var(--text);text-align:left;font-size:13px;font-weight:600}.mob-sheet-item:hover{border-color:var(--cyan)}.mob-sheet-left{display:flex;align-items:center;gap:10px;min-width:0}.mob-sheet-ico{width:24px;text-align:center;font-size:16px;flex-shrink:0}.mob-sheet-meta{font-size:11px;font-weight:500;color:var(--muted);white-space:nowrap}
 .board-launch{display:inline-flex;align-items:center;gap:6px}
 .board-launch[aria-pressed=true],.schedule-launch[aria-pressed=true]{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}
-body.board-mode #workspace,body.board-mode #instrumentsBar,body.board-mode #viewFilters,body.board-mode #toggleInstruments,body.board-mode #toggleInspector{display:none!important}
+body.board-mode #workspace,body.board-mode #instrumentsBar,body.board-mode #viewFilters,body.board-mode #toggleInstruments{display:none!important}
 body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-mode #viewFilters,body.schedule-mode #toggleInstruments,body.schedule-mode #boardSpace{display:none!important}
 .board-space{min-height:0;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% 0%,var(--canvas-glow),transparent 62%),var(--bg)}
 .board-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:14px 24px 10px;border-bottom:1px solid var(--border);background:var(--chrome-bg);flex-shrink:0}
@@ -20950,7 +20950,18 @@ function setInspectorCollapsed(collapsed, options = {}) {
   });
  }
 }
-$('toggleInspector').addEventListener('click',() => setInspectorCollapsed(!inspectorCollapsed));
+$('toggleInspector').addEventListener('click', () => {
+ const inBoardMode = typeof boardOpen !== 'undefined' && boardOpen;
+ const inScheduleMode = typeof scheduleOpen !== 'undefined' && scheduleOpen;
+ if (inBoardMode || inScheduleMode) {
+  if (inBoardMode && typeof setBoardMode === 'function') setBoardMode(false, true);
+  if (inScheduleMode && typeof setScheduleMode === 'function') setScheduleMode(false, true);
+  if (typeof closeMoreToolsMenu === 'function') closeMoreToolsMenu(false);
+  setInspectorCollapsed(false);
+  return;
+ }
+ setInspectorCollapsed(!inspectorCollapsed);
+});
 $('collapseInspector').addEventListener('click',() => setInspectorCollapsed(true));
 if ($('inspectorBackdrop')) $('inspectorBackdrop').addEventListener('click',() => setInspectorCollapsed(true));
 if (window.innerWidth <= 760) inspectorCollapsed = true;
@@ -31516,8 +31527,7 @@ function upsertScheduleRouteRow(schedule) {
 function focusWorkspaceApprovalCard(approval) {
  if (!approval || approval.id == null) return false;
  const id = Number(approval.id);
- const md = document.getElementById('messengerDialog');
- if (md && md.open) md.close();
+ const md = document.getElementById('messengerDialog'); if (md && md.open) md.close();
  ceoInboxState.lane = 'decide';
  const item = {
   key: 'approval:' + id,

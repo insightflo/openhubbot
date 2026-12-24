@@ -957,7 +957,18 @@ function setInspectorCollapsed(collapsed, options = {}) {
   });
  }
 }
-$('toggleInspector').addEventListener('click',() => setInspectorCollapsed(!inspectorCollapsed));
+$('toggleInspector').addEventListener('click', () => {
+ const inBoardMode = typeof boardOpen !== 'undefined' && boardOpen;
+ const inScheduleMode = typeof scheduleOpen !== 'undefined' && scheduleOpen;
+ if (inBoardMode || inScheduleMode) {
+  if (inBoardMode && typeof setBoardMode === 'function') setBoardMode(false, true);
+  if (inScheduleMode && typeof setScheduleMode === 'function') setScheduleMode(false, true);
+  if (typeof closeMoreToolsMenu === 'function') closeMoreToolsMenu(false);
+  setInspectorCollapsed(false);
+  return;
+ }
+ setInspectorCollapsed(!inspectorCollapsed);
+});
 $('collapseInspector').addEventListener('click',() => setInspectorCollapsed(true));
 if ($('inspectorBackdrop')) $('inspectorBackdrop').addEventListener('click',() => setInspectorCollapsed(true));
 if (window.innerWidth <= 760) inspectorCollapsed = true;
