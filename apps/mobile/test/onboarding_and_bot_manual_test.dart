@@ -532,7 +532,7 @@ void main() {
     );
 
     testWidgets(
-      'ChatRoomScreen omits MCP setup while PeersTab shows friendly Connect App flow only for eligible bots in KO and EN',
+      'ChatRoomScreen omits MCP setup while PeersTab shows the connection guide for every bot except humans in KO and EN',
       (tester) async {
         final fake = _FakeManualHub();
         addTearDown(fake.dispose);
@@ -571,7 +571,8 @@ void main() {
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
-        // 2) PeersTab keeps the connect action for standalone/MCP bots and hides it for direct web-service bots.
+        // 2) PeersTab shows the connection guide for every bot (including
+        // existing web-service bots, #279) and hides it for humans.
         await tester.pumpWidget(
           MaterialApp(
             theme: buildDarkTheme(),
@@ -599,8 +600,11 @@ void main() {
           await tester.pumpAndSettle();
         }
 
+        // Existing web-service bot (needsMcpSetup == false) now exposes the
+        // connection guide row too (#279).
         await openQuickSheet('muse');
-        expect(find.byKey(const ValueKey('peer-mcp-muse')), findsNothing);
+        expect(find.byKey(const ValueKey('peer-mcp-muse')), findsOneWidget);
+        expect(find.byTooltip('연결 방식 · 재연결 가이드'), findsOneWidget);
         Navigator.of(
           tester.element(
             find.byKey(const ValueKey('peer-quick-action-sheet-muse')),
@@ -608,10 +612,15 @@ void main() {
         ).pop();
         await tester.pumpAndSettle();
 
+        // Human peers never enter the bot list, so the connection guide row
+        // stays unreachable for them.
+        expect(find.byKey(const ValueKey('peer-card-op01')), findsNothing);
+        expect(find.byKey(const ValueKey('peer-mcp-op01')), findsNothing);
+
         await openQuickSheet('scout');
         final mcpBtn = find.byKey(const ValueKey('peer-mcp-scout'));
         expect(mcpBtn, findsOneWidget);
-        expect(find.byTooltip('앱 연결 방법'), findsWidgets);
+        expect(find.byTooltip('연결 방식 · 재연결 가이드'), findsWidgets);
 
         await tapConnectAction('scout');
 
@@ -659,7 +668,7 @@ void main() {
 
         await openQuickSheet('scout');
         expect(mcpBtn, findsOneWidget);
-        expect(find.byTooltip('Connect App'), findsWidgets);
+        expect(find.byTooltip('Connection mode & reconnect guide'), findsWidgets);
         await tapConnectAction('scout');
 
         expect(find.textContaining('Connect Scout'), findsOneWidget);

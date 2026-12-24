@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD_JS = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+ROUTE_OWNER_JS = ROOT / "web" / "dashboard" / "js" / "40-board-route-owner.js"
 CORE_JS = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
 DASHBOARD_PATH = ROOT / "dashboard.html"
 POST_V080_CSS = ROOT / "web" / "dashboard" / "styles" / "30-post-v080.css"
@@ -50,13 +51,15 @@ def _run_node_json(js_body: str) -> dict:
 class InboxFocusApprovalTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.board = BOARD_JS.read_text(encoding="utf-8")
+        # focusWorkspaceApprovalCard() moved into 40-board-route-owner.js
+        # (Stage 5 split); the source contract follows that module.
+        cls.route_owner = ROUTE_OWNER_JS.read_text(encoding="utf-8")
         cls.core = CORE_JS.read_text(encoding="utf-8")
         cls.bundle = DASHBOARD_PATH.read_text(encoding="utf-8")
         cls.css = POST_V080_CSS.read_text(encoding="utf-8")
 
     def test_focus_card_stores_focus_request_without_one_shot_raf(self) -> None:
-        for label, text in (("source", self.board), ("bundle", self.bundle)):
+        for label, text in (("source", self.route_owner), ("bundle", self.bundle)):
             body = _function_body(text, "focusWorkspaceApprovalCard")
             self.assertIn("ceoInboxState.focusApproval = item;", body, label)
             self.assertIn("ceoInboxState.focusApprovalNeedsScroll = true;", body, label)

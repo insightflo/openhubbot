@@ -4577,7 +4577,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
      <div class="mtm-section">
       <div id="mtmTitleWorkspace" class="mtm-title">브리핑 · 시작</div>
       <div class="mtm-grid">
-       <button type="button" id="todayOverviewBtn" class="mob-secondary" aria-label="오늘 요약 보기 (g h)" aria-haspopup="dialog" aria-controls="todayOverviewDialog" title="오늘 요약 (g h)" data-tip-ko="오늘 요약" data-tip-en="Today"><span class="kub-ico-slot" data-kub-ico="sun" aria-hidden="true"></span><span id="todayOverviewBtnLabel" class="btn-lbl kub-lbl">오늘</span></button>
+       <button type="button" id="todayOverviewBtn" class="mob-secondary ui-adv-only" aria-label="오늘 요약 보기 (g h)" aria-haspopup="dialog" aria-controls="todayOverviewDialog" title="오늘 요약 (g h)" data-tip-ko="오늘 요약" data-tip-en="Today"><span class="kub-ico-slot" data-kub-ico="sun" aria-hidden="true"></span><span id="todayOverviewBtnLabel" class="btn-lbl kub-lbl">오늘</span></button>
        <button type="button" id="activityFeedBtn" class="activity-feed-btn mob-secondary ui-adv-only" aria-label="워크스페이스 활동 피드 열기" aria-haspopup="dialog" aria-controls="activityFeedDialog" title="활동 피드 (메시지 · 업무 · 승인 · 봇 상태)" data-tip-ko="활동 피드" data-tip-en="Activity Feed"><span class="kub-ico-slot" data-kub-ico="bolt" aria-hidden="true"></span><span id="activityFeedBtnLabel" class="btn-lbl kub-lbl">활동</span><span id="activityFeedBadge" class="unread-dot" hidden>0</span></button>
        <button type="button" id="exportBriefingBtn" class="mob-secondary ui-adv-only" aria-label="브리핑 마크다운 내보내기" title="실행 브리핑 복사/다운로드" data-tip-ko="브리핑" data-tip-en="Briefing"><span class="kub-ico-slot" data-kub-ico="doc" aria-hidden="true"></span><span id="exportBriefingBtnLabel" class="btn-lbl kub-lbl">브리핑</span></button>
        <button type="button" id="getStartedBtn" class="get-started-btn mob-primary" aria-label="시작하기 3단 온보딩 열기" aria-haspopup="dialog" aria-controls="getStartedDialog" title="시작하기 (3단 온보딩 · 빠른 봇 생성 · 템플릿)" data-tip-ko="시작하기" data-tip-en="Get Started"><span class="kub-ico-slot btn-ico" data-kub-ico="rocket" aria-hidden="true"></span><span id="getStartedBtnLabel" class="btn-lbl kub-lbl">시작하기</span></button>
@@ -31839,435 +31839,6 @@ try {
 let boardDensity = 'comfortable';
 try { boardDensity = normalizeBoardDensity(localStorage.getItem('peers_bridge.boardDensity')); } catch {}
 const boardSavedViewsStore = createSavedViewsStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.boardSavedViews');
-// --- A11 Workspace Route Owner: one strict parser, one canonical writer, one dispatcher ---
-var workspaceRouteState = { navGen: 0, applying: false, autoOpenTimers: [] };
-var _scheduleStateStore = null;
-// Tray override must exist before 78-hubbot-jobs boots #schedule (78 runs before 88).
-var schedUnscheduledTrayOpenOverride = null;
-function workspaceRouteEncode(value) { return encodeURIComponent(String(value)).replace(/[!'()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase()); }
-function workspaceRouteDecodeStrict(value) {
- const raw = String(value == null ? '' : value);
- if (raw.indexOf('+') >= 0) throw new Error('noncanonical plus encoding');
- return decodeURIComponent(raw);
-}
-function workspaceRouteBounded(value, maxLen) {
- const v = String(value || '').trim();
- if (!v || v.length > maxLen || /[\x00-\x1f\x7f]/.test(v)) return '';
- return v;
-}
-function workspaceRouteDateKeyInTimezone(date, timezone) {
- try {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-   timeZone: timezone || 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(date);
-  const get = type => {
-   const part = parts.find(row => row.type === type);
-   return part ? part.value : '';
-  };
-  return get('year') + '-' + get('month') + '-' + get('day');
- } catch { return ''; }
-}
-function workspaceRouteValidDateInTimezone(value, timezone) {
- const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
- if (!m) return false;
- const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
- if (y < 1970 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
- const probe = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
- return workspaceRouteDateKeyInTimezone(probe, timezone) === m[1] + '-' + m[2] + '-' + m[3];
-}
-function workspaceRouteAnchorDate(dateKey) {
- const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || ''));
- if (!m) return new Date();
- return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
-}
-function workspaceRouteInvalid(reason) {
- return { surface: 'invalid', reason: String(reason || 'invalid_route') };
-}
-function workspaceRouteObjectMatch(hash) {
- const m = /^#object=(task|schedule|approval):([1-9]\d*)$/.exec(String(hash || ''));
- if (!m) return null;
- const id = Number(m[2]);
- if (!Number.isSafeInteger(id) || id <= 0) return workspaceRouteInvalid('object_id');
- return { surface: 'object', kind: m[1], id };
-}
-function parseWorkspaceRouteHash(hashValue) {
- const hash = String(hashValue || '');
- if (!hash) return null;
- const objectRoute = workspaceRouteObjectMatch(hash);
- if (objectRoute) return objectRoute;
- if (/^#object=/.test(hash)) return workspaceRouteInvalid('object');
- if (/^#room=.+/.test(hash)) {
-  try {
-   const roomId = workspaceRouteDecodeStrict(hash.slice(6));
-   if (!workspaceRouteBounded(roomId, 240)) return workspaceRouteInvalid('room');
-   return { surface: 'room', roomId };
-  } catch { return workspaceRouteInvalid('room_encoding'); }
- }
- if (hash === '#board') return { surface: 'board', simple: true, values: {} };
- if (hash === '#schedule') return { surface: 'schedule', simple: true, values: {} };
- const surfaceMatch = /^#(board|schedule)\?([^#]*)$/.exec(hash);
- if (!surfaceMatch) return workspaceRouteInvalid('unknown');
- const surface = surfaceMatch[1], query = surfaceMatch[2];
- if (!query) return workspaceRouteInvalid('empty_query');
- const allowed = surface === 'board'
-  ? ['q', 'priority', 'status', 'assignee', 'unassigned', 'hideDone', 'viewMode', 'sort', 'groupBy', 'density']
-  : ['date', 'viewMode', 'bot', 'status', 'theme', 'q', 'activeBotsOnly'];
- const seen = new Set();
- const values = {};
- try {
-  for (const pair of query.split('&')) {
-   if (!pair) return workspaceRouteInvalid('empty_pair');
-   const eq = pair.indexOf('=');
-   if (eq <= 0) return workspaceRouteInvalid('pair');
-   const key = workspaceRouteDecodeStrict(pair.slice(0, eq));
-   const rawValue = pair.slice(eq + 1);
-   if (!allowed.includes(key)) return workspaceRouteInvalid('key');
-   if (seen.has(key)) return workspaceRouteInvalid('duplicate_key');
-   seen.add(key);
-   const value = workspaceRouteDecodeStrict(rawValue);
-   if (!value) return workspaceRouteInvalid('empty_value');
-   if (surface === 'board') {
-    if (key === 'q') {
-     const q = workspaceRouteBounded(value, 160);
-     if (!q) return workspaceRouteInvalid('q');
-     values.q = q;
-    } else if (key === 'priority') {
-     if (value !== 'high') return workspaceRouteInvalid('priority');
-     values.priority = 'high';
-    } else if (key === 'status') {
-     if (!['queued', 'in_progress', 'review', 'done'].includes(value)) return workspaceRouteInvalid('status');
-     values.status = value;
-    } else if (key === 'assignee') {
-     const assignee = workspaceRouteBounded(value, 128);
-     if (!assignee) return workspaceRouteInvalid('assignee');
-     values.assignee = assignee;
-    } else if (key === 'unassigned' || key === 'hideDone') {
-     if (value !== '1') return workspaceRouteInvalid(key);
-     values[key] = '1';
-    } else if (key === 'viewMode') {
-     if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');
-     values.viewMode = value;
-    } else if (key === 'sort') {
-     const sm = /^(title|status|priority|updated|scheduled)\.(asc|desc)$/.exec(value);
-     if (!sm) return workspaceRouteInvalid('sort');
-     values.sort = sm[1] + '.' + sm[2];
-    } else if (key === 'groupBy') {
-     if (!['status', 'priority', 'assignee'].includes(value)) return workspaceRouteInvalid('groupBy');
-     values.groupBy = value;
-    } else if (key === 'density') {
-     if (!['comfortable', 'compact'].includes(value)) return workspaceRouteInvalid('density');
-     values.density = value;
-    }
-   } else {
-    if (key === 'date') {
-     if (!workspaceRouteValidDateInTimezone(value, 'Asia/Seoul')) return workspaceRouteInvalid('date');
-     values.date = value;
-    } else if (key === 'viewMode') {
-     if (!['day', 'week', 'agenda'].includes(value)) return workspaceRouteInvalid('viewMode');
-     values.viewMode = value;
-    } else if (key === 'bot') {
-     const bot = workspaceRouteBounded(value, 128);
-     if (!bot) return workspaceRouteInvalid('bot');
-     values.bot = bot;
-    } else if (key === 'status') {
-     if (!['all', 'pending', 'done', 'hold', 'deferred'].includes(value)) return workspaceRouteInvalid('status');
-     values.status = value;
-    } else if (key === 'theme') {
-     const theme = workspaceRouteBounded(value, 120);
-     if (!theme) return workspaceRouteInvalid('theme');
-     values.theme = theme;
-    } else if (key === 'q') {
-     const q = workspaceRouteBounded(value, 160);
-     if (!q) return workspaceRouteInvalid('q');
-     values.q = q;
-    } else if (key === 'activeBotsOnly') {
-     if (!['0', '1'].includes(value)) return workspaceRouteInvalid('activeBotsOnly');
-     values.activeBotsOnly = value;
-    }
-   }
-  }
- } catch { return workspaceRouteInvalid('encoding'); }
- return { surface, simple: false, values };
-}
-function canonicalWorkspaceBoardHash(model) {
- const src = model && typeof model === 'object' ? model : {
-  q: boardSearchQuery.trim(),
-  priority: boardHighOnly ? 'high' : '',
-  status: boardStatusFilter,
-  assignee: boardAssigneeFilter,
-  unassigned: boardUnassignedOnly ? '1' : '',
-  hideDone: boardHideDone ? '1' : '',
-  viewMode: boardViewMode,
-  sort: boardListSort.key + '.' + boardListSort.dir,
-  groupBy: typeof boardGroupBy === 'undefined' ? 'status' : boardGroupBy,
-  density: boardDensity,
- };
- const parts = [];
- if (src.q) parts.push('q=' + workspaceRouteEncode(src.q));
- if (src.priority === 'high') parts.push('priority=high');
- if (['queued', 'in_progress', 'review', 'done'].includes(src.status)) parts.push('status=' + src.status);
- if (src.assignee) parts.push('assignee=' + workspaceRouteEncode(src.assignee));
- if (src.unassigned === '1') parts.push('unassigned=1');
- if (src.hideDone === '1') parts.push('hideDone=1');
- if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
- if (src.sort && src.sort !== 'scheduled.asc') parts.push('sort=' + src.sort);
- if (src.groupBy && src.groupBy !== 'status') parts.push('groupBy=' + src.groupBy);
- if (src.density === 'compact') parts.push('density=compact');
- return '#board' + (parts.length ? '?' + parts.join('&') : '');
-}
-function canonicalWorkspaceScheduleHash(model) {
- const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
- const src = model && typeof model === 'object' ? model : {
-  date: st ? workspaceRouteDateKeyInTimezone(st.anchorDate, st.timezone) : '',
-  today: st ? workspaceRouteDateKeyInTimezone(new Date(), st.timezone) : '',
-  viewMode: st ? st.viewMode : 'day',
-  bot: st ? String(st.botFilter || '') : '',
-  status: st ? st.statusFilter : 'all',
-  theme: st ? st.themeFilter : '',
-  q: st ? st.searchQuery.trim() : '',
-  activeBotsOnly: st ? (st.activeBotsOnly ? '1' : '0') : '1',
- };
- const parts = [];
- if (src.date && src.date !== src.today) parts.push('date=' + src.date);
- if (['week', 'agenda'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
- if (src.bot) parts.push('bot=' + workspaceRouteEncode(src.bot));
- if (src.status && src.status !== 'all') parts.push('status=' + src.status);
- if (src.theme) parts.push('theme=' + workspaceRouteEncode(src.theme));
- if (src.q) parts.push('q=' + workspaceRouteEncode(src.q));
- if (src.activeBotsOnly === '0') parts.push('activeBotsOnly=0');
- return '#schedule' + (parts.length ? '?' + parts.join('&') : '');
-}
-function writeWorkspaceRouteHash(surface, opts = {}) {
- if (workspaceRouteState.applying) return false;
- if (typeof location === 'undefined' || typeof history === 'undefined') return false;
- if (/^#(?:object|room)=/.test(location.hash || '')) return false;
- let url = '';
- if (opts.clear === true) {
-  const clearRe = surface === 'schedule' ? /^#schedule(?:\?|$)/ : /^#board(?:\?|$)/;
-  if (!clearRe.test(location.hash || '')) return false;
-  url = location.pathname;
- } else {
-  const hash = surface === 'schedule' ? canonicalWorkspaceScheduleHash() : canonicalWorkspaceBoardHash();
-  if (location.hash === hash) return false;
-  url = location.pathname + hash;
- }
- try {
-  if (opts.push === true && typeof history.pushState === 'function') history.pushState(null, '', url);
-  else if (typeof history.replaceState === 'function') history.replaceState(null, '', url);
-  return true;
- } catch { return false; }
-}
-function workspaceAccessibleNotice(message) {
- const textMessage = String(message || t('요청한 항목을 찾을 수 없습니다.', 'The requested item could not be found.'));
- if (typeof status === 'function') status('globalError', textMessage);
- if (typeof showToast === 'function') showToast(textMessage, 'warn');
-}
-function resetBoardFiltersForRoute() {
- boardAssigneeFilter = '';
- boardSearchQuery = '';
- boardHighOnly = false;
- boardUnassignedOnly = false;
- boardHideDone = false;
- boardStatusFilter = '';
- if ($('boardSearch')) $('boardSearch').value = '';
- if (typeof boardMultiFilterCriteria !== 'undefined') {
-  boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
-  for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
- }
-}
-function applyWorkspaceBoardRoute(route) {
- const values = route && route.values ? route.values : {};
- if (!route.simple) {
-  boardSearchQuery = String(values.q || '');
-  if ($('boardSearch')) $('boardSearch').value = boardSearchQuery;
-  boardHighOnly = values.priority === 'high';
-  boardUnassignedOnly = values.unassigned === '1';
-  boardHideDone = values.hideDone === '1';
-  boardAssigneeFilter = boardUnassignedOnly ? '' : String(values.assignee || '');
-  boardStatusFilter = String(values.status || '');
-  const sortParts = String(values.sort || 'scheduled.asc').split('.');
-  const layout = {
-   viewMode: values.viewMode || 'board',
-   sortKey: sortParts[0] || 'scheduled',
-   sortDir: sortParts[1] || 'asc',
-   groupBy: values.groupBy || 'status',
-   density: values.density || 'comfortable',
-  };
-  if (typeof applyBoardLayoutSnapshot === 'function') applyBoardLayoutSnapshot(layout, false);
- }
- setBoardMode(true, false);
- renderBoard();
-}
-function applyWorkspaceScheduleRoute(route) {
- const values = route && route.values ? route.values : {};
- const st = getScheduleState();
- if (!route.simple) {
-  if (values.date) st.anchorDate = workspaceRouteAnchorDate(values.date);
-  if (values.viewMode) {
-   st.viewMode = values.viewMode;
-   st.userPickedView = true;
-  }
-  st.botFilter = String(values.bot || '');
-  st.statusFilter = String(values.status || 'all');
-  st.themeFilter = String(values.theme || '');
-  st.searchQuery = String(values.q || '');
-  st.activeBotsOnly = values.activeBotsOnly !== '0';
-  if ($('schedThemeFilter')) $('schedThemeFilter').value = st.themeFilter;
-  if ($('schedSearchInput')) $('schedSearchInput').value = st.searchQuery;
-  if ($('schedBotFilter')) $('schedBotFilter').value = st.botFilter;
- }
- setScheduleMode(true, false);
-}
-function upsertDisplayedTaskForRoute(task) {
- if (!task || task.id == null) return;
- const id = Number(task.id);
- const mergeRows = rows => {
-  const list = Array.isArray(rows) ? rows.slice() : [];
-  const idx = list.findIndex(row => Number(row && row.id) === id);
-  if (idx >= 0) list[idx] = {...list[idx], ...task};
-  else list.unshift(task);
-  return list;
- };
- if (displayed && typeof displayed === 'object') displayed = {...displayed, tasks: mergeRows(displayed.tasks)};
- if (latest && typeof latest === 'object') latest = {...latest, tasks: mergeRows(latest.tasks)};
-}
-function upsertScheduleRouteRow(schedule) {
- if (!schedule || schedule.id == null) return;
- const st = getScheduleState();
- const rows = Array.isArray(st.schedules) ? st.schedules.slice() : [];
- const idx = rows.findIndex(row => Number(row && row.id) === Number(schedule.id));
- if (idx >= 0) rows[idx] = {...rows[idx], ...schedule};
- else rows.push(schedule);
- st.schedules = rows;
- if (!rows.some(row => String(row && row.bot_id) === String(schedule.bot_id)) && Array.isArray(st.bots) && schedule.bot_id && !st.bots.some(bot => String(bot && bot.id) === String(schedule.bot_id))) {
-  st.bots = [...st.bots, { id: String(schedule.bot_id), alias: String(schedule.bot_id), status: 'offline' }];
- }
-}
-function focusWorkspaceApprovalCard(approval) {
- if (!approval || approval.id == null) return false;
- const id = Number(approval.id);
- const md = document.getElementById('messengerDialog'); if (md && md.open) md.close();
- ceoInboxState.lane = 'decide';
- const item = {
-  key: 'approval:' + id,
-  id,
-  title: approval.title,
-  summary: approval.summary,
-  requester_id: approval.requester_id,
-  requester_alias: approval.requester_alias,
-  target_human_id: approval.target_human_id,
-  room_id: approval.room_id || approval.source_room_id,
-  source_room_id: approval.source_room_id,
-  source_message_id: approval.source_message_id,
-  relay_message_id: approval.relay_message_id,
-  options: approval.options, multi_select: approval.multi_select, allow_other: approval.allow_other, fields: approval.fields, answers: approval.answers,
-  selected_options: approval.selected_options, other_text: approval.other_text,
-  status: approval.status || 'pending',
-  source_room_label: approval.source_room_label,
-  created_at: approval.created_at,
-  age_ms: 0,
- };
- if (!ceoInboxState.data || typeof ceoInboxState.data !== 'object') ceoInboxState.data = { decide: [] };
- if (!Array.isArray(ceoInboxState.data.decide)) ceoInboxState.data.decide = [];
- if (!ceoInboxState.data.decide.some(row => Number(row && row.id) === id)) ceoInboxState.data.decide.unshift(item);
- ceoInboxState.focusApproval = item;
- ceoInboxState.focusApprovalNeedsScroll = true;
- ceoInboxState.focusApprovalSettled = false;
- openCeoInboxDrawer();
- renderCeoInbox();
- return true;
-}
-async function openWorkspaceObjectRoute(route, generation) {
- const missingNotice = () => workspaceAccessibleNotice(t('요청한 항목을 찾을 수 없습니다.', 'The requested item could not be found.'));
- try {
-  if (route.kind === 'task') {
-   const resp = await api('/api/tasks/' + encodeURIComponent(String(route.id)));
-   if (generation !== workspaceRouteState.navGen) return;
-   const task = resp && resp.task && Number(resp.task.id) === Number(route.id) ? resp.task : null;
-   if (!task) { missingNotice(); return; }
-   upsertDisplayedTaskForRoute(task);
-   resetBoardFiltersForRoute();
-   focusBoardTask(route.id, false);
-   renderBoard();
-   requestAnimationFrame(() => { if (generation === workspaceRouteState.navGen) openTaskInspector(route.id, null); });
-   return;
-  }
-  if (route.kind === 'schedule') {
-   const resp = await api('/api/schedules/' + encodeURIComponent(String(route.id)));
-   if (generation !== workspaceRouteState.navGen) return;
-   const schedule = resp && resp.schedule && Number(resp.schedule.id) === Number(route.id) ? resp.schedule : null;
-   if (!schedule) { missingNotice(); return; }
-   upsertScheduleRouteRow(schedule);
-   const startMs = Date.parse(schedule.scheduled_at || '');
-   const st = getScheduleState();
-   if (Number.isFinite(startMs)) st.anchorDate = new Date(startMs);
-   setScheduleMode(true, false);
-   openScheduleInspector(schedule, null);
-   return;
-  }
-  if (route.kind === 'approval') {
-   const resp = await api('/api/approvals/' + encodeURIComponent(String(route.id)));
-   if (generation !== workspaceRouteState.navGen) return;
-   const approval = resp && resp.approval && Number(resp.approval.id) === Number(route.id) ? resp.approval : null;
-   if (!approval) { missingNotice(); return; }
-   if (!focusWorkspaceApprovalCard(approval)) missingNotice();
-  }
- } catch { if (generation === workspaceRouteState.navGen) missingNotice(); }
-}
-function cancelWorkspaceAutoOpens() {
- for (const timer of workspaceRouteState.autoOpenTimers) clearTimeout(timer);
- workspaceRouteState.autoOpenTimers = [];
-}
-function workspaceAutoOpenLater(fn, delay) {
- const timer = setTimeout(() => {
-  workspaceRouteState.autoOpenTimers = workspaceRouteState.autoOpenTimers.filter(x => x !== timer);
-  fn();
- }, delay);
- workspaceRouteState.autoOpenTimers.push(timer);
- return timer;
-}
-async function dispatchWorkspaceRoute(source) {
- const generation = ++workspaceRouteState.navGen;
- let route = parseWorkspaceRouteHash(location.hash || '');
- if (!route && location.pathname === '/board') route = { surface: 'board', simple: true, values: {}, pathFallback: true };
- if (!route) return false;
- cancelWorkspaceAutoOpens();
- if (route.surface === 'invalid') {
-  workspaceAccessibleNotice(t('공유 링크 형식이 올바르지 않습니다.', 'The shared link format is invalid.'));
-  return false;
- }
- workspaceRouteState.applying = true;
- try {
-  if (route.surface === 'board') {
-   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
-   applyWorkspaceBoardRoute(route);
-  } else if (route.surface === 'schedule') {
-   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
-   applyWorkspaceScheduleRoute(route);
-  } else if (route.surface === 'room') {
-   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
-   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
-   const objectRoom = typeof parseObjectThreadRoomId === 'function' ? parseObjectThreadRoomId(route.roomId) : null;
-   if (objectRoom) void openObjectThread(objectRoom.kind, objectRoom.objectId);
-   else openMessengerRoom(route.roomId);
-  } else if (route.surface === 'object') {
-   if (boardOpen && route.kind !== 'task' && typeof setBoardMode === 'function') setBoardMode(false, false);
-   if (scheduleOpen && route.kind !== 'schedule' && typeof setScheduleMode === 'function') setScheduleMode(false, false);
-   void openWorkspaceObjectRoute(route, generation);
-  }
- } finally {
-  workspaceRouteState.applying = false;
- }
- return true;
-}
-function workspaceShareUrl(surface) {
- const hash = surface === 'schedule' ? canonicalWorkspaceScheduleHash() : canonicalWorkspaceBoardHash();
- return location.origin + location.pathname + hash;
-}
-async function copyWorkspaceShareLink(surface, btn) {
- return copyPlainText(workspaceShareUrl(surface), btn);
-}
-// --- End A11 Workspace Route Owner ---
 let boardSaveViewOpen = false;
 let boardSaveViewDraftName = '';
 let boardSaveViewIncludeLayout = true;
@@ -34396,6 +33967,435 @@ if ($('boardAutoToggle')) {
   try { await refresh(); } catch {}
  });
 }
+// --- A11 Workspace Route Owner: one strict parser, one canonical writer, one dispatcher ---
+var workspaceRouteState = { navGen: 0, applying: false, autoOpenTimers: [] };
+var _scheduleStateStore = null;
+// Tray override must exist before 78-hubbot-jobs boots #schedule (78 runs before 88).
+var schedUnscheduledTrayOpenOverride = null;
+function workspaceRouteEncode(value) { return encodeURIComponent(String(value)).replace(/[!'()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase()); }
+function workspaceRouteDecodeStrict(value) {
+ const raw = String(value == null ? '' : value);
+ if (raw.indexOf('+') >= 0) throw new Error('noncanonical plus encoding');
+ return decodeURIComponent(raw);
+}
+function workspaceRouteBounded(value, maxLen) {
+ const v = String(value || '').trim();
+ if (!v || v.length > maxLen || /[\x00-\x1f\x7f]/.test(v)) return '';
+ return v;
+}
+function workspaceRouteDateKeyInTimezone(date, timezone) {
+ try {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+   timeZone: timezone || 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const get = type => {
+   const part = parts.find(row => row.type === type);
+   return part ? part.value : '';
+  };
+  return get('year') + '-' + get('month') + '-' + get('day');
+ } catch { return ''; }
+}
+function workspaceRouteValidDateInTimezone(value, timezone) {
+ const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+ if (!m) return false;
+ const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+ if (y < 1970 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+ const probe = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
+ return workspaceRouteDateKeyInTimezone(probe, timezone) === m[1] + '-' + m[2] + '-' + m[3];
+}
+function workspaceRouteAnchorDate(dateKey) {
+ const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || ''));
+ if (!m) return new Date();
+ return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+}
+function workspaceRouteInvalid(reason) {
+ return { surface: 'invalid', reason: String(reason || 'invalid_route') };
+}
+function workspaceRouteObjectMatch(hash) {
+ const m = /^#object=(task|schedule|approval):([1-9]\d*)$/.exec(String(hash || ''));
+ if (!m) return null;
+ const id = Number(m[2]);
+ if (!Number.isSafeInteger(id) || id <= 0) return workspaceRouteInvalid('object_id');
+ return { surface: 'object', kind: m[1], id };
+}
+function parseWorkspaceRouteHash(hashValue) {
+ const hash = String(hashValue || '');
+ if (!hash) return null;
+ const objectRoute = workspaceRouteObjectMatch(hash);
+ if (objectRoute) return objectRoute;
+ if (/^#object=/.test(hash)) return workspaceRouteInvalid('object');
+ if (/^#room=.+/.test(hash)) {
+  try {
+   const roomId = workspaceRouteDecodeStrict(hash.slice(6));
+   if (!workspaceRouteBounded(roomId, 240)) return workspaceRouteInvalid('room');
+   return { surface: 'room', roomId };
+  } catch { return workspaceRouteInvalid('room_encoding'); }
+ }
+ if (hash === '#board') return { surface: 'board', simple: true, values: {} };
+ if (hash === '#schedule') return { surface: 'schedule', simple: true, values: {} };
+ const surfaceMatch = /^#(board|schedule)\?([^#]*)$/.exec(hash);
+ if (!surfaceMatch) return workspaceRouteInvalid('unknown');
+ const surface = surfaceMatch[1], query = surfaceMatch[2];
+ if (!query) return workspaceRouteInvalid('empty_query');
+ const allowed = surface === 'board'
+  ? ['q', 'priority', 'status', 'assignee', 'unassigned', 'hideDone', 'viewMode', 'sort', 'groupBy', 'density']
+  : ['date', 'viewMode', 'bot', 'status', 'theme', 'q', 'activeBotsOnly'];
+ const seen = new Set();
+ const values = {};
+ try {
+  for (const pair of query.split('&')) {
+   if (!pair) return workspaceRouteInvalid('empty_pair');
+   const eq = pair.indexOf('=');
+   if (eq <= 0) return workspaceRouteInvalid('pair');
+   const key = workspaceRouteDecodeStrict(pair.slice(0, eq));
+   const rawValue = pair.slice(eq + 1);
+   if (!allowed.includes(key)) return workspaceRouteInvalid('key');
+   if (seen.has(key)) return workspaceRouteInvalid('duplicate_key');
+   seen.add(key);
+   const value = workspaceRouteDecodeStrict(rawValue);
+   if (!value) return workspaceRouteInvalid('empty_value');
+   if (surface === 'board') {
+    if (key === 'q') {
+     const q = workspaceRouteBounded(value, 160);
+     if (!q) return workspaceRouteInvalid('q');
+     values.q = q;
+    } else if (key === 'priority') {
+     if (value !== 'high') return workspaceRouteInvalid('priority');
+     values.priority = 'high';
+    } else if (key === 'status') {
+     if (!['queued', 'in_progress', 'review', 'done'].includes(value)) return workspaceRouteInvalid('status');
+     values.status = value;
+    } else if (key === 'assignee') {
+     const assignee = workspaceRouteBounded(value, 128);
+     if (!assignee) return workspaceRouteInvalid('assignee');
+     values.assignee = assignee;
+    } else if (key === 'unassigned' || key === 'hideDone') {
+     if (value !== '1') return workspaceRouteInvalid(key);
+     values[key] = '1';
+    } else if (key === 'viewMode') {
+     if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');
+     values.viewMode = value;
+    } else if (key === 'sort') {
+     const sm = /^(title|status|priority|updated|scheduled)\.(asc|desc)$/.exec(value);
+     if (!sm) return workspaceRouteInvalid('sort');
+     values.sort = sm[1] + '.' + sm[2];
+    } else if (key === 'groupBy') {
+     if (!['status', 'priority', 'assignee'].includes(value)) return workspaceRouteInvalid('groupBy');
+     values.groupBy = value;
+    } else if (key === 'density') {
+     if (!['comfortable', 'compact'].includes(value)) return workspaceRouteInvalid('density');
+     values.density = value;
+    }
+   } else {
+    if (key === 'date') {
+     if (!workspaceRouteValidDateInTimezone(value, 'Asia/Seoul')) return workspaceRouteInvalid('date');
+     values.date = value;
+    } else if (key === 'viewMode') {
+     if (!['day', 'week', 'agenda'].includes(value)) return workspaceRouteInvalid('viewMode');
+     values.viewMode = value;
+    } else if (key === 'bot') {
+     const bot = workspaceRouteBounded(value, 128);
+     if (!bot) return workspaceRouteInvalid('bot');
+     values.bot = bot;
+    } else if (key === 'status') {
+     if (!['all', 'pending', 'done', 'hold', 'deferred'].includes(value)) return workspaceRouteInvalid('status');
+     values.status = value;
+    } else if (key === 'theme') {
+     const theme = workspaceRouteBounded(value, 120);
+     if (!theme) return workspaceRouteInvalid('theme');
+     values.theme = theme;
+    } else if (key === 'q') {
+     const q = workspaceRouteBounded(value, 160);
+     if (!q) return workspaceRouteInvalid('q');
+     values.q = q;
+    } else if (key === 'activeBotsOnly') {
+     if (!['0', '1'].includes(value)) return workspaceRouteInvalid('activeBotsOnly');
+     values.activeBotsOnly = value;
+    }
+   }
+  }
+ } catch { return workspaceRouteInvalid('encoding'); }
+ return { surface, simple: false, values };
+}
+function canonicalWorkspaceBoardHash(model) {
+ const src = model && typeof model === 'object' ? model : {
+  q: boardSearchQuery.trim(),
+  priority: boardHighOnly ? 'high' : '',
+  status: boardStatusFilter,
+  assignee: boardAssigneeFilter,
+  unassigned: boardUnassignedOnly ? '1' : '',
+  hideDone: boardHideDone ? '1' : '',
+  viewMode: boardViewMode,
+  sort: boardListSort.key + '.' + boardListSort.dir,
+  groupBy: typeof boardGroupBy === 'undefined' ? 'status' : boardGroupBy,
+  density: boardDensity,
+ };
+ const parts = [];
+ if (src.q) parts.push('q=' + workspaceRouteEncode(src.q));
+ if (src.priority === 'high') parts.push('priority=high');
+ if (['queued', 'in_progress', 'review', 'done'].includes(src.status)) parts.push('status=' + src.status);
+ if (src.assignee) parts.push('assignee=' + workspaceRouteEncode(src.assignee));
+ if (src.unassigned === '1') parts.push('unassigned=1');
+ if (src.hideDone === '1') parts.push('hideDone=1');
+ if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
+ if (src.sort && src.sort !== 'scheduled.asc') parts.push('sort=' + src.sort);
+ if (src.groupBy && src.groupBy !== 'status') parts.push('groupBy=' + src.groupBy);
+ if (src.density === 'compact') parts.push('density=compact');
+ return '#board' + (parts.length ? '?' + parts.join('&') : '');
+}
+function canonicalWorkspaceScheduleHash(model) {
+ const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+ const src = model && typeof model === 'object' ? model : {
+  date: st ? workspaceRouteDateKeyInTimezone(st.anchorDate, st.timezone) : '',
+  today: st ? workspaceRouteDateKeyInTimezone(new Date(), st.timezone) : '',
+  viewMode: st ? st.viewMode : 'day',
+  bot: st ? String(st.botFilter || '') : '',
+  status: st ? st.statusFilter : 'all',
+  theme: st ? st.themeFilter : '',
+  q: st ? st.searchQuery.trim() : '',
+  activeBotsOnly: st ? (st.activeBotsOnly ? '1' : '0') : '1',
+ };
+ const parts = [];
+ if (src.date && src.date !== src.today) parts.push('date=' + src.date);
+ if (['week', 'agenda'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
+ if (src.bot) parts.push('bot=' + workspaceRouteEncode(src.bot));
+ if (src.status && src.status !== 'all') parts.push('status=' + src.status);
+ if (src.theme) parts.push('theme=' + workspaceRouteEncode(src.theme));
+ if (src.q) parts.push('q=' + workspaceRouteEncode(src.q));
+ if (src.activeBotsOnly === '0') parts.push('activeBotsOnly=0');
+ return '#schedule' + (parts.length ? '?' + parts.join('&') : '');
+}
+function writeWorkspaceRouteHash(surface, opts = {}) {
+ if (workspaceRouteState.applying) return false;
+ if (typeof location === 'undefined' || typeof history === 'undefined') return false;
+ if (/^#(?:object|room)=/.test(location.hash || '')) return false;
+ let url = '';
+ if (opts.clear === true) {
+  const clearRe = surface === 'schedule' ? /^#schedule(?:\?|$)/ : /^#board(?:\?|$)/;
+  if (!clearRe.test(location.hash || '')) return false;
+  url = location.pathname;
+ } else {
+  const hash = surface === 'schedule' ? canonicalWorkspaceScheduleHash() : canonicalWorkspaceBoardHash();
+  if (location.hash === hash) return false;
+  url = location.pathname + hash;
+ }
+ try {
+  if (opts.push === true && typeof history.pushState === 'function') history.pushState(null, '', url);
+  else if (typeof history.replaceState === 'function') history.replaceState(null, '', url);
+  return true;
+ } catch { return false; }
+}
+function workspaceAccessibleNotice(message) {
+ const textMessage = String(message || t('요청한 항목을 찾을 수 없습니다.', 'The requested item could not be found.'));
+ if (typeof status === 'function') status('globalError', textMessage);
+ if (typeof showToast === 'function') showToast(textMessage, 'warn');
+}
+function resetBoardFiltersForRoute() {
+ boardAssigneeFilter = '';
+ boardSearchQuery = '';
+ boardHighOnly = false;
+ boardUnassignedOnly = false;
+ boardHideDone = false;
+ boardStatusFilter = '';
+ if ($('boardSearch')) $('boardSearch').value = '';
+ if (typeof boardMultiFilterCriteria !== 'undefined') {
+  boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
+  for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
+ }
+}
+function applyWorkspaceBoardRoute(route) {
+ const values = route && route.values ? route.values : {};
+ if (!route.simple) {
+  boardSearchQuery = String(values.q || '');
+  if ($('boardSearch')) $('boardSearch').value = boardSearchQuery;
+  boardHighOnly = values.priority === 'high';
+  boardUnassignedOnly = values.unassigned === '1';
+  boardHideDone = values.hideDone === '1';
+  boardAssigneeFilter = boardUnassignedOnly ? '' : String(values.assignee || '');
+  boardStatusFilter = String(values.status || '');
+  const sortParts = String(values.sort || 'scheduled.asc').split('.');
+  const layout = {
+   viewMode: values.viewMode || 'board',
+   sortKey: sortParts[0] || 'scheduled',
+   sortDir: sortParts[1] || 'asc',
+   groupBy: values.groupBy || 'status',
+   density: values.density || 'comfortable',
+  };
+  if (typeof applyBoardLayoutSnapshot === 'function') applyBoardLayoutSnapshot(layout, false);
+ }
+ setBoardMode(true, false);
+ renderBoard();
+}
+function applyWorkspaceScheduleRoute(route) {
+ const values = route && route.values ? route.values : {};
+ const st = getScheduleState();
+ if (!route.simple) {
+  if (values.date) st.anchorDate = workspaceRouteAnchorDate(values.date);
+  if (values.viewMode) {
+   st.viewMode = values.viewMode;
+   st.userPickedView = true;
+  }
+  st.botFilter = String(values.bot || '');
+  st.statusFilter = String(values.status || 'all');
+  st.themeFilter = String(values.theme || '');
+  st.searchQuery = String(values.q || '');
+  st.activeBotsOnly = values.activeBotsOnly !== '0';
+  if ($('schedThemeFilter')) $('schedThemeFilter').value = st.themeFilter;
+  if ($('schedSearchInput')) $('schedSearchInput').value = st.searchQuery;
+  if ($('schedBotFilter')) $('schedBotFilter').value = st.botFilter;
+ }
+ setScheduleMode(true, false);
+}
+function upsertDisplayedTaskForRoute(task) {
+ if (!task || task.id == null) return;
+ const id = Number(task.id);
+ const mergeRows = rows => {
+  const list = Array.isArray(rows) ? rows.slice() : [];
+  const idx = list.findIndex(row => Number(row && row.id) === id);
+  if (idx >= 0) list[idx] = {...list[idx], ...task};
+  else list.unshift(task);
+  return list;
+ };
+ if (displayed && typeof displayed === 'object') displayed = {...displayed, tasks: mergeRows(displayed.tasks)};
+ if (latest && typeof latest === 'object') latest = {...latest, tasks: mergeRows(latest.tasks)};
+}
+function upsertScheduleRouteRow(schedule) {
+ if (!schedule || schedule.id == null) return;
+ const st = getScheduleState();
+ const rows = Array.isArray(st.schedules) ? st.schedules.slice() : [];
+ const idx = rows.findIndex(row => Number(row && row.id) === Number(schedule.id));
+ if (idx >= 0) rows[idx] = {...rows[idx], ...schedule};
+ else rows.push(schedule);
+ st.schedules = rows;
+ if (!rows.some(row => String(row && row.bot_id) === String(schedule.bot_id)) && Array.isArray(st.bots) && schedule.bot_id && !st.bots.some(bot => String(bot && bot.id) === String(schedule.bot_id))) {
+  st.bots = [...st.bots, { id: String(schedule.bot_id), alias: String(schedule.bot_id), status: 'offline' }];
+ }
+}
+function focusWorkspaceApprovalCard(approval) {
+ if (!approval || approval.id == null) return false;
+ const id = Number(approval.id);
+ const md = document.getElementById('messengerDialog'); if (md && md.open) md.close();
+ ceoInboxState.lane = 'decide';
+ const item = {
+  key: 'approval:' + id,
+  id,
+  title: approval.title,
+  summary: approval.summary,
+  requester_id: approval.requester_id,
+  requester_alias: approval.requester_alias,
+  target_human_id: approval.target_human_id,
+  room_id: approval.room_id || approval.source_room_id,
+  source_room_id: approval.source_room_id,
+  source_message_id: approval.source_message_id,
+  relay_message_id: approval.relay_message_id,
+  options: approval.options, multi_select: approval.multi_select, allow_other: approval.allow_other, fields: approval.fields, answers: approval.answers,
+  selected_options: approval.selected_options, other_text: approval.other_text,
+  status: approval.status || 'pending',
+  source_room_label: approval.source_room_label,
+  created_at: approval.created_at,
+  age_ms: 0,
+ };
+ if (!ceoInboxState.data || typeof ceoInboxState.data !== 'object') ceoInboxState.data = { decide: [] };
+ if (!Array.isArray(ceoInboxState.data.decide)) ceoInboxState.data.decide = [];
+ if (!ceoInboxState.data.decide.some(row => Number(row && row.id) === id)) ceoInboxState.data.decide.unshift(item);
+ ceoInboxState.focusApproval = item;
+ ceoInboxState.focusApprovalNeedsScroll = true;
+ ceoInboxState.focusApprovalSettled = false;
+ openCeoInboxDrawer();
+ renderCeoInbox();
+ return true;
+}
+async function openWorkspaceObjectRoute(route, generation) {
+ const missingNotice = () => workspaceAccessibleNotice(t('요청한 항목을 찾을 수 없습니다.', 'The requested item could not be found.'));
+ try {
+  if (route.kind === 'task') {
+   const resp = await api('/api/tasks/' + encodeURIComponent(String(route.id)));
+   if (generation !== workspaceRouteState.navGen) return;
+   const task = resp && resp.task && Number(resp.task.id) === Number(route.id) ? resp.task : null;
+   if (!task) { missingNotice(); return; }
+   upsertDisplayedTaskForRoute(task);
+   resetBoardFiltersForRoute();
+   focusBoardTask(route.id, false);
+   renderBoard();
+   requestAnimationFrame(() => { if (generation === workspaceRouteState.navGen) openTaskInspector(route.id, null); });
+   return;
+  }
+  if (route.kind === 'schedule') {
+   const resp = await api('/api/schedules/' + encodeURIComponent(String(route.id)));
+   if (generation !== workspaceRouteState.navGen) return;
+   const schedule = resp && resp.schedule && Number(resp.schedule.id) === Number(route.id) ? resp.schedule : null;
+   if (!schedule) { missingNotice(); return; }
+   upsertScheduleRouteRow(schedule);
+   const startMs = Date.parse(schedule.scheduled_at || '');
+   const st = getScheduleState();
+   if (Number.isFinite(startMs)) st.anchorDate = new Date(startMs);
+   setScheduleMode(true, false);
+   openScheduleInspector(schedule, null);
+   return;
+  }
+  if (route.kind === 'approval') {
+   const resp = await api('/api/approvals/' + encodeURIComponent(String(route.id)));
+   if (generation !== workspaceRouteState.navGen) return;
+   const approval = resp && resp.approval && Number(resp.approval.id) === Number(route.id) ? resp.approval : null;
+   if (!approval) { missingNotice(); return; }
+   if (!focusWorkspaceApprovalCard(approval)) missingNotice();
+  }
+ } catch { if (generation === workspaceRouteState.navGen) missingNotice(); }
+}
+function cancelWorkspaceAutoOpens() {
+ for (const timer of workspaceRouteState.autoOpenTimers) clearTimeout(timer);
+ workspaceRouteState.autoOpenTimers = [];
+}
+function workspaceAutoOpenLater(fn, delay) {
+ const timer = setTimeout(() => {
+  workspaceRouteState.autoOpenTimers = workspaceRouteState.autoOpenTimers.filter(x => x !== timer);
+  fn();
+ }, delay);
+ workspaceRouteState.autoOpenTimers.push(timer);
+ return timer;
+}
+async function dispatchWorkspaceRoute(source) {
+ const generation = ++workspaceRouteState.navGen;
+ let route = parseWorkspaceRouteHash(location.hash || '');
+ if (!route && location.pathname === '/board') route = { surface: 'board', simple: true, values: {}, pathFallback: true };
+ if (!route) return false;
+ cancelWorkspaceAutoOpens();
+ if (route.surface === 'invalid') {
+  workspaceAccessibleNotice(t('공유 링크 형식이 올바르지 않습니다.', 'The shared link format is invalid.'));
+  return false;
+ }
+ workspaceRouteState.applying = true;
+ try {
+  if (route.surface === 'board') {
+   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   applyWorkspaceBoardRoute(route);
+  } else if (route.surface === 'schedule') {
+   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
+   applyWorkspaceScheduleRoute(route);
+  } else if (route.surface === 'room') {
+   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
+   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   const objectRoom = typeof parseObjectThreadRoomId === 'function' ? parseObjectThreadRoomId(route.roomId) : null;
+   if (objectRoom) void openObjectThread(objectRoom.kind, objectRoom.objectId);
+   else openMessengerRoom(route.roomId);
+  } else if (route.surface === 'object') {
+   if (boardOpen && route.kind !== 'task' && typeof setBoardMode === 'function') setBoardMode(false, false);
+   if (scheduleOpen && route.kind !== 'schedule' && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   void openWorkspaceObjectRoute(route, generation);
+  }
+ } finally {
+  workspaceRouteState.applying = false;
+ }
+ return true;
+}
+function workspaceShareUrl(surface) {
+ const hash = surface === 'schedule' ? canonicalWorkspaceScheduleHash() : canonicalWorkspaceBoardHash();
+ return location.origin + location.pathname + hash;
+}
+async function copyWorkspaceShareLink(surface, btn) {
+ return copyPlainText(workspaceShareUrl(surface), btn);
+}
+// --- End A11 Workspace Route Owner ---
 // 44-peer-tokens.js · Per-peer API token management inside the Bot Inspector (#editor).
 //
 // Purpose: lets the operator issue, list and revoke per-peer API tokens through
@@ -39127,6 +39127,263 @@ function syncR4StaticLang() {
  renderSplitPaneIfOpen();
 }
 
+// --- Task Board List Pagination Controller ---
+// State is declared with var so 40-board-routing.js can safely probe helpers before 60 executes.
+var BOARD_LIST_PAGE_SIZE_STORAGE_KEY = 'peers_bridge.boardListPageSize';
+function readBoardListPageSizePref() {
+ try { return localStorage.getItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY); } catch { return null; }
+}
+function persistBoardListPageSizePref(size) {
+ try { localStorage.setItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY, String(size)); } catch {}
+}
+var boardListPage = 1;
+var boardListPageSize = normalizeBoardListPageSize(readBoardListPageSizePref());
+var boardListLastFilterKey = '';
+function boardListFilterKey() {
+ const query = typeof boardSearchQuery !== 'undefined' ? String(boardSearchQuery || '') : '';
+ const filter = typeof boardFilter !== 'undefined' ? String(boardFilter || '') : '';
+ const assignee = typeof boardAssigneeFilter !== 'undefined' ? String(boardAssigneeFilter || '') : '';
+ const status = typeof boardStatusFilter !== 'undefined' ? String(boardStatusFilter || '') : '';
+ const flags = [typeof boardHighOnly !== 'undefined' && boardHighOnly ? '1' : '0', typeof boardUnassignedOnly !== 'undefined' && boardUnassignedOnly ? '1' : '0', typeof boardHideDone !== 'undefined' && boardHideDone ? '1' : '0'].join('');
+ const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? JSON.stringify(boardMultiFilterCriteria) : '';
+ const sort = typeof boardListSort !== 'undefined' && boardListSort ? String(boardListSort.key || '') + '.' + String(boardListSort.dir || '') : '';
+ const view = typeof boardViewMode !== 'undefined' ? String(boardViewMode) : '';
+ const sortBy = typeof boardSortBy !== 'undefined' ? String(boardSortBy || '') : '';
+ return [query, filter, assignee, status, flags, multi, sort, view, sortBy].join('|');
+}
+// Called from computeBoardContentSig before renderBoard compares signatures, so filter changes reset to page 1.
+function boardListPageSig() {
+ const key = boardListFilterKey();
+ if (key !== boardListLastFilterKey) {
+  boardListLastFilterKey = key;
+  boardListPage = 1;
+ }
+ return String(boardListPage || 1) + ':' + String(normalizeBoardListPageSize(boardListPageSize));
+}
+function setBoardListPage(page) {
+ boardListPage = Math.max(1, Math.floor(Number(page) || 1));
+ boardListLastFilterKey = boardListFilterKey();
+ const wrap = $('boardListWrap');
+ if (wrap) wrap.scrollTop = 0;
+ renderBoard();
+}
+function setBoardListPageSize(size) {
+ boardListPageSize = normalizeBoardListPageSize(size);
+ persistBoardListPageSizePref(boardListPageSize);
+ boardListPage = 1;
+ boardListLastFilterKey = boardListFilterKey();
+ const wrap = $('boardListWrap');
+ if (wrap) wrap.scrollTop = 0;
+ renderBoard();
+}
+function paginateBoardList(sorted) {
+ const res = sliceBoardListPage(sorted, boardListPage || 1, normalizeBoardListPageSize(boardListPageSize));
+ boardListPage = res.meta.page;
+ renderBoardListPager(res.meta);
+ return res.items;
+}
+// Deep-link jumps must survive the following renderBoard(): set page and filter key together.
+function syncBoardListPageForTask(tid) {
+ if (typeof boardViewMode === 'undefined' || boardViewMode !== 'list') return;
+ const allTasks = typeof boardTasks === 'function' ? boardTasks() : [];
+ const baseVisible = typeof filterBoardTasksWithStatus === 'function'
+  ? filterBoardTasksWithStatus(allTasks, {
+   assigneeFilter: boardAssigneeFilter,
+   highOnly: boardHighOnly,
+   unassignedOnly: boardUnassignedOnly,
+   hideDone: boardHideDone,
+   statusFilter: boardStatusFilter,
+   query: boardSearchQuery,
+   resolveName: displayName,
+  })
+  : allTasks;
+ const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
+  ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
+  : baseVisible;
+ const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+ const sorted = typeof sortBoardTasks === 'function'
+  ? sortBoardTasks(visible, boardListSort.key, boardListSort.dir, linkedById)
+  : visible;
+ const targetPage = resolveBoardListPageForTask(sorted, tid, normalizeBoardListPageSize(boardListPageSize));
+ if (targetPage != null) {
+  boardListPage = targetPage;
+  boardListLastFilterKey = boardListFilterKey();
+ }
+}
+function renderBoardListPager(meta) {
+ const pager = $('boardListPager');
+ if (!pager) return;
+ const listMode = typeof boardViewMode === 'undefined' || boardViewMode === 'list';
+ if (!listMode || !meta || !(meta.totalItems > 20)) {
+  pager.hidden = true;
+  pager.replaceChildren();
+  return;
+ }
+ const active = document.activeElement;
+ const focusedKey = active && pager.contains && pager.contains(active) && typeof active.getAttribute === 'function'
+  ? active.getAttribute('data-pager-key')
+  : null;
+ pager.replaceChildren();
+ pager.hidden = false;
+ const left = el('div', 'board-list-pager-left');
+ const info = el('span', 'board-list-pager-info', t(
+  '총 ' + meta.totalItems + '건 중 ' + meta.startItem + '–' + meta.endItem,
+  meta.startItem + '–' + meta.endItem + ' of ' + meta.totalItems
+ ));
+ left.append(info);
+ const sizes = el('div', 'board-list-pager-sizes');
+ sizes.setAttribute('role', 'group');
+ sizes.setAttribute('aria-label', t('페이지당 행 수', 'Rows per page'));
+ for (const sz of [20, 50, 100]) {
+  const btn = el('button', 'board-list-pager-size', String(sz));
+  btn.type = 'button';
+  btn.setAttribute('data-pager-key', 'size-' + sz);
+  btn.setAttribute('aria-pressed', String(meta.pageSize === sz));
+  btn.setAttribute('aria-label', t(sz + '개씩 보기', 'Show ' + sz + ' rows per page'));
+  btn.addEventListener('click', () => setBoardListPageSize(sz));
+  sizes.append(btn);
+ }
+ left.append(sizes);
+ const right = el('div', 'board-list-pager-right');
+ if (meta.totalPages > 1) {
+  const prev = el('button', 'board-list-pager-step', t('이전', 'Prev'));
+  prev.type = 'button';
+  prev.setAttribute('data-pager-key', 'prev');
+  prev.setAttribute('aria-label', t('이전 페이지', 'Previous page'));
+  prev.disabled = meta.page <= 1;
+  prev.addEventListener('click', () => setBoardListPage(meta.page - 1));
+  right.append(prev);
+  for (const entry of buildBoardListPageNumbers(meta.page, meta.totalPages)) {
+   if (entry === '...') {
+    const dots = el('span', 'board-list-pager-dots', '…');
+    dots.setAttribute('aria-hidden', 'true');
+    right.append(dots);
+    continue;
+   }
+   const pbtn = el('button', 'board-list-pager-page', String(entry));
+   pbtn.type = 'button';
+   pbtn.setAttribute('data-pager-key', 'page-' + entry);
+   if (entry === meta.page) pbtn.setAttribute('aria-current', 'page');
+   pbtn.setAttribute('aria-label', t(entry + ' 페이지', 'Page ' + entry));
+   pbtn.addEventListener('click', () => setBoardListPage(entry));
+   right.append(pbtn);
+  }
+  const next = el('button', 'board-list-pager-step', t('다음', 'Next'));
+  next.type = 'button';
+  next.setAttribute('data-pager-key', 'next');
+  next.setAttribute('aria-label', t('다음 페이지', 'Next page'));
+  next.disabled = meta.page >= meta.totalPages;
+  next.addEventListener('click', () => setBoardListPage(meta.page + 1));
+  right.append(next);
+ }
+ pager.append(left, right);
+ if (focusedKey) {
+  const findKey = key => pager.querySelector('[data-pager-key="' + key + '"]');
+  let target = findKey(focusedKey);
+  if (!target || target.disabled) {
+   const fallbacks = focusedKey.indexOf('page-') === 0
+    ? ['page-' + meta.page, 'prev', 'next']
+    : ['prev', 'next', 'page-' + meta.page];
+   target = null;
+   for (const fk of fallbacks) {
+    const cand = findKey(fk);
+    if (cand && !cand.disabled) { target = cand; break; }
+   }
+   if (!target) {
+    const cur = pager.querySelector('[aria-current="page"]');
+    if (cur && !cur.disabled) target = cur;
+   }
+  }
+  if (target && typeof target.focus === 'function') target.focus();
+ }
+}
+// --- Board Badge & Bulk Actions ---
+function updateBoardBadge() {
+ const badge = $('boardReviewBadge'); if (!badge) return;
+ const counts = displayed && displayed.task_counts ? displayed.task_counts : null;
+ const reviewCnt = counts ? num(counts.review) : boardTasks().filter(x => x.status === 'review').length;
+ const pendingApprovalsCnt = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
+ const total = reviewCnt + pendingApprovalsCnt;
+ badge.hidden = total === 0;
+ badge.textContent = total > 99 ? '99+' : String(total);
+ badge.title = pendingApprovalsCnt > 0
+  ? t('확인 필요 업무 ' + reviewCnt + '건 · 승인 대기 ' + pendingApprovalsCnt + '건', reviewCnt + ' review tasks · ' + pendingApprovalsCnt + ' pending approvals')
+  : (reviewCnt > 0 ? t('확인 필요 업무 ' + reviewCnt + '건', reviewCnt + ' tasks need review') : '');
+ const toggleBtn = $('toggleBoard');
+ if (toggleBtn) {
+  const base = boardOpen ? t('토폴로지로 돌아가기', 'Back to topology') : t('업무 현황판 열기', 'Open task board');
+  toggleBtn.setAttribute('aria-label', total > 0 ? (base + ' (' + total + ')') : base);
+ }
+}
+function renderBoardBulkBar() {
+ const table = $('boardListTable');
+ if (table && typeof table.querySelector === 'function' && typeof table.querySelectorAll === 'function') {
+  const thead = table.querySelector('thead');
+  const headCb = thead && typeof thead.querySelector === 'function' ? thead.querySelector('.task-select-cb') : null;
+  if (headCb) {
+   const rowCbs = [];
+   for (const row of table.querySelectorAll('.board-list-row')) {
+    const cb = row && typeof row.querySelector === 'function' ? row.querySelector('.task-select-cb') : null;
+    if (cb) rowCbs.push(cb);
+   }
+   const checkedCount = rowCbs.filter(cb => cb.checked).length;
+   headCb.checked = rowCbs.length > 0 && checkedCount === rowCbs.length;
+   headCb.indeterminate = checkedCount > 0 && checkedCount < rowCbs.length;
+  }
+ }
+ const bar = $('boardBulkBar'), cntEl = $('boardBulkCount');
+ if (!bar) return;
+ const cnt = selectedTaskIds.size;
+ bar.hidden = !boardOpen || cnt === 0;
+ if (cntEl) cntEl.textContent = t(cnt + '개 선택됨', cnt + ' selected');
+}
+async function runBoardBulkOp(opKind, payload) {
+ const ids = selectedTaskIds.ids();
+ if (!ids.length) return;
+ if (opKind === 'delete') {
+  const confirmed = window.confirm(t(
+   '선택한 업무 ' + ids.length + '건을 모두 삭제할까요?',
+   'Delete all ' + ids.length + ' selected tasks?'
+  ));
+  if (!confirmed) return;
+ }
+ const barBtns = $('boardBulkBar') ? [...$('boardBulkBar').querySelectorAll('button')] : [];
+ for (const b of barBtns) b.disabled = true;
+ try {
+  const settled = await Promise.allSettled(ids.map(id => {
+   if (opKind === 'delete') return api('/api/tasks/' + id, { method: 'DELETE' });
+   return api('/api/tasks/' + id, { method: 'PATCH', body: JSON.stringify(payload) });
+  }));
+  const summary = summarizeBatchResults(settled);
+  ids.forEach((id, idx) => {
+   if (settled[idx] && settled[idx].status === 'fulfilled') {
+    selectedTaskIds.setSelected(id, false);
+    if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
+    if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
+    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'direct:hubbot';
+   }
+  });
+  await refresh();
+  renderBoard();
+  const msg = summary.failed > 0
+   ? t('일괄 작업 완료: 성공 ' + summary.ok + '건 · 실패 ' + summary.failed + '건', 'Batch done: ' + summary.ok + ' succeeded, ' + summary.failed + ' failed')
+   : t('선택한 ' + summary.ok + '건 처리 완료', 'Updated ' + summary.ok + ' task(s)');
+  showToast(msg, summary.failed > 0 ? 'warn' : 'success');
+ } finally {
+  for (const b of barBtns) b.disabled = false;
+ }
+}
+if ($('boardBulkBar')) {
+ for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-status]')) {
+  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { status: btn.dataset.bulkStatus }); });
+ }
+ for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-prio]')) {
+  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { priority: btn.dataset.bulkPrio }); });
+ }
+}
+if ($('bulkDeleteBtn')) $('bulkDeleteBtn').addEventListener('click', () => { void runBoardBulkOp('delete', null); });
+if ($('bulkClearBtn')) $('bulkClearBtn').addEventListener('click', () => { selectedTaskIds.clear(); renderBoard(); });
+// --- End Board Badge & Bulk Actions ---
 // --- R5 UX Runtime: Timeline View (#45), Activity Feed (#46), Task Templates (#47), Room Goal (#48) & Smart Catch-Up (#49) ---
 let lastMessengerRoomEntries = [];
 let activityFeedFilter = 'all';
@@ -39745,263 +40002,6 @@ function syncR5StaticLang() {
  renderActivityFeedIfOpen();
 }
 
-// --- Task Board List Pagination Controller ---
-// State is declared with var so 40-board-routing.js can safely probe helpers before 60 executes.
-var BOARD_LIST_PAGE_SIZE_STORAGE_KEY = 'peers_bridge.boardListPageSize';
-function readBoardListPageSizePref() {
- try { return localStorage.getItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY); } catch { return null; }
-}
-function persistBoardListPageSizePref(size) {
- try { localStorage.setItem(BOARD_LIST_PAGE_SIZE_STORAGE_KEY, String(size)); } catch {}
-}
-var boardListPage = 1;
-var boardListPageSize = normalizeBoardListPageSize(readBoardListPageSizePref());
-var boardListLastFilterKey = '';
-function boardListFilterKey() {
- const query = typeof boardSearchQuery !== 'undefined' ? String(boardSearchQuery || '') : '';
- const filter = typeof boardFilter !== 'undefined' ? String(boardFilter || '') : '';
- const assignee = typeof boardAssigneeFilter !== 'undefined' ? String(boardAssigneeFilter || '') : '';
- const status = typeof boardStatusFilter !== 'undefined' ? String(boardStatusFilter || '') : '';
- const flags = [typeof boardHighOnly !== 'undefined' && boardHighOnly ? '1' : '0', typeof boardUnassignedOnly !== 'undefined' && boardUnassignedOnly ? '1' : '0', typeof boardHideDone !== 'undefined' && boardHideDone ? '1' : '0'].join('');
- const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? JSON.stringify(boardMultiFilterCriteria) : '';
- const sort = typeof boardListSort !== 'undefined' && boardListSort ? String(boardListSort.key || '') + '.' + String(boardListSort.dir || '') : '';
- const view = typeof boardViewMode !== 'undefined' ? String(boardViewMode) : '';
- const sortBy = typeof boardSortBy !== 'undefined' ? String(boardSortBy || '') : '';
- return [query, filter, assignee, status, flags, multi, sort, view, sortBy].join('|');
-}
-// Called from computeBoardContentSig before renderBoard compares signatures, so filter changes reset to page 1.
-function boardListPageSig() {
- const key = boardListFilterKey();
- if (key !== boardListLastFilterKey) {
-  boardListLastFilterKey = key;
-  boardListPage = 1;
- }
- return String(boardListPage || 1) + ':' + String(normalizeBoardListPageSize(boardListPageSize));
-}
-function setBoardListPage(page) {
- boardListPage = Math.max(1, Math.floor(Number(page) || 1));
- boardListLastFilterKey = boardListFilterKey();
- const wrap = $('boardListWrap');
- if (wrap) wrap.scrollTop = 0;
- renderBoard();
-}
-function setBoardListPageSize(size) {
- boardListPageSize = normalizeBoardListPageSize(size);
- persistBoardListPageSizePref(boardListPageSize);
- boardListPage = 1;
- boardListLastFilterKey = boardListFilterKey();
- const wrap = $('boardListWrap');
- if (wrap) wrap.scrollTop = 0;
- renderBoard();
-}
-function paginateBoardList(sorted) {
- const res = sliceBoardListPage(sorted, boardListPage || 1, normalizeBoardListPageSize(boardListPageSize));
- boardListPage = res.meta.page;
- renderBoardListPager(res.meta);
- return res.items;
-}
-// Deep-link jumps must survive the following renderBoard(): set page and filter key together.
-function syncBoardListPageForTask(tid) {
- if (typeof boardViewMode === 'undefined' || boardViewMode !== 'list') return;
- const allTasks = typeof boardTasks === 'function' ? boardTasks() : [];
- const baseVisible = typeof filterBoardTasksWithStatus === 'function'
-  ? filterBoardTasksWithStatus(allTasks, {
-   assigneeFilter: boardAssigneeFilter,
-   highOnly: boardHighOnly,
-   unassignedOnly: boardUnassignedOnly,
-   hideDone: boardHideDone,
-   statusFilter: boardStatusFilter,
-   query: boardSearchQuery,
-   resolveName: displayName,
-  })
-  : allTasks;
- const visible = (typeof applyBoardMultiFilter === 'function' && typeof boardMultiFilterCriteria !== 'undefined')
-  ? applyBoardMultiFilter(baseVisible, boardMultiFilterCriteria)
-  : baseVisible;
- const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
- const sorted = typeof sortBoardTasks === 'function'
-  ? sortBoardTasks(visible, boardListSort.key, boardListSort.dir, linkedById)
-  : visible;
- const targetPage = resolveBoardListPageForTask(sorted, tid, normalizeBoardListPageSize(boardListPageSize));
- if (targetPage != null) {
-  boardListPage = targetPage;
-  boardListLastFilterKey = boardListFilterKey();
- }
-}
-function renderBoardListPager(meta) {
- const pager = $('boardListPager');
- if (!pager) return;
- const listMode = typeof boardViewMode === 'undefined' || boardViewMode === 'list';
- if (!listMode || !meta || !(meta.totalItems > 20)) {
-  pager.hidden = true;
-  pager.replaceChildren();
-  return;
- }
- const active = document.activeElement;
- const focusedKey = active && pager.contains && pager.contains(active) && typeof active.getAttribute === 'function'
-  ? active.getAttribute('data-pager-key')
-  : null;
- pager.replaceChildren();
- pager.hidden = false;
- const left = el('div', 'board-list-pager-left');
- const info = el('span', 'board-list-pager-info', t(
-  '총 ' + meta.totalItems + '건 중 ' + meta.startItem + '–' + meta.endItem,
-  meta.startItem + '–' + meta.endItem + ' of ' + meta.totalItems
- ));
- left.append(info);
- const sizes = el('div', 'board-list-pager-sizes');
- sizes.setAttribute('role', 'group');
- sizes.setAttribute('aria-label', t('페이지당 행 수', 'Rows per page'));
- for (const sz of [20, 50, 100]) {
-  const btn = el('button', 'board-list-pager-size', String(sz));
-  btn.type = 'button';
-  btn.setAttribute('data-pager-key', 'size-' + sz);
-  btn.setAttribute('aria-pressed', String(meta.pageSize === sz));
-  btn.setAttribute('aria-label', t(sz + '개씩 보기', 'Show ' + sz + ' rows per page'));
-  btn.addEventListener('click', () => setBoardListPageSize(sz));
-  sizes.append(btn);
- }
- left.append(sizes);
- const right = el('div', 'board-list-pager-right');
- if (meta.totalPages > 1) {
-  const prev = el('button', 'board-list-pager-step', t('이전', 'Prev'));
-  prev.type = 'button';
-  prev.setAttribute('data-pager-key', 'prev');
-  prev.setAttribute('aria-label', t('이전 페이지', 'Previous page'));
-  prev.disabled = meta.page <= 1;
-  prev.addEventListener('click', () => setBoardListPage(meta.page - 1));
-  right.append(prev);
-  for (const entry of buildBoardListPageNumbers(meta.page, meta.totalPages)) {
-   if (entry === '...') {
-    const dots = el('span', 'board-list-pager-dots', '…');
-    dots.setAttribute('aria-hidden', 'true');
-    right.append(dots);
-    continue;
-   }
-   const pbtn = el('button', 'board-list-pager-page', String(entry));
-   pbtn.type = 'button';
-   pbtn.setAttribute('data-pager-key', 'page-' + entry);
-   if (entry === meta.page) pbtn.setAttribute('aria-current', 'page');
-   pbtn.setAttribute('aria-label', t(entry + ' 페이지', 'Page ' + entry));
-   pbtn.addEventListener('click', () => setBoardListPage(entry));
-   right.append(pbtn);
-  }
-  const next = el('button', 'board-list-pager-step', t('다음', 'Next'));
-  next.type = 'button';
-  next.setAttribute('data-pager-key', 'next');
-  next.setAttribute('aria-label', t('다음 페이지', 'Next page'));
-  next.disabled = meta.page >= meta.totalPages;
-  next.addEventListener('click', () => setBoardListPage(meta.page + 1));
-  right.append(next);
- }
- pager.append(left, right);
- if (focusedKey) {
-  const findKey = key => pager.querySelector('[data-pager-key="' + key + '"]');
-  let target = findKey(focusedKey);
-  if (!target || target.disabled) {
-   const fallbacks = focusedKey.indexOf('page-') === 0
-    ? ['page-' + meta.page, 'prev', 'next']
-    : ['prev', 'next', 'page-' + meta.page];
-   target = null;
-   for (const fk of fallbacks) {
-    const cand = findKey(fk);
-    if (cand && !cand.disabled) { target = cand; break; }
-   }
-   if (!target) {
-    const cur = pager.querySelector('[aria-current="page"]');
-    if (cur && !cur.disabled) target = cur;
-   }
-  }
-  if (target && typeof target.focus === 'function') target.focus();
- }
-}
-// --- Board Badge & Bulk Actions ---
-function updateBoardBadge() {
- const badge = $('boardReviewBadge'); if (!badge) return;
- const counts = displayed && displayed.task_counts ? displayed.task_counts : null;
- const reviewCnt = counts ? num(counts.review) : boardTasks().filter(x => x.status === 'review').length;
- const pendingApprovalsCnt = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
- const total = reviewCnt + pendingApprovalsCnt;
- badge.hidden = total === 0;
- badge.textContent = total > 99 ? '99+' : String(total);
- badge.title = pendingApprovalsCnt > 0
-  ? t('확인 필요 업무 ' + reviewCnt + '건 · 승인 대기 ' + pendingApprovalsCnt + '건', reviewCnt + ' review tasks · ' + pendingApprovalsCnt + ' pending approvals')
-  : (reviewCnt > 0 ? t('확인 필요 업무 ' + reviewCnt + '건', reviewCnt + ' tasks need review') : '');
- const toggleBtn = $('toggleBoard');
- if (toggleBtn) {
-  const base = boardOpen ? t('토폴로지로 돌아가기', 'Back to topology') : t('업무 현황판 열기', 'Open task board');
-  toggleBtn.setAttribute('aria-label', total > 0 ? (base + ' (' + total + ')') : base);
- }
-}
-function renderBoardBulkBar() {
- const table = $('boardListTable');
- if (table && typeof table.querySelector === 'function' && typeof table.querySelectorAll === 'function') {
-  const thead = table.querySelector('thead');
-  const headCb = thead && typeof thead.querySelector === 'function' ? thead.querySelector('.task-select-cb') : null;
-  if (headCb) {
-   const rowCbs = [];
-   for (const row of table.querySelectorAll('.board-list-row')) {
-    const cb = row && typeof row.querySelector === 'function' ? row.querySelector('.task-select-cb') : null;
-    if (cb) rowCbs.push(cb);
-   }
-   const checkedCount = rowCbs.filter(cb => cb.checked).length;
-   headCb.checked = rowCbs.length > 0 && checkedCount === rowCbs.length;
-   headCb.indeterminate = checkedCount > 0 && checkedCount < rowCbs.length;
-  }
- }
- const bar = $('boardBulkBar'), cntEl = $('boardBulkCount');
- if (!bar) return;
- const cnt = selectedTaskIds.size;
- bar.hidden = !boardOpen || cnt === 0;
- if (cntEl) cntEl.textContent = t(cnt + '개 선택됨', cnt + ' selected');
-}
-async function runBoardBulkOp(opKind, payload) {
- const ids = selectedTaskIds.ids();
- if (!ids.length) return;
- if (opKind === 'delete') {
-  const confirmed = window.confirm(t(
-   '선택한 업무 ' + ids.length + '건을 모두 삭제할까요?',
-   'Delete all ' + ids.length + ' selected tasks?'
-  ));
-  if (!confirmed) return;
- }
- const barBtns = $('boardBulkBar') ? [...$('boardBulkBar').querySelectorAll('button')] : [];
- for (const b of barBtns) b.disabled = true;
- try {
-  const settled = await Promise.allSettled(ids.map(id => {
-   if (opKind === 'delete') return api('/api/tasks/' + id, { method: 'DELETE' });
-   return api('/api/tasks/' + id, { method: 'PATCH', body: JSON.stringify(payload) });
-  }));
-  const summary = summarizeBatchResults(settled);
-  ids.forEach((id, idx) => {
-   if (settled[idx] && settled[idx].status === 'fulfilled') {
-    selectedTaskIds.setSelected(id, false);
-    if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
-    if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
-    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'direct:hubbot';
-   }
-  });
-  await refresh();
-  renderBoard();
-  const msg = summary.failed > 0
-   ? t('일괄 작업 완료: 성공 ' + summary.ok + '건 · 실패 ' + summary.failed + '건', 'Batch done: ' + summary.ok + ' succeeded, ' + summary.failed + ' failed')
-   : t('선택한 ' + summary.ok + '건 처리 완료', 'Updated ' + summary.ok + ' task(s)');
-  showToast(msg, summary.failed > 0 ? 'warn' : 'success');
- } finally {
-  for (const b of barBtns) b.disabled = false;
- }
-}
-if ($('boardBulkBar')) {
- for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-status]')) {
-  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { status: btn.dataset.bulkStatus }); });
- }
- for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-prio]')) {
-  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { priority: btn.dataset.bulkPrio }); });
- }
-}
-if ($('bulkDeleteBtn')) $('bulkDeleteBtn').addEventListener('click', () => { void runBoardBulkOp('delete', null); });
-if ($('bulkClearBtn')) $('bulkClearBtn').addEventListener('click', () => { selectedTaskIds.clear(); renderBoard(); });
-// --- End Board Badge & Bulk Actions ---
  // --- R6-10 UX Runtime Wiring (#55-#99) ---
  const _r6Storage = typeof localStorage !== 'undefined' ? localStorage : null;
  const msgReactionsStore = createMsgReactionsStore(_r6Storage, 'peers_bridge.msgReactions');
@@ -42192,19 +42192,25 @@ if ($('simplePendingPill')) {
 }
 syncUiModeUi();
 
-// --- W3 PR-7 (B3/B4): Unified Search & Inbox Switcher Tabs ---
+// --- W3 PR-7b: Unified Search & 4-Tab Inbox Switcher ---
 // Additive module: injects one compact tab switcher bar into the command
-// palette, global search, CEO inbox drawer, and activity feed dialog so the
-// search surfaces (Commands / Global search / In this room) and the inbox
-// surfaces (Approvals inbox / Activity feed) stay a single tab apart. It only
-// reads the public open/close hooks of the host modules (zero host edits) and
-// syncs through MutationObservers only (no polling timers).
+// palette, global search, CEO inbox drawer, activity feed dialog, today
+// overview dialog, and shared states drawer so the search surfaces
+// (Commands / Global search / In this room) and the inbox surfaces
+// (Approvals inbox / Activity feed / Today summary / Shared progress) stay a
+// single tab apart. It only reads the public open/close hooks of the host
+// modules (zero host edits) and syncs through MutationObservers only (no
+// polling timers).
 const OSI_SEARCH_TARGETS = ['cmd', 'global', 'room'];
-const OSI_INBOX_TARGETS = ['inbox', 'activity'];
+const OSI_INBOX_TARGETS = ['inbox', 'activity', 'today', 'shared'];
 const OSI_SEARCH_LABELS = { cmd: ['명령', 'Commands'], global: ['전체 검색', 'Global search'], room: ['방 내 검색', 'In this room'] };
-const OSI_INBOX_LABELS = { inbox: ['승인·막힘 인박스', 'Approvals inbox'], activity: ['활동 피드', 'Activity feed'] };
+const OSI_INBOX_LABELS = { inbox: ['승인·막힘 인박스', 'Approvals inbox'], activity: ['활동 피드', 'Activity feed'], today: ['오늘 요약', 'Today summary'], shared: ['공유 진척·결정', 'Shared progress'] };
 const OSI_SEARCH_CONTROLS = { cmd: 'cmdPaletteDialog', global: 'globalSearchDialog', room: 'ktmRoomSearchBar' };
-const OSI_INBOX_CONTROLS = { inbox: 'ceoInboxDrawer', activity: 'activityFeedDialog' };
+const OSI_INBOX_CONTROLS = { inbox: 'ceoInboxDrawer', activity: 'activityFeedDialog', today: 'todayOverviewDialog', shared: 'sharedStatesDrawer' };
+// Only these inbox tabs get a live count pill; the today summary surface has
+// no badge of its own (its #todayOverviewExportBtn briefing action already
+// lives in the dialog header), so its tab stays a plain label.
+const OSI_COUNT_SOURCES = { inbox: 'ceoInboxBadge', activity: 'activityFeedCount', shared: 'sharedStatesBadge' };
 const osiSearchBars = [];
 const osiInboxBars = [];
 const osiTabOwners = new Map();
@@ -42229,8 +42235,11 @@ function osiCurrentSearchTarget() {
 }
 function osiRoomAvailable() { const mDlg = $('messengerDialog'); return Boolean(mDlg && mDlg.open); }
 function osiCurrentInboxTarget() {
- const drawer = $('ceoInboxDrawer'), afDlg = $('activityFeedDialog');
+ const drawer = $('ceoInboxDrawer'), ssDrawer = $('sharedStatesDrawer');
+ const todayDlg = $('todayOverviewDialog'), afDlg = $('activityFeedDialog');
  if (drawer && !drawer.hidden) return 'inbox';
+ if (ssDrawer && !ssDrawer.hidden) return 'shared';
+ if (todayDlg && todayDlg.open) return 'today';
  return afDlg && afDlg.open ? 'activity' : '';
 }
 function osiCurrentSearchQuery() {
@@ -42268,10 +42277,12 @@ function osiSyncInboxSwitcher() {
  }
 }
 function osiSyncInboxCounts() {
- const badge = $('ceoInboxBadge'), afCnt = $('activityFeedCount');
+ const badge = $('ceoInboxBadge'), afCnt = $('activityFeedCount'), ssBadge = $('sharedStatesBadge');
  const inboxRaw = badge ? String(badge.textContent || '').trim() : '';
  const inboxShown = Boolean(badge && !badge.hidden && inboxRaw !== '' && inboxRaw !== '0');
  const activityRaw = afCnt ? String(afCnt.textContent || '').trim() : '';
+ const sharedRaw = ssBadge ? String(ssBadge.textContent || '').trim() : '';
+ const sharedShown = Boolean(ssBadge && !ssBadge.hidden && sharedRaw !== '' && sharedRaw !== '0');
  for (const entry of osiInboxBars) {
   const pill = entry.pills.inbox;
   if (pill) {
@@ -42279,6 +42290,11 @@ function osiSyncInboxCounts() {
    if (pill.hidden !== !inboxShown) pill.hidden = !inboxShown;
   }
   osiSetText(entry.pills.activity, activityRaw === '' ? '0' : activityRaw);
+  const ssPill = entry.pills.shared;
+  if (ssPill) {
+   osiSetText(ssPill, sharedShown ? sharedRaw : '');
+   if (ssPill.hidden !== !sharedShown) ssPill.hidden = !sharedShown;
+  }
  }
 }
 function syncUnifiedSwitcherLabels() {
@@ -42330,14 +42346,28 @@ function osiActivateSearchTarget(target) {
  osiApplyQueryAndFocus(osiSearchInputFor(target), query);
  osiSyncSearchSwitcher();
 }
+// Close-order safety: always close the current surface with restoreFocus=false
+// before opening the target. #ceoInboxDrawer and #sharedStatesDrawer mutually
+// close each other inside their own open hooks, so the inbox <-> shared hop is
+// idempotent no matter which path fires first.
+function osiCloseInboxTarget(target) {
+ if (target === 'inbox') { if (typeof closeCeoInboxDrawer === 'function') closeCeoInboxDrawer(false); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = true; } }
+ else if (target === 'activity') { if (typeof closeActivityFeedDialog === 'function') closeActivityFeedDialog(false); else { const dlg = $('activityFeedDialog'); if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close(); } }
+ else if (target === 'today') { if (typeof closeTodayOverviewDialog === 'function') closeTodayOverviewDialog(false); else { const dlg = $('todayOverviewDialog'); if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close(); } }
+ else if (target === 'shared') { if (typeof closeSharedStatesDrawer === 'function') closeSharedStatesDrawer(false); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = true; } }
+}
+function osiOpenInboxTarget(target) {
+ if (target === 'inbox') { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; } }
+ else if (target === 'activity') { if (typeof openActivityFeedDialog === 'function') openActivityFeedDialog(null); else { const dlg = $('activityFeedDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
+ else if (target === 'today') { if (typeof openTodayOverviewDialog === 'function') openTodayOverviewDialog(); else { const dlg = $('todayOverviewDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
+ else if (target === 'shared') { if (typeof openSharedStatesDrawer === 'function') openSharedStatesDrawer(); else { const drawer = $('sharedStatesDrawer'); if (drawer) drawer.hidden = false; } }
+}
 function osiActivateInboxTarget(target) {
- if (target !== 'inbox' && target !== 'activity') return;
+ if (OSI_INBOX_TARGETS.indexOf(target) < 0) return;
  if (osiCurrentInboxTarget() === target) return;
  const source = osiCurrentInboxTarget();
- if (source === 'inbox') { if (typeof closeCeoInboxDrawer === 'function') closeCeoInboxDrawer(false); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = true; } }
- else if (source === 'activity') { if (typeof closeActivityFeedDialog === 'function') closeActivityFeedDialog(false); else { const dlg = $('activityFeedDialog'); if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close(); } }
- if (target === 'inbox') { if (typeof openCeoInboxDrawer === 'function') openCeoInboxDrawer(); else { const drawer = $('ceoInboxDrawer'); if (drawer) drawer.hidden = false; } }
- else { if (typeof openActivityFeedDialog === 'function') openActivityFeedDialog(null); else { const dlg = $('activityFeedDialog'); if (dlg && !dlg.open && typeof dlg.showModal === 'function') dlg.showModal(); } }
+ if (source) osiCloseInboxTarget(source);
+ osiOpenInboxTarget(target);
  osiSyncInboxSwitcher();
  osiSyncInboxCounts();
 }
@@ -42390,7 +42420,7 @@ function osiBuildBar(kind) {
    kbd.textContent = osiKbdHint(target);
    kbd.setAttribute('aria-hidden', 'true');
    tab.append(kbd);
-  } else {
+  } else if (OSI_COUNT_SOURCES[target]) {
    const pill = document.createElement('span');
    pill.className = 'osi-cnt';
    pill.hidden = true;
@@ -42428,6 +42458,11 @@ function initUnifiedSearchInboxSwitchers() {
  osiInjectSwitcher($('globalSearchDialog'), null, 'search');
  osiInjectSwitcher($('ceoInboxDrawer'), $('ceoInboxTabs'), 'inbox');
  osiInjectSwitcher($('activityFeedDialog'), $('activityFeedTabs'), 'inbox');
+ // #todayOverviewDialog: right below its <header>, above #todayOverviewBody
+ // (whose header keeps hosting #todayOverviewExportBtn -> exportExecutiveBriefing).
+ osiInjectSwitcher($('todayOverviewDialog'), $('todayOverviewBody'), 'inbox');
+ // #sharedStatesDrawer: right below its <header>, above the filter nav.
+ osiInjectSwitcher($('sharedStatesDrawer'), $('sharedStatesFilters'), 'inbox');
  syncUnifiedSwitcherLabels();
  osiSyncSearchSwitcher();
  osiSyncInboxSwitcher();
@@ -42437,8 +42472,11 @@ function initUnifiedSearchInboxSwitchers() {
  osiObserve($('messengerDialog'), { attributes: true, attributeFilter: ['open'] }, () => osiSyncSearchSwitcher());
  osiObserve($('ceoInboxDrawer'), { attributes: true, attributeFilter: ['hidden', 'class'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve($('activityFeedDialog'), { attributes: true, attributeFilter: ['open'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
+ osiObserve($('todayOverviewDialog'), { attributes: true, attributeFilter: ['open'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
+ osiObserve($('sharedStatesDrawer'), { attributes: true, attributeFilter: ['hidden', 'class'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve($('ceoInboxBadge'), { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['hidden'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve($('activityFeedCount'), { childList: true, characterData: true, subtree: true }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
+ osiObserve($('sharedStatesBadge'), { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['hidden'] }, () => { osiSyncInboxSwitcher(); osiSyncInboxCounts(); });
  osiObserve(document.documentElement, { attributes: true, attributeFilter: ['lang'] }, () => syncUnifiedSwitcherLabels());
 }
 initUnifiedSearchInboxSwitchers();
