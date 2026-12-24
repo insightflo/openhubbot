@@ -1627,7 +1627,7 @@ function applyStaticLang() {
  setTxt('#hubbotSaveBtn', '저장', 'Save');
  if ($('ktmHubBotSettingsBtn')) $('ktmHubBotSettingsBtn').setAttribute('aria-label', t('허브봇 설정', 'HubBot Settings'));
  if ($('hubbotSettingsCloseX')) $('hubbotSettingsCloseX').setAttribute('aria-label', t('허브봇 설정 창 닫기', 'Close HubBot settings'));
- setTxt('#onboardingHubBotBtn', '허브봇과 시작하기', 'Start with HubBot');
+ setTxt('#onboardingHubBotBtn', '허브봇 대화 열기', 'Open HubBot chat');
  setAria('cmdPaletteBtn', '명령 팔레트 열기 (⌘K)', 'Open Command Palette (⌘K)');
  setTitle('cmdPaletteBtn', '명령 팔레트 (⌘K / Ctrl+K)', 'Command Palette (⌘K / Ctrl+K)');
  setAria('openMessenger', '대화방 열기', 'Open Chat Rooms');
@@ -1806,6 +1806,9 @@ function applyStaticLang() {
  setTxt('#prefsExportBtnLabel', '설정 백업', 'Export UI');
  setTxt('#prefsImportBtnLabel', '설정 복원', 'Import UI');
  setAria('openOnboardingBtn', '빠른 시작 가이드 열기', 'Open quick start guide');
+ setTxt('#replayTourMenuBtn .kub-lbl', '화면 안내 다시 보기', 'Replay guided tour');
+ setTitle('replayTourMenuBtn', '화면 안내 다시 보기', 'Replay guided tour');
+ setAria('replayTourMenuBtn', '화면 안내 다시 보기', 'Replay guided tour');
  setAria('toggleInspector', inspectorCollapsed ? '우측 봇 관리 패널 열기' : '우측 봇 관리 패널 닫기', inspectorCollapsed ? 'Open Bot Manager panel' : 'Close Bot Manager panel');
  setAria('pause', paused ? '화면 자동 새로고침 재개' : '화면 자동 새로고침 일시정지', paused ? 'Resume live view' : 'Pause live view');
  setAria('telephonyAppBtn', '전화·문자(010) 연동 설정', 'Phone & SMS (010) bridge settings');

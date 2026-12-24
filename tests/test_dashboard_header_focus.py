@@ -35,6 +35,7 @@ MOVED_SECTION_BUTTON_IDS = {
         "exportBriefingBtn",
         "getStartedBtn",
         "openOnboardingBtn",
+        "replayTourMenuBtn",
         "openCeoInboxBtn",
         "openSharedStatesBtn",
     ],
@@ -64,6 +65,7 @@ MOVED_SECTION_BUTTON_IDS = {
 
 SIMPLE_MORE_TOOLS_IDS = [
     "getStartedBtn",
+    "replayTourMenuBtn",
     "openCeoInboxBtn",
     "pushToggle",
     "toggleInspector",
@@ -328,9 +330,9 @@ class DashboardHeaderFocusTests(unittest.TestCase):
             with self.subTest(top_button_id=btn.get("id")):
                 self.assertTrue(btn.get("aria-label", "").strip(), f"Missing aria-label on #{btn.get('id')}")
 
-    def test_more_tools_menu_contains_all_23_grouped_buttons_with_aria_and_no_duplicates(self) -> None:
+    def test_more_tools_menu_contains_all_24_grouped_buttons_with_aria_and_no_duplicates(self) -> None:
         menu_ids = [b.get("id", "") for b in self.parsed.menu_buttons]
-        self.assertEqual(len(menu_ids), 23, f"Expected 23 moved buttons in #moreToolsMenu, got {len(menu_ids)}")
+        self.assertEqual(len(menu_ids), 24, f"Expected 24 moved buttons in #moreToolsMenu, got {len(menu_ids)}")
         self.assertEqual(menu_ids, ALL_MOVED_IDS)
 
         # Zero duplicate IDs inside .top-actions
@@ -493,14 +495,14 @@ class DashboardHeaderFocusTests(unittest.TestCase):
         top_adv = [b.get("id", "") for b in self.parsed.top_bar_buttons if "ui-adv-only" in b.get("class", "").split()]
         self.assertEqual(top_adv, ADV_ONLY_TOP_ACTION_IDS)
 
-        # 3. #moreToolsMenu .ui-adv-only tagging: exact 15 operator + 8 simple = 23 total
+        # 3. #moreToolsMenu .ui-adv-only tagging: exact 15 operator + 9 simple = 24 total
         # (#toggleInspector moved to the always-visible 연동 · 알림 section;
         #  #todayOverviewBtn collapsed behind the unified Inbox switcher tabs in PR-7b)
         menu_adv = [b.get("id", "") for b in self.parsed.menu_buttons if "ui-adv-only" in b.get("class", "").split()]
         menu_simple = [b.get("id", "") for b in self.parsed.menu_buttons if "ui-adv-only" not in b.get("class", "").split()]
         self.assertEqual(len(menu_adv), 15)
         self.assertEqual(menu_adv, ADV_ONLY_MORE_TOOLS_IDS)
-        self.assertEqual(len(menu_simple), 8)
+        self.assertEqual(len(menu_simple), 9)
         self.assertEqual(menu_simple, SIMPLE_MORE_TOOLS_IDS)
         self.assertRegex(
             self.html,

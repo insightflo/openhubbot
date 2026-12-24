@@ -428,10 +428,10 @@ class KubaiGlobalWebStaticTests(unittest.TestCase):
                     self.assertEqual(svg.get("aria-hidden"), "true")
                     self.assertEqual(svg.get("focusable"), "false")
 
-        # Audit ALL 23 #moreToolsMenu buttons (including previously blank 4 slots + uiModeToggleBtn)
+        # Audit ALL 24 #moreToolsMenu buttons (including previously blank 4 slots + uiModeToggleBtn)
         mtm_audit = _SurfaceButtonAudit()
         mtm_audit.feed(surfaces["moreToolsMenu"])
-        self.assertEqual(len(mtm_audit.buttons), 23)
+        self.assertEqual(len(mtm_audit.buttons), 24)
         for bid, btn in mtm_audit.buttons.items():
             with self.subTest(more_tools_btn=bid):
                 has_icon = bool(btn["slots"]) or bool(btn["svgs"])

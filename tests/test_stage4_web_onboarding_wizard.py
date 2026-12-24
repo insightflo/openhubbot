@@ -57,6 +57,25 @@ class Stage4StaticTests(unittest.TestCase):
         ):
             self.assertEqual(len(re.findall(rf'\bid="{dom_id}"', html)), 1, dom_id)
 
+    def test_card_has_one_primary_cta_and_collapsed_disclosure(self) -> None:
+        html = (ROOT / "dashboard.html").read_text(encoding="utf-8")
+        card = _block(html, 'id="onboardingChecklistCard"', 'id="onboardingCardList"')
+        start = card.index('<details class="ob-more">')
+        more = card[start : card.index("</details>", start)]
+        for dom_id in ("onboardingReplayTourBtn", "onboardingHubBotBtn", "onboardingReopenGuideBtn", "onboardingQuickStartBtn"):
+            self.assertIn(f'id="{dom_id}"', more)
+        self.assertNotIn('id="onboardingStartTourBtn"', more)
+        self.assertEqual(card.count('class="ob-hero-cta"'), 1)
+
+    def test_more_menu_replays_tour_and_skip_toast_points_to_it(self) -> None:
+        wiring = _read("js/65-ux-r3-r10-b.js")
+        handler = _block(wiring, "if ($('replayTourMenuBtn'))", "renderOnboardingChecklistCard();")
+        self.assertIn("closeMoreToolsMenu(false)", handler)
+        self.assertIn("startOnboardingTour(true)", handler)
+        self.assertIn("더보기 > 화면 안내 다시 보기", wiring)
+        self.assertIn("More > Replay guided tour", wiring)
+        self.assertIn("target: 'replayTourMenuBtn'", _read("js/50-pwa-voice-livekit.js"))
+
     def test_get_started_render_owns_its_text_helpers(self) -> None:
         # Regression: setTxt/setPh were only local to applyStaticLang(), so the
         # dialog threw ReferenceError before showModal().
