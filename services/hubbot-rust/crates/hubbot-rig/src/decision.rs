@@ -23,6 +23,10 @@
 
 use crate::broker_client::BrokerContext;
 use crate::config::{HubBotConfig, OPENCODE_DEFAULT_BASE_URL, is_opencode_provider};
+use crate::engine::{
+    POISON_SUSPECT_TAG, UNTRUSTED_SECTION_LABEL, row_is_poison_flagged, shared_state_is_untrusted,
+    single_line,
+};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::time::timeout as wall_timeout;
@@ -468,7 +472,11 @@ fn render_shared_states_section(states: &[Value]) -> String {
         "\n[확정·공유 원장(shared_states) · 실측] 총 {}건",
         states.len()
     );
-    for state in states.iter().take(5) {
+    // Trusted rows first; untrusted ones are listed under their own label.
+    let mut ordered = states.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|state| shared_state_is_untrusted(state));
+    let mut labelled = false;
+    for state in ordered.into_iter().take(5) {
         let id = display_id(state);
         let status = field_str(state, &["status"]).to_ascii_lowercase();
         let topic = clip_text(&field_str(state, &["topic_key", "topic"]), 50);
@@ -487,6 +495,16 @@ fn render_shared_states_section(states: &[Value]) -> String {
         }
         if needs_ceo {
             line.push_str(" · CEO 결정 필요");
+        }
+        if shared_state_is_untrusted(state) {
+            if !labelled {
+                out.push_str(&format!("\n{UNTRUSTED_SECTION_LABEL}"));
+                labelled = true;
+            }
+            if row_is_poison_flagged(state) {
+                line.push_str(&format!(" {POISON_SUSPECT_TAG}"));
+            }
+            line = format!("\n{}", single_line(&line));
         }
         out.push_str(&line);
     }

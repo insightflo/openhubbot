@@ -242,3 +242,25 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 - Upstream: https://github.com/microsoft/FreeHand
 - Used for: FreeHand-inspired transient runtime-turn meter design in `services/hubbot-rust/crates/hubbot-rig/src/engine.rs` and its one-line prompt explanation in `guidelines.rs`. No upstream source files are vendored.
 - License: MIT License, Copyright (c) Microsoft Corporation. Full text: https://github.com/microsoft/FreeHand/blob/main/LICENSE
+
+---
+
+## future-agi/omega — Apache License 2.0 (design reference)
+
+- **Source**: https://github.com/future-agi/omega
+- **Reference files**: `packages/memory/src/guards/poison-heuristics.ts`, `packages/memory/src/guards/poison-multilingual.ts`
+- **Affected files**: `hubbot_manual.ts`, `broker.remote-hub.ts`, `services/hubbot-rust/crates/hubbot-rig/src/engine.rs`, `services/hubbot-rust/crates/hubbot-rig/src/decision.rs`, `services/hubbot-rust/crates/hubbot-rig/src/engine_inline_tests.rs`, `tests/test_shared_states_and_guide.py` — design-informed flag-only poison heuristics and trust tiers written for this project; no upstream source file is copied verbatim.
+- **License**: Apache License 2.0
+
+```text
+Design reference: future-agi/omega, licensed under the Apache License,
+Version 2.0 (the "License"). You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations
+under the License.
+```
