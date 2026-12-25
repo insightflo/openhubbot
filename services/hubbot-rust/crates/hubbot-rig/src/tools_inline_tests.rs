@@ -13,6 +13,7 @@ use super::{
     TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
     routine_outreach_opt_in_tool_names,
 };
+use super::{executive_briefing, fleet_health_audit_from_context};
 use crate::broker_client::{BrokerClient, BrokerContext};
 use crate::hubbot_tool_definitions;
 use crate::jobs::{HubBotJobInput, WorkSessionPool};
@@ -6590,11 +6591,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_74_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_75_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        74,
-        "TOOL_REGISTRY must cover exactly 74 tools"
+        75,
+        "TOOL_REGISTRY must cover exactly 75 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6608,8 +6609,8 @@ fn tool_registry_covers_exactly_74_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        74,
-        "tool definitions must expose 74 tools"
+        75,
+        "tool definitions must expose 75 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6674,7 +6675,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 39, "ACTION_READ must cover exactly 39");
+    assert_eq!(count(ACTION_READ), 40, "ACTION_READ must cover exactly 40");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 8);
@@ -6689,7 +6690,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 21, "exactly 21 read-only inspections");
+    assert_eq!(inspections, 22, "exactly 22 read-only inspections");
 }
 
 #[test]
@@ -6702,6 +6703,7 @@ fn tool_registry_routine_allowlists_are_exact() {
         "search_messages",
         "search_ledger",
         "fleet_health_audit",
+        "executive_briefing",
         "list_tasks",
         "list_bot_schedules",
         "list_shared_states",
@@ -7147,12 +7149,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_51_core_and_74_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        51,
-        "hubbot_core_tool_definitions must expose exactly 51 Core tools"
+        52,
+        "hubbot_core_tool_definitions must expose exactly 52 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7185,6 +7187,7 @@ fn core_and_chat_tool_definitions_expose_exact_51_core_and_74_total_surfaces() {
         "get_report",
         "create_report",
         "fleet_health_audit",
+        "executive_briefing",
         "ops_self_audit",
         "diagnose_stuck_task",
         "read_spill",
@@ -7235,7 +7238,7 @@ fn core_and_chat_tool_definitions_expose_exact_51_core_and_74_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 51);
+    assert_eq!(chat_default.len(), 52);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7246,7 +7249,7 @@ fn core_and_chat_tool_definitions_expose_exact_51_core_and_74_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 74);
+    assert_eq!(chat_extended.len(), 75);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -9675,7 +9678,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (51, 23, 74)
+        (52, 23, 75)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);
@@ -9908,4 +9911,180 @@ async fn external_bot_execution_maps_payloads_and_returns_only_safe_fields() {
         assert_eq!(body, expected_body);
         assert!(requests.iter().all(|r| !r.path.contains("cloud-bootstrap")));
     }
+}
+
+#[test]
+fn fleet_health_audit_reads_top_level_hub_version() {
+    let ctx = BrokerContext {
+        hub_version: Some("0.8.75".to_owned()),
+        briefing: json!({"needs_you_count": 0}),
+        peers: vec![
+            json!({"id": "old", "kind": "peer", "role": "worker", "status": "online", "client_version": "0.8.70"}),
+            json!({"id": "new", "kind": "peer", "role": "worker", "status": "online", "client_version": "0.8.75"}),
+        ],
+        ..BrokerContext::default()
+    };
+    let audit = fleet_health_audit_from_context(&ctx, &[]);
+    assert_eq!(audit["hub_version"], "0.8.75");
+    assert_eq!(audit["outdated_peers"].as_array().expect("rows").len(), 1);
+    assert_eq!(audit["outdated_peers"][0]["id"], "old");
+
+    let legacy = BrokerContext {
+        briefing: json!({"hub_version": "0.8.75"}),
+        peers: ctx.peers.clone(),
+        ..BrokerContext::default()
+    };
+    assert_eq!(
+        fleet_health_audit_from_context(&legacy, &[])["hub_version"],
+        "0.8.75"
+    );
+}
+
+fn briefing_context() -> BrokerContext {
+    let task =
+        |id: i64, status: &str, room: &str| json!({"id": id, "status": status, "room_id": room});
+    let schedule = |id: i64, at: &str, status: &str| json!({"id": id, "title": format!("s{id}"), "bot_id": "b", "bot_name": "봇", "task_id": id, "status": status, "scheduled_at": at, "why": "SECRET-WHY"});
+    BrokerContext {
+        resolved_timezone: "Asia/Seoul".to_owned(),
+        hub_version: Some("0.8.75".to_owned()),
+        // `client_version` is absent, as in the real slim context.
+        peers: vec![json!({"id": "old", "kind": "peer", "role": "worker", "status": "online"})],
+        rooms: vec![
+            json!({"id": "grp:a", "name": "출시", "child_task_ids": [1, 2], "goal_summary": {"done": 7}}),
+            json!({"id": "grp:b", "name": "조용한 방"}),
+            json!({"id": "direct:hubbot", "name": "HubBot"}),
+            json!({"id": "direct:b", "name": "DM"}),
+            json!({"id": "task:9", "name": "업무방"}),
+            json!({"id": "hubbot", "name": "hubbot"}),
+        ],
+        tasks: vec![
+            task(1, "in_progress", "task:1"),
+            task(2, "done", "task:2"),
+            task(3, "queued", "grp:a"),
+            task(4, "review", "task:1"),
+            task(9, "queued", "task:9"),
+        ],
+        // Seoul 2026-12-25 runs from 24T15:00Z to 25T15:00Z.
+        schedules: vec![
+            schedule(1, "2026-12-24T14:59:00Z", "pending"),
+            schedule(3, "2026-12-24T15:00:00Z", "hold"),
+            schedule(4, "2026-12-25T14:59:00Z", "pending"),
+            schedule(5, "2026-12-25T15:00:00Z", "pending"),
+        ],
+        briefing: json!({
+            "needs_you_count": 1,
+            "pending_approvals": (0..25).map(|id| json!({"id": id, "title": "긴".repeat(500), "token": "SECRET"})).collect::<Vec<_>>(),
+            "degraded_bots": [{"id": "x", "name": "x", "backend_error": "SECRET"}],
+        }),
+        ..BrokerContext::default()
+    }
+}
+
+fn briefing_now() -> chrono::DateTime<Utc> {
+    "2026-12-25T03:00:00Z".parse().expect("now")
+}
+
+#[test]
+fn executive_briefing_is_core_read_only() {
+    use crate::approval_policy::{ApprovalPolicyLimit, classify_tool_risk, needs_human_approval};
+    let spec = tool_spec("executive_briefing").expect("registered");
+    assert_eq!(spec.surface, ToolSurface::Core);
+    assert!(is_read_only_inspection_tool("executive_briefing"));
+    assert!(!needs_human_approval(
+        classify_tool_risk("executive_briefing"),
+        ApprovalPolicyLimit::AllowLowWrite
+    ));
+}
+
+#[test]
+fn executive_briefing_counts_rooms_and_local_day_without_extra_fields() {
+    let ctx = briefing_context();
+    let live = parse_peer_infos(&[json!({"id": "old", "client_version": "0.8.70"})]);
+    let data = executive_briefing::build(&ctx, &live, None, briefing_now());
+
+    assert_eq!(data["room_progress_total"], 2);
+    assert_eq!(
+        data["room_progress"][0],
+        json!({"room_id": "grp:a", "title": "출시", "total": 10, "open": 3, "in_progress": 1, "blocked": 1, "done": 7})
+    );
+    assert_eq!(data["room_progress"][1]["room_id"], "grp:b");
+    assert_eq!(data["unassigned_task_count"], 1);
+
+    assert_eq!(data["today_date"], "2026-12-25");
+    assert_eq!(data["timezone"], "Asia/Seoul");
+    let ids: Vec<i64> = data["today_schedules"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|row| row["id"].as_i64())
+        .collect();
+    assert_eq!(ids, vec![3, 4]);
+    assert_eq!(data["today_schedules"][0]["local_time"], "00:00");
+
+    let audit = fleet_health_audit_from_context(&ctx, &live);
+    assert_eq!(data["fleet_health"]["hub_version"], audit["hub_version"]);
+    assert_eq!(data["fleet_health"]["outdated_count"], 1);
+    assert_eq!(data["fleet_health"]["outdated"][0]["id"], "old");
+
+    assert_eq!(data["briefing"]["pending_approvals_total"], 25);
+    assert_eq!(
+        data["briefing"]["pending_approvals"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        10
+    );
+    assert!(!data.to_string().contains("SECRET"), "{data}");
+}
+
+#[test]
+fn executive_briefing_caps_large_hubs_and_flags_partial_context_schedules() {
+    let ctx = BrokerContext {
+        rooms: (0..40)
+            .map(|n| json!({"id": format!("grp:{n:02}"), "name": "방"}))
+            .collect(),
+        schedules: (0..50)
+            .map(|n| json!({"id": n, "scheduled_at": "2026-12-25T01:00:00Z"}))
+            .collect(),
+        resolved_timezone: "not/a-zone".to_owned(),
+        ..BrokerContext::default()
+    };
+    let data = executive_briefing::build(&ctx, &[], None, briefing_now());
+    assert_eq!(data["timezone"], "UTC");
+    assert_eq!(data["room_progress"].as_array().expect("rows").len(), 20);
+    assert_eq!(data["room_progress_total"], 40);
+    assert_eq!(data["today_schedules"].as_array().expect("rows").len(), 30);
+    assert_eq!(data["today_schedules_total"], 50);
+    assert_eq!(data["today_schedules_may_be_incomplete"], true);
+}
+
+#[tokio::test]
+async fn executive_briefing_prefers_live_schedules_and_survives_broker_failure() {
+    let at = Utc::now().to_rfc3339();
+    let row = json!({"id": 99, "title": "실시간", "status": "done", "scheduled_at": at});
+    let (client, server) = client_and_server(move |request| {
+        if request.path.starts_with("/api/schedules") {
+            (200, json!({"schedules": [row.clone()]}))
+        } else {
+            (200, json!({"peers": []}))
+        }
+    })
+    .await;
+    let ctx = briefing_context();
+    let result =
+        execute_broker_action(&HubBotAction::ExecutiveBriefing, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["today_schedules"][0]["id"], 99);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+
+    let down = BrokerClient::new("http://127.0.0.1:9", TOKEN).expect("client");
+    let result =
+        execute_broker_action(&HubBotAction::ExecutiveBriefing, &down, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["room_progress_total"], 2);
 }

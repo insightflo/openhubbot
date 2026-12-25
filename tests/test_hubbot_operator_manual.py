@@ -42,6 +42,7 @@ KNOWN_NON_TOOL_IDENTIFIERS = {
 REQUIRED_REFERENCED_TOOLS = {
     "list_peers",
     "fleet_health_audit",
+    "executive_briefing",
     "list_host_capabilities",
     "register_host_agent",
     "add_host_cli_bot",
@@ -144,7 +145,7 @@ class HubBotOperatorManualTests(unittest.TestCase):
     def _code_tool_names(self) -> set[str]:
         return set(
             re.findall(
-                r'"(list_peers|fleet_health_audit|list_host_capabilities|register_host_agent|add_host_cli_bot|read_operator_manual|update_operator_manual_note)"',
+                r'"(list_peers|fleet_health_audit|executive_briefing|list_host_capabilities|register_host_agent|add_host_cli_bot|read_operator_manual|update_operator_manual_note)"',
                 self.manual,
             )
         )
