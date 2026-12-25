@@ -1130,6 +1130,138 @@ export function buildHubBotWelcomeMessage(peers: HubBotPeerView[]): string {
   ].join("\n");
 }
 
+// -- Builtin (no-LLM) guided replies ------------------------------------------
+//
+// With no AI brain connected (mode `builtin_stage1`) the Rust engine has no
+// model to run, so the broker answers from this pure builder instead of
+// surfacing a sidecar error. It only keys off the exact choice labels that
+// HubBot itself offers (welcome + the replies below); every other text gets
+// the same state-aware "connect the AI brain" guide. No free-text intent
+// parsing happens here.
+
+const STAGE1_LIST_LIMIT = 8;
+
+function stage1ExternalBots(peers: HubBotPeerView[]): HubBotPeerView[] {
+  return peers.filter((peer) => peer.id !== HUBBOT_ID && !isHuman(peer));
+}
+
+function stage1NormalizeChoice(text: string): string {
+  return String(text ?? "").trim().replace(/^[-*•]\s*/, "").replace(/\s+/g, " ");
+}
+
+function stage1ConnectSteps(): string[] {
+  return [
+    "**봇 연결하기**",
+    "- 웹: 화면 위쪽 **새 봇** 버튼(처음이면 **시작하기**)을 누르고 종류를 고르세요.",
+    "- 모바일 앱: **봇·설정** 탭에서 봇을 추가하세요.",
+    "",
+    "고를 수 있는 종류:",
+    "1. 앱봇(피클·부이)",
+    "2. 클라우드 봇(뮤즈·그록봇)",
+    "3. 내 PC·서버 봇(OpenBot·Hermes·코딩 CLI)",
+    "4. AI 데스크톱 앱(Claude·Cursor)",
+    "",
+    "마법사가 안내하는 연결 명령을 그 PC나 앱에서 실행하면 몇 초 안에 여기 목록에 나타나요.",
+  ];
+}
+
+function stage1BrainSteps(): string[] {
+  return [
+    "**AI 두뇌 연결하기**",
+    "- 웹: 허브봇 대화방 위쪽의 **허브봇 설정** 버튼을 누르세요.",
+    "- 모바일 앱: **봇·설정** 탭의 **허브봇 AI 두뇌 설정**에서 **설정**을 누르세요.",
+    "- **구독 인증**(쓰고 있는 AI 구독 연결) 또는 **API 키** 중 하나만 연결하면 됩니다.",
+    "",
+    "연결하면 자유롭게 말로 지시할 수 있고, 제가 봇 역할 배정·업무 배분·일정 관리·진행 보고를 직접 맡아요.",
+  ];
+}
+
+function stage1StatusLines(peers: HubBotPeerView[]): string[] {
+  const bots = stage1ExternalBots(peers);
+  if (bots.length === 0) return ["아직 연결된 봇이 없어요."];
+  const online = bots.filter((peer) => peer.status === "online");
+  const offline = bots.filter((peer) => peer.status !== "online");
+  const lines = [`연결된 봇 ${bots.length}대 · 온라인 ${online.length}대 · 오프라인 ${offline.length}대`];
+  const shown = [...online, ...offline].slice(0, STAGE1_LIST_LIMIT);
+  for (const peer of shown) {
+    lines.push(`- ${resolvePeerLabel(peer)}: ${peer.status === "online" ? "🟢 온라인" : "⚪ 오프라인"}`);
+  }
+  if (bots.length > shown.length) lines.push(`- 외 ${bots.length - shown.length}대`);
+  return lines;
+}
+
+/**
+ * Deterministic HubBot reply while no AI brain is connected. `peers` is the
+ * broker's HubBot peer view (humans and the virtual hubbot are skipped).
+ */
+export function buildHubBotStage1Reply(text: string, peers: HubBotPeerView[]): string {
+  const choice = stage1NormalizeChoice(text);
+  const bots = stage1ExternalBots(peers);
+  const online = bots.filter((peer) => peer.status === "online").length;
+  const hasBots = bots.length > 0;
+  const nextChoices = hasBots
+    ? ["AI 두뇌 연결하기", "봇 현황 보여줘", "허브봇 사용법"]
+    : ["봇 연결 방법 알려줘", "AI 두뇌 연결하기", "허브봇 사용법"];
+
+  switch (choice) {
+    case "온보딩 시작":
+    case "시작하기": {
+      const lines = [
+        "좋아요, 같이 시작해요. 지금 상태는 이래요.",
+        "",
+        `${hasBots ? "✅" : "⬜"} 1. 첫 봇 연결${hasBots ? ` (연결 ${bots.length}대 · 온라인 ${online}대)` : ""}`,
+        "⬜ 2. AI 두뇌 연결 (허브봇이 직접 운영을 맡게 됩니다)",
+        "⬜ 3. 첫 주제방과 업무 만들기",
+        "",
+        hasBots ? "다음은 **AI 두뇌 연결**이에요." : "먼저 **첫 봇**을 연결해요.",
+        "",
+        ...(hasBots ? stage1BrainSteps() : stage1ConnectSteps()),
+        "",
+        choicesBlock(hasBots ? ["봇 현황 보여줘", "허브봇 사용법"] : ["AI 두뇌 연결하기", "허브봇 사용법"]),
+      ];
+      return lines.join("\n");
+    }
+    case "봇 연결 방법 알려줘":
+    case "봇 연결 안내":
+      return [...stage1ConnectSteps(), "", choicesBlock(["AI 두뇌 연결하기", "봇 현황 보여줘"])].join("\n");
+    case "AI 두뇌 연결하기":
+    case "허브봇 설정":
+      return [...stage1BrainSteps(), "", choicesBlock(hasBots ? ["봇 현황 보여줘", "허브봇 사용법"] : ["봇 연결 방법 알려줘", "허브봇 사용법"])].join("\n");
+    case "봇 현황 보여줘":
+    case "봇 현황":
+    case "끊긴 봇 복구":
+      return [
+        "**봇 현황**",
+        ...stage1StatusLines(peers),
+        "",
+        choice === "끊긴 봇 복구"
+          ? "끊긴 봇 재연결 지시는 AI 두뇌를 연결하면 제가 직접 할 수 있어요. 지금은 그 봇이 있는 PC나 앱에서 다시 실행해 주세요."
+          : "자세한 지시와 업무 배분은 AI 두뇌를 연결하면 제가 맡아요.",
+        "",
+        choicesBlock(hasBots ? ["AI 두뇌 연결하기", "허브봇 사용법"] : ["봇 연결 방법 알려줘", "AI 두뇌 연결하기"]),
+      ].join("\n");
+    case "허브봇 사용법":
+      return [
+        "**허브봇이 하는 일**",
+        "- 온보딩: 봇 연결과 초기 설정을 한 단계씩 안내",
+        "- 환경 설정 대행: 봇 추가·정리, 연결 점검",
+        "- 운영: 봇 역할 배정, 주제방(업무 그룹) 조율, 업무·일정 관리, 전체 진행 보고",
+        "",
+        "지금은 AI 두뇌가 연결되지 않아 안내만 할 수 있어요. 연결하면 말로 바로 지시하시면 됩니다.",
+        "",
+        choicesBlock(nextChoices),
+      ].join("\n");
+    default:
+      return [
+        "지금은 AI 두뇌가 연결되지 않아 자유 대화는 아직 못 해요. 아래 항목은 바로 안내할 수 있어요.",
+        "",
+        ...stage1StatusLines(peers).slice(0, 1),
+        "",
+        choicesBlock(["온보딩 시작", ...nextChoices]),
+      ].join("\n");
+  }
+}
+
 export const HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK =
   "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
 

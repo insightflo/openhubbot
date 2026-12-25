@@ -99,6 +99,7 @@ import {
   buildDefaultOperatingGuidelinesPrompt,
   buildHubBotBackgroundWatchdogPrompt,
   buildHubBotSnapshot,
+  buildHubBotStage1Reply,
   buildHubBotWelcomeMessage,
   classifyHubBotPeerCategory,
   hostAssignmentRejectionMessage,
@@ -3902,6 +3903,30 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
+    if (mode === "builtin_stage1") {
+      // No AI brain connected: the Rust engine has no model to run and would
+      // answer `ok:false`, which used to surface as a raw sidecar error for
+      // every message (welcome choices included). Answer with the
+      // deterministic guided reply instead and never call the sidecar.
+      const replyText = buildHubBotStage1Reply(input.text, listHubBotPeers());
+      const replyId = insertMessageRow(
+        HUBBOT_ID,
+        input.senderId,
+        replyText,
+        HUBBOT_NAME,
+        "peer",
+        [],
+        roomId,
+        input.userMessageId,
+      );
+      broadcastDashboardMessage(replyId);
+      if (roomId === HUBBOT_ROOM_ID) {
+        void telegramModule.mirrorHubBotOutbound(replyText).catch(() => {
+          /* Mirror failures never surface inside the HubBot turn. */
+        });
+      }
+      return;
+    }
     {
       const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown; trace?: unknown }>("POST", "/internal/turn", {
         sender_id: input.senderId,
