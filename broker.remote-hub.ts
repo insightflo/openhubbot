@@ -145,7 +145,9 @@ import {
   HubBotManualNoteError,
   HubBotManualNotesStore,
   ensureHubBotManualSchema,
+  detectSecretOrPii,
 } from "./hubbot_manual";
+import { exportMemoryBundle, validateMemoryImportBundle } from "./hubbot_memory_bundle";
 import {
   HUBBOT_ROUTINE_KEEP_RUNS,
   HubBotRoutinesError,
@@ -5311,6 +5313,46 @@ async function runManualHubBotInspection(
   }
 }
 
+async function handleHubBotMemoryBundleRoute(req: Request, url: URL, method: string): Promise<Response> {
+  const noStore: Record<string, string> = { "Cache-Control": "no-store" };
+  const secrets = hubBotRustSecretValues();
+  const detect = (text: string) => detectSecretOrPii(text, secrets, redactSecrets);
+  if (method === "GET") {
+    const flag = (name: string) => ["1", "true"].includes(url.searchParams.get(name) ?? "");
+    const bundle = exportMemoryBundle(hubBotOps.listMemories(false), {
+      detectSecretOrPii: detect,
+      hubVersion: HUB_VERSION,
+      active_only: !["0", "false"].includes(url.searchParams.get("active_only") ?? ""),
+      include_defaults: flag("include_defaults"),
+      include_flagged: flag("include_flagged"),
+      kind: url.searchParams.get("kind") ?? undefined,
+    });
+    if (!bundle.ok) return Response.json({ ok: false, error: bundle.error }, { status: bundle.status, headers: noStore });
+    if (flag("download")) {
+      noStore["Content-Disposition"] = `attachment; filename="hubbot-memories-${bundle.exported_at.slice(0, 10)}.json"`;
+    }
+    return Response.json(bundle, { headers: noStore });
+  }
+  // Raw text first: the byte cap is enforced before any JSON.parse.
+  const plan = validateMemoryImportBundle(await req.text().catch(() => ""), hubBotOps.listMemories(false), {
+    detectSecretOrPii: detect,
+  });
+  if (!plan.ok) return Response.json({ ok: false, error: plan.error }, { status: plan.status, headers: noStore });
+  const created = plan.dry_run ? [] : hubBotOps.importMemoriesTransactional(plan.accepted);
+  if (created.length > 0) broadcastSnapshot();
+  return Response.json({
+    ok: true,
+    dry_run: plan.dry_run,
+    accepted_count: plan.accepted.length,
+    created_count: created.length,
+    skipped_duplicates: plan.skipped_duplicates,
+    skipped_expired: plan.skipped_expired,
+    rejected_count: plan.rejected.length,
+    rejected: plan.rejected,
+    flagged_poison_count: plan.flagged_poison_count,
+  }, { headers: noStore });
+}
+
 async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
   if (method === "GET" && sub === "/briefing") {
     return Response.json(
@@ -5389,6 +5431,14 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       skipped: result.skipped,
       memories: result.memories,
     });
+  }
+  if ((method === "GET" && sub === "/memories/export") || (method === "POST" && sub === "/memories/import")) {
+    // Operator-only bulk access: hub token / hub cookie / Cloudflare Access.
+    // Peer tokens are already refused by the gate's allowlist.
+    if (HUB_TOKEN && requestCaller(req)?.kind !== "hub" && requestAuthSources.get(req) !== "cf_access") {
+      return peerTokenForbiddenResponse();
+    }
+    return handleHubBotMemoryBundleRoute(req, url, method);
   }
   if (method === "GET" && sub === "/memories/search") {
     const limitRaw = (url.searchParams.get("limit") ?? "").trim();
@@ -23648,6 +23698,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/hubbot/telegram/test") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/memories") ||
     (method === "POST" && path === "/hubbot/memories/seed-defaults") ||
+    (method === "GET" && path === "/hubbot/memories/export") ||
+    (method === "POST" && path === "/hubbot/memories/import") ||
     (method === "GET" && path === "/hubbot/memories/search") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/memories\/\d+$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/reports") ||

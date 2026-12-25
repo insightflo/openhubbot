@@ -518,7 +518,7 @@ function parseTagsJson(raw: string | null | undefined): string[] {
   }
 }
 
-const MEMORY_KINDS: ReadonlySet<string> = new Set(["rule", "canon", "guideline", "mistake", "suppression", "dossier", "fact"]);
+export const MEMORY_KINDS: ReadonlySet<string> = new Set(["rule", "canon", "guideline", "mistake", "suppression", "dossier", "fact"]);
 
 export function parseMemoryKind(raw: unknown): HubBotMemoryKind {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
@@ -1897,6 +1897,11 @@ export class HubBotOps {
       dossier_count: countOf("active = 1 AND (expires_at IS NULL OR expires_at > ?) AND kind IN ('dossier', 'fact')", [now]),
       suppression_count: countOf("active = 1 AND (expires_at IS NULL OR expires_at > ?) AND kind = 'suppression'", [now]),
     };
+  }
+
+  /** All-or-nothing bundle import. Imported rows are never trusted as verified. */
+  importMemoriesTransactional(inputs: SharedMemoryInput[]): SharedMemoryCard[] {
+    return this.db.transaction(() => inputs.map((input) => this.createMemory({ ...input, verified: false })))();
   }
 
   // -- missions ----------------------------------------------------------
