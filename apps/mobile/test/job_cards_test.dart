@@ -430,11 +430,15 @@ void main() {
           )
           .position;
       expect(position.maxScrollExtent, greaterThan(40));
-      final reading = position.maxScrollExtent - 40;
-      position.jumpTo(reading);
-      await tester.pump();
+      position.jumpTo(position.maxScrollExtent - 40);
+      // The date line that appears while scrolling shifts the list once.
+      await tester.pumpAndSettle();
+      final reading = position.pixels;
+      expect(position.extentAfter, closeTo(40, 1));
+      final asked = client.cardFetches;
       await tester.pump(const Duration(seconds: 5));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(client.cardFetches, asked + 1);
       expect(position.pixels, reading);
     });
 
