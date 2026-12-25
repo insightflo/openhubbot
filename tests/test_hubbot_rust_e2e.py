@@ -218,6 +218,10 @@ def _responses_tools(calls: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     }
 
 
+RESUME_MARKER = "E2E-재개-이중발송-점검"
+RESUME_SEND_TEXT = "E2E 재개 검증용 마감 알림"
+
+
 class ContentRoutedMockOpenAILLM:
     """OpenAI-compatible loopback server with deterministic content routing."""
 
@@ -225,6 +229,10 @@ class ContentRoutedMockOpenAILLM:
         self.expected_bearer = expected_bearer
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
+        self.resume_bot_id = ""
+        self.resumed_rounds = 0
+        self.send_done = threading.Event()
+        self.release = threading.Event()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -303,6 +311,22 @@ class ContentRoutedMockOpenAILLM:
                 ),
             ]
             reply = ""
+        elif RESUME_MARKER in text:
+            if "[재개된 작업 맥락]" in json.dumps(body, ensure_ascii=False):
+                self.resumed_rounds += 1
+            has_tool_result = any(
+                m.get("role") == "tool" for m in body.get("messages") or []
+            )
+            if not has_tool_result:
+                tool_calls = [("send_message_to_bot", {"bot_id": self.resume_bot_id, "text": RESUME_SEND_TEXT})]
+                reply = ""
+            else:
+                # Hold the first run here so the process dies mid-job, after
+                # the send was journaled as succeeded.
+                if self.resumed_rounds == 0:
+                    self.send_done.set()
+                    self.release.wait(timeout=30)
+                reply = "알림 전달을 마쳤습니다."
         elif "백그라운드 전수 점검" in text:
             reply = "백그라운드 전수 점검 완료: 이상 없음"
         elif "도구 실행 결과" in text:
@@ -386,7 +410,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
             stderr=self.broker_stderr_handle,
         )
 
-        rust_env = os.environ.copy()
+        self.rust_env = rust_env = os.environ.copy()
         for key in list(rust_env):
             if key.startswith("HUBBOT_"):
                 rust_env.pop(key, None)
@@ -399,13 +423,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
                 "HUBBOT_MAX_CONCURRENT_JOBS": "3",
             }
         )
-        self.rust_process = subprocess.Popen(
-            [str(HUBBOT_BIN)],
-            cwd=REPO_ROOT,
-            env=rust_env,
-            stdout=self.rust_log_handle,
-            stderr=subprocess.STDOUT,
-        )
+        self._start_rust()
 
         try:
             _wait_for(self._broker_health_ok, timeout=15.0, description="broker health")
@@ -420,6 +438,15 @@ class HubBotRustE2ETestCase(unittest.TestCase):
                 f"--- broker stderr tail ---\n{broker_tail}\n"
                 f"--- rust log tail ---\n{rust_tail}"
             ) from exc
+
+    def _start_rust(self) -> None:
+        self.rust_process = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=REPO_ROOT,
+            env=self.rust_env,
+            stdout=self.rust_log_handle,
+            stderr=subprocess.STDOUT,
+        )
 
     def tearDown(self) -> None:
         self._cleanup_resources()
@@ -780,6 +807,73 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         status, payload = self.broker_request("GET", "/api/peers/deleted")
         self.assertEqual(status, 200, payload)
         return [str(p.get("id")) for p in payload.get("deleted_peers") or []]
+
+    def test_resumed_job_never_sends_the_same_message_twice(self) -> None:
+        human = self.create_human()
+        status, bot = self.broker_request(
+            "POST",
+            "/api/peers",
+            {"alias": "ResumeBot", "kind": "peer", "summary": "resume e2e bot"},
+        )
+        self.assertEqual(status, 201, bot)
+        bot_id = str(bot["id"])
+        self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (bot_id,))
+        self.llm.resume_bot_id = bot_id
+        warmup = self.send_to_hubbot(human, "재개 점검 워밍업")
+        self.wait_hub_reply(warmup)
+
+        status, created = self.broker_request(
+            "POST",
+            "/api/hubbot/jobs",
+            {"title": "마감 알림", "prompt": RESUME_MARKER, "allow_safe_outreach": True},
+        )
+        self.assertEqual(status, 200, created)
+        job_id = int(created["job"]["id"])
+
+        def sent() -> int:
+            rows = self.sqlite_all(
+                "SELECT COUNT(*) AS n FROM messages WHERE from_id = 'hubbot' AND to_id = ? AND text = ?",
+                (bot_id, RESUME_SEND_TEXT),
+            )
+            return int(rows[0]["n"])
+
+        def journal() -> list[tuple[str, str]]:
+            conn = sqlite3.connect(self.root / "hubbot-rust.db", timeout=5)
+            try:
+                return list(conn.execute("SELECT tool_name, status FROM hubbot_tool_journal"))
+            finally:
+                conn.close()
+
+        self.assertTrue(self.llm.send_done.wait(timeout=20), self._tail(self.rust_log_path))
+        self.assertEqual(sent(), 1)
+        self.assertEqual(journal(), [("send_message_to_bot", "succeeded")])
+
+        # Crash mid-job, then restart on the same database.
+        self.rust_process.kill()
+        self.rust_process.wait(timeout=5)
+        self.llm.resumed_rounds = 1
+        self.llm.release.set()
+        self._start_rust()
+        _wait_for(self._rust_health_ok, timeout=15.0, description="rust health after restart")
+        # Credentials are redacted from the broker context; the next turn
+        # supplies them and unblocks the queued job.
+        again = self.send_to_hubbot(human, "재시작 후 워밍업")
+        self.wait_hub_reply(again)
+
+        def finished() -> tuple[str, int] | None:
+            conn = sqlite3.connect(self.root / "hubbot-rust.db", timeout=5)
+            try:
+                row = conn.execute(
+                    "SELECT status, recovery_attempts FROM hubbot_jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+            return row if row and row[0] in ("completed", "failed") else None
+
+        self.assertEqual(_wait_for(finished, timeout=30.0, description="resumed job"), ("completed", 1))
+        self.assertGreaterEqual(self.llm.resumed_rounds, 3, "resumed run must replay the send")
+        self.assertEqual(sent(), 1, "resumed job must not send the message again")
+        self.assertEqual(journal(), [("send_message_to_bot", "succeeded")])
 
     def test_confirmed_peer_profile_update_and_removal_round_trip(self) -> None:
         human = self.create_human()

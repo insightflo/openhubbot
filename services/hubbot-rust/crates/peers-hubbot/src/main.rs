@@ -507,9 +507,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         HubBotEngine::open(broker, &env.db_path, env.max_concurrent_jobs)?
             .with_extended_tools(env.extended_tools),
     );
-    let recovered = engine.pool().recover_interrupted_jobs()?;
-    if recovered > 0 {
-        tracing::warn!(recovered, "recovered interrupted HubBot jobs");
+    // Opening the engine already settled rows left by the previous process.
+    let resumed = engine.resume_recovered_jobs()?;
+    if resumed > 0 {
+        tracing::warn!(resumed, "resuming interrupted HubBot jobs");
     }
 
     let routine_interval_ms = routine_interval_ms_from_env();
