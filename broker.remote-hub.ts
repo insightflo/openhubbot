@@ -11973,9 +11973,15 @@ function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: stri
     );
     const current = getTaskById(id);
     if (current && isUntouchedScheduleReview(current)) {
+      const updatesJson = appendTaskUpdate(current.updates_json, {
+        at: nowIso,
+        by: SCHEDULE_SYNC_ACTOR,
+        kind: "status",
+        text: "연결된 일정이 다시 열려 대기 전환",
+      });
       db.run(
-        "UPDATE tasks SET status = 'queued', updated_at = ?, version = version + 1 WHERE id = ?",
-        [nowIso, id],
+        "UPDATE tasks SET status = 'queued', updates_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+        [updatesJson, nowIso, id],
       );
     }
     return;

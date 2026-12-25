@@ -783,6 +783,18 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         self.create_schedule(worker, title="manual review schedule", task_id=task_id)
         self.assertEqual(self.task_db_row(task_id)[1], "review")
 
+        # Repeated close -> reopen cycles keep untouched schedule reviews reopenable.
+        repeat = self.create_task("repeated cycle parent")
+        repeat_id = int(repeat["id"])
+        repeat_sched = self.create_schedule(worker, title="repeat schedule", task_id=repeat_id)
+        for _ in range(2):
+            status, _ = self._req("PATCH", f"/api/schedules/{repeat_sched['id']}", {"status": "done"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.task_db_row(repeat_id)[1], "review")
+            status, _ = self._req("PATCH", f"/api/schedules/{repeat_sched['id']}", {"status": "pending"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.task_db_row(repeat_id)[1], "queued")
+
     def test_task_done_cascades_to_schedule_and_series_but_review_does_not(self) -> None:
         worker = self.create_worker("TaskCascadeWorker")
         parent = self.create_task("cascade parent")
