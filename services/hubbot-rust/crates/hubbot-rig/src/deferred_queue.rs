@@ -82,14 +82,23 @@ pub fn ensure_deferred_reports_table(conn: &Connection) -> rusqlite::Result<()> 
     )
 }
 
-/// Whether a bot report carries an urgent or approval marker and must never
+/// Whether a bot report carries an urgent, incident (`[장애]` / `[장애해소]`)
+/// or approval marker and must never
 /// be delayed by the interrupt queue. Matching is case-insensitive ASCII;
 /// the Korean bracket markers are matched verbatim.
 pub fn is_urgent_report_bypass(text: &str) -> bool {
     let lowered = text.to_lowercase();
-    ["[승인요청]", "[긴급]", "p0", "approval_request", "urgent"]
-        .iter()
-        .any(|marker| lowered.contains(marker))
+    [
+        "[승인요청]",
+        "[긴급]",
+        "[장애]",
+        "[장애해소]",
+        "p0",
+        "approval_request",
+        "urgent",
+    ]
+    .iter()
+    .any(|marker| lowered.contains(marker))
 }
 
 /// Format one or more buffered reports as a single clean new-topic post.
@@ -315,6 +324,8 @@ mod tests {
         for text in [
             "[승인요청] 배포 전 확인 부탁드립니다",
             "[긴급] 서비스 다운 보고",
+            "[장애] 댓글 전송\n댓글 전송만 실패하고 있습니다",
+            "[장애해소] 댓글 전송",
             "P0 장애가 발생했습니다",
             "approval_request attached",
             "URGENT: reply needed",
@@ -327,6 +338,7 @@ mod tests {
             "완료했습니다",
             "p10 계획 정리",
             "승인 요청 드립니다",
+            "장애가 아닌 디스크 증가 추세입니다",
         ] {
             assert!(!is_urgent_report_bypass(text), "must not bypass: {text}");
         }
