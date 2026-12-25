@@ -313,6 +313,125 @@
         );
     }
 
+    /// Run one failing `broker_error`-shaped call, then report what a resumed
+    /// run of the same call is told to do.
+    async fn resumed_decision_after_broker_error(
+        pool: &WorkSessionPool,
+        job_id: i64,
+        action: &HubBotAction,
+        error: crate::broker_client::BrokerError,
+    ) -> crate::tool_journal::JournalDecision {
+        use crate::tool_journal::{JobJournal, run_journaled};
+
+        let redactor = secret_redactor_for_config(&HubBotConfig::default());
+        let result = ActionExecutionResult {
+            ok: false,
+            message: format!("도구 실행 실패: {error}"),
+            data: json!({"error": crate::tools::BROKER_ERROR_RESULT_MARKER}),
+        };
+        let mut first = JobJournal::new(pool.clone(), job_id);
+        run_journaled(Some(&mut first), action, &redactor, async { result }).await;
+        JobJournal::new(pool.clone(), job_id)
+            .begin_side_effect_call(
+                action.tool_name(),
+                &serde_json::to_value(action).expect("args"),
+            )
+            .expect("begin")
+    }
+
+    fn create_task_action() -> HubBotAction {
+        parse_tool_call(
+            "create_and_assign_task",
+            &json!({"title": "보고서 작성", "bot_id": "bot-design"}),
+        )
+        .expect("action")
+    }
+
+    fn upsert_schedule_action() -> HubBotAction {
+        parse_tool_call(
+            "upsert_bot_schedule",
+            &json!({
+                "bot_id": "bot-design",
+                "theme": "ops",
+                "title": "마감 점검",
+                "why": "마감 확인",
+                "scheduled_at": "2026-01-02T00:00:00Z"
+            }),
+        )
+        .expect("action")
+    }
+
+    #[tokio::test]
+    async fn ambiguous_creation_failures_are_never_retried() {
+        use crate::broker_client::BrokerError;
+        use crate::tool_journal::JournalDecision;
+
+        let dir = TestTempDir::new();
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+        let status = |status| BrokerError::Status {
+            status,
+            body: "x".to_owned(),
+        };
+        let create = create_task_action();
+        let cases = [
+            (&create, BrokerError::Transport("timed out".to_owned())),
+            (&create, BrokerError::Decode("malformed".to_owned())),
+            (&create, status(502)),
+            (&create, status(408)),
+            (&create, status(499)),
+            (&upsert_schedule_action(), status(503)),
+        ];
+        for (job_id, (action, error)) in (1..).zip(cases) {
+            let name = format!("{}: {error}", action.tool_name());
+            let decision = resumed_decision_after_broker_error(&pool, job_id, action, error).await;
+            assert!(
+                matches!(decision, JournalDecision::UnknownInFlight { .. }),
+                "{name}: {decision:?}"
+            );
+            assert_eq!(pool.tool_journal_entries(job_id).unwrap()[0].status, "started");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_creation_stays_retryable() {
+        use crate::broker_client::BrokerError;
+        use crate::tool_journal::JournalDecision;
+
+        let dir = TestTempDir::new();
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+        let rejected = BrokerError::Status {
+            status: 400,
+            body: "title required".to_owned(),
+        };
+        let action = create_task_action();
+        let decision = resumed_decision_after_broker_error(&pool, 1, &action, rejected).await;
+        assert_eq!(decision, JournalDecision::Execute { seq: 1 });
+    }
+
+    #[tokio::test]
+    async fn unresolved_creation_does_not_halt_other_creation_tools() {
+        use crate::broker_client::BrokerError;
+        use crate::tool_journal::{JobJournal, JournalDecision};
+
+        let dir = TestTempDir::new();
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+        let timeout = BrokerError::Transport("timed out".to_owned());
+        let create = create_task_action();
+        let decision = resumed_decision_after_broker_error(&pool, 1, &create, timeout).await;
+        assert!(matches!(decision, JournalDecision::UnknownInFlight { .. }));
+
+        let upsert = upsert_schedule_action();
+        assert_eq!(
+            JobJournal::new(pool, 1)
+                .begin_side_effect_call(
+                    upsert.tool_name(),
+                    &serde_json::to_value(&upsert).expect("args"),
+                )
+                .expect("begin"),
+            JournalDecision::Execute { seq: 1 }
+        );
+    }
+
     /// A broker that redacts credentials, like the real one.
     async fn redacting_broker() -> MockHttpServer {
         MockHttpServer::start(|request| {

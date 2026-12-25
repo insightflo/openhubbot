@@ -65,9 +65,9 @@ fn conflict_group_tools<'a>(tool_name: &'a &'a str) -> &'a [&'a str] {
     }
 }
 
-/// A send error that shows the broker never accepted the message: a 4xx
-/// rejection or a body that was never encoded. Timeouts, connection errors,
-/// 5xx and undecodable replies may all follow a broker commit.
+/// A broker error that shows the write was never accepted: a 4xx rejection or
+/// a body that was never encoded. Timeouts (including 408 / 499), connection
+/// errors, 5xx and undecodable replies may all follow a broker commit.
 fn is_pre_commit_rejection(error: &str) -> bool {
     if error.starts_with("broker request body encode failed") {
         return true;
@@ -76,15 +76,12 @@ fn is_pre_commit_rejection(error: &str) -> bool {
         .strip_prefix("broker returned HTTP ")
         .and_then(|rest| rest.split(':').next())
         .and_then(|status| status.trim().parse::<u16>().ok())
-        .is_some_and(|status| (400..500).contains(&status) && status != 408)
+        .is_some_and(|status| (400..500).contains(&status) && status != 408 && status != 499)
 }
 
 /// Whether a failed call may safely be retried. `false` leaves the row
 /// `started` so it is never sent again without a human check.
-fn is_retryable_failure(tool_name: &str, result: &ActionExecutionResult) -> bool {
-    if !OUTBOUND_MESSAGING_TOOLS.contains(&tool_name) {
-        return true;
-    }
+fn is_retryable_failure(result: &ActionExecutionResult) -> bool {
     let items = |key: &str| {
         result
             .data
@@ -320,9 +317,9 @@ where
             let stored = serde_json::to_string(&result)
                 .map(|raw| redactor.redact(&raw))
                 .unwrap_or_default();
-            if !result.ok && !is_retryable_failure(tool, &result) {
-                // Partial or ambiguous delivery: the row stays `started`.
-                tracing::warn!(tool, "send outcome unknown; call will not be retried");
+            if !result.ok && !is_retryable_failure(&result) {
+                // Partial or ambiguous outcome: the row stays `started`.
+                tracing::warn!(tool, "tool outcome unknown; call will not be retried");
             } else if let Err(error) =
                 journal.finish_side_effect_call(tool, &args, seq, result.ok, &stored)
             {
