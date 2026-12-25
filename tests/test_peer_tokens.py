@@ -1157,6 +1157,25 @@ class PeerTokenTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(self._task_row(task_id)["status"], "done")
 
+    def test_peer_token_schedule_close_cannot_pose_as_human(self) -> None:
+        bot = self._register_bot("ScheduleCloser")
+        token = self._issue(bot)
+        for index, claim in enumerate(({}, {"updated_by": "dashboard"}, {"updated_by": "human"})):
+            with self.subTest(claim=claim):
+                status, created = self.req("POST", "/api/tasks", {"title": f"ceo schedule task {index}", "assignee": bot})
+                self.assertEqual(status, 201, created)
+                task_id = (created.get("task") or created)["id"]
+                status, sched = self.req("POST", "/api/schedules", {
+                    "bot_id": bot, "theme": "closer", "title": f"close {index}", "why": "verify guard",
+                    "scheduled_at": f"2027-03-0{index + 1}T06:00:00Z", "task_id": task_id,
+                })
+                self.assertEqual(status, 201, sched)
+                status, payload = self.req(
+                    "PATCH", f"/api/schedules/{sched['schedule']['id']}", {"status": "done", **claim}, token=token,
+                )
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(self._task_row(task_id)["status"], "review")
+
     def test_task_patch_ignores_peer_token_ceo_confirmed(self) -> None:
         a = self._register_bot("TaskCeoConfirmA")
         b = self._register_bot("TaskCeoConfirmB")

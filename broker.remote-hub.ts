@@ -6422,7 +6422,7 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
           [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, bot.id, bot.id, now, now]);
         scheduleRow = getBotScheduleRow(Number(inserted.lastInsertRowid));
         if (!scheduleRow) throw new Error("failed to create shared-state schedule");
-        syncTaskFromLinkedItems(insertedTaskId, now);
+        syncTaskFromLinkedItems(insertedTaskId, now, bot.id);
         scheduleCreated = true;
         scheduleChanged = true;
         insertActivityEvent({ kind: "schedule", objectKey: objectThreadKey("schedule", scheduleRow.id), roomId: objectThreadKey("schedule", scheduleRow.id), actorId: bot.id, revision: Number(scheduleRow.revision) || 1, summary: `일정 생성: ${topic}`, payload: { action: "create", schedule_id: scheduleRow.id, status: scheduleRow.status, scheduled_at: scheduledAt } });
@@ -6467,7 +6467,7 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
         scheduleChanged = true;
         scheduleRow = getBotScheduleRow(scheduleRow.id);
       }
-      if (scheduleRow) syncTaskFromLinkedItems(scheduleRow.task_id, now);
+      if (scheduleRow) syncTaskFromLinkedItems(scheduleRow.task_id, now, botId);
     }
     const scheduleId = scheduleRow?.id ?? null;
     const sharedStateTaskId = scheduleRow?.task_id ?? linkedTaskId;
@@ -11957,7 +11957,18 @@ function isUntouchedScheduleReview(row: TaskRow): boolean {
   return last?.by === SCHEDULE_SYNC_ACTOR && last.at === row.updated_at;
 }
 
-function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: string): void {
+/**
+ * The bot behind a schedule write, or null for human/CEO. Reads only what this
+ * request claims (body fields, token-bound peer / `X-Peer-Id`), never the
+ * stored `updated_by` or a server default: those would turn a dashboard close
+ * into a bot close.
+ */
+function scheduleSyncActor(body: Record<string, unknown>, headerActorId?: string | null): string | null {
+  return botActorIdsForCompletionGuard(body, headerActorId)[0]
+    ?? (completionGuardActorRole(body) === "bot" ? "hubbot" : null);
+}
+
+function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: string, actor?: string | null): void {
   if (!Number.isInteger(taskId) || Number(taskId) <= 0) return;
   const id = Number(taskId);
   const activeSchedules = Number((db.query(
@@ -11994,10 +12005,12 @@ function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: stri
   ).get(id) as { cnt: number }).cnt);
   if (totalSchedules + totalSeries > 0) {
     // CEO completion policy, same ownership predicate as handlePatchTask:
-    // auto_created = 0 is user-owned, so finishing its schedules only asks for
-    // review. A schedule PATCH must never complete what a task PATCH would 403.
+    // auto_created = 0 is user-owned, so a bot finishing its schedules only asks
+    // for review. A schedule PATCH must never complete what a task PATCH would
+    // 403; a human closing the last schedule is the confirmation itself.
     const task = getTaskById(id);
-    if (task?.auto_created === 0) {
+    const isBot = actor ? isBotActor(botActorIdsForCompletionGuard({ actor }), null) : false;
+    if (isBot && task?.auto_created === 0) {
       if (task.status !== "review" && task.status !== "done") {
         const updatesJson = appendTaskUpdate(task.updates_json, {
           at: nowIso,
@@ -12182,7 +12195,7 @@ function assignableBotScheduleBots(): Array<Record<string, unknown>> {
     });
 }
 
-function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
+function insertBotSchedule(body: Record<string, unknown>, headerActorId?: string | null): BotScheduleRow {
   const bot = resolveBotScheduleBot(body.bot_id);
   const theme = requiredBotScheduleText(body.theme, "theme");
   const title = requiredBotScheduleText(body.title, "title");
@@ -12214,7 +12227,7 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
       [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
     );
     const scheduleId = Number(result.lastInsertRowid);
-    syncTaskFromLinkedItems(taskId, now);
+    syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }));
     insertActivityEvent({
       kind: "schedule",
       objectKey: objectThreadKey("schedule", scheduleId),
@@ -12230,7 +12243,7 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
   return row;
 }
 
-function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unknown>): BotScheduleRow {
+function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unknown>, headerActorId?: string | null): BotScheduleRow {
   let botId = existing.bot_id;
   if (hasOwnKey(body, "bot_id")) botId = resolveBotScheduleBot(body.bot_id).id;
   let theme = existing.theme;
@@ -12334,9 +12347,10 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
         payload: { action: reArm ? "re_arm" : "update", schedule_id: existing.id, status, scheduled_at: scheduledAt },
       });
     }
-    syncTaskFromLinkedItems(effectiveTaskId, now);
+    const syncActor = scheduleSyncActor(body, headerActorId);
+    syncTaskFromLinkedItems(effectiveTaskId, now, syncActor);
     if (previousTaskId !== null && previousTaskId !== effectiveTaskId) {
-      syncTaskFromLinkedItems(previousTaskId, now);
+      syncTaskFromLinkedItems(previousTaskId, now, syncActor);
     }
   })();
   const row = getBotScheduleRow(existing.id);
@@ -12386,10 +12400,10 @@ function findMatchingActiveBotSchedule(
   return null;
 }
 
-function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow; created: boolean } {
+function upsertBotSchedule(body: Record<string, unknown>, headerActorId?: string | null): { row: BotScheduleRow; created: boolean } {
   const id = normalizeBotScheduleId(body.id, "id");
   const existing = id ? getBotScheduleRow(id) : null;
-  if (existing) return { row: updateBotScheduleRow(existing, body), created: false };
+  if (existing) return { row: updateBotScheduleRow(existing, body, headerActorId), created: false };
   const createOnly = body.create_only === true;
   if (id === null && !createOnly) {
     const bot = resolveBotScheduleBot(body.bot_id);
@@ -12407,10 +12421,10 @@ function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow
       incomingTaskId,
     );
     if (matched) {
-      return { row: updateBotScheduleRow(matched, body), created: false };
+      return { row: updateBotScheduleRow(matched, body, headerActorId), created: false };
     }
   }
-  return { row: insertBotSchedule(body), created: true };
+  return { row: insertBotSchedule(body, headerActorId), created: true };
 }
 
 type BotScheduleSeriesRecurrenceKind = "daily" | "weekly" | "weekdays";
@@ -12739,7 +12753,7 @@ function normalizeSeriesInput(body: Record<string, unknown>, existing?: BotSched
   };
 }
 
-function insertBotScheduleSeries(body: Record<string, unknown>): BotScheduleSeriesRow {
+function insertBotScheduleSeries(body: Record<string, unknown>, headerActorId?: string | null): BotScheduleSeriesRow {
   const input = normalizeSeriesInput(body);
   const explicitTaskId = hasExplicitLinkedTaskId(body) ? normalizeExistingLinkedTaskId(body.task_id) : null;
   const now = new Date().toISOString();
@@ -12757,7 +12771,7 @@ function insertBotScheduleSeries(body: Record<string, unknown>): BotScheduleSeri
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, taskId, input.room_id, input.active ? 1 : 0, input.actor, input.actor, now, now],
     );
-    syncTaskFromLinkedItems(taskId, now);
+    syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }));
     return getBotScheduleSeriesRow(Number(result.lastInsertRowid))!;
   })();
 }
@@ -12784,7 +12798,7 @@ function mergedSeriesRow(existing: BotScheduleSeriesRow, input: ReturnType<typeo
   };
 }
 
-function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<string, unknown>): BotScheduleSeriesRow {
+function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<string, unknown>, headerActorId?: string | null): BotScheduleSeriesRow {
   const input = normalizeSeriesInput(body, existing);
   const explicitTaskId = hasExplicitLinkedTaskId(body) ? normalizeExistingLinkedTaskId(body.task_id) : null;
   const merged = mergedSeriesRow(existing, input);
@@ -12805,9 +12819,10 @@ function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<st
       `UPDATE bot_schedule_series SET bot_id=?, theme=?, title=?, why=?, details=?, recurrence_kind=?, time_of_day=?, days_of_week_json=?, timezone=?, duration_min=?, start_date=?, until_date=?, task_id=?, room_id=?, active=?, updated_by=?, updated_at=? WHERE id=?`,
       [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, taskId, input.room_id, input.active ? 1 : 0, input.actor, now, existing.id],
     );
-    syncTaskFromLinkedItems(taskId, now);
+    const syncActor = scheduleSyncActor(body, headerActorId);
+    syncTaskFromLinkedItems(taskId, now, syncActor);
     if (existing.task_id !== null && existing.task_id !== taskId) {
-      syncTaskFromLinkedItems(existing.task_id, now);
+      syncTaskFromLinkedItems(existing.task_id, now, syncActor);
     }
     return getBotScheduleSeriesRow(existing.id)!;
   })();
@@ -12819,16 +12834,16 @@ function notifyScheduleSeriesRevision(): void {
   for (const controller of dashboardSubscribers) push(controller, payload);
 }
 
-function handlePostScheduleSeries(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
-  const row = insertBotScheduleSeries(body);
+function handlePostScheduleSeries(body: Record<string, unknown>, headerActorId?: string | null): { payload: Record<string, unknown>; status: number } {
+  const row = insertBotScheduleSeries(body, headerActorId);
   notifyScheduleSeriesRevision();
   return { payload: { ok: true, series: botScheduleSeriesToPublic(row, true) }, status: 201 };
 }
 
-function handlePatchScheduleSeries(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+function handlePatchScheduleSeries(id: number, body: Record<string, unknown>, headerActorId?: string | null): Record<string, unknown> | null {
   const existing = getBotScheduleSeriesRow(id);
   if (!existing) return null;
-  const row = updateBotScheduleSeries(existing, body);
+  const row = updateBotScheduleSeries(existing, body, headerActorId);
   notifyScheduleSeriesRevision();
   return { ok: true, series: botScheduleSeriesToPublic(row, true) };
 }
@@ -12944,7 +12959,7 @@ function seriesRowFromBodyForSplit(oldRow: BotScheduleSeriesRow, body: Record<st
   };
 }
 
-function handleSplitScheduleSeries(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+function handleSplitScheduleSeries(id: number, body: Record<string, unknown>, headerActorId?: string | null): Record<string, unknown> | null {
   const existing = getBotScheduleSeriesRow(id);
   if (!existing) return null;
   let splitDate = typeof body.split_date === "string" && body.split_date.trim() ? normalizeSeriesLocalDate(body.split_date, "split_date") : "";
@@ -12999,9 +13014,11 @@ function handleSplitScheduleSeries(id: number, body: Record<string, unknown>): R
     for (const exception of future) {
       db.run("UPDATE bot_schedule_exceptions SET series_id = ?, updated_at = ? WHERE id = ?", [successorId, now, exception.id]);
     }
-    syncTaskFromLinkedItems(successor.task_id, now);
+    const patch = typeof body.new_series === "object" && body.new_series !== null ? body.new_series as Record<string, unknown> : {};
+    const syncActor = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor(patch);
+    syncTaskFromLinkedItems(successor.task_id, now, syncActor);
     if (existing.task_id !== null && (existing.task_id !== successor.task_id || predecessorActiveChanged)) {
-      syncTaskFromLinkedItems(existing.task_id, now);
+      syncTaskFromLinkedItems(existing.task_id, now, syncActor);
     }
     return getBotScheduleSeriesRow(successorId)!;
   })();
@@ -13604,9 +13621,9 @@ function compactInternalRecentDoneSchedules(): Array<Record<string, unknown>> {
   });
 }
 
-function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
+function handlePostBotSchedule(body: Record<string, unknown>, headerActorId?: string | null): { payload: Record<string, unknown>; status: number } {
   normalizeMutationId(body);
-  const result = upsertBotSchedule(body);
+  const result = upsertBotSchedule(body, headerActorId);
   const schedule = botScheduleToPublic(result.row);
   emitDelta("schedule", { schedule, created: result.created, ...mutationEchoFields(body) });
   broadcastSnapshot();
@@ -13616,11 +13633,11 @@ function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record
   };
 }
 
-function handlePatchBotSchedule(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+function handlePatchBotSchedule(id: number, body: Record<string, unknown>, headerActorId?: string | null): Record<string, unknown> | null {
   normalizeMutationId(body);
   const existing = getBotScheduleRow(id);
   if (!existing) return null;
-  const row = updateBotScheduleRow(existing, body);
+  const row = updateBotScheduleRow(existing, body, headerActorId);
   const schedule = botScheduleToPublic(row);
   emitDelta("schedule", { schedule, created: false, ...mutationEchoFields(body) });
   broadcastSnapshot();
@@ -24634,7 +24651,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       const scheduleSeriesExceptionsRoute = /^\/api\/schedule-series\/(\d+)\/exceptions$/.exec(path);
       const scheduleSeriesSplitRoute = /^\/api\/schedule-series\/(\d+)\/split$/.exec(path);
       if (method === "PATCH" && scheduleSeriesMutationRoute) {
-        const result = handlePatchScheduleSeries(Number(scheduleSeriesMutationRoute[1]), body);
+        const result = handlePatchScheduleSeries(Number(scheduleSeriesMutationRoute[1]), body, boundPeerIdFor(req) ?? peerActorIdFromRequest(req));
         if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
         return Response.json(result);
       }
@@ -24644,7 +24661,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(result, { status: 201 });
       }
       if (method === "POST" && scheduleSeriesSplitRoute) {
-        const result = handleSplitScheduleSeries(Number(scheduleSeriesSplitRoute[1]), body);
+        const result = handleSplitScheduleSeries(Number(scheduleSeriesSplitRoute[1]), body, boundPeerIdFor(req) ?? peerActorIdFromRequest(req));
         if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
         return Response.json(result, { status: 201 });
       }
@@ -24656,7 +24673,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(handlePatchTask(Number(taskRoute[1]), body, { actorId: boundActor ?? peerActorIdFromRequest(req) }));
       }
       if (method === "PATCH" && scheduleRoute) {
-        const result = handlePatchBotSchedule(Number(scheduleRoute[1]), body);
+        const result = handlePatchBotSchedule(Number(scheduleRoute[1]), body, boundPeerIdFor(req) ?? peerActorIdFromRequest(req));
         if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
         return Response.json(result);
       }
@@ -24689,11 +24706,11 @@ async function route(req: Request, url: URL): Promise<Response> {
           bindPeerIdentity(req, body, ROOM_CREATOR_KEYS);
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
         case "/api/schedule-series": {
-          const result = handlePostScheduleSeries(body);
+          const result = handlePostScheduleSeries(body, boundPeerIdFor(req) ?? peerActorIdFromRequest(req));
           return Response.json(result.payload, { status: result.status });
         }
         case "/api/schedules": {
-          const result = handlePostBotSchedule(body);
+          const result = handlePostBotSchedule(body, boundPeerIdFor(req) ?? peerActorIdFromRequest(req));
           return Response.json(result.payload, { status: result.status });
         }
         case "/api/tasks": {
