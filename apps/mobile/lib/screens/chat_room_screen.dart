@@ -20,6 +20,7 @@ import '../services/hub_api_client.dart';
 import '../services/media_viewer_service.dart';
 import '../services/voice_service.dart';
 import '../state/hub_controller.dart';
+import '../state/job_cards_feed.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/approval_form_widget.dart';
@@ -28,6 +29,7 @@ import '../widgets/bot_avatar.dart';
 import '../widgets/bot_voice_picker_sheet.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/hubbot_report_card.dart';
+import '../widgets/job_card.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
 import '../widgets/link_safety_sheet.dart';
@@ -38,6 +40,7 @@ import 'board_tab.dart';
 import 'hubbot_ops_sheet.dart';
 import 'hubbot_report_viewer_screen.dart';
 import 'hubbot_settings_sheet.dart';
+import 'job_progress_sheet.dart';
 import 'voice_call_screen.dart';
 part 'chat_room/chat_room_helpers.dart';
 part 'chat_room/chat_room_sheets.dart';
@@ -46,6 +49,7 @@ part 'chat_room/chat_room_prefs_and_tools.dart';
 part 'chat_room/chat_room_attachments_and_send.dart';
 part 'chat_room/chat_room_banners_and_chrome.dart';
 part 'chat_room/chat_room_inspector_sheet.dart';
+part 'chat_room/chat_room_job_cards.dart';
 part 'chat_room/chat_room_timeline.dart';
 
 typedef PendingAttachmentPicker = Future<List<PendingAttachment>> Function();
@@ -383,6 +387,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   final _scrollCtrl = ScrollController();
   final _searchCtrl = TextEditingController();
   final _searchFocusNode = FocusNode();
+  final _jobCards = JobCardsFeed();
 
   bool _sending = false;
   bool _interrupting = false;
@@ -1697,6 +1702,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     widget.controller.setOpenRoom(null);
     _scrollCtrl.removeListener(_onScroll);
     _searchFocusNode.dispose();
+    _jobCards.dispose();
     _searchCtrl.dispose();
     _scrollCtrl.dispose();
     _textFocus.dispose();
@@ -2589,6 +2595,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       fullTimeline,
       _chatWindowLimit,
     );
+    _watchJobs(timeline);
     final hiddenOlderCount = fullTimeline.length - timeline.length;
     final hasServerMore = widget.controller.hasMoreForRoom(widget.roomId);
     final repliesByParentId = _buildRepliesByParentId(fullTimeline);
@@ -4554,18 +4561,23 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             }
 
                             if (cursor < timeline.length) {
-                              return _buildTimelineItem(
-                                context,
-                                s: s,
-                                timeline: timeline,
-                                index: cursor,
-                                msgById: msgById,
-                                repliesByParentId: repliesByParentId,
-                                isDark: isDark,
-                                isGroup: isGroup || isTaskTopic,
-                                leadingOffset: leadingOffset,
-                                totalListItems: totalListItems,
-                                activeSearchMsgId: activeSearchMsgId,
+                              return _withJobCards(
+                                s,
+                                timeline,
+                                cursor,
+                                _buildTimelineItem(
+                                  context,
+                                  s: s,
+                                  timeline: timeline,
+                                  index: cursor,
+                                  msgById: msgById,
+                                  repliesByParentId: repliesByParentId,
+                                  isDark: isDark,
+                                  isGroup: isGroup || isTaskTopic,
+                                  leadingOffset: leadingOffset,
+                                  totalListItems: totalListItems,
+                                  activeSearchMsgId: activeSearchMsgId,
+                                ),
                               );
                             }
                             cursor -= timeline.length;
@@ -4591,35 +4603,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                               );
                             }
 
-                            return Center(
-                              child: Container(
-                                margin: const EdgeInsets.only(top: 8),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 11,
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: isDark
-                                      ? AppColors.darkCard
-                                      : Colors.black.withValues(alpha: 0.06),
-                                  borderRadius: BorderRadius.circular(999),
-                                  border: isDark
-                                      ? Border.all(color: AppColors.darkBorder)
-                                      : null,
-                                ),
-                                child: Text(
-                                  s.t(
-                                    '외 $extraTypingCount명 답변 준비 중…',
-                                    '+$extraTypingCount more preparing replies…',
-                                  ),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: cs.onSurface.withValues(
-                                      alpha: isDark ? 0.80 : 0.78,
-                                    ),
-                                  ),
-                                ),
-                              ),
+                            return _MoreTypingPill(
+                              s: s,
+                              count: extraTypingCount,
                             );
                           },
                         ),

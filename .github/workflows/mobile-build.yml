@@ -56,7 +56,17 @@ jobs:
 
       - name: Run unit & widget tests (PR)
         if: github.event_name == 'pull_request'
+        env:
+          JOB_CARD_SHOTS_DIR: /tmp/ui-shots/app-job-cards
         run: flutter test
+
+      - name: Keep screenshots (PR)
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-screenshots
+          path: /tmp/ui-shots
+          if-no-files-found: ignore
 
   android-apk:
     if: github.event_name != 'pull_request'
