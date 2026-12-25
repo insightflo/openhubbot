@@ -15874,3 +15874,20 @@ fn room_focus_matches_string_task_id_and_title_tags() {
         assert!(!focus.matches(&entry), "{entry}");
     }
 }
+
+#[test]
+fn onboarding_status_block_surfaces_next_step_and_vanishes_when_complete() {
+    let block = format_onboarding_status_context_block(Some(&serde_json::json!({
+        "next_step": "first_room", "completed_count": 2, "total_steps": 5,
+        "online_external_bot_count": 1
+    })));
+    assert!(block.contains("onboarding_status"), "{block}");
+    assert!(block.contains("next_step=first_room"), "{block}");
+    assert!(block.contains("2/5"), "{block}");
+
+    let complete = serde_json::json!({
+        "next_step": null, "completed_count": 5, "total_steps": 5
+    });
+    assert_eq!(format_onboarding_status_context_block(Some(&complete)), "");
+    assert_eq!(format_onboarding_status_context_block(None), "");
+}

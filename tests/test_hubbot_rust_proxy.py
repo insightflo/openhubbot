@@ -70,6 +70,7 @@ SNAPSHOT_HUBBOT_KEYS = {
 }
 
 INTERNAL_CONTEXT_KEYS = {
+    "onboarding_status",
     "config",
     "mode",
     "peers",

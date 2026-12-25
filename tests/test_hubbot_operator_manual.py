@@ -23,6 +23,9 @@ SERVICE_ONLY_FLAGS = {"system-prompt"}
 TOOLS_PATH = ROOT / "services/hubbot-rust/crates/hubbot-rig/src/tools.rs"
 
 KNOWN_NON_TOOL_IDENTIFIERS = {
+    "hubbot_onboarding",  # skill id
+    "next_step",  # context field
+    "onboarding_status",  # context field
     "env_and_state",
     "auto_approve",
     "host_name",

@@ -343,6 +343,7 @@ pub struct SystemPromptInput {
     /// Compact `[통합 업무 원장 타임라인 뷰]` block (max 15 rows) rendered when
     /// the broker context carries schedule rows linked to unified task items.
     pub unified_task_timeline_block: String,
+    pub onboarding_status_block: String,
     pub hub_capabilities_block: String,
     pub shared_states_block: String,
     /// Untrusted, read-only cross-room activity digest (direct:hubbot/routines).
@@ -420,6 +421,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.skill_section);
     push_if_nonempty(&mut lines, &input.jobs_context_block);
     push_if_nonempty(&mut lines, &input.pending_approvals_block);
+    push_if_nonempty(&mut lines, &input.onboarding_status_block);
     push_if_nonempty(&mut lines, &input.hub_capabilities_block);
     push_if_nonempty(&mut lines, &input.shared_states_block);
     push_if_nonempty(&mut lines, &input.cross_room_activity_block);
