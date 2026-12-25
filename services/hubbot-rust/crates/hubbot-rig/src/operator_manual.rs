@@ -37,6 +37,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
 - 업무 완료: update_task로 status=done을 지정하려면 evidence(메시지 #id·대표님 확인·URL·산출물 경로)가 필요하고, 근거가 없으면 review로 둡니다. 허브봇은 actor=hubbot으로 식별되므로 사람이 직접 만든 업무의 사람 완료 확인 정책을 우회할 수 없으며 done 확정은 대시보드에서 사람이 합니다.
 - 결정 카드: create_decision_card로 사람 승인 카드를 올릴 때 주제·업무 관련 결정은 task_id(업무 ID, 0보다 큼)를 지정해 카드가 1:1 DM(direct:hubbot / direct:<bot>)이 아닌 업무방(task:<id>)으로 라우팅되게 합니다. 승인 레코드에는 relay_room_id가 기록되어 카드가 렌더될 방을 결정합니다.
+- 일일 원장: 컨텍스트의 today_summary는 사용자 시간대 기준 오늘 완료 업무·완료 일정·미완료(지연 포함) 일정의 읽기 전용 요약이며 진행 보고의 기준입니다. 업무를 done으로 바꿔도 아직 시각이 오지 않은 미래 일정은 닫히지 않습니다.
 
 공통 규칙:
 - 토큰·비밀값은 결과·로그에 남기지 않습니다. env 파일은 chmod 600으로 보호합니다.

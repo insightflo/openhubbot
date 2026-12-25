@@ -37,6 +37,8 @@ TOKEN = "test-task-schedule-sync-token"
 BASE_DT = datetime(2027, 6, 1, 6, 0, 0, tzinfo=timezone.utc)
 DUE = "2027-06-01T06:00:00.000Z"
 SWEEP_AT = "2027-06-01T06:05:00.000Z"
+# Past relative to the real clock: the done cascade only closes due slots.
+PAST_DUE = "2026-06-01T06:00:00.000Z"
 
 
 def _free_port() -> int:
@@ -263,7 +265,7 @@ class TaskScheduleSyncTestCase(unittest.TestCase):
 class TaskDoneClosesLinkedSchedulesTests(TaskScheduleSyncTestCase):
     def test_done_cascade_idempotent_repatch_and_sweep_autoclose(self) -> None:
         bot_id = self.create_peer("CascadeBot")
-        schedule = self.create_schedule(bot_id, title="완료 캐스케이드 일정")
+        schedule = self.create_schedule(bot_id, title="완료 캐스케이드 일정", scheduled_at=PAST_DUE)
         task_id = int(schedule["task_id"])
         self.assertEqual(self.task_status(task_id), "queued")
 
@@ -281,7 +283,10 @@ class TaskDoneClosesLinkedSchedulesTests(TaskScheduleSyncTestCase):
 
         # 3) A stale pending row re-opened behind a done task is auto-closed by
         #    the wakeup sweep's terminal-parent guard instead of skipping forever.
-        self.sqlite_exec("UPDATE bot_schedules SET status = 'pending' WHERE id = ?", (schedule["id"],))
+        #    The sweep clock is fixed at SWEEP_AT, so move the slot into its window.
+        self.sqlite_exec(
+            "UPDATE bot_schedules SET status = 'pending', scheduled_at = ? WHERE id = ?", (DUE, schedule["id"])
+        )
         sweep = self.sweep(bot_id=bot_id)
         self.assertEqual(sweep["woken"], [])
         self.assertEqual(
@@ -296,7 +301,7 @@ class TaskDoneClosesLinkedSchedulesTests(TaskScheduleSyncTestCase):
 
     def test_startup_reconciliation_heals_stale_pending_rows(self) -> None:
         bot_id = self.create_peer("StartupHealBot")
-        schedule = self.create_schedule(bot_id, title="재시작 치유 일정")
+        schedule = self.create_schedule(bot_id, title="재시작 치유 일정", scheduled_at=PAST_DUE)
         task_id = int(schedule["task_id"])
 
         self.patch_task(task_id, {"status": "done"})

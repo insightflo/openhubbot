@@ -1347,7 +1347,10 @@ class TaskTopicSplitTests(unittest.TestCase):
         human_id = self._create_human("Boss")
         bot_id = self._register_bot("OnlyReceiptBot", pid=4289)
         self._say(bot_id, human_id, f"direct:{bot_id}", "✅ 확인된 1건을 모두 실행했습니다. (성공 1건)")
-        self.assertIn("확인된", self._auto_title(bot_id))
+        title = self._auto_title(bot_id)
+        self.assertNotIn("확인된", title)
+        self.assertNotIn("✅", title)
+        self.assertEqual(title, "주제 분리 업무")
 
     # --- auto_split_task_enabled: default-off central hub gate (Track H1) ---
 
