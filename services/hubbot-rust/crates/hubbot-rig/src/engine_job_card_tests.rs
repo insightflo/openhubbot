@@ -28,19 +28,37 @@ struct CardModel {
 }
 
 impl CardModel {
+    /// `paced` holds each answer after a plan until its check was served.
     async fn start(
+        paced: bool,
         check: impl Fn(&str) -> Value + Send + Sync + 'static,
         work: impl Fn(usize, &str) -> Value + Send + Sync + 'static,
     ) -> Self {
         let work_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&work_calls);
+        let checks = AtomicUsize::new(0);
+        let plans = AtomicUsize::new(0);
         let server = MockHttpServer::start(move |request| {
             if request.body.contains("부탁받은 방향으로 가는지") {
-                return (200, check(&request.body));
+                let verdict = check(&request.body);
+                checks.fetch_add(1, Ordering::SeqCst);
+                return (200, verdict);
             }
-            // Leave the check, which runs beside the job, time to land.
-            std::thread::sleep(Duration::from_millis(120));
-            (200, work(calls.fetch_add(1, Ordering::SeqCst), &request.body))
+            // The check runs beside the job. Hold the next answer until it was
+            // served, plus a moment for the engine to store it.
+            let waited = Instant::now();
+            while paced
+                && checks.load(Ordering::SeqCst) < plans.load(Ordering::SeqCst)
+                && waited.elapsed() < Duration::from_secs(3)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            let answer = work(calls.fetch_add(1, Ordering::SeqCst), &request.body);
+            if answer.to_string().contains("todo_write") {
+                plans.fetch_add(1, Ordering::SeqCst);
+            }
+            (200, answer)
         })
         .await;
         Self { server, work_calls }
@@ -97,6 +115,7 @@ fn person_job() -> HubBotJobInput {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_job_that_leaves_the_request_is_flagged_and_told_to_return() {
     let model = CardModel::start(
+        true,
         |body| {
             let verdict = if body.contains("여행 후보") {
                 format!("{{\"off_request\": true, \"note\": \"{OFF_REQUEST_NOTE}\"}}")
@@ -168,6 +187,7 @@ async fn a_job_that_leaves_the_request_is_flagged_and_told_to_return() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_accepted_direction_is_no_longer_a_problem() {
     let model = CardModel::start(
+        false,
         |_| {
             openai_response_text(&format!(
                 "{{\"off_request\": true, \"note\": \"{OFF_REQUEST_NOTE}\"}}"
@@ -198,11 +218,24 @@ async fn an_accepted_direction_is_no_longer_a_problem() {
     assert_eq!(state().as_deref(), Some("accepted"));
     wait_for_terminal_job(&engine, job.id).await;
     assert_eq!(state().as_deref(), Some("accepted"));
+    // A verdict that lands after the end describes nothing the job can fix.
+    engine
+        .pool()
+        .save_job_direction(
+            job.id,
+            &crate::job_progress::JobDirection::new(
+                crate::job_progress::DirectionState::OffRequest,
+                "늦은 판정",
+            ),
+        )
+        .expect("late write is ignored");
+    assert_eq!(state().as_deref(), Some("accepted"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_job_without_steps_is_asked_for_them_once() {
     let model = CardModel::start(
+        false,
         |_| openai_response_text("{\"off_request\": false}"),
         |call, _| match call {
             0..=5 => openai_response_tool(&[("list_tasks", json!({"status": "all", "limit": call + 1}))]),
@@ -221,6 +254,7 @@ async fn a_long_job_without_steps_is_asked_for_them_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn work_nobody_asked_for_gets_no_card_and_no_extra_model_calls() {
     let model = CardModel::start(
+        false,
         |_| panic!("an unwatched job must not be checked"),
         |call, _| match call {
             0 => plan_call("여행", None),
@@ -240,9 +274,10 @@ async fn work_nobody_asked_for_gets_no_card_and_no_extra_model_calls() {
     assert_eq!(model.bodies().len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_detached_turn_card_points_at_the_message_that_asked() {
     let model = CardModel::start(
+        false,
         |_| openai_response_text("{\"off_request\": false}"),
         |call, _| match call {
             0 => plan_call("연말정산", None),
@@ -264,9 +299,10 @@ async fn a_detached_turn_card_points_at_the_message_that_asked() {
     assert_eq!(card["steps"][1]["title"], "연말정산 후보 모으기");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quick_job_without_steps_shows_no_card() {
     let model = CardModel::start(
+        false,
         |_| openai_response_text("{\"off_request\": false}"),
         |_, _| openai_response_text("바로 끝났어요."),
     )
