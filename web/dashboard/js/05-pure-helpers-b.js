@@ -743,7 +743,7 @@ function buildTodayExecutiveBrief(snap = {}) {
  const onlineBots = botList.filter(p => p && Boolean(p.online) && p.role !== 'human');
  const jumpItems = [];
  for (const ap of pendingApprovals.slice(0, 4)) {
-  jumpItems.push({ kind: 'approval', title: String(ap.title || ('Approval #' + ap.id)), meta: 'Pending Approval', summary: String(ap.summary || ap.action || ap.title || '').trim().slice(0, 80), requester: String(ap.requester_name || ap.requester || ''), target: { type: 'room', roomId: ap.room_id || resolveCanonicalApprovalRoomId(ap) || 'all', msgId: ap.relay_message_id || null } });
+  jumpItems.push({ kind: 'approval', title: String(ap.title || ('Approval #' + ap.id)), meta: 'Pending Approval', summary: String(ap.summary || ap.action || ap.title || '').trim().slice(0, 80), requester: String(ap.requester_name || ap.requester || ''), target: { type: 'room', roomId: ap.room_id || ap.relay_room_id || (ap.requester_id ? ('direct:' + ap.requester_id) : 'all'), msgId: ap.relay_message_id || null } });
  }
  for (const tk of highTasks.slice(0, 4)) {
   jumpItems.push({ kind: 'task', title: String(tk.title || ('Task #' + tk.id)), meta: String(tk.status || 'queued'), status: String(tk.status || 'queued'), assignee: String(tk.assignee || tk.assigned_to || ''), priority: String(tk.priority || ''), target: { type: 'task', taskId: tk.id } });
