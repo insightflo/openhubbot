@@ -7355,7 +7355,7 @@ impl HubBotEngine {
                 .unwrap_or_default();
             context.turn_room_id = Some(report_room_id.clone());
             let briefing_block = if meta.is_daily_briefing {
-                match tokio::time::timeout(context_timeout, self.broker.list_briefing_items(40))
+                match tokio::time::timeout(context_timeout, self.broker.list_briefing_items(BRIEFING_ITEMS_PER_POST))
                     .await
                 {
                     Ok(Ok(listed)) => {
@@ -7870,7 +7870,8 @@ impl HubBotEngine {
         // Producer routines with `notify_policy == "briefing"` (and not the
         // daily briefing consumer itself) enqueue their summary into
         // `hubbot_briefing_items` instead of interrupting the CEO room.
-        if !meta.is_daily_briefing && meta.notify_policy == "briefing" {
+        let is_incident = starts_with_incident_marker(&body);
+        if !meta.is_daily_briefing && meta.notify_policy == "briefing" && !is_incident {
             let enqueue_input = BriefingItemEnqueueInput {
                 bot_id: Some("hubbot".to_owned()),
                 source_room_id: Some(report_room_id.clone()),
@@ -7936,11 +7937,13 @@ impl HubBotEngine {
             };
         }
 
-        let post_text = format!(
-            "⏰ **[루틴 · {}]**\n\n{}",
-            clip_chars(&meta.title, 80),
-            body
-        );
+        let routine_title = clip_chars(&meta.title, 80);
+        // The broker rings for an outage only when its marker opens the first line.
+        let post_text = if is_incident {
+            format!("{}\n\n⏰ [루틴 · {routine_title}]", body.trim_start())
+        } else {
+            format!("⏰ **[루틴 · {routine_title}]**\n\n{body}")
+        };
         // The receipt/trace snapshot is taken just before posting so the
         // routine's `⏰ [루틴]` chat post and the durable `trace_json` row
         // describe the same execution.
@@ -11075,6 +11078,16 @@ fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
 fn is_bot_report_digestion_job(job: &HubBotJobRecord) -> bool {
     job.kind == HubBotJobKind::Background
         && (job.title.starts_with("봇 보고 통합 분석") || job.title.starts_with("봇 보고 분석"))
+}
+
+/// Daily briefing items read into one post; the broker allows at most 100.
+const BRIEFING_ITEMS_PER_POST: usize = 100;
+
+/// Whether `text` opens with `[장애]` or `[장애해소]`, as the broker's
+/// `parseIncidentMarker` requires before it rings.
+fn starts_with_incident_marker(text: &str) -> bool {
+    let first = text.trim_start();
+    first.starts_with("[장애]") || first.starts_with("[장애해소]")
 }
 
 /// Whether a bot-report digestion output asks for an explicit CEO decision

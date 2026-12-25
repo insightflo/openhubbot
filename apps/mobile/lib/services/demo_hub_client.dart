@@ -328,7 +328,8 @@ class DemoHubApiClient extends HubApiClient {
     'summary': p.summary,
     'host_id': p.hostId,
     'agent_id': p.agentId,
-    'muted': p.muted, 'notify_muted': p.notifyMuted, 'notify_mode': p.notifyMode,
+    'muted': p.muted,
+    'notify_muted': p.notifyMuted,
     'undelivered_count': p.undeliveredCount,
     'last_seen': p.lastSeen,
     'client_version': p.clientVersion,
@@ -478,7 +479,8 @@ class DemoHubApiClient extends HubApiClient {
     String? activityDetail,
     String? activityUpdatedAt,
     String? summary,
-    bool? muted, bool? notifyMuted, String? notifyMode,
+    bool? muted,
+    bool? notifyMuted,
     int? undeliveredCount,
     String? lastSeen,
     bool? updateAvailable,
@@ -516,7 +518,8 @@ class DemoHubApiClient extends HubApiClient {
       summary: summary ?? p.summary,
       hostId: p.hostId,
       agentId: p.agentId,
-      muted: muted ?? p.muted, notifyMuted: notifyMuted ?? p.notifyMuted, notifyMode: notifyMode ?? p.notifyMode,
+      muted: muted ?? p.muted,
+      notifyMuted: notifyMuted ?? p.notifyMuted,
       undeliveredCount: undeliveredCount ?? p.undeliveredCount,
       lastSeen: lastSeen ?? p.lastSeen,
       agentNames: p.agentNames,
@@ -4664,13 +4667,13 @@ class DemoHubApiClient extends HubApiClient {
   }
 
   @override
-  Future<PeerInfo?> setPeerNotifyMuted(String peerId, bool notifyMuted) => setPeerNotifyMode(peerId, notifyMuted ? 'off' : 'all');
-  @override
-  Future<PeerInfo?> setPeerNotifyMode(String peerId, String notifyMode) async {
+  Future<PeerInfo?> setPeerNotifyMuted(String peerId, bool notifyMuted) async {
     final idx = _peers.indexWhere((p) => p.id == peerId);
     if (idx < 0) return null;
-    final updated = _copyPeer(_peers[idx], notifyMuted: notifyMode == 'off', notifyMode: notifyMode);
-    _peers[idx] = updated; _emitSnapshot(); return updated;
+    final updated = _copyPeer(_peers[idx], notifyMuted: notifyMuted);
+    _peers[idx] = updated;
+    _emitSnapshot();
+    return updated;
   }
 
   @override

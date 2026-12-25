@@ -16854,6 +16854,7 @@ function dispatchBotHumanMessageAlerts(params: {
   const isTrustedDailyBriefing = params.senderId === HUBBOT_ID && params.isDailyBriefing;
   const isTrustedDecisionNeeded = params.senderId === HUBBOT_ID && params.decisionNeeded === true;
   let allowed = false;
+  let answersHuman = false;
   if (linkedApproval) {
     allowed = canDispatchNotify(senderMode, "approval");
   } else if (incidentMarker && !canDispatchNotify(senderMode, "incident_open")) {
@@ -16874,6 +16875,7 @@ function dispatchBotHumanMessageAlerts(params: {
     const firstBotReplyInHumanWindow = params.replyToId === null && !params.proactive
       ? isFirstBotReplyInHumanWindow(params.targetRoom, params.messageId, params.senderId)
       : false;
+    answersHuman = !params.proactive && (replyToHuman || firstBotReplyInHumanWindow);
     // P1 #2: Only HUBBOT_ID may bypass `decisions` mode as daily_briefing or decision_needed.
     const notifyKind = isTrustedDailyBriefing
       ? "daily_briefing"
@@ -16888,8 +16890,9 @@ function dispatchBotHumanMessageAlerts(params: {
   }
 
   if (!allowed) {
-    // Auto-enqueue proactive bot messages suppressed by `focus` or `decisions`
-    // (keeping `off` fully muted, and never enqueueing approvals, incidents,
+    // Auto-enqueue self-started bot messages suppressed by `focus` or `decisions`,
+    // flagged proactive or not: anything that does not answer the human would
+    // otherwise neither ring nor reach the briefing (keeping `off` fully muted, and never enqueueing approvals, incidents,
     // system notes, decision prompts, or daily briefings themselves).
     // Original message stays in its room.
     if (
@@ -16898,7 +16901,7 @@ function dispatchBotHumanMessageAlerts(params: {
       && !params.isSystemNote
       && !isTrustedDailyBriefing
       && !isTrustedDecisionNeeded
-      && params.proactive
+      && !answersHuman
       && (senderMode === "focus" || senderMode === "decisions")
     ) {
       try {

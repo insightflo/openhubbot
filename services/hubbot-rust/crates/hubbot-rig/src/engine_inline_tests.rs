@@ -16397,6 +16397,57 @@ async fn silent_bot_report_digestion_drains_digest_origins() {
 }
 
 #[tokio::test]
+async fn routine_incident_posts_at_once_with_the_marker_on_its_first_line() {
+    for policy in ["changes_only", "briefing"] {
+        let llm = MockHttpServer::start(|_| {
+            (
+                200,
+                openai_response_text("[장애] 뮤즈1 업무 #190\n3번 깨워도 그대로입니다."),
+            )
+        })
+        .await;
+        let broker = MockHttpServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => {
+                (200, json!({"peers": [], "rooms": [], "tasks": []}))
+            }
+            ("POST", "/api/hubbot/internal/post") => (200, json!({"ok": true, "message_id": 5})),
+            _ => (200, json!({"ok": true})),
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let result = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: json!({
+                    "id": 4,
+                    "title": "멈춘 봇 깨우기",
+                    "prompt": "멈춘 봇을 깨운다",
+                    "notify_policy": policy,
+                    "allow_bot_outreach": true,
+                }),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(15_000),
+            })
+            .await;
+        assert!(result.posted, "{policy}: {result:?}");
+        let requests = broker.requests();
+        let post = requests
+            .iter()
+            .find(|req| req.path == "/api/hubbot/internal/post")
+            .expect("incident post");
+        let body: Value = serde_json::from_str(&post.body).expect("post body");
+        let text = body["text"].as_str().expect("post text");
+        assert!(text.starts_with("[장애] 뮤즈1 업무 #190\n"), "{text}");
+        assert!(text.contains("[루틴 · 멈춘 봇 깨우기]"), "{text}");
+        assert!(
+            !requests
+                .iter()
+                .any(|req| req.path.ends_with("/briefing-items"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn daily_briefing_failures_return_error_and_never_ack() {
     let pending_json = json!({
         "ok": true,

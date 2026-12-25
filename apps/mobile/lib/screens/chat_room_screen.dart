@@ -30,7 +30,7 @@ import '../widgets/hub_auth_sheet.dart';
 import '../widgets/hubbot_report_card.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
-import '../widgets/link_safety_sheet.dart'; import '../widgets/notify_mode_selector.dart';
+import '../widgets/link_safety_sheet.dart';
 import '../widgets/rich_message_body.dart';
 import '../widgets/typing_dots.dart';
 import '../widgets/voice_settings_sheet.dart';
@@ -3659,7 +3659,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           color: notifyPeer.notifyMuted
                               ? accentColor
                               : amberColor,
-                          label: '${s.t('알림 모드', 'Alerts')}: ${notifyModeLabel(notifyPeer.notifyMode, english: s.isEnglish)}',
+                          label: notifyPeer.notifyMuted
+                              ? s.t('알림 켜기', 'Unmute alerts')
+                              : s.t('알림 끄기', 'Mute alerts'),
                         ),
                       ),
                     if (hubbot != null && hubbot.isAutonomous)
@@ -3927,7 +3929,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           color: directPeer.notifyMuted
                               ? accentColor
                               : amberColor,
-                          label: '${s.t('알림 모드', 'Alerts')}: ${notifyModeLabel(directPeer.notifyMode, english: s.isEnglish)}',
+                          label: directPeer.notifyMuted
+                              ? s.t('알림 켜기', 'Unmute alerts')
+                              : s.t('알림 끄기', 'Mute alerts'),
                         ),
                       ),
                     );
