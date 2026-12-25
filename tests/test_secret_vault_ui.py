@@ -1405,7 +1405,7 @@ setValue($id('vaultBodyCurrentAdminKey'), 'db-initial-admin-key-1234');
 setValue($id('vaultBodyNewAdminKey'), 'db-rotated-admin-key-5678');
 setValue($id('vaultBodyConfirmAdminKey'), 'db-rotated-admin-key-5678');
 $id('vaultBodyAdminKeyChangeSubmitBtn').click();
-await waitUntil('token rotated', () => $V.getToken() && $V.getToken() !== oldToken);
+await waitUntil('token rotated', () => $V.getToken() && $V.getToken() !== oldToken && !$id('vaultBodyAdminKeyDetails').open && !$id('secretVaultBody').hidden);
 return {
  wrongErr,
  oldToken,
