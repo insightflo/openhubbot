@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/working_state.dart';
 import '../models/hubbot_provider_logic.dart';
 import '../services/app_update_service.dart';
 import '../services/attachment_image_cache.dart';
@@ -1408,8 +1409,7 @@ class HubController extends ChangeNotifier {
     if (normalized == 'all') return botPeers;
     if (normalized == 'direct:hubbot' ||
         (_hubbot?.roomId.trim() == normalized && normalized.isNotEmpty)) {
-      final hb = _hubbot;
-      return hb != null ? [hb.toVirtualPeerInfo()] : const <PeerInfo>[];
+      return [?_hubbot?.inRoom('direct:hubbot').toVirtualPeerInfo()];
     }
     if (normalized.startsWith('direct:')) {
       final p = peerById(normalized.substring(7));
@@ -1651,43 +1651,24 @@ class HubController extends ChangeNotifier {
     return out;
   }
 
-  /// Computes live typing/working/waiting/delivering peers for [roomId],
-  /// matching `dashboard.html`'s `roomTypingPeers()` with strict completion
-  /// guards so finished bots never linger as "typing".
+  /// Peers at work for [roomId], as in the dashboard's `roomTypingPeers()`.
   List<TypingPeerStatus> typingPeersForRoom(String roomId, {DateTime? now}) {
     final normalized = normalizeRoomId(roomId);
     final hb = _hubbot;
     final isHubBotRoom =
         normalized == 'direct:hubbot' ||
         (normalized.isNotEmpty && hb?.roomId.trim() == normalized);
-    if (isHubBotRoom) {
-      // HubBot is virtual (never in `_peers`), so emit exactly one status and
-      // never fall through to the generic peer loop.
-      if (hb == null || !hb.isWorking) return const [];
-      final ms = hb.activityUpdatedAt;
-      final since = ms == null
-          ? null
-          : DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
-      final detail = hb.activityDetail.trim();
-      return [
-        TypingPeerStatus(
-          peer: hb.toVirtualPeerInfo(),
-          name: hb.label,
-          phase: 'working',
-          label: detail.isNotEmpty ? detail : strings.t('입력 중…', 'Typing…'),
-          since: since,
-        ),
-      ];
-    }
+    if (isHubBotRoom) return [?_hubBotTypingStatus('direct:hubbot')];
     final members = roomMembers(roomId);
-    if (members.isEmpty) return const [];
-    final currentNow = now ?? DateTime.now();
-    final nowMs = currentNow.millisecondsSinceEpoch;
+    final hubBotHere = hb?.workingRooms?.contains(normalized) ?? false;
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
     final msgs = messagesForRoom(roomId);
     final isDirect = roomId.startsWith('direct:');
     const inferredWindowMs = 45 * 1000;
-    const explicitWindowMs = 5 * 60 * 1000;
-    final out = <TypingPeerStatus>[];
+    const afterAnswerQuietMs = 3000; // an answer ends the work a moment later
+    final out = <TypingPeerStatus>[
+      if (hubBotHere) ?_hubBotTypingStatus(normalized),
+    ];
 
     for (final bot in members) {
       if (!bot.isOnline || bot.isHuman || bot.muted) continue;
@@ -1706,28 +1687,26 @@ class HubController extends ChangeNotifier {
         }
       }
 
-      final awaitingReply = lastMeMs > 0 && lastBotMs < lastMeMs;
+      final awaitingReply = lastBotMs < lastMeMs;
       final ageSinceMe = lastMeMs > 0 ? (nowMs - lastMeMs) : 1 << 30;
       final awaitingRecent =
           awaitingReply && ageSinceMe >= -5000 && ageSinceMe < inferredWindowMs;
-      final awaitingExplicit =
-          awaitingReply && ageSinceMe >= -5000 && ageSinceMe < explicitWindowMs;
       final actSince = bot.activityUpdatedAt != null
           ? DateTime.tryParse(bot.activityUpdatedAt!)
           : null;
       final actSinceMs = actSince?.millisecondsSinceEpoch ?? 0;
-      final actFresh =
-          actSinceMs == 0 || (nowMs - actSinceMs) < explicitWindowMs;
+      // The hub itself ends activity that went silent: no age limit here.
       final actAfterBotReply =
-          lastBotMs == 0 || (actSinceMs > 0 && actSinceMs > lastBotMs + 2000);
+          lastBotMs == 0 ||
+          actSinceMs > lastBotMs + 2000 ||
+          nowMs - lastBotMs > afterAnswerQuietMs;
       final lastMeDt = lastMeMs > 0
           ? DateTime.fromMillisecondsSinceEpoch(lastMeMs)
           : null;
       final detail = bot.activityDetail.trim();
       final isQueueOnly = detail == '대기열 처리중';
       final showExplicit =
-          actFresh &&
-          (awaitingExplicit || (isDirect && actAfterBotReply && !isQueueOnly));
+          awaitingReply || (isDirect && actAfterBotReply && !isQueueOnly);
 
       String phase = '';
       String label = '';
@@ -1777,6 +1756,20 @@ class HubController extends ChangeNotifier {
       }
     }
     return out;
+  }
+
+  TypingPeerStatus? _hubBotTypingStatus(String roomId) {
+    final hb = _hubbot?.inRoom(roomId);
+    if (hb == null || !hb.isWorking) return null;
+    final ms = hb.activityUpdatedAt;
+    final label = hb.activityDetail.trim();
+    return TypingPeerStatus(
+      peer: hb.toVirtualPeerInfo(),
+      name: hb.label,
+      phase: 'working',
+      label: label.isEmpty ? strings.t('작업 중…', 'Working…') : label,
+      since: ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms),
+    );
   }
 
   bool hasMoreForRoom(String roomId) => _roomHasMore[roomId] ?? true;
@@ -4261,6 +4254,7 @@ class HubController extends ChangeNotifier {
             _sseSub = null;
             if (err is HubApiException && err.isAuthGate) {
               _reconnectTimer?.cancel();
+              _forgetActivity();
               _connectionState = HubConnectionState.error;
               notifyListeners();
               return;
@@ -4278,6 +4272,13 @@ class HubController extends ChangeNotifier {
           },
           cancelOnError: true,
         );
+  }
+
+  /// With the hub out of reach nobody knows who works. The next snapshot does.
+  void _forgetActivity() {
+    _reconnectNeedsSnapshotFetch = true;
+    _hubbot = _hubbot?.copyWith(activity: 'idle', activityDetail: '');
+    _peers = [for (final p in _peers) p.withoutActivity()];
   }
 
   void _scheduleReconnect(int epoch) {
@@ -4303,7 +4304,7 @@ class HubController extends ChangeNotifier {
     }
     final delayIdx = _reconnectAttempt.clamp(0, _reconnectDelays.length - 1);
     final delay = _reconnectDelays[delayIdx];
-    _reconnectAttempt++;
+    if (_reconnectAttempt++ > 0) _forgetActivity();
     _connectionState = HubConnectionState.reconnecting;
     notifyListeners();
 

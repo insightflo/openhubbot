@@ -2744,13 +2744,13 @@ class WatchdogGlobalQuietTests(HubBotOpsTestCase):
         self.assertFalse(held["posted"], held)
         self.assertGreaterEqual(held["new_alerts_count"], 1)
         self.assertIsNone(held["message"])
-        # Suppression must NOT consume the alert: exactly one chat post exists.
-        self.assertEqual(len(self.messages()), 1)
+        # Suppression must NOT consume the alert: the first post plus the card HubBot fronted.
+        self.assertEqual(len(self.messages()), 2)
 
         forced = self.scan({"force": True})
         self.assertTrue(forced["posted"], forced)
         self.assertGreaterEqual(forced["new_alerts_count"], 1)
-        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual(len(self.messages()), 3)
 
 
 class WatchdogHeaderCountTests(HubBotOpsTestCase):

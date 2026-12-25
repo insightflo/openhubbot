@@ -601,6 +601,20 @@ class RustTurnProxyTests(HubBotRustProxyTestCase):
             body["history"],
         )
 
+    def test_messages_fronted_for_other_bots_are_not_hubbots_own_history(self) -> None:
+        human = self.create_peer("Owner", "human")
+        bot = self.create_peer("AskBot", "coder")
+        for path, body in (
+            ("/api/approvals", {"requester_id": bot, "title": "배포"}),
+            ("/api/messages", {"from_id": bot, "to_id": human, "text": "[장애] 검색\n응답 없음"}),
+        ):
+            self.request("POST", path, body)
+        fronted = self.sqlite_one("SELECT COUNT(*) FROM messages WHERE from_id = 'hubbot' AND room_id = 'direct:hubbot'")
+        self.assertEqual(fronted, (2,))
+        self.wait_hub_reply(self.send_to_hubbot(human, "방금 온 건 뭐야?"))
+        history = self.rust.received("POST", "/internal/turn")[0]["body"]["history"]
+        self.assertEqual([row for row in history if row["role"] == "assistant"], [], history)
+
 
 class RustFallbackTests(HubBotRustProxyTestCase):
     def test_sidecar_500_surfaces_error_reply_without_ts_fallback(self) -> None:

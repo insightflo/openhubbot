@@ -225,7 +225,7 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
     def test_approval_from_peer_room_infers_recent_active_task_or_group_room_and_falls_back_to_direct(self) -> None:
         peer_ab = self._canonical_peer_room(self.bot_a, self.bot_b)
 
-        # No recent task:/grp: activity -> falls back to direct:<requester>
+        # No recent task:/grp: activity -> falls back to HubBot's own room
         _, fallback_ap = self._req(
             "POST",
             "/api/approvals",
@@ -238,7 +238,7 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
             expected=201,
         )
         fb_relay = self._message_by_id(fallback_ap["approval"]["relay_message_id"])
-        self.assertEqual(fb_relay["room_id"], f"direct:{self.bot_a}")
+        self.assertEqual((fb_relay["from_id"], fb_relay["room_id"]), ("hubbot", "direct:hubbot"))
 
         # Human sends a message to bot_a in task:7 -> peer:-sourced approval relays to task:7
         self._req(

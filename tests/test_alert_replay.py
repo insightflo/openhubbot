@@ -178,6 +178,13 @@ class AlertReplayTests(unittest.TestCase):
                 break
         return events
 
+    def _fronted_id(self, source_id: int) -> int:
+        """HubBot rings an incident another bot reported, in the message right after it."""
+        _, listing = self._req("GET", "/api/messages?limit=200", expected=200)
+        row = min((m for m in listing["messages"] if m["id"] > source_id), key=lambda m: m["id"])
+        self.assertEqual((row["from_id"], row["room_id"]), ("hubbot", "direct:hubbot"))
+        return int(row["id"])
+
     def test_incident_and_pending_approval_replay_without_subscribers(self) -> None:
         human_id = self._create_human()
         bot_id = self._create_bot("IncidentBot")
@@ -195,14 +202,14 @@ class AlertReplayTests(unittest.TestCase):
             {"from_id": bot_id, "to_id": human_id, "text": "[장애] db-primary\nconnection refused"},
             expected=201,
         )
-        inc1_id = int(inc1["id"])
+        inc1_id = self._fronted_id(int(inc1["id"]))
         _, inc2 = self._req(
             "POST",
             "/api/messages",
             {"from_id": bot_id, "to_id": human_id, "text": "[장애] api-edge\n502 spike"},
             expected=201,
         )
-        inc2_id = int(inc2["id"])
+        inc2_id = self._fronted_id(int(inc2["id"]))
         # 2) Create a pending approval card while NO mode=alerts client is connected.
         _, pending_res = self._req(
             "POST",
@@ -272,7 +279,7 @@ class AlertReplayTests(unittest.TestCase):
             {"from_id": bot_id, "to_id": human_id, "text": "[장애] cache-node\nalready read"},
             expected=201,
         )
-        inc_delivered_id = int(inc_delivered["id"])
+        inc_delivered_id = self._fronted_id(int(inc_delivered["id"]))
         self._req("POST", "/api/messages/read", {"ids": [inc_delivered_id]}, expected=200)
 
         _, inc_cleared = self._req(
@@ -281,7 +288,7 @@ class AlertReplayTests(unittest.TestCase):
             {"from_id": bot_id, "to_id": human_id, "text": "[장애] worker-pool\ncleared"},
             expected=201,
         )
-        inc_cleared_id = int(inc_cleared["id"])
+        inc_cleared_id = self._fronted_id(int(inc_cleared["id"]))
         self._sqlite_exec(
             "UPDATE messages SET unanswered_cleared_at = ? WHERE id = ?",
             ("2026-12-25T12:00:00.000Z", inc_cleared_id),
@@ -435,11 +442,11 @@ class AlertReplayTests(unittest.TestCase):
             {"from_id": bot_id, "to_id": human_id, "text": "[장애] billing-api\ntimeout"},
             expected=201,
         )
-        inc_id = int(inc["id"])
+        inc_id = self._fronted_id(int(inc["id"]))
         _, legacy_alert = _next_pair(legacy, inc_id)
         _, delta_alert = _next_pair(delta, inc_id)
-        self.assertEqual(legacy_alert, {"message_id": inc_id, "room_id": f"direct:{bot_id}"})
-        self.assertEqual(delta_alert, {"message_id": inc_id, "room_id": f"direct:{bot_id}"})
+        self.assertEqual(legacy_alert, {"message_id": inc_id, "room_id": "direct:hubbot"})
+        self.assertEqual(delta_alert, {"message_id": inc_id, "room_id": "direct:hubbot"})
 
         # 2) Pending approval card emits message then alert on BOTH legacy and delta streams.
         _, app_res = self._req(

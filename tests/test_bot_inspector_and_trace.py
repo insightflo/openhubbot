@@ -785,7 +785,8 @@ class HubBotInspectorRustProxyTests(BotInspectorTraceTestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(headers.get("cache-control"), "no-store")
 
-        job_requests = self.rust.received("GET", "/internal/jobs")
+        # The hub also asks which jobs run (view=card), on its own account.
+        job_requests = [row for row in self.rust.received("GET", "/internal/jobs") if "view=card" not in row["query"]]
         self.assertEqual(len(job_requests), 1, job_requests)
         request = job_requests[0]
         self.assertEqual(request["headers"].get("authorization"), f"Bearer {TOKEN}")

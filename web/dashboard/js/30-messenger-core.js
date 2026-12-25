@@ -53,7 +53,7 @@ function activeWorkForRoom(cfg) {
    if (aid) memberAgentKeys.add(hid + ':id:' + aid.toLowerCase());
   }
   if (isHost(peer)) hostIds.add(peer.id);
-  const act = peerActivity(peer);
+  const act = peerActivity(peer, cfg.id);
   if (act.state === 'working' || act.state === 'waiting') {
    const label = peerLabel(peer);
    items.push({
@@ -88,7 +88,7 @@ function activeWorkForRoom(cfg) {
  for (const hid of hostIds) {
   const host = byId.get(hid);
   if (!host || !online(host) || !isHost(host) || isMuted(host)) continue;
-  const hostAgents = Array.isArray(host.agents) ? host.agents : [];
+  const hostAgents = Array.isArray(host.agents) && !(typeof live !== 'undefined' && !live) ? host.agents : [];
   for (const agent of hostAgents) {
    if (!agent) continue;
    const st = text(agent.activity).trim().toLowerCase();
@@ -131,7 +131,7 @@ function workingBotsForRoom(cfg, raw) {
  for (const memberId of cfg.members) {
   const p = byId.get(memberId) || (text(memberId) === 'hubbot' ? peerOrHubBotById(memberId) : null);
   if (!p || !online(p) || isHuman(p) || isMuted(p)) continue;
-  const act = peerActivity(p);
+  const act = peerActivity(p, cfg.id);
   if (act.state === 'working' || act.state === 'waiting') {
    if (!seen.has(p.id)) { seen.add(p.id); out.push(p); }
   }
@@ -1738,7 +1738,8 @@ function markActiveRoomReadOnLeave(roomId, opts = {}) {
   else if (typeof renderMessengerSidebar === 'function') renderMessengerSidebar({ force: true });
  }
 }
-const EXPLICIT_ROOM_TYPING_WINDOW_MS = 5 * 60 * 1000;
+/** A bot's own answer ends its work a moment later; do not flash the sign in between. */
+const AFTER_ANSWER_QUIET_MS = 3000;
 const INFERRED_ROOM_TYPING_WINDOW_MS = 45 * 1000;
 function formatTypingElapsed(sinceMs) {
  if (!sinceMs) return '';
@@ -1755,10 +1756,12 @@ function hubBotOptimisticWorking() {
  if (typeof optimisticListForRoom !== 'function' || typeof optimisticMessages === 'undefined') return null;
  const pending = optimisticListForRoom(optimisticMessages, HUBBOT_ROOM_ID);
  if (!pending.length) return null;
- return { activity: 'working', activity_detail: t('입력 중…', 'Typing…'), activity_updated_at: Date.now() };
+ return { activity: 'working', activity_detail: t('작업 중…', 'Working…'), activity_updated_at: Date.now() };
 }
 function roomTypingPeers(cfg, raw) {
  if (!cfg || cfg.type === 'history') return [];
+ // Without the live stream nobody knows whether a bot still works.
+ if (typeof live !== 'undefined' && !live) return [];
  const now = Date.now(), allPeers = peers(), msgs = Array.isArray(raw) ? raw : [];
  const out = [];
  for (const memberId of cfg.members) {
@@ -1777,13 +1780,13 @@ function roomTypingPeers(cfg, raw) {
   }
   const awaitingReply = lastMeMs > 0 && lastBotMs < lastMeMs;
   const ageSinceMe = lastMeMs > 0 ? (now - lastMeMs) : Infinity;
-  const awaitingRecent = awaitingReply && ageSinceMe >= -5000 && ageSinceMe < INFERRED_ROOM_TYPING_WINDOW_MS;
-  const awaitingExplicit = awaitingReply && ageSinceMe >= -5000 && ageSinceMe < EXPLICIT_ROOM_TYPING_WINDOW_MS;
+  // HubBot always says itself whether it works; there is nothing to guess.
+  const awaitingRecent = text(memberId) !== 'hubbot' && awaitingReply && ageSinceMe >= -5000 && ageSinceMe < INFERRED_ROOM_TYPING_WINDOW_MS;
   const act = peerActivity(bot);
-  const actFresh = !act.since || (now - act.since) < EXPLICIT_ROOM_TYPING_WINDOW_MS;
-  const actAfterBotReply = lastBotMs === 0 || (act.since && act.since > lastBotMs + 2000);
+  // The hub itself ends activity that went silent, so its word needs no age limit here.
+  const actAfterBotReply = lastBotMs === 0 || (act.since && act.since > lastBotMs + 2000) || now - lastBotMs > AFTER_ANSWER_QUIET_MS;
   const isQueueOnly = text(act.detail).trim() === '대기열 처리중';
-  const showExplicit = act.explicit && actFresh && (awaitingExplicit || (cfg.type === 'direct' && actAfterBotReply && !isQueueOnly));
+  const showExplicit = act.explicit && (awaitingReply || (cfg.type === 'direct' && actAfterBotReply && !isQueueOnly));
   let phase = '', label = '', since = 0;
   if (showExplicit && act.state === 'waiting') {
    phase = 'waiting';
@@ -1807,17 +1810,21 @@ function roomTypingPeers(cfg, raw) {
  // Built-in HubBot emits the exact canonical typing entry shape every consumer reads
  // (syncTypingHost, makeTypingSidebarEl, workingBotsForRoom). Older hubs without
  // activity_updated_at fall back to "now" so the elapsed timer still starts cleanly.
- const hubRoom = text(cfg.id) === 'direct:hubbot' || (Array.isArray(cfg.members) && cfg.members.some(id => text(id) === 'hubbot'));
+ const hubRoomOwn = text(cfg.id) === 'direct:hubbot';
+ const hubRoom = hubRoomOwn || (Array.isArray(cfg.members) && cfg.members.some(id => text(id) === 'hubbot'));
  let hbTyping = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
  const hbOptimistic = hubRoom && (!hbTyping || hbTyping.activity !== 'working') && typeof hubBotOptimisticWorking === 'function' ? hubBotOptimisticWorking() : null;
  if (hbOptimistic && !(hbTyping && hbTyping.activity === 'working')) hbTyping = Object.assign({}, hbTyping || {}, hbOptimistic);
  if (hbTyping && !(hbTyping.activity === 'working')) hbTyping = null;
+ // Newer hubs name the rooms HubBot works for.
+ const hbRooms = hbTyping && !hbOptimistic && Array.isArray(hbTyping.working_rooms) ? hbTyping.working_rooms : null;
+ if (hbRooms && !hbRooms.includes(cfg.id)) hbTyping = null;
  // Same guard as !out.some((x) => x.id === 'hubbot'): never emit HubBot twice.
  if (hubRoom && hbTyping && !out.some(x => x.id === 'hubbot')) {
   const hbPeer = hubBotPeer(hbTyping);
   const hbStamp = hbTyping.activity_updated_at;
   const since = (typeof hbStamp === 'number' && hbStamp > 0) ? hbStamp : Date.now();
-  out.push({ bot: hbPeer, id: 'hubbot', name: hbPeer.display_name || '허브봇', phase: 'working', label: hbTyping.activity_detail || t('입력 중…', 'Typing…'), since });
+  out.push({ bot: hbPeer, id: 'hubbot', name: hbPeer.display_name || '허브봇', phase: 'working', label: (!(hbRooms && hbRooms.length > 1 && !hubRoomOwn) && hbTyping.activity_detail) || t('작업 중…', 'Working…'), since });
  }
  return out;
 }
@@ -1831,9 +1838,11 @@ function makeTypingSidebarEl(typingList, isDirect) {
  if (!typingList || !typingList.length) return null;
  const first = typingList[0];
  const span = el('span','ktm-room-prev typing ' + first.phase);
- const txt = isDirect
-  ? (first.phase === 'waiting' ? t('승인 대기 중…','Awaiting approval…') : (first.phase === 'queued' ? t('전달 중…','Delivering…') : t('답변 입력 중…','Typing reply…')))
-  : (typingList.length === 1 ? t(first.name + ' 입력 중…', first.name + ' is typing…') : t(first.name + ' 외 ' + (typingList.length - 1) + '명 입력 중…', first.name + ' +' + (typingList.length - 1) + ' typing…'));
+ const doing = first.phase === 'waiting' ? t('승인 대기 중…','Awaiting approval…')
+  : first.phase === 'queued' ? t('전달 중…','Delivering…')
+  : first.phase === 'thinking' ? t('답변 준비 중…','Preparing reply…') : t('작업 중…','Working…');
+ const others = typingList.length - 1;
+ const txt = isDirect ? doing : first.name + (others ? t(' 외 ' + others + '명', ' +' + others) : '') + ' · ' + doing;
  span.append(makeTypingDots(), el('span','',txt));
  return span;
 }

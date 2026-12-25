@@ -11,7 +11,7 @@ part 'hub_models/hubbot_decision_and_ops_models.dart';
 /// `app_update_available`.
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '0.8.77',
+  defaultValue: '0.8.78',
 );
 
 /// Distribution channel injected at build time via `--dart-define=DISTRIBUTION=play`.
@@ -2447,6 +2447,7 @@ class HubBotInfo {
     this.activity = 'idle',
     this.activityDetail = '',
     this.activityUpdatedAt,
+    this.workingRooms,
     this.summary = '',
     this.mode = 'builtin_stage1',
     this.provider = '',
@@ -2480,11 +2481,10 @@ class HubBotInfo {
   final String activity;
   final String activityDetail;
 
-  /// Epoch millis of the last activity transition, or `null` on older hubs.
-  ///
-  /// Backends emit `activity_updated_at` as an epoch-ms int; ISO-8601 strings
-  /// from sloppy hubs are still accepted defensively.
+  /// Epoch millis since when it works, or `null` on older hubs.
   final int? activityUpdatedAt;
+  /// Rooms it works for right now; `null` on hubs that do not say.
+  final List<String>? workingRooms;
   final String summary;
   final String mode;
   final String provider;
@@ -2514,9 +2514,7 @@ class HubBotInfo {
   /// Number of missions the hub is currently running.
   final int runningMissionsCount;
 
-  /// Built-in operating-pack skill ids the hub currently enables.
-  ///
-  /// Older hubs omit this field; an empty list hides the skill section.
+  /// Operating-pack skill ids in use; empty (older hubs) hides the section.
   final List<String> enabledSkills;
 
   /// Epoch millis (or ISO-8601 string) of the last Dreaming consolidation.
@@ -2533,9 +2531,7 @@ class HubBotInfo {
   }
 
   bool get isAutonomous => mode.trim().toLowerCase() == 'autonomous';
-
   bool get isWorking => activity.trim().toLowerCase() == 'working';
-
   bool get hasPendingAction => pendingAction?.isEmpty == false;
 
   /// Targeted copy used by optimistic working-state transitions.
@@ -2556,6 +2552,7 @@ class HubBotInfo {
       activity: activity ?? this.activity,
       activityDetail: activityDetail ?? this.activityDetail,
       activityUpdatedAt: activityUpdatedAt ?? this.activityUpdatedAt,
+      workingRooms: workingRooms,
       summary: summary,
       mode: mode,
       provider: provider,
@@ -2616,6 +2613,9 @@ class HubBotInfo {
       activity: _stringOrNull(json['activity']) ?? 'idle',
       activityDetail: _stringOrNull(json['activity_detail']) ?? '',
       activityUpdatedAt: _epochOrNull(json['activity_updated_at']),
+      workingRooms: json['working_rooms'] is List
+          ? _stringList(json['working_rooms'])
+          : null,
       summary: _stringOrNull(json['summary']) ?? '',
       mode: _stringOrNull(json['mode']) ?? 'builtin_stage1',
       provider: _stringOrNull(json['provider']) ?? '',

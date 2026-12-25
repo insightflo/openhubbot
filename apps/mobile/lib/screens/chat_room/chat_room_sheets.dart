@@ -195,7 +195,6 @@ class _LiveWorkItem {
   final DateTime? updatedAt;
   final bool isSubAgent;
   final String hostLabel;
-
   bool get isWaiting => activity == 'waiting';
 }
 

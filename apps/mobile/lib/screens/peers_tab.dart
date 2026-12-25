@@ -3948,7 +3948,7 @@ class _PeersTabState extends State<PeersTab> {
                       const SizedBox(height: 4),
                       Text(
                         isWorking
-                            ? '${s.t('입력 중…', 'Typing…')}${detail.isNotEmpty ? ' · $detail' : ''}'
+                            ? (detail.isEmpty ? s.t('작업 중…', 'Working…') : detail)
                             : summary,
                         key: const ValueKey('peers-hubbot-summary'),
                         maxLines: 2,

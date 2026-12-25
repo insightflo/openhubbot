@@ -295,6 +295,7 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .ktm-room-prev.typing{color:var(--cyan);font-weight:600;display:inline-flex;align-items:center;gap:5px}
 .ktm-room-prev.typing.waiting{color:var(--amber)}
 .ktm-room-prev.typing.queued{color:var(--teal)}
+:root[data-theme="light"] .ktm-room-prev.typing{color:var(--text)}
 .kt-typing-host{display:grid;gap:6px}
 .kt-typing-host:empty{display:none}
 .kt-typing-row{animation:ktTypingIn .18s ease-out}
@@ -10696,7 +10697,7 @@ function buildTodayExecutiveBrief(snap = {}) {
  const onlineBots = botList.filter(p => p && Boolean(p.online) && p.role !== 'human');
  const jumpItems = [];
  for (const ap of pendingApprovals.slice(0, 4)) {
-  jumpItems.push({ kind: 'approval', title: String(ap.title || ('Approval #' + ap.id)), meta: 'Pending Approval', summary: String(ap.summary || ap.action || ap.title || '').trim().slice(0, 80), requester: String(ap.requester_name || ap.requester || ''), target: { type: 'room', roomId: ap.room_id || (ap.requester_id ? ('direct:' + ap.requester_id) : 'all'), msgId: ap.relay_message_id || null } });
+  jumpItems.push({ kind: 'approval', title: String(ap.title || ('Approval #' + ap.id)), meta: 'Pending Approval', summary: String(ap.summary || ap.action || ap.title || '').trim().slice(0, 80), requester: String(ap.requester_name || ap.requester || ''), target: { type: 'room', roomId: ap.room_id || ap.relay_room_id || (ap.requester_id ? ('direct:' + ap.requester_id) : 'all'), msgId: ap.relay_message_id || null } });
  }
  for (const tk of highTasks.slice(0, 4)) {
   jumpItems.push({ kind: 'task', title: String(tk.title || ('Task #' + tk.id)), meta: String(tk.status || 'queued'), status: String(tk.status || 'queued'), assignee: String(tk.assignee || tk.assigned_to || ''), priority: String(tk.priority || ''), target: { type: 'task', taskId: tk.id } });
@@ -13615,7 +13616,7 @@ function clearSavedTokenCountdown(resetLabel = true) {
   btn.textContent = t('📋 현재 토큰 복사', '📋 Copy Current Token');
  }
 }
-function setConnection(connected, label) { live = connected; $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
+function setConnection(connected, label) { const changed = live !== connected; live = connected; if (changed && displayed) render(); $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
 function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
@@ -16475,8 +16476,10 @@ function hostAgentActivity(agent, childPeer) {
  }
  return {state:'idle',label:'',detail:'',since:0};
 }
-function peerActivity(peer) {
- if (!peer || isHuman(peer)) return {state:'idle',label:'',detail:'',since:0};
+/** `roomId` matters for HubBot only: its work belongs to rooms, where the hub says which. */
+function peerActivity(peer, roomId = '') {
+ // Without the live stream nobody knows whether a bot still works.
+ if (!peer || isHuman(peer) || (typeof live !== 'undefined' && !live)) return {state:'idle',label:'',detail:'',since:0};
  // HubBot is a built-in node, not a broker peer: read its dedicated snapshot instead of
  // relying on peer status fields (works even on older hubs without activity_updated_at).
  if (isHubBot(peer)) {
@@ -16484,7 +16487,8 @@ function peerActivity(peer) {
   if (!hb || hb.online === false) return {state:'idle',label:'',detail:'',since:0};
   const raw = hb.activity_updated_at;
   const since = (typeof raw === 'number' && raw > 0) ? raw : (Date.parse(raw) || 0);
-  if (hb.activity === 'working') return {state:'working',label:t('작업중','Working'),detail:text(hb.activity_detail) || t('작업중','Working'),since,explicit:true};
+  const elsewhere = roomId && Array.isArray(hb.working_rooms) && !hb.working_rooms.includes(roomId);
+  if (hb.activity === 'working' && !elsewhere) return {state:'working',label:t('작업중','Working'),detail:text(hb.activity_detail) || t('작업중','Working'),since,explicit:true};
   const hbReason = normalizePresenceReason(peer.presence_reason) || deriveHubBotPresenceReason(hb);
   if (hbReason) return {state:'idle',label:'',detail:presenceReasonLabel(hbReason),since:0,presence_reason:hbReason,presence:true};
   return {state:'idle',label:'',detail:'',since:0};
@@ -22282,7 +22286,7 @@ function activeWorkForRoom(cfg) {
    if (aid) memberAgentKeys.add(hid + ':id:' + aid.toLowerCase());
   }
   if (isHost(peer)) hostIds.add(peer.id);
-  const act = peerActivity(peer);
+  const act = peerActivity(peer, cfg.id);
   if (act.state === 'working' || act.state === 'waiting') {
    const label = peerLabel(peer);
    items.push({
@@ -22317,7 +22321,7 @@ function activeWorkForRoom(cfg) {
  for (const hid of hostIds) {
   const host = byId.get(hid);
   if (!host || !online(host) || !isHost(host) || isMuted(host)) continue;
-  const hostAgents = Array.isArray(host.agents) ? host.agents : [];
+  const hostAgents = Array.isArray(host.agents) && !(typeof live !== 'undefined' && !live) ? host.agents : [];
   for (const agent of hostAgents) {
    if (!agent) continue;
    const st = text(agent.activity).trim().toLowerCase();
@@ -22360,7 +22364,7 @@ function workingBotsForRoom(cfg, raw) {
  for (const memberId of cfg.members) {
   const p = byId.get(memberId) || (text(memberId) === 'hubbot' ? peerOrHubBotById(memberId) : null);
   if (!p || !online(p) || isHuman(p) || isMuted(p)) continue;
-  const act = peerActivity(p);
+  const act = peerActivity(p, cfg.id);
   if (act.state === 'working' || act.state === 'waiting') {
    if (!seen.has(p.id)) { seen.add(p.id); out.push(p); }
   }
@@ -23967,7 +23971,8 @@ function markActiveRoomReadOnLeave(roomId, opts = {}) {
   else if (typeof renderMessengerSidebar === 'function') renderMessengerSidebar({ force: true });
  }
 }
-const EXPLICIT_ROOM_TYPING_WINDOW_MS = 5 * 60 * 1000;
+/** A bot's own answer ends its work a moment later; do not flash the sign in between. */
+const AFTER_ANSWER_QUIET_MS = 3000;
 const INFERRED_ROOM_TYPING_WINDOW_MS = 45 * 1000;
 function formatTypingElapsed(sinceMs) {
  if (!sinceMs) return '';
@@ -23984,10 +23989,12 @@ function hubBotOptimisticWorking() {
  if (typeof optimisticListForRoom !== 'function' || typeof optimisticMessages === 'undefined') return null;
  const pending = optimisticListForRoom(optimisticMessages, HUBBOT_ROOM_ID);
  if (!pending.length) return null;
- return { activity: 'working', activity_detail: t('입력 중…', 'Typing…'), activity_updated_at: Date.now() };
+ return { activity: 'working', activity_detail: t('작업 중…', 'Working…'), activity_updated_at: Date.now() };
 }
 function roomTypingPeers(cfg, raw) {
  if (!cfg || cfg.type === 'history') return [];
+ // Without the live stream nobody knows whether a bot still works.
+ if (typeof live !== 'undefined' && !live) return [];
  const now = Date.now(), allPeers = peers(), msgs = Array.isArray(raw) ? raw : [];
  const out = [];
  for (const memberId of cfg.members) {
@@ -24006,13 +24013,13 @@ function roomTypingPeers(cfg, raw) {
   }
   const awaitingReply = lastMeMs > 0 && lastBotMs < lastMeMs;
   const ageSinceMe = lastMeMs > 0 ? (now - lastMeMs) : Infinity;
-  const awaitingRecent = awaitingReply && ageSinceMe >= -5000 && ageSinceMe < INFERRED_ROOM_TYPING_WINDOW_MS;
-  const awaitingExplicit = awaitingReply && ageSinceMe >= -5000 && ageSinceMe < EXPLICIT_ROOM_TYPING_WINDOW_MS;
+  // HubBot always says itself whether it works; there is nothing to guess.
+  const awaitingRecent = text(memberId) !== 'hubbot' && awaitingReply && ageSinceMe >= -5000 && ageSinceMe < INFERRED_ROOM_TYPING_WINDOW_MS;
   const act = peerActivity(bot);
-  const actFresh = !act.since || (now - act.since) < EXPLICIT_ROOM_TYPING_WINDOW_MS;
-  const actAfterBotReply = lastBotMs === 0 || (act.since && act.since > lastBotMs + 2000);
+  // The hub itself ends activity that went silent, so its word needs no age limit here.
+  const actAfterBotReply = lastBotMs === 0 || (act.since && act.since > lastBotMs + 2000) || now - lastBotMs > AFTER_ANSWER_QUIET_MS;
   const isQueueOnly = text(act.detail).trim() === '대기열 처리중';
-  const showExplicit = act.explicit && actFresh && (awaitingExplicit || (cfg.type === 'direct' && actAfterBotReply && !isQueueOnly));
+  const showExplicit = act.explicit && (awaitingReply || (cfg.type === 'direct' && actAfterBotReply && !isQueueOnly));
   let phase = '', label = '', since = 0;
   if (showExplicit && act.state === 'waiting') {
    phase = 'waiting';
@@ -24036,17 +24043,21 @@ function roomTypingPeers(cfg, raw) {
  // Built-in HubBot emits the exact canonical typing entry shape every consumer reads
  // (syncTypingHost, makeTypingSidebarEl, workingBotsForRoom). Older hubs without
  // activity_updated_at fall back to "now" so the elapsed timer still starts cleanly.
- const hubRoom = text(cfg.id) === 'direct:hubbot' || (Array.isArray(cfg.members) && cfg.members.some(id => text(id) === 'hubbot'));
+ const hubRoomOwn = text(cfg.id) === 'direct:hubbot';
+ const hubRoom = hubRoomOwn || (Array.isArray(cfg.members) && cfg.members.some(id => text(id) === 'hubbot'));
  let hbTyping = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
  const hbOptimistic = hubRoom && (!hbTyping || hbTyping.activity !== 'working') && typeof hubBotOptimisticWorking === 'function' ? hubBotOptimisticWorking() : null;
  if (hbOptimistic && !(hbTyping && hbTyping.activity === 'working')) hbTyping = Object.assign({}, hbTyping || {}, hbOptimistic);
  if (hbTyping && !(hbTyping.activity === 'working')) hbTyping = null;
+ // Newer hubs name the rooms HubBot works for.
+ const hbRooms = hbTyping && !hbOptimistic && Array.isArray(hbTyping.working_rooms) ? hbTyping.working_rooms : null;
+ if (hbRooms && !hbRooms.includes(cfg.id)) hbTyping = null;
  // Same guard as !out.some((x) => x.id === 'hubbot'): never emit HubBot twice.
  if (hubRoom && hbTyping && !out.some(x => x.id === 'hubbot')) {
   const hbPeer = hubBotPeer(hbTyping);
   const hbStamp = hbTyping.activity_updated_at;
   const since = (typeof hbStamp === 'number' && hbStamp > 0) ? hbStamp : Date.now();
-  out.push({ bot: hbPeer, id: 'hubbot', name: hbPeer.display_name || '허브봇', phase: 'working', label: hbTyping.activity_detail || t('입력 중…', 'Typing…'), since });
+  out.push({ bot: hbPeer, id: 'hubbot', name: hbPeer.display_name || '허브봇', phase: 'working', label: (!(hbRooms && hbRooms.length > 1 && !hubRoomOwn) && hbTyping.activity_detail) || t('작업 중…', 'Working…'), since });
  }
  return out;
 }
@@ -24060,9 +24071,11 @@ function makeTypingSidebarEl(typingList, isDirect) {
  if (!typingList || !typingList.length) return null;
  const first = typingList[0];
  const span = el('span','ktm-room-prev typing ' + first.phase);
- const txt = isDirect
-  ? (first.phase === 'waiting' ? t('승인 대기 중…','Awaiting approval…') : (first.phase === 'queued' ? t('전달 중…','Delivering…') : t('답변 입력 중…','Typing reply…')))
-  : (typingList.length === 1 ? t(first.name + ' 입력 중…', first.name + ' is typing…') : t(first.name + ' 외 ' + (typingList.length - 1) + '명 입력 중…', first.name + ' +' + (typingList.length - 1) + ' typing…'));
+ const doing = first.phase === 'waiting' ? t('승인 대기 중…','Awaiting approval…')
+  : first.phase === 'queued' ? t('전달 중…','Delivering…')
+  : first.phase === 'thinking' ? t('답변 준비 중…','Preparing reply…') : t('작업 중…','Working…');
+ const others = typingList.length - 1;
+ const txt = isDirect ? doing : first.name + (others ? t(' 외 ' + others + '명', ' +' + others) : '') + ' · ' + doing;
  span.append(makeTypingDots(), el('span','',txt));
  return span;
 }
@@ -24920,9 +24933,9 @@ function renderMessengerSidebar(opts) {
  if (hbSidebar) {
   const hbPeer = hubBotPeer(hbSidebar);
   const last = hbSidebar.last_message && typeof hbSidebar.last_message === 'object' ? hbSidebar.last_message : null;
-  const working = hbSidebar.activity === 'working';
   const hbCfg = {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']};
   const hbTypingList = roomTypingPeers(hbCfg, roomRawMessages(hbCfg, roomIdx));
+  const working = hbTypingList.length > 0;
   const hbPresence = deriveHubBotPresenceReason(hbSidebar);
   const hbSub = last && text(last.text).trim()
    ? clipText(last.text, 26)
@@ -43542,7 +43555,7 @@ function normalizeHubBotSnapshot(raw) {
   name: text(raw.name).trim() || t('허브봇', 'HubBot'),
   display_name: text(raw.display_name || raw.name).trim() || t('허브봇', 'HubBot'),
   mode,
-  activity: text(raw.activity) === 'working' ? 'working' : 'idle',
+  activity: text(raw.activity) === 'working' && !(typeof live !== 'undefined' && !live) ? 'working' : 'idle',
   online: raw.online !== false,
   avatar_id: text(raw.avatar_id).trim() || 'spark',
   avatar_color: text(raw.avatar_color).trim() || 'teal',
@@ -43566,7 +43579,7 @@ function hubBotModeStatusLine(hb) {
 }
 function hubBotActivityLine(hb) {
  if (!hb) return '';
- if (hb.activity === 'working') return t('작업 중', 'Working') + (text(hb.activity_detail).trim() ? ' · ' + clipText(hb.activity_detail, 42) : '');
+ if (hb.activity === 'working') return clipText(text(hb.activity_detail).trim(), 42) || t('작업 중…', 'Working…');
  if (hb.online === false) return t('오프라인', 'Offline');
  const reason = deriveHubBotPresenceReason(hb);
  if (reason) return presenceReasonLabel(reason);
@@ -44432,6 +44445,8 @@ function isHubBotRoom(roomId = activeRoomId) {
 }
 function renderHubBotChips(chips, hb) {
  if (!chips || !hb) return;
+ // This room's header; work for another room shows there.
+ if (Array.isArray(hb.working_rooms) && !hb.working_rooms.includes(HUBBOT_ROOM_ID)) hb = { ...hb, activity: 'idle', activity_detail: '' };
  const modeChip = el('span','ktm-chip ktm-hubbot-chip');
  const modeDot = el('i');
  modeDot.style.background = hb.mode === 'autonomous' ? 'var(--teal)' : 'var(--soft)';

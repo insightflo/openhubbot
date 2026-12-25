@@ -479,7 +479,7 @@ void main() {
         ),
       );
       await tester.pump(const Duration(milliseconds: 100));
-      expect(find.textContaining('입력 중…'), findsWidgets);
+      expect(find.textContaining('외 2명 · 작업 중…'), findsWidgets);
 
       // 5) ChatRoomScreen renders unread count '2', typing bubble, server quote fallback, and quick choices.
       await tester.pumpWidget(
