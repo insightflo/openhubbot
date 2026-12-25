@@ -1570,6 +1570,7 @@ function applyStaticLang() {
  setTxt('#hubbotRoutineNotify option[value="changes_only"]', '변경·막힘 시만', 'Changes & blockers only');
  setTxt('#hubbotRoutineNotify option[value="always"]', '항상 보고', 'Always report');
  setTxt('#hubbotRoutineNotify option[value="on_blocker"]', '막힘 시만', 'Blockers only');
+ setTxt('#hubbotRoutineNotify option[value="briefing"]', '일일 브리핑에 적재', 'Queue for daily briefing');
  setTxt('#hubbotJobsIntro', '허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.', 'Inspect HubBot background jobs, send mid-flight steering instructions, or cancel active work.');
  setTxt('#hubbotJobsRefreshBtn .kub-lbl', '새로고침', 'Refresh');
  if ($('hubbotJobsRefreshBtn')) $('hubbotJobsRefreshBtn').setAttribute('aria-label', t('백그라운드 작업 새로고침', 'Refresh background jobs'));

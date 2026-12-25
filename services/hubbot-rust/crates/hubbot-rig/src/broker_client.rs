@@ -555,6 +555,80 @@ pub struct BrokerPostMessageResponse {
     pub message_id: i64,
 }
 
+/// Optional notification/routing flags for `POST /api/hubbot/internal/post`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HubBotPostOptions {
+    pub daily_briefing: bool,
+    pub decision_needed: bool,
+    pub notify: bool,
+}
+
+/// One pending item returned from `GET /api/hubbot/internal/briefing-items`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefingItem {
+    pub id: i64,
+    #[serde(default)]
+    pub hub_id: String,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub source_room_id: Option<String>,
+    #[serde(default)]
+    pub source_message_id: Option<i64>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub dedup_key: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
+/// Payload for `POST /api/hubbot/internal/briefing-items`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BriefingItemEnqueueInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_room_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<i64>,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    pub title: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+}
+
+/// Response for `GET /api/hubbot/internal/briefing-items`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct BriefingItemsListResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub items: Vec<BriefingItem>,
+    #[serde(default)]
+    pub overflow_count: i64,
+    #[serde(default)]
+    pub total_pending: i64,
+}
+
+/// Response for `POST /api/hubbot/internal/briefing-items/ack`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct BriefingAckResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub acked: i64,
+}
+
 /// Paginated room-message response shared by the broker's room APIs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrokerRoomMessagesPage {
@@ -885,6 +959,28 @@ impl BrokerClient {
         reply_to_id: Option<i64>,
         trace: Option<&TurnTrace>,
     ) -> Result<BrokerPostMessageResponse, BrokerError> {
+        self.post_hubbot_message_with_options(
+            text,
+            room_id,
+            to_id,
+            reply_to_id,
+            trace,
+            HubBotPostOptions::default(),
+        )
+        .await
+    }
+
+    /// Post a HubBot-authored message with explicit briefing/decision flags.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_hubbot_message_with_options(
+        &self,
+        text: &str,
+        room_id: Option<&str>,
+        to_id: Option<&str>,
+        reply_to_id: Option<i64>,
+        trace: Option<&TurnTrace>,
+        options: HubBotPostOptions,
+    ) -> Result<BrokerPostMessageResponse, BrokerError> {
         let mut body = serde_json::Map::new();
         body.insert("text".to_owned(), Value::String(text.to_owned()));
         if let Some(room_id) = room_id.filter(|value| !value.trim().is_empty()) {
@@ -904,8 +1000,67 @@ impl BrokerClient {
                 .map_err(|error| BrokerError::Encode(error.to_string()))?;
             body.insert("trace".to_owned(), trace_value);
         }
+        if options.daily_briefing {
+            body.insert("daily_briefing".to_owned(), Value::Bool(true));
+        }
+        if options.decision_needed {
+            body.insert("decision_needed".to_owned(), Value::Bool(true));
+        }
+        if options.notify {
+            body.insert("notify".to_owned(), Value::Bool(true));
+        }
         self.send_json::<BrokerPostMessageResponse>(
             self.request(Method::POST, "/api/hubbot/internal/post")
+                .json(&Value::Object(body)),
+        )
+        .await
+    }
+
+    /// Enqueue one item into `hubbot_briefing_items`.
+    pub async fn enqueue_briefing_item(
+        &self,
+        item: &BriefingItemEnqueueInput,
+    ) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::POST, "/api/hubbot/internal/briefing-items")
+                .json(item),
+        )
+        .await
+    }
+
+    /// List pending items awaiting the next daily briefing routine.
+    pub async fn list_briefing_items(
+        &self,
+        limit: usize,
+    ) -> Result<BriefingItemsListResponse, BrokerError> {
+        let clamped = limit.clamp(1, 100);
+        self.send_json(self.request(
+            Method::GET,
+            &format!("/api/hubbot/internal/briefing-items?limit={clamped}"),
+        ))
+        .await
+    }
+
+    /// Acknowledge pending briefing items ONLY after a post returned `message_id > 0`.
+    pub async fn ack_briefing_items(
+        &self,
+        ids: &[i64],
+        routine_run_id: Option<i64>,
+        message_id: i64,
+    ) -> Result<BriefingAckResponse, BrokerError> {
+        if message_id <= 0 {
+            return Err(BrokerError::Encode(
+                "ack_briefing_items requires a positive posted message_id".to_owned(),
+            ));
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("ids".to_owned(), serde_json::json!(ids));
+        body.insert("message_id".to_owned(), serde_json::json!(message_id));
+        if let Some(run_id) = routine_run_id.filter(|id| *id > 0) {
+            body.insert("routine_run_id".to_owned(), serde_json::json!(run_id));
+        }
+        self.send_json(
+            self.request(Method::POST, "/api/hubbot/internal/briefing-items/ack")
                 .json(&Value::Object(body)),
         )
         .await

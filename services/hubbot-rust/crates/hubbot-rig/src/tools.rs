@@ -2299,7 +2299,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "time_of_day": opt_str_schema("daily/weekly 실행 시각 HH:MM"),
                     "days_of_week": str_array_schema("weekly 실행 요일(mon-sun, 0-6, 일-토)"),
                     "timezone": opt_str_schema("IANA 시간대"),
-                    "notify_policy": opt_str_schema("always, changes, errors 중 하나"),
+                    "notify_policy": opt_str_schema("always, changes_only, on_blocker, briefing 중 하나"),
                     "allow_bot_outreach": bool_schema("루틴이 봇에게 안전한 확인 메시지를 보낼 수 있는지"),
                     "quiet_hours_start": opt_str_schema("조용 시간 시작 HH:MM"),
                     "quiet_hours_end": opt_str_schema("조용 시간 종료 HH:MM"),
@@ -2323,7 +2323,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "time_of_day": opt_str_schema("새 실행 시각 HH:MM"),
                     "days_of_week": str_array_schema("새 실행 요일"),
                     "timezone": opt_str_schema("새 시간대"),
-                    "notify_policy": opt_str_schema("always, changes, errors 중 하나"),
+                    "notify_policy": opt_str_schema("always, changes_only, on_blocker, briefing 중 하나"),
                     "allow_bot_outreach": bool_schema("봇 안전 outreach 허용 여부"),
                     "quiet_hours_start": opt_str_schema("조용 시간 시작 HH:MM"),
                     "quiet_hours_end": opt_str_schema("조용 시간 종료 HH:MM"),
@@ -3228,7 +3228,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             days_of_week: parse_days(args, "days_of_week"),
             timezone: opt_string(args, "timezone"),
             notify_policy: opt_string(args, "notify_policy")
-                .map(|value| value.to_ascii_lowercase()),
+                .map(|value| normalize_notify_policy(&value)),
             allow_bot_outreach: opt_bool(args, "allow_bot_outreach"),
             quiet_hours_start: opt_string(args, "quiet_hours_start"),
             quiet_hours_end: opt_string(args, "quiet_hours_end"),
@@ -3245,7 +3245,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             days_of_week: parse_days(args, "days_of_week"),
             timezone: opt_string(args, "timezone"),
             notify_policy: opt_string(args, "notify_policy")
-                .map(|value| value.to_ascii_lowercase()),
+                .map(|value| normalize_notify_policy(&value)),
             allow_bot_outreach: opt_bool(args, "allow_bot_outreach"),
             quiet_hours_start: opt_string(args, "quiet_hours_start"),
             quiet_hours_end: opt_string(args, "quiet_hours_end"),
@@ -3586,8 +3586,19 @@ fn valid_schedule_kind(kind: &str) -> bool {
     matches!(kind, "interval" | "daily" | "weekly")
 }
 
+fn normalize_notify_policy(policy: &str) -> String {
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "changes" => "changes_only".to_owned(),
+        "errors" => "on_blocker".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 fn valid_notify_policy(policy: &str) -> bool {
-    matches!(policy, "always" | "changes" | "errors")
+    matches!(
+        policy,
+        "always" | "changes_only" | "on_blocker" | "briefing"
+    )
 }
 
 fn valid_time_of_day(value: &str) -> bool {

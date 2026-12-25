@@ -13,6 +13,7 @@ export const FOCUS_HUMAN_REPLY_WINDOW_MS = 15 * 60 * 1000;
 
 export type NotifyKind =
   | "approval"
+  | "decision"
   | "incident_open"
   | "incident_resolve"
   | "daily_briefing"
@@ -155,6 +156,7 @@ export function canDispatchNotify(mode: NotifyMode, kind: NotifyKind, ctx: Notif
 
   const isDecisionKind =
     kind === "approval"
+    || kind === "decision"
     || kind === "incident_open"
     || kind === "incident_resolve"
     || kind === "daily_briefing"

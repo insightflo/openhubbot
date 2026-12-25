@@ -6234,6 +6234,7 @@ body.board-mode .home-axis-strip,body.schedule-mode .home-axis-strip{display:non
      <option value="changes_only">변경·막힘 시만</option>
      <option value="always">항상 보고</option>
      <option value="on_blocker">막힘 시만</option>
+     <option value="briefing">일일 브리핑에 적재</option>
     </select>
     <span id="hubbotRoutineNotifyHint" class="hubbot-key-hint">보고 빈도를 정합니다. 변경·막힘 시만이 가장 조용합니다.</span>
     <label class="hubbot-toggle-row" for="hubbotRoutineOutreach"><span><strong id="hubbotRoutineOutreachLabel">봇에 자동 확인 요청 허용</strong><br><span class="hubbot-key-hint" id="hubbotRoutineOutreachHint">켜 두면 루틴이 실행될 때 담당 봇에게 진행 상황을 직접 확인합니다.</span></span><input id="hubbotRoutineOutreach" name="allow_bot_outreach" type="checkbox" checked></label>
@@ -20572,6 +20573,7 @@ function applyStaticLang() {
  setTxt('#hubbotRoutineNotify option[value="changes_only"]', '변경·막힘 시만', 'Changes & blockers only');
  setTxt('#hubbotRoutineNotify option[value="always"]', '항상 보고', 'Always report');
  setTxt('#hubbotRoutineNotify option[value="on_blocker"]', '막힘 시만', 'Blockers only');
+ setTxt('#hubbotRoutineNotify option[value="briefing"]', '일일 브리핑에 적재', 'Queue for daily briefing');
  setTxt('#hubbotJobsIntro', '허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.', 'Inspect HubBot background jobs, send mid-flight steering instructions, or cancel active work.');
  setTxt('#hubbotJobsRefreshBtn .kub-lbl', '새로고침', 'Refresh');
  if ($('hubbotJobsRefreshBtn')) $('hubbotJobsRefreshBtn').setAttribute('aria-label', t('백그라운드 작업 새로고침', 'Refresh background jobs'));
@@ -48630,7 +48632,7 @@ function renderHubBotMissions() {
 }
 // --- HubBot routines: scheduled self-check routines (start) ---
 const HUBBOT_ROUTINE_KINDS = ['interval', 'daily', 'weekly'];
-const HUBBOT_ROUTINE_NOTIFY_POLICIES = ['changes_only', 'always', 'on_blocker'];
+const HUBBOT_ROUTINE_NOTIFY_POLICIES = ['changes_only', 'always', 'on_blocker', 'briefing'];
 const HUBBOT_ROUTINE_DAY_KO = ['일', '월', '화', '수', '목', '금', '토'];
 const HUBBOT_ROUTINE_DAY_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const HUBBOT_ROUTINE_DEFAULT_INTERVAL = 120;
@@ -48780,6 +48782,7 @@ function hubBotRoutineScheduleText(routine) {
 function hubBotRoutineNotifyLabel(policy) {
  if (policy === 'always') return t('항상 보고', 'Always report');
  if (policy === 'on_blocker') return t('막힘 시만', 'Blockers only');
+ if (policy === 'briefing') return t('일일 브리핑에 적재', 'Queue for daily briefing');
  return t('변경·막힘 시만', 'Changes & blockers');
 }
 function hubBotRoutineStatusKey(routine) {
