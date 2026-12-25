@@ -755,15 +755,16 @@ class LiveBrokerTestCase(unittest.TestCase):
         self._send_peer_message(positive_one, "peer:approval-case-one")
         self._send_peer_message(positive_two, "peer:approval-case-two")
 
+        # PR-3b: verbal peer:* waiting mentions never auto-create approval cards;
+        # they enqueue deduped approval_mention items into hubbot_briefing_items.
         _, listing = self._req("GET", "/api/approvals?status=pending", expected=200)
-        self.assertEqual(len(listing["approvals"]), 2)
-        by_room = {row["source_room_id"]: row for row in listing["approvals"]}
+        self.assertEqual(len(listing["approvals"]), 0)
+        _, briefing = self._req("GET", "/api/hubbot/internal/briefing-items", expected=200)
+        mentions = [item for item in briefing["items"] if item["kind"] == "approval_mention"]
+        self.assertEqual(len(mentions), 2)
+        by_room = {row["source_room_id"]: row for row in mentions}
         self.assertIn("peer:approval-case-one", by_room)
         self.assertIn("peer:approval-case-two", by_room)
-        self.assertNotEqual(
-            by_room["peer:approval-case-one"]["source_message_id"],
-            by_room["peer:approval-case-one"]["relay_message_id"],
-        )
 
         for idx, negative in enumerate(
             [
@@ -774,12 +775,14 @@ class LiveBrokerTestCase(unittest.TestCase):
         ):
             self._send_peer_message(negative, f"peer:approval-negative-{idx}")
         _, listing = self._req("GET", "/api/approvals?status=pending", expected=200)
-        self.assertEqual(len(listing["approvals"]), 2)
+        self.assertEqual(len(listing["approvals"]), 0)
+        _, briefing = self._req("GET", "/api/hubbot/internal/briefing-items", expected=200)
+        self.assertEqual(len([item for item in briefing["items"] if item["kind"] == "approval_mention"]), 2)
 
         direct_text = "[승인요청] 외부 공개 배포를 진행해도 될까요?\n세부 내용입니다."
         self._send_peer_message(direct_text, "", to_id="human")
         _, listing = self._req("GET", "/api/approvals?status=pending", expected=200)
-        self.assertEqual(len(listing["approvals"]), 3)
+        self.assertEqual(len(listing["approvals"]), 1)
         direct = next(row for row in listing["approvals"] if row["title"].startswith("외부 공개 배포"))
         self.assertEqual(direct["source_message_id"], direct["relay_message_id"])
         matching_texts = [m for m in self._messages() if m["text"] == direct_text]
