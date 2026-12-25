@@ -6497,7 +6497,7 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
         const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "00";
         const kst = `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
         const details = `[공용원장 ${kst} KST · ${status}] ${initialBody}`;
-        const insertedTaskId = inputTaskId ?? createLinkedTaskForSchedule({ botId: bot.id, title: topic, why, status: initialStatus, actor: bot.id }).id;
+        const insertedTaskId = inputTaskId ?? createLinkedTaskForSchedule({ botId: bot.id, title: topic, why, status: initialStatus, actor: bot.id, autoCreated: true }).id;
         linkedTaskId = insertedTaskId;
         const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, source, created_by, updated_by, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
@@ -6521,6 +6521,7 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
         why: scheduleRow.why,
         status: scheduleRow.status,
         actor: botId,
+        autoCreated: true,
       }).id;
       db.run("UPDATE bot_schedules SET task_id = ?, updated_at = ? WHERE id = ?", [attachedTaskId, now, scheduleRow.id]);
       scheduleRow.task_id = attachedTaskId;
@@ -12006,6 +12007,7 @@ function createLinkedTaskForSchedule(input: {
   why: string;
   status: BotScheduleStatus;
   actor: string;
+  autoCreated?: boolean;
 }): TaskRow {
   return insertTaskRecord({
     title: input.title,
@@ -12013,6 +12015,7 @@ function createLinkedTaskForSchedule(input: {
     status: mapScheduleStatusToTaskStatus(input.status),
     assignees: [input.botId || DEFAULT_TASK_OWNER_ID],
     created_by: input.actor || "hubbot",
+    auto_created: input.autoCreated === true,
   });
 }
 
@@ -12022,6 +12025,7 @@ function createLinkedTaskForSeries(input: {
   why: string;
   active: boolean;
   actor: string;
+  autoCreated?: boolean;
 }): TaskRow {
   return insertTaskRecord({
     title: input.title,
@@ -12029,6 +12033,7 @@ function createLinkedTaskForSeries(input: {
     status: input.active ? "queued" : "done",
     assignees: [input.botId || DEFAULT_TASK_OWNER_ID],
     created_by: input.actor || "hubbot",
+    auto_created: input.autoCreated === true,
   });
 }
 
@@ -12306,7 +12311,9 @@ function insertBotSchedule(body: Record<string, unknown>, headerActorId?: string
   let row: BotScheduleRow | null = null;
   db.transaction(() => {
     if (taskId === null) {
-      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy }).id;
+      // Only request claims count: the defaulted createdBy would mark dashboard posts as bot work.
+      const creatorBotActor = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by });
+      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy, autoCreated: creatorBotActor !== null }).id;
     }
     const result = db.run(
       `INSERT INTO bot_schedules (
@@ -12391,7 +12398,8 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   db.transaction(() => {
     let effectiveTaskId = taskId;
     if (effectiveTaskId === null) {
-      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy }).id;
+      const attachBotActor = scheduleSyncActor(body, headerActorId);
+      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy, autoCreated: attachBotActor !== null }).id;
     }
     const updateSql = expectedVersion === null
       ? `UPDATE bot_schedules SET
@@ -12846,6 +12854,7 @@ function insertBotScheduleSeries(body: Record<string, unknown>, headerActorId?: 
   const input = normalizeSeriesInput(body);
   const explicitTaskId = hasExplicitLinkedTaskId(body) ? normalizeExistingLinkedTaskId(body.task_id) : null;
   const now = new Date().toISOString();
+  const creatorBotActor = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by });
   return db.transaction(() => {
     const taskId = explicitTaskId ?? createLinkedTaskForSeries({
       botId: input.bot_id,
@@ -12853,6 +12862,7 @@ function insertBotScheduleSeries(body: Record<string, unknown>, headerActorId?: 
       why: input.why,
       active: input.active,
       actor: input.actor,
+      autoCreated: creatorBotActor !== null,
     }).id;
     const result = db.run(
       `INSERT INTO bot_schedule_series
@@ -12896,12 +12906,14 @@ function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<st
   return db.transaction(() => {
     let taskId = explicitTaskId ?? input.task_id;
     if (taskId === null || !linkedTaskExists(taskId)) {
+      const attachBotActor = scheduleSyncActor(body, headerActorId);
       taskId = createLinkedTaskForSeries({
         botId: input.bot_id,
         title: input.title,
         why: input.why,
         active: input.active,
         actor: input.actor,
+        autoCreated: attachBotActor !== null,
       }).id;
     }
     db.run(
