@@ -805,7 +805,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 time_of_day: Some("09:30".to_owned()),
                 days_of_week: Some(vec![1, 5]),
                 timezone: Some("Asia/Seoul".to_owned()),
-                notify_policy: Some("changes".to_owned()),
+                notify_policy: Some("changes_only".to_owned()),
                 allow_bot_outreach: Some(true),
                 quiet_hours_start: None,
                 quiet_hours_end: None,
@@ -1519,7 +1519,7 @@ async fn executes_create_routine_with_complete_schedule_payload() {
     assert_eq!(body["days_of_week"], json!([1, 5]));
     assert_eq!(body["time_of_day"], "09:30");
     assert_eq!(body["timezone"], "Asia/Seoul");
-    assert_eq!(body["notify_policy"], "changes");
+    assert_eq!(body["notify_policy"], "changes_only");
     assert_eq!(body["allow_bot_outreach"], true);
     assert_eq!(body["quiet_hours_start"], "22:00");
     assert_eq!(body["quiet_hours_end"], "07:00");
@@ -10454,5 +10454,64 @@ async fn handoff_peer_card_lists_user_owned_open_tasks() {
         if total == 2 {
             println!("{card}");
         }
+    }
+}
+
+#[test]
+fn routine_notify_policy_aligns_with_ts_and_normalizes_legacy_aliases() {
+    for canonical in ["always", "changes_only", "on_blocker", "briefing"] {
+        assert!(
+            super::valid_notify_policy(canonical),
+            "expected valid: {canonical}"
+        );
+        let action = parse_tool_call(
+            "create_routine",
+            &json!({
+                "title": "점검",
+                "prompt": "확인",
+                "schedule_kind": "daily",
+                "notify_policy": canonical
+            }),
+        )
+        .expect("parse canonical notify_policy");
+        assert!(
+            super::action_shape_valid(&action),
+            "expected ok for {canonical}"
+        );
+    }
+    assert!(!super::valid_notify_policy("changes"));
+    assert!(!super::valid_notify_policy("errors"));
+    assert!(!super::valid_notify_policy("unknown"));
+
+    let legacy_changes = parse_tool_call(
+        "create_routine",
+        &json!({
+            "title": "점검",
+            "prompt": "확인",
+            "schedule_kind": "daily",
+            "notify_policy": "changes"
+        }),
+    )
+    .expect("legacy changes parses");
+    match legacy_changes {
+        HubBotAction::CreateRoutine { notify_policy, .. } => {
+            assert_eq!(notify_policy.as_deref(), Some("changes_only"));
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let legacy_errors = parse_tool_call(
+        "update_routine",
+        &json!({
+            "routine_id": 3,
+            "notify_policy": "ERRORS"
+        }),
+    )
+    .expect("legacy errors parses");
+    match legacy_errors {
+        HubBotAction::UpdateRoutine { notify_policy, .. } => {
+            assert_eq!(notify_policy.as_deref(), Some("on_blocker"));
+        }
+        other => panic!("unexpected action: {other:?}"),
     }
 }

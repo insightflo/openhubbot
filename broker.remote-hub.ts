@@ -59,6 +59,15 @@ import { createWakeHooksModule } from "./broker/wake_hooks";
 import { createWebPushModule } from "./broker/web_push";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
+import {
+  BRIEFING_DEFAULT_LIST_LIMIT,
+  HubBotBriefingError,
+  ackBriefingItems,
+  enqueueBriefingItem,
+  ensureHubBotBriefingSchema,
+  formatRawBriefingFallback,
+  listPendingBriefingItems,
+} from "./broker/hubbot_briefing";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -809,7 +818,63 @@ function hubBotHostPeerRejection(
 }
 
 ensureHubBotRoutinesSchema(db);
+ensureHubBotBriefingSchema(db);
 const hubBotRoutines = new HubBotRoutinesStore(db);
+
+/**
+ * Posts a raw Korean 1-line-per-item fallback briefing after a daily briefing
+ * routine exhausts all 3 LLM retries. Items are acked and `retry_count` is
+ * reset ONLY after `postHubBotInternalMessage` succeeds with `message_id > 0`.
+ */
+function maybeDispatchBriefingFallback(
+  routineId: number,
+  saved: {
+    routine: HubBotRoutinePublic;
+    run: HubBotRoutineRunPublic;
+    deduplicated?: true;
+    briefing_fallback_needed?: boolean;
+  },
+  finishedAt: number,
+): { posted: boolean; message_id?: number; acked: number; routine?: HubBotRoutinePublic } {
+  if (!saved.briefing_fallback_needed || saved.deduplicated) {
+    return { posted: false, acked: 0 };
+  }
+  const pending = listPendingBriefingItems(db, { limit: BRIEFING_DEFAULT_LIST_LIMIT });
+  if (pending.items.length === 0) {
+    const routine = hubBotRoutines.completeBriefingFallback(routineId, finishedAt);
+    return { posted: false, acked: 0, routine };
+  }
+  const text = formatRawBriefingFallback({
+    items: pending.items,
+    overflow_count: pending.overflow_count,
+  });
+  const targetRoom = saved.routine.report_room_id || HUBBOT_ROOM_ID;
+  let posted: { ok: true; message_id: number } | null = null;
+  try {
+    posted = postHubBotInternalMessage({
+      text,
+      room_id: targetRoom,
+      daily_briefing: true,
+    });
+  } catch (error) {
+    console.warn(
+      `[hubbot] raw briefing fallback post failed for routine #${routineId}; keeping items pending:`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return { posted: false, acked: 0 };
+  }
+  if (!posted || !posted.ok || !(Number.isInteger(posted.message_id) && posted.message_id > 0)) {
+    return { posted: false, acked: 0 };
+  }
+  const ack = ackBriefingItems(db, {
+    ids: pending.items.map((item) => item.id),
+    routineRunId: saved.run.id,
+    messageId: posted.message_id,
+    now: finishedAt,
+  });
+  const routine = hubBotRoutines.completeBriefingFallback(routineId, finishedAt);
+  return { posted: true, message_id: posted.message_id, acked: ack.acked, routine };
+}
 
 function listHubBotPeers(): HubBotPeerView[] {
   return buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>);
@@ -1125,8 +1190,10 @@ async function executeAndRecordHubBotRoutine(
       cost_status: outcome.cost_status,
       slot_key: trigger === "manual" ? `manual:${claimToken}` : claimedSlotKey,
     });
+    const fallback = maybeDispatchBriefingFallback(id, saved, saved.run.finished_at);
+    const finalRoutine = fallback.routine ?? saved.routine;
     broadcastSnapshot();
-    return saved;
+    return { routine: finalRoutine, run: saved.run };
   } finally {
     if (hubBotRoutineInFlightClaims.get(id)?.token === claimToken) {
       hubBotRoutineInFlight.delete(id);
@@ -3703,6 +3770,7 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const isDailyBriefing = body.daily_briefing === true
     || body.kind === "daily_briefing"
     || body.routine_kind === "daily_briefing";
+  const decisionNeeded = body.decision_needed === true || body.kind === "decision";
   const explicitNotify = body.notify === true;
   const incidentMarker = parseIncidentMarker(text);
   const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
@@ -3714,11 +3782,11 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   broadcastDashboardMessage(id);
   // P1 #1: Keep background progress lines / routine noise / queue drains silent.
   // Only dispatch push/SSE from internal HubBot posts for explicit incidents,
-  // daily briefings, or explicit notify: true.
+  // daily briefings, CEO decision prompts, or explicit notify: true.
   if (
     !roomId.startsWith("peer:")
     && (toId === "dashboard" || isHumanPeerId(toId))
-    && (incidentMarker !== null || isDailyBriefing || explicitNotify)
+    && (incidentMarker !== null || isDailyBriefing || decisionNeeded || explicitNotify)
   ) {
     dispatchBotHumanMessageAlerts({
       messageId: id,
@@ -3729,6 +3797,7 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
       replyToId,
       proactive,
       isDailyBriefing,
+      decisionNeeded,
       isSystemNote: false,
       attachmentsCount: 0,
     });
@@ -4537,6 +4606,59 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const body = await readJsonObject(req, { allowEmpty: true });
     return Response.json(postHubBotInternalMessage(body));
   }
+  if (method === "POST" && sub === "/internal/briefing-items") {
+    const body = await readJsonObject(req);
+    try {
+      const item = enqueueBriefingItem(db, {
+        hub_id: typeof body.hub_id === "string" ? body.hub_id : undefined,
+        bot_id: typeof body.bot_id === "string" ? body.bot_id : undefined,
+        source_room_id: typeof body.source_room_id === "string" ? body.source_room_id : undefined,
+        source_message_id: body.source_message_id as number | null | undefined,
+        kind: typeof body.kind === "string" ? body.kind : "",
+        priority: body.priority as number | null | undefined,
+        title: typeof body.title === "string" ? body.title : "",
+        summary: typeof body.summary === "string" ? body.summary : undefined,
+        dedup_key: typeof body.dedup_key === "string" ? body.dedup_key : undefined,
+        expires_at: body.expires_at as number | null | undefined,
+      });
+      return Response.json({ ok: true, item }, { status: 201, headers: { "Cache-Control": "no-store" } });
+    } catch (error) {
+      if (error instanceof HubBotBriefingError) {
+        return Response.json(
+          { ok: false, error: error.code, message: error.message },
+          { status: error.status },
+        );
+      }
+      throw error;
+    }
+  }
+  if (method === "GET" && sub === "/internal/briefing-items") {
+    const limitParam = url.searchParams.get("limit");
+    const limit = limitParam !== null && limitParam.trim() !== "" ? Number(limitParam) : BRIEFING_DEFAULT_LIST_LIMIT;
+    const hubId = url.searchParams.get("hub_id");
+    const listed = listPendingBriefingItems(db, { limit, hubId });
+    return Response.json(
+      { ok: true, items: listed.items, overflow_count: listed.overflow_count, total_pending: listed.total_pending },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  if (method === "POST" && sub === "/internal/briefing-items/ack") {
+    const body = await readJsonObject(req);
+    const messageId = Number(body.message_id);
+    if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+      return Response.json(
+        { ok: false, error: "invalid_message_id", message: "ack requires a positive posted message_id." },
+        { status: 400 },
+      );
+    }
+    const rawIds = Array.isArray(body.ids) ? body.ids : [];
+    const ids = rawIds.map((value) => Number(value)).filter((value) => Number.isSafeInteger(value) && value > 0);
+    const routineRunId = body.routine_run_id !== undefined && body.routine_run_id !== null
+      ? Number(body.routine_run_id)
+      : null;
+    const acked = ackBriefingItems(db, { ids, routineRunId, messageId });
+    return Response.json({ ok: true, acked: acked.acked }, { headers: { "Cache-Control": "no-store" } });
+  }
   // Runtime defect ledger: HubBot (or its sidecar) reports system/API/schema
   // blocks here; identical fingerprints deduplicate instead of filing dupes.
   if (method === "POST" && sub === "/internal/report-defect") {
@@ -4736,9 +4858,11 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         slot_key: (typeof body.slot_key === "string" && body.slot_key.trim().slice(0, 200))
           || (claimToken ? `claim:${claimToken}` : undefined),
       });
+      const fallback = maybeDispatchBriefingFallback(routineId, saved, finishedAt);
+      const finalRoutine = fallback.routine ?? saved.routine;
       if (claimToken !== "") {
         hubBotCompletedRoutineClaims.set(claimToken, {
-          routine: saved.routine,
+          routine: finalRoutine,
           run: saved.run,
           recordedAt: Date.now(),
         });
@@ -4748,7 +4872,10 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       return Response.json({
         ok: true,
         ...(saved.deduplicated ? { deduplicated: true } : {}),
-        routine: saved.routine,
+        ...(saved.briefing_retry_scheduled ? { briefing_retry_scheduled: true } : {}),
+        ...(saved.briefing_fallback_needed ? { briefing_fallback_needed: true } : {}),
+        ...(fallback.posted ? { briefing_fallback_posted: true, briefing_fallback_message_id: fallback.message_id, briefing_fallback_acked: fallback.acked } : {}),
+        routine: finalRoutine,
         run: saved.run,
       });
     } catch (error) {
@@ -16592,6 +16719,7 @@ function dispatchBotHumanMessageAlerts(params: {
   replyToId: number | null;
   proactive: boolean;
   isDailyBriefing: boolean;
+  decisionNeeded?: boolean;
   isSystemNote: boolean;
   attachmentsCount: number;
 }): void {
@@ -16603,41 +16731,70 @@ function dispatchBotHumanMessageAlerts(params: {
   ).get(params.messageId) as { id: number } | null;
   const linkedApproval = approvalLink ? getHumanApproval(approvalLink.id) : null;
 
+  const incidentMarker = parseIncidentMarker(params.text);
+  const isTrustedDailyBriefing = params.senderId === HUBBOT_ID && params.isDailyBriefing;
+  const isTrustedDecisionNeeded = params.senderId === HUBBOT_ID && params.decisionNeeded === true;
   let allowed = false;
   if (linkedApproval) {
     allowed = canDispatchNotify(senderMode, "approval");
-  } else {
-    const marker = parseIncidentMarker(params.text);
-    if (marker) {
-      const transition = recordIncidentTransition(marker, {
-        messageId: params.messageId,
-        actorId: params.senderId,
-      });
-      if (transition.shouldAlert) {
-        const incidentKind = marker.kind === "open" ? "incident_open" : "incident_resolve";
-        allowed = canDispatchNotify(senderMode, incidentKind);
-      }
-    } else if (!params.isSystemNote) {
-      const replyToHuman = params.replyToId !== null ? isMessageFromHuman(params.replyToId) : false;
-      const firstBotReplyInHumanWindow = params.replyToId === null && !params.proactive
-        ? isFirstBotReplyInHumanWindow(params.targetRoom, params.messageId, params.senderId)
-        : false;
-      // P1 #2: Only HUBBOT_ID may bypass `decisions` mode as daily_briefing.
-      const isTrustedDailyBriefing = params.senderId === HUBBOT_ID && params.isDailyBriefing;
-      const notifyKind = isTrustedDailyBriefing
-        ? "daily_briefing"
-        : (params.proactive ? "proactive" : "message");
-      allowed = canDispatchNotify(senderMode, notifyKind, {
-        replyToHuman,
-        firstBotReplyInHumanWindow,
-        proactive: params.proactive,
-        fromKind: params.isSystemNote ? "system" : "peer",
-        isDailyBriefing: isTrustedDailyBriefing,
-      });
+  } else if (incidentMarker) {
+    const transition = recordIncidentTransition(incidentMarker, {
+      messageId: params.messageId,
+      actorId: params.senderId,
+    });
+    if (transition.shouldAlert) {
+      const incidentKind = incidentMarker.kind === "open" ? "incident_open" : "incident_resolve";
+      allowed = canDispatchNotify(senderMode, incidentKind);
     }
+  } else if (!params.isSystemNote) {
+    const replyToHuman = params.replyToId !== null ? isMessageFromHuman(params.replyToId) : false;
+    const firstBotReplyInHumanWindow = params.replyToId === null && !params.proactive
+      ? isFirstBotReplyInHumanWindow(params.targetRoom, params.messageId, params.senderId)
+      : false;
+    // P1 #2: Only HUBBOT_ID may bypass `decisions` mode as daily_briefing or decision_needed.
+    const notifyKind = isTrustedDailyBriefing
+      ? "daily_briefing"
+      : (isTrustedDecisionNeeded ? "decision" : (params.proactive ? "proactive" : "message"));
+    allowed = canDispatchNotify(senderMode, notifyKind, {
+      replyToHuman,
+      firstBotReplyInHumanWindow,
+      proactive: params.proactive,
+      fromKind: params.isSystemNote ? "system" : "peer",
+      isDailyBriefing: isTrustedDailyBriefing,
+    });
   }
 
-  if (!allowed) return;
+  if (!allowed) {
+    // Auto-enqueue proactive bot messages suppressed by `focus` or `decisions`
+    // (keeping `off` fully muted, and never enqueueing approvals, incidents,
+    // system notes, decision prompts, or daily briefings themselves).
+    // Original message stays in its room.
+    if (
+      !linkedApproval
+      && !incidentMarker
+      && !params.isSystemNote
+      && !isTrustedDailyBriefing
+      && !isTrustedDecisionNeeded
+      && params.proactive
+      && (senderMode === "focus" || senderMode === "decisions")
+    ) {
+      try {
+        enqueueBriefingItem(db, {
+          bot_id: params.senderId,
+          source_room_id: params.targetRoom,
+          source_message_id: params.messageId,
+          kind: "report",
+          priority: 0,
+          title: params.senderLabel,
+          summary: params.text.trim() || (params.attachmentsCount ? `📎 첨부파일 ${params.attachmentsCount}개` : ""),
+          dedup_key: `proactive:${params.senderId}:${params.targetRoom}:${params.messageId}`,
+        });
+      } catch (error) {
+        console.warn("[briefing] auto-enqueue quieted proactive message failed:", error);
+      }
+    }
+    return;
+  }
   const preview = params.text.trim().slice(0, 140) || (params.attachmentsCount ? `📎 첨부파일 ${params.attachmentsCount}개` : "새 메시지");
   if (linkedApproval) {
     dispatchApprovalEscalationPush(
@@ -24514,6 +24671,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && path === "/hubbot/internal/context") ||
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
+    (method === "POST" && path === "/hubbot/internal/briefing-items") ||
+    (method === "GET" && path === "/hubbot/internal/briefing-items") ||
+    (method === "POST" && path === "/hubbot/internal/briefing-items/ack") ||
     (method === "POST" && path === "/hubbot/internal/report-defect") ||
     (method === "GET" && path === "/hubbot/defects") ||
     (method === "PATCH" && /^\/hubbot\/defects\/\d+$/.test(path)) ||

@@ -584,7 +584,7 @@ function renderHubBotMissions() {
 }
 // --- HubBot routines: scheduled self-check routines (start) ---
 const HUBBOT_ROUTINE_KINDS = ['interval', 'daily', 'weekly'];
-const HUBBOT_ROUTINE_NOTIFY_POLICIES = ['changes_only', 'always', 'on_blocker'];
+const HUBBOT_ROUTINE_NOTIFY_POLICIES = ['changes_only', 'always', 'on_blocker', 'briefing'];
 const HUBBOT_ROUTINE_DAY_KO = ['일', '월', '화', '수', '목', '금', '토'];
 const HUBBOT_ROUTINE_DAY_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const HUBBOT_ROUTINE_DEFAULT_INTERVAL = 120;
@@ -734,6 +734,7 @@ function hubBotRoutineScheduleText(routine) {
 function hubBotRoutineNotifyLabel(policy) {
  if (policy === 'always') return t('항상 보고', 'Always report');
  if (policy === 'on_blocker') return t('막힘 시만', 'Blockers only');
+ if (policy === 'briefing') return t('일일 브리핑에 적재', 'Queue for daily briefing');
  return t('변경·막힘 시만', 'Changes & blockers');
 }
 function hubBotRoutineStatusKey(routine) {
