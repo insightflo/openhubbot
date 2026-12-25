@@ -6653,8 +6653,8 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 fn tool_registry_covers_exactly_75_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        75,
-        "TOOL_REGISTRY must cover exactly 75 tools"
+        76,
+        "TOOL_REGISTRY must cover exactly 76 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6668,8 +6668,8 @@ fn tool_registry_covers_exactly_75_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        75,
-        "tool definitions must expose 75 tools"
+        76,
+        "tool definitions must expose 76 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6737,7 +6737,7 @@ fn tool_registry_exact_policy_class_counts() {
     assert_eq!(count(ACTION_READ), 40, "ACTION_READ must cover exactly 40");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
-    assert_eq!(count(ACTION_PEER_INFRA), 8);
+    assert_eq!(count(ACTION_PEER_INFRA), 9);
     assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 18);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
@@ -7213,8 +7213,8 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        52,
-        "hubbot_core_tool_definitions must expose exactly 52 Core tools"
+        53,
+        "hubbot_core_tool_definitions must expose exactly 53 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7288,6 +7288,7 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
         // Peer lifecycle (2)
         "remove_peer",
         "update_peer_profile",
+        "handoff_peer",
         // Embedded self-operator manual + living field note updates (2)
         "read_operator_manual",
         "update_operator_manual_note",
@@ -7298,7 +7299,7 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 52);
+    assert_eq!(chat_default.len(), 53);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7309,7 +7310,7 @@ fn core_and_chat_tool_definitions_expose_exact_52_core_and_75_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 75);
+    assert_eq!(chat_extended.len(), 76);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -9738,7 +9739,7 @@ fn external_bot_is_core_and_always_confirmed() {
             count(ToolSurface::Extended),
             TOOL_REGISTRY.len()
         ),
-        (52, 23, 75)
+        (53, 23, 76)
     );
     let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
     assert_eq!(action.action_kind(), ACTION_PEER_INFRA);
@@ -10204,4 +10205,171 @@ async fn update_task_surfaces_ceo_confirmation_as_review_guidance() {
         !is_broker_error_result(&result),
         "policy refusal is not a defect"
     );
+}
+
+// ── handoff_peer ─────────────────────────────────────────────────────────
+
+fn handoff_rows() -> Vec<Value> {
+    vec![
+        json!({"id": "person-1", "alias": "대표", "role": "Human", "status": "online"}),
+        json!({"id": "bot-7", "alias": "리서처", "role": "worker", "status": "offline"}),
+        json!({"id": "bot-8", "alias": "라이터", "role": "worker", "status": "online"}),
+        json!({"id": "bot-9", "alias": "휴식", "role": "worker", "muted": 1}),
+    ]
+}
+
+async fn handoff_server(
+    deleted_source: bool,
+) -> (BrokerClient, crate::test_support::MockHttpServer) {
+    client_and_server(move |request| {
+        let path = request.path.as_str();
+        if path == "/api/peers" {
+            (200, json!({"peers": handoff_rows()}))
+        } else if path == "/api/peers/deleted" {
+            (200, json!({"deleted_peers": [{"id": "gone-1", "alias": "옛봇", "role": "worker"}]}))
+        } else if path.ends_with("/handoff-bundle") {
+            (
+                200,
+                json!({
+                    "source_peer": {"id": "gone-1", "alias": "옛봇", "role": "worker", "deleted": deleted_source},
+                    "counts": {"open_tasks": 3, "schedules": 2, "schedule_series": 1, "shared_states": 4, "completion_evidence": 5},
+                }),
+            )
+        } else {
+            (
+                200,
+                json!({"ok": true, "notified": true, "transferred": {"tasks": 3, "schedules": 2, "schedule_series": 1, "shared_states": 4}}),
+            )
+        }
+    })
+    .await
+}
+
+fn handoff_action(args: Value) -> HubBotAction {
+    parse_tool_call("handoff_peer", &args).expect("parse")
+}
+
+async fn staged_handoff(args: Value, client: &BrokerClient) -> (HubBotAction, Option<String>) {
+    let mut action = handoff_action(args);
+    let ctx = lifecycle_ctx(handoff_rows());
+    let refusal = action_live_preflight_pinning_alias(&mut action, &ctx, client, "human").await;
+    (action, refusal)
+}
+
+#[test]
+fn handoff_peer_is_always_confirmed_and_never_unattended() {
+    use crate::approval_policy::{ActionRiskLevel, classify_tool_risk};
+    assert_eq!(
+        tool_spec("handoff_peer").expect("registered").surface,
+        ToolSurface::Core
+    );
+    assert_eq!(
+        classify_tool_risk("handoff_peer"),
+        ActionRiskLevel::Destructive
+    );
+    let action = handoff_action(json!({"from_peer_id": "gone-1", "to_peer_id": "hubbot"}));
+    assert_eq!(action.action_kind(), ACTION_PEER_INFRA);
+    let peers = parse_peer_infos(&handoff_rows());
+    // A deleted source is not in the live list and must still reach the card.
+    assert_eq!(
+        evaluate_action(&action, &peers, false, false, false, false),
+        DECISION_REQUIRE_CONFIRMATION
+    );
+    assert_eq!(
+        evaluate_action(&action, &peers, false, true, true, true),
+        DECISION_DENY
+    );
+    let long = "가".repeat(501);
+    assert!(
+        parse_tool_call(
+            "handoff_peer",
+            &json!({"from_peer_id": "a", "to_peer_id": "b", "note": long})
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn handoff_peer_refuses_hubbot_source_humans_same_and_missing_successor() {
+    let (client, server) = handoff_server(false).await;
+    for (from, to, expected) in [
+        ("hubbot", "라이터", "허브봇의 업무"),
+        ("대표", "라이터", "사람 계정"),
+        ("리서처", "person-1", "사람 계정"),
+        ("리서처", "bot-7", "같은 봇"),
+        ("리서처", "없는봇", "이어받을 봇"),
+    ] {
+        let (_, refusal) =
+            staged_handoff(json!({"from_peer_id": from, "to_peer_id": to}), &client).await;
+        let refusal = refusal.expect("refused");
+        assert!(refusal.contains(expected), "{from}->{to}: {refusal}");
+    }
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+}
+
+#[tokio::test]
+async fn handoff_peer_card_pins_ids_counts_and_redacts_note() {
+    let (client, server) = handoff_server(true).await;
+    let (action, refusal) = staged_handoff(
+        json!({"from_peer_id": "옛봇", "to_peer_id": "라이터", "note": format!("키 {TOKEN} 확인")}),
+        &client,
+    )
+    .await;
+    assert_eq!(refusal, None);
+    let HubBotAction::HandoffPeer {
+        from_peer_id,
+        to_peer_id,
+        ..
+    } = &action
+    else {
+        panic!("handoff");
+    };
+    assert_eq!(
+        (from_peer_id.as_str(), to_peer_id.as_str()),
+        ("gone-1", "bot-8")
+    );
+    let peers = parse_peer_infos(&handoff_rows());
+    let card = action_preview_lines(&action, &peers).join("\n");
+    for needle in [
+        "'옛봇'의 업무·일정을 '라이터'(으)로 인계합니다",
+        "(삭제된 봇)",
+        "진행 중 업무 3건 · 예정 일정 2건 · 반복 규칙 1건 · 진행 기록 4건",
+        "최근 완료 근거: 5건 (새 봇의 첫 지시에 함께 첨부)",
+        "한 번에 모두 옮겨지거나 모두 취소됩니다",
+    ] {
+        assert!(card.contains(needle), "{needle}: {card}");
+    }
+    for forbidden in [TOKEN, "/api/", "피어"] {
+        assert!(!card.contains(forbidden), "{forbidden}: {card}");
+    }
+    let result =
+        execute_broker_action(&action, &client, &lifecycle_ctx(handoff_rows()), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("첫 지시로 보냈습니다"));
+    let post = server
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST")
+        .expect("handoff request");
+    assert_eq!(post.path, "/api/peers/gone-1/handoff");
+}
+
+#[tokio::test]
+async fn handoff_peer_card_warns_for_paused_and_hubbot_successors() {
+    let (client, _server) = handoff_server(false).await;
+    let peers = parse_peer_infos(&handoff_rows());
+    for (to, expected) in [("휴식", "일시중지"), ("허브봇", "허브봇이 담당을 맡으며")]
+    {
+        let (action, refusal) =
+            staged_handoff(json!({"from_peer_id": "리서처", "to_peer_id": to}), &client).await;
+        assert_eq!(refusal, None);
+        let card = action_preview_lines(&action, &peers).join("\n");
+        assert!(card.contains(expected), "{card}");
+        assert!(!card.contains("첫 지시에 함께 첨부"), "{card}");
+    }
 }

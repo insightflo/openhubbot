@@ -1491,6 +1491,39 @@ impl BrokerClient {
         .await
     }
 
+    /// Soft-deleted peers (`GET /api/peers/deleted`), newest first.
+    pub async fn list_deleted_peers(&self) -> Result<Vec<Value>, BrokerError> {
+        let body: Value = self
+            .send_json(self.request(Method::GET, "/api/peers/deleted"))
+            .await?;
+        Ok(body["deleted_peers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Bounded, redacted snapshot of what one bot owns (hub token only).
+    pub async fn get_peer_handoff_bundle(&self, peer_id: &str) -> Result<Value, BrokerError> {
+        let encoded = peer_path_segment(peer_id)?;
+        self.send_json(self.request(Method::GET, &format!("/api/peers/{encoded}/handoff-bundle")))
+            .await
+    }
+
+    /// Atomically move one bot's open ownership to a successor.
+    pub async fn handoff_peer(
+        &self,
+        from_peer_id: &str,
+        body: &Value,
+    ) -> Result<Value, BrokerError> {
+        let encoded = peer_path_segment(from_peer_id)?;
+        self.send_json(
+            self.request(Method::POST, &format!("/api/peers/{encoded}/handoff"))
+                .header("X-Peer-Id", "hubbot")
+                .json(body),
+        )
+        .await
+    }
+
     /// Patch one chat room (`name`, `members`, `bot_relay`).
     pub async fn update_room(&self, room_id: &str, body: &Value) -> Result<Value, BrokerError> {
         let encoded = percent_encode_path_segment(room_id);
@@ -1975,7 +2008,7 @@ impl BrokerClient {
         !token.is_empty() && input.contains(token)
     }
 
-    fn redact(&self, input: &str) -> String {
+    pub(crate) fn redact(&self, input: &str) -> String {
         self.redactor.redact(input)
     }
 }
