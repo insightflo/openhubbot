@@ -656,6 +656,10 @@ class TaskTopicRoomsTests(unittest.TestCase):
             "bot message": close(message(bot, "hubbot")),
             "human message to another bot": close(message(human, bot)),
             "expired": close(message(human, "hubbot", minutes_ago=11)),
+            "from the future": close(message(human, "hubbot", minutes_ago=-5)),
+            "coerced string": close(str(good)),
+            "coerced list": close([good]),
+            "coerced bool": close(True),
             "another bot citing it": close(good, actor=bot),
         }
         for name, (status, err) in refused.items():
@@ -668,6 +672,16 @@ class TaskTopicRoomsTests(unittest.TestCase):
         self.assertEqual(done["status"], "done")
         note = next(entry for entry in done["updates"] if entry["by"] == human)
         self.assertIn(f"#{good}", note["text"])
+        db = sqlite3.connect(self.db_path)
+        try:
+            payload = json.loads(
+                db.execute(
+                    "SELECT payload_json FROM activity_events WHERE object_key = ? ORDER BY seq DESC LIMIT 1", (f"task:{tid}",)
+                ).fetchone()[0]
+            )
+        finally:
+            db.close()
+        self.assertEqual((payload["confirmed_by"], payload["confirm_message_id"]), (human, good))
 
     def test_user_created_task_done_requires_ceo_confirmation(self) -> None:
         bot_a = self._register_bot("UserDoneBot", pid=3203)

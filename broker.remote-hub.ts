@@ -7665,15 +7665,19 @@ const CEO_CONFIRM_MESSAGE_MAX_AGE_MS = 10 * 60_000;
  * when that message is really there, recent, addressed to HubBot, and written
  * by the dashboard or a peer whose stored role is human, so a turn that merely
  * borrows a human sender id (watchers, manual inspection) proves nothing.
+ * Whether the text confirms, and in which room, is decided once, in HubBot's
+ * confirm_pending_batch: it cites only the message that ran the card. One card
+ * may close several tasks, so one message id may be cited more than once.
  */
 function verifiedCeoConfirmation(body: Record<string, unknown>, actorIds: string[]): { by: string; messageId: number } | null {
-  const messageId = Number(body.ceo_confirm_message_id);
-  if (!Number.isInteger(messageId) || messageId <= 0 || !actorIds.includes(HUBBOT_ID)) return null;
+  const messageId = body.ceo_confirm_message_id;
+  if (typeof messageId !== "number" || !Number.isSafeInteger(messageId) || messageId <= 0) return null;
+  if (!actorIds.includes(HUBBOT_ID)) return null;
   const message = db.query("SELECT from_id, to_id, sent_at FROM messages WHERE id = ?").get(messageId) as
     { from_id: string; to_id: string; sent_at: string } | null;
   if (!message || message.to_id !== HUBBOT_ID) return null;
   const age = Date.now() - Date.parse(message.sent_at);
-  if (!(age <= CEO_CONFIRM_MESSAGE_MAX_AGE_MS)) return null;
+  if (!(age >= -5_000 && age <= CEO_CONFIRM_MESSAGE_MAX_AGE_MS)) return null;
   if (message.from_id !== "dashboard" && (getPeer(message.from_id)?.role ?? "").toLowerCase() !== "human") return null;
   return { by: message.from_id, messageId };
 }
