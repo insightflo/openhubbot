@@ -1848,16 +1848,20 @@ function renderMermaidVisualSvg(source) {
  }
  return null;
 }
+const CHAT_VISUAL_MULTILINE_FENCE_RE = /```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n/i;
+const CHAT_VISUAL_INLINE_CHART_FENCE_RE = /^[ \t]*```[ \t]*(?:chart|hubbot-chart)[ \t]+(?:JSON[ \t]*\(|\{)[^\r\n]*(?:\r?\n(?![ \t]*```)[^\r\n]*)*\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/im;
 function messageHasVisualBlocks(rawText) {
  const s = text(rawText);
  if (!s) return false;
- if (/```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n/i.test(s)) return true;
+ if (CHAT_VISUAL_MULTILINE_FENCE_RE.test(s)) return true;
+ if (CHAT_VISUAL_INLINE_CHART_FENCE_RE.test(s)) return true;
  if (/^\s*<svg[\s>]/im.test(s)) return true;
  return false;
 }
 function stripChatVisualFencesForSpeech(rawText) {
  return text(rawText)
-  .replace(/```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n[\s\S]*?(?:\r?\n```|$)/gi, ' ');
+  .replace(/```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n[\s\S]*?(?:\r?\n```|$)/gi, ' ')
+  .replace(/^[ \t]*```[ \t]*(?:chart|hubbot-chart)[ \t]+(?:JSON[ \t]*\(|\{)[^\r\n]*(?:\r?\n(?![ \t]*```)[^\r\n]*)*\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/gim, ' ');
 }
 const chatVisualLbState = { open: false, kind: '', source: '', title: '', lastFocus: null, scale: 1 };
 function chatVisualLightboxEl() { return document.getElementById('chatVisualLightbox'); }

@@ -18,6 +18,25 @@ function renderMentionParagraph(rawText, bubbleEl = null) {
   const line = lines[i];
   // 1) Fenced code / mermaid / svg block
   if (/^\s*```/.test(line)) {
+   const inlineChartMatch = /^\s*```[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{).*)$/i.exec(line);
+   if (inlineChartMatch) {
+    let closeIdx = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+     if (/^\s*```\s*$/.test(lines[j])) { closeIdx = j; break; }
+     if (/^\s*```[ \t]*\S/.test(lines[j])) break;
+    }
+    if (closeIdx !== -1) {
+     flushText();
+     const chartContent = [inlineChartMatch[2], ...lines.slice(i + 1, closeIdx)].join('\n').trim();
+     blocks.push({type:'chart', content:chartContent});
+     i = closeIdx + 1;
+     continue;
+    }
+    // Prose/meta line mentioning ```chart JSON(...) / {...} without a closing fence stays plain prose.
+    textBuf.push(line);
+    i++;
+    continue;
+   }
    flushText();
    const fenceLang = line.replace(/^\s*```/,'').trim().toLowerCase().split(/\s+/)[0] || '';
    const codeLines = [];

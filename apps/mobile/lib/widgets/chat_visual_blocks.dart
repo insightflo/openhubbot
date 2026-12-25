@@ -40,6 +40,16 @@ final RegExp _visualFenceRegex = RegExp(
   caseSensitive: false,
 );
 
+/// Matches inline ```chart / ```hubbot-chart fences whose payload starts on
+/// the opening line with `{` or `JSON(` and is explicitly terminated by a
+/// closing ``` fence on its own line. Prose/meta lines mentioning ```chart
+/// inline without a closing fence stay plain prose.
+final RegExp _inlineChartFenceRegex = RegExp(
+  r'''^[ \t]*```[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{)[^\r\n]*(?:\r?\n(?![ \t]*```)[^\r\n]*)*)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)''',
+  caseSensitive: false,
+  multiLine: true,
+);
+
 /// Matches an un-fenced raw `<svg ...>...</svg>` block embedded in prose,
 /// mirroring the web messenger's raw-SVG detection.
 final RegExp _rawSvgRegex = RegExp(
@@ -53,7 +63,19 @@ final RegExp _rawSvgRegex = RegExp(
 /// parsed as `svg` segments too so raw XML never leaks as chat text. Every
 /// other content (including ```hubbot-card and plain code blocks) stays prose.
 List<ChatVisualSegment> parseChatVisualSegments(String text) {
-  final fenceMatches = _visualFenceRegex.allMatches(text).toList();
+  final multilineFenceMatches = _visualFenceRegex.allMatches(text).toList();
+  final inlineChartMatches = _inlineChartFenceRegex
+      .allMatches(text)
+      .where(
+        (m) => !multilineFenceMatches.any(
+          (f) => m.start >= f.start && m.end <= f.end,
+        ),
+      )
+      .toList();
+  final fenceMatches = <RegExpMatch>[
+    ...multilineFenceMatches,
+    ...inlineChartMatches,
+  ];
   // Raw <svg> blocks living inside a visual fence body are already consumed
   // by the fence match; skip them so they are not double-parsed.
   final rawSvgMatches = _rawSvgRegex
@@ -125,6 +147,7 @@ ChatVisualSegmentKind _kindForFenceTag(String tag) {
 bool hasChatVisualBlocks(String text) {
   final t = text.trim();
   if (_visualFenceRegex.hasMatch(t)) return true;
+  if (_inlineChartFenceRegex.hasMatch(t)) return true;
   return _rawSvgRegex.hasMatch(t);
 }
 
@@ -132,6 +155,7 @@ bool hasChatVisualBlocks(String text) {
 /// JSON/SVG/Mermaid aloud.
 String stripVisualBlocksForTts(String text) => text
     .replaceAllMapped(_visualFenceRegex, (_) => ' ')
+    .replaceAllMapped(_inlineChartFenceRegex, (_) => ' ')
     .replaceAllMapped(_rawSvgRegex, (_) => ' ');
 
 // ---------------------------------------------------------------------------
