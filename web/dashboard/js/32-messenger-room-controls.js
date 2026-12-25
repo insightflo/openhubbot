@@ -902,34 +902,77 @@ function renderBookmarksPopover(roomId = activeRoomId) {
 }
 // HubBot is a virtual peer (never in peers()), so its room alert bell rides a
 // local store plus PATCH /api/peers/hubbot instead of the generic peer PATCH path.
-function hubBotNotifyMutedState() {
+function hubBotNotifyModeState() {
  const realPeer = peers().find(p => p && p.id === 'hubbot');
- if (realPeer) return isNotifyMuted(realPeer);
+ if (realPeer) return peerNotifyMode(realPeer);
  const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
- if (hb && typeof hb.notify_muted === 'boolean') return Boolean(hb.notify_muted);
- try { return localStorage.getItem('peers_bridge.ktmHubBotNotifyMuted') === '1'; } catch (e) { return false; }
+ if (hb && typeof hb.notify_mode === 'string') return normalizeNotifyModeValue(hb.notify_mode);
+ if (hb && typeof hb.notify_muted === 'boolean') return hb.notify_muted ? 'off' : 'all';
+ try {
+  const storedMode = localStorage.getItem('peers_bridge.ktmHubBotNotifyMode');
+  if (storedMode) return normalizeNotifyModeValue(storedMode);
+  return localStorage.getItem('peers_bridge.ktmHubBotNotifyMuted') === '1' ? 'off' : 'all';
+ } catch (e) { return 'all'; }
+}
+function hubBotNotifyMutedState() {
+ return hubBotNotifyModeState() === 'off';
 }
 async function toggleHubBotNotifyMute(buttonEl) {
- const nextMuted = !hubBotNotifyMutedState();
- try { localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', nextMuted ? '1' : '0'); } catch (e) {}
- if (buttonEl) buttonEl.disabled = true;
- renderMessengerRooms({ force: true });
- renderMessengerIfOpen();
- try {
-  await api('/api/peers/hubbot', { method: 'PATCH', body: JSON.stringify({ notify_muted: nextMuted }) });
-  showToast(nextMuted ? t('허브봇 봇 알림을 껐습니다', 'Muted alerts for HubBot') : t('허브봇 봇 알림을 켰습니다', 'Enabled alerts for HubBot'), 'success');
- } catch (error) {
-  showToast(error && error.message ? error.message : String(error), 'warn');
- } finally {
-  if (buttonEl) buttonEl.disabled = false;
-  renderMessengerRooms({ force: true });
-  renderMessengerIfOpen();
+ const nextMode = hubBotNotifyMutedState() ? 'all' : 'off';
+ await setPeerNotifyMode('hubbot', nextMode, buttonEl, 'ktmStatus');
+}
+function syncNotifyModeSegmentedControl(cfg, directPeer) {
+ const chips = $('ktmChips');
+ if (!chips || typeof chips.querySelector !== 'function') return;
+ let wrap = chips.querySelector('[data-notify-mode-seg="1"]');
+ const show = Boolean(cfg && cfg.type === 'direct' && directPeer && !isHuman(directPeer));
+ if (!show) {
+  if (wrap) {
+   if (typeof wrap.remove === 'function') wrap.remove();
+   else if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+  }
+  return;
  }
+ if (!wrap) {
+  wrap = document.createElement('div');
+  wrap.className = 'ktm-notify-mode-seg';
+  wrap.setAttribute('data-notify-mode-seg', '1');
+  wrap.setAttribute('role', 'group');
+  wrap.setAttribute('aria-label', t('알림 모드', 'Alert mode'));
+  for (const mode of NOTIFY_MODE_VALUES) {
+   const btn = document.createElement('button');
+   btn.type = 'button';
+   btn.className = 'ktm-notify-mode-pill';
+   btn.dataset.notifyMode = mode;
+   btn.textContent = notifyModeLabel(mode);
+   btn.setAttribute('aria-pressed', 'false');
+   btn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    const targetPeer = wrap._peerRef;
+    if (!targetPeer) return;
+    const allPills = wrap.querySelectorAll ? Array.from(wrap.querySelectorAll('button[data-notify-mode]')) : [btn];
+    void setPeerNotifyMode(isHubBot(targetPeer) ? 'hubbot' : targetPeer, mode, allPills, 'ktmStatus');
+   });
+   wrap.append(btn);
+  }
+  chips.append(wrap);
+ }
+ wrap._peerRef = directPeer;
+ const currentMode = isHubBot(directPeer) ? hubBotNotifyModeState() : peerNotifyMode(directPeer);
+ wrap.setAttribute('aria-label', t('알림 모드', 'Alert mode'));
+ const buttons = wrap.querySelectorAll ? wrap.querySelectorAll('button[data-notify-mode]') : [];
+ for (const btn of buttons) {
+  const mode = btn.dataset.notifyMode;
+  const active = mode === currentMode;
+  btn.textContent = notifyModeLabel(mode);
+  btn.setAttribute('aria-pressed', String(active));
+  btn.classList.toggle('is-active', active);
+ }
+ if (typeof syncKtmChipsVisibility === 'function') syncKtmChipsVisibility();
 }
 // Cold-start hydration: the hub snapshot's hubbot object carries no mute flag,
 // so once peers are live we read the broker's top-level virtual peer view
-// (GET /api/peers -> hubbot_peer.notify_muted) and seed the local store. The
-// stronger sources above (real hubbot peer row, snapshot flag) always win.
+// (GET /api/peers -> hubbot_peer.notify_mode / notify_muted) and seed the local store.
 let hubBotNotifyMutedHydrationDone = false;
 async function hydrateHubBotNotifyMutedFromBroker() {
  if (hubBotNotifyMutedHydrationDone || !peers().length) return;
@@ -937,15 +980,25 @@ async function hydrateHubBotNotifyMutedFromBroker() {
  try {
   const data = await api('/api/peers');
   const virtual = data && typeof data === 'object' ? data.hubbot_peer : null;
-  if (!virtual || typeof virtual !== 'object' || typeof virtual.notify_muted !== 'boolean') return;
+  if (!virtual || typeof virtual !== 'object') return;
   if (peers().some(p => p && p.id === 'hubbot')) return;
   const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
-  if (hb && typeof hb.notify_muted === 'boolean') return;
-  const next = virtual.notify_muted ? '1' : '0';
+  if (hb && (typeof hb.notify_mode === 'string' || typeof hb.notify_muted === 'boolean')) return;
+  const nextMode = typeof virtual.notify_mode === 'string'
+   ? normalizeNotifyModeValue(virtual.notify_mode)
+   : (virtual.notify_muted === true ? 'off' : 'all');
+  const next = nextMode === 'off' ? '1' : '0';
   let current = '0';
-  try { current = localStorage.getItem('peers_bridge.ktmHubBotNotifyMuted') === '1' ? '1' : '0'; } catch (e) {}
-  if (next === current) return;
-  try { localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', next); } catch (e) { return; }
+  let currentMode = 'all';
+  try {
+   current = localStorage.getItem('peers_bridge.ktmHubBotNotifyMuted') === '1' ? '1' : '0';
+   currentMode = localStorage.getItem('peers_bridge.ktmHubBotNotifyMode') || (current === '1' ? 'off' : 'all');
+  } catch (e) {}
+  if (next === current && nextMode === currentMode) return;
+  try {
+   localStorage.setItem('peers_bridge.ktmHubBotNotifyMode', nextMode);
+   localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', next);
+  } catch (e) { return; }
   renderMessengerRooms({ force: true });
   renderMessengerIfOpen();
  } catch (e) { /* best-effort hydration; the local seed stays untouched */ }
@@ -954,6 +1007,7 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
  if (typeof syncTaskRoomHideHeaderBtn === 'function') syncTaskRoomHideHeaderBtn(cfg);
  if (typeof syncGroupRoomArchiveHeaderBtn === 'function') syncGroupRoomArchiveHeaderBtn(cfg);
  if (typeof syncTaskHeaderReviewControls === 'function') syncTaskHeaderReviewControls(cfg && cfg.id);
+ if (typeof syncNotifyModeSegmentedControl === 'function') syncNotifyModeSegmentedControl(cfg, directPeer);
  const readHubBotRoom = typeof isHubBotRoom === 'function' ? Boolean(isHubBotRoom(cfg.id)) : false;
  const readHubBotSnapshot = () => (typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null);
  const taskBoardBtn = $('ktmTaskBoardBtn');
