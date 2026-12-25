@@ -3638,11 +3638,15 @@ async fn upsert_bot_schedule_drops_hallucinated_task_id_on_new_schedule() {
     // CEO friction case: the model invented task_id 443 that does not exist
     // in the task ledger. The guard must drop it so the broker auto-creates
     // and links a matching task instead of rejecting the whole upsert.
-    let (client, server) = client_and_server(|_| {
-        (
-            201,
-            json!({"ok": true, "schedule": {"id": 21, "task_id": 88}}),
-        )
+    let (client, server) = client_and_server(|request| {
+        if request.method == "GET" {
+            (200, json!({"tasks": []}))
+        } else {
+            (
+                201,
+                json!({"ok": true, "schedule": {"id": 21, "task_id": 88}}),
+            )
+        }
     })
     .await;
     let ctx = context_with_tasks(vec![
@@ -3664,12 +3668,58 @@ async fn upsert_bot_schedule_drops_hallucinated_task_id_on_new_schedule() {
         result.message
     );
     let requests = server.requests();
-    assert_eq!(requests.len(), 1);
-    let body: Value = serde_json::from_str(&requests[0].body).expect("upsert body");
+    assert_eq!(requests.len(), 2);
+    let body: Value = serde_json::from_str(&requests[1].body).expect("upsert body");
     assert!(
         body.get("task_id").is_none(),
         "hallucinated task_id must be omitted so the broker auto-creates the linked task: {body}"
     );
+}
+
+#[tokio::test]
+async fn upsert_bot_schedule_keeps_done_task_id_confirmed_by_the_broker() {
+    // Issue #330: a real `done` task absent from the capped snapshot.
+    let (client, server) = client_and_server(|request| {
+        if request.method == "GET" {
+            (200, json!({"tasks": [{"id": 443, "status": "done"}]}))
+        } else {
+            (201, json!({"ok": true, "schedule": {"id": 24}}))
+        }
+    })
+    .await;
+    let ctx = context_with_tasks(vec![json!({"id": 7})]);
+    let action = new_schedule_action(None, Some(443));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].path.contains("ids=443"), "{}", requests[0].path);
+    let body: Value = serde_json::from_str(&requests[1].body).expect("upsert body");
+    assert_eq!(body["task_id"], 443);
+}
+
+#[tokio::test]
+async fn upsert_bot_schedule_keeps_task_id_when_the_lookup_fails() {
+    let (client, server) = client_and_server(|request| {
+        if request.method == "GET" {
+            (500, json!({"error": "boom"}))
+        } else {
+            (201, json!({"ok": true, "schedule": {"id": 25}}))
+        }
+    })
+    .await;
+    let ctx = context_with_tasks(vec![json!({"id": 7})]);
+    let action = new_schedule_action(None, Some(443));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    let body: Value =
+        serde_json::from_str(&requests.last().expect("upsert").body).expect("upsert body");
+    assert_eq!(body["task_id"], 443);
 }
 
 #[tokio::test]

@@ -15782,6 +15782,36 @@ fn closed_facts_keep_room_items_ahead_of_open_backlog() {
 }
 
 #[test]
+fn today_summary_is_optional_and_rendered_into_the_prompt() {
+    let legacy: BrokerContext = serde_json::from_value(json!({"config": {}})).expect("legacy");
+    assert!(legacy.today_summary.is_null());
+    let current: BrokerContext = serde_json::from_value(json!({
+        "config": {},
+        "today_summary": {
+            "date": "2026-12-25",
+            "timezone": "Asia/Seoul",
+            "done_tasks_today": [{"id": 7, "title": "정산 리포트"}],
+            "done_tasks_today_total": 31,
+            "done_schedules_today": [],
+            "done_schedules_today_total": 0,
+            "open_schedules_today": [{"id": 9, "title": "밀린 점검", "overdue": true}],
+            "open_schedules_today_total": 1
+        }
+    }))
+    .expect("current");
+    let block = format_closed_facts_context_block(
+        &current,
+        None,
+        "Asia/Seoul",
+        &secret_redactor_for_config(&current.config),
+    );
+    assert!(block.contains("2026-12-25 (Asia/Seoul)"), "{block}");
+    assert!(block.contains("오늘 완료 업무: 31건"), "{block}");
+    assert!(block.contains("#7 정산 리포트"), "{block}");
+    assert!(block.contains("#9 밀린 점검 (지연)"), "{block}");
+}
+
+#[test]
 fn recent_done_schedules_is_an_optional_context_field() {
     let legacy: BrokerContext =
         serde_json::from_value(json!({"config": {}})).expect("legacy context");
