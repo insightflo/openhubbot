@@ -1029,7 +1029,7 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
                         (
                             "call_update_missing",
                             "update_task",
-                            {"task_id": doomed["id"], "status": "done", "latest_update": "삭제 전 완료 처리"},
+                            {"task_id": doomed["id"], "status": "done", "latest_update": "삭제 전 완료 처리", "evidence": "메시지 #1 대표님 확인"},
                         ),
                         (
                             "call_create_independent",

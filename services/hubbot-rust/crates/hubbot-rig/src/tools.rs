@@ -645,6 +645,8 @@ pub enum HubBotAction {
         assignees: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_revision: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<String>,
     },
     ReassignTask {
         task_id: i64,
@@ -2186,7 +2188,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "update_task",
-            "통합 업무 원장의 업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다. 완료(done) 확정은 업무 생성 주체에 따라 2단계로 적용합니다. 자동 생성 업무·주제방(auto_created=true)은 담당 봇이 원장 대조로 완료를 보고하면 곧바로 done으로 확정할 수 있고, 사용자가 직접 만든 업무·주제방(auto_created=false)은 봇 완료 보고를 review로 두고 대표님 확인 후 done으로 확정합니다.",
+            "통합 업무 원장의 업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다. 완료(done) 확정은 업무 생성 주체에 따라 2단계로 적용합니다. 자동 생성 업무·주제방(auto_created=true)은 담당 봇이 원장 대조로 완료를 보고하면 곧바로 done으로 확정할 수 있고, 사용자가 직접 만든 업무·주제방(auto_created=false)은 봇 완료 보고를 review로 두고 대표님 확인 후 done으로 확정합니다. status=done에는 검증 가능한 evidence가 반드시 필요하며, 근거가 없으면 review를 사용합니다.",
             schema_object(
                 json!({
                     "task_id": int_schema("업무 ID"),
@@ -2197,6 +2199,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "latest_update": opt_str_schema("최신 진행 메모"),
                     "assignees": str_array_schema("새 담당 에이전트 봇 목록"),
                     "expected_revision": int_schema("기대하는 업무 revision(>0). 최신 조회 결과의 revision을 그대로 전달하고, 다른 작업이 이미 변경했으면 409 revision_conflict로 거절됩니다. 충돌 시 최신 상태를 다시 조회한 뒤 새 revision으로 재시도하세요"),
+                    "evidence": opt_str_schema("status=done이면 필수(5자 이상). 완료를 확인한 근거: 메시지 #id, 대표님 확인, PR/발행 URL, 산출물 경로 등. '완료했습니다' 같은 자기 주장은 근거가 아닙니다"),
                 }),
                 &["task_id"],
             ),
@@ -3155,6 +3158,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             latest_update: opt_string(args, "latest_update"),
             assignees: opt_string_list(args, "assignees"),
             expected_revision: opt_i64(args, "expected_revision"),
+            evidence: opt_string(args, "evidence"),
         }),
         "reassign_task" => Ok(HubBotAction::ReassignTask {
             task_id: req_i64(args, "task_id", name)?,
@@ -6600,10 +6604,14 @@ fn action_preview_lines_plain(
             priority,
             due_at,
             assignees,
+            evidence,
             ..
         } => {
             if let Some(status) = status {
                 lines.push(format!("상태: {status}"));
+            }
+            if let Some(evidence) = evidence {
+                lines.push(format!("완료 근거: {}", clip_chars(evidence, 140)));
             }
             if let Some(priority) = priority {
                 lines.push(format!("우선순위: {priority}"));
@@ -7581,6 +7589,36 @@ fn revision_conflict_failure(label: &str, error: &BrokerError) -> ActionExecutio
             "{label} 리비전 충돌: 마지막 조회 이후 원장이 변경되어 기대한 revision이 맞지 않습니다({error}). 최신 상태를 다시 조회한 뒤, 확인된 최신 revision을 expected_revision으로 전달해 재시도하세요. 임의 revision 값을 만들지 마세요."
         ),
         json!({"error": REVISION_CONFLICT_RESULT_MARKER}),
+    )
+}
+
+/// Shortest `evidence` accepted for `update_task(status="done")`. Length only,
+/// so valid Korean references are never rejected by a pattern.
+const MIN_EVIDENCE_CHARS: usize = 5;
+
+fn evidence_required_failure(task_id: i64) -> ActionExecutionResult {
+    ActionExecutionResult::failure_with_data(
+        format!(
+            "업무 #{task_id} 완료(done) 보류: 완료를 확인한 근거(evidence)가 없습니다. 메시지 #id, 대표님 확인, PR·발행 URL, 산출물 경로 같은 evidence를 넣어 다시 호출하거나, 근거가 없으면 status=\"review\"로 확인 대기에 두세요."
+        ),
+        json!({"error": "evidence_required", "suggested_status": "review"}),
+    )
+}
+
+/// The broker refused a bot completing a user-created task.
+fn is_ceo_confirmation_required(error: &BrokerError) -> bool {
+    matches!(
+        error,
+        BrokerError::Status { status: 403, body } if body.contains("ceo_confirmation_required")
+    )
+}
+
+fn ceo_confirmation_failure(task_id: i64) -> ActionExecutionResult {
+    ActionExecutionResult::failure_with_data(
+        format!(
+            "업무 #{task_id}은(는) 사용자가 직접 만든 업무라 허브봇이 완료(done) 처리할 수 없습니다. status=\"review\"로 올리고 대표님께 대시보드에서 완료 확인을 요청하세요."
+        ),
+        json!({"error": "ceo_confirmation_required", "suggested_status": "review"}),
     )
 }
 
@@ -10667,9 +10705,18 @@ pub async fn execute_broker_action_with_jobs(
             latest_update,
             assignees,
             expected_revision,
+            evidence,
         } => {
+            let evidence = evidence.as_deref().map(str::trim).unwrap_or_default();
+            if status.as_deref() == Some("done") && evidence.chars().count() < MIN_EVIDENCE_CHARS {
+                return evidence_required_failure(*task_id);
+            }
             let mut payload = Map::new();
             payload.insert("by".to_owned(), json!(HUBBOT_ID));
+            payload.insert("actor".to_owned(), json!(HUBBOT_ID));
+            if !evidence.is_empty() {
+                payload.insert("evidence".to_owned(), json!(evidence));
+            }
             put_opt_string(&mut payload, "title", title.as_ref());
             put_opt_string(&mut payload, "status", status.as_ref());
             put_opt_string(&mut payload, "priority", priority.as_ref());
@@ -10692,6 +10739,9 @@ pub async fn execute_broker_action_with_jobs(
                 ),
                 Err(error) if is_revision_conflict(&error) => {
                     revision_conflict_failure("업무 수정", &error)
+                }
+                Err(error) if is_ceo_confirmation_required(&error) => {
+                    ceo_confirmation_failure(*task_id)
                 }
                 Err(error) => broker_error("업무 수정", error),
             }
