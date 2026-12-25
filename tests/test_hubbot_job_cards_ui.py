@@ -295,6 +295,11 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         self.js("document.getElementById('ktmJobPanel').dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))")
         self._wait_js_cls("document.getElementById('ktmJobPanel').hidden")
         self.assertTrue(self.js("document.activeElement.classList.contains('job-card')"))
+        # A phone opens the page at this width; it is not a shrunk desktop window.
+        self.js("localStorage.setItem('peers_bridge.theme', 'light')")
+        self.open_hubbot_chat()
+        self._wait_js_cls("!!document.querySelector('.job-card')")
+        time.sleep(0.8)
         self.assertTrue(self.js("document.getElementById('ktmLog').scrollWidth <= document.getElementById('ktmLog').clientWidth"))
         self.shot("web-5-phone-card.png")
 
