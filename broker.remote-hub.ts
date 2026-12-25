@@ -4654,7 +4654,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         finished_at: finishedAt,
         ...unpackHubBotUsageReceiptInput(body),
         // The claim-token fallback keeps retries idempotent across restarts.
-        slot_key: (typeof body.slot_key === "string" && body.slot_key.trim())
+        slot_key: (typeof body.slot_key === "string" && body.slot_key.trim().slice(0, 200))
           || (claimToken ? `claim:${claimToken}` : undefined),
       });
       if (claimToken !== "") {
@@ -4665,7 +4665,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         });
         pruneCompletedHubBotRoutineClaims();
       }
-      broadcastSnapshot();
+      if (!saved.deduplicated) broadcastSnapshot();
       return Response.json({
         ok: true,
         ...(saved.deduplicated ? { deduplicated: true } : {}),

@@ -318,7 +318,7 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
     db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN slot_key TEXT");
   }
   db.run(
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_routine_runs_slot_key ON hubbot_routine_runs(slot_key) WHERE slot_key IS NOT NULL AND slot_key <> ''",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_routine_runs_slot_key ON hubbot_routine_runs(routine_id, slot_key) WHERE slot_key IS NOT NULL AND slot_key <> ''",
   );
   // Idempotent migration for databases created before report_room_id existed
   // (e.g. the A1 deployment): additive column, safe to run on every boot.
@@ -1372,8 +1372,11 @@ export class HubBotRoutinesStore {
     if (inserted.changes === 0 && slotKey) {
       const existing = this.db.query(
         `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
-         FROM hubbot_routine_runs WHERE slot_key = ?`,
-      ).get(slotKey) as HubBotRoutineRunRow;
+         FROM hubbot_routine_runs WHERE routine_id = ? AND slot_key = ?`,
+      ).get(numericId, slotKey) as HubBotRoutineRunRow | null;
+      if (!existing) {
+        throw new Error(`routine #${numericId}: run insert ignored but no run holds slot_key`);
+      }
       return {
         routine: this.getRoutine(numericId, true)!,
         run: rowToRunPublic(existing),

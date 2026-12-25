@@ -1514,7 +1514,18 @@ try { store.recordRunResult(target.id, { status: "ok", slot_key: "atomic" }); } 
 db.run("DROP TRIGGER fail_update");
 const orphan = db.query("SELECT COUNT(*) AS n FROM hubbot_routine_runs WHERE slot_key = 'atomic'").get().n;
 
+// The same key on two routines must not collide.
+const routineA = make();
+const routineB = make();
+const onA = store.recordRunResult(routineA.id, { status: "ok", slot_key: "shared" });
+const onB = store.recordRunResult(routineB.id, { status: "ok", slot_key: "shared" });
+
 console.log(JSON.stringify({
+  isolatedDeduplicated: [onA.deduplicated === true, onB.deduplicated === true],
+  isolatedRunOwners: onA.run.routine_id === routineA.id && onB.run.routine_id === routineB.id,
+  isolatedStored: [routineA.id, routineB.id].map((id) =>
+    db.query("SELECT COUNT(*) AS n FROM hubbot_routine_runs WHERE routine_id = ? AND slot_key = 'shared'").get(id).n),
+  isolatedRunCounts: [routineA.id, routineB.id].map((id) => store.getRoutine(id).run_count),
   firstCount: first.length,
   secondCount: second.length,
   claimedKey: first[0].claimed_slot_key,
@@ -1558,6 +1569,12 @@ class RoutineSlotKeyStoreTests(unittest.TestCase):
         self.assertEqual(self.out["count"], 1)
         self.assertEqual(self.out["runCount"], 1)
         self.assertEqual(self.out["failures"], 1)
+
+    def test_same_slot_key_is_isolated_per_routine(self) -> None:
+        self.assertEqual(self.out["isolatedDeduplicated"], [False, False])
+        self.assertTrue(self.out["isolatedRunOwners"])
+        self.assertEqual(self.out["isolatedStored"], [1, 1])
+        self.assertEqual(self.out["isolatedRunCounts"], [1, 1])
 
     def test_unkeyed_runs_never_dedup_and_writes_are_atomic(self) -> None:
         self.assertEqual(self.out["unkeyed"], 2)
