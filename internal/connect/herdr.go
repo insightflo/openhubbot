@@ -244,7 +244,7 @@ func (h HcRunner) Find(ctx context.Context, ref string) (HcTerminal, error) {
 	if t, ok := findTerminalInSlice(list, ref); ok {
 		return t, nil
 	}
-	return HcTerminal{}, errors.New("terminal not found")
+	return HcTerminal{}, errHcTerminalNotFound
 }
 
 func (h HcRunner) Read(ctx context.Context, terminal string, lines int) (string, error) {
@@ -530,6 +530,7 @@ var herdrAutomatedBounceRes = []*regexp.Regexp{
 	regexp.MustCompile(`^⏳ \[[^\]\n]*\] 아직 작업 진행 중입니다(?: \([^)\n]*\))?\. 완료되면 바로 답변 보낼게요\.$`),
 	regexp.MustCompile(`^⏳ \[[^\]\n]*\] 터미널\([^)\n]*\) 응답이 지연되고 있습니다 \(시간 초과\)\.$`),
 	regexp.MustCompile(`^⏳ \[[^\]\n]*\] 현재 터미널\([^)\n]*\)에서 다른 작업 진행 중이라 바로 받기 어렵습니다\. 작업이 끝나면 다시 보내주세요 \(바로 보내려면 앞에 !! 또는 !force 입력\)\.$`),
+	regexp.MustCompile(`^⏸️ \[[^\]\n]*\] 터미널\([^)\n]*\)에 [^\n]*창이 떠 있어 메시지를 보관했습니다\..*$`),
 	regexp.MustCompile(`^📨 \[[^\]\n]*\] 메인 세션 작업 중이라 터미널\([^)\n]*\) 입력 대기열에 전달했습니다\. 현재 턴이 끝나면 이어서 답변할게요\.$`),
 }
 
@@ -888,6 +889,12 @@ type HerdrAgent struct {
 	Activity            *ActivityStreamer
 	Logger              func(string)
 
+	// BlockedProbeInterval and BlockedNoticeDelay tune how messages are held
+	// while the terminal shows a dialog (see herdr_blocked.go). A negative
+	// BlockedNoticeDelay sends the notice right away.
+	BlockedProbeInterval time.Duration
+	BlockedNoticeDelay   time.Duration
+
 	dispatchMu              sync.Mutex
 	mu                      sync.Mutex
 	recentReplies           []string
@@ -911,6 +918,11 @@ type HerdrAgent struct {
 	confirmedTranscriptPath string
 	confirmedTranscriptCLI  string
 	liveCLI                 string
+	held                    map[int64]*herdrHeldMessage
+	heldNoticed             map[string]bool
+	blockedUntil            time.Time
+	blockedActivityAt       time.Time
+	blockedStatus           HcTerminalStatus
 }
 
 func (a *HerdrAgent) effectiveAlias() string {
@@ -1276,6 +1288,7 @@ func (a *HerdrAgent) markDelivered(ctx context.Context, m hub.Message) {
 			toMark = append(toMark, id)
 		}
 	}
+	a.releaseHeldLocked(ids)
 	a.mu.Unlock()
 
 	if a.Hub == nil || len(toMark) == 0 {
@@ -1972,6 +1985,17 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 	var lastTx HerdrTranscriptState
 	var hasLastTx bool
 
+	// A dialog opened mid-turn is not an answer: its text must not be scraped as
+	// the reply, and the turn goes on once a person answers it.
+	dialogOpen := func() bool {
+		term, err := a.Runner.Find(ctx, terminal)
+		if err != nil || !IsBlockedTerminal(term) {
+			return false
+		}
+		a.safeSetActivity(ctx, "working", a.blockedActivityDetail(), false)
+		return true
+	}
+
 	postWaitMode := false
 	postWaitTranscriptPolls := 0
 	postWaitSawTurnStarted := false
@@ -2034,6 +2058,10 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 			}
 			raw := a.refineReply(before, after, marker)
 			if reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...); strings.TrimSpace(reply) != "" {
+				if dialogOpen() {
+					notePostWaitActive()
+					return herdrWaitOutcome{}, false
+				}
 				return decorateOutcome(herdrWaitOutcome{
 					reply:      reply,
 					silent:     silent,
@@ -2044,7 +2072,7 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 		}
 		stillWorking := (hasLastTx && lastTx.IsWorking) || (a.ScreenActivityFn != nil && a.ScreenActivityFn(lastScreen))
 		if !stillWorking {
-			if term, err := a.Runner.Find(ctx, terminal); err == nil && IsBusyTerminal(term) {
+			if term, err := a.Runner.Find(ctx, terminal); err == nil && (IsBusyTerminal(term) || IsBlockedTerminal(term)) {
 				stillWorking = true
 			}
 		}
@@ -2092,6 +2120,9 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				// Normalize the wait result once: a timeout-shaped error (or an
 				// already-elapsed local deadline) is a timeout fallback, not a hard
 				// failure, so waitHardErr stays nil for every timeout outcome below.
+				if isHcBlockedError(waitErr) {
+					waitErr = nil
+				}
 				waitTimedOut := herdrWaitTimedOut(waitErr, deadline)
 				waitHardErr := waitErr
 				if waitTimedOut {
@@ -2162,6 +2193,14 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 						raw := a.refineReply(before, after, marker)
 						reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...)
 						if strings.TrimSpace(reply) != "" {
+							if !waitTimedOut && dialogOpen() {
+								waitDone = nil
+								postWaitMode = true
+								postWaitTranscriptPolls = 0
+								postWaitSawTurnStarted = hasLastTx && lastTx.TurnStarted
+								notePostWaitActive()
+								continue
+							}
 							return decorateOutcome(herdrWaitOutcome{reply: reply, silent: silent, lastScreen: after, nextCursor: txCursor}), nil
 						}
 					}
@@ -2268,6 +2307,13 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 
 		term, termErr := a.Runner.Find(ctx, terminal)
 		busy := termErr == nil && IsBusyTerminal(term)
+		if termErr == nil && IsBlockedTerminal(term) {
+			notePostWaitActive()
+			a.safeSetActivity(ctx, "working", a.blockedActivityDetail(), false)
+			stableReads = 0
+			last = ""
+			continue
+		}
 		after, readErr := a.Runner.Read(ctx, terminal, 300)
 		if readErr != nil {
 			notePostWaitIdle()
@@ -2329,13 +2375,15 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 	}
 
 	stillWorking := (hasLastTx && lastTx.IsWorking) || (a.ScreenActivityFn != nil && a.ScreenActivityFn(lastScreen))
-	if !stillWorking {
-		if term, err := a.Runner.Find(ctx, terminal); err == nil && IsBusyTerminal(term) {
-			stillWorking = true
-		}
+	blocked := false
+	if term, err := a.Runner.Find(ctx, terminal); err == nil {
+		blocked = IsBlockedTerminal(term)
+		stillWorking = stillWorking || blocked || IsBusyTerminal(term)
 	}
 	liveDetail := ""
-	if hasLastTx && lastTx.LiveStatus != "" {
+	if blocked {
+		liveDetail = a.blockedActivityDetail()
+	} else if hasLastTx && lastTx.LiveStatus != "" {
 		liveDetail = lastTx.LiveStatus
 	} else if a.LiveStatusFn != nil {
 		liveDetail = a.LiveStatusFn(lastScreen)
@@ -2350,8 +2398,8 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 }
 
 // herdrOperationalStatusShapeRe matches the bridge's own bracketed status
-// lines (⏳/⚠️/⚠/🚫/✅/📨 [alias] …) so they never count as direct replies.
-var herdrOperationalStatusShapeRe = regexp.MustCompile(`^(?:⏳|⚠️|⚠|🚫|✅|📨)\s*\[[^\]\n]+\]`)
+// lines (⏳/⏸️/⚠️/⚠/🚫/✅/📨 [alias] …) so they never count as direct replies.
+var herdrOperationalStatusShapeRe = regexp.MustCompile(`^(?:⏳|⏸️|⚠️|⚠|🚫|✅|📨)\s*\[[^\]\n]+\]`)
 
 // isHerdrOperationalStatusText reports whether every non-empty paragraph of
 // text is one of this bridge's own operational status lines (fallback
@@ -2490,7 +2538,7 @@ func (a *HerdrAgent) formatOutcomeFallback(ctx context.Context, terminal string,
 		return fmt.Sprintf("⏳ [%s] 아직 작업 진행 중입니다. 완료되면 바로 답변 보낼게요.", alias)
 	}
 	if out.waitErr != nil {
-		return fmt.Sprintf("⚠️ [%s] 터미널(%s) 응답 대기 실패: %v", alias, terminal, out.waitErr)
+		return fmt.Sprintf("⚠️ [%s] 터미널(%s) 응답 대기 실패: %s", alias, terminal, describeHcError(out.waitErr))
 	}
 	if out.timedOut {
 		if ackSent {
@@ -2688,17 +2736,29 @@ func (a *HerdrAgent) injectCoalescedFollowups(ctx context.Context, batch []herdr
 		baseMsg.Text = strings.Join(textParts, "\n\n")
 		prompt, marker := FormatHerdrPrompt(baseMsg, mergedFiles)
 
-		sendErr := a.Runner.Send(ctx, a.Terminal, prompt)
+		sent, sendErr := a.sendWhenUnblocked(ctx, grp, prompt, func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.coalesceGen != gen
+		})
 		for _, it := range grp {
-			a.markDelivered(ctx, it.msg)
+			if sent {
+				a.markDelivered(ctx, it.msg)
+			}
 			a.mu.Lock()
 			for _, id := range messageIDs(it.msg) {
 				delete(a.coalesceBuffered, id)
 			}
+			if !sent {
+				a.releaseHeldLocked(messageIDs(it.msg))
+			}
 			a.mu.Unlock()
 		}
+		if !sent {
+			return sendErr
+		}
 		if sendErr != nil {
-			_, _ = a.Hub.SendMessage(ctx, baseMsg.FromID, fmt.Sprintf("⚠️ [%s] 터미널(%s) 전송 실패: %v", a.effectiveAlias(), a.Terminal, sendErr), AsyncReplyRoom(ctx, baseMsg.RoomID), baseMsg.ID, false, nil)
+			_, _ = a.Hub.SendMessage(ctx, baseMsg.FromID, fmt.Sprintf("⚠️ [%s] 터미널(%s) 전송 실패: %s", a.effectiveAlias(), a.Terminal, describeHcError(sendErr)), AsyncReplyRoom(ctx, baseMsg.RoomID), baseMsg.ID, false, nil)
 			continue
 		}
 
@@ -3081,8 +3141,28 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 	targetAddr := firstNonEmptyString(strings.TrimSpace(t.Address), strings.TrimSpace(a.Terminal))
 	before, _ := a.Runner.Read(ctx, targetAddr, 300)
 	if err := a.Runner.Send(ctx, targetAddr, prompt); err != nil {
+		if isHcBlockedError(err) {
+			// A dialog opened between the status check and the send. Nothing was
+			// typed, so give back what this dispatch took over and hold m.
+			a.mu.Lock()
+			restored := superseded != nil && a.bgWatch == nil && a.dispatchSeq == mySeq && a.interruptGen == turnGen
+			var holdUntil time.Time
+			if restored {
+				superseded.dispatchSeq = mySeq
+				a.bgWatch = superseded
+				if superseded.holdingActivity {
+					holdUntil = superseded.expiresAt
+				}
+			}
+			a.mu.Unlock()
+			if !holdUntil.IsZero() {
+				a.holdBgWatchActivity(ctx, "백그라운드 후속 작업 진행 중", holdUntil)
+			}
+			a.noteBlocked()
+			return ErrMessageDeferred
+		}
 		a.markDelivered(ctx, m)
-		_, _ = a.Hub.SendMessage(ctx, m.FromID, fmt.Sprintf("⚠️ [%s] 터미널(%s) 전송 실패: %v", a.effectiveAlias(), targetAddr, err), AsyncReplyRoom(ctx, m.RoomID), m.ID, false, nil)
+		_, _ = a.Hub.SendMessage(ctx, m.FromID, fmt.Sprintf("⚠️ [%s] 터미널(%s) 전송 실패: %s", a.effectiveAlias(), targetAddr, describeHcError(err)), AsyncReplyRoom(ctx, m.RoomID), m.ID, false, nil)
 		return nil
 	}
 	// Mark delivered immediately after prompt injection before long wait.
@@ -3322,7 +3402,11 @@ func (a *HerdrAgent) dispatchClosedAgy(ctx context.Context, m hub.Message, promp
 	return nil
 }
 
+// HandleMessages types each message into the terminal. It returns
+// ErrMessageDeferred when a message was held because the terminal shows a
+// dialog; that message is not marked delivered and has to be offered again.
 func (a *HerdrAgent) HandleMessages(ctx context.Context, msgs []hub.Message) error {
+	deferred := false
 	for _, m := range msgs {
 		fromID := strings.TrimSpace(m.FromID)
 		if fromID == "" {
@@ -3345,6 +3429,15 @@ func (a *HerdrAgent) HandleMessages(ctx context.Context, msgs []hub.Message) err
 		live := findErr == nil && IsLiveTerminal(t)
 
 		if live {
+			if dialogOpen := IsBlockedTerminal(t); dialogOpen || a.isHeldBehindEarlier(m) {
+				if dialogOpen {
+					a.noteBlocked()
+				}
+				a.holdMessage(ctx, m, dialogOpen)
+				deferred = true
+				continue
+			}
+
 			policy := a.effectiveBusyPolicy()
 			busyLive := a.isDispatchingLive()
 			termWorking := IsBusyTerminal(t)
@@ -3372,7 +3465,10 @@ func (a *HerdrAgent) HandleMessages(ctx context.Context, msgs []hub.Message) err
 				_, _ = a.Hub.SendMessage(ctx, m.FromID, fmt.Sprintf("📨 [%s] 메인 세션 작업 중이라 터미널(%s) 입력 대기열에 전달했습니다. 현재 턴이 끝나면 이어서 답변할게요.", a.effectiveAlias(), a.Terminal), m.RoomID, m.ID, false, nil)
 			}
 
-			if err := a.dispatchLiveHC(ctx, m, t, prompt, marker, forced); err != nil {
+			if err := a.dispatchLiveHC(ctx, m, t, prompt, marker, forced); errors.Is(err, ErrMessageDeferred) {
+				a.holdMessage(ctx, m, true)
+				deferred = true
+			} else if err != nil {
 				return err
 			}
 			continue
@@ -3393,6 +3489,9 @@ func (a *HerdrAgent) HandleMessages(ctx context.Context, msgs []hub.Message) err
 
 		a.markDelivered(ctx, m)
 		_, _ = a.Hub.SendMessage(ctx, m.FromID, "터미널을 찾지 못했습니다.", m.RoomID, m.ID, false, nil)
+	}
+	if deferred {
+		return ErrMessageDeferred
 	}
 	return nil
 }
@@ -4126,6 +4225,11 @@ func syncHerdrSessionStatuses(ctx context.Context, runner HcRunnerInterface, sto
 		}
 		ch.agent.safeSetSummary(ctx, live)
 		ch.agent.PollBackgroundFollowup(ctx)
+
+		if live && IsBlockedTerminal(entry) {
+			ch.agent.safeSetActivity(ctx, "working", ch.agent.blockedActivityDetail(), true)
+			continue
+		}
 
 		if ch.agent.isDispatching() {
 			continue
