@@ -34,6 +34,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod external_bot;
+
 /// Built-in HubBot peer id. HubBot is never a valid action target.
 pub const HUBBOT_ID: &str = "hubbot";
 /// HubBot's fixed 1:1 operations room.
@@ -818,6 +820,20 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
+    AddExternalBot {
+        alias: String,
+        bot_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
     RemovePeer {
         peer_id: String,
         #[serde(default)]
@@ -1017,6 +1033,7 @@ impl HubBotAction {
             Self::ListHostCapabilities { .. } => "list_host_capabilities",
             Self::RegisterHostAgent { .. } => "register_host_agent",
             Self::AddHostCliBot { .. } => "add_host_cli_bot",
+            Self::AddExternalBot { .. } => "add_external_bot",
             Self::RemovePeer { .. } => "remove_peer",
             Self::UpdatePeerProfile { .. } => "update_peer_profile",
             Self::UpdateRoom { .. } => "update_room",
@@ -1093,6 +1110,7 @@ impl HubBotAction {
             | Self::ReconnectBot { .. }
             | Self::RegisterHostAgent { .. }
             | Self::AddHostCliBot { .. }
+            | Self::AddExternalBot { .. }
             | Self::RemovePeer { .. }
             | Self::UpdatePeerProfile { .. } => ACTION_PEER_INFRA,
             Self::CreateRoom { .. }
@@ -1209,7 +1227,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (50) are advertised by default on foreground chat and
+/// `Core` tools (51) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1342,7 +1360,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 73-tool HubBot surface, in the same order as
+/// The complete 74-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1560,6 +1578,12 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ACTION_PEER_INFRA,
         false,
     ),
+    mutation(
+        "add_external_bot",
+        ToolSurface::Core,
+        ACTION_PEER_INFRA,
+        false,
+    ),
     mutation("remove_peer", ToolSurface::Core, ACTION_PEER_INFRA, false),
     mutation(
         "update_peer_profile",
@@ -1654,7 +1678,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 50-tool Core surface, preserving
+/// LLM tool definitions for the default 51-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1664,7 +1688,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 50-tool Core surface when `extended_tools` is `false`, or all 73 tools
+/// the 51-tool Core surface when `extended_tools` is `false`, or all 74 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2491,6 +2515,22 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
+            "add_external_bot",
+            "호스트에 속하지 않는 외부 봇(api/webhook/web/mcp/peer)을 새로 등록합니다(사람 확인 필수). 등록 직후는 아직 연결 전이며 토큰·연결 명령은 만들지도 보여주지도 않습니다. API 키·토큰·헤더는 받지 않습니다. 호스트 하위 에이전트는 register_host_agent, 호스트 CLI 봇은 add_host_cli_bot을 쓰세요.",
+            schema_object(
+                json!({
+                    "alias": str_schema("새 봇 별칭(1~64자)"),
+                    "bot_kind": str_schema("api, webhook, web, mcp, peer 중 하나"),
+                    "role": opt_str_schema("역할 태그(기본 assistant, human 불가)"),
+                    "summary": opt_str_schema("한 줄 소개(최대 500자)"),
+                    "endpoint": opt_str_schema("http(s) URL. api/webhook/web은 필수, peer는 불가"),
+                    "model": opt_str_schema("모델 이름(api는 필수)"),
+                    "provider": opt_str_schema("web/mcp 제공자(예: grokbot, muse, pickle). grokbot web은 호스트형으로 등록"),
+                }),
+                &["alias", "bot_kind"],
+            ),
+        ),
+        tool_def(
             "remove_peer",
             "더 이상 쓰지 않는 봇·호스트를 삭제합니다(복원 가능한 소프트 삭제, 사람 확인 필수). hubbot과 사람 계정은 삭제할 수 없습니다. 대상이 온라인이면 먼저 사용자에게 알리고, 그래도 삭제하길 원할 때만 force=true로 다시 호출하세요.",
             schema_object(
@@ -3297,6 +3337,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             auto_approve: opt_bool(args, "auto_approve"),
             enabled: opt_bool(args, "enabled"),
         }),
+        "add_external_bot" => external_bot::parse(args),
         "remove_peer" => Ok(HubBotAction::RemovePeer {
             peer_id: opt_string_any(args, &["peer_id", "bot_id"])
                 .ok_or_else(|| format!("{name}: missing or empty `peer_id`"))?,
@@ -3725,6 +3766,9 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::UpdatePeer { peer_id } | HubBotAction::InterruptPeer { peer_id, .. } => {
             nonblank(peer_id)
         }
+        HubBotAction::AddExternalBot {
+            alias, bot_kind, ..
+        } => nonblank(alias) && nonblank(bot_kind),
         HubBotAction::RemovePeer { peer_id, .. } => nonblank(peer_id),
         HubBotAction::UpdatePeerProfile {
             peer_id,
@@ -4172,6 +4216,7 @@ pub fn evaluate_action(
                     | HubBotAction::UpdateCustomSkill { .. }
                     | HubBotAction::RegisterHostAgent { .. }
                     | HubBotAction::AddHostCliBot { .. }
+                    | HubBotAction::AddExternalBot { .. }
                     | HubBotAction::RemovePeer { .. }
                     | HubBotAction::UpdatePeerProfile { .. }
             ),
@@ -5276,6 +5321,7 @@ pub fn action_summary_with_context(
     }
     let peers = ctx.map(|ctx| parse_peer_infos(&ctx.peers));
     match action {
+        HubBotAction::AddExternalBot { .. } => return external_bot::summary(action),
         HubBotAction::CreateRoom { name, .. } => {
             // The participant roster is already rendered on a dedicated
             // preview line right below ("참여자: …"), so the summary line
@@ -5591,6 +5637,7 @@ fn action_summary_plain(
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             peer_lifecycle_summary(action, peers)
         }
+        HubBotAction::AddExternalBot { .. } => external_bot::summary(action),
         HubBotAction::ListPeers => "피어 상태를 조회합니다".to_owned(),
         HubBotAction::ListRooms { .. } => "채팅방 목록을 조회합니다".to_owned(),
         HubBotAction::ReadRoomMessages { room_id, peer, .. } => {
@@ -6240,6 +6287,7 @@ fn action_preview_lines_with_room_context(
             ));
         }
         HubBotAction::ListHostCapabilities { .. } => {}
+        HubBotAction::AddExternalBot { .. } => lines.extend(external_bot::preview(action)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             lines.extend(peer_lifecycle_preview(action, &ctx_peers));
         }
@@ -6373,6 +6421,7 @@ fn action_preview_lines_plain(
     user_tz: Option<&str>,
 ) -> Vec<String> {
     match action {
+        HubBotAction::AddExternalBot { .. } => lines.extend(external_bot::preview(action)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             lines.extend(peer_lifecycle_preview(action, peers));
         }
@@ -8897,6 +8946,7 @@ pub fn action_preflight_error(
             &peers,
         ),
         HubBotAction::DeleteRoom { room_id } => delete_room_preflight_error(room_id, &ctx.rooms),
+        HubBotAction::AddExternalBot { .. } => external_bot::error(action, &peers, None),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             peer_lifecycle_error(action, &peers)
         }
@@ -9034,6 +9084,14 @@ pub(crate) async fn action_live_preflight_pinning_alias(
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. }
     ) {
         return peer_lifecycle_live_preflight(action, broker).await;
+    }
+    if matches!(action, HubBotAction::AddExternalBot { .. }) {
+        return match broker.list_peers().await {
+            Ok(rows) => external_bot::error(action, &parse_peer_infos(&rows), Some(broker)),
+            Err(_) => Some(
+                "⛔ 별칭 중복 여부를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_owned(),
+            ),
+        };
     }
     let host_target = match &*action {
         HubBotAction::RegisterHostAgent { host_id, .. }
@@ -10668,6 +10726,7 @@ pub async fn execute_broker_action_with_jobs(
             }
             Err(error) => broker_error("완료 업무방 일괄 숨김", error),
         },
+        HubBotAction::AddExternalBot { .. } => external_bot::execute(action, broker).await,
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             execute_peer_lifecycle(action, broker).await
         }
@@ -12198,6 +12257,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "decide_approval" => json!({"approval_id": 1, "decision": "approve"}),
         "register_host_agent" => json!({"host_id": "host-1", "agent_id": "agent-1"}),
         "add_host_cli_bot" => json!({"host_id": "host-1", "alias": "a", "cli": "claude"}),
+        "add_external_bot" => json!({"alias": "a", "bot_kind": "peer"}),
         "remove_peer" => json!({"peer_id": "bot-1"}),
         "update_peer_profile" => json!({"peer_id": "bot-1", "role": "reviewer"}),
         "update_room" => json!({"room_id": "room-1"}),

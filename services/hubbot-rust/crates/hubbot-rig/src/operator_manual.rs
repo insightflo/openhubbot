@@ -31,6 +31,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구라 별도 활성화 없이 바로 사용합니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
 - remove_peer(복원 가능한 소프트 삭제)·update_peer_profile(별칭·역할·소개만 수정)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. hubbot과 사람 계정은 대상이 아니고, 온라인 대상 삭제는 force=true를 명시해야 합니다. 삭제 복원은 POST /api/peers/deleted/<id>/restore, 목록은 GET /api/peers/deleted입니다.
+- add_external_bot(호스트 없는 api·webhook·web·mcp·peer 봇 등록)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. 등록 직후는 아직 연결 전이고, 토큰·연결 명령은 채팅에 절대 반환하지 않습니다(대시보드 '봇 관리'에서 마무리). 호스트 에이전트·CLI 봇은 register_host_agent·add_host_cli_bot를 씁니다.
 - Vault MCP 도구: vault_proxy_fetch, request_vault_lease (봇별 X-Vault-Bot-Key 인증). 비밀값·리스 승인 카드는 사람 전용이며 Web 또는 Mobile UI의 Vault Admin 잠금 해제 후 사람 운영자가 직접 결정합니다.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
 - 결정 카드: create_decision_card로 사람 승인 카드를 올릴 때 주제·업무 관련 결정은 task_id(업무 ID, 0보다 큼)를 지정해 카드가 1:1 DM(direct:hubbot / direct:<bot>)이 아닌 업무방(task:<id>)으로 라우팅되게 합니다. 승인 레코드에는 relay_room_id가 기록되어 카드가 렌더될 방을 결정합니다.
@@ -860,6 +861,20 @@ mod tests {
             );
             assert!(message.contains("사람 확인 카드"), "topic {topic}");
             assert!(message.contains("무인 루틴"), "topic {topic}");
+        }
+    }
+
+    #[test]
+    fn external_bot_tool_is_documented_as_confirmed_core_tool() {
+        let (_, message) = lookup_operator_manual(Some("overview"));
+        for needle in [
+            "add_external_bot",
+            "기본 Core 운영 도구이며 항상 사람 확인 카드",
+            "아직 연결 전",
+            "토큰·연결 명령은 채팅에 절대 반환하지 않습니다",
+            "register_host_agent",
+        ] {
+            assert!(message.contains(needle), "overview must mention {needle}");
         }
     }
 
