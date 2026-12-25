@@ -1731,9 +1731,10 @@ fn watcher_tools_parse_round_trip_and_definitions_are_exposed() {
             "{} surface",
             def.name
         );
-        assert!(
-            !spec.is_read_only_inspection,
-            "{} stays out of inspection set",
+        assert_eq!(
+            spec.is_read_only_inspection,
+            def.name == "list_watchers",
+            "{} inspection classification",
             def.name
         );
         assert!(
@@ -6749,7 +6750,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 22, "exactly 22 read-only inspections");
+    assert_eq!(inspections, 25, "exactly 25 read-only inspections");
 }
 
 #[test]

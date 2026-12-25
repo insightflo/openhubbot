@@ -487,4 +487,247 @@
             "m",
             "https://llm.example.com/v1"
         )));
+
+        for loopback in [
+            "http://localhost:11434/v1",
+            "http://localhost.:11434/v1",
+            "http://127.0.0.1:8080",
+            "http://[::1]:11434/v1",
+            "http://LOCALHOST:11434/v1",
+            "http://sub.localhost:11434/v1",
+        ] {
+            assert!(
+                is_keyless_config(&config("openai-compat", "m", loopback)),
+                "expected loopback URL to be keyless: {loopback}"
+            );
+        }
+
+        for non_loopback in [
+            "http://localhost.attacker.example/v1",
+            "https://attacker.example?ref=http://127.0.0.1",
+            "https://evil.com/?next=http://localhost",
+            "http://127.0.0.1.nip.io/v1",
+            "http://localhost@attacker.example/v1",
+            "http://127.0.0.1@attacker.example/v1",
+            "http://.localhost/v1",
+            "http://..localhost/v1",
+            "http://[::ffff:127.0.0.1]:11434/v1",
+            "file://localhost/v1",
+        ] {
+            assert!(
+                !is_keyless_config(&config("openai-compat", "m", non_loopback)),
+                "expected lookalike/remote URL to be rejected as keyless: {non_loopback}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn first_run_ambiguous_send_surfaces_notice_even_on_silent_reply() {
+        let dir = TestTempDir::new();
+        let db = dir.path.join("jobs.db");
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                if llm_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[("send_message_to_bot", resume_send_args())]),
+                    )
+                } else {
+                    (200, openai_response_text("[SILENT]"))
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/messages" {
+                    (502, json!({"error": "upstream gateway failed"}))
+                } else {
+                    resume_broker_response(&request.path, &llm_url)
+                }
+            })
+            .await
+        };
+        let engine = resume_engine(&broker.base_url, &db, &llm_url).await;
+        let input = HubBotJobInput::background("알림 전달", "디자인봇에게 마감 알림을 보내")
+            .allowing_safe_outreach(true)
+            .from_room("grp:ops");
+        let queued = engine
+            .spawn_background_job_with_config(input, test_config(&llm_url))
+            .expect("enqueue");
+        let job = wait_for_terminal_job(&engine, queued.id).await;
+
+        assert_eq!(engine.pool().recovery_attempts(queued.id).unwrap(), 0);
+        assert_eq!(
+            engine.pool().tool_journal_entries(queued.id).unwrap()[0].status,
+            "started"
+        );
+        let summary = job.result_summary.clone().unwrap_or_default();
+        assert!(summary.contains("send_message_to_bot"), "{job:?}");
+        assert!(summary.contains("확인해 주세요"), "{job:?}");
+        assert!(!is_silent_digest_result(&job), "{job:?}");
+    }
+
+    #[tokio::test]
+    async fn first_run_does_not_duplicate_existing_unknown_outcome_notice() {
+        let dir = TestTempDir::new();
+        let db = dir.path.join("jobs.db");
+        let existing_notice = unknown_outcome_notice(&[crate::tool_journal::JournalEntry {
+            tool_name: "send_message_to_bot".to_owned(),
+            seq: 1,
+            status: "started".to_owned(),
+            result_json: None,
+        }])
+        .expect("notice");
+        let reply = format!("진행 보류\n\n{existing_notice}");
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            let reply = reply.clone();
+            MockHttpServer::start(move |_| {
+                if llm_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[("send_message_to_bot", resume_send_args())]),
+                    )
+                } else {
+                    (200, openai_response_text(&reply))
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/messages" {
+                    (502, json!({"error": "upstream gateway failed"}))
+                } else {
+                    resume_broker_response(&request.path, &llm_url)
+                }
+            })
+            .await
+        };
+        let engine = resume_engine(&broker.base_url, &db, &llm_url).await;
+        let input = HubBotJobInput::background("알림 전달", "디자인봇에게 마감 알림을 보내")
+            .allowing_safe_outreach(true)
+            .from_room("grp:ops");
+        let queued = engine
+            .spawn_background_job_with_config(input, test_config(&llm_url))
+            .expect("enqueue");
+        let job = wait_for_terminal_job(&engine, queued.id).await;
+
+        assert_eq!(engine.pool().recovery_attempts(queued.id).unwrap(), 0);
+        assert_eq!(
+            engine.pool().tool_journal_entries(queued.id).unwrap()[0].status,
+            "started"
+        );
+        let summary = job.result_summary.clone().unwrap_or_default();
+        assert_eq!(summary.matches("확인 요청").count(), 1, "{summary}");
+    }
+
+    #[tokio::test]
+    async fn first_run_transient_error_on_list_reports_stays_silent() {
+        let dir = TestTempDir::new();
+        let db = dir.path.join("jobs.db");
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                if llm_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (200, openai_response_tool(&[("list_reports", json!({}))]))
+                } else {
+                    (200, openai_response_text("[SILENT]"))
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path.starts_with("/api/hubbot/reports") {
+                    (502, json!({"error": "upstream gateway failed"}))
+                } else {
+                    resume_broker_response(&request.path, &llm_url)
+                }
+            })
+            .await
+        };
+        let engine = resume_engine(&broker.base_url, &db, &llm_url).await;
+        let input = HubBotJobInput::background("보고서 확인", "새 보고서가 없으면 조용히 종료")
+            .allowing_safe_outreach(true)
+            .from_room("grp:ops");
+        let queued = engine
+            .spawn_background_job_with_config(input, test_config(&llm_url))
+            .expect("enqueue");
+        let job = wait_for_terminal_job(&engine, queued.id).await;
+
+        assert_eq!(engine.pool().recovery_attempts(queued.id).unwrap(), 0);
+        assert!(
+            engine
+                .pool()
+                .tool_journal_entries(queued.id)
+                .unwrap()
+                .is_empty(),
+            "read-only list_reports must never be journaled"
+        );
+        assert_eq!(job.result_summary.as_deref(), Some("[SILENT]"));
+        assert!(is_silent_digest_result(&job));
+    }
+
+    #[test]
+    fn apply_unknown_outcome_notice_handles_empty_ok_and_err_without_duplication() {
+        let notice = "⚠️ 확인 요청: 테스트".to_owned();
+        assert_eq!(
+            apply_unknown_outcome_notice(Ok(String::new()), Some(notice.clone())),
+            Ok(notice.clone())
+        );
+        assert_eq!(
+            apply_unknown_outcome_notice(Ok("   \n".to_owned()), Some(notice.clone())),
+            Ok(notice.clone())
+        );
+        assert_eq!(
+            apply_unknown_outcome_notice(Ok("[SILENT]".to_owned()), Some(notice.clone())),
+            Ok(notice.clone())
+        );
+        assert_eq!(
+            apply_unknown_outcome_notice(Err("모델 실패".to_owned()), Some(notice.clone())),
+            Err(format!("모델 실패\n\n{notice}"))
+        );
+        let already = format!("모델 실패\n\n{notice}");
+        assert_eq!(
+            apply_unknown_outcome_notice(Err(already.clone()), Some(notice)),
+            Err(already)
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_first_run_silent_reply_stays_silent() {
+        let dir = TestTempDir::new();
+        let db = dir.path.join("jobs.db");
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| resume_broker_response(&request.path, &llm_url))
+                .await
+        };
+        let engine = resume_engine(&broker.base_url, &db, &llm_url).await;
+        let input = HubBotJobInput::background("점검", "별일 없으면 조용히 종료")
+            .allowing_safe_outreach(true)
+            .from_room("grp:ops");
+        let queued = engine
+            .spawn_background_job_with_config(input, test_config(&llm_url))
+            .expect("enqueue");
+        let job = wait_for_terminal_job(&engine, queued.id).await;
+
+        assert_eq!(engine.pool().recovery_attempts(queued.id).unwrap(), 0);
+        assert!(engine.pool().tool_journal_entries(queued.id).unwrap().is_empty());
+        assert_eq!(job.result_summary.as_deref(), Some("[SILENT]"));
+        assert!(is_silent_digest_result(&job));
     }
