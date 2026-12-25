@@ -551,6 +551,7 @@ fn unattended_routine_blocks_task_room_infra_routine_and_approval_mutations() {
             latest_update: None,
             assignees: None,
             expected_revision: None,
+            evidence: None,
         },
         HubBotAction::CreateRoom {
             name: "운영방".to_owned(),
@@ -767,6 +768,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 latest_update: None,
                 assignees: Some(vec!["bot-1".to_owned(), "헌터".to_owned()]),
                 expected_revision: None,
+                evidence: None,
             },
         ),
         (
@@ -1591,6 +1593,7 @@ async fn executes_update_task_with_resolved_assignees() {
         latest_update: Some("테스트 통과".to_owned()),
         assignees: Some(vec!["Hunter".to_owned(), "섭스".to_owned()]),
         expected_revision: None,
+        evidence: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
 
@@ -1602,6 +1605,12 @@ async fn executes_update_task_with_resolved_assignees() {
     assert_eq!(requests[0].path, "/api/tasks/42");
     let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
     assert_eq!(body["by"], "hubbot");
+    assert_eq!(body["actor"], "hubbot");
+    assert_eq!(
+        requests[0].headers.get("x-peer-id").map(String::as_str),
+        Some("hubbot")
+    );
+    assert!(body.get("evidence").is_none());
     assert_eq!(body["title"], "검증 완료");
     assert_eq!(body["status"], "review");
     assert_eq!(body["priority"], "high");
@@ -2006,7 +2015,7 @@ async fn update_task_forwards_expected_revision_and_surfaces_409_conflict() {
         client_and_server(|_| (200, json!({"ok": true, "task": {"id": 42, "revision": 6}}))).await;
     let action = parse_tool_call(
         "update_task",
-        &json!({"task_id": 42, "status": "done", "expected_revision": 5}),
+        &json!({"task_id": 42, "status": "done", "expected_revision": 5, "evidence": "메시지 #1234 확인"}),
     )
     .expect("update_task with expected_revision parses");
     let result = execute_broker_action(&action, &client, &context(), "human").await;
@@ -6804,6 +6813,7 @@ fn action_summary_and_preview_localize_timestamps_only_with_context() {
         assignees: None,
         latest_update: None,
         expected_revision: None,
+        evidence: None,
     };
     let plain_update = action_preview_lines_with_context(&update_task, &peers, None).join("\n");
     let kst_update = action_preview_lines_with_context(&update_task, &peers, Some(&ctx)).join("\n");
@@ -10087,4 +10097,61 @@ async fn executive_briefing_prefers_live_schedules_and_survives_broker_failure()
         execute_broker_action(&HubBotAction::ExecutiveBriefing, &down, &ctx, "human").await;
     assert!(result.ok, "{}", result.message);
     assert_eq!(result.data["room_progress_total"], 2);
+}
+
+#[tokio::test]
+async fn update_task_done_requires_evidence_and_forwards_it() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "task": {"id": 42}}))).await;
+    for args in [
+        json!({"task_id": 42, "status": "done"}),
+        json!({"task_id": 42, "status": "DONE", "evidence": "   "}),
+        json!({"task_id": 42, "status": "done", "evidence": "done"}),
+    ] {
+        let action = parse_tool_call("update_task", &args).expect("parses");
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+        assert!(!result.ok, "{args}");
+        assert_eq!(result.data["error"], "evidence_required");
+        assert!(result.message.contains("review"), "{}", result.message);
+        assert!(result.message.contains("evidence"), "{}", result.message);
+        assert!(!is_broker_error_result(&result));
+    }
+    assert!(server.requests().is_empty());
+
+    let evidence = "메시지 #1234 확인 · PR #320 머지";
+    let action = parse_tool_call(
+        "update_task",
+        &json!({"task_id": 42, "status": "done", "evidence": evidence}),
+    )
+    .expect("parses");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+    assert_eq!(body["evidence"], evidence);
+    assert_eq!(body["actor"], "hubbot");
+}
+
+#[tokio::test]
+async fn update_task_surfaces_ceo_confirmation_as_review_guidance() {
+    let (client, _server) = client_and_server(|_| {
+        (
+            403,
+            json!({"ok": false, "error": "ceo_confirmation_required"}),
+        )
+    })
+    .await;
+    let action = parse_tool_call(
+        "update_task",
+        &json!({"task_id": 7, "status": "done", "evidence": "메시지 #1234 확인"}),
+    )
+    .expect("parses");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(!result.ok);
+    assert_eq!(result.data["suggested_status"], "review");
+    assert!(
+        !is_broker_error_result(&result),
+        "policy refusal is not a defect"
+    );
 }

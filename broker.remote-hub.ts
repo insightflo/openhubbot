@@ -7125,11 +7125,9 @@ function peerActorIdFromRequest(req: Request): string | null {
 /**
  * CEO completion policy — resolve the bot actors behind a completion request.
  *
- * Only EXPLICIT actor identity counts: body `actor` / `updated_by`, or the
- * request's `X-Peers-Id` / `X-Peer-Id` header. The legacy `by` / `from_id`
- * logging fields are deliberately ignored so pre-existing dashboard and test
- * callers (which omit the new fields) keep human/CEO authority and no existing
- * behavior changes.
+ * Every actor claim counts: body `actor` / `updated_by` / `by` / `from_id`, or
+ * the request's `X-Peers-Id` / `X-Peer-Id` header. A bot that only fills the
+ * logging fields must not read as human/CEO.
  *
  * A bot is: the reserved `hubbot` coordinator, or a registered peer whose role
  * is anything other than `human`. `dashboard`, humans and unknown IDs resolve
@@ -7137,7 +7135,7 @@ function peerActorIdFromRequest(req: Request): string | null {
  */
 function botActorIdsForCompletionGuard(body: Record<string, unknown>, headerActorId?: string | null): string[] {
   const candidates: string[] = [];
-  for (const key of ["actor", "updated_by"]) {
+  for (const key of ["actor", "updated_by", "by", "from_id"]) {
     const raw = body[key];
     if (typeof raw === "string" && raw.trim()) candidates.push(raw.trim());
   }
@@ -8610,6 +8608,21 @@ function appendTaskUpdate(rawJson: string | undefined | null, entry: TaskUpdateE
     list.push({ at: entry.at, by: entry.by, kind: entry.kind, text: cleanText });
   }
   return JSON.stringify(list.slice(-40));
+}
+
+/**
+ * Optional completion evidence on a task patch: a string, or a compact object /
+ * array (e.g. `{ kind, ref, summary }`). Secrets are masked before it is stored.
+ * Missing or blank values return "" so existing callers are unaffected.
+ */
+function normalizeTaskEvidence(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string" && typeof value !== "object") {
+    throw new RequestValidationError("evidence must be a string, object or array");
+  }
+  const text = (typeof value === "string" ? value : JSON.stringify(value)).trim();
+  if (!text || text === "{}" || text === "[]") return "";
+  return redactSecrets(text, hubBotRustSecretValues());
 }
 
 const VALID_TASK_STATUSES = new Set<TaskStatus>(["queued", "in_progress", "review", "done"]);
@@ -11522,10 +11535,9 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const dueAt = dueAtPatch === undefined ? (existing.due_at ?? null) : dueAtPatch;
   const now = new Date().toISOString();
   const completedAt = status === "done" ? (existing.completed_at ?? now) : null;
-  // CEO completion-ownership guard: only an explicit bot actor (body
-  // actor/updated_by/actor_role or the X-Peer-Id header) can be gated — the
-  // legacy `by`/`from_id` logging fields stay ignored so every pre-existing
-  // dashboard & test caller keeps human/CEO authority.
+  // CEO completion-ownership guard: a bot actor (body actor/updated_by/by/
+  // from_id/actor_role or the X-Peer-Id header) is gated. Dashboard, human and
+  // actor-less callers keep human/CEO authority.
   if (status === "done" && body.ceo_confirmed !== true) {
     const actorIds = botActorIdsForCompletionGuard(body, opts?.actorId);
     const actorRole = completionGuardActorRole(body);
@@ -11562,6 +11574,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       : "");
   if (addedLog) {
     updatesJson = appendTaskUpdate(updatesJson, { at: now, by: actor, kind: "note", text: addedLog });
+  }
+  const evidence = normalizeTaskEvidence(body.evidence);
+  if (evidence) {
+    updatesJson = appendTaskUpdate(updatesJson, { at: now, by: actor, kind: "status", text: `근거: ${evidence}` });
   }
   const finalLatest = addedLog || latestUpdate;
   // Reset responded_json when reopening a task back to in_progress so the next round of replies tracks cleanly

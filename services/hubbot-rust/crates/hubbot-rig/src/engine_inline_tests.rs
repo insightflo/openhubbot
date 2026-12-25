@@ -4196,7 +4196,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(
         job_input
             .prompt
-            .contains("update_task(task_id, status=\"done\", latest_update=...)"),
+            .contains("update_task(task_id, status=\"done\", evidence=확인한 메시지 #id·URL·경로, latest_update=...)"),
         "{}",
         job_input.prompt
     );

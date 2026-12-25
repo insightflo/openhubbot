@@ -1110,8 +1110,11 @@ impl BrokerClient {
         task_id: i64,
         patch: impl Serialize,
     ) -> Result<Value, BrokerError> {
+        // Identify HubBot so the broker's completion guard never reads this
+        // mutation as a human/CEO call.
         self.send_json(
             self.request(Method::PATCH, &format!("/api/tasks/{task_id}"))
+                .header("X-Peer-Id", "hubbot")
                 .json(&self.body_value(&patch)?),
         )
         .await
@@ -2496,6 +2499,14 @@ mod tests {
 
         let requests = server.requests();
         assert_eq!(requests.len(), 9);
+        let patch = requests
+            .iter()
+            .find(|request| request.method == "PATCH" && request.path == "/api/tasks/3")
+            .expect("task patch");
+        assert_eq!(
+            patch.headers.get("x-peer-id").map(String::as_str),
+            Some("hubbot")
+        );
         assert!(
             requests
                 .iter()
