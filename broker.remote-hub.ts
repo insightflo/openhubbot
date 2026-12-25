@@ -987,6 +987,7 @@ function computePeerPresenceReason(
 async function executeAndRecordHubBotRoutine(
   id: number,
   trigger: "schedule" | "manual",
+  claimedSlotKey?: string,
 ): Promise<{ routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic }> {
   const routine = hubBotRoutines.getRoutine(id);
   if (!routine) throw new HubBotRoutinesError(`루틴 #${id}을(를) 찾을 수 없습니다.`, 404, "not_found");
@@ -1107,6 +1108,7 @@ async function executeAndRecordHubBotRoutine(
       model: outcome.model,
       cost_usd: outcome.cost_usd,
       cost_status: outcome.cost_status,
+      slot_key: trigger === "manual" ? `manual:${claimToken}` : claimedSlotKey,
     });
     broadcastSnapshot();
     return saved;
@@ -4665,6 +4667,9 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         started_at: startedAt,
         finished_at: finishedAt,
         ...unpackHubBotUsageReceiptInput(body),
+        // The claim-token fallback keeps retries idempotent across restarts.
+        slot_key: (typeof body.slot_key === "string" && body.slot_key.trim().slice(0, 200))
+          || (claimToken ? `claim:${claimToken}` : undefined),
       });
       if (claimToken !== "") {
         hubBotCompletedRoutineClaims.set(claimToken, {
@@ -4674,8 +4679,13 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         });
         pruneCompletedHubBotRoutineClaims();
       }
-      broadcastSnapshot();
-      return Response.json({ ok: true, routine: saved.routine, run: saved.run });
+      if (!saved.deduplicated) broadcastSnapshot();
+      return Response.json({
+        ok: true,
+        ...(saved.deduplicated ? { deduplicated: true } : {}),
+        routine: saved.routine,
+        run: saved.run,
+      });
     } catch (error) {
       if (error instanceof HubBotRoutinesError) {
         return Response.json(
@@ -25739,7 +25749,7 @@ function runHubBotRoutineTick(): void {
     try {
       for (const routine of due) {
         try {
-          await executeAndRecordHubBotRoutine(routine.id, "schedule");
+          await executeAndRecordHubBotRoutine(routine.id, "schedule", routine.claimed_slot_key);
         } catch {
           /* Single routine failure never stops the tick or the broker. */
         }
