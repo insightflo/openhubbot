@@ -705,8 +705,92 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         self.assertEqual(int(second["synced_schedule"]["task_id"]), task_id)
         self.assertEqual(second["synced_schedule"]["status"], "done")
         row = self.task_db_row(task_id)
-        self.assertEqual(row[1], "review")
-        self.assertIsNone(row[2])
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+        self.assertEqual(self.auto_created(task_id), 1)
+
+    def auto_created(self, task_id: int) -> int:
+        return int(self.sqlite_all("SELECT auto_created FROM tasks WHERE id = ?", (task_id,))[0][0])
+
+    def request_as(self, peer_id: str, method: str, path: str, body: dict[str, Any], token: str = TOKEN) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        if peer_id:
+            headers["X-Peer-Id"] = peer_id
+        req = urllib.request.Request(f"{self.base}{path}", data=json.dumps(body).encode(), method=method, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read())
+
+    def test_linked_task_origin_follows_request_actor(self) -> None:
+        worker = self.create_worker("LinkedOriginWorker")
+        status, issued = self._req("POST", f"/api/peers/{worker}/tokens", {"label": "origin"})
+        self.assertEqual(status, 201, issued)
+        token = str(issued["token"])
+        # (label, create body claims, X-Peer-Id, bearer, expected auto_created)
+        cases: tuple[tuple[str, dict[str, Any], str, str, int], ...] = (
+            ("no claim", {}, "", TOKEN, 0),
+            ("human", {"created_by": "human"}, "", TOKEN, 0),
+            ("dashboard", {"created_by": "dashboard"}, "", TOKEN, 0),
+            ("created_by hubbot", {"created_by": "hubbot"}, "", TOKEN, 1),
+            ("header hubbot", {"created_by": "dashboard"}, "hubbot", TOKEN, 1),
+            ("peer token", {"created_by": "dashboard"}, "", token, 1),
+        )
+        routes = (
+            ("/api/schedules", "schedule", self.schedule_body, {"status": "done"}),
+            ("/api/schedule-series", "series", self.series_body, {"active": False}),
+        )
+        for path, key, make_body, close in routes:
+            for label, claims, header, bearer, expected in cases:
+                if bearer != TOKEN and key == "series":
+                    continue  # peer tokens are not allowlisted for /api/schedule-series
+                with self.subTest(path=path, case=label):
+                    body = make_body(worker, title=f"origin {key} {label}", **claims)
+                    created = self.request_as(header, "POST", path, body, bearer)[key]
+                    task_id = int(created["task_id"])
+                    self.assertEqual(self.auto_created(task_id), expected)
+                    self.request_as("", "PATCH", f"{path}/{created['id']}", {**close, "updated_by": "hubbot"})
+                    row = self.task_db_row(task_id)
+                    self.assertEqual(row[1], "done" if expected else "review")
+                    self.assertEqual(row[2] is not None, bool(expected))
+
+    def test_legacy_null_task_attach_origin_follows_patch_actor(self) -> None:
+        worker = self.create_worker("LegacyOriginWorker")
+        for index, (claims, expected) in enumerate((({}, 0), ({"updated_by": "dashboard"}, 0), ({"updated_by": worker}, 1))):
+            # Stored created_by/updated_by are 'hubbot' and must not count.
+            rows = (
+                ("/api/schedules", "schedule", self.insert_direct_schedule(worker, title=f"legacy origin {index}")),
+                ("/api/schedule-series", "series", self.insert_direct_series(worker, title=f"legacy origin {index}", active=1)),
+            )
+            for path, key, row_id in rows:
+                with self.subTest(path=path, claims=claims):
+                    status, patched = self._req("PATCH", f"{path}/{row_id}", {"details": "attach", **claims})
+                    self.assertEqual(status, 200, patched)
+                    self.assertEqual(self.auto_created(int(patched[key]["task_id"])), expected)
+
+    def test_shared_state_linked_task_origin(self) -> None:
+        worker = self.create_worker("SharedOriginWorker")
+        body = {"bot_id": worker, "summary": "진행", "status": "in_progress", "duration_min": 60}
+
+        def record(**overrides: Any) -> int:
+            status, payload = self._req("POST", "/api/shared-states", {**body, **overrides})
+            self.assertEqual(status, 201, payload)
+            return int(payload["synced_schedule"]["task_id"])
+
+        # New schedule + new task: bot ledger work, so the bot may finish it.
+        task_id = record(topic="원장 신규", scheduled_at=T1)
+        self.assertEqual(self.auto_created(task_id), 1)
+        record(topic="원장 신규", scheduled_at=T1, status="done")
+        self.assertEqual(self.task_db_row(task_id)[1], "done")
+
+        # Existing schedule without a task gets one attached.
+        legacy_id = self.insert_direct_schedule(worker, title="원장 레거시")
+        self.assertEqual(self.auto_created(record(topic="원장 레거시", schedule_id=legacy_id)), 1)
+
+        # An explicit user-owned task keeps its origin and only asks for review.
+        owned = int(self.create_task("사용자 업무")["id"])
+        self.assertEqual(record(topic="원장 사용자", scheduled_at=T2, task_id=owned), owned)
+        record(topic="원장 사용자", scheduled_at=T2, task_id=owned, status="done")
+        self.assertEqual(self.auto_created(owned), 0)
+        self.assertEqual(self.task_db_row(owned)[1], "review")
 
     def test_done_schedule_waits_for_remaining_hold_schedule_or_active_series(self) -> None:
         worker = self.create_worker("SchedulePrecedenceWorker")
