@@ -100,6 +100,8 @@ import {
   buildHubBotBackgroundWatchdogPrompt,
   buildHubBotSnapshot,
   buildHubBotStage1Reply,
+  computeHubBotOnboardingStatus,
+  type HubBotOnboardingStatus,
   buildHubBotWelcomeMessage,
   classifyHubBotPeerCategory,
   hostAssignmentRejectionMessage,
@@ -3509,6 +3511,17 @@ function compactInternalContextReasoningCapabilities(raw: unknown): Record<strin
   };
 }
 
+/** Live 5-step setup state from uncapped broker data (never the context-diet slices). */
+function hubBotOnboardingStatus(mode: string): HubBotOnboardingStatus {
+  return computeHubBotOnboardingStatus({
+    mode,
+    peers: listHubBotPeers(),
+    rooms: listChatRooms(),
+    task_count: Object.values(taskCounts()).reduce((sum, count) => sum + count, 0),
+    push_subscription_count: countPushSubscriptions(),
+  });
+}
+
 function buildHubBotInternalContext(): Record<string, unknown> {
   const config = loadHubBotConfig(hubBotSettingStore);
   // Dossier rows (dossier/fact) are serialized exactly once, under `dossiers` —
@@ -3551,6 +3564,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     },
     current_time: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
     mode: deriveHubBotMode(config),
+    onboarding_status: hubBotOnboardingStatus(deriveHubBotMode(config)),
     peers: capInternalContextPeersByBytes(slimInternalContextPeers()),
     tasks: capInternalContextArrayByBytes(slimInternalContextTasks(), HUBBOT_INTERNAL_CONTEXT_TASKS_MAX_BYTES),
     rooms: listInternalContextRooms(),
@@ -3978,7 +3992,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           // `ok:false` and empty text (it has no model to run). That used to
           // surface as a raw sidecar error for every message, welcome
           // choices included. Answer with the deterministic guided reply.
-          const guidedText = buildHubBotStage1Reply(input.text, listHubBotPeers());
+          const guidedText = buildHubBotStage1Reply(input.text, listHubBotPeers(), hubBotOnboardingStatus(mode));
           const guidedId = insertMessageRow(
             HUBBOT_ID,
             input.senderId,

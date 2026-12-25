@@ -265,7 +265,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     license: "Clean-room (AGPL-3.0)",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "시간대·호칭과 말투·정기 점검 주기 같은 기본 운영 기준이 비어 있으면 하나씩 물어 공유 메모리에 남기고, 멈춰 둔 점검 루틴은 동의를 받은 뒤에만 켭니다.",
-    prompt: "hubbot_onboarding: 초기 운영 기준이 비어 있으면 한 번에 한 가지씩(시간대·호칭과 말투·정기 점검 주기) 질문해 save_shared_memory로 저장하고, 일시정지된 점검 루틴은 동의 후에만 활성화한다.",
+    prompt: "hubbot_onboarding: 초기 운영 기준이 비어 있으면 한 번에 한 가지씩(시간대·호칭과 말투·정기 점검 주기) 질문해 save_shared_memory로 저장하고, 일시정지된 점검 루틴은 동의 후에만 활성화한다. 컨텍스트에 onboarding_status가 있으면 next_step에 해당하는 미완료 단계 하나만 안내하고, 완료를 확인한 뒤 다음 단계로 넘어가며 5단계를 한꺼번에 나열하지 않는다.",
   },
 ] as const;
 

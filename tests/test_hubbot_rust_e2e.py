@@ -738,6 +738,28 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertIn("백그라운드 전수 점검 완료", report["text"])
         self.assert_no_rust_fallback()
 
+    def test_onboarding_status_reaches_the_model_prompt(self) -> None:
+        human = self.create_human()
+        status, context = self.broker_request("GET", "/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        onboarding = context["onboarding_status"]
+        self.assertIs(onboarding["ai_brain_connected"], True)
+        self.assertEqual(onboarding["total_steps"], 5)
+        self.assertEqual(onboarding["next_step"], "connect_bot")
+        self.assertEqual(onboarding["completed_count"], 1)
+
+        message_id = self.send_to_hubbot(human, "온보딩 도와줘")
+        reply = self.wait_hub_reply(message_id)
+        self.assertTrue(self.llm.saw_text("next_step=connect_bot"))
+        self.assertTrue(self.llm.saw_text("완료 1/5"))
+        print(f"\n[sample, mock LLM] user: 온보딩 도와줘\nhubbot: {reply['text']}")
+        with self.llm.lock:
+            for request in self.llm.requests:
+                for line in json.dumps(request["body"], ensure_ascii=False).split("\\n"):
+                    if "next_step=" in line or "완료 1/5" in line:
+                        print(f"[prompt] {line}")
+        self.assert_no_rust_fallback()
+
     def test_graceful_error_reply_when_rust_sidecar_stops(self) -> None:
         # Rust-only runtime: the legacy Bun TS fallback engine is gone, so a
         # stopped sidecar must surface as a clean redacted error reply while the
