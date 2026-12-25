@@ -28,6 +28,7 @@ use crate::handoff::{
     AutoHandoffState, AutoHandoffTriggerInput, HANDOFF_TRIGGER_SOFT_DETACH, build_handoff_packet,
     collect_handoff_entities, default_next_action, unfinished_working_plan_steps,
 };
+use crate::job_progress::DETACHED_JOB_PREFIX;
 use crate::jobs::{
     BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
     HubBotJobRecord, HubBotJobStatus, JobsError, PendingOutreachRow, RESUME_FLAG_BOT_REPORT,
@@ -36,8 +37,8 @@ use crate::jobs::{
     render_working_plan_block, validate_scope_key,
 };
 use crate::live_turn::{
-    self, LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, drain_steering,
-    drain_steering_or_close, steering_prompt, tool_phase_label,
+    self, LiveTurnRegistry, SteeringReceiver, TurnLiveSnapshot, TurnLiveTelemetry, steering_prompt,
+    tool_phase_label,
 };
 use crate::llm::{
     DEFAULT_PROVIDER_FAILURE_COOLDOWN, HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall,
@@ -75,7 +76,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 pub use tokio_util::sync::CancellationToken;
 
@@ -645,7 +646,6 @@ const MAX_BOT_REPORTS: usize = 20;
 /// are buffered in the durable deferred queue instead of interrupting, and
 /// buffered items drain once the room has been idle at least this long.
 const DIRECT_CONVERSATION_ACTIVE_WINDOW_MS: i64 = 5 * 60 * 1000;
-const DETACHED_JOB_PREFIX: &str = "이어서 확인";
 /// The legacy voice hard-abort budget. A config value equal to this is
 /// treated as "unset" for the soft-detach threshold so the production
 /// default stays at 18 seconds.
@@ -1026,6 +1026,9 @@ fn track_tool_finish(
     }
 }
 
+#[path = "engine_direction.rs"]
+mod direction;
+use direction::{DirectionCheck, direction_prompts, track_plan_write};
 #[path = "engine_heartbeat.rs"]
 mod heartbeat;
 use heartbeat::{
@@ -6008,7 +6011,14 @@ impl HubBotEngine {
             progress_heartbeat_initial_ms: initial_ms,
             progress_heartbeat_interval_ms: interval_ms,
             progress_heartbeat_max_count: max_count,
+            ..self.progress_heartbeat
         };
+        self
+    }
+
+    #[cfg(test)]
+    fn with_direction_check_after(mut self, after_ms: u64) -> Self {
+        self.progress_heartbeat.direction_check_after_ms = after_ms;
         self
     }
 
@@ -7843,6 +7853,9 @@ impl HubBotEngine {
             progress_context
                 .telemetry()
                 .describe(None, &clip_chars(&request.text, 80), &token);
+            progress_context
+                .telemetry()
+                .set_request_message_id(request.message_id);
             let engine = self.clone();
             let worker_request = request.clone();
             let worker_token = token.clone();
@@ -7946,6 +7959,9 @@ impl HubBotEngine {
             &clip_chars(&request.text, 80),
             &token,
         );
+        progress_context
+            .telemetry()
+            .set_request_message_id(request.message_id);
         let (result_tx, mut result_rx) = oneshot::channel::<TurnExecutionResult>();
 
         let engine = self.clone();
@@ -8691,6 +8707,7 @@ impl HubBotEngine {
                 messages.push(steering_message);
                 received_steering.extend(steering_notes);
             }
+            messages.extend(direction_prompts(&telemetry));
             if round >= 1 {
                 compact_prior_tool_results(
                     &mut messages,
@@ -9410,6 +9427,21 @@ impl HubBotEngine {
                         &context.config,
                         None,
                     );
+                    if round_had_todo_write && result.ok {
+                        track_plan_write(
+                            brain_scope_key.as_deref().unwrap_or(HUBBOT_ROOM_ID),
+                            DirectionCheck {
+                                pool: &self.pool,
+                                telemetry: &telemetry,
+                                config: &context.config,
+                                usage: &usage,
+                                cancellation: &cancellation,
+                                request_text: &request.text,
+                                instructions: &received_steering,
+                                after: self.progress_heartbeat.direction_check_after(),
+                            },
+                        );
+                    }
                     let summary_line = format!(
                         "[{}]
 {}",
@@ -11619,7 +11651,7 @@ async fn run_background_job(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
     cancellation: CancellationToken,
-    steering: mpsc::Receiver<String>,
+    steering: SteeringReceiver,
     extras: BackgroundJobExtras,
 ) -> crate::jobs::JobExecutionOutcome {
     let usage = new_shared_usage_accumulator();
@@ -11640,16 +11672,17 @@ async fn run_background_job(
     );
     let telemetry = progress_context.telemetry().clone();
     telemetry.describe(None, &clip_chars(&job.title, 80), &cancellation);
+    telemetry.attach_steering(steering);
+    telemetry.set_watched(runtime.pool.is_watched_job(job.id));
     let _live = runtime.pool.live_turns().register(telemetry.clone());
     let journal_pool = runtime.pool.clone();
     let job_id = job.id;
     let result = live_turn::scope_turn(
-        telemetry,
+        telemetry.clone(),
         Box::pin(run_background_job_inner(
             runtime,
             job,
             cancellation,
-            steering,
             extras,
             usage.clone(),
             trace.clone(),
@@ -11657,6 +11690,7 @@ async fn run_background_job(
         )),
     )
     .await;
+    telemetry.close_steering();
     // No progress line may land once the job's report is due.
     progress_context.close().await;
     // Always ask about unresolved calls, on first runs and resumed runs alike,
@@ -11733,7 +11767,6 @@ async fn run_background_job_inner(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
     cancellation: CancellationToken,
-    mut steering: mpsc::Receiver<String>,
     extras: BackgroundJobExtras,
     usage: SharedUsageAccumulator,
     trace: SharedTraceRecorder,
@@ -11942,13 +11975,14 @@ async fn run_background_job_inner(
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
-        let steering_notes = drain_steering(&mut steering);
+        let steering_notes = telemetry.take_steering();
         if !steering_notes.is_empty() {
             let steering_message = LlmMessage::user(steering_prompt(&steering_notes));
             base_messages.push(steering_message.clone());
             messages.push(steering_message);
             received_steering.extend(steering_notes);
         }
+        messages.extend(direction_prompts(&telemetry));
 
         if round >= 1 {
             compact_prior_tool_results(
@@ -12234,7 +12268,7 @@ async fn run_background_job_inner(
             // An instruction that arrived while the model wrote its final
             // answer gets one more round instead of being lost.
             if round + 1 < BACKGROUND_JOB_MAX_TOOL_ROUNDS {
-                let steering_notes = drain_steering_or_close(&mut steering);
+                let steering_notes = telemetry.take_steering_or_close();
                 if !steering_notes.is_empty() {
                     let steering_message = LlmMessage::user(steering_prompt(&steering_notes));
                     base_messages.push(steering_message.clone());
@@ -12380,6 +12414,21 @@ async fn run_background_job_inner(
                     &context.config,
                     report_context.as_ref(),
                 );
+                if round_had_todo_write && result.ok {
+                    track_plan_write(
+                        brain_scope_key.as_deref().unwrap_or(HUBBOT_ROOM_ID),
+                        DirectionCheck {
+                            pool: &runtime.pool,
+                            telemetry: &telemetry,
+                            config: &context.config,
+                            usage: &usage,
+                            cancellation: &cancellation,
+                            request_text: &job.prompt,
+                            instructions: &received_steering,
+                            after: runtime.heartbeat.direction_check_after(),
+                        },
+                    );
+                }
                 let summary_line = format!(
                     "[{}]
 {}",
@@ -12608,7 +12657,7 @@ async fn run_background_job_inner(
         messages.push(LlmMessage::tool_results(tool_results));
     }
 
-    steering.close();
+    telemetry.close_steering();
     let mut final_text = strip_trailing_choice_blocks(&final_text);
     if needs_truncation_retry {
         match run_concise_truncation_retry(

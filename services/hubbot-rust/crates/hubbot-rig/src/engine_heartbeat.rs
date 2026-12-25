@@ -15,6 +15,8 @@ const HEARTBEAT_MAX_TICK_MS: u64 = 5_000;
 const HEARTBEAT_MIN_TICK_MS: u64 = 10;
 /// A first answer still missing after this long earns one status check.
 const HEARTBEAT_QUIET_FIRST_WAIT: Duration = Duration::from_secs(90);
+/// Shorter jobs finish before a direction check could help.
+const DIRECTION_CHECK_AFTER_MS: u64 = 45_000;
 
 const HEARTBEAT_SYSTEM_PROMPT: &str = "당신은 HubBot입니다. 지금 아래 요청을 처리하는 중인데 사용자가 한동안 아무 소식도 받지 못했습니다. \
 아래 실시간 상태에 있는 사실만 근거로, 지금 무엇을 하고 있고 무엇 때문에 시간이 걸리는지 자연스러운 한국어 메신저 말투 한 문장으로 알려 주세요. \
@@ -28,6 +30,8 @@ pub(super) struct HeartbeatSettings {
     pub(super) progress_heartbeat_initial_ms: u64,
     pub(super) progress_heartbeat_interval_ms: u64,
     pub(super) progress_heartbeat_max_count: u64,
+    /// Age at which a watched job's steps start being checked.
+    pub(super) direction_check_after_ms: u64,
 }
 
 impl HeartbeatSettings {
@@ -36,7 +40,12 @@ impl HeartbeatSettings {
             progress_heartbeat_initial_ms: progress_heartbeat_initial_ms_from_env(),
             progress_heartbeat_interval_ms: progress_heartbeat_interval_ms_from_env(),
             progress_heartbeat_max_count: progress_heartbeat_max_count_from_env(),
+            direction_check_after_ms: DIRECTION_CHECK_AFTER_MS,
         }
+    }
+
+    pub(super) fn direction_check_after(&self) -> Duration {
+        Duration::from_millis(self.direction_check_after_ms)
     }
 }
 
@@ -73,17 +82,8 @@ pub(super) fn should_enable_progress_heartbeat(
     waited_for && !is_other_bot_dm_room(progress_room_id)
 }
 
-/// Whether no human asked for this job (system, watcher, or routine origin).
 pub(super) fn is_system_or_routine_job(job: &HubBotJobRecord) -> bool {
-    let requester = job
-        .requested_by
-        .as_deref()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(requester.as_str(), "" | "hubbot" | "watcher" | "system")
-        || ["routine:", "watcher:", "system:"]
-            .iter()
-            .any(|prefix| requester.starts_with(prefix))
+    crate::job_progress::is_system_requester(job.requested_by.as_deref())
 }
 
 /// Start the watchdog for one lifecycle. The returned guard stops it when the

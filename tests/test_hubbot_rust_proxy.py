@@ -699,6 +699,10 @@ class RustJobsProxyTests(HubBotRustProxyTestCase):
         self.assertEqual(status, 200, api_list)
         self.assertEqual(api_list["query"], "status=done&limit=3")
 
+        status, cards = self.request("GET", "/api/hubbot/jobs?view=card&limit=20")
+        self.assertEqual(status, 200, cards)
+        self.assertEqual(cards["query"], "limit=20&view=card")
+
         status, created = self.request("POST", "/hubbot/jobs", {"title": "write release notes", "input": "draft"})
         self.assertEqual(status, 200, created)
         self.assertTrue(created["ok"])
@@ -747,6 +751,10 @@ class DeprecatedBunEnvStillRustTests(HubBotRustProxyTestCase):
             status, jobs = self.request("GET", path)
             self.assertEqual(status, 200, jobs)
             self.assertEqual(jobs, {"ok": True, "jobs": [], "runtime": "rust"})
+
+        # Clients keep the cards they show, so an outage must not look like "none".
+        status, cards = self.request("GET", "/hubbot/jobs?view=card")
+        self.assertEqual(status, 503, cards)
 
         for path in ("/hubbot/jobs", "/api/hubbot/jobs"):
             status, denied = self.request("POST", path, {"title": "no ts engine"})

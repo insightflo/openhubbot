@@ -14,6 +14,7 @@ pub mod deferred_queue;
 pub mod engine;
 pub mod guidelines;
 pub mod handoff;
+pub mod job_progress;
 pub mod jobs;
 pub mod live_turn;
 pub mod llm;

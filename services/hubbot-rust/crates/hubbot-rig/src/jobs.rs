@@ -1,6 +1,9 @@
 use crate::engine::{PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals};
+use crate::job_progress::{initialize_progress_schema, insert_progress_row, is_card_job};
 use crate::live_turn::{
-    LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, clean_fragment, tool_phase_label,
+    LiveTurnRegistry, SteeringReceiver, SteeringRefused, SteeringSender, TurnLiveSnapshot,
+    TurnLiveTelemetry, clean_fragment, current_request_message_id, steering_channel,
+    tool_phase_label,
 };
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
@@ -15,11 +18,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const STEERING_CHANNEL_CAPACITY: usize = 64;
 const INTERRUPTED_ERROR: &str = "interrupted by process restart before the job could resume";
 
 /// Default recovery attempt budget for expired-lease running jobs. A job is
@@ -832,16 +833,13 @@ pub trait JobExecutor: Send + Sync + 'static {
         &self,
         job: HubBotJobRecord,
         cancellation: CancellationToken,
-        steering: mpsc::Receiver<String>,
+        steering: SteeringReceiver,
     ) -> JobExecutionFuture;
 }
 
 impl<F, Fut, O> JobExecutor for F
 where
-    F: Fn(HubBotJobRecord, CancellationToken, mpsc::Receiver<String>) -> Fut
-        + Send
-        + Sync
-        + 'static,
+    F: Fn(HubBotJobRecord, CancellationToken, SteeringReceiver) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = O> + Send + 'static,
     O: IntoJobExecutionOutcome + Send + 'static,
 {
@@ -849,7 +847,7 @@ where
         &self,
         job: HubBotJobRecord,
         cancellation: CancellationToken,
-        steering: mpsc::Receiver<String>,
+        steering: SteeringReceiver,
     ) -> JobExecutionFuture {
         let future = (self)(job, cancellation, steering);
         Box::pin(async move { future.await.into_job_execution_outcome() })
@@ -883,13 +881,13 @@ struct QueuedJob {
     id: i64,
     executor: Arc<dyn JobExecutor>,
     cancellation: CancellationToken,
-    steering_tx: mpsc::Sender<String>,
-    steering_rx: Option<mpsc::Receiver<String>>,
+    steering_tx: SteeringSender,
+    steering_rx: Option<SteeringReceiver>,
 }
 
 struct RunningJob {
     cancellation: CancellationToken,
-    steering_tx: mpsc::Sender<String>,
+    steering_tx: SteeringSender,
 }
 
 type ReportCallback = Arc<dyn Fn(HubBotJobReport) + Send + Sync + 'static>;
@@ -1413,7 +1411,7 @@ impl WorkSessionPool {
     where
         E: JobExecutor,
     {
-        let (steering_tx, steering_rx) = mpsc::channel(STEERING_CHANNEL_CAPACITY);
+        let (steering_tx, steering_rx) = steering_channel();
         {
             let mut queue = self.inner.lock_queue();
             if queue.iter().any(|queued| queued.id == id)
@@ -1491,9 +1489,13 @@ impl WorkSessionPool {
         validate_input(&input)?;
         let id = {
             let conn = self.inner.lock_db();
-            insert_job_row(&conn, &input, HubBotJobStatus::Queued, false)?
+            let id = insert_job_row(&conn, &input, HubBotJobStatus::Queued, false)?;
+            if is_card_job(&input) {
+                insert_progress_row(&conn, id, current_request_message_id())?;
+            }
+            id
         };
-        let (steering_tx, steering_rx) = mpsc::channel(STEERING_CHANNEL_CAPACITY);
+        let (steering_tx, steering_rx) = steering_channel();
         self.inner.lock_queue().push_back(QueuedJob {
             id,
             executor: Arc::new(executor),
@@ -1522,9 +1524,19 @@ impl WorkSessionPool {
         validate_input(&input)?;
         let id = {
             let conn = self.inner.lock_db();
-            insert_job_row(&conn, &input, HubBotJobStatus::Running, true)?
+            let id = insert_job_row(&conn, &input, HubBotJobStatus::Running, true)?;
+            if is_card_job(&input) {
+                insert_progress_row(&conn, id, telemetry.request_message_id())?;
+                telemetry.set_watched(true);
+            }
+            id
         };
-        let (steering_tx, steering_rx) = mpsc::channel(STEERING_CHANNEL_CAPACITY);
+        // The turn may have written its steps before it became a job.
+        telemetry.set_job_id(id);
+        if let Some(plan) = telemetry.job_plan() {
+            self.save_job_plan(id, &plan)?;
+        }
+        let (steering_tx, steering_rx) = steering_channel();
         telemetry.attach_steering(steering_rx);
         self.inner.lock_running().insert(
             id,
@@ -1684,12 +1696,10 @@ impl WorkSessionPool {
                 "job {id} has no live steering channel"
             )));
         };
-        sender.try_send(message.to_owned()).map_err(|error| {
-            JobsError::SteeringUnavailable(match error {
-                mpsc::error::TrySendError::Full(_) => format!("job {id} steering channel is full"),
-                mpsc::error::TrySendError::Closed(_) => {
-                    format!("job {id} steering channel is closed")
-                }
+        sender.send(message).map_err(|refused| {
+            JobsError::SteeringUnavailable(match refused {
+                SteeringRefused::Full => format!("job {id} has too many waiting instructions"),
+                SteeringRefused::Closed => format!("job {id} no longer takes instructions"),
             })
         })?;
 
@@ -3266,7 +3276,8 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     )?;
     ensure_usage_receipt_columns(conn)?;
     ensure_lease_columns(conn)?;
-    ensure_compaction_columns(conn)
+    ensure_compaction_columns(conn)?;
+    initialize_progress_schema(conn)
 }
 
 fn validate_input(input: &HubBotJobInput) -> Result<(), JobsError> {
@@ -3880,7 +3891,7 @@ mod tests {
                 HubBotJobInput::background("slow", "prompt"),
                 move |_job: HubBotJobRecord,
                       _token: tokio_util::sync::CancellationToken,
-                      _rx: tokio::sync::mpsc::Receiver<String>| {
+                      _rx: SteeringReceiver| {
                     let release = Arc::clone(&release_executor);
                     let finished = Arc::clone(&finished);
                     async move {
@@ -3923,7 +3934,7 @@ mod tests {
                     HubBotJobInput::background(format!("job {index}"), "prompt"),
                     move |job: HubBotJobRecord,
                           _token: tokio_util::sync::CancellationToken,
-                          _rx: tokio::sync::mpsc::Receiver<String>| {
+                          _rx: SteeringReceiver| {
                         let started_order = Arc::clone(&started_order);
                         let gate_tx = gate_tx.clone();
                         async move {
@@ -3963,7 +3974,7 @@ mod tests {
                     .in_batch("batch-1"),
                 move |job: HubBotJobRecord,
                       _token: tokio_util::sync::CancellationToken,
-                      _rx: tokio::sync::mpsc::Receiver<String>| async move {
+                      _rx: SteeringReceiver| async move {
                     Ok(format!("done {}", job.id))
                 },
             )
@@ -4009,10 +4020,12 @@ mod tests {
                 HubBotJobInput::background("steerable", "prompt"),
                 |_job: HubBotJobRecord,
                  _token: tokio_util::sync::CancellationToken,
-                 mut steering: tokio::sync::mpsc::Receiver<String>| async move {
-                    match steering.recv().await {
-                        Some(note) => Ok(format!("steered: {note}")),
-                        None => Err("steering closed".to_owned()),
+                 steering: SteeringReceiver| async move {
+                    loop {
+                        if let Some(note) = steering.take().pop() {
+                            return Ok::<_, String>(format!("steered: {note}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 },
             )
@@ -4098,7 +4111,7 @@ mod tests {
                 HubBotJobInput::background("cancellable", "prompt"),
                 move |_job: HubBotJobRecord,
                       token: tokio_util::sync::CancellationToken,
-                      _rx: tokio::sync::mpsc::Receiver<String>| {
+                      _rx: SteeringReceiver| {
                     let saw_cancel = Arc::clone(&saw_cancel_executor);
                     async move {
                         token.cancelled().await;
