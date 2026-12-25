@@ -533,9 +533,18 @@ extension HubControllerHubBotAndVoiceExt on HubController {
     }
   }
 
+  /// Rows behind the job cards, or `null` while no hub is connected. The
+  /// caller keeps them, so a poll never repaints the rest of the app.
+  Future<HubBotJobsResult?> fetchHubBotJobCards({int limit = 30}) async =>
+      _client?.fetchHubBotJobs(limit: limit, cards: true);
+
   /// Sends a mid-flight steering note to an active background job
   /// (`POST /hubbot/jobs/:id/message`) and updates local state in place.
-  Future<HubBotJob> messageHubBotJob(int jobId, String message) async {
+  Future<HubBotJob> messageHubBotJob(
+    int jobId,
+    String message, {
+    bool acceptDirection = false,
+  }) async {
     final c = _client;
     if (c == null) {
       throw HubApiException('연결된 허브가 없습니다.');
@@ -544,7 +553,11 @@ extension HubControllerHubBotAndVoiceExt on HubController {
     if (clean.isEmpty) {
       throw HubApiException('중간 지시 내용을 입력해 주세요.');
     }
-    final job = await c.messageHubBotJob(jobId, clean);
+    final job = await c.messageHubBotJob(
+      jobId,
+      clean,
+      acceptDirection: acceptDirection,
+    );
     _replaceHubBotJob(job);
     return job;
   }

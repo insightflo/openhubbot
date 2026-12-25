@@ -1722,17 +1722,170 @@ class HubBotJobsResult {
   const HubBotJobsResult({
     this.jobs = const <HubBotJob>[],
     this.runtime = 'bun',
+    this.cards,
+    this.pending = 0,
   });
 
   final List<HubBotJob> jobs;
   final String runtime;
 
+  /// Rows of `view=card`; `null` when the hub does not know that view.
+  final List<HubBotJobCard>? cards;
+
+  /// Watched jobs that run without a card yet.
+  final int pending;
+
   factory HubBotJobsResult.fromJson(Map<String, dynamic> json) {
+    final cards = json['cards'];
     return HubBotJobsResult(
       jobs: HubBotJob.parseAll(json['jobs'] ?? json['items']),
       runtime: _stringOrNull(json['runtime']) ?? 'bun',
+      cards: cards is List ? HubBotJobCard.parseAll(cards) : null,
+      pending: _intOr(json['pending'], 0),
     );
   }
+}
+
+/// One step of a job, as shown on its card.
+class HubBotJobStep {
+  const HubBotJobStep({required this.title, this.status = '', this.detail = ''});
+
+  final String title;
+  final String status;
+  final String detail;
+
+  bool get isDone => status == 'completed';
+}
+
+/// Whether a job still follows what the person asked for.
+enum HubBotJobDirection { onRequest, offRequest, backOnTrack, accepted }
+
+/// What a job shows on its card in chat (`GET /hubbot/jobs?view=card`).
+class HubBotJobCard {
+  const HubBotJobCard({
+    required this.id,
+    this.status = 'queued',
+    this.title = '',
+    this.request = '',
+    this.requestMessageId = 0,
+    this.replyMessageId = 0,
+    this.roomId = 'direct:hubbot',
+    this.createdAt = 0,
+    this.startedAt = 0,
+    this.finishedAt = 0,
+    this.steps = const <HubBotJobStep>[],
+    this.blockedReason = '',
+    this.progressDetail = '',
+    this.notes = const <String>[],
+    this.direction = HubBotJobDirection.onRequest,
+    this.directionNote = '',
+    this.activity = '',
+    this.waitingOn = '',
+    this.waitingSeconds = 0,
+    this.resultSummary = '',
+    this.error = '',
+  });
+
+  final int id;
+  final String status;
+  final String title;
+  final String request;
+
+  /// Chat message that asked for the job, or 0 when unknown.
+  final int requestMessageId;
+  final int replyMessageId;
+  final String roomId;
+
+  /// Epoch millis, 0 when unset.
+  final int createdAt;
+  final int startedAt;
+  final int finishedAt;
+  final List<HubBotJobStep> steps;
+  final String blockedReason;
+  final String progressDetail;
+  final List<String> notes;
+  final HubBotJobDirection direction;
+  final String directionNote;
+  final String activity;
+  final String waitingOn;
+  final int waitingSeconds;
+  final String resultSummary;
+  final String error;
+
+  bool get isQueued => status == 'queued';
+  bool get isActive => isQueued || status == 'running';
+  bool get isCompleted => status == 'completed';
+  bool get isFailed => status == 'failed';
+
+  /// The person has something to look at: the job may be off the request.
+  bool get isOffRequest => direction == HubBotJobDirection.offRequest;
+
+  /// Index of the step being worked on; the step count when all are done.
+  int get currentStep {
+    final running = steps.indexWhere(
+      (step) => step.status == 'in_progress' || step.status == 'blocked',
+    );
+    if (running >= 0) return running;
+    final next = steps.indexWhere((step) => !step.isDone);
+    return next >= 0 ? next : steps.length;
+  }
+
+  /// `null` for a row without a usable id.
+  static HubBotJobCard? tryParse(dynamic raw) {
+    if (raw is! Map) return null;
+    final json = Map<String, dynamic>.from(raw);
+    final id = _intOr(json['id'], 0);
+    if (id <= 0) return null;
+    Map<String, dynamic> mapOf(dynamic value) =>
+        value is Map ? Map<String, dynamic>.from(value) : const {};
+    String textOf(dynamic value) => _stringOrNull(value)?.trim() ?? '';
+    final direction = mapOf(json['direction']);
+    final live = mapOf(json['live']);
+    final waiting = mapOf(live['waiting_on']);
+    final steps = json['steps'];
+    return HubBotJobCard(
+      id: id,
+      status: textOf(json['status']).toLowerCase(),
+      title: textOf(json['title']),
+      request: textOf(json['request']),
+      requestMessageId: _intOr(json['request_message_id'], 0),
+      replyMessageId: _intOr(json['reply_message_id'], 0),
+      roomId: _stringOrNull(json['room_id']) ?? 'direct:hubbot',
+      createdAt: _epochOrNull(json['created_at']) ?? 0,
+      startedAt: _epochOrNull(json['started_at']) ?? 0,
+      finishedAt: _epochOrNull(json['finished_at']) ?? 0,
+      steps: <HubBotJobStep>[
+        if (steps is List)
+          for (final step in steps.map(mapOf))
+            if (textOf(step['title']).isNotEmpty)
+              HubBotJobStep(
+                title: textOf(step['title']),
+                status: textOf(step['status']),
+                detail: textOf(step['detail']),
+              ),
+      ],
+      blockedReason: textOf(json['blocked_reason']),
+      progressDetail: textOf(json['progress_detail']),
+      notes: _parseSteeringNotes(json['steering_notes']),
+      direction: switch (textOf(direction['state'])) {
+        'off_request' => HubBotJobDirection.offRequest,
+        'back_on_track' => HubBotJobDirection.backOnTrack,
+        'accepted' => HubBotJobDirection.accepted,
+        _ => HubBotJobDirection.onRequest,
+      },
+      directionNote: textOf(direction['note']),
+      activity: textOf(live['activity']),
+      waitingOn: textOf(waiting['name']),
+      waitingSeconds: _intOr(waiting['seconds'], 0),
+      resultSummary: textOf(json['result_summary']),
+      error: textOf(json['error']),
+    );
+  }
+
+  static List<HubBotJobCard> parseAll(List<dynamic> raw) =>
+      List<HubBotJobCard>.unmodifiable(
+        raw.map(tryParse).whereType<HubBotJobCard>(),
+      );
 }
 
 /// Parses `steering_notes_json` (JSON array string) or a direct list of notes.
