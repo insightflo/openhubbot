@@ -5850,6 +5850,30 @@ impl HubBotEngine {
         let activity_for_pool = Arc::clone(&last_human_direct_activity_ms);
         let digest_origins_for_pool = Arc::clone(&digest_origins);
         let pool = WorkSessionPool::new(&db_path, max_concurrent_jobs, move |report| {
+            // Drain origin metadata before any early return (including [SILENT])
+            // so entries never leak in `digest_origins`. Preserve `origin_room_id`
+            // if ANY sibling job in a coalesced batch carries one.
+            let digest_meta = {
+                let mut map = lock_mutex(&digest_origins_for_pool);
+                let mut combined_bot_id = String::new();
+                let mut combined_origin_room: Option<String> = None;
+                let mut saw_meta = false;
+                for job in &report.jobs {
+                    if let Some(meta) = map.remove(&job.id) {
+                        saw_meta = true;
+                        if !meta.bot_id.is_empty() {
+                            combined_bot_id = meta.bot_id;
+                        }
+                        if combined_origin_room.is_none() && meta.origin_room_id.is_some() {
+                            combined_origin_room = meta.origin_room_id;
+                        }
+                    }
+                }
+                saw_meta.then_some(DigestOriginMeta {
+                    bot_id: combined_bot_id,
+                    origin_room_id: combined_origin_room,
+                })
+            };
             if report.jobs.iter().all(is_silent_digest_result) {
                 tracing::debug!(
                     job_ids = ?report.jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
@@ -5899,16 +5923,6 @@ impl HubBotEngine {
             // lost.
             let is_digestion_report =
                 !report.jobs.is_empty() && report.jobs.iter().all(is_bot_report_digestion_job);
-            let digest_meta = {
-                let mut map = lock_mutex(&digest_origins_for_pool);
-                let mut found: Option<DigestOriginMeta> = None;
-                for job in &report.jobs {
-                    if let Some(meta) = map.remove(&job.id) {
-                        found = Some(meta);
-                    }
-                }
-                found
-            };
             let has_origin_room = digest_meta
                 .as_ref()
                 .is_some_and(|meta| meta.origin_room_id.is_some());
@@ -5916,6 +5930,7 @@ impl HubBotEngine {
                 let bot_id = digest_meta
                     .as_ref()
                     .map(|meta| meta.bot_id.clone())
+                    .filter(|id| !id.is_empty())
                     .or_else(|| {
                         report.jobs.iter().rev().find_map(|job| {
                             job.requested_by
@@ -5926,15 +5941,24 @@ impl HubBotEngine {
                         })
                     })
                     .unwrap_or_default();
+                let latest_job_id = report
+                    .jobs
+                    .iter()
+                    .rev()
+                    .map(|job| job.id)
+                    .next()
+                    .unwrap_or(0);
                 let title = if bot_id.is_empty() {
                     "봇 보고 요약".to_owned()
                 } else {
                     format!("봇 보고 요약 ({bot_id})")
                 };
+                // Scope dedup_key by job id so distinct unsolicited reports from
+                // the same bot do not overwrite each other before the daily briefing.
                 let dedup_key = if bot_id.is_empty() {
-                    format!("digest:{report_room_id}")
+                    format!("digest:{report_room_id}:job-{latest_job_id}")
                 } else {
-                    format!("digest:{bot_id}")
+                    format!("digest:{bot_id}:job-{latest_job_id}")
                 };
                 let enqueue_input = BriefingItemEnqueueInput {
                     bot_id: (!bot_id.is_empty()).then_some(bot_id),
@@ -7344,11 +7368,11 @@ impl HubBotEngine {
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, routine_id = meta.id, "failed to fetch briefing queue items");
-                        String::new()
+                        return Err(format!("briefing queue fetch failed: {error}"));
                     }
                     Err(_) => {
                         tracing::warn!(routine_id = meta.id, "timed out fetching briefing queue items");
-                        String::new()
+                        return Err("briefing queue fetch timed out".to_owned());
                     }
                 }
             } else {
@@ -7767,6 +7791,38 @@ impl HubBotEngine {
         let cleaned = clean_routine_reply(&raw_text);
         let is_silent = cleaned.is_empty() || is_silent_reply_marker(&cleaned);
 
+        if is_silent && meta.is_daily_briefing && !briefing_item_ids.is_empty() {
+            let summary = clip_chars(
+                &format!(
+                    "{} · 대기 항목 {}건이 있으나 빈 응답/[SILENT]을 반환해 재시도합니다",
+                    meta.title,
+                    briefing_item_ids.len()
+                ),
+                400,
+            );
+            let receipt = job_guard.receipt();
+            let turn_trace = Some(job_guard.turn_trace(&receipt, &actor_label));
+            job_guard.finish(
+                false,
+                None,
+                Some(&summary),
+                None,
+                receipt.clone(),
+                turn_trace,
+            );
+            return RoutineRunResponse {
+                ok: false,
+                started: true,
+                posted: false,
+                status: "error".to_owned(),
+                notified: false,
+                actions,
+                summary,
+                job_id,
+                receipt: Some(receipt),
+            };
+        }
+
         if is_silent && meta.notify_policy != "always" {
             let summary = clip_chars(&format!("{} · 변경 사항 없음", meta.title), 400);
             let receipt = job_guard.receipt();
@@ -7924,6 +7980,29 @@ impl HubBotEngine {
                 (false, None)
             }
         };
+
+        if meta.is_daily_briefing && (!posted || reply_message_id.is_none()) {
+            let summary = clip_chars(&format!("{} · 일일 브리핑 게시 실패", meta.title), 400);
+            job_guard.finish(
+                false,
+                None,
+                Some(&summary),
+                None,
+                receipt.clone(),
+                Some(turn_trace),
+            );
+            return RoutineRunResponse {
+                ok: false,
+                started: true,
+                posted: false,
+                status: "error".to_owned(),
+                notified: false,
+                actions,
+                summary,
+                job_id,
+                receipt: Some(receipt),
+            };
+        }
 
         // Ack pending briefing items ONLY after post_hubbot_message returned ok && message_id > 0.
         if meta.is_daily_briefing

@@ -104,11 +104,17 @@ export function ensureHubBotBriefingSchema(db: Database): void {
       posted_message_id INTEGER
     )
   `);
-  // Partial UNIQUE index: while an item is unprocessed, identical dedup_key
-  // updates the existing row in place so the newest summary wins.
+  // Partial UNIQUE index: while an item is unprocessed, identical (hub_id, dedup_key)
+  // updates the existing row in place so the newest summary wins per hub tenant.
+  const existingIdxCols = (
+    db.query("PRAGMA index_info(idx_hubbot_briefing_items_dedup_pending)").all() as Array<{ name: string }>
+  ).map((col) => col.name);
+  if (existingIdxCols.length > 0 && (existingIdxCols.length !== 2 || existingIdxCols[0] !== "hub_id" || existingIdxCols[1] !== "dedup_key")) {
+    db.run("DROP INDEX IF EXISTS idx_hubbot_briefing_items_dedup_pending");
+  }
   db.run(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_briefing_items_dedup_pending
-      ON hubbot_briefing_items(dedup_key)
+      ON hubbot_briefing_items(hub_id, dedup_key)
       WHERE processed_at IS NULL
   `);
   db.run(`
@@ -218,8 +224,7 @@ export function enqueueBriefingItem(
         hub_id, bot_id, source_room_id, source_message_id, kind, priority,
         title, summary, dedup_key, created_at, expires_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(dedup_key) WHERE processed_at IS NULL DO UPDATE SET
-        hub_id = excluded.hub_id,
+      ON CONFLICT(hub_id, dedup_key) WHERE processed_at IS NULL DO UPDATE SET
         bot_id = excluded.bot_id,
         source_room_id = excluded.source_room_id,
         source_message_id = excluded.source_message_id,
@@ -244,8 +249,8 @@ export function enqueueBriefingItem(
       ],
     );
     const row = db.query(
-      "SELECT * FROM hubbot_briefing_items WHERE dedup_key = ? AND processed_at IS NULL LIMIT 1",
-    ).get(dedupKey) as BriefingItemRow | null;
+      "SELECT * FROM hubbot_briefing_items WHERE hub_id = ? AND dedup_key = ? AND processed_at IS NULL LIMIT 1",
+    ).get(hubId, dedupKey) as BriefingItemRow | null;
     if (!row) {
       throw new Error(`failed to read back enqueued briefing item for dedup_key=${dedupKey}`);
     }
@@ -310,6 +315,13 @@ export function ackBriefingItems(
   if (cleanIds.length === 0) return { acked: 0 };
   const routineRunId = optionalPositiveInt(opts.routineRunId);
   const messageId = optionalPositiveInt(opts.messageId);
+  if (messageId === null) {
+    throw new HubBotBriefingError(
+      "ack requires a positive posted message_id.",
+      400,
+      "invalid_message_id",
+    );
+  }
   const placeholders = cleanIds.map(() => "?").join(", ");
   const res = db.run(
     `UPDATE hubbot_briefing_items
@@ -356,8 +368,9 @@ export function formatRawBriefingFallback(params: {
     const label = briefingKindLabelKo(item.kind);
     const title = collapseOneLine(item.title, 80);
     const summary = collapseOneLine(item.summary, 180);
-    const botTag = item.bot_id && item.bot_id.trim() && item.bot_id.trim() !== title
-      ? `${item.bot_id.trim()} · `
+    const botOneLine = item.bot_id ? collapseOneLine(item.bot_id, 60) : "";
+    const botTag = botOneLine && botOneLine !== title
+      ? `${botOneLine} · `
       : "";
     if (!summary || summary === title) {
       return `- [${label}] ${botTag}${title}`;

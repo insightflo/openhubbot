@@ -16344,3 +16344,162 @@ fn report_diet_pr2_briefing_routine_prompt_and_items_block() {
     assert!(block.contains("배치 정상 완료"), "{block}");
     assert!(block.contains("추가 대기 항목 5건"), "{block}");
 }
+
+#[tokio::test]
+async fn silent_bot_report_digestion_drains_digest_origins() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+    let llm_url = llm.url("/v1");
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": { "provider": "openai", "base_url": broker_llm_url, "model": "gpt-4o-mini" },
+                    "peers": [],
+                    "rooms": [],
+                    "tasks": [],
+                }),
+            )
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine")
+        .with_report_coalesce_ms(0);
+    let input = HubBotJobInput::background("봇 보고 통합 분석: silent-bot", "보고 분석")
+        .requested_by("silent-bot")
+        .with_report_context(crate::jobs::BotReportTurnContext {
+            stable_bot_id: "silent-bot".to_owned(),
+            binding: None,
+            plan_write_allowed: false,
+            origin_room_id: Some("grp:ops".to_owned()),
+        });
+    let job = engine
+        .spawn_background_job_with_config(input, test_config(&llm_url))
+        .expect("spawn job");
+    wait_for_terminal_job(&engine, job.id).await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if lock_mutex(&engine.digest_origins).is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("[SILENT] digestion must drain its entry from digest_origins");
+}
+
+#[tokio::test]
+async fn daily_briefing_failures_return_error_and_never_ack() {
+    let pending_json = json!({
+        "ok": true,
+        "items": [{
+            "id": 7,
+            "hub_id": "default",
+            "bot_id": "bot-a",
+            "kind": "digest",
+            "priority": 0,
+            "title": "요약",
+            "summary": "정기 배치 정상",
+            "dedup_key": "digest:bot-a:job-1",
+            "created_at": 1000
+        }],
+        "overflow_count": 0,
+        "total_pending": 1
+    });
+    let req_json = |policy: &str| RoutineRunRequest {
+        routine: json!({
+            "id": 55,
+            "title": "아침 브리핑",
+            "prompt": "대기 항목 종합",
+            "notify_policy": policy,
+            "is_daily_briefing": true,
+            "allow_bot_outreach": false,
+        }),
+        trigger: "schedule".to_owned(),
+        config: None,
+        timeout_ms: Some(15_000),
+    };
+
+    // Case 1: post failure returns status="error" and does NOT ack.
+    let llm_ok = MockHttpServer::start(|_| (200, openai_response_text("오늘의 브리핑 요약"))).await;
+    let items_c1 = pending_json.clone();
+    let broker_c1 =
+        MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => {
+                (200, json!({"peers": [], "rooms": [], "tasks": []}))
+            }
+            ("GET", p) if p.starts_with("/api/hubbot/internal/briefing-items") => {
+                (200, items_c1.clone())
+            }
+            ("POST", "/api/hubbot/internal/post") => (500, json!({"ok": false})),
+            _ => (200, json!({"ok": true})),
+        })
+        .await;
+    let (engine_c1, _d1) = test_engine(broker_c1.base_url.clone()).await;
+    let mut r1 = req_json("briefing");
+    r1.config = Some(test_config(&llm_ok.url("/v1")));
+    let res1 = engine_c1.execute_routine_turn(r1).await;
+    assert_eq!(res1.status, "error");
+    assert!(!res1.ok);
+    assert!(!res1.posted);
+    assert!(
+        !broker_c1
+            .requests()
+            .iter()
+            .any(|r| r.path.ends_with("/briefing-items/ack"))
+    );
+
+    // Case 2: [SILENT] while items are pending returns status="error" and does NOT ack.
+    let llm_silent = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+    let items_c2 = pending_json.clone();
+    let broker_c2 =
+        MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => {
+                (200, json!({"peers": [], "rooms": [], "tasks": []}))
+            }
+            ("GET", p) if p.starts_with("/api/hubbot/internal/briefing-items") => {
+                (200, items_c2.clone())
+            }
+            _ => (200, json!({"ok": true})),
+        })
+        .await;
+    let (engine_c2, _d2) = test_engine(broker_c2.base_url.clone()).await;
+    let mut r2 = req_json("briefing");
+    r2.config = Some(test_config(&llm_silent.url("/v1")));
+    let res2 = engine_c2.execute_routine_turn(r2).await;
+    assert_eq!(res2.status, "error");
+    assert!(!res2.ok);
+    assert!(
+        !broker_c2
+            .requests()
+            .iter()
+            .any(|r| r.path.ends_with("/briefing-items/ack"))
+    );
+
+    // Case 3: list_briefing_items failure returns status="error".
+    let broker_c3 =
+        MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => {
+                (200, json!({"peers": [], "rooms": [], "tasks": []}))
+            }
+            ("GET", p) if p.starts_with("/api/hubbot/internal/briefing-items") => {
+                (500, json!({"ok": false}))
+            }
+            _ => (200, json!({"ok": true})),
+        })
+        .await;
+    let (engine_c3, _d3) = test_engine(broker_c3.base_url.clone()).await;
+    let mut r3 = req_json("briefing");
+    r3.config = Some(test_config(&llm_ok.url("/v1")));
+    let res3 = engine_c3.execute_routine_turn(r3).await;
+    assert_eq!(res3.status, "error");
+    assert!(!res3.ok);
+}

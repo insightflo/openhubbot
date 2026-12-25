@@ -1474,8 +1474,11 @@ export class HubBotRoutinesStore {
           nextRunAt = finishedAt + HUBBOT_BRIEFING_RETRY_DELAY_MS;
           briefingRetryScheduled = true;
         } else {
-          // Retries exhausted: leave retry_count & next_run_at until the broker
-          // successfully posts the raw fallback and acks pending items.
+          // Retries exhausted: schedule another +15m retry window so if the
+          // broker's raw fallback post fails, the routine does not stall until
+          // tomorrow. Only `completeBriefingFallback` (after ok && message_id > 0)
+          // resets `retry_count` and advances `next_run_at` to the normal schedule.
+          nextRunAt = finishedAt + HUBBOT_BRIEFING_RETRY_DELAY_MS;
           briefingFallbackNeeded = true;
         }
       } else {

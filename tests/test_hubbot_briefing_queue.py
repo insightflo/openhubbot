@@ -120,6 +120,14 @@ const fallback = formatRawBriefingFallback({ items: listed.items.slice(0, 2), ov
 
 console.log(JSON.stringify({
   has_partial_unique: indexes.some((i) => i.name === "idx_hubbot_briefing_items_dedup_pending" && i.unique === 1 && i.partial === 1),
+  ack_missing_msg_threw: (() => {
+    try {
+      ackBriefingItems(db, { ids: [third.id], routineRunId: 1, messageId: 0, now: now + 3500 });
+      return false;
+    } catch (err) {
+      return Boolean(err && err.code === "invalid_message_id");
+    }
+  })(),
   same_row_on_upsert: first.id === second.id,
   kept_max_priority: second.priority,
   summary_capped_len: second.summary.length,
@@ -134,10 +142,15 @@ console.log(JSON.stringify({
   overflow_count: listed.overflow_count,
   top_item_title: listed.items[0]?.title,
   fallback,
+  bot_newline_collapsed: !formatRawBriefingFallback({
+    items: [{ kind: "report", bot_id: "bot\nwith\nnewlines", title: "제목", summary: "요약" }],
+    overflow_count: 0,
+  }).includes("bot\nwith"),
 }));
 """
         data = self._run_bun(script)
         self.assertTrue(data["has_partial_unique"])
+        self.assertTrue(data["ack_missing_msg_threw"])
         self.assertTrue(data["same_row_on_upsert"])
         self.assertEqual(data["kept_max_priority"], 5)
         self.assertLessEqual(data["summary_capped_len"], data["summary_max"])
@@ -156,6 +169,7 @@ console.log(JSON.stringify({
         self.assertIn("외 5건", data["fallback"])
         # 1-line-per-item: embedded newline in summary must be collapsed.
         self.assertNotIn("본문 0\n둘째 줄", data["fallback"])
+        self.assertTrue(data["bot_newline_collapsed"])
 
 
 class BriefingQueueBrokerTests(unittest.TestCase):
@@ -276,30 +290,39 @@ class BriefingQueueBrokerTests(unittest.TestCase):
             status=401,
         )
 
-        # Peer token -> 403
+        # Peer token -> 403 (issue a real per-peer token and assert unconditionally)
         bot = self.req("POST", "/api/peers", {"alias": "worker", "role": "peer"}, status=201)
-        peer_token = bot.get("peer_token")
-        if peer_token:
-            self.req("GET", "/api/hubbot/internal/briefing-items", token=peer_token, status=403)
-            self.req(
-                "POST",
-                "/api/hubbot/internal/briefing-items/ack",
-                {"ids": [1], "message_id": 10},
-                token=peer_token,
-                status=403,
-            )
+        issued = self.req("POST", f"/api/peers/{bot['id']}/tokens", {"label": "test"}, status=201)
+        peer_token = issued["token"]
+        self.assertTrue(peer_token)
+        self.req("GET", "/api/hubbot/internal/briefing-items", token=peer_token, status=403)
+        self.req(
+            "POST",
+            "/api/hubbot/internal/briefing-items/ack",
+            {"ids": [1], "message_id": 10},
+            token=peer_token,
+            status=403,
+        )
 
-        # Cookie-only session must not access internal briefing routes (401).
-        sess = self.req("POST", "/api/auth/session", {}, status=200)
-        cookie_val = sess.get("cookie")
-        if cookie_val:
-            self.req(
-                "GET",
-                "/api/hubbot/internal/briefing-items",
-                token=None,
-                extra_headers={"Cookie": cookie_val},
-                status=401,
-            )
+        # Cookie-only session must not access internal briefing routes (401 unconditionally).
+        sess_req = urllib.request.Request(
+            f"{self.base}/api/auth/session",
+            data=b"{}",
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(sess_req, timeout=3) as sess_resp:
+            self.assertEqual(sess_resp.status, 200)
+            set_cookie = sess_resp.headers.get("Set-Cookie", "")
+        cookie_pair = set_cookie.split(";", 1)[0].strip()
+        self.assertTrue(cookie_pair.startswith("ohb_"), f"expected session cookie, got: {set_cookie!r}")
+        self.req(
+            "GET",
+            "/api/hubbot/internal/briefing-items",
+            token=None,
+            extra_headers={"Cookie": cookie_pair},
+            status=401,
+        )
 
         # Valid enqueue + list.
         enq = self.req(
@@ -553,6 +576,10 @@ class BriefingQueueBrokerTests(unittest.TestCase):
         self.assertTrue(failed_fallback.get("briefing_fallback_needed"))
         self.assertFalse(failed_fallback.get("briefing_fallback_posted", False))
         self.assertEqual(failed_fallback["routine"]["retry_count"], 3)
+        self.assertEqual(
+            failed_fallback["routine"]["next_run_at"],
+            base_ts + 5500 + 15 * 60_000,
+        )
         self.assertEqual(self.req("GET", "/api/hubbot/internal/briefing-items")["total_pending"], 2)
 
         # Drop trigger and retry -> raw fallback posts, acks all items, resets retry_count=0 & advances next_run_at!
