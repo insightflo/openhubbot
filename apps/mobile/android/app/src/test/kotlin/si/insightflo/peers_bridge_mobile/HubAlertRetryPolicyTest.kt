@@ -46,13 +46,86 @@ class HubAlertRetryPolicyTest {
     }
 
     @Test
-    fun `service stops only after twelve consecutive failures`() {
-        assertEquals(12, HubAlertRetryPolicy.MAX_CONSECUTIVE_FAILURES)
-        assertFalse(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(0))
-        assertFalse(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(1))
-        assertFalse(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(11))
-        assertTrue(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(12))
-        assertTrue(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(13))
-        assertTrue(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(100))
+    fun `an unreachable hub is reported after about fifteen minutes of retries`() {
+        val waitedMs = (0 until HubAlertRetryPolicy.WARN_AFTER_CONSECUTIVE_FAILURES - 1)
+            .sumOf { HubAlertRetryPolicy.backoffDelayMs(it) }
+        assertEquals(880_000L, waitedMs)
+        assertFalse(HubAlertRetryPolicy.shouldWarnUnreachable(5))
+        assertTrue(HubAlertRetryPolicy.shouldWarnUnreachable(6))
+        assertTrue(HubAlertRetryPolicy.shouldWarnUnreachable(100))
+    }
+
+    @Test
+    fun `an expired Access login is told apart from other redirects`() {
+        assertTrue(
+            HubAlertRetryPolicy.isLoginRedirect(302, "https://team.cloudflareaccess.com/cdn-cgi/access/login/x"),
+        )
+        assertTrue(HubAlertRetryPolicy.isLoginRedirect(302, "/cdn-cgi/access/login"))
+        assertFalse(HubAlertRetryPolicy.isLoginRedirect(302, "https://hub.example.com/api/stream"))
+        assertFalse(HubAlertRetryPolicy.isLoginRedirect(200, "https://team.cloudflareaccess.com/"))
+    }
+
+    @Test
+    fun `lastSeen restore only applies to the same normalized hub url`() {
+        assertTrue(
+            HubAlertRetryPolicy.shouldRestoreLastSeenForUrl(
+                "https://hub.example.com",
+                "https://hub.example.com/",
+            ),
+        )
+        assertTrue(
+            HubAlertRetryPolicy.shouldRestoreLastSeenForUrl(
+                "HTTPS://HUB.EXAMPLE.COM ",
+                "https://hub.example.com",
+            ),
+        )
+        assertFalse(
+            HubAlertRetryPolicy.shouldRestoreLastSeenForUrl(
+                "https://hub1.example.com",
+                "https://hub2.example.com",
+            ),
+        )
+        assertFalse(
+            HubAlertRetryPolicy.shouldRestoreLastSeenForUrl(null, "https://hub.example.com"),
+        )
+        assertFalse(
+            HubAlertRetryPolicy.shouldRestoreLastSeenForUrl("", "https://hub.example.com"),
+        )
+    }
+
+    @Test
+    fun `connection state notification titles accurately reflect live state`() {
+        assertEquals(
+            "peers-bridge 백그라운드 알림 연결됨",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.CONNECTED),
+        )
+        assertEquals(
+            "peers-bridge 백그라운드 알림 연결 중",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.CONNECTING),
+        )
+        assertEquals(
+            "peers-bridge 백그라운드 알림 재연결 중",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.RECONNECTING),
+        )
+        assertEquals(
+            "peers-bridge 앱 실행 중 (백그라운드 대기)",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.PAUSED_FOREGROUND),
+        )
+        assertEquals(
+            "peers-bridge 인증 오류로 알림 중지됨",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.AUTH_ERROR),
+        )
+        assertEquals(
+            "peers-bridge 시간 초과로 알림 중지됨",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.TIMED_OUT),
+        )
+        assertEquals(
+            "peers-bridge 연결 끊김",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.DISCONNECTED),
+        )
+        assertEquals(
+            "peers-bridge 백그라운드 알림 중지됨",
+            HubAlertConnectionState.notificationTitle(HubAlertConnectionState.STOPPED),
+        )
     }
 }

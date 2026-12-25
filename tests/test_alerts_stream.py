@@ -214,7 +214,12 @@ class AlertsStreamTests(unittest.TestCase):
         self.assertIs(peers_by_id[bot_id]["notify_muted"], False)
         self.assertEqual(peers_by_id[human_id]["role"], "human")
 
-        # No snapshot frame follows alert_init
+        # Missed undelivered alert ("initial ping") replays right after alert_init;
+        # no snapshot frame follows alert_init.
+        replay_ev, replay_payload, _ = alert_stream.next_event()
+        self.assertEqual(replay_ev, "message")
+        self.assertEqual(replay_payload["text"], "initial ping")
+        self.assertEqual(replay_payload["from_id"], bot_id)
         alert_stream.assert_no_event(0.35)
 
         # Standard /api/stream (without mode=alerts) remains completely unchanged

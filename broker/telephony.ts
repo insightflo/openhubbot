@@ -42,6 +42,13 @@ export interface TelephonyDeps {
   event: (name: string, data: unknown) => string;
   push: (controller: Controller, data: string) => boolean;
   alertSubscribers: Set<Controller>;
+  dispatchAlertMessage?: (params: {
+    messageId: number;
+    roomId: string | null;
+    kind: string;
+    emitForeground?: boolean;
+  }) => { message_id: number; room_id: string | null };
+  emitForegroundAlertEvent?: (messageId: number, roomId: string | null) => void;
   isPeerNotifyMuted: (peerId: string) => boolean;
   getPeerNotifyMode?: (peerId: string) => NotifyMode;
   notifyMessage: (peerId: string, messageId: number) => void;
@@ -93,6 +100,8 @@ export function createTelephonyModule(deps: TelephonyDeps) {
     event,
     push,
     alertSubscribers,
+    dispatchAlertMessage,
+    emitForegroundAlertEvent,
     isPeerNotifyMuted,
     getPeerNotifyMode,
     notifyMessage,
@@ -563,6 +572,7 @@ function deliverTelephonyHumanSummary(params: {
   const senderNotifyMode: NotifyMode = getPeerNotifyMode
     ? getPeerNotifyMode(params.senderId)
     : (isPeerNotifyMuted(params.senderId) ? "off" : "all");
+  let dispatchedAlert: { message_id: number; room_id: string | null } | null = null;
   if (!params.roomId.startsWith("peer:") && canDispatchNotify(senderNotifyMode, "message", {
     proactive: true,
     fromKind: params.senderIsPeer ? "peer" : "system",
@@ -575,7 +585,10 @@ function deliverTelephonyHumanSummary(params: {
       tag: `room-${params.roomId}`,
       kind: "message",
     });
-    if (alertSubscribers.size) {
+    dispatchedAlert = dispatchAlertMessage
+      ? dispatchAlertMessage({ messageId, roomId: params.roomId, kind: "telephony", emitForeground: false })
+      : null;
+    if (!dispatchAlertMessage && alertSubscribers.size) {
       const row = selectMessageById.get(messageId) as MessageRow | null;
       if (row) {
         const alertMsg = event("message", toMessage(row));
@@ -584,6 +597,9 @@ function deliverTelephonyHumanSummary(params: {
     }
   }
   notifyMessage(params.humanTarget.id, messageId);
+  if (dispatchedAlert && emitForegroundAlertEvent) {
+    emitForegroundAlertEvent(dispatchedAlert.message_id, dispatchedAlert.room_id);
+  }
   return messageId;
 }
 
