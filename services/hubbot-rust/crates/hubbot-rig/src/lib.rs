@@ -22,6 +22,7 @@ pub mod operator_manual;
 pub mod redact;
 pub mod skills;
 pub mod task_watch;
+pub mod tool_journal;
 pub mod tools;
 
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};

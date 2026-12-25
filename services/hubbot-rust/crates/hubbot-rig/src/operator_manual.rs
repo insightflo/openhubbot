@@ -32,6 +32,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구라 별도 활성화 없이 바로 사용합니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
 - remove_peer(복원 가능한 소프트 삭제)·update_peer_profile(별칭·역할·소개만 수정)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. hubbot과 사람 계정은 대상이 아니고, 온라인 대상 삭제는 force=true를 명시해야 합니다. 삭제 복원은 POST /api/peers/deleted/<id>/restore, 목록은 GET /api/peers/deleted입니다.
+- handoff_peer(봇 교체·재배정 인계)는 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. 진행 중 업무·예정 일정·반복 규칙·진행 중 공용원장 항목을 한 번에 모두 옮기고, 인계 묶음과 완료 근거를 새 봇의 첫 지시에 첨부합니다. 완료 이력은 기존 봇에 남습니다. 삭제된 봇도 넘겨줄 수 있고 마지막 작업 봇을 정리할 때는 hubbot이 받을 수 있습니다(첫 지시 없음). 호스트는 감시·복구 대상이라 인계를 받을 수 없으니 작업 봇이나 hubbot을 고릅니다. 봇 메모리 내보내기·가져오기는 이 도구의 범위가 아닙니다.
 - add_external_bot(호스트 없는 api·webhook·web·mcp·peer 봇 등록)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. 등록 직후는 아직 연결 전이고, 토큰·연결 명령은 채팅에 절대 반환하지 않습니다(대시보드 '봇 관리'에서 마무리). 호스트 에이전트·CLI 봇은 register_host_agent·add_host_cli_bot를 씁니다.
 - Vault MCP 도구: vault_proxy_fetch, request_vault_lease (봇별 X-Vault-Bot-Key 인증). 비밀값·리스 승인 카드는 사람 전용이며 Web 또는 Mobile UI의 Vault Admin 잠금 해제 후 사람 운영자가 직접 결정합니다.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
@@ -196,6 +197,10 @@ env 파일 탐색 순서:
 CLAUDE_PEERS_BROKER_URL=<hub-url>
 CLAUDE_PEERS_BROKER_AUTH=<token>
 CLAUDE_PEERS_NAME=<label>
+
+허브봇 작업 재개(재시작 후):
+- background·routine 작업은 1회까지 자동 재개하며, 도구 호출 기록에 성공으로 남은 호출은 다시 실행하지 않습니다. 분리 실행 턴(detached) 작업은 재개하지 않고 실패로 남습니다.
+- 결과를 알 수 없는(started) 호출은 재시도하지 않고 대표님께 확인을 요청합니다. 복구 한도를 넘으면 실패 처리 후 대표님께 알립니다.
 
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 허브에 보이는 현재 상태를 먼저 확인합니다.
@@ -902,6 +907,19 @@ mod tests {
             "기본 Core 운영 도구이며 항상 사람 확인 카드",
             "force=true",
             "/api/peers/deleted/<id>/restore",
+        ] {
+            assert!(message.contains(needle), "overview must mention {needle}");
+        }
+    }
+
+    #[test]
+    fn peer_handoff_is_documented_as_a_confirmed_core_tool() {
+        let (_, message) = lookup_operator_manual(Some("overview"));
+        for needle in [
+            "handoff_peer",
+            "무인 루틴에서는 사용할 수 없습니다",
+            "새 봇의 첫 지시에 첨부",
+            "메모리 내보내기·가져오기는 이 도구의 범위가 아닙니다",
         ] {
             assert!(message.contains(needle), "overview must mention {needle}");
         }

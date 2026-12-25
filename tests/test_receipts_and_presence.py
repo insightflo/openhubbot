@@ -264,6 +264,8 @@ class RoutinesSqliteUpgradeGateTests(unittest.TestCase):
         # 2) Pre-existing indexes survived the upgrade.
         self.assertIn("idx_hubbot_routines_due", out["indexes"])
         self.assertIn("idx_hubbot_routine_runs_routine", out["indexes"])
+        self.assertIn("idx_hubbot_routine_runs_slot_key", out["indexes"])
+        self.assertIn("slot_key", out["columns"])
         # 3) Legacy rows keep all-NULL receipt fields (never fabricated zeros).
         self.assertEqual(len(out["legacyNulls"]), 2)
         for row in out["legacyNulls"]:

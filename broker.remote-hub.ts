@@ -145,6 +145,7 @@ import {
   HubBotManualNoteError,
   HubBotManualNotesStore,
   ensureHubBotManualSchema,
+  detectPromptPoison,
   detectSecretOrPii,
 } from "./hubbot_manual";
 import { exportMemoryBundle, validateMemoryImportBundle } from "./hubbot_memory_bundle";
@@ -989,6 +990,7 @@ function computePeerPresenceReason(
 async function executeAndRecordHubBotRoutine(
   id: number,
   trigger: "schedule" | "manual",
+  claimedSlotKey?: string,
 ): Promise<{ routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic }> {
   const routine = hubBotRoutines.getRoutine(id);
   if (!routine) throw new HubBotRoutinesError(`루틴 #${id}을(를) 찾을 수 없습니다.`, 404, "not_found");
@@ -1109,6 +1111,7 @@ async function executeAndRecordHubBotRoutine(
       model: outcome.model,
       cost_usd: outcome.cost_usd,
       cost_status: outcome.cost_status,
+      slot_key: trigger === "manual" ? `manual:${claimToken}` : claimedSlotKey,
     });
     broadcastSnapshot();
     return saved;
@@ -1457,9 +1460,9 @@ function ensureDefaultHubBotGuidelinesSeededOnce(): void {
   }
 }
 
-function syncHubBotMissionsForTask(taskId: number, taskStatus: string, latestUpdate: string): void {
+function syncHubBotMissionsForTask(taskId: number, taskStatus: string, latestUpdate: string, opts?: { byHuman?: boolean; previousStatus?: string }): void {
   try {
-    hubBotOps.syncForTask(taskId, taskStatus, latestUpdate ?? "");
+    hubBotOps.syncForTask(taskId, taskStatus, latestUpdate ?? "", opts);
   } catch {
     /* Mission sync must never break a task update. */
   }
@@ -3257,6 +3260,15 @@ function slimInternalContextPeerAliasHistories(): Map<string, string[]> {
  * internal tests, omitting null/empty optional fields and clipping `rule` to
  * match Rust's 200-char prompt render cap.
  */
+function memoryPoisonFlagged(row: SharedMemoryCard): boolean {
+  return detectPromptPoison(`${row.title ?? ""}\n${row.rule ?? ""}`);
+}
+
+/** Adds `poison_flagged: true` to a memory payload only when it applies. */
+function memoryWithPoisonFlag(row: SharedMemoryCard): SharedMemoryCard & { poison_flagged?: true } {
+  return memoryPoisonFlagged(row) ? { ...row, poison_flagged: true } : row;
+}
+
 function slimInternalContextMemory(row: SharedMemoryCard): Record<string, unknown> {
   const slim: Record<string, unknown> = {
     id: row.id,
@@ -3274,6 +3286,7 @@ function slimInternalContextMemory(row: SharedMemoryCard): Record<string, unknow
   if (row.source_message_id !== null && row.source_message_id !== undefined) {
     slim.source_message_id = row.source_message_id;
   }
+  if (memoryPoisonFlagged(row)) slim.poison_flagged = true;
   return slim;
 }
 
@@ -3316,6 +3329,15 @@ function slimInternalContextRoutine(routine: HubBotRoutinePublic): Record<string
   return slim;
 }
 
+function taskUpdatePoisonFlagged(update: unknown): boolean {
+  if (typeof update === "string") return detectPromptPoison(update);
+  if (!update || typeof update !== "object") return false;
+  const fields = update as Record<string, unknown>;
+  return detectPromptPoison(
+    ["text", "message", "summary", "detail"].map((key) => (typeof fields[key] === "string" ? fields[key] : "")).join("\n"),
+  );
+}
+
 /** Clips any long text-ish field of a shipped update entry without mutating input. */
 function clipContextTaskUpdateEntry(entry: TaskUpdateEntry): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -3332,6 +3354,9 @@ function clipContextTaskUpdateEntry(entry: TaskUpdateEntry): Record<string, unkn
     }
   }
   out.text = clipTaskSnippet(entry.text ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS);
+  // Computed on the unclipped text; a stored key of the same name never wins.
+  delete out.poison_flagged;
+  if (taskUpdatePoisonFlagged(entry)) out.poison_flagged = true;
   return out;
 }
 
@@ -3394,6 +3419,7 @@ function slimInternalContextTasks(): Array<Record<string, unknown>> {
     if (typeof task.created_by === "string" && task.created_by.trim()) slim.created_by = task.created_by;
     if (typeof task.due_at === "string" && task.due_at.trim()) slim.due_at = task.due_at;
     if (typeof task.completed_at === "string" && task.completed_at.trim()) slim.completed_at = task.completed_at;
+    if (taskUpdatePoisonFlagged(rawLatest)) slim.poison_flagged = true;
     return slim;
   };
   return [...open, ...done].map(clipTask);
@@ -4667,6 +4693,9 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         started_at: startedAt,
         finished_at: finishedAt,
         ...unpackHubBotUsageReceiptInput(body),
+        // The claim-token fallback keeps retries idempotent across restarts.
+        slot_key: (typeof body.slot_key === "string" && body.slot_key.trim().slice(0, 200))
+          || (claimToken ? `claim:${claimToken}` : undefined),
       });
       if (claimToken !== "") {
         hubBotCompletedRoutineClaims.set(claimToken, {
@@ -4676,8 +4705,13 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         });
         pruneCompletedHubBotRoutineClaims();
       }
-      broadcastSnapshot();
-      return Response.json({ ok: true, routine: saved.routine, run: saved.run });
+      if (!saved.deduplicated) broadcastSnapshot();
+      return Response.json({
+        ok: true,
+        ...(saved.deduplicated ? { deduplicated: true } : {}),
+        routine: saved.routine,
+        run: saved.run,
+      });
     } catch (error) {
       if (error instanceof HubBotRoutinesError) {
         return Response.json(
@@ -5115,7 +5149,7 @@ const {
 } = createHubBotReportsModule({ db, hubToken: HUB_TOKEN, emitDelta });
 
 function hubBotMemoryResponse(memory: SharedMemoryCard): Record<string, unknown> {
-  return { ok: true, memory };
+  return { ok: true, memory: memoryWithPoisonFlag(memory) };
 }
 
 function hubBotRoutinesErrorResponse(error: unknown): Response {
@@ -5456,14 +5490,14 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       ...(limit !== undefined ? { limit } : {}),
     });
     return Response.json(
-      { ok: true, memories },
+      { ok: true, memories: memories.map(memoryWithPoisonFlag) },
       { headers: { "Cache-Control": "no-store" } },
     );
   }
   if (sub === "/memories") {
     if (method === "GET") {
       const activeOnly = (url.searchParams.get("active_only") ?? "") === "1";
-      return Response.json({ ok: true, memories: hubBotOps.listMemories(activeOnly) });
+      return Response.json({ ok: true, memories: hubBotOps.listMemories(activeOnly).map(memoryWithPoisonFlag) });
     }
     if (method === "POST") {
       const body = await readJsonObject(req, { allowEmpty: true });
@@ -5905,6 +5939,13 @@ db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_topic_bot ON shared_states(
 // Existing rows start at revision 1 and only PATCH mutations increment it.
 if (!hasColumn("shared_states", "revision")) {
   db.run("ALTER TABLE shared_states ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
+// Trust tier and flag-only poison label; legacy rows read as 'observed' / 0.
+if (!hasColumn("shared_states", "trust_tier")) {
+  db.run("ALTER TABLE shared_states ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'observed'");
+}
+if (!hasColumn("shared_states", "poison_flagged")) {
+  db.run("ALTER TABLE shared_states ADD COLUMN poison_flagged INTEGER NOT NULL DEFAULT 0");
 }
 
 // HubBot reports (T1): persistent Markdown reports authored by HubBot or
@@ -6484,7 +6525,44 @@ type SharedState = {
   schedule_id: number | null; task_id: number | null; source_message_id: number | null;
   superseded_by: number | null; created_at: string; updated_at: string;
   revision: number;
+  trust_tier: TrustTier;
+  poison_flagged: boolean;
 };
+
+/** Raw `shared_states` row: SQLite stores the flag as 0/1. */
+type SharedStateRow = Omit<SharedState, "poison_flagged"> & { poison_flagged: number };
+
+type TrustTier = "human" | "verified" | "observed" | "unverified";
+const TRUST_TIER_RANK: Record<TrustTier, number> = { human: 3, verified: 2, observed: 1, unverified: 0 };
+
+function parseTrustTier(raw: unknown): TrustTier {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return Object.hasOwn(TRUST_TIER_RANK, value) ? (value as TrustTier) : "observed";
+}
+
+/**
+ * Tier a new write is stored with. A peer token can never claim more than
+ * 'observed', and flagged content is 'unverified' whoever wrote it.
+ */
+function effectiveTrustTier(requested: unknown, callerIsPeerToken: boolean, flagged: boolean): TrustTier {
+  if (flagged) return "unverified";
+  const tier = parseTrustTier(requested);
+  return callerIsPeerToken && TRUST_TIER_RANK[tier] > TRUST_TIER_RANK.observed ? "observed" : tier;
+}
+
+function sharedStatePoisonFlagged(topic: string, summary: string, nextAction: string): boolean {
+  return detectPromptPoison(`${topic}\n${summary}\n${nextAction}`);
+}
+
+function sharedStateToPublic(row: SharedStateRow): SharedState {
+  return { ...row, poison_flagged: Boolean(row.poison_flagged) };
+}
+
+class TrustTierConflictError extends Error {
+  constructor(readonly trustTier: TrustTier) {
+    super("a lower-trust caller cannot modify this shared state");
+  }
+}
 
 /** Committed shared_states revision, defaulting to 1 for legacy rows. */
 function sharedStateRevision(row: { revision?: number }): number {
@@ -6523,7 +6601,10 @@ function broadcastSharedStatesUpdated(payload: Record<string, unknown>): void {
   }
 }
 
-function recordSharedState(input: Record<string, unknown>): { state: SharedState; superseded_count: number; synced_schedule?: Record<string, unknown> } {
+function recordSharedState(
+  input: Record<string, unknown>,
+  { callerIsPeerToken }: { callerIsPeerToken: boolean },
+): { state: SharedState; superseded_count: number; blocked_supersede?: true; kept_active_id?: number; synced_schedule?: Record<string, unknown> } {
   const topic = typeof input.topic === "string" ? input.topic.trim() : "";
   const summary = typeof input.summary === "string" ? input.summary.trim() : "";
   const nextAction = typeof input.next_action === "string" ? input.next_action.trim() : "";
@@ -6537,7 +6618,20 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
   const botAlias = resolveDirectPeerLabels([botId]).get(botId) ?? "";
   const topicKey = normalizeSharedStateTopicKey(topic);
   const now = new Date().toISOString();
+  const flagged = sharedStatePoisonFlagged(topic, summary, nextAction);
+  const trustTier = effectiveTrustTier(input.trust_tier, callerIsPeerToken, flagged);
+  const rawSupersedesId = Number(input.supersedes_id);
+  const supersedesId = Number.isInteger(rawSupersedesId) && rawSupersedesId > 0 ? rawSupersedesId : -1;
   const tx = db.transaction(() => {
+    // A write that ranks below an active row it would replace is kept as audit
+    // history only: it supersedes nothing and leaves linked schedules alone.
+    const outranking = (db.query(`SELECT id, trust_tier FROM shared_states
+      WHERE superseded_by IS NULL AND (id = ? OR (bot_id = ? AND topic_key = ?)) ORDER BY id DESC`)
+      .all(supersedesId, botId, topicKey) as Array<{ id: number; trust_tier: string }>)
+      .map((row) => ({ id: row.id, rank: TRUST_TIER_RANK[parseTrustTier(row.trust_tier)] }))
+      .filter((row) => row.rank > TRUST_TIER_RANK[trustTier])
+      .sort((a, b) => b.rank - a.rank)[0];
+    const keptActiveId = outranking?.id ?? null;
     let scheduleRow: BotScheduleRow | null = null;
     let scheduleCreated = false;
     let scheduleChanged = false;
@@ -6547,7 +6641,9 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
       ? null : normalizeBotScheduleTimestamp(input.scheduled_at);
     const duration = normalizeBotScheduleDuration(input.duration_min, 60);
     const theme = input.theme === undefined || input.theme === null || input.theme === "" ? topic : requiredBotScheduleText(input.theme, "theme");
-    if (explicitId) {
+    if (keptActiveId !== null) {
+      // Audit-only row: no schedule lookup, creation or sync.
+    } else if (explicitId) {
       scheduleRow = getBotScheduleRow(explicitId);
     } else if (scheduledAt) {
       const bot = resolveBotScheduleBot(botId);
@@ -6619,19 +6715,21 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
     const scheduleId = scheduleRow?.id ?? null;
     const sharedStateTaskId = scheduleRow?.task_id ?? linkedTaskId;
     const result = db.query(`INSERT INTO shared_states
-      (topic_key, topic, bot_id, bot_alias, status, summary, next_action, needs_ceo_decision, schedule_id, task_id, source_message_id, superseded_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`).run(topicKey, topic, botId, botAlias, status, summary, nextAction, input.needs_ceo_decision === true || input.needs_ceo_decision === 1 ? 1 : 0, scheduleId,
-      sharedStateTaskId, Number.isInteger(input.source_message_id) ? input.source_message_id : null, now, now);
+      (topic_key, topic, bot_id, bot_alias, status, summary, next_action, needs_ceo_decision, schedule_id, task_id, source_message_id, superseded_by, created_at, updated_at, trust_tier, poison_flagged)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(topicKey, topic, botId, botAlias, status, summary, nextAction, input.needs_ceo_decision === true || input.needs_ceo_decision === 1 ? 1 : 0, scheduleId,
+      sharedStateTaskId, Number.isInteger(input.source_message_id) ? input.source_message_id : null, keptActiveId, now, now, trustTier, flagged ? 1 : 0);
     const id = Number(result.lastInsertRowid);
-    const supersedesId = Number(input.supersedes_id);
-    const superseded = db.run(`UPDATE shared_states SET superseded_by = ?, updated_at = ?
+    const superseded = keptActiveId !== null ? 0 : db.run(`UPDATE shared_states SET superseded_by = ?, updated_at = ?
       WHERE superseded_by IS NULL AND id <> ? AND (id = ? OR (bot_id = ? AND topic_key = ?))`,
-      [id, now, id, Number.isInteger(supersedesId) && supersedesId > 0 ? supersedesId : -1, botId, topicKey]).changes;
-    const state = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
-    return { state, superseded_count: Number(superseded), scheduleRow, scheduleCreated, scheduleChanged };
+      [id, now, id, supersedesId, botId, topicKey]).changes;
+    const state = sharedStateToPublic(db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedStateRow);
+    return { state, superseded_count: Number(superseded), keptActiveId, scheduleRow, scheduleCreated, scheduleChanged };
   });
   const result = tx();
   broadcastSharedStatesUpdated({ state: result.state, superseded_count: result.superseded_count });
+  if (result.keptActiveId !== null) {
+    return { state: result.state, superseded_count: 0, blocked_supersede: true, kept_active_id: result.keptActiveId };
+  }
   if (result.scheduleCreated || result.scheduleChanged) {
     const schedule = botScheduleToPublic(result.scheduleRow!);
     emitDelta("schedule", { schedule, created: result.scheduleCreated });
@@ -6678,15 +6776,19 @@ function listSharedStates(filters: Record<string, unknown> = {}): { states: Shar
   const rawLimit = typeof filters.limit === "string" && filters.limit.trim() !== "" ? Number(filters.limit) : filters.limit;
   const limit = Number.isInteger(rawLimit) ? Math.min(200, Math.max(1, Number(rawLimit))) : 50;
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-  const rows = db.query(`SELECT * FROM shared_states ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, limit) as SharedState[];
+  const rows = db.query(`SELECT * FROM shared_states ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, limit) as SharedStateRow[];
   const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id));
-  const states = rows.map((r) => ({ ...r, bot_alias: labels.get(r.bot_id) ?? r.bot_alias ?? "" }));
+  const states = rows.map((r) => ({ ...sharedStateToPublic(r), bot_alias: labels.get(r.bot_id) ?? r.bot_alias ?? "" }));
   return { states, count: states.length };
 }
 
-function patchSharedState(id: number, patch: Record<string, unknown>): SharedState {
-  const current = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState | null;
+function patchSharedState(id: number, patch: Record<string, unknown>, { callerIsPeerToken }: { callerIsPeerToken: boolean }): SharedState {
+  const current = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedStateRow | null;
   if (!current) throw new PeerNotFoundError("Shared state not found");
+  const currentTier = parseTrustTier(current.trust_tier);
+  if (callerIsPeerToken && TRUST_TIER_RANK[currentTier] > TRUST_TIER_RANK.observed) {
+    throw new TrustTierConflictError(currentTier);
+  }
   // Epoch / revision fencing: the guard and the UPDATE run synchronously with
   // no await in between, so the read-compare-write sequence is atomic with
   // respect to every other request on this single SQLite connection.
@@ -6705,8 +6807,14 @@ function patchSharedState(id: number, patch: Record<string, unknown>): SharedSta
     fields.push(key === "topic" ? "topic = ?, topic_key = ?" : `${key} = ?`); values.push(val); if (key === "topic") values.push(normalizeSharedStateTopicKey(val));
   }
   if ("needs_ceo_decision" in patch) { if (![true, false, 0, 1].includes(patch.needs_ceo_decision as boolean | number)) throw new RequestValidationError("needs_ceo_decision must be boolean"); fields.push("needs_ceo_decision = ?"); values.push(patch.needs_ceo_decision === true || patch.needs_ceo_decision === 1 ? 1 : 0); }
+  if (["topic", "summary", "next_action"].some((key) => key in patch)) {
+    const merged = (key: "topic" | "summary" | "next_action") => (key in patch ? String(patch[key]).trim() : current[key]);
+    const flagged = sharedStatePoisonFlagged(merged("topic"), merged("summary"), merged("next_action"));
+    fields.push("poison_flagged = ?"); values.push(flagged ? 1 : 0);
+    if (flagged) fields.push("trust_tier = 'unverified'");
+  }
   if (fields.length) { fields.push("revision = revision + 1"); fields.push("updated_at = ?"); values.push(new Date().toISOString(), id); db.run(`UPDATE shared_states SET ${fields.join(", ")} WHERE id = ?`, values); }
-  const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
+  const row = sharedStateToPublic(db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedStateRow);
   broadcastSharedStatesUpdated({ state: row }); return row;
 }
 
@@ -6723,18 +6831,19 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
     id: number; topic: string; bot_id: string; bot_alias: string; status: string;
     summary: string; next_action: string; needs_ceo_decision: boolean;
     schedule_id: number | null; updated_at: string;
+    trust_tier?: TrustTier; poison_flagged?: true;
   };
   const priority = "CASE status WHEN 'decided' THEN 0 WHEN 'blocked' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'done' THEN 3 ELSE 4 END";
   const activeRows = db.query(
     `SELECT * FROM shared_states
       WHERE superseded_by IS NULL AND status IN ('decided', 'blocked', 'in_progress')
       ORDER BY ${priority}, updated_at DESC, id DESC LIMIT 100`,
-  ).all() as SharedState[];
+  ).all() as SharedStateRow[];
   const terminalRows = db.query(
     `SELECT * FROM shared_states
       WHERE superseded_by IS NULL AND status IN ('done', 'dropped')
       ORDER BY updated_at DESC, id DESC LIMIT 100`,
-  ).all() as SharedState[];
+  ).all() as SharedStateRow[];
   const rows = [...activeRows, ...terminalRows];
   const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id));
   const maxItems = 12;
@@ -6751,7 +6860,14 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
     (timestampMs(b.updated_at) - timestampMs(a.updated_at)) || (b.id - a.id);
   const statusRank = (status: string): number =>
     status === "decided" ? 0 : status === "blocked" ? 1 : status === "in_progress" ? 2 : status === "done" ? 3 : 4;
-  const toItem = (row: SharedState): CompactSharedStateItem => ({
+  // Defaults are omitted to protect the byte budget.
+  const trustLabels = (row: SharedStateRow): Pick<CompactSharedStateItem, "trust_tier" | "poison_flagged"> => {
+    const flagged = sharedStatePoisonFlagged(row.topic, row.summary, row.next_action);
+    const tier = flagged ? "unverified" : parseTrustTier(row.trust_tier);
+    return { ...(tier !== "observed" ? { trust_tier: tier } : {}), ...(flagged ? { poison_flagged: true as const } : {}) };
+  };
+  const toItem = (row: SharedStateRow): CompactSharedStateItem => ({
+    ...trustLabels(row),
     id: row.id, topic: row.topic.slice(0,60), bot_id: row.bot_id,
     bot_alias: (labels.get(row.bot_id) ?? row.bot_alias ?? "").slice(0,32), status: row.status,
     summary: row.summary.slice(0,140), next_action: row.next_action.slice(0,80),
@@ -6762,7 +6878,7 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
 
   const terminalItems = terminalRows.slice().sort(newestFirst).map(toItem);
   const recentCutoffMs = Date.now() - recentWindowMs;
-  const isRecentTerminal = (row: SharedState): boolean => timestampMs(row.updated_at) >= recentCutoffMs;
+  const isRecentTerminal = (row: SharedStateRow): boolean => timestampMs(row.updated_at) >= recentCutoffMs;
   const recentTerminalIds = new Set(terminalRows.filter(isRecentTerminal).map((row) => row.id));
   const recentTerminalItems = terminalItems.filter((item) => recentTerminalIds.has(item.id));
 
@@ -11830,7 +11946,7 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const updated = attachNextScheduleToTask(toTaskPublic(finalRow));
   emitDelta("task", { task: updated, ...mutationEchoFields(body) });
   broadcastSnapshot();
-  syncHubBotMissionsForTask(id, status, finalLatest);
+  syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
     const actorNotifyMuted = actorPeer ? isPeerNotifyMuted(actorPeer.id) : false;
@@ -13550,7 +13666,7 @@ function ledgerCompactTask(row: TaskRow): Record<string, unknown> {
   };
 }
 
-function ledgerCompactSharedState(row: SharedState, labels: Map<string, string>): Record<string, unknown> {
+function ledgerCompactSharedState(row: SharedStateRow, labels: Map<string, string>): Record<string, unknown> {
   return {
     id: row.id,
     bot_id: row.bot_id,
@@ -13647,7 +13763,7 @@ function ledgerSearch(params: URLSearchParams): Record<string, unknown> {
     ).all(...sqlParams, limit) as TaskRow[];
   }
 
-  let sharedRows: SharedState[] = [];
+  let sharedRows: SharedStateRow[] = [];
   if (scope === "all" || scope === "shared_states") {
     const clauses: string[] = [];
     const sqlParams: (string | number)[] = [];
@@ -13663,7 +13779,7 @@ function ledgerSearch(params: URLSearchParams): Record<string, unknown> {
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     sharedRows = db.query(
       `SELECT * FROM shared_states ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`,
-    ).all(...sqlParams, limit) as SharedState[];
+    ).all(...sqlParams, limit) as SharedStateRow[];
   }
 
   const labels = resolveDirectPeerLabels([
@@ -13688,7 +13804,7 @@ function ledgerSearch(params: URLSearchParams): Record<string, unknown> {
       : attachNextSchedulesToTasks(taskRows.map((row) => toTaskPublic(row))),
     shared_states: compact
       ? sharedRows.map((row) => ledgerCompactSharedState(row, labels))
-      : sharedRows.map((row) => ({ ...row, bot_alias: labels.get(row.bot_id) ?? row.bot_alias ?? "" })),
+      : sharedRows.map((row) => ({ ...sharedStateToPublic(row), bot_alias: labels.get(row.bot_id) ?? row.bot_alias ?? "" })),
   };
 }
 
@@ -21938,6 +22054,385 @@ function removePeer(id: string, force: boolean): Response {
   return Response.json({ ok: true, id });
 }
 
+// --- Bot replacement / reassignment handoff (PR-B2) ---
+// Both routes are hub-token only: they are deliberately absent from
+// PEER_TOKEN_ALLOWED_ROUTES, so a per-peer token fails closed with 403.
+// `done` work stays on the retiring bot as audit history.
+const HANDOFF_OPEN_STATUSES = "('pending','hold','deferred')";
+// Offline auto-holds that may return to `pending` for the successor. Same guard
+// as rearmOfflineHeldSchedulesForBot: a finished task must never be woken again.
+const HANDOFF_REARMABLE_HOLD = `status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold'
+  AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status = 'done'))`;
+const HANDOFF_ACTIVE_STATE_STATUSES = "('in_progress','decided','blocked')";
+const HANDOFF_NOTE_MAX_CHARS = 500;
+const HANDOFF_CAPS = {
+  open_tasks: 30,
+  recent_updates: 20,
+  shared_states: 30,
+  schedules: 30,
+  schedule_series: 20,
+  completion_evidence: 15,
+} as const;
+
+/** SQL predicate: the task row is assigned to the bound bot id. */
+const HANDOFF_ASSIGNED_SQL =
+  "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tasks.assignees_json) THEN tasks.assignees_json ELSE '[]' END) a WHERE a.value = ?)";
+
+type HandoffParty = { id: string; alias: string | null; role: string; status: string; deleted: boolean };
+
+/** Active peer first, then the soft-delete archive (a retired bot can still be handed off). */
+function findHandoffSource(id: string): HandoffParty | null {
+  const live = getPeer(id);
+  if (live) {
+    return { id: live.id, alias: live.alias ?? null, role: live.role ?? "peer", status: live.status ?? "offline", deleted: false };
+  }
+  const archived = db.query("SELECT id, alias, role FROM deleted_peers WHERE id = ?").get(id) as
+    | { id: string; alias: string | null; role: string }
+    | null;
+  return archived ? { id: archived.id, alias: archived.alias, role: archived.role, status: "deleted", deleted: true } : null;
+}
+
+function handoffLabel(party: { id: string; alias: string | null }): string {
+  return resolveDirectPeerLabels([party.id]).get(party.id) ?? party.alias?.trim() ?? party.id;
+}
+
+function redactHandoffValue<T>(value: T, secrets: string[]): T {
+  if (typeof value === "string") return redactSecrets(value, secrets) as T;
+  if (Array.isArray(value)) return value.map((item) => redactHandoffValue(item, secrets)) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, redactHandoffValue(item, secrets)]),
+    ) as T;
+  }
+  return value;
+}
+
+/**
+ * Bounded, secret-redacted snapshot of everything a bot currently owns. The
+ * handoff transaction calls this before writing, so its counts describe exactly
+ * what moves.
+ */
+function buildPeerHandoffBundle(source: HandoffParty) {
+  const fromId = source.id;
+  const secrets = hubBotRustSecretValues();
+  // Redact before clipping so a cut can never leave half a secret behind.
+  const clip = (text: string | null | undefined, max: number): string =>
+    clipTaskSnippet(redactSecrets(text ?? "", secrets), max);
+  const count = (sql: string): number => (db.query(sql).get(fromId) as { n: number }).n;
+
+  const openRows = db.query(
+    `SELECT * FROM tasks WHERE status != 'done' AND ${HANDOFF_ASSIGNED_SQL} ORDER BY updated_at DESC, id DESC`,
+  ).all(fromId) as TaskRow[];
+  const openTasks = attachNextSchedulesToTasks(openRows.slice(0, HANDOFF_CAPS.open_tasks).map(toTaskPublic))
+    .map((task) => ({
+      id: task.id,
+      title: clip(task.title, 140),
+      status: task.status,
+      priority: task.priority,
+      due_at: task.due_at,
+      room_id: task.room_id,
+      parent_room_id: task.parent_room_id,
+      assignees: task.assignees,
+      auto_created: task.auto_created,
+      latest_update: clip(task.latest_update, 240),
+      next_schedule: task.next_schedule
+        ? { ...task.next_schedule, title: clip(task.next_schedule.title, 140) }
+        : null,
+    }));
+
+  const updatesOf = (rows: TaskRow[]) => rows.flatMap((row) =>
+    parseTaskUpdatesJson(row.updates_json).map((entry) => ({
+      task_id: row.id,
+      task_title: clip(row.title, 140),
+      at: entry.at,
+      by: entry.by,
+      kind: entry.kind,
+      text: clip(entry.text, 240),
+    }))
+  ).sort((a, b) => b.at.localeCompare(a.at) || b.task_id - a.task_id);
+
+  const allUpdates = updatesOf(openRows);
+  const assignedRows = db.query(`SELECT * FROM tasks WHERE ${HANDOFF_ASSIGNED_SQL}`).all(fromId) as TaskRow[];
+  const evidence = updatesOf(assignedRows).filter((entry) => entry.kind === "status");
+
+  const stateWhere = `bot_id = ? AND superseded_by IS NULL AND status IN ${HANDOFF_ACTIVE_STATE_STATUSES}`;
+  const sharedStates = (db.query(
+    `SELECT id, topic, status, summary, next_action, needs_ceo_decision, task_id, schedule_id, updated_at
+       FROM shared_states WHERE ${stateWhere} ORDER BY updated_at DESC, id DESC LIMIT ${HANDOFF_CAPS.shared_states}`,
+  ).all(fromId) as Array<Record<string, unknown> & { topic: string; summary: string; next_action: string }>)
+    .map((row) => ({
+      ...row,
+      topic: clip(row.topic, 120),
+      summary: clip(row.summary, 240),
+      next_action: clip(row.next_action, 240),
+    }));
+
+  const scheduleWhere = `bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`;
+  const schedules = (db.query(
+    // Report the status the successor will actually receive (see the transfer).
+    `SELECT id, theme, title, scheduled_at, duration_min,
+            CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END AS status,
+            task_id
+       FROM bot_schedules WHERE ${scheduleWhere} ORDER BY scheduled_at ASC, id ASC LIMIT ${HANDOFF_CAPS.schedules}`,
+  ).all(fromId) as Array<Record<string, unknown> & { theme: string; title: string; scheduled_at: string; status: string }>)
+    .map((row) => ({ ...row, theme: clip(row.theme, 120), title: clip(row.title, 140) }));
+
+  const seriesWhere = "bot_id = ? AND active = 1";
+  const series = (db.query(
+    `SELECT id, theme, title, recurrence_kind, time_of_day, days_of_week_json, timezone, task_id
+       FROM bot_schedule_series WHERE ${seriesWhere} ORDER BY id ASC LIMIT ${HANDOFF_CAPS.schedule_series}`,
+  ).all(fromId) as Array<Record<string, unknown> & { theme: string; title: string; recurrence_kind: string; time_of_day: string; timezone: string }>)
+    .map((row) => ({ ...row, theme: clip(row.theme, 120), title: clip(row.title, 140) }));
+
+  const totals = {
+    open_tasks: openRows.length,
+    schedules: count(`SELECT COUNT(*) AS n FROM bot_schedules WHERE ${scheduleWhere}`),
+    schedule_series: count(`SELECT COUNT(*) AS n FROM bot_schedule_series WHERE ${seriesWhere}`),
+    shared_states: count(`SELECT COUNT(*) AS n FROM shared_states WHERE ${stateWhere}`),
+    completion_evidence: evidence.length,
+  };
+  const truncated = allUpdates.length > HANDOFF_CAPS.recent_updates
+    || (Object.keys(totals) as Array<keyof typeof totals>).some((key) => totals[key] > HANDOFF_CAPS[key]);
+
+  return redactHandoffValue({
+    source_peer: {
+      id: source.id,
+      alias: source.alias,
+      role: source.role,
+      status: source.status,
+      deleted: source.deleted,
+    },
+    open_tasks: openTasks,
+    recent_updates: allUpdates.slice(0, HANDOFF_CAPS.recent_updates),
+    shared_states: sharedStates,
+    schedules,
+    schedule_series: series,
+    completion_evidence: evidence.slice(0, HANDOFF_CAPS.completion_evidence),
+    counts: {
+      ...totals,
+      // Person-made work, counted in SQL so the open_tasks cap never hides it.
+      user_owned_open_tasks: count(
+        `SELECT COUNT(*) AS n FROM tasks WHERE status != 'done' AND auto_created = 0 AND ${HANDOFF_ASSIGNED_SQL}`,
+      ),
+      truncated,
+    },
+  }, secrets);
+}
+
+type PeerHandoffBundle = ReturnType<typeof buildPeerHandoffBundle>;
+
+function handleGetPeerHandoffBundle(rawId: string): Response {
+  const source = findHandoffSource(rawId.trim());
+  if (!source) throw new PeerNotFoundError(`Peer ${rawId} not found`);
+  return Response.json(buildPeerHandoffBundle(source), { headers: { "Cache-Control": "no-store" } });
+}
+
+/** The successor's first instruction. Plain Korean: no API paths or table names. */
+function formatPeerHandoffMessage(bundle: PeerHandoffBundle, fromLabel: string, note: string): string {
+  const PER_SECTION = 10;
+  const taskStatus: Record<string, string> = { queued: "대기", in_progress: "진행 중", review: "검토 중", done: "완료" };
+  const stateStatus: Record<string, string> = { in_progress: "진행 중", decided: "결정됨", blocked: "막힘" };
+  const scheduleStatus: Record<string, string> = { pending: "예정", hold: "보류", deferred: "연기" };
+  const recurrence: Record<string, string> = { daily: "매일", weekly: "매주", weekdays: "평일" };
+  const kst = (iso: string) => {
+    const at = new Date(iso);
+    return Number.isNaN(at.getTime())
+      ? iso
+      : `${new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul", dateStyle: "short", timeStyle: "short" }).format(at)} KST`;
+  };
+  const lines = [
+    `## 업무 인계: ${fromLabel}의 일을 이어받습니다`,
+    "아래 항목의 담당이 지금부터 당신입니다. 내용을 확인하고 가장 급한 것부터 이어서 진행해 주세요.",
+  ];
+  if (note) lines.push("", `**인계 메모:** ${note}`);
+  const section = <T>(title: string, rows: T[], total: number, render: (row: T) => string) => {
+    if (total === 0) return;
+    lines.push("", `### ${title} ${total}건`);
+    for (const row of rows.slice(0, PER_SECTION)) lines.push(`- ${render(row)}`);
+    const hidden = total - Math.min(rows.length, PER_SECTION);
+    if (hidden > 0) lines.push(`- 외 ${hidden}건`);
+  };
+  section("진행 중 업무", bundle.open_tasks, bundle.counts.open_tasks, (task) =>
+    `#${task.id} ${task.title} (${taskStatus[task.status] ?? task.status}${task.due_at ? `, 마감 ${kst(task.due_at)}` : ""})${task.latest_update ? ` — ${task.latest_update}` : ""}`);
+  // Status entries are listed once, under the evidence heading below.
+  const notes = bundle.recent_updates.filter((entry) => entry.kind !== "status");
+  section("최근 진행 기록", notes, notes.length, (entry) =>
+    `#${entry.task_id} ${entry.text}`);
+  section("진행 상황 메모", bundle.shared_states, bundle.counts.shared_states, (state) =>
+    `${state.topic} (${stateStatus[String(state.status)] ?? state.status}): ${state.summary}${state.next_action ? ` / 다음: ${state.next_action}` : ""}`);
+  section("예정 일정", bundle.schedules, bundle.counts.schedules, (row) =>
+    `${kst(row.scheduled_at)} ${row.title} (${scheduleStatus[row.status] ?? row.status})`);
+  section("반복 규칙", bundle.schedule_series, bundle.counts.schedule_series, (row) =>
+    `${row.title} — ${recurrence[row.recurrence_kind] ?? row.recurrence_kind} ${row.time_of_day} (${row.timezone})`);
+  section("최근 완료 근거", bundle.completion_evidence, bundle.counts.completion_evidence, (entry) =>
+    `#${entry.task_id} ${entry.task_title}: ${entry.text.replace(/^근거: /, "")}`);
+  return lines.join("\n");
+}
+
+function handlePostPeerHandoff(rawFromId: string, body: Record<string, unknown>, headerActorId: string | null): Response {
+  const refuse = (status: number, error: string, message: string) =>
+    Response.json({ ok: false, error, message }, { status, headers: { "Cache-Control": "no-store" } });
+  const fromId = rawFromId.trim();
+  const toId = typeof body.to_peer_id === "string" ? body.to_peer_id.trim() : "";
+  if (!toId) throw new RequestValidationError("to_peer_id is required");
+  if (body.note !== undefined && body.note !== null && typeof body.note !== "string") {
+    throw new RequestValidationError("note must be a string");
+  }
+  const rawNote = typeof body.note === "string" ? body.note.trim() : "";
+  if ([...rawNote].length > HANDOFF_NOTE_MAX_CHARS) {
+    throw new RequestValidationError(`note must be at most ${HANDOFF_NOTE_MAX_CHARS} characters`);
+  }
+  if (body.notify_successor !== undefined && typeof body.notify_successor !== "boolean") {
+    throw new RequestValidationError("notify_successor must be a boolean");
+  }
+  if (fromId === toId) return refuse(400, "same_peer", "같은 봇에게는 인계할 수 없습니다.");
+  if (fromId === HUBBOT_ID) return refuse(400, "reserved_peer_id", "허브봇의 업무는 이 방식으로 인계할 수 없습니다.");
+  const source = findHandoffSource(fromId);
+  const toHubBot = toId === HUBBOT_ID;
+  const successor = toHubBot ? null : getPeer(toId);
+  const isHuman = (role: string | null | undefined) => (role ?? "").toLowerCase() === "human";
+  if (isHuman(source?.role) || isHuman(successor?.role)) {
+    return refuse(400, "human_peer_not_allowed", "사람 계정은 인계 대상이 될 수 없습니다.");
+  }
+  if (!source) return refuse(404, "peer_not_found", "인계할 봇을 찾을 수 없습니다.");
+  if (!toHubBot && !successor) return refuse(404, "successor_not_found", "이어받을 봇을 찾을 수 없습니다.");
+  if (successor && !isAssignableWorkerBot(objectThreadWorkerView(successor))) {
+    return refuse(400, "host_peer_not_allowed", "호스트는 감시·복구 대상일 뿐 업무를 맡을 수 없습니다. 작업 봇이나 허브봇을 선택해 주세요.");
+  }
+
+  const secrets = hubBotRustSecretValues();
+  const note = redactSecrets(rawNote, secrets);
+  const actor = clipTaskSnippet(
+    redactSecrets((typeof body.by === "string" && body.by.trim()) || headerActorId || "dashboard", secrets),
+    64,
+  );
+  const fromLabel = redactSecrets(handoffLabel(source), secrets);
+  const toLabel = toHubBot ? HUBBOT_NAME : redactSecrets(handoffLabel(successor!), secrets);
+  const toAlias = toHubBot ? HUBBOT_NAME : toLabel;
+  const summary = `봇 인계: ${fromLabel} → ${toLabel}`;
+  const now = new Date().toISOString();
+
+  const result = db.transaction(() => {
+    const bundle = buildPeerHandoffBundle(source);
+
+    const taskRows = db.query(
+      `SELECT * FROM tasks WHERE status != 'done' AND ${HANDOFF_ASSIGNED_SQL} ORDER BY id ASC`,
+    ).all(fromId) as TaskRow[];
+    for (const row of taskRows) {
+      const assignees = [...new Set(
+        parseRoomMembersJson(row.assignees_json).map((id) => (id === fromId ? toId : id)),
+      )];
+      const responded = parseRoomMembersJson(row.responded_json).filter((id) => id !== fromId);
+      const updates = appendTaskUpdate(row.updates_json, {
+        at: now,
+        by: actor,
+        kind: "note",
+        text: note ? `${summary} (메모: ${note})` : summary,
+      });
+      const revision = (Number(row.revision) >= 1 ? Number(row.revision) : 1) + 1;
+      db.run(
+        `UPDATE tasks SET assignees_json = ?, responded_json = ?, updates_json = ?, updated_at = ?,
+           revision = ?, version = version + 1 WHERE id = ?`,
+        [JSON.stringify(assignees), JSON.stringify(responded), updates, now, revision, row.id],
+      );
+      db.run(
+        "UPDATE chat_rooms SET members_json = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+        [JSON.stringify(workerAssigneesOf(assignees)), now, `task:${row.id}`],
+      );
+      insertActivityEvent({
+        kind: "task",
+        objectKey: objectThreadKey("task", row.id),
+        roomId: row.room_id,
+        actorId: actor,
+        revision,
+        summary: `업무 담당 변경: ${row.title} (${fromLabel} → ${toLabel})`,
+        payload: { action: "updated", task_id: row.id, status: row.status, assignees },
+      });
+    }
+
+    const scheduleIds = (db.query(
+      `SELECT id FROM bot_schedules WHERE bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`,
+    ).all(fromId) as Array<{ id: number }>).map((row) => row.id);
+    // A hold the broker placed only because the old bot was offline must not
+    // follow the slot: clearing its reason alone would strand it in `hold`.
+    // Every wake counter restarts for the new owner.
+    db.run(
+      `UPDATE bot_schedules SET
+         status = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END,
+         bot_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1,
+         wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL,
+         last_wakeup_reply_message_id = NULL,
+         -- A slot that stays on hold keeps why and when it was skipped.
+         last_wakeup_skip_reason = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_reason END,
+         last_wakeup_skip_at = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_at END
+       WHERE bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`,
+      [toId, actor, now, fromId],
+    );
+    const series = db.run(
+      "UPDATE bot_schedule_series SET bot_id = ?, updated_by = ?, updated_at = ? WHERE bot_id = ? AND active = 1",
+      [toId, actor, now, fromId],
+    );
+    const states = db.run(
+      `UPDATE shared_states SET bot_id = ?, bot_alias = ?, revision = revision + 1, updated_at = ?
+        WHERE bot_id = ? AND superseded_by IS NULL AND status IN ${HANDOFF_ACTIVE_STATE_STATUSES}`,
+      [toId, toAlias, now, fromId],
+    );
+    const transferred = {
+      tasks: taskRows.length,
+      schedules: scheduleIds.length,
+      schedule_series: Number(series.changes),
+      shared_states: Number(states.changes),
+    };
+    insertActivityEvent({
+      kind: "peer",
+      objectKey: `peer:${fromId}`,
+      actorId: actor,
+      summary,
+      payload: { action: "handoff", from_id: fromId, to_id: toId, transferred },
+    });
+    return { bundle, transferred, taskIds: taskRows.map((row) => row.id), scheduleIds };
+  })();
+
+  for (const taskId of result.taskIds) {
+    const row = getTaskById(taskId);
+    if (row) emitDelta("task", { task: attachNextScheduleToTask(toTaskPublic(row)) });
+  }
+  emitBotScheduleDeltaForRows(result.scheduleIds);
+  notifyScheduleSeriesRevision();
+  broadcastSharedStatesUpdated({ from_id: fromId, to_id: toId });
+  broadcastSnapshot();
+
+  let notified = false;
+  let notifyReason: string | undefined;
+  let messageId: number | undefined;
+  if (toHubBot) notifyReason = "hubbot_owner";
+  else if (body.notify_successor === false) notifyReason = "notify_disabled";
+  else if (isPeerMuted(toId)) notifyReason = "peer_muted";
+  else {
+    // The transfer is already committed; a delivery failure must not read as a rollback.
+    try {
+      const text = formatPeerHandoffMessage(result.bundle, fromLabel, note);
+      messageId = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], `direct:${toId}`);
+      notifyMessage(toId, messageId);
+      notified = true;
+    } catch (error) {
+      console.error(`[broker] handoff_notify_failed ${error instanceof Error ? error.name : "UnknownError"}`);
+      notifyReason = "delivery_failed";
+    }
+  }
+
+  return Response.json({
+    ok: true,
+    from_id: fromId,
+    to_id: toId,
+    transferred: result.transferred,
+    notified,
+    ...(notifyReason ? { notify_reason: notifyReason } : {}),
+    ...(messageId !== undefined ? { message_id: messageId } : {}),
+    bundle_counts: result.bundle.counts,
+  }, { headers: { "Cache-Control": "no-store" } });
+}
+
 function isHubToken(candidate: string): boolean {
   const actual = Buffer.from(candidate, "utf8");
   const expected = Buffer.from(HUB_TOKEN, "utf8");
@@ -22649,7 +23144,7 @@ const MCP_TOOLS = [
     description: "Record the latest cross-bot project state; creates a new active snapshot and supersedes the previous one for the same bot/topic.",
     inputSchema: { type: "object", properties: {
       topic: { type: "string" }, status: { type: "string", enum: ["in_progress", "decided", "blocked", "done", "dropped"] }, summary: { type: "string" },
-      next_action: { type: "string" }, needs_ceo_decision: { type: "boolean" }, schedule_id: { type: "integer" }, scheduled_at: { type: "string", description: "Optional ISO-8601 time; automatically creates/links a unified Schedule." }, duration_min: { type: "integer", minimum: 15, maximum: 1440 }, theme: { type: "string" }, task_id: { type: "integer" }, supersedes_id: { type: "integer" }, bot_id: { type: "string" },
+      next_action: { type: "string" }, needs_ceo_decision: { type: "boolean" }, schedule_id: { type: "integer" }, scheduled_at: { type: "string", description: "Optional ISO-8601 time; automatically creates/links a unified Schedule." }, duration_min: { type: "integer", minimum: 15, maximum: 1440 }, theme: { type: "string" }, task_id: { type: "integer" }, supersedes_id: { type: "integer" }, bot_id: { type: "string" }, trust_tier: { type: "string", enum: ["human", "verified", "observed", "unverified"], description: "Peer tokens are capped at observed." },
     }, required: ["topic", "summary"], additionalProperties: false },
   },
   {
@@ -22951,7 +23446,7 @@ async function executeMcpTool(
     case "record_shared_state": {
       const raw = strictSender ? resolveSender(args.bot_id) : (args.bot_id ?? boundPeerId);
       const bot_id = raw ? sharedStateBotId(raw) : "hub";
-      return recordSharedState({ ...args, bot_id });
+      return recordSharedState({ ...args, bot_id }, { callerIsPeerToken: strictSender });
     }
     case "list_shared_states":
       return listSharedStates(args);
@@ -24020,12 +24515,12 @@ async function route(req: Request, url: URL): Promise<Response> {
       // A peer token records shared state only as itself.
       bindPeerIdentity(req, body, ["bot_id", "from_id"]);
       const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
-      const result = recordSharedState({ ...body, bot_id: rawBot });
+      const result = recordSharedState({ ...body, bot_id: rawBot }, { callerIsPeerToken: boundPeerIdFor(req) !== null });
       return Response.json({ ok: true, ...result }, { status: 201 });
     }
     if (sharedStateRoute && method === "PATCH") {
       const body = await readJsonObject(req);
-      return Response.json({ ok: true, state: patchSharedState(Number(sharedStateRoute[1]), body) });
+      return Response.json({ ok: true, state: patchSharedState(Number(sharedStateRoute[1]), body, { callerIsPeerToken: boundPeerIdFor(req) !== null }) });
     }
     if (sharedStateRoute && method === "DELETE") {
       const id = Number(sharedStateRoute[1]);
@@ -24281,6 +24776,10 @@ async function route(req: Request, url: URL): Promise<Response> {
       const inspectorRoute = /^\/api\/peers\/([^/]+)\/inspector$/.exec(path);
       if (inspectorRoute) {
         return await inspector.handleInspectorRequest(decodeURIComponent(inspectorRoute[1]));
+      }
+      const handoffBundleRoute = /^\/api\/peers\/([^/]+)\/handoff-bundle$/.exec(path);
+      if (handoffBundleRoute) {
+        return handleGetPeerHandoffBundle(decodeURIComponent(handoffBundleRoute[1]));
       }
       switch (path) {
         case "/api/peers":
@@ -24670,6 +25169,12 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
       const bBody = await readJsonObject(req, { allowEmpty: true });
       return createCloudBootstrap(decodeURIComponent(peerBootstrapRoute[1]), req, url, bBody);
+    }
+    const peerHandoffRoute = /^\/api\/peers\/([^/]+)\/handoff$/.exec(path);
+    if (method === "POST" && peerHandoffRoute) {
+      const hBody = await readJsonObject(req);
+      const actorId = (req.headers.get("X-Peers-Id") ?? req.headers.get("X-Peer-Id") ?? "").trim() || null;
+      return handlePostPeerHandoff(decodeURIComponent(peerHandoffRoute[1]), hBody, actorId);
     }
     const deletedPeerRestoreRoute = /^\/api\/peers\/deleted\/([^/]+)\/restore$/.exec(path);
     if (method === "POST" && deletedPeerRestoreRoute) {
@@ -25513,7 +26018,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/record-shared-state": {
           bindPeerIdentity(req, body, ["bot_id", "from_id"]);
           const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
-          return Response.json({ ok: true, ...recordSharedState({ ...body, bot_id: rawBot }) }, { status: 201 });
+          return Response.json({ ok: true, ...recordSharedState({ ...body, bot_id: rawBot }, { callerIsPeerToken: boundPeerIdFor(req) !== null }) }, { status: 201 });
         }
         case "/list-shared-states":
           return Response.json(listSharedStates(body));
@@ -25583,6 +26088,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (e instanceof ApprovalRequestHttpError) {
       return Response.json({ error: e.code, message: e.message }, { status: e.status });
+    }
+    if (e instanceof TrustTierConflictError) {
+      return Response.json({ ok: false, error: "trust_tier_conflict", trust_tier: e.trustTier, message: e.message }, { status: 403 });
     }
     if (e instanceof RevisionConflictError) {
       return Response.json({
@@ -25791,7 +26299,7 @@ function runHubBotRoutineTick(): void {
     try {
       for (const routine of due) {
         try {
-          await executeAndRecordHubBotRoutine(routine.id, "schedule");
+          await executeAndRecordHubBotRoutine(routine.id, "schedule", routine.claimed_slot_key);
         } catch {
           /* Single routine failure never stops the tick or the broker. */
         }

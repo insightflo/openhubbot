@@ -36,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 
 mod executive_briefing;
 mod external_bot;
+mod peer_handoff;
+pub use peer_handoff::HandoffCard;
 
 /// Built-in HubBot peer id. HubBot is never a valid action target.
 pub const HUBBOT_ID: &str = "hubbot";
@@ -852,6 +854,16 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    HandoffPeer {
+        from_peer_id: String,
+        to_peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        notify_successor: bool,
+        /// Filled by the live preflight, never by tool arguments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<HandoffCard>,
+    },
     UpdateRoom {
         room_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1041,6 +1053,7 @@ impl HubBotAction {
             Self::AddExternalBot { .. } => "add_external_bot",
             Self::RemovePeer { .. } => "remove_peer",
             Self::UpdatePeerProfile { .. } => "update_peer_profile",
+            Self::HandoffPeer { .. } => "handoff_peer",
             Self::UpdateRoom { .. } => "update_room",
             Self::DeleteRoom { .. } => "delete_room",
             Self::TodoWrite { .. } => "todo_write",
@@ -1118,7 +1131,8 @@ impl HubBotAction {
             | Self::AddHostCliBot { .. }
             | Self::AddExternalBot { .. }
             | Self::RemovePeer { .. }
-            | Self::UpdatePeerProfile { .. } => ACTION_PEER_INFRA,
+            | Self::UpdatePeerProfile { .. }
+            | Self::HandoffPeer { .. } => ACTION_PEER_INFRA,
             Self::CreateRoom { .. }
             | Self::CreateRoutine { .. }
             | Self::UpdateRoutine { .. }
@@ -1598,6 +1612,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ACTION_PEER_INFRA,
         false,
     ),
+    mutation("handoff_peer", ToolSurface::Core, ACTION_PEER_INFRA, false),
     mutation(
         "create_watcher",
         ToolSurface::Core,
@@ -1685,7 +1700,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 52-tool Core surface, preserving
+/// LLM tool definitions for the default 53-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1695,7 +1710,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 52-tool Core surface when `extended_tools` is `false`, or all 75 tools
+/// the 53-tool Core surface when `extended_tools` is `false`, or all 76 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2568,6 +2583,19 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
+            "handoff_peer",
+            "봇 교체·재배정 시 한 봇의 진행 중 업무·예정 일정·반복 규칙·진행 기록을 다른 봇에게 한 번에 넘깁니다(사람 확인 필수). 완료된 이력은 기존 봇에 남습니다. 삭제된 봇도 넘겨줄 수 있고, 받을 봇은 hubbot일 수 있습니다. 봇의 기억(메모리)은 옮기지 않습니다.",
+            schema_object(
+                json!({
+                    "from_peer_id": str_schema("기존 봇 id 또는 별칭(삭제된 봇 가능)"),
+                    "to_peer_id": str_schema("이어받을 봇 id 또는 별칭(hubbot 가능)"),
+                    "note": opt_str_schema("인계 메모(최대 500자)"),
+                    "notify_successor": bool_schema("새 봇에게 첫 지시 전달(기본 true)"),
+                }),
+                &["from_peer_id", "to_peer_id"],
+            ),
+        ),
+        tool_def(
             "delete_room",
             "그룹 대화방을 삭제(목록에서 숨김)합니다. 기존 메시지는 보존됩니다. 업무방(task:*)은 hide_task_room을 사용하세요.",
             schema_object(
@@ -3384,6 +3412,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 summary: opt_string(args, "summary"),
             })
         }
+        "handoff_peer" => peer_handoff::parse(args),
         "update_room" => Ok(HubBotAction::UpdateRoom {
             room_id: opt_string_any(args, &["room_id", "room"])
                 .ok_or_else(|| format!("{name}: missing or empty `room_id`"))?,
@@ -3796,6 +3825,11 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                     .into_iter()
                     .any(|field| field.as_deref().is_some_and(nonblank))
         }
+        HubBotAction::HandoffPeer {
+            from_peer_id,
+            to_peer_id,
+            ..
+        } => nonblank(from_peer_id) && nonblank(to_peer_id),
         HubBotAction::ReconnectBot { bot_id, mode } => {
             nonblank(bot_id) && matches!(mode.as_str(), "restart" | "probe")
         }
@@ -4234,6 +4268,7 @@ pub fn evaluate_action(
                     | HubBotAction::AddExternalBot { .. }
                     | HubBotAction::RemovePeer { .. }
                     | HubBotAction::UpdatePeerProfile { .. }
+                    | HubBotAction::HandoffPeer { .. }
             ),
         is_confirmed,
         is_unattended_routine,
@@ -5337,6 +5372,9 @@ pub fn action_summary_with_context(
     let peers = ctx.map(|ctx| parse_peer_infos(&ctx.peers));
     match action {
         HubBotAction::AddExternalBot { .. } => return external_bot::summary(action),
+        HubBotAction::HandoffPeer { .. } => {
+            return peer_handoff::summary(action, peers.as_deref().unwrap_or_default());
+        }
         HubBotAction::CreateRoom { name, .. } => {
             // The participant roster is already rendered on a dedicated
             // preview line right below ("참여자: …"), so the summary line
@@ -5653,6 +5691,7 @@ fn action_summary_plain(
             peer_lifecycle_summary(action, peers)
         }
         HubBotAction::AddExternalBot { .. } => external_bot::summary(action),
+        HubBotAction::HandoffPeer { .. } => peer_handoff::summary(action, peers),
         HubBotAction::ListPeers => "피어 상태를 조회합니다".to_owned(),
         HubBotAction::ListRooms { .. } => "채팅방 목록을 조회합니다".to_owned(),
         HubBotAction::ReadRoomMessages { room_id, peer, .. } => {
@@ -6304,6 +6343,7 @@ fn action_preview_lines_with_room_context(
         }
         HubBotAction::ListHostCapabilities { .. } => {}
         HubBotAction::AddExternalBot { .. } => lines.extend(external_bot::preview(action)),
+        HubBotAction::HandoffPeer { .. } => lines.extend(peer_handoff::preview(action, peers)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             lines.extend(peer_lifecycle_preview(action, &ctx_peers));
         }
@@ -6438,6 +6478,7 @@ fn action_preview_lines_plain(
 ) -> Vec<String> {
     match action {
         HubBotAction::AddExternalBot { .. } => lines.extend(external_bot::preview(action)),
+        HubBotAction::HandoffPeer { .. } => lines.extend(peer_handoff::preview(action, peers)),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             lines.extend(peer_lifecycle_preview(action, peers));
         }
@@ -9030,6 +9071,7 @@ pub fn action_preflight_error(
         ),
         HubBotAction::DeleteRoom { room_id } => delete_room_preflight_error(room_id, &ctx.rooms),
         HubBotAction::AddExternalBot { .. } => external_bot::error(action, &peers, None),
+        HubBotAction::HandoffPeer { .. } => peer_handoff::error(action, &peers),
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             peer_lifecycle_error(action, &peers)
         }
@@ -9167,6 +9209,9 @@ pub(crate) async fn action_live_preflight_pinning_alias(
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. }
     ) {
         return peer_lifecycle_live_preflight(action, broker).await;
+    }
+    if matches!(action, HubBotAction::HandoffPeer { .. }) {
+        return peer_handoff::preflight(action, broker).await;
     }
     if matches!(action, HubBotAction::AddExternalBot { .. }) {
         return match broker.list_peers().await {
@@ -10832,6 +10877,7 @@ pub async fn execute_broker_action_with_jobs(
             Err(error) => broker_error("완료 업무방 일괄 숨김", error),
         },
         HubBotAction::AddExternalBot { .. } => external_bot::execute(action, broker).await,
+        HubBotAction::HandoffPeer { .. } => peer_handoff::execute(action, broker).await,
         HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
             execute_peer_lifecycle(action, broker).await
         }
@@ -12365,6 +12411,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "add_external_bot" => json!({"alias": "a", "bot_kind": "peer"}),
         "remove_peer" => json!({"peer_id": "bot-1"}),
         "update_peer_profile" => json!({"peer_id": "bot-1", "role": "reviewer"}),
+        "handoff_peer" => json!({"from_peer_id": "bot-1", "to_peer_id": "bot-2"}),
         "update_room" => json!({"room_id": "room-1"}),
         "delete_room" => json!({"room_id": "room-1"}),
         "create_watcher" => json!({"name": "n", "url": "https://example.com/feed"}),
