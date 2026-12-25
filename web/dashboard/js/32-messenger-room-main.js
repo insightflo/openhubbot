@@ -166,6 +166,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  const needsMessageRebuild = scrollToBottom || log.dataset.renderSig !== msgSig;
  if (!needsMessageRebuild) {
   syncTypingHost(log, typingPeers);
+  if (typeof syncJobCards === 'function') syncJobCards(cfg, timeline);
   const didAutoJumpNoRebuild = maybeAutoJumpToUnanswered(cfg, timeline, unansweredIds);
   if (!didAutoJumpNoRebuild && wasNearBottom) log.scrollTop = log.scrollHeight;
   if (typeof renderThreadDrawerIfOpen === 'function') renderThreadDrawerIfOpen();
@@ -664,6 +665,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  }
  if (existingTypingHost) log.append(existingTypingHost);
  syncTypingHost(log, typingPeers);
+ if (typeof syncJobCards === 'function') syncJobCards(cfg, timeline);
  if (typeof syncKtmRoomSearchHighlights === 'function') syncKtmRoomSearchHighlights(false);
  const didAutoJump = maybeAutoJumpToUnanswered(cfg, timeline, unansweredIds);
  const didUnreadJump = typeof maybeScrollToUnreadDividerOnOpen === 'function' && maybeScrollToUnreadDividerOnOpen(cfg, log, scrollToBottom, didAutoJump);
@@ -1041,6 +1043,11 @@ $('messengerDialog').addEventListener('cancel', event => {
   if (typeof closeKtmGoalEditor === 'function') closeKtmGoalEditor(true);
   return;
  }
+ if ($('ktmJobPanel') && !$('ktmJobPanel').hidden) {
+  event.preventDefault();
+  if (typeof closeJobPanel === 'function') closeJobPanel(true);
+  return;
+ }
  if ($('ktmBotPanel') && !$('ktmBotPanel').hidden) {
   event.preventDefault();
   if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(true);
@@ -1063,6 +1070,7 @@ $('messengerDialog').addEventListener('close',() => {
  if (typeof closeGalleryDrawer === 'function') closeGalleryDrawer(false);
  if (typeof closeSlashMenu === 'function') closeSlashMenu();
  if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+ if (typeof leaveJobCards === 'function') leaveJobCards();
  resetAutoReadBaseline();
  if (voiceCallState.active) void endVoiceCall({ silent: true });
 });

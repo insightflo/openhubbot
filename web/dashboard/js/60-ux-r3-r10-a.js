@@ -1045,6 +1045,7 @@ function syncSplitPaneLayout() {
 }
 function setMessengerSplitMode(nextMode, persist = true) {
  messengerSplitMode = normalizeMessengerSplitMode(nextMode);
+ if (messengerSplitMode !== 'off' && typeof closeJobPanel === 'function') closeJobPanel(false);
  if (persist) {
   try { localStorage.setItem(MESSENGER_SPLIT_MODE_KEY, messengerSplitMode); } catch {}
  }
@@ -1573,6 +1574,7 @@ function syncR4StaticLang() {
  setNodeAria('ktmSplitSwitchRoomBtn', '선택한 보조 대화방으로 전환', 'Switch to selected secondary room');
 
  if (typeof syncBotPanelTraceStaticLang === 'function') syncBotPanelTraceStaticLang();
+ if (typeof syncJobPanelStaticLang === 'function') syncJobPanelStaticLang();
 
  setNodeTxt('codeArtifactViewDiagramBtn', '다이어그램', 'Diagram');
  setNodeAria('codeArtifactViewDiagramBtn', '렌더링된 다이어그램 보기', 'View rendered diagram');

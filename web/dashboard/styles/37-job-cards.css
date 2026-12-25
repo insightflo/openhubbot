@@ -1,0 +1,79 @@
+/* Job cards in chat and the job progress panel. */
+.job-card-row{display:flex;margin:4px 0 10px;padding-left:44px;max-width:min(560px,100%)}
+.job-card{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px;padding:12px 14px;border:1px solid var(--teal);border-radius:var(--r-card);background:var(--panel);color:var(--text);text-align:left;font-size:13px;line-height:1.45;white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
+@media (hover: hover){
+.job-card:hover{border-color:var(--teal);background:var(--panel-2)}
+}
+.job-card.is-blocked{border-color:var(--warn-border)}
+.job-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.job-card-badge{padding:1px 9px;border-radius:var(--r-pill);background:var(--btn-active-bg);color:var(--btn-active-text);font-size:12px;font-weight:700}
+.job-card.is-blocked .job-card-badge{background:var(--wait-bg);color:var(--wait-text)}
+.job-card-sub{color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.job-card-title{font-size:14.5px;font-weight:700;color:var(--text)}
+.job-card-now{color:var(--soft)}
+.job-card-off{color:var(--wait-text);font-weight:600}
+.job-card.is-compact{flex-direction:row;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:7px 12px;border-color:var(--border);border-radius:var(--r-sm)}
+.job-card.is-compact .job-card-title{font-size:13px;font-weight:600}
+.job-card.is-compact.is-completed>.kub-ico{color:var(--btn-active-text)}
+.job-card.is-compact.is-failed>.kub-ico{color:var(--error-text)}
+.job-rail{display:block;width:100%;max-width:320px;height:auto;fill:none;stroke-linecap:round}
+.job-rail-done{stroke:var(--teal);stroke-width:3}
+.job-rail-todo{stroke:var(--muted);stroke-width:2}
+.job-rail-skip{stroke:var(--muted);stroke-width:2;stroke-dasharray:2 5}
+.job-rail-off{stroke:var(--amber);stroke-width:3}
+.job-dot-done{fill:var(--teal)}
+.job-dot-now{fill:var(--panel);stroke:var(--teal);stroke-width:3.5}
+.job-dot-todo{fill:var(--panel);stroke:var(--muted);stroke-width:2}
+.job-panel{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;border-left:1px solid var(--ktm-tab-border);background:var(--panel);color:var(--text);word-break:keep-all;overflow-wrap:anywhere}
+.job-panel[hidden]{display:none!important}
+.job-panel-head{display:flex;align-items:center;gap:8px;padding:12px 12px 12px 16px;border-bottom:1px solid var(--ktm-tab-border)}
+.job-panel-head h2{flex:1;min-width:0;margin:0;font-size:15px;line-height:1.35}
+.job-panel-stop{border-color:transparent;background:transparent;color:var(--error-text);font-weight:600}
+.job-panel-close{min-width:32px;min-height:32px;padding:0;border-color:transparent;background:transparent;font-size:18px;line-height:1}
+.job-panel-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:16px;padding:16px}
+.job-panel-body p,.job-panel-body h3{margin:0}
+.job-panel-sec{display:flex;flex-direction:column;gap:5px}
+.job-panel-sec h3{font-size:12px;font-weight:600;color:var(--muted)}
+.job-panel-request{font-size:14px;font-weight:500;white-space:pre-wrap}
+.job-panel-state{font-size:12px;font-weight:700;color:var(--btn-active-text);font-variant-numeric:tabular-nums}
+.job-panel-state.is-failed{color:var(--error-text)}
+.job-panel-state.is-cancelled,.job-panel-state.is-queued{color:var(--muted)}
+.job-panel-now{color:var(--soft)}
+.job-panel-result{white-space:pre-wrap;color:var(--soft)}
+.job-panel-link{align-self:flex-start;min-height:32px;padding:4px 0;border:0;background:transparent;color:var(--text);font-weight:700;text-decoration:underline;text-underline-offset:3px}
+.job-steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+.job-step{position:relative;display:flex;gap:12px;padding-bottom:14px}
+.job-step:not(:last-child)::before{content:"";position:absolute;left:10px;top:22px;bottom:-2px;width:2px;background:var(--border)}
+.job-step.is-done:not(:last-child)::before{background:var(--teal)}
+.job-step.is-off::before{background:var(--amber)!important}
+.job-step-mark{flex:none;width:22px;height:22px;border-radius:50%;border:2px solid var(--muted);background:var(--panel);display:flex;align-items:center;justify-content:center}
+.job-step.is-done .job-step-mark{border-color:transparent;color:var(--btn-active-text)}
+.job-step.is-now .job-step-mark{border:5px solid var(--teal)}
+.job-step.is-off .job-step-mark{border:5px solid var(--amber)}
+.job-step-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;padding-top:1px}
+.job-step-title{font-size:13.5px;font-weight:500}
+.job-step.is-now .job-step-title{font-weight:700}
+.job-step.is-todo .job-step-title{color:var(--muted)}
+.job-step.is-off .job-step-title,.job-step.is-off .job-panel-link{color:var(--wait-text);font-weight:700}
+.job-step-detail{font-size:12.5px;color:var(--soft)}
+.job-note{align-self:flex-end;max-width:92%;padding:7px 12px;border-radius:var(--r-sm);background:var(--kt-right-bg);color:var(--kt-right-text);white-space:pre-wrap}
+.job-notes h3{align-self:flex-end}
+.job-panel-foot{padding:10px 12px 12px;border-top:1px solid var(--ktm-tab-border)}
+.job-panel-foot form{display:flex;gap:8px}
+.job-panel-foot form[hidden]{display:none}
+.job-panel-foot input{flex:1;min-width:0;min-height:38px;padding:6px 12px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--input-bg);color:var(--text)}
+.job-panel-foot .primary{border-radius:var(--r-pill);padding:6px 16px}
+.job-panel-error{margin:0 0 8px;color:var(--error-text)}
+.job-panel-foot:not(:has(form:not([hidden]),.job-panel-error:not([hidden]))){display:none}
+dialog.kt-messenger.job-panel-open:not(.custom-pos){width:min(1340px,calc(100vw - 28px))}
+dialog.kt-messenger.job-panel-open[open]{grid-template-columns:276px minmax(0,1fr) minmax(300px,360px)}
+@media(max-width:1199px){
+ dialog.kt-messenger.job-panel-open[open]{grid-template-columns:276px minmax(0,1fr)}
+ .job-panel{position:absolute;top:0;right:0;bottom:0;width:min(380px,92%);z-index:31;box-shadow:var(--kt-shadow)}
+}
+@media(max-width:760px){
+ dialog.kt-messenger.job-panel-open[open]{grid-template-columns:1fr}
+ .job-panel{width:100%;border-left:0;box-shadow:none}
+ .job-card-row{padding-left:0}
+ .job-panel-close,.job-panel-stop,.job-panel-foot input,.job-panel-foot .primary,.job-panel-link{min-height:44px}
+}

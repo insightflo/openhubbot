@@ -772,7 +772,7 @@ class BoardListPaginationStaticContractTests(unittest.TestCase):
             category = sorted(p for p in (DASHBOARD_DIR / subdir).iterdir() if p.is_file())
             self.assertTrue(category)
             modules.extend(category)
-        self.assertEqual(len(modules), 47)
+        self.assertEqual(len(modules), 49)
         for module in modules:
             data = module.read_bytes()
             self.assertTrue(data.endswith(b"\n"), f"missing trailing newline: {module}")
