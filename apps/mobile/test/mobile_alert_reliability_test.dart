@@ -601,6 +601,211 @@ void main() {
           expect(find.text(entry.$2), findsOneWidget);
           expect(tester.takeException(), isNull);
         }
+
+        // Light-theme verification pass across all states at 360x640 @1.3x.
+        for (final entry in cases) {
+          await tester.pumpWidget(
+            MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: MaterialApp(
+                theme: buildLightTheme(),
+                home: Scaffold(
+                  body: SizedBox(
+                    width: 240,
+                    child: BackgroundAlertStatusLine(
+                      enabled: true,
+                      status: entry.$1,
+                      isEnglish: false,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          expect(find.text(entry.$2), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    test(
+      'focus mode only alerts on escalations or direct human replies in legacy fallback',
+      () {
+        expect(
+          shouldLegacyNotifyForMessage(
+            mode: 'focus',
+            text: '일반 진행 상황 공유',
+            replyToHuman: false,
+          ),
+          isFalse,
+        );
+        expect(
+          shouldLegacyNotifyForMessage(
+            mode: 'focus',
+            text: '요청하신 결과입니다.',
+            replyToHuman: true,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldLegacyNotifyForMessage(
+            mode: 'focus',
+            text: '[확인필요] 배포 전 확인',
+            replyToHuman: false,
+          ),
+          isTrue,
+        );
+        expect(
+          shouldLegacyNotifyForMessage(
+            mode: 'focus',
+            text: '자동 알림',
+            replyToHuman: true,
+            proactive: true,
+          ),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'switching Hub A (5000) to Hub B (10) ignores stale onStatusChanged watermarks so Hub B msg 11 still alerts',
+      () async {
+        SharedPreferences.setMockInitialValues({
+          'peers_bridge.notif_enabled.v1': true,
+          'peers_bridge.bg_alerts_enabled.v1': true,
+          'peers_bridge.hubs.v1': jsonEncode([
+            {
+              'id': 'hubA',
+              'name': 'Hub A',
+              'url': 'https://huba.example.com',
+              'token': 'tok-a',
+            },
+            {
+              'id': 'hubB',
+              'name': 'Hub B',
+              'url': 'https://hubb.example.com',
+              'token': 'tok-b',
+            },
+          ]),
+          'peers_bridge.active_hub.v1': 'hubA',
+        });
+
+        final alerts = <Map<String, Object?>>[];
+        final sseA = StreamController<List<int>>.broadcast();
+        final sseB = StreamController<List<int>>.broadcast();
+        addTearDown(sseA.close);
+        addTearDown(sseB.close);
+
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          switch (call.method) {
+            case 'start':
+            case 'stop':
+            case 'isRunning':
+              return true;
+            case 'getLastSeenMsgId':
+              return 0;
+            default:
+              return null;
+          }
+        });
+
+        final bgService = BackgroundAlertService(
+          channel: channel,
+          isAndroidOverride: true,
+        );
+        final controller = HubController(
+          enableNotifications: true,
+          backgroundAlertService: bgService,
+          alertDispatcher: ({id, required title, required body, payload}) {
+            alerts.add({'id': id, 'title': title, 'body': body});
+          },
+          clientFactory: (profile) => HubApiClient(
+            baseUrl: profile.url,
+            token: profile.token,
+            httpClient: MockClient.streaming((request, bodyStream) async {
+              await bodyStream.toBytes();
+              final isHubA = profile.id == 'hubA';
+              if (request.url.path == '/api/snapshot') {
+                return _jsonResp(
+                  _baseSnapshot(
+                    recentMessages: [
+                      {
+                        'id': isHubA ? 5000 : 10,
+                        'from_id': 'bot01',
+                        'to_id': 'op01',
+                        'text': isHubA ? 'Hub A msg' : 'Hub B baseline',
+                        'sent_at': '2026-12-25T00:00:00Z',
+                        'delivered': true,
+                        'room_id': 'direct:bot01',
+                      },
+                    ],
+                  ),
+                );
+              }
+              if (request.url.path == '/api/stream') {
+                return http.StreamedResponse(
+                  isHubA ? sseA.stream : sseB.stream,
+                  200,
+                  headers: const {'content-type': 'text/event-stream'},
+                );
+              }
+              return _jsonResp({'ok': true});
+            }),
+          ),
+        );
+        addTearDown(() async {
+          controller.disconnect();
+          controller.dispose();
+          await _flush();
+        });
+
+        await controller.init();
+        await _flush();
+
+        // Switch from Hub A (5000) to Hub B (10).
+        await controller.selectHub('hubB');
+        await _flush();
+
+        // Deliver delayed stale onStatusChanged events from Hub A.
+        Future<void> pushNativeStatus(Map<String, Object?> status) async {
+          final data = const StandardMethodCodec().encodeMethodCall(
+            MethodCall('onStatusChanged', status),
+          );
+          await messenger.handlePlatformMessage(
+            BackgroundAlertService.channelName,
+            data,
+            (_) {},
+          );
+        }
+
+        await pushNativeStatus({
+          'state': 'stopped',
+          'isRunning': false,
+          'lastSeenMsgId': 5000,
+          'hubName': 'Hub A',
+          'hubUrl': 'https://huba.example.com',
+        });
+        await pushNativeStatus({
+          'state': 'connecting',
+          'isRunning': true,
+          'lastSeenMsgId': 5000,
+          'hubName': 'Hub A',
+          'hubUrl': 'https://huba.example.com',
+        });
+        await _flush();
+
+        // Hub B message id 11 MUST still alert (not swallowed by Hub A's 5000).
+        sseB.add(
+          utf8.encode(
+            'event: message\ndata: ${jsonEncode({'id': 11, 'from_id': 'bot01', 'to_id': 'op01', 'text': 'Hub B new alert', 'sent_at': '2026-12-25T00:01:00Z', 'delivered': false, 'room_id': 'direct:bot01'})}\n\n',
+          ),
+        );
+        await _flush();
+        expect(alerts, hasLength(1));
+        expect(alerts.last['body'], 'Hub B new alert');
       },
     );
   });

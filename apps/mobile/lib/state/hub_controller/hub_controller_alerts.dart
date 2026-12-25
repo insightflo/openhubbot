@@ -33,10 +33,20 @@ extension HubControllerAlertsExt on HubController {
     return status;
   }
 
+  bool _matchesActiveHubUrl(String? rawUrl) {
+    final candidate = normalizeHubUrl(rawUrl ?? '');
+    final active = normalizeHubUrl(activeHub?.url ?? '');
+    if (candidate.isEmpty || active.isEmpty) return false;
+    return candidate.toLowerCase() == active.toLowerCase();
+  }
+
   void _applyBackgroundAlertStatus(BackgroundAlertStatus next) {
     if (_backgroundAlertStatus == next) return;
     _backgroundAlertStatus = next;
-    if (next.lastSeenMsgId > _highestNotifiedMsgId) {
+    if (next.state != BackgroundAlertState.stopped &&
+        next.lastSeenMsgId > 0 &&
+        _matchesActiveHubUrl(next.hubUrl) &&
+        next.lastSeenMsgId > _highestNotifiedMsgId) {
       _highestNotifiedMsgId = next.lastSeenMsgId;
       if (next.lastSeenMsgId > _alertBaselineMsgId) {
         _alertBaselineMsgId = next.lastSeenMsgId;

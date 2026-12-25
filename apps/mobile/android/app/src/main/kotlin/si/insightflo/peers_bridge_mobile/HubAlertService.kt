@@ -180,6 +180,8 @@ class HubAlertService : Service() {
             }
             val hubName = activeInstance?.currentHubName
                 ?: prefs.getString(EXTRA_HUB_NAME, "").orEmpty()
+            val hubUrl = activeInstance?.currentHubUrl?.trim()?.trimEnd('/').orEmpty()
+                .ifEmpty { prefs.getString(EXTRA_URL, "").orEmpty().trim().trimEnd('/') }
             return mapOf(
                 "state" to state,
                 "isRunning" to running,
@@ -187,6 +189,7 @@ class HubAlertService : Service() {
                 "lastError" to err,
                 "lastSeenMsgId" to getLastSeenMsgId(context),
                 "hubName" to hubName,
+                "hubUrl" to hubUrl,
             )
         }
 
@@ -256,6 +259,9 @@ class HubAlertService : Service() {
     private var baselineSeeded = false
     private var humanPeerId = ""
     private var currentHubName = "peers-bridge"
+
+    @Volatile
+    private var currentHubUrl = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -327,6 +333,7 @@ class HubAlertService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            currentHubUrl = savedUrl.trimEnd('/')
             currentHubName = prefs.getString(EXTRA_HUB_NAME, "peers-bridge")
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -357,6 +364,12 @@ class HubAlertService : Service() {
             ACTION_STOP -> {
                 clearSavedConfig()
                 stopWorker()
+                synchronized(stateLock) {
+                    highestSeenMsgId = 0L
+                    baselineSeeded = false
+                }
+                currentHubUrl = ""
+                currentHubName = "peers-bridge"
                 isRunning = false
                 updateConnectionState(
                     HubAlertConnectionState.STOPPED,
@@ -379,6 +392,10 @@ class HubAlertService : Service() {
                 val previousUrl = prefs.getString(EXTRA_URL, null)
                 val sameHub = HubAlertRetryPolicy.shouldRestoreLastSeenForUrl(previousUrl, url)
                 if (!sameHub) {
+                    synchronized(stateLock) {
+                        highestSeenMsgId = 0L
+                        baselineSeeded = false
+                    }
                     prefs.edit()
                         .putLong(PREF_LAST_SEEN_MSG_ID, 0L)
                         .putLong(PREF_LAST_CONNECTED_AT_MS, 0L)
@@ -388,6 +405,7 @@ class HubAlertService : Service() {
                     lastError = ""
                 }
 
+                currentHubUrl = url.trimEnd('/')
                 currentHubName = intent.getStringExtra(EXTRA_HUB_NAME)
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }

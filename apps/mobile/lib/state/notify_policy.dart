@@ -195,6 +195,7 @@ class BackgroundAlertStatus {
     this.lastError = '',
     this.lastSeenMsgId = 0,
     this.hubName = '',
+    this.hubUrl,
   });
 
   const BackgroundAlertStatus.stopped()
@@ -203,7 +204,8 @@ class BackgroundAlertStatus {
       lastConnectedAtMs = 0,
       lastError = '',
       lastSeenMsgId = 0,
-      hubName = '';
+      hubName = '',
+      hubUrl = null;
 
   final BackgroundAlertState state;
   final bool isRunning;
@@ -211,6 +213,7 @@ class BackgroundAlertStatus {
   final String lastError;
   final int lastSeenMsgId;
   final String hubName;
+  final String? hubUrl;
 
   factory BackgroundAlertStatus.fromMap(Map<Object?, Object?> map) {
     final running = map['isRunning'] == true;
@@ -219,6 +222,7 @@ class BackgroundAlertStatus {
     final effectiveState = (!running && parsedState.isActiveOrWaiting)
         ? BackgroundAlertState.stopped
         : parsedState;
+    final rawHubUrl = (map['hubUrl'] ?? '').toString().trim();
     return BackgroundAlertStatus(
       state: effectiveState,
       isRunning: running,
@@ -226,6 +230,7 @@ class BackgroundAlertStatus {
       lastError: (map['lastError'] ?? '').toString().trim(),
       lastSeenMsgId: (map['lastSeenMsgId'] as num?)?.toInt() ?? 0,
       hubName: (map['hubName'] ?? '').toString().trim(),
+      hubUrl: rawHubUrl.isEmpty ? null : rawHubUrl,
     );
   }
 
@@ -271,7 +276,8 @@ class BackgroundAlertStatus {
           other.lastConnectedAtMs == lastConnectedAtMs &&
           other.lastError == lastError &&
           other.lastSeenMsgId == lastSeenMsgId &&
-          other.hubName == hubName);
+          other.hubName == hubName &&
+          other.hubUrl == hubUrl);
 
   @override
   int get hashCode => Object.hash(
@@ -281,5 +287,6 @@ class BackgroundAlertStatus {
     lastError,
     lastSeenMsgId,
     hubName,
+    hubUrl,
   );
 }
