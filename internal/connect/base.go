@@ -17,6 +17,24 @@ type Handler interface {
 	Interrupt(string)
 }
 
+// ErrMessageDeferred is returned by a Handler that could not take a message yet
+// and did nothing with it. The message must not be marked delivered, so that the
+// hub keeps it and the next inbox poll offers it again.
+var ErrMessageDeferred = errors.New("message deferred")
+
+// MessageDeferrer is an optional Handler extension. The Daemon asks before it
+// hands a message over: true leaves the message undelivered in the hub inbox.
+// Asking here, and not only inside HandleMessages, matters for asynchronous
+// handlers, which return before the message was processed.
+type MessageDeferrer interface {
+	DeferMessage(context.Context, hub.Message) bool
+}
+
+func deferMessage(ctx context.Context, h Handler, m hub.Message) bool {
+	d, ok := h.(MessageDeferrer)
+	return ok && d.DeferMessage(ctx, m)
+}
+
 const (
 	DefaultWakeCheckInterval = 5 * time.Second
 	DefaultWakeJumpThreshold = 15 * time.Second
@@ -716,7 +734,12 @@ func (d *Daemon) releaseMessage(m hub.Message) {
 func (d *Daemon) processMessage(ctx context.Context, m hub.Message) {
 	defer d.releaseMessage(m)
 	if d.Handler != nil {
-		if err := d.Handler.HandleMessages(ctx, []hub.Message{m}); err != nil {
+		if deferMessage(ctx, d.Handler, m) {
+			return
+		}
+		if err := d.Handler.HandleMessages(ctx, []hub.Message{m}); errors.Is(err, ErrMessageDeferred) {
+			return
+		} else if err != nil {
 			d.log("message handling error: " + err.Error())
 		}
 	}
