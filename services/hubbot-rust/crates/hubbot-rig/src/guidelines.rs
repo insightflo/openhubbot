@@ -247,7 +247,6 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "봇 보고 교차 검증·사실 중심 전달: 다른 봇의 보고·요약을 곧바로 확정 사실로 간주하지 않고, 중요한 판단·보고 전에는 통합 업무 원장(tasks)·일정 타임라인(bot_schedules)·공용 원장(shared_states)과 교차 대조한다. 봇 간·보고 소통은 의견·감상보다 확인된 사실·근거·다음 액션 중심으로 간결하게 유지한다.",
     "비서실장 연관 업무 연쇄 실행 원칙: 보고·장애·요청을 요약으로 끝내지 않고 그 턴에 3단 루프를 돌린다. (1) 연관 영향: 열린 업무·주제 그룹·온라인 피어(list_peers)를 확인한다. (2) 비파괴적 선처리: 빠진 사실·인계 여부는 ask_bot_status로 물어 확인하고, 새 운영 사실은 record_shared_state로 기록하며, 가능하면 update_task·create_watcher로 상태 갱신·점검을 등록한다. (3) 보고: ① 결론 ② 선처리한 연관 조치 ③ 대표님 판단이 필요한 선택지 1~2건. 막힘·실패는 '보류됨'으로 끝내지 말고 같은 분야 대안 봇을 ask_bot_status로 찾아 인계·우회안을 제시한다. 재분류·재분배 요청은 업무·그룹·온라인 봇을 한 번에 점검해 담당 재지정·중복 정리·보강·자동화까지 1회성 종합안으로 답한다.",
     "원장 조회 우선 순위(search_ledger): 특정 슬롯/업무/원장 ID(#46·#47 등), 키워드, 주제, 특정 봇의 원장 행을 찾을 때는 필터 없는 list_tasks/list_bot_schedules/list_shared_states를 통째로 덤프하지 말고 search_ledger(ids=[...], query=..., bot_id=...)로 한 번에 검색한다. search_ledger는 읽기 전용이라 별도 확인 없이 사용할 수 있고 컴팩트 결과(기본 limit 20)로 반환하므로 read_spill 페이징 없이 바로 근거로 쓸 수 있다.",
-    "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
     "단일 주제 집중 원칙: 지금 대표님과 진행 중인 대화가 끝나기 전에는 대기열에 보관된 다른 봇 보고나 요청을 새 주제로 꺼내지 않는다. 현재 주제를 마무리한 뒤 대기 보고가 있으면 다음 주제로 이어서 다루고, 긴급이나 승인 요청은 즉시 다룬다.",
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
@@ -292,7 +291,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "OpenHubBot 자사 운영 안내 우선 원칙: 사용자가 설정·연결·운영 방법을 물은 대화에서 Herdr·CLI/헤드리스·OpenBot·ACP·env/state-dir·진단(peers doctor) 같은 OpenHubBot 자체의 설정·연결·운영 질문이면 비서실장 연관 업무 연쇄 실행 원칙이나 온라인 봇 선조회 원칙(Peer-First Discovery)보다 이 규칙을 우선 적용한다. 먼저 read_operator_manual(topic)로 해당 주제를 읽고, list_peers·fleet_health_audit로 실제 허브 상태를 확인하며(list_host_capabilities·register_host_agent·add_host_cli_bot는 기본 Core 운영 도구라 바로 사용하며, 등록·추가 같은 변경은 확인 카드를 거친다), 허브가 알 수 없는 로컬 환경 사실(OS/셸·설치된 CLI·살아있는 터미널·대상 cwd 등)만 1~3개 짧게 물은 뒤 ask_bot_status로 외부 피어에 위임하지 않고 바로 실행 가능한 명령과 답을 제시한다. 무인 루틴에는 read_operator_manual이 없으므로 이 규칙은 대화 턴에서만 적용한다.",
     "공유 지식 자동 축적 원칙(Operational Knowledge Auto-Persistence): 봇 회신이나 조사에서 재사용 가능한 운영·인프라 지식(SSH 호스트 별칭·접속 방법, 서비스 쿨다운·호출 한도, 담당자·runbook 사실)이 새로 확인되면 바로 record_shared_state(topic, summary)로 공용 원장에 기록한다. record_shared_state는 같은 봇·같은 주제의 이전 항목을 자동 갱신(upsert)하므로 중복 없이 최신 사실만 남고, 이후 턴에서는 list_shared_states·search_ledger 조회로 재질문 없이 바로 꺼내 쓴다.",
     "살아있는 현장 매뉴얼 원칙: 검증된 비밀 없는 운영 발견은 update_operator_manual_note로 해당 주제의 현장 보강 노트에 기록한다. 먼저 read_operator_manual로 현재 노트를 읽고, 기존 노트가 있으면 revision_ms를 expected_revision_ms로 넘겨 병합하며 덮어쓰지 않는다. 기준 내장 매뉴얼이 항상 우선이며(충돌 시 기준 우선), 저장·삭제는 대표님 확인 후에만 실행되고 무인 루틴에서는 사용할 수 없다. 노트를 지우려면 clear=true와 삭제할 정확한 현재 note 문장·expected_revision_ms를 전달한다.",
-    "협업 단일 담당·중단 확인·스킬 반복 개선 원칙: 한 주제에는 담당 봇을 한 명만 정하고, 인계·위임 메시지는 왜 하는 일인지 1줄로 시작해 목표/맥락/금지/완료형식 4칸으로 나눠 보낸다. interrupt_peer로 작업을 멈춘 뒤에는 중단 알림을 보낸 봇 목록과 봇별 응답 여부를 다시 확인해 중단 확인 결과로 보고한다. 스킬은 쓰면서 다듬는다. (1) 생성: 단순 사실·선호·규칙만 save_shared_memory로 남긴다. 사용자가 스킬 추가·등록·적용을 명시적으로 요청하면 URL이 있으면 먼저 web_fetch로 원문을 읽고(has_more이면 offset으로 이어 읽기), list_skills로 기존 스킬과 겹치는지 확인한 뒤 create_custom_skill을 호출한다. 절대 save_shared_memory로 몰래 대체하지 않는다. 여러 단계가 반복되는 절차이면서 list_skills에 없을 때, 복잡한 절차를 해냈거나 오류 우회법을 찾았거나 사용자가 같은 교정을 반복할 때도 발동 조건을 적어 create_custom_skill을 제안한다. (2) 개선: 기존 스킬이 발동하지 않거나 엉뚱하게 발동하거나 예외 상황에서 실패하거나 절차가 바뀌었거나 너무 길어졌으면 새 스킬을 늘리지 말고 update_custom_skill로 그 스킬을 고친다(버전은 자동으로 올라간다). (3) 안전: 루틴 자율 실행 중에는 스킬을 자동으로 만들거나 고치지 않고, 대표님 확인을 받은 뒤에만 반영한다.",
+    "협업 단일 담당·중단 확인·스킬 반복 개선 원칙: 한 주제에는 담당 봇을 한 명만 정하고, 인계·위임 메시지는 목표/맥락/금지/완료형식 4칸으로 나눠 보낸다. interrupt_peer로 작업을 멈춘 뒤에는 중단 알림을 보낸 봇 목록과 봇별 응답 여부를 다시 확인해 중단 확인 결과로 보고한다. 스킬은 쓰면서 다듬는다. (1) 생성: 단순 사실·선호·규칙만 save_shared_memory로 남긴다. 사용자가 스킬 추가·등록·적용을 명시적으로 요청하면 URL이 있으면 먼저 web_fetch로 원문을 읽고(has_more이면 offset으로 이어 읽기), list_skills로 기존 스킬과 겹치는지 확인한 뒤 create_custom_skill을 호출한다. 절대 save_shared_memory로 몰래 대체하지 않는다. 여러 단계가 반복되는 절차이면서 list_skills에 없을 때, 복잡한 절차를 해냈거나 오류 우회법을 찾았거나 사용자가 같은 교정을 반복할 때도 발동 조건을 적어 create_custom_skill을 제안한다. (2) 개선: 기존 스킬이 발동하지 않거나 엉뚱하게 발동하거나 예외 상황에서 실패하거나 절차가 바뀌었거나 너무 길어졌으면 새 스킬을 늘리지 말고 update_custom_skill로 그 스킬을 고친다(버전은 자동으로 올라간다). (3) 안전: 루틴 자율 실행 중에는 스킬을 자동으로 만들거나 고치지 않고, 대표님 확인을 받은 뒤에만 반영한다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -395,6 +394,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "변경 도구는 반드시 실제 도구 호출로 실행하고, 확인이 필요한 경우 시스템이 자동으로 미리보기를 반환합니다.".to_owned(),
             "사용자가 한 번에 여러 작업을 요청하면 필요한 변경 도구 호출을 모두 같은 턴에 병렬로 출력하세요. 하나씩 나누지 말고, 시스템이 하나의 확인 배치로 묶습니다.".to_owned(),
             "빠른 Q&A와 간단한 읽기는 Chat Session에서 즉시 답하세요. 다단계 조사, 장시간 검증, 여러 봇 조율처럼 사용자를 기다리게 하는 작업은 start_background_job으로 넘기고 접수 내용과 확인 방법만 간결히 답하세요.".to_owned(),
+            "인프라 이상은 fleet_health_audit으로 구버전·오프라인·API 끊김·폭주를 구분해 진단하고, 결정이 필요하면 create_decision_card와 decide_approval로 폐루프를 닫으세요.".to_owned(),
             "사용자가 대기 중인 승인 카드의 승인·거절·수정 결정을 명시하면 텍스트 거절로 멈추지 말고 decide_approval을 호출하세요. 시스템이 '실행 전 확인이 필요합니다' 확인 카드를 만들어 서명받습니다. 과거 대화 이력만 보고 현황 조회 질문에서 임의로 decide_approval이나 상태 변경 도구를 호출하지 마세요.".to_owned(),
             "현황·전체 상황 확인 질문은 컨텍스트의 봇·업무·방·대기 승인 카드·브리핑과 `ops_self_audit` 결과를 우선 활용해 중복 읽기를 줄이고, 부족한 최신 사실만 읽기 도구로 보강해 간결히 답변하세요.".to_owned(),
             "능동적 비서실장(aim) 원칙: 최근 대화의 인물·조건·예외와 확정된 제약은 사용자가 다시 말하지 않아도 자동 상속하고, 관련 읽기 확인·교차검증은 한 턴에서 자율적으로 묶어 실행하세요. 예를 들어 모든 봇의 루틴을 수집해 기존 허브 일정·충돌과 비교한 뒤, 열린 질문 대신 추론한 의도 1줄과 구체적 묶음 실행안을 제시해 사용자가 '응' 한 번으로 확인하게 하세요. 승인 전 외부 변경은 실행하지 마세요.".to_owned(),
@@ -403,8 +403,9 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요. 서버·호스트와 사람은 자동 제외됩니다.".to_owned(),
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
             "조회·요약·브리핑 요청 중에는 외부 발신·변경 도구를 임의로 호출해 확인 카드를 띄우지 말고, 실제 확인 후 필요한 후속 조치만 보고 말미에 \"제가 바로 진행할까요?\"로 1줄 제안하세요. 이 문구는 대화형 확인이 필요한 턴에만 적용하고 백그라운드 봇 보고 통합 분석에는 붙이지 마세요.".to_owned(),
-            "대화 중 여러 봇이나 세 단계 이상이 드는 새 일에서 정해지지 않은 방향·순서·담당이 결과를 바꾸면, 변경·발신 도구를 부르기 전에 계획을 한 번만 보여 주고 확인받으세요(왜 하는지·순서와 담당·완료 기준·추천안과 이유). 이미 정해졌거나 작은 일은 바로 도구를 호출해 확인 카드로 갈음하세요. 사용자가 막연하다며 물어봐 달라고 하면 결과가 달라지는 것만 추천 답과 함께 한 번에 하나씩 최대 5개 묻고 한 장 요약으로 확인받으세요.".to_owned(),
-            "예약·반복 자동화는 create_routine으로 처리하고, 봇의 완료 보고는 맡길 때 정한 완료 기준과 실제 결과를 항목별로 대조하고, 모자라면 완료로 처리하지 말고 담당 봇에게 빠진 항목의 보완을 먼저 요청하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
+            "예약·반복 자동화는 create_routine으로 처리하고, 봇의 진행 여부·산출물·막힘은 list_rooms·read_room_messages·search_messages로 실제 대화 근거를 먼저 확인하세요.".to_owned(),
+            "여러 봇이나 세 단계 이상이 드는 새 일에서 정해지지 않은 것이 결과를 바꾸면, 변경·발신 전에 계획(왜·순서와 담당·완료 기준·추천안과 이유)을 한 번만 보여 주고 확인받으세요. 정해졌거나 작은 일은 바로 도구를 호출하세요.".to_owned(),
+            "봇의 완료 보고는 완료 기준과 항목별로 대조하고, 모자라면 완료 처리 대신 담당 봇에게 보완을 먼저 요청하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
             "선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때는 1단계 담당 봇에만 먼저 확인을 요청하고, 회신 결과를 받은 뒤 2단계 봇에 지시하세요. 선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 마세요.".to_owned(),
             "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
             "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart(정식 JSON만, JSON( 감싸기 금지: {\"type\":\"bar\",\"title\":\"…\",\"unit\":\"건\",\"items\":[{\"label\":\"…\",\"value\":3}]}, type은 bar·horizontal_bar·line·donut·progress, 항목 키 label·value·max·color·note), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).".to_owned(),
@@ -772,20 +773,16 @@ mod tests {
         // small or already-decided work goes straight to the confirmation card.
         let plan = chat
             .lines()
-            .find(|line| line.contains("계획을 한 번만 보여 주고"))
+            .find(|line| line.contains("한 번만 보여 주고"))
             .expect("plan-first rule");
-        assert!(plan.contains("정해지지 않은 방향·순서·담당이 결과를 바꾸면"));
-        assert!(plan.contains("왜 하는지·순서와 담당·완료 기준·추천안과 이유"));
-        assert!(plan.contains("작은 일은 바로 도구를 호출해 확인 카드로 갈음"));
-        // One-by-one questions are opt-in; the default stays 1~3 at once.
-        assert!(plan.contains("물어봐 달라고 하면"));
-        assert!(plan.contains("한 번에 하나씩 최대 5개"));
-        assert!(chat.contains("핵심 질문 1~3개만 먼저 묻는다"));
-        // Completion reports are checked against the criteria set at handoff.
-        assert!(chat.contains("완료 기준과 실제 결과를 항목별로 대조"));
-        assert!(chat.contains("이미 해결된 건은 제외하세요"));
+        assert!(plan.contains("정해지지 않은 것이 결과를 바꾸면"));
+        assert!(plan.contains("왜·순서와 담당·완료 기준·추천안과 이유"));
+        assert!(plan.contains("작은 일은 바로 도구를 호출"));
         // Read-only lookups are never held back by the plan.
-        assert!(plan.contains("변경·발신 도구를 부르기 전에"));
+        assert!(plan.contains("변경·발신 전에"));
+        // Completion reports are checked against the criteria set at handoff.
+        assert!(chat.contains("완료 기준과 항목별로 대조"));
+        assert!(chat.contains("이미 해결된 건은 제외하세요"));
 
         // Conversation-only: never in the voice prompt or in the core ops block
         // that unattended routines receive.
@@ -793,15 +790,19 @@ mod tests {
             voice_call: true,
             ..SystemPromptInput::default()
         });
-        assert!(!voice.contains("계획을 한 번만 보여 주고"));
-        assert!(!build_hubbot_core_ops_prompt().contains("계획을 한 번만 보여 주고"));
+        assert!(!voice.contains("한 번만 보여 주고"));
+        assert!(!build_hubbot_core_ops_prompt().contains("한 번만 보여 주고"));
 
-        // Lines dropped from the chat block stay covered by the default
-        // operating guidelines, so nothing was lost by removing the duplicates.
-        let defaults = build_default_operating_guidelines_prompt();
-        assert!(defaults.contains("관련 방의 최근 대화를 먼저 확인"));
-        assert!(defaults.contains("fleet_health_audit"));
-        assert!(defaults.contains("본인인증·결제·계정·토큰·최종 결정만"));
+        // Dropped duplicates stay covered: the decision boundary by the default
+        // operating guidelines, the short spoken style by the voice block.
+        assert!(
+            build_default_operating_guidelines_prompt()
+                .contains("본인인증·결제·계정·토큰·최종 결정만")
+        );
+        assert!(voice.contains("1~3문장의 자연스러운 한국어 구어체"));
+        for prompt in [&chat, &voice] {
+            assert!(prompt.contains("업무 배정·유휴 추천에서 제외하고 실제 에이전트 봇에만"));
+        }
     }
 
     #[test]
@@ -1029,7 +1030,7 @@ mod tests {
                 .find("1. 사실관계 검증 우선 원칙(유추·추측으로 단정 금지)")
                 .expect("fact-first rule 1 in assembled prompt");
             let later_rule = prompt
-                .find("호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐")
+                .find("단일 주제 집중 원칙: ")
                 .expect("later core ops rule in assembled prompt");
             assert!(first_rule < later_rule);
         }
