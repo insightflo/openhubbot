@@ -3903,30 +3903,6 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
-    if (mode === "builtin_stage1") {
-      // No AI brain connected: the Rust engine has no model to run and would
-      // answer `ok:false`, which used to surface as a raw sidecar error for
-      // every message (welcome choices included). Answer with the
-      // deterministic guided reply instead and never call the sidecar.
-      const replyText = buildHubBotStage1Reply(input.text, listHubBotPeers());
-      const replyId = insertMessageRow(
-        HUBBOT_ID,
-        input.senderId,
-        replyText,
-        HUBBOT_NAME,
-        "peer",
-        [],
-        roomId,
-        input.userMessageId,
-      );
-      broadcastDashboardMessage(replyId);
-      if (roomId === HUBBOT_ROOM_ID) {
-        void telegramModule.mirrorHubBotOutbound(replyText).catch(() => {
-          /* Mirror failures never surface inside the HubBot turn. */
-        });
-      }
-      return;
-    }
     {
       const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown; trace?: unknown }>("POST", "/internal/turn", {
         sender_id: input.senderId,
@@ -3997,6 +3973,30 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           (typeof data.job_id === "number" && Number.isFinite(data.job_id) && data.job_id > 0)
         ));
         if (acceptedWithoutImmediateText) return;
+        if (mode === "builtin_stage1" && !(data && data.ok === true)) {
+          // No AI brain connected: the Rust engine declines the turn with
+          // `ok:false` and empty text (it has no model to run). That used to
+          // surface as a raw sidecar error for every message, welcome
+          // choices included. Answer with the deterministic guided reply.
+          const guidedText = buildHubBotStage1Reply(input.text, listHubBotPeers());
+          const guidedId = insertMessageRow(
+            HUBBOT_ID,
+            input.senderId,
+            guidedText,
+            HUBBOT_NAME,
+            "peer",
+            [],
+            roomId,
+            input.userMessageId,
+          );
+          broadcastDashboardMessage(guidedId);
+          if (roomId === HUBBOT_ROOM_ID) {
+            void telegramModule.mirrorHubBotOutbound(guidedText).catch(() => {
+              /* Mirror failures never surface inside the HubBot turn. */
+            });
+          }
+          return;
+        }
         failureReason = data && data.ok === true ? "empty_response" : "invalid_response";
       } else if (!rustResult.ok) {
         failureReason = rustResult.error;
