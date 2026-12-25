@@ -431,35 +431,8 @@ function requestCaller(req: Request): PeerTokenCaller | null {
   return requestCallers.get(req) ?? null;
 }
 // Which credential the gate accepted; CSRF rules apply to `cookie` only.
-type AuthSource = "bearer" | "query" | "cookie" | "cf_access";
+type AuthSource = "bearer" | "cookie" | "cf_access";
 const requestAuthSources = new WeakMap<Request, AuthSource>();
-
-// Deprecation telemetry for `?token=` auth: tells operators whether legacy
-// clients (< v0.8.75) still send it. Never log the token or the query string.
-const QUERY_AUTH_WARN_INTERVAL_MS = 60_000;
-const QUERY_AUTH_WARN_MAX_KEYS = 128;
-const queryAuthWarnedAt = new Map<string, number>();
-
-function warnDeprecatedQueryAuth(req: Request, path: string, caller: PeerTokenCaller): void {
-  const userAgent = (req.headers.get("User-Agent") ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "").slice(0, 80);
-  const key = `${path}|${userAgent}`;
-  const now = Date.now();
-  const last = queryAuthWarnedAt.get(key);
-  if (last !== undefined && now - last < QUERY_AUTH_WARN_INTERVAL_MS) return;
-  // Re-insert so the first key in iteration order is always the stalest one.
-  queryAuthWarnedAt.delete(key);
-  if (queryAuthWarnedAt.size >= QUERY_AUTH_WARN_MAX_KEYS) {
-    queryAuthWarnedAt.delete(queryAuthWarnedAt.keys().next().value!);
-  }
-  queryAuthWarnedAt.set(key, now);
-  console.warn("[auth][deprecated] ?token= query auth used", JSON.stringify({
-    method: req.method,
-    path,
-    callerKind: caller.kind,
-    peerId: caller.kind === "peer" ? caller.peerId : undefined,
-    userAgent,
-  }));
-}
 /** True when the gate resolved this request to the hub operator (Bearer or session cookie). */
 function isHubAuthenticated(req: Request): boolean {
   return requestCaller(req)?.kind === "hub";
@@ -3522,6 +3495,87 @@ function hubBotOnboardingStatus(mode: string): HubBotOnboardingStatus {
   });
 }
 
+const HUBBOT_INTERNAL_CONTEXT_TODAY_LIMIT = 25;
+const HUBBOT_INTERNAL_CONTEXT_TODAY_LIST_MAX_BYTES = 3 * 1024;
+const HUBBOT_INTERNAL_CONTEXT_TODAY_TITLE_MAX_CHARS = 48;
+
+/**
+ * Compact, read-only ledger of "today" in the user's timezone (Issue #330).
+ * The capped `tasks` / `recent_done_schedules` snapshots are trimmed first
+ * under the byte budget, so daily progress reports read this instead. It is
+ * bounded per list here and never evicted by the budget enforcer; `*_total`
+ * keeps the true counts. Titles and ids only.
+ */
+function buildHubBotTodaySummary(timeZone: string, nowMs = Date.now()): Record<string, unknown> {
+  const dayFormat = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  });
+  const localDay = (value: string | null | undefined): string => {
+    const ms = Date.parse(value ?? "");
+    return Number.isFinite(ms) ? dayFormat.format(new Date(ms)) : "";
+  };
+  const today = dayFormat.format(new Date(nowMs));
+  // Coarse date-prefix bounds (any UTC offset fits); exact day test is in JS.
+  const since = new Date(nowMs - 48 * 3_600_000).toISOString().slice(0, 10);
+  const until = new Date(nowMs + 72 * 3_600_000).toISOString().slice(0, 10);
+  const title = (value: string) => clipTaskSnippet(value ?? "", HUBBOT_INTERNAL_CONTEXT_TODAY_TITLE_MAX_CHARS);
+  const cap = (items: Array<Record<string, unknown>>) => capInternalContextArrayByBytes(
+    items.slice(0, HUBBOT_INTERNAL_CONTEXT_TODAY_LIMIT),
+    HUBBOT_INTERNAL_CONTEXT_TODAY_LIST_MAX_BYTES,
+  );
+
+  const doneTasks = (db.query(
+    `SELECT id, title, completed_at, updated_at FROM tasks
+      WHERE status = 'done' AND COALESCE(completed_at, updated_at) >= ?
+      ORDER BY COALESCE(completed_at, updated_at) DESC, id DESC`,
+  ).all(since) as Array<{ id: number; title: string; completed_at: string | null; updated_at: string }>)
+    .filter((row) => localDay(row.completed_at ?? row.updated_at) === today)
+    .map((row) => ({ id: row.id, title: title(row.title), completed_at: row.completed_at ?? row.updated_at }));
+
+  type SlotRow = {
+    id: number; task_id: number | null; bot_id: string; title: string;
+    scheduled_at: string; status: string; updated_at: string;
+  };
+  const slotColumns = "id, task_id, bot_id, title, scheduled_at, status, updated_at";
+  const slot = (row: SlotRow): Record<string, unknown> => ({
+    id: row.id,
+    task_id: row.task_id,
+    bot_id: row.bot_id,
+    title: title(row.title),
+    scheduled_at: row.scheduled_at,
+    status: row.status,
+  });
+  const doneSchedules = (db.query(
+    `SELECT ${slotColumns} FROM bot_schedules
+      WHERE status = 'done' AND (updated_at >= ? OR (scheduled_at >= ? AND scheduled_at < ?))
+      ORDER BY updated_at DESC, id DESC`,
+  ).all(since, since, until) as SlotRow[])
+    .filter((row) => localDay(row.scheduled_at) === today || localDay(row.updated_at) === today)
+    .map(slot);
+  // Newest slot first, so today's rows survive the cap ahead of older overdue ones.
+  const openSchedules = (db.query(
+    `SELECT ${slotColumns} FROM bot_schedules
+      WHERE status != 'done' AND scheduled_at < ?
+      ORDER BY scheduled_at DESC, id DESC`,
+  ).all(until) as SlotRow[])
+    .filter((row) => {
+      const day = localDay(row.scheduled_at);
+      return day !== "" && day <= today;
+    })
+    .map((row) => (localDay(row.scheduled_at) < today ? { ...slot(row), overdue: true } : slot(row)));
+
+  return {
+    date: today,
+    timezone: timeZone,
+    done_tasks_today: cap(doneTasks),
+    done_tasks_today_total: doneTasks.length,
+    done_schedules_today: cap(doneSchedules),
+    done_schedules_today_total: doneSchedules.length,
+    open_schedules_today: cap(openSchedules),
+    open_schedules_today_total: openSchedules.length,
+  };
+}
+
 function buildHubBotInternalContext(): Record<string, unknown> {
   const config = loadHubBotConfig(hubBotSettingStore);
   // Dossier rows (dossier/fact) are serialized exactly once, under `dossiers` —
@@ -3576,6 +3630,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     recent_done_schedules: compactInternalRecentDoneSchedules(),
     briefing: hubBotOps.computeBriefing(),
+    today_summary: buildHubBotTodaySummary(resolveHubBotUserTimeZone(config.user_timezone)),
     recent_cross_room_activity: capInternalContextArrayByBytes(
       recentCrossRoomActivity(),
       HUBBOT_INTERNAL_CONTEXT_CROSS_ROOM_MAX_BYTES,
@@ -11644,10 +11699,12 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
     // first transition. A stale pending/hold/deferred row that re-appeared
     // (re-opened schedule, legacy desync, idempotent re-PATCH) must never
     // survive an explicit task-done confirmation.
+    // Issue #330: only due/past slots. A future slot is an obligation that has
+    // not happened yet and must not be marked done along with the task.
     if (status === "done") {
       db.run(
-        "UPDATE bot_schedules SET status = 'done', updated_at = ? WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
-        [now, id],
+        "UPDATE bot_schedules SET status = 'done', updated_at = ? WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred') AND datetime(scheduled_at) <= datetime(?)",
+        [now, id, now],
       );
     }
     // Linked task:<id> topic-room sync (same transaction): tasks.status /
@@ -11666,9 +11723,14 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       );
     }
     if (existing.status !== "done" && status === "done") {
+      // Keep the series while a future slot of this task is still open.
       db.run(
-        "UPDATE bot_schedule_series SET active = 0, updated_at = ? WHERE task_id = ? AND active = 1",
-        [now, id],
+        `UPDATE bot_schedule_series SET active = 0, updated_at = ?
+          WHERE task_id = ? AND active = 1 AND NOT EXISTS (
+            SELECT 1 FROM bot_schedules
+             WHERE task_id = ? AND status != 'done' AND datetime(scheduled_at) > datetime(?)
+          )`,
+        [now, id, id, now],
       );
     }
     if (meaningfulChange) {
@@ -13947,15 +14009,17 @@ function reconcileDoneTaskSchedules(): number[] {
      WHERE status IN ('pending', 'hold', 'deferred')
        AND task_id IS NOT NULL
        AND task_id IN (SELECT id FROM tasks WHERE status = 'done')
+       AND datetime(scheduled_at) <= datetime(?)
      ORDER BY id ASC`,
-  ).all() as Array<{ id: number }>;
+  ).all(nowIso) as Array<{ id: number }>;
   if (!staleIds.length) return [];
   db.run(
     `UPDATE bot_schedules
      SET status = 'done', last_wakeup_skip_reason = 'parent_done_auto_closed', last_wakeup_skip_at = ?, updated_at = ?, version = version + 1
      WHERE status IN ('pending', 'hold', 'deferred')
-       AND task_id IN (SELECT id FROM tasks WHERE status = 'done')`,
-    [nowIso, nowIso],
+       AND task_id IN (SELECT id FROM tasks WHERE status = 'done')
+       AND datetime(scheduled_at) <= datetime(?)`,
+    [nowIso, nowIso, nowIso],
   );
   const healed: number[] = [];
   for (const row of staleIds) {
@@ -14708,7 +14772,8 @@ function pickSplitTitleMessage(messages: MessageWithAttachments[]): MessageWithA
   });
   const humanIds = listHumanPeerIds(substantive.map((message) => message.from_id));
   const human = substantive.find((message) => humanIds.has((message.from_id ?? "").trim()));
-  return human ?? substantive[0] ?? messages[0];
+  // No fallback to messages[0]: a receipt or bare button reply is never a title.
+  return human ?? substantive[0];
 }
 
 function deriveSplitTaskTitle(rawTitle: unknown, contextMessages: MessageWithAttachments[]): string {
@@ -15674,6 +15739,28 @@ function canAttachTaskFromReply(
   return canAdvanceTaskFromReply(task, roomId, replyToRoomId);
 }
 
+// Routine completion / status broadcasts ("⏰ [루틴 완료 · …]", "⚠️ [루틴 실패 · …]",
+// "⏰ **[루틴 · …]**", "… 루틴 보고 (2026-12-25 금)"). First line only.
+const ROUTINE_BROADCAST_MARKER_RE = /^[^\p{L}\p{N}[]*\[루틴(?=[\s·\]])/u;
+const ROUTINE_BROADCAST_REPORT_RE = /루틴\s*(?:(?:완료|실패)\s*)?보고\s*(?:$|[(\[·*])/u;
+
+function isRoutineBroadcastText(text: string): boolean {
+  const firstLine = (text ?? "").trim().split(/\r?\n/, 1)[0] ?? "";
+  return ROUTINE_BROADCAST_MARKER_RE.test(firstLine)
+    || (firstLine.length <= 80 && ROUTINE_BROADCAST_REPORT_RE.test(firstLine));
+}
+
+// True when the task has open schedule rows and every one of them is still in the
+// future: an unquoted DM cannot be answering work that has not started yet.
+function isFutureOnlyScheduledTask(taskId: number, nowIso: string): boolean {
+  const rows = db.query(
+    "SELECT scheduled_at FROM bot_schedules WHERE task_id = ? AND status != 'done'",
+  ).all(taskId) as Array<{ scheduled_at: string | null }>;
+  if (rows.length === 0) return false;
+  const nowMs = Date.parse(nowIso);
+  return rows.every((row) => Date.parse(row.scheduled_at ?? "") > nowMs);
+}
+
 function advanceTasksOnBotReply(params: {
   botId: string;
   roomId: string | null;
@@ -15737,6 +15824,15 @@ function advanceTasksOnBotReply(params: {
     }
   }
   if (!match) return;
+  // Issue #330: a routine broadcast is not an answer to whatever task happens to
+  // share the room. The same holds for any DM about a task whose open schedules
+  // are all in the future. Without an explicit quote or a `task:N` room, drop it.
+  if (
+    topicTaskId === null
+    && replyTopicTaskId === null
+    && !taskMatchesTrackedReplyAnchor(match, params.replyToId)
+    && (isRoutineBroadcastText(params.text) || isFutureOnlyScheduledTask(match.id, new Date().toISOString()))
+  ) return;
 
   const responded = parseRoomMembersJson(match.responded_json);
   const interim = isInterimBotProgress(params.botId, params.text);
@@ -23590,8 +23686,6 @@ async function route(req: Request, url: URL): Promise<Response> {
     const mcpRoute = rawPath === "/mcp" && path === "/mcp";
     const mcpAccessOk = mcpRoute
       && mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url)) !== null;
-    // Downloads also accept the SSE-style query token (legacy mobile/CLI
-    // clients; the web dashboard no longer sends it).
     // Session cookie: a hub `api` session reaches the `/api/*` dashboard
     // surface; a peer `stream` session only GET SSE streams and attachment
     // downloads. Cookie mutations must also pass the CSRF check below.
@@ -23600,18 +23694,11 @@ async function route(req: Request, url: URL): Promise<Response> {
     let authSource: AuthSource | null = null;
     if (bearer) {
       // A presented Bearer is authoritative: an invalid or revoked one never
-      // falls back to `?token=` or the cookie.
+      // falls back to the cookie.
       caller = resolveTokenCaller(bearer);
       if (caller) authSource = "bearer";
     } else {
-      if (sse || attachmentDownload) {
-        caller = resolveTokenCaller(url.searchParams.get("token") ?? "");
-        if (caller) {
-          authSource = "query";
-          warnDeprecatedQueryAuth(req, path, caller);
-        }
-      }
-      if (!caller && (cookieReadRoute || hubCookieApiAllowed)) {
+      if (cookieReadRoute || hubCookieApiAllowed) {
         const session = sseCookie.verifyCookie(req.headers.get("Cookie"));
         const accepted = session && (session.caller.kind === "hub"
           ? session.scope === "api"
@@ -23646,9 +23733,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       // stops instead of falling back to the hub token and re-issuing itself.
       // Only an existing, revoked row matches; unknown tokens (random strings,
       // a reset hub DB) keep the generic 401 below and its auto-recovery.
-      const revokedCandidate = bearer
-        || ((sse || attachmentDownload) ? (url.searchParams.get("token") ?? "") : "");
-      if (peerTokens.looksLikePeerToken(revokedCandidate) && peerTokens.isRevokedToken(revokedCandidate)) {
+      if (peerTokens.looksLikePeerToken(bearer) && peerTokens.isRevokedToken(bearer)) {
         return Response.json({
           error: "peer_token_revoked",
           message: "This peer token was revoked by the operator. Run 'peers connect --reissue-peer-token' to reconnect.",

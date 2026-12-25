@@ -127,7 +127,7 @@ class HubBotNotifyMuteTests(unittest.TestCase):
         self.assertIsNone(self.stored_mute_value())
 
     def test_alert_stream_default_hubbot_notify_muted_false(self) -> None:
-        stream = SSEClient(f"{self.base}/api/stream?mode=alerts&token={TOKEN}")
+        stream = SSEClient(f"{self.base}/api/stream?mode=alerts", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         ev, payload, _ = stream.next_event()
         self.assertEqual("alert_init", ev)
@@ -163,7 +163,7 @@ class HubBotNotifyMuteTests(unittest.TestCase):
 
     def test_alert_stream_reflects_hubbot_mute_after_patch(self) -> None:
         self.request("PATCH", "/api/peers/hubbot", {"notify_muted": True})
-        stream = SSEClient(f"{self.base}/api/stream?mode=alerts&token={TOKEN}")
+        stream = SSEClient(f"{self.base}/api/stream?mode=alerts", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         ev, payload, _ = stream.next_event()
         self.assertEqual("alert_init", ev)

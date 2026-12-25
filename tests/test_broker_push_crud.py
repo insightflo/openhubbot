@@ -113,11 +113,9 @@ class BrokerPushCrudTests(unittest.TestCase):
         with sqlite3.connect(self.db_path) as db:
             return db.execute(query, args).fetchall()
 
-    def stream(self, path, *, query_auth=False):
-        if query_auth:
-            path += ("&" if "?" in path else "?") + "token=" + TOKEN
+    def stream(self, path):
         request = urllib.request.Request(self.base + path,
-            headers={} if query_auth else {"Authorization": f"Bearer {TOKEN}"})
+            headers={"Authorization": f"Bearer {TOKEN}"})
         response = urllib.request.urlopen(request, timeout=2)
         self.streams.append(response)
         self.assertEqual("text/event-stream", response.headers.get_content_type())
@@ -257,7 +255,7 @@ class BrokerPushCrudTests(unittest.TestCase):
 
     def test_sse_wake_is_a_hint_and_delete_revokes_all_streams(self):
         peer = self.register()
-        streams = [self.stream("/events?id=" + peer["id"], query_auth=bool(i)) for i in range(2)]
+        streams = [self.stream("/events?id=" + peer["id"]) for _ in range(2)]
         for stream in streams:
             self.assertEqual(": connected\n", self.frame(stream))
         self.post("/send-message", {"from_id": "cli", "from_pid": 1,
@@ -280,7 +278,7 @@ class BrokerPushCrudTests(unittest.TestCase):
         self.request("GET", "/events?id=unknown", status=404)
 
     def test_dashboard_stream_broadcasts_snapshot_message_delivery_and_peer_changes(self):
-        stream = self.stream("/api/stream", query_auth=True)
+        stream = self.stream("/api/stream")
         initial = self.event(stream, "snapshot")
         self.assertEqual(1, initial["hub"]["sse_dashboard_clients"])
         peer = self.create()
@@ -401,6 +399,8 @@ class BrokerPushCrudTests(unittest.TestCase):
             self.request(method, path, body, 401, auth=False)
         for path in ("/api/snapshot", "/api/peers"):
             self.request("GET", path + "?token=" + TOKEN, status=401, auth=False)
+        for path in ("/events?id=unknown&token=", "/api/stream?token="):
+            self.request("GET", path + TOKEN, status=401, auth=False)
         self.request("POST", "/api/peers?token=" + TOKEN, {"alias": "No"}, 401, auth=False)
         for wrong in ("Bearer wrong", "Bearer " + "x" * len(TOKEN), "Basic " + TOKEN):
             self.request("GET", "/api/snapshot", status=401, headers={"Authorization": wrong})
