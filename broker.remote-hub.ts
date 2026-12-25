@@ -8532,6 +8532,15 @@ db.run(`
   )
 `);
 
+db.run(`
+  CREATE TABLE IF NOT EXISTS hub_alert_dispatch_log (
+    message_id INTEGER PRIMARY KEY,
+    dispatched_at_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'message'
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_hub_alert_dispatch_log_ts ON hub_alert_dispatch_log(dispatched_at_ms)");
+
 // --- HubBot runtime defect ledger (auto GitHub-issue pipeline) ---
 // Implementation: broker/hubbot_defects.ts
 
@@ -10676,12 +10685,12 @@ function createHumanApprovalWithRelay(input: {
     input.title,
     `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
   );
-  if (alertSubscribers.size && canDispatchNotify(getPeerNotifyMode(input.requester.id), "approval")) {
-    const row = selectMessageById.get(msgId) as MessageRow | null;
-    if (row) {
-      const alertMsg = event("message", toAlertMessage(toMessage(row)));
-      for (const controller of alertSubscribers) push(controller, alertMsg);
-    }
+  if (canDispatchNotify(getPeerNotifyMode(input.requester.id), "approval")) {
+    dispatchAndRecordAlertMessage({
+      messageId: msgId,
+      roomId: roomId ?? null,
+      kind: "approval",
+    });
   }
   return { approval, message_id: msgId };
 }
@@ -17002,8 +17011,9 @@ function dispatchBotHumanMessageAlerts(params: {
   decisionNeeded?: boolean;
   isSystemNote: boolean;
   attachmentsCount: number;
-}): void {
-  if (params.targetRoom.startsWith("peer:")) return;
+  emitForeground?: boolean;
+}): { message_id: number; room_id: string | null } | null {
+  if (params.targetRoom.startsWith("peer:")) return null;
   const senderMode = getPeerNotifyMode(params.senderId);
   // Check linkedApproval BEFORE notify_mode filter so `decisions` mode always delivers approval alerts.
   const approvalLink = db.query(
@@ -17098,13 +17108,21 @@ function dispatchBotHumanMessageAlerts(params: {
       kind: "message",
     });
   }
-  if (alertSubscribers.size) {
-    const row = selectMessageById.get(params.messageId) as MessageRow | null;
-    if (row) {
-      const alertMsg = event("message", toAlertMessage(toMessage(row)));
-      for (const controller of alertSubscribers) push(controller, alertMsg);
-    }
-  }
+  const alertKind = linkedApproval
+    ? "approval"
+    : (incidentMarker
+        ? (incidentMarker.kind === "open" ? "incident_open" : "incident_resolve")
+        : (isTrustedDailyBriefing
+            ? "daily_briefing"
+            : (isTrustedDecisionNeeded
+                ? "decision"
+                : (params.proactive ? "proactive" : "message"))));
+  return dispatchAndRecordAlertMessage({
+    messageId: params.messageId,
+    roomId: params.targetRoom,
+    kind: alertKind,
+    emitForeground: params.emitForeground,
+  });
 }
 
 // Additive room/task metadata joined from existing chat_rooms and tasks tables (zero schema changes).
@@ -19974,6 +19992,7 @@ function handleSendMessage(
     isSystemNote,
     targetIsHuman,
   });
+  let dispatchedAlert: { message_id: number; room_id: string | null } | null = null;
   if ((senderRole === "human" || body.from_id === "dashboard") && !targetIsHuman && parseTaskRoomId(roomId) !== null) {
     recordAutoTaskForHumanMessage({
       fromId: body.from_id,
@@ -19998,7 +20017,7 @@ function handleSendMessage(
       || rawBody.kind === "daily_briefing"
       || rawBody.routine_kind === "daily_briefing"
     );
-    dispatchBotHumanMessageAlerts({
+    dispatchedAlert = dispatchBotHumanMessageAlerts({
       messageId: id,
       senderId: sender.id,
       senderLabel,
@@ -20009,9 +20028,13 @@ function handleSendMessage(
       isDailyBriefing,
       isSystemNote,
       attachmentsCount: attachments.length,
+      emitForeground: false,
     });
   }
   notifyMessage(target.id, id);
+  if (dispatchedAlert) {
+    emitForegroundAlertEvent(dispatchedAlert.message_id, dispatchedAlert.room_id);
+  }
   // Bot-to-Bot Group Chat (bot_relay=1): fan out a bot's message to the other
   // sibling bots in the group room with a strict circuit-breaker guard so bots
   // can collaborate directly without infinite ping-pong loops.
@@ -20822,6 +20845,114 @@ const messageProjection = `SELECT m.id, m.from_id, m.from_alias, m.from_kind,
 const selectRecentMessages = db.prepare(`${messageProjection} ORDER BY m.id DESC LIMIT ?`);
 const selectMessageById = db.prepare(`${messageProjection} WHERE m.id = ?`);
 
+const ALERT_REPLAY_WINDOW_MS = 12 * 3600_000;
+const ALERT_REPLAY_LIMIT = 20;
+const ALERT_SNAPSHOT_IDS_LIMIT = 50;
+const ALERT_DISPATCH_LOG_RETENTION_MS = 48 * 3600_000;
+const ALERT_SEEN_IDS_MAX = 512;
+const alertStreamSeenMessageIds = new WeakMap<Controller, Set<number>>();
+
+// Newest first: when more than the limit are unread, the latest ones must not be cut off.
+const selectReplayAlertMessages = db.prepare(`
+  ${messageProjection}
+  INNER JOIN hub_alert_dispatch_log adl ON adl.message_id = m.id
+  WHERE adl.dispatched_at_ms >= ?
+    AND m.delivered = 0
+    AND m.unanswered_cleared_at IS NULL
+    AND (
+      NOT EXISTS (
+        SELECT 1 FROM human_approvals ha
+        WHERE ha.relay_message_id = m.id OR ha.source_message_id = m.id
+      )
+      OR EXISTS (
+        SELECT 1 FROM human_approvals ha
+        WHERE (ha.relay_message_id = m.id OR ha.source_message_id = m.id)
+          AND ha.status = 'pending'
+      )
+    )
+  ORDER BY m.id DESC
+  LIMIT ?
+`);
+
+function pruneAlertDispatchLog(nowMs = Date.now()): void {
+  db.run("DELETE FROM hub_alert_dispatch_log WHERE dispatched_at_ms < ?", [nowMs - ALERT_DISPATCH_LOG_RETENTION_MS]);
+}
+
+function recentAlertMessageIds(nowMs = Date.now()): number[] {
+  const cutoffMs = nowMs - ALERT_REPLAY_WINDOW_MS;
+  const rows = db.query(
+    `SELECT message_id FROM hub_alert_dispatch_log
+     WHERE dispatched_at_ms >= ?
+     ORDER BY dispatched_at_ms DESC, message_id DESC
+     LIMIT ?`,
+  ).all(cutoffMs, ALERT_SNAPSHOT_IDS_LIMIT) as { message_id: number }[];
+  return rows.map((row) => row.message_id).sort((a, b) => a - b);
+}
+
+function emitForegroundAlertEvent(messageId: number, roomId: string | null): void {
+  if (!legacyDashboardSubscribers.size && !deltaDashboardSubscribers.size) return;
+  const frame = event("alert", {
+    message_id: messageId,
+    room_id: roomId ?? null,
+  });
+  for (const controller of legacyDashboardSubscribers) push(controller, frame);
+  for (const controller of deltaDashboardSubscribers) push(controller, frame);
+}
+
+function pushAlertMessageToSubscribers(messageId: number, alertMsg: string): void {
+  if (!alertSubscribers.size) return;
+  for (const controller of alertSubscribers) {
+    const seen = alertStreamSeenMessageIds.get(controller);
+    if (seen) {
+      if (seen.has(messageId)) continue;
+      seen.add(messageId);
+      if (seen.size > ALERT_SEEN_IDS_MAX) {
+        const oldest = seen.values().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
+    }
+    push(controller, alertMsg);
+  }
+}
+
+function dispatchAndRecordAlertMessage(params: {
+  messageId: number;
+  roomId: string | null;
+  kind: string;
+  emitForeground?: boolean;
+}): { message_id: number; room_id: string | null } {
+  const nowMs = Date.now();
+  try {
+    pruneAlertDispatchLog(nowMs);
+    db.run(
+      `INSERT OR IGNORE INTO hub_alert_dispatch_log (message_id, dispatched_at_ms, kind)
+       VALUES (?, ?, ?)`,
+      [params.messageId, nowMs, params.kind],
+    );
+  } catch (error) {
+    console.warn("[alerts-stream] failed to record dispatch log:", error);
+  }
+  if (alertSubscribers.size) {
+    const row = selectMessageById.get(params.messageId) as MessageRow | null;
+    if (row) {
+      const alertMsg = event("message", toAlertMessage(toMessage(row)));
+      pushAlertMessageToSubscribers(params.messageId, alertMsg);
+    }
+  }
+  const ref = { message_id: params.messageId, room_id: params.roomId ?? null };
+  if (params.emitForeground !== false) {
+    emitForegroundAlertEvent(ref.message_id, ref.room_id);
+  }
+  return ref;
+}
+
+function sanitizeAlertStreamUserAgent(req: Request): string {
+  const raw = req.headers.get("user-agent") ?? "";
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/"/g, "'").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "-";
+  return cleaned.length > 120 ? cleaned.slice(0, 120) : cleaned;
+}
+
 type RoomMessageFilter = {
   whereSql: string;
   params: (string | number)[];
@@ -21158,6 +21289,9 @@ function snapshot() {
       sse_dashboard_clients: legacyDashboardSubscribers.size + deltaDashboardSubscribers.size,
       sse_legacy_dashboard_clients: legacyDashboardSubscribers.size,
       sse_delta_dashboard_clients: deltaDashboardSubscribers.size,
+      sse_alert_clients: alertSubscribers.size,
+      alert_events: true,
+      alert_message_ids: recentAlertMessageIds(),
       delta_replay_ring_records: deltaReplayRing.length,
       delta_replay_ring_bytes: deltaReplayRingBytes,
       stale_timeout_ms: STALE_PEER_TIMEOUT_MS,
@@ -22265,11 +22399,13 @@ function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boo
 }
 
 function openStream(req: Request, subscribers: Set<Controller>, initial: () => string,
-  intervalMs: number, onEmpty?: () => void, onKeepalive?: () => void, enableGzip = false): Response {
+  intervalMs: number, onEmpty?: () => void, onKeepalive?: () => void, enableGzip = false,
+  onOpen?: (controller: Controller) => void, onClose?: (controller: Controller) => void): Response {
   const useGzip = enableGzip && SSE_GZIP_ENABLED &&
     (req.headers.get("accept-encoding") ?? "").toLowerCase().includes("gzip");
   let cleanup = () => {};
   let closed = false;
+  let opened = false;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       subscribers.add(controller);
@@ -22306,12 +22442,19 @@ function openStream(req: Request, subscribers: Set<Controller>, initial: () => s
         streamGzipSinks.delete(controller);
         gzip?.destroy();
         req.signal.removeEventListener("abort", abort);
+        if (opened) onClose?.(controller);
         if (!subscribers.size) onEmpty?.();
       };
       subscriberCleanup.set(controller, cleanup);
       req.signal.addEventListener("abort", abort, { once: true });
       if (req.signal.aborted) abort();
-      else push(controller, initial());
+      else {
+        push(controller, initial());
+        if (!closed) {
+          opened = true;
+          onOpen?.(controller);
+        }
+      }
     },
     cancel() { cleanup(); },
   });
@@ -22325,6 +22468,42 @@ function openStream(req: Request, subscribers: Set<Controller>, initial: () => s
     headers["X-Accel-Buffering"] = "no";
   }
   return new Response(stream, { headers });
+}
+
+function openAlertStream(req: Request): Response {
+  const ua = sanitizeAlertStreamUserAgent(req);
+  const startedAtMs = Date.now();
+  return openStream(
+    req,
+    alertSubscribers,
+    () => event("alert_init", buildAlertInitPayload()),
+    55_000,
+    undefined,
+    undefined,
+    false,
+    (controller) => {
+      console.log(`[alerts-stream] open ua="${ua}" clients=${alertSubscribers.size}`);
+      const seen = new Set<number>();
+      alertStreamSeenMessageIds.set(controller, seen);
+      const nowMs = Date.now();
+      try {
+        pruneAlertDispatchLog(nowMs);
+        const rows = selectReplayAlertMessages.all(nowMs - ALERT_REPLAY_WINDOW_MS, ALERT_REPLAY_LIMIT) as MessageRow[];
+        for (const row of rows.reverse()) {
+          if (seen.has(row.id)) continue;
+          seen.add(row.id);
+          if (!push(controller, event("message", toAlertMessage(toMessage(row))))) break;
+        }
+      } catch (error) {
+        console.warn("[alerts-stream] failed to replay missed alerts:", error);
+      }
+    },
+    (controller) => {
+      alertStreamSeenMessageIds.delete(controller);
+      const durationS = Math.max(0, (Date.now() - startedAtMs) / 1000).toFixed(1);
+      console.log(`[alerts-stream] close ua="${ua}" duration_s=${durationS} clients=${alertSubscribers.size}`);
+    },
+  );
 }
 
 function parseDeltaCursorValue(raw: string | null): number | null {
@@ -24517,6 +24696,8 @@ const telephony = createTelephonyModule({
   event,
   push,
   alertSubscribers,
+  dispatchAlertMessage: dispatchAndRecordAlertMessage,
+  emitForegroundAlertEvent,
   isPeerNotifyMuted,
   getPeerNotifyMode,
   notifyMessage,
@@ -25729,7 +25910,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           cleanStalePeersIfDue();
           const streamMode = (url.searchParams.get("mode") ?? "").trim().toLowerCase();
           if (streamMode === "alerts") {
-            return openStream(req, alertSubscribers, () => event("alert_init", buildAlertInitPayload()), 55_000);
+            return openAlertStream(req);
           }
           if (streamMode === "delta") {
             return openDeltaStream(req, url);
@@ -26664,6 +26845,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               isSystemNote: false,
             });
           }
+          let dispatchedAlertApi: { message_id: number; room_id: string | null } | null = null;
           if ((fromKind === "system" || (singleSenderPeer?.role ?? "").toLowerCase() === "human") && body.auto_task !== false) {
             recordAutoTaskForHumanMessage({
               fromId,
@@ -26694,7 +26876,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             // P1 #3: Single-target POST /api/messages did NOT dispatch alerts before PR-1.
             // Only emit here for explicit [장애]/[장애해소] incidents or trusted HubBot daily briefings.
             if (parseIncidentMarker(body.text) !== null || isDailyBriefingApi) {
-              dispatchBotHumanMessageAlerts({
+              dispatchedAlertApi = dispatchBotHumanMessageAlerts({
                 messageId: id,
                 senderId: senderModeId,
                 senderLabel,
@@ -26705,10 +26887,14 @@ async function route(req: Request, url: URL): Promise<Response> {
                 isDailyBriefing: isDailyBriefingApi,
                 isSystemNote: false,
                 attachmentsCount: attachments.length,
+                emitForeground: false,
               });
             }
           }
           notifyMessage(target.id, id);
+          if (dispatchedAlertApi) {
+            emitForegroundAlertEvent(dispatchedAlertApi.message_id, dispatchedAlertApi.room_id);
+          }
           return Response.json({ ok: true, id, from_id: fromId, from_alias: fromAlias, to_id: target.id, to_alias: target.alias, room_id: effectiveRoomId, reply_to_id: effectiveReplyToId }, { status: 201 });
         }
         case "/api/ack-messages":
