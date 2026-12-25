@@ -364,7 +364,7 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .sv-blocked-box[hidden]{display:none!important}
 .sv-admin-key-footer{padding:8px 18px 12px;border-top:1px solid var(--border-subtle);flex-shrink:0;background:var(--panel-card-head)}
 .sv-admin-key-details{border:1px solid var(--border);border-radius:10px;background:var(--panel-2);min-width:0}
-.sv-admin-key-summary{padding:8px 12px;font-size:11.5px;font-weight:700;color:var(--soft);cursor:pointer;list-style:none;transition:color 120ms ease}
+.sv-admin-key-summary{padding:8px 12px;font-size:11.5px;font-weight:700;color:var(--soft);cursor:pointer;list-style:none;transition:opacity 120ms ease}
 .sv-admin-key-summary::-webkit-details-marker{display:none}
 .sv-admin-key-summary::before{content:"+ ";color:var(--teal)}
 .sv-admin-key-details[open]>.sv-admin-key-summary::before{content:"- "}
