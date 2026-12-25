@@ -38,6 +38,53 @@ String notifyModeLabel(String mode, {bool english = false}) {
   }
 }
 
+/// Normalizes an incident target key, mirroring `broker/notify_policy.ts`.
+String normalizeIncidentTargetKeyMobile(String target) {
+  final edgePunct = RegExp(r'''^[`"'():;,.\-\s]+|[`"'():;,.\-\s]+$''');
+  var cleaned = target
+      .toLowerCase()
+      .trim()
+      .replaceAll(RegExp(r'^(?:\[(?:장애해소|장애)\]\s*)+'), '')
+      .replaceAll(edgePunct, '')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  while (cleaned.length >= 2 &&
+      ((cleaned.startsWith('[') && cleaned.endsWith(']')) ||
+          (cleaned.startsWith('(') && cleaned.endsWith(')')) ||
+          (cleaned.startsWith('{') && cleaned.endsWith('}')))) {
+    cleaned = cleaned.substring(1, cleaned.length - 1).replaceAll(edgePunct, '').trim();
+  }
+  return cleaned.length > 120 ? cleaned.substring(0, 120) : cleaned;
+}
+
+/// Strictly parses `[장애] <target>` / `[장애해소] <target>` on the FIRST
+/// non-empty line, rejecting code fences, quotes, inline backticks, prose, and
+/// punctuation-only targets. Returns `'open'`, `'resolve'`, or `null`.
+String? parseIncidentMarkerKindMobile(String text) {
+  if (text.isEmpty) return null;
+  String? firstNonEmpty;
+  for (final line in text.split(RegExp(r'\r?\n'))) {
+    if (line.trim().isNotEmpty) {
+      firstNonEmpty = line.trim();
+      break;
+    }
+  }
+  if (firstNonEmpty == null) return null;
+  if (firstNonEmpty.startsWith('```') ||
+      firstNonEmpty.startsWith('~~~') ||
+      firstNonEmpty.startsWith('>') ||
+      firstNonEmpty.startsWith('`')) {
+    return null;
+  }
+  final match = RegExp(r'^\[(장애해소|장애)\]\s+(\S.*)$').firstMatch(firstNonEmpty);
+  if (match == null) return null;
+  final rawTarget = (match.group(2) ?? '').trim();
+  if (rawTarget.isEmpty || normalizeIncidentTargetKeyMobile(rawTarget).isEmpty) {
+    return null;
+  }
+  return match.group(1) == '장애해소' ? 'resolve' : 'open';
+}
+
 /// Pure mobile alert gate mirroring `broker/notify_policy.ts`.
 ///
 /// `off` blocks everything (including approvals & incidents).

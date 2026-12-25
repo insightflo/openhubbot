@@ -6,7 +6,7 @@ export const NOTIFY_MODES = ["all", "focus", "decisions", "off"] as const;
 export type NotifyMode = (typeof NOTIFY_MODES)[number];
 
 export const DEFAULT_NOTIFY_MODE: NotifyMode = "all";
-export const DEFAULT_OUTAGE_OFFLINE_THRESHOLD_MS = 5 * 60 * 1000;
+export const DEFAULT_OUTAGE_OFFLINE_THRESHOLD_MS = 15 * 60 * 1000;
 export const FOCUS_HUMAN_REPLY_WINDOW_MS = 15 * 60 * 1000;
 
 export type NotifyKind =
@@ -77,13 +77,24 @@ export function shouldOpenOfflineIncident(
 }
 
 export function normalizeIncidentTargetKey(target: string): string {
-  return target
+  let cleaned = target
     .toLowerCase()
     .trim()
-    .replace(/^[`"'()[\]{}:;,.\-]+|[`"'()[\]{}:;,.\-]+$/g, "")
+    .replace(/^(?:\[(?:장애해소|장애)\]\s*)+/, "")
+    .replace(/^[`"'():;,.\-\s]+|[`"'():;,.\-\s]+$/g, "")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 120);
+    .trim();
+  while (
+    cleaned.length >= 2
+    && (
+      (cleaned.startsWith("[") && cleaned.endsWith("]"))
+      || (cleaned.startsWith("(") && cleaned.endsWith(")"))
+      || (cleaned.startsWith("{") && cleaned.endsWith("}"))
+    )
+  ) {
+    cleaned = cleaned.slice(1, -1).replace(/^[`"'():;,.\-\s]+|[`"'():;,.\-\s]+$/g, "").trim();
+  }
+  return cleaned.slice(0, 120);
 }
 
 /**

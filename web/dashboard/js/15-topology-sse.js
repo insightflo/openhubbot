@@ -263,15 +263,16 @@ async function setPeerNotifyMode(peer, nextMode, buttonEl = null, statusId = '')
  if (!isHubBotTarget && (!realTarget || isHuman(realTarget))) return;
  const name = isHubBotTarget ? t('허브봇', 'HubBot') : (peerLabel(realTarget) || realTarget.alias || targetId);
  const nextMuted = mode === 'off';
- if (buttonEl) buttonEl.disabled = true;
- if (isHubBotTarget) {
-  try {
-   localStorage.setItem('peers_bridge.ktmHubBotNotifyMode', mode);
-   localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', nextMuted ? '1' : '0');
-  } catch (e) {}
- }
+ const disableEls = Array.isArray(buttonEl) ? buttonEl : (buttonEl ? [buttonEl] : []);
+ for (const el of disableEls) el.disabled = true;
  try {
   await api('/api/peers/' + encodeURIComponent(targetId), {method:'PATCH', body:JSON.stringify({notify_mode: mode})});
+  if (isHubBotTarget) {
+   try {
+    localStorage.setItem('peers_bridge.ktmHubBotNotifyMode', mode);
+    localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', nextMuted ? '1' : '0');
+   } catch (e) {}
+  }
   for (const snap of [displayed, latest]) {
    if (snap && Array.isArray(snap.peers)) {
     const match = snap.peers.find(p => p && p.id === targetId);
@@ -297,7 +298,7 @@ async function setPeerNotifyMode(peer, nextMode, buttonEl = null, statusId = '')
   showToast(errMsg, 'warn');
   if (statusId) status(statusId, errMsg);
  } finally {
-  if (buttonEl) buttonEl.disabled = false;
+  for (const el of disableEls) el.disabled = false;
  }
 }
 async function togglePeerNotifyMute(peer, buttonEl = null, statusId = '') {

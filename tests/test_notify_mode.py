@@ -33,6 +33,7 @@ class NotifyPolicyUnitTests(unittest.TestCase):
         script = r"""
 import {
   canDispatchNotify,
+  getOutageOfflineThresholdMs,
   parseIncidentMarker,
   resolveEffectiveNotifyMode,
   shouldOpenOfflineIncident,
@@ -59,6 +60,7 @@ for (const m of modes) {
 const parser = {
   open: parseIncidentMarker("[장애] API-Gateway\n상세 내용"),
   open_leading_blank: parseIncidentMarker("\n\n[장애] payments db"),
+  open_double_tag: parseIncidentMarker("[장애] [장애] x"),
   resolve: parseIncidentMarker("[장애해소] api-gateway"),
   reject_code_fence: parseIncidentMarker("```\n[장애] api-gateway\n```"),
   reject_tilde_fence: parseIncidentMarker("~~~\n[장애] api-gateway\n~~~"),
@@ -66,9 +68,13 @@ const parser = {
   reject_inline_backtick: parseIncidentMarker("`[장애] api-gateway`"),
   reject_prose: parseIncidentMarker("참고: [장애] api-gateway 는 예시입니다"),
   reject_empty_target: parseIncidentMarker("[장애]   "),
+  reject_punct_only: parseIncidentMarker("[장애] ---"),
 };
 
 const flap = {
+  default_threshold: getOutageOfflineThresholdMs(undefined),
+  before_15m: shouldOpenOfflineIncident(1000, 1000 + (15 * 60_000 - 1000)),
+  after_15m: shouldOpenOfflineIncident(1000, 1000 + (15 * 60_000 + 1000)),
   short: shouldOpenOfflineIncident(1000, 1000 + 60_000, 300_000),
   exact: shouldOpenOfflineIncident(1000, 1000 + 300_000, 300_000),
   none: shouldOpenOfflineIncident(null, 500_000, 300_000),
@@ -106,12 +112,24 @@ console.log(JSON.stringify({ matrix, parser, flap, resolved }));
         self.assertEqual(data["parser"]["open"]["kind"], "open")
         self.assertEqual(data["parser"]["open"]["targetKey"], "api-gateway")
         self.assertEqual(data["parser"]["open_leading_blank"]["targetKey"], "payments db")
+        self.assertEqual(data["parser"]["open_double_tag"]["targetKey"], "x")
         self.assertEqual(data["parser"]["resolve"]["kind"], "resolve")
         self.assertEqual(data["parser"]["resolve"]["targetKey"], "api-gateway")
-        for rej in ("reject_code_fence", "reject_tilde_fence", "reject_quote", "reject_inline_backtick", "reject_prose", "reject_empty_target"):
+        for rej in (
+            "reject_code_fence",
+            "reject_tilde_fence",
+            "reject_quote",
+            "reject_inline_backtick",
+            "reject_prose",
+            "reject_empty_target",
+            "reject_punct_only",
+        ):
             self.assertIsNone(data["parser"][rej], f"{rej} should be rejected")
 
-        # flap guard
+        # flap guard (default 15 minutes per Duet requirement)
+        self.assertEqual(data["flap"]["default_threshold"], 15 * 60_000)
+        self.assertFalse(data["flap"]["before_15m"])
+        self.assertTrue(data["flap"]["after_15m"])
         self.assertFalse(data["flap"]["short"])
         self.assertTrue(data["flap"]["exact"])
         self.assertFalse(data["flap"]["none"])
@@ -287,15 +305,21 @@ class NotifyModeIntegrationTests(unittest.TestCase):
         self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "decisions"})
         alerts = self.open_alerts()
 
-        # Regular proactive message suppressed in decisions
-        self.req("POST", "/api/messages", {
+        # Regular proactive message suppressed in decisions (/send-message is the alert path)
+        self.req("POST", "/send-message", {
             "from_id": bot_id, "to_id": human_id, "text": "주기적 진행 보고입니다", "proactive": True,
-        }, status=201)
+        })
         alerts.assert_no_event(0.25)
 
-        # Daily briefing passes in decisions
+        # P1 #2: Non-hubbot bot passing daily_briefing: true must NOT bypass decisions mode
+        self.req("POST", "/send-message", {
+            "from_id": bot_id, "to_id": human_id, "text": "가짜 일일 브리핑", "daily_briefing": True,
+        })
+        alerts.assert_no_event(0.25)
+
+        # Trusted HUBBOT daily briefing passes in decisions
         brief = self.req("POST", "/api/messages", {
-            "from_id": bot_id, "to_id": human_id, "text": "오늘의 일일 브리핑", "daily_briefing": True,
+            "from_id": "hubbot", "to_id": human_id, "text": "오늘의 일일 브리핑", "daily_briefing": True,
         }, status=201)
         ev, payload, _ = alerts.next_event()
         self.assertEqual(ev, "message")
@@ -309,18 +333,38 @@ class NotifyModeIntegrationTests(unittest.TestCase):
         self.assertEqual(ev, "message")
         self.assertIn(f"[승인요청 #{appr['approval']['id']}]", payload["text"])
 
-        # Now switch to off -> blocks even approval SSE at :10481!
+        # Seed a fake push subscription to verify `off` records zero approval WebPush claims
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("https://push.example/test", "p256", "auth", "test", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Now switch to off -> blocks both approval SSE and WebPush claim!
         self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "off"})
         ev_p, _, _ = alerts.next_event()
         self.assertEqual(ev_p, "alert_peers")
 
-        self.req("POST", "/api/approvals", {
+        blocked_appr = self.req("POST", "/api/approvals", {
             "requester_id": bot_id, "target_human_id": human_id, "title": "끔 상태 승인", "summary": "blocked",
         }, status=201)
         self.req("POST", "/api/messages", {
             "from_id": bot_id, "to_id": human_id, "text": "[장애] db-down",
         }, status=201)
         alerts.assert_no_event(0.3)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            claims = conn.execute(
+                "SELECT COUNT(*) FROM escalation_dispatches WHERE object_key = ?",
+                (f"approval:{blocked_appr['approval']['id']}",),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(claims, 0, "off mode must suppress WebPush escalation claims")
 
     def test_focus_mode_direct_and_first_reply_window(self) -> None:
         human_id = self._create_human()
@@ -330,37 +374,105 @@ class NotifyModeIntegrationTests(unittest.TestCase):
         room = f"direct:{bot_id}"
 
         # Proactive message without prior human msg -> suppressed
-        self.req("POST", "/api/messages", {
+        self.req("POST", "/send-message", {
             "from_id": bot_id, "to_id": human_id, "room_id": room, "text": "자발적 보고", "proactive": True,
-        }, status=201)
+        })
         alerts.assert_no_event(0.25)
 
-        # Human speaks
+        # Human speaks (use /api/messages so we get the message id for reply_to_id)
         h = self.req("POST", "/api/messages", {
             "from_id": human_id, "to_id": bot_id, "room_id": room, "text": "현재 상태 알려줘",
         }, status=201)
 
         # First bot reply in 15-min window (reply_to_id null) -> allowed!
-        r1 = self.req("POST", "/api/messages", {
+        self.req("POST", "/send-message", {
             "from_id": bot_id, "to_id": human_id, "room_id": room, "text": "정상 가동 중입니다.",
-        }, status=201)
+        })
         ev, payload, _ = alerts.next_event()
         self.assertEqual(ev, "message")
-        self.assertEqual(payload["id"], r1["id"])
+        self.assertEqual(payload["text"], "정상 가동 중입니다.")
 
         # Second bot message in same window (reply_to_id null) -> suppressed!
-        self.req("POST", "/api/messages", {
+        self.req("POST", "/send-message", {
             "from_id": bot_id, "to_id": human_id, "room_id": room, "text": "추가 잡담입니다.",
-        }, status=201)
+        })
         alerts.assert_no_event(0.25)
 
         # Explicit reply_to_id pointing to human -> allowed!
-        r3 = self.req("POST", "/api/messages", {
+        self.req("POST", "/send-message", {
             "from_id": bot_id, "to_id": human_id, "room_id": room, "reply_to_id": h["id"], "text": "명시적 답장입니다.",
-        }, status=201)
+        })
         ev, payload, _ = alerts.next_event()
         self.assertEqual(ev, "message")
-        self.assertEqual(payload["id"], r3["id"])
+        self.assertEqual(payload["text"], "명시적 답장입니다.")
+
+    def test_shared_room_focus_per_bot_slot_and_legacy_hubbot_mute_sticky(self) -> None:
+        # Legacy hubbot_notify_muted=1 DB row stays 'off' even after default_notify_mode changes
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ("hubbot_notify_muted", "1"),
+            )
+            conn.execute("DELETE FROM hub_settings WHERE key = 'hubbot_notify_mode'")
+            conn.commit()
+        finally:
+            conn.close()
+        self.req("PATCH", "/api/settings", {"default_notify_mode": "focus"})
+        hb = self.req("GET", "/api/hubbot/notify-mode")
+        self.assertEqual(hb["notify_mode"], "off")
+        self.assertIs(hb["notify_muted"], True)
+
+        # Shared group room: Bot A replying must NOT steal Bot B's first focus reply slot
+        human_id = self._create_human()
+        bot_a = self._create_bot("GroupBotA")
+        bot_b = self._create_bot("GroupBotB")
+        self.req("PATCH", f"/api/peers/{bot_a}", {"notify_mode": "focus"})
+        self.req("PATCH", f"/api/peers/{bot_b}", {"notify_mode": "focus"})
+        room = "grp:focus-shared"
+        self.req("POST", "/api/rooms", {"id": room, "name": "FocusGroup", "members": [human_id, bot_a, bot_b]}, status=201)
+        alerts = self.open_alerts()
+
+        self.req("POST", "/send-message", {
+            "from_id": human_id, "to_id": bot_a, "room_id": room, "text": "각자 상태 보고",
+        })
+        self.req("POST", "/send-message", {
+            "from_id": bot_a, "to_id": human_id, "room_id": room, "text": "A 정상",
+        })
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["from_id"], bot_a)
+        self.assertEqual(payload["text"], "A 정상")
+
+        self.req("POST", "/send-message", {
+            "from_id": bot_b, "to_id": human_id, "room_id": room, "text": "B 정상",
+        })
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["from_id"], bot_b)
+        self.assertEqual(payload["text"], "B 정상")
+
+        # Second message from Bot B in same window -> suppressed
+        self.req("POST", "/send-message", {
+            "from_id": bot_b, "to_id": human_id, "room_id": room, "text": "B 추가 메시지",
+        })
+        alerts.assert_no_event(0.25)
+
+    def test_hubbot_internal_message_progress_stays_silent(self) -> None:
+        human_id = self._create_human()
+        alerts = self.open_alerts()
+        # Internal progress line must NOT fire alert SSE
+        self.req("POST", "/hubbot/internal/post", {
+            "to_id": human_id, "text": "점검 진행 중...",
+        })
+        alerts.assert_no_event(0.25)
+        # Explicit incident from internal HubBot DOES fire
+        inc = self.req("POST", "/hubbot/internal/post", {
+            "to_id": human_id, "text": "[장애] hubbot-monitor",
+        })
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["id"], inc["message_id"])
 
     def test_incident_dedup_across_two_bots_and_reject_spoofed(self) -> None:
         human_id = self._create_human()

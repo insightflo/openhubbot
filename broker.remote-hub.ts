@@ -3703,6 +3703,8 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   const isDailyBriefing = body.daily_briefing === true
     || body.kind === "daily_briefing"
     || body.routine_kind === "daily_briefing";
+  const explicitNotify = body.notify === true;
+  const incidentMarker = parseIncidentMarker(text);
   const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
   // Issue #213: only outbound hubbot -> human messages stay unread until
@@ -3710,7 +3712,14 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   // so it keeps the legacy immediate-delivered behavior.
   if (!isHumanPeerId(toId)) markMessageDelivered(id);
   broadcastDashboardMessage(id);
-  if (!roomId.startsWith("peer:") && (toId === "dashboard" || isHumanPeerId(toId))) {
+  // P1 #1: Keep background progress lines / routine noise / queue drains silent.
+  // Only dispatch push/SSE from internal HubBot posts for explicit incidents,
+  // daily briefings, or explicit notify: true.
+  if (
+    !roomId.startsWith("peer:")
+    && (toId === "dashboard" || isHumanPeerId(toId))
+    && (incidentMarker !== null || isDailyBriefing || explicitNotify)
+  ) {
     dispatchBotHumanMessageAlerts({
       messageId: id,
       senderId: HUBBOT_ID,
@@ -16544,7 +16553,7 @@ function isMessageFromHuman(messageId: number): boolean {
   return row.from_id === "dashboard" || row.sender_role === "human";
 }
 
-function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number): boolean {
+function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number, senderId: string): boolean {
   const cutoffIso = new Date(Date.now() - FOCUS_HUMAN_REPLY_WINDOW_MS).toISOString();
   const lastHuman = db.query(
     `SELECT m.id FROM messages m
@@ -16559,15 +16568,13 @@ function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number): bo
   if (!lastHuman) return false;
   const priorBot = db.query(
     `SELECT 1 AS present FROM messages m
-       LEFT JOIN peers p ON p.id = m.from_id
       WHERE m.room_id = ?
         AND m.id > ?
         AND m.id < ?
         AND COALESCE(m.from_kind, '') != 'system'
-        AND m.from_id != 'dashboard'
-        AND LOWER(COALESCE(p.role, '')) != 'human'
+        AND m.from_id = ?
       LIMIT 1`,
-  ).get(targetRoom, lastHuman.id, messageId) as { present: number } | null;
+  ).get(targetRoom, lastHuman.id, messageId, senderId) as { present: number } | null;
   return !priorBot;
 }
 
@@ -16608,9 +16615,11 @@ function dispatchBotHumanMessageAlerts(params: {
     } else if (!params.isSystemNote) {
       const replyToHuman = params.replyToId !== null ? isMessageFromHuman(params.replyToId) : false;
       const firstBotReplyInHumanWindow = params.replyToId === null && !params.proactive
-        ? isFirstBotReplyInHumanWindow(params.targetRoom, params.messageId)
+        ? isFirstBotReplyInHumanWindow(params.targetRoom, params.messageId, params.senderId)
         : false;
-      const notifyKind = params.isDailyBriefing
+      // P1 #2: Only HUBBOT_ID may bypass `decisions` mode as daily_briefing.
+      const isTrustedDailyBriefing = params.senderId === HUBBOT_ID && params.isDailyBriefing;
+      const notifyKind = isTrustedDailyBriefing
         ? "daily_briefing"
         : (params.proactive ? "proactive" : "message");
       allowed = canDispatchNotify(senderMode, notifyKind, {
@@ -16618,7 +16627,7 @@ function dispatchBotHumanMessageAlerts(params: {
         firstBotReplyInHumanWindow,
         proactive: params.proactive,
         fromKind: params.isSystemNote ? "system" : "peer",
-        isDailyBriefing: params.isDailyBriefing,
+        isDailyBriefing: isTrustedDailyBriefing,
       });
     }
   }
@@ -19535,9 +19544,11 @@ function handleSendMessage(
       ? sender.alias.trim()
       : (agentRow?.name || sender.alias || sender.id);
     const targetRoom = roomId || `direct:${sender.id}`;
-    const isDailyBriefing = rawBody.daily_briefing === true
+    const isDailyBriefing = sender.id === HUBBOT_ID && (
+      rawBody.daily_briefing === true
       || rawBody.kind === "daily_briefing"
-      || rawBody.routine_kind === "daily_briefing";
+      || rawBody.routine_kind === "daily_briefing"
+    );
     dispatchBotHumanMessageAlerts({
       messageId: id,
       senderId: sender.id,
@@ -26218,21 +26229,27 @@ async function route(req: Request, url: URL): Promise<Response> {
             const targetRoom = effectiveRoomId || `direct:${senderModeId}`;
             const rawApiBody = body as Record<string, unknown>;
             const proactiveApi = rawApiBody.proactive === true || rawApiBody.proactive === 1 || rawApiBody.proactive === "true";
-            const isDailyBriefingApi = rawApiBody.daily_briefing === true
+            const isDailyBriefingApi = senderModeId === HUBBOT_ID && (
+              rawApiBody.daily_briefing === true
               || rawApiBody.kind === "daily_briefing"
-              || rawApiBody.routine_kind === "daily_briefing";
-            dispatchBotHumanMessageAlerts({
-              messageId: id,
-              senderId: senderModeId,
-              senderLabel,
-              text: body.text,
-              targetRoom,
-              replyToId: effectiveReplyToId,
-              proactive: proactiveApi,
-              isDailyBriefing: isDailyBriefingApi,
-              isSystemNote: false,
-              attachmentsCount: attachments.length,
-            });
+              || rawApiBody.routine_kind === "daily_briefing"
+            );
+            // P1 #3: Single-target POST /api/messages did NOT dispatch alerts before PR-1.
+            // Only emit here for explicit [장애]/[장애해소] incidents or trusted HubBot daily briefings.
+            if (parseIncidentMarker(body.text) !== null || isDailyBriefingApi) {
+              dispatchBotHumanMessageAlerts({
+                messageId: id,
+                senderId: senderModeId,
+                senderLabel,
+                text: body.text,
+                targetRoom,
+                replyToId: effectiveReplyToId,
+                proactive: proactiveApi,
+                isDailyBriefing: isDailyBriefingApi,
+                isSystemNote: false,
+                attachmentsCount: attachments.length,
+              });
+            }
           }
           notifyMessage(target.id, id);
           return Response.json({ ok: true, id, from_id: fromId, from_alias: fromAlias, to_id: target.id, to_alias: target.alias, room_id: effectiveRoomId, reply_to_id: effectiveReplyToId }, { status: 201 });

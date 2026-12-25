@@ -1305,12 +1305,14 @@ class HubController extends ChangeNotifier {
   bool shouldNotifyForMessage(ChatMessage msg, {required String roomId}) {
     if (roomId == 'history' || roomId.startsWith('peer:') || isBotToBotMessage(msg, classifiedRoomId: roomId) || isMySender(msg.fromId) || !isMySender(msg.toId)) return false;
     final mode = peerNotifyMode(msg.fromId);
-    final isApproval = _approvals.any((a) => a.isPending && a.relayMessageId == msg.id) || msg.text.trimLeft().startsWith('[승인요청 #');
-    if (isApproval) return canDispatchMobileAlert(mode, kind: 'approval');
-    final firstLine = msg.text.split(RegExp(r'\r?\n')).map((l) => l.trim()).firstWhere((l) => l.isNotEmpty, orElse: () => '');
-    if (RegExp(r'^\[(장애|장애해소)\]\s+\S').hasMatch(firstLine)) return canDispatchMobileAlert(mode, kind: firstLine.startsWith('[장애해소]') ? 'incident_resolve' : 'incident_open');
-    final isReply = msg.replyToId != null;
-    return canDispatchMobileAlert(mode, kind: isReply ? 'direct_reply' : 'message', isDirectReply: isReply);
+    if (_approvals.any((a) => a.isPending && a.relayMessageId == msg.id)) return canDispatchMobileAlert(mode, kind: 'approval');
+    final incidentKind = parseIncidentMarkerKindMobile(msg.text);
+    if (incidentKind != null) return canDispatchMobileAlert(mode, kind: incidentKind == 'resolve' ? 'incident_resolve' : 'incident_open');
+    final isHubBotBriefing = msg.fromId == 'hubbot' && (msg.trace?['daily_briefing'] == true || msg.trace?['kind'] == 'daily_briefing' || msg.trace?['routine_kind'] == 'daily_briefing');
+    if (isHubBotBriefing) return canDispatchMobileAlert(mode, kind: 'daily_briefing', isDailyBriefing: true);
+    final replied = msg.replyToId == null ? null : _roomMessages[roomId]?.where((m) => m.id == msg.replyToId).firstOrNull;
+    final isReplyToHuman = msg.replyToId != null && (msg.replyToFromId != null ? isMySender(msg.replyToFromId!) : (replied != null && isMySender(replied.fromId)));
+    return canDispatchMobileAlert(mode, kind: isReplyToHuman ? 'direct_reply' : 'message', isDirectReply: isReplyToHuman);
   }
 
   static String _canonicalPeerRoomId(String a, String b) {

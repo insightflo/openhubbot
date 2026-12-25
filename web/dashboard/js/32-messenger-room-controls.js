@@ -950,7 +950,8 @@ function syncNotifyModeSegmentedControl(cfg, directPeer) {
     ev.stopPropagation();
     const targetPeer = wrap._peerRef;
     if (!targetPeer) return;
-    void setPeerNotifyMode(isHubBot(targetPeer) ? 'hubbot' : targetPeer, mode, btn, 'ktmStatus');
+    const allPills = wrap.querySelectorAll ? Array.from(wrap.querySelectorAll('button[data-notify-mode]')) : [btn];
+    void setPeerNotifyMode(isHubBot(targetPeer) ? 'hubbot' : targetPeer, mode, allPills, 'ktmStatus');
    });
    wrap.append(btn);
   }
