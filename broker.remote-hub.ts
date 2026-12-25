@@ -10767,17 +10767,47 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
 
 const GENERATED_APPROVAL_MARKER_RE = /\[\s*승인요청\s*#\s*\d+\s*\]/gi;
 const EXPLICIT_APPROVAL_MARKER_RE = /\[\s*승인요청\s*\]|\[\s*approval\s*\]/i;
-const WAITING_FOR_HUMAN_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:중|대기|필요|후|요청|받(?:아야|고|은\s*(?:뒤|후)|기\s*전))|awaiting\s+(?:ceo|human|user|owner)\s+(?:approval|confirmation)/i;
+const WAITING_FOR_HUMAN_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:중|대기|필요|후|요청|부탁|받(?:아야|고|은\s*(?:뒤|후)|기\s*전))|awaiting\s+(?:ceo|human|user|owner)\s+(?:approval|confirmation)/i;
 const COMPLETED_APPROVAL_RE = /(?:대표님|CEO|사용자)[^.!?\n]{0,30}?(?:(?:승인|확인)\s*(?:났|완료|됨|됐|받았|하셨|했|주셨)|직접\s*승인|이미\s*승인)|(?:승인\s*(?:하셨|했|주셨)|확인\s*하셨|직접\s*승인|이미\s*승인)|지시하신\s*건|전달(?:했어|드렸|완료)/i;
 const CONDITIONAL_BOT_INSTRUCTION_RE = /(?:있으면|없으면|필요\s*시|경우(?:에는|에)?|걸리면|막히면|나오면|발생하면|요구\s*시)/i;
 const CONDITIONAL_FUTURE_APPROVAL_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:(?:후|받고|받은\s*(?:뒤|후))|(?:요청|필요)\s*(?:할|하겠|합니다|해요|함))/i;
 
+function stripQuotedAndCodeText(text: string): string {
+  const out: string[] = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmedStart = rawLine.trimStart();
+    if (fenceChar) {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmedStart)) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openMatch = trimmedStart.match(/^(`{3,}|~{3,})/);
+    if (openMatch) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      continue;
+    }
+    if (trimmedStart.startsWith(">")) continue;
+    out.push(rawLine);
+  }
+  return out
+    .join("\n")
+    .replace(/(`{2,})[\s\S]*?\1/g, " ")
+    .replace(/`[^`\n]*`/g, " ");
+}
+
 function detectHumanApprovalSignal(text: string): { explicit: boolean; waiting: boolean; clause: string } {
-  const withoutGenerated = text.replace(GENERATED_APPROVAL_MARKER_RE, "");
+  const sanitized = stripQuotedAndCodeText(text);
+  const withoutGenerated = sanitized.replace(GENERATED_APPROVAL_MARKER_RE, "");
   const explicit = EXPLICIT_APPROVAL_MARKER_RE.test(withoutGenerated);
   let waiting = false;
   let matchedClause = "";
-  for (const rawClause of text.split(/[.!?\n]+/)) {
+  for (const rawClause of sanitized.split(/[.!?\n]+/)) {
     const clause = rawClause.trim();
     if (!clause) continue;
     if (
@@ -10860,7 +10890,24 @@ function processHumanApprovalSignalForMessage(input: {
   if (!input.roomId || !input.roomId.startsWith("peer:")) return;
   const targetRole = (input.target.role ?? "").toLowerCase();
   if (targetRole === "human" || input.target.id === "dashboard") return;
-  if (!signal.explicit && !signal.waiting) return;
+  if (!signal.explicit) {
+    if (!signal.waiting) return;
+    try {
+      enqueueBriefingItem(db, {
+        kind: "approval_mention",
+        priority: 2,
+        bot_id: sender.id,
+        source_room_id: input.roomId,
+        source_message_id: input.messageId,
+        title: deriveApprovalTitle(input.text),
+        summary: (signal.clause || input.text.trim()).slice(0, 300),
+        dedup_key: `approval_mention:${sender.id}:${input.roomId}`,
+      });
+    } catch (error) {
+      console.warn("[briefing] enqueue approval_mention failed:", error);
+    }
+    return;
+  }
   if (hasRecentPendingApprovalForRoom(sender.id, input.roomId)) return;
   if (hasRecentDirectHumanMessage(sender.id)) return;
   const requester = getPeer(sender.id);

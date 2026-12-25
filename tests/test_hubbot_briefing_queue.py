@@ -615,6 +615,73 @@ class BriefingQueueBrokerTests(unittest.TestCase):
         self.assertIn("리뷰 대기", msg_text)
         self.assertIn("빌드 결과", msg_text)
 
+    def test_pr3b_peer_verbal_enqueues_briefing_and_quoted_markers_ignored(self) -> None:
+        bot_a = self.req("POST", "/api/peers", {"alias": "BotA", "role": "openbot"}, status=201)["id"]
+        bot_b = self.req("POST", "/api/peers", {"alias": "BotB", "role": "openbot"}, status=201)["id"]
+        bot_c = self.req("POST", "/api/peers", {"alias": "BotC", "role": "openbot"}, status=201)["id"]
+        human = self.req("POST", "/api/peers", {"alias": "CEO", "role": "human"}, status=201)["id"]
+        peer_ab = f"peer:{min(bot_a, bot_b)}:{max(bot_a, bot_b)}"
+        peer_bc = f"peer:{min(bot_b, bot_c)}:{max(bot_b, bot_c)}"
+
+        # 1. Verbal CEO-check mention in peer:* -> 0 approval cards, 1 approval_mention briefing item (deduped)
+        self.req(
+            "POST",
+            "/send-message",
+            {"from_id": bot_a, "to_id": bot_b, "room_id": peer_ab, "text": "배포 초안 완료, 대표님 확인 부탁드립니다"},
+        )
+        self.req(
+            "POST",
+            "/send-message",
+            {"from_id": bot_a, "to_id": bot_b, "room_id": peer_ab, "text": "최신 초안입니다. 대표님 확인 부탁드립니다"},
+        )
+        approvals = self.req("GET", "/api/approvals?status=pending")["approvals"]
+        self.assertEqual(len(approvals), 0)
+        pending = self.req("GET", "/api/hubbot/internal/briefing-items")
+        self.assertEqual(pending["total_pending"], 1)
+        item = pending["items"][0]
+        self.assertEqual(item["kind"], "approval_mention")
+        self.assertEqual(item["priority"], 2)
+        self.assertEqual(item["bot_id"], bot_a)
+        self.assertEqual(item["source_room_id"], peer_ab)
+        self.assertEqual(item["dedup_key"], f"approval_mention:{bot_a}:{peer_ab}")
+
+        # 2. Quoted / fenced / inline-code markers in peer:* -> 0 approvals and 0 extra briefing items
+        quoted_samples = [
+            "설명용 예시: `[승인요청]` 태그는 이렇게 씁니다.",
+            "```md\n[승인요청] 코드 블록 안 예시\n대표님 확인 부탁드립니다\n```",
+            "~~~\n[승인요청] 틸드 블록 안 예시\n~~~",
+            "> [승인요청] 인용구 안 예시\n> 대표님 확인 부탁드립니다",
+        ]
+        for text in quoted_samples:
+            self.req(
+                "POST",
+                "/send-message",
+                {"from_id": bot_b, "to_id": bot_c, "room_id": peer_bc, "text": text},
+            )
+        self.assertEqual(len(self.req("GET", "/api/approvals?status=pending")["approvals"]), 0)
+        self.assertEqual(self.req("GET", "/api/hubbot/internal/briefing-items")["total_pending"], 1)
+
+        # 3. Direct human message quoting [승인요청] inside code block / inline / quote -> 0 approval cards
+        for text in quoted_samples:
+            self.req(
+                "POST",
+                "/send-message",
+                {"from_id": bot_b, "to_id": human, "room_id": f"direct:{bot_b}", "text": text},
+            )
+        self.assertEqual(len(self.req("GET", "/api/approvals?status=pending")["approvals"]), 0)
+
+        # 4. Explicit [승인요청] in peer:* -> 1 approval card created
+        self.req(
+            "POST",
+            "/send-message",
+            {"from_id": bot_c, "to_id": bot_b, "room_id": peer_bc, "text": "[승인요청] 배포 승인"},
+        )
+        approvals_after = self.req("GET", "/api/approvals?status=pending")["approvals"]
+        self.assertEqual(len(approvals_after), 1)
+        self.assertEqual(approvals_after[0]["requester_id"], bot_c)
+        self.assertEqual(approvals_after[0]["source_room_id"], peer_bc)
+        self.assertEqual(approvals_after[0]["title"], "배포 승인")
+
 
 if __name__ == "__main__":
     unittest.main()
