@@ -2309,7 +2309,7 @@ function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   if (fromId !== HUBBOT_ID) return false;
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
-  // Not HubBot's own words; HubBot still sees them in recent_messages and pending_approvals.
+  // Not HubBot's own words; HubBot still sees them in pending_approvals or recent_messages.
   if (HUBBOT_FRONTED_MESSAGE_RE.test(trimmed)) return true;
   if (HUBBOT_HISTORY_NOISE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true;
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
@@ -2998,7 +2998,14 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
   const safeLimit = Math.min(50, Math.max(1, Math.round(limit)));
   const rawLimit = Math.max(safeLimit * 3, 64);
   const rows = db.query(
-    `${messageProjection} WHERE m.room_id = ? ORDER BY m.id DESC LIMIT ?`,
+    // Cards fronted for other bots are in pending_approvals, and their decision shows up
+    // as cross-room activity; repeating them here would push real conversation out.
+    `${messageProjection} WHERE m.room_id = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM human_approvals fa
+          WHERE fa.relay_message_id = m.id AND fa.requester_id != '${HUBBOT_ID}'
+       )
+     ORDER BY m.id DESC LIMIT ?`,
   ).all(HUBBOT_ROOM_ID, rawLimit) as MessageRow[];
   const cleanRows = rows
     .filter((row) => !isHubBotTransientFillerText(row.text ?? ""))
