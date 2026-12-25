@@ -3116,10 +3116,7 @@ class _ActivityCenterSheetState extends State<_ActivityCenterSheet> {
                                       );
                                       final typing = c.typingPeersForRoom(rid);
                                       final subtitleText = typing.isNotEmpty
-                                          ? s.t(
-                                              '${typing.first.name} 입력 중…',
-                                              '${typing.first.name} typing…',
-                                            )
+                                          ? '${typing.first.name} · ${typing.first.label}'
                                           : (latest != null &&
                                                     latest.text
                                                         .trim()

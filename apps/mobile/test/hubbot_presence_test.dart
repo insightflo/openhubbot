@@ -251,7 +251,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('작업 중'), findsWidgets);
-      expect(find.textContaining('입력 중…'), findsWidgets);
+      expect(find.textContaining('업무 정리 중'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
 
@@ -281,7 +281,7 @@ void main() {
         find.byKey(const ValueKey('chats-hubbot-typing-preview')),
         findsOneWidget,
       );
-      expect(find.textContaining('입력 중…'), findsOneWidget);
+      expect(find.textContaining('업무 정리 중'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 
@@ -312,7 +312,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('작업 중'), findsOneWidget);
-      expect(find.textContaining('입력 중…'), findsOneWidget);
+      expect(find.textContaining('업무 정리 중'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       await tester.tap(find.byKey(const ValueKey('peers-hubbot-card')));

@@ -2743,8 +2743,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           : modeLabel;
       if (hubbot?.isWorking == true) {
         final detail = hubbot!.activityDetail.trim();
-        subtitleText =
-            '$base · ${s.t('입력 중…', 'Typing…')}${detail.isNotEmpty ? ' · $detail' : ''}';
+        subtitleText = detail.isNotEmpty ? detail : s.t('작업 중…', 'Working…');
         subtitleColor = isDark ? AppColors.cyan : const Color(0xFF075985);
       } else {
         subtitleText = base;
@@ -2770,9 +2769,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       } else if (directPeer.isBackendDegraded) {
         subtitleText = s.t('API 끊김', 'API Degraded');
         subtitleColor = isDark ? AppColors.amber : const Color(0xFF92400E);
-      } else if (directPeer.isWaiting ||
-          directPeer.isWorking ||
-          directPeer.isOnline) {
+      } else if (typingPeers.any((t) => t.phase == 'working')) {
+        subtitleText = s.t('● 작업 중', '● Working');
+        subtitleColor = isDark ? AppColors.cyan : const Color(0xFF075985);
+      } else if (directPeer.isOnline) {
         subtitleText = s.t('● 온라인', '● Online');
         subtitleColor = isDark
             ? AppColors.livePillText
@@ -2800,12 +2800,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     }
 
     final liveWorkItems = _collectLiveWorkItems(widget.controller, members);
-    final hasWorkingMember = members.any(
-      (b) =>
-          b.isOnline && !b.isHuman && !b.muted && (b.isWorking || b.isWaiting),
-    );
     final hasInterruptibleBot =
-        !isHistory && (hasWorkingMember || typingPeers.isNotEmpty);
+        !isHistory &&
+        (liveWorkItems.any((item) => !item.isSubAgent) ||
+            typingPeers.isNotEmpty);
     // Avoid duplicating typing/working indicators in the chat list when the
     // unified bottom _LiveWorkStatusBar is already showing active work.
     final liveWorkKeys = <String>{for (final item in liveWorkItems) item.key};
@@ -2814,8 +2812,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         ? typingPeers
               .where(
                 (t) =>
-                    t.phase != 'working' &&
-                    t.phase != 'waiting' &&
                     !liveWorkKeys.contains('peer:${t.peer.id}') &&
                     !liveWorkNames.contains(t.name),
               )

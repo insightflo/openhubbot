@@ -40,6 +40,7 @@ import {
 } from "./broker/notify_policy";
 import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
+import { createInferredActivity } from "./broker/inferred_activity";
 import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
 import {
   createVaultModule,
@@ -1573,7 +1574,7 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
   const inTurn = hubBotActivity === "working";
   const activityDetail = inTurn
     ? (hubBotActivityDetail || "메시지를 처리하는 중…")
-    : (jobs[0] ? `작업 중: ${jobs[0].title || "맡기신 일"}`.slice(0, 120) : "");
+    : (jobs[0] ? `${jobs[0].title.slice(0, 80) || "맡기신 일"} · 작업 중…` : "");
   const workingRooms = [...new Set([...(inTurn ? hubBotActiveTurns.keys() : []), ...jobs.map((job) => job.room_id)])];
   // Additive skill summary is exposed once the skill pack has explicit state
   // (toggle/dream/evolution) so the legacy 27-field snapshot contract remains
@@ -17406,6 +17407,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
       }
     }
   }
+  if (fromKind !== "system") noteMessageSent(fromId, toId, roomId);
   return messageId;
 }
 
@@ -20134,6 +20136,19 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
   return { ok: true, peer_id: peer.id, seq, requested_at: requestedAt, room_id: roomId };
 }
 
+/** "Stop" on HubBot's working sign: ends its jobs for that room, or the turn that is still going. */
+async function handleInterruptHubBot(body: Record<string, unknown>): Promise<Response> {
+  const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
+  const jobs = hubBotBackgroundWork.jobs().filter((job) => job.room_id === roomId);
+  const results = await Promise.all(jobs.map((job) =>
+    callRustHubBot<unknown>("POST", `/internal/jobs/${job.id}/cancel`, { reason: "user_stop" }, { timeoutMs: 5_000 })));
+  if (!jobs.length) hubBotActiveTurns.get(roomId)?.controller.abort("user_stop");
+  await hubBotBackgroundWork.refresh();
+  if (jobs.length && !results.some((result) => result.ok && result.status < 300)) return rustRuntimeUnavailableResponse();
+  broadcastSnapshot();
+  return Response.json({ ok: true, peer_id: HUBBOT_ID, stopped_jobs: jobs.map((job) => job.id), room_id: roomId });
+}
+
 type PeerReconnectMode = "probe" | "restart";
 const peerReconnectState = new Map<string, { seq: number; mode: PeerReconnectMode; requested_at: string }>();
 let nextReconnectSeq = Date.now();
@@ -20784,6 +20799,14 @@ function dashboardPeers() {
     if (peer.status !== "online" || (peer.activity && peer.activity !== "idle" && staleActivity)) {
       peer.activity = "idle";
       peer.activity_detail = "";
+    }
+    if (peer.status === "online" && !peer.activity_updated_at && peer.kind !== "openbot-host") {
+      const since = inferredActivity.workingSince(peer.id);
+      if (since !== null) {
+        peer.activity = "working";
+        peer.activity_detail = "메시지를 확인하고 있어요";
+        peer.activity_updated_at = new Date(since).toISOString();
+      }
     }
     if (peer.status === "online" && isAssignableWorkerBot(peer as unknown as HubBotPeerView)) {
       const reason = computePeerPresenceReason(peer, pendingApprovalsByRequester, activeTasksByAssignee);
@@ -22210,10 +22233,6 @@ function notifyMessage(peerId: string, messageId: number) {
 function broadcastDashboardMessage(messageId: number): void {
   const row = selectMessageById.get(messageId) as MessageRow | null;
   const message = row ? toMessage(row) : null;
-  // A job ends with a message; do not wait for the next look.
-  if (row?.from_id === HUBBOT_ID && hubBotBackgroundWork.jobs().length) {
-    setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
-  }
   emitDelta("message", message);
   if (!dashboardSubscribers.size) return;
   for (const controller of dashboardSubscribers) push(controller, event("message", message));
@@ -22233,8 +22252,34 @@ function broadcastDashboardMessageDeleted(payload: {
   for (const controller of dashboardSubscribers) push(controller, data);
 }
 
+/** Stands in for bots that never send `/activity`; see `broker/inferred_activity.ts`. */
+const inferredActivity = createInferredActivity({
+  ttlMs: Math.max(100, Number(process.env.PEERS_INFERRED_ACTIVITY_TTL_MS) || 3 * 60_000),
+  onChange: () => broadcastSnapshot(),
+});
+
+/** Called for every stored message: an answer ends work, or a job. */
+function noteMessageSent(fromId: string, toId: string, roomId: string | null): void {
+  if (fromId === HUBBOT_ID) {
+    // A job ends with a message; do not wait for the next look.
+    if (hubBotBackgroundWork.jobs().length) setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
+  } else if (!isHumanPeerId(fromId)) {
+    if (isHumanPeerId(toId) || isHumanVisibleRoom(roomId)) inferredActivity.answered(fromId);
+    else inferredActivity.acted(fromId);
+  }
+}
+
+function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
+  for (const row of rows) {
+    if (row.to_id === HUBBOT_ID || isHumanPeerId(row.to_id)) continue;
+    const message = selectMessageById.get(row.id) as MessageRow | null;
+    if (message && isHumanPeerId(message.from_id)) inferredActivity.pickedUp(row.to_id);
+  }
+}
+
 function broadcastDashboardMessagesDelivered(rows: DeliveredTransitionRow[]): void {
   if (rows.length === 0) return;
+  noteMessagesPickedUp(rows);
   const payload = { ids: rows.map((row) => row.id), items: rows };
   emitDelta("message_delivered", payload);
   if (!dashboardSubscribers.size) return;
@@ -24335,6 +24380,8 @@ async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: st
           ? (params.arguments as Record<string, unknown>)
           : {};
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
+        // Looking things up is not work by itself: some bots do it on a timer.
+        if (boundPeerId && !/^(check|list|get)_/.test(toolName)) inferredActivity.acted(boundPeerId);
         try {
           const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender);
           return {
@@ -25911,7 +25958,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     const peerInterruptRoute = /^\/api\/peers\/([^/]+)\/interrupt$/.exec(path);
     if (method === "POST" && peerInterruptRoute) {
       const payload = await readOptionalJsonObject(req);
-      return Response.json(handleInterruptPeer(decodeURIComponent(peerInterruptRoute[1]), payload));
+      const peerId = decodeURIComponent(peerInterruptRoute[1]);
+      if (peerId === HUBBOT_ID) return await handleInterruptHubBot(payload);
+      return Response.json(handleInterruptPeer(peerId, payload));
     }
     const messageItemRoute = /^\/api\/messages\/(\d+)$/.exec(path);
     if (method === "DELETE" && messageItemRoute) {

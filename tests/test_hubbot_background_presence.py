@@ -21,6 +21,7 @@ class EngineMock:
         self.active: list[dict[str, Any]] = []
         self.down = False
         self.looks = 0
+        self.cancelled: list[str] = []
         self.on_turn: Any = lambda _body: {"ok": True, "text": "네."}
         outer = self
 
@@ -46,6 +47,9 @@ class EngineMock:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.path.endswith("/cancel"):
+                    outer.cancelled.append(self.path)
+                    outer.active = []
                 self.reply(200, outer.on_turn(body) if self.path == "/internal/turn" else {"ok": True})
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -92,7 +96,7 @@ class HubBotBackgroundPresenceTests(HubBotOpsTestCase):
 
         self.engine.on_turn = turn
         self.ask()
-        _wait_for(lambda: "작업 중: 느려진 원인 찾기" == self.hubbot()["activity_detail"], description="the job shows")
+        _wait_for(lambda: "느려진 원인 찾기 · 작업 중…" == self.hubbot()["activity_detail"], description="the job shows")
 
     def test_a_job_keeps_the_sign_on_until_it_ends(self) -> None:
         idle = self.hubbot()
@@ -115,6 +119,16 @@ class HubBotBackgroundPresenceTests(HubBotOpsTestCase):
         self.start_job()
         self.engine.down = True
         _wait_for(lambda: self.hubbot()["activity"] == "idle", description="the sign goes off without answers")
+
+    def test_stop_ends_the_job_of_that_room(self) -> None:
+        self.start_job()
+        status, _ = self.request("POST", "/api/peers/hubbot/interrupt", {"room_id": "grp:other"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.engine.cancelled, [])
+        status, payload = self.request("POST", "/api/peers/hubbot/interrupt", {"room_id": "direct:hubbot"})
+        self.assertEqual((status, payload["stopped_jobs"]), (200, [7]))
+        self.assertEqual(self.engine.cancelled, ["/internal/jobs/7/cancel"])
+        self.assertEqual(self.hubbot()["activity"], "idle")
 
     def test_one_missed_answer_does_not_flicker(self) -> None:
         self.start_job()

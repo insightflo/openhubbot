@@ -195,7 +195,6 @@ class _LiveWorkItem {
   final DateTime? updatedAt;
   final bool isSubAgent;
   final String hostLabel;
-
   bool get isWaiting => activity == 'waiting';
 }
 
@@ -203,6 +202,7 @@ List<_LiveWorkItem> _collectLiveWorkItems(
   HubController controller,
   List<PeerInfo> members,
 ) {
+  if (!controller.hearsHub) return const [];
   final items = <_LiveWorkItem>[];
   final seenAgentKeys = <String>{};
   final hostIds = <String>{};

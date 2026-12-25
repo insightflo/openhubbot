@@ -2481,9 +2481,9 @@ class _ChatsTabState extends State<ChatsTab> {
                   '내 봇·업무·설정을 안내하는 기본 내장 AI',
                   'Built-in AI guide for bots, tasks & settings',
                 ));
-    final preview = isWorking
-        ? '${s.t('입력 중…', 'Typing…')}${activityDetail.isNotEmpty ? ' · $activityDetail' : ''}'
-        : rawPreview;
+    final preview = !isWorking
+        ? rawPreview
+        : (activityDetail.isNotEmpty ? activityDetail : s.t('작업 중…', 'Working…'));
     final attentionPill = hubBotAttentionCount == 0
         ? null
         : Container(
@@ -3005,18 +3005,16 @@ class _ChatsTabState extends State<ChatsTab> {
         'working' => isDark ? AppColors.cyan : AppColors.cyanLightText,
         _ => isDark ? AppColors.teal : AppColors.lightTeal,
       };
-      final typingText = isDirect
-          ? switch (first.phase) {
-              'waiting' => s.t('승인 대기 중…', 'Awaiting approval…'),
-              'queued' => s.t('메시지 전달 중…', 'Delivering message…'),
-              _ => s.t('답변 입력 중…', 'Typing…'),
-            }
-          : (typing.length == 1
-                ? s.t('${first.name} 입력 중…', '${first.name} is typing…')
-                : s.t(
-                    '${first.name} 외 ${typing.length - 1}명 입력 중…',
-                    '${first.name} +${typing.length - 1} typing…',
-                  ));
+      final doing = switch (first.phase) {
+        'waiting' => s.t('승인 대기 중…', 'Awaiting approval…'),
+        'queued' => s.t('메시지 전달 중…', 'Delivering message…'),
+        'thinking' => s.t('답변 준비 중…', 'Preparing reply…'),
+        _ => s.t('작업 중…', 'Working…'),
+      };
+      final others = typing.length == 1
+          ? ''
+          : s.t(' 외 ${typing.length - 1}명', ' +${typing.length - 1}');
+      final typingText = isDirect ? doing : '${first.name}$others · $doing';
       typingPreview = Row(
         children: [
           TypingDots(color: phaseColor, size: 4),

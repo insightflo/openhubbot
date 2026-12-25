@@ -1063,8 +1063,9 @@ export function buildHubBotSnapshot(input: HubBotSnapshotInput): Record<string, 
     ...(input.activityUpdatedAt !== null && input.activityUpdatedAt !== undefined
       ? { activity_updated_at: input.activityUpdatedAt }
       : {}),
-    // Only while HubBot works for somebody, so an idle snapshot stays as it was.
-    ...(input.workingRooms?.length ? { working_rooms: input.workingRooms } : {}),
+    // Only while HubBot works, so an idle snapshot stays as it was. Empty when
+    // it works for no room, such as its own checks.
+    ...(input.activity === "working" && input.workingRooms ? { working_rooms: input.workingRooms } : {}),
     summary: HUBBOT_SUMMARY,
     mode: input.mode,
     provider: input.config.provider || "none",

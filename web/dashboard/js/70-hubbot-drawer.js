@@ -113,7 +113,7 @@ function hubBotModeStatusLine(hb) {
 }
 function hubBotActivityLine(hb) {
  if (!hb) return '';
- if (hb.activity === 'working') return t('작업 중', 'Working') + (text(hb.activity_detail).trim() ? ' · ' + clipText(hb.activity_detail, 42) : '');
+ if (hb.activity === 'working') return clipText(text(hb.activity_detail).trim(), 42) || t('작업 중…', 'Working…');
  if (hb.online === false) return t('오프라인', 'Offline');
  const reason = deriveHubBotPresenceReason(hb);
  if (reason) return presenceReasonLabel(reason);

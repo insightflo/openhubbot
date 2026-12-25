@@ -178,7 +178,7 @@ class HubBotPresenceWebBehaviorTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
 
-    def _harness(self, assertions: str, *, with_topology: bool = False) -> dict:
+    def _harness(self, assertions: str, *, with_topology: bool = False, prelude: str = "") -> dict:
         functions = [
             _extract_function(self.html, "hubBotPeer"),
             _extract_function(self.html, "roomTypingPeers"),
@@ -203,6 +203,7 @@ class HubBotPresenceWebBehaviorTests(unittest.TestCase):
             "function hubBotSnapshot() { return hbSnapshot; }\n"
             + "\n\n".join(functions)
             + "\n\n"
+            + prelude
             + assertions
         )
         return _run_node_json(script)
@@ -239,7 +240,51 @@ console.log(JSON.stringify({ direct, group, idle, noStamp, noDetail }));
         self.assertEqual(result["group"][0]["id"], "hubbot")
         self.assertEqual(result["idle"], [], "idle HubBot must not emit a typing entry")
         self.assertGreater(result["noStamp"][0]["since"], 0, "older hubs fall back to Date.now()")
-        self.assertEqual(result["noDetail"][0]["label"], "입력 중…")
+        self.assertEqual(result["noDetail"][0]["label"], "작업 중…")
+
+    def test_the_sign_follows_the_hub_not_the_clock(self) -> None:
+        result = self._harness(
+            """
+const bot = { id: 'b1', status: 'online', role: 'bot', display_name: '봇', activity: 'working' };
+const now = Date.now(), ago = ms => new Date(now - ms).toISOString();
+const run = ({ since, asked, answered, room = 'direct:b1', connected = true, snapshot = null }) => {
+ globalThis.live = connected; hbSnapshot = snapshot;
+ const cfg = { id: room, type: room.startsWith('grp:') ? 'group' : 'direct', members: ['b1', 'hubbot'] };
+ const msgs = [];
+ if (asked != null) msgs.push({ from_id: 'me', to_id: 'b1', sent_at: ago(asked), delivered: 1 });
+ if (answered != null) msgs.push({ from_id: 'b1', to_id: 'me', sent_at: ago(answered), delivered: 1 });
+ globalThis.since = now - since;
+ return roomTypingPeersFor(cfg, msgs, bot).map(row => row.id + ':' + row.phase);
+};
+const MIN = 60000, hb = { id: 'hubbot', activity: 'working', activity_detail: '', online: true };
+console.log(JSON.stringify({
+ long: run({ since: 9 * MIN, asked: 10 * MIN }),
+ longInGroup: run({ since: 9 * MIN, asked: 10 * MIN, room: 'grp:x' }),
+ afterNote: run({ since: 9 * MIN, asked: 10 * MIN, answered: 8 * MIN }),
+ justAnswered: run({ since: MIN, asked: MIN, answered: 1000 }),
+ cutOff: run({ since: MIN, asked: MIN, connected: false }),
+ hubbotHere: run({ since: MIN, answered: 1, room: 'grp:x', snapshot: { ...hb, working_rooms: ['grp:x'] } }),
+ hubbotElsewhere: run({ since: MIN, answered: 1, room: 'grp:x', snapshot: { ...hb, working_rooms: ['grp:y'] } }),
+}));
+""",
+            prelude=(
+                "const roomTypingPeersFor = (cfg, msgs, bot) => new Function('peers','peerActivity','isMeSender','peerLabel','cfg','msgs',"
+                "'const {t,text,online,isHuman,isMuted,linkEndpointId,delivered,hubBotSnapshot,hubBotPeer,"
+                "AFTER_ANSWER_QUIET_MS,INFERRED_ROOM_TYPING_WINDOW_MS} = globalThis.env; const live = globalThis.live; '"
+                "+ roomTypingPeers.toString() + '; return roomTypingPeers(cfg, msgs);')("
+                "() => [bot], () => ({ state: 'working', detail: '', since: globalThis.since, explicit: true }), id => id === 'me',"
+                " peer => peer.display_name, cfg, msgs);\n"
+                "globalThis.env = {t,text,online,isHuman,isMuted,linkEndpointId,delivered,hubBotSnapshot,hubBotPeer,"
+                "AFTER_ANSWER_QUIET_MS:3000,INFERRED_ROOM_TYPING_WINDOW_MS:45000};\n"
+            ),
+        )
+        self.assertEqual(result["long"], ["b1:working"])
+        self.assertEqual(result["longInGroup"], ["b1:working"])
+        self.assertEqual(result["afterNote"], ["b1:working"], "a note on the way is not the end of the work")
+        self.assertEqual(result["justAnswered"], [])
+        self.assertEqual(result["cutOff"], [])
+        self.assertIn("hubbot:working", result["hubbotHere"])
+        self.assertNotIn("hubbot:working", result["hubbotElsewhere"])
 
     def test_topology_peers_appends_managed_hubbot_by_filter(self) -> None:
         result = self._harness(
