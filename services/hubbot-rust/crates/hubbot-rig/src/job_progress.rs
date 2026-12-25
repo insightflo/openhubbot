@@ -7,7 +7,7 @@
 
 use crate::jobs::{
     HubBotJobInput, HubBotJobKind, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool,
-    WorkingPlan, truncate_chars_exact,
+    WorkingPlan, query_card_jobs, truncate_chars_exact,
 };
 use crate::live_turn::{TurnLiveSnapshot, tool_activity};
 use chrono::Utc;
@@ -149,36 +149,34 @@ impl WorkSessionPool {
 
     /// Record that the person is fine with the off-request part.
     pub fn accept_job_direction(&self, job_id: i64) -> Result<(), JobsError> {
-        if let Some(telemetry) = self.live_turns().for_job(job_id) {
-            telemetry.accept_direction();
-        }
-        let current = stored_progress(&self.lock_db(), &[job_id])?.remove(&job_id);
-        match current.and_then(|progress| progress.direction) {
-            Some(direction) if direction.state == DirectionState::OffRequest => self
-                .save_job_direction(
+        let record = || {
+            let direction = stored_progress(&self.lock_db(), job_id, 1)?
+                .remove(&job_id)
+                .and_then(|progress| progress.direction)
+                .filter(|direction| direction.state == DirectionState::OffRequest);
+            match direction {
+                Some(direction) => self.save_job_direction(
                     job_id,
                     &JobDirection::new(DirectionState::Accepted, direction.note),
                 ),
-            _ => Ok(()),
+                None => Ok(()),
+            }
+        };
+        match self.live_turns().for_job(job_id) {
+            Some(telemetry) => telemetry.accept_direction(record),
+            None => record(),
         }
     }
 
     /// Newest cards first.
     pub fn job_cards(&self, limit: usize) -> Result<JobCards, JobsError> {
-        let ids = {
+        let (jobs, mut stored) = {
             let conn = self.lock_db();
-            let mut statement = conn
-                .prepare("SELECT job_id FROM hubbot_job_progress ORDER BY job_id DESC LIMIT ?")?;
-            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            statement
-                .query_map(params![limit], |row| row.get::<_, i64>(0))?
-                .collect::<Result<Vec<_>, _>>()?
+            (
+                query_card_jobs(&conn, limit)?,
+                stored_progress(&conn, i64::MAX, limit)?,
+            )
         };
-        let mut jobs = Vec::with_capacity(ids.len());
-        for id in &ids {
-            jobs.extend(self.get_job(*id)?);
-        }
-        let mut stored = stored_progress(&self.lock_db(), &ids)?;
         let live = self.live_turns();
         let mut result = JobCards::default();
         for job in &jobs {
@@ -194,28 +192,28 @@ impl WorkSessionPool {
     }
 }
 
+/// Progress of the newest `limit` jobs up to `newest_id`.
 fn stored_progress(
     conn: &Connection,
-    job_ids: &[i64],
+    newest_id: i64,
+    limit: usize,
 ) -> Result<HashMap<i64, StoredProgress>, JobsError> {
     let mut statement = conn.prepare(
-        "SELECT request_message_id, plan_json, direction_json
-         FROM hubbot_job_progress WHERE job_id = ?",
+        "SELECT job_id, request_message_id, plan_json, direction_json
+         FROM hubbot_job_progress WHERE job_id <= ? ORDER BY job_id DESC LIMIT ?",
     )?;
-    let mut rows = HashMap::new();
-    for job_id in job_ids {
-        let row = statement
-            .query_row(params![job_id], |row| {
-                Ok(StoredProgress {
-                    request_message_id: row.get(0)?,
-                    plan: parse_column(row.get(1)?),
-                    direction: parse_column(row.get(2)?),
-                })
-            })
-            .optional()?;
-        rows.extend(row.map(|row| (*job_id, row)));
-    }
-    Ok(rows)
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = statement.query_map(params![newest_id, limit], |row| {
+        Ok((
+            row.get(0)?,
+            StoredProgress {
+                request_message_id: row.get(1)?,
+                plan: parse_column(row.get(2)?),
+                direction: parse_column(row.get(3)?),
+            },
+        ))
+    })?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
 }
 
 /// A damaged column hides that part of the card, never the whole list.

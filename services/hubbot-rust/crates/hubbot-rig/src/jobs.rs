@@ -1487,11 +1487,13 @@ impl WorkSessionPool {
         E: JobExecutor,
     {
         validate_input(&input)?;
+        // Read before the database lock: a turn's lock always comes first.
+        let request_message_id = current_request_message_id();
         let id = {
             let conn = self.inner.lock_db();
             let id = insert_job_row(&conn, &input, HubBotJobStatus::Queued, false)?;
             if is_card_job(&input) {
-                insert_progress_row(&conn, id, current_request_message_id())?;
+                insert_progress_row(&conn, id, request_message_id)?;
             }
             id
         };
@@ -1522,15 +1524,18 @@ impl WorkSessionPool {
     {
         input.kind = HubBotJobKind::DetachedTurn;
         validate_input(&input)?;
+        // Read before the database lock: a turn's lock always comes first.
+        let request_message_id = telemetry.request_message_id();
+        let watched = is_card_job(&input);
         let id = {
             let conn = self.inner.lock_db();
             let id = insert_job_row(&conn, &input, HubBotJobStatus::Running, true)?;
-            if is_card_job(&input) {
-                insert_progress_row(&conn, id, telemetry.request_message_id())?;
-                telemetry.set_watched(true);
+            if watched {
+                insert_progress_row(&conn, id, request_message_id)?;
             }
             id
         };
+        telemetry.set_watched(watched);
         // The turn may have written its steps before it became a job.
         telemetry.set_job_id(id);
         if let Some(plan) = telemetry.job_plan() {
@@ -3346,6 +3351,21 @@ fn query_optional_record(conn: &Connection, id: i64) -> Result<Option<HubBotJobR
     } else {
         Ok(None)
     }
+}
+
+/// Newest jobs that get a card in chat.
+pub(crate) fn query_card_jobs(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<HubBotJobRecord>, JobsError> {
+    let mut statement = conn.prepare(&format!(
+        "{JOB_SELECT} WHERE id IN (
+            SELECT job_id FROM hubbot_job_progress ORDER BY job_id DESC LIMIT ?
+        ) ORDER BY id DESC"
+    ))?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = statement.query_map(params![limit], record_from_row)?;
+    rows.collect::<Result<_, _>>().map_err(Into::into)
 }
 
 fn query_batch_records(

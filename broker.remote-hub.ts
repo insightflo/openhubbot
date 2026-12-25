@@ -2333,7 +2333,7 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
   const runtime = hubBotRuntime();
   const timeoutMs = hubBotRustTimeoutMs(5_000);
   if (sub === "/jobs" && method === "GET") {
-    const cardView = url.searchParams.get("view") === "card";
+    const cardView = url.searchParams.get("view")?.trim() === "card";
     if (runtime !== "rust") {
       return Response.json({ ok: true, jobs: [], runtime: "bun" }, { headers: { "Cache-Control": "no-store" } });
     }
