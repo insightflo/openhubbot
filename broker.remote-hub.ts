@@ -54,6 +54,7 @@ import {
 import { createWatchersModule, type WatcherRow } from "./broker/watchers";
 import { createTelegramModule, type TelegramInboundEvent } from "./broker/telegram";
 import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
+import { createGdriveModule } from "./broker/gdrive";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
@@ -24729,6 +24730,21 @@ const mcpOAuth = createMcpOAuthModule({
 });
 const mcpOAuthCleanupTimer = mcpOAuth.startCleanup();
 
+// Read-only Google Drive integration (broker/gdrive.ts). Gracefully disabled
+// when GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET are unset.
+const gdrive = createGdriveModule({
+  db,
+  hubId: "default",
+  vault,
+  env: process.env,
+  hubToken: HUB_TOKEN,
+  validToken,
+  isHubAuthenticated,
+  isBotPeerTokenCaller,
+  verifyCloudflareAccess: (req) => verifyCloudflareAccess(req),
+  inferPublicOrigin: (req, url) => inferPublicOrigin(req, url),
+});
+
 // HubBot URL watchers subsystem (broker/watchers.ts): zero-token periodic URL
 // change detection, created with this broker's runtime deps injected so the
 // module stays decoupled from broker.remote-hub.ts internals. A changed
@@ -25256,6 +25272,9 @@ async function route(req: Request, url: URL): Promise<Response> {
   // every new route with a 404.
   // With the flag off, `/register` keeps its pre-OAuth behaviour entirely
   // (legacy Bearer-gated peer registration); the other OAuth paths 404.
+  if (method === "GET" && rawPath === "/api/integrations/gdrive/oauth/callback") {
+    return await gdrive.handleOAuthCallback(req, url);
+  }
   if (isMcpOAuthPath(rawPath) && (mcpOAuth.enabled || rawPath !== "/register")) {
     // `/register` predates OAuth: it is the authenticated peer-registration
     // endpoint. Only route OAuth dynamic client registration payloads through
@@ -25378,6 +25397,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isApprovalCancelPost = method === "POST" && /^\/(?:api\/)?approvals\/(\d+)\/cancel$/.test(path);
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
+  const isGdriveOptionalBodyPost = method === "POST" && path === "/api/integrations/gdrive/oauth/start";
   const isHubBotOptionalBodyPost = method === "POST" &&
     /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel)|watchers\/\d+\/check|telegram\/test)$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
@@ -25390,6 +25410,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       !(isPeerReconnectPost && !contentType) &&
       !(isApprovalCancelPost && !contentType) &&
       !(isTelephonyOptionalBodyPost && !contentType) &&
+      !(isGdriveOptionalBodyPost && emptyOptionalBody) &&
       !(isHubBotOptionalBodyPost && emptyOptionalBody) &&
       !(isHiddenTaskRoomsOptionalBodyPost && !contentType) &&
       !(isScheduleWakeupSweepOptionalBodyPost && !contentType) &&
@@ -25400,6 +25421,10 @@ async function route(req: Request, url: URL): Promise<Response> {
   try {
     if (path.startsWith("/api/vault/")) {
       return await vault.handleRoute(req, url, path, method);
+    }
+    if (path === "/api/integrations/gdrive" || path.startsWith("/api/integrations/gdrive/")) {
+      const gdriveResp = await gdrive.handleRoute(req, url, path, method);
+      if (gdriveResp) return gdriveResp;
     }
     if (authSessionClear) {
       return Response.json({ ok: true }, {
