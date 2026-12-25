@@ -235,29 +235,57 @@ function selectPeer(id, options = {}) {
  if (options.switchTab !== false && selected) { setTab('peers'); $('panel-peers').scrollTop = 0; }
 }
 function isMuted(peer) { return !!(peer && peer.muted); }
-function isNotifyMuted(peer) { return Boolean(peer && peer.notify_muted); }
-async function togglePeerNotifyMute(peer, buttonEl = null, statusId = '') {
- const target = typeof peer === 'string' ? peers().find(p => p.id === peer) : peer;
- if (!target || !target.id || isHuman(target)) return;
- const nextMuted = !isNotifyMuted(target);
- const name = peerLabel(target) || target.alias || target.id;
- if (buttonEl) buttonEl.disabled = true;
+const NOTIFY_MODE_VALUES = ['all', 'focus', 'decisions', 'off'];
+function normalizeNotifyModeValue(raw, fallback = 'all') {
+ const v = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+ return NOTIFY_MODE_VALUES.includes(v) ? v : fallback;
+}
+function peerNotifyMode(peer) {
+ if (!peer) return 'all';
+ const explicit = typeof peer.notify_mode === 'string' ? peer.notify_mode.trim().toLowerCase() : '';
+ if (NOTIFY_MODE_VALUES.includes(explicit)) return explicit;
+ return peer.notify_muted ? 'off' : 'all';
+}
+function notifyModeLabel(mode) {
+ const m = normalizeNotifyModeValue(mode);
+ if (m === 'focus') return t('집중', 'Focus');
+ if (m === 'decisions') return t('결정만', 'Decisions');
+ if (m === 'off') return t('끔', 'Off');
+ return t('전체', 'All');
+}
+function isNotifyMuted(peer) { return peerNotifyMode(peer) === 'off'; }
+async function setPeerNotifyMode(peer, nextMode, buttonEl = null, statusId = '') {
+ const mode = normalizeNotifyModeValue(nextMode);
+ const isHubBotTarget = (typeof peer === 'string' && peer === 'hubbot') || (peer && typeof isHubBot === 'function' && isHubBot(peer));
+ const targetId = typeof peer === 'string' ? peer : (peer && peer.id ? peer.id : '');
+ if (!targetId) return;
+ const realTarget = peers().find(p => p && p.id === targetId) || (typeof peer === 'object' ? peer : null);
+ if (!isHubBotTarget && (!realTarget || isHuman(realTarget))) return;
+ const name = isHubBotTarget ? t('허브봇', 'HubBot') : (peerLabel(realTarget) || realTarget.alias || targetId);
+ const nextMuted = mode === 'off';
+ const disableEls = Array.isArray(buttonEl) ? buttonEl : (buttonEl ? [buttonEl] : []);
+ for (const el of disableEls) el.disabled = true;
  try {
-  await api('/api/peers/' + encodeURIComponent(target.id), {method:'PATCH', body:JSON.stringify({notify_muted: nextMuted})});
+  await api('/api/peers/' + encodeURIComponent(targetId), {method:'PATCH', body:JSON.stringify({notify_mode: mode})});
+  if (isHubBotTarget) {
+   try {
+    localStorage.setItem('peers_bridge.ktmHubBotNotifyMode', mode);
+    localStorage.setItem('peers_bridge.ktmHubBotNotifyMuted', nextMuted ? '1' : '0');
+   } catch (e) {}
+  }
   for (const snap of [displayed, latest]) {
    if (snap && Array.isArray(snap.peers)) {
-    const match = snap.peers.find(p => p && p.id === target.id);
-    if (match) match.notify_muted = nextMuted;
+    const match = snap.peers.find(p => p && p.id === targetId);
+    if (match) { match.notify_mode = mode; match.notify_muted = nextMuted; }
    }
   }
-  target.notify_muted = nextMuted;
+  if (realTarget) { realTarget.notify_mode = mode; realTarget.notify_muted = nextMuted; }
   fillEditor();
   renderPeers();
+  if (typeof renderMessengerRooms === 'function') renderMessengerRooms({ force: true });
   renderMessengerIfOpen();
   showToast(
-   nextMuted
-    ? t('"' + name + '" 봇 알림을 껐습니다', 'Muted alerts for "' + name + '"')
-    : t('"' + name + '" 봇 알림을 켰습니다', 'Enabled alerts for "' + name + '"'),
+   t('"' + name + '" 알림 모드: ' + notifyModeLabel(mode), '"' + name + '" alert mode: ' + notifyModeLabel(mode)),
    'success'
   );
   if (statusId) status(statusId, '');
@@ -270,8 +298,13 @@ async function togglePeerNotifyMute(peer, buttonEl = null, statusId = '') {
   showToast(errMsg, 'warn');
   if (statusId) status(statusId, errMsg);
  } finally {
-  if (buttonEl) buttonEl.disabled = false;
+  for (const el of disableEls) el.disabled = false;
  }
+}
+async function togglePeerNotifyMute(peer, buttonEl = null, statusId = '') {
+ const target = typeof peer === 'string' ? peers().find(p => p.id === peer) : peer;
+ if (!target || !target.id || isHuman(target)) return;
+ await setPeerNotifyMode(target, isNotifyMuted(target) ? 'all' : 'off', buttonEl, statusId);
 }
 async function togglePeerMuted(peerId, nextMuted, statusId, buttonEl) {
  if (!peerId) return;

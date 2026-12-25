@@ -25,6 +25,18 @@ import {
 import { RequestValidationError, fetchOgPreview, inspectLinkSafety } from "./broker/link_preview";
 import { WebFetchError, fetchWebPage } from "./broker/web_fetch";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
+import {
+  DEFAULT_NOTIFY_MODE,
+  FOCUS_HUMAN_REPLY_WINDOW_MS,
+  canDispatchNotify,
+  getOutageOfflineThresholdMs,
+  parseIncidentMarker,
+  parseNotifyModeStrict,
+  resolveEffectiveNotifyMode,
+  shouldOpenOfflineIncident,
+  type IncidentMarker,
+  type NotifyMode,
+} from "./broker/notify_policy";
 import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
@@ -3688,12 +3700,39 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
     const directTarget = roomId.startsWith("direct:") ? roomId.slice("direct:".length).trim() : "";
     toId = directTarget && directTarget !== HUBBOT_ID ? directTarget : resolvePrimaryHumanRecipient().id;
   }
+  const isDailyBriefing = body.daily_briefing === true
+    || body.kind === "daily_briefing"
+    || body.routine_kind === "daily_briefing";
+  const explicitNotify = body.notify === true;
+  const incidentMarker = parseIncidentMarker(text);
+  const proactive = body.proactive === true || body.proactive === 1 || body.proactive === "true";
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
   // Issue #213: only outbound hubbot -> human messages stay unread until
   // POST /api/messages/read. A non-human (bot) target has no read-ack client,
   // so it keeps the legacy immediate-delivered behavior.
   if (!isHumanPeerId(toId)) markMessageDelivered(id);
   broadcastDashboardMessage(id);
+  // P1 #1: Keep background progress lines / routine noise / queue drains silent.
+  // Only dispatch push/SSE from internal HubBot posts for explicit incidents,
+  // daily briefings, or explicit notify: true.
+  if (
+    !roomId.startsWith("peer:")
+    && (toId === "dashboard" || isHumanPeerId(toId))
+    && (incidentMarker !== null || isDailyBriefing || explicitNotify)
+  ) {
+    dispatchBotHumanMessageAlerts({
+      messageId: id,
+      senderId: HUBBOT_ID,
+      senderLabel: HUBBOT_NAME,
+      text,
+      targetRoom: roomId,
+      replyToId,
+      proactive,
+      isDailyBriefing,
+      isSystemNote: false,
+      attachmentsCount: 0,
+    });
+  }
   broadcastSnapshot();
   return { ok: true, message_id: id };
 }
@@ -5092,6 +5131,14 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       throw error;
     }
   }
+  if (sub === "/notify-mode") {
+    if (method === "GET") return Response.json({ ok: true, ...hubBotVirtualPeerView() });
+    if (method === "PATCH") {
+      const body = await readJsonObject(req);
+      return Response.json(patchHubBotPeerNotifyMuted(body));
+    }
+    return Response.json({ error: "method_not_allowed" }, { status: 405 });
+  }
   return Response.json({ error: "not_found" }, { status: 404 });
 }
 
@@ -6021,6 +6068,8 @@ for (const [column, definition] of [
   ["role", "TEXT NOT NULL DEFAULT 'peer'"],
   ["status", "TEXT NOT NULL DEFAULT 'online'"],
   ["alias_history", "TEXT NOT NULL DEFAULT '[]'"],
+  ["notify_mode", "TEXT"],
+  ["offline_since", "TEXT"],
 ]) {
   if (!hasColumn("peers", column)) {
     db.run(`ALTER TABLE peers ADD COLUMN ${column} ${definition}`);
@@ -7896,6 +7945,20 @@ db.run(`
     value TEXT NOT NULL
   )
 `);
+db.run(`
+  CREATE TABLE IF NOT EXISTS hub_open_incidents (
+    target_key TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'resolved')),
+    opened_at TEXT NOT NULL,
+    opened_by TEXT NOT NULL,
+    resolved_at TEXT,
+    resolved_by TEXT,
+    last_message_id INTEGER,
+    updated_at TEXT NOT NULL
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_hub_open_incidents_state ON hub_open_incidents(state, updated_at DESC)");
 topicColorStorageReady = true;
 ensureTopicColors();
 db.run(`
@@ -10356,8 +10419,7 @@ function resolveApprovalTaskBinding(
 
 function dispatchApprovalEscalationPush(approval: HumanApprovalPublic, body: string, url: string): boolean {
   if (countPushSubscriptions() <= 0) return false;
-  if (isPeerNotifyMuted(approval.requester_id)) return false;
-  if (approval.target_human_id !== "dashboard" && isPeerNotifyMuted(approval.target_human_id)) return false;
+  if (!canDispatchNotify(getPeerNotifyMode(approval.requester_id), "approval")) return false;
   const revision = Number.isInteger(Number(approval.revision)) && Number(approval.revision) >= 1 ? Number(approval.revision) : 1;
   const objectKey = objectThreadKey("approval", approval.id);
   if (!tryClaimEscalationDispatch(objectKey, revision, "web_push", "human")) return false;
@@ -10483,7 +10545,7 @@ function createHumanApprovalWithRelay(input: {
     input.title,
     `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
   );
-  if (alertSubscribers.size) {
+  if (alertSubscribers.size && canDispatchNotify(getPeerNotifyMode(input.requester.id), "approval")) {
     const row = selectMessageById.get(msgId) as MessageRow | null;
     if (row) {
       const alertMsg = event("message", toAlertMessage(toMessage(row)));
@@ -11958,9 +12020,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
-    const actorNotifyMuted = actorPeer ? isPeerNotifyMuted(actorPeer.id) : false;
-    const allAssigneesNotifyMuted = assignees.length > 0 && assignees.every((aid) => isPeerNotifyMuted(aid));
-    if (!actorNotifyMuted && !allAssigneesNotifyMuted) {
+    const actorAllowed = actorPeer ? canDispatchNotify(getPeerNotifyMode(actorPeer.id), "task_review") : true;
+    const anyAssigneeAllowed = assignees.length === 0
+      || assignees.some((aid) => canDispatchNotify(getPeerNotifyMode(aid), "task_review"));
+    if (actorAllowed && anyAssigneeAllowed) {
       const objectKey = objectThreadKey("task", id);
       if (countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "web_push", "human")) {
         void sendWebPushToAll({
@@ -14207,7 +14270,7 @@ function freshPendingBotScheduleFence(row: BotScheduleRow): boolean {
 function dispatchScheduleEscalationIfEligible(row: BotScheduleRow): void {
   if (!freshPendingBotScheduleFence(row)) return;
   if (isPeerMuted(row.bot_id)) return;
-  if (isPeerNotifyMuted(row.bot_id)) return;
+  if (!canDispatchNotify(getPeerNotifyMode(row.bot_id), "schedule_escalation")) return;
   const revision = normalizedBotScheduleRevision(row);
   const objectKey = objectThreadKey("schedule", row.id);
   if (countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_push", "human")) {
@@ -15974,7 +16037,7 @@ function maybeMirrorSplitTaskReplyToSourceRoom(params: {
   );
   broadcastDashboardMessage(mirrorId);
   // Push only (never notifyMessage/dispatch): the mirror must not wake or re-trigger any bot.
-  if (!isPeerNotifyMuted(senderId)) {
+  if (canDispatchNotify(getPeerNotifyMode(senderId), "direct_reply", { replyToHuman: true })) {
     void sendWebPushToAll({
       title: `업무 #${taskId} 답변 도착`,
       body: preview || header,
@@ -16167,7 +16230,8 @@ function cleanStalePeers() {
     }
     if (!stale) continue;
     if (peer.managed || peer.kind === "openbot-host") {
-      db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '' WHERE id = ?", [peer.id]);
+      const offlineAt = new Date(nowMs).toISOString();
+      db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = COALESCE(offline_since, ?) WHERE id = ?", [offlineAt, peer.id]);
       if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "offline");
     } else {
       deletePeerCascade(peer.id);
@@ -16303,34 +16367,81 @@ function isPeerMuted(peerId: string): boolean {
   return false;
 }
 
-// --- Built-in HubBot notify mute (virtual peer SSOT) ---
-// HubBot is a virtual peer and never gets a `peers` row, so its notify_muted is
-// persisted in the `hub_settings` key-value store ('1'/'0', default false).
-// This is the single source of truth for isPeerNotifyMuted, the alert peers
-// list, the synthesized hubbot peer view, and PATCH /api/peers/hubbot.
+// --- Built-in HubBot + hub-wide 4-tier notification policy SSOT ---
+// HubBot is a virtual peer and never gets a `peers` row, so its notify_mode
+// and legacy notify_muted live in `hub_settings`. No row is written until the
+// first explicit write, preserving the cold-start default contract.
 const HUBBOT_NOTIFY_MUTED_SETTINGS_KEY = "hubbot_notify_muted";
+const HUBBOT_NOTIFY_MODE_SETTINGS_KEY = "hubbot_notify_mode";
+const DEFAULT_NOTIFY_MODE_SETTINGS_KEY = "default_notify_mode";
 
-function getHubBotNotifyMuted(): boolean {
-  const row = db.query("SELECT value FROM hub_settings WHERE key = ?")
-    .get(HUBBOT_NOTIFY_MUTED_SETTINGS_KEY) as { value: string } | null;
-  return row ? row.value === "1" : false;
+function getHubSettingValue(key: string): string | null {
+  const row = db.query("SELECT value FROM hub_settings WHERE key = ?").get(key) as { value: string } | null;
+  return row ? row.value : null;
 }
 
-function setHubBotNotifyMuted(muted: boolean): boolean {
+function getDefaultNotifyMode(): NotifyMode {
+  return parseNotifyModeStrict(getHubSettingValue(DEFAULT_NOTIFY_MODE_SETTINGS_KEY)) ?? DEFAULT_NOTIFY_MODE;
+}
+
+function setDefaultNotifyMode(mode: NotifyMode): NotifyMode {
   db.run(
     "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    [HUBBOT_NOTIFY_MUTED_SETTINGS_KEY, muted ? "1" : "0"],
+    [DEFAULT_NOTIFY_MODE_SETTINGS_KEY, mode],
   );
-  return muted;
+  return mode;
+}
+
+function getHubBotNotifyMode(): NotifyMode {
+  const explicitMode = parseNotifyModeStrict(getHubSettingValue(HUBBOT_NOTIFY_MODE_SETTINGS_KEY));
+  if (explicitMode) return explicitMode;
+  const legacyMuted = getHubSettingValue(HUBBOT_NOTIFY_MUTED_SETTINGS_KEY);
+  return resolveEffectiveNotifyMode({
+    notifyMode: null,
+    notifyMuted: legacyMuted === "1",
+    defaultMode: getDefaultNotifyMode(),
+  });
+}
+
+function getHubBotNotifyMuted(): boolean {
+  return getHubBotNotifyMode() === "off";
+}
+
+function setHubBotNotifyMode(mode: NotifyMode): NotifyMode {
+  const mutedStr = mode === "off" ? "1" : "0";
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [HUBBOT_NOTIFY_MODE_SETTINGS_KEY, mode],
+  );
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [HUBBOT_NOTIFY_MUTED_SETTINGS_KEY, mutedStr],
+  );
+  return mode;
+}
+
+function getPeerNotifyMode(peerId: string): NotifyMode {
+  if (!peerId || peerId === "dashboard") return getDefaultNotifyMode();
+  if (peerId === HUBBOT_ID) return getHubBotNotifyMode();
+  const row = db.query("SELECT notify_mode, notify_muted FROM peers WHERE id = ?").get(peerId) as {
+    notify_mode: string | null;
+    notify_muted: number | null;
+  } | null;
+  return resolveEffectiveNotifyMode({
+    notifyMode: row?.notify_mode,
+    notifyMuted: row?.notify_muted,
+    defaultMode: getDefaultNotifyMode(),
+  });
 }
 
 /**
  * Synthesized HubBot entry for client surfaces that consume peer-shaped
  * objects: HubBot has no `peers` row, so clients merge this view the same way
  * they merge regular peer rows. Field names mirror the web client's own
- * hubBotPeer() synthesis plus the notify_muted SSOT flag.
+ * hubBotPeer() synthesis plus notify_mode and notify_muted SSOT flags.
  */
 function hubBotVirtualPeerView(): Record<string, unknown> {
+  const mode = getHubBotNotifyMode();
   return {
     id: HUBBOT_ID,
     alias: HUBBOT_NAME,
@@ -16341,7 +16452,8 @@ function hubBotVirtualPeerView(): Record<string, unknown> {
     role: "hubbot",
     status: "online",
     muted: false,
-    notify_muted: getHubBotNotifyMuted(),
+    notify_muted: mode === "off",
+    notify_mode: mode,
     managed: 1,
     room_id: HUBBOT_ROOM_ID,
   };
@@ -16349,11 +16461,206 @@ function hubBotVirtualPeerView(): Record<string, unknown> {
 
 function isPeerNotifyMuted(peerId: string): boolean {
   if (!peerId || peerId === "dashboard") return false;
-  if (peerId === HUBBOT_ID) return getHubBotNotifyMuted();
-  const row = db.query("SELECT notify_muted FROM peers WHERE id = ?").get(peerId) as {
-    notify_muted: number;
-  } | null;
-  return Boolean(row?.notify_muted);
+  return getPeerNotifyMode(peerId) === "off";
+}
+
+interface HubIncidentRow {
+  target_key: string;
+  title: string;
+  state: "open" | "resolved";
+  opened_at: string;
+  opened_by: string;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  last_message_id: number | null;
+  updated_at: string;
+}
+
+function recordIncidentTransition(
+  marker: IncidentMarker,
+  opts: { messageId: number; actorId: string; nowIso?: string },
+): { transition: "opened" | "repeat_open" | "resolved" | "noop_resolve"; shouldAlert: boolean; incident: HubIncidentRow | null } {
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  const existing = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
+    .get(marker.targetKey) as HubIncidentRow | null;
+  if (marker.kind === "open") {
+    if (!existing || existing.state === "resolved") {
+      db.run(
+        `INSERT INTO hub_open_incidents (target_key, title, state, opened_at, opened_by, resolved_at, resolved_by, last_message_id, updated_at)
+         VALUES (?, ?, 'open', ?, ?, NULL, NULL, ?, ?)
+         ON CONFLICT(target_key) DO UPDATE SET
+           title = excluded.title,
+           state = 'open',
+           opened_at = excluded.opened_at,
+           opened_by = excluded.opened_by,
+           resolved_at = NULL,
+           resolved_by = NULL,
+           last_message_id = excluded.last_message_id,
+           updated_at = excluded.updated_at`,
+        [marker.targetKey, marker.target, nowIso, opts.actorId, opts.messageId, nowIso],
+      );
+      const saved = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
+        .get(marker.targetKey) as HubIncidentRow | null;
+      return { transition: "opened", shouldAlert: true, incident: saved };
+    }
+    db.run(
+      "UPDATE hub_open_incidents SET last_message_id = ?, updated_at = ? WHERE target_key = ?",
+      [opts.messageId, nowIso, marker.targetKey],
+    );
+    const saved = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
+      .get(marker.targetKey) as HubIncidentRow | null;
+    return { transition: "repeat_open", shouldAlert: false, incident: saved };
+  }
+  // marker.kind === "resolve"
+  if (existing && existing.state === "open") {
+    db.run(
+      `UPDATE hub_open_incidents
+       SET state = 'resolved', resolved_at = ?, resolved_by = ?, last_message_id = ?, updated_at = ?
+       WHERE target_key = ?`,
+      [nowIso, opts.actorId, opts.messageId, nowIso, marker.targetKey],
+    );
+    const saved = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
+      .get(marker.targetKey) as HubIncidentRow | null;
+    return { transition: "resolved", shouldAlert: true, incident: saved };
+  }
+  return { transition: "noop_resolve", shouldAlert: false, incident: existing };
+}
+
+function listHubIncidents(stateFilter?: string | null): HubIncidentRow[] {
+  const normalized = (stateFilter ?? "").trim().toLowerCase();
+  if (normalized === "open" || normalized === "resolved") {
+    return db.query(
+      "SELECT * FROM hub_open_incidents WHERE state = ? ORDER BY updated_at DESC LIMIT 200",
+    ).all(normalized) as HubIncidentRow[];
+  }
+  return db.query(
+    "SELECT * FROM hub_open_incidents ORDER BY updated_at DESC LIMIT 200",
+  ).all() as HubIncidentRow[];
+}
+
+function checkOfflineIncidentFlapGuard(peerId: string, nowMs: number = Date.now()): boolean {
+  const row = db.query("SELECT status, offline_since FROM peers WHERE id = ?")
+    .get(peerId) as { status: string | null; offline_since: string | null } | null;
+  if (!row || row.status !== "offline" || !row.offline_since) return false;
+  const offlineSinceMs = Date.parse(row.offline_since);
+  return shouldOpenOfflineIncident(offlineSinceMs, nowMs, getOutageOfflineThresholdMs());
+}
+
+function isMessageFromHuman(messageId: number): boolean {
+  const row = db.query(
+    `SELECT m.from_id, m.from_kind, LOWER(COALESCE(p.role, '')) AS sender_role
+       FROM messages m
+       LEFT JOIN peers p ON p.id = m.from_id
+      WHERE m.id = ? LIMIT 1`,
+  ).get(messageId) as { from_id: string; from_kind: string | null; sender_role: string } | null;
+  if (!row) return false;
+  if ((row.from_kind ?? "") === "system") return false;
+  return row.from_id === "dashboard" || row.sender_role === "human";
+}
+
+function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number, senderId: string): boolean {
+  const cutoffIso = new Date(Date.now() - FOCUS_HUMAN_REPLY_WINDOW_MS).toISOString();
+  const lastHuman = db.query(
+    `SELECT m.id FROM messages m
+       LEFT JOIN peers p ON p.id = m.from_id
+      WHERE m.room_id = ?
+        AND m.id < ?
+        AND m.sent_at >= ?
+        AND COALESCE(m.from_kind, '') != 'system'
+        AND (m.from_id = 'dashboard' OR LOWER(COALESCE(p.role, '')) = 'human')
+      ORDER BY m.id DESC LIMIT 1`,
+  ).get(targetRoom, messageId, cutoffIso) as { id: number } | null;
+  if (!lastHuman) return false;
+  const priorBot = db.query(
+    `SELECT 1 AS present FROM messages m
+      WHERE m.room_id = ?
+        AND m.id > ?
+        AND m.id < ?
+        AND COALESCE(m.from_kind, '') != 'system'
+        AND m.from_id = ?
+      LIMIT 1`,
+  ).get(targetRoom, lastHuman.id, messageId, senderId) as { present: number } | null;
+  return !priorBot;
+}
+
+function dispatchBotHumanMessageAlerts(params: {
+  messageId: number;
+  senderId: string;
+  senderLabel: string;
+  text: string;
+  targetRoom: string;
+  replyToId: number | null;
+  proactive: boolean;
+  isDailyBriefing: boolean;
+  isSystemNote: boolean;
+  attachmentsCount: number;
+}): void {
+  if (params.targetRoom.startsWith("peer:")) return;
+  const senderMode = getPeerNotifyMode(params.senderId);
+  // Check linkedApproval BEFORE notify_mode filter so `decisions` mode always delivers approval alerts.
+  const approvalLink = db.query(
+    "SELECT id FROM human_approvals WHERE relay_message_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
+  ).get(params.messageId) as { id: number } | null;
+  const linkedApproval = approvalLink ? getHumanApproval(approvalLink.id) : null;
+
+  let allowed = false;
+  if (linkedApproval) {
+    allowed = canDispatchNotify(senderMode, "approval");
+  } else {
+    const marker = parseIncidentMarker(params.text);
+    if (marker) {
+      const transition = recordIncidentTransition(marker, {
+        messageId: params.messageId,
+        actorId: params.senderId,
+      });
+      if (transition.shouldAlert) {
+        const incidentKind = marker.kind === "open" ? "incident_open" : "incident_resolve";
+        allowed = canDispatchNotify(senderMode, incidentKind);
+      }
+    } else if (!params.isSystemNote) {
+      const replyToHuman = params.replyToId !== null ? isMessageFromHuman(params.replyToId) : false;
+      const firstBotReplyInHumanWindow = params.replyToId === null && !params.proactive
+        ? isFirstBotReplyInHumanWindow(params.targetRoom, params.messageId, params.senderId)
+        : false;
+      // P1 #2: Only HUBBOT_ID may bypass `decisions` mode as daily_briefing.
+      const isTrustedDailyBriefing = params.senderId === HUBBOT_ID && params.isDailyBriefing;
+      const notifyKind = isTrustedDailyBriefing
+        ? "daily_briefing"
+        : (params.proactive ? "proactive" : "message");
+      allowed = canDispatchNotify(senderMode, notifyKind, {
+        replyToHuman,
+        firstBotReplyInHumanWindow,
+        proactive: params.proactive,
+        fromKind: params.isSystemNote ? "system" : "peer",
+        isDailyBriefing: isTrustedDailyBriefing,
+      });
+    }
+  }
+
+  if (!allowed) return;
+  const preview = params.text.trim().slice(0, 140) || (params.attachmentsCount ? `📎 첨부파일 ${params.attachmentsCount}개` : "새 메시지");
+  if (linkedApproval) {
+    dispatchApprovalEscalationPush(
+      linkedApproval,
+      linkedApproval.title,
+      `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", linkedApproval.id))}`,
+    );
+  } else {
+    void sendWebPushToAll({
+      title: params.senderLabel,
+      body: preview,
+      url: `/dashboard#room=${encodeURIComponent(params.targetRoom)}`,
+      tag: `room-${params.targetRoom}`,
+      kind: "message",
+    });
+  }
+  if (alertSubscribers.size) {
+    const row = selectMessageById.get(params.messageId) as MessageRow | null;
+    if (row) {
+      const alertMsg = event("message", toAlertMessage(toMessage(row)));
+      for (const controller of alertSubscribers) push(controller, alertMsg);
+    }
+  }
 }
 
 // Additive room/task metadata joined from existing chat_rooms and tasks tables (zero schema changes).
@@ -18207,11 +18514,12 @@ function heartbeatResponseForPeer(peer: PeerWithAlias, body: Record<string, unkn
 
 function setHostChildrenStatus(hostId: string, status: "online" | "offline") {
   if (status === "offline") {
-    db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '' WHERE host_id = ? AND kind = 'openbot' AND (status <> 'offline' OR activity <> 'idle')",
-      [hostId]);
+    const offlineAt = new Date().toISOString();
+    db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = COALESCE(offline_since, ?) WHERE host_id = ? AND kind = 'openbot' AND (status <> 'offline' OR activity <> 'idle')",
+      [offlineAt, hostId]);
     db.run("UPDATE host_agents SET activity = 'idle', activity_detail = '' WHERE host_id = ? AND activity <> 'idle'", [hostId]);
   } else {
-    db.run("UPDATE peers SET status = ?, pid = 0 WHERE host_id = ? AND kind = 'openbot' AND status <> ?",
+    db.run("UPDATE peers SET status = ?, pid = 0, offline_since = NULL WHERE host_id = ? AND kind = 'openbot' AND status <> ?",
       [status, hostId, status]);
     if (status === "online") {
       // Host children revived with it: their offline auto-held schedules
@@ -18736,7 +19044,7 @@ function handleHeartbeat(body: HeartbeatRequest & {
   if (existing.status !== "online") {
     if (isCloudOrMcp) {
       const now = new Date().toISOString();
-      db.run("UPDATE peers SET status = 'online', last_seen = ? WHERE id = ?", [now, existing.id]);
+      db.run("UPDATE peers SET status = 'online', last_seen = ?, offline_since = NULL WHERE id = ?", [now, existing.id]);
       if (agents) replaceHostAgents(existing.id, agents);
       if (existing.kind === "openbot-host") setHostChildrenStatus(existing.id, "online");
       applyClientMeta(existing.id, body as unknown as Record<string, unknown>);
@@ -19240,36 +19548,24 @@ function handleSendMessage(
     const senderLabel = (fullSender?.alias_custom && sender.alias?.trim())
       ? sender.alias.trim()
       : (agentRow?.name || sender.alias || sender.id);
-    const preview = body.text.trim().slice(0, 140) || (attachments.length ? `📎 첨부파일 ${attachments.length}개` : "새 메시지");
     const targetRoom = roomId || `direct:${sender.id}`;
-    if (!targetRoom.startsWith("peer:") && !isPeerNotifyMuted(sender.id)) {
-      const approvalLink = db.query(
-        "SELECT id FROM human_approvals WHERE relay_message_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
-      ).get(id) as { id: number } | null;
-      const linkedApproval = approvalLink ? getHumanApproval(approvalLink.id) : null;
-      if (linkedApproval) {
-        dispatchApprovalEscalationPush(
-          linkedApproval,
-          linkedApproval.title,
-          `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", linkedApproval.id))}`,
-        );
-      } else {
-        void sendWebPushToAll({
-          title: senderLabel,
-          body: preview,
-          url: `/dashboard#room=${encodeURIComponent(targetRoom)}`,
-          tag: `room-${targetRoom}`,
-          kind: "message",
-        });
-      }
-      if (alertSubscribers.size) {
-        const row = selectMessageById.get(id) as MessageRow | null;
-        if (row) {
-          const alertMsg = event("message", toAlertMessage(toMessage(row)));
-          for (const controller of alertSubscribers) push(controller, alertMsg);
-        }
-      }
-    }
+    const isDailyBriefing = sender.id === HUBBOT_ID && (
+      rawBody.daily_briefing === true
+      || rawBody.kind === "daily_briefing"
+      || rawBody.routine_kind === "daily_briefing"
+    );
+    dispatchBotHumanMessageAlerts({
+      messageId: id,
+      senderId: sender.id,
+      senderLabel,
+      text: body.text,
+      targetRoom,
+      replyToId,
+      proactive,
+      isDailyBriefing,
+      isSystemNote,
+      attachmentsCount: attachments.length,
+    });
   }
   notifyMessage(target.id, id);
   // Bot-to-Bot Group Chat (bot_relay=1): fan out a bot's message to the other
@@ -19481,7 +19777,7 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
     }
     const now = new Date().toISOString();
     if (peer.status !== "online") {
-      db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [now, peer.id]);
+      db.run("UPDATE peers SET last_seen = ?, status = 'online', offline_since = NULL WHERE id = ?", [now, peer.id]);
       if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "online");
       // Polling again means the bot is back: re-arm offline auto-held slots.
       rearmOfflineHeldSchedulesForBot(peer.id);
@@ -19916,7 +20212,7 @@ function dashboardPeers() {
   pruneRemotePeerUpdates();
   const peers = db.query(`SELECT p.id, p.alias, p.alias_custom, p.pid, p.cwd, p.git_root, p.tty, p.summary,
     p.role, p.managed, p.status, p.registered_at, p.last_seen, p.kind, p.host_id, p.agent_id,
-    p.activity, p.activity_detail, p.activity_updated_at, p.muted, p.notify_muted,
+    p.activity, p.activity_detail, p.activity_updated_at, p.muted, p.notify_muted, p.notify_mode,
     p.client_version, p.client_adapter, p.client_sha256,
     p.backend_status, p.backend_error,
     p.voice_id, p.voice_label, p.voice_provider,
@@ -19924,7 +20220,7 @@ function dashboardPeers() {
     p.avatar_character, p.avatar_shape, p.avatar_color,
     (SELECT COUNT(*) FROM messages m WHERE m.to_id = p.id AND m.delivered = 0)
       AS undelivered_count FROM peers p ORDER BY p.registered_at, p.id`).all() as
-        (PeerWithAlias & { undelivered_count: number; agents: HostAgent[]; muted?: number | boolean; notify_muted?: number | boolean; display_name?: string; agent_name?: string | null })[];
+        (PeerWithAlias & { undelivered_count: number; agents: HostAgent[]; muted?: number | boolean; notify_muted?: number | boolean; notify_mode?: string | null; display_name?: string; agent_name?: string | null })[];
   const serviceRows = new Map(
     (db.query("SELECT * FROM service_bots").all() as ServiceBotRow[]).map((r) => [r.peer_id, r]),
   );
@@ -19963,6 +20259,7 @@ function dashboardPeers() {
   const mutedHosts = new Set(peers.filter((p) => p.kind === "openbot-host" && Boolean(p.muted)).map((p) => p.id));
   const peerById = new Map(peers.map((p) => [p.id, p]));
   const voiceCfg = voice.getVoiceSttConfig();
+  const defaultNotifyMode = getDefaultNotifyMode();
   const now = Date.now();
   for (const peer of peers) {
     peer.alias_custom = Boolean(peer.alias_custom);
@@ -19970,7 +20267,13 @@ function dashboardPeers() {
     peer.agent_name = agentName;
     peer.display_name = (peer.alias_custom && peer.alias?.trim()) ? peer.alias.trim() : (agentName || peer.alias || peer.id);
     peer.muted = Boolean(peer.muted) || Boolean(peer.host_id && mutedHosts.has(peer.host_id));
-    peer.notify_muted = Boolean(peer.notify_muted);
+    const effectiveMode = resolveEffectiveNotifyMode({
+      notifyMode: peer.notify_mode,
+      notifyMuted: peer.notify_muted,
+      defaultMode: defaultNotifyMode,
+    });
+    peer.notify_mode = effectiveMode;
+    peer.notify_muted = effectiveMode === "off";
     peer.avatar_character = peer.avatar_character ?? "";
     peer.avatar_shape = peer.avatar_shape ?? "";
     peer.avatar_color = peer.avatar_color ?? "";
@@ -20656,19 +20959,24 @@ function serveDashboard(req: Request, method: string): Response {
 }
 
 function buildAlertPeersList(): { id: string; role: string; notify_muted: boolean }[] {
+  const defaultMode = getDefaultNotifyMode();
   const rows = db.query(
-    "SELECT id, role, notify_muted FROM peers ORDER BY registered_at, id",
-  ).all() as { id: string; role: string | null; notify_muted: number | null }[];
+    "SELECT id, role, notify_muted, notify_mode FROM peers ORDER BY registered_at, id",
+  ).all() as { id: string; role: string | null; notify_muted: number | null; notify_mode: string | null }[];
   const list = rows
     .filter((r) => r.id !== HUBBOT_ID)
     .map((r) => ({
       id: r.id,
       role: r.role ?? "peer",
-      notify_muted: Boolean(r.notify_muted),
+      notify_muted: resolveEffectiveNotifyMode({
+        notifyMode: r.notify_mode,
+        notifyMuted: r.notify_muted,
+        defaultMode,
+      }) === "off",
     }));
   // The built-in HubBot is a virtual peer (no `peers` row): append its
-  // hub_settings-backed notify_muted so push/FCM/WebPush alert clients filter
-  // it exactly like regular bots (filtered here, so a stray row cannot duplicate).
+  // hub_settings-backed notify_muted (true ONLY when mode === 'off') so
+  // alert clients preserve the exact 3-key contract.
   list.push({ id: HUBBOT_ID, role: "hubbot", notify_muted: getHubBotNotifyMuted() });
   return list;
 }
@@ -21750,16 +22058,25 @@ function createManagedPeer(body: Record<string, unknown>) {
  * (boolean/0/1 accepted, 400 otherwise, peer-shaped body plus ok flag).
  */
 function patchHubBotPeerNotifyMuted(body: Record<string, unknown>) {
+  let nextMode: NotifyMode | null = null;
+  if ("notify_mode" in body) {
+    const parsed = parseNotifyModeStrict(body.notify_mode);
+    if (!parsed) throw new RequestValidationError("notify_mode must be one of: all, focus, decisions, off");
+    nextMode = parsed;
+  }
   if ("notify_muted" in body) {
     if (typeof body.notify_muted !== "boolean" && body.notify_muted !== 0 && body.notify_muted !== 1) {
       throw new RequestValidationError("notify_muted must be a boolean");
     }
+    if (nextMode === null) nextMode = body.notify_muted ? "off" : "all";
   }
-  const prevNotifyMuted = getHubBotNotifyMuted();
-  const nextNotifyMutedBool = "notify_muted" in body ? Boolean(body.notify_muted) : prevNotifyMuted;
-  setHubBotNotifyMuted(nextNotifyMutedBool);
-  broadcastSnapshot();
-  if (nextNotifyMutedBool !== prevNotifyMuted) broadcastAlertPeers();
+  const prevNotifyMode = getHubBotNotifyMode();
+  const prevNotifyMuted = prevNotifyMode === "off";
+  if (nextMode !== null) {
+    setHubBotNotifyMode(nextMode);
+    broadcastSnapshot();
+    if ((nextMode === "off") !== prevNotifyMuted || nextMode !== prevNotifyMode) broadcastAlertPeers();
+  }
   return { ok: true, ...hubBotVirtualPeerView() };
 }
 
@@ -21770,17 +22087,28 @@ function patchPeer(id: string, body: Record<string, unknown>) {
   const peer = getPeer(id);
   if (!peer) throw new PeerNotFoundError(`Peer ${id} not found`);
   validatePeerFields(body);
+  let requestedNotifyMode: NotifyMode | null = null;
+  if ("notify_mode" in body) {
+    const parsed = parseNotifyModeStrict(body.notify_mode);
+    if (!parsed) throw new RequestValidationError("notify_mode must be one of: all, focus, decisions, off");
+    requestedNotifyMode = parsed;
+  }
   if ("notify_muted" in body) {
     if (typeof body.notify_muted !== "boolean" && body.notify_muted !== 0 && body.notify_muted !== 1) {
       throw new RequestValidationError("notify_muted must be a boolean");
     }
+    if (requestedNotifyMode === null) requestedNotifyMode = body.notify_muted ? "off" : "all";
   }
   const alias = "alias" in body ? requiredAlias(body.alias) : peer.alias;
   if (alias && findAliasConflict(alias, id)) throw new AliasConflictError(alias);
   const role = "role" in body ? normalizeTag(body.role, "peer") : peer.role;
-  const prevNotifyMuted = Boolean(peer.notify_muted);
-  const nextNotifyMutedBool = "notify_muted" in body ? Boolean(body.notify_muted) : prevNotifyMuted;
-  let alertPeerMetaChanged = (role !== peer.role) || (nextNotifyMutedBool !== prevNotifyMuted);
+  const prevNotifyMode = getPeerNotifyMode(id);
+  const prevNotifyMuted = prevNotifyMode === "off";
+  const nextNotifyMode = requestedNotifyMode ?? prevNotifyMode;
+  const nextNotifyMutedBool = nextNotifyMode === "off";
+  let alertPeerMetaChanged = (role !== peer.role)
+    || (nextNotifyMutedBool !== prevNotifyMuted)
+    || (nextNotifyMode !== prevNotifyMode);
   const currentAgentRow = peer.host_id && peer.agent_id
     ? (db.query("SELECT name FROM host_agents WHERE host_id = ? AND agent_id = ?").get(peer.host_id, peer.agent_id) as { name: string } | null)
     : null;
@@ -21837,9 +22165,9 @@ function patchPeer(id: string, body: Record<string, unknown>) {
       );
     }
   }
-  if ("notify_muted" in body) {
-    const nextNotifyMuted = body.notify_muted ? 1 : 0;
-    db.run("UPDATE peers SET notify_muted = ? WHERE id = ?", [nextNotifyMuted, id]);
+  if (requestedNotifyMode !== null) {
+    const nextNotifyMuted = requestedNotifyMode === "off" ? 1 : 0;
+    db.run("UPDATE peers SET notify_mode = ?, notify_muted = ? WHERE id = ?", [requestedNotifyMode, nextNotifyMuted, id]);
   }
   if ("service_config" in body && body.service_config !== null && body.service_config !== undefined) {
     const updatedCfg = normalizeServiceConfig(body.service_config, getServiceBot(id));
@@ -23746,6 +24074,7 @@ const telephony = createTelephonyModule({
   push,
   alertSubscribers,
   isPeerNotifyMuted,
+  getPeerNotifyMode,
   notifyMessage,
   sendWebPushToAll,
   normalizeRoomId,
@@ -24866,11 +25195,17 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (kindParam === null && qParam === null) return jsonResponse(req, { rooms: listChatRooms() });
           return jsonResponse(req, { rooms: listRoomsForApi(kindParam, qParam) });
         }
+        case "/api/incidents":
+          return Response.json({
+            ok: true,
+            incidents: listHubIncidents(url.searchParams.get("state")),
+          }, { headers: { "Cache-Control": "no-store" } });
         case "/api/settings":
           return Response.json({
             ok: true,
             auto_task_enabled: isAutoTaskEnabled(),
             auto_split_task_enabled: isAutoSplitTaskEnabled(),
+            default_notify_mode: getDefaultNotifyMode(),
           });
         case "/api/tasks": {
           const requested = Number(url.searchParams.get("limit") ?? "200");
@@ -25403,7 +25738,15 @@ async function route(req: Request, url: URL): Promise<Response> {
           result.auto_split_task_enabled = setAutoSplitTaskEnabled(body.auto_split_task_enabled);
           updated = true;
         }
-        if (!updated) throw new RequestValidationError("Expected boolean setting");
+        if ("default_notify_mode" in body) {
+          const parsed = parseNotifyModeStrict(body.default_notify_mode);
+          if (!parsed) throw new RequestValidationError("default_notify_mode must be one of: all, focus, decisions, off");
+          result.default_notify_mode = setDefaultNotifyMode(parsed);
+          updated = true;
+          broadcastSnapshot();
+          broadcastAlertPeers();
+        }
+        if (!updated) throw new RequestValidationError("Expected valid setting");
         return Response.json(result);
       }
       if (method === "POST") switch (path) {
@@ -25879,8 +26222,39 @@ async function route(req: Request, url: URL): Promise<Response> {
               firstMessageId: id,
               explicitTrigger: body.create_task === true,
             });
-          } else if (singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human" && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard")) {
-            advanceTasksOnBotReply({ botId: singleSenderPeer.id, roomId: effectiveRoomId, replyToId: effectiveReplyToId, msgId: id, text: body.text });
+          } else if (
+            ((singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human") || fromId === HUBBOT_ID)
+            && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard")
+          ) {
+            if (singleSenderPeer) {
+              advanceTasksOnBotReply({ botId: singleSenderPeer.id, roomId: effectiveRoomId, replyToId: effectiveReplyToId, msgId: id, text: body.text });
+            }
+            const senderModeId = singleSenderPeer ? singleSenderPeer.id : HUBBOT_ID;
+            const senderLabel = singleSenderPeer ? (singleSenderPeer.alias ?? singleSenderPeer.id) : HUBBOT_NAME;
+            const targetRoom = effectiveRoomId || `direct:${senderModeId}`;
+            const rawApiBody = body as Record<string, unknown>;
+            const proactiveApi = rawApiBody.proactive === true || rawApiBody.proactive === 1 || rawApiBody.proactive === "true";
+            const isDailyBriefingApi = senderModeId === HUBBOT_ID && (
+              rawApiBody.daily_briefing === true
+              || rawApiBody.kind === "daily_briefing"
+              || rawApiBody.routine_kind === "daily_briefing"
+            );
+            // P1 #3: Single-target POST /api/messages did NOT dispatch alerts before PR-1.
+            // Only emit here for explicit [장애]/[장애해소] incidents or trusted HubBot daily briefings.
+            if (parseIncidentMarker(body.text) !== null || isDailyBriefingApi) {
+              dispatchBotHumanMessageAlerts({
+                messageId: id,
+                senderId: senderModeId,
+                senderLabel,
+                text: body.text,
+                targetRoom,
+                replyToId: effectiveReplyToId,
+                proactive: proactiveApi,
+                isDailyBriefing: isDailyBriefingApi,
+                isSystemNote: false,
+                attachmentsCount: attachments.length,
+              });
+            }
           }
           notifyMessage(target.id, id);
           return Response.json({ ok: true, id, from_id: fromId, from_alias: fromAlias, to_id: target.id, to_alias: target.alias, room_id: effectiveRoomId, reply_to_id: effectiveReplyToId }, { status: 201 });

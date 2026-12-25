@@ -292,6 +292,13 @@
 .ktm-room-qbtn[aria-pressed="true"]{border-color:var(--primary-border);background:var(--primary-bg);color:var(--primary-text)}
 :root[data-theme="light"] .ktm-room-qbtn{background:#ffffff;color:#334155;border-color:#cbd5e1}
 :root[data-theme="light"] .ktm-room-qbtn[aria-pressed="true"]{background:#0f766e;border-color:#0f766e;color:#ffffff}
+.ktm-notify-mode-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:999px;border:1px solid var(--border);background:var(--chrome-bg);flex-shrink:0}
+.ktm-notify-mode-pill{padding:2px 7px;border:0;border-radius:999px;background:transparent;color:var(--soft);font-size:10.5px;font-weight:600;line-height:1.25;white-space:nowrap;cursor:pointer;transition:background-color 120ms ease-out,color 120ms ease-out}
+.ktm-notify-mode-pill:hover{color:var(--text)}
+.ktm-notify-mode-pill[aria-pressed="true"],.ktm-notify-mode-pill.is-active{background:#0f766e;color:#ffffff}
+:root[data-theme="light"] .ktm-notify-mode-seg{background:#f1f5f9;border-color:#cbd5e1}
+:root[data-theme="light"] .ktm-notify-mode-pill{color:#334155}
+:root[data-theme="light"] .ktm-notify-mode-pill[aria-pressed="true"],:root[data-theme="light"] .ktm-notify-mode-pill.is-active{background:#0f766e;color:#ffffff}
 .ktm-pin-ind{font-size:10px;line-height:1;flex-shrink:0;vertical-align:middle}
 .kt-act-btn.kt-bookmark-btn[aria-pressed="true"]{border-color:var(--warn-border);background:#261e10;color:#fbbf24}
 :root[data-theme="light"] .kt-act-btn.kt-bookmark-btn[aria-pressed="true"]{border-color:#f59e0b;background:#fffbeb;color:#92400e}
