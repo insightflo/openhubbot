@@ -661,9 +661,11 @@ class BriefingQueueBrokerTests(unittest.TestCase):
         self.assertEqual(item["source_room_id"], peer_ab)
         self.assertEqual(item["dedup_key"], f"approval_mention:{bot_a}:{peer_ab}")
 
-        # 2. Quoted / fenced / inline-code markers in peer:* -> 0 approvals and 0 extra briefing items
+        # 2. Quoted / fenced / inline-code / system_note / conditional markers in peer:*
+        # -> 0 approvals and 0 extra briefing items
         quoted_samples = [
             "설명용 예시: `[승인요청]` 태그는 이렇게 씁니다.",
+            "다중 백틱 예시: ``[승인요청]`` 태그는 무시됩니다.",
             "```md\n[승인요청] 코드 블록 안 예시\n대표님 확인 부탁드립니다\n```",
             "~~~\n[승인요청] 틸드 블록 안 예시\n~~~",
             "> [승인요청] 인용구 안 예시\n> 대표님 확인 부탁드립니다",
@@ -674,8 +676,54 @@ class BriefingQueueBrokerTests(unittest.TestCase):
                 "/send-message",
                 {"from_id": bot_b, "to_id": bot_c, "room_id": peer_bc, "text": text},
             )
+        for text in (
+            "이슈 있으면 대표님 확인 부탁할게요",
+            "이슈 있으면 대표님 확인 부탁드립니다",
+        ):
+            self.req(
+                "POST",
+                "/send-message",
+                {"from_id": bot_b, "to_id": bot_c, "room_id": peer_bc, "text": text},
+            )
+        for text in ("대표님 확인 부탁드립니다", "[승인요청] 시스템 노트"):
+            self.req(
+                "POST",
+                "/send-message",
+                {"from_id": bot_b, "to_id": bot_c, "room_id": peer_bc, "text": text, "system_note": True},
+            )
         self.assertEqual(len(self.req("GET", "/api/approvals?status=pending")["approvals"]), 0)
         self.assertEqual(self.req("GET", "/api/hubbot/internal/briefing-items")["total_pending"], 1)
+
+        # 2b. ReDoS regression: 16 KB backtick run finishes well under 1s end-to-end
+        redos_payload = "x " + "`" * 8000 + "a" * 8000
+        t0 = time.monotonic()
+        self.req(
+            "POST",
+            "/send-message",
+            {"from_id": bot_b, "to_id": bot_c, "room_id": peer_bc, "text": redos_payload},
+        )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(len(self.req("GET", "/api/approvals?status=pending")["approvals"]), 0)
+
+        # 2c. Verbal mention with leading quote/code fence strips raw quote/fence from briefing title
+        bot_d = self.req("POST", "/api/peers", {"alias": "BotD", "role": "openbot"}, status=201)["id"]
+        peer_cd = f"peer:{min(bot_c, bot_d)}:{max(bot_c, bot_d)}"
+        self.req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": bot_d,
+                "to_id": bot_c,
+                "room_id": peer_cd,
+                "text": "> 인용된 문장\n```\ncode\n```\n배포 초안 대표님 확인 부탁드립니다",
+            },
+        )
+        pending_after_quote = self.req("GET", "/api/hubbot/internal/briefing-items")
+        self.assertEqual(pending_after_quote["total_pending"], 2)
+        d_item = next(i for i in pending_after_quote["items"] if i["bot_id"] == bot_d)
+        self.assertNotIn(">", d_item["title"])
+        self.assertNotIn("```", d_item["title"])
+        self.assertIn("배포 초안", d_item["title"])
 
         # 3. Direct human message quoting [승인요청] inside code block / inline / quote -> 0 approval cards
         for text in quoted_samples:
@@ -697,6 +745,33 @@ class BriefingQueueBrokerTests(unittest.TestCase):
         self.assertEqual(approvals_after[0]["requester_id"], bot_c)
         self.assertEqual(approvals_after[0]["source_room_id"], peer_bc)
         self.assertEqual(approvals_after[0]["title"], "배포 승인")
+
+        # 4b. Verbal mention right after an active pending card in the same room does NOT enqueue briefing noise
+        before_count = self.req("GET", "/api/hubbot/internal/briefing-items")["total_pending"]
+        self.req(
+            "POST",
+            "/send-message",
+            {"from_id": bot_c, "to_id": bot_b, "room_id": peer_bc, "text": "방금 올린 건 대표님 확인 부탁드립니다"},
+        )
+        self.assertEqual(self.req("GET", "/api/hubbot/internal/briefing-items")["total_pending"], before_count)
+
+        # 4c. Real [승인요청] after closed fence, column-0 inline backtick/tilde spans, and cross-line multi-backticks
+        for idx, text in enumerate(
+            (
+                "```md\n예시\n```\n[승인요청] 펜스 뒤 실제 배포",
+                "```[승인요청]``` 참고로 지금\n[승인요청] 실제 배포 승인 요청합니다",
+                "~~~예시~~~ 참고\n[승인요청] 실제 배포",
+                "x ``a\n[승인요청] real\nb``",
+            )
+        ):
+            sender = self.req("POST", "/api/peers", {"alias": f"BotE{idx}", "role": "openbot"}, status=201)["id"]
+            room = f"peer:{min(sender, bot_b)}:{max(sender, bot_b)}"
+            self.req("POST", "/send-message", {"from_id": sender, "to_id": bot_b, "room_id": room, "text": text})
+            matching = [
+                a for a in self.req("GET", "/api/approvals?status=pending")["approvals"]
+                if a["requester_id"] == sender
+            ]
+            self.assertEqual(len(matching), 1, f"expected approval for case {idx}: {text!r}")
 
 
 if __name__ == "__main__":

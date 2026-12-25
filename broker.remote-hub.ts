@@ -10770,7 +10770,73 @@ const EXPLICIT_APPROVAL_MARKER_RE = /\[\s*승인요청\s*\]|\[\s*approval\s*\]/i
 const WAITING_FOR_HUMAN_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:중|대기|필요|후|요청|부탁|받(?:아야|고|은\s*(?:뒤|후)|기\s*전))|awaiting\s+(?:ceo|human|user|owner)\s+(?:approval|confirmation)/i;
 const COMPLETED_APPROVAL_RE = /(?:대표님|CEO|사용자)[^.!?\n]{0,30}?(?:(?:승인|확인)\s*(?:났|완료|됨|됐|받았|하셨|했|주셨)|직접\s*승인|이미\s*승인)|(?:승인\s*(?:하셨|했|주셨)|확인\s*하셨|직접\s*승인|이미\s*승인)|지시하신\s*건|전달(?:했어|드렸|완료)/i;
 const CONDITIONAL_BOT_INSTRUCTION_RE = /(?:있으면|없으면|필요\s*시|경우(?:에는|에)?|걸리면|막히면|나오면|발생하면|요구\s*시)/i;
-const CONDITIONAL_FUTURE_APPROVAL_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:(?:후|받고|받은\s*(?:뒤|후))|(?:요청|필요)\s*(?:할|하겠|합니다|해요|함))/i;
+const CONDITIONAL_FUTURE_APPROVAL_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:(?:후|받고|받은\s*(?:뒤|후))|(?:요청|필요|부탁)\s*(?:할|하겠|할게|드릴|드리겠|드립니다|합니다|해요|함))/i;
+
+function isClosingFenceLine(trimmedStart: string, fenceChar: string, fenceLen: number): boolean {
+  let i = 0;
+  while (i < trimmedStart.length && trimmedStart[i] === fenceChar) i++;
+  if (i < fenceLen) return false;
+  while (i < trimmedStart.length) {
+    const ch = trimmedStart[i];
+    if (ch !== " " && ch !== "\t") return false;
+    i++;
+  }
+  return true;
+}
+
+function findTildeRunAtLeast(text: string, minLen: number): number {
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "~") {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < text.length && text[i] === "~") i++;
+    if (i - start >= minLen) return start;
+  }
+  return -1;
+}
+
+function stripInlineBacktickSpans(line: string): string {
+  if (!line.includes("`")) return line;
+  const runs: { start: number; end: number; len: number }[] = [];
+  const positionsByLen = new Map<number, number[]>();
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < line.length && line[i] === "`") i++;
+    const len = i - start;
+    const idx = runs.length;
+    runs.push({ start, end: i, len });
+    const list = positionsByLen.get(len);
+    if (list) list.push(idx);
+    else positionsByLen.set(len, [idx]);
+  }
+  const cursors = new Map<number, number>();
+  let out = "";
+  let lastPos = 0;
+  for (let r = 0; r < runs.length; r++) {
+    const open = runs[r];
+    const positions = positionsByLen.get(open.len);
+    if (!positions) continue;
+    let c = cursors.get(open.len) ?? 0;
+    while (c < positions.length && positions[c] <= r) c++;
+    cursors.set(open.len, c);
+    if (c >= positions.length) continue;
+    const closeIdx = positions[c];
+    const close = runs[closeIdx];
+    out += line.slice(lastPos, open.start) + " ";
+    lastPos = close.end;
+    cursors.set(open.len, c + 1);
+    r = closeIdx;
+  }
+  return lastPos === 0 ? line : out + line.slice(lastPos);
+}
 
 function stripQuotedAndCodeText(text: string): string {
   const out: string[] = [];
@@ -10779,26 +10845,45 @@ function stripQuotedAndCodeText(text: string): string {
   for (const rawLine of text.split(/\r?\n/)) {
     const trimmedStart = rawLine.trimStart();
     if (fenceChar) {
-      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
-      if (closeRe.test(trimmedStart)) {
+      if (isClosingFenceLine(trimmedStart, fenceChar, fenceLen)) {
         fenceChar = "";
         fenceLen = 0;
       }
       continue;
     }
-    const openMatch = trimmedStart.match(/^(`{3,}|~{3,})/);
-    if (openMatch) {
-      fenceChar = openMatch[1][0];
-      fenceLen = openMatch[1].length;
-      continue;
+    const first = trimmedStart[0];
+    if (first === "`" || first === "~") {
+      let i = 0;
+      while (i < trimmedStart.length && trimmedStart[i] === first) i++;
+      if (i >= 3) {
+        const rest = trimmedStart.slice(i);
+        if (first === "`") {
+          // CommonMark: backtick fence info strings cannot contain backticks.
+          // Inline column-0 fences like ```[승인요청]``` fall through to inline stripping.
+          if (!rest.includes("`")) {
+            fenceChar = "`";
+            fenceLen = i;
+            continue;
+          }
+        } else {
+          // Inline column-0 tilde spans like ~~~예시~~~ must not swallow later lines.
+          const closeIdx = findTildeRunAtLeast(rest, i);
+          if (closeIdx < 0) {
+            fenceChar = "~";
+            fenceLen = i;
+            continue;
+          }
+          let closeEnd = closeIdx;
+          while (closeEnd < rest.length && rest[closeEnd] === "~") closeEnd++;
+          out.push(stripInlineBacktickSpans(rest.slice(closeEnd)));
+          continue;
+        }
+      }
     }
     if (trimmedStart.startsWith(">")) continue;
-    out.push(rawLine);
+    out.push(stripInlineBacktickSpans(rawLine));
   }
-  return out
-    .join("\n")
-    .replace(/(`{2,})[\s\S]*?\1/g, " ")
-    .replace(/`[^`\n]*`/g, " ");
+  return out.join("\n");
 }
 
 function detectHumanApprovalSignal(text: string): { explicit: boolean; waiting: boolean; clause: string } {
@@ -10890,8 +10975,11 @@ function processHumanApprovalSignalForMessage(input: {
   if (!input.roomId || !input.roomId.startsWith("peer:")) return;
   const targetRole = (input.target.role ?? "").toLowerCase();
   if (targetRole === "human" || input.target.id === "dashboard") return;
+  if (!signal.explicit && !signal.waiting) return;
+  if (hasRecentPendingApprovalForRoom(sender.id, input.roomId)) return;
+  if (hasRecentDirectHumanMessage(sender.id)) return;
   if (!signal.explicit) {
-    if (!signal.waiting) return;
+    const cleanText = signal.clause || stripQuotedAndCodeText(input.text).trim();
     try {
       enqueueBriefingItem(db, {
         kind: "approval_mention",
@@ -10899,8 +10987,8 @@ function processHumanApprovalSignalForMessage(input: {
         bot_id: sender.id,
         source_room_id: input.roomId,
         source_message_id: input.messageId,
-        title: deriveApprovalTitle(input.text),
-        summary: (signal.clause || input.text.trim()).slice(0, 300),
+        title: deriveApprovalTitle(cleanText),
+        summary: cleanText.slice(0, 300),
         dedup_key: `approval_mention:${sender.id}:${input.roomId}`,
       });
     } catch (error) {
@@ -10908,8 +10996,6 @@ function processHumanApprovalSignalForMessage(input: {
     }
     return;
   }
-  if (hasRecentPendingApprovalForRoom(sender.id, input.roomId)) return;
-  if (hasRecentDirectHumanMessage(sender.id)) return;
   const requester = getPeer(sender.id);
   if (!requester) return;
   createHumanApprovalWithRelay({
