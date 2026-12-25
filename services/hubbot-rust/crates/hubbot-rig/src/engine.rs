@@ -1765,6 +1765,8 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::SearchLedger { .. }
             | HubBotAction::WebSearch { .. }
             | HubBotAction::WebFetch { .. }
+            | HubBotAction::SearchGdriveFiles { .. }
+            | HubBotAction::ReadGdriveFile { .. }
             | HubBotAction::FleetHealthAudit
             | HubBotAction::ExecutiveBriefing
             | HubBotAction::OpsSelfAudit

@@ -5002,6 +5002,14 @@ fn read_only_tool_names_match_action_set() {
             max_chars: None,
             offset: None,
         },
+        HubBotAction::SearchGdriveFiles {
+            query: "roadmap".to_owned(),
+            limit: None,
+            folder_id: None,
+        },
+        HubBotAction::ReadGdriveFile {
+            file_id: "1AbCdEfGhIjKlMnOpQr".to_owned(),
+        },
         HubBotAction::ReadOperatorManual { topic: None },
     ];
     for action in &read_actions {
@@ -9360,7 +9368,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 76);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 78);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -12143,7 +12151,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_53_core_by_default_and_76_when_extended() {
+async fn foreground_and_background_turns_advertise_55_core_by_default_and_78_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -12159,7 +12167,7 @@ async fn foreground_and_background_turns_advertise_53_core_by_default_and_76_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 53_usize), (true, 76_usize)] {
+    for (extended, expected_count) in [(false, 55_usize), (true, 78_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
