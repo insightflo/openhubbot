@@ -4339,6 +4339,40 @@ const expected = "HTML 보고서 URL과 핵심 수치 3건";
   out.retryFail = { step: env.step(), reports: env.escalations() };
 }
 
+// A human confirming done is authoritative: no rejection, no redispatch.
+{
+  const env = launch({ expected_output: expected });
+  env.ops.syncForTask(1, "done", "완료", { byHuman: true });
+  out.human = {
+    status: env.ops.getMission(env.id).status, step: env.step(),
+    tasks: env.created.length, reports: env.escalations().length,
+  };
+}
+
+// Cancelled missions never post a queued escalation or redispatch.
+{
+  const env = launch({ expected_output: expected, max_attempts: 1 });
+  const drain = env.ops.drainPendingCompletionReports.bind(env.ops);
+  env.ops.drainPendingCompletionReports = () => 0;
+  env.ops.syncForTask(1, "done", "완료");
+  const queued = env.ops.listMissionEffects(env.id).filter((row) => row.effect_type === "escalate").length;
+  env.ops.cancelMission(env.id);
+  const drained = drain();
+  out.cancelledReport = { queued, drained, reports: env.escalations().length };
+
+  const retry = launch({ expected_output: expected });
+  const original = retry.ops.retryRejectedStep.bind(retry.ops);
+  retry.ops.retryRejectedStep = (...args) => {
+    retry.ops.cancelMission(retry.id);
+    original(...args);
+  };
+  retry.ops.syncForTask(1, "done", "완료");
+  out.cancelledRetry = {
+    status: retry.ops.getMission(retry.id).status, step: retry.step().status,
+    tasks: retry.created.length, reports: retry.escalations().length,
+  };
+}
+
 // Stall counting: once per window, block + report at max_stalls.
 {
   const env = launch({});
@@ -4385,6 +4419,46 @@ console.log(JSON.stringify(out));
 """
 
 
+class MissionGuardrailActorTests(HubBotOpsTestCase):
+    def _launch(self) -> tuple[str, int, int]:
+        bot = self.create_peer("GuardBot")
+        status, payload = self.request("POST", "/api/hubbot/missions", {
+            "goal": "guardrail actor",
+            "steps": [{"title": "report", "instruction": "write it", "assignee_id": bot,
+                       "expected_output": "HTML 보고서 URL과 핵심 수치 3건"}],
+        })
+        self.assertIn(status, (200, 201), payload)
+        mission_id = payload["mission"]["id"]
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission_id}/launch", {})
+        self.assertEqual(status, 200, payload)
+        return bot, mission_id, self._step(mission_id)["task_id"]
+
+    def _step(self, mission_id: int) -> dict[str, Any]:
+        status, payload = self.request("GET", "/api/hubbot/missions")
+        self.assertEqual(status, 200, payload)
+        return next(m for m in payload["missions"] if m["id"] == mission_id)["steps"][0]
+
+    def test_human_patch_done_is_accepted_without_retry(self) -> None:
+        _, mission_id, task_id = self._launch()
+        status, payload = self.request("PATCH", f"/api/tasks/{task_id}", {"status": "done", "latest_update": "완료"})
+        self.assertEqual(status, 200, payload)
+        step = self._step(mission_id)
+        self.assertEqual((step["status"], step["attempt"], step["task_id"]), ("done", 1, task_id))
+
+    def test_bot_patch_done_stays_guarded(self) -> None:
+        bot, mission_id, task_id = self._launch()
+        # Mission tasks are user-owned, so the CEO guard 403s a bot `done`;
+        # an auto-created task is the case where a bot can reach the guardrail.
+        self.sqlite_exec("UPDATE tasks SET auto_created = 1 WHERE id = ?", (task_id,))
+        status, payload = self.request(
+            "PATCH", f"/api/tasks/{task_id}", {"status": "done", "latest_update": "완료", "actor": bot},
+        )
+        self.assertEqual(status, 200, payload)
+        step = self._step(mission_id)
+        self.assertEqual((step["status"], step["attempt"]), ("in_progress", 2))
+        self.assertNotEqual(step["task_id"], task_id)
+
+
 class MissionGuardrailTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -4422,6 +4496,18 @@ class MissionGuardrailTests(unittest.TestCase):
         r = self.out["retryFail"]
         self.assertEqual((r["step"]["status"], r["step"]["replan_required"]), ("blocked", True))
         self.assertEqual(len(r["reports"]), 1)
+
+    def test_human_done_bypasses_guardrail(self) -> None:
+        r = self.out["human"]
+        self.assertEqual((r["status"], r["step"]["status"], r["step"]["task_id"]), ("completed", "done", 1))
+        self.assertEqual((r["step"]["attempt"], r["tasks"], r["reports"]), (1, 1, 0))
+
+    def test_cancelled_mission_emits_no_late_escalation_or_retry(self) -> None:
+        self.assertEqual(self.out["cancelledReport"], {"queued": 1, "drained": 0, "reports": 0})
+        self.assertEqual(
+            self.out["cancelledRetry"],
+            {"status": "cancelled", "step": "cancelled", "tasks": 1, "reports": 0},
+        )
 
     def test_stall_counts_once_per_window_then_blocks(self) -> None:
         r = self.out["stall"]

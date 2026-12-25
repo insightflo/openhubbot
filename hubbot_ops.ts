@@ -2709,6 +2709,8 @@ export class HubBotOps {
           if (!effect) return;
           const mission = this.loadMission(row.mission_id);
           if (!mission) return;
+          // Nothing to replan once the CEO has cancelled the mission.
+          if (effect.effect_type === "escalate" && mission.status === "cancelled") return;
           const report = effect.effect_type === "escalate"
             ? this.buildEscalationReport(mission, Number(effect.step_index), String(effect.evidence_summary ?? ""))
             : this.buildCompletionReport(mission);
@@ -2807,6 +2809,7 @@ export class HubBotOps {
     taskId: number,
     taskStatus: string,
     latestUpdate: string,
+    byHuman = false,
   ): { touched: boolean; changed: boolean; retrySteps: number[] } {
     for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
       const mission = this.loadMission(missionId);
@@ -2821,7 +2824,8 @@ export class HubBotOps {
         if (step.status === "done") continue;
         const mapped = mapTaskStatusToStepStatus(taskStatus);
         const update = (latestUpdate ?? "").trim();
-        if (mapped === "done" && step.expected_output && !hasSubstantiveOutput(update)) {
+        // A human's `done` is authoritative: the guardrail only polices bot reports.
+        if (!byHuman && mapped === "done" && step.expected_output && !hasSubstantiveOutput(update)) {
           const reason = clip(`기대 산출물 미충족(${step.expected_output}) — 완료 보고에 결과 내용이 없습니다: "${clip(update, 40)}"`, 500);
           step.status = "blocked";
           step.evidence = "";
@@ -2887,7 +2891,8 @@ export class HubBotOps {
   ): void {
     const mission = this.loadMission(missionId);
     const step = mission?.steps.find((entry) => entry.index === stepIndex);
-    if (!mission || !step) return;
+    // A cancel that lands after the rejection must not spawn a new task.
+    if (!mission || !step || mission.status !== "running") return;
     try {
       this.assertStoredMissionGraph(mission);
       const assignee = this.resolveStepAssignee(mission, step, available, allPeers, labels);
@@ -2902,7 +2907,7 @@ export class HubBotOps {
       this.tx(() => {
         const current = this.loadMission(missionId);
         const target = current?.steps.find((entry) => entry.index === stepIndex);
-        if (!current || !target || target.status !== "blocked") return;
+        if (!current || current.status !== "running" || !target || target.status !== "blocked") return;
         target.replan_required = true;
         current.updated_at = Date.now();
         this.saveMission(current);
@@ -2914,8 +2919,14 @@ export class HubBotOps {
   /**
    * Called whenever a task changes. Updates every running mission step bound
    * to the task and consolidates the mission once all steps are done.
+   * `byHuman` marks a human-made change, which skips the output guardrail.
    */
-  syncForTask(taskId: number, taskStatus: string, latestUpdate: string): HubBotMission[] {
+  syncForTask(
+    taskId: number,
+    taskStatus: string,
+    latestUpdate: string,
+    { byHuman = false }: { byHuman?: boolean } = {},
+  ): HubBotMission[] {
     const running = (this.db.query("SELECT * FROM hubbot_missions WHERE status = 'running'").all() as Array<Record<string, unknown>>)
       .map((row) => this.rowToMission(row));
     const newlyCompleted: HubBotMission[] = [];
@@ -2924,7 +2935,7 @@ export class HubBotOps {
     const labels = buildPeerLabelMap(allPeers);
     const available = HubBotOps.availableBotsFrom(allPeers);
     for (const missionRow of running) {
-      const upstream = this.applyUpstreamTaskTransition(missionRow.id, taskId, taskStatus, latestUpdate);
+      const upstream = this.applyUpstreamTaskTransition(missionRow.id, taskId, taskStatus, latestUpdate, byHuman);
       if (!upstream.touched) continue;
       anyChanged = anyChanged || upstream.changed;
       for (const stepIndex of upstream.retrySteps) {
