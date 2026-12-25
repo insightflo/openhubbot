@@ -3357,7 +3357,7 @@ fn query_optional_record(conn: &Connection, id: i64) -> Result<Option<HubBotJobR
     }
 }
 
-/// Newest jobs that get a card in chat.
+/// Newest jobs that get a card in chat, plus older ones that still run.
 pub(crate) fn query_card_jobs(
     conn: &Connection,
     limit: usize,
@@ -3365,7 +3365,9 @@ pub(crate) fn query_card_jobs(
     let mut statement = conn.prepare(&format!(
         "{JOB_SELECT} WHERE id IN (
             SELECT job_id FROM hubbot_job_progress ORDER BY job_id DESC LIMIT ?
-        ) ORDER BY id DESC"
+        ) OR (status IN ('queued', 'running') AND id IN (
+            SELECT job_id FROM hubbot_job_progress
+        )) ORDER BY id DESC"
     ))?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = statement.query_map(params![limit], record_from_row)?;

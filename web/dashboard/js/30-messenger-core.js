@@ -53,7 +53,7 @@ function activeWorkForRoom(cfg) {
    if (aid) memberAgentKeys.add(hid + ':id:' + aid.toLowerCase());
   }
   if (isHost(peer)) hostIds.add(peer.id);
-  const act = peerActivity(peer);
+  const act = peerActivity(peer, cfg.id);
   if (act.state === 'working' || act.state === 'waiting') {
    const label = peerLabel(peer);
    items.push({
@@ -88,7 +88,7 @@ function activeWorkForRoom(cfg) {
  for (const hid of hostIds) {
   const host = byId.get(hid);
   if (!host || !online(host) || !isHost(host) || isMuted(host)) continue;
-  const hostAgents = Array.isArray(host.agents) ? host.agents : [];
+  const hostAgents = Array.isArray(host.agents) && !(typeof live !== 'undefined' && !live) ? host.agents : [];
   for (const agent of hostAgents) {
    if (!agent) continue;
    const st = text(agent.activity).trim().toLowerCase();
@@ -131,7 +131,7 @@ function workingBotsForRoom(cfg, raw) {
  for (const memberId of cfg.members) {
   const p = byId.get(memberId) || (text(memberId) === 'hubbot' ? peerOrHubBotById(memberId) : null);
   if (!p || !online(p) || isHuman(p) || isMuted(p)) continue;
-  const act = peerActivity(p);
+  const act = peerActivity(p, cfg.id);
   if (act.state === 'working' || act.state === 'waiting') {
    if (!seen.has(p.id)) { seen.add(p.id); out.push(p); }
   }
@@ -1809,19 +1809,21 @@ function roomTypingPeers(cfg, raw) {
  // Built-in HubBot emits the exact canonical typing entry shape every consumer reads
  // (syncTypingHost, makeTypingSidebarEl, workingBotsForRoom). Older hubs without
  // activity_updated_at fall back to "now" so the elapsed timer still starts cleanly.
- const hubRoom = text(cfg.id) === 'direct:hubbot' || (Array.isArray(cfg.members) && cfg.members.some(id => text(id) === 'hubbot'));
+ const hubRoomOwn = text(cfg.id) === 'direct:hubbot';
+ const hubRoom = hubRoomOwn || (Array.isArray(cfg.members) && cfg.members.some(id => text(id) === 'hubbot'));
  let hbTyping = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
  const hbOptimistic = hubRoom && (!hbTyping || hbTyping.activity !== 'working') && typeof hubBotOptimisticWorking === 'function' ? hubBotOptimisticWorking() : null;
  if (hbOptimistic && !(hbTyping && hbTyping.activity === 'working')) hbTyping = Object.assign({}, hbTyping || {}, hbOptimistic);
  if (hbTyping && !(hbTyping.activity === 'working')) hbTyping = null;
- // Newer hubs name the rooms HubBot works for; its own room always shows it.
- if (hbTyping && Array.isArray(hbTyping.working_rooms) && text(cfg.id) !== 'direct:hubbot' && !hbTyping.working_rooms.includes(cfg.id)) hbTyping = null;
+ // Newer hubs name the rooms HubBot works for.
+ const hbRooms = hbTyping && !hbOptimistic && Array.isArray(hbTyping.working_rooms) ? hbTyping.working_rooms : null;
+ if (hbRooms && !hbRooms.includes(cfg.id)) hbTyping = null;
  // Same guard as !out.some((x) => x.id === 'hubbot'): never emit HubBot twice.
  if (hubRoom && hbTyping && !out.some(x => x.id === 'hubbot')) {
   const hbPeer = hubBotPeer(hbTyping);
   const hbStamp = hbTyping.activity_updated_at;
   const since = (typeof hbStamp === 'number' && hbStamp > 0) ? hbStamp : Date.now();
-  out.push({ bot: hbPeer, id: 'hubbot', name: hbPeer.display_name || '허브봇', phase: 'working', label: hbTyping.activity_detail || t('작업 중…', 'Working…'), since });
+  out.push({ bot: hbPeer, id: 'hubbot', name: hbPeer.display_name || '허브봇', phase: 'working', label: (!(hbRooms && hbRooms.length > 1 && !hubRoomOwn) && hbTyping.activity_detail) || t('작업 중…', 'Working…'), since });
  }
  return out;
 }

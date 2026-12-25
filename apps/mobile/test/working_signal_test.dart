@@ -257,6 +257,8 @@ void main() {
       expect(_signs(own, 'grp:blog'), isEmpty);
       final group = await _connect(_Hub()..hubBotRooms = ['grp:blog']);
       expect(_signs(group, 'grp:blog'), ['hubbot:working']);
+      expect(_signs(group, 'direct:hubbot'), isEmpty);
+      expect(group.roomMembers('direct:hubbot').single.isWorking, isFalse);
       final idle = await _connect(_Hub()..hubBotRooms = null);
       expect(_signs(idle, 'direct:hubbot'), isEmpty);
     });

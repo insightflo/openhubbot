@@ -248,8 +248,7 @@ List<_LiveWorkItem> _collectLiveWorkItems(
     }
   }
 
-  final live = controller.connectionState == HubConnectionState.live;
-  for (final hid in live ? hostIds : const <String>{}) {
+  for (final hid in hostIds) {
     final host = controller.peerById(hid);
     if (host == null || !host.isOnline || host.muted) continue;
     for (final meta in host.hostAgents.values) {

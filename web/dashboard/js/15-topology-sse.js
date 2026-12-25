@@ -635,7 +635,8 @@ function hostAgentActivity(agent, childPeer) {
  }
  return {state:'idle',label:'',detail:'',since:0};
 }
-function peerActivity(peer) {
+/** `roomId` matters for HubBot only: its work belongs to rooms, where the hub says which. */
+function peerActivity(peer, roomId = '') {
  // Without the live stream nobody knows whether a bot still works.
  if (!peer || isHuman(peer) || (typeof live !== 'undefined' && !live)) return {state:'idle',label:'',detail:'',since:0};
  // HubBot is a built-in node, not a broker peer: read its dedicated snapshot instead of
@@ -645,7 +646,8 @@ function peerActivity(peer) {
   if (!hb || hb.online === false) return {state:'idle',label:'',detail:'',since:0};
   const raw = hb.activity_updated_at;
   const since = (typeof raw === 'number' && raw > 0) ? raw : (Date.parse(raw) || 0);
-  if (hb.activity === 'working') return {state:'working',label:t('작업중','Working'),detail:text(hb.activity_detail) || t('작업중','Working'),since,explicit:true};
+  const elsewhere = roomId && Array.isArray(hb.working_rooms) && !hb.working_rooms.includes(roomId);
+  if (hb.activity === 'working' && !elsewhere) return {state:'working',label:t('작업중','Working'),detail:text(hb.activity_detail) || t('작업중','Working'),since,explicit:true};
   const hbReason = normalizePresenceReason(peer.presence_reason) || deriveHubBotPresenceReason(hb);
   if (hbReason) return {state:'idle',label:'',detail:presenceReasonLabel(hbReason),since:0,presence_reason:hbReason,presence:true};
   return {state:'idle',label:'',detail:'',since:0};

@@ -314,6 +314,8 @@ async fn a_quick_job_without_steps_shows_no_card() {
     assert_eq!(running.pending, 1);
     assert_eq!(running.active[0]["id"], job.id);
     assert_eq!(running.active[0]["room_id"], "direct:hubbot");
+    let past_the_limit = engine.pool().job_cards(0).expect("cards");
+    assert_eq!(past_the_limit.active.len(), 1, "a running job is never cut");
     wait_for_terminal_job(&engine, job.id).await;
     let cards = engine.pool().job_cards(10).expect("cards");
     assert!(cards.cards.is_empty());

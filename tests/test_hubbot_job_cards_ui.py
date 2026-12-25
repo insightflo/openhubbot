@@ -231,7 +231,7 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
 
     def test_a_card_leaves_the_phone_layout_alone(self) -> None:
         measure = (
-            "JSON.stringify(Object.fromEntries(['.ktm-sidebar', '.ktm-head', '.ktm-close-btn', '#ktmNotifyBtn', '#ktmLog', '#ktmForm', '#ktmInput']"
+            "JSON.stringify(Object.fromEntries(['.ktm-sidebar', '.ktm-head', '.ktm-close-btn', '#ktmLog', '#ktmForm']"
             ".map(selector => [selector, document.querySelector('#messengerDialog ' + selector)?.getBoundingClientRect().toJSON()])))"
         )
         asked = self.say(REQUEST)
@@ -241,12 +241,13 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         time.sleep(1)
         self.shot("web-0-phone-without-card.png")
         without = json.loads(self.js(measure))
-        self.assertTrue(without["#ktmLog"])
+        self.assertEqual(len(without), 5, without)
         self.sidecar.cards = [card(asked)]
         self.open_hubbot_chat()
         self._wait_js_cls("!!document.querySelector('.job-card')")
         time.sleep(1)
         self.assertEqual(json.loads(self.js(measure)), without)
+        self.assertTrue(self.js("(log => log.scrollWidth <= log.clientWidth)(document.getElementById('ktmLog'))"))
 
     def test_card_follows_a_job_from_drift_to_result(self) -> None:
         asked = self.say(REQUEST)

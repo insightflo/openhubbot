@@ -264,6 +264,8 @@ console.log(JSON.stringify({
  justAnswered: run({ since: MIN, asked: MIN, answered: 1000 }),
  cutOff: run({ since: MIN, asked: MIN, connected: false }),
  hubbotHere: run({ since: MIN, answered: 1, room: 'grp:x', snapshot: { ...hb, working_rooms: ['grp:x'] } }),
+ hubbotNotInOwnRoom: run({ since: MIN, answered: 1, room: 'direct:hubbot', snapshot: { ...hb, working_rooms: ['grp:x'] } }),
+ hubbotOldHub: run({ since: MIN, answered: 1, room: 'direct:hubbot', snapshot: hb }),
  hubbotElsewhere: run({ since: MIN, answered: 1, room: 'grp:x', snapshot: { ...hb, working_rooms: ['grp:y'] } }),
 }));
 """,
@@ -285,6 +287,8 @@ console.log(JSON.stringify({
         self.assertEqual(result["cutOff"], [])
         self.assertIn("hubbot:working", result["hubbotHere"])
         self.assertNotIn("hubbot:working", result["hubbotElsewhere"])
+        self.assertNotIn("hubbot:working", result["hubbotNotInOwnRoom"])
+        self.assertIn("hubbot:working", result["hubbotOldHub"])
 
     def test_topology_peers_appends_managed_hubbot_by_filter(self) -> None:
         result = self._harness(

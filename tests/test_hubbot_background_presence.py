@@ -22,6 +22,7 @@ class EngineMock:
         self.down = False
         self.looks = 0
         self.cancelled: list[str] = []
+        self.cancel_status = 200
         self.on_turn: Any = lambda _body: {"ok": True, "text": "네."}
         outer = self
 
@@ -50,6 +51,8 @@ class EngineMock:
                 if self.path.endswith("/cancel"):
                     outer.cancelled.append(self.path)
                     outer.active = []
+                    self.reply(outer.cancel_status, {"ok": outer.cancel_status == 200})
+                    return
                 self.reply(200, outer.on_turn(body) if self.path == "/internal/turn" else {"ok": True})
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -129,6 +132,26 @@ class HubBotBackgroundPresenceTests(HubBotOpsTestCase):
         self.assertEqual((status, payload["stopped_jobs"]), (200, [7]))
         self.assertEqual(self.engine.cancelled, ["/internal/jobs/7/cancel"])
         self.assertEqual(self.hubbot()["activity"], "idle")
+
+    def test_a_job_that_is_already_over_counts_as_stopped(self) -> None:
+        self.start_job()
+        self.engine.cancel_status = 409
+        status, payload = self.request("POST", "/api/peers/hub_bot/interrupt", {"room_id": "direct:hubbot"})
+        self.assertEqual((status, payload["stopped_jobs"]), (200, [7]))
+
+    def test_a_bot_token_cannot_stop_hubbot(self) -> None:
+        self.start_job()
+        bot = self.create_peer("일꾼")
+        status, issued = self.request("POST", f"/api/peers/{bot}/tokens", {"label": "test"})
+        self.assertEqual(status, 201, issued)
+        status, payload = self.request(
+            "POST",
+            "/api/peers/hubbot/interrupt",
+            {"room_id": "direct:hubbot"},
+            token=issued["token"],
+        )
+        self.assertEqual((status, payload.get("error")), (403, "peer_token_forbidden"))
+        self.assertEqual(self.engine.cancelled, [])
 
     def test_one_missed_answer_does_not_flicker(self) -> None:
         self.start_job()

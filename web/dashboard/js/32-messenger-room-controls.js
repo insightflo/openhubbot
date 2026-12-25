@@ -460,9 +460,9 @@ function renderMessengerSidebar(opts) {
  if (hbSidebar) {
   const hbPeer = hubBotPeer(hbSidebar);
   const last = hbSidebar.last_message && typeof hbSidebar.last_message === 'object' ? hbSidebar.last_message : null;
-  const working = hbSidebar.activity === 'working';
   const hbCfg = {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']};
   const hbTypingList = roomTypingPeers(hbCfg, roomRawMessages(hbCfg, roomIdx));
+  const working = hbTypingList.length > 0;
   const hbPresence = deriveHubBotPresenceReason(hbSidebar);
   const hbSub = last && text(last.text).trim()
    ? clipText(last.text, 26)

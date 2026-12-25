@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/working_state.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
@@ -2460,7 +2461,7 @@ class _ChatsTabState extends State<ChatsTab> {
     bool isDark,
     double mutedAlpha,
   ) {
-    final hubbot = controller.hubbot;
+    final hubbot = controller.hubbot?.inRoom('direct:hubbot');
     if (hubbot == null) return const SizedBox.shrink();
     final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final isWorking = hubbot.isWorking;

@@ -15,6 +15,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/working_state.dart';
 import '../services/attachment_image_cache.dart';
 import '../services/hub_api_client.dart';
 import '../services/media_viewer_service.dart';
@@ -2651,7 +2652,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         ? rawRoomTitle
         : strippedRoomTitle;
     final isHubBot = widget.roomId == 'direct:hubbot';
-    final hubbot = isHubBot ? widget.controller.hubbot : null;
+    final hubbot = isHubBot
+        ? widget.controller.hubbot?.inRoom('direct:hubbot')
+        : null;
     final isMulti = isGroup || isTaskTopic || isAll;
     final roomInfo = (isGroup || isTaskTopic)
         ? widget.controller.roomById(widget.roomId)

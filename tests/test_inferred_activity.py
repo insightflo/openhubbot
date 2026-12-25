@@ -66,6 +66,22 @@ class InferredActivityTests(HubBotOpsTestCase):
         self.call_tool("record_shared_state", note)
         self.assertEqual(self.peer()["activity"], "idle", "a tool call alone is no answer in the making")
 
+    def test_only_the_bots_own_fetch_counts(self) -> None:
+        self.send(self.human, self.bot, "이거 봐 줘")
+        message = next(row for row in self.snapshot()["recent_messages"] if row["text"] == "이거 봐 줘")
+        status, payload = self.request("POST", "/api/messages/read", {"ids": [message["id"]]})
+        self.assertEqual((status, payload["marked"]), (200, 1))
+        self.assertEqual(self.peer()["activity"], "idle", "a person read it, the bot did not")
+
+    def test_a_message_to_another_bot_is_not_the_answer(self) -> None:
+        other = self.create_peer("다른봇")
+        self.send(self.human, self.bot, "이거 봐 줘")
+        self.pick_up()
+        self.send(self.bot, other, "이 부분 맡아 줘")
+        self.assertEqual(self.peer()["activity"], "working")
+        self.request("POST", f"/api/peers/{self.bot}/interrupt", {})
+        self.assertEqual(self.peer()["activity"], "idle", "stopped by the person")
+
     def test_a_bot_that_reports_itself_is_taken_at_its_word(self) -> None:
         status, _ = self.request("POST", "/activity", {"id": self.bot, "activity": "idle"})
         self.assertEqual(status, 200)

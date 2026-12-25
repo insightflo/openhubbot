@@ -1570,7 +1570,9 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
     hubBotWorkDepth = 0;
   }
   // A job that went on after its turn keeps HubBot working until it ends.
-  const jobs = hubBotBackgroundWork.jobs();
+  // Work for HubBot's own room names the sign when several rooms wait for it.
+  const jobs = hubBotBackgroundWork.jobs().slice()
+    .sort((a, b) => Number(b.room_id === HUBBOT_ROOM_ID) - Number(a.room_id === HUBBOT_ROOM_ID));
   const inTurn = hubBotActivity === "working";
   const activityDetail = inTurn
     ? (hubBotActivityDetail || "메시지를 처리하는 중…")
@@ -1597,7 +1599,7 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
     mode: config.mode,
     activity: inTurn || jobs.length ? "working" : "idle",
     activityDetail,
-    activityUpdatedAt: inTurn || !jobs.length ? hubBotActivityUpdatedAt : Math.min(...jobs.map((job) => job.started_at)),
+    activityUpdatedAt: inTurn || !jobs.length ? hubBotActivityUpdatedAt : jobs[0]!.started_at || hubBotActivityUpdatedAt,
     workingRooms,
     pendingAction: null, // TS engine removed: pending-action summaries lived in hubbot_engine.ts
     lastMessage: hubBotLatestMessage(),
@@ -4261,7 +4263,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   } finally {
     turn.release();
     // Before `done`, so the sign does not go off between a turn and its job.
-    await hubBotBackgroundWork.refresh();
+    // A slow engine must not hold up the room, though.
+    await Promise.race([hubBotBackgroundWork.refresh(), new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())]);
     done();
   }
 }
@@ -17407,7 +17410,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
       }
     }
   }
-  if (fromKind !== "system") noteMessageSent(fromId, toId, roomId);
+  if (fromKind !== "system") noteMessageSent(fromId, toId);
   return messageId;
 }
 
@@ -20117,6 +20120,7 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
   const requestedAt = new Date().toISOString();
   const roomId = normalizeRoomId(body.room_id);
   peerInterruptState.set(peer.id, { seq, requested_at: requestedAt, room_id: roomId });
+  inferredActivity.answered(peer.id);
 
   if (peer.activity === "working" || peer.activity === "waiting") {
     setPeerActivity(peer.id, "idle", "중단 요청됨");
@@ -20140,13 +20144,16 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
 async function handleInterruptHubBot(body: Record<string, unknown>): Promise<Response> {
   const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
   const jobs = hubBotBackgroundWork.jobs().filter((job) => job.room_id === roomId);
-  const results = await Promise.all(jobs.map((job) =>
-    callRustHubBot<unknown>("POST", `/internal/jobs/${job.id}/cancel`, { reason: "user_stop" }, { timeoutMs: 5_000 })));
+  const stopped = (await Promise.all(jobs.map(async (job) => {
+    const result = await callRustHubBot<unknown>("POST", `/internal/jobs/${job.id}/cancel`, { reason: "user_stop" }, { timeoutMs: 5_000 });
+    // Gone or already over is what "Stop" asked for.
+    return result.ok && (result.status < 300 || result.status === 404 || result.status === 409) ? [job.id] : [];
+  }))).flat();
   if (!jobs.length) hubBotActiveTurns.get(roomId)?.controller.abort("user_stop");
   await hubBotBackgroundWork.refresh();
-  if (jobs.length && !results.some((result) => result.ok && result.status < 300)) return rustRuntimeUnavailableResponse();
+  if (jobs.length && !stopped.length) return rustRuntimeUnavailableResponse();
   broadcastSnapshot();
-  return Response.json({ ok: true, peer_id: HUBBOT_ID, stopped_jobs: jobs.map((job) => job.id), room_id: roomId });
+  return Response.json({ ok: true, peer_id: HUBBOT_ID, stopped_jobs: stopped, room_id: roomId });
 }
 
 type PeerReconnectMode = "probe" | "restart";
@@ -20270,7 +20277,7 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
 
   if (body.mark_delivered !== false) {
     for (const msg of messages) {
-      markMessageDelivered(msg.id);
+      noteMessagesPickedUp(markMessageDelivered(msg.id));
       advanceTasksOnMessageDelivered(msg.id);
     }
     if (messages.length || statusChanged) broadcastSnapshot();
@@ -20370,6 +20377,7 @@ function handleAckMessages(body: Record<string, unknown>): { ok: true; acked: nu
       advanceTasksOnMessageDelivered(row.id);
     }
   }
+  noteMessagesPickedUp(deliveredRows);
   if (deliveredRows.length) broadcastDashboardMessagesDelivered(deliveredRows);
   if (newlyAcked || statusChanged) broadcastSnapshot();
   const ackedIds = rows.map((row) => row.id);
@@ -22259,19 +22267,21 @@ const inferredActivity = createInferredActivity({
 });
 
 /** Called for every stored message: an answer ends work, or a job. */
-function noteMessageSent(fromId: string, toId: string, roomId: string | null): void {
+function noteMessageSent(fromId: string, toId: string): void {
   if (fromId === HUBBOT_ID) {
     // A job ends with a message; do not wait for the next look.
     if (hubBotBackgroundWork.jobs().length) setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
   } else if (!isHumanPeerId(fromId)) {
-    if (isHumanPeerId(toId) || isHumanVisibleRoom(roomId)) inferredActivity.answered(fromId);
+    if (isHumanPeerId(toId)) inferredActivity.answered(fromId);
     else inferredActivity.acted(fromId);
   }
 }
 
+/** Only for rows a bot fetched itself; other ways to `delivered` are not work. */
 function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
   for (const row of rows) {
-    if (row.to_id === HUBBOT_ID || isHumanPeerId(row.to_id)) continue;
+    const bot = getPeer(row.to_id);
+    if (!bot || bot.activity_updated_at || bot.kind === "openbot-host" || isHumanPeerId(bot.id)) continue;
     const message = selectMessageById.get(row.id) as MessageRow | null;
     if (message && isHumanPeerId(message.from_id)) inferredActivity.pickedUp(row.to_id);
   }
@@ -22279,7 +22289,6 @@ function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
 
 function broadcastDashboardMessagesDelivered(rows: DeliveredTransitionRow[]): void {
   if (rows.length === 0) return;
-  noteMessagesPickedUp(rows);
   const payload = { ids: rows.map((row) => row.id), items: rows };
   emitDelta("message_delivered", payload);
   if (!dashboardSubscribers.size) return;
@@ -24380,10 +24389,10 @@ async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: st
           ? (params.arguments as Record<string, unknown>)
           : {};
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
-        // Looking things up is not work by itself: some bots do it on a timer.
-        if (boundPeerId && !/^(check|list|get)_/.test(toolName)) inferredActivity.acted(boundPeerId);
         try {
           const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender);
+          // Looking things up is not work by itself: some bots do it on a timer.
+          if (boundPeerId && !/^(check|list|get)_/.test(toolName)) inferredActivity.acted(boundPeerId);
           return {
             response: ok({
               content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
@@ -25959,7 +25968,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (method === "POST" && peerInterruptRoute) {
       const payload = await readOptionalJsonObject(req);
       const peerId = decodeURIComponent(peerInterruptRoute[1]);
-      if (peerId === HUBBOT_ID) return await handleInterruptHubBot(payload);
+      if (isHubBotTargetId(peerId)) {
+        return isBotPeerTokenCaller(req) ? peerTokenForbiddenResponse() : await handleInterruptHubBot(payload);
+      }
       return Response.json(handleInterruptPeer(peerId, payload));
     }
     const messageItemRoute = /^\/api\/messages\/(\d+)$/.exec(path);
@@ -26902,7 +26913,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!Number.isInteger(body.id) || body.id <= 0) {
             throw new RequestValidationError("id must be a positive integer");
           }
-          markMessageDelivered(body.id);
+          noteMessagesPickedUp(markMessageDelivered(body.id));
           advanceTasksOnMessageDelivered(body.id);
           broadcastSnapshot();
           return Response.json({ ok: true });

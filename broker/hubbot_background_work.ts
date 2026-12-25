@@ -7,6 +7,7 @@
  * while the sign goes off, and with no jobs nobody asks.
  */
 
+/** `started_at` is 0 when the engine gave no readable time. */
 export type HubBotBackgroundJob = { id: number; room_id: string; title: string; started_at: number };
 
 /** Answers that may go missing in a row before the sign goes off. */
@@ -25,7 +26,7 @@ export function parseHubBotActiveJobs(payload: unknown): HubBotBackgroundJob[] |
       id,
       room_id: room_id.trim(),
       title: typeof title === "string" ? title.trim() : "",
-      started_at: Number.isFinite(started) ? started : Date.now(),
+      started_at: Number.isFinite(started) ? started : 0,
     });
   }
   return jobs;

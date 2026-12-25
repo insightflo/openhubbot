@@ -979,6 +979,8 @@ function isHubBotRoom(roomId = activeRoomId) {
 }
 function renderHubBotChips(chips, hb) {
  if (!chips || !hb) return;
+ // This room's header; work for another room shows there.
+ if (Array.isArray(hb.working_rooms) && !hb.working_rooms.includes(HUBBOT_ROOM_ID)) hb = { ...hb, activity: 'idle', activity_detail: '' };
  const modeChip = el('span','ktm-chip ktm-hubbot-chip');
  const modeDot = el('i');
  modeDot.style.background = hb.mode === 'autonomous' ? 'var(--teal)' : 'var(--soft)';

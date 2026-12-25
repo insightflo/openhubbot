@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/working_state.dart';
 import '../models/hubbot_provider_logic.dart';
 import '../services/app_update_service.dart';
 import '../services/attachment_image_cache.dart';
@@ -1389,8 +1390,7 @@ class HubController extends ChangeNotifier {
     if (normalized == 'all') return botPeers;
     if (normalized == 'direct:hubbot' ||
         (_hubbot?.roomId.trim() == normalized && normalized.isNotEmpty)) {
-      final hb = _hubbot;
-      return hb != null ? [hb.toVirtualPeerInfo()] : const <PeerInfo>[];
+      return [?_hubbot?.inRoom('direct:hubbot').toVirtualPeerInfo()];
     }
     if (normalized.startsWith('direct:')) {
       final p = peerById(normalized.substring(7));
@@ -1639,17 +1639,17 @@ class HubController extends ChangeNotifier {
     final isHubBotRoom =
         normalized == 'direct:hubbot' ||
         (normalized.isNotEmpty && hb?.roomId.trim() == normalized);
-    // HubBot is virtual (never in `_peers`): exactly one status.
-    if (isHubBotRoom) return [?_hubBotTypingStatus()];
+    if (isHubBotRoom) return [?_hubBotTypingStatus('direct:hubbot')];
     final members = roomMembers(roomId);
     final hubBotHere = hb?.workingRooms?.contains(normalized) ?? false;
-    final currentNow = now ?? DateTime.now();
-    final nowMs = currentNow.millisecondsSinceEpoch;
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
     final msgs = messagesForRoom(roomId);
     final isDirect = roomId.startsWith('direct:');
     const inferredWindowMs = 45 * 1000;
-    const afterAnswerQuietMs = 3000; // its answer ends the work a moment later
-    final out = <TypingPeerStatus>[if (hubBotHere) ?_hubBotTypingStatus()];
+    const afterAnswerQuietMs = 3000; // an answer ends the work a moment later
+    final out = <TypingPeerStatus>[
+      if (hubBotHere) ?_hubBotTypingStatus(normalized),
+    ];
 
     for (final bot in members) {
       if (!bot.isOnline || bot.isHuman || bot.muted) continue;
@@ -1739,8 +1739,8 @@ class HubController extends ChangeNotifier {
     return out;
   }
 
-  TypingPeerStatus? _hubBotTypingStatus() {
-    final hb = _hubbot;
+  TypingPeerStatus? _hubBotTypingStatus(String roomId) {
+    final hb = _hubbot?.inRoom(roomId);
     if (hb == null || !hb.isWorking) return null;
     final ms = hb.activityUpdatedAt;
     final label = hb.activityDetail.trim();
@@ -4275,7 +4275,7 @@ class HubController extends ChangeNotifier {
   void _forgetActivity() {
     _reconnectNeedsSnapshotFetch = true;
     _hubbot = _hubbot?.copyWith(activity: 'idle', activityDetail: '');
-    _peers = [for (final p in _peers) p.copyWith(activity: 'idle')];
+    _peers = [for (final p in _peers) p.withoutActivity()];
   }
 
   void _scheduleReconnect(int epoch) {

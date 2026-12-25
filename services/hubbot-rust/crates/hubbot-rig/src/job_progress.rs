@@ -175,10 +175,12 @@ impl WorkSessionPool {
     pub fn job_cards(&self, limit: usize) -> Result<JobCards, JobsError> {
         let (jobs, mut stored) = {
             let conn = self.lock_db();
-            (
-                query_card_jobs(&conn, limit)?,
-                stored_progress(&conn, i64::MAX, limit)?,
-            )
+            let jobs = query_card_jobs(&conn, limit)?;
+            let mut stored = stored_progress(&conn, i64::MAX, limit)?;
+            for job in jobs.iter().skip(limit) {
+                stored.extend(stored_progress(&conn, job.id, 1)?);
+            }
+            (jobs, stored)
         };
         let live = self.live_turns();
         let mut result = JobCards::default();
