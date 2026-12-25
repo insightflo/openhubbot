@@ -24013,7 +24013,8 @@ function roomTypingPeers(cfg, raw) {
   }
   const awaitingReply = lastMeMs > 0 && lastBotMs < lastMeMs;
   const ageSinceMe = lastMeMs > 0 ? (now - lastMeMs) : Infinity;
-  const awaitingRecent = awaitingReply && ageSinceMe >= -5000 && ageSinceMe < INFERRED_ROOM_TYPING_WINDOW_MS;
+  // HubBot always says itself whether it works; there is nothing to guess.
+  const awaitingRecent = text(memberId) !== 'hubbot' && awaitingReply && ageSinceMe >= -5000 && ageSinceMe < INFERRED_ROOM_TYPING_WINDOW_MS;
   const act = peerActivity(bot);
   // The hub itself ends activity that went silent, so its word needs no age limit here.
   const actAfterBotReply = lastBotMs === 0 || (act.since && act.since > lastBotMs + 2000) || now - lastBotMs > AFTER_ANSWER_QUIET_MS;
