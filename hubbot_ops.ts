@@ -917,6 +917,45 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? "unknown error");
 }
 
+export type HubBotMemberFailureKind = "timeout" | "auth" | "offline" | "conflict" | "dispatch_failed";
+
+/** Buckets a raw dispatch error; only the bucket may reach missions, chat or API callers. */
+export function classifyMemberFailureKind(error: unknown): HubBotMemberFailureKind {
+  const raw = errorMessage(error).toLowerCase();
+  if (/timeout|timed out|aborted|deadline/.test(raw)) return "timeout";
+  if (/\b40[13]\b|token|auth|unauthorized/.test(raw)) return "auth";
+  if (/econnrefused|offline|unreachable|\b50[234]\b/.test(raw)) return "offline";
+  if (/conflict|\b409\b/.test(raw)) return "conflict";
+  return "dispatch_failed";
+}
+
+const MEMBER_FAILURE_MESSAGES: Record<HubBotMemberFailureKind, string> = {
+  timeout: "담당 봇 응답 시간 초과 (자동 재시도 보류)",
+  auth: "인증 오류로 발송 실패 (토큰/권한 확인 필요)",
+  offline: "담당 봇 연결 불가로 발송 실패 (상태 확인 필요)",
+  conflict: "동시 실행 충돌로 발송 실패 (재시도 필요)",
+  dispatch_failed: "담당 봇 발송 실패 (내부 로그 확인 필요)",
+};
+
+export function formatFixedMemberFailureMessage(kind: HubBotMemberFailureKind): string {
+  return MEMBER_FAILURE_MESSAGES[kind];
+}
+
+function memberFailureMessage(error: unknown): string {
+  return formatFixedMemberFailureMessage(classifyMemberFailureKind(error));
+}
+
+/** Operator-only diagnostic line: keeps the cause, masks credentials and URLs. */
+function redactedDiagnostic(error: unknown): string {
+  return clip(
+    errorMessage(error)
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[url]")
+      .replace(/\bsk-[A-Za-z0-9_-]+/g, "[secret]")
+      .replace(/\b(bearer|(?:api[_-]?key|token|secret|password)\s*[=:])\s*\S+/gi, "$1 [secret]"),
+    600,
+  );
+}
+
 function flushPostCommit(flush: (() => void) | undefined): void {
   if (!flush) return;
   try {
@@ -2419,7 +2458,8 @@ export class HubBotOps {
     effectType: "launch" | "handoff" | "retry",
     error: unknown,
   ): boolean {
-    const message = clip(errorMessage(error), 300);
+    const message = memberFailureMessage(error);
+    console.warn(`[hubbot] mission ${missionId} step ${stepIndex} ${effectType} attempt ${attempt} failed: ${redactedDiagnostic(error)}`);
     let changed = false;
     try {
       const recordWork = () => {
@@ -2445,7 +2485,7 @@ export class HubBotOps {
         step.room_id = "";
         step.attempt = attempt;
         step.evidence = "";
-        step.latest_update = clip(`발송 실패: ${message}`, 500);
+        step.latest_update = message;
         mission.status = "running";
         mission.updated_at = Date.now();
         this.saveMission(mission);
@@ -2519,7 +2559,7 @@ export class HubBotOps {
     }
     if (firstFailure) {
       safeBroadcastSnapshot(this.host, "launchMission");
-      throw new HubBotOpsError(`mission partially failed to launch: ${firstFailure.failureMessage}`, 500, "mission_partial_launch_failed");
+      throw new HubBotOpsError(`mission partially failed to launch: ${memberFailureMessage(firstFailure)}`, 500, "mission_partial_launch_failed");
     }
     if (launched === 0 && mission.status === "draft") {
       throw new HubBotOpsError("mission has no pending step to launch");
@@ -2600,7 +2640,7 @@ export class HubBotOps {
       if (!(error instanceof HubBotMissionDispatchExecutionError)) throw error;
       this.recordFailedAttempt(mission.id, target.index, error.attempt || target.attempt + 1, "retry", error);
       safeBroadcastSnapshot(this.host, "retryMissionStep");
-      throw new HubBotOpsError(`mission step retry failed: ${error.failureMessage}`, 500, "mission_retry_failed");
+      throw new HubBotOpsError(`mission step retry failed: ${memberFailureMessage(error)}`, 500, "mission_retry_failed");
     }
     safeBroadcastSnapshot(this.host, "retryMissionStep");
     const current = this.getMission(missionId);
@@ -2856,6 +2896,7 @@ export class HubBotOps {
         // An escalated step stays blocked until retried or completed with output.
         const held = step.replan_required === true && (mapped === "in_progress" || mapped === "pending");
         if (mapped && !held) step.status = mapped;
+        if (mapped === "blocked") step.evidence = "";
         if (update) step.latest_update = clip(update, 500);
         if (mapped === "done") {
           delete step.replan_required;
@@ -2921,7 +2962,7 @@ export class HubBotOps {
         target.replan_required = true;
         current.updated_at = Date.now();
         this.saveMission(current);
-        this.queueEscalation(current.id, target, clip(`재발송 실패: ${errorMessage(error)}`, 300));
+        this.queueEscalation(current.id, target, `재발송 실패: ${memberFailureMessage(error)}`);
       });
     }
   }

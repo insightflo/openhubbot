@@ -1619,7 +1619,7 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         self.assertIsNone(precommit["taskId"], precommit)
         self.assertEqual(precommit["failedEffects"], 1, precommit)
         self.assertEqual(precommit["failedAttempt"], 1, precommit)
-        self.assertIn("effect commit boom", precommit["failedEvidence"], precommit)
+        self.assertEqual(precommit["failedEvidence"], "담당 봇 발송 실패 (내부 로그 확인 필요)", precommit)
         self.assertEqual(precommit["createCount"], 1, precommit)
         self.assertEqual(precommit["flushCount"], 0, precommit)
 
@@ -1655,7 +1655,8 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         out = self._run_direct_harness()
         unique = out["unrelatedUnique"]
         self.assertEqual(unique["errorCode"], "mission_partial_launch_failed", unique)
-        self.assertIn("UNIQUE constraint failed: local_audit.id", unique["errorMessage"], unique)
+        self.assertIn("담당 봇 발송 실패 (내부 로그 확인 필요)", unique["errorMessage"], unique)
+        self.assertNotIn("local_audit", unique["errorMessage"], unique)
         self.assertEqual(unique["firstStepStatus"], "blocked", unique)
         self.assertEqual(unique["firstAttempt"], 1, unique)
         self.assertIsNone(unique["firstTaskId"], unique)
@@ -1673,7 +1674,8 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         out = self._run_direct_harness()
         case = out["reservationInsertUnique"]
         self.assertEqual(case["errorCode"], "mission_partial_launch_failed", case)
-        self.assertIn("UNIQUE constraint failed: hubbot_mission_effects_audit.id", case["errorMessage"], case)
+        self.assertIn("담당 봇 발송 실패 (내부 로그 확인 필요)", case["errorMessage"], case)
+        self.assertNotIn("hubbot_mission_effects_audit", case["errorMessage"], case)
         self.assertTrue(case["rollbackSeen"], case)
         self.assertEqual(case["reservationAttempts"], 1, case)
         self.assertEqual(case["stepStatus"], "blocked", case)
@@ -1689,7 +1691,8 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         out = self._run_direct_harness()
         case = out["rebindingUnique"]
         self.assertEqual(case["errorCode"], "mission_partial_launch_failed", case)
-        self.assertIn("UNIQUE constraint failed: local_audit.id", case["errorMessage"], case)
+        self.assertIn("담당 봇 발송 실패 (내부 로그 확인 필요)", case["errorMessage"], case)
+        self.assertNotIn("local_audit", case["errorMessage"], case)
         self.assertTrue(case["rollbackSeen"], case)
         self.assertEqual(case["reservationAttempts"], 0, case)
         self.assertEqual(case["saveAttempts"], 1, case)
@@ -1852,7 +1855,7 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         failed = [row for row in self._effects(mission["id"]) if row["status"] == "failed"]
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0]["step_index"], 2)
-        self.assertIn("step2 insert failed", failed[0]["evidence_summary"])
+        self.assertEqual(failed[0]["evidence_summary"], "담당 봇 발송 실패 (내부 로그 확인 필요)")
 
         task1 = int(current["steps"][0]["task_id"])
         status, _ = self._patch_task(task1, status="done", latest_update="one evidence")
@@ -1905,7 +1908,7 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         failed = [row for row in effects if row["step_index"] == 2 and row["status"] == "failed"]
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0]["attempt"], 1)
-        self.assertIn("step2 effect commit failed", failed[0]["evidence_summary"])
+        self.assertEqual(failed[0]["evidence_summary"], "담당 봇 발송 실패 (내부 로그 확인 필요)")
 
         status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/retry", {"step_index": 2})
         self.assertEqual(status, 200, payload)
@@ -4499,6 +4502,75 @@ class MissionGuardrailActorTests(HubBotOpsTestCase):
         self.assertEqual(status, 200, payload)
         step = self._step(mission_id)
         self.assertEqual((step["status"], step["attempt"], step["task_id"]), ("done", 1, task_id))
+
+
+MEMBER_FAILURE_SCENARIOS = r"""
+const cases = {
+  timeout: "request timed out after 30s sk-fake-secret-999\n    at dispatch (/srv/app/secret.ts:1:1)",
+  auth: "401 Unauthorized: token sk-fake-secret-999 rejected by https://internal.example.test/v1",
+  offline: "connect ECONNREFUSED 10.0.0.1:9999\n    at dispatch (/srv/app/secret.ts:1:1)",
+  conflict: "409 conflict on lease sk-fake-secret-999",
+  dispatch_failed: "kaboom sk-fake-secret-999\n    at dispatch (/srv/app/secret.ts:1:1)",
+};
+const out = {};
+for (const [kind, raw] of Object.entries(cases)) {
+  const env = makeEnv();
+  env.host.createMissionTask = () => { throw new Error(raw); };
+  const mission = env.ops.createMission({ goal: "fail " + kind, steps: [missionStep("s", "do it", "bot-a")] });
+  const thrown = [];
+  for (const run of [() => env.ops.launchMission(mission.id), () => env.ops.retryMissionStep(mission.id, { step_index: 1 })]) {
+    try { run(); } catch (error) { thrown.push(String(error.message)); }
+  }
+  const step = env.ops.getMission(mission.id).steps[0];
+  out[kind] = {
+    thrown,
+    latestUpdate: step.latest_update,
+    evidence: step.evidence,
+    summaries: env.ops.listMissionEffects(mission.id).map((row) => row.evidence_summary),
+  };
+}
+console.log(JSON.stringify(out));
+"""
+
+
+class MemberFailureTemplateTests(unittest.TestCase):
+    TEMPLATES = {
+        "timeout": "담당 봇 응답 시간 초과 (자동 재시도 보류)",
+        "auth": "인증 오류로 발송 실패 (토큰/권한 확인 필요)",
+        "offline": "담당 봇 연결 불가로 발송 실패 (상태 확인 필요)",
+        "conflict": "동시 실행 충돌로 발송 실패 (재시도 필요)",
+        "dispatch_failed": "담당 봇 발송 실패 (내부 로그 확인 필요)",
+    }
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        preamble = MISSION_DAG_DIRECT_HARNESS_SCRIPT.split("const out = {};")[0]
+        script = (preamble + MEMBER_FAILURE_SCENARIOS).replace("__OPS_PATH__", json.dumps(OPS_PATH.resolve().as_uri()))
+        proc = subprocess.run(["bun", "-e", script], capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr)
+        cls.out = json.loads(proc.stdout.strip().splitlines()[-1])
+        cls.log = proc.stderr
+
+    def test_failures_persist_and_throw_only_fixed_templates(self) -> None:
+        for kind, template in self.TEMPLATES.items():
+            with self.subTest(kind=kind):
+                case = self.out[kind]
+                self.assertEqual(case["latestUpdate"], template)
+                self.assertEqual(case["evidence"], "")
+                self.assertEqual(case["summaries"], [template, template])
+                self.assertEqual(case["thrown"], [
+                    f"mission partially failed to launch: {template}",
+                    f"mission step retry failed: {template}",
+                ])
+                visible = json.dumps(case, ensure_ascii=False)
+                for leak in ("sk-fake-secret-999", "ECONNREFUSED", "10.0.0.1", "secret.ts", "internal.example.test", "kaboom"):
+                    self.assertNotIn(leak, visible)
+
+    def test_operator_log_keeps_cause_and_masks_secrets(self) -> None:
+        self.assertIn("ECONNREFUSED", self.log)
+        self.assertNotIn("sk-fake-secret-999", self.log)
+        self.assertNotIn("internal.example.test", self.log)
 
 
 class MissionGuardrailTests(unittest.TestCase):
