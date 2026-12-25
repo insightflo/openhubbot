@@ -296,6 +296,7 @@ async fn a_detached_turn_card_points_at_the_message_that_asked() {
     let card = engine.pool().job_cards(10).expect("cards").cards.remove(0);
     assert_eq!(card["request_message_id"], 4321);
     assert_eq!(card["title"], REQUEST);
+    assert!(engine.pool().job_cards(10).expect("cards").active.is_empty());
     assert_eq!(card["steps"][1]["title"], "연말정산 후보 모으기");
 }
 
@@ -309,7 +310,12 @@ async fn a_quick_job_without_steps_shows_no_card() {
     .await;
     let (engine, _broker, _dir) = job_card_engine(&model.server.base_url).await;
     let job = engine.spawn_background_job(person_job()).await.expect("spawn");
-    assert_eq!(engine.pool().job_cards(10).expect("cards").pending, 1);
+    let running = engine.pool().job_cards(10).expect("cards");
+    assert_eq!(running.pending, 1);
+    assert_eq!(running.active[0]["id"], job.id);
+    assert_eq!(running.active[0]["room_id"], "direct:hubbot");
+    let past_the_limit = engine.pool().job_cards(0).expect("cards");
+    assert_eq!(past_the_limit.active.len(), 1, "a running job is never cut");
     wait_for_terminal_job(&engine, job.id).await;
     let cards = engine.pool().job_cards(10).expect("cards");
     assert!(cards.cards.is_empty());

@@ -326,6 +326,16 @@ class _R5ShellHarness {
 }
 
 void main() {
+  // One bot here is at work, and its moving dots would never settle.
+  setUp(() {
+    final dispatcher =
+        TestWidgetsFlutterBinding.ensureInitialized().platformDispatcher;
+    dispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+      disableAnimations: true,
+    );
+    addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Issue #50 — BoardTab Timeline View & Task Templates Picker', () {

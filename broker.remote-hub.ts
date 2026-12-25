@@ -40,6 +40,7 @@ import {
 } from "./broker/notify_policy";
 import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
+import { createInferredActivity } from "./broker/inferred_activity";
 import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
 import {
   createVaultModule,
@@ -58,6 +59,7 @@ import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper,
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { createWebPushModule } from "./broker/web_push";
+import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
 import {
@@ -1567,9 +1569,15 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
     hubBotActivityDetail = "";
     hubBotWorkDepth = 0;
   }
-  const activityDetail = hubBotActivity === "working"
+  // A job that went on after its turn keeps HubBot working until it ends.
+  // Work for HubBot's own room names the sign when several rooms wait for it.
+  const jobs = hubBotBackgroundWork.jobs().slice()
+    .sort((a, b) => Number(b.room_id === HUBBOT_ROOM_ID) - Number(a.room_id === HUBBOT_ROOM_ID));
+  const inTurn = hubBotActivity === "working";
+  const activityDetail = inTurn
     ? (hubBotActivityDetail || "메시지를 처리하는 중…")
-    : "";
+    : (jobs[0] ? `${jobs[0].title.slice(0, 80) || "맡기신 일"} · 작업 중…` : "");
+  const workingRooms = [...new Set([...(inTurn ? hubBotActiveTurns.keys() : []), ...jobs.map((job) => job.room_id)])];
   // Additive skill summary is exposed once the skill pack has explicit state
   // (toggle/dream/evolution) so the legacy 27-field snapshot contract remains
   // byte-identical on a cold, untouched hub.
@@ -1589,9 +1597,10 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
   return buildHubBotSnapshot({
     config,
     mode: config.mode,
-    activity: hubBotActivity,
+    activity: inTurn || jobs.length ? "working" : "idle",
     activityDetail,
-    activityUpdatedAt: hubBotActivityUpdatedAt,
+    activityUpdatedAt: inTurn || !jobs.length ? hubBotActivityUpdatedAt : jobs[0]!.started_at || hubBotActivityUpdatedAt,
+    workingRooms,
     pendingAction: null, // TS engine removed: pending-action summaries lived in hubbot_engine.ts
     lastMessage: hubBotLatestMessage(),
     ops: {
@@ -2409,6 +2418,16 @@ function hubBotJobsQuery(url: URL): string {
   return query ? `?${query}` : "";
 }
 
+const hubBotBackgroundWork = createHubBotBackgroundWork({
+  readJobs: async () => {
+    if (hubBotRuntime() !== "rust") return { active: [] };
+    const result = await callRustHubBot<unknown>("GET", "/internal/jobs?view=card&limit=100", undefined, { timeoutMs: 3_000 });
+    return result.ok && result.status === 200 ? result.data : null;
+  },
+  onChange: () => broadcastSnapshot(),
+  intervalMs: Math.max(100, Number(process.env.HUBBOT_JOB_WATCH_INTERVAL_MS) || 5_000),
+});
+
 async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
   const runtime = hubBotRuntime();
   const timeoutMs = hubBotRustTimeoutMs(5_000);
@@ -2437,6 +2456,7 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
     : `/internal/jobs/${jobAction![1]}/${jobAction![2]}`;
   const result = await callRustHubBot<unknown>("POST", path, body, { timeoutMs });
   if (!result.ok || result.status >= 500) return rustRuntimeUnavailableResponse();
+  void hubBotBackgroundWork.refresh();
   return Response.json(result.data, { status: result.status, headers: { "Cache-Control": "no-store" } });
 }
 
@@ -4242,6 +4262,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
     turn.release();
+    // Before `done`, so the sign does not go off between a turn and its job.
+    // A slow engine must not hold up the room, though.
+    await Promise.race([hubBotBackgroundWork.refresh(), new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())]);
     done();
   }
 }
@@ -17405,6 +17428,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
       }
     }
   }
+  if (fromKind !== "system") noteMessageSent(fromId, toId);
   return messageId;
 }
 
@@ -20119,6 +20143,7 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
   const requestedAt = new Date().toISOString();
   const roomId = normalizeRoomId(body.room_id);
   peerInterruptState.set(peer.id, { seq, requested_at: requestedAt, room_id: roomId });
+  inferredActivity.answered(peer.id);
 
   if (peer.activity === "working" || peer.activity === "waiting") {
     setPeerActivity(peer.id, "idle", "중단 요청됨");
@@ -20136,6 +20161,22 @@ function handleInterruptPeer(peerIdOrAlias: string, body: Record<string, unknown
   }
   broadcastSnapshot();
   return { ok: true, peer_id: peer.id, seq, requested_at: requestedAt, room_id: roomId };
+}
+
+/** "Stop" on HubBot's working sign: ends its jobs for that room, or the turn that is still going. */
+async function handleInterruptHubBot(body: Record<string, unknown>): Promise<Response> {
+  const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
+  const jobs = hubBotBackgroundWork.jobs().filter((job) => job.room_id === roomId);
+  const stopped = (await Promise.all(jobs.map(async (job) => {
+    const result = await callRustHubBot<unknown>("POST", `/internal/jobs/${job.id}/cancel`, { reason: "user_stop" }, { timeoutMs: 5_000 });
+    // Gone or already over is what "Stop" asked for.
+    return result.ok && (result.status < 300 || result.status === 404 || result.status === 409) ? [job.id] : [];
+  }))).flat();
+  if (!jobs.length) hubBotActiveTurns.get(roomId)?.controller.abort("user_stop");
+  await hubBotBackgroundWork.refresh();
+  if (jobs.length && !stopped.length) return rustRuntimeUnavailableResponse();
+  broadcastSnapshot();
+  return Response.json({ ok: true, peer_id: HUBBOT_ID, stopped_jobs: stopped, room_id: roomId });
 }
 
 type PeerReconnectMode = "probe" | "restart";
@@ -20259,7 +20300,7 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
 
   if (body.mark_delivered !== false) {
     for (const msg of messages) {
-      markMessageDelivered(msg.id);
+      noteMessagesPickedUp(markMessageDelivered(msg.id));
       advanceTasksOnMessageDelivered(msg.id);
     }
     if (messages.length || statusChanged) broadcastSnapshot();
@@ -20359,6 +20400,7 @@ function handleAckMessages(body: Record<string, unknown>): { ok: true; acked: nu
       advanceTasksOnMessageDelivered(row.id);
     }
   }
+  noteMessagesPickedUp(deliveredRows);
   if (deliveredRows.length) broadcastDashboardMessagesDelivered(deliveredRows);
   if (newlyAcked || statusChanged) broadcastSnapshot();
   const ackedIds = rows.map((row) => row.id);
@@ -20788,6 +20830,14 @@ function dashboardPeers() {
     if (peer.status !== "online" || (peer.activity && peer.activity !== "idle" && staleActivity)) {
       peer.activity = "idle";
       peer.activity_detail = "";
+    }
+    if (peer.status === "online" && !peer.activity_updated_at && peer.kind !== "openbot-host") {
+      const since = inferredActivity.workingSince(peer.id);
+      if (since !== null) {
+        peer.activity = "working";
+        peer.activity_detail = "메시지를 확인하고 있어요";
+        peer.activity_updated_at = new Date(since).toISOString();
+      }
     }
     if (peer.status === "online" && isAssignableWorkerBot(peer as unknown as HubBotPeerView)) {
       const reason = computePeerPresenceReason(peer, pendingApprovalsByRequester, activeTasksByAssignee);
@@ -22342,6 +22392,33 @@ function broadcastDashboardMessageDeleted(payload: {
   if (!dashboardSubscribers.size) return;
   const data = event("message_deleted", payload);
   for (const controller of dashboardSubscribers) push(controller, data);
+}
+
+/** Stands in for bots that never send `/activity`; see `broker/inferred_activity.ts`. */
+const inferredActivity = createInferredActivity({
+  ttlMs: Math.max(100, Number(process.env.PEERS_INFERRED_ACTIVITY_TTL_MS) || 3 * 60_000),
+  onChange: () => broadcastSnapshot(),
+});
+
+/** Called for every stored message: an answer ends work, or a job. */
+function noteMessageSent(fromId: string, toId: string): void {
+  if (fromId === HUBBOT_ID) {
+    // A job ends with a message; do not wait for the next look.
+    if (hubBotBackgroundWork.jobs().length) setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
+  } else if (!isHumanPeerId(fromId)) {
+    if (isHumanPeerId(toId)) inferredActivity.answered(fromId);
+    else inferredActivity.acted(fromId);
+  }
+}
+
+/** Only for rows a bot fetched itself; other ways to `delivered` are not work. */
+function noteMessagesPickedUp(rows: DeliveredTransitionRow[]): void {
+  for (const row of rows) {
+    const bot = getPeer(row.to_id);
+    if (!bot || bot.activity_updated_at || bot.kind === "openbot-host" || isHumanPeerId(bot.id)) continue;
+    const message = selectMessageById.get(row.id) as MessageRow | null;
+    if (message && isHumanPeerId(message.from_id)) inferredActivity.pickedUp(row.to_id);
+  }
 }
 
 function broadcastDashboardMessagesDelivered(rows: DeliveredTransitionRow[]): void {
@@ -24493,6 +24570,8 @@ async function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: st
         if (!toolName) return { response: err(-32602, "tools/call requires params.name") };
         try {
           const out = await executeMcpTool(toolName, toolArgs, boundPeerId, vaultBotKey, strictSender);
+          // Looking things up is not work by itself: some bots do it on a timer.
+          if (boundPeerId && !/^(check|list|get)_/.test(toolName)) inferredActivity.acted(boundPeerId);
           return {
             response: ok({
               content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
@@ -26069,7 +26148,11 @@ async function route(req: Request, url: URL): Promise<Response> {
     const peerInterruptRoute = /^\/api\/peers\/([^/]+)\/interrupt$/.exec(path);
     if (method === "POST" && peerInterruptRoute) {
       const payload = await readOptionalJsonObject(req);
-      return Response.json(handleInterruptPeer(decodeURIComponent(peerInterruptRoute[1]), payload));
+      const peerId = decodeURIComponent(peerInterruptRoute[1]);
+      if (isHubBotTargetId(peerId)) {
+        return isBotPeerTokenCaller(req) ? peerTokenForbiddenResponse() : await handleInterruptHubBot(payload);
+      }
+      return Response.json(handleInterruptPeer(peerId, payload));
     }
     const messageItemRoute = /^\/api\/messages\/(\d+)$/.exec(path);
     if (method === "DELETE" && messageItemRoute) {
@@ -27016,7 +27099,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!Number.isInteger(body.id) || body.id <= 0) {
             throw new RequestValidationError("id must be a positive integer");
           }
-          markMessageDelivered(body.id);
+          noteMessagesPickedUp(markMessageDelivered(body.id));
           advanceTasksOnMessageDelivered(body.id);
           broadcastSnapshot();
           return Response.json({ ok: true });
@@ -27195,6 +27278,8 @@ try {
   /* Completion-report replay must never block broker startup. */
 }
 const stalePeersTimer = setInterval(cleanStalePeers, 30_000);
+// Jobs that were running before this hub restarted.
+void hubBotBackgroundWork.refresh();
 gcAttachments();
 const gcAttachmentsTimer = setInterval(gcAttachments, ATTACHMENT_GC_MS);
 // Deterministic background watchdog: HUBBOT_WATCHDOG_INTERVAL_MS=0 disables the

@@ -49,6 +49,9 @@ class _TypingDotsState extends State<TypingDots>
   }
 
   @override
+  void didChangeAccessibilityFeatures() => _syncTicker();
+
+  @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ctrl.dispose();
@@ -72,11 +75,17 @@ class _TypingDotsState extends State<TypingDots>
 
   /// Battery gate: the bouncing dots only need frames while actually visible
   /// (TickerMode, e.g. covered routes) and while the app is in the
-  /// foreground. Both gates stop the 60fps repeat cleanly and restart it
-  /// when visibility returns.
+  /// foreground, and never for someone who asked their phone for less motion.
+  /// The gates stop the 60fps repeat cleanly and restart it afterwards.
   void _syncTicker() {
     if (!mounted) return;
-    final shouldRun = _tickerModeEnabled && _lifecycleAllowsTicker;
+    final wantsStillness = WidgetsBinding
+        .instance
+        .platformDispatcher
+        .accessibilityFeatures
+        .disableAnimations;
+    final shouldRun =
+        _tickerModeEnabled && _lifecycleAllowsTicker && !wantsStillness;
     if (shouldRun) {
       if (!_tickerRunning) {
         _tickerRunning = true;

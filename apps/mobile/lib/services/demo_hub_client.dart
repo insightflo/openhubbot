@@ -2139,7 +2139,7 @@ class DemoHubApiClient extends HubApiClient {
       roomId: _hubBotInfo.roomId,
       activity: working ? 'working' : 'idle',
       activityDetail: working
-          ? (detailText.isNotEmpty ? detailText : _t('입력 중…', 'Typing…'))
+          ? (detailText.isNotEmpty ? detailText : _t('작업 중…', 'Working…'))
           : '',
       activityUpdatedAt: working ? DateTime.now().millisecondsSinceEpoch : null,
       summary: _hubBotInfo.summary,

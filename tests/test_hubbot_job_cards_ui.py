@@ -43,6 +43,7 @@ class CardSidecar:
 
     def __init__(self) -> None:
         self.cards: list[dict[str, Any]] = []
+        self.active: list[dict[str, Any]] = []
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.fail_with = 0
         self.old_hub = False
@@ -68,7 +69,7 @@ class CardSidecar:
                 if outer.fail_with:
                     self.reply(outer.fail_with, {"ok": False})
                 elif wants_cards and not outer.old_hub:
-                    self.reply(200, {"ok": True, "cards": outer.cards, "pending": 0, "runtime": "rust-rig"})
+                    self.reply(200, {"ok": True, "cards": outer.cards, "active": outer.active, "pending": 0, "runtime": "rust-rig"})
                 else:
                     self.reply(200, {"ok": True, "jobs": [], "runtime": "rust-rig"})
 
@@ -190,6 +191,7 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
 
     def setUp(self) -> None:
         self.sidecar.cards = []
+        self.sidecar.active = []
         self.sidecar.fail_with = 0
         self.sidecar.old_hub = False
         if not getattr(type(self), "human", ""):
@@ -226,6 +228,26 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         time.sleep(1)
         self.assertEqual(self.asks_within(7), 0)
         self.assertFalse(self.js("!!document.querySelector('.job-card')"))
+
+    def test_a_card_leaves_the_phone_layout_alone(self) -> None:
+        measure = (
+            "JSON.stringify(Object.fromEntries(['.ktm-sidebar', '.ktm-head', '.ktm-close-btn', '#ktmLog', '#ktmForm']"
+            ".map(selector => [selector, document.querySelector('#messengerDialog ' + selector)?.getBoundingClientRect().toJSON()])))"
+        )
+        asked = self.say(REQUEST)
+        self.viewport(390, 844)
+        self.open_hubbot_chat()
+        self._wait_js_cls("!!document.querySelector('#ktmLog [data-msg-id]')")
+        time.sleep(1)
+        self.shot("web-0-phone-without-card.png")
+        without = json.loads(self.js(measure))
+        self.assertEqual(len(without), 5, without)
+        self.sidecar.cards = [card(asked)]
+        self.open_hubbot_chat()
+        self._wait_js_cls("!!document.querySelector('.job-card')")
+        time.sleep(1)
+        self.assertEqual(json.loads(self.js(measure)), without)
+        self.assertTrue(self.js("(log => log.scrollWidth <= log.clientWidth)(document.getElementById('ktmLog'))"))
 
     def test_card_follows_a_job_from_drift_to_result(self) -> None:
         asked = self.say(REQUEST)
@@ -330,6 +352,46 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         self.assert_readable(".job-card span")
         self.assertEqual(self.js("document.activeElement.id"), "ktmJobPanelClose")
         self.shot("web-6-finished-light.png")
+
+    def list_line(self, name: str) -> str:
+        """What the chat list says under a room's name."""
+        return str(self.js(
+            f"([...document.querySelectorAll('#messengerDialog .ktm-room-item')].find(row => row.textContent.includes({json.dumps(name)}))"
+            "?.querySelector('.ktm-room-prev.typing')?.textContent) || ''"
+        ))
+
+    def test_who_is_working_shows_in_the_chat_and_in_the_list(self) -> None:
+        status, payload = self._req("POST", "/register", {
+            "pid": os.getpid(), "parent_pid": 1, "logical_name": "리서치봇", "cwd": "/bots/research",
+            "git_root": None, "tty": None, "summary": "조사", "kind": "peer",
+        })
+        self.assertEqual(status, 200, payload)
+        bot = str(payload["id"])
+        self.assertEqual(self._req("POST", "/activity", {"id": bot, "activity": "working", "activity_detail": "가격표를 읽고 있어요"})[1].get("ok"), True)
+        started = datetime.now(timezone.utc) - timedelta(minutes=7)
+        self.sidecar.active = [
+            {"id": 1, "room_id": "direct:hubbot", "title": "1월 블로그 글감 고르기", "started_at": started.isoformat()}
+        ]
+        self.say(REQUEST)
+
+        self.viewport(1360, 860)
+        self.open_hubbot_chat()
+        self._wait_js_cls("document.getElementById('ktmLog').parentElement.textContent.includes('1월 블로그 글감 고르기 · 작업 중…')")
+        self.wait_until(lambda: "작업 중…" in self.list_line("허브봇"), "HubBot's line in the list")
+        self.wait_until(lambda: "작업 중…" in self.list_line("리서치봇"), "the other bot's line in the list")
+        self.js("document.documentElement.setAttribute('data-theme', 'dark')")
+        time.sleep(0.5)
+        self.assert_readable("#messengerDialog .ktm-room-prev.typing span:not(.kt-typing-dots)")
+        self.shot("web-7-working-dark.png")
+        self.js("document.documentElement.setAttribute('data-theme', 'light')")
+        time.sleep(0.5)
+        self.assert_readable("#messengerDialog .ktm-room-prev.typing span:not(.kt-typing-dots)")
+        self.shot("web-8-working-light.png")
+
+        # The engine says the job ended; the sign goes with it.
+        self.sidecar.active = []
+        self._req("POST", "/activity", {"id": bot, "activity": "idle"})
+        self.wait_until(lambda: not self.list_line("허브봇") and not self.list_line("리서치봇"), "both signs to go off")
 
 
 if __name__ == "__main__":

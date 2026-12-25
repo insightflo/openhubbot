@@ -108,6 +108,9 @@ pub(crate) fn insert_progress_row(
 pub struct JobCards {
     pub cards: Vec<Value>,
     pub pending: usize,
+    /// Every watched job that has not ended, with or without a card. The hub
+    /// shows HubBot as working in these rooms.
+    pub active: Vec<Value>,
 }
 
 impl WorkSessionPool {
@@ -172,15 +175,25 @@ impl WorkSessionPool {
     pub fn job_cards(&self, limit: usize) -> Result<JobCards, JobsError> {
         let (jobs, mut stored) = {
             let conn = self.lock_db();
-            (
-                query_card_jobs(&conn, limit)?,
-                stored_progress(&conn, i64::MAX, limit)?,
-            )
+            let jobs = query_card_jobs(&conn, limit)?;
+            let mut stored = stored_progress(&conn, i64::MAX, limit)?;
+            for job in jobs.iter().skip(limit) {
+                stored.extend(stored_progress(&conn, job.id, 1)?);
+            }
+            (jobs, stored)
         };
         let live = self.live_turns();
         let mut result = JobCards::default();
         for job in &jobs {
             let progress = stored.remove(&job.id).unwrap_or_default();
+            if !job.is_terminal() {
+                result.active.push(json!({
+                    "id": job.id,
+                    "room_id": job.source_room_id,
+                    "title": card_title(job),
+                    "started_at": job.started_at.unwrap_or(job.created_at),
+                }));
+            }
             if !shows_card(job, &progress) {
                 result.pending += usize::from(!job.is_terminal());
                 continue;
@@ -227,17 +240,21 @@ fn shows_card(job: &HubBotJobRecord, progress: &StoredProgress) -> bool {
     progress.plan.is_some() || (ended - started).num_seconds() >= CARD_MIN_SECONDS
 }
 
+fn card_title(job: &HubBotJobRecord) -> String {
+    let title = job
+        .title
+        .strip_prefix(DETACHED_JOB_PREFIX)
+        .map(|rest| rest.trim_start_matches(':'))
+        .unwrap_or(&job.title);
+    truncate_chars_exact(title.trim(), 120)
+}
+
 fn card_json(
     job: &HubBotJobRecord,
     progress: &StoredProgress,
     live: Option<TurnLiveSnapshot>,
 ) -> Value {
     let clip = |value: &str, max: usize| truncate_chars_exact(value.trim(), max);
-    let title = job
-        .title
-        .strip_prefix(DETACHED_JOB_PREFIX)
-        .map(|rest| rest.trim_start_matches(':'))
-        .unwrap_or(&job.title);
     let steps = progress
         .plan
         .iter()
@@ -265,7 +282,7 @@ fn card_json(
         "id": job.id,
         "kind": job.kind,
         "status": job.status,
-        "title": clip(title, 120),
+        "title": card_title(job),
         "request": clip(&job.prompt, MAX_REQUEST_CHARS),
         "request_message_id": progress.request_message_id,
         "room_id": job.source_room_id,

@@ -89,7 +89,7 @@ function normalizeHubBotSnapshot(raw) {
   name: text(raw.name).trim() || t('허브봇', 'HubBot'),
   display_name: text(raw.display_name || raw.name).trim() || t('허브봇', 'HubBot'),
   mode,
-  activity: text(raw.activity) === 'working' ? 'working' : 'idle',
+  activity: text(raw.activity) === 'working' && !(typeof live !== 'undefined' && !live) ? 'working' : 'idle',
   online: raw.online !== false,
   avatar_id: text(raw.avatar_id).trim() || 'spark',
   avatar_color: text(raw.avatar_color).trim() || 'teal',
@@ -113,7 +113,7 @@ function hubBotModeStatusLine(hb) {
 }
 function hubBotActivityLine(hb) {
  if (!hb) return '';
- if (hb.activity === 'working') return t('작업 중', 'Working') + (text(hb.activity_detail).trim() ? ' · ' + clipText(hb.activity_detail, 42) : '');
+ if (hb.activity === 'working') return clipText(text(hb.activity_detail).trim(), 42) || t('작업 중…', 'Working…');
  if (hb.online === false) return t('오프라인', 'Offline');
  const reason = deriveHubBotPresenceReason(hb);
  if (reason) return presenceReasonLabel(reason);
@@ -979,6 +979,8 @@ function isHubBotRoom(roomId = activeRoomId) {
 }
 function renderHubBotChips(chips, hb) {
  if (!chips || !hb) return;
+ // This room's header; work for another room shows there.
+ if (Array.isArray(hb.working_rooms) && !hb.working_rooms.includes(HUBBOT_ROOM_ID)) hb = { ...hb, activity: 'idle', activity_detail: '' };
  const modeChip = el('span','ktm-chip ktm-hubbot-chip');
  const modeDot = el('i');
  modeDot.style.background = hb.mode === 'autonomous' ? 'var(--teal)' : 'var(--soft)';
