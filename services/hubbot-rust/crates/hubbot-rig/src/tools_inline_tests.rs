@@ -6590,11 +6590,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_73_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_74_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        73,
-        "TOOL_REGISTRY must cover exactly 73 tools"
+        74,
+        "TOOL_REGISTRY must cover exactly 74 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6608,8 +6608,8 @@ fn tool_registry_covers_exactly_73_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        73,
-        "tool definitions must expose 73 tools"
+        74,
+        "tool definitions must expose 74 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6677,7 +6677,7 @@ fn tool_registry_exact_policy_class_counts() {
     assert_eq!(count(ACTION_READ), 39, "ACTION_READ must cover exactly 39");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
-    assert_eq!(count(ACTION_PEER_INFRA), 7);
+    assert_eq!(count(ACTION_PEER_INFRA), 8);
     assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 18);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
@@ -7147,12 +7147,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_50_core_and_73_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_51_core_and_74_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        50,
-        "hubbot_core_tool_definitions must expose exactly 50 Core tools"
+        51,
+        "hubbot_core_tool_definitions must expose exactly 51 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7220,6 +7220,8 @@ fn core_and_chat_tool_definitions_expose_exact_50_core_and_73_total_surfaces() {
         "list_host_capabilities",
         "register_host_agent",
         "add_host_cli_bot",
+        // External (non-host) bot provisioning (1)
+        "add_external_bot",
         // Peer lifecycle (2)
         "remove_peer",
         "update_peer_profile",
@@ -7233,7 +7235,7 @@ fn core_and_chat_tool_definitions_expose_exact_50_core_and_73_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 50);
+    assert_eq!(chat_default.len(), 51);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7244,7 +7246,7 @@ fn core_and_chat_tool_definitions_expose_exact_50_core_and_73_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 73);
+    assert_eq!(chat_extended.len(), 74);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -9607,4 +9609,303 @@ async fn update_peer_profile_previews_diff_and_patches_only_given_fields() {
     );
     let body: Value = serde_json::from_str(&last.body).expect("body");
     assert_eq!(body, json!({"role": "reviewer"}));
+}
+
+// ── add_external_bot ─────────────────────────────────────────────────────
+
+fn external_action(args: Value) -> HubBotAction {
+    parse_tool_call("add_external_bot", &args).expect("parse")
+}
+
+fn external_rows() -> Vec<Value> {
+    vec![
+        json!({"id": "hubbot", "alias": "HubBot", "kind": "hubbot", "status": "online"}),
+        json!({"id": "bot-7", "alias": "Researcher", "status": "offline"}),
+    ]
+}
+
+/// Broker stand-in whose create response carries secrets that must not leak.
+async fn external_server(
+    kind: &'static str,
+    status: &'static str,
+) -> (BrokerClient, crate::test_support::MockHttpServer) {
+    client_and_server(move |request| {
+        if request.method == "GET" {
+            (200, json!({"peers": external_rows()}))
+        } else {
+            (
+                201,
+                json!({
+                    "id": "bot-new",
+                    "kind": kind,
+                    "status": status,
+                    "token": "leaked-token",
+                    "service_config": {"api_key": "leaked-api-key"},
+                }),
+            )
+        }
+    })
+    .await
+}
+
+#[test]
+fn external_bot_is_core_and_always_confirmed() {
+    use crate::approval_policy::{
+        ActionRiskLevel, ApprovalPolicyLimit, classify_tool_risk, needs_human_approval,
+    };
+    let spec = tool_spec("add_external_bot").expect("registered");
+    assert_eq!(spec.surface, ToolSurface::Core);
+    assert_eq!(
+        classify_tool_risk("add_external_bot"),
+        ActionRiskLevel::Destructive
+    );
+    assert!(needs_human_approval(
+        classify_tool_risk("add_external_bot"),
+        ApprovalPolicyLimit::AllowLowWrite
+    ));
+    let count = |surface| {
+        TOOL_REGISTRY
+            .iter()
+            .filter(|s| s.surface == surface)
+            .count()
+    };
+    assert_eq!(
+        (
+            count(ToolSurface::Core),
+            count(ToolSurface::Extended),
+            TOOL_REGISTRY.len()
+        ),
+        (51, 23, 74)
+    );
+    let action = external_action(json!({"alias": "a", "bot_kind": "peer"}));
+    assert_eq!(action.action_kind(), ACTION_PEER_INFRA);
+    let peers = parse_peer_infos(&external_rows());
+    assert_eq!(
+        evaluate_action(&action, &peers, false, false, false, false),
+        DECISION_REQUIRE_CONFIRMATION
+    );
+    assert_eq!(
+        evaluate_action(&action, &peers, false, true, true, true),
+        DECISION_DENY
+    );
+}
+
+#[test]
+fn external_bot_parse_refuses_host_and_secret_fields_without_echoing_values() {
+    for (key, expected) in [
+        ("host_id", "register_host_agent"),
+        ("agent_id", "register_host_agent"),
+        ("cli", "add_host_cli_bot"),
+        ("api_key", "never accepted in chat"),
+        ("token", "never accepted in chat"),
+        ("headers", "never accepted in chat"),
+        ("service_config", "never accepted in chat"),
+    ] {
+        let mut args = json!({"alias": "a", "bot_kind": "peer"});
+        args[key] = json!("super-secret-value");
+        let error = parse_tool_call("add_external_bot", &args).expect_err(key);
+        assert!(error.contains(expected), "{key}: {error}");
+        assert!(!error.contains("super-secret-value"), "{error}");
+    }
+}
+
+#[test]
+fn external_bot_preflight_rejects_invalid_requests() {
+    let ctx = lifecycle_ctx(external_rows());
+    let hook = "https://example.com/hook";
+    let long = "x".repeat(501);
+    for (args, expected) in [
+        (
+            json!({"alias": "a", "bot_kind": "peer", "role": "HuMaN"}),
+            "human",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "web", "endpoint": hook, "provider": "human"}),
+            "human",
+        ),
+        (json!({"alias": "HubBot", "bot_kind": "peer"}), "예약"),
+        (json!({"alias": "허브봇", "bot_kind": "peer"}), "예약"),
+        (json!({"alias": "human", "bot_kind": "peer"}), "예약"),
+        (
+            json!({"alias": "direct:hubbot", "bot_kind": "peer"}),
+            "예약",
+        ),
+        (json!({"alias": "researcher", "bot_kind": "peer"}), "이미"),
+        (json!({"alias": "a\nb", "bot_kind": "peer"}), "제어 문자"),
+        (json!({"alias": "../x", "bot_kind": "peer"}), "시작하고"),
+        (
+            json!({"alias": "x".repeat(65), "bot_kind": "peer"}),
+            "1~64자",
+        ),
+        (json!({"alias": "a", "bot_kind": "openbot"}), "중 하나"),
+        (
+            json!({"alias": "a", "bot_kind": "peer", "summary": long}),
+            "500자",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "webhook"}),
+            "endpoint URL이 필요",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "web"}),
+            "endpoint URL이 필요",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "api", "model": "m"}),
+            "endpoint URL이 필요",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "api", "endpoint": hook}),
+            "model",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "peer", "endpoint": hook}),
+            "저장하지 않습니다",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "webhook", "endpoint": "ftp://example.com"}),
+            "http 또는 https",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "webhook", "endpoint": "example.com"}),
+            "http(s)",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "webhook", "endpoint": "https://user:pass@example.com"}),
+            "비밀번호",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "webhook", "endpoint": "https://example.com/?access_token=abc"}),
+            "쿼리",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "mcp", "endpoint": "http://169.254.169.254/"}),
+            "차단",
+        ),
+    ] {
+        let error = action_preflight_error(&external_action(args.clone()), &ctx, "human")
+            .unwrap_or_else(|| panic!("must refuse {args}"));
+        assert!(error.contains(expected), "{args}: {error}");
+        assert!(!error.contains("user:pass"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn external_bot_refuses_runtime_secret_and_never_posts_invalid_requests() {
+    let (client, server) = external_server("peer", "offline").await;
+    let ctx = lifecycle_ctx(external_rows());
+    for args in [
+        json!({"alias": "a", "bot_kind": "peer", "summary": TOKEN}),
+        json!({"alias": "Researcher", "bot_kind": "peer"}),
+    ] {
+        let action = external_action(args);
+        let staged =
+            action_live_preflight_pinning_alias(&mut action.clone(), &ctx, &client, "human").await;
+        assert!(staged.is_some());
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(!result.ok);
+        assert!(!result.message.contains(TOKEN));
+    }
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn external_bot_preview_shows_target_and_not_connected_notice() {
+    let ctx = lifecycle_ctx(external_rows());
+    let peers = parse_peer_infos(&ctx.peers);
+    let action = external_action(json!({
+        "alias": "분석기",
+        "bot_kind": "api",
+        "endpoint": "https://api.example.com/v1?region=kr",
+        "model": "gpt-4o-mini",
+    }));
+    let preview = action_preview_lines_with_context(&action, &peers, Some(&ctx)).join("\n");
+    for needle in [
+        "별칭: 분석기",
+        "종류: API 봇",
+        "역할: assistant",
+        "endpoint: https://api.example.com/v1",
+        "model: gpt-4o-mini",
+        "아직 연결 전",
+        "토큰·연결 명령은 채팅에 노출되지 않으며",
+    ] {
+        assert!(preview.contains(needle), "{needle}: {preview}");
+    }
+    assert!(!preview.contains("region=kr"), "{preview}");
+    assert!(action_summary(&action, &peers).contains("API 봇 '분석기'"));
+}
+
+#[tokio::test]
+async fn external_bot_execution_maps_payloads_and_returns_only_safe_fields() {
+    let hook = "https://example.com/hook";
+    for (args, expected_body, broker_kind, status, next) in [
+        (
+            json!({"alias": "a", "bot_kind": "api", "endpoint": hook, "model": "m"}),
+            json!({"alias": "a", "role": "assistant", "kind": "service",
+                "service_config": {"adapter": "api", "endpoint": hook, "model": "m"}}),
+            "service",
+            "online",
+            "API 키 / 토큰",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "webhook", "endpoint": hook, "summary": "알림"}),
+            json!({"alias": "a", "role": "assistant", "summary": "알림", "kind": "service",
+                "service_config": {"adapter": "webhook", "endpoint": hook}}),
+            "service",
+            "online",
+            "연결 테스트",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "web", "endpoint": hook, "provider": "grokbot"}),
+            json!({"alias": "a", "role": "grokbot", "kind": "service",
+                "service_config": {"adapter": "web", "endpoint": hook, "provider": "grokbot"}}),
+            "openbot-host",
+            "offline",
+            "연결 프롬프트",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "mcp"}),
+            json!({"alias": "a", "role": "assistant", "kind": "service",
+                "service_config": {"adapter": "mcp"}}),
+            "peer",
+            "offline",
+            "연결 방법 보기",
+        ),
+        (
+            json!({"alias": "a", "bot_kind": "peer", "role": "reviewer"}),
+            json!({"alias": "a", "role": "reviewer", "kind": "peer"}),
+            "peer",
+            "offline",
+            "앱 연결 방법",
+        ),
+    ] {
+        let (client, server) = external_server(broker_kind, status).await;
+        let ctx = lifecycle_ctx(external_rows());
+        let result = execute_broker_action(&external_action(args), &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert!(
+            result.message.contains("아직 연결 전"),
+            "{}",
+            result.message
+        );
+        assert!(result.message.contains(next), "{}", result.message);
+        assert_eq!(
+            result.message.contains("모바일"),
+            matches!(next, "연결 방법 보기" | "앱 연결 방법"),
+            "host workspaces and API/webhook key entry are web only: {}",
+            result.message
+        );
+        assert_eq!(result.message.contains("online"), status == "online");
+        let dump = format!("{} {}", result.message, result.data);
+        for secret in ["leaked-token", "leaked-api-key", "service_config"] {
+            assert!(!dump.contains(secret), "{dump}");
+        }
+        let requests = server.requests();
+        let posts: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].path, "/api/peers");
+        let body: Value = serde_json::from_str(&posts[0].body).expect("body");
+        assert_eq!(body, expected_body);
+        assert!(requests.iter().all(|r| !r.path.contains("cloud-bootstrap")));
+    }
 }

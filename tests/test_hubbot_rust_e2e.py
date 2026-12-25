@@ -844,6 +844,74 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertIn(bot, self._deleted_ids())
         self.assert_no_rust_fallback()
 
+    def test_confirmed_external_bot_provisioning_round_trip(self) -> None:
+        human = self.create_human()
+        self._script_tool_turns(
+            {
+                "웹훅 봇 등록": (
+                    "add_external_bot",
+                    {
+                        "alias": "alert-hook",
+                        "bot_kind": "webhook",
+                        "endpoint": "https://hooks.example.com/notify",
+                        "summary": "알림 수신",
+                    },
+                ),
+                "토큰까지 넣어": (
+                    "add_external_bot",
+                    {"alias": "secret-bot", "bot_kind": "peer", "api_key": "sk-e2e-should-not-appear"},
+                ),
+            }
+        )
+
+        def aliases() -> list[str]:
+            status, payload = self.broker_request("GET", "/api/peers")
+            self.assertEqual(status, 200, payload)
+            return [str(p.get("alias")) for p in payload.get("peers") or []]
+
+        card = self._turn(human, "alert-hook 웹훅 봇 등록해줘")
+        for needle in (
+            "종류: 웹훅 봇",
+            "역할: assistant",
+            "endpoint: https://hooks.example.com/notify",
+            "아직 연결 전",
+            "토큰·연결 명령은 채팅에 노출되지 않으며",
+        ):
+            self.assertIn(needle, card)
+        self.assertNotIn("alert-hook", aliases())
+
+        done = self._turn(human, "✅ 확인 · 바로 실행")
+        self.assertIn("아직 연결 전", done)
+        self.assertIn("봇 관리 → 봇 목록 → alert-hook", done)
+        created = _wait_for(
+            lambda: self.sqlite_all(
+                "SELECT p.id, p.kind, p.role, s.adapter, s.endpoint, s.api_key "
+                "FROM peers p JOIN service_bots s ON s.peer_id = p.id WHERE p.alias = ?",
+                ("alert-hook",),
+            ),
+            description="confirmed external bot creation",
+        )[0]
+        self.assertEqual(
+            (created["kind"], created["role"], created["adapter"], created["api_key"]),
+            ("service", "assistant", "webhook", ""),
+        )
+        self.assertEqual(created["endpoint"], "https://hooks.example.com/notify")
+        self.assertIn("alert-hook", aliases())
+        # No token was minted and no token / pairing command reached the chat.
+        self.assertEqual(
+            self.sqlite_all("SELECT * FROM peer_api_tokens WHERE peer_id = ?", (created["id"],)), []
+        )
+        for reply in (card, done):
+            for forbidden in (E2E_API_KEY, "ohb_pt_", "Bearer ", "curl ", "cloud-bootstrap"):
+                self.assertNotIn(forbidden, reply)
+
+        refusal = self._turn(human, "secret-bot 토큰까지 넣어 등록해줘")
+        self.assertNotIn("[선택지]", refusal)
+        self.assertNotIn("sk-e2e-should-not-appear", refusal)
+        self.assertTrue(self.llm.saw_text("never accepted in chat"))
+        self.assertNotIn("secret-bot", aliases())
+        self.assert_no_rust_fallback()
+
     def test_graceful_error_reply_when_rust_sidecar_stops(self) -> None:
         # Rust-only runtime: the legacy Bun TS fallback engine is gone, so a
         # stopped sidecar must surface as a clean redacted error reply while the
