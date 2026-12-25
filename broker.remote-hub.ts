@@ -34,6 +34,7 @@ import {
   parseNotifyModeStrict,
   resolveEffectiveNotifyMode,
   shouldOpenOfflineIncident,
+  shouldRealertOpenIncident,
   type IncidentMarker,
   type NotifyMode,
 } from "./broker/notify_policy";
@@ -12020,7 +12021,9 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
-    const actorAllowed = actorPeer ? canDispatchNotify(getPeerNotifyMode(actorPeer.id), "task_review") : true;
+    // HubBot has no `peers` row, so resolvePeer cannot carry its mode.
+    const actorModeId = actorPeer?.id ?? (actor === HUBBOT_ID ? HUBBOT_ID : null);
+    const actorAllowed = actorModeId ? canDispatchNotify(getPeerNotifyMode(actorModeId), "task_review") : true;
     const anyAssigneeAllowed = assignees.length === 0
       || assignees.some((aid) => canDispatchNotify(getPeerNotifyMode(aid), "task_review"));
     if (actorAllowed && anyAssigneeAllowed) {
@@ -16231,7 +16234,7 @@ function cleanStalePeers() {
     if (!stale) continue;
     if (peer.managed || peer.kind === "openbot-host") {
       const offlineAt = new Date(nowMs).toISOString();
-      db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = COALESCE(offline_since, ?) WHERE id = ?", [offlineAt, peer.id]);
+      db.run("UPDATE peers SET status = 'offline', pid = 0, activity = 'idle', activity_detail = '', offline_since = ? WHERE id = ?", [offlineAt, peer.id]);
       if (peer.kind === "openbot-host") setHostChildrenStatus(peer.id, "offline");
     } else {
       deletePeerCascade(peer.id);
@@ -16241,6 +16244,7 @@ function cleanStalePeers() {
   }
   if (changed) broadcastSnapshot();
   if (deletedAny) broadcastAlertPeers();
+  sweepWatchedHostOutages(nowMs);
 }
 
 let lastStaleCleanAt = 0;
@@ -16479,7 +16483,7 @@ interface HubIncidentRow {
 function recordIncidentTransition(
   marker: IncidentMarker,
   opts: { messageId: number; actorId: string; nowIso?: string },
-): { transition: "opened" | "repeat_open" | "resolved" | "noop_resolve"; shouldAlert: boolean; incident: HubIncidentRow | null } {
+): { transition: "opened" | "repeat_open" | "reopened" | "resolved" | "noop_resolve"; shouldAlert: boolean; incident: HubIncidentRow | null } {
   const nowIso = opts.nowIso ?? new Date().toISOString();
   const existing = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
     .get(marker.targetKey) as HubIncidentRow | null;
@@ -16503,13 +16507,16 @@ function recordIncidentTransition(
         .get(marker.targetKey) as HubIncidentRow | null;
       return { transition: "opened", shouldAlert: true, incident: saved };
     }
+    const realert = shouldRealertOpenIncident(existing.updated_at, Date.parse(nowIso));
     db.run(
       "UPDATE hub_open_incidents SET last_message_id = ?, updated_at = ? WHERE target_key = ?",
       [opts.messageId, nowIso, marker.targetKey],
     );
     const saved = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
       .get(marker.targetKey) as HubIncidentRow | null;
-    return { transition: "repeat_open", shouldAlert: false, incident: saved };
+    return realert
+      ? { transition: "reopened", shouldAlert: true, incident: saved }
+      : { transition: "repeat_open", shouldAlert: false, incident: saved };
   }
   // marker.kind === "resolve"
   if (existing && existing.state === "open") {
@@ -16518,6 +16525,18 @@ function recordIncidentTransition(
        SET state = 'resolved', resolved_at = ?, resolved_by = ?, last_message_id = ?, updated_at = ?
        WHERE target_key = ?`,
       [nowIso, opts.actorId, opts.messageId, nowIso, marker.targetKey],
+    );
+    const saved = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
+      .get(marker.targetKey) as HubIncidentRow | null;
+    return { transition: "resolved", shouldAlert: true, incident: saved };
+  }
+  if (!existing) {
+    // The opening report used another name or predates this table: the recovery
+    // still rings once, and the row dedupes other bots' copies of it.
+    db.run(
+      `INSERT INTO hub_open_incidents (target_key, title, state, opened_at, opened_by, resolved_at, resolved_by, last_message_id, updated_at)
+       VALUES (?, ?, 'resolved', ?, ?, ?, ?, ?, ?)`,
+      [marker.targetKey, marker.target, nowIso, opts.actorId, nowIso, opts.actorId, opts.messageId, nowIso],
     );
     const saved = db.query("SELECT * FROM hub_open_incidents WHERE target_key = ?")
       .get(marker.targetKey) as HubIncidentRow | null;
@@ -16538,12 +16557,65 @@ function listHubIncidents(stateFilter?: string | null): HubIncidentRow[] {
   ).all() as HubIncidentRow[];
 }
 
-function checkOfflineIncidentFlapGuard(peerId: string, nowMs: number = Date.now()): boolean {
-  const row = db.query("SELECT status, offline_since FROM peers WHERE id = ?")
-    .get(peerId) as { status: string | null; offline_since: string | null } | null;
-  if (!row || row.status !== "offline" || !row.offline_since) return false;
-  const offlineSinceMs = Date.parse(row.offline_since);
-  return shouldOpenOfflineIncident(offlineSinceMs, nowMs, getOutageOfflineThresholdMs());
+const OUTAGE_WATCH_HOSTS_SETTINGS_KEY = "outage_watch_host_ids";
+const OUTAGE_WATCH_HOSTS_MAX = 20;
+const BROKER_STARTED_AT_MS = Date.now();
+
+/** Always-on hosts whose silence is an outage. Empty (watch nothing) by default. */
+function getOutageWatchHostIds(): string[] {
+  try {
+    const parsed = JSON.parse(getHubSettingValue(OUTAGE_WATCH_HOSTS_SETTINGS_KEY) ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string" && id !== "") : [];
+  } catch {
+    return [];
+  }
+}
+
+function setOutageWatchHostIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > OUTAGE_WATCH_HOSTS_MAX || !value.every((id) => typeof id === "string")) {
+    throw new RequestValidationError(`outage_watch_host_ids must be an array of at most ${OUTAGE_WATCH_HOSTS_MAX} peer ids`);
+  }
+  const ids = [...new Set((value as string[]).map((id) => id.trim()))];
+  const unknown = ids.find((id) => !getPeer(id));
+  if (unknown !== undefined) throw new RequestValidationError(`Unknown peer in outage_watch_host_ids: ${unknown}`);
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [OUTAGE_WATCH_HOSTS_SETTINGS_KEY, JSON.stringify(ids)],
+  );
+  return ids;
+}
+
+/**
+ * Posts one `[장애]` when a watched host has been silent past the threshold and
+ * one `[장애해소]` when it is back; hub_open_incidents dedupes in between. Time
+ * the hub itself was down does not count, so a restart cannot raise an outage.
+ */
+function sweepWatchedHostOutages(nowMs: number): void {
+  const hostIds = getOutageWatchHostIds();
+  // With HubBot off nothing would ring or be recorded, so posting would repeat every sweep.
+  if (!hostIds.length || getHubBotNotifyMode() === "off") return;
+  for (const hostId of hostIds) {
+    const host = getPeer(hostId);
+    if (!host) continue;
+    const target = `${host.alias?.trim() || host.id} 연결`;
+    const targetKey = parseIncidentMarker(`[장애] ${target}`)?.targetKey;
+    if (!targetKey) continue;
+    const incident = db.query("SELECT state FROM hub_open_incidents WHERE target_key = ?")
+      .get(targetKey) as { state: string } | null;
+    const isOpen = incident?.state === "open";
+    if (host.status !== "offline") {
+      if (isOpen) postHubBotInternalMessage({ text: `[장애해소] ${target}\n다시 연결됐습니다.`, proactive: true });
+      continue;
+    }
+    const lastSeenMs = Date.parse(host.last_seen);
+    const silentSinceMs = Math.max(Number.isFinite(lastSeenMs) ? lastSeenMs : 0, BROKER_STARTED_AT_MS);
+    if (isOpen || !shouldOpenOfflineIncident(silentSinceMs, nowMs, getOutageOfflineThresholdMs())) continue;
+    const minutes = Math.floor((nowMs - silentSinceMs) / 60_000);
+    postHubBotInternalMessage({
+      text: `[장애] ${target}\n${minutes}분째 응답이 없습니다. 이 컴퓨터에서 도는 봇도 멈춰 있을 수 있습니다.`,
+      proactive: true,
+    });
+  }
 }
 
 function isMessageFromHuman(messageId: number): boolean {
@@ -16608,7 +16680,11 @@ function dispatchBotHumanMessageAlerts(params: {
     allowed = canDispatchNotify(senderMode, "approval");
   } else {
     const marker = parseIncidentMarker(params.text);
-    if (marker) {
+    if (marker && !canDispatchNotify(senderMode, "incident_open")) {
+      // A bot set to `off` cannot ring, so it must not claim the incident either:
+      // the next audible bot reporting the same outage still has to ring.
+      allowed = false;
+    } else if (marker) {
       const transition = recordIncidentTransition(marker, {
         messageId: params.messageId,
         actorId: params.senderId,
@@ -25206,6 +25282,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             auto_task_enabled: isAutoTaskEnabled(),
             auto_split_task_enabled: isAutoSplitTaskEnabled(),
             default_notify_mode: getDefaultNotifyMode(),
+            outage_watch_host_ids: getOutageWatchHostIds(),
           });
         case "/api/tasks": {
           const requested = Number(url.searchParams.get("limit") ?? "200");
@@ -25745,6 +25822,10 @@ async function route(req: Request, url: URL): Promise<Response> {
           updated = true;
           broadcastSnapshot();
           broadcastAlertPeers();
+        }
+        if ("outage_watch_host_ids" in body) {
+          result.outage_watch_host_ids = setOutageWatchHostIds(body.outage_watch_host_ids);
+          updated = true;
         }
         if (!updated) throw new RequestValidationError("Expected valid setting");
         return Response.json(result);

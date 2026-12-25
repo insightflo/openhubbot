@@ -88,8 +88,8 @@ String? parseIncidentMarkerKindMobile(String text) {
 /// Pure mobile alert gate mirroring `broker/notify_policy.ts`.
 ///
 /// `off` blocks everything (including approvals & incidents).
-/// `decisions` allows approvals, incidents, daily briefings, task reviews, and
-/// schedule escalations. `focus` adds direct replies to the human.
+/// `decisions` allows approvals, incidents, and daily briefings. `focus` adds
+/// task reviews, schedule escalations, and direct replies to the human.
 bool canDispatchMobileAlert(
   String mode, {
   required String kind,
@@ -106,13 +106,12 @@ bool canDispatchMobileAlert(
       kind == 'incident_open' ||
       kind == 'incident_resolve' ||
       kind == 'daily_briefing' ||
-      kind == 'task_review' ||
-      kind == 'schedule_escalation' ||
       isDailyBriefing;
   if (effective == 'decisions') return isDecisionKind;
 
   // focus
   if (isDecisionKind) return true;
+  if (kind == 'task_review' || kind == 'schedule_escalation') return true;
   if (kind == 'direct_reply' || kind == 'message') {
     return isDirectReply && !proactive;
   }
