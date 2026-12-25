@@ -6103,7 +6103,10 @@ fn action_summary_plain(
             )
         }
         HubBotAction::ReadGdriveFile { file_id } => {
-            format!("Google Drive 파일 '{}'을(를) 조회합니다", clip_chars(file_id, 40))
+            format!(
+                "Google Drive 파일 '{}'을(를) 조회합니다",
+                clip_chars(file_id, 40)
+            )
         }
         HubBotAction::UpdateOperatorManualNote { topic, clear, .. } => {
             if *clear {

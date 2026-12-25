@@ -36,7 +36,8 @@ fn sanitize_header_field(raw: &str, max_chars: usize) -> String {
                 cleaned.push(' ')
             }
             c if c.is_control()
-                || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') => {}
+                || matches!(c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') =>
+                {}
             c => cleaned.push(c),
         }
     }
@@ -59,9 +60,12 @@ pub(super) fn parse_search(args: &Value, name: &str) -> Result<HubBotAction, Str
     let limit = match args.get("limit") {
         None | Some(Value::Null) => None,
         Some(_) => {
-            let value =
-                opt_i64(args, "limit").ok_or_else(|| format!("{name}: `limit` must be an integer"))?;
-            Some(value.clamp(GDRIVE_SEARCH_MIN_LIMIT as i64, GDRIVE_SEARCH_MAX_LIMIT as i64) as u32)
+            let value = opt_i64(args, "limit")
+                .ok_or_else(|| format!("{name}: `limit` must be an integer"))?;
+            Some(value.clamp(
+                GDRIVE_SEARCH_MIN_LIMIT as i64,
+                GDRIVE_SEARCH_MAX_LIMIT as i64,
+            ) as u32)
         }
     };
     let folder_id = match opt_string(args, "folder_id") {
@@ -159,7 +163,9 @@ pub(super) fn format_search_result(res: &GdriveSearchResult) -> ActionExecutionR
                 .map(|s| sanitize_header_field(s, 64))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".to_owned());
-            lines.push(format!("- {name} (id: {id}, mime: {mime}, 수정: {modified})"));
+            lines.push(format!(
+                "- {name} (id: {id}, mime: {mime}, 수정: {modified})"
+            ));
         }
     }
     ActionExecutionResult::success(
@@ -223,7 +229,9 @@ pub(super) fn format_read_result(res: &GdriveFileContentResult) -> ActionExecuti
             "unavailable_kordoc" => {
                 "서버에 kordoc이 설치되어 있지 않아 HWP 본문을 추출하지 못했습니다. 메타데이터와 열람 링크만 반환합니다."
             }
-            _ => "이 파일 형식은 메타데이터만 조회할 수 있습니다. 필요하면 열람 링크로 직접 확인하세요.",
+            _ => {
+                "이 파일 형식은 메타데이터만 조회할 수 있습니다. 필요하면 열람 링크로 직접 확인하세요."
+            }
         };
         lines.push(format!("안내: {reason}"));
     } else if matches!(extractor.as_str(), "pdftotext_failed" | "kordoc_failed") {
@@ -243,7 +251,9 @@ pub(super) fn format_read_result(res: &GdriveFileContentResult) -> ActionExecuti
         };
         let safe_body = neutralize_body_delimiters(&bounded);
         if truncated {
-            lines.push("안내: 문서 길이가 상한을 넘어 일부만 표시됩니다 (truncated=true).".to_owned());
+            lines.push(
+                "안내: 문서 길이가 상한을 넘어 일부만 표시됩니다 (truncated=true).".to_owned(),
+            );
         }
         if let Some(warn_text) = warning.as_deref() {
             lines.push(format!("경고: {warn_text}"));
@@ -286,9 +296,7 @@ pub(super) fn format_error_result(
         "gdrive_not_connected" | "not_connected" => {
             "Google Drive가 아직 연결되어 있지 않습니다. 설정 화면에서 Google Drive를 연결해 주세요."
         }
-        "revoked" => {
-            "Google Drive 연결 권한이 해제되었습니다. 설정 화면에서 다시 연결해 주세요."
-        }
+        "revoked" => "Google Drive 연결 권한이 해제되었습니다. 설정 화면에서 다시 연결해 주세요.",
         "scope_not_selected" => {
             "Google Drive 접근 범위가 아직 선택되지 않았습니다. 설정 화면에서 '전체 드라이브' 또는 '지정 폴더'를 선택해 주세요."
         }
@@ -305,9 +313,7 @@ pub(super) fn format_error_result(
         "invalid_file_id" | "invalid_folder_id" => {
             "Google Drive 파일/폴더 ID 형식이 올바르지 않습니다."
         }
-        "peer_token_forbidden" => {
-            "Google Drive 연동은 사람 운영자와 내부 HubBot 전용입니다."
-        }
+        "peer_token_forbidden" => "Google Drive 연동은 사람 운영자와 내부 HubBot 전용입니다.",
         "vault_unconfigured" => {
             "브로커 Vault가 아직 설정되지 않아 Google Drive 토큰을 읽을 수 없습니다."
         }
@@ -359,18 +365,21 @@ mod tests {
 
     #[test]
     fn parse_search_clamps_limit_and_validates_folder_id() {
-        let low = parse_search(&json!({"query": "보고서", "limit": 0}), "search_gdrive_files")
-            .expect("limit 0 clamps to 1");
+        let low = parse_search(
+            &json!({"query": "보고서", "limit": 0}),
+            "search_gdrive_files",
+        )
+        .expect("limit 0 clamps to 1");
         assert!(matches!(
             low,
-            HubBotAction::SearchGdriveFiles {
-                limit: Some(1),
-                ..
-            }
+            HubBotAction::SearchGdriveFiles { limit: Some(1), .. }
         ));
 
-        let high = parse_search(&json!({"query": "보고서", "limit": 99}), "search_gdrive_files")
-            .expect("limit 99 clamps to 20");
+        let high = parse_search(
+            &json!({"query": "보고서", "limit": 99}),
+            "search_gdrive_files",
+        )
+        .expect("limit 99 clamps to 20");
         assert!(matches!(
             high,
             HubBotAction::SearchGdriveFiles {
@@ -432,7 +441,12 @@ mod tests {
         assert_eq!(out.data["content_notice"], GDRIVE_CONTENT_NOTICE);
         let name = out.data["files"][0]["name"].as_str().unwrap();
         assert!(!name.contains('\n') && !name.contains('\r') && !name.contains('\u{202E}'));
-        assert!(!out.data["files"][0]["web_view_link"].as_str().unwrap().contains('\n'));
+        assert!(
+            !out.data["files"][0]["web_view_link"]
+                .as_str()
+                .unwrap()
+                .contains('\n')
+        );
         assert!(!out.data["scope_mode"].as_str().unwrap().contains('\n'));
     }
 
@@ -475,7 +489,11 @@ mod tests {
 
     #[test]
     fn format_read_result_handles_metadata_only_and_missing_extractors_without_failing() {
-        for extractor in ["metadata_only", "unavailable_pdftotext", "unavailable_kordoc"] {
+        for extractor in [
+            "metadata_only",
+            "unavailable_pdftotext",
+            "unavailable_kordoc",
+        ] {
             let res = GdriveFileContentResult {
                 ok: true,
                 id: "1AbCdEfGhIjKlMnOpQr".to_owned(),
@@ -497,7 +515,10 @@ mod tests {
             let out = format_read_result(&res);
             assert!(out.ok, "{extractor} must return ok=true with metadata");
             assert!(out.message.starts_with(GDRIVE_CONTENT_NOTICE));
-            assert!(out.message.contains("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view"));
+            assert!(
+                out.message
+                    .contains("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view")
+            );
             assert_eq!(out.data["untrusted_source"], true);
             assert_eq!(out.data["extractor"], extractor);
         }
@@ -512,7 +533,11 @@ mod tests {
 
         let forbidden = format_error_result("Google Drive 문서 조회", 403, "folder_forbidden", "");
         assert!(!forbidden.ok);
-        assert!(forbidden.message.contains("허용된 Google Drive 폴더 범위 밖"));
+        assert!(
+            forbidden
+                .message
+                .contains("허용된 Google Drive 폴더 범위 밖")
+        );
 
         let unconfigured =
             format_error_result("Google Drive 검색", 503, "gdrive_not_configured", "");

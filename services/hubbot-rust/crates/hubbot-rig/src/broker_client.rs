@@ -1360,9 +1360,8 @@ impl BrokerClient {
             .clamp(GDRIVE_SEARCH_MIN_LIMIT, GDRIVE_SEARCH_MAX_LIMIT);
         params.push(("page_size", page_size.to_string()));
         if let Some(raw_folder_id) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let valid = validate_gdrive_id(raw_folder_id).map_err(|_| {
-                BrokerError::Encode("invalid_folder_id".to_owned())
-            })?;
+            let valid = validate_gdrive_id(raw_folder_id)
+                .map_err(|_| BrokerError::Encode("invalid_folder_id".to_owned()))?;
             params.push(("folder_id", valid));
         }
         let builder = self
@@ -5036,8 +5035,7 @@ mod tests {
 
     #[tokio::test]
     async fn gdrive_rejects_invalid_ids_before_http_call() {
-        let (client, server) =
-            client_and_server(|_| (200, json!({"ok": true, "files": []}))).await;
+        let (client, server) = client_and_server(|_| (200, json!({"ok": true, "files": []}))).await;
         assert!(client.read_gdrive_file("../secret").await.is_err());
         assert!(
             client

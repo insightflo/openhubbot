@@ -9765,7 +9765,10 @@ fn gdrive_tools_are_core_read_only_inspection_without_confirmation() {
     let peers = parse_peer_infos(&external_rows());
     for (name, args) in [
         ("search_gdrive_files", json!({"query": "spec", "limit": 5})),
-        ("read_gdrive_file", json!({"file_id": "1AbCdEfGhIjKlMnOpQr"})),
+        (
+            "read_gdrive_file",
+            json!({"file_id": "1AbCdEfGhIjKlMnOpQr"}),
+        ),
     ] {
         let spec = tool_spec(name).unwrap_or_else(|| panic!("{name} missing from TOOL_REGISTRY"));
         assert_eq!(spec.surface, ToolSurface::Core);
