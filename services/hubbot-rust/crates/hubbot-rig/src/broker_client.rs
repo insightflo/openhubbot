@@ -201,6 +201,9 @@ pub struct BrokerContext {
     pub hub_version: Option<String>,
     #[serde(default)]
     pub hub_capabilities: Option<Value>,
+    /// Broker-computed 5-step setup state (absent on older brokers).
+    #[serde(default)]
+    pub onboarding_status: Option<Value>,
     /// Trusted room id of the active turn/job (e.g. `task:187`, `grp:alpha`,
     /// or `direct:hubbot`). Populated by the engine on every execution path
     /// (foreground chat, confirmed execution, routine, background) and used
@@ -407,6 +410,7 @@ struct RawBrokerContext {
     resolved_timezone: String,
     hub_version: Option<String>,
     hub_capabilities: Option<Value>,
+    onboarding_status: Option<Value>,
     turn_room_id: Option<String>,
 }
 
@@ -463,6 +467,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             resolved_timezone,
             hub_version: raw.hub_version,
             hub_capabilities: raw.hub_capabilities,
+            onboarding_status: raw.onboarding_status,
             turn_room_id: raw.turn_room_id,
         })
     }
@@ -496,6 +501,7 @@ impl Default for BrokerContext {
             resolved_timezone: String::new(),
             hub_version: None,
             hub_capabilities: None,
+            onboarding_status: None,
             turn_room_id: None,
         }
     }
@@ -3598,6 +3604,30 @@ mod tests {
                 .and_then(Value::as_array)
                 .map(Vec::len),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn broker_context_deserializes_onboarding_status_and_defaults_when_omitted() {
+        let legacy: BrokerContext =
+            serde_json::from_value(json!({"config": {}, "mode": "autonomous"}))
+                .expect("legacy broker context");
+        assert_eq!(legacy.onboarding_status, None);
+        assert_eq!(BrokerContext::default().onboarding_status, None);
+
+        let modern: BrokerContext = serde_json::from_value(json!({
+            "config": {},
+            "mode": "autonomous",
+            "onboarding_status": {"next_step": "first_room", "completed_count": 2, "total_steps": 5}
+        }))
+        .expect("modern broker context");
+        assert_eq!(
+            modern
+                .onboarding_status
+                .as_ref()
+                .and_then(|status| status.get("next_step"))
+                .and_then(Value::as_str),
+            Some("first_room")
         );
     }
 
