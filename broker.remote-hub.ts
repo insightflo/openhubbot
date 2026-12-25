@@ -20849,6 +20849,7 @@ const ALERT_DISPATCH_LOG_RETENTION_MS = 48 * 3600_000;
 const ALERT_SEEN_IDS_MAX = 512;
 const alertStreamSeenMessageIds = new WeakMap<Controller, Set<number>>();
 
+// Newest first: when more than the limit are unread, the latest ones must not be cut off.
 const selectReplayAlertMessages = db.prepare(`
   ${messageProjection}
   INNER JOIN hub_alert_dispatch_log adl ON adl.message_id = m.id
@@ -20866,7 +20867,7 @@ const selectReplayAlertMessages = db.prepare(`
           AND ha.status = 'pending'
       )
     )
-  ORDER BY m.id ASC
+  ORDER BY m.id DESC
   LIMIT ?
 `);
 
@@ -22485,7 +22486,7 @@ function openAlertStream(req: Request): Response {
       try {
         pruneAlertDispatchLog(nowMs);
         const rows = selectReplayAlertMessages.all(nowMs - ALERT_REPLAY_WINDOW_MS, ALERT_REPLAY_LIMIT) as MessageRow[];
-        for (const row of rows) {
+        for (const row of rows.reverse()) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
           if (!push(controller, event("message", toAlertMessage(toMessage(row))))) break;

@@ -387,14 +387,14 @@ class AlertReplayTests(unittest.TestCase):
         self.assertNotIn(stale_13h_id, snap_ids)
         self.assertNotIn(stale_49h_id, snap_ids)
 
-        # mode=alerts replay must cap at 20 rows in ASC order and exclude 13h/49h.
+        # mode=alerts replay must keep the newest 20 rows in ASC order and exclude 13h/49h.
         stream = self._open_sse("/api/stream?mode=alerts")
         ev0, _, _ = stream.next_event()
         self.assertEqual(ev0, "alert_init")
         replayed = self._collect_until_quiet(stream, wait_s=0.35)
         replayed_ids = [int(payload["id"]) for ev, payload in replayed if ev == "message"]
         self.assertEqual(len(replayed_ids), 20)
-        self.assertEqual(replayed_ids, recent_ids[:20])
+        self.assertEqual(replayed_ids, recent_ids[-20:])
         self.assertNotIn(stale_13h_id, replayed_ids)
         self.assertNotIn(stale_49h_id, replayed_ids)
 
