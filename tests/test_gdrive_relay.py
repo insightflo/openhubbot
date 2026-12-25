@@ -67,6 +67,8 @@ READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly openid email"
 RELAY_SCOPE = "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file openid email"
 
 FOLDER_CUSTOM_RELAY = "1CustomRelayFolder01"
+FOLDER_TAGGED_RELAY = "1TaggedRelayFolder07"
+FOLDER_TRASHED_TAGGED = "1TrashedTaggedFld008"
 FOLDER_OUTSIDE = "1OutsideFolderID0002"
 FILE_OUTSIDE = "1OutsideFileID000003"
 FILE_TRASHED = "1TrashedRelayFile004"
@@ -114,9 +116,12 @@ class MockRelayGoogleState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.granted_scope: str | None = RELAY_SCOPE
+        self.account_email: str = "ceo@gmail.com"
         self.evil_location: str | None = None
+        self.put_status_override: int | None = None
         self.folder_create_count = 0
         self.permission_calls = 0
+        self.cancelled_sessions = 0
         self.delete_calls: list[str] = []
         self.list_queries: list[str] = []
         self.resumable_sessions: dict[str, dict] = {}
@@ -130,6 +135,23 @@ class MockRelayGoogleState:
                 "trashed": False,
                 "appProperties": {},
                 "webViewLink": "https://drive.google.com/drive/folders/custom",
+            },
+            FOLDER_TAGGED_RELAY: {
+                "id": FOLDER_TAGGED_RELAY,
+                "name": "my-tagged-relay",
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [],
+                "trashed": False,
+                "appProperties": {"openhubbot_relay": "1"},
+                "webViewLink": "https://drive.google.com/drive/folders/tagged",
+            },
+            FOLDER_TRASHED_TAGGED: {
+                "id": FOLDER_TRASHED_TAGGED,
+                "name": "old-tagged-relay",
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [],
+                "trashed": True,
+                "appProperties": {"openhubbot_relay": "1"},
             },
             FOLDER_OUTSIDE: {
                 "id": FOLDER_OUTSIDE,
@@ -176,7 +198,12 @@ def _make_mock_relay_server(state: MockRelayGoogleState) -> ThreadingHTTPServer:
             if "chunked" in te:
                 return _read_chunked_body(self.rfile)
             length = int(self.headers.get("Content-Length") or "0")
-            return self.rfile.read(length) if length > 0 else b""
+            if length <= 0:
+                return b""
+            data = self.rfile.read(length)
+            if len(data) < length:
+                return None
+            return data
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
@@ -203,8 +230,10 @@ def _make_mock_relay_server(state: MockRelayGoogleState) -> ThreadingHTTPServer:
                         "id_token": _make_fake_id_token("ceo@gmail.com"),
                     }
                     with state.lock:
+                        email = state.account_email
                         if state.granted_scope is not None:
                             payload["scope"] = state.granted_scope
+                    payload["id_token"] = _make_fake_id_token(email)
                     self._send_json(200, payload)
                     return
                 if grant == "refresh_token":
@@ -270,6 +299,19 @@ def _make_mock_relay_server(state: MockRelayGoogleState) -> ThreadingHTTPServer:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path.startswith("/upload/resumable/"):
                 sid = parsed.path[len("/upload/resumable/"):]
+                with state.lock:
+                    override = state.put_status_override
+                if override == 302:
+                    self._read_body()
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example/redirect")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if override == 500:
+                    self._read_body()
+                    self._send_json(500, {"error": "internal_error"})
+                    return
                 data = self._read_body()
                 if data is None:
                     # Aborted chunked upload stream — do NOT commit partial file.
@@ -309,10 +351,12 @@ def _make_mock_relay_server(state: MockRelayGoogleState) -> ThreadingHTTPServer:
                     state.list_queries.append(q)
                     all_items = list(state.files.values())
                 if "appProperties has { key='openhubbot_relay' and value='1' }" in q:
+                    # Exclude pre-seeded FOLDER_TAGGED_RELAY so auto-create tests exercise creation.
                     items = [
                         f for f in all_items
                         if f.get("mimeType") == "application/vnd.google-apps.folder"
                         and not f.get("trashed")
+                        and f.get("id") != FOLDER_TAGGED_RELAY
                         and (f.get("appProperties") or {}).get("openhubbot_relay") == "1"
                     ]
                 else:
@@ -348,6 +392,7 @@ def _make_mock_relay_server(state: MockRelayGoogleState) -> ThreadingHTTPServer:
             if parsed.path.startswith("/upload/resumable/"):
                 sid = parsed.path[len("/upload/resumable/"):]
                 with state.lock:
+                    state.cancelled_sessions += 1
                     state.resumable_sessions.pop(sid, None)
                 self.send_response(204)
                 self.end_headers()
@@ -438,6 +483,7 @@ console.log(JSON.stringify({{
   sanLongLen: sanitizeRelayFileName("가".repeat(250) + ".txt").length,
   cdKorean: buildAttachmentContentDisposition("한글 보고서 최종.pdf"),
   cdCrlf: buildAttachmentContentDisposition("a\\r\\nb.txt"),
+  cdSpecial: buildAttachmentContentDisposition('bad"name\\\\test;1.txt'),
   tagOk: validateRelayTag("room_abc-123:main.v1"),
   tagInject: validateRelayTag("r1' or 1=1"),
   tagTooLong: validateRelayTag("a".repeat(120)),
@@ -464,6 +510,13 @@ console.log(JSON.stringify({{
         self.assertIn("filename*=UTF-8''%ED%95%9C%EA%B8%80", res["cdKorean"])
         self.assertNotIn("\r", res["cdCrlf"])
         self.assertNotIn("\n", res["cdCrlf"])
+        # Extract quoted filename="..." value and ensure no embedded quote, backslash, or semicolon.
+        quoted_start = res["cdSpecial"].index('filename="') + len('filename="')
+        quoted_end = res["cdSpecial"].index('"', quoted_start)
+        quoted_val = res["cdSpecial"][quoted_start:quoted_end]
+        self.assertNotIn('"', quoted_val)
+        self.assertNotIn("\\", quoted_val)
+        self.assertNotIn(";", quoted_val)
         self.assertEqual(res["tagOk"], "room_abc-123:main.v1")
         self.assertIsNone(res["tagInject"])
         self.assertIsNone(res["tagTooLong"])
@@ -570,7 +623,7 @@ const ro = await connect(false);
 out.roRequestedScope = ro.start.json.scope;
 out.roStatus = (await call("GET", "/api/integrations/gdrive/status")).json;
 out.roUpload = await call("POST", "/api/integrations/gdrive/relay/upload?name=a.txt", {{
-  rawBody: "hi", headers: {{ "Content-Type": "text/plain" }},
+  rawBody: "hi", headers: {{ "Content-Type": "text/plain", "Content-Length": "2" }},
 }});
 out.roList = await call("GET", "/api/integrations/gdrive/relay/files");
 out.roDownload = await call("GET", "/api/integrations/gdrive/relay/files/{FILE_OUTSIDE}/download");
@@ -718,33 +771,63 @@ const cb = await call("GET", `/api/integrations/gdrive/oauth/callback?code=c&sta
 
 const listBeforeUpload = await call("GET", "/api/integrations/gdrive/relay/files");
 
-const up1 = await call(
-  "POST",
-  "/api/integrations/gdrive/relay/upload?name=" + encodeURIComponent("../../한글 보고서 최종.pdf") + "&room_id=room-alpha&task_id=task-42",
-  {{
-    rawBody: new TextEncoder().encode({json.dumps(unique_marker)}),
-    headers: {{
-      "Content-Type": "application/pdf",
-      "Content-Length": String({len(unique_marker)}),
+// Concurrent first uploads must create exactly ONE relay folder.
+const [up1, up2] = await Promise.all([
+  call(
+    "POST",
+    "/api/integrations/gdrive/relay/upload?name=" + encodeURIComponent("../../한글 보고서 최종.pdf") + "&room_id=room-alpha&task_id=task-42",
+    {{
+      rawBody: new TextEncoder().encode({json.dumps(unique_marker)}),
+      headers: {{
+        "Content-Type": "application/pdf",
+        "Content-Length": String({len(unique_marker)}),
+      }},
     }},
-  }},
-);
+  ),
+  call(
+    "POST",
+    "/api/integrations/gdrive/relay/upload?name=page.html&room_id=room-beta",
+    {{
+      rawBody: "<script>alert(1)</script>",
+      headers: {{ "Content-Type": "text/html", "Content-Length": String("<script>alert(1)</script>".length) }},
+    }},
+  ),
+]);
 
-const up2 = await call(
+const svgBytes = "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+const upSvg = await call(
   "POST",
-  "/api/integrations/gdrive/relay/upload?name=page.html&room_id=room-beta",
+  "/api/integrations/gdrive/relay/upload?name=icon.svg&room_id=room-beta",
   {{
-    rawBody: "<script>alert(1)</script>",
-    headers: {{ "Content-Type": "text/html" }},
+    rawBody: svgBytes,
+    headers: {{ "Content-Type": "image/svg+xml", "Content-Length": String(svgBytes.length) }},
   }},
 );
 
 const badRoom = await call("GET", "/api/integrations/gdrive/relay/files?room_id=" + encodeURIComponent("a' or 1=1"));
+const badPageToken = await call("GET", "/api/integrations/gdrive/relay/files?page_token=" + "p".repeat(1025));
+const bigStartBody = await call("POST", "/api/integrations/gdrive/oauth/start", {{
+  rawBody: JSON.stringify({{ pad: "x".repeat(5000) }}),
+  headers: {{ "Content-Type": "application/json", "Content-Length": "5020" }},
+}});
 const badRoomUpload = await call("POST", "/api/integrations/gdrive/relay/upload?name=x.txt&room_id=" + encodeURIComponent("a'b"), {{
-  rawBody: "x", headers: {{ "Content-Type": "text/plain" }},
+  rawBody: "x", headers: {{ "Content-Type": "text/plain", "Content-Length": "1" }},
 }});
 const badMimeUpload = await call("POST", "/api/integrations/gdrive/relay/upload?name=x.txt", {{
-  rawBody: "x", headers: {{ "Content-Type": "application/vnd.google-apps.folder" }},
+  rawBody: "x", headers: {{ "Content-Type": "application/vnd.google-apps.folder", "Content-Length": "1" }},
+}});
+
+const missingLen = await call("POST", "/api/integrations/gdrive/relay/upload?name=nolen.bin", {{
+  rawBody: "abc",
+  headers: {{ "Content-Type": "application/octet-stream" }},
+}});
+const badLenNeg = await call("POST", "/api/integrations/gdrive/relay/upload?name=neg.bin", {{
+  rawBody: "abc",
+  headers: {{ "Content-Type": "application/octet-stream", "Content-Length": "-5" }},
+}});
+const badLenText = await call("POST", "/api/integrations/gdrive/relay/upload?name=txt.bin", {{
+  rawBody: "abc",
+  headers: {{ "Content-Type": "application/octet-stream", "Content-Length": "notanumber" }},
 }});
 
 const oversizeDeclared = await call("POST", "/api/integrations/gdrive/relay/upload?name=big.bin", {{
@@ -752,17 +835,28 @@ const oversizeDeclared = await call("POST", "/api/integrations/gdrive/relay/uplo
   headers: {{ "Content-Type": "application/octet-stream", "Content-Length": "1048577" }},
 }});
 
-// Streaming oversize WITHOUT Content-Length
-const bigStream = new ReadableStream({{
+// Lying small Content-Length streaming > maxBytes -> must abort 413 AND cancel session!
+const lyingStream = new ReadableStream({{
   start(controller) {{
-    controller.enqueue(new Uint8Array(600000));
+    controller.enqueue(new Uint8Array(1048577));
+    controller.close();
+  }},
+}});
+const oversizeLying = await call("POST", "/api/integrations/gdrive/relay/upload?name=lying-big.bin", {{
+  rawBody: lyingStream,
+  headers: {{ "Content-Type": "application/octet-stream", "Content-Length": "10" }},
+}});
+
+// Lying small Content-Length below maxBytes (e.g., 600KB > 10) -> 400 content_length_mismatch AND cancel session!
+const lyingSmallStream = new ReadableStream({{
+  start(controller) {{
     controller.enqueue(new Uint8Array(600000));
     controller.close();
   }},
 }});
-const oversizeStream = await call("POST", "/api/integrations/gdrive/relay/upload?name=stream-big.bin", {{
-  rawBody: bigStream,
-  headers: {{ "Content-Type": "application/octet-stream" }},
+const mismatchLying = await call("POST", "/api/integrations/gdrive/relay/upload?name=lying-mid.bin", {{
+  rawBody: lyingSmallStream,
+  headers: {{ "Content-Type": "application/octet-stream", "Content-Length": "10" }},
 }});
 
 const statusAfter = await call("GET", "/api/integrations/gdrive/status");
@@ -771,6 +865,7 @@ const listRoomA = await call("GET", "/api/integrations/gdrive/relay/files?room_i
 
 const dl1 = await call("GET", `/api/integrations/gdrive/relay/files/${{up1.json.relay_ref.file_id}}/download`);
 const dl2 = await call("GET", `/api/integrations/gdrive/relay/files/${{up2.json.relay_ref.file_id}}/download`);
+const dlSvg = await call("GET", `/api/integrations/gdrive/relay/files/${{upSvg.json.relay_ref.file_id}}/download`);
 
 console.log(JSON.stringify({{
   cbRelay: cb.json.relay_enabled,
@@ -778,11 +873,18 @@ console.log(JSON.stringify({{
   up1Status: up1.status,
   up1Ref: up1.json.relay_ref,
   up2Status: up2.status,
+  upSvgStatus: upSvg.status,
   badRoomStatus: badRoom.status,
+  badPageTokenStatus: badPageToken.status,
+  bigStartBodyStatus: bigStartBody.status,
   badRoomUploadStatus: badRoomUpload.status,
   badMimeUploadStatus: badMimeUpload.status,
+  missingLen,
+  badLenNegStatus: badLenNeg.status,
+  badLenTextStatus: badLenText.status,
   oversizeDeclaredStatus: oversizeDeclared.status,
-  oversizeStreamStatus: oversizeStream.status,
+  oversizeLyingStatus: oversizeLying.status,
+  mismatchLying,
   statusAfter: statusAfter.json,
   listAll: listAll.json,
   listRoomA: listRoomA.json,
@@ -793,13 +895,14 @@ console.log(JSON.stringify({{
   dl2Disposition: dl2.headers["content-disposition"],
   dl2Nosniff: dl2.headers["x-content-type-options"],
   dl2Cache: dl2.headers["cache-control"],
+  dlSvgContentType: dlSvg.headers["content-type"],
 }}));
 """
             res_full = _run_bun(code_full)
             self.assertTrue(res_full["cbRelay"])
             self.assertEqual(res_full["listBeforeUpload"]["files"], [])
             self.assertIsNone(res_full["listBeforeUpload"]["relay_folder_id"])
-            self.assertEqual(self.state.folder_create_count, 1, "Relay folder must be auto-created once and reused")
+            self.assertEqual(self.state.folder_create_count, 1, "Concurrent uploads must auto-create only 1 relay folder")
             self.assertEqual(self.state.permission_calls, 0, "Must never create public/anyone permissions")
 
             self.assertEqual(res_full["up1Status"], 201)
@@ -809,11 +912,22 @@ console.log(JSON.stringify({{
             self.assertEqual(ref1["room_id"], "room-alpha")
             self.assertEqual(ref1["task_id"], "task-42")
             self.assertEqual(res_full["up2Status"], 201)
+            self.assertEqual(res_full["upSvgStatus"], 201)
             self.assertEqual(res_full["badRoomStatus"], 400)
+            self.assertEqual(res_full["badPageTokenStatus"], 400)
+            self.assertEqual(res_full["bigStartBodyStatus"], 413)
             self.assertEqual(res_full["badRoomUploadStatus"], 400)
             self.assertEqual(res_full["badMimeUploadStatus"], 400)
+            self.assertEqual(res_full["missingLen"]["status"], 411)
+            self.assertEqual(res_full["missingLen"]["json"]["error"], "length_required")
+            self.assertEqual(res_full["badLenNegStatus"], 411)
+            self.assertEqual(res_full["badLenTextStatus"], 411)
             self.assertEqual(res_full["oversizeDeclaredStatus"], 413)
-            self.assertEqual(res_full["oversizeStreamStatus"], 413)
+            self.assertEqual(res_full["oversizeLyingStatus"], 413)
+            self.assertEqual(res_full["mismatchLying"]["status"], 400)
+            self.assertEqual(res_full["mismatchLying"]["json"]["error"], "content_length_mismatch")
+            self.assertEqual(len(self.state.resumable_sessions), 0, "Aborted lying-length session must be cancelled")
+            self.assertGreaterEqual(self.state.cancelled_sessions, 2)
 
             relay_folder_id = res_full["statusAfter"]["relay_folder_id"]
             self.assertTrue(res_full["statusAfter"]["relay_enabled"])
@@ -825,7 +939,7 @@ console.log(JSON.stringify({{
                     self.assertNotIn(unique_marker.encode("utf-8"), p.read_bytes(), f"File bytes leaked to hub disk: {p}")
 
             # Verify list filtering & download security headers
-            self.assertEqual(len(res_full["listAll"]["files"]), 2)
+            self.assertEqual(len(res_full["listAll"]["files"]), 3)
             self.assertEqual(len(res_full["listRoomA"]["files"]), 1)
             self.assertEqual(res_full["listRoomA"]["files"][0]["file_id"], ref1["file_id"])
             self.assertEqual(res_full["dl1Status"], 200)
@@ -838,6 +952,7 @@ console.log(JSON.stringify({{
             self.assertIn("attachment;", res_full["dl2Disposition"])
             self.assertEqual(res_full["dl2Nosniff"], "nosniff")
             self.assertEqual(res_full["dl2Cache"], "no-store")
+            self.assertEqual(res_full["dlSvgContentType"], "application/octet-stream")
 
             # Phase 5: Inject trashed file, subfolder, and shortcut inside relay_folder_id,
             # then verify containment blocks ALL of them + outside file, and test evil Location,
@@ -902,7 +1017,7 @@ async function call(method: string, path: string, opts: any = {{}}) {{
 }}
 
 const evilUpload = await call("POST", "/api/integrations/gdrive/relay/upload?name=x.txt", {{
-  rawBody: "secret", headers: {{ "Content-Type": "text/plain" }},
+  rawBody: "secret", headers: {{ "Content-Type": "text/plain", "Content-Length": "6" }},
 }});
 const listClean = await call("GET", "/api/integrations/gdrive/relay/files");
 const blockedTargets = [
@@ -923,8 +1038,17 @@ const dlAfterDel = (await call("GET", "/api/integrations/gdrive/relay/files/{ref
 const patchBadFolder = (await call("PATCH", "/api/integrations/gdrive/config", {{
   jsonBody: {{ relay_folder_id: {json.dumps(FILE_OUTSIDE)} }},
 }})).status;
-const patchGoodFolder = await call("PATCH", "/api/integrations/gdrive/config", {{
+const patchUntaggedFolder = await call("PATCH", "/api/integrations/gdrive/config", {{
   jsonBody: {{ relay_folder_id: {json.dumps(FOLDER_CUSTOM_RELAY)} }},
+}});
+const patchTrashedTaggedFolder = (await call("PATCH", "/api/integrations/gdrive/config", {{
+  jsonBody: {{ relay_folder_id: {json.dumps(FOLDER_TRASHED_TAGGED)} }},
+}})).status;
+const patchShortcutFolder = (await call("PATCH", "/api/integrations/gdrive/config", {{
+  jsonBody: {{ relay_folder_id: {json.dumps(FILE_SHORTCUT_IN_RELAY)} }},
+}})).status;
+const patchGoodFolder = await call("PATCH", "/api/integrations/gdrive/config", {{
+  jsonBody: {{ relay_folder_id: {json.dumps(FOLDER_TAGGED_RELAY)} }},
 }});
 
 console.log(JSON.stringify({{
@@ -936,6 +1060,9 @@ console.log(JSON.stringify({{
   delOk,
   dlAfterDel,
   patchBadFolder,
+  patchUntaggedFolder,
+  patchTrashedTaggedFolder,
+  patchShortcutFolder,
   patchGoodFolderStatus: patchGoodFolder.status,
   patchGoodFolderId: patchGoodFolder.json.relay_folder_id,
   patchGoodFolderName: patchGoodFolder.json.relay_folder_name,
@@ -945,7 +1072,7 @@ console.log(JSON.stringify({{
             self.assertEqual(res_guard["evilUpload"]["status"], 502)
             self.assertEqual(res_guard["evilUpload"]["json"]["error"], "upstream_host_blocked")
             # Server-side list filter drops outside, trashed, subfolder, and shortcut items!
-            self.assertEqual(res_guard["listCleanCount"], 2)
+            self.assertEqual(res_guard["listCleanCount"], 3)
             self.assertEqual(res_guard["dlBlocked"], [403, 403, 403, 403])
             self.assertEqual(res_guard["delBlocked"], [403, 403, 403, 403])
             self.assertEqual(res_guard["badId"], 400)
@@ -955,19 +1082,104 @@ console.log(JSON.stringify({{
             # Only the single valid file inside relay_folder_id ever triggered an upstream DELETE!
             self.assertEqual(self.state.delete_calls, [ref1["file_id"]])
             self.assertEqual(res_guard["patchBadFolder"], 400)
+            self.assertEqual(res_guard["patchUntaggedFolder"]["status"], 403)
+            self.assertEqual(res_guard["patchUntaggedFolder"]["json"]["error"], "relay_folder_not_tagged")
+            self.assertEqual(res_guard["patchTrashedTaggedFolder"], 400)
+            self.assertEqual(res_guard["patchShortcutFolder"], 400)
             self.assertEqual(res_guard["patchGoodFolderStatus"], 200)
-            self.assertEqual(res_guard["patchGoodFolderId"], FOLDER_CUSTOM_RELAY)
-            self.assertEqual(res_guard["patchGoodFolderName"], "my-custom-relay")
+            self.assertEqual(res_guard["patchGoodFolderId"], FOLDER_TAGGED_RELAY)
+            self.assertEqual(res_guard["patchGoodFolderName"], "my-tagged-relay")
 
-            # Phase 6: Re-auth without drive.file drops relay_enabled -> false and clears folder.
+            # Phase 5b: Location with userinfo or #fragment rejected (502),
+            # and PUT 500 / 302 both cancel the resumable upload session cleanly.
+            for bad_loc in (
+                f"http://user:pass@127.0.0.1:{self.server.server_port}/upload/resumable/u1",
+                f"http://127.0.0.1:{self.server.server_port}/upload/resumable/u2#frag",
+            ):
+                with self.state.lock:
+                    self.state.evil_location = bad_loc
+                    self.state.put_status_override = None
+                res_loc = _run_bun(code_guard.split("const listClean")[0] + "\nconsole.log(JSON.stringify({ evilUpload }));\n")
+                self.assertEqual(res_loc["evilUpload"]["status"], 502, f"bad_loc={bad_loc}")
+                self.assertEqual(res_loc["evilUpload"]["json"]["error"], "upstream_host_blocked")
+
+            for override, want_status, want_err in (
+                (500, 502, "relay_upload_failed"),
+                (302, 502, "upstream_redirect_blocked"),
+            ):
+                with self.state.lock:
+                    self.state.evil_location = None
+                    self.state.put_status_override = override
+                    before_cancel = self.state.cancelled_sessions
+                res_put = _run_bun(code_guard.split("const listClean")[0] + "\nconsole.log(JSON.stringify({ evilUpload }));\n")
+                self.assertEqual(res_put["evilUpload"]["status"], want_status)
+                self.assertEqual(res_put["evilUpload"]["json"]["error"], want_err)
+                self.assertEqual(len(self.state.resumable_sessions), 0)
+                self.assertEqual(self.state.cancelled_sessions, before_cancel + 1)
+
+            with self.state.lock:
+                self.state.evil_location = None
+                self.state.put_status_override = None
+
+            # Phase 6a: Re-auth with a DIFFERENT email (even WITH drive.file) clears relay folder!
+            with self.state.lock:
+                self.state.account_email = "other@gmail.com"
+                self.state.granted_scope = RELAY_SCOPE
+            res_acct_change = _run_bun(code_partial)
+            self.assertTrue(res_acct_change["cbRelay"])
+            self.assertTrue(res_acct_change["status"]["relay_enabled"])
+            self.assertIsNone(res_acct_change["status"]["relay_folder_id"])
+            self.assertIsNone(res_acct_change["status"]["relay_folder_name"])
+
+            # Phase 6b: Re-auth without drive.file drops relay_enabled -> false and clears folder.
             with self.state.lock:
                 self.state.granted_scope = READONLY_SCOPE
-                self.state.evil_location = None
             res_drop = _run_bun(code_partial)
             self.assertFalse(res_drop["cbRelay"])
             self.assertFalse(res_drop["status"]["relay_enabled"])
             self.assertIsNone(res_drop["status"]["relay_folder_id"])
             self.assertIsNone(res_drop["status"]["relay_folder_name"])
+
+            # Phase 6c: DELETE /api/integrations/gdrive clears relay state completely.
+            with self.state.lock:
+                self.state.granted_scope = RELAY_SCOPE
+            code_disc = code_partial.split("const st = await")[0] + f"""
+await gdrive.handleRoute(
+  new Request("http://127.0.0.1:7899/api/integrations/gdrive/config", {{
+    method: "PATCH",
+    headers: {{ Authorization: "Bearer " + {json.dumps(HUB_TOKEN)}, "Content-Type": "application/json" }},
+    body: JSON.stringify({{ relay_folder_id: {json.dumps(FOLDER_TAGGED_RELAY)} }}),
+  }}),
+  new URL("http://127.0.0.1:7899/api/integrations/gdrive/config"),
+  "/api/integrations/gdrive/config",
+  "PATCH",
+);
+const delRes = await gdrive.handleRoute(
+  new Request("http://127.0.0.1:7899/api/integrations/gdrive", {{
+    method: "DELETE",
+    headers: {{ Authorization: "Bearer " + {json.dumps(HUB_TOKEN)} }},
+  }}),
+  new URL("http://127.0.0.1:7899/api/integrations/gdrive"),
+  "/api/integrations/gdrive",
+  "DELETE",
+);
+const stAfter = await gdrive.handleRoute(
+  new Request("http://127.0.0.1:7899/api/integrations/gdrive/status", {{
+    headers: {{ Authorization: "Bearer " + {json.dumps(HUB_TOKEN)} }},
+  }}),
+  new URL("http://127.0.0.1:7899/api/integrations/gdrive/status"),
+  "/api/integrations/gdrive/status",
+  "GET",
+);
+console.log(JSON.stringify({{ del: await delRes!.json(), stAfter: await stAfter!.json() }}));
+"""
+            res_disc = _run_bun(code_disc)
+            self.assertFalse(res_disc["del"]["relay_enabled"])
+            self.assertIsNone(res_disc["del"]["relay_folder_id"])
+            self.assertIsNone(res_disc["del"]["relay_folder_name"])
+            self.assertFalse(res_disc["stAfter"]["relay_enabled"])
+            self.assertIsNone(res_disc["stAfter"]["relay_folder_id"])
+            self.assertIsNone(res_disc["stAfter"]["relay_folder_name"])
 
 
 class GdriveRelayLiveBrokerTests(unittest.TestCase):

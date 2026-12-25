@@ -54,7 +54,11 @@ const UNSAFE_INLINE_MIMES = new Set([
   "application/xml",
   "text/javascript",
   "application/javascript",
+  "application/x-javascript",
+  "text/ecmascript",
   "application/ecmascript",
+  "text/xsl",
+  "application/xslt+xml",
 ]);
 
 // --- Types -------------------------------------------------------------------
@@ -341,6 +345,37 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
     }
   }
 
+  function commitRelayFolderCas(candidateId: string, candidateName: string): { id: string; name: string } {
+    const folderName = candidateName || GDRIVE_RELAY_DEFAULT_FOLDER_NAME;
+    const res = db.run(
+      `UPDATE gdrive_connections
+       SET relay_folder_id = ?, relay_folder_name = ?, updated_at = ?
+       WHERE hub_id = ? AND relay_folder_id IS NULL`,
+      [candidateId, folderName, deps.nowIso(), hubId],
+    );
+    if (res.changes > 0) {
+      return { id: candidateId, name: folderName };
+    }
+    const latest = deps.getConnection();
+    if (!latest) {
+      throw new GdriveRelayHttpError(409, "gdrive_not_connected", "Google Drive is not connected");
+    }
+    if (!isRelayScopeEnabled(latest)) {
+      throw new GdriveRelayHttpError(
+        403,
+        "relay_scope_not_enabled",
+        "Google Drive relay scope (drive.file) is not enabled. Reconnect with enable_relay: true.",
+      );
+    }
+    if (latest.relay_folder_id && deps.validateDriveId(latest.relay_folder_id)) {
+      return {
+        id: latest.relay_folder_id,
+        name: latest.relay_folder_name || GDRIVE_RELAY_DEFAULT_FOLDER_NAME,
+      };
+    }
+    throw new GdriveRelayHttpError(409, "relay_folder_conflict", "Relay folder state changed concurrently");
+  }
+
   async function ensureRelayFolderImpl(accessToken: string): Promise<{ id: string; name: string }> {
     const conn = requireRelayConnection();
     const existingId = conn.relay_folder_id;
@@ -362,12 +397,7 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
       if (!item || typeof item !== "object") continue;
       const meta = normalizeRelayFileMeta(item as Record<string, unknown>);
       if (meta && !meta.trashed && meta.mimeType === GDRIVE_FOLDER_MIME && deps.validateDriveId(meta.id)) {
-        const folderName = meta.name || GDRIVE_RELAY_DEFAULT_FOLDER_NAME;
-        db.run(
-          "UPDATE gdrive_connections SET relay_folder_id = ?, relay_folder_name = ?, updated_at = ? WHERE hub_id = ?",
-          [meta.id, folderName, deps.nowIso(), hubId],
-        );
-        return { id: meta.id, name: folderName };
+        return commitRelayFolderCas(meta.id, meta.name);
       }
     }
 
@@ -384,12 +414,7 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
     if (!created || !deps.validateDriveId(created.id)) {
       throw new GdriveRelayHttpError(502, "relay_folder_create_failed", "Failed to create Google Drive relay folder");
     }
-    const folderName = created.name || GDRIVE_RELAY_DEFAULT_FOLDER_NAME;
-    db.run(
-      "UPDATE gdrive_connections SET relay_folder_id = ?, relay_folder_name = ?, updated_at = ? WHERE hub_id = ?",
-      [created.id, folderName, deps.nowIso(), hubId],
-    );
-    return { id: created.id, name: folderName };
+    return commitRelayFolderCas(created.id, created.name);
   }
 
   async function ensureRelayFolder(accessToken: string): Promise<{ id: string; name: string }> {
@@ -412,20 +437,27 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
     }
 
     const contentLengthHeader = (req.headers.get("Content-Length") ?? "").trim();
-    let declaredLength: number | null = null;
-    if (contentLengthHeader) {
-      if (!/^\d+$/.test(contentLengthHeader)) {
-        try { await req.body?.cancel(); } catch { /* best effort */ }
-        return jsonNoStore({ error: "invalid_content_length", message: "Invalid Content-Length header" }, 400);
-      }
-      declaredLength = Number.parseInt(contentLengthHeader, 10);
-      if (!Number.isFinite(declaredLength) || declaredLength > maxBytes) {
-        try { await req.body?.cancel(); } catch { /* best effort */ }
-        return jsonNoStore(
-          { error: "file_too_large", message: `Relay upload exceeds max allowed size (${maxBytes} bytes)` },
-          413,
-        );
-      }
+    if (!contentLengthHeader || !/^\d+$/.test(contentLengthHeader)) {
+      try { await req.body?.cancel(); } catch { /* best effort */ }
+      return jsonNoStore(
+        { error: "length_required", message: "A valid non-negative Content-Length header is required for relay uploads" },
+        411,
+      );
+    }
+    const declaredLength = Number.parseInt(contentLengthHeader, 10);
+    if (!Number.isSafeInteger(declaredLength) || declaredLength < 0) {
+      try { await req.body?.cancel(); } catch { /* best effort */ }
+      return jsonNoStore(
+        { error: "length_required", message: "A valid non-negative Content-Length header is required for relay uploads" },
+        411,
+      );
+    }
+    if (declaredLength > maxBytes) {
+      try { await req.body?.cancel(); } catch { /* best effort */ }
+      return jsonNoStore(
+        { error: "file_too_large", message: `Relay upload exceeds max allowed size (${maxBytes} bytes)` },
+        413,
+      );
     }
 
     const rawRoomId = (url.searchParams.get("room_id") ?? req.headers.get("X-Gdrive-Room-Id") ?? "").trim();
@@ -474,11 +506,9 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json; charset=UTF-8",
       "X-Upload-Content-Type": parsedType.mimeType,
+      "X-Upload-Content-Length": String(declaredLength),
       Accept: "application/json",
     };
-    if (declaredLength !== null) {
-      initHeaders["X-Upload-Content-Length"] = String(declaredLength);
-    }
 
     const initRes = await deps.pinnedFetch(
       `${pinnedApiOrigin}/upload/drive/v3/files?uploadType=resumable&fields=${encodeURIComponent(RELAY_FILE_FIELDS)}`,
@@ -523,18 +553,31 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
     }
 
     // 2. Stream incoming bytes straight into the pinned resumable session URL.
+    let sessionCancelled = false;
+    const cancelResumableSession = async (): Promise<void> => {
+      if (sessionCancelled) return;
+      sessionCancelled = true;
+      try {
+        const cancelRes = await fetch(uploadUrl.toString(), {
+          method: "DELETE",
+          redirect: "error",
+          signal: AbortSignal.timeout(3_000),
+        });
+        try { await cancelRes.body?.cancel(); } catch { /* best effort */ }
+      } catch { /* best effort */ }
+    };
+
     let uploadedBytes = 0;
     let exceeded = false;
+    let lengthMismatch = false;
     const abortController = new AbortController();
     const timer = setTimeout(() => abortController.abort(), GDRIVE_RELAY_UPLOAD_TIMEOUT_MS);
 
     const putHeaders: Record<string, string> = {
       "Content-Type": parsedType.mimeType,
+      "Content-Length": String(declaredLength),
       Accept: "application/json",
     };
-    if (declaredLength !== null) {
-      putHeaders["Content-Length"] = String(declaredLength);
-    }
 
     const uploadBody: BodyInit = req.body
       ? req.body.pipeThrough(
@@ -546,6 +589,12 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
                 exceeded = true;
                 abortController.abort();
                 controller.error(new Error("relay_file_too_large"));
+                return;
+              }
+              if (uploadedBytes > declaredLength) {
+                lengthMismatch = true;
+                abortController.abort();
+                controller.error(new Error("relay_content_length_mismatch"));
                 return;
               }
               controller.enqueue(chunk);
@@ -565,23 +614,23 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
       });
       if (putRes.status >= 300 && putRes.status < 400) {
         try { await putRes.body?.cancel(); } catch { /* best effort */ }
+        await cancelResumableSession();
         throw new GdriveRelayHttpError(502, "upstream_redirect_blocked", "Unexpected redirect during resumable upload");
       }
     } catch (error) {
+      await cancelResumableSession();
       if (exceeded) {
-        // Best-effort cancel of the aborted resumable session (origin-pinned).
-        try {
-          const cancelRes = await fetch(uploadUrl.toString(), {
-            method: "DELETE",
-            redirect: "error",
-            signal: AbortSignal.timeout(3_000),
-          });
-          try { await cancelRes.body?.cancel(); } catch { /* best effort */ }
-        } catch { /* best effort */ }
         throw new GdriveRelayHttpError(
           413,
           "file_too_large",
           `Relay upload exceeds max allowed size (${maxBytes} bytes)`,
+        );
+      }
+      if (lengthMismatch || (error && typeof error === "object" && (error as { code?: string }).code === "ERR_HTTP_CONTENT_LENGTH_MISMATCH")) {
+        throw new GdriveRelayHttpError(
+          400,
+          "content_length_mismatch",
+          "Uploaded body length does not match Content-Length header",
         );
       }
       if (error instanceof GdriveRelayHttpError) throw error;
@@ -599,10 +648,12 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
     if (putRes.status === 401) {
       deps.clearAccessTokenCache();
       try { await putRes.body?.cancel(); } catch { /* best effort */ }
+      await cancelResumableSession();
       throw new GdriveRelayHttpError(401, "gdrive_reauth_required", "Google Drive access token rejected");
     }
     if (!putRes.ok) {
       try { await putRes.body?.cancel(); } catch { /* best effort */ }
+      await cancelResumableSession();
       throw new GdriveRelayHttpError(502, "relay_upload_failed", `Google Drive upload returned HTTP ${putRes.status}`);
     }
 
@@ -654,6 +705,9 @@ export function createGdriveRelayModule(deps: GdriveRelayDeps) {
       ? Math.max(1, Math.min(GDRIVE_RELAY_MAX_PAGE_SIZE, pageSizeRaw))
       : 25;
     const pageToken = (url.searchParams.get("page_token") ?? "").trim();
+    if (pageToken.length > 1024) {
+      return jsonNoStore({ error: "invalid_page_token", message: "page_token exceeds max length (1024)" }, 400);
+    }
 
     if (!conn.relay_folder_id || !deps.validateDriveId(conn.relay_folder_id)) {
       return jsonNoStore({

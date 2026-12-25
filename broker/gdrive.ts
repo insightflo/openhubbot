@@ -26,6 +26,7 @@ import {
 } from "./gdrive_extract";
 import {
   GDRIVE_DRIVE_FILE_SCOPE,
+  GDRIVE_RELAY_APP_PROP_KEY,
   GdriveRelayHttpError,
   createGdriveRelayModule,
   hasGoogleOAuthScope,
@@ -436,7 +437,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     } catch {
       throw new GdriveHttpError(500, "invalid_upstream_url", "Invalid upstream URL");
     }
-    if (parsed.username || parsed.password || parsed.origin !== allowedOrigin) {
+    if (parsed.username || parsed.password || parsed.hash || parsed.origin !== allowedOrigin) {
       throw new GdriveHttpError(500, "upstream_host_blocked", "Blocked non-pinned Google upstream origin");
     }
     return parsed;
@@ -831,7 +832,16 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     }
 
     let enableRelay = false;
-    const rawBodyText = (await req.text()).trim();
+    let rawBodyText = "";
+    try {
+      const bodyBuf = await readBoundedBytes(new Response(req.body, { headers: req.headers }), 4 * 1024);
+      rawBodyText = bodyBuf.toString("utf8").trim();
+    } catch (error) {
+      if (error instanceof GdriveHttpError && error.status === 413) {
+        return jsonNoStore({ error: "request_too_large", message: "Request body exceeds max allowed size (4096 bytes)" }, 413);
+      }
+      throw error;
+    }
     if (rawBodyText) {
       let parsed: unknown;
       try {
@@ -1206,17 +1216,35 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
         return jsonNoStore({ error: "invalid_folder_id", message: "Invalid Google Drive relay_folder_id format" }, 400);
       }
       const token = await ensureAccessToken();
-      let meta: DriveFileMeta;
+      let rawMeta: Record<string, unknown>;
       try {
-        meta = await fetchFileMeta(relayFolderId, token);
+        rawMeta = await fetchDriveJson(
+          `/drive/v3/files/${encodeURIComponent(relayFolderId)}?fields=${encodeURIComponent("id,name,mimeType,trashed,appProperties")}`,
+          token,
+          64 * 1024,
+        );
       } catch (error) {
         if (error instanceof GdriveHttpError && error.status === 404) {
           return jsonNoStore({ error: "invalid_folder_id", folder_id: relayFolderId, message: "Folder not found" }, 400);
         }
         throw error;
       }
-      if (meta.trashed || meta.mimeType !== GDRIVE_FOLDER_MIME) {
+      const meta = normalizeDriveFileMeta(rawMeta);
+      if (!meta || meta.trashed || meta.mimeType !== GDRIVE_FOLDER_MIME) {
         return jsonNoStore({ error: "invalid_folder_id", folder_id: relayFolderId, message: "ID is not an active Drive folder" }, 400);
+      }
+      const appProps = rawMeta.appProperties && typeof rawMeta.appProperties === "object" && !Array.isArray(rawMeta.appProperties)
+        ? (rawMeta.appProperties as Record<string, unknown>)
+        : {};
+      if (appProps[GDRIVE_RELAY_APP_PROP_KEY] !== "1") {
+        return jsonNoStore(
+          {
+            error: "relay_folder_not_tagged",
+            folder_id: relayFolderId,
+            message: "Relay folder must carry appProperties.openhubbot_relay='1'",
+          },
+          403,
+        );
       }
       nextRelayFolderId = meta.id;
       nextRelayFolderName = meta.name || "openhubbot-relay";
