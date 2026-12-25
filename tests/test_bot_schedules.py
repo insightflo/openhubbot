@@ -1328,15 +1328,52 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(incidents("open"), [])
         sweep(161)
         sweep(170)
-        target = f"StalledBot 일정 #{sched['id']}"
+        target = f"일정 #{sched['id']} 멈춤"
         self.assertEqual(incidents("open"), [target])
         posts = self.sqlite_all("SELECT COUNT(*) FROM messages WHERE text LIKE '[장애]%'")
         self.assertEqual(posts[0][0], 1)
 
-        self.sqlite_exec("UPDATE bot_schedules SET status = 'done' WHERE id = ?", (sched["id"],))
+        # Parking the slot because the bot went offline is not a recovery.
+        self.sqlite_exec(
+            "UPDATE bot_schedules SET status = 'hold', last_wakeup_skip_reason = 'bot_offline_auto_hold' WHERE id = ?",
+            (sched["id"],),
+        )
         sweep(171)
+        self.assertEqual(incidents("open"), [target])
+
+        self.sqlite_exec(
+            "UPDATE bot_schedules SET status = 'done', last_wakeup_skip_reason = NULL WHERE id = ?", (sched["id"],),
+        )
+        sweep(172)
         self.assertEqual(incidents("open"), [])
         self.assertEqual(incidents("resolved"), [target])
+
+    def test_lost_reply_and_recent_task_update_do_not_block_or_repeat_wakes(self) -> None:
+        self.create_peer("CEO", role="human")
+        bot_id = self.create_peer("TaskBot")
+        base_dt = datetime(2027, 2, 7, 6, 0, 0, tzinfo=timezone.utc)
+        sched = self.create_schedule(
+            bot_id, theme="진행 신호", title="자료 정리", scheduled_at=self._iso(base_dt),
+        )
+
+        def sweep(minutes: int) -> dict:
+            status, body = self.request(
+                "POST", "/api/schedules/wakeup-sweep", {"now": self._iso(base_dt + timedelta(minutes=minutes))},
+            )
+            self.assertEqual(status, 200, body)
+            return body
+
+        self.assertEqual(len(sweep(0)["woken"]), 1)
+        task_id = self.sqlite_all("SELECT task_id FROM bot_schedules WHERE id = ?", (sched["id"],))[0][0]
+        self.assertIsNotNone(task_id)
+        # Task work without a reply postpones the next wake-up.
+        self.sqlite_exec(
+            "UPDATE tasks SET updated_at = ? WHERE id = ?", (self._iso(base_dt + timedelta(minutes=20)), task_id),
+        )
+        self.assertEqual(sweep(40)["woken"], [])
+        # A reply pointer whose message is gone must not block wake-ups for good.
+        self.sqlite_exec("UPDATE bot_schedules SET last_wakeup_reply_message_id = 999999 WHERE id = ?", (sched["id"],))
+        self.assertEqual([w["wakeup_count"] for w in sweep(81)["woken"]], [2])
 
     def _assert_legacy_backfill_neither_order(self, *, reverse: bool) -> None:
         bot_id = self.create_peer("LegacyBackfillBotA" if not reverse else "LegacyBackfillBotB")
