@@ -1165,13 +1165,21 @@ impl BrokerClient {
 
     /// Create or upsert one bot schedule row.
     pub async fn upsert_schedule(&self, payload: &Value) -> Result<Value, BrokerError> {
-        self.post_serialized("/api/schedules", payload).await
+        // Same identity as `update_task`: without it the broker's completion
+        // guard reads a HubBot schedule write as a human/CEO call.
+        self.send_json(
+            self.request(Method::POST, "/api/schedules")
+                .header("X-Peer-Id", "hubbot")
+                .json(&self.body_value(payload)?),
+        )
+        .await
     }
 
     /// Patch one bot schedule row by numeric id.
     pub async fn update_schedule(&self, id: i64, payload: &Value) -> Result<Value, BrokerError> {
         self.send_json(
             self.request(Method::PATCH, &format!("/api/schedules/{id}"))
+                .header("X-Peer-Id", "hubbot")
                 .json(payload),
         )
         .await
@@ -2730,6 +2738,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let post_body: Value = serde_json::from_str(&requests[0].body).expect("post body");
         assert_eq!(post_body, create);
+        assert_eq!(
+            requests[0].headers.get("x-peer-id").map(String::as_str),
+            Some("hubbot")
+        );
     }
 
     #[tokio::test]
@@ -2755,6 +2767,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let patch_body: Value = serde_json::from_str(&requests[0].body).expect("patch body");
         assert_eq!(patch_body, patch);
+        assert_eq!(
+            requests[0].headers.get("x-peer-id").map(String::as_str),
+            Some("hubbot")
+        );
     }
 
     #[tokio::test]
