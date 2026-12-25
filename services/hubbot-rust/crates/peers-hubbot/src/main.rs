@@ -352,6 +352,7 @@ async fn list_jobs(
             "ok": true,
             "cards": result.cards,
             "pending": result.pending,
+            "active": result.active,
             "runtime": "rust-rig",
         })));
     }

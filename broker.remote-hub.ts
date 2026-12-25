@@ -58,6 +58,7 @@ import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper,
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { createWebPushModule } from "./broker/web_push";
+import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
 import {
@@ -1567,9 +1568,13 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
     hubBotActivityDetail = "";
     hubBotWorkDepth = 0;
   }
-  const activityDetail = hubBotActivity === "working"
+  // A job that went on after its turn keeps HubBot working until it ends.
+  const jobs = hubBotBackgroundWork.jobs();
+  const inTurn = hubBotActivity === "working";
+  const activityDetail = inTurn
     ? (hubBotActivityDetail || "메시지를 처리하는 중…")
-    : "";
+    : (jobs[0] ? `작업 중: ${jobs[0].title || "맡기신 일"}`.slice(0, 120) : "");
+  const workingRooms = [...new Set([...(inTurn ? hubBotActiveTurns.keys() : []), ...jobs.map((job) => job.room_id)])];
   // Additive skill summary is exposed once the skill pack has explicit state
   // (toggle/dream/evolution) so the legacy 27-field snapshot contract remains
   // byte-identical on a cold, untouched hub.
@@ -1589,9 +1594,10 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
   return buildHubBotSnapshot({
     config,
     mode: config.mode,
-    activity: hubBotActivity,
+    activity: inTurn || jobs.length ? "working" : "idle",
     activityDetail,
-    activityUpdatedAt: hubBotActivityUpdatedAt,
+    activityUpdatedAt: inTurn || !jobs.length ? hubBotActivityUpdatedAt : Math.min(...jobs.map((job) => job.started_at)),
+    workingRooms,
     pendingAction: null, // TS engine removed: pending-action summaries lived in hubbot_engine.ts
     lastMessage: hubBotLatestMessage(),
     ops: {
@@ -2409,6 +2415,16 @@ function hubBotJobsQuery(url: URL): string {
   return query ? `?${query}` : "";
 }
 
+const hubBotBackgroundWork = createHubBotBackgroundWork({
+  readJobs: async () => {
+    if (hubBotRuntime() !== "rust") return { active: [] };
+    const result = await callRustHubBot<unknown>("GET", "/internal/jobs?view=card&limit=100", undefined, { timeoutMs: 3_000 });
+    return result.ok && result.status === 200 ? result.data : null;
+  },
+  onChange: () => broadcastSnapshot(),
+  intervalMs: Math.max(100, Number(process.env.HUBBOT_JOB_WATCH_INTERVAL_MS) || 5_000),
+});
+
 async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
   const runtime = hubBotRuntime();
   const timeoutMs = hubBotRustTimeoutMs(5_000);
@@ -2437,6 +2453,7 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
     : `/internal/jobs/${jobAction![1]}/${jobAction![2]}`;
   const result = await callRustHubBot<unknown>("POST", path, body, { timeoutMs });
   if (!result.ok || result.status >= 500) return rustRuntimeUnavailableResponse();
+  void hubBotBackgroundWork.refresh();
   return Response.json(result.data, { status: result.status, headers: { "Cache-Control": "no-store" } });
 }
 
@@ -4242,6 +4259,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
     turn.release();
+    // Before `done`, so the sign does not go off between a turn and its job.
+    await hubBotBackgroundWork.refresh();
     done();
   }
 }
@@ -22119,6 +22138,10 @@ function notifyMessage(peerId: string, messageId: number) {
 function broadcastDashboardMessage(messageId: number): void {
   const row = selectMessageById.get(messageId) as MessageRow | null;
   const message = row ? toMessage(row) : null;
+  // A job ends with a message; do not wait for the next look.
+  if (row?.from_id === HUBBOT_ID && hubBotBackgroundWork.jobs().length) {
+    setTimeout(() => void hubBotBackgroundWork.refresh(), 300).unref?.();
+  }
   emitDelta("message", message);
   if (!dashboardSubscribers.size) return;
   for (const controller of dashboardSubscribers) push(controller, event("message", message));
@@ -26937,6 +26960,8 @@ try {
   /* Completion-report replay must never block broker startup. */
 }
 const stalePeersTimer = setInterval(cleanStalePeers, 30_000);
+// Jobs that were running before this hub restarted.
+void hubBotBackgroundWork.refresh();
 gcAttachments();
 const gcAttachmentsTimer = setInterval(gcAttachments, ATTACHMENT_GC_MS);
 // Deterministic background watchdog: HUBBOT_WATCHDOG_INTERVAL_MS=0 disables the

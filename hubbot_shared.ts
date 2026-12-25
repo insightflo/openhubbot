@@ -954,6 +954,8 @@ export interface HubBotSnapshotInput {
   activity: HubBotActivity;
   activityDetail?: string;
   activityUpdatedAt?: number | null;
+  /** Rooms HubBot is working for right now, jobs that outlived their turn included. */
+  workingRooms?: string[];
   pendingAction?: { id: string; summary: string } | null;
   lastMessage?: { id: number; from_id: string; text: string; created_at: string } | null;
   ops?: {
@@ -1061,6 +1063,8 @@ export function buildHubBotSnapshot(input: HubBotSnapshotInput): Record<string, 
     ...(input.activityUpdatedAt !== null && input.activityUpdatedAt !== undefined
       ? { activity_updated_at: input.activityUpdatedAt }
       : {}),
+    // Only while HubBot works for somebody, so an idle snapshot stays as it was.
+    ...(input.workingRooms?.length ? { working_rooms: input.workingRooms } : {}),
     summary: HUBBOT_SUMMARY,
     mode: input.mode,
     provider: input.config.provider || "none",
