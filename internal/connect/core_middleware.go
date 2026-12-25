@@ -126,6 +126,11 @@ func (m *CoreMiddleware) HandleMessages(ctx context.Context, msgs []hub.Message)
 	return m.sync.HandleMessages(ctx, msgs)
 }
 
+// DeferMessage forwards to inner when it can defer messages.
+func (m *CoreMiddleware) DeferMessage(ctx context.Context, msg hub.Message) bool {
+	return m != nil && deferMessage(ctx, m.inner, msg)
+}
+
 // Interrupt cancels any active async turns and forwards the interrupt to inner.
 func (m *CoreMiddleware) Interrupt(reason string) {
 	if m == nil {
@@ -162,6 +167,11 @@ func (h *coreSyncHandler) Interrupt(reason string) {
 	if h != nil && h.inner != nil {
 		h.inner.Interrupt(reason)
 	}
+}
+
+// DeferMessage forwards to inner when it can defer messages.
+func (h *coreSyncHandler) DeferMessage(ctx context.Context, msg hub.Message) bool {
+	return h != nil && deferMessage(ctx, h.inner, msg)
 }
 
 func (h *coreSyncHandler) HandleMessages(ctx context.Context, msgs []hub.Message) error {

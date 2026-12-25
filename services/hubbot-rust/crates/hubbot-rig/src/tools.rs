@@ -1418,8 +1418,8 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("list_routines", ToolSurface::Core, true),
     inspection("list_memories", ToolSurface::Core, true),
     read_control("create_report", ToolSurface::Core, false, false, false),
-    read_control("list_reports", ToolSurface::Core, true, false, false),
-    read_control("get_report", ToolSurface::Core, true, false, false),
+    inspection("list_reports", ToolSurface::Core, true),
+    inspection("get_report", ToolSurface::Core, true),
     inspection("list_pending_approvals", ToolSurface::Core, true),
     inspection("list_background_jobs", ToolSurface::Extended, false),
     read_control(
@@ -1619,7 +1619,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ACTION_ROOM_OR_ROUTINE,
         false,
     ),
-    read_control("list_watchers", ToolSurface::Core, true, false, false),
+    inspection("list_watchers", ToolSurface::Core, true),
     mutation(
         "toggle_watcher",
         ToolSurface::Extended,

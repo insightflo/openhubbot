@@ -1766,11 +1766,14 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListSharedStates { .. }
             | HubBotAction::ListRoutines
             | HubBotAction::ListMemories
+            | HubBotAction::ListReports { .. }
+            | HubBotAction::GetReport { .. }
             | HubBotAction::ListPendingApprovals
             | HubBotAction::ListBackgroundJobs { .. }
             | HubBotAction::ListHostCapabilities { .. }
             | HubBotAction::ListMissions
             | HubBotAction::DiagnoseStuckTask { .. }
+            | HubBotAction::ListWatchers { .. }
             | HubBotAction::ListSkills { .. }
             | HubBotAction::ReadOperatorManual { .. }
     )
@@ -11287,16 +11290,40 @@ async fn run_outreach_followup_wakeup(
 /// Fetch a usable LLM configuration from the broker for background work,
 /// bounded by the report-config fetch timeout. Returns `None` when the
 /// broker has no usable provider/credentials.
+/// Whether `raw` is an HTTP(S) URL whose parsed host is a loopback address.
+fn is_loopback_base_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.is_empty()
+                || lower.starts_with('.')
+                || lower.ends_with('.')
+                || lower.contains("..")
+            {
+                return false;
+            }
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// Whether `cfg` runs without any credential: local or keyless-by-design
 /// endpoints only, so a redacted cloud config is never mistaken for one.
 fn is_keyless_config(cfg: &HubBotConfig) -> bool {
     let provider = cfg.canonical_provider();
-    let base_url = cfg.base_url.to_ascii_lowercase();
     let keyless = matches!(provider.as_str(), "ollama" | "ocx-proxy")
         || (provider == "opencode" && is_opencode_free_model(&cfg.model))
-        || ["://127.0.0.1", "://localhost", "://[::1]"]
-            .iter()
-            .any(|host| base_url.contains(host));
+        || is_loopback_base_url(&cfg.base_url);
     keyless && HubBotLlmClient::from_config(cfg).is_ok()
 }
 
@@ -11521,6 +11548,22 @@ fn resumed_job_context_block(
     redactor.redact(&block)
 }
 
+fn apply_unknown_outcome_notice(
+    result: Result<String, String>,
+    notice: Option<String>,
+) -> Result<String, String> {
+    match notice {
+        Some(notice) => match result {
+            Ok(text) if text.trim().is_empty() || is_silent_reply_marker(&text) => Ok(notice),
+            Ok(text) if text.contains(&notice) => Ok(text),
+            Ok(text) => Ok(format!("{text}\n\n{notice}")),
+            Err(error) if error.contains(&notice) => Err(error),
+            Err(error) => Err(format!("{error}\n\n{notice}")),
+        },
+        None => result,
+    }
+}
+
 async fn run_background_job(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
@@ -11549,9 +11592,6 @@ async fn run_background_job(
     let _live = runtime.pool.live_turns().register(telemetry.clone());
     let journal_pool = runtime.pool.clone();
     let job_id = job.id;
-    let resumed = journal_pool
-        .recovery_attempts(job_id)
-        .is_ok_and(|attempts| attempts > 0);
     let result = live_turn::scope_turn(
         telemetry,
         Box::pin(run_background_job_inner(
@@ -11568,19 +11608,16 @@ async fn run_background_job(
     .await;
     // No progress line may land once the job's report is due.
     progress_context.close().await;
-    // A resumed job always asks about unresolved calls, whatever the model said.
-    let notice = resumed
-        .then(|| journal_pool.tool_journal_entries(job_id).ok())
-        .flatten()
-        .and_then(|entries| unknown_outcome_notice(&entries));
-    let result = match notice {
-        Some(notice) => match result {
-            Ok(text) if is_silent_reply_marker(&text) => Ok(notice),
-            Ok(text) => Ok(format!("{text}\n\n{notice}")),
-            Err(error) => Err(format!("{error}\n\n{notice}")),
-        },
-        None => result,
-    };
+    // Always ask about unresolved calls, on first runs and resumed runs alike,
+    // whatever the model said.
+    let entries = journal_pool
+        .tool_journal_entries(job_id)
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, job_id, "failed to read tool journal");
+            Vec::new()
+        });
+    let notice = unknown_outcome_notice(&entries);
+    let result = apply_unknown_outcome_notice(result, notice);
     let receipt = finish_shared_usage(&usage, started.elapsed().as_millis() as u64);
     if let Err(error) = &result {
         record_turn_level_error_span(&trace, "job", error);
