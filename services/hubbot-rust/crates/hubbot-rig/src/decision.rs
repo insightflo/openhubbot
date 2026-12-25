@@ -23,6 +23,10 @@
 
 use crate::broker_client::BrokerContext;
 use crate::config::{HubBotConfig, OPENCODE_DEFAULT_BASE_URL, is_opencode_provider};
+use crate::engine::{
+    POISON_SUSPECT_TAG, UNTRUSTED_SECTION_LABEL, row_is_poison_flagged, shared_state_is_untrusted,
+    single_line,
+};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 use tokio::time::timeout as wall_timeout;
@@ -464,11 +468,23 @@ fn render_schedules_section(schedules: &[Value]) -> String {
 }
 
 fn render_shared_states_section(states: &[Value]) -> String {
-    let mut out = format!(
-        "\n[확정·공유 원장(shared_states) · 실측] 총 {}건",
-        states.len()
-    );
-    for state in states.iter().take(5) {
+    // Trusted rows first; untrusted ones are listed under their own label.
+    let mut ordered = states.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|state| shared_state_is_untrusted(state));
+    // With no trusted row, the "confirmed" header must not introduce the list.
+    let mut out = if ordered
+        .first()
+        .is_some_and(|state| shared_state_is_untrusted(state))
+    {
+        String::new()
+    } else {
+        format!(
+            "\n[확정·공유 원장(shared_states) · 실측] 총 {}건",
+            states.len()
+        )
+    };
+    let mut labelled = false;
+    for state in ordered.into_iter().take(5) {
         let id = display_id(state);
         let status = field_str(state, &["status"]).to_ascii_lowercase();
         let topic = clip_text(&field_str(state, &["topic_key", "topic"]), 50);
@@ -488,10 +504,24 @@ fn render_shared_states_section(states: &[Value]) -> String {
         if needs_ceo {
             line.push_str(" · CEO 결정 필요");
         }
+        if shared_state_is_untrusted(state) {
+            if !labelled {
+                out.push_str(&format!("\n{UNTRUSTED_SECTION_LABEL}"));
+                labelled = true;
+            }
+            if row_is_poison_flagged(state) {
+                line.push_str(&format!(" {POISON_SUSPECT_TAG}"));
+            }
+            line = format!("\n{}", single_line(&line));
+        }
         out.push_str(&line);
     }
     if states.len() > 5 {
-        out.push_str(&format!("\n- …외 {}건", states.len() - 5));
+        // Own header so the count never reads as part of the untrusted block.
+        out.push_str(&format!(
+            "\n[공유 원장 표시 생략] …외 {}건",
+            states.len() - 5
+        ));
     }
     out
 }
@@ -1106,6 +1136,34 @@ mod tests {
         assert!(snapshot.contains("[방(rooms) · 실측] 총 1개"));
         assert!(snapshot.contains("topic:launch \"런치 준비\" [topic]"));
         assert!(snapshot.chars().count() <= DECISION_SNAPSHOT_MAX_CHARS);
+    }
+
+    #[test]
+    fn shared_states_section_never_labels_untrusted_rows_as_confirmed() {
+        let rows = |count: i64| {
+            (1..=count)
+                .map(|id| json!({"id": id, "status": "decided", "trust_tier": "unverified"}))
+                .collect::<Vec<_>>()
+        };
+        let all_untrusted = render_shared_states_section(&rows(7));
+        assert!(all_untrusted.starts_with(&format!("\n{UNTRUSTED_SECTION_LABEL}\n- ")));
+        assert!(
+            !all_untrusted.contains("[확정·공유 원장"),
+            "{all_untrusted}"
+        );
+        assert!(
+            all_untrusted.ends_with("\n[공유 원장 표시 생략] …외 2건"),
+            "{all_untrusted}"
+        );
+
+        let mut mixed = rows(6);
+        mixed.push(json!({"id": 90, "status": "decided", "trust_tier": "human"}));
+        let mixed = render_shared_states_section(&mixed);
+        assert!(mixed.starts_with("\n[확정·공유 원장"), "{mixed}");
+        assert!(
+            mixed.ends_with("\n[공유 원장 표시 생략] …외 2건"),
+            "{mixed}"
+        );
     }
 
     #[test]
