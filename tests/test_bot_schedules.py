@@ -1289,6 +1289,55 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(len(sw_force["woken"]), 1)
         self.assertEqual(sw_force["woken"][0]["wakeup_count"], 2)
 
+    def test_replied_but_unmoved_slot_is_woken_again_then_raised_once(self) -> None:
+        self.create_peer("CEO", role="human")
+        bot_id = self.create_peer("StalledBot")
+        base_dt = datetime(2027, 2, 6, 6, 0, 0, tzinfo=timezone.utc)
+        sched = self.create_schedule(
+            bot_id, theme="멈춤 감지", title="보고서 쓰기", scheduled_at=self._iso(base_dt),
+        )
+
+        def sweep(minutes: int) -> dict:
+            status, body = self.request(
+                "POST", "/api/schedules/wakeup-sweep", {"now": self._iso(base_dt + timedelta(minutes=minutes))},
+            )
+            self.assertEqual(status, 200, body)
+            return body
+
+        def incidents(state: str) -> list[str]:
+            status, body = self.request("GET", f"/api/incidents?state={state}")
+            self.assertEqual(status, 200, body)
+            return [row["title"] for row in body["incidents"]]
+
+        self.assertEqual(len(sweep(0)["woken"]), 1)
+        self.sqlite_exec(
+            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
+            "VALUES (?, 'hubbot', '알겠습니다', ?, 1, 'StalledBot', 'peer', NULL, ?, NULL)",
+            (bot_id, self._iso(base_dt + timedelta(minutes=5)), f"direct:{bot_id}"),
+        )
+        self.assertEqual(sweep(45)["skipped"][0]["reason"], "already_replied")
+        self._poll_messages(bot_id)
+
+        again = sweep(66)
+        self.assertEqual([w["wakeup_count"] for w in again["woken"]], [2])
+        self.assertIn("일정 상태가 그대로입니다", self._poll_messages(bot_id)[0]["text"])
+        self.assertEqual([w["wakeup_count"] for w in sweep(100)["woken"]], [3])
+
+        # Every wake-up is spent: quiet for an hour, then exactly one incident.
+        self.assertEqual(sweep(140)["skipped"][0]["reason"], "max_wakeups_reached")
+        self.assertEqual(incidents("open"), [])
+        sweep(161)
+        sweep(170)
+        target = f"StalledBot 일정 #{sched['id']}"
+        self.assertEqual(incidents("open"), [target])
+        posts = self.sqlite_all("SELECT COUNT(*) FROM messages WHERE text LIKE '[장애]%'")
+        self.assertEqual(posts[0][0], 1)
+
+        self.sqlite_exec("UPDATE bot_schedules SET status = 'done' WHERE id = ?", (sched["id"],))
+        sweep(171)
+        self.assertEqual(incidents("open"), [])
+        self.assertEqual(incidents("resolved"), [target])
+
     def _assert_legacy_backfill_neither_order(self, *, reverse: bool) -> None:
         bot_id = self.create_peer("LegacyBackfillBotA" if not reverse else "LegacyBackfillBotB")
         base_dt = datetime(2027, 3, 1, 6, 0, 0, tzinfo=timezone.utc)
