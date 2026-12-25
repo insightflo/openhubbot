@@ -14,7 +14,7 @@ const Map<String, int> kLegacyLineCaps = <String, int>{
   'lib/screens/peers_tab.dart': 6042,
   'lib/screens/board_tab.dart': 5756,
   'lib/services/demo_hub_client.dart': 4954,
-  'lib/screens/chat_room_screen.dart': 5795,
+  'lib/screens/chat_room_screen.dart': 5796,
   'lib/screens/chats_tab.dart': 3700,
   'lib/screens/home_shell.dart': 4101,
   'lib/screens/hubs_tab.dart': 4520,

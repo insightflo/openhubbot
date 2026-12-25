@@ -52,7 +52,8 @@ class _BoardJobsViewState extends State<BoardJobsView> {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context, widget.controller);
-    if (Visibility.of(context)) {
+    // Hidden behind another tab, or covered by another screen.
+    if (Visibility.of(context) && TickerMode.of(context)) {
       _feed.watch(widget.controller);
     } else {
       _feed.pause();
@@ -114,30 +115,46 @@ class _BoardJobsViewState extends State<BoardJobsView> {
   );
 
   Widget _buildEmpty(AppStrings s) {
-    if (!_feed.isLoaded) {
+    if (!_feed.isLoaded && !_feed.hasFailed) {
       return const Padding(
         padding: EdgeInsets.only(top: 72),
         child: Center(child: CircularProgressIndicator()),
       );
     }
+    final String message;
+    if (_feed.hasFailed) {
+      message = s.t('작업 목록을 불러오지 못했어요.', 'Could not load the jobs.');
+    } else if (_feed.isUnsupported) {
+      message = s.t(
+        '허브를 업데이트하면 허브봇이 하는 일을 여기서 볼 수 있어요.',
+        'Update the hub to see what HubBot is working on here.',
+      );
+    } else {
+      message = s.t(
+        '허브봇에게 시간이 걸리는 일을 부탁하면 진행 상황이 여기에 보여요.',
+        'Ask HubBot for longer work and its progress shows here.',
+      );
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(AppSpacing.lg, 72, AppSpacing.lg, 0),
-      child: Text(
-        _feed.isUnsupported
-            ? s.t(
-                '허브를 업데이트하면 허브봇이 하는 일을 여기서 볼 수 있어요.',
-                'Update the hub to see what HubBot is working on here.',
-              )
-            : s.t(
-                '허브봇에게 시간이 걸리는 일을 부탁하면 진행 상황이 여기에 보여요.',
-                'Ask HubBot for longer work and its progress shows here.',
-              ),
-        textAlign: TextAlign.center,
-        style: TextStyle(
-          fontSize: 14,
-          height: 1.5,
-          color: JobColors.of(context).muted,
-        ),
+      child: Column(
+        children: [
+          Text(
+            message,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.5,
+              color: JobColors.of(context).muted,
+            ),
+          ),
+          if (_feed.hasFailed)
+            TextButton(
+              key: const ValueKey('board-jobs-retry-btn'),
+              onPressed: () => unawaited(_feed.refresh()),
+              child: Text(s.t('다시 시도', 'Try again')),
+            ),
+        ],
       ),
     );
   }

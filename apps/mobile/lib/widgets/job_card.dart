@@ -452,7 +452,7 @@ class _JobRailPainter extends CustomPainter {
           Offset(to, y),
           index <= current
               ? stroke(colors.line, 3)
-              : stroke(colors.muted.withValues(alpha: 0.6), 2),
+              : stroke(colors.muted, 2),
         );
         continue;
       }

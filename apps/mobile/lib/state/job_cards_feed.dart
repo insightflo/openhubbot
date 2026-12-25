@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 
@@ -26,6 +27,14 @@ class JobCardsFeed extends ChangeNotifier {
 
   static const Duration pollInterval = Duration(seconds: 5);
 
+  /// Waits after the first, second, ... failure in a row; the last one repeats.
+  static const List<Duration> retryDelays = <Duration>[
+    Duration(seconds: 5),
+    Duration(seconds: 10),
+    Duration(seconds: 20),
+    Duration(seconds: 60),
+  ];
+
   /// A sent message may still turn into a job for this long.
   static const Duration awaitReply = Duration(minutes: 10);
 
@@ -33,12 +42,17 @@ class JobCardsFeed extends ChangeNotifier {
   HubController? _controller;
   String _watchKey = '';
   String _hubId = '';
+
+  /// Goes up with every hub switch, so late answers of the old one are dropped.
+  int _generation = 0;
   TimelineMessage? _lastMessage;
   List<HubBotJobCard> _cards = const <HubBotJobCard>[];
   int _pending = 0;
   bool _supported = true;
   bool _loaded = false;
   bool _loading = false;
+  bool _denied = false;
+  int _failedLoads = 0;
   bool _refreshAgain = false;
   bool _disposed = false;
   bool _busy = false;
@@ -57,6 +71,9 @@ class JobCardsFeed extends ChangeNotifier {
 
   /// `false` until the first answer, so a screen can tell empty from loading.
   bool get isLoaded => _loaded;
+
+  /// The first answer never came. [refresh] tries again.
+  bool get hasFailed => !_loaded && _failedLoads > 0;
 
   /// The connected hub is too old to report job cards.
   bool get isUnsupported => !_supported;
@@ -85,7 +102,12 @@ class JobCardsFeed extends ChangeNotifier {
       _pending = 0;
       _supported = true;
       _loaded = false;
+      _generation++;
+      drafts.clear();
+      _failures.clear();
     }
+    _failedLoads = 0;
+    _denied = false;
     _controller = controller;
     _hubId = hubId;
     _watchKey = key;
@@ -109,12 +131,14 @@ class JobCardsFeed extends ChangeNotifier {
     if (_cards.isEmpty) return const <HubBotJobCard>[];
     int sentAt(TimelineMessage message) =>
         DateTime.tryParse(message.primary.sentAt)?.millisecondsSinceEpoch ?? 0;
+    final itemSentAt = sentAt(item);
     final found = <HubBotJobCard>[
       for (final card in _cards)
         if (card.roomId == roomId &&
             (card.requestMessageId > 0
                 ? item.ids.contains(card.requestMessageId)
-                : sentAt(item) <= card.createdAt &&
+                : itemSentAt > 0 &&
+                      itemSentAt <= card.createdAt &&
                       (next == null || sentAt(next) > card.createdAt)))
           card,
     ];
@@ -123,27 +147,29 @@ class JobCardsFeed extends ChangeNotifier {
 
   Future<void> refresh() async {
     final controller = _controller;
-    if (_disposed || controller == null || !_supported) return;
+    if (_disposed || _paused || controller == null || !_supported) return;
     if (_loading) {
       _refreshAgain = true;
       return;
     }
     _loading = true;
     _stopTimer();
-    final hubId = _hubId;
+    final generation = _generation;
     try {
       final result = await controller.fetchHubBotJobCards();
       if (_disposed) return;
-      if (hubId == _hubId && result != null) {
-        _supported = result.cards != null;
-        _cards = result.cards ?? const <HubBotJobCard>[];
-        _pending = result.pending;
-        _loaded = true;
-        onCardsChanged?.call();
-        notifyListeners();
+      if (generation == _generation && result != null) _take(result);
+    } catch (error) {
+      if (_disposed) return;
+      if (generation == _generation) {
+        // Keep the cards on screen and try again later. A hub that refuses the
+        // sign-in is not asked again until the screen or the hub changes.
+        _failedLoads++;
+        _denied =
+            error is HubApiException &&
+            (error.statusCode == 401 || error.statusCode == 403);
+        if (!_loaded) notifyListeners();
       }
-    } catch (_) {
-      // Keep the cards on screen; the next poll tries again.
     } finally {
       _loading = false;
     }
@@ -153,6 +179,25 @@ class JobCardsFeed extends ChangeNotifier {
       return refresh();
     }
     _schedule();
+  }
+
+  void _take(HubBotJobsResult result) {
+    final cards = result.cards ?? const <HubBotJobCard>[];
+    final changed =
+        !_loaded ||
+        cards.length != _cards.length ||
+        Iterable<int>.generate(
+          cards.length,
+        ).any((index) => cards[index].fingerprint != _cards[index].fingerprint);
+    _supported = result.cards != null;
+    _pending = result.pending;
+    _failedLoads = 0;
+    _denied = false;
+    _loaded = true;
+    if (!changed) return;
+    _cards = cards;
+    onCardsChanged?.call();
+    notifyListeners();
   }
 
   Future<JobActionResult> sendInstruction(
@@ -177,6 +222,7 @@ class JobCardsFeed extends ChangeNotifier {
   ) async {
     final controller = _controller;
     if (_busy || controller == null) return JobActionResult.failed;
+    final generation = _generation;
     _busy = true;
     _failures.remove(jobId);
     notifyListeners();
@@ -192,7 +238,9 @@ class JobCardsFeed extends ChangeNotifier {
     }
     _busy = false;
     if (_disposed) return result;
-    if (result != JobActionResult.ok) _failures[jobId] = result;
+    if (result != JobActionResult.ok && generation == _generation) {
+      _failures[jobId] = result;
+    }
     notifyListeners();
     await refresh();
     return result;
@@ -212,10 +260,13 @@ class JobCardsFeed extends ChangeNotifier {
         state == null ||
         state == AppLifecycleState.resumed ||
         state == AppLifecycleState.inactive;
-    if (!_supported || _paused || !inFront) return;
+    if (!_supported || _denied || _paused || !inFront) return;
     final working = _pending > 0 || _cards.any((card) => card.isActive);
-    if (!working && !_isAwaitingReply) return;
-    _timer = Timer(pollInterval, () => unawaited(refresh()));
+    if (!working && !_isAwaitingReply && _failedLoads == 0) return;
+    final delay = _failedLoads == 0
+        ? pollInterval
+        : retryDelays[math.min(_failedLoads, retryDelays.length) - 1];
+    _timer = Timer(delay, () => unawaited(refresh()));
   }
 
   void _stopTimer() {

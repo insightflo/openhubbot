@@ -89,6 +89,7 @@ class _JobsClient extends DemoHubApiClient {
   final List<({int id, String message, bool accept})> sent = [];
   final List<int> stopped = <int>[];
   int failWith = 0;
+  int failLoadsWith = 0;
 
   @override
   Future<HubBotJobsResult> fetchHubBotJobs({
@@ -98,6 +99,9 @@ class _JobsClient extends DemoHubApiClient {
   }) async {
     if (!cards) return super.fetchHubBotJobs(status: status, limit: limit);
     cardFetches++;
+    if (failLoadsWith != 0) {
+      throw HubApiException('nope', statusCode: failLoadsWith);
+    }
     return HubBotJobsResult.fromJson(<String, dynamic>{
       'ok': true,
       if (this.cards != null) 'cards': this.cards,
@@ -357,6 +361,83 @@ void main() {
       expect(client.cardFetches, before + 2);
     });
 
+    testWidgets('waits longer after each failure, and stops when refused', (
+      tester,
+    ) async {
+      final client = _JobsClient();
+      await _openChat(
+        tester,
+        client,
+        cards: (id) => [_cardJson(requestMessageId: id)],
+      );
+      client.failLoadsWith = 503;
+      final before = client.cardFetches;
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump(const Duration(seconds: 9));
+      expect(client.cardFetches, before + 2);
+      await tester.pump(const Duration(seconds: 1));
+      expect(client.cardFetches, before + 3);
+      expect(find.byKey(const ValueKey('job-card-7')), findsOneWidget);
+
+      client.failLoadsWith = 401;
+      await tester.pump(const Duration(seconds: 20));
+      expect(client.cardFetches, before + 4);
+      await tester.pump(const Duration(minutes: 5));
+      expect(client.cardFetches, before + 4);
+    });
+
+    testWidgets('does not ask while another screen covers the chat', (
+      tester,
+    ) async {
+      final client = _JobsClient();
+      await _openChat(
+        tester,
+        client,
+        cards: (id) => [_cardJson(requestMessageId: id)],
+      );
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      navigator.push(
+        MaterialPageRoute<void>(builder: (_) => const Scaffold()),
+      );
+      await tester.pumpAndSettle();
+      final before = client.cardFetches;
+      await tester.pump(const Duration(seconds: 30));
+      expect(client.cardFetches, before);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(client.cardFetches, before + 1);
+    });
+
+    testWidgets('a poll without news leaves the scroll position alone', (
+      tester,
+    ) async {
+      final client = _JobsClient();
+      await _openChat(
+        tester,
+        client,
+        size: const Size(390, 520),
+        cards: (id) => [_cardJson(requestMessageId: id)],
+      );
+      final position = tester
+          .state<ScrollableState>(
+            find
+                .ancestor(
+                  of: find.byKey(const ValueKey('job-card-7')),
+                  matching: find.byType(Scrollable),
+                )
+                .first,
+          )
+          .position;
+      expect(position.maxScrollExtent, greaterThan(40));
+      final reading = position.maxScrollExtent - 40;
+      position.jumpTo(reading);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pump();
+      expect(position.pixels, reading);
+    });
+
     testWidgets('an older hub gets one question and no card', (tester) async {
       final client = _JobsClient();
       await _openChat(tester, client, cards: (_) => null);
@@ -483,6 +564,24 @@ void main() {
         expect(tester.takeException(), isNull);
       });
     }
+  });
+
+  testWidgets('the board offers another try when the first load fails', (
+    tester,
+  ) async {
+    final client = _JobsClient()..failLoadsWith = 403;
+    final controller = await _connect(client);
+    addTearDown(controller.dispose);
+    await _pump(tester, Scaffold(body: BoardTab(controller: controller)));
+    await tester.tap(find.byKey(const ValueKey('board-mode-jobs-btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('작업 목록을 불러오지 못했어요.'), findsOneWidget);
+    client
+      ..failLoadsWith = 0
+      ..cards = [_cardJson()];
+    await tester.tap(find.byKey(const ValueKey('board-jobs-retry-btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('board-job-7')), findsOneWidget);
   });
 
   testWidgets('the board lists running work first', (tester) async {

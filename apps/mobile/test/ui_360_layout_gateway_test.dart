@@ -64,6 +64,7 @@ const Map<String, double> _tapDebtFloors = <String, double>{
   'schedule-view-timeline-btn': 34,
   'board-mode-tasks-btn': 40, // updated from Gate 1 38 to measured 40
   'board-mode-schedule-btn': 40,
+  'board-mode-jobs-btn': 40,
 };
 
 class _GatewayDemoClient extends DemoHubApiClient {

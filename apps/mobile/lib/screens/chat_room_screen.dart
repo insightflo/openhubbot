@@ -2595,6 +2595,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       fullTimeline,
       _chatWindowLimit,
     );
+    _watchJobs(timeline);
     final hiddenOlderCount = fullTimeline.length - timeline.length;
     final hasServerMore = widget.controller.hasMoreForRoom(widget.roomId);
     final repliesByParentId = _buildRepliesByParentId(fullTimeline);

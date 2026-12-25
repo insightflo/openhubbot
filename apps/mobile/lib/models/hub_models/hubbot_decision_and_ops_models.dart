@@ -1820,6 +1820,30 @@ class HubBotJobCard {
   /// The person has something to look at: the job may be off the request.
   bool get isOffRequest => direction == HubBotJobDirection.offRequest;
 
+  /// Same for two reads of a job when nothing on its card changed.
+  String get fingerprint => jsonEncode(<Object>[
+    id,
+    status,
+    title,
+    request,
+    requestMessageId,
+    replyMessageId,
+    roomId,
+    startedAt,
+    finishedAt,
+    for (final step in steps) ...[step.title, step.status, step.detail],
+    blockedReason,
+    progressDetail,
+    notes,
+    direction.name,
+    directionNote,
+    activity,
+    waitingOn,
+    waitingSeconds ~/ 60,
+    resultSummary,
+    error,
+  ]);
+
   /// Index of the step being worked on; the step count when all are done.
   int get currentStep {
     final running = steps.indexWhere(

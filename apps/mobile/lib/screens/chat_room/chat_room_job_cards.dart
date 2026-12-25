@@ -9,13 +9,12 @@ extension _ChatRoomJobCardsPart on _ChatRoomScreenState {
         !(roomId.startsWith('direct:') || roomId.startsWith('peer:'));
   }
 
-  Widget _withJobCards(
-    AppStrings s,
-    List<TimelineMessage> timeline,
-    int index,
-    Widget child,
-  ) {
-    if (!_roomCanHaveJobs) return child;
+  /// Called from every build, also while another screen covers this one.
+  void _watchJobs(List<TimelineMessage> timeline) {
+    if (!_roomCanHaveJobs || timeline.isEmpty || !TickerMode.of(context)) {
+      _jobCards.pause();
+      return;
+    }
     _jobCards
       ..onCardsChanged = _keepBottomForJobCards
       ..watch(
@@ -23,6 +22,15 @@ extension _ChatRoomJobCardsPart on _ChatRoomScreenState {
         roomId: widget.roomId,
         lastMessage: timeline.last,
       );
+  }
+
+  Widget _withJobCards(
+    AppStrings s,
+    List<TimelineMessage> timeline,
+    int index,
+    Widget child,
+  ) {
+    if (!_roomCanHaveJobs) return child;
     return ListenableBuilder(
       listenable: _jobCards,
       child: child,
