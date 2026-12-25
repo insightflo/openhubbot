@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -21,22 +23,64 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Pure reconnect policy for the background SSE loop so a dead or unauthorized
- * hub cannot keep waking the radio all night. Kept free of Android types so it
- * can be unit tested directly (see HubAlertRetryPolicyTest).
+ * Pure reconnect policy for the background SSE loop. Retries back off to ten
+ * minutes but never give up: a hub or network that comes back overnight must
+ * still deliver alerts. Only a rejected login stops the loop. Kept free of
+ * Android types so it can be unit tested directly (see HubAlertRetryPolicyTest).
  */
 object HubAlertRetryPolicy {
     val reconnectBackoffMs: LongArray =
         longArrayOf(10_000L, 30_000L, 60_000L, 180_000L, 600_000L)
-    const val MAX_CONSECUTIVE_FAILURES: Int = 12
+
+    /** About 15 minutes of failed reconnects with a working network. */
+    const val WARN_AFTER_CONSECUTIVE_FAILURES: Int = 6
+    const val OFFLINE_RETRY_DELAY_MS: Long = 60_000L
 
     fun backoffDelayMs(consecutiveFailures: Int): Long =
         reconnectBackoffMs[consecutiveFailures.coerceIn(0, reconnectBackoffMs.lastIndex)]
 
     fun shouldStopOnFailure(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
 
-    fun shouldStopOnConsecutiveFailures(consecutiveFailures: Int): Boolean =
-        consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
+    /** Cloudflare Access answers an expired login with a redirect, not a 401. */
+    fun isLoginRedirect(httpCode: Int, location: String): Boolean =
+        httpCode in 300..399 &&
+            (location.contains("cloudflareaccess.com", ignoreCase = true) ||
+                location.contains("/cdn-cgi/access", ignoreCase = true))
+
+    fun shouldWarnUnreachable(consecutiveFailures: Int): Boolean =
+        consecutiveFailures >= WARN_AFTER_CONSECUTIVE_FAILURES
+
+    fun shouldRestoreLastSeenForUrl(previousUrl: String?, nextUrl: String?): Boolean {
+        val prev = previousUrl?.trim()?.trimEnd('/').orEmpty()
+        val next = nextUrl?.trim()?.trimEnd('/').orEmpty()
+        return prev.isNotEmpty() && prev.equals(next, ignoreCase = true)
+    }
+}
+
+/**
+ * Pure connection-state constants and notification title mapping shared by
+ * HubAlertService, MainActivity, and JVM unit tests.
+ */
+object HubAlertConnectionState {
+    const val STOPPED = "stopped"
+    const val CONNECTING = "connecting"
+    const val CONNECTED = "connected"
+    const val RECONNECTING = "reconnecting"
+    const val PAUSED_FOREGROUND = "paused_foreground"
+    const val AUTH_ERROR = "auth_error"
+    const val TIMED_OUT = "timed_out"
+    const val DISCONNECTED = "disconnected"
+
+    fun notificationTitle(state: String): String = when (state) {
+        CONNECTED -> "peers-bridge 백그라운드 알림 연결됨"
+        CONNECTING -> "peers-bridge 백그라운드 알림 연결 중"
+        RECONNECTING -> "peers-bridge 백그라운드 알림 재연결 중"
+        PAUSED_FOREGROUND -> "peers-bridge 앱 실행 중 (백그라운드 대기)"
+        AUTH_ERROR -> "peers-bridge 인증 오류로 알림 중지됨"
+        TIMED_OUT -> "peers-bridge 시간 초과로 알림 중지됨"
+        DISCONNECTED -> "peers-bridge 연결 끊김"
+        else -> "peers-bridge 백그라운드 알림 중지됨"
+    }
 }
 
 class HubAlertService : Service() {
@@ -56,9 +100,13 @@ class HubAlertService : Service() {
 
         private const val PREFS_NAME = "peers_bridge_bg_service"
         private const val PREF_LAST_SEEN_MSG_ID = "last_seen_msg_id"
+        private const val PREF_CONN_STATE = "connection_state"
+        private const val PREF_LAST_CONNECTED_AT_MS = "last_connected_at_ms"
+        private const val PREF_LAST_ERROR = "last_error"
         private const val STATUS_CHANNEL_ID = "peers_bridge_bg_status"
         private const val ALERT_CHANNEL_ID = "peers_bridge_messages"
         private const val STATUS_NOTIFICATION_ID = 4100
+        private const val CONNECTION_ALERT_NOTIFICATION_ID = 4101
         private val nextAlertNotificationId = AtomicInteger(55000)
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         private val foregroundLock = Object()
@@ -67,19 +115,115 @@ class HubAlertService : Service() {
         private var activeInstance: HubAlertService? = null
 
         @Volatile
+        private var statusListener: ((Map<String, Any>) -> Unit)? = null
+
+        @Volatile
         var isRunning = false
             private set
+
+        @Volatile
+        var currentState: String = HubAlertConnectionState.STOPPED
+            private set
+
+        @Volatile
+        var lastConnectedAtMs: Long = 0L
+            private set
+
+        @Volatile
+        var lastError: String = ""
+            private set
+
+        fun setStatusListener(listener: ((Map<String, Any>) -> Unit)?) {
+            statusListener = listener
+        }
+
+        fun getLastSeenMsgId(context: Context): Long {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val persisted = prefs.getLong(PREF_LAST_SEEN_MSG_ID, 0L)
+            val live = activeInstance?.let { inst ->
+                synchronized(inst.stateLock) { inst.highestSeenMsgId }
+            } ?: 0L
+            return maxOf(persisted, live)
+        }
+
+        fun setLastSeenMsgId(context: Context, msgId: Long) {
+            if (msgId <= 0L) return
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val persisted = prefs.getLong(PREF_LAST_SEEN_MSG_ID, 0L)
+            val merged = maxOf(persisted, msgId)
+            if (merged > persisted) {
+                prefs.edit().putLong(PREF_LAST_SEEN_MSG_ID, merged).apply()
+            }
+            activeInstance?.let { inst ->
+                synchronized(inst.stateLock) {
+                    if (merged > inst.highestSeenMsgId) {
+                        inst.highestSeenMsgId = merged
+                        inst.baselineSeeded = true
+                    }
+                }
+            }
+        }
+
+        fun getStatusSnapshot(context: Context): Map<String, Any> {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val running = isRunning
+            val persistedState = prefs.getString(PREF_CONN_STATE, HubAlertConnectionState.STOPPED)
+                .orEmpty()
+                .ifEmpty { HubAlertConnectionState.STOPPED }
+            val state = if (running) {
+                currentState.ifEmpty { persistedState }
+            } else {
+                when (persistedState) {
+                    HubAlertConnectionState.AUTH_ERROR,
+                    HubAlertConnectionState.TIMED_OUT,
+                    HubAlertConnectionState.DISCONNECTED,
+                    -> persistedState
+                    else -> HubAlertConnectionState.STOPPED
+                }
+            }
+            val connectedAt = maxOf(
+                lastConnectedAtMs,
+                prefs.getLong(PREF_LAST_CONNECTED_AT_MS, 0L),
+            )
+            val err = if (running) {
+                lastError
+            } else {
+                lastError.ifEmpty { prefs.getString(PREF_LAST_ERROR, "").orEmpty() }
+            }
+            val hubName = activeInstance?.currentHubName
+                ?: prefs.getString(EXTRA_HUB_NAME, "").orEmpty()
+            val hubUrl = activeInstance?.currentHubUrl?.trim()?.trimEnd('/').orEmpty()
+                .ifEmpty { prefs.getString(EXTRA_URL, "").orEmpty().trim().trimEnd('/') }
+            return mapOf(
+                "state" to state,
+                "isRunning" to running,
+                "lastConnectedAtMs" to connectedAt,
+                "lastError" to err,
+                "lastSeenMsgId" to getLastSeenMsgId(context),
+                "hubName" to hubName,
+                "hubUrl" to hubUrl,
+            )
+        }
 
         fun notifyForegroundChanged(isForeground: Boolean) {
             var connToClose: HttpURLConnection? = null
             var inputToClose: InputStream? = null
+            val instSnapshot: HubAlertService?
             synchronized(foregroundLock) {
+                instSnapshot = activeInstance
                 if (isForeground) {
-                    val inst = activeInstance
-                    connToClose = inst?.activeConnection
-                    inputToClose = inst?.activeInput
+                    connToClose = instSnapshot?.activeConnection
+                    inputToClose = instSnapshot?.activeInput
                 }
                 foregroundLock.notifyAll()
+            }
+            if (isRunning && instSnapshot != null) {
+                val nextState = if (isForeground) {
+                    HubAlertConnectionState.PAUSED_FOREGROUND
+                } else {
+                    HubAlertConnectionState.CONNECTING
+                }
+                instSnapshot.updateConnectionState(nextState, error = "")
             }
             val conn = connToClose
             val stream = inputToClose
@@ -128,6 +272,9 @@ class HubAlertService : Service() {
     private var humanPeerId = ""
     private var currentHubName = "peers-bridge"
 
+    @Volatile
+    private var currentHubUrl = ""
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun saveConfig(
@@ -153,8 +300,40 @@ class HubAlertService : Service() {
             .apply()
     }
 
+    private fun updateConnectionState(
+        state: String,
+        connectedAtMs: Long? = null,
+        error: String? = null,
+        notifyOsBar: Boolean = true,
+    ) {
+        currentState = state
+        if (connectedAtMs != null) {
+            lastConnectedAtMs = connectedAtMs
+        }
+        if (error != null) {
+            lastError = error
+        }
+        val editor = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(PREF_CONN_STATE, state)
+        if (connectedAtMs != null) {
+            editor.putLong(PREF_LAST_CONNECTED_AT_MS, connectedAtMs)
+        }
+        if (error != null) {
+            editor.putString(PREF_LAST_ERROR, error)
+        }
+        editor.apply()
+        if (notifyOsBar && isRunning) {
+            val manager = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(STATUS_NOTIFICATION_ID, buildStatusNotification(state))
+        }
+        statusListener?.invoke(getStatusSnapshot(this))
+    }
+
     private fun clearSavedConfig() {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().clear().apply()
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+            .clear()
+            .putString(PREF_CONN_STATE, HubAlertConnectionState.STOPPED)
+            .apply()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -166,13 +345,20 @@ class HubAlertService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            currentHubUrl = savedUrl.trimEnd('/')
             currentHubName = prefs.getString(EXTRA_HUB_NAME, "peers-bridge")
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?: "peers-bridge"
             createNotificationChannels()
-            startForegroundWithType(buildStatusNotification())
+            val initialState = if (MainActivity.isForeground) {
+                HubAlertConnectionState.PAUSED_FOREGROUND
+            } else {
+                HubAlertConnectionState.CONNECTING
+            }
             isRunning = true
+            startForegroundWithType(buildStatusNotification(initialState))
+            updateConnectionState(initialState, error = "", notifyOsBar = false)
             startWorker(
                 url = savedUrl,
                 token = prefs.getString(EXTRA_TOKEN, "").orEmpty(),
@@ -190,7 +376,19 @@ class HubAlertService : Service() {
             ACTION_STOP -> {
                 clearSavedConfig()
                 stopWorker()
+                synchronized(stateLock) {
+                    highestSeenMsgId = 0L
+                    baselineSeeded = false
+                }
+                currentHubUrl = ""
+                currentHubName = "peers-bridge"
                 isRunning = false
+                updateConnectionState(
+                    HubAlertConnectionState.STOPPED,
+                    connectedAtMs = 0L,
+                    error = "",
+                    notifyOsBar = false,
+                )
                 removeForegroundNotification()
                 stopSelf()
                 return START_NOT_STICKY
@@ -202,6 +400,24 @@ class HubAlertService : Service() {
                     return START_NOT_STICKY
                 }
 
+                val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                val previousUrl = prefs.getString(EXTRA_URL, null)
+                val sameHub = HubAlertRetryPolicy.shouldRestoreLastSeenForUrl(previousUrl, url)
+                if (!sameHub) {
+                    synchronized(stateLock) {
+                        highestSeenMsgId = 0L
+                        baselineSeeded = false
+                    }
+                    prefs.edit()
+                        .putLong(PREF_LAST_SEEN_MSG_ID, 0L)
+                        .putLong(PREF_LAST_CONNECTED_AT_MS, 0L)
+                        .putString(PREF_LAST_ERROR, "")
+                        .apply()
+                    lastConnectedAtMs = 0L
+                    lastError = ""
+                }
+
+                currentHubUrl = url.trimEnd('/')
                 currentHubName = intent.getStringExtra(EXTRA_HUB_NAME)
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
@@ -214,8 +430,14 @@ class HubAlertService : Service() {
                 val userAgent = intent.getStringExtra(EXTRA_USER_AGENT).orEmpty()
                 saveConfig(url, token, currentHubName, myPeerId, cfClientId, cfClientSecret, cookie, userAgent)
                 createNotificationChannels()
-                startForegroundWithType(buildStatusNotification())
+                val initialState = if (MainActivity.isForeground) {
+                    HubAlertConnectionState.PAUSED_FOREGROUND
+                } else {
+                    HubAlertConnectionState.CONNECTING
+                }
                 isRunning = true
+                startForegroundWithType(buildStatusNotification(initialState))
+                updateConnectionState(initialState, error = "", notifyOsBar = false)
                 startWorker(
                     url = url,
                     token = token,
@@ -224,6 +446,7 @@ class HubAlertService : Service() {
                     cfClientSecret = cfClientSecret,
                     cookie = cookie,
                     userAgent = userAgent,
+                    restoreLastSeen = sameHub,
                 )
                 return START_STICKY
             }
@@ -238,6 +461,11 @@ class HubAlertService : Service() {
         Log.w(TAG, "Foreground service timeout reached (startId=$startId, fgsType=$fgsType); stopping cleanly")
         stopWorker()
         isRunning = false
+        updateConnectionState(
+            HubAlertConnectionState.TIMED_OUT,
+            error = "timeout (fgsType=$fgsType)",
+            notifyOsBar = false,
+        )
         removeForegroundNotification()
         stopSelf(startId)
     }
@@ -250,7 +478,15 @@ class HubAlertService : Service() {
     override fun onDestroy() {
         stopWorker()
         if (activeInstance === this) activeInstance = null
+        val wasRunning = isRunning
         isRunning = false
+        if (wasRunning &&
+            currentState != HubAlertConnectionState.AUTH_ERROR &&
+            currentState != HubAlertConnectionState.TIMED_OUT &&
+            currentState != HubAlertConnectionState.DISCONNECTED
+        ) {
+            updateConnectionState(HubAlertConnectionState.STOPPED, notifyOsBar = false)
+        }
         removeForegroundNotification()
         super.onDestroy()
     }
@@ -346,9 +582,14 @@ class HubAlertService : Service() {
         val initialEndpoint = "$hubUrl/api/stream?mode=alerts"
         val initialHost = runCatching { URL(initialEndpoint).host.lowercase() }.getOrDefault("")
         var consecutiveFailures = 0
+        var unreachableNotified = false
 
         while (isCurrentWorker(workerGeneration)) {
             synchronized(foregroundLock) {
+                if (isCurrentWorker(workerGeneration) && MainActivity.isForeground) {
+                    consecutiveFailures = 0
+                    updateConnectionState(HubAlertConnectionState.PAUSED_FOREGROUND, error = "")
+                }
                 while (isCurrentWorker(workerGeneration) && MainActivity.isForeground) {
                     try {
                         foregroundLock.wait()
@@ -360,13 +601,23 @@ class HubAlertService : Service() {
             }
             if (!isCurrentWorker(workerGeneration)) break
 
+            updateConnectionState(
+                if (consecutiveFailures > 0) {
+                    HubAlertConnectionState.RECONNECTING
+                } else {
+                    HubAlertConnectionState.CONNECTING
+                },
+            )
+
             var connection: HttpURLConnection? = null
             var input: InputStream? = null
             var authFailureStatus = 0
+            var failureDetail = ""
             try {
                 var currentUrl = initialEndpoint
                 var status = 0
                 var hop = 0
+                var loginRedirect = false
                 while (hop < 5 && isCurrentWorker(workerGeneration) && !MainActivity.isForeground) {
                     val target = URL(currentUrl)
                     val created = target.openConnection() as HttpURLConnection
@@ -420,9 +671,8 @@ class HubAlertService : Service() {
                     if (status in 300..399) {
                         val loc = created.getHeaderField("Location").orEmpty().trim()
                         created.disconnect()
-                        if (loc.isEmpty() || loc.contains("cloudflareaccess.com", ignoreCase = true)) {
-                            break
-                        }
+                        loginRedirect = HubAlertRetryPolicy.isLoginRedirect(status, loc)
+                        if (loc.isEmpty() || loginRedirect) break
                         currentUrl = URL(target, loc).toString()
                         hop++
                         continue
@@ -433,7 +683,7 @@ class HubAlertService : Service() {
                 val active = connection
                 if (active == null || MainActivity.isForeground) {
                     // Parked for foreground; skip error logging and backoff below.
-                } else if (HubAlertRetryPolicy.shouldStopOnFailure(status)) {
+                } else if (loginRedirect || HubAlertRetryPolicy.shouldStopOnFailure(status)) {
                     authFailureStatus = status
                     if (isCurrentWorker(workerGeneration)) {
                         Log.w(
@@ -442,6 +692,7 @@ class HubAlertService : Service() {
                         )
                     }
                 } else if (status !in 200..299) {
+                    failureDetail = if (status > 0) "HTTP $status" else "no response"
                     if (isCurrentWorker(workerGeneration)) {
                         Log.w(TAG, "SSE connection rejected with HTTP $status")
                     }
@@ -459,10 +710,20 @@ class HubAlertService : Service() {
                         }
                     }
                     if (shouldParse) {
+                        updateConnectionState(
+                            HubAlertConnectionState.CONNECTED,
+                            connectedAtMs = System.currentTimeMillis(),
+                            error = "",
+                        )
+                        if (unreachableNotified) {
+                            unreachableNotified = false
+                            showConnectionAlert("허브에 다시 연결됐습니다", "알림을 다시 받고 있습니다.")
+                        }
                         parseSseStream(workerGeneration, stream)
                     }
                 }
             } catch (e: Exception) {
+                failureDetail = e.javaClass.simpleName
                 if (isCurrentWorker(workerGeneration) && !MainActivity.isForeground) {
                     Log.w(TAG, "SSE stream ended (${e.javaClass.simpleName})")
                 }
@@ -480,46 +741,82 @@ class HubAlertService : Service() {
 
             if (!isCurrentWorker(workerGeneration)) break
             if (authFailureStatus != 0) {
-                stopBackgroundAlerts("auth failure (HTTP $authFailureStatus)")
+                stopBackgroundAlerts(
+                    "auth failure (HTTP $authFailureStatus)",
+                    terminalState = HubAlertConnectionState.AUTH_ERROR,
+                    error = "HTTP $authFailureStatus",
+                )
+                showConnectionAlert(
+                    "알림이 멈췄습니다",
+                    "허브 로그인이 만료됐습니다. 앱을 열어 다시 로그인해 주세요.",
+                )
                 break
             }
             if (MainActivity.isForeground) {
                 consecutiveFailures = 0
+                updateConnectionState(HubAlertConnectionState.PAUSED_FOREGROUND, error = "")
                 continue
             }
-            sleepInterruptibly(
-                HubAlertRetryPolicy.backoffDelayMs(consecutiveFailures),
+            if (!hasActiveNetwork()) {
+                updateConnectionState(HubAlertConnectionState.RECONNECTING, error = "offline")
+                waitBeforeRetry(HubAlertRetryPolicy.OFFLINE_RETRY_DELAY_MS, workerGeneration)
+                continue
+            }
+            consecutiveFailures += 1
+            if (!unreachableNotified && HubAlertRetryPolicy.shouldWarnUnreachable(consecutiveFailures)) {
+                unreachableNotified = true
+                showConnectionAlert(
+                    "허브에 연결할 수 없습니다",
+                    "약 15분째 연결되지 않아 새 알림을 받을 수 없습니다. 계속 다시 시도합니다.",
+                )
+            }
+            updateConnectionState(
+                HubAlertConnectionState.RECONNECTING,
+                error = failureDetail,
+            )
+            waitBeforeRetry(
+                HubAlertRetryPolicy.backoffDelayMs(consecutiveFailures - 1),
                 workerGeneration,
             )
-            consecutiveFailures += 1
-            if (HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(consecutiveFailures)) {
-                if (isCurrentWorker(workerGeneration)) {
-                    Log.w(
-                        TAG,
-                        "SSE reconnect failed $consecutiveFailures times in a row; stopping background alerts to save battery",
-                    )
-                }
-                stopBackgroundAlerts("$consecutiveFailures consecutive reconnect failures")
-                break
-            }
         }
     }
 
-    private fun stopBackgroundAlerts(reason: String) {
+    private fun stopBackgroundAlerts(
+        reason: String,
+        terminalState: String = HubAlertConnectionState.STOPPED,
+        error: String = "",
+    ) {
         Log.i(TAG, "Stopping background alert service cleanly ($reason)")
         stopWorker()
         isRunning = false
+        updateConnectionState(terminalState, error = error, notifyOsBar = false)
         removeForegroundNotification()
         stopSelf()
     }
 
-    private fun sleepInterruptibly(delayMs: Long, workerGeneration: Int) {
-        if (delayMs <= 0L || !isCurrentWorker(workerGeneration) || MainActivity.isForeground) return
-        try {
-            Thread.sleep(delayMs)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+    /** Waits on the foreground lock, so opening or leaving the app retries at once. */
+    private fun waitBeforeRetry(delayMs: Long, workerGeneration: Int) {
+        synchronized(foregroundLock) {
+            if (delayMs <= 0L || !isCurrentWorker(workerGeneration) || MainActivity.isForeground) return
+            try {
+                foregroundLock.wait(delayMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
+    }
+
+    private fun hasActiveNetwork(): Boolean {
+        val manager = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        return try {
+            manager.activeNetwork != null
+        } catch (_: SecurityException) {
+            true
+        }
+    }
+
+    private fun showConnectionAlert(title: String, body: String) {
+        showAlertNotification(title, body, notificationId = CONNECTION_ALERT_NOTIFICATION_ID)
     }
 
     private fun parseSseStream(workerGeneration: Int, input: InputStream) {
@@ -573,7 +870,15 @@ class HubAlertService : Service() {
             val peer = peers.optJSONObject(index) ?: continue
             val id = peer.optString("id").trim()
             if (id.isEmpty()) continue
-            if (peer.optBoolean("notify_muted", false) || peer.optInt("notify_muted", 0) == 1) {
+            val mode = peer.optString("notify_mode").trim().lowercase()
+            val isMuted = if (mode == "off") {
+                true
+            } else if (mode == "all" || mode == "focus" || mode == "decisions") {
+                false
+            } else {
+                peer.optBoolean("notify_muted", false) || peer.optInt("notify_muted", 0) == 1
+            }
+            if (isMuted) {
                 nextNotifyMuted.add(id)
             }
             if (peer.optString("role").equals("human", ignoreCase = true)) {
@@ -795,10 +1100,12 @@ class HubAlertService : Service() {
             Notification.Builder(this)
         }
 
-    private fun buildStatusNotification(): Notification =
+    private fun buildStatusNotification(
+        state: String = currentState,
+    ): Notification =
         notificationBuilder(STATUS_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("peers-bridge 백그라운드 알림 연결됨")
+            .setContentTitle(HubAlertConnectionState.notificationTitle(state))
             .setContentText(currentHubName)
             .setContentIntent(openAppPendingIntent())
             .setOngoing(true)
@@ -858,11 +1165,11 @@ class HubAlertService : Service() {
     }
 
     private fun startForegroundWithType(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 STATUS_NOTIFICATION_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
         } else {
             startForeground(STATUS_NOTIFICATION_ID, notification)

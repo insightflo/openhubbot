@@ -274,15 +274,26 @@ void main() {
       );
 
       await controller.selectHub('hub1');
-      expect(calls.map((c) => c.method), ['start', 'stop', 'start']);
-      final switchedArgs = calls.last.arguments as Map<Object?, Object?>;
+      final lifecycleCalls = calls
+          .map((c) => c.method)
+          .where((m) => m == 'start' || m == 'stop')
+          .toList();
+      expect(lifecycleCalls, ['start', 'stop', 'start']);
+      expect(calls.any((c) => c.method == 'isRunning'), isTrue);
+      final switchedArgs = calls
+          .lastWhere((c) => c.method == 'start')
+          .arguments as Map<Object?, Object?>;
       expect(switchedArgs['url'], 'https://hub1.example.com');
       expect(switchedArgs['token'], 'token-1');
       expect(switchedArgs['hubName'], '허브 1');
 
       controller.disconnect();
       await _flushPlatformCalls();
-      expect(calls.map((c) => c.method), ['start', 'stop', 'start', 'stop']);
+      final afterDisconnect = calls
+          .map((c) => c.method)
+          .where((m) => m == 'start' || m == 'stop')
+          .toList();
+      expect(afterDisconnect, ['start', 'stop', 'start', 'stop']);
     },
   );
 
