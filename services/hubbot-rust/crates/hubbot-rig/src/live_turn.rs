@@ -16,6 +16,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// A failover older than this no longer describes the current provider health,
@@ -29,6 +30,39 @@ pub struct WaitingBotState {
     pub display_name: String,
     pub topic: String,
     pub since: Instant,
+}
+
+/// Mid-flight instructions for a turn that was adopted by the job pool.
+enum TurnSteering {
+    /// Still an ordinary chat turn: nobody can steer it yet.
+    Detached,
+    Attached(mpsc::Receiver<String>),
+    /// The turn has settled on its final answer and takes no more input.
+    Closed,
+}
+
+/// Take every waiting instruction; blank ones are dropped.
+pub(crate) fn drain_steering(receiver: &mut mpsc::Receiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| receiver.try_recv().ok())
+        .filter(|note| !note.trim().is_empty())
+        .collect()
+}
+
+/// Take waiting instructions before a turn ends. With none waiting the channel
+/// closes, so a later sender gets an error instead of a silently lost note.
+pub(crate) fn drain_steering_or_close(receiver: &mut mpsc::Receiver<String>) -> Vec<String> {
+    let notes = drain_steering(receiver);
+    if !notes.is_empty() {
+        return notes;
+    }
+    receiver.close();
+    // A note sent between the drain and the close still has to be honoured.
+    drain_steering(receiver)
+}
+
+/// Prompt line that carries mid-flight instructions into the next round.
+pub(crate) fn steering_prompt(notes: &[String]) -> String {
+    format!("[작업 중 추가 지시]\n{}", notes.join("\n"))
 }
 
 struct TurnLiveState {
@@ -49,6 +83,7 @@ struct TurnLiveState {
     last_user_visible_at: Instant,
     last_progress_text: Option<String>,
     cancellation: CancellationToken,
+    steering: TurnSteering,
     /// LLM settings of the running loop, so the watchdog can build a client.
     /// Holds credentials: this struct intentionally implements no `Debug`.
     heartbeat_config: Option<HubBotConfig>,
@@ -127,6 +162,7 @@ impl TurnLiveTelemetry {
                 last_user_visible_at: now,
                 last_progress_text: None,
                 cancellation: CancellationToken::new(),
+                steering: TurnSteering::Detached,
                 heartbeat_config: None,
             })),
         }
@@ -173,6 +209,40 @@ impl TurnLiveTelemetry {
 
     pub fn set_job_id(&self, job_id: i64) {
         self.lock().job_id = Some(job_id);
+    }
+
+    /// Let the job pool deliver mid-flight instructions to this turn.
+    pub(crate) fn attach_steering(&self, receiver: mpsc::Receiver<String>) {
+        let mut state = self.lock();
+        if matches!(state.steering, TurnSteering::Detached) {
+            state.steering = TurnSteering::Attached(receiver);
+        }
+    }
+
+    /// Instructions that arrived since the previous round.
+    pub(crate) fn take_steering(&self) -> Vec<String> {
+        match &mut self.lock().steering {
+            TurnSteering::Attached(receiver) => drain_steering(receiver),
+            TurnSteering::Detached | TurnSteering::Closed => Vec::new(),
+        }
+    }
+
+    /// Last look before the final answer; an empty result closes steering.
+    pub(crate) fn take_steering_or_close(&self) -> Vec<String> {
+        let mut state = self.lock();
+        let notes = match &mut state.steering {
+            TurnSteering::Attached(receiver) => drain_steering_or_close(receiver),
+            TurnSteering::Detached | TurnSteering::Closed => Vec::new(),
+        };
+        if notes.is_empty() {
+            state.steering = TurnSteering::Closed;
+        }
+        notes
+    }
+
+    /// Refuse further instructions; the turn is over.
+    pub(crate) fn close_steering(&self) {
+        self.lock().steering = TurnSteering::Closed;
     }
 
     pub fn set_round(&self, round: usize, max_rounds: usize) {

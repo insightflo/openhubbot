@@ -486,6 +486,18 @@ fn job_error_response(error: hubbot_rig::JobsError, fallback: &'static str) -> R
         error_response(StatusCode::NOT_FOUND, "job_not_found")
     } else if text.contains("not active") || text.contains("must not be empty") {
         error_response(StatusCode::BAD_REQUEST, &text)
+    } else if matches!(error, hubbot_rig::JobsError::SteeringUnavailable(_)) {
+        // Not an outage: the broker turns any 5xx into "engine unavailable".
+        tracing::warn!(error = %error, "job no longer accepts instructions");
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "job_steering_unavailable",
+                "message": "작업이 이미 마무리 중이라 추가 지시를 받을 수 없어요.",
+            })),
+        )
+            .into_response()
     } else {
         tracing::error!(error = %error, fallback);
         error_response(StatusCode::INTERNAL_SERVER_ERROR, fallback)
@@ -1111,6 +1123,25 @@ mod tests {
         )
         .await;
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_steering_is_a_conflict_not_an_engine_outage() {
+        let response = job_error_response(
+            hubbot_rig::JobsError::SteeringUnavailable("job 1 steering channel is closed".into()),
+            "job_message_failed",
+        );
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        let body: Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["error"], "job_steering_unavailable");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
     }
 
     #[tokio::test]

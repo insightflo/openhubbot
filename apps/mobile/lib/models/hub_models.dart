@@ -13,7 +13,7 @@ part 'hub_models/hubbot_decision_and_ops_models.dart';
 /// `app_update_available`.
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '0.8.75',
+  defaultValue: '0.8.76',
 );
 
 /// Distribution channel injected at build time via `--dart-define=DISTRIBUTION=play`.
