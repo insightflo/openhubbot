@@ -2136,7 +2136,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             schema_object(
                 json!({
                     "title": str_schema("결정 카드 제목"),
-                    "summary": opt_str_schema("결정에 필요한 요약. 왜 지금 정해야 하는지, 추천안과 고른 이유 1줄, 고르면 생기는 일(비용·외부 영향·되돌릴 수 있는지)을 적는다"),
+                    "summary": opt_str_schema("결정에 필요한 요약. 왜 지금 정해야 하는지, 추천안과 고른 이유 1줄, 고르면 생기는 일(비용·외부 영향·되돌릴 수 있는지)을 적는다. 모르는 것은 지어내지 말고 '확인 필요'로 적는다"),
                     "peer_id": opt_str_schema("카드를 요청한 봇(없으면 허브봇)"),
                     "room_id": opt_str_schema("카드를 올릴 방 ID. 주제/업무 결정이면 \"task:<id>\"를 사용하세요"),
                     "task_id": int_schema("주제/업무 결정 카드를 연결할 업무 ID (>0). 지정하면 카드가 1:1 DM이 아닌 주제방 task:<id>에 렌더됩니다"),

@@ -10545,6 +10545,7 @@ fn handoff_decision_and_memory_fields_say_what_to_write() {
     let summary = field("create_decision_card", "summary");
     assert!(summary.contains("추천안과 고른 이유"));
     assert!(summary.contains("되돌릴 수 있는지"));
+    assert!(summary.contains("확인 필요"));
 
     let rule = field("save_shared_memory", "rule");
     assert!(rule.contains("언제(적용 조건)"));

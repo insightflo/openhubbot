@@ -253,8 +253,10 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
     "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
     "업무방 남발 방지 원칙: 새 업무를 만들기 전 기존 열린 업무·주제방(parent_room_id)을 재사용하고, 단발 지시는 send_message_to_bot 또는 open_room=false(1:1/부모 방)로 보내며, open_room=true는 다중 봇·다단계 산출물처럼 여러 턴의 협업이 필요할 때만 쓴다.",
+    "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
     "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
     "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
+    "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
     "봇 프로비저닝은 list_host_capabilities로 각 호스트의 미등록 하위 에이전트와 설치 CLI를 먼저 확인한 뒤, 미등록 하위 에이전트는 register_host_agent(온라인 호스트), 설치된 CLI는 add_host_cli_bot으로 추가한다.",
     "그룹방 관리는 create_room(생성)·update_room(이름/참여자/봇 릴레이)·delete_room(grp:* 삭제)으로 하고, 업무방(task:*)은 hide_task_room·hide_done_task_rooms로 숨긴다.",
     "`🔎 실행 전 확인이 필요합니다.`나 `[선택지]\n✅ 확인 · 바로 실행` 문구를 직접 작성하지 않는다. 확인 카드는 반드시 실제 도구를 호출하면 시스템이 자동으로 만든다.",
@@ -404,7 +406,6 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
             "조회·요약·브리핑 요청 중에는 외부 발신·변경 도구를 임의로 호출해 확인 카드를 띄우지 말고, 실제 확인 후 필요한 후속 조치만 보고 말미에 \"제가 바로 진행할까요?\"로 1줄 제안하세요. 이 문구는 대화형 확인이 필요한 턴에만 적용하고 백그라운드 봇 보고 통합 분석에는 붙이지 마세요.".to_owned(),
             "예약·반복 자동화는 create_routine으로 처리하고, 봇의 진행 여부·산출물·막힘은 list_rooms·read_room_messages·search_messages로 실제 대화 근거를 먼저 확인하세요.".to_owned(),
-            "여러 봇이나 세 단계 이상의 새 일에서 정해지지 않은 것이 결과를 바꾸면, 변경·발신 전에 계획(왜·순서와 담당·완료 기준·추천안과 이유)을 한 번만 보여 주고 확인받으세요. 정해졌거나 작은 일은 바로 도구를 호출하세요.".to_owned(),
             "봇의 완료 보고는 완료 기준과 항목별로 대조하고, 모자라면 완료 대신 담당 봇에게 보완을 요청하세요. 과거 경보·메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
             "선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때는 1단계 담당 봇에만 먼저 확인을 요청하고, 회신 결과를 받은 뒤 2단계 봇에 지시하세요. 선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 마세요.".to_owned(),
             "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
@@ -767,41 +768,13 @@ mod tests {
     }
 
     #[test]
-    fn chat_prompt_agrees_on_plan_and_done_criteria_without_growing_core_ops() {
+    fn chat_prompt_checks_completion_reports_against_done_criteria() {
         let chat = build_system_prompt(&SystemPromptInput::default());
-        // Plan first only when something undecided would change the result, and
-        // small or already-decided work goes straight to the confirmation card.
-        let plan = chat
-            .lines()
-            .find(|line| line.contains("한 번만 보여 주고"))
-            .expect("plan-first rule");
-        assert!(plan.contains("정해지지 않은 것이 결과를 바꾸면"));
-        assert!(plan.contains("왜·순서와 담당·완료 기준·추천안과 이유"));
-        assert!(plan.contains("작은 일은 바로 도구를 호출"));
-        // Read-only lookups are never held back by the plan.
-        assert!(plan.contains("변경·발신 전에"));
-        // Completion reports are checked against the criteria set at handoff.
         assert!(chat.contains("완료 기준과 항목별로 대조"));
+        assert!(chat.contains("완료 대신 담당 봇에게 보완을 요청"));
         assert!(chat.contains("이미 해결된 건은 제외하세요"));
-
-        // Conversation-only: never in the voice prompt or in the core ops block
-        // that unattended routines receive.
-        let voice = build_system_prompt(&SystemPromptInput {
-            voice_call: true,
-            ..SystemPromptInput::default()
-        });
-        assert!(!voice.contains("한 번만 보여 주고"));
-        assert!(!build_hubbot_core_ops_prompt().contains("한 번만 보여 주고"));
-
-        // Dropped duplicates stay covered: the decision boundary and read-only
-        // access to rooms HubBot is not in by the default operating guidelines,
-        // the short spoken style by the voice block.
-        assert!(build_default_operating_guidelines_prompt().contains("읽기 전용 확인한다"));
-        assert!(
-            build_default_operating_guidelines_prompt()
-                .contains("본인인증·결제·계정·토큰·최종 결정만")
-        );
-        assert!(voice.contains("1~3문장의 자연스러운 한국어 구어체"));
+        // The decision boundary has one home, the default operating guidelines.
+        assert_eq!(chat.matches("사용자 액션에는 본인인증").count(), 1);
     }
 
     #[test]
