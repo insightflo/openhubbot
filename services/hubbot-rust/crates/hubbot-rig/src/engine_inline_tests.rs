@@ -9123,7 +9123,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 71);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 73);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -11921,7 +11921,7 @@ async fn foreground_and_background_turns_advertise_48_core_by_default_and_71_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 48_usize), (true, 71_usize)] {
+    for (extended, expected_count) in [(false, 50_usize), (true, 73_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();

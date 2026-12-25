@@ -6590,11 +6590,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_71_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_73_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        71,
-        "TOOL_REGISTRY must cover exactly 71 tools"
+        73,
+        "TOOL_REGISTRY must cover exactly 73 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -6608,8 +6608,8 @@ fn tool_registry_covers_exactly_71_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        71,
-        "tool definitions must expose 71 tools"
+        73,
+        "tool definitions must expose 73 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -6677,7 +6677,7 @@ fn tool_registry_exact_policy_class_counts() {
     assert_eq!(count(ACTION_READ), 39, "ACTION_READ must cover exactly 39");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
-    assert_eq!(count(ACTION_PEER_INFRA), 5);
+    assert_eq!(count(ACTION_PEER_INFRA), 7);
     assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 18);
     assert_eq!(count(ACTION_APPROVAL), 1);
     assert_eq!(
@@ -7147,12 +7147,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_48_core_and_71_total_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_50_core_and_73_total_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        48,
-        "hubbot_core_tool_definitions must expose exactly 48 Core tools"
+        50,
+        "hubbot_core_tool_definitions must expose exactly 50 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -7220,6 +7220,9 @@ fn core_and_chat_tool_definitions_expose_exact_48_core_and_71_total_surfaces() {
         "list_host_capabilities",
         "register_host_agent",
         "add_host_cli_bot",
+        // Peer lifecycle (2)
+        "remove_peer",
+        "update_peer_profile",
         // Embedded self-operator manual + living field note updates (2)
         "read_operator_manual",
         "update_operator_manual_note",
@@ -7230,7 +7233,7 @@ fn core_and_chat_tool_definitions_expose_exact_48_core_and_71_total_surfaces() {
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 48);
+    assert_eq!(chat_default.len(), 50);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in ["plan_mission", "launch_mission", "suppress_false_positive"] {
@@ -7241,7 +7244,7 @@ fn core_and_chat_tool_definitions_expose_exact_48_core_and_71_total_surfaces() {
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 71);
+    assert_eq!(chat_extended.len(), 73);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -9315,4 +9318,293 @@ async fn diagnose_stuck_task_honors_future_plans() {
     }
     let undated = diagnose_task_five(task, json!([]), Vec::new()).await;
     assert_eq!(undated["primary_cause"], json!("no_recent_reply"));
+}
+
+// ── remove_peer / update_peer_profile ────────────────────────────────────
+
+fn lifecycle_rows(worker_status: &str) -> Vec<Value> {
+    vec![
+        json!({"id": "hubbot", "alias": "허브봇", "kind": "hubbot", "status": "online"}),
+        json!({"id": "person-1", "alias": "대표", "role": "Human", "status": "online"}),
+        json!({"id": "bot-7", "alias": "리서처", "role": "worker", "summary": "조사 담당", "status": worker_status}),
+    ]
+}
+
+fn lifecycle_ctx(rows: Vec<Value>) -> BrokerContext {
+    BrokerContext {
+        peers: rows,
+        ..BrokerContext::default()
+    }
+}
+
+async fn lifecycle_server(rows: Vec<Value>) -> (BrokerClient, crate::test_support::MockHttpServer) {
+    client_and_server(move |request| {
+        if request.method == "GET" {
+            (200, json!({"peers": rows.clone()}))
+        } else {
+            (
+                200,
+                json!({"ok": true, "id": "bot-7", "service_config": {"api_key": "x"}}),
+            )
+        }
+    })
+    .await
+}
+
+fn remove_action(peer_id: &str, force: bool) -> HubBotAction {
+    parse_tool_call("remove_peer", &json!({"peer_id": peer_id, "force": force})).expect("parse")
+}
+
+fn profile_action(args: Value) -> HubBotAction {
+    parse_tool_call("update_peer_profile", &args).expect("parse")
+}
+
+#[test]
+fn peer_lifecycle_tools_are_destructive_core_and_always_confirmed() {
+    use crate::approval_policy::{
+        ActionRiskLevel, ApprovalPolicyLimit, classify_tool_risk, needs_human_approval,
+    };
+    for name in ["remove_peer", "update_peer_profile"] {
+        let spec = tool_spec(name).expect("registered");
+        assert_eq!(spec.surface, ToolSurface::Core);
+        assert_eq!(classify_tool_risk(name), ActionRiskLevel::Destructive);
+        assert!(needs_human_approval(
+            classify_tool_risk(name),
+            ApprovalPolicyLimit::AllowLowWrite
+        ));
+    }
+    let peers = parse_peer_infos(&lifecycle_rows("offline"));
+    for action in [
+        remove_action("리서처", false),
+        profile_action(json!({"peer_id": "리서처", "role": "reviewer"})),
+    ] {
+        assert_eq!(action.action_kind(), ACTION_PEER_INFRA);
+        // Confirmation is forced even when the workspace turns it off.
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_REQUIRE_CONFIRMATION
+        );
+        assert_eq!(
+            evaluate_action(&action, &peers, false, true, true, true),
+            DECISION_DENY
+        );
+    }
+}
+
+#[tokio::test]
+async fn peer_lifecycle_refuses_hubbot_humans_unknown_and_ambiguous_without_mutating() {
+    let mut rows = lifecycle_rows("offline");
+    rows.push(json!({"id": "bot-8", "alias": "쌍둥이", "status": "offline"}));
+    rows.push(json!({"id": "bot-9", "display_name": "쌍둥이", "status": "offline"}));
+    let (client, server) = lifecycle_server(rows.clone()).await;
+    let ctx = lifecycle_ctx(rows);
+    let peers = parse_peer_infos(&ctx.peers);
+    for (target, expected) in [
+        ("hubbot", "예약 피어"),
+        ("허브봇", "예약 피어"),
+        ("person-1", "사람 계정"),
+        ("대표", "사람 계정"),
+        ("없는봇", "찾을 수 없습니다"),
+        ("쌍둥이", "여러 개"),
+    ] {
+        for action in [
+            remove_action(target, true),
+            profile_action(json!({"peer_id": target, "role": "reviewer"})),
+        ] {
+            let staged = action_preflight_error(&action, &ctx, "human").expect("refusal");
+            assert!(staged.contains(expected), "{target}: {staged}");
+            let result = execute_broker_action(&action, &client, &ctx, "human").await;
+            assert!(!result.ok);
+            assert!(result.message.contains(expected), "{}", result.message);
+            if evaluate_action(&action, &peers, true, false, false, false) == DECISION_DENY {
+                assert!(denial_message(&action, &peers).contains(expected));
+            }
+        }
+    }
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+}
+
+#[tokio::test]
+async fn remove_peer_refuses_online_target_without_force() {
+    let rows = lifecycle_rows("online");
+    let (client, server) = lifecycle_server(rows.clone()).await;
+    let ctx = lifecycle_ctx(rows);
+    let action = remove_action("리서처", false);
+    let refusal = action_preflight_error(&action, &ctx, "human").expect("refusal");
+    assert!(refusal.contains("지금 온라인") && refusal.contains("force: true"));
+    // A card staged while offline cannot delete a peer that came online since.
+    let stale = lifecycle_ctx(lifecycle_rows("offline"));
+    let result = execute_broker_action(&action, &client, &stale, "human").await;
+    assert!(!result.ok, "{}", result.message);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET")
+    );
+}
+
+#[tokio::test]
+async fn remove_peer_soft_deletes_offline_peer_and_returns_restore_guidance() {
+    let rows = lifecycle_rows("offline");
+    let (client, server) = lifecycle_server(rows.clone()).await;
+    let ctx = lifecycle_ctx(rows);
+    // `force` on an offline target is dropped at staging.
+    let mut action = remove_action("리서처", true);
+    let refusal = action_live_preflight_pinning_alias(&mut action, &ctx, &client, "human").await;
+    assert_eq!(refusal, None);
+    assert_eq!(action, remove_action("bot-7", false));
+    let peers = parse_peer_infos(&ctx.peers);
+    let preview = action_preview_lines_with_context(&action, &peers, Some(&ctx)).join("\n");
+    assert!(
+        preview.contains("리서처") && preview.contains("ID: bot-7"),
+        "{preview}"
+    );
+    assert!(preview.contains("미전달 메시지는 삭제됩니다.") && !preview.contains("지금 온라인"));
+    assert!(preview.contains("웹 봇 관리 → 삭제된 봇 → 복구"));
+    assert!(preview.contains("모바일: 봇·설정 → 삭제된 봇 복구"));
+    assert!(!preview.contains("deleted_peers") && !preview.contains("/api/peers/deleted"));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(
+        result.data["restore_endpoint"],
+        "POST /api/peers/deleted/bot-7/restore"
+    );
+    assert_eq!(
+        result.data["list_deleted_endpoint"],
+        "GET /api/peers/deleted"
+    );
+    assert!(result.message.contains("웹 봇 관리 → 삭제된 봇 → 복구"));
+    assert!(
+        !result.message.contains("deleted_peers") && !result.message.contains("/api/peers/deleted")
+    );
+    let last = server.requests().pop().expect("request");
+    assert_eq!(
+        (last.method.as_str(), last.path.as_str()),
+        ("DELETE", "/api/peers/bot-7")
+    );
+}
+
+#[tokio::test]
+async fn remove_peer_force_warns_online_and_sends_force_flag() {
+    let rows = lifecycle_rows("online");
+    let (client, server) = lifecycle_server(rows.clone()).await;
+    let ctx = lifecycle_ctx(rows);
+    let mut action = remove_action("리서처", true);
+    assert_eq!(
+        action_live_preflight_pinning_alias(&mut action, &ctx, &client, "human").await,
+        None
+    );
+    let peers = parse_peer_infos(&ctx.peers);
+    for preview in [
+        action_preview_lines_with_context(&action, &peers, Some(&ctx)).join("\n"),
+        action_preview_lines(&action, &peers).join("\n"),
+    ] {
+        assert!(preview.contains("지금 온라인"), "{preview}");
+    }
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(
+        server.requests().pop().expect("request").path,
+        "/api/peers/bot-7?force=1"
+    );
+}
+
+#[test]
+fn remove_peer_host_with_online_child_needs_force_and_warns_cascade() {
+    let ctx = lifecycle_ctx(vec![
+        json!({"id": "host-1", "alias": "랩", "kind": "openbot-host", "status": "offline"}),
+        json!({"id": "child-1", "alias": "하위", "host_id": "host-1", "status": "online"}),
+    ]);
+    let peers = parse_peer_infos(&ctx.peers);
+    assert!(action_preflight_error(&remove_action("랩", false), &ctx, "human").is_some());
+    let preview = action_preview_lines_with_context(&remove_action("랩", true), &peers, Some(&ctx))
+        .join("\n");
+    assert!(preview.contains("지금 온라인"), "{preview}");
+    assert!(preview.contains("하위 봇 1개도 함께 삭제"), "{preview}");
+}
+
+#[test]
+fn update_peer_profile_refuses_invalid_patches() {
+    let mut rows = lifecycle_rows("offline");
+    rows.push(json!({"id": "bot-8", "alias": "분석가", "status": "offline"}));
+    let ctx = lifecycle_ctx(rows);
+    for (args, expected) in [
+        (json!({"peer_id": "bot-7"}), "하나 이상"),
+        (json!({"peer_id": "bot-7", "role": "  "}), "하나 이상"),
+        (json!({"peer_id": "bot-7", "role": " HuMan "}), "human"),
+        (
+            json!({"peer_id": "bot-7", "alias": "분석가"}),
+            "이미 다른 피어",
+        ),
+        (
+            json!({"peer_id": "bot-7", "alias": "hubbot"}),
+            "예약된 이름",
+        ),
+        (json!({"peer_id": "bot-7", "alias": "human"}), "예약된 이름"),
+        (json!({"peer_id": "bot-7", "summary": "a\nb"}), "제어 문자"),
+    ] {
+        let action = profile_action(args.clone());
+        let refusal = action_preflight_error(&action, &ctx, "human").expect("refusal");
+        assert!(refusal.contains(expected), "{args}: {refusal}");
+    }
+    for field in [
+        "capability_hint",
+        "service_config",
+        "managed",
+        "muted",
+        "voice_id",
+    ] {
+        let error = parse_tool_call(
+            "update_peer_profile",
+            &json!({"peer_id": "bot-7", "role": "reviewer", field: "x"}),
+        )
+        .expect_err("out-of-scope field");
+        assert!(error.contains(field), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn update_peer_profile_previews_diff_and_patches_only_given_fields() {
+    let rows = lifecycle_rows("online");
+    let (client, server) = lifecycle_server(rows.clone()).await;
+    let ctx = lifecycle_ctx(rows);
+    let mut action = profile_action(
+        json!({"peer_id": "리서처", "role": " reviewer ", "alias": null, "capability_hint": null}),
+    );
+    assert_eq!(
+        action_live_preflight_pinning_alias(&mut action, &ctx, &client, "human").await,
+        None
+    );
+    let peers = parse_peer_infos(&ctx.peers);
+    let preview = action_preview_lines_with_context(&action, &peers, Some(&ctx)).join("\n");
+    assert!(
+        preview.contains("리서처") && preview.contains("ID: bot-7"),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("현재 역할 → 새 역할: worker → reviewer"),
+        "{preview}"
+    );
+    assert!(
+        !preview.contains("새 별칭") && !preview.contains("새 소개"),
+        "{preview}"
+    );
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(!result.data.to_string().contains("api_key"));
+    let last = server.requests().pop().expect("request");
+    assert_eq!(
+        (last.method.as_str(), last.path.as_str()),
+        ("PATCH", "/api/peers/bot-7")
+    );
+    let body: Value = serde_json::from_str(&last.body).expect("body");
+    assert_eq!(body, json!({"role": "reviewer"}));
 }

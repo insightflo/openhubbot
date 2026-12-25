@@ -255,7 +255,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     license: "Clean-room (AGPL-3.0)",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "실제로 반복되는 업무가 있을 때만 새 봇이나 역할 변경을 설계하고, 책임 범위·제외 범위·말투·부르는 조건을 정리한 뒤 봇 목록에서 반영 여부를 다시 확인합니다.",
-    prompt: "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다.",
+    prompt: "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다. 기존 봇의 별칭·역할·소개 수정은 update_peer_profile(확인 카드 필요, hubbot·사람 계정 제외)을 쓴다.",
   },
   {
     id: "hubbot_onboarding",
