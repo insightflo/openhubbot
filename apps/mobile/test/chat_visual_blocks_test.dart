@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:peers_bridge_mobile/widgets/chat_chart_relaxed_json.dart';
 import 'package:peers_bridge_mobile/widgets/chat_visual_blocks.dart';
 
 const String _barChartJson = '''
