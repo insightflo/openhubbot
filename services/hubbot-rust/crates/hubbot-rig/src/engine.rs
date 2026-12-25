@@ -8814,7 +8814,7 @@ impl HubBotEngine {
                         "방금 응답은 실제 도구를 호출하지 않고 확인·실행 완료 문구만 텍스트로 작성했습니다. \
                          실행 전 확인 카드와 실제 실행 결과는 시스템이 도구 호출을 받아 자동으로 처리합니다. \
                          완료 문구나 확인 문구를 직접 쓰지 말고 지금 즉시 해당하는 실행 도구 \
-                         (add_host_cli_bot, register_host_agent, create_room, update_room, delete_room, \
+                         (add_host_cli_bot, register_host_agent, remove_peer, update_peer_profile, create_room, update_room, delete_room, \
                          create_and_assign_task, update_task, send_message_to_bot 등)를 호출하세요."
                             .to_owned(),
                     ));

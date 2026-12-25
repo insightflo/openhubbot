@@ -818,6 +818,20 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
+    RemovePeer {
+        peer_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    UpdatePeerProfile {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     UpdateRoom {
         room_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1003,6 +1017,8 @@ impl HubBotAction {
             Self::ListHostCapabilities { .. } => "list_host_capabilities",
             Self::RegisterHostAgent { .. } => "register_host_agent",
             Self::AddHostCliBot { .. } => "add_host_cli_bot",
+            Self::RemovePeer { .. } => "remove_peer",
+            Self::UpdatePeerProfile { .. } => "update_peer_profile",
             Self::UpdateRoom { .. } => "update_room",
             Self::DeleteRoom { .. } => "delete_room",
             Self::TodoWrite { .. } => "todo_write",
@@ -1076,7 +1092,9 @@ impl HubBotAction {
             | Self::InterruptPeer { .. }
             | Self::ReconnectBot { .. }
             | Self::RegisterHostAgent { .. }
-            | Self::AddHostCliBot { .. } => ACTION_PEER_INFRA,
+            | Self::AddHostCliBot { .. }
+            | Self::RemovePeer { .. }
+            | Self::UpdatePeerProfile { .. } => ACTION_PEER_INFRA,
             Self::CreateRoom { .. }
             | Self::CreateRoutine { .. }
             | Self::UpdateRoutine { .. }
@@ -1109,7 +1127,10 @@ impl HubBotAction {
                 let target = task_owner_target(bot_id.as_deref());
                 (target != HUBBOT_ID).then_some(target)
             }
-            Self::UpdatePeer { peer_id } | Self::InterruptPeer { peer_id, .. } => Some(peer_id),
+            Self::UpdatePeer { peer_id }
+            | Self::InterruptPeer { peer_id, .. }
+            | Self::RemovePeer { peer_id, .. }
+            | Self::UpdatePeerProfile { peer_id, .. } => Some(peer_id),
             Self::RegisterHostAgent { host_id, .. } | Self::AddHostCliBot { host_id, .. } => {
                 Some(host_id)
             }
@@ -1188,8 +1209,8 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (48) are advertised by default on foreground chat and
-/// background turns. `Extended` tools (26) remain fully registered for
+/// `Core` tools (50) are advertised by default on foreground chat and
+/// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1321,7 +1342,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 71-tool HubBot surface, in the same order as
+/// The complete 73-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1539,6 +1560,13 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         ACTION_PEER_INFRA,
         false,
     ),
+    mutation("remove_peer", ToolSurface::Core, ACTION_PEER_INFRA, false),
+    mutation(
+        "update_peer_profile",
+        ToolSurface::Core,
+        ACTION_PEER_INFRA,
+        false,
+    ),
     mutation(
         "create_watcher",
         ToolSurface::Core,
@@ -1626,7 +1654,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 48-tool Core surface, preserving
+/// LLM tool definitions for the default 50-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1636,7 +1664,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 48-tool Core surface when `extended_tools` is `false`, or all 71 tools
+/// the 50-tool Core surface when `extended_tools` is `false`, or all 73 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -2463,6 +2491,30 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
+            "remove_peer",
+            "더 이상 쓰지 않는 봇·호스트를 삭제합니다(복원 가능한 소프트 삭제, 사람 확인 필수). hubbot과 사람 계정은 삭제할 수 없습니다. 대상이 온라인이면 먼저 사용자에게 알리고, 그래도 삭제하길 원할 때만 force=true로 다시 호출하세요.",
+            schema_object(
+                json!({
+                    "peer_id": str_schema("삭제할 봇/호스트 id 또는 별칭"),
+                    "force": bool_schema("온라인 대상도 삭제(사용자가 명시한 경우만 true)"),
+                }),
+                &["peer_id"],
+            ),
+        ),
+        tool_def(
+            "update_peer_profile",
+            "봇·호스트의 별칭(alias)·역할(role)·소개(summary)만 수정합니다(사람 확인 필수). hubbot과 사람 계정은 대상이 아니며 role을 human으로 바꿀 수 없습니다. 바꿀 필드만 보내세요.",
+            schema_object(
+                json!({
+                    "peer_id": str_schema("수정할 봇/호스트 id 또는 별칭"),
+                    "alias": opt_str_schema("새 별칭(최대 64자)"),
+                    "role": opt_str_schema("새 역할 태그(최대 64자, human 불가)"),
+                    "summary": opt_str_schema("새 한 줄 소개(최대 500자)"),
+                }),
+                &["peer_id"],
+            ),
+        ),
+        tool_def(
             "delete_room",
             "그룹 대화방을 삭제(목록에서 숨김)합니다. 기존 메시지는 보존됩니다. 업무방(task:*)은 hide_task_room을 사용하세요.",
             schema_object(
@@ -3245,6 +3297,37 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             auto_approve: opt_bool(args, "auto_approve"),
             enabled: opt_bool(args, "enabled"),
         }),
+        "remove_peer" => Ok(HubBotAction::RemovePeer {
+            peer_id: opt_string_any(args, &["peer_id", "bot_id"])
+                .ok_or_else(|| format!("{name}: missing or empty `peer_id`"))?,
+            force: opt_bool(args, "force").unwrap_or(false),
+        }),
+        "update_peer_profile" => {
+            // Refuse out-of-scope fields instead of dropping them, so the model
+            // can never claim it changed `capability_hint`, mute flags, etc.
+            if let Some(key) = args.as_object().and_then(|map| {
+                map.iter()
+                    .find(|(key, value)| {
+                        !value.is_null()
+                            && !matches!(
+                                key.as_str(),
+                                "peer_id" | "bot_id" | "alias" | "role" | "summary"
+                            )
+                    })
+                    .map(|(key, _)| key)
+            }) {
+                return Err(format!(
+                    "{name}: unsupported field `{key}` (only alias, role, summary can be changed)"
+                ));
+            }
+            Ok(HubBotAction::UpdatePeerProfile {
+                peer_id: opt_string_any(args, &["peer_id", "bot_id"])
+                    .ok_or_else(|| format!("{name}: missing or empty `peer_id`"))?,
+                alias: opt_string(args, "alias"),
+                role: opt_string(args, "role"),
+                summary: opt_string(args, "summary"),
+            })
+        }
         "update_room" => Ok(HubBotAction::UpdateRoom {
             room_id: opt_string_any(args, &["room_id", "room"])
                 .ok_or_else(|| format!("{name}: missing or empty `room_id`"))?,
@@ -3641,6 +3724,18 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::HideTaskRoom { task_id } => positive_id(*task_id),
         HubBotAction::UpdatePeer { peer_id } | HubBotAction::InterruptPeer { peer_id, .. } => {
             nonblank(peer_id)
+        }
+        HubBotAction::RemovePeer { peer_id, .. } => nonblank(peer_id),
+        HubBotAction::UpdatePeerProfile {
+            peer_id,
+            alias,
+            role,
+            summary,
+        } => {
+            nonblank(peer_id)
+                && [alias, role, summary]
+                    .into_iter()
+                    .any(|field| field.as_deref().is_some_and(nonblank))
         }
         HubBotAction::ReconnectBot { bot_id, mode } => {
             nonblank(bot_id) && matches!(mode.as_str(), "restart" | "probe")
@@ -4077,6 +4172,8 @@ pub fn evaluate_action(
                     | HubBotAction::UpdateCustomSkill { .. }
                     | HubBotAction::RegisterHostAgent { .. }
                     | HubBotAction::AddHostCliBot { .. }
+                    | HubBotAction::RemovePeer { .. }
+                    | HubBotAction::UpdatePeerProfile { .. }
             ),
         is_confirmed,
         is_unattended_routine,
@@ -4429,6 +4526,285 @@ fn merged_room_members(
         return Err("참여자는 최대 64명까지 지정할 수 있습니다.".to_owned());
     }
     Ok(resolved)
+}
+
+const PEER_PROFILE_SUMMARY_MAX_CHARS: usize = 500;
+
+/// Resolve the one peer a HubBot lifecycle action (`remove_peer`,
+/// `update_peer_profile`) may mutate. Exact id wins, then a unique current
+/// identity, then a unique former alias. HubBot, humans, ambiguous names, and
+/// ids that could alter the request path are refused.
+fn peer_lifecycle_target<'a>(target: &str, peers: &'a [PeerInfo]) -> Result<&'a PeerInfo, String> {
+    const RESERVED: &str = "⛔ 허브봇(hubbot)은 내장 예약 피어라 삭제·수정할 수 없습니다.";
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Err("⛔ 대상 봇·호스트를 지정해 주세요.".to_owned());
+    }
+    if is_hubbot_owner_target(needle) {
+        return Err(RESERVED.to_owned());
+    }
+    let is_current = |peer: &&PeerInfo| {
+        [
+            Some(peer.id.as_str()),
+            peer.alias.as_deref(),
+            peer.display_name.as_deref(),
+            peer.agent_name.as_deref(),
+            peer.name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().eq_ignore_ascii_case(needle))
+    };
+    let mut matches: Vec<&PeerInfo> = peers.iter().filter(|peer| peer.id == needle).collect();
+    if matches.is_empty() {
+        matches = peers.iter().filter(is_current).collect();
+    }
+    if matches.is_empty() {
+        matches = peers
+            .iter()
+            .filter(|peer| peer.matches_target(needle))
+            .collect();
+    }
+    let peer = match matches.as_slice() {
+        [] => return Err(format!("⛔ 대상({needle})을(를) 찾을 수 없습니다.")),
+        [peer] => *peer,
+        several => {
+            let candidates = several
+                .iter()
+                .map(|peer| format!("{} (ID: {})", peer.display_label(), peer.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "⛔ '{needle}'에 해당하는 대상이 여러 개입니다: {candidates}. ID로 지정해 주세요."
+            ));
+        }
+    };
+    match classify_peer_info(peer) {
+        TARGET_HUBBOT => return Err(RESERVED.to_owned()),
+        TARGET_HUMAN => {
+            return Err(format!(
+                "⛔ {}은(는) 사람 계정이라 삭제·수정할 수 없습니다.",
+                peer.display_label()
+            ));
+        }
+        _ => {}
+    }
+    let id = peer.id.as_str();
+    if id.trim().is_empty() || matches!(id, "." | "..") || id.contains(['/', '\\']) {
+        return Err(format!("⛔ 대상({needle})의 ID 형식이 올바르지 않습니다."));
+    }
+    Ok(peer)
+}
+
+fn peer_is_online(peer: &PeerInfo) -> bool {
+    peer.status
+        .as_deref()
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("online"))
+}
+
+/// Bots the broker cascades away when `host` is deleted.
+fn peer_children<'a>(host: &PeerInfo, peers: &'a [PeerInfo]) -> Vec<&'a PeerInfo> {
+    peers
+        .iter()
+        .filter(|peer| peer.host_id.as_deref() == Some(host.id.as_str()))
+        .collect()
+}
+
+/// Whether deleting `peer` would cut off something that is connected now.
+fn peer_removal_hits_online(peer: &PeerInfo, peers: &[PeerInfo]) -> bool {
+    peer_is_online(peer) || peer_children(peer, peers).into_iter().any(peer_is_online)
+}
+
+/// The trimmed `PATCH` body for a profile update: only the provided fields.
+fn peer_profile_patch(
+    peer: &PeerInfo,
+    peers: &[PeerInfo],
+    alias: Option<&str>,
+    role: Option<&str>,
+    summary: Option<&str>,
+) -> Result<Map<String, Value>, String> {
+    let mut patch = Map::new();
+    for (key, label, value, max_chars) in [
+        ("alias", "별칭", alias, 64),
+        ("role", "역할", role, 64),
+        ("summary", "소개", summary, PEER_PROFILE_SUMMARY_MAX_CHARS),
+    ] {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if value.chars().any(char::is_control) {
+            return Err(format!(
+                "⛔ {label}에는 줄바꿈 같은 제어 문자를 쓸 수 없습니다."
+            ));
+        }
+        if value.chars().count() > max_chars {
+            return Err(format!(
+                "⛔ {label}은(는) 최대 {max_chars}자까지 지정할 수 있습니다."
+            ));
+        }
+        patch.insert(key.to_owned(), json!(value));
+    }
+    if patch.is_empty() {
+        return Err("⛔ 바꿀 별칭·역할·소개 중 하나 이상을 지정해 주세요.".to_owned());
+    }
+    if patch
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case("human"))
+    {
+        return Err("⛔ 봇·호스트의 역할을 human(사람)으로 바꿀 수 없습니다.".to_owned());
+    }
+    if let Some(alias) = patch.get("alias").and_then(Value::as_str) {
+        if let Some(error) = alias_preflight_error(alias) {
+            return Err(error);
+        }
+        if alias.eq_ignore_ascii_case("human") || alias.eq_ignore_ascii_case("dashboard") {
+            return Err(format!(
+                "⛔ '{alias}'은(는) 예약된 이름이라 별칭으로 쓸 수 없습니다."
+            ));
+        }
+        if peers.iter().any(|other| {
+            other.id != peer.id
+                && (other.id.eq_ignore_ascii_case(alias)
+                    || other
+                        .alias
+                        .as_deref()
+                        .is_some_and(|used| used.eq_ignore_ascii_case(alias)))
+        }) {
+            return Err(format!(
+                "⛔ 별칭 '{alias}'은(는) 이미 다른 피어가 사용 중입니다."
+            ));
+        }
+    }
+    Ok(patch)
+}
+
+/// HubBot-path guard shared by staging, confirmation cards, and execution.
+/// Direct dashboard `PATCH`/`DELETE /api/peers/:id` does not go through it.
+fn peer_lifecycle_error(action: &HubBotAction, peers: &[PeerInfo]) -> Option<String> {
+    match action {
+        HubBotAction::RemovePeer { peer_id, force } => {
+            match peer_lifecycle_target(peer_id, peers) {
+                Ok(peer) if !force && peer_removal_hits_online(peer, peers) => Some(format!(
+                    "⛔ {}은(는) 지금 온라인(또는 하위 봇이 온라인)이라 삭제하지 않았습니다. 사용자가 온라인 상태를 알고도 삭제를 원하면 force: true로 다시 호출해 확인 카드를 받으세요.",
+                    peer.display_label()
+                )),
+                Ok(_) => None,
+                Err(error) => Some(error),
+            }
+        }
+        HubBotAction::UpdatePeerProfile {
+            peer_id,
+            alias,
+            role,
+            summary,
+        } => peer_lifecycle_target(peer_id, peers)
+            .and_then(|peer| {
+                peer_profile_patch(
+                    peer,
+                    peers,
+                    alias.as_deref(),
+                    role.as_deref(),
+                    summary.as_deref(),
+                )
+            })
+            .err(),
+        _ => None,
+    }
+}
+
+fn peer_lifecycle_summary(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+    let (peer_id, verb) = match action {
+        HubBotAction::RemovePeer { peer_id, .. } => (peer_id, "을(를) 삭제합니다"),
+        HubBotAction::UpdatePeerProfile { peer_id, .. } => (peer_id, "의 프로필을 수정합니다"),
+        _ => return String::new(),
+    };
+    match peer_lifecycle_target(peer_id, peers) {
+        Ok(peer) => format!(
+            "'{}' (ID: {}){verb}",
+            clip_chars(&peer.display_label(), 60),
+            peer.id
+        ),
+        Err(_) => format!("'{}'{verb}", clip_chars(peer_id, 60)),
+    }
+}
+
+/// Confirmation-card detail lines for `remove_peer` / `update_peer_profile`.
+fn peer_lifecycle_preview(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<String> {
+    let target = match action {
+        HubBotAction::RemovePeer { peer_id, .. }
+        | HubBotAction::UpdatePeerProfile { peer_id, .. } => peer_lifecycle_target(peer_id, peers),
+        _ => return Vec::new(),
+    };
+    let peer = match target {
+        Ok(peer) => peer,
+        Err(error) => return vec![error],
+    };
+    let shown = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| clip_chars(value, PEER_PROFILE_SUMMARY_MAX_CHARS))
+            .unwrap_or_else(|| "(없음)".to_owned())
+    };
+    let mut lines = vec![format!(
+        "대상: {} · 별칭: {} · ID: {}",
+        clip_chars(&peer.display_label(), 60),
+        shown(peer.alias.as_deref()),
+        peer.id
+    )];
+    match action {
+        HubBotAction::RemovePeer { force, .. } => {
+            // Staging clears `force` for offline targets, so a surviving
+            // `force` means the live broker reported it online.
+            if *force || peer_removal_hits_online(peer, peers) {
+                lines.push(
+                    "⚠️ 지금 온라인 — 삭제하면 연결이 즉시 끊기고 접속 토큰이 폐기됩니다."
+                        .to_owned(),
+                );
+            }
+            let children = peer_children(peer, peers);
+            if !children.is_empty() {
+                let names = children
+                    .iter()
+                    .map(|child| child.display_label())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "⚠️ 하위 봇 {}개도 함께 삭제되며 하위 봇은 복원 보관함에 남지 않습니다: {}",
+                    children.len(),
+                    clip_chars(&names, 200)
+                ));
+            }
+            lines.push(
+                "소프트 삭제: deleted_peers 보관함에 최근 50개까지 보관합니다. 미전달 메시지는 삭제됩니다."
+                    .to_owned(),
+            );
+            lines.push(format!("복원: POST /api/peers/deleted/{}/restore", peer.id));
+        }
+        HubBotAction::UpdatePeerProfile {
+            alias,
+            role,
+            summary,
+            ..
+        } => {
+            for (label, old, new) in [
+                ("별칭", &peer.alias, alias),
+                ("역할", &peer.role, role),
+                ("소개", &peer.summary, summary),
+            ] {
+                if let Some(new) = new.as_deref().map(str::trim).filter(|new| !new.is_empty()) {
+                    lines.push(format!(
+                        "현재 {label} → 새 {label}: {} → {}",
+                        shown(old.as_deref()),
+                        shown(Some(new))
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
 }
 
 /// Resolve an `openbot-host` peer target by id/alias/display/agent name.
@@ -5212,6 +5588,9 @@ fn action_summary_plain(
     user_tz: Option<&str>,
 ) -> String {
     match action {
+        HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
+            peer_lifecycle_summary(action, peers)
+        }
         HubBotAction::ListPeers => "피어 상태를 조회합니다".to_owned(),
         HubBotAction::ListRooms { .. } => "채팅방 목록을 조회합니다".to_owned(),
         HubBotAction::ReadRoomMessages { room_id, peer, .. } => {
@@ -5861,6 +6240,9 @@ fn action_preview_lines_with_room_context(
             ));
         }
         HubBotAction::ListHostCapabilities { .. } => {}
+        HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
+            lines.extend(peer_lifecycle_preview(action, &ctx_peers));
+        }
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
@@ -5991,6 +6373,9 @@ fn action_preview_lines_plain(
     user_tz: Option<&str>,
 ) -> Vec<String> {
     match action {
+        HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
+            lines.extend(peer_lifecycle_preview(action, peers));
+        }
         HubBotAction::CreateReport {
             title,
             category,
@@ -6673,6 +7058,9 @@ fn host_children_labels(host: &PeerInfo, peers: &[PeerInfo]) -> Vec<String> {
 
 /// Explain a policy denial without exposing internal identifiers.
 pub fn denial_message(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+    if let Some(error) = peer_lifecycle_error(action, peers) {
+        return error;
+    }
     if let Some(target) = action.primary_target() {
         let target_class = classify_target_peer(target, peers);
         let label = peer_label_for(target, peers);
@@ -8509,6 +8897,9 @@ pub fn action_preflight_error(
             &peers,
         ),
         HubBotAction::DeleteRoom { room_id } => delete_room_preflight_error(room_id, &ctx.rooms),
+        HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
+            peer_lifecycle_error(action, &peers)
+        }
         _ => None,
     }
 }
@@ -8638,6 +9029,12 @@ pub(crate) async fn action_live_preflight_pinning_alias(
             "⛔ 현재 대기 중인 승인 카드가 없어 승인 카드 #{approval_id}을(를) 처리할 수 없습니다. 추가 조회 없이 지금 바로 사용자에게 실행 불가 사유를 간결하게 안내해 주세요."
         ));
     }
+    if matches!(
+        action,
+        HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. }
+    ) {
+        return peer_lifecycle_live_preflight(action, broker).await;
+    }
     let host_target = match &*action {
         HubBotAction::RegisterHostAgent { host_id, .. }
         | HubBotAction::AddHostCliBot { host_id, .. } => host_id,
@@ -8690,6 +9087,114 @@ pub(crate) async fn action_live_preflight_pinning_alias(
             None
         }
         _ => None,
+    }
+}
+
+/// Re-check a lifecycle action against live peers, then pin the canonical id so
+/// the confirmation card and the confirmed run name the same peer. `force` is
+/// dropped for offline targets so it never outlives a card without the warning.
+async fn peer_lifecycle_live_preflight(
+    action: &mut HubBotAction,
+    broker: &BrokerClient,
+) -> Option<String> {
+    let live_peers = match broker.list_peers().await {
+        Ok(rows) => parse_peer_infos(&rows),
+        Err(_) => {
+            return Some(
+                "⛔ 대상의 현재 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_owned(),
+            );
+        }
+    };
+    if let Some(error) = peer_lifecycle_error(action, &live_peers) {
+        return Some(error);
+    }
+    match action {
+        HubBotAction::RemovePeer { peer_id, force } => {
+            if let Ok(peer) = peer_lifecycle_target(peer_id, &live_peers) {
+                *force = *force && peer_removal_hits_online(peer, &live_peers);
+                *peer_id = peer.id.clone();
+            }
+        }
+        HubBotAction::UpdatePeerProfile { peer_id, .. } => {
+            if let Ok(peer) = peer_lifecycle_target(peer_id, &live_peers) {
+                *peer_id = peer.id.clone();
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Execute `remove_peer` / `update_peer_profile` after re-running the guard
+/// against the broker's live peer list.
+async fn execute_peer_lifecycle(
+    action: &HubBotAction,
+    broker: &BrokerClient,
+) -> ActionExecutionResult {
+    let (verb, peer_id) = match action {
+        HubBotAction::RemovePeer { peer_id, .. } => ("피어 삭제", peer_id),
+        HubBotAction::UpdatePeerProfile { peer_id, .. } => ("피어 프로필 수정", peer_id),
+        _ => return ActionExecutionResult::failure("지원하지 않는 피어 작업입니다."),
+    };
+    let live_peers = match broker.list_peers().await {
+        Ok(rows) => parse_peer_infos(&rows),
+        Err(error) => return broker_error(verb, error),
+    };
+    if let Some(error) = peer_lifecycle_error(action, &live_peers) {
+        return ActionExecutionResult::failure(error);
+    }
+    let peer = match peer_lifecycle_target(peer_id, &live_peers) {
+        Ok(peer) => peer,
+        Err(error) => return ActionExecutionResult::failure(error),
+    };
+    let label = peer.display_label();
+    match action {
+        HubBotAction::RemovePeer { force, .. } => {
+            match broker.delete_peer(&peer.id, *force).await {
+                Ok(_) => {
+                    let restore = format!("POST /api/peers/deleted/{}/restore", peer.id);
+                    ActionExecutionResult::success(
+                        format!(
+                            "{label}을(를) 삭제했습니다. 소프트 삭제라 deleted_peers 보관함(최근 50개)에서 복원할 수 있습니다: {restore} (목록: GET /api/peers/deleted)"
+                        ),
+                        json!({
+                            "ok": true,
+                            "id": peer.id,
+                            "soft_deleted": true,
+                            "restore_endpoint": restore,
+                            "list_deleted_endpoint": "GET /api/peers/deleted",
+                            "note": "소프트 삭제입니다. deleted_peers에 최근 50개까지 보관합니다.",
+                        }),
+                    )
+                }
+                Err(error) => broker_error(verb, error),
+            }
+        }
+        HubBotAction::UpdatePeerProfile {
+            alias,
+            role,
+            summary,
+            ..
+        } => {
+            let patch = match peer_profile_patch(
+                peer,
+                &live_peers,
+                alias.as_deref(),
+                role.as_deref(),
+                summary.as_deref(),
+            ) {
+                Ok(patch) => Value::Object(patch),
+                Err(error) => return ActionExecutionResult::failure(error),
+            };
+            match broker.patch_peer(&peer.id, &patch).await {
+                Ok(_) => ActionExecutionResult::success(
+                    format!("{label}의 프로필을 수정했습니다."),
+                    json!({"ok": true, "id": peer.id, "updated": patch}),
+                ),
+                Err(error) => broker_error(verb, error),
+            }
+        }
+        _ => ActionExecutionResult::failure("지원하지 않는 피어 작업입니다."),
     }
 }
 
@@ -10163,6 +10668,9 @@ pub async fn execute_broker_action_with_jobs(
             }
             Err(error) => broker_error("완료 업무방 일괄 숨김", error),
         },
+        HubBotAction::RemovePeer { .. } | HubBotAction::UpdatePeerProfile { .. } => {
+            execute_peer_lifecycle(action, broker).await
+        }
         HubBotAction::UpdatePeer { peer_id } => {
             let target = resolve_peer_id(peer_id, &peers);
             match broker.update_peer(&target).await {
@@ -11690,6 +12198,8 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "decide_approval" => json!({"approval_id": 1, "decision": "approve"}),
         "register_host_agent" => json!({"host_id": "host-1", "agent_id": "agent-1"}),
         "add_host_cli_bot" => json!({"host_id": "host-1", "alias": "a", "cli": "claude"}),
+        "remove_peer" => json!({"peer_id": "bot-1"}),
+        "update_peer_profile" => json!({"peer_id": "bot-1", "role": "reviewer"}),
         "update_room" => json!({"room_id": "room-1"}),
         "delete_room" => json!({"room_id": "room-1"}),
         "create_watcher" => json!({"name": "n", "url": "https://example.com/feed"}),
