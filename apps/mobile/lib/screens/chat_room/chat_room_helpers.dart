@@ -221,3 +221,37 @@ int estimateReadingMinutes(String text) {
   if (len <= 0) return 1;
   return math.max(1, (len / 500).ceil());
 }
+
+/// Stands in for the typing rows that did not fit.
+class _MoreTypingPill extends StatelessWidget {
+  const _MoreTypingPill({required this.s, required this.count});
+
+  final AppStrings s;
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+        decoration: BoxDecoration(
+          color: isDark
+              ? AppColors.darkCard
+              : Colors.black.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(999),
+          border: isDark ? Border.all(color: AppColors.darkBorder) : null,
+        ),
+        child: Text(
+          s.t('외 $count명 답변 준비 중…', '+$count more preparing replies…'),
+          style: TextStyle(
+            fontSize: 11,
+            color: cs.onSurface.withValues(alpha: isDark ? 0.80 : 0.78),
+          ),
+        ),
+      ),
+    );
+  }
+}

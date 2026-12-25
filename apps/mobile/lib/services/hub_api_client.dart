@@ -1763,35 +1763,41 @@ class HubApiClient {
   /// Lists durable HubBot background jobs (`GET /hubbot/jobs`).
   ///
   /// Older hubs without the route degrade cleanly to an empty list and `'bun'`
-  /// runtime so the 5th ops tab renders its calm empty state.
+  /// runtime. With [cards] the hub returns the rows behind the chat job cards.
   Future<HubBotJobsResult> fetchHubBotJobs({
     String? status,
     int limit = 50,
+    bool cards = false,
   }) async {
     final cleanStatus = status?.trim();
     final query = <String, String>{
       'limit': '${limit.clamp(1, 500)}',
       if (cleanStatus != null && cleanStatus.isNotEmpty) 'status': cleanStatus,
+      if (cards) 'view': 'card',
     };
     try {
       final data = await _requestHubBot('GET', '/hubbot/jobs', query: query);
       return HubBotJobsResult.fromJson(data);
     } on HubApiException catch (e) {
-      if (_isMissingRoute(e)) {
-        return const HubBotJobsResult(jobs: <HubBotJob>[], runtime: 'bun');
-      }
-      rethrow;
+      if (!_isMissingRoute(e)) rethrow;
+      return const HubBotJobsResult();
     }
   }
 
-  /// Sends a mid-flight steering note to an active background job
-  /// (`POST /hubbot/jobs/:id/message`).
-  Future<HubBotJob> messageHubBotJob(int jobId, String message) async {
-    final trimmed = message.trim();
+  /// Sends a mid-flight steering note (`POST /hubbot/jobs/:id/message`).
+  /// [acceptDirection] says the part flagged as off the request is fine.
+  Future<HubBotJob> messageHubBotJob(
+    int jobId,
+    String message, {
+    bool acceptDirection = false,
+  }) async {
     final data = await _requestHubBot(
       'POST',
       '/hubbot/jobs/$jobId/message',
-      body: <String, dynamic>{'message': trimmed},
+      body: <String, dynamic>{
+        'message': message.trim(),
+        if (acceptDirection) 'accept_direction': true,
+      },
     );
     return HubBotJob.fromJson(_firstMapPayload(data, const ['job', 'item']));
   }
@@ -1801,14 +1807,11 @@ class HubApiClient {
   /// Always sends an explicit JSON map body (`{'reason': ...}` or `{}`): a
   /// bodyless/chunked POST fails `req.json()` behind `cloudflared`.
   Future<HubBotJob> cancelHubBotJob(int jobId, {String? reason}) async {
-    final trimmedReason = reason?.trim() ?? '';
-    final payload = trimmedReason.isNotEmpty
-        ? <String, dynamic>{'reason': trimmedReason}
-        : const <String, dynamic>{};
+    final cleanReason = reason?.trim() ?? '';
     final data = await _requestHubBot(
       'POST',
       '/hubbot/jobs/$jobId/cancel',
-      body: payload,
+      body: <String, dynamic>{if (cleanReason.isNotEmpty) 'reason': cleanReason},
     );
     return HubBotJob.fromJson(_firstMapPayload(data, const ['job', 'item']));
   }

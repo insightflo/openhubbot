@@ -8,6 +8,7 @@ import '../widgets/link_safety_sheet.dart';
 import 'hub_api_client.dart';
 
 part 'demo_hub_client/demo_hub_seed_data.dart';
+part 'demo_hub_client/demo_job_cards.dart';
 
 /// Reserved hub identifier for the built-in interactive Demo Mode sandbox.
 const String kDemoHubId = '__demo_hub__';
@@ -197,6 +198,7 @@ class DemoHubApiClient extends HubApiClient {
   final List<HubBotMission> _hubBotMissions = <HubBotMission>[];
   final List<HubBotRoutine> _hubBotRoutines = <HubBotRoutine>[];
   final List<HubBotJob> _hubBotJobs = <HubBotJob>[];
+  final Set<int> _demoAcceptedJobIds = <int>{};
   final List<HubBotSkill> _hubBotSkills = <HubBotSkill>[];
   final List<HubBotEvolution> _hubBotEvolutions = <HubBotEvolution>[];
   HubBotDreamResult? _lastHubBotDream;
@@ -2504,15 +2506,13 @@ class DemoHubApiClient extends HubApiClient {
   Future<HubBotJobsResult> fetchHubBotJobs({
     String? status,
     int limit = 50,
+    bool cards = false,
   }) async {
+    if (cards) return HubBotJobsResult(cards: _demoJobCards());
     final cleanStatus = status?.trim().toLowerCase() ?? '';
-    final maxCount = limit.clamp(1, 500);
-    final filtered = cleanStatus.isEmpty
-        ? _hubBotJobs.take(maxCount).toList()
-        : _hubBotJobs
-              .where((j) => j.normalizedStatus == cleanStatus)
-              .take(maxCount)
-              .toList();
+    final filtered = _hubBotJobs
+        .where((j) => cleanStatus.isEmpty || j.normalizedStatus == cleanStatus)
+        .take(limit.clamp(1, 500));
     return HubBotJobsResult(
       jobs: List<HubBotJob>.unmodifiable(filtered),
       runtime: _hubBotRuntimeMode == 'rust' ? 'rust-rig' : 'bun',
@@ -2520,7 +2520,11 @@ class DemoHubApiClient extends HubApiClient {
   }
 
   @override
-  Future<HubBotJob> messageHubBotJob(int jobId, String message) async {
+  Future<HubBotJob> messageHubBotJob(
+    int jobId,
+    String message, {
+    bool acceptDirection = false,
+  }) async {
     final clean = message.trim();
     if (clean.isEmpty) {
       throw HubApiException(
@@ -2528,13 +2532,7 @@ class DemoHubApiClient extends HubApiClient {
         statusCode: 400,
       );
     }
-    final index = _hubBotJobs.indexWhere((j) => j.id == jobId);
-    if (index < 0) {
-      throw HubApiException(
-        _t('작업을 찾을 수 없습니다.', 'Job not found.'),
-        statusCode: 404,
-      );
-    }
+    final index = _demoJobIndex(jobId);
     final current = _hubBotJobs[index];
     if (!current.isActive) {
       throw HubApiException(
@@ -2549,31 +2547,25 @@ class DemoHubApiClient extends HubApiClient {
       ]),
     );
     _hubBotJobs[index] = updated;
+    if (acceptDirection) _demoAcceptedJobIds.add(jobId);
     _emitSnapshot();
     return updated;
   }
 
   @override
   Future<HubBotJob> cancelHubBotJob(int jobId, {String? reason}) async {
-    final index = _hubBotJobs.indexWhere((j) => j.id == jobId);
-    if (index < 0) {
-      throw HubApiException(
-        _t('작업을 찾을 수 없습니다.', 'Job not found.'),
-        statusCode: 404,
-      );
-    }
+    final index = _demoJobIndex(jobId);
     final current = _hubBotJobs[index];
     if (current.isTerminal) {
       return current;
     }
-    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
     final cleanReason = reason?.trim() ?? '';
     final updated = current.copyWith(
       status: 'cancelled',
       error: cleanReason.isNotEmpty
           ? cleanReason
           : _t('운영자가 취소함', 'Cancelled by operator'),
-      finishedAt: nowMs,
+      finishedAt: DateTime.now().millisecondsSinceEpoch,
     );
     _hubBotJobs[index] = updated;
     _emitSnapshot();

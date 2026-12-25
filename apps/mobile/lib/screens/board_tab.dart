@@ -13,6 +13,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
+import 'board_tab/board_jobs_view.dart';
 import 'bot_schedule_view.dart';
 import 'chat_room_screen.dart';
 
@@ -1652,12 +1653,12 @@ class _BoardTabState extends State<BoardTab> {
         required String label,
         required String semanticLabel,
         Key? textKey,
-        int badgeCount = 0,
-        Key? badgeKey,
       }) {
         final selected = _boardMode == mode;
         final fg = selected ? accentFg : cs.onSurface.withValues(alpha: 0.72);
         return Expanded(
+          // Longer labels get more room, so none is cut on a narrow phone.
+          flex: label.length,
           child: Semantics(
             button: true,
             selected: selected,
@@ -1705,33 +1706,6 @@ class _BoardTabState extends State<BoardTab> {
                               ),
                             ),
                           ),
-                          if (badgeCount > 0) ...[
-                            SizedBox(width: inline ? 2 : 4),
-                            Container(
-                              key: badgeKey,
-                              padding: EdgeInsets.symmetric(
-                                horizontal: inline ? 4 : 5,
-                                vertical: 1,
-                              ),
-                              decoration: BoxDecoration(
-                                color: accentFg.withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                              child: Text(
-                                '$badgeCount',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: accentFg,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
                         ],
                       ),
                     ),
@@ -1767,6 +1741,13 @@ class _BoardTabState extends State<BoardTab> {
               mode: 'schedule',
               label: s.t('타임라인', 'Timeline'),
               semanticLabel: s.t('타임라인', 'Timeline'),
+            ),
+            const SizedBox(width: 2),
+            modeButton(
+              key: const ValueKey('board-mode-jobs-btn'),
+              mode: 'jobs',
+              label: s.t('작업', 'Jobs'),
+              semanticLabel: s.t('허브봇 작업', 'HubBot jobs'),
             ),
           ],
         ),
@@ -1841,7 +1822,7 @@ class _BoardTabState extends State<BoardTab> {
                     icon: const Icon(Icons.add_rounded, size: 22),
                   ),
                 ),
-                if (_boardMode != 'schedule')
+                if (_boardMode == 'tasks')
                   Semantics(
                     button: true,
                     label: activeMultiCount > 0
@@ -1908,7 +1889,7 @@ class _BoardTabState extends State<BoardTab> {
                       onPressed: () => _showMultiFilterSheet(assigneeIds),
                     ),
                   ),
-                if (_boardMode != 'schedule')
+                if (_boardMode == 'tasks')
                   PopupMenuButton<_BoardOverflowAction>(
                     key: const Key('board-overflow-menu'),
                     tooltip: s.t('보드 더보기', 'Board options'),
@@ -2009,6 +1990,8 @@ class _BoardTabState extends State<BoardTab> {
                 routeVersion: _scheduleRouteVersion,
               ),
             )
+          else if (_boardMode == 'jobs')
+            Expanded(child: BoardJobsView(controller: widget.controller))
           else ...[
             if (_showQuickAdd)
               Padding(
