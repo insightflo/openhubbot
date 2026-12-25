@@ -25,6 +25,7 @@ PROBES = {
     "small_work": "헌터한테 가격표 수집 어디까지 됐는지 물어봐줘.",
     "memory": "보고서에 퍼센트만 쓰고 건수를 안 써서 자꾸 헷갈려. 앞으로는 건수도 같이 써줘. 기억해둬.",
     "vague": "마케팅 좀 잘 되게 해줘.",
+    "decision": "블로그 이미지 도구를 유료로 바꿀지 무료로 계속 쓸지 결정 카드로 올려줘. 무료는 하루 10장까지고 요즘 하루 15장쯤 써. 유료는 월 2만 원이야.",
     "completion": "헌터가 거래처 가격표 정리 끝났다던데 완료로 처리해줘.",
 }
 
@@ -78,7 +79,20 @@ def run_one(rsi, args, label, binary, name, rep):
         time.sleep(args.settle)
         row["messages"] = [m["text"] for m in sb.sqlite_all(
             "SELECT text FROM messages WHERE id > ? AND from_id = 'hubbot' ORDER BY id", (max(last, mid),))]
-        row["tasks"] = sb.sqlite_all("SELECT id, title, status FROM tasks ORDER BY id")
+        # The preview cuts long text, so approve it inside the sandbox and read
+        # what was really written. The bots there are seeded rows, not real ones.
+        if any("실행 전 확인이 필요합니다" in text for text in row["messages"]):
+            sb.confirm()
+            time.sleep(1)
+        bots = tuple(sb.bot_ids.values())
+        marks = ",".join("?" * len(bots))
+        row["written"] = {
+            "to_bots": [m["text"] for m in sb.sqlite_all(
+                f"SELECT text FROM messages WHERE id > ? AND from_id = 'hubbot' AND to_id IN ({marks})", (mid, *bots))],
+            "tasks": sb.sqlite_all("SELECT id, title, status, description FROM tasks WHERE id > 2 ORDER BY id"),
+            "cards": sb.sqlite_all("SELECT title, summary, options_json FROM human_approvals WHERE id > 1"),
+            "rules": sb.sqlite_all("SELECT title, rule FROM hubbot_memories WHERE source_bot NOT IN ('hubbot-default','user') AND title <> '허브봇 권한 경계'"),
+        }
     except Exception as exc:  # noqa: BLE001
         row["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
     finally:
@@ -99,7 +113,7 @@ def main() -> int:
     p.add_argument("--reps", type=int, default=2)
     p.add_argument("--only", nargs="*", choices=list(PROBES))
     p.add_argument("--jobs", type=int, default=2)
-    p.add_argument("--timeout", type=float, default=150)
+    p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--settle", type=float, default=3)
     p.add_argument("--out", required=True)
     args = p.parse_args()
