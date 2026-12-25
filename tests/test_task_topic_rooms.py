@@ -584,6 +584,35 @@ class TaskTopicRoomsTests(unittest.TestCase):
         self.assertEqual(status, 200, done_hubbot)
         self.assertEqual(done_hubbot["status"], "done")
 
+    def test_bot_by_and_from_id_cannot_bypass_completion_guard(self) -> None:
+        bot_a = self._register_bot("ByGuardBot", pid=3210)
+        status, created = self._req(
+            "POST", "/api/tasks", {"title": "by 우회 차단 업무", "assignees": [bot_a]}
+        )
+        self.assertEqual(status, 201, created)
+        tid = created["task"]["id"]
+        for claim in ({"by": "hubbot"}, {"actor": "HubBot"}, {"by": bot_a}, {"from_id": bot_a}):
+            with self.subTest(claim=claim):
+                status, err = self._req(
+                    "PATCH", f"/api/tasks/{tid}", {"status": "done", "evidence": "메시지 #1", **claim}
+                )
+                self.assertEqual(status, 403, err)
+                self.assertEqual(err.get("error"), "ceo_confirmation_required")
+        still = next(t for t in self._list_tasks() if t["id"] == tid)
+        self.assertNotEqual(still["status"], "done")
+        self.assertFalse([u for u in still.get("updates", []) if u["text"].startswith("근거:")])
+
+        # A human/CEO patch (no bot claim) still completes and records evidence.
+        status, done = self._req(
+            "PATCH",
+            f"/api/tasks/{tid}",
+            {"status": "done", "evidence": {"kind": "message", "ref": "#1234"}},
+        )
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["status"], "done")
+        notes = [u["text"] for u in done["updates"] if u["text"].startswith("근거:")]
+        self.assertEqual(notes, ['근거: {"kind":"message","ref":"#1234"}'])
+
     def test_user_created_task_done_requires_ceo_confirmation(self) -> None:
         bot_a = self._register_bot("UserDoneBot", pid=3203)
 

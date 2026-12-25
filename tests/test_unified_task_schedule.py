@@ -707,6 +707,90 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         row = self.task_db_row(task_id)
         self.assertEqual(row[1], "done")
         self.assertIsNotNone(row[2])
+        self.assertEqual(self.auto_created(task_id), 1)
+
+    def auto_created(self, task_id: int) -> int:
+        return int(self.sqlite_all("SELECT auto_created FROM tasks WHERE id = ?", (task_id,))[0][0])
+
+    def request_as(self, peer_id: str, method: str, path: str, body: dict[str, Any], token: str = TOKEN) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        if peer_id:
+            headers["X-Peer-Id"] = peer_id
+        req = urllib.request.Request(f"{self.base}{path}", data=json.dumps(body).encode(), method=method, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read())
+
+    def test_linked_task_origin_follows_request_actor(self) -> None:
+        worker = self.create_worker("LinkedOriginWorker")
+        status, issued = self._req("POST", f"/api/peers/{worker}/tokens", {"label": "origin"})
+        self.assertEqual(status, 201, issued)
+        token = str(issued["token"])
+        # (label, create body claims, X-Peer-Id, bearer, expected auto_created)
+        cases: tuple[tuple[str, dict[str, Any], str, str, int], ...] = (
+            ("no claim", {}, "", TOKEN, 0),
+            ("human", {"created_by": "human"}, "", TOKEN, 0),
+            ("dashboard", {"created_by": "dashboard"}, "", TOKEN, 0),
+            ("created_by hubbot", {"created_by": "hubbot"}, "", TOKEN, 1),
+            ("header hubbot", {"created_by": "dashboard"}, "hubbot", TOKEN, 1),
+            ("peer token", {"created_by": "dashboard"}, "", token, 1),
+        )
+        routes = (
+            ("/api/schedules", "schedule", self.schedule_body, {"status": "done"}),
+            ("/api/schedule-series", "series", self.series_body, {"active": False}),
+        )
+        for path, key, make_body, close in routes:
+            for label, claims, header, bearer, expected in cases:
+                if bearer != TOKEN and key == "series":
+                    continue  # peer tokens are not allowlisted for /api/schedule-series
+                with self.subTest(path=path, case=label):
+                    body = make_body(worker, title=f"origin {key} {label}", **claims)
+                    created = self.request_as(header, "POST", path, body, bearer)[key]
+                    task_id = int(created["task_id"])
+                    self.assertEqual(self.auto_created(task_id), expected)
+                    self.request_as("", "PATCH", f"{path}/{created['id']}", {**close, "updated_by": "hubbot"})
+                    row = self.task_db_row(task_id)
+                    self.assertEqual(row[1], "done" if expected else "review")
+                    self.assertEqual(row[2] is not None, bool(expected))
+
+    def test_legacy_null_task_attach_origin_follows_patch_actor(self) -> None:
+        worker = self.create_worker("LegacyOriginWorker")
+        for index, (claims, expected) in enumerate((({}, 0), ({"updated_by": "dashboard"}, 0), ({"updated_by": worker}, 1))):
+            # Stored created_by/updated_by are 'hubbot' and must not count.
+            rows = (
+                ("/api/schedules", "schedule", self.insert_direct_schedule(worker, title=f"legacy origin {index}")),
+                ("/api/schedule-series", "series", self.insert_direct_series(worker, title=f"legacy origin {index}", active=1)),
+            )
+            for path, key, row_id in rows:
+                with self.subTest(path=path, claims=claims):
+                    status, patched = self._req("PATCH", f"{path}/{row_id}", {"details": "attach", **claims})
+                    self.assertEqual(status, 200, patched)
+                    self.assertEqual(self.auto_created(int(patched[key]["task_id"])), expected)
+
+    def test_shared_state_linked_task_origin(self) -> None:
+        worker = self.create_worker("SharedOriginWorker")
+        body = {"bot_id": worker, "summary": "진행", "status": "in_progress", "duration_min": 60}
+
+        def record(**overrides: Any) -> int:
+            status, payload = self._req("POST", "/api/shared-states", {**body, **overrides})
+            self.assertEqual(status, 201, payload)
+            return int(payload["synced_schedule"]["task_id"])
+
+        # New schedule + new task: bot ledger work, so the bot may finish it.
+        task_id = record(topic="원장 신규", scheduled_at=T1)
+        self.assertEqual(self.auto_created(task_id), 1)
+        record(topic="원장 신규", scheduled_at=T1, status="done")
+        self.assertEqual(self.task_db_row(task_id)[1], "done")
+
+        # Existing schedule without a task gets one attached.
+        legacy_id = self.insert_direct_schedule(worker, title="원장 레거시")
+        self.assertEqual(self.auto_created(record(topic="원장 레거시", schedule_id=legacy_id)), 1)
+
+        # An explicit user-owned task keeps its origin and only asks for review.
+        owned = int(self.create_task("사용자 업무")["id"])
+        self.assertEqual(record(topic="원장 사용자", scheduled_at=T2, task_id=owned), owned)
+        record(topic="원장 사용자", scheduled_at=T2, task_id=owned, status="done")
+        self.assertEqual(self.auto_created(owned), 0)
+        self.assertEqual(self.task_db_row(owned)[1], "review")
 
     def test_done_schedule_waits_for_remaining_hold_schedule_or_active_series(self) -> None:
         worker = self.create_worker("SchedulePrecedenceWorker")
@@ -760,6 +844,94 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         row = self.task_db_row(int(parent["id"]))
         self.assertEqual(row[1], "queued")
         self.assertIsNone(row[2])
+
+    def _closed_task_row(self, worker: str, label: str, *, auto_created: int, **claim: Any) -> tuple[Any, ...]:
+        task_id = int(self.create_task(f"{label} parent")["id"])
+        self.sqlite_exec("UPDATE tasks SET auto_created = ? WHERE id = ?", (auto_created, task_id))
+        schedule = self.create_schedule(worker, title=f"{label} schedule", task_id=task_id)
+        status, patched = self._req("PATCH", f"/api/schedules/{schedule['id']}", {"status": "done", **claim})
+        self.assertEqual(status, 200, patched)
+        return self.task_db_row(task_id)
+
+    def test_schedule_completion_respects_task_ownership(self) -> None:
+        worker = self.create_worker("OwnershipCascadeWorker")
+
+        # Human / dashboard close is the CEO confirmation, even on user-owned work.
+        for index, claim in enumerate(({}, {"updated_by": "human"}, {"updated_by": "dashboard"})):
+            with self.subTest(human=claim):
+                row = self._closed_task_row(worker, f"human {index}", auto_created=0, **claim)
+                self.assertEqual(row[1], "done")
+                self.assertIsNotNone(row[2])
+
+        # A bot close of user-owned work only asks for review.
+        claims = ({"updated_by": "hubbot"}, {"actor": "HubBot"}, {"by": worker}, {"from_id": worker}, {"actor_role": "bot"})
+        for index, claim in enumerate(claims):
+            with self.subTest(bot=claim):
+                row = self._closed_task_row(worker, f"bot {index}", auto_created=0, **claim)
+                self.assertEqual(row[1], "review")
+                self.assertIsNone(row[2])
+
+        # Bot-owned (auto_created = 1) work is the bot's to finish.
+        row = self._closed_task_row(worker, "bot owned", auto_created=1, updated_by="hubbot")
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+        # User-owned: a review somebody set by hand survives new schedule work.
+        task_id = int(self.create_task("manual review parent")["id"])
+        status, patched = self._req("PATCH", f"/api/tasks/{task_id}", {"status": "review"})
+        self.assertEqual(status, 200, patched)
+        self.create_schedule(worker, title="manual review schedule", task_id=task_id)
+        self.assertEqual(self.task_db_row(task_id)[1], "review")
+
+        # Repeated bot close -> reopen cycles keep untouched schedule reviews reopenable.
+        repeat_id = int(self.create_task("repeated cycle parent")["id"])
+        sched = self.create_schedule(worker, title="repeat schedule", task_id=repeat_id)
+        for _ in range(2):
+            status, _ = self._req("PATCH", f"/api/schedules/{sched['id']}", {"status": "done", "updated_by": "hubbot"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.task_db_row(repeat_id)[1], "review")
+            status, _ = self._req("PATCH", f"/api/schedules/{sched['id']}", {"status": "pending", "updated_by": "hubbot"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.task_db_row(repeat_id)[1], "queued")
+
+    def test_schedule_close_identity_from_header_and_series_routes(self) -> None:
+        worker = self.create_worker("HeaderCascadeWorker")
+
+        def request(method: str, path: str, body: dict[str, Any]) -> None:
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=json.dumps(body).encode(),
+                method=method,
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "X-Peer-Id": "hubbot"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertLess(resp.status, 300)
+
+        # HubBot identifies itself by header only; a stored updated_by must not matter.
+        task_id = int(self.create_task("header close parent")["id"])
+        sched = self.create_schedule(worker, title="header close schedule", task_id=task_id)
+        request("PATCH", f"/api/schedules/{sched['id']}", {"status": "done"})
+        self.assertEqual(self.task_db_row(task_id)[1], "review")
+        # ...and a later claim-less (human) write on the same row completes it.
+        status, patched = self._req("PATCH", f"/api/schedules/{sched['id']}", {"details": "confirmed"})
+        self.assertEqual(status, 200, patched)
+        self.assertEqual(self.task_db_row(task_id)[1], "done")
+
+        # Create paths: a schedule created already finished.
+        for label, path, body in (
+            ("post header", "/api/schedules", self.schedule_body(worker, status="done")),
+            ("series header", "/api/schedule-series", self.series_body(worker, active=False)),
+        ):
+            with self.subTest(label):
+                task_id = int(self.create_task(f"{label} parent")["id"])
+                request("POST", path, {**body, "title": label, "task_id": task_id})
+                self.assertEqual(self.task_db_row(task_id)[1], "review")
+
+        task_id = int(self.create_task("series patch parent")["id"])
+        series = self.create_series(worker, title="bot series", task_id=task_id)
+        status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False, "updated_by": "hubbot"})
+        self.assertEqual(status, 200, patched)
+        self.assertEqual(self.task_db_row(task_id)[1], "review")
 
     def test_task_done_cascades_to_schedule_and_series_but_review_does_not(self) -> None:
         worker = self.create_worker("TaskCascadeWorker")

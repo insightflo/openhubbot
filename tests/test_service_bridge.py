@@ -1589,9 +1589,12 @@ class TestServiceBridgeLiveBroker(unittest.TestCase):
         # Task Board via MCP create_task + update_task + list_tasks
         _, _, res_ct = mcp_call(b_a, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "create_task", "arguments": {"title": "MCP 자동 업무", "assignees": ["리서처"], "latest_update": "시작함"}}})
         mcp_tid = json.loads(res_ct["result"]["content"][0]["text"])["task"]["id"]
-        _, _, res_ut = mcp_call(hunter["id"], {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "update_task", "arguments": {"task_id": mcp_tid, "status": "done", "latest_update": "MCP로 완료 보고"}}})
+        # A bot may not finish an explicitly created (auto_created=false) task.
+        _, _, res_done = mcp_call(hunter["id"], {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "update_task", "arguments": {"task_id": mcp_tid, "status": "done", "latest_update": "MCP로 완료 보고"}}})
+        self.assertTrue(res_done["result"]["isError"])
+        _, _, res_ut = mcp_call(hunter["id"], {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "update_task", "arguments": {"task_id": mcp_tid, "status": "review", "latest_update": "MCP로 완료 보고"}}})
         ut_data = json.loads(res_ut["result"]["content"][0]["text"])
-        self.assertEqual(ut_data["task"]["status"], "done")
+        self.assertEqual(ut_data["task"]["status"], "review")
         self.assertEqual(len(ut_data["task"]["updates"]), 2)
 
         # Korean peer alias + adapter='mcp' + delete -> trash archive -> 1-click restore with original ID
