@@ -8577,6 +8577,23 @@ fn task_id_exists_in_context_tasks(tasks: &[Value], task_id: i64) -> bool {
         .any(|task| task.get("id").and_then(Value::as_i64) == Some(task_id))
 }
 
+/// Authoritative miss: the broker answered an exact-id lookup without the row.
+async fn task_id_is_absent_from_ledger(broker: &BrokerClient, task_id: i64) -> bool {
+    if task_id <= 0 {
+        return true;
+    }
+    match broker
+        .list_tasks(Some(1), None, None, None, Some(&[task_id]))
+        .await
+    {
+        Ok(list) => !task_id_exists_in_context_tasks(&list.tasks, task_id),
+        Err(error) => {
+            tracing::warn!(task_id, %error, "task_id ledger lookup failed; keeping task_id");
+            false
+        }
+    }
+}
+
 /// Whether a task ledger row is still active (anything except done).
 fn task_is_non_done(task: &Value) -> bool {
     !task
@@ -10124,10 +10141,14 @@ pub async fn execute_broker_action_with_jobs(
             // snapshot: a bare or degraded context stays authority-unknown
             // and passes the caller's task_id through untouched.
             let mut dropped_task_id = None;
+            // The snapshot is capped (few or no `done` rows under the byte
+            // budget), so a miss is confirmed against the broker ledger first
+            // (Issue #330). A failed lookup is authority-unknown: keep the id.
             let task_id = match (id.is_none(), *task_id) {
                 (true, Some(task_id))
                     if !ctx.tasks.is_empty()
-                        && !task_id_exists_in_context_tasks(&ctx.tasks, task_id) =>
+                        && !task_id_exists_in_context_tasks(&ctx.tasks, task_id)
+                        && task_id_is_absent_from_ledger(broker, task_id).await =>
                 {
                     tracing::debug!(
                         task_id,

@@ -38,6 +38,8 @@ KNOWN_NON_TOOL_IDENTIFIERS = {
     # create_decision_card / approval record field names (not tool names).
     "task_id",
     "relay_room_id",
+    # Internal-context key (not a tool name).
+    "today_summary",
 }
 REQUIRED_REFERENCED_TOOLS = {
     "list_peers",
