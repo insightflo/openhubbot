@@ -2302,10 +2302,16 @@ function isHubBotTransientFillerText(text: string): boolean {
   return HUBBOT_TRANSIENT_FILLER_MARKERS.some((marker) => trimmed.includes(marker));
 }
 
+/** Cards and incidents the broker posts as HubBot for another bot (see shouldHubBotFrontAlert). */
+const HUBBOT_FRONTED_CARD_RE = /^\[승인요청 #\d+\][^\n]*\n요청한 봇: /;
+const HUBBOT_FRONTED_INCIDENT_RE = /^\[(?:장애|장애해소)\][^\n]*\n보고한 봇: /;
+
 function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   if (fromId !== HUBBOT_ID) return false;
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
+  // Not HubBot's own words; HubBot still sees them in pending_approvals or recent_messages.
+  if (HUBBOT_FRONTED_CARD_RE.test(trimmed) || HUBBOT_FRONTED_INCIDENT_RE.test(trimmed)) return true;
   if (HUBBOT_HISTORY_NOISE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true;
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
 }
@@ -2997,6 +3003,9 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
   ).all(HUBBOT_ROOM_ID, rawLimit) as MessageRow[];
   const cleanRows = rows
     .filter((row) => !isHubBotTransientFillerText(row.text ?? ""))
+    // Cards fronted for other bots are in pending_approvals, and their decision shows up
+    // as cross-room activity; repeating them here would push real conversation out.
+    .filter((row) => !(row.from_id === HUBBOT_ID && HUBBOT_FRONTED_CARD_RE.test(row.text ?? "")))
     .slice(0, safeLimit);
   return cleanRows.map((row) => {
     const entry: SlimContextMessage = {
@@ -10580,7 +10589,39 @@ function resolveApprovalTaskBinding(
   return { roomId: `task:${taskId}`, sourceRoomLabel: label };
 }
 
-function dispatchApprovalEscalationPush(approval: HumanApprovalPublic, body: string, url: string): boolean {
+/**
+ * HubBot is the single voice for decisions and outages that a bot starts on its
+ * own: the alert comes from HubBot and names the bot. The broker posts it, so it
+ * works while the HubBot engine is down. With HubBot set to `off` the reporting
+ * bot rings itself, so nothing is lost; a bot set to `off` stays in its own room.
+ */
+function shouldHubBotFrontAlert(senderId: string): boolean {
+  return !isHubBotTargetId(senderId)
+    && getHubBotNotifyMode() !== "off"
+    && getPeerNotifyMode(senderId) !== "off";
+}
+
+/** True while the human is talking in `roomId`: the bot answers there itself. */
+function hasRecentHumanMessageInRoom(roomId: string): boolean {
+  const cutoffIso = new Date(Date.now() - FOCUS_HUMAN_REPLY_WINDOW_MS).toISOString();
+  return Boolean(db.query(
+    `SELECT 1 FROM messages m
+       LEFT JOIN peers p ON p.id = m.from_id
+      WHERE m.room_id = ?
+        AND m.sent_at >= ?
+        AND COALESCE(m.from_kind, '') != 'system'
+        AND (m.from_id = 'dashboard' OR LOWER(COALESCE(p.role, '')) = 'human')
+        AND NOT ${FRONTED_DECISION_NOTE_SQL}
+      LIMIT 1`,
+  ).get(roomId, cutoffIso));
+}
+
+function dispatchApprovalEscalationPush(
+  approval: HumanApprovalPublic,
+  body: string,
+  url: string,
+  frontedByHubBot = false,
+): boolean {
   if (countPushSubscriptions() <= 0) return false;
   if (!canDispatchNotify(getPeerNotifyMode(approval.requester_id), "approval")) return false;
   const revision = Number.isInteger(Number(approval.revision)) && Number(approval.revision) >= 1 ? Number(approval.revision) : 1;
@@ -10588,8 +10629,8 @@ function dispatchApprovalEscalationPush(approval: HumanApprovalPublic, body: str
   if (!tryClaimEscalationDispatch(objectKey, revision, "web_push", "human")) return false;
   const requesterLabel = approval.requester_alias || approval.requester_id;
   void sendWebPushToAll({
-    title: `🔔 승인 요청 · ${requesterLabel}`,
-    body,
+    title: `🔔 승인 요청 · ${frontedByHubBot ? HUBBOT_NAME : requesterLabel}`,
+    body: frontedByHubBot ? `${body} (요청한 봇: ${requesterLabel})` : body,
     url,
     tag: `approval-${approval.id}-r${revision}`,
     kind: "approval",
@@ -10668,7 +10709,12 @@ function createHumanApprovalWithRelay(input: {
     sourceMessageId: input.sourceMessageId ?? null,
     vaultLeaseMetaJson: input.vaultLeaseMetaJson ?? null,
   });
-  const summaryBlock = input.summary ? `${input.summary}\n` : "";
+  const requesterRoomId = resolveApprovalRelayRoom(input.requester.id, effectiveSourceRoomId);
+  const frontedByHubBot = shouldHubBotFrontAlert(input.requester.id) && !hasRecentHumanMessageInRoom(requesterRoomId);
+  const requesterBlock = frontedByHubBot
+    ? `요청한 봇: ${initial.requester_alias || input.requester.alias || input.requester.id}\n`
+    : "";
+  const summaryBlock = requesterBlock + (input.summary ? `${input.summary}\n` : "");
   let relayText: string;
   if (fields && fields.length) {
     const fieldLines = fields.map((field) => {
@@ -10689,12 +10735,13 @@ function createHumanApprovalWithRelay(input: {
       : "- ✅ 승인\n- ❌ 거절";
     relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n${hintBlock}[선택지]\n${choicesBlock}`;
   }
-  const roomId = resolveApprovalRelayRoom(input.requester.id, effectiveSourceRoomId);
+  // Task and group cards stay in their room; a 1:1 card moves to HubBot's room.
+  const roomId = frontedByHubBot && requesterRoomId.startsWith("direct:") ? HUBBOT_ROOM_ID : requesterRoomId;
   const msgId = insertMessageRow(
-    input.requester.id,
+    frontedByHubBot ? HUBBOT_ID : input.requester.id,
     input.targetHuman.id,
     relayText,
-    input.requester.alias ?? input.requester.id,
+    frontedByHubBot ? HUBBOT_NAME : (input.requester.alias ?? input.requester.id),
     "peer",
     [],
     roomId,
@@ -10707,6 +10754,7 @@ function createHumanApprovalWithRelay(input: {
     approval,
     input.title,
     `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
+    frontedByHubBot,
   );
   if (canDispatchNotify(getPeerNotifyMode(input.requester.id), "approval")) {
     dispatchAndRecordAlertMessage({
@@ -10801,7 +10849,8 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
 }
 
 const GENERATED_APPROVAL_MARKER_RE = /\[\s*승인요청\s*#\s*\d+\s*\]/gi;
-const EXPLICIT_APPROVAL_MARKER_RE = /\[\s*승인요청\s*\]|\[\s*approval\s*\]/i;
+// The marker opens a line (after bullets, emoji or other [tags]); one named inside a sentence is not a request.
+const EXPLICIT_APPROVAL_MARKER_RE = /^(?:[^\p{L}\p{N}\n[]|\[[^\]\n]{1,40}\])*\[\s*(?:승인요청|approval)\s*\]/imu;
 const WAITING_FOR_HUMAN_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:중|대기|필요|후|요청|부탁|받(?:아야|고|은\s*(?:뒤|후)|기\s*전))|awaiting\s+(?:ceo|human|user|owner)\s+(?:approval|confirmation)/i;
 const COMPLETED_APPROVAL_RE = /(?:대표님|CEO|사용자)[^.!?\n]{0,30}?(?:(?:승인|확인)\s*(?:났|완료|됨|됐|받았|하셨|했|주셨)|직접\s*승인|이미\s*승인)|(?:승인\s*(?:하셨|했|주셨)|확인\s*하셨|직접\s*승인|이미\s*승인)|지시하신\s*건|전달(?:했어|드렸|완료)/i;
 const CONDITIONAL_BOT_INSTRUCTION_RE = /(?:있으면|없으면|필요\s*시|경우(?:에는|에)?|걸리면|막히면|나오면|발생하면|요구\s*시)/i;
@@ -10986,15 +11035,31 @@ function processHumanApprovalSignalForMessage(input: {
   messageId: number;
   isSystemNote: boolean;
   targetIsHuman: boolean;
-}): void {
+}): boolean {
   const sender = input.sender;
-  if (!sender || input.isSystemNote) return;
+  if (!sender || input.isSystemNote) return false;
   const senderRole = (sender.role ?? "").toLowerCase();
-  if (senderRole === "human" || sender.id === "dashboard") return;
+  if (senderRole === "human" || sender.id === "dashboard") return false;
   const signal = detectHumanApprovalSignal(input.text);
 
   if (input.targetIsHuman) {
-    if (!signal.explicit) return;
+    if (!signal.explicit) return false;
+    const requester = getPeer(sender.id);
+    if (
+      requester
+      && shouldHubBotFrontAlert(sender.id)
+      && !hasRecentHumanMessageInRoom(resolveApprovalRelayRoom(sender.id, input.roomId))
+    ) {
+      createHumanApprovalWithRelay({
+        requester,
+        targetHuman: input.target,
+        title: deriveApprovalTitle(input.text),
+        summary: input.text.trim().slice(0, 2000),
+        sourceRoomId: input.roomId,
+        sourceMessageId: input.messageId,
+      });
+      return true;
+    }
     insertHumanApprovalRecord({
       requester: sender as PeerWithAlias,
       targetHumanId: input.target.id,
@@ -11004,15 +11069,15 @@ function processHumanApprovalSignalForMessage(input: {
       sourceMessageId: input.messageId,
       relayMessageId: input.messageId,
     });
-    return;
+    return false;
   }
 
-  if (!input.roomId || !input.roomId.startsWith("peer:")) return;
+  if (!input.roomId || !input.roomId.startsWith("peer:")) return false;
   const targetRole = (input.target.role ?? "").toLowerCase();
-  if (targetRole === "human" || input.target.id === "dashboard") return;
-  if (!signal.explicit && !signal.waiting) return;
-  if (hasRecentPendingApprovalForRoom(sender.id, input.roomId)) return;
-  if (hasRecentDirectHumanMessage(sender.id)) return;
+  if (targetRole === "human" || input.target.id === "dashboard") return false;
+  if (!signal.explicit && !signal.waiting) return false;
+  if (hasRecentPendingApprovalForRoom(sender.id, input.roomId)) return false;
+  if (hasRecentDirectHumanMessage(sender.id)) return false;
   if (!signal.explicit) {
     const cleanText = signal.clause || stripQuotedAndCodeText(input.text).trim();
     try {
@@ -11029,10 +11094,10 @@ function processHumanApprovalSignalForMessage(input: {
     } catch (error) {
       console.warn("[briefing] enqueue approval_mention failed:", error);
     }
-    return;
+    return false;
   }
   const requester = getPeer(sender.id);
-  if (!requester) return;
+  if (!requester) return false;
   createHumanApprovalWithRelay({
     requester,
     targetHuman: resolvePrimaryHumanRecipient(),
@@ -11041,6 +11106,7 @@ function processHumanApprovalSignalForMessage(input: {
     sourceRoomId: input.roomId,
     sourceMessageId: input.messageId,
   });
+  return false;
 }
 
 function humanOnlyApprovalResponse(): Response {
@@ -11540,9 +11606,20 @@ function applyHumanApprovalDecision(
     replyText = `💬 [수정 지시 #${approval.id}] ${approval.title}\n${input.note}`;
   }
   let replyRoomId: string | null = null;
+  let decisionReplyToId = approval.relay_message_id;
   if (approval.relay_message_id) {
     const relayRow = db.query("SELECT room_id FROM messages WHERE id = ?").get(approval.relay_message_id) as { room_id: string | null } | null;
     replyRoomId = normalizeRoomId(relayRow?.room_id);
+    // A card HubBot fronted in its own room: the decision goes to the bot that asked.
+    // Quoting that card would route the bot's answer to HubBot, so quote the bot's
+    // own message when it is in that room, and name the question in the text instead.
+    if (replyRoomId === HUBBOT_ROOM_ID && !isHubBotTargetId(approval.requester_id)) {
+      replyRoomId = `direct:${approval.requester_id}`;
+      decisionReplyToId = lookupRelayRoomId(approval.source_message_id) === replyRoomId
+        ? approval.source_message_id
+        : null;
+      if (!replyText.includes(approval.title)) replyText += `\n요청: ${approval.title}`;
+    }
   }
   if (!replyRoomId && isHumanVisibleRoom(approval.source_room_id)) {
     replyRoomId = approval.source_room_id;
@@ -11584,7 +11661,7 @@ function applyHumanApprovalDecision(
     fromKind,
     [],
     finalReplyRoomId,
-    approval.relay_message_id,
+    decisionReplyToId,
     decidedAt,
   );
   notifyMessage(approval.requester_id, replyId);
@@ -16985,12 +17062,26 @@ function sweepWatchedHostOutages(nowMs: number): void {
   }
 }
 
+/**
+ * Matches (on `messages m`) the note a decision leaves for the bot after the
+ * human decided on a HubBot-fronted card. The human answered HubBot, not that
+ * bot, so the note does not open a conversation the bot may ring back in.
+ */
+const FRONTED_DECISION_NOTE_SQL = `EXISTS (
+  SELECT 1 FROM human_approvals fa
+    JOIN messages fr ON fr.id = fa.relay_message_id
+   WHERE fa.requester_id = m.to_id
+     AND fa.requester_id != '${HUBBOT_ID}'
+     AND fr.from_id = '${HUBBOT_ID}'
+     AND fa.decided_at = m.unanswered_cleared_at
+)`;
+
 function isMessageFromHuman(messageId: number): boolean {
   const row = db.query(
     `SELECT m.from_id, m.from_kind, LOWER(COALESCE(p.role, '')) AS sender_role
        FROM messages m
        LEFT JOIN peers p ON p.id = m.from_id
-      WHERE m.id = ? LIMIT 1`,
+      WHERE m.id = ? AND NOT ${FRONTED_DECISION_NOTE_SQL} LIMIT 1`,
   ).get(messageId) as { from_id: string; from_kind: string | null; sender_role: string } | null;
   if (!row) return false;
   if ((row.from_kind ?? "") === "system") return false;
@@ -17007,6 +17098,7 @@ function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number, sen
         AND m.sent_at >= ?
         AND COALESCE(m.from_kind, '') != 'system'
         AND (m.from_id = 'dashboard' OR LOWER(COALESCE(p.role, '')) = 'human')
+        AND NOT ${FRONTED_DECISION_NOTE_SQL}
       ORDER BY m.id DESC LIMIT 1`,
   ).get(targetRoom, messageId, cutoffIso) as { id: number } | null;
   if (!lastHuman) return false;
@@ -17020,6 +17112,36 @@ function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number, sen
       LIMIT 1`,
   ).get(targetRoom, lastHuman.id, messageId, senderId) as { present: number } | null;
   return !priorBot;
+}
+
+/** Rings one HubBot message for an incident another bot reported; its own message stays silent. */
+function postHubBotFrontedIncident(params: {
+  marker: IncidentMarker;
+  senderLabel: string;
+  text: string;
+  sourceRoomId: string;
+}): void {
+  const lines = params.text.trim().split(/\r?\n/);
+  const roomLabel = params.sourceRoomId.startsWith("direct:") ? null : approvalRoomLabel(params.sourceRoomId);
+  const source = `보고한 봇: ${params.senderLabel}${roomLabel ? ` (방: ${roomLabel})` : ""}`;
+  const text = [lines[0].trim(), source, ...lines.slice(1)].join("\n").trim();
+  const id = insertMessageRow(
+    HUBBOT_ID, resolvePrimaryHumanRecipient().id, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID,
+  );
+  broadcastDashboardMessage(id);
+  void sendWebPushToAll({
+    title: HUBBOT_NAME,
+    body: text.slice(0, 140),
+    url: `/dashboard#room=${encodeURIComponent(HUBBOT_ROOM_ID)}`,
+    tag: `room-${HUBBOT_ROOM_ID}`,
+    kind: "message",
+  });
+  dispatchAndRecordAlertMessage({
+    messageId: id,
+    roomId: HUBBOT_ROOM_ID,
+    kind: params.marker.kind === "open" ? "incident_open" : "incident_resolve",
+  });
+  broadcastSnapshot();
 }
 
 function dispatchBotHumanMessageAlerts(params: {
@@ -17063,6 +17185,10 @@ function dispatchBotHumanMessageAlerts(params: {
     if (transition.shouldAlert) {
       const incidentKind = incidentMarker.kind === "open" ? "incident_open" : "incident_resolve";
       allowed = canDispatchNotify(senderMode, incidentKind);
+      if (allowed && shouldHubBotFrontAlert(params.senderId)) {
+        postHubBotFrontedIncident({ marker: incidentMarker, senderLabel: params.senderLabel, text: params.text, sourceRoomId: params.targetRoom });
+        return null;
+      }
     }
   } else if (!params.isSystemNote) {
     const replyToHuman = params.replyToId !== null ? isMessageFromHuman(params.replyToId) : false;
@@ -20007,7 +20133,7 @@ function handleSendMessage(
       isSystemNote,
     });
   }
-  processHumanApprovalSignalForMessage({
+  const frontedApproval = processHumanApprovalSignalForMessage({
     sender,
     target,
     text: body.text,
@@ -20041,7 +20167,8 @@ function handleSendMessage(
       || rawBody.kind === "daily_briefing"
       || rawBody.routine_kind === "daily_briefing"
     );
-    dispatchedAlert = dispatchBotHumanMessageAlerts({
+    // A `[승인요청]` HubBot already fronted has rung as its card.
+    if (!frontedApproval) dispatchedAlert = dispatchBotHumanMessageAlerts({
       messageId: id,
       senderId: sender.id,
       senderLabel,

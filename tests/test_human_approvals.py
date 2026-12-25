@@ -179,15 +179,16 @@ class LiveBrokerTestCase(unittest.TestCase):
         relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
         expected = (
             f"[승인요청 #{approval['id']}] 배포 진행해도 될까요?\n"
+            f"요청한 봇: {approval['requester_alias']}\n"
             "검수 완료\n\n"
             "[선택지]\n"
             "- ✅ 승인\n"
             "- ❌ 거절"
         )
         self.assertEqual(relay["text"], expected)
-        self.assertEqual(relay["from_id"], self.ids["bot_a"])
+        self.assertEqual(relay["from_id"], "hubbot")
         self.assertEqual(relay["to_id"], self.ids["human"])
-        self.assertEqual(relay["room_id"], f"direct:{self.ids['bot_a']}")
+        self.assertEqual(relay["room_id"], "direct:hubbot")
 
     def test_rest_create_approval_with_task_id_routes_card_and_relay_to_task_room(self) -> None:
         _, created_task = self._req(
@@ -369,7 +370,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(reply["text"], f"✅ [승인 완료 #{approved['id']}] 승인 케이스\n진행하세요")
         self.assertEqual(reply["to_id"], self.ids["bot_a"])
         self.assertEqual(reply["room_id"], f"direct:{self.ids['bot_a']}")
-        self.assertEqual(reply["reply_to_id"], approved["relay_message_id"])
+        self.assertIsNone(reply["reply_to_id"])
 
         _, repeat = self._req(
             "POST",
@@ -422,6 +423,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(
             relay["text"],
             f"[승인요청 #{approval['id']}] Archil 제출용 YouTube 채널 선택\n"
+            f"요청한 봇: {approval['requester_alias']}\n"
             "어느 채널로 제출할까요?\n\n"
             "[선택지]\n"
             "- 인플로(추천)\n"
@@ -441,10 +443,11 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(decided["selected_option"], "인플로(추천)")
         self.assertEqual(decided["decision_note"], "인플로(추천)")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
-        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 인플로(추천)")
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 인플로(추천)\n요청: Archil 제출용 YouTube 채널 선택")
         self.assertEqual(reply["to_id"], self.ids["bot_a"])
         self.assertEqual(reply["room_id"], f"direct:{self.ids['bot_a']}")
-        self.assertEqual(reply["reply_to_id"], approval["relay_message_id"])
+        # Quoting HubBot's card would route the bot's answer to HubBot's room.
+        self.assertIsNone(reply["reply_to_id"])
 
     def test_decide_selected_option_with_note_combines_decision_note(self) -> None:
         approval = self._create_approval(title="채널 결정", summary="", options=["A안", "B안"])
@@ -457,7 +460,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(payload["approval"]["selected_option"], "B안")
         self.assertEqual(payload["approval"]["decision_note"], "B안 — 진행하세요")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
-        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: B안\n진행하세요")
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: B안\n진행하세요\n요청: 채널 결정")
 
     def test_decide_selected_option_rejects_mismatch_and_missing_options(self) -> None:
         multi = self._create_approval(title="다중 선택", summary="", options=["X", "Y"])
@@ -600,7 +603,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(payload["approval"]["selected_option"], "참살빵 TV")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
-        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 참살빵 TV")
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 참살빵 TV\n요청: Archil 제출용 YouTube 채널 선택 (3지선다)")
 
     def test_decide_route_has_no_bare_alias_outside_api(self) -> None:
         approval = self._create_approval(title="경로 확인")
@@ -784,7 +787,9 @@ class LiveBrokerTestCase(unittest.TestCase):
         _, listing = self._req("GET", "/api/approvals?status=pending", expected=200)
         self.assertEqual(len(listing["approvals"]), 1)
         direct = next(row for row in listing["approvals"] if row["title"].startswith("외부 공개 배포"))
-        self.assertEqual(direct["source_message_id"], direct["relay_message_id"])
+        self.assertEqual(direct["relay_room_id"], "direct:hubbot")
+        source = next(m for m in self._messages() if m["id"] == direct["source_message_id"])
+        self.assertEqual((source["from_id"], source["text"]), (self.ids["bot_a"], direct_text))
         matching_texts = [m for m in self._messages() if m["text"] == direct_text]
         self.assertEqual(len(matching_texts), 1, "direct [승인요청] must not be duplicated")
 
