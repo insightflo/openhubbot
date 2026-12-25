@@ -14275,6 +14275,8 @@ const DEFAULT_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS = 10 * 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_DUPLICATE_TOPIC_COOLDOWN_MS = 60 * 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_LOOKBACK_MS = 24 * 60 * 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT = 3;
+/** A due slot still `pending` this long after the bot's last sign of work counts as stalled. */
+const DEFAULT_SCHEDULE_WAKEUP_STALLED_AFTER_MS = 60 * 60_000;
 
 function parseNonNegativeEnvNumber(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -14338,7 +14340,11 @@ function buildBotScheduleWakeupText(row: BotScheduleRow, timeZone: string): stri
   if (details) {
     lines.push(`• 상세: ${details}`);
   }
-  lines.push("예정된 일정 시각이 되었습니다. 지금 바로 작업을 시작하거나, 진행이 어렵다면 보류/이연 사유를 보고해 주세요.");
+  if ((Number(row.wakeup_count ?? 0) || 0) > 0) {
+    lines.push("이미 깨웠지만 일정 상태가 그대로입니다. 끝났으면 done, 진행이 어려우면 hold나 deferred로 바꾸고 사유를 남겨 주세요. 진행 중이면 업무에 지금 단계를 적고 이어서 해 주세요.");
+  } else {
+    lines.push("예정된 일정 시각이 되었습니다. 지금 바로 작업을 시작하거나, 진행이 어렵다면 보류/이연 사유를 보고해 주세요.");
+  }
   return lines.join("\n");
 }
 
@@ -14580,6 +14586,57 @@ function claimBotScheduleWakeupReply(
   );
 }
 
+/**
+ * When the bot last showed work on a woken slot: its reply to the wake, an
+ * update of the parent task, or else the wake-up itself.
+ */
+function lastBotScheduleProgressMs(row: BotScheduleRow, replyId: number | null, lastWakeMs: number): number {
+  const reply = replyId !== null
+    ? db.query("SELECT sent_at FROM messages WHERE id = ?").get(replyId) as { sent_at: string } | null
+    : null;
+  const task = row.task_id != null
+    ? db.query("SELECT updated_at FROM tasks WHERE id = ?").get(row.task_id) as { updated_at: string } | null
+    : null;
+  const signs = [reply?.sent_at, task?.updated_at].map((iso) => Date.parse(iso ?? "")).filter(Number.isFinite);
+  return Math.max(lastWakeMs, ...signs);
+}
+
+/** Named by slot id alone, so a renamed bot keeps the same incident. */
+const STALLED_SCHEDULE_TARGET_RE = /^일정 #(\d+) 멈춤$/;
+
+/** One `[장애]` for an online bot whose due slot did not move after every wake-up. */
+function openStalledScheduleIncident(row: BotScheduleRow, peer: PeerWithAlias): void {
+  // Neither side may be muted: a post that cannot ring is not recorded, so it would repeat.
+  if (getHubBotNotifyMode() === "off" || getPeerNotifyMode(peer.id) === "off") return;
+  const target = `일정 #${row.id} 멈춤`;
+  const targetKey = parseIncidentMarker(`[장애] ${target}`)?.targetKey;
+  if (!targetKey) return;
+  const open = db.query("SELECT 1 FROM hub_open_incidents WHERE target_key = ? AND state = 'open'").get(targetKey);
+  if (open) return;
+  postHubBotInternalMessage({
+    text: `[장애] ${target}\n${peer.alias?.trim() || peer.id}을(를) ${row.wakeup_count ?? 0}번 깨웠지만 그대로입니다: ${row.title}`,
+    proactive: true,
+  });
+}
+
+/** Posts the matching `[장애해소]` once a stalled slot has left `pending`. */
+function resolveMovedScheduleIncidents(): void {
+  if (getHubBotNotifyMode() === "off") return;
+  const open = db.query(
+    "SELECT title FROM hub_open_incidents WHERE state = 'open' AND opened_by = ? AND title LIKE '일정 #%'",
+  ).all(HUBBOT_ID) as Array<{ title: string }>;
+  for (const { title } of open) {
+    const scheduleId = Number(STALLED_SCHEDULE_TARGET_RE.exec(title)?.[1] ?? 0);
+    if (!scheduleId) continue;
+    const row = getBotScheduleRow(scheduleId);
+    // The hub parks an offline bot's slot by itself; nothing has moved yet.
+    const parkedByHub = row?.status === "hold" && row.last_wakeup_skip_reason === "bot_offline_auto_hold";
+    if (row?.status === "pending" || parkedByHub) continue;
+    const outcome = row ? `일정 상태가 ${row.status}(으)로 바뀌었습니다.` : "일정이 삭제됐습니다.";
+    postHubBotInternalMessage({ text: `[장애해소] ${title}\n${outcome}`, proactive: true });
+  }
+}
+
 function emitBotScheduleDeltaForRows(scheduleIds: number[]): void {
   for (const scheduleId of scheduleIds) {
     const fresh = getBotScheduleRow(scheduleId);
@@ -14708,6 +14765,11 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     "PEERS_SCHEDULE_WAKEUP_MAX_COUNT",
     DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT,
   );
+  const stalledAfterMs = parseNonNegativeEnvNumber(
+    "PEERS_SCHEDULE_WAKEUP_STALLED_AFTER_MS",
+    DEFAULT_SCHEDULE_WAKEUP_STALLED_AFTER_MS,
+  );
+  resolveMovedScheduleIncidents();
 
   // Preserve legacy pre-migration wake state before any sweep writes. This also
   // covers test-seeded rows inserted directly into bot_schedules after DB init.
@@ -14875,21 +14937,31 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     const targetRoomId = resolveBotScheduleWakeupRoomId(row);
     const lastWakeMs = row.last_wakeup_at ? Date.parse(row.last_wakeup_at) : NaN;
 
+    let replyId = row.last_wakeup_reply_message_id ?? null;
+    let progressMs = lastWakeMs;
+
     if (!force && currentWakeupCount >= 1 && Number.isFinite(lastWakeMs)) {
-      if (row.last_wakeup_reply_message_id != null) {
-        recordSkip(row, "already_replied");
-        continue;
+      if (replyId === null) {
+        const matched = findBotScheduleCorrelatedReply(row, targetRoomId, lastWakeMs, claimedReplyMessageIds);
+        if (matched) {
+          claimBotScheduleWakeupReply(row, matched, nowIso, claimedReplyMessageIds);
+          replyId = matched.id;
+        }
       }
-      const matched = findBotScheduleCorrelatedReply(row, targetRoomId, lastWakeMs, claimedReplyMessageIds);
-      if (matched) {
-        claimBotScheduleWakeupReply(row, matched, nowIso, claimedReplyMessageIds);
+      progressMs = lastBotScheduleProgressMs(row, replyId, lastWakeMs);
+      // An answer alone does not finish a slot: once the bot has shown no work
+      // for a while and the slot is still pending, it is woken again.
+      if (replyId !== null && nowMs - progressMs < stalledAfterMs) {
         recordSkip(row, "already_replied");
         continue;
       }
     }
 
     if (!force && currentWakeupCount >= maxCount) {
-      if (!isPeerMuted(row.bot_id) && freshPendingBotScheduleFence(row)) dispatchScheduleEscalationIfEligible(row);
+      if (!isPeerMuted(row.bot_id) && freshPendingBotScheduleFence(row)) {
+        dispatchScheduleEscalationIfEligible(row);
+        if (nowMs - progressMs >= stalledAfterMs) openStalledScheduleIncident(row, peer);
+      }
       recordSkip(row, "max_wakeups_reached");
       continue;
     }
