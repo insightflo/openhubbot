@@ -738,6 +738,180 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertIn("백그라운드 전수 점검 완료", report["text"])
         self.assert_no_rust_fallback()
 
+    def _script_tool_turns(self, script: dict[str, tuple[str, dict[str, Any]]]) -> None:
+        """Answer a matching latest user message with one tool call, then text."""
+        default_route = self.llm.route
+
+        def route(path: str, body: dict[str, Any]) -> dict[str, Any]:
+            messages = body.get("messages") or []
+            last = messages[-1] if messages else {}
+            if last.get("role") == "user":
+                text = _content_text(last.get("content"))
+                for needle, call in script.items():
+                    if needle in text:
+                        return _openai_tools([call])
+            if last.get("role") == "tool":
+                return _openai_text("조회 결과를 안내드립니다.")
+            return default_route(path, body)
+
+        self.llm.route = route  # type: ignore[method-assign]
+
+    def _turn(self, human: str, text: str) -> str:
+        reply = self.wait_hub_reply(self.send_to_hubbot(human, text))["text"]
+        if os.environ.get("HUBBOT_E2E_PRINT"):
+            print(f"\n[user] {text}\n[hubbot] {reply}")
+        return reply
+
+    def _create_bot(self, alias: str) -> str:
+        status, payload = self.broker_request(
+            "POST",
+            "/api/peers",
+            {"alias": alias, "kind": "peer", "role": "worker", "summary": "조사 담당"},
+        )
+        self.assertEqual(status, 201, payload)
+        return str(payload["id"])
+
+    def _peer(self, peer_id: str) -> dict[str, Any] | None:
+        status, payload = self.broker_request("GET", "/api/peers")
+        self.assertEqual(status, 200, payload)
+        return next((p for p in payload.get("peers") or [] if p.get("id") == peer_id), None)
+
+    def _deleted_ids(self) -> list[str]:
+        status, payload = self.broker_request("GET", "/api/peers/deleted")
+        self.assertEqual(status, 200, payload)
+        return [str(p.get("id")) for p in payload.get("deleted_peers") or []]
+
+    def test_confirmed_peer_profile_update_and_removal_round_trip(self) -> None:
+        human = self.create_human()
+        bot = self._create_bot("researcher")
+        self._script_tool_turns(
+            {
+                "역할을 reviewer로": ("update_peer_profile", {"peer_id": "researcher", "role": "reviewer"}),
+                "researcher 삭제해줘": ("remove_peer", {"peer_id": "researcher"}),
+                "온라인이어도 삭제": ("remove_peer", {"peer_id": "researcher", "force": True}),
+            }
+        )
+
+        card = self._turn(human, "researcher 역할을 reviewer로 바꿔줘")
+        self.assertIn("현재 역할 → 새 역할: worker → reviewer", card)
+        self.assertIn(bot, card)
+        self.assertEqual(self._peer(bot)["role"], "worker")
+        self._turn(human, "✅ 확인 · 바로 실행")
+        updated = _wait_for(
+            lambda: (self._peer(bot) or {}).get("role") == "reviewer" and self._peer(bot),
+            description="confirmed profile update",
+        )
+        self.assertEqual(updated["summary"], "조사 담당")
+
+        # Online target without force: refused before any card is staged.
+        self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (bot,))
+        refusal = self._turn(human, "researcher 삭제해줘")
+        self.assertNotIn("[선택지]", refusal)
+        # The guard's reason reaches the model as the tool result.
+        self.assertTrue(self.llm.saw_text("force: true로 다시 호출"))
+        self.assertIsNotNone(self._peer(bot))
+
+        card = self._turn(human, "온라인이어도 삭제해줘")
+        self.assertIn("지금 온라인", card)
+        self.assertIn("삭제된 봇 → 복구", card)
+        self.assertIn("삭제된 봇 복구", card)
+        self.assertNotIn("deleted_peers", card)
+        self.assertNotIn("/api/peers/deleted", card)
+        self.assertIsNotNone(self._peer(bot))
+        done = self._turn(human, "✅ 확인 · 바로 실행")
+        self.assertIn("삭제된 봇 → 복구", done)
+        self.assertNotIn("deleted_peers", done)
+        self.assertNotIn("/api/peers/deleted", done)
+        self.assertIsNone(self._peer(bot))
+        self.assertIn(bot, self._deleted_ids())
+
+        # The dashboard's direct restore / PATCH / DELETE stay unchanged.
+        status, payload = self.broker_request("POST", f"/api/peers/deleted/{bot}/restore", {})
+        self.assertEqual(status, 201, payload)
+        self.assertNotIn(bot, self._deleted_ids())
+        status, payload = self.broker_request(
+            "PATCH",
+            f"/api/peers/{bot}",
+            {"alias": "analyst", "role": "analyst", "summary": "분석 담당"},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            (payload["alias"], payload["role"], payload["summary"]),
+            ("analyst", "analyst", "분석 담당"),
+        )
+        status, payload = self.broker_request("DELETE", f"/api/peers/{bot}")
+        self.assertEqual(status, 200, payload)
+        self.assertIn(bot, self._deleted_ids())
+        self.assert_no_rust_fallback()
+
+    def test_confirmed_external_bot_provisioning_round_trip(self) -> None:
+        human = self.create_human()
+        self._script_tool_turns(
+            {
+                "웹훅 봇 등록": (
+                    "add_external_bot",
+                    {
+                        "alias": "alert-hook",
+                        "bot_kind": "webhook",
+                        "endpoint": "https://hooks.example.com/notify",
+                        "summary": "알림 수신",
+                    },
+                ),
+                "토큰까지 넣어": (
+                    "add_external_bot",
+                    {"alias": "secret-bot", "bot_kind": "peer", "api_key": "sk-e2e-should-not-appear"},
+                ),
+            }
+        )
+
+        def aliases() -> list[str]:
+            status, payload = self.broker_request("GET", "/api/peers")
+            self.assertEqual(status, 200, payload)
+            return [str(p.get("alias")) for p in payload.get("peers") or []]
+
+        card = self._turn(human, "alert-hook 웹훅 봇 등록해줘")
+        for needle in (
+            "종류: 웹훅 봇",
+            "역할: assistant",
+            "endpoint: https://hooks.example.com/notify",
+            "아직 연결 전",
+            "토큰·연결 명령은 채팅에 노출되지 않으며",
+        ):
+            self.assertIn(needle, card)
+        self.assertNotIn("alert-hook", aliases())
+
+        done = self._turn(human, "✅ 확인 · 바로 실행")
+        self.assertIn("아직 연결 전", done)
+        self.assertIn("봇 관리 → 봇 목록 → alert-hook", done)
+        created = _wait_for(
+            lambda: self.sqlite_all(
+                "SELECT p.id, p.kind, p.role, s.adapter, s.endpoint, s.api_key "
+                "FROM peers p JOIN service_bots s ON s.peer_id = p.id WHERE p.alias = ?",
+                ("alert-hook",),
+            ),
+            description="confirmed external bot creation",
+        )[0]
+        self.assertEqual(
+            (created["kind"], created["role"], created["adapter"], created["api_key"]),
+            ("service", "assistant", "webhook", ""),
+        )
+        self.assertEqual(created["endpoint"], "https://hooks.example.com/notify")
+        self.assertIn("alert-hook", aliases())
+        # No token was minted and no token / pairing command reached the chat.
+        self.assertEqual(
+            self.sqlite_all("SELECT * FROM peer_api_tokens WHERE peer_id = ?", (created["id"],)), []
+        )
+        for reply in (card, done):
+            for forbidden in (E2E_API_KEY, "ohb_pt_", "Bearer ", "curl ", "cloud-bootstrap"):
+                self.assertNotIn(forbidden, reply)
+
+        refusal = self._turn(human, "secret-bot 토큰까지 넣어 등록해줘")
+        self.assertNotIn("[선택지]", refusal)
+        self.assertNotIn("sk-e2e-should-not-appear", refusal)
+        self.assertTrue(self.llm.saw_text("never accepted in chat"))
+        self.assertNotIn("secret-bot", aliases())
+        self.assert_no_rust_fallback()
+
     def test_onboarding_status_reaches_the_model_prompt(self) -> None:
         human = self.create_human()
         status, context = self.broker_request("GET", "/hubbot/internal/context")

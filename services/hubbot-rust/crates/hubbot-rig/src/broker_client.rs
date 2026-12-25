@@ -1460,6 +1460,25 @@ impl BrokerClient {
         .await
     }
 
+    /// Soft-delete one peer (`DELETE /api/peers/:id`). `force` is required by
+    /// the broker while the peer is online.
+    pub async fn delete_peer(&self, peer_id: &str, force: bool) -> Result<Value, BrokerError> {
+        let encoded = peer_path_segment(peer_id)?;
+        let query = if force { "?force=1" } else { "" };
+        self.send_json(self.request(Method::DELETE, &format!("/api/peers/{encoded}{query}")))
+            .await
+    }
+
+    /// Patch one peer's metadata (`PATCH /api/peers/:id`).
+    pub async fn patch_peer(&self, peer_id: &str, body: &Value) -> Result<Value, BrokerError> {
+        let encoded = peer_path_segment(peer_id)?;
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/peers/{encoded}"))
+                .json(body),
+        )
+        .await
+    }
+
     /// Patch one chat room (`name`, `members`, `bot_relay`).
     pub async fn update_room(&self, room_id: &str, body: &Value) -> Result<Value, BrokerError> {
         let encoded = percent_encode_path_segment(room_id);
@@ -1984,6 +2003,15 @@ fn validate_loopback_base_url(raw: &str) -> Result<(), BrokerError> {
     } else {
         Err(BrokerError::NonLoopbackBaseUrl)
     }
+}
+
+/// Encode a peer id for a path, refusing values that URL normalization would
+/// turn into a different route (dot segments survive percent-encoding).
+fn peer_path_segment(peer_id: &str) -> Result<String, BrokerError> {
+    if matches!(peer_id.trim(), "" | "." | "..") {
+        return Err(BrokerError::Encode("invalid peer id".to_owned()));
+    }
+    Ok(percent_encode_path_segment(peer_id))
 }
 
 fn percent_encode_path_segment(input: &str) -> String {

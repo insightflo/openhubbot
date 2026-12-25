@@ -175,7 +175,7 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         license: "Apache-2.0",
         source_url: "https://github.com/insightflo/peers-bridge",
         summary: "실제 반복 업무가 있을 때만 봇 역할을 만들거나 바꾸고, 책임 범위와 호출 조건을 정리한 뒤 반영 결과를 다시 확인합니다.",
-        prompt: "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다.",
+        prompt: "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다. 기존 봇의 별칭·역할·소개 수정은 update_peer_profile(확인 카드 필요, hubbot·사람 계정 제외)을 쓴다.",
     },
     HubBotBuiltinSkill {
         id: "hubbot_onboarding",
@@ -478,7 +478,7 @@ mod tests {
             (
                 "persona_designer",
                 "orchestration",
-                "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다.",
+                "persona_designer: 새 봇이나 역할 변경은 실제 반복 업무가 있을 때만 만들고 4필드(단일 책임·하지 않을 일·어조·호출 조건)를 분명히 정리한 뒤 생성·수정 후 list_peers로 실반영을 재확인한다. 기존 봇의 별칭·역할·소개 수정은 update_peer_profile(확인 카드 필요, hubbot·사람 계정 제외)을 쓴다.",
             ),
             (
                 "hubbot_onboarding",
