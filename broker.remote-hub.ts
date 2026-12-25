@@ -21867,6 +21867,10 @@ function removePeer(id: string, force: boolean): Response {
 // PEER_TOKEN_ALLOWED_ROUTES, so a per-peer token fails closed with 403.
 // `done` work stays on the retiring bot as audit history.
 const HANDOFF_OPEN_STATUSES = "('pending','hold','deferred')";
+// Offline auto-holds that may return to `pending` for the successor. Same guard
+// as rearmOfflineHeldSchedulesForBot: a finished task must never be woken again.
+const HANDOFF_REARMABLE_HOLD = `status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold'
+  AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status = 'done'))`;
 const HANDOFF_ACTIVE_STATE_STATUSES = "('in_progress','decided','blocked')";
 const HANDOFF_NOTE_MAX_CHARS = 500;
 const HANDOFF_CAPS = {
@@ -21974,7 +21978,7 @@ function buildPeerHandoffBundle(source: HandoffParty) {
   const schedules = (db.query(
     // Report the status the successor will actually receive (see the transfer).
     `SELECT id, theme, title, scheduled_at, duration_min,
-            CASE WHEN status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold' THEN 'pending' ELSE status END AS status,
+            CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END AS status,
             task_id
        FROM bot_schedules WHERE ${scheduleWhere} ORDER BY scheduled_at ASC, id ASC LIMIT ${HANDOFF_CAPS.schedules}`,
   ).all(fromId) as Array<Record<string, unknown> & { theme: string; title: string; scheduled_at: string; status: string }>)
@@ -22067,7 +22071,7 @@ function formatPeerHandoffMessage(bundle: PeerHandoffBundle, fromLabel: string, 
 
 function handlePostPeerHandoff(rawFromId: string, body: Record<string, unknown>, headerActorId: string | null): Response {
   const refuse = (status: number, error: string, message: string) =>
-    Response.json({ ok: false, error, message }, { status });
+    Response.json({ ok: false, error, message }, { status, headers: { "Cache-Control": "no-store" } });
   const fromId = rawFromId.trim();
   const toId = typeof body.to_peer_id === "string" ? body.to_peer_id.trim() : "";
   if (!toId) throw new RequestValidationError("to_peer_id is required");
@@ -22092,6 +22096,9 @@ function handlePostPeerHandoff(rawFromId: string, body: Record<string, unknown>,
   }
   if (!source) return refuse(404, "peer_not_found", "인계할 봇을 찾을 수 없습니다.");
   if (!toHubBot && !successor) return refuse(404, "successor_not_found", "이어받을 봇을 찾을 수 없습니다.");
+  if (successor && !isAssignableWorkerBot(objectThreadWorkerView(successor))) {
+    return refuse(400, "host_peer_not_allowed", "호스트는 감시·복구 대상일 뿐 업무를 맡을 수 없습니다. 작업 봇이나 허브봇을 선택해 주세요.");
+  }
 
   const secrets = hubBotRustSecretValues();
   const note = redactSecrets(rawNote, secrets);
@@ -22151,10 +22158,13 @@ function handlePostPeerHandoff(rawFromId: string, body: Record<string, unknown>,
     // Every wake counter restarts for the new owner.
     db.run(
       `UPDATE bot_schedules SET
-         status = CASE WHEN status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold' THEN 'pending' ELSE status END,
+         status = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END,
          bot_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1,
          wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL,
-         last_wakeup_reply_message_id = NULL, last_wakeup_skip_reason = NULL, last_wakeup_skip_at = NULL
+         last_wakeup_reply_message_id = NULL,
+         -- A slot that stays on hold keeps why and when it was skipped.
+         last_wakeup_skip_reason = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_reason END,
+         last_wakeup_skip_at = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_at END
        WHERE bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`,
       [toId, actor, now, fromId],
     );

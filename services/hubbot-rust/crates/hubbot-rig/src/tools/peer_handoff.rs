@@ -6,9 +6,9 @@
 //! the source may be soft-deleted and the successor may be `hubbot`.
 
 use super::{
-    ActionExecutionResult, HUBBOT_ID, HubBotAction, PeerInfo, TARGET_HUMAN, broker_error,
-    classify_peer_info, clip_chars, is_hubbot_owner_target, opt_bool, opt_string, parse_peer_infos,
-    peer_label_for, peer_lifecycle_target,
+    ActionExecutionResult, HUBBOT_ID, HubBotAction, PeerInfo, TARGET_HOST, TARGET_HUMAN,
+    broker_error, classify_peer_info, clip_chars, is_hubbot_owner_target, opt_bool, opt_string,
+    parse_peer_infos, peer_label_for, peer_lifecycle_target,
 };
 use crate::broker_client::BrokerClient;
 use crate::redact::SecretRedactor;
@@ -22,6 +22,7 @@ const FOOTER: &str = "진행 중인 소유권은 한 번에 모두 옮겨지거�
 const SOURCE_HUBBOT: &str = "⛔ 허브봇의 업무는 이 방식으로 인계할 수 없습니다.";
 const HUMAN: &str = "⛔ 사람 계정은 인계 대상이 될 수 없습니다.";
 const SAME: &str = "⛔ 같은 봇에게는 인계할 수 없습니다.";
+const HOST_SUCCESSOR: &str = "⛔ 호스트는 감시·복구 대상일 뿐 업무를 맡을 수 없습니다. 작업 봇이나 허브봇(hubbot)을 선택해 주세요.";
 
 /// Live snapshot pinned at staging so the confirmation card states what moves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +177,14 @@ async fn resolve(action: &mut HubBotAction, broker: &BrokerClient) -> Result<(),
     let (to_id, to_label) = if is_hubbot_owner_target(to_target) {
         (HUBBOT_ID.to_owned(), HUBBOT_LABEL.to_owned())
     } else if known(to_target, &peers) {
-        live_bot(to_target, &peers)?
+        let successor = live_bot(to_target, &peers)?;
+        if peers
+            .iter()
+            .any(|peer| peer.id == successor.0 && classify_peer_info(peer) == TARGET_HOST)
+        {
+            return Err(HOST_SUCCESSOR.to_owned());
+        }
+        successor
     } else {
         return Err(format!(
             "⛔ 이어받을 봇({})을(를) 찾을 수 없습니다. 삭제된 봇은 이어받을 수 없습니다.",

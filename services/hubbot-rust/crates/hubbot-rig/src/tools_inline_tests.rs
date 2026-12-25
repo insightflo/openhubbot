@@ -10215,6 +10215,7 @@ fn handoff_rows() -> Vec<Value> {
         json!({"id": "bot-7", "alias": "리서처", "role": "worker", "status": "offline"}),
         json!({"id": "bot-8", "alias": "라이터", "role": "worker", "status": "online"}),
         json!({"id": "bot-9", "alias": "휴식", "role": "worker", "muted": 1}),
+        json!({"id": "host-1", "alias": "맥 호스트", "kind": "openbot-host", "status": "online"}),
     ]
 }
 
@@ -10309,6 +10310,28 @@ async fn handoff_peer_refuses_hubbot_source_humans_same_and_missing_successor() 
             .requests()
             .iter()
             .all(|request| request.method == "GET")
+    );
+}
+
+#[tokio::test]
+async fn handoff_peer_refuses_a_host_successor() {
+    let (client, server) = handoff_server(false).await;
+    let peers = parse_peer_infos(&handoff_rows());
+    assert_eq!(classify_target_peer("host-1", &peers), TARGET_HOST);
+    for to in ["host-1", "맥 호스트"] {
+        let (_, refusal) =
+            staged_handoff(json!({"from_peer_id": "리서처", "to_peer_id": to}), &client).await;
+        let refusal = refusal.expect("refused");
+        assert!(
+            refusal.contains("호스트는 감시·복구 대상"),
+            "{to}: {refusal}"
+        );
+    }
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.method == "GET" && !request.path.ends_with("/handoff-bundle"))
     );
 }
 

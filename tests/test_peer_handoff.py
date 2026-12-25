@@ -353,6 +353,34 @@ class PeerHandoffTests(unittest.TestCase):
         self.assertEqual(self.rows("SELECT 1 FROM activity_events WHERE object_key = ?", (f"peer:{old}",)), [])
         self.assertEqual(self.inbox(new), [])
 
+    def test_manual_hold_keeps_status_and_skip_metadata(self) -> None:
+        old, new = self.bot(), self.bot()
+        schedule_id = self.schedule(old)
+        self.execute(
+            "UPDATE bot_schedules SET status = 'hold', last_wakeup_skip_reason = 'manual_pause', "
+            "last_wakeup_skip_at = '2026-01-02T00:00:00Z' WHERE id = ?", (schedule_id,))
+        status, payload = self.handoff(old, new)
+        self.assertEqual(status, 200, payload)
+        row = self.rows("SELECT * FROM bot_schedules WHERE id = ?", (schedule_id,))[0]
+        self.assertEqual(
+            (row["bot_id"], row["status"], row["last_wakeup_skip_reason"], row["last_wakeup_skip_at"]),
+            (new, "hold", "manual_pause", "2026-01-02T00:00:00Z"))
+
+    def test_offline_hold_on_a_done_task_is_not_rearmed(self) -> None:
+        old, new = self.bot(), self.bot()
+        schedule_id = self.schedule(old)
+        task_id = self.rows("SELECT task_id FROM bot_schedules WHERE id = ?", (schedule_id,))[0]["task_id"]
+        self.assertIsNotNone(task_id)
+        self.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (task_id,))
+        self.execute(
+            "UPDATE bot_schedules SET status = 'hold', last_wakeup_skip_reason = 'bot_offline_auto_hold' "
+            "WHERE id = ?", (schedule_id,))
+        self.assertEqual([row["status"] for row in self.bundle(old)["schedules"]], ["hold"])
+        status, payload = self.handoff(old, new)
+        self.assertEqual(status, 200, payload)
+        row = self.rows("SELECT * FROM bot_schedules WHERE id = ?", (schedule_id,))[0]
+        self.assertEqual((row["bot_id"], row["status"]), (new, "hold"))
+
     # ── notification ────────────────────────────────────────────────────
 
     def test_hubbot_successor_is_allowed_without_notification(self) -> None:
@@ -410,6 +438,24 @@ class PeerHandoffTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         status, payload = self.handoff(human, new)
         self.assertEqual((status, payload.get("error")), (400, "human_peer_not_allowed"))
+
+    def test_host_successor_is_refused_without_moving_anything(self) -> None:
+        old, host = self.bot(), self.bot()
+        self.execute("UPDATE peers SET kind = 'openbot-host' WHERE id = ?", (host,))
+        task_id = self.task([old])
+        schedule_id = self.schedule(old)
+        series_id = self.series(old)
+        state_id = self.state(old, "호스트 거부")
+        status, payload, headers = self.raw("POST", f"/api/peers/{old}/handoff", {"to_peer_id": host})
+        self.assertEqual((status, payload.get("error")), (400, "host_peer_not_allowed"), payload)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(json.loads(self.task_row(task_id)["assignees_json"]), [old])
+        for table, row_id in (
+            ("bot_schedules", schedule_id), ("bot_schedule_series", series_id), ("shared_states", state_id),
+        ):
+            self.assertEqual(self.rows(f"SELECT bot_id FROM {table} WHERE id = ?", (row_id,))[0]["bot_id"], old)
+        self.assertEqual(self.rows("SELECT 1 FROM activity_events WHERE object_key = ?", (f"peer:{old}",)), [])
+        self.assertEqual(self.inbox(host), [])
 
     def test_peer_tokens_are_forbidden(self) -> None:
         old, new = self.bot(), self.bot()
