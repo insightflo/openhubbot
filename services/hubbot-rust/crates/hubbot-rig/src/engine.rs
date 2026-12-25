@@ -11287,16 +11287,37 @@ async fn run_outreach_followup_wakeup(
 /// Fetch a usable LLM configuration from the broker for background work,
 /// bounded by the report-config fetch timeout. Returns `None` when the
 /// broker has no usable provider/credentials.
+/// Whether `raw` is an HTTP(S) URL whose parsed host is a loopback address.
+fn is_loopback_base_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || (lower.ends_with(".localhost") && lower.len() > ".localhost".len()) {
+        return true;
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Whether `cfg` runs without any credential: local or keyless-by-design
 /// endpoints only, so a redacted cloud config is never mistaken for one.
 fn is_keyless_config(cfg: &HubBotConfig) -> bool {
     let provider = cfg.canonical_provider();
-    let base_url = cfg.base_url.to_ascii_lowercase();
     let keyless = matches!(provider.as_str(), "ollama" | "ocx-proxy")
         || (provider == "opencode" && is_opencode_free_model(&cfg.model))
-        || ["://127.0.0.1", "://localhost", "://[::1]"]
-            .iter()
-            .any(|host| base_url.contains(host));
+        || is_loopback_base_url(&cfg.base_url);
     keyless && HubBotLlmClient::from_config(cfg).is_ok()
 }
 
@@ -11549,9 +11570,6 @@ async fn run_background_job(
     let _live = runtime.pool.live_turns().register(telemetry.clone());
     let journal_pool = runtime.pool.clone();
     let job_id = job.id;
-    let resumed = journal_pool
-        .recovery_attempts(job_id)
-        .is_ok_and(|attempts| attempts > 0);
     let result = live_turn::scope_turn(
         telemetry,
         Box::pin(run_background_job_inner(
@@ -11568,15 +11586,18 @@ async fn run_background_job(
     .await;
     // No progress line may land once the job's report is due.
     progress_context.close().await;
-    // A resumed job always asks about unresolved calls, whatever the model said.
-    let notice = resumed
-        .then(|| journal_pool.tool_journal_entries(job_id).ok())
-        .flatten()
+    // Always ask about unresolved calls, on first runs and resumed runs alike,
+    // whatever the model said.
+    let notice = journal_pool
+        .tool_journal_entries(job_id)
+        .ok()
         .and_then(|entries| unknown_outcome_notice(&entries));
     let result = match notice {
         Some(notice) => match result {
-            Ok(text) if is_silent_reply_marker(&text) => Ok(notice),
+            Ok(text) if text.trim().is_empty() || is_silent_reply_marker(&text) => Ok(notice),
+            Ok(text) if text.contains(&notice) => Ok(text),
             Ok(text) => Ok(format!("{text}\n\n{notice}")),
+            Err(error) if error.contains(&notice) => Err(error),
             Err(error) => Err(format!("{error}\n\n{notice}")),
         },
         None => result,
