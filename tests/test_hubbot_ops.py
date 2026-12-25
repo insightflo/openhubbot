@@ -4481,6 +4481,15 @@ class MissionGuardrailActorTests(HubBotOpsTestCase):
         step = self._step(mission_id)
         self.assertEqual((step["status"], step["attempt"], step["task_id"]), ("in_progress", 2, retry_id))
 
+        # A short follow-up on a task already in review is not a new submission.
+        for follow_up in ({"add_update": "ok"}, {"latest_update": "ok"}):
+            status, payload = self.request("PATCH", f"/api/tasks/{retry_id}", {**follow_up, "actor": bot})
+            self.assertEqual(status, 200, payload)
+            tasks = {task["id"]: task for task in self.snapshot()["tasks"]}
+            self.assertEqual(tasks[retry_id]["status"], "review")
+            step = self._step(mission_id)
+            self.assertEqual((step["status"], step["attempt"], step["task_id"]), ("in_progress", 2, retry_id))
+
     def test_ceo_confirmed_done_with_bot_actor_skips_guardrail(self) -> None:
         bot, mission_id, task_id = self._launch()
         status, payload = self.request(

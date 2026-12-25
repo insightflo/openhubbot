@@ -1453,7 +1453,7 @@ function ensureDefaultHubBotGuidelinesSeededOnce(): void {
   }
 }
 
-function syncHubBotMissionsForTask(taskId: number, taskStatus: string, latestUpdate: string, opts?: { byHuman?: boolean }): void {
+function syncHubBotMissionsForTask(taskId: number, taskStatus: string, latestUpdate: string, opts?: { byHuman?: boolean; previousStatus?: string }): void {
   try {
     hubBotOps.syncForTask(taskId, taskStatus, latestUpdate ?? "", opts);
   } catch {
@@ -11660,7 +11660,7 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const updated = attachNextScheduleToTask(toTaskPublic(finalRow));
   emitDelta("task", { task: updated, ...mutationEchoFields(body) });
   broadcastSnapshot();
-  syncHubBotMissionsForTask(id, status, finalLatest, { byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
+  syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
     const actorNotifyMuted = actorPeer ? isPeerNotifyMuted(actorPeer.id) : false;

@@ -2816,6 +2816,7 @@ export class HubBotOps {
     taskStatus: string,
     latestUpdate: string,
     byHuman = false,
+    previousStatus?: string,
   ): { touched: boolean; changed: boolean; retrySteps: number[] } {
     for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
       const mission = this.loadMission(missionId);
@@ -2832,7 +2833,8 @@ export class HubBotOps {
         const update = (latestUpdate ?? "").trim();
         // A human's verdict is authoritative: the guardrail only polices bot
         // reports. `review` counts too, since bots cannot `done` user-owned tasks.
-        const submitted = mapped === "done" || taskStatus.toLowerCase() === "review";
+        const enteringReview = taskStatus.toLowerCase() === "review" && previousStatus?.toLowerCase() !== "review";
+        const submitted = mapped === "done" || enteringReview;
         if (!byHuman && submitted && step.expected_output && !hasSubstantiveOutput(update)) {
           const reason = clip(`기대 산출물 미충족(${step.expected_output}) — 완료 보고에 결과 내용이 없습니다: "${clip(update, 40)}"`, 500);
           step.status = "blocked";
@@ -2933,7 +2935,7 @@ export class HubBotOps {
     taskId: number,
     taskStatus: string,
     latestUpdate: string,
-    { byHuman = false }: { byHuman?: boolean } = {},
+    { byHuman = false, previousStatus }: { byHuman?: boolean; previousStatus?: string } = {},
   ): HubBotMission[] {
     const running = (this.db.query("SELECT * FROM hubbot_missions WHERE status = 'running'").all() as Array<Record<string, unknown>>)
       .map((row) => this.rowToMission(row));
@@ -2943,7 +2945,7 @@ export class HubBotOps {
     const labels = buildPeerLabelMap(allPeers);
     const available = HubBotOps.availableBotsFrom(allPeers);
     for (const missionRow of running) {
-      const upstream = this.applyUpstreamTaskTransition(missionRow.id, taskId, taskStatus, latestUpdate, byHuman);
+      const upstream = this.applyUpstreamTaskTransition(missionRow.id, taskId, taskStatus, latestUpdate, byHuman, previousStatus);
       if (!upstream.touched) continue;
       anyChanged = anyChanged || upstream.changed;
       for (const stepIndex of upstream.retrySteps) {
