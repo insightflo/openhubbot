@@ -370,7 +370,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(reply["text"], f"✅ [승인 완료 #{approved['id']}] 승인 케이스\n진행하세요")
         self.assertEqual(reply["to_id"], self.ids["bot_a"])
         self.assertEqual(reply["room_id"], f"direct:{self.ids['bot_a']}")
-        self.assertEqual(reply["reply_to_id"], approved["relay_message_id"])
+        self.assertIsNone(reply["reply_to_id"])
 
         _, repeat = self._req(
             "POST",
@@ -443,10 +443,11 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(decided["selected_option"], "인플로(추천)")
         self.assertEqual(decided["decision_note"], "인플로(추천)")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
-        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 인플로(추천)")
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 인플로(추천)\n요청: Archil 제출용 YouTube 채널 선택")
         self.assertEqual(reply["to_id"], self.ids["bot_a"])
         self.assertEqual(reply["room_id"], f"direct:{self.ids['bot_a']}")
-        self.assertEqual(reply["reply_to_id"], approval["relay_message_id"])
+        # Quoting HubBot's card would route the bot's answer to HubBot's room.
+        self.assertIsNone(reply["reply_to_id"])
 
     def test_decide_selected_option_with_note_combines_decision_note(self) -> None:
         approval = self._create_approval(title="채널 결정", summary="", options=["A안", "B안"])
@@ -459,7 +460,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(payload["approval"]["selected_option"], "B안")
         self.assertEqual(payload["approval"]["decision_note"], "B안 — 진행하세요")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
-        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: B안\n진행하세요")
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: B안\n진행하세요\n요청: 채널 결정")
 
     def test_decide_selected_option_rejects_mismatch_and_missing_options(self) -> None:
         multi = self._create_approval(title="다중 선택", summary="", options=["X", "Y"])
@@ -602,7 +603,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(payload["approval"]["selected_option"], "참살빵 TV")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
-        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 참살빵 TV")
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 참살빵 TV\n요청: Archil 제출용 YouTube 채널 선택 (3지선다)")
 
     def test_decide_route_has_no_bare_alias_outside_api(self) -> None:
         approval = self._create_approval(title="경로 확인")

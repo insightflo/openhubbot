@@ -564,6 +564,40 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         ev, payload, _ = alerts.next_event()
         self.assertEqual((payload["id"], payload["from_id"]), (card["relay_message_id"], bot))
 
+    def test_muted_bot_card_stays_in_its_own_room(self) -> None:
+        human_id = self._create_human()
+        bot = self._create_bot("MutedBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "off"})
+        alerts = self.open_alerts()
+        self.req("POST", "/api/approvals", {"requester_id": bot, "title": "배포"}, status=201)
+        self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "[승인요청] 배포할까요?"})
+        alerts.assert_no_event(0.3)
+        messages = self.req("GET", "/api/messages?limit=50")["messages"]
+        self.assertEqual({m["from_id"] for m in messages}, {bot})
+        rooms = {a["relay_room_id"] for a in self.req("GET", "/api/approvals?status=pending")["approvals"]}
+        self.assertNotIn("direct:hubbot", rooms)
+
+    def test_marker_named_inside_a_sentence_is_not_a_request(self) -> None:
+        human_id = self._create_human()
+        bot_a, bot_b = self._create_bot("AskBot"), self._create_bot("PeerBot")
+        for text in ("봇이 직접 쓴 [승인요청] 글도 카드가 됩니다.", "- 이제 [승인요청]은 줄 앞에만 씁니다."):
+            self.req("POST", "/send-message", {"from_id": bot_a, "to_id": bot_b, "text": text})
+            self.req("POST", "/send-message", {"from_id": bot_a, "to_id": human_id, "text": text})
+        self.assertEqual(self.req("GET", "/api/approvals?status=pending")["approvals"], [])
+        self.req("POST", "/send-message", {"from_id": bot_a, "to_id": human_id, "text": "🔔 [배포] [승인요청] 진행할까요?"})
+        self.assertEqual(len(self.req("GET", "/api/approvals?status=pending")["approvals"]), 1)
+
+    def test_incident_from_a_task_room_names_the_room(self) -> None:
+        human_id = self._create_human()
+        bot = self._create_bot("WatchBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "decisions"})
+        alerts = self.open_alerts()
+        self.req("POST", "/api/messages", {"from_id": bot, "to_id": human_id, "text": "[장애] 검색\n응답 없음",
+                                           "room_id": "grp:ops"}, status=201)
+        _, payload, _ = alerts.next_event()
+        self.assertEqual(payload["room_id"], "direct:hubbot")
+        self.assertEqual(payload["text"].split("\n")[1], "보고한 봇: WatchBot (방: grp:ops)")
+
     def test_explicit_request_text_rings_once_as_a_hubbot_card(self) -> None:
         human_id = self._create_human()
         bot = self._create_bot("AskBot")
@@ -590,7 +624,7 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
             "decision": "approved", "decided_by": human_id,
         })["message_id"]
         note = next(m for m in self.req("GET", "/api/messages?limit=50")["messages"] if m["id"] == note_id)
-        self.assertEqual((note["to_id"], note["room_id"]), (bot, f"direct:{bot}"))
+        self.assertEqual((note["to_id"], note["room_id"], note["reply_to_id"]), (bot, f"direct:{bot}", None))
         self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "네, 배포를 시작합니다.",
                                            "room_id": f"direct:{bot}"})
         self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "배포가 끝났습니다.",

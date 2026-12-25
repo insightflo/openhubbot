@@ -2302,10 +2302,15 @@ function isHubBotTransientFillerText(text: string): boolean {
   return HUBBOT_TRANSIENT_FILLER_MARKERS.some((marker) => trimmed.includes(marker));
 }
 
+/** Cards and incidents the broker posts as HubBot for another bot (see shouldHubBotFrontAlert). */
+const HUBBOT_FRONTED_MESSAGE_RE = /^\[(?:승인요청 #\d+|장애|장애해소)\][^\n]*\n(?:요청한|보고한) 봇: /;
+
 function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   if (fromId !== HUBBOT_ID) return false;
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
+  // Not HubBot's own words; HubBot still sees them in recent_messages and pending_approvals.
+  if (HUBBOT_FRONTED_MESSAGE_RE.test(trimmed)) return true;
   if (HUBBOT_HISTORY_NOISE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true;
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
 }
@@ -10584,10 +10589,12 @@ function resolveApprovalTaskBinding(
  * HubBot is the single voice for decisions and outages that a bot starts on its
  * own: the alert comes from HubBot and names the bot. The broker posts it, so it
  * works while the HubBot engine is down. With HubBot set to `off` the reporting
- * bot rings itself, so nothing is lost.
+ * bot rings itself, so nothing is lost; a bot set to `off` stays in its own room.
  */
 function shouldHubBotFrontAlert(senderId: string): boolean {
-  return !isHubBotTargetId(senderId) && getHubBotNotifyMode() !== "off";
+  return !isHubBotTargetId(senderId)
+    && getHubBotNotifyMode() !== "off"
+    && getPeerNotifyMode(senderId) !== "off";
 }
 
 /** True while the human is talking in `roomId`: the bot answers there itself. */
@@ -10838,7 +10845,8 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
 }
 
 const GENERATED_APPROVAL_MARKER_RE = /\[\s*승인요청\s*#\s*\d+\s*\]/gi;
-const EXPLICIT_APPROVAL_MARKER_RE = /\[\s*승인요청\s*\]|\[\s*approval\s*\]/i;
+// The marker opens a line (after bullets, emoji or other [tags]); one named inside a sentence is not a request.
+const EXPLICIT_APPROVAL_MARKER_RE = /^(?:[^\p{L}\p{N}\n[]|\[[^\]\n]{1,40}\])*\[\s*(?:승인요청|approval)\s*\]/imu;
 const WAITING_FOR_HUMAN_RE = /(?:대표님|CEO|사용자)\s*(?:최종\s*)?(?:확인|승인)\s*(?:중|대기|필요|후|요청|부탁|받(?:아야|고|은\s*(?:뒤|후)|기\s*전))|awaiting\s+(?:ceo|human|user|owner)\s+(?:approval|confirmation)/i;
 const COMPLETED_APPROVAL_RE = /(?:대표님|CEO|사용자)[^.!?\n]{0,30}?(?:(?:승인|확인)\s*(?:났|완료|됨|됐|받았|하셨|했|주셨)|직접\s*승인|이미\s*승인)|(?:승인\s*(?:하셨|했|주셨)|확인\s*하셨|직접\s*승인|이미\s*승인)|지시하신\s*건|전달(?:했어|드렸|완료)/i;
 const CONDITIONAL_BOT_INSTRUCTION_RE = /(?:있으면|없으면|필요\s*시|경우(?:에는|에)?|걸리면|막히면|나오면|발생하면|요구\s*시)/i;
@@ -11036,7 +11044,7 @@ function processHumanApprovalSignalForMessage(input: {
     if (
       requester
       && shouldHubBotFrontAlert(sender.id)
-      && !hasRecentHumanMessageInRoom(input.roomId ?? `direct:${sender.id}`)
+      && !hasRecentHumanMessageInRoom(resolveApprovalRelayRoom(sender.id, input.roomId))
     ) {
       createHumanApprovalWithRelay({
         requester,
@@ -11594,12 +11602,19 @@ function applyHumanApprovalDecision(
     replyText = `💬 [수정 지시 #${approval.id}] ${approval.title}\n${input.note}`;
   }
   let replyRoomId: string | null = null;
+  let decisionReplyToId = approval.relay_message_id;
   if (approval.relay_message_id) {
     const relayRow = db.query("SELECT room_id FROM messages WHERE id = ?").get(approval.relay_message_id) as { room_id: string | null } | null;
     replyRoomId = normalizeRoomId(relayRow?.room_id);
     // A card HubBot fronted in its own room: the decision goes to the bot that asked.
+    // Quoting that card would route the bot's answer to HubBot, so quote the bot's
+    // own message when it is in that room, and name the question in the text instead.
     if (replyRoomId === HUBBOT_ROOM_ID && !isHubBotTargetId(approval.requester_id)) {
       replyRoomId = `direct:${approval.requester_id}`;
+      decisionReplyToId = lookupRelayRoomId(approval.source_message_id) === replyRoomId
+        ? approval.source_message_id
+        : null;
+      if (!replyText.includes(approval.title)) replyText += `\n요청: ${approval.title}`;
     }
   }
   if (!replyRoomId && isHumanVisibleRoom(approval.source_room_id)) {
@@ -11642,7 +11657,7 @@ function applyHumanApprovalDecision(
     fromKind,
     [],
     finalReplyRoomId,
-    approval.relay_message_id,
+    decisionReplyToId,
     decidedAt,
   );
   notifyMessage(approval.requester_id, replyId);
@@ -17051,8 +17066,7 @@ function sweepWatchedHostOutages(nowMs: number): void {
 const FRONTED_DECISION_NOTE_SQL = `EXISTS (
   SELECT 1 FROM human_approvals fa
     JOIN messages fr ON fr.id = fa.relay_message_id
-   WHERE fa.relay_message_id = m.reply_to_id
-     AND fa.requester_id = m.to_id
+   WHERE fa.requester_id = m.to_id
      AND fa.requester_id != '${HUBBOT_ID}'
      AND fr.from_id = '${HUBBOT_ID}'
      AND fa.decided_at = m.unanswered_cleared_at
@@ -17097,9 +17111,16 @@ function isFirstBotReplyInHumanWindow(targetRoom: string, messageId: number, sen
 }
 
 /** Rings one HubBot message for an incident another bot reported; its own message stays silent. */
-function postHubBotFrontedIncident(params: { marker: IncidentMarker; senderLabel: string; text: string }): void {
+function postHubBotFrontedIncident(params: {
+  marker: IncidentMarker;
+  senderLabel: string;
+  text: string;
+  sourceRoomId: string;
+}): void {
   const lines = params.text.trim().split(/\r?\n/);
-  const text = [lines[0].trim(), `보고한 봇: ${params.senderLabel}`, ...lines.slice(1)].join("\n").trim();
+  const roomLabel = params.sourceRoomId.startsWith("direct:") ? null : approvalRoomLabel(params.sourceRoomId);
+  const source = `보고한 봇: ${params.senderLabel}${roomLabel ? ` (방: ${roomLabel})` : ""}`;
+  const text = [lines[0].trim(), source, ...lines.slice(1)].join("\n").trim();
   const id = insertMessageRow(
     HUBBOT_ID, resolvePrimaryHumanRecipient().id, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID,
   );
@@ -17161,7 +17182,7 @@ function dispatchBotHumanMessageAlerts(params: {
       const incidentKind = incidentMarker.kind === "open" ? "incident_open" : "incident_resolve";
       allowed = canDispatchNotify(senderMode, incidentKind);
       if (allowed && shouldHubBotFrontAlert(params.senderId)) {
-        postHubBotFrontedIncident({ marker: incidentMarker, senderLabel: params.senderLabel, text: params.text });
+        postHubBotFrontedIncident({ marker: incidentMarker, senderLabel: params.senderLabel, text: params.text, sourceRoomId: params.targetRoom });
         return null;
       }
     }
