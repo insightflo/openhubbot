@@ -3,18 +3,26 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../state/notify_policy.dart';
+
 class AppPermissionStatus {
   const AppPermissionStatus({
     required this.notificationsGranted,
     required this.micGranted,
     required this.batteryOptimizationIgnored,
     required this.backgroundServiceRunning,
+    this.backgroundAlertState = BackgroundAlertState.stopped,
+    this.backgroundAlertLastConnectedAtMs = 0,
+    this.backgroundAlertLastError = '',
   });
 
   final bool notificationsGranted;
   final bool micGranted;
   final bool batteryOptimizationIgnored;
   final bool backgroundServiceRunning;
+  final BackgroundAlertState backgroundAlertState;
+  final int backgroundAlertLastConnectedAtMs;
+  final String backgroundAlertLastError;
 
   factory AppPermissionStatus.fromMap(Map<Object?, Object?> map) {
     return AppPermissionStatus(
@@ -22,6 +30,14 @@ class AppPermissionStatus {
       micGranted: map['micGranted'] == true,
       batteryOptimizationIgnored: map['batteryOptimizationIgnored'] == true,
       backgroundServiceRunning: map['backgroundServiceRunning'] == true,
+      backgroundAlertState: BackgroundAlertState.fromWire(
+        map['backgroundAlertState'],
+      ),
+      backgroundAlertLastConnectedAtMs:
+          (map['backgroundAlertLastConnectedAtMs'] as num?)?.toInt() ?? 0,
+      backgroundAlertLastError: (map['backgroundAlertLastError'] ?? '')
+          .toString()
+          .trim(),
     );
   }
 }
@@ -41,14 +57,22 @@ class BackgroundAlertService {
   final bool? _isAndroidOverride;
   final StreamController<String> _notificationTapController =
       StreamController<String>.broadcast();
+  final StreamController<BackgroundAlertStatus> _statusController =
+      StreamController<BackgroundAlertStatus>.broadcast();
 
   Stream<String> get onNotificationTap => _notificationTapController.stream;
+  Stream<BackgroundAlertStatus> get onStatusChanged => _statusController.stream;
 
   Future<void> _handleNativeCall(MethodCall call) async {
     if (call.method == 'onNotificationTap') {
       final payload = (call.arguments as String?)?.trim();
       if (payload != null && payload.isNotEmpty) {
         _notificationTapController.add(payload);
+      }
+    } else if (call.method == 'onStatusChanged') {
+      final raw = call.arguments;
+      if (raw is Map<Object?, Object?>) {
+        _statusController.add(BackgroundAlertStatus.fromMap(raw));
       }
     }
   }
@@ -127,13 +151,47 @@ class BackgroundAlertService {
     }
   }
 
+  Future<BackgroundAlertStatus?> getStatus() async {
+    if (!_isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getStatus');
+      if (raw is! Map<Object?, Object?>) return null;
+      return BackgroundAlertStatus.fromMap(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<int> getLastSeenMsgId() async {
+    if (!_isAndroid) return 0;
+    try {
+      final raw = await _channel.invokeMethod<Object?>('getLastSeenMsgId');
+      return raw is num ? raw.toInt() : 0;
+    } on MissingPluginException {
+      return 0;
+    } on PlatformException {
+      return 0;
+    }
+  }
+
+  Future<void> setLastSeenMsgId(int msgId) async {
+    if (!_isAndroid || msgId <= 0) return;
+    try {
+      await _channel.invokeMethod<void>('setLastSeenMsgId', {'msgId': msgId});
+    } on MissingPluginException {
+      return;
+    } on PlatformException {
+      return;
+    }
+  }
+
   Future<AppPermissionStatus?> getPermissionStatus() async {
     if (!_isAndroid) return null;
     try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
-        'getPermissionStatus',
-      );
-      if (raw == null) return null;
+      final raw = await _channel.invokeMethod<Object?>('getPermissionStatus');
+      if (raw is! Map<Object?, Object?>) return null;
       return AppPermissionStatus.fromMap(raw);
     } on MissingPluginException {
       return null;

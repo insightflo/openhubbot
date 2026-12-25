@@ -16,8 +16,10 @@ import '../services/notification_service.dart';
 import '../services/play_store_update_service.dart';
 import '../services/voice_service.dart';
 import '../services/web_auth_service.dart';
+import 'notify_policy.dart';
 import 'ui_mode_prefs.dart';
 
+part 'hub_controller/hub_controller_alerts.dart';
 part 'hub_controller/hub_controller_hubbot_and_voice.dart';
 
 enum HubConnectionState { disconnected, connecting, live, reconnecting, error }
@@ -197,6 +199,9 @@ class HubController extends ChangeNotifier {
     _localSttProgressSub = _voiceService.localModelProgress.listen(
       updateLocalSttStatus,
     );
+    _backgroundStatusSub = _backgroundAlertService.onStatusChanged.listen(
+      _applyBackgroundAlertStatus,
+    );
   }
 
   static const _kHubsKey = 'peers_bridge.hubs.v1';
@@ -254,6 +259,16 @@ class HubController extends ChangeNotifier {
   final VoiceService _voiceService;
   StreamSubscription<void>? _playUpdateDownloadedSub;
   StreamSubscription<LocalSttModelStatus>? _localSttProgressSub;
+  StreamSubscription<BackgroundAlertStatus>? _backgroundStatusSub;
+  BackgroundAlertStatus _backgroundAlertStatus =
+      const BackgroundAlertStatus.stopped();
+  BackgroundAlertStatus get backgroundAlertStatus => _backgroundAlertStatus;
+  bool _hubSupportsAlertEvents = false;
+  bool get hubSupportsAlertEvents => _hubSupportsAlertEvents;
+  final Set<int> _alertMessageIds = <int>{};
+  final Set<int> _rungAlertMessageIds = <int>{};
+  int _alertBaselineMsgId = 0;
+  String? _hubBotNotifyMode;
   bool get supportsInteractiveWebLogin => _webAuthService.isSupported;
   bool get supportsInAppApkUpdate =>
       !isPlayStoreBuild && _appUpdateService.isSupported;
@@ -1381,7 +1396,11 @@ class HubController extends ChangeNotifier {
     if (hb == null) return null;
     return hb
         .toVirtualPeerInfo()
-        .copyWith(alias: 'hubbot', notifyMuted: _hubBotNotifyMuted);
+        .copyWith(
+          alias: 'hubbot',
+          notifyMuted: _hubBotNotifyMuted,
+          notifyMode: _hubBotNotifyMode ?? hb.notifyMode,
+        );
   }
 
   List<PeerInfo> roomMembers(String roomId) {
@@ -2718,35 +2737,7 @@ class HubController extends ChangeNotifier {
     await _syncBackgroundAlerts();
   }
 
-  Future<void> _syncBackgroundAlerts() async {
-    final hub = activeHub;
-    final cookie = hub?.extraHeaders['Cookie'] ?? '';
-    final userAgent = hub?.extraHeaders['User-Agent'] ?? '';
-    final desiredKey =
-        (_backgroundAlertsEnabled && hub != null && !isDemoHub(hub))
-        ? '${hub.id}|${hub.url}|${hub.token}|${hub.cfAccessClientId}|${hub.cfAccessClientSecret}|$cookie|$userAgent'
-        : null;
-    if (desiredKey == _backgroundSyncKey) return;
-
-    final hadSyncedHub = _backgroundSyncKey != null;
-    _backgroundSyncKey = null;
-    if (hadSyncedHub || desiredKey == null) {
-      await _backgroundAlertService.stop();
-    }
-    if (desiredKey == null || hub == null) return;
-
-    final started = await _backgroundAlertService.start(
-      url: hub.url,
-      token: hub.token,
-      hubName: hub.name,
-      myPeerId: mePeer?.id,
-      cfClientId: hub.cfAccessClientId,
-      cfClientSecret: hub.cfAccessClientSecret,
-      cookie: cookie,
-      userAgent: userAgent,
-    );
-    if (started) _backgroundSyncKey = desiredKey;
-  }
+  Future<void> _syncBackgroundAlerts() => _syncBackgroundAlertsImpl();
 
   Future<bool> setNotificationsEnabled(bool enabled) async {
     if (enabled && enableNotifications) {
@@ -2910,8 +2901,10 @@ class HubController extends ChangeNotifier {
     _inboxRequestGen++;
     if (_backgroundAlertsEnabled || _backgroundSyncKey != null) {
       _backgroundSyncKey = null;
+      _applyBackgroundAlertStatus(const BackgroundAlertStatus.stopped());
       unawaited(_backgroundAlertService.stop());
     }
+    _resetAlertTrackingState(resetWatermark: true);
     _connectionEpoch++;
     _resetSseVersionState();
     _reconnectTimer?.cancel();
@@ -3455,6 +3448,9 @@ class HubController extends ChangeNotifier {
     if (hub == null) return;
     _inboxRequestGen++;
     unawaited(_ensureNotificationPermissionOnce());
+    final isSameBgHub =
+        _backgroundSyncKey != null &&
+        _backgroundSyncKey == _computeDesiredBackgroundSyncKey();
     await _syncBackgroundAlerts();
     final epoch = ++_connectionEpoch;
     _resetSseVersionState();
@@ -3485,7 +3481,10 @@ class HubController extends ChangeNotifier {
     _reconnectingPeerIds.clear();
     _hasSeededNotifBaseline = false;
     _notifiedReviewTaskIds.clear();
-    _highestNotifiedMsgId = 0;
+    _resetAlertTrackingState(resetWatermark: true);
+    if (isSameBgHub) {
+      unawaited(_syncLastSeenFromNative());
+    }
     _resetUpdateState();
     _telephonyConfig = const TelephonyConfig.empty();
     _hubbot = null;
@@ -3689,6 +3688,7 @@ class HubController extends ChangeNotifier {
     if (_foregroundPaused) {
       _foregroundPaused = false;
       if (_client != null && !isDemoMode && activeHub != null) {
+        _onResumeAlertSync();
         _reconnectAttempt = 0;
         final snapshotBaseline = _sseSnapshotSeq;
         _startSse(_connectionEpoch);
@@ -3705,6 +3705,7 @@ class HubController extends ChangeNotifier {
     }
     if (!probeIfActive) return;
     if (_client == null || isDemoMode || activeHub == null) return;
+    _onResumeAlertSync();
     if (_resumeProbeInFlight) return;
     final snapshotBaseline = _sseSnapshotSeq;
     unawaited(
@@ -4197,6 +4198,8 @@ class HubController extends ChangeNotifier {
         if (!waiter.isCompleted) waiter.complete(true);
       }
       notifyListeners();
+    } else if (event.event == 'alert') {
+      _handleAlertSseEvent(payload);
     } else if (event.event == 'message') {
       final msg = ChatMessage.fromJson(payload);
       if (msg.id > 0) {
@@ -4367,11 +4370,7 @@ class HubController extends ChangeNotifier {
 
   void _applySnapshot(HubSnapshot snap) {
     _peers = snap.peers;
-    final hubBotIdx = _peers.indexWhere((p) => p.id == 'hubbot');
-    // Hydration: when a real `hubbot` peer is present in the peer list, its
-    // notify_muted row is the SSOT; otherwise the optimistic local flag stays
-    // (the broker keeps HubBot virtual, so absence must not reset the state).
-    if (hubBotIdx >= 0) _hubBotNotifyMuted = _peers[hubBotIdx].notifyMuted;
+    _hydrateSnapshotAlerts(snap);
     _rooms = snap.rooms;
     _tasks = snap.tasks;
     _approvals = snap.approvals;
@@ -4394,40 +4393,7 @@ class HubController extends ChangeNotifier {
       );
     }
 
-    if (!_hasSeededNotifBaseline) {
-      for (final m in snap.recentMessages) {
-        if (m.id > _highestNotifiedMsgId) _highestNotifiedMsgId = m.id;
-      }
-      for (final t in snap.tasks) {
-        if (t.status == 'review') _notifiedReviewTaskIds.add(t.id);
-      }
-      _ingestMessages(snap.recentMessages, notifyOnNew: false);
-      _hasSeededNotifBaseline = true;
-    } else {
-      _ingestMessages(snap.recentMessages, notifyOnNew: true);
-      for (final t in snap.tasks) {
-        if (t.status == 'review' && !_notifiedReviewTaskIds.contains(t.id)) {
-          _notifiedReviewTaskIds.add(t.id);
-          final allAssigneesMuted =
-              t.assignees.isNotEmpty && t.assignees.every(isPeerNotifyMuted);
-          if (!allAssigneesMuted &&
-              _notificationsEnabled &&
-              enableNotifications &&
-              !isWithinQuietHours()) {
-            final dispatch =
-                _alertDispatcher ?? NotificationService.instance.showAlert;
-            dispatch(
-              title: strings.t(
-                '📋 확인 필요 · #${t.id}',
-                '📋 Review Needed · #${t.id}',
-              ),
-              body: t.title,
-              payload: '/board',
-            );
-          }
-        }
-      }
-    }
+    _processSnapshotNotifications(snap);
   }
 
   @visibleForTesting
@@ -4470,6 +4436,7 @@ class HubController extends ChangeNotifier {
     final normalizedExplicit = explicitRoomId != null
         ? normalizeRoomId(explicitRoomId)
         : null;
+    final notifyEntries = <(ChatMessage, String)>[];
     for (final msg in incoming) {
       final involvesMe = isMySender(msg.fromId) || isMySender(msg.toId);
       final rawMsgRoom = msg.roomId?.trim() ?? '';
@@ -4515,32 +4482,11 @@ class HubController extends ChangeNotifier {
         }
       }
 
-      if (notifyOnNew && msg.id > _highestNotifiedMsgId) {
-        _highestNotifiedMsgId = msg.id;
-        if (shouldNotifyForMessage(msg, roomId: roomId) &&
-            _notificationsEnabled &&
-            enableNotifications &&
-            !isWithinQuietHours() &&
-            _currentlyOpenRoomId != roomId) {
-          final body = msg.text.trim().isNotEmpty
-              ? msg.text.trim()
-              : (msg.attachments.isNotEmpty
-                    ? strings.t(
-                        '📎 첨부파일 ${msg.attachments.length}개',
-                        '📎 ${msg.attachments.length} attachment(s)',
-                      )
-                    : strings.t('새 메시지', 'New message'));
-          final dispatch =
-              _alertDispatcher ?? NotificationService.instance.showAlert;
-          dispatch(
-            id: 4200 + (msg.id % 50000),
-            title: senderLabelFor(msg),
-            body: body,
-            payload: roomId,
-          );
-        }
+      if (notifyOnNew) {
+        notifyEntries.add((msg, roomId));
       }
     }
+    if (notifyOnNew) _processIngestedNotifications(notifyEntries);
   }
 
   Future<void> _ackIncomingReadOnServer(String roomId) async {
@@ -6945,6 +6891,7 @@ PEERS_BIN="\$(command -v peers || echo "\$HOME/.local/bin/peers")" &&
     _inboxRequestGen++;
     _playUpdateDownloadedSub?.cancel();
     _localSttProgressSub?.cancel();
+    _backgroundStatusSub?.cancel();
     if (_ownsPlayStoreUpdateService) {
       _playStoreUpdateService.dispose();
     }

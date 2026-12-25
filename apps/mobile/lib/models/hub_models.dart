@@ -1,5 +1,5 @@
 import 'dart:convert';
-
+import '../state/notify_policy.dart';
 part 'hub_models/hubbot_decision_and_ops_models.dart';
 
 /// Single source of truth for the mobile app version.
@@ -349,7 +349,7 @@ class PeerInfo {
     this.hostId,
     this.agentId,
     this.muted = false,
-    this.notifyMuted = false,
+    this.notifyMuted = false, this.notifyMode,
     this.undeliveredCount = 0,
     this.unansweredCount = 0,
     this.oldestUnansweredAt,
@@ -397,7 +397,7 @@ class PeerInfo {
   final String? hostId;
   final String? agentId;
   final bool muted;
-  final bool notifyMuted;
+  final bool notifyMuted; final String? notifyMode;
   final int undeliveredCount;
   final int unansweredCount;
   final String? oldestUnansweredAt;
@@ -542,7 +542,7 @@ class PeerInfo {
       hostId: hostId,
       agentId: agentId,
       muted: muted,
-      notifyMuted: notifyMuted,
+      notifyMuted: notifyMuted, notifyMode: notifyMode,
       undeliveredCount: undeliveredCount,
       unansweredCount: unansweredCount,
       oldestUnansweredAt: oldestUnansweredAt,
@@ -592,7 +592,7 @@ class PeerInfo {
     String? hostId,
     String? agentId,
     bool? muted,
-    bool? notifyMuted,
+    bool? notifyMuted, String? notifyMode,
     int? undeliveredCount,
     int? unansweredCount,
     String? oldestUnansweredAt,
@@ -640,7 +640,7 @@ class PeerInfo {
       hostId: hostId ?? this.hostId,
       agentId: agentId ?? this.agentId,
       muted: muted ?? this.muted,
-      notifyMuted: notifyMuted ?? this.notifyMuted,
+      notifyMuted: notifyMuted ?? this.notifyMuted, notifyMode: notifyMode ?? this.notifyMode,
       undeliveredCount: undeliveredCount ?? this.undeliveredCount,
       unansweredCount: unansweredCount ?? this.unansweredCount,
       oldestUnansweredAt: oldestUnansweredAt ?? this.oldestUnansweredAt,
@@ -713,6 +713,7 @@ class PeerInfo {
       agentId: json['agent_id']?.toString(),
       muted: json['muted'] == true || json['muted'] == 1,
       notifyMuted: json['notify_muted'] == true || json['notify_muted'] == 1,
+      notifyMode: parseNotifyModeStrict(json['notify_mode']),
       undeliveredCount: (json['undelivered_count'] as num?)?.toInt() ?? 0,
       unansweredCount: (json['unanswered_count'] as num?)?.toInt() ?? 0,
       oldestUnansweredAt: _stringOrNull(json['oldest_unanswered_at']),
@@ -2465,7 +2466,7 @@ class HubBotInfo {
     this.runningMissionsCount = 0,
     this.enabledSkills = const <String>[],
     this.lastDreamAt,
-    this.pendingEvolutionsCount = 0,
+    this.pendingEvolutionsCount = 0, this.notifyMode,
   });
 
   final String id;
@@ -2522,7 +2523,7 @@ class HubBotInfo {
   final int? lastDreamAt;
 
   /// RRSI self-improvement proposals awaiting an operator decision.
-  final int pendingEvolutionsCount;
+  final int pendingEvolutionsCount; final String? notifyMode;
 
   bool get needsYou => needsYouCount > 0;
 
@@ -2574,7 +2575,7 @@ class HubBotInfo {
       runningMissionsCount: runningMissionsCount,
       enabledSkills: enabledSkills,
       lastDreamAt: lastDreamAt,
-      pendingEvolutionsCount: pendingEvolutionsCount,
+      pendingEvolutionsCount: pendingEvolutionsCount, notifyMode: notifyMode,
     );
   }
 
@@ -2596,7 +2597,7 @@ class HubBotInfo {
       activity: activity,
       activityDetail: activityDetail,
       activityUpdatedAt: iso,
-      summary: summary,
+      summary: summary, notifyMode: notifyMode, notifyMuted: notifyMode == 'off',
     );
   }
 
@@ -2639,6 +2640,7 @@ class HubBotInfo {
       enabledSkills: _stringList(json['enabled_skills']),
       lastDreamAt: _epochOrNull(json['last_dream_at']),
       pendingEvolutionsCount: _intOr(json['pending_evolutions_count'], 0),
+      notifyMode: parseNotifyModeStrict(json['notify_mode']),
     );
   }
 }
@@ -4515,19 +4517,7 @@ class HubBotTestResult {
 }
 
 class HubSnapshot {
-  const HubSnapshot({
-    required this.peers,
-    required this.recentMessages,
-    required this.rooms,
-    required this.tasks,
-    required this.taskCounts,
-    required this.autoTaskEnabled,
-    this.approvals = const [],
-    this.pendingApprovalsCount = 0,
-    this.hubbot,
-    this.schedulesSummary,
-    this.eventSeq,
-  });
+  const HubSnapshot({required this.peers, required this.recentMessages, required this.rooms, required this.tasks, required this.taskCounts, required this.autoTaskEnabled, this.approvals = const [], this.pendingApprovalsCount = 0, this.hubbot, this.schedulesSummary, this.eventSeq, this.alertMessageIds});
 
   final List<PeerInfo> peers;
   final List<ChatMessage> recentMessages;
@@ -4545,9 +4535,10 @@ class HubSnapshot {
   /// Optional & nullable so older hubs and test fixtures remain compatible.
   final BotSchedulesSummary? schedulesSummary;
 
-  /// Monotonic server event watermark for versioned incremental SSE brokers.
-  /// `null` on legacy brokers that do not emit `event_seq`.
+  /// Monotonic server event watermark; `null` on legacy brokers.
   final int? eventSeq;
+  /// `snapshot.hub.alert_message_ids`; `null` when absent (legacy hubs).
+  final Set<int>? alertMessageIds;
 
   factory HubSnapshot.fromJson(Map<String, dynamic> json) {
     final rawPeers = (json['peers'] as List? ?? const [])
@@ -4610,6 +4601,7 @@ class HubSnapshot {
           ? BotSchedulesSummary.fromJson(rawSchedulesSummary)
           : null,
       eventSeq: (json['event_seq'] as num?)?.toInt(),
+      alertMessageIds: parseAlertMessageIds(json),
     );
   }
 }
