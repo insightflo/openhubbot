@@ -1298,18 +1298,18 @@ export function buildHubBotStage1Reply(
       const lines = [
         "좋아요, 같이 시작해요. 지금 상태는 이래요.",
         "",
-        `${mark(status.has_online_bot)} 1. 첫 봇 연결${hasBots ? ` (연결 ${bots.length}대 · 온라인 ${status.online_external_bot_count}대)` : ""}`,
-        `${mark(status.ai_brain_connected)} 2. AI 두뇌 연결 (허브봇이 직접 운영을 맡게 됩니다)`,
+        `${mark(status.ai_brain_connected)} 1. AI 두뇌 연결 (허브봇이 직접 운영을 맡게 됩니다)`,
+        `${mark(status.has_online_bot)} 2. 첫 봇 연결${hasBots ? ` (연결 ${bots.length}대 · 온라인 ${status.online_external_bot_count}대)` : ""}`,
         `${mark(status.has_first_room)} 3. 첫 주제방 만들기`,
         `${mark(status.has_first_task)} 4. 첫 업무 만들기`,
         `${mark(status.has_notifications)} 5. 알림 켜기`,
         "",
         stage1ProgressLine(status),
-        ...(hasBots ? [] : ["AI 두뇌보다 봇을 먼저 연결해도 괜찮아요. 봇 연결 방법은 이래요."]),
         "",
-        ...(hasBots ? stage1BrainSteps() : stage1ConnectSteps()),
+        ...stage1BrainSteps(),
+        ...(hasBots ? [] : ["", "봇부터 연결하셔도 돼요."]),
         "",
-        choicesBlock(hasBots ? ["봇 현황 보여줘", "허브봇 사용법"] : ["AI 두뇌 연결하기", "허브봇 사용법"]),
+        choicesBlock(hasBots ? ["봇 현황 보여줘", "허브봇 사용법"] : ["봇 연결 방법 알려줘", "허브봇 사용법"]),
       ];
       return lines.join("\n");
     }

@@ -866,8 +866,12 @@ class NoBrainGuidedReplyTests(HubBotBrokerTestCase):
         self.assertEqual(status, 200, payload)
         onboarding = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
         self._assert_guided(onboarding)
-        self.assertIn("첫 봇 연결", onboarding)
-        self.assertIn("허브봇과 시작하기", onboarding)
+        self.assertIn("⬜ 1. AI 두뇌 연결", onboarding)
+        self.assertIn("⬜ 2. 첫 봇 연결", onboarding)
+        self.assertIn("설정 진행 0/5 · 다음 단계: AI 두뇌 연결", onboarding)
+        self.assertIn("허브봇 설정", onboarding)
+        self.assertIn("봇부터 연결하셔도 돼요.", onboarding)
+        self.assertIn("봇 연결 방법 알려줘", onboarding)
         connect = self.ask_hubbot(human, "봇 연결 방법 알려줘", timeout=15.0)["text"]
         self._assert_guided(connect)
         for keyword in ("앱봇", "클라우드 봇", "내 PC·서버 봇", "AI 데스크톱 앱"):
@@ -895,14 +899,15 @@ class NoBrainGuidedReplyTests(HubBotBrokerTestCase):
         self.assertNotIn("Owner", status_text)
         onboarding = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
         self._assert_guided(onboarding)
-        self.assertIn("✅ 1. 첫 봇 연결", onboarding)
-        self.assertIn("AI 두뇌 연결", onboarding)
+        self.assertIn("⬜ 1. AI 두뇌 연결", onboarding)
+        self.assertIn("✅ 2. 첫 봇 연결", onboarding)
 
     def test_guided_reply_reflects_onboarding_status(self) -> None:
         human = self.create_peer("Owner", "human")
         bot = self.create_peer("IdleBot")
         first = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
-        self.assertIn("✅ 1. 첫 봇 연결", first)
+        self.assertIn("⬜ 1. AI 두뇌 연결", first)
+        self.assertIn("✅ 2. 첫 봇 연결", first)
         self.assertIn("⬜ 3. 첫 주제방 만들기", first)
         self.assertIn("⬜ 4. 첫 업무 만들기", first)
         self.assertIn("⬜ 5. 알림 켜기", first)
