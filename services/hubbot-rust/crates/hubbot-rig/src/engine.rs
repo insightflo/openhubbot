@@ -7880,7 +7880,12 @@ impl HubBotEngine {
                 priority: Some(0),
                 title: clip_chars(&meta.title, 120),
                 summary: clip_chars(&body, 580),
-                dedup_key: Some(format!("routine:{}", meta.id)),
+                // Per run, so an hourly routine's earlier results stay in the briefing.
+                dedup_key: Some(format!(
+                    "routine:{}:job-{}",
+                    meta.id,
+                    job_id.unwrap_or_default()
+                )),
             };
             let receipt = job_guard.receipt();
             let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
