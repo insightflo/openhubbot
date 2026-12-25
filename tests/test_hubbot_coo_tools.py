@@ -514,14 +514,15 @@ class FleetControlToolTests(HubBotCooToolsTestCase):
         degraded = {entry["id"]: entry for entry in audit["degraded_bots"]}
         self.assertEqual(set(degraded), {degraded_bot}, degraded)
         self.assertIn("API 500", degraded[degraded_bot]["backend_error"])
-        # The Rust audit's remaining sections are structurally empty in this
-        # runtime: hub_version is sourced from the broker briefing (which does
-        # not carry a version) and the slim context peers do not include
-        # client_version, so version comparison can never fire; the broker
-        # normalizes stale `working` activity to `idle` before the context is
-        # built, so stale_working_peers stays empty; unregistered host-agent
-        # discovery is not implemented on this path.
-        self.assertEqual(audit["hub_version"], "", audit)
+        # PR-E fixed hub_version to read top-level ctx.hub_version (so it now
+        # reports the real broker VERSION) and backfills missing client_version
+        # from live GET /api/peers. The test peers do not declare an older
+        # client_version, so outdated_peers stays empty; the broker normalizes
+        # stale `working` activity to `idle` before the context is built, so
+        # stale_working_peers stays empty; unregistered host-agent discovery is
+        # not implemented on this path.
+        expected_version = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(audit["hub_version"], expected_version, audit)
         self.assertEqual(audit["outdated_peers"], [], audit)
         self.assertEqual(audit["stale_working_peers"], [], audit)
         self.assertEqual(audit["unregistered_host_agents"], [], audit)

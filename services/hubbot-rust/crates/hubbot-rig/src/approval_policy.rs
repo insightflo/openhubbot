@@ -47,6 +47,7 @@ fn is_read_only_tool(tool_name: &str) -> bool {
         || tool_name.starts_with("read_")
         || tool_name.starts_with("search_")
         || tool_name.starts_with("diagnose_")
+        || tool_name == "executive_briefing"
 }
 
 fn is_low_write_tool(tool_name: &str) -> bool {

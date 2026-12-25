@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod executive_briefing;
 mod external_bot;
 
 /// Built-in HubBot peer id. HubBot is never a valid action target.
@@ -406,6 +407,7 @@ pub enum HubBotAction {
         offset: Option<usize>,
     },
     FleetHealthAudit,
+    ExecutiveBriefing,
     ListTasks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_id: Option<String>,
@@ -986,6 +988,7 @@ impl HubBotAction {
             Self::WebSearch { .. } => "web_search",
             Self::WebFetch { .. } => "web_fetch",
             Self::FleetHealthAudit => "fleet_health_audit",
+            Self::ExecutiveBriefing => "executive_briefing",
             Self::ListTasks { .. } => "list_tasks",
             Self::ListBotSchedules { .. } => "list_bot_schedules",
             Self::UpsertBotSchedule { .. } => "upsert_bot_schedule",
@@ -1066,6 +1069,7 @@ impl HubBotAction {
             | Self::WebSearch { .. }
             | Self::WebFetch { .. }
             | Self::FleetHealthAudit
+            | Self::ExecutiveBriefing
             | Self::ListTasks { .. }
             | Self::ListBotSchedules { .. }
             | Self::UpsertBotSchedule { .. }
@@ -1227,7 +1231,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (51) are advertised by default on foreground chat and
+/// `Core` tools (52) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1360,7 +1364,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 74-tool HubBot surface, in the same order as
+/// The complete 75-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1376,6 +1380,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     local_brain("read_spill", ToolSurface::Core, 1),
     user_progress("notify_user_progress", ToolSurface::Core),
     inspection("fleet_health_audit", ToolSurface::Core, true),
+    inspection("executive_briefing", ToolSurface::Core, true),
     inspection("list_tasks", ToolSurface::Core, true),
     inspection("list_bot_schedules", ToolSurface::Core, true),
     read_control("upsert_bot_schedule", ToolSurface::Core, false, true, false),
@@ -1678,7 +1683,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 51-tool Core surface, preserving
+/// LLM tool definitions for the default 52-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1688,7 +1693,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 51-tool Core surface when `extended_tools` is `false`, or all 74 tools
+/// the 52-tool Core surface when `extended_tools` is `false`, or all 75 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -1872,6 +1877,11 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         tool_def(
             "fleet_health_audit",
             "구버전·오프라인·API degraded·정체 봇과 미등록 호스트 에이전트를 감사합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "executive_briefing",
+            "대표 보고용 진행 현황을 한 번에 조회합니다(읽기 전용): 결정 대기·정체, 주제방별 업무 진척, 사용자 시간대 기준 오늘 일정, 봇 상태 요약. '지금 상황 어때', '오늘 브리핑' 같은 요청에는 여러 목록 도구 대신 먼저 사용하세요.",
             schema_object(json!({}), &[]),
         ),
         tool_def(
@@ -3009,6 +3019,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             message: req_string(args, "message", name)?,
         }),
         "fleet_health_audit" => Ok(HubBotAction::FleetHealthAudit),
+        "executive_briefing" => Ok(HubBotAction::ExecutiveBriefing),
         "list_tasks" => Ok(HubBotAction::ListTasks {
             bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
             status: opt_string(args, "status"),
@@ -5668,6 +5679,7 @@ fn action_summary_plain(
             format!("웹페이지 '{}'의 원문을 읽습니다", clip_chars(url, 80))
         }
         HubBotAction::FleetHealthAudit => "호스트·봇 인프라 건강을 감사합니다".to_owned(),
+        HubBotAction::ExecutiveBriefing => "경영 진행 현황을 요약합니다".to_owned(),
         HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
         HubBotAction::ListBotSchedules { .. } => {
             "통합 업무 원장의 타임라인 뷰를 조회합니다".to_owned()
@@ -8151,13 +8163,29 @@ fn parse_time(value: Option<&str>) -> Option<DateTime<Utc>> {
         .map(|time| time.with_timezone(&Utc))
 }
 
-fn fleet_health_audit_from_context(ctx: &BrokerContext) -> Value {
-    let peers = parse_peer_infos(&ctx.peers);
+/// Shared by `fleet_health_audit` and `executive_briefing`. `live` is the
+/// `GET /api/peers` list (empty when unavailable): the slim turn context omits
+/// `client_version`, so version drift can only be judged with it.
+fn fleet_health_audit_from_context(ctx: &BrokerContext, live: &[PeerInfo]) -> Value {
+    let mut peers = parse_peer_infos(&ctx.peers);
+    for peer in &mut peers {
+        if peer.client_version.is_none() {
+            peer.client_version = live
+                .iter()
+                .find(|row| row.id == peer.id)
+                .and_then(|row| row.client_version.clone());
+        }
+    }
     let hub_version = ctx
-        .briefing
-        .get("hub_version")
-        .or_else(|| ctx.briefing.get("version"))
-        .and_then(Value::as_str)
+        .hub_version
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            ctx.briefing
+                .get("hub_version")
+                .or_else(|| ctx.briefing.get("version"))
+                .and_then(Value::as_str)
+        })
         .unwrap_or_default()
         .to_owned();
     let mut outdated = Vec::new();
@@ -9691,13 +9719,19 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("메시지 검색", error),
             }
         }
+        HubBotAction::ExecutiveBriefing => executive_briefing::execute(ctx, broker).await,
         HubBotAction::FleetHealthAudit => {
-            let mut audit = fleet_health_audit_from_context(ctx);
-            // Turn-context peers carry no `agents`/`agent_id`; only the live
-            // list can tell which sub-agents are still unregistered.
-            let unregistered = match broker.list_peers().await {
-                Ok(rows) => {
-                    let (hosts, phrase) = fleet_unregistered_host_agents(&parse_peer_infos(&rows));
+            // Turn-context peers carry no `agents`/`agent_id`/`client_version`;
+            // only the live list has them.
+            let live = broker
+                .list_peers()
+                .await
+                .map(|rows| parse_peer_infos(&rows));
+            let mut audit =
+                fleet_health_audit_from_context(ctx, live.as_deref().unwrap_or_default());
+            let unregistered = match live {
+                Ok(peers) => {
+                    let (hosts, phrase) = fleet_unregistered_host_agents(&peers);
                     audit["unregistered_host_agents"] = Value::Array(hosts);
                     phrase
                 }

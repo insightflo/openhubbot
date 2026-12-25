@@ -27,6 +27,7 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 
 핵심 도구:
 - list_peers, fleet_health_audit는 기본 Core 도구로 항상 사용할 수 있습니다.
+- executive_briefing은 읽기 전용 Core 도구입니다: 결정 대기·주제방(grp:*)별 진척·오늘 일정(사용자 시간대)·봇 상태를 한 번에 조회합니다.
 - update_operator_manual_note는 검증된 현장 보강 노트를 저장하는 Core 도구입니다(기준 매뉴얼과 충돌 시 기준 우선, 사람 확인 필요).
 - 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
 - list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구라 별도 활성화 없이 바로 사용합니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
@@ -826,6 +827,17 @@ mod tests {
             .map(|topic| lookup_operator_manual(Some(topic)).1)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn overview_documents_executive_briefing_beside_fleet_audit() {
+        let (_, message) = lookup_operator_manual(Some("overview"));
+        let line = message
+            .lines()
+            .find(|line| line.starts_with("- executive_briefing"))
+            .expect("executive_briefing documented");
+        assert!(line.contains("읽기 전용 Core"), "{line}");
+        assert!(message.contains("fleet_health_audit"));
     }
 
     #[test]
