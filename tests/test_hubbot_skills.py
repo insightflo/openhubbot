@@ -1101,10 +1101,12 @@ class Stage1SkillCommandTests(HubBotOpsTestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["evolutions"], [])
 
-        # No LLM is configured: the rust-only runtime cleanly declines the
-        # turn (Stage-1 fallback) without taking the hub down.
+        # No LLM is configured: the broker answers with the guided no-brain
+        # reply (never a raw sidecar error) and the hub stays up.
         reply = self.ask_hubbot(human, "스킬 목록")
-        self.assertIn("오류가 발생했습니다", reply["text"])
+        self.assertNotIn("오류가 발생했습니다", reply["text"])
+        self.assertIn("AI 두뇌", reply["text"])
+        self.assertIn("[선택지]", reply["text"])
         self.assertEqual(self.request("GET", "/health", token=None)[0], 200)
 
     def test_skill_prompt_section_is_bounded(self) -> None:

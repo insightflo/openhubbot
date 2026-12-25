@@ -99,6 +99,7 @@ import {
   buildDefaultOperatingGuidelinesPrompt,
   buildHubBotBackgroundWatchdogPrompt,
   buildHubBotSnapshot,
+  buildHubBotStage1Reply,
   buildHubBotWelcomeMessage,
   classifyHubBotPeerCategory,
   hostAssignmentRejectionMessage,
@@ -3972,6 +3973,30 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           (typeof data.job_id === "number" && Number.isFinite(data.job_id) && data.job_id > 0)
         ));
         if (acceptedWithoutImmediateText) return;
+        if (mode === "builtin_stage1" && !(data && data.ok === true)) {
+          // No AI brain connected: the Rust engine declines the turn with
+          // `ok:false` and empty text (it has no model to run). That used to
+          // surface as a raw sidecar error for every message, welcome
+          // choices included. Answer with the deterministic guided reply.
+          const guidedText = buildHubBotStage1Reply(input.text, listHubBotPeers());
+          const guidedId = insertMessageRow(
+            HUBBOT_ID,
+            input.senderId,
+            guidedText,
+            HUBBOT_NAME,
+            "peer",
+            [],
+            roomId,
+            input.userMessageId,
+          );
+          broadcastDashboardMessage(guidedId);
+          if (roomId === HUBBOT_ROOM_ID) {
+            void telegramModule.mirrorHubBotOutbound(guidedText).catch(() => {
+              /* Mirror failures never surface inside the HubBot turn. */
+            });
+          }
+          return;
+        }
         failureReason = data && data.ok === true ? "empty_response" : "invalid_response";
       } else if (!rustResult.ok) {
         failureReason = rustResult.error;

@@ -847,6 +847,58 @@ class Stage1DeterministicTests(HubBotBrokerTestCase):
         self.assertIn("unanswered_count", peers_text)
 
 
+class NoBrainGuidedReplyTests(HubBotBrokerTestCase):
+    """With no AI brain connected (mode builtin_stage1) HubBot must answer
+    with guided replies, never the raw sidecar error. Regression for the
+    3A-2b cutover, after which every no-LLM turn surfaced
+    "rust sidecar turn failed: invalid_response"."""
+
+    def _assert_guided(self, text: str) -> None:
+        self.assertNotIn("요청 처리 중 오류", text)
+        self.assertNotIn("rust sidecar", text)
+        self.assertNotIn("invalid_response", text)
+        self.assertIn("[선택지]", text)
+
+    def test_welcome_choices_answer_without_llm(self) -> None:
+        human = self.create_peer("Owner", "human")
+        self.assertEqual(self.snapshot()["hubbot"]["mode"], "builtin_stage1")
+        status, payload = self.request("POST", "/api/hubbot/welcome", {})
+        self.assertEqual(status, 200, payload)
+        onboarding = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
+        self._assert_guided(onboarding)
+        self.assertIn("첫 봇 연결", onboarding)
+        self.assertIn("허브봇과 시작하기", onboarding)
+        connect = self.ask_hubbot(human, "봇 연결 방법 알려줘", timeout=15.0)["text"]
+        self._assert_guided(connect)
+        for keyword in ("앱봇", "클라우드 봇", "내 PC·서버 봇", "AI 데스크톱 앱"):
+            self.assertIn(keyword, connect)
+        brain = self.ask_hubbot(human, "AI 두뇌 연결하기", timeout=15.0)["text"]
+        self._assert_guided(brain)
+        self.assertIn("허브봇 설정", brain)
+        usage = self.ask_hubbot(human, "허브봇 사용법", timeout=15.0)["text"]
+        self._assert_guided(usage)
+        free = self.ask_hubbot(human, "내일 회의 준비해줘", timeout=15.0)["text"]
+        self._assert_guided(free)
+        self.assertIn("AI 두뇌", free)
+
+    def test_status_and_onboarding_reflect_connected_bots(self) -> None:
+        human = self.create_peer("Owner", "human")
+        self.create_peer("IdleBot")
+        offline = self.create_peer("OfflineBot")
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (offline,))
+        status_text = self.ask_hubbot(human, "봇 현황 보여줘", timeout=15.0)["text"]
+        self._assert_guided(status_text)
+        self.assertIn("연결된 봇 2대", status_text)
+        self.assertIn("온라인 1대", status_text)
+        self.assertIn("IdleBot", status_text)
+        self.assertIn("OfflineBot", status_text)
+        self.assertNotIn("Owner", status_text)
+        onboarding = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
+        self._assert_guided(onboarding)
+        self.assertIn("✅ 1. 첫 봇 연결", onboarding)
+        self.assertIn("AI 두뇌 연결", onboarding)
+
+
 class AutonomousLLMTests(HubBotBrokerTestCase):
     def test_autonomous_multi_step_tool_loop_without_confirmation(self) -> None:
         human = self.create_peer("Owner", "human")
