@@ -1,7 +1,7 @@
-import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'chat_chart_relaxed_json.dart';
 
 /// Native, dependency-free chat visual blocks: fenced ```svg / ```chart /
 /// ```hubbot-chart / ```mermaid / ```diagram blocks rendered with pure Flutter
@@ -221,7 +221,7 @@ ChatChartType _chartTypeFromString(String s) {
 /// Parses chart JSON. Returns null on malformed input (never throws).
 ChatChartSpec? parseChatChartSpec(String source) {
   try {
-    final decoded = jsonDecode(source);
+    final decoded = decodeRelaxedChartJson(source);
     if (decoded is! Map<String, dynamic>) return null;
     final typeRaw = decoded['type'];
     if (typeRaw is! String || typeRaw.trim().isEmpty) return null;

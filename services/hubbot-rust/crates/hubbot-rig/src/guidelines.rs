@@ -409,7 +409,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때는 1단계 담당 봇에만 먼저 확인을 요청하고, 회신 결과를 받은 뒤 2단계 봇에 지시하세요. 선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 마세요.".to_owned(),
             "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 상태 점검은 비서가 맡아 처리하거나 실행을 제안하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
             "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
-            "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart JSON({type:'bar'|'horizontal_bar'|'line'|'donut'|'progress', title, unit, items:[{label,value,max,color,note}]}), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).".to_owned(),
+            "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart(정식 JSON만, JSON( 감싸기 금지: {\"type\":\"bar\",\"title\":\"…\",\"unit\":\"건\",\"items\":[{\"label\":\"…\",\"value\":3}]}, type은 bar·horizontal_bar·line·donut·progress, 항목 키 label·value·max·color·note), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).".to_owned(),
         ]);
     }
 
@@ -843,13 +843,19 @@ mod tests {
         assert!(prompt.contains("```chart·```mermaid·```svg 시각 블록을 절대 사용하지 마세요"));
         assert!(prompt.contains("음성 통화 땐 템플릿 없이 1~3문장 구어체"));
         assert!(!prompt.contains("type:'bar'|'horizontal_bar'|'line'|'donut'|'progress'"));
+        assert!(!prompt.contains("```chart(정식 JSON만"));
     }
 
     #[test]
     fn chat_prompt_carries_visual_reporting_guidance() {
         let chat = build_system_prompt(&SystemPromptInput::default());
         assert!(chat.contains("시각 블록을 적극 활용하세요"));
-        assert!(chat.contains("```chart JSON"));
+        assert!(chat.contains("```chart(정식 JSON만, JSON( 감싸기 금지"));
+        assert!(chat.contains("{\"type\":\"bar\",\"title\""));
+        // The old pseudo-JSON example (JSON( wrapper, bare keys) was copied
+        // verbatim by the LLM and broke chart rendering in app and web.
+        assert!(!chat.contains("JSON({"));
+        assert!(!chat.contains("items:[{label,value"));
         assert!(chat.contains("```mermaid(flowchart TD/LR"));
         assert!(chat.contains("```svg(viewBox 필수"));
     }
