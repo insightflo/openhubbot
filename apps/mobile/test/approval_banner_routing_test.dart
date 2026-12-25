@@ -147,7 +147,7 @@ Future<HubController> _controllerWith(
   List<HumanApproval> approvals, {
   Map<String, List<ChatMessage>> roomPages = const {},
 }) async {
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues({'peers_bridge.uiMode': 'advanced'});
   final client = _FixedApprovalsDemoClient(approvals, roomPages: roomPages);
   final controller = HubController(
     enableNotifications: false,

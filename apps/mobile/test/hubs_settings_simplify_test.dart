@@ -77,7 +77,7 @@ http.Client _fakeHubClient() {
 }
 
 Future<HubController> _controller() async {
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues({'peers_bridge.uiMode': 'advanced'});
   final controller = HubController(
     enableNotifications: false,
     defaultLanguage: AppLanguage.ko,

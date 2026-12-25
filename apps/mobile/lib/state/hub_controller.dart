@@ -16,6 +16,7 @@ import '../services/notification_service.dart';
 import '../services/play_store_update_service.dart';
 import '../services/voice_service.dart';
 import '../services/web_auth_service.dart';
+import 'ui_mode_prefs.dart';
 
 part 'hub_controller/hub_controller_hubbot_and_voice.dart';
 
@@ -2266,9 +2267,8 @@ class HubController extends ChangeNotifier {
         ? rawFontScale.clamp(0.9, 1.15).toDouble()
         : 1.0;
     _defaultTabIndex = (prefs.getInt(_kDefaultTabKey) ?? 0).clamp(0, 2);
-    _uiMode = prefs.getString(_kUiModeKey) == 'advanced'
-        ? HubUiMode.advanced
-        : HubUiMode.simple;
+    final hasHub = _hubs.isNotEmpty || _activeHubId != null;
+    _uiMode = await loadUiMode(prefs, key: _kUiModeKey, hasHub: hasHub);
     _soundEnabled = prefs.getBool(_kSoundEnabledKey) ?? true;
     _hapticsEnabled = prefs.getBool(_kHapticsEnabledKey) ?? true;
     final rawDensity = prefs.getString(_kChatDensityKey);
@@ -2627,9 +2627,8 @@ class HubController extends ChangeNotifier {
         ? rawFontScale.clamp(0.9, 1.15).toDouble()
         : 1.0;
     _defaultTabIndex = (prefs.getInt(_kDefaultTabKey) ?? 0).clamp(0, 2);
-    _uiMode = prefs.getString(_kUiModeKey) == 'advanced'
-        ? HubUiMode.advanced
-        : HubUiMode.simple;
+    final hasHub = _hubs.isNotEmpty || _activeHubId != null;
+    _uiMode = await loadUiMode(prefs, key: _kUiModeKey, hasHub: hasHub);
     _soundEnabled = prefs.getBool(_kSoundEnabledKey) ?? true;
     _hapticsEnabled = prefs.getBool(_kHapticsEnabledKey) ?? true;
     final rawDensity = prefs.getString(_kChatDensityKey);

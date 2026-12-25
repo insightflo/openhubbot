@@ -128,9 +128,7 @@ String _normalizePairingInput(String raw) {
 /// Parses a `#fragment`-only pairing deep link (e.g.
 /// `peersbridge://pair#url=https%3A%2F%2Fhub.example` or
 /// `https://hub.example/dashboard#name=Main` with optional fragment token).
-///
-/// Strictly rejects any query-string token parameter to prevent token leakage
-/// in HTTP server logs, browser history, or proxy referrers.
+/// Rejects query-string tokens so they never leak via logs, history, referrers.
 HubPairingParseResult parseHubPairingFragmentUri(String raw) {
   final trimmed = _normalizePairingInput(raw);
   if (trimmed.isEmpty) {
@@ -1827,44 +1825,46 @@ class _HubsTabState extends State<HubsTab> {
                   ),
                 ),
               ),
-              const Divider(height: 1),
-              ListTile(
-                key: const ValueKey('hubs-telephony-settings-tile'),
-                leading: Icon(
-                  Icons.phone_in_talk_outlined,
-                  color: controller.telephonyConfig.enabled
-                      ? AppColors.teal
-                      : null,
-                ),
-                title: Text(
-                  s.t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'),
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w600,
+              if (controller.isAdvancedMode) ...[
+                const Divider(height: 1),
+                ListTile(
+                  key: const ValueKey('hubs-telephony-settings-tile'),
+                  leading: Icon(
+                    Icons.phone_in_talk_outlined,
+                    color: controller.telephonyConfig.enabled
+                        ? AppColors.teal
+                        : null,
+                  ),
+                  title: Text(
+                    s.t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    controller.telephonyConfig.enabled
+                        ? s.t(
+                            '켜짐 · 시간당 ${controller.telephonyConfig.maxPerHour}건 제한',
+                            'ON · Max ${controller.telephonyConfig.maxPerHour}/hr',
+                          )
+                        : s.t(
+                            '꺼짐 · 010 통화·문자 요약 알림',
+                            'OFF · 010 call & SMS summary alerts',
+                          ),
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  trailing: OutlinedButton(
+                    key: const ValueKey('hubs-telephony-settings-btn'),
+                    onPressed: () =>
+                        showTelephonySettingsSheet(context, controller),
+                    child: Text(
+                      s.t('설정', 'Configure'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
                   ),
                 ),
-                subtitle: Text(
-                  controller.telephonyConfig.enabled
-                      ? s.t(
-                          '켜짐 · 시간당 ${controller.telephonyConfig.maxPerHour}건 제한',
-                          'ON · Max ${controller.telephonyConfig.maxPerHour}/hr',
-                        )
-                      : s.t(
-                          '꺼짐 · 010 통화·문자 요약 알림',
-                          'OFF · 010 call & SMS summary alerts',
-                        ),
-                  style: const TextStyle(fontSize: 11.5),
-                ),
-                trailing: OutlinedButton(
-                  key: const ValueKey('hubs-telephony-settings-btn'),
-                  onPressed: () =>
-                      showTelephonySettingsSheet(context, controller),
-                  child: Text(
-                    s.t('설정', 'Configure'),
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ),
+              ],
               const Divider(height: 1),
               ListTile(
                 key: const ValueKey('hubs-hubbot-settings-tile'),
@@ -1959,9 +1959,7 @@ class _HubsTabState extends State<HubsTab> {
     );
   }
 
-
-  /// Quick everyday sheet entries (Decision Inbox, Today Brief, Quick
-  /// Commands, Activity Center) kept at the top of the Manage tab.
+  /// Manage tab shortcuts: Inbox always, the rest in advanced mode only.
   Widget _buildQuickActionsSection(
     BuildContext context,
     AppStrings s,
@@ -2000,52 +1998,54 @@ class _HubsTabState extends State<HubsTab> {
                 onTap: () =>
                     unawaited(openHomeCeoInboxSheet(context, controller)),
               ),
-              const Divider(height: 1, indent: 58),
-              _buildQuickSheetTile(
-                tileKey: const ValueKey('home-today-brief-btn'),
-                icon: KubaiIconName.today,
-                title: s.t('오늘의 브리핑', 'Today Brief'),
-                subtitle: s.t(
-                  '핵심 KPI와 바로가기를 확인',
-                  'Review live KPIs and quick jumps',
+              if (controller.isAdvancedMode) ...[
+                const Divider(height: 1, indent: 58),
+                _buildQuickSheetTile(
+                  tileKey: const ValueKey('home-today-brief-btn'),
+                  icon: KubaiIconName.today,
+                  title: s.t('오늘의 브리핑', 'Today Brief'),
+                  subtitle: s.t(
+                    '핵심 KPI와 바로가기를 확인',
+                    'Review live KPIs and quick jumps',
+                  ),
+                  semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
+                  isDark: isDark,
+                  onTap: () =>
+                      unawaited(openHomeTodayBriefSheet(context, controller)),
                 ),
-                semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
-                isDark: isDark,
-                onTap: () =>
-                    unawaited(openHomeTodayBriefSheet(context, controller)),
-              ),
-              const Divider(height: 1, indent: 58),
-              _buildQuickSheetTile(
-                tileKey: const ValueKey('home-command-sheet-btn'),
-                icon: KubaiIconName.bolt,
-                title: s.t('빠른 명령', 'Quick Commands'),
-                subtitle: s.t(
-                  '검색 · 이동 · 테마 전환',
-                  'Search, jump, and toggle theme',
+                const Divider(height: 1, indent: 58),
+                _buildQuickSheetTile(
+                  tileKey: const ValueKey('home-command-sheet-btn'),
+                  icon: KubaiIconName.bolt,
+                  title: s.t('빠른 명령', 'Quick Commands'),
+                  subtitle: s.t(
+                    '검색 · 이동 · 테마 전환',
+                    'Search, jump, and toggle theme',
+                  ),
+                  semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
+                  isDark: isDark,
+                  onTap: () =>
+                      unawaited(openHomeCommandPaletteSheet(context, controller)),
                 ),
-                semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
-                isDark: isDark,
-                onTap: () =>
-                    unawaited(openHomeCommandPaletteSheet(context, controller)),
-              ),
-              const Divider(height: 1, indent: 58),
-              _buildQuickSheetTile(
-                tileKey: const Key('home-activity-btn'),
-                icon: KubaiIconName.bell,
-                title: s.t('활동 센터', 'Activity Center'),
-                subtitle: s.t(
-                  '승인 · 업무 · 대화방 알림',
-                  'Approvals, tasks, and room alerts',
+                const Divider(height: 1, indent: 58),
+                _buildQuickSheetTile(
+                  tileKey: const Key('home-activity-btn'),
+                  icon: KubaiIconName.bell,
+                  title: s.t('활동 센터', 'Activity Center'),
+                  subtitle: s.t(
+                    '승인 · 업무 · 대화방 알림',
+                    'Approvals, tasks, and room alerts',
+                  ),
+                  semanticLabel: s.t(
+                    '활동 및 알림 센터',
+                    'Activity and notifications center',
+                  ),
+                  isDark: isDark,
+                  badgeCount: activityCount,
+                  onTap: () =>
+                      unawaited(openHomeActivityCenterSheet(context, controller)),
                 ),
-                semanticLabel: s.t(
-                  '활동 및 알림 센터',
-                  'Activity and notifications center',
-                ),
-                isDark: isDark,
-                badgeCount: activityCount,
-                onTap: () =>
-                    unawaited(openHomeActivityCenterSheet(context, controller)),
-              ),
+              ],
             ],
           ),
         ),
@@ -2164,8 +2164,8 @@ class _HubsTabState extends State<HubsTab> {
                   ),
                   subtitle: Text(
                     s.t(
-                      '고급 모드 설정을 저장합니다 (현재 모바일 앱 화면 변화 없음)',
-                      'Saves advanced mode preference (no visual change in mobile app yet)',
+                      '오늘 요약 · 명령 팔레트 · 활동 센터 · 전화 연동을 표시합니다',
+                      'Shows Today Brief, Command Palette, Activity Center, and Telephony',
                     ),
                     style: const TextStyle(fontSize: 12),
                   ),

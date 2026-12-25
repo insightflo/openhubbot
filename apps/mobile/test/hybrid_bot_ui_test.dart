@@ -74,7 +74,7 @@ Widget _wrapScaled(Widget child, ThemeMode themeMode) {
 }
 
 Future<HubController> _demoController({required bool korean}) async {
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues({'peers_bridge.uiMode': 'advanced'});
   final client = DemoHubApiClient(korean: korean, replyDelay: Duration.zero);
   final controller = HubController(
     enableNotifications: false,

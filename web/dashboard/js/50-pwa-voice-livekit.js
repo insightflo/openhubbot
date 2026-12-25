@@ -277,7 +277,7 @@ function renderMobileMenuSheet() {
  const reviewTxt = !$('boardReviewBadge')?.hidden ? $('boardReviewBadge').textContent : '';
  const schedTxt = !$('schedulePendingBadge')?.hidden ? $('schedulePendingBadge').textContent : '';
  const items = [
-  { kubIcon: 'command', label: t('명령 팔레트 (빠른 이동)', 'Command Palette'), meta: '⌘K', action: () => { openCommandPalette(); } },
+  { kubIcon: 'command', label: t('명령 팔레트 (빠른 이동)', 'Command Palette'), meta: '⌘K', target: 'cmdPaletteBtn', action: () => { openCommandPalette(); } },
   { kubIcon: 'chat', label: t('대화방 열기', 'Open Messenger'), meta: unreadTxt ? t(`미읽음 ${unreadTxt}`, `${unreadTxt} unread`) : '', target: 'openMessenger' },
   { kubIcon: 'inbox', label: t('인박스', 'Inbox'), meta: inboxTxt ? t(`확인 필요 ${inboxTxt}`, `${inboxTxt} need attention`) : '', target: 'openCeoInboxBtn' },
   { kubIcon: 'target', label: t('공유 진척·결정', 'Shared State'), meta: sharedStatesTxt ? t(`CEO 결정 ${sharedStatesTxt}건`, `${sharedStatesTxt} need CEO decision`) : '', target: 'openSharedStatesBtn' },
@@ -289,7 +289,7 @@ function renderMobileMenuSheet() {
   { kubIcon: 'chart', label: t('상단 지표 바', 'Top Metrics Bar'), meta: instOpen ? t('열림', 'Shown') : t('접힘', 'Hidden'), target: 'toggleInstruments' },
   { kubIcon: 'bot', label: t('봇 관리', 'Bot Manager'), meta: inspOpen ? t('열림', 'Open') : t('닫힘', 'Closed'), target: 'toggleInspector' },
   { kubIcon: 'mic', label: t('음성 · 목소리 · 통화 설정', 'Voice & Call Settings'), meta: '', action: () => { void openVoiceSettingsDialog(); } },
-  { kubIcon: 'phone', label: t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'), meta: telephonyConfigCache?.enabled ? t('켜짐', 'ON') : t('꺼짐', 'OFF'), action: () => { void openTelephonySettingsDialog(); } },
+  { kubIcon: 'phone', label: t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'), meta: telephonyConfigCache?.enabled ? t('켜짐', 'ON') : t('꺼짐', 'OFF'), target: 'telephonyAppBtn', action: () => { void openTelephonySettingsDialog(); } },
   ...(isStandalonePwa() ? [] : [{ kubIcon: 'mobile-install', label: t('스마트폰·PC 앱 설치', 'Install App'), meta: deferredInstallPrompt ? t('1클릭 가능', '1-tap ready') : t('안내 보기', 'Guide'), target: 'installAppBtn' }]),
   { kubIcon: 'update-arrow', label: t('앱 · 허브 업데이트', 'App & Hub Updates'), meta: hubVersionInfo && hubVersionInfo.server_update_available ? t('새 버전 있음!', 'Update!') : (hubVersionInfo ? 'v' + hubVersionInfo.server_version : t('확인', 'Check')), target: 'updateAppBtn' },
   { kubIcon: 'bell', label: t('푸시 알림 설정', 'Push Notifications'), meta: pushOn ? t('켜짐', 'On') : t('꺼짐', 'Off'), target: 'pushToggle' },
@@ -299,8 +299,11 @@ function renderMobileMenuSheet() {
   { kubIcon: theme === 'light' ? 'moon' : 'sun', label: t('화면 테마 전환', 'Switch Theme'), meta: theme === 'light' ? t('라이트', 'Light') : t('다크', 'Dark'), target: 'themeToggle' },
   { kubIcon: 'swap', label: t('고급 도구 모드', 'Advanced Tools Mode'), meta: (typeof getUiMode === 'function' && getUiMode() === 'advanced') ? t('켬', 'On') : t('끔', 'Off'), target: 'uiModeToggleBtn' },
  ];
+ const simple = typeof getUiMode === 'function' && getUiMode() === 'simple';
  list.textContent = '';
  for (const item of items) {
+  // Simple mode mirrors the header: advanced-only targets stay hidden, the mode toggle never does.
+  if (simple && item.target !== 'uiModeToggleBtn' && $(item.target)?.classList.contains('ui-adv-only')) continue;
   const b = el('button', 'mob-sheet-item');
   b.type = 'button';
   const left = el('span', 'mob-sheet-left');

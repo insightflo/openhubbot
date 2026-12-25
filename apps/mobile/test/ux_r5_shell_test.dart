@@ -237,7 +237,10 @@ class _R5ShellHarness {
     AppLanguage language = AppLanguage.en,
     Map<String, Object> initialPrefs = const {},
   }) async {
-    SharedPreferences.setMockInitialValues(initialPrefs);
+    SharedPreferences.setMockInitialValues({
+      'peers_bridge.uiMode': 'advanced',
+      ...initialPrefs,
+    });
     final mock = MockClient((req) async {
       final path = req.url.path;
       if (req.method == 'GET' && path.endsWith('/api/snapshot')) {
