@@ -1,7 +1,9 @@
 /* Job cards in chat and the job progress panel. */
 .job-card-row{display:flex;margin:4px 0 10px;padding-left:44px;max-width:min(560px,100%)}
 .job-card{flex:1;min-width:0;display:flex;flex-direction:column;gap:7px;padding:12px 14px;border:1px solid var(--teal);border-radius:var(--r-card);background:var(--panel);color:var(--text);text-align:left;font-size:13px;line-height:1.45;white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
+@media (hover: hover){
 .job-card:hover{border-color:var(--teal);background:var(--panel-2)}
+}
 .job-card.is-blocked{border-color:var(--warn-border)}
 .job-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .job-card-badge{padding:1px 9px;border-radius:var(--r-pill);background:var(--btn-active-bg);color:var(--btn-active-text);font-size:12px;font-weight:700}
@@ -16,7 +18,7 @@
 .job-card.is-compact.is-failed>.kub-ico{color:var(--error-text)}
 .job-rail{display:block;width:100%;max-width:320px;height:auto;fill:none;stroke-linecap:round}
 .job-rail-done{stroke:var(--teal);stroke-width:3}
-.job-rail-todo{stroke:var(--muted);stroke-width:2;opacity:.6}
+.job-rail-todo{stroke:var(--muted);stroke-width:2}
 .job-rail-skip{stroke:var(--muted);stroke-width:2;stroke-dasharray:2 5}
 .job-rail-off{stroke:var(--amber);stroke-width:3}
 .job-dot-done{fill:var(--teal)}

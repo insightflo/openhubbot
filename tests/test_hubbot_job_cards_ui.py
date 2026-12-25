@@ -44,7 +44,9 @@ class CardSidecar:
     def __init__(self) -> None:
         self.cards: list[dict[str, Any]] = []
         self.posts: list[tuple[str, dict[str, Any]]] = []
-        self.down = False
+        self.fail_with = 0
+        self.old_hub = False
+        self.asked = 0
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -61,9 +63,11 @@ class CardSidecar:
 
             def do_GET(self) -> None:
                 url = urllib.parse.urlsplit(self.path)
-                if outer.down:
-                    self.reply(500, {"ok": False})
-                elif url.path == "/internal/jobs" and "view=card" in url.query:
+                wants_cards = url.path == "/internal/jobs" and "view=card" in url.query
+                outer.asked += wants_cards
+                if outer.fail_with:
+                    self.reply(outer.fail_with, {"ok": False})
+                elif wants_cards and not outer.old_hub:
                     self.reply(200, {"ok": True, "cards": outer.cards, "pending": 0, "runtime": "rust-rig"})
                 else:
                     self.reply(200, {"ok": True, "jobs": [], "runtime": "rust-rig"})
@@ -161,17 +165,74 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         return int(payload["id"])
 
     def refresh(self) -> None:
-        self.js("void refreshJobCards()")
+        """What the page does when its browser tab comes back to the front."""
+        self.js("void document.dispatchEvent(new Event('visibilitychange'))")
+
+    def wait_until(self, check: Any, what: str, timeout: float = 12.0) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail(f"timed out: {what}")
+
+    def asks_within(self, seconds: float) -> int:
+        before = self.sidecar.asked
+        time.sleep(seconds)
+        return self.sidecar.asked - before
+
+    def open_hubbot_chat(self) -> None:
+        """Load the page on HubBot's room, as its own link does."""
+        self.cdp.command("Page.navigate", {"url": "about:blank"}, session_id=self.session)
+        self._wait_js_cls("location.href === 'about:blank' && document.readyState === 'complete'")
+        self.cdp.command("Page.navigate", {"url": self.base + "/dashboard#room=direct%3Ahubbot"}, session_id=self.session)
+        self._wait_js_cls("!!document.getElementById('messengerDialog') && document.getElementById('messengerDialog').open")
+
+    def setUp(self) -> None:
+        self.sidecar.cards = []
+        self.sidecar.fail_with = 0
+        self.sidecar.old_hub = False
+        if not getattr(type(self), "human", ""):
+            status, payload = self._req("POST", "/api/peers", {"alias": "대표", "kind": "peer", "role": "human", "summary": "human"})
+            self.assertEqual(status, 201, payload)
+            type(self).human = str(payload["id"])
+
+    def test_asks_only_while_it_helps(self) -> None:
+        asked = self.say(REQUEST)
+        self.sidecar.cards = [card(asked)]
+        self.viewport(1360, 860)
+        self.open_hubbot_chat()
+        self._wait_js_cls("!!document.querySelector('.job-card')")
+        self.assertGreaterEqual(self.asks_within(7), 1)
+
+        # Failures space out: 5, then 10 seconds.
+        self.sidecar.fail_with = 503
+        before = self.sidecar.asked
+        self.wait_until(lambda: self.sidecar.asked > before, "a poll during the outage")
+        self.assertLessEqual(self.asks_within(12), 1)
+        self.assertTrue(self.js("!!document.querySelector('.job-card')"))
+        self.sidecar.fail_with = 0
+
+        # Nobody can see a card while the chat is closed.
+        self.js("document.getElementById('messengerDialog').close()")
+        time.sleep(0.5)
+        self.refresh()
+        self.assertEqual(self.asks_within(7), 0)
+
+        # An older engine is asked once and never again.
+        self.sidecar.old_hub = True
+        self.open_hubbot_chat()
+        self.wait_until(lambda: self.sidecar.asked > before + 1, "the first question")
+        time.sleep(1)
+        self.assertEqual(self.asks_within(7), 0)
+        self.assertFalse(self.js("!!document.querySelector('.job-card')"))
 
     def test_card_follows_a_job_from_drift_to_result(self) -> None:
-        status, payload = self._req("POST", "/api/peers", {"alias": "대표", "kind": "peer", "role": "human", "summary": "human"})
-        self.assertEqual(status, 201, payload)
-        self.human = str(payload["id"])
         asked = self.say(REQUEST)
         later = self.say("내일 일정 알려줘")
         self.sidecar.cards = [card(asked)]
         self.viewport(1360, 860)
-        self.js("openMessengerRoom('direct:hubbot')")
+        self.open_hubbot_chat()
 
         # The card sits right under the message that asked, not at the end.
         self._wait_js_cls("!!document.querySelector('.job-card')")
@@ -202,17 +263,19 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         self._wait_js_cls("document.getElementById('ktmJobInput').value === ''")
         self.assertEqual(self.sidecar.posts[-1], ("/internal/jobs/1/message", {"message": "직장인이 볼 글로만 해줘"}))
         self.js("document.querySelector('[data-job-action=\"accept\"]').click()")
-        self._wait_js_cls("!jobCardState.busy")
+        self.wait_until(lambda: "accept_direction" in self.sidecar.posts[-1][1], "the acceptance")
         path, accepted = self.sidecar.posts[-1]
         self.assertEqual((path, accepted["accept_direction"]), ("/internal/jobs/1/message", True))
         self.assertIn(OFF_NOTE, accepted["message"])
 
         # An engine outage must not make a running job disappear.
-        self.sidecar.down = True
+        self.sidecar.fail_with = 500
+        before = self.sidecar.asked
         self.refresh()
-        self._wait_js_cls("!jobCardState.loading")
+        self.wait_until(lambda: self.sidecar.asked > before, "a read during the outage")
+        time.sleep(0.5)
         self.assertTrue(self.js("!!document.querySelector('.job-card')"))
-        self.sidecar.down = False
+        self.sidecar.fail_with = 0
 
         self.sidecar.cards = [card(
             asked,
@@ -234,7 +297,16 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         self.assertTrue(self.js("document.getElementById('ktmLog').scrollWidth <= document.getElementById('ktmLog').clientWidth"))
         self.shot("web-5-phone-card.png")
 
-        # A finished job folds to one line and polling stops.
+        # The dialog's own Escape closes an open panel before the chat.
+        self.js("document.querySelector('.job-card').click()")
+        self._wait_js_cls("!document.getElementById('ktmJobPanel').hidden")
+        self.js("void document.getElementById('messengerDialog').dispatchEvent(new Event('cancel', {cancelable: true}))")
+        self.assertTrue(self.js("document.getElementById('ktmJobPanel').hidden && document.getElementById('messengerDialog').open"))
+
+        # A finished job folds to one line. The panel keeps the focus.
+        self.js("document.querySelector('.job-card').click()")
+        self._wait_js_cls("!document.getElementById('ktmJobPanel').hidden")
+        self.js("document.getElementById('ktmJobInput').focus()")
         self.sidecar.cards = [card(
             asked,
             status="completed",
@@ -250,6 +322,7 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
         self.assertIn("끝났어요 · 5단계 · 4분 걸림", self.js("document.querySelector('.job-card').textContent"))
         self.assertLess(self.js("document.querySelector('.job-card').offsetHeight"), 48)
         self.assert_readable(".job-card span")
+        self.assertEqual(self.js("document.activeElement.id"), "ktmJobPanelClose")
         self.shot("web-6-finished-light.png")
 
 

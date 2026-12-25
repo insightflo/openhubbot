@@ -1043,6 +1043,11 @@ $('messengerDialog').addEventListener('cancel', event => {
   if (typeof closeKtmGoalEditor === 'function') closeKtmGoalEditor(true);
   return;
  }
+ if ($('ktmJobPanel') && !$('ktmJobPanel').hidden) {
+  event.preventDefault();
+  if (typeof closeJobPanel === 'function') closeJobPanel(true);
+  return;
+ }
  if ($('ktmBotPanel') && !$('ktmBotPanel').hidden) {
   event.preventDefault();
   if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(true);
@@ -1065,6 +1070,7 @@ $('messengerDialog').addEventListener('close',() => {
  if (typeof closeGalleryDrawer === 'function') closeGalleryDrawer(false);
  if (typeof closeSlashMenu === 'function') closeSlashMenu();
  if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+ if (typeof leaveJobCards === 'function') leaveJobCards();
  resetAutoReadBaseline();
  if (voiceCallState.active) void endVoiceCall({ silent: true });
 });

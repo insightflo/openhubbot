@@ -3,6 +3,8 @@
 // for it, and a panel with its steps. Cards refresh only while the chat is
 // open and work is running; nothing here raises a notification.
 const JOB_CARDS_POLL_MS = 5000;
+/** Waits after the first, second, ... failure in a row; the last one repeats. */
+const JOB_CARDS_RETRY_MS = [5000, 10000, 20000, 60000];
 const JOB_CARDS_LIMIT = 30;
 /** A sent message may still turn into a job for this long. */
 const JOB_CARDS_AWAIT_REPLY_MS = 10 * 60 * 1000;
@@ -16,11 +18,16 @@ const JOB_ACTIVITY_LABELS = {
  web: ['웹에서 찾아보고 있어요', 'Looking it up on the web'],
  working: ['작업하고 있어요', 'Working on it'],
 };
-const jobCardState = {
+const newJobCardState = () => ({
+ login: token,
+ epoch: generation,
  cards: [],
  pending: 0,
  supported: true,
+ denied: false,
+ failures: 0,
  loading: false,
+ again: false,
  timer: 0,
  seenKey: '',
  openId: 0,
@@ -28,7 +35,8 @@ const jobCardState = {
  drafts: {},
  errors: {},
  busy: false,
-};
+});
+let jobCardState = newJobCardState();
 
 // ---- data ----
 function normalizeJobCard(raw) {
@@ -118,22 +126,51 @@ function jobDirectionText(card) {
  if (card.direction.state === 'back_on_track') return t('부탁에서 벗어났다가 되돌아왔어요', 'Drifted, then came back to your request');
  return '';
 }
+/** Another sign-in: nothing of the old one stays or arrives late. */
+function resetJobCardsOnSignIn() {
+ // A plain reconnect keeps the cards and what was typed, and may ask again.
+ if (jobCardState.epoch !== generation) { jobCardState.epoch = generation; jobCardState.denied = false; }
+ if (jobCardState.login === token) return;
+ clearTimeout(jobCardState.timer);
+ jobCardState = newJobCardState();
+ placeJobCards();
+ renderJobPanel();
+}
+function jobCardsInRoom(cfg) {
+ return Boolean(cfg && hubBotSnapshot()) && cfg.type !== 'history' && cfg.type !== 'peer_pair' && cfg.type !== 'all'
+  && (cfg.type !== 'direct' || cfg.id === HUBBOT_ROOM_ID);
+}
+/** Cards can be seen right now, so asking the hub makes sense. */
+function jobCardsOnScreen() {
+ const dlg = $('messengerDialog');
+ return Boolean(dlg && dlg.open) && !document.hidden && jobCardsInRoom(lastRenderedRoomCfg);
+}
 async function refreshJobCards() {
- if (jobCardState.loading || !jobCardState.supported) return;
- jobCardState.loading = true;
+ resetJobCardsOnSignIn();
+ const state = jobCardState;
+ if (!state.supported || state.denied || !jobCardsOnScreen()) return;
+ if (state.loading) { state.again = true; return; }
+ state.loading = true;
+ clearTimeout(state.timer);
+ state.timer = 0;
  try {
   const res = await hubBotOptionalGet('/api/hubbot/jobs?view=card&limit=' + JOB_CARDS_LIMIT);
-  // An older hub or engine has no cards; stop asking until the next page load.
-  if (!res || !Array.isArray(res.cards)) { jobCardState.supported = false; return; }
-  jobCardState.cards = res.cards.map(normalizeJobCard).filter(Boolean);
-  jobCardState.pending = Number(res.pending) || 0;
- } catch {
-  // Keep the cards on screen; the next poll tries again.
+  // An older hub or engine has no cards; stop asking until the next sign-in.
+  state.supported = Boolean(res && Array.isArray(res.cards));
+  state.cards = state.supported ? res.cards.map(normalizeJobCard).filter(Boolean) : [];
+  state.pending = state.supported ? Number(res.pending) || 0 : 0;
+  state.failures = 0;
+ } catch (error) {
+  // Keep the cards on screen and try again later, but never while signed out.
+  state.failures += 1;
+  state.denied = [401, 403].includes(hubBotApiStatus(error));
  } finally {
-  jobCardState.loading = false;
+  state.loading = false;
  }
+ if (state !== jobCardState || state.login !== token) return;
  placeJobCards(true);
  renderJobPanel();
+ if (state.again) { state.again = false; void refreshJobCards(); return; }
  scheduleJobCardPoll();
 }
 function jobCardsAwaitReply() {
@@ -143,10 +180,11 @@ function jobCardsAwaitReply() {
 function scheduleJobCardPoll() {
  clearTimeout(jobCardState.timer);
  jobCardState.timer = 0;
- const dlg = $('messengerDialog');
- if (!jobCardState.supported || !dlg || !dlg.open || document.hidden) return;
- if (!jobCardState.pending && !jobCardState.cards.some(isJobCardActive) && !jobCardsAwaitReply()) return;
- jobCardState.timer = setTimeout(() => { void refreshJobCards(); }, JOB_CARDS_POLL_MS);
+ const { supported, denied, failures, pending, cards } = jobCardState;
+ if (!supported || denied || !jobCardsOnScreen()) return;
+ if (!failures && !pending && !cards.some(isJobCardActive) && !jobCardsAwaitReply()) return;
+ const wait = failures ? JOB_CARDS_RETRY_MS[Math.min(failures, JOB_CARDS_RETRY_MS.length) - 1] : JOB_CARDS_POLL_MS;
+ jobCardState.timer = setTimeout(() => { jobCardState.timer = 0; void refreshJobCards(); }, wait);
 }
 
 // ---- card in the chat ----
@@ -213,11 +251,15 @@ function buildJobCard(card) {
  row.append(button);
  return row;
 }
+/** Bubble of a message, also when it was folded into another one. */
+function jobMessageBubble(log, id) {
+ return [...log.querySelectorAll('.kt-bubble[data-msg-id]')]
+  .find(node => node.dataset.msgId === String(id) || text(node.dataset.msgIds).split(',').includes(String(id))) || null;
+}
 /** Message row the card belongs under, or null when that part is not loaded. */
 function jobCardAnchor(log, card, timeline) {
- const bubbles = [...log.querySelectorAll('.kt-bubble[data-msg-id]')];
  const rowOf = id => {
-  const hit = bubbles.find(node => node.dataset.msgId === String(id) || text(node.dataset.msgIds).split(',').includes(String(id)));
+  const hit = jobMessageBubble(log, id);
   return hit ? hit.closest('.kt-row') : null;
  };
  if (card.requestMessageId) return rowOf(card.requestMessageId);
@@ -236,32 +278,31 @@ function placeJobCards(keepScroll = false) {
  const existing = new Map([...log.querySelectorAll('.job-card-row')].map(row => [row.dataset.jobId, row]));
  if (!cards.length && !existing.size) return;
  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
- let grownAbove = 0;
+ // The first message in view stays where it is, whatever changes above it.
+ const held = keepScroll && !nearBottom ? [...log.querySelectorAll('.kt-row')].find(node => node.offsetTop >= log.scrollTop) : null;
+ const heldAt = held ? held.offsetTop - log.scrollTop : 0;
  for (const card of cards) {
   const key = String(card.id), anchor = jobCardAnchor(log, card, timeline);
   if (!anchor) continue;
   let row = existing.get(key);
   existing.delete(key);
-  const before = row ? row.offsetHeight : 0;
   if (!row) row = buildJobCard(card);
   let slot = anchor;
   while (slot.nextElementSibling && slot.nextElementSibling !== row && slot.nextElementSibling.classList.contains('job-card-row') && Number(slot.nextElementSibling.dataset.jobId) < card.id) slot = slot.nextElementSibling;
   if (slot.nextElementSibling !== row) slot.after(row);
   const sig = jobCardSig(card);
   if (row.dataset.sig !== sig) { row.dataset.sig = sig; fillJobCard(row.firstElementChild, card); }
-  if (row.offsetTop < log.scrollTop) grownAbove += row.offsetHeight - before;
  }
  for (const [, row] of existing) row.remove();
  if (!keepScroll) return;
  if (nearBottom) log.scrollTop = log.scrollHeight;
- else if (grownAbove) log.scrollTop += grownAbove;
+ else if (held && held.offsetTop - log.scrollTop !== heldAt) log.scrollTop = held.offsetTop - heldAt;
 }
 /** Called after every chat render. */
 function syncJobCards(cfg, timeline) {
- const eligible = Boolean(hubBotSnapshot()) && cfg.type !== 'history' && cfg.type !== 'peer_pair' && cfg.type !== 'all'
-  && (cfg.type !== 'direct' || cfg.id === HUBBOT_ROOM_ID);
+ resetJobCardsOnSignIn();
  if (jobCardState.openId && !jobCardState.cards.some(card => card.id === jobCardState.openId && card.roomId === cfg.id)) closeJobPanel(false);
- if (!eligible) return;
+ if (!jobCardsInRoom(cfg) || !jobCardsOnScreen()) { jobCardState.seenKey = ''; return; }
  placeJobCards();
  const last = timeline.length ? timeline[timeline.length - 1] : null;
  const key = cfg.id + ':' + (last ? last.id : '');
@@ -273,10 +314,19 @@ function syncJobCards(cfg, timeline) {
  void refreshJobCards();
 }
 
+/** The chat closed: stop asking, and read again when it opens. */
+function leaveJobCards() {
+ closeJobPanel(false);
+ jobCardState.seenKey = '';
+ scheduleJobCardPoll();
+}
+
 // ---- job panel ----
 function openJobPanel(id, trigger = null) {
  if (jobCardState.openId === id) { closeJobPanel(true); return; }
  if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
+ if (typeof closeThreadDrawer === 'function') closeThreadDrawer(false);
+ if (typeof closeGalleryDrawer === 'function') closeGalleryDrawer(false);
  if (typeof setMessengerSplitMode === 'function') setMessengerSplitMode('off', true);
  saveJobPanelDraft();
  jobCardState.openId = id;
@@ -312,6 +362,8 @@ function renderJobPanel() {
  dlg.classList.toggle('job-panel-open', Boolean(card));
  if (!card) return;
  const active = isJobCardActive(card);
+ // The job ended while its field or Stop had focus: both go away now.
+ if (!active && ($('ktmJobForm').contains(document.activeElement) || document.activeElement === $('ktmJobStopBtn'))) $('ktmJobPanelClose').focus();
  setTextIfChanged($('ktmJobPanelTitle'), card.title);
  $('ktmJobStopBtn').hidden = !active;
  $('ktmJobStopBtn').disabled = jobCardState.busy;
@@ -368,7 +420,7 @@ function buildJobPanelSections(card) {
  if (!active && (card.resultSummary || card.error)) {
   result = el('section', 'job-panel-sec');
   result.append(el('h3', '', card.status === 'completed' ? t('결과', 'Result') : t('멈춘 이유', 'Why it stopped')), el('p', 'job-panel-result', card.status === 'completed' ? card.resultSummary : (card.error || card.resultSummary)));
-  if (card.replyMessageId && document.querySelector('.kt-bubble[data-msg-id="' + card.replyMessageId + '"]')) {
+  if (card.replyMessageId && jobMessageBubble($('ktmLog'), card.replyMessageId)) {
    const jump = el('button', 'job-panel-link', t('대화에서 보기', 'Show in chat'));
    jump.type = 'button';
    jump.dataset.jobAction = 'jump';
@@ -405,18 +457,20 @@ async function sendJobInstruction(card, message, acceptDirection = false) {
  return runJobAction(card, '/message', acceptDirection ? { message: trimmed, accept_direction: true } : { message: trimmed }, t('전하지 못했어요. 잠시 뒤에 다시 해 주세요.', 'Could not send it. Please try again shortly.'));
 }
 async function runJobAction(card, action, payload, fallback) {
- jobCardState.busy = true;
- delete jobCardState.errors[card.id];
+ const state = jobCardState;
+ state.busy = true;
+ delete state.errors[card.id];
  renderJobPanel();
  let ok = false;
  try {
   await api('/api/hubbot/jobs/' + card.id + action, { method: 'POST', body: JSON.stringify(payload) });
   ok = true;
  } catch (error) {
-  jobCardState.errors[card.id] = hubBotApiStatus(error) === 409 ? t('작업이 이미 마무리 중이라 더 받을 수 없어요.', 'This job is already finishing and takes no more input.') : fallback;
+  state.errors[card.id] = hubBotApiStatus(error) === 409 ? t('작업이 이미 마무리 중이라 더 받을 수 없어요.', 'This job is already finishing and takes no more input.') : fallback;
  } finally {
-  jobCardState.busy = false;
+  state.busy = false;
  }
+ if (state !== jobCardState) return ok;
  renderJobPanel();
  await refreshJobCards();
  return ok;
@@ -456,7 +510,7 @@ function initJobCards() {
    if (jobCardState.openId === card.id && input.value === sent) input.value = '';
   });
  });
- document.addEventListener('visibilitychange', () => { if (!document.hidden && jobCardState.seenKey) void refreshJobCards(); });
+ document.addEventListener('visibilitychange', () => { void refreshJobCards(); });
  syncJobPanelStaticLang();
 }
 initJobCards();

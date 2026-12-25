@@ -57,15 +57,6 @@ jobs:
           PEERS_RSI_REQUIRE_BIN: "1"
         run: pytest tests/ --ignore=tests/test_ui_cdp_gateway.py -q
 
-      - name: Keep UI screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-screenshots
-          path: /tmp/ui-shots
-          if-no-files-found: ignore
-          retention-days: 7
-
   ui-cdp-gateway:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -84,6 +75,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Check Chrome and Node versions
         run: google-chrome --version && node --version
 
@@ -99,6 +93,19 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           PEERS_UI_GATEWAY_SCREENSHOT_DIR: ${{ runner.temp }}/ui-cdp-gateway-shots
         run: python -B -m pytest -p no:cacheprovider -rs tests/test_ui_cdp_gateway.py
+
+      # Also part of the pytest job; here Korean fonts make the pictures readable.
+      - name: Run job card UI tests
+        run: python -B -m pytest -p no:cacheprovider -rs tests/test_hubbot_job_cards_ui.py
+
+      - name: Keep UI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: /tmp/ui-shots
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload UI failure screenshots
         if: failure()
