@@ -947,6 +947,74 @@ export function createVaultModule(deps: VaultModuleDeps) {
     };
   }
 
+  function checkPreconditionsReadOnly(): void {
+    checkPreconditions();
+  }
+
+  /**
+   * Read-only Vault readiness check (never writes `.vault.key` as a side effect).
+   */
+  function isKeyReady(): { ready: boolean; error?: string } {
+    try {
+      checkPreconditionsReadOnly();
+      const master = masterRaw();
+      const existingFingerprint = getSetting(VAULT_KEY_FINGERPRINT_SETTING);
+      const entriesCount = countEntries();
+      let key: Buffer | null = null;
+      if (master) {
+        key = parseMasterKey(master);
+        if (!key) return { ready: false, error: "vault_unconfigured" };
+      } else {
+        const dbDir = deps.dbDir ?? dirname(typeof (db as unknown as { filename?: string }).filename === "string"
+          ? String((db as unknown as { filename?: string }).filename)
+          : "peers.db");
+        const keyPath = join(dbDir, VAULT_KEY_FILE_NAME);
+        let fileContents: string | null = null;
+        try {
+          fileContents = readFileSync(keyPath, "utf8");
+        } catch {
+          fileContents = null;
+        }
+        if (fileContents !== null) {
+          key = parseMasterKey(fileContents);
+          if (!key) return { ready: false, error: "vault_unconfigured" };
+        } else {
+          if (entriesCount > 0 || existingFingerprint) {
+            return { ready: false, error: "vault_key_mismatch" };
+          }
+          return { ready: true };
+        }
+      }
+      const fingerprint = fingerprintForKey(key);
+      if (existingFingerprint && existingFingerprint !== fingerprint) {
+        return { ready: false, error: "vault_key_mismatch" };
+      }
+      if (!existingFingerprint && entriesCount > 0) {
+        return { ready: false, error: "vault_key_mismatch" };
+      }
+      return { ready: true };
+    } catch (error) {
+      if (error instanceof VaultHttpError) return { ready: false, error: error.code };
+      return { ready: false, error: "vault_unconfigured" };
+    }
+  }
+
+  function getInternalEntryByName(name: string): { id: number; name: string } | null {
+    const row = getEntryByName(name);
+    return row ? { id: row.id, name: row.name } : null;
+  }
+
+  /**
+   * Internal server-only secret lookup for trusted broker subsystems
+   * (e.g. broker/gdrive.ts). Never expose over an HTTP route.
+   */
+  function readInternalEntryValue(name: string): { id: number; value: string } | null {
+    const { key } = resolveMasterKey();
+    const row = getEntryByName(name);
+    if (!row) return null;
+    return { id: row.id, value: decryptVaultRow(key, row) };
+  }
+
   function getEntryById(id: number): VaultEntryRow | null {
     return db.query("SELECT * FROM secret_vault_entries WHERE hub_id = ? AND id = ?").get(hubId, id) as VaultEntryRow | null;
   }
@@ -1102,9 +1170,26 @@ export function createVaultModule(deps: VaultModuleDeps) {
     return Number(res.changes) || 0;
   }
 
-  function patchEntry(id: number, body: Record<string, unknown>): VaultEntryRow {
+  function patchEntry(
+    id: number,
+    body: Record<string, unknown>,
+    opts?: { internal?: boolean },
+  ): VaultEntryRow {
     const row = getEntryById(id);
     if (!row) throw new VaultHttpError(404, "vault_entry_not_found", "Vault entry not found");
+    if (!opts?.internal && row.created_by === "gdrive-oauth") {
+      if (
+        Object.hasOwn(body, "allow_proxy")
+        || Object.hasOwn(body, "allow_lease")
+        || Object.hasOwn(body, "allowed_bots")
+      ) {
+        throw new VaultHttpError(
+          403,
+          "internal_vault_entry_protected",
+          "Cannot modify ACL or access flags of an internal OAuth vault entry",
+        );
+      }
+    }
     const { key } = resolveMasterKey();
     const ts = nowIso();
 
@@ -2018,6 +2103,9 @@ export function createVaultModule(deps: VaultModuleDeps) {
     hubId,
     ensureSchema: () => ensureVaultSchema(db),
     resolveMasterKey,
+    isKeyReady,
+    getInternalEntryByName,
+    readInternalEntryValue,
     requireHumanAuth,
     requireVaultHumanAuth: requireHumanAuth,
     requireBotAuth,
