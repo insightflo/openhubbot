@@ -1341,9 +1341,8 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         sweep(171)
         self.assertEqual(incidents("open"), [target])
 
-        self.sqlite_exec(
-            "UPDATE bot_schedules SET status = 'done', last_wakeup_skip_reason = NULL WHERE id = ?", (sched["id"],),
-        )
+        # Leaving the hold keeps the old skip reason, and still counts as moving.
+        self.sqlite_exec("UPDATE bot_schedules SET status = 'done' WHERE id = ?", (sched["id"],))
         sweep(172)
         self.assertEqual(incidents("open"), [])
         self.assertEqual(incidents("resolved"), [target])

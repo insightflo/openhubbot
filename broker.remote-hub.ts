@@ -14630,7 +14630,8 @@ function resolveMovedScheduleIncidents(): void {
     if (!scheduleId) continue;
     const row = getBotScheduleRow(scheduleId);
     // The hub parks an offline bot's slot by itself; nothing has moved yet.
-    if (row?.status === "pending" || row?.last_wakeup_skip_reason === "bot_offline_auto_hold") continue;
+    const parkedByHub = row?.status === "hold" && row.last_wakeup_skip_reason === "bot_offline_auto_hold";
+    if (row?.status === "pending" || parkedByHub) continue;
     const outcome = row ? `일정 상태가 ${row.status}(으)로 바뀌었습니다.` : "일정이 삭제됐습니다.";
     postHubBotInternalMessage({ text: `[장애해소] ${title}\n${outcome}`, proactive: true });
   }
