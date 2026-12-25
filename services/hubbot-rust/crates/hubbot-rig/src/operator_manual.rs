@@ -194,6 +194,10 @@ CLAUDE_PEERS_BROKER_URL=<hub-url>
 CLAUDE_PEERS_BROKER_AUTH=<token>
 CLAUDE_PEERS_NAME=<label>
 
+허브봇 작업 재개(재시작 후):
+- background·routine 작업은 1회까지 자동 재개하며, 도구 호출 기록에 성공으로 남은 호출은 다시 실행하지 않습니다. 분리 실행 턴(detached) 작업은 재개하지 않고 실패로 남습니다.
+- 결과를 알 수 없는(started) 호출은 재시도하지 않고 대표님께 확인을 요청합니다. 복구 한도를 넘으면 실패 처리 후 대표님께 알립니다.
+
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 허브에 보이는 현재 상태를 먼저 확인합니다.
 2) 로컬에서만 알 수 있는 사실을 1~3개 확인합니다: OS/셸, 사용 중인 env 파일 경로, 기존 호스트 재사용 여부, 대상 cwd.

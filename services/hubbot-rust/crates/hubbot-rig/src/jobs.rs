@@ -24,6 +24,15 @@ const INTERRUPTED_ERROR: &str = "interrupted by process restart before the job c
 /// re-queued at most this many times before it is marked failed for good.
 pub const DEFAULT_MAX_RECOVERY_ATTEMPTS: i64 = 1;
 
+/// Failure reason when startup recovery has no attempt budget left.
+pub const RESTART_BUDGET_EXHAUSTED_ERROR: &str =
+    "recovery attempt limit exceeded after process restart";
+
+/// `hubbot_jobs.resume_flags` bits: execution markers that must survive a
+/// restart so a resumed job keeps its anti-loop and quiet-mode guards.
+pub(crate) const RESUME_FLAG_OUTREACH_FOLLOWUP: i64 = 1;
+pub(crate) const RESUME_FLAG_BOT_REPORT: i64 = 2;
+
 /// Structured failure reason for expired leases on job kinds that must never
 /// be re-queued automatically (detached turns already delivered effects).
 pub const LEASE_EXPIRED_NON_REQUEUEABLE_ERROR: &str =
@@ -894,6 +903,9 @@ struct PoolInner {
     lease_owner: String,
     /// Running turns and jobs, shared by every engine using this pool.
     live_turns: LiveTurnRegistry,
+    /// Rows this process already re-queued, so a repeated recovery call
+    /// never consumes a second attempt.
+    recovered: Mutex<HashSet<i64>>,
 }
 
 impl PoolInner {
@@ -1260,9 +1272,9 @@ pub struct WorkSessionPool {
 
 impl WorkSessionPool {
     /// Open or create the job database, install indexes, and recover rows
-    /// left active by a previous process. Since executor closures are live
-    /// in-memory behavior and cannot be persisted, interrupted `queued` and
-    /// `running` rows are marked `failed` rather than silently resurrected.
+    /// left active by a previous process (see
+    /// [`Self::recover_interrupted_jobs`]). Executors are in-memory, so
+    /// re-queued rows wait for [`Self::resume_job`] to attach a new one.
     pub fn new<F>(
         db_path: impl AsRef<Path>,
         max_concurrent_jobs: usize,
@@ -1286,6 +1298,7 @@ impl WorkSessionPool {
                 on_report: Arc::new(on_report),
                 lease_owner: format!("hubbot-rig-pool-{}", std::process::id()),
                 live_turns: LiveTurnRegistry::default(),
+                recovered: Mutex::new(HashSet::new()),
             }),
         };
         pool.recover_interrupted_jobs()?;
@@ -1297,18 +1310,157 @@ impl WorkSessionPool {
         self.inner.live_turns.clone()
     }
 
-    /// Mark rows orphaned by a previous process as failed. Returns the number
-    /// of interrupted rows recovered.
+    /// Settle rows orphaned by a previous process. `background` / `routine`
+    /// rows with recovery budget go back to `queued`; over budget they fail
+    /// and are flagged for a CEO alert. `detached_turn` rows always fail
+    /// (their effects were already delivered live). Returns the number of
+    /// rows changed.
     pub fn recover_interrupted_jobs(&self) -> Result<usize, JobsError> {
-        let conn = self.inner.lock_db();
-        let count = conn.execute(
-            "UPDATE hubbot_jobs
-             SET status = 'failed', error = ?, finished_at = ?,
-                 lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
-             WHERE status IN ('queued', 'running')",
-            params![INTERRUPTED_ERROR, format_time(Utc::now())],
+        let mut live: HashSet<i64> = self.inner.lock_running().keys().copied().collect();
+        live.extend(self.inner.lock_queue().iter().map(|queued| queued.id));
+        let mut recovered = self
+            .inner
+            .recovered
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        live.extend(recovered.iter().copied());
+
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(
+                "SELECT id, kind, recovery_attempts FROM hubbot_jobs
+                 WHERE status IN ('queued', 'running') ORDER BY id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let finished_at = format_time(Utc::now());
+        let mut changed = 0;
+        let mut requeued = Vec::new();
+        for (id, kind, attempts) in rows {
+            if live.contains(&id) {
+                continue;
+            }
+            let resumable = kind != HubBotJobKind::DetachedTurn.as_str();
+            changed += if resumable && attempts < DEFAULT_MAX_RECOVERY_ATTEMPTS {
+                requeued.push(id);
+                tx.execute(
+                    "UPDATE hubbot_jobs
+                     SET status = 'queued', recovery_attempts = recovery_attempts + 1,
+                         error = NULL, progress_detail = NULL,
+                         lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
+                     WHERE id = ?",
+                    params![id],
+                )?
+            } else {
+                let error = if resumable {
+                    RESTART_BUDGET_EXHAUSTED_ERROR
+                } else {
+                    INTERRUPTED_ERROR
+                };
+                tx.execute(
+                    "UPDATE hubbot_jobs
+                     SET status = 'failed', error = ?, finished_at = ?,
+                         recovery_alert_pending = ?,
+                         lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
+                     WHERE id = ?",
+                    params![error, finished_at, resumable, id],
+                )?
+            };
+        }
+        tx.commit()?;
+        recovered.extend(requeued);
+        Ok(changed)
+    }
+
+    /// Re-queued rows that still have no executor in this process.
+    pub fn resumable_jobs(&self) -> Result<Vec<HubBotJobRecord>, JobsError> {
+        let queued: HashSet<i64> = self.inner.lock_queue().iter().map(|job| job.id).collect();
+        let ids = self.select_job_ids(
+            "SELECT id FROM hubbot_jobs
+             WHERE status = 'queued' AND recovery_attempts > 0
+               AND kind IN ('background', 'routine') ORDER BY id",
         )?;
-        Ok(count)
+        ids.into_iter()
+            .filter(|id| !queued.contains(id))
+            .map(|id| self.inner.require_job(id))
+            .collect()
+    }
+
+    /// Attach a fresh executor to a re-queued row and schedule it.
+    pub fn resume_job<E>(&self, id: i64, executor: E)
+    where
+        E: JobExecutor,
+    {
+        let (steering_tx, steering_rx) = mpsc::channel(STEERING_CHANNEL_CAPACITY);
+        {
+            let mut queue = self.inner.lock_queue();
+            if queue.iter().any(|queued| queued.id == id)
+                || self.inner.lock_running().contains_key(&id)
+            {
+                return;
+            }
+            queue.push_back(QueuedJob {
+                id,
+                executor: Arc::new(executor),
+                cancellation: CancellationToken::new(),
+                steering_tx,
+                steering_rx: Some(steering_rx),
+            });
+        }
+        self.inner.pump_queue();
+    }
+
+    /// Jobs failed over the recovery budget whose CEO alert is not yet posted.
+    pub fn pending_recovery_alerts(&self) -> Result<Vec<HubBotJobRecord>, JobsError> {
+        self.select_job_ids(
+            "SELECT id FROM hubbot_jobs WHERE recovery_alert_pending = 1 ORDER BY id",
+        )?
+        .into_iter()
+        .map(|id| self.inner.require_job(id))
+        .collect()
+    }
+
+    pub fn clear_recovery_alert(&self, id: i64) -> Result<(), JobsError> {
+        self.inner.lock_db().execute(
+            "UPDATE hubbot_jobs SET recovery_alert_pending = 0 WHERE id = ?",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// How many times this job has been re-queued after a restart.
+    pub fn recovery_attempts(&self, id: i64) -> Result<i64, JobsError> {
+        self.job_integer("SELECT recovery_attempts FROM hubbot_jobs WHERE id = ?", id)
+    }
+
+    pub(crate) fn resume_flags(&self, id: i64) -> Result<i64, JobsError> {
+        self.job_integer("SELECT resume_flags FROM hubbot_jobs WHERE id = ?", id)
+    }
+
+    fn job_integer(&self, sql: &str, id: i64) -> Result<i64, JobsError> {
+        Ok(self
+            .inner
+            .lock_db()
+            .query_row(sql, params![id], |row| row.get(0))?)
+    }
+
+    fn select_job_ids(&self, sql: &str) -> Result<Vec<i64>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(sql)?;
+        let ids = statement.query_map([], |row| row.get::<_, i64>(0))?;
+        Ok(ids.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn lock_db(&self) -> MutexGuard<'_, Connection> {
+        self.inner.lock_db()
     }
 
     /// Enqueue a job and return its durable record immediately. The executor
@@ -2795,7 +2947,7 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
     let existing = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<HashSet<_>, _>>()?;
-    const COLUMNS: [(&str, &str); 4] = [
+    const COLUMNS: [(&str, &str); 6] = [
         ("lease_owner", "lease_owner TEXT"),
         ("lease_expires_at_ms", "lease_expires_at_ms INTEGER"),
         ("heartbeat_at_ms", "heartbeat_at_ms INTEGER"),
@@ -2803,6 +2955,11 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
             "recovery_attempts",
             "recovery_attempts INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "recovery_alert_pending",
+            "recovery_alert_pending INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("resume_flags", "resume_flags INTEGER NOT NULL DEFAULT 0"),
     ];
     for (name, definition) in COLUMNS {
         if !existing.contains(name) {
@@ -3078,7 +3235,18 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_hubbot_handoffs_scope_id
-            ON hubbot_handoffs(scope_key, id DESC);",
+            ON hubbot_handoffs(scope_key, id DESC);
+        CREATE TABLE IF NOT EXISTS hubbot_tool_journal (
+            job_id INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            tool_name TEXT NOT NULL,
+            args_hash TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('started', 'succeeded', 'failed')),
+            result_json TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (job_id, tool_name, args_hash, seq)
+        );",
     )?;
     ensure_usage_receipt_columns(conn)?;
     ensure_lease_columns(conn)?;
@@ -3106,8 +3274,9 @@ fn insert_job_row(
         "INSERT INTO hubbot_jobs (
             batch_id, title, prompt, kind, source_room_id, requested_by,
             allow_safe_outreach, status, progress_detail, steering_notes_json,
-            result_summary, error, reply_message_id, created_at, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL)",
+            result_summary, error, reply_message_id, created_at, started_at, finished_at,
+            resume_flags
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?)",
         params![
             input
                 .batch_id
@@ -3128,6 +3297,15 @@ fn insert_job_row(
             status.as_str(),
             format_time(now),
             started.then(|| format_time(now)),
+            if input.is_outreach_followup {
+                RESUME_FLAG_OUTREACH_FOLLOWUP
+            } else {
+                0
+            } | if input.is_bot_report_child || input.report_context.is_some() {
+                RESUME_FLAG_BOT_REPORT
+            } else {
+                0
+            },
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -3962,7 +4140,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovery_marks_interrupted_rows_failed() {
+    fn startup_recovery_requeues_background_rows_once() {
         let db = TestDb::new();
         {
             let conn = Connection::open(&db.path).expect("open");
@@ -3980,8 +4158,10 @@ mod tests {
         let (reports, callback) = report_capture();
         let pool = WorkSessionPool::new(&db.path, 1, callback).expect("pool");
         let job = pool.get_job(1).expect("get").expect("present");
-        assert_eq!(job.status, HubBotJobStatus::Failed);
-        assert_eq!(job.error.as_deref(), Some(INTERRUPTED_ERROR));
+        assert_eq!(job.status, HubBotJobStatus::Queued);
+        assert_eq!(pool.recovery_attempts(1).expect("attempts"), 1);
+        // A repeated call in the same process consumes no further attempt.
+        assert_eq!(pool.recover_interrupted_jobs().expect("again"), 0);
         assert!(reports.lock().expect("reports").is_empty());
     }
 
@@ -4427,7 +4607,7 @@ mod tests {
         let pool = WorkSessionPool::new(&db.path, 1, callback).expect("pool");
         let job = pool.get_job(1).expect("get").expect("present");
         assert_eq!(job.status, HubBotJobStatus::Failed);
-        assert_eq!(job.error.as_deref(), Some(INTERRUPTED_ERROR));
+        assert_eq!(job.error.as_deref(), Some(RESTART_BUDGET_EXHAUSTED_ERROR));
         let conn = Connection::open(&db.path).expect("reopen");
         let row = lease_columns(&conn, 1);
         assert_eq!(row.lease_owner, None);

@@ -12180,6 +12180,7 @@ include!("engine_handoff_tests.rs");
 include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
+include!("engine_resume_tests.rs");
 
 fn visual_svg_block(group_count: usize) -> String {
     let groups: String = (0..group_count)
