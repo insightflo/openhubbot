@@ -2303,14 +2303,15 @@ function isHubBotTransientFillerText(text: string): boolean {
 }
 
 /** Cards and incidents the broker posts as HubBot for another bot (see shouldHubBotFrontAlert). */
-const HUBBOT_FRONTED_MESSAGE_RE = /^\[(?:승인요청 #\d+|장애|장애해소)\][^\n]*\n(?:요청한|보고한) 봇: /;
+const HUBBOT_FRONTED_CARD_RE = /^\[승인요청 #\d+\][^\n]*\n요청한 봇: /;
+const HUBBOT_FRONTED_INCIDENT_RE = /^\[(?:장애|장애해소)\][^\n]*\n보고한 봇: /;
 
 function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   if (fromId !== HUBBOT_ID) return false;
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
   // Not HubBot's own words; HubBot still sees them in pending_approvals or recent_messages.
-  if (HUBBOT_FRONTED_MESSAGE_RE.test(trimmed)) return true;
+  if (HUBBOT_FRONTED_CARD_RE.test(trimmed) || HUBBOT_FRONTED_INCIDENT_RE.test(trimmed)) return true;
   if (HUBBOT_HISTORY_NOISE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true;
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
 }
@@ -2998,17 +2999,13 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
   const safeLimit = Math.min(50, Math.max(1, Math.round(limit)));
   const rawLimit = Math.max(safeLimit * 3, 64);
   const rows = db.query(
-    // Cards fronted for other bots are in pending_approvals, and their decision shows up
-    // as cross-room activity; repeating them here would push real conversation out.
-    `${messageProjection} WHERE m.room_id = ?
-       AND NOT EXISTS (
-         SELECT 1 FROM human_approvals fa
-          WHERE fa.relay_message_id = m.id AND fa.requester_id != '${HUBBOT_ID}'
-       )
-     ORDER BY m.id DESC LIMIT ?`,
+    `${messageProjection} WHERE m.room_id = ? ORDER BY m.id DESC LIMIT ?`,
   ).all(HUBBOT_ROOM_ID, rawLimit) as MessageRow[];
   const cleanRows = rows
     .filter((row) => !isHubBotTransientFillerText(row.text ?? ""))
+    // Cards fronted for other bots are in pending_approvals, and their decision shows up
+    // as cross-room activity; repeating them here would push real conversation out.
+    .filter((row) => !(row.from_id === HUBBOT_ID && HUBBOT_FRONTED_CARD_RE.test(row.text ?? "")))
     .slice(0, safeLimit);
   return cleanRows.map((row) => {
     const entry: SlimContextMessage = {
