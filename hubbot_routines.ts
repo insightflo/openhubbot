@@ -68,6 +68,7 @@ export interface HubBotRoutineRunPublic {
   model: string | null;
   cost_usd: number | null;
   cost_status: string | null;
+  slot_key?: string | null;
 }
 
 export interface HubBotRoutinePublic {
@@ -94,6 +95,8 @@ export interface HubBotRoutinePublic {
   created_at: number;
   updated_at: number;
   recent_runs: HubBotRoutineRunPublic[];
+  /** Set only on rows returned by `claimDueRoutines()`: `schedule:<id>:<pre-claim next_run_at>`. */
+  claimed_slot_key?: string;
 }
 
 export interface CreateHubBotRoutineInput {
@@ -148,6 +151,8 @@ export interface RecordRoutineRunInput {
   model?: unknown;
   cost_usd?: unknown;
   cost_status?: unknown;
+  /** Durable idempotency key; blank/absent means "never deduplicate". */
+  slot_key?: string | null;
 }
 
 /** The schedule subset `computeNextRunAt` needs (a routine row qualifies). */
@@ -216,6 +221,7 @@ interface HubBotRoutineRunRow {
   model: string | null;
   cost_usd: number | null;
   cost_status: string | null;
+  slot_key: string | null;
 }
 
 interface NormalizedRoutineUsageReceipt {
@@ -242,7 +248,7 @@ const HUBBOT_ROUTINE_USAGE_COLUMNS = Object.freeze([
   "cost_status",
 ] as const);
 
-const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status";
+const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status, slot_key";
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -307,6 +313,13 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
       db.run(`ALTER TABLE hubbot_routine_runs ADD COLUMN ${column} ${usageColumnTypes[column]}`);
     }
   }
+  // Nullable so legacy rows and unkeyed records stay outside the unique index.
+  if (!runColumns.has("slot_key")) {
+    db.run("ALTER TABLE hubbot_routine_runs ADD COLUMN slot_key TEXT");
+  }
+  db.run(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hubbot_routine_runs_slot_key ON hubbot_routine_runs(slot_key) WHERE slot_key IS NOT NULL AND slot_key <> ''",
+  );
   // Idempotent migration for databases created before report_room_id existed
   // (e.g. the A1 deployment): additive column, safe to run on every boot.
   const routineColumns = new Set(
@@ -985,6 +998,7 @@ function rowToRunPublic(row: HubBotRoutineRunRow): HubBotRoutineRunPublic {
     model: row.model ?? null,
     cost_usd: row.cost_usd == null ? null : Number(row.cost_usd),
     cost_status: row.cost_status ?? null,
+    slot_key: row.slot_key ?? null,
   };
 }
 
@@ -1241,54 +1255,75 @@ export class HubBotRoutinesStore {
    * 'running'` BEFORE the caller executes anything, so a slow run, a broker
    * restart or an overlapping tick can never double-fire the same routine.
    * Rows inside a quiet window are skipped and rescheduled to the window end.
+   * Every write is a compare-and-swap on the `next_run_at` that was read, so a
+   * row another writer already advanced is left alone.
    */
   claimDueRoutines(now: number = Date.now(), limit = 5): HubBotRoutinePublic[] {
     const stamp = Number.isFinite(now) ? now : Date.now();
     const safeLimit = Math.max(1, Math.min(20, Math.round(Number.isFinite(limit) ? limit : 5)));
-    const due = this.db.query(
-      `SELECT * FROM hubbot_routines
-       WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= ?
-       ORDER BY next_run_at ASC, id ASC LIMIT ?`,
-    ).all(stamp, safeLimit) as HubBotRoutineRow[];
-    if (!due.length) return [];
-    const claimed: HubBotRoutinePublic[] = [];
-    for (const row of due) {
-      const quietStart = normalizeTimeOfDay(row.quiet_hours_start) ?? "";
-      const quietEnd = normalizeTimeOfDay(row.quiet_hours_end) ?? "";
-      if (quietStart && quietEnd && quietStart !== quietEnd
-        && isInQuietHours(stamp, quietStart, quietEnd, normalizeTimeZone(row.timezone))) {
-        const resumeAt = Math.max(nextQuietHoursEnd(stamp, quietEnd, row.timezone), stamp + 60_000);
-        this.db.run(
-          "UPDATE hubbot_routines SET next_run_at = ?, updated_at = ? WHERE id = ?",
-          [resumeAt, stamp, row.id],
+    // IMMEDIATE takes the write lock before the SELECT, so no read-to-write upgrade can fail.
+    return this.db.transaction(() => {
+      const due = this.db.query(
+        `SELECT * FROM hubbot_routines
+         WHERE enabled = 1 AND next_run_at > 0 AND next_run_at <= ?
+         ORDER BY next_run_at ASC, id ASC LIMIT ?`,
+      ).all(stamp, safeLimit) as HubBotRoutineRow[];
+      if (!due.length) return [];
+      const claimed: HubBotRoutinePublic[] = [];
+      for (const row of due) {
+        const quietStart = normalizeTimeOfDay(row.quiet_hours_start) ?? "";
+        const quietEnd = normalizeTimeOfDay(row.quiet_hours_end) ?? "";
+        if (quietStart && quietEnd && quietStart !== quietEnd
+          && isInQuietHours(stamp, quietStart, quietEnd, normalizeTimeZone(row.timezone))) {
+          const resumeAt = Math.max(nextQuietHoursEnd(stamp, quietEnd, row.timezone), stamp + 60_000);
+          this.db.run(
+            "UPDATE hubbot_routines SET next_run_at = ?, updated_at = ? WHERE id = ? AND enabled = 1 AND next_run_at = ?",
+            [resumeAt, stamp, row.id, row.next_run_at],
+          );
+          continue;
+        }
+        const spec: HubBotRoutineScheduleSpec = {
+          schedule_kind: normalizeScheduleKind(row.schedule_kind),
+          interval_minutes: clampRoutineIntervalMinutes(row.interval_minutes),
+          time_of_day: normalizeTimeOfDay(row.time_of_day) ?? HUBBOT_ROUTINE_DEFAULT_TIME_OF_DAY,
+          days_of_week: parseStoredDays(row.days_of_week_json),
+          timezone: normalizeTimeZone(row.timezone),
+          quiet_hours_start: quietStart,
+          quiet_hours_end: quietEnd,
+        };
+        const nextRunAt = computeNextRunAt(spec, stamp);
+        const swapped = this.db.run(
+          "UPDATE hubbot_routines SET next_run_at = ?, last_status = 'running', updated_at = ? WHERE id = ? AND enabled = 1 AND next_run_at = ?",
+          [nextRunAt, stamp, row.id, row.next_run_at],
         );
-        continue;
+        if (swapped.changes !== 1) continue;
+        claimed.push({
+          ...this.rowToPublic({ ...row, next_run_at: nextRunAt, last_status: "running", updated_at: stamp }, []),
+          // Keyed on the PRE-claim slot: that is the occurrence being executed.
+          claimed_slot_key: `schedule:${row.id}:${row.next_run_at}`,
+        });
       }
-      const spec: HubBotRoutineScheduleSpec = {
-        schedule_kind: normalizeScheduleKind(row.schedule_kind),
-        interval_minutes: clampRoutineIntervalMinutes(row.interval_minutes),
-        time_of_day: normalizeTimeOfDay(row.time_of_day) ?? HUBBOT_ROUTINE_DEFAULT_TIME_OF_DAY,
-        days_of_week: parseStoredDays(row.days_of_week_json),
-        timezone: normalizeTimeZone(row.timezone),
-        quiet_hours_start: quietStart,
-        quiet_hours_end: quietEnd,
-      };
-      const nextRunAt = computeNextRunAt(spec, stamp);
-      this.db.run(
-        "UPDATE hubbot_routines SET next_run_at = ?, last_status = 'running', updated_at = ? WHERE id = ?",
-        [nextRunAt, stamp, row.id],
-      );
-      // Preserve the pre-claim schedule so the caller sees the row it claimed.
-      claimed.push(this.rowToPublic({ ...row, next_run_at: nextRunAt, last_status: "running", updated_at: stamp }, []));
-    }
-    return claimed;
+      return claimed;
+    }).immediate();
   }
 
-  /** Records one finished run, prunes history and updates the routine counters. */
+  /**
+   * Records one finished run, prunes history and updates the routine counters.
+   * A repeated `slot_key` returns the stored run with `deduplicated: true` and
+   * changes nothing. Keys are only remembered while their run row survives the
+   * `HUBBOT_ROUTINE_KEEP_RUNS` pruning.
+   */
   recordRunResult(
     id: number,
     run: RecordRoutineRunInput,
-  ): { routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic } {
+  ): { routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic; deduplicated?: true } {
+    return this.db.transaction(() => this.writeRunResult(id, run)).immediate();
+  }
+
+  private writeRunResult(
+    id: number,
+    run: RecordRoutineRunInput,
+  ): { routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic; deduplicated?: true } {
     const numericId = Number(id);
     const row = this.getRow(numericId);
     if (!row) throw new HubBotRoutinesError(`루틴 #${id}을(를) 찾을 수 없습니다.`, 404, "not_found");
@@ -1306,11 +1341,13 @@ export class HubBotRoutinesStore {
       ? run.actions.filter((entry): entry is string => typeof entry === "string").slice(0, 20)
       : [];
     const receipt = normalizeRoutineUsageReceipt(run);
+    const slotKey = typeof run.slot_key === "string" && run.slot_key.trim() ? run.slot_key.trim() : null;
     const inserted = this.db.run(
-      `INSERT INTO hubbot_routine_runs (
+      `INSERT OR IGNORE INTO hubbot_routine_runs (
         routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at,
-        input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status,
+        slot_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         numericId,
         trigger,
@@ -1329,9 +1366,25 @@ export class HubBotRoutinesStore {
         receipt.model,
         receipt.cost_usd,
         receipt.cost_status,
+        slotKey,
       ],
     );
-    const runId = Number(inserted.lastInsertRowid);
+    if (inserted.changes === 0 && slotKey) {
+      const existing = this.db.query(
+        `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
+         FROM hubbot_routine_runs WHERE slot_key = ?`,
+      ).get(slotKey) as HubBotRoutineRunRow;
+      return {
+        routine: this.getRoutine(numericId, true)!,
+        run: rowToRunPublic(existing),
+        deduplicated: true,
+      };
+    }
+    // Read back before pruning, which may drop a run older than the kept window.
+    const runRow = this.db.query(
+      `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
+       FROM hubbot_routine_runs WHERE id = ?`,
+    ).get(Number(inserted.lastInsertRowid)) as HubBotRoutineRunRow;
     // Keep the newest HUBBOT_ROUTINE_KEEP_RUNS rows per routine.
     this.db.run(
       `DELETE FROM hubbot_routine_runs
@@ -1349,10 +1402,6 @@ export class HubBotRoutinesStore {
        WHERE id = ?`,
       [finishedAt, status, summary, failures, finishedAt, numericId],
     );
-    const runRow = this.db.query(
-      `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
-       FROM hubbot_routine_runs WHERE id = ?`,
-    ).get(runId) as HubBotRoutineRunRow;
     return {
       routine: this.getRoutine(numericId, true)!,
       run: rowToRunPublic(runRow),

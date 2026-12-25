@@ -1442,6 +1442,177 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         # Exactly one sidecar run: no retry, no TS-engine double execution.
         self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 1)
 
+SLOT_KEY_SCRIPT = """
+import { Database } from "bun:sqlite";
+import { HubBotRoutinesStore } from __ROUTINES_PATH__;
+
+const db = new Database(":memory:");
+const store = new HubBotRoutinesStore(db);
+const now = Date.now();
+const due = now - 60_000;
+const make = (extra = {}) => store.createRoutine({ title: "t", prompt: "p", schedule_kind: "interval", interval_minutes: 10, ...extra }, now);
+const setDue = (id) => db.run("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", [due, id]);
+const nextRunAt = (id) => db.query("SELECT next_run_at FROM hubbot_routines WHERE id = ?").get(id).next_run_at;
+
+const routine = make();
+setDue(routine.id);
+const first = store.claimDueRoutines(now);
+const second = store.claimDueRoutines(now);
+
+// Simulate another writer advancing the row between our SELECT and UPDATE.
+function claimAfterRace(id) {
+  setDue(id);
+  const query = db.query.bind(db);
+  db.query = (sql) => {
+    const statement = query(sql);
+    if (!sql.includes("next_run_at <= ?")) return statement;
+    return { all: (...args) => {
+      const rows = statement.all(...args);
+      db.run("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", [now + 999_000, id]);
+      return rows;
+    } };
+  };
+  try {
+    return store.claimDueRoutines(now);
+  } finally {
+    db.query = query;
+  }
+}
+const raced = claimAfterRace(routine.id);
+const racedNext = nextRunAt(routine.id);
+const quiet = make({ quiet_hours_start: "00:00", quiet_hours_end: "23:59", timezone: "UTC" });
+db.run("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", [now + 3_600_000, routine.id]);
+const realNow = now - (now % 86_400_000) + 43_200_000;
+db.run("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", [due, quiet.id]);
+const quietQuery = db.query.bind(db);
+db.query = (sql) => {
+  const statement = quietQuery(sql);
+  if (!sql.includes("next_run_at <= ?")) return statement;
+  return { all: () => {
+    const rows = statement.all(realNow + 86_400_000, 5).filter((row) => row.id === quiet.id);
+    db.run("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", [now + 999_000, quiet.id]);
+    return rows;
+  } };
+};
+store.claimDueRoutines(realNow);
+db.query = quietQuery;
+const quietNext = nextRunAt(quiet.id);
+
+const target = make();
+const a = store.recordRunResult(target.id, { status: "error", slot_key: "schedule:x:1" });
+const b = store.recordRunResult(target.id, { status: "error", slot_key: "  schedule:x:1  " });
+const count = db.query("SELECT COUNT(*) AS n FROM hubbot_routine_runs WHERE routine_id = ?").get(target.id).n;
+const afterDup = store.getRoutine(target.id);
+store.recordRunResult(target.id, { status: "ok" });
+store.recordRunResult(target.id, { status: "ok", slot_key: "   " });
+const unkeyed = db.query("SELECT COUNT(*) AS n FROM hubbot_routine_runs WHERE routine_id = ? AND slot_key IS NULL").get(target.id).n;
+
+// A failing counter update must roll the inserted run back as well.
+db.run("CREATE TRIGGER fail_update BEFORE UPDATE ON hubbot_routines BEGIN SELECT RAISE(ABORT, 'boom'); END");
+let failed = false;
+try { store.recordRunResult(target.id, { status: "ok", slot_key: "atomic" }); } catch { failed = true; }
+db.run("DROP TRIGGER fail_update");
+const orphan = db.query("SELECT COUNT(*) AS n FROM hubbot_routine_runs WHERE slot_key = 'atomic'").get().n;
+
+console.log(JSON.stringify({
+  firstCount: first.length,
+  secondCount: second.length,
+  claimedKey: first[0].claimed_slot_key,
+  expectedKey: `schedule:${routine.id}:${due}`,
+  racedCount: raced.length,
+  racedKept: racedNext === now + 999_000,
+  quietKept: quietNext === now + 999_000,
+  firstDeduplicated: a.deduplicated === true,
+  secondDeduplicated: b.deduplicated === true,
+  sameRun: a.run.id === b.run.id && b.run.slot_key === "schedule:x:1",
+  count,
+  runCount: afterDup.run_count,
+  failures: afterDup.consecutive_failures,
+  unkeyed,
+  failed,
+  orphan,
+}));
+"""
+
+
+class RoutineSlotKeyStoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        script = SLOT_KEY_SCRIPT.replace("__ROUTINES_PATH__", json.dumps(str(ROUTINES_PATH)))
+        cls.out = _run_bun_script(script)
+
+    def test_due_row_is_claimed_exactly_once_with_pre_claim_slot_key(self) -> None:
+        self.assertEqual(self.out["firstCount"], 1)
+        self.assertEqual(self.out["secondCount"], 0)
+        self.assertEqual(self.out["claimedKey"], self.out["expectedKey"])
+
+    def test_cas_skips_rows_advanced_after_select(self) -> None:
+        self.assertEqual(self.out["racedCount"], 0)
+        self.assertTrue(self.out["racedKept"])
+        self.assertTrue(self.out["quietKept"])
+
+    def test_identical_slot_key_records_once(self) -> None:
+        self.assertFalse(self.out["firstDeduplicated"])
+        self.assertTrue(self.out["secondDeduplicated"])
+        self.assertTrue(self.out["sameRun"])
+        self.assertEqual(self.out["count"], 1)
+        self.assertEqual(self.out["runCount"], 1)
+        self.assertEqual(self.out["failures"], 1)
+
+    def test_unkeyed_runs_never_dedup_and_writes_are_atomic(self) -> None:
+        self.assertEqual(self.out["unkeyed"], 2)
+        self.assertTrue(self.out["failed"])
+        self.assertEqual(self.out["orphan"], 0)
+
+
+class RoutineSlotKeyRestartTests(HubBotRoutinesTestCase):
+    def _restart_broker(self) -> None:
+        self._stop_broker()
+        self.broker = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        _wait_for(self._health_ok, timeout=10.0, description="broker health after restart")
+
+    def test_duplicate_record_run_is_deduplicated_after_restart(self) -> None:
+        routine = self.create_routine({"title": "재시작", "prompt": "점검"})
+        path = f"/api/hubbot/internal/routines/{routine['id']}/record-run"
+        payloads = [
+            {"status": "ok", "slot_key": "schedule:restart:1"},
+            # Legacy sidecar wire shape: claim_token only.
+            {"status": "ok", "claim_token": "restart-claim-token"},
+        ]
+        first_ids = []
+        for payload in payloads:
+            status, body = self.request("POST", path, payload)
+            self.assertEqual(status, 200, body)
+            self.assertNotIn("deduplicated", body)
+            first_ids.append(body["run"]["id"])
+
+        self._restart_broker()
+
+        for payload, run_id in zip(payloads, first_ids):
+            status, body = self.request("POST", path, payload)
+            self.assertEqual(status, 200, body)
+            self.assertIs(body.get("deduplicated"), True, body)
+            self.assertEqual(body["run"]["id"], run_id)
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine["id"],))
+        self.assertEqual(count[0], 2)
+        run_count = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine["id"],))
+        self.assertEqual(run_count[0], 2)
+        keys = self.sqlite_one("SELECT group_concat(slot_key, ',') FROM hubbot_routine_runs ORDER BY id")
+        self.assertEqual(set(keys[0].split(",")), {"schedule:restart:1", "claim:restart-claim-token"})
+
+    def test_manual_execution_persists_slot_key(self) -> None:
+        routine = self.create_routine({"title": "수동", "prompt": "점검"})
+        status, body = self.run_routine(routine["id"])
+        self.assertEqual(status, 200, body)
+        self.assertRegex(body["run"]["slot_key"], r"^manual:[0-9a-f-]{36}$")
+
+
 class RoutineSchedulerTests(HubBotRoutinesTestCase):
     env_overrides = {"HUBBOT_ROUTINE_INTERVAL_MS": "300"}
 
@@ -1485,6 +1656,11 @@ class RoutineSchedulerTests(HubBotRoutinesTestCase):
             (routine["id"],),
         )
         self.assertEqual(runs[0], 1)
+        slot_key = self.sqlite_one(
+            "SELECT slot_key FROM hubbot_routine_runs WHERE routine_id = ?",
+            (routine["id"],),
+        )
+        self.assertEqual(slot_key[0], f"schedule:{routine['id']}:{past}")
         # A silent scheduled tick never posts anything into the operator chat.
         self.assertFalse(any(message.get("text", "").startswith("⏰") for message in self.messages()))
 
