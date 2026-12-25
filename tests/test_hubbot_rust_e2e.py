@@ -912,6 +912,91 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertNotIn("secret-bot", aliases())
         self.assert_no_rust_fallback()
 
+    def test_executive_briefing_round_trip_without_confirmation_card(self) -> None:
+        human = self.create_human()
+        bot = self._create_bot("researcher")
+        status, payload = self.broker_request("PUT", "/api/hubbot/config", {"user_timezone": "Asia/Seoul"})
+        self.assertEqual(status, 200, payload)
+
+        def post(path: str, body: dict[str, Any]) -> dict[str, Any]:
+            status, payload = self.broker_request("POST", path, body)
+            self.assertIn(status, (200, 201), payload)
+            return payload
+
+        room = post("/api/rooms", {"name": "연말 출시", "members": [bot]})
+        room_id = str((room.get("room") or room)["id"])
+        self.assertTrue(room_id.startswith("grp:"), room)
+        task_ids = []
+        for title, state in (("결제 연동", "in_progress"), ("랜딩 문구", "queued")):
+            task = post(
+                "/api/tasks",
+                {"title": title, "status": state, "assignees": [bot], "parent_room_id": room_id},
+            )
+            task_ids.append(int((task.get("task") or task)["id"]))
+        post("/api/approvals", {"requester_id": bot, "title": "결제사 계약 승인", "summary": "서명 필요"})
+        now = time.time()
+        schedule_ids = []
+        for offset, task_id, title in ((0, task_ids[0], "결제 리허설"), (3 * 86400, task_ids[1], "다음 주 회고")):
+            created = post(
+                "/api/schedules",
+                {
+                    "bot_id": bot,
+                    "theme": "연말 출시",
+                    "title": title,
+                    "why": "출시 준비",
+                    "task_id": task_id,
+                    "scheduled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + offset)),
+                },
+            )
+            schedule_ids.append(int((created.get("schedule") or created)["id"]))
+        # A held slot is how the broker records a blocked task.
+        status, payload = self.broker_request("PATCH", f"/api/schedules/{schedule_ids[1]}", {"status": "hold"})
+        self.assertEqual(status, 200, payload)
+
+        seen: list[dict[str, Any]] = []
+        default_route = self.llm.route
+
+        def route(path: str, body: dict[str, Any]) -> dict[str, Any]:
+            messages = body.get("messages") or []
+            # A runtime-meter user message trails each round, so find the
+            # tool result instead of reading only the last message.
+            results = [m for m in messages if m.get("role") == "tool"]
+            last_user = _content_text(messages[-1].get("content")) if messages else ""
+            if not results and "지금 상황" in last_user:
+                return _openai_tools([("executive_briefing", {})])
+            if results:
+                text = _content_text(results[-1].get("content"))
+                data, _ = json.JSONDecoder().raw_decode(text[text.index("\n{") + 1 :])
+                seen.append(data)
+                progress = data["room_progress"][0]
+                schedules = ", ".join(
+                    f"{row['local_time']} {row['title']}({row['assignee']})" for row in data["today_schedules"]
+                )
+                approvals = ", ".join(row["title"] for row in data["briefing"]["pending_approvals"])
+                return _openai_text(
+                    f"대표님, 결정 대기: {approvals}.\n"
+                    f"- {progress['title']}: 전체 {progress['total']} · 진행 {progress['in_progress']} · "
+                    f"막힘 {progress['blocked']} · 완료 {progress['done']}\n"
+                    f"- 오늘 일정({data['today_date']}, {data['timezone']}): {schedules}"
+                )
+            return default_route(path, body)
+
+        self.llm.route = route  # type: ignore[method-assign]
+
+        reply = self._turn(human, "지금 상황 브리핑해줘")
+        self.assertEqual(len(seen), 1, reply)
+        data = seen[0]
+        self.assertEqual(data["room_progress"][0]["room_id"], room_id)
+        self.assertEqual(data["room_progress"][0]["total"], 2)
+        self.assertEqual(data["room_progress"][0]["in_progress"], 1)
+        self.assertEqual([row["title"] for row in data["today_schedules"]], ["결제 리허설"])
+        self.assertEqual(data["room_progress"][0]["blocked"], 1)
+        self.assertTrue(data["fleet_health"]["hub_version"])
+        for needle in ("결제사 계약 승인", "연말 출시: 전체 2", "결제 리허설", "Asia/Seoul"):
+            self.assertIn(needle, reply)
+        self.assertNotIn("[선택지]", reply)
+        self.assert_no_rust_fallback()
+
     def test_graceful_error_reply_when_rust_sidecar_stops(self) -> None:
         # Rust-only runtime: the legacy Bun TS fallback engine is gone, so a
         # stopped sidecar must surface as a clean redacted error reply while the
