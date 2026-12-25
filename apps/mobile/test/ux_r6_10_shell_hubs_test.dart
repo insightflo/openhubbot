@@ -255,7 +255,10 @@ class _R6ShellHarness {
     bool addSecondHub = false,
     bool autoConnect = true,
   }) async {
-    SharedPreferences.setMockInitialValues(initialPrefs);
+    SharedPreferences.setMockInitialValues({
+      'peers_bridge.uiMode': 'advanced',
+      ...initialPrefs,
+    });
     final mock = buildMockClient();
     final controller = _TrackingR6Controller(
       clientFactory: (profile) => HubApiClient(

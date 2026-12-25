@@ -178,6 +178,7 @@ class _KubaiTestHarness {
     AppLanguage lang = AppLanguage.en,
   }) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
+      'peers_bridge.uiMode': 'advanced',
       'peers_bridge.hubs.v1': jsonEncode([
         {
           'id': 'hub1',

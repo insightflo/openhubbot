@@ -21,7 +21,7 @@ http.Response _json(Object data, [int status = 200]) => http.Response(
 );
 
 Future<HubController> _demoController({bool korean = true}) async {
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues({'peers_bridge.uiMode': 'advanced'});
   final controller = HubController(
     enableNotifications: false,
     defaultLanguage: korean ? AppLanguage.ko : AppLanguage.en,
