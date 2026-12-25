@@ -2136,7 +2136,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             schema_object(
                 json!({
                     "title": str_schema("결정 카드 제목"),
-                    "summary": opt_str_schema("결정에 필요한 요약"),
+                    "summary": opt_str_schema("결정에 필요한 요약. 왜 지금 정해야 하는지, 추천안과 고른 이유 1줄, 고르면 생기는 일(비용·외부 영향·되돌릴 수 있는지)을 적는다"),
                     "peer_id": opt_str_schema("카드를 요청한 봇(없으면 허브봇)"),
                     "room_id": opt_str_schema("카드를 올릴 방 ID. 주제/업무 결정이면 \"task:<id>\"를 사용하세요"),
                     "task_id": int_schema("주제/업무 결정 카드를 연결할 업무 ID (>0). 지정하면 카드가 1:1 DM이 아닌 주제방 task:<id>에 렌더됩니다"),
@@ -2166,7 +2166,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             schema_object(
                 json!({
                     "bot_id": str_schema("실제 에이전트 봇 id/표시 이름"),
-                    "text": str_schema("보낼 메시지"),
+                    "text": str_schema("보낼 메시지. 작업 지시라면 앞선 대화를 보지 못한 봇도 되묻지 않고 시작할 수 있게 쓴다: 왜 하는 일인지 1줄, 목표, 맥락(배경·확인된 사실·제약), 하지 말 것, 완료 기준(개수·URL·대조 대상처럼 확인 가능한 것). 모르는 칸은 지어내지 말고 '확인 필요'로 적는다. 단순 회신이나 재촉은 1~2줄이면 된다"),
                 }),
                 &["bot_id", "text"],
             ),
@@ -2189,7 +2189,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             schema_object(
                 json!({
                     "title": str_schema("업무 제목"),
-                    "description": opt_str_schema("업무 설명과 완료 기준"),
+                    "description": opt_str_schema("업무 설명. 왜 하는지 1줄, 목표, 제약, 완료 기준(개수·URL·대조 대상처럼 확인 가능한 것)을 적는다"),
                     "bot_id": opt_str_schema("배정할 실제 에이전트 봇 id/표시 이름(생략·빈 값 시 기본 담당 hubbot; 미배정 상태 없음)"),
                     "due_at": opt_str_schema("ISO/RFC3339 마감 시각"),
                     "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 연결된 타임라인 슬롯을 한 번에 생성"),
@@ -2418,7 +2418,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             schema_object(
                 json!({
                     "title": str_schema("메모리 제목"),
-                    "rule": str_schema("재사용할 규칙 본문"),
+                    "rule": str_schema("재사용할 규칙 본문. '항상' 같은 말 대신 언제(적용 조건) 무엇을 하는지와 왜 그래야 하는지(이유)를 함께 적는다"),
                     "scope": opt_str_schema("적용 범위(기본 global)"),
                     "tags": str_array_schema("검색 태그"),
                 }),
