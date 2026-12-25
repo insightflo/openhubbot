@@ -283,6 +283,7 @@ class JobCardUiTests(live.BoardTopicColorLiveChromeTests):
             steering_notes=["직장인이 볼 글로만 해줘"],
         )]
         self.js("document.documentElement.setAttribute('data-theme', 'light')")
+        time.sleep(0.5)  # colors fade over to the other theme
         self.refresh()
         self._wait_js_cls("document.querySelector('.job-card').textContent.includes('되돌아왔어요')")
         self.assert_readable(".job-card span,.job-panel h2,.job-panel h3,.job-panel p,.job-panel .job-step-copy span:not(.sr-only),.job-panel button")
