@@ -1197,6 +1197,23 @@ class PeerTokenTests(unittest.TestCase):
                     self.assertEqual(status, 403, payload)
                     self.assertEqual(payload.get("error"), "ceo_confirmation_required", payload)
                     self.assertNotEqual(self._task_row(task_id)["status"], "done")
+        # Nor can it cite a human's confirmation message the way HubBot does.
+        db = sqlite3.connect(self.db_path)
+        try:
+            confirm_id = db.execute(
+                "INSERT INTO messages (from_id, to_id, text, sent_at) VALUES ('dashboard', 'hubbot', '확인', ?)",
+                (time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),),
+            ).lastrowid
+            db.commit()
+        finally:
+            db.close()
+        for method, path, base in routes:
+            with self.subTest(path=path, cited=confirm_id):
+                status, payload = self.req(
+                    method, path, {**base, "status": "done", "ceo_confirm_message_id": confirm_id}, token=token,
+                )
+                self.assertEqual(status, 403, payload)
+                self.assertNotEqual(self._task_row(task_id)["status"], "done")
         # The flag is dropped, not rejected: other fields in the same body still apply.
         status, payload = self.req(
             "PATCH", f"/api/tasks/{task_id}", {"status": "review", "ceo_confirmed": True}, token=token,

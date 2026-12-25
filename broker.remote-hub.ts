@@ -561,9 +561,11 @@ const TASK_PATCH_ACTOR_ASSIGN_KEYS = ["actor", "updated_by", "by"];
  * Human-confirmation flags a task patch body can carry. `ceo_confirmed: true`
  * skips the CEO completion guard in handlePatchTask; only the dashboard
  * (HUB_TOKEN) may assert it, so it is dropped from every peer-token body and
- * the guard then runs on the token's bound actor.
+ * the guard then runs on the token's bound actor. `ceo_confirm_message_id` is
+ * HubBot's citation of the chat message that pressed its confirmation card
+ * (see verifiedCeoConfirmation), dropped for peer tokens for the same reason.
  */
-const TASK_PATCH_HUMAN_CONFIRM_KEYS = ["ceo_confirmed"];
+const TASK_PATCH_HUMAN_CONFIRM_KEYS = ["ceo_confirmed", "ceo_confirm_message_id"];
 function stripPeerHumanConfirmation(body: Record<string, unknown>, boundPeerId: string | null): void {
   if (!boundPeerId) return;
   for (const key of TASK_PATCH_HUMAN_CONFIRM_KEYS) delete body[key];
@@ -7653,6 +7655,29 @@ function isBotActor(actorIds: string[], actorRole: string | null): boolean {
   return actorIds.length > 0;
 }
 
+/** HubBot drops an unanswered confirmation card after 10 minutes. */
+const CEO_CONFIRM_MESSAGE_MAX_AGE_MS = 10 * 60_000;
+
+/**
+ * The human behind a HubBot confirmation card, or null.
+ *
+ * HubBot cites the chat message that pressed the card. The claim counts only
+ * when that message is really there, recent, addressed to HubBot, and written
+ * by the dashboard or a peer whose stored role is human, so a turn that merely
+ * borrows a human sender id (watchers, manual inspection) proves nothing.
+ */
+function verifiedCeoConfirmation(body: Record<string, unknown>, actorIds: string[]): { by: string; messageId: number } | null {
+  const messageId = Number(body.ceo_confirm_message_id);
+  if (!Number.isInteger(messageId) || messageId <= 0 || !actorIds.includes(HUBBOT_ID)) return null;
+  const message = db.query("SELECT from_id, to_id, sent_at FROM messages WHERE id = ?").get(messageId) as
+    { from_id: string; to_id: string; sent_at: string } | null;
+  if (!message || message.to_id !== HUBBOT_ID) return null;
+  const age = Date.now() - Date.parse(message.sent_at);
+  if (!(age <= CEO_CONFIRM_MESSAGE_MAX_AGE_MS)) return null;
+  if (message.from_id !== "dashboard" && (getPeer(message.from_id)?.role ?? "").toLowerCase() !== "human") return null;
+  return { by: message.from_id, messageId };
+}
+
 function normalizeChatRoomCreator(body: Record<string, unknown>): string {
   for (const key of ["created_by", "actor", "by", "from_id", "updated_by"]) {
     const raw = body[key];
@@ -12245,7 +12270,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   // CEO completion-ownership guard: a bot actor (body actor/updated_by/by/
   // from_id/actor_role or the X-Peer-Id header) is gated. Dashboard, human and
   // actor-less callers keep human/CEO authority.
-  if (status === "done" && body.ceo_confirmed !== true) {
+  const ceoConfirmation = status === "done"
+    ? verifiedCeoConfirmation(body, botActorIdsForCompletionGuard(body, opts?.actorId))
+    : null;
+  if (status === "done" && body.ceo_confirmed !== true && !ceoConfirmation) {
     const actorIds = botActorIdsForCompletionGuard(body, opts?.actorId);
     const actorRole = completionGuardActorRole(body);
     if (isBotActor(actorIds, actorRole)) {
@@ -12285,6 +12313,11 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const evidence = normalizeTaskEvidence(body.evidence);
   if (evidence) {
     updatesJson = appendTaskUpdate(updatesJson, { at: now, by: actor, kind: "status", text: `근거: ${evidence}` });
+  }
+  if (ceoConfirmation && existing.status !== "done") {
+    updatesJson = appendTaskUpdate(updatesJson, {
+      at: now, by: ceoConfirmation.by, kind: "status", text: `허브봇 확인 카드에서 완료 확인 (메시지 #${ceoConfirmation.messageId})`,
+    });
   }
   const finalLatest = addedLog || latestUpdate;
   // Reset responded_json when reopening a task back to in_progress so the next round of replies tracks cleanly
@@ -12368,7 +12401,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
         actorId: actor,
         revision: nextRevision,
         summary: `업무 변경: ${title} (${status})`,
-        payload: { action: "updated", task_id: id, status, assignees },
+        payload: {
+          action: "updated", task_id: id, status, assignees,
+          ...(ceoConfirmation ? { confirmed_by: ceoConfirmation.by, confirm_message_id: ceoConfirmation.messageId } : {}),
+        },
       });
     }
     return getTaskById(id)!;
@@ -12390,7 +12426,7 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const updated = attachNextScheduleToTask(toTaskPublic(finalRow));
   emitDelta("task", { task: updated, ...mutationEchoFields(body) });
   broadcastSnapshot();
-  syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
+  syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || ceoConfirmation !== null || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
     // HubBot has no `peers` row, so resolvePeer cannot carry its mode.

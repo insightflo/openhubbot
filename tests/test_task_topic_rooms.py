@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -10,7 +11,9 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
@@ -612,6 +615,59 @@ class TaskTopicRoomsTests(unittest.TestCase):
         self.assertEqual(done["status"], "done")
         notes = [u["text"] for u in done["updates"] if u["text"].startswith("근거:")]
         self.assertEqual(notes, ['근거: {"kind":"message","ref":"#1234"}'])
+
+    def test_hubbot_done_needs_a_recent_human_message_to_hubbot(self) -> None:
+        human = self._create_human("ConfirmCeo")
+        bot = self._register_bot("ConfirmBot", pid=3204)
+        status, created = self._req("POST", "/api/tasks", {"title": "카드로 닫는 업무", "assignees": [bot]})
+        self.assertEqual(status, 201, created)
+        tid = created["task"]["id"]
+
+        def message(from_id: str, to_id: str, minutes_ago: int = 0) -> int:
+            sent_at = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+            db = sqlite3.connect(self.db_path)
+            try:
+                cur = db.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at) VALUES (?, ?, '확인', ?)",
+                    (from_id, to_id, sent_at),
+                )
+                db.commit()
+                return int(cur.lastrowid or 0)
+            finally:
+                db.close()
+
+        def close(message_id: Any, actor: str = "hubbot") -> tuple[int, Any]:
+            return self._req(
+                "PATCH",
+                f"/api/tasks/{tid}",
+                {
+                    "status": "done",
+                    "actor": actor,
+                    "by": actor,
+                    "evidence": "종결: 대표님 지시",
+                    "ceo_confirm_message_id": message_id,
+                },
+            )
+
+        good = message(human, "hubbot")
+        refused = {
+            "missing": close(None),
+            "unknown message": close(999_999),
+            "bot message": close(message(bot, "hubbot")),
+            "human message to another bot": close(message(human, bot)),
+            "expired": close(message(human, "hubbot", minutes_ago=11)),
+            "another bot citing it": close(good, actor=bot),
+        }
+        for name, (status, err) in refused.items():
+            with self.subTest(name):
+                self.assertEqual(status, 403, err)
+                self.assertEqual(err.get("error"), "ceo_confirmation_required")
+
+        status, done = close(good)
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["status"], "done")
+        note = next(entry for entry in done["updates"] if entry["by"] == human)
+        self.assertIn(f"#{good}", note["text"])
 
     def test_user_created_task_done_requires_ceo_confirmation(self) -> None:
         bot_a = self._register_bot("UserDoneBot", pid=3203)
