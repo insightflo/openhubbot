@@ -60,12 +60,13 @@ use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ProgressNotificationContext,
     ToolSpec, action_live_preflight_error, action_live_preflight_pinning_alias,
     action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
-    denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
-    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_broker_error_result,
-    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_internal_agent_peer,
-    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
-    routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
+    denial_message, evaluate_action, execute_broker_action_with_jobs,
+    execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
+    hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
+    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
+    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
+    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
+    tool_spec, unknown_peer_target,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -704,6 +705,8 @@ pub enum EngineError {
 pub struct PendingBatch {
     pub id: String,
     pub sender_id: String,
+    /// Room the confirmation card was posted to.
+    pub room_id: String,
     pub actions: Vec<HubBotAction>,
     pub summary: String,
     pub preview: String,
@@ -10338,7 +10341,7 @@ impl HubBotEngine {
                 }
             }
             let output = self.stage_pending_batch(
-                &request.sender_id,
+                request,
                 pending_confirmation,
                 &peers,
                 Some(&*context),
@@ -10876,7 +10879,7 @@ impl HubBotEngine {
 
     fn stage_pending_batch(
         &self,
-        sender_id: &str,
+        request: &HubBotTurnRequest,
         actions: Vec<HubBotAction>,
         peers: &[PeerInfo],
         context: Option<&BrokerContext>,
@@ -10895,14 +10898,15 @@ impl HubBotEngine {
             render_confirmation_preview(&actions, peers, context, denied_count, overflow_count);
         let batch = PendingBatch {
             id: id.clone(),
-            sender_id: sender_id.to_owned(),
+            sender_id: request.sender_id.clone(),
+            room_id: request.reply_room_id().to_owned(),
             actions,
             summary,
             preview: preview.clone(),
             created_at_ms,
             expires_at_ms,
         };
-        lock_mutex(&self.pending_batches).insert(sender_id.to_owned(), batch);
+        lock_mutex(&self.pending_batches).insert(request.sender_id.clone(), batch);
         TurnExecutionOutput {
             text: preview,
             staged: true,
@@ -10952,6 +10956,13 @@ impl HubBotEngine {
             bot_report_origin: false,
         };
 
+        // The message that pressed this card, cited as the human confirmation
+        // only when it was written in the room that shows the card. A bare
+        // "네" in another room still runs the batch as before, but it does not
+        // count as the CEO closing a task.
+        let confirm_message_id = request
+            .message_id
+            .filter(|id| *id > 0 && batch.room_id == request.reply_room_id());
         let total = batch.actions.len();
         // Confirmation execution is its own turn and therefore owns a fresh
         // ledger; slots are never inherited or reset from the staging turn.
@@ -10991,13 +11002,13 @@ impl HubBotEngine {
                     (false, budget_denial_tool_content(&denial))
                 } else {
                     let tool_start = trace_elapsed_ms(trace);
-                    let result = execute_broker_action_with_jobs(
+                    let result = execute_confirmed_broker_action(
                         action,
                         &self.broker,
                         &context,
                         &batch.sender_id,
                         Some(&handler),
-                        None,
+                        confirm_message_id,
                     )
                     .await;
                     // Confirmed actions report genuine broker/tool failures

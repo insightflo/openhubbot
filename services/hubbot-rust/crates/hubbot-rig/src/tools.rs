@@ -1953,7 +1953,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "title": str_schema("짧은 할 일 제목"),
                     "why": str_schema("왜 하는지(배경·목적)"),
                     "scheduled_at": str_schema("실행 예정 ISO-8601 시각"),
-                    "duration_min": int_schema("예상 소요 시간(분)"),
+                    "duration_min": int_schema("예상 소요 시간(분, 15~1440)"),
                     "status": opt_str_schema("pending, done, hold, deferred 중 하나(기본 pending)"),
                     "details": opt_str_schema("추가 세부 사항"),
                     "task_id": int_schema("기존 업무의 통합 원장 task_id. 신규 일정 생성 시에는 이 필드를 생략해야 브로커가 매칭되는 업무를 자동 생성·연결합니다. 절대 임의로 만들거나 추측한 숫자 task_id를 넣지 마세요."),
@@ -2208,8 +2208,8 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 json!({
                     "task_id": int_schema("업무 ID"),
                     "title": opt_str_schema("새 업무 제목"),
-                    "status": opt_str_schema("queued, in_progress, review(사용자 생성 업무의 완료 보고·확인 대기), done(자동 생성 업무는 원장 대조 완료 즉시 확정, 사용자 생성 업무는 대표님 확인 후 최종 완료), cancelled 중 하나"),
-                    "priority": opt_str_schema("low, normal, high, urgent 중 하나"),
+                    "status": opt_str_schema("queued, in_progress, review(사용자 생성 업무의 완료 보고·확인 대기), done(자동 생성 업무는 원장 대조 완료 즉시 확정, 사용자 생성 업무는 대표님 확인 후 최종 완료. 취소·종결도 done) 중 하나"),
+                    "priority": opt_str_schema("low, normal, high 중 하나"),
                     "due_at": opt_str_schema("새 마감 시각. 빈 문자열은 마감 해제"),
                     "latest_update": opt_str_schema("최신 진행 메모"),
                     "assignees": str_array_schema("새 담당 에이전트 봇 목록"),
@@ -3180,8 +3180,8 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "update_task" => Ok(HubBotAction::UpdateTask {
             task_id: req_i64(args, "task_id", name)?,
             title: opt_string(args, "title"),
-            status: opt_string(args, "status").map(|status| status.to_ascii_lowercase()),
-            priority: opt_string(args, "priority").map(|priority| priority.to_ascii_lowercase()),
+            status: task_status_arg(args, name)?,
+            priority: task_priority_arg(args, name)?,
             due_at: opt_string(args, "due_at"),
             latest_update: opt_string(args, "latest_update"),
             assignees: opt_string_list(args, "assignees"),
@@ -3314,7 +3314,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             title: req_string(args, "title", name)?,
             why: req_string(args, "why", name)?,
             scheduled_at: req_string(args, "scheduled_at", name)?,
-            duration_min: opt_i64(args, "duration_min"),
+            duration_min: schedule_duration_arg(args, name)?,
             status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
             details: opt_string_any(args, &["details", "description", "notes"]),
             task_id: opt_i64(args, "task_id"),
@@ -3552,15 +3552,52 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
     }
 }
 
+/// Task statuses the broker stores (`VALID_TASK_STATUSES`). Anything else is
+/// an HTTP 400, and a confirmed card would only find out after the user pressed
+/// it, so keep this list identical to the broker's.
 fn valid_task_status(status: &str) -> bool {
-    matches!(
-        status,
-        "queued" | "in_progress" | "review" | "done" | "cancelled" | "all"
-    )
+    matches!(status, "queued" | "in_progress" | "review" | "done")
 }
 
+/// Task priorities the broker stores (`VALID_TASK_PRIORITIES`).
 fn valid_task_priority(priority: &str) -> bool {
-    matches!(priority, "low" | "normal" | "high" | "urgent")
+    matches!(priority, "low" | "normal" | "high")
+}
+
+/// Schedule slot length the broker accepts, in minutes.
+fn valid_schedule_duration(minutes: i64) -> bool {
+    (15..=1440).contains(&minutes)
+}
+
+/// Reject a task status the broker does not have while the model can still
+/// correct it, i.e. before any confirmation card exists.
+fn task_status_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
+    let status = opt_string(args, "status").map(|value| value.to_ascii_lowercase());
+    match status.as_deref() {
+        Some(value) if !valid_task_status(value) => Err(format!(
+            "{name}: 업무에는 '{value}' 상태가 없습니다. status는 queued, in_progress, review, done 중 하나입니다. 취소·종결은 status=\"done\"과 evidence(예: \"종결: 대표님 지시 #메시지id\")로 닫고, 보류·연기는 연결된 일정에 update_bot_schedule_status(hold/deferred)로 남기세요."
+        )),
+        _ => Ok(status),
+    }
+}
+
+fn task_priority_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
+    let priority = opt_string(args, "priority").map(|value| value.to_ascii_lowercase());
+    match priority.as_deref() {
+        Some(value) if !valid_task_priority(value) => Err(format!(
+            "{name}: 업무에는 '{value}' 우선순위가 없습니다. priority는 low, normal, high 중 하나이고 가장 급한 것은 high입니다."
+        )),
+        _ => Ok(priority),
+    }
+}
+
+fn schedule_duration_arg(args: &Value, name: &str) -> Result<Option<i64>, String> {
+    match opt_i64(args, "duration_min") {
+        Some(minutes) if !valid_schedule_duration(minutes) => Err(format!(
+            "{name}: duration_min은 15~1440분이어야 합니다(지정: {minutes})."
+        )),
+        minutes => Ok(minutes),
+    }
 }
 
 fn valid_bot_schedule_status(status: &str) -> bool {
@@ -3956,7 +3993,7 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                 && nonblank(why)
                 && nonblank(scheduled_at)
                 && valid_schedule_timestamp(scheduled_at)
-                && duration_min.is_none_or(|minutes| minutes > 0)
+                && duration_min.is_none_or(valid_schedule_duration)
                 && status.as_deref().is_none_or(valid_bot_schedule_status)
                 && task_id.is_none_or(positive_id)
         }
@@ -6320,11 +6357,32 @@ pub fn action_preview_lines_with_context(
     if let Some(lines) = custom_skill_confirmation_preview(action, peers, ctx) {
         return lines;
     }
-    let lines = vec![action_summary_with_context(action, peers, ctx)];
+    let mut lines = vec![action_summary_with_context(action, peers, ctx)];
+    if let HubBotAction::UpdateTask { task_id, .. } = action
+        && let Some(line) = ctx.and_then(|ctx| task_context_line(&ctx.tasks, *task_id))
+    {
+        lines.push(line);
+    }
     match ctx {
         Some(ctx) => action_preview_lines_with_room_context(action, peers, ctx, lines),
         None => action_preview_lines_plain(action, peers, lines, None),
     }
+}
+
+/// Name the task behind a bare `#id` so the user knows what they are pressing.
+fn task_context_line(tasks: &[Value], task_id: i64) -> Option<String> {
+    let task = tasks
+        .iter()
+        .find(|task| task.get("id").and_then(Value::as_i64) == Some(task_id))?;
+    let title = task.get("title").and_then(Value::as_str)?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let status = task
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("queued");
+    Some(format!("업무: {} (현재 {status})", clip_chars(title, 80)))
 }
 
 /// Context-aware detail lines for the COO room/host actions: resolved peer
@@ -7648,11 +7706,20 @@ fn revision_conflict_failure(label: &str, error: &BrokerError) -> ActionExecutio
 /// so valid Korean references are never rejected by a pattern.
 const MIN_EVIDENCE_CHARS: usize = 5;
 
+fn done_without_evidence(status: Option<&str>, evidence: Option<&str>) -> bool {
+    status == Some("done")
+        && evidence.unwrap_or_default().trim().chars().count() < MIN_EVIDENCE_CHARS
+}
+
+fn evidence_required_message(task_id: i64) -> String {
+    format!(
+        "업무 #{task_id} 완료(done) 보류: 완료를 확인한 근거(evidence)가 없습니다. 메시지 #id, 대표님 확인, PR·발행 URL, 산출물 경로 같은 evidence를 넣어 다시 호출하거나, 근거가 없으면 status=\"review\"로 확인 대기에 두세요."
+    )
+}
+
 fn evidence_required_failure(task_id: i64) -> ActionExecutionResult {
     ActionExecutionResult::failure_with_data(
-        format!(
-            "업무 #{task_id} 완료(done) 보류: 완료를 확인한 근거(evidence)가 없습니다. 메시지 #id, 대표님 확인, PR·발행 URL, 산출물 경로 같은 evidence를 넣어 다시 호출하거나, 근거가 없으면 status=\"review\"로 확인 대기에 두세요."
-        ),
+        evidence_required_message(task_id),
         json!({"error": "evidence_required", "suggested_status": "review"}),
     )
 }
@@ -8958,6 +9025,14 @@ pub fn action_preflight_error(
     match action {
         HubBotAction::AskBotStatus { bot_id, .. } => ask_bot_status_target_error(bot_id, &peers),
         HubBotAction::CreateRoom { members, .. } => create_room_preflight_error(members, &peers),
+        HubBotAction::UpdateTask {
+            task_id,
+            status,
+            evidence,
+            ..
+        } if done_without_evidence(status.as_deref(), evidence.as_deref()) => {
+            Some(evidence_required_message(*task_id))
+        }
         HubBotAction::UpsertBotSchedule { bot_id, .. } => {
             schedule_bot_target_error(bot_id, &peers).map(|error| format!("⛔ {error}"))
         }
@@ -9726,6 +9801,92 @@ pub async fn execute_broker_action(
     actor_id: &str,
 ) -> ActionExecutionResult {
     execute_broker_action_with_jobs(action, broker, ctx, actor_id, None, None).await
+}
+
+/// Execute one action of a batch its sender confirmed on the card.
+///
+/// Identical to [`execute_broker_action_with_jobs`] except that closing a task
+/// cites `confirm_message_id`, the chat message that pressed the card. The
+/// broker checks that a human really wrote it and then accepts it as the CEO
+/// confirmation; without it every user-created task is refused with
+/// `ceo_confirmation_required` right after the CEO confirmed it. The id never
+/// comes from model arguments, and unconfirmed paths (confirmation off,
+/// routines, bot reports, jobs) keep the refusal.
+pub async fn execute_confirmed_broker_action(
+    action: &HubBotAction,
+    broker: &BrokerClient,
+    ctx: &BrokerContext,
+    actor_id: &str,
+    job_handler: Option<&dyn JobActionHandler>,
+    confirm_message_id: Option<i64>,
+) -> ActionExecutionResult {
+    if matches!(action, HubBotAction::UpdateTask { .. }) {
+        let peers = parse_peer_infos(&ctx.peers);
+        return execute_update_task(action, broker, &peers, confirm_message_id).await;
+    }
+    execute_broker_action_with_jobs(action, broker, ctx, actor_id, job_handler, None).await
+}
+
+async fn execute_update_task(
+    action: &HubBotAction,
+    broker: &BrokerClient,
+    peers: &[PeerInfo],
+    confirm_message_id: Option<i64>,
+) -> ActionExecutionResult {
+    let HubBotAction::UpdateTask {
+        task_id,
+        title,
+        status,
+        priority,
+        due_at,
+        latest_update,
+        assignees,
+        expected_revision,
+        evidence,
+    } = action
+    else {
+        return unavailable(action.tool_name());
+    };
+    if done_without_evidence(status.as_deref(), evidence.as_deref()) {
+        return evidence_required_failure(*task_id);
+    }
+    let evidence = evidence.as_deref().map(str::trim).unwrap_or_default();
+    let mut payload = Map::new();
+    payload.insert("by".to_owned(), json!(HUBBOT_ID));
+    payload.insert("actor".to_owned(), json!(HUBBOT_ID));
+    if let Some(message_id) = confirm_message_id
+        && status.as_deref() == Some("done")
+    {
+        payload.insert("ceo_confirm_message_id".to_owned(), json!(message_id));
+    }
+    if !evidence.is_empty() {
+        payload.insert("evidence".to_owned(), json!(evidence));
+    }
+    put_opt_string(&mut payload, "title", title.as_ref());
+    put_opt_string(&mut payload, "status", status.as_ref());
+    put_opt_string(&mut payload, "priority", priority.as_ref());
+    put_opt_string(&mut payload, "due_at", due_at.as_ref());
+    put_opt_string(&mut payload, "latest_update", latest_update.as_ref());
+    if let Some(assignees) = assignees {
+        let resolved = assignees
+            .iter()
+            .map(|target| resolve_peer_id(target, peers))
+            .collect::<Vec<_>>();
+        put_string_list(&mut payload, "assignees", &resolved);
+    }
+    if let Some(expected_revision) = expected_revision {
+        payload.insert("expected_revision".to_owned(), json!(expected_revision));
+    }
+    match broker.update_task(*task_id, &Value::Object(payload)).await {
+        Ok(value) => {
+            ActionExecutionResult::success(format!("업무 #{task_id}을(를) 수정했습니다."), value)
+        }
+        Err(error) if is_revision_conflict(&error) => {
+            revision_conflict_failure("업무 수정", &error)
+        }
+        Err(error) if is_ceo_confirmation_required(&error) => ceo_confirmation_failure(*task_id),
+        Err(error) => broker_error("업무 수정", error),
+    }
 }
 
 /// Execute an already approved broker-backed action.
@@ -10752,56 +10913,7 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("업무 생성", error),
             }
         }
-        HubBotAction::UpdateTask {
-            task_id,
-            title,
-            status,
-            priority,
-            due_at,
-            latest_update,
-            assignees,
-            expected_revision,
-            evidence,
-        } => {
-            let evidence = evidence.as_deref().map(str::trim).unwrap_or_default();
-            if status.as_deref() == Some("done") && evidence.chars().count() < MIN_EVIDENCE_CHARS {
-                return evidence_required_failure(*task_id);
-            }
-            let mut payload = Map::new();
-            payload.insert("by".to_owned(), json!(HUBBOT_ID));
-            payload.insert("actor".to_owned(), json!(HUBBOT_ID));
-            if !evidence.is_empty() {
-                payload.insert("evidence".to_owned(), json!(evidence));
-            }
-            put_opt_string(&mut payload, "title", title.as_ref());
-            put_opt_string(&mut payload, "status", status.as_ref());
-            put_opt_string(&mut payload, "priority", priority.as_ref());
-            put_opt_string(&mut payload, "due_at", due_at.as_ref());
-            put_opt_string(&mut payload, "latest_update", latest_update.as_ref());
-            if let Some(assignees) = assignees {
-                let resolved = assignees
-                    .iter()
-                    .map(|target| resolve_peer_id(target, &peers))
-                    .collect::<Vec<_>>();
-                put_string_list(&mut payload, "assignees", &resolved);
-            }
-            if let Some(expected_revision) = expected_revision {
-                payload.insert("expected_revision".to_owned(), json!(expected_revision));
-            }
-            match broker.update_task(*task_id, &Value::Object(payload)).await {
-                Ok(value) => ActionExecutionResult::success(
-                    format!("업무 #{task_id}을(를) 수정했습니다."),
-                    value,
-                ),
-                Err(error) if is_revision_conflict(&error) => {
-                    revision_conflict_failure("업무 수정", &error)
-                }
-                Err(error) if is_ceo_confirmation_required(&error) => {
-                    ceo_confirmation_failure(*task_id)
-                }
-                Err(error) => broker_error("업무 수정", error),
-            }
-        }
+        HubBotAction::UpdateTask { .. } => execute_update_task(action, broker, &peers, None).await,
         HubBotAction::ReassignTask {
             task_id,
             bot_id,

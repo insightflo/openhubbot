@@ -1229,6 +1229,63 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertNotIn("⚠️ 요청 처리 중 오류", reply)
         self.assert_no_rust_fallback()
 
+    def _user_task(self, human: str, title: str) -> int:
+        status, payload = self.broker_request("POST", "/api/tasks", {"title": title, "created_by": human})
+        self.assertEqual(status, 201, payload)
+        return int(payload["task"]["id"])
+
+    def _task_status(self, task_id: int) -> str:
+        return str(self.sqlite_all("SELECT status FROM tasks WHERE id = ?", (task_id,))[0]["status"])
+
+    def test_closing_user_tasks_never_stages_a_status_the_broker_rejects(self) -> None:
+        # Regression: "종결" made HubBot stage status="cancelled". The card
+        # looked fine and only failed with HTTP 400 after the CEO confirmed.
+        human = self.create_human()
+        first = self._user_task(human, "정기 점검")
+        second = self._user_task(human, "링크 확인")
+        refusals: list[str] = []
+        default_route = self.llm.route
+
+        def close(status: str, **extra: Any) -> dict[str, Any]:
+            return _openai_tools(
+                [("update_task", {"task_id": task_id, "status": status, **extra}) for task_id in (first, second)]
+            )
+
+        def route(path: str, body: dict[str, Any]) -> dict[str, Any]:
+            messages = body.get("messages") or []
+            if not any("둘 다 종결" in _content_text(m.get("content")) for m in messages):
+                return default_route(path, body)
+            results = [_content_text(m.get("content")) for m in messages if m.get("role") == "tool"]
+            refusals[:] = results
+            if not results:
+                return close("cancelled", evidence="대표님 종결 지시")
+            if len(results) == 2:
+                return close("done")
+            return close("done", evidence="종결: 대표님 지시")
+
+        self.llm.route = route  # type: ignore[method-assign]
+
+        card = self._turn(human, "둘 다 종결")
+        self.assertEqual(len(refusals), 4, refusals)
+        for refusal in refusals[:2]:
+            self.assertIn("queued, in_progress, review, done", refusal)
+        for refusal in refusals[2:]:
+            self.assertIn("evidence", refusal)
+        self.assertIn("총 2건 일괄 실행", card)
+        self.assertIn("업무: 정기 점검 (현재 queued)", card)
+        self.assertIn("상태: done", card)
+        self.assertNotIn("cancelled", card)
+        self.assertEqual({self._task_status(first), self._task_status(second)}, {"queued"})
+
+        # The CEO pressing the card that says "상태: done" is the CEO
+        # confirmation a user-created task needs.
+        result = self._turn(human, "✅ 확인 · 바로 실행")
+        self.assertIn("모두 실행했습니다", result)
+        self.assertEqual({self._task_status(first), self._task_status(second)}, {"done"})
+        updates = json.loads(self.sqlite_all("SELECT updates_json FROM tasks WHERE id = ?", (first,))[0]["updates_json"])
+        self.assertIn((human, "status"), [(entry["by"], entry["kind"]) for entry in updates])
+        self.assert_no_rust_fallback()
+
     def test_graceful_error_reply_when_rust_sidecar_stops(self) -> None:
         # Rust-only runtime: the legacy Bun TS fallback engine is gone, so a
         # stopped sidecar must surface as a clean redacted error reply while the
