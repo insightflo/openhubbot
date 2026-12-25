@@ -329,6 +329,79 @@ void main() {}
         expect(stripVisualBlocksForTts(prose), prose);
       }
     });
+
+    test('ignores inline ```chart inside outer non-visual fences (md/text/4-backtick)', () {
+      const inner =
+          '```chart JSON({"type":"bar","title":"예시","items":[{"label":"fake","value":1}]})\n```';
+      for (final msg in [
+        '```md\n$inner\n```',
+        '```text\n$inner\n```',
+        '````md\n$inner\n````',
+      ]) {
+        expect(hasChatVisualBlocks(msg), isFalse);
+        final segments = parseChatVisualSegments(msg);
+        expect(
+          segments.every((s) => s.kind == ChatVisualSegmentKind.prose),
+          isTrue,
+        );
+        expect(stripVisualBlocksForTts(msg), msg);
+      }
+
+      // Real chart after a 4-backtick outer fence is still parsed.
+      const real =
+          '```chart JSON({"type":"bar","title":"실제","items":[{"label":"ok","value":2}]})\n```';
+      const after = '````md\n$inner\n````\n$real';
+      expect(hasChatVisualBlocks(after), isTrue);
+      final charts = parseChatVisualSegments(after)
+          .where((s) => s.kind == ChatVisualSegmentKind.chart)
+          .toList();
+      expect(charts.length, 1);
+      expect(parseChatChartSpec(charts.single.text)!.title, '실제');
+    });
+
+    test('rejects column-0 inline ```chart prose with trailing text before bare fence', () {
+      const cases = [
+        '```chart JSON({"type":"bar","items":[{"label":"a","value":1}]}) 설명\n다음 줄\n```\n코드\n```',
+        '```chart JSON({"type":"bar","items":[{"label":"a","value":1}]}) 설명 (참고)\n```\n코드\n```',
+      ];
+      for (final msg in cases) {
+        expect(hasChatVisualBlocks(msg), isFalse);
+        final segments = parseChatVisualSegments(msg);
+        expect(
+          segments.every((s) => s.kind == ChatVisualSegmentKind.prose),
+          isTrue,
+        );
+        expect(stripVisualBlocksForTts(msg), msg);
+      }
+    });
+
+    test('parses CRLF inline ```chart JSON({...}) fences (#9890 and #10771)', () {
+      const cases = [
+        (
+          '요약\r\n```chart JSON({"type":"horizontal_bar","title":"브랜드커넥트 실적 (12-02~12-20)","unit":"건","items":[{"label":"누적 클릭","value":0,"max":10,"color":"#9ca3af","note":"제휴 링크 클릭 없음"}]})\r\n```\r\n끝',
+          '브랜드커넥트 실적 (12-02~12-20)',
+        ),
+        (
+          '요약\r\n```chart JSON({"type":"horizontal_bar","title":"오늘 처리한 일","unit":"건","items":[{"label":"확정·완료","value":6,"max":9,"color":"#0f766e"},{"label":"진행 중","value":3,"max":9,"color":"#b45309"}]})\r\n```\r\n끝',
+          '오늘 처리한 일',
+        ),
+      ];
+      for (final (msg, expectedTitle) in cases) {
+        expect(hasChatVisualBlocks(msg), isTrue);
+        final charts = parseChatVisualSegments(msg)
+            .where((s) => s.kind == ChatVisualSegmentKind.chart)
+            .toList();
+        expect(charts.length, 1);
+        final spec = parseChatChartSpec(charts.single.text);
+        expect(spec, isNotNull);
+        expect(spec!.title, expectedTitle);
+        final tts = stripVisualBlocksForTts(msg);
+        expect(tts, isNot(contains('```')));
+        expect(tts, isNot(contains('JSON(')));
+        expect(tts, contains('요약'));
+        expect(tts, contains('끝'));
+      }
+    });
   });
 
   group('stripVisualBlocksForTts', () {

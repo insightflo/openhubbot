@@ -30140,20 +30140,153 @@ function renderMermaidVisualSvg(source) {
  }
  return null;
 }
-const CHAT_VISUAL_MULTILINE_FENCE_RE = /```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n/i;
-const CHAT_VISUAL_INLINE_CHART_FENCE_RE = /^[ \t]*```[ \t]*(?:chart|hubbot-chart)[ \t]+(?:JSON[ \t]*\(|\{)[^\r\n]*(?:\r?\n(?![ \t]*```)[^\r\n]*)*\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/im;
+const CHAT_VISUAL_TAGS = new Set(['svg', 'chart', 'hubbot-chart', 'mermaid', 'diagram']);
+// Validates that an inline chart payload (`{...}` or `JSON({...})`) closes cleanly
+// with no trailing prose after its matching delimiter (linear-time, string-aware).
+function isCompleteInlineChartBody(raw) {
+ const s = text(raw).trim();
+ if (!s) return false;
+ const jsonWrap = /^JSON[ \t]*\(/i.exec(s);
+ let start = -1;
+ let allowSemi = false;
+ if (jsonWrap) {
+  if (!/^[ \t]*\{/.test(s.slice(jsonWrap[0].length))) return false;
+  start = jsonWrap[0].length - 1;
+  allowSemi = true;
+ } else if (s[0] === '{') {
+  start = 0;
+ } else {
+  return false;
+ }
+ const stack = [];
+ let i = start;
+ while (i < s.length) {
+  const ch = s[i];
+  if (ch === '"' || ch === "'") {
+   const quote = ch;
+   i++;
+   while (i < s.length) {
+    if (s[i] === '\\') { i += 2; continue; }
+    if (s[i] === quote) { i++; break; }
+    i++;
+   }
+   continue;
+  }
+  if (ch === '(') stack.push(')');
+  else if (ch === '{') stack.push('}');
+  else if (ch === '[') stack.push(']');
+  else if (ch === ')' || ch === '}' || ch === ']') {
+   if (!stack.length || stack.pop() !== ch) return false;
+   if (!stack.length) {
+    const tail = s.slice(i + 1).trim();
+    return allowSemi ? (tail === '' || tail === ';') : tail === '';
+   }
+  }
+  i++;
+ }
+ return false;
+}
+// Linear-time line scanner returning visual fence ranges [{start, end, tag, body}].
+// Tracks outer non-visual fences (```md, ```text, ```hubbot-card, ````md, plain ```)
+// so nested ```chart examples stay ordinary code/prose and are never stripped for TTS.
+function scanChatVisualFenceRanges(rawText) {
+ const s = text(rawText);
+ const ranges = [];
+ if (!s) return ranges;
+ const lines = [];
+ let pos = 0;
+ while (pos <= s.length) {
+  const nl = s.indexOf('\n', pos);
+  if (nl === -1) {
+   lines.push({ start: pos, end: s.length, text: s.slice(pos) });
+   break;
+  }
+  const hasCr = nl > pos && s[nl - 1] === '\r';
+  const lineEnd = hasCr ? nl - 1 : nl;
+  lines.push({ start: pos, end: lineEnd, text: s.slice(pos, lineEnd) });
+  pos = nl + 1;
+ }
+ const isClosingTicks = (lineText, minTicks) => {
+  const m = /^[ \t]*(`{3,})[ \t]*$/.exec(lineText);
+  return !!m && m[1].length >= minTicks;
+ };
+ for (let i = 0; i < lines.length; ) {
+  const line = lines[i];
+  const open = /^[ \t]*(`{3,})(.*)$/.exec(line.text);
+  if (!open) { i++; continue; }
+  const ticks = open[1].length;
+  const rest = open[2];
+  const inlineMatch = ticks === 3
+   ? /^[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{).*)$/i.exec(rest)
+   : null;
+  if (inlineMatch) {
+   let closeIdx = -1;
+   for (let j = i + 1; j < lines.length; j++) {
+    if (isClosingTicks(lines[j].text, ticks)) { closeIdx = j; break; }
+    if (/^[ \t]*`{3,}[ \t]*\S/.test(lines[j].text)) break;
+   }
+   if (closeIdx !== -1) {
+    const bodyParts = [inlineMatch[2]];
+    for (let j = i + 1; j < closeIdx; j++) bodyParts.push(lines[j].text);
+    const body = bodyParts.join('\n').trim();
+    if (isCompleteInlineChartBody(body)) {
+     ranges.push({
+      start: line.start,
+      end: lines[closeIdx].end,
+      tag: inlineMatch[1].toLowerCase(),
+      body,
+     });
+     i = closeIdx + 1;
+     continue;
+    }
+   }
+   i++;
+   continue;
+  }
+  const trimmedRest = rest.trim();
+  const tag = trimmedRest ? trimmedRest.toLowerCase().split(/\s+/)[0] : '';
+  const isVisualTag = CHAT_VISUAL_TAGS.has(tag) && /^[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*$/i.test(rest);
+  let closeIdx = -1;
+  for (let j = i + 1; j < lines.length; j++) {
+   if (isClosingTicks(lines[j].text, ticks)) { closeIdx = j; break; }
+  }
+  if (isVisualTag) {
+   const endIdx = closeIdx !== -1 ? closeIdx : lines.length - 1;
+   const bodyEnd = closeIdx !== -1 ? closeIdx : lines.length;
+   const bodyParts = [];
+   for (let j = i + 1; j < bodyEnd; j++) bodyParts.push(lines[j].text);
+   ranges.push({
+    start: line.start,
+    end: lines[endIdx].end,
+    tag,
+    body: bodyParts.join('\n'),
+   });
+   i = endIdx + 1;
+   continue;
+  }
+  i = closeIdx !== -1 ? closeIdx + 1 : lines.length;
+ }
+ return ranges;
+}
 function messageHasVisualBlocks(rawText) {
  const s = text(rawText);
  if (!s) return false;
- if (CHAT_VISUAL_MULTILINE_FENCE_RE.test(s)) return true;
- if (CHAT_VISUAL_INLINE_CHART_FENCE_RE.test(s)) return true;
+ if (scanChatVisualFenceRanges(s).length > 0) return true;
  if (/^\s*<svg[\s>]/im.test(s)) return true;
  return false;
 }
 function stripChatVisualFencesForSpeech(rawText) {
- return text(rawText)
-  .replace(/```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n[\s\S]*?(?:\r?\n```|$)/gi, ' ')
-  .replace(/^[ \t]*```[ \t]*(?:chart|hubbot-chart)[ \t]+(?:JSON[ \t]*\(|\{)[^\r\n]*(?:\r?\n(?![ \t]*```)[^\r\n]*)*\r?\n[ \t]*```[ \t]*(?=\r?\n|$)/gim, ' ');
+ const s = text(rawText);
+ const ranges = scanChatVisualFenceRanges(s);
+ if (!ranges.length) return s;
+ let out = '';
+ let cursor = 0;
+ for (const r of ranges) {
+  if (r.start < cursor) continue;
+  out += s.slice(cursor, r.start) + ' ';
+  cursor = r.end;
+ }
+ return out + s.slice(cursor);
 }
 const chatVisualLbState = { open: false, kind: '', source: '', title: '', lastFocus: null, scale: 1 };
 function chatVisualLightboxEl() { return document.getElementById('chatVisualLightbox'); }
@@ -30507,32 +30640,40 @@ function renderMentionParagraph(rawText, bubbleEl = null) {
  };
  for (let i = 0; i < lines.length; ) {
   const line = lines[i];
-  // 1) Fenced code / mermaid / svg block
-  if (/^\s*```/.test(line)) {
-   const inlineChartMatch = /^\s*```[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{).*)$/i.exec(line);
+  // 1) Fenced code / mermaid / svg block (backtick-length aware for nested fences)
+  const openFenceMatch = /^\s*(`{3,})(.*)$/.exec(line);
+  if (openFenceMatch) {
+   const fenceTicks = openFenceMatch[1].length;
+   const fenceRest = openFenceMatch[2];
+   const closeFenceRe = new RegExp('^\\s*`{' + fenceTicks + ',}\\s*$');
+   const inlineChartMatch = fenceTicks === 3
+    ? /^[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{).*)$/i.exec(fenceRest)
+    : null;
    if (inlineChartMatch) {
     let closeIdx = -1;
     for (let j = i + 1; j < lines.length; j++) {
-     if (/^\s*```\s*$/.test(lines[j])) { closeIdx = j; break; }
-     if (/^\s*```[ \t]*\S/.test(lines[j])) break;
+     if (closeFenceRe.test(lines[j])) { closeIdx = j; break; }
+     if (/^\s*`{3,}[ \t]*\S/.test(lines[j])) break;
     }
     if (closeIdx !== -1) {
-     flushText();
      const chartContent = [inlineChartMatch[2], ...lines.slice(i + 1, closeIdx)].join('\n').trim();
-     blocks.push({type:'chart', content:chartContent});
-     i = closeIdx + 1;
-     continue;
+     if (isCompleteInlineChartBody(chartContent)) {
+      flushText();
+      blocks.push({type:'chart', content:chartContent});
+      i = closeIdx + 1;
+      continue;
+     }
     }
-    // Prose/meta line mentioning ```chart JSON(...) / {...} without a closing fence stays plain prose.
+    // Prose/meta line mentioning ```chart JSON(...) / {...} without a clean closed body stays plain prose.
     textBuf.push(line);
     i++;
     continue;
    }
    flushText();
-   const fenceLang = line.replace(/^\s*```/,'').trim().toLowerCase().split(/\s+/)[0] || '';
+   const fenceLang = fenceRest.trim().toLowerCase().split(/\s+/)[0] || '';
    const codeLines = [];
    i++;
-   while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
+   while (i < lines.length && !closeFenceRe.test(lines[i])) { codeLines.push(lines[i]); i++; }
    if (i < lines.length) i++;
    const content = codeLines.join('\n');
    const trimmedContent = content.trim();

@@ -35,20 +35,218 @@ class ChatVisualSegment {
 /// Dart's `RegExp` has no `\z` anchor (ECMAScript semantics turn `\z` into a
 /// literal `z`/`Z` match), which used to truncate bodies at the first `z`
 /// (e.g. inside `font-size`) and leak the tail as raw XML prose.
-final RegExp _visualFenceRegex = RegExp(
-  r'''```[ \t]*(svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n([\s\S]*?)(?:\r?\n```|```|$)''',
-  caseSensitive: false,
-);
+const Set<String> _visualFenceTags = <String>{
+  'svg',
+  'chart',
+  'hubbot-chart',
+  'mermaid',
+  'diagram',
+};
 
-/// Matches inline ```chart / ```hubbot-chart fences whose payload starts on
-/// the opening line with `{` or `JSON(` and is explicitly terminated by a
-/// closing ``` fence on its own line. Prose/meta lines mentioning ```chart
-/// inline without a closing fence stay plain prose.
-final RegExp _inlineChartFenceRegex = RegExp(
-  r'''^[ \t]*```[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{)[^\r\n]*(?:\r?\n(?![ \t]*```)[^\r\n]*)*)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)''',
+final RegExp _fenceOpenRegex = RegExp(r'^[ \t]*(`{3,})(.*)$');
+final RegExp _fenceCloseRegex = RegExp(r'^[ \t]*(`{3,})[ \t]*$');
+final RegExp _fenceAnyTagRegex = RegExp(r'^[ \t]*`{3,}[ \t]*\S');
+final RegExp _inlineChartHeaderRegex = RegExp(
+  r'^[ \t]*(chart|hubbot-chart)[ \t]+((?:JSON[ \t]*\(|\{).*)$',
   caseSensitive: false,
-  multiLine: true,
 );
+final RegExp _visualOnlyHeaderRegex = RegExp(
+  r'^[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*$',
+  caseSensitive: false,
+);
+final RegExp _jsonWrapperPrefixRegex = RegExp(
+  r'^JSON[ \t]*\(',
+  caseSensitive: false,
+);
+final RegExp _leadingBraceRegex = RegExp(r'^[ \t]*\{');
+
+class _VisualFenceLine {
+  const _VisualFenceLine(this.start, this.end, this.text);
+  final int start;
+  final int end;
+  final String text;
+}
+
+class _VisualFenceRange {
+  const _VisualFenceRange({
+    required this.start,
+    required this.end,
+    required this.tag,
+    required this.body,
+  });
+
+  final int start;
+  final int end;
+  final String tag;
+  final String body;
+}
+
+/// Validates that an inline chart payload (`{...}` or `JSON({...})`) closes
+/// cleanly with no trailing prose after its matching delimiter (linear-time,
+/// string-aware).
+bool _isCompleteInlineChartBody(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return false;
+  final jsonWrap = _jsonWrapperPrefixRegex.firstMatch(s);
+  int start;
+  var allowSemi = false;
+  if (jsonWrap != null) {
+    if (!_leadingBraceRegex.hasMatch(s.substring(jsonWrap.end))) return false;
+    start = jsonWrap.end - 1;
+    allowSemi = true;
+  } else if (s.startsWith('{')) {
+    start = 0;
+  } else {
+    return false;
+  }
+  final stack = <String>[];
+  var i = start;
+  while (i < s.length) {
+    final ch = s[i];
+    if (ch == '"' || ch == "'") {
+      final quote = ch;
+      i++;
+      while (i < s.length) {
+        if (s[i] == r'\') {
+          i += 2;
+          continue;
+        }
+        if (s[i] == quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch == '(') {
+      stack.add(')');
+    } else if (ch == '{') {
+      stack.add('}');
+    } else if (ch == '[') {
+      stack.add(']');
+    } else if (ch == ')' || ch == '}' || ch == ']') {
+      if (stack.isEmpty || stack.removeLast() != ch) return false;
+      if (stack.isEmpty) {
+        final tail = s.substring(i + 1).trim();
+        return allowSemi ? (tail.isEmpty || tail == ';') : tail.isEmpty;
+      }
+    }
+    i++;
+  }
+  return false;
+}
+
+/// Linear-time line scanner returning visual fence ranges. Tracks outer
+/// non-visual code fences (```md, ```text, ```hubbot-card, ````md, plain ```)
+/// so nested ```chart examples stay ordinary prose/code and are never treated
+/// as visuals or stripped for TTS.
+List<_VisualFenceRange> _scanVisualFenceRanges(String text) {
+  final ranges = <_VisualFenceRange>[];
+  if (text.isEmpty) return ranges;
+
+  final lines = <_VisualFenceLine>[];
+  var pos = 0;
+  while (pos <= text.length) {
+    final nl = text.indexOf('\n', pos);
+    if (nl == -1) {
+      lines.add(_VisualFenceLine(pos, text.length, text.substring(pos)));
+      break;
+    }
+    final hasCr = nl > pos && text.codeUnitAt(nl - 1) == 13;
+    final lineEnd = hasCr ? nl - 1 : nl;
+    lines.add(_VisualFenceLine(pos, lineEnd, text.substring(pos, lineEnd)));
+    pos = nl + 1;
+  }
+
+  bool isClosingTicks(String lineText, int minTicks) {
+    final m = _fenceCloseRegex.firstMatch(lineText);
+    return m != null && (m.group(1)?.length ?? 0) >= minTicks;
+  }
+
+  var i = 0;
+  while (i < lines.length) {
+    final line = lines[i];
+    final open = _fenceOpenRegex.firstMatch(line.text);
+    if (open == null) {
+      i++;
+      continue;
+    }
+    final ticks = open.group(1)!.length;
+    final rest = open.group(2) ?? '';
+    final inlineMatch =
+        ticks == 3 ? _inlineChartHeaderRegex.firstMatch(rest) : null;
+    if (inlineMatch != null) {
+      var closeIdx = -1;
+      for (var j = i + 1; j < lines.length; j++) {
+        if (isClosingTicks(lines[j].text, ticks)) {
+          closeIdx = j;
+          break;
+        }
+        if (_fenceAnyTagRegex.hasMatch(lines[j].text)) break;
+      }
+      if (closeIdx != -1) {
+        final buf = StringBuffer(inlineMatch.group(2) ?? '');
+        for (var j = i + 1; j < closeIdx; j++) {
+          buf
+            ..write('\n')
+            ..write(lines[j].text);
+        }
+        final body = buf.toString().trim();
+        if (_isCompleteInlineChartBody(body)) {
+          ranges.add(
+            _VisualFenceRange(
+              start: line.start,
+              end: lines[closeIdx].end,
+              tag: (inlineMatch.group(1) ?? '').toLowerCase(),
+              body: body,
+            ),
+          );
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      // Prose/meta line mentioning ```chart JSON(...) / {...} without a clean
+      // closed body stays plain prose.
+      i++;
+      continue;
+    }
+
+    final trimmedRest = rest.trim();
+    final tag =
+        trimmedRest.isEmpty ? '' : trimmedRest.toLowerCase().split(RegExp(r'\s+')).first;
+    final isVisualTag =
+        _visualFenceTags.contains(tag) && _visualOnlyHeaderRegex.hasMatch(rest);
+    var closeIdx = -1;
+    for (var j = i + 1; j < lines.length; j++) {
+      if (isClosingTicks(lines[j].text, ticks)) {
+        closeIdx = j;
+        break;
+      }
+    }
+    if (isVisualTag) {
+      final endIdx = closeIdx != -1 ? closeIdx : lines.length - 1;
+      final bodyEnd = closeIdx != -1 ? closeIdx : lines.length;
+      final buf = StringBuffer();
+      for (var j = i + 1; j < bodyEnd; j++) {
+        if (j > i + 1) buf.write('\n');
+        buf.write(lines[j].text);
+      }
+      ranges.add(
+        _VisualFenceRange(
+          start: line.start,
+          end: lines[endIdx].end,
+          tag: tag,
+          body: buf.toString(),
+        ),
+      );
+      i = endIdx + 1;
+      continue;
+    }
+    i = closeIdx != -1 ? closeIdx + 1 : lines.length;
+  }
+  return ranges;
+}
 
 /// Matches an un-fenced raw `<svg ...>...</svg>` block embedded in prose,
 /// mirroring the web messenger's raw-SVG detection.
@@ -61,61 +259,48 @@ final RegExp _rawSvgRegex = RegExp(
 /// (svg/chart/hubbot-chart/mermaid/diagram) become dedicated segments; for
 /// parity with the web client, un-fenced raw `<svg>` blocks in prose are
 /// parsed as `svg` segments too so raw XML never leaks as chat text. Every
-/// other content (including ```hubbot-card and plain code blocks) stays prose.
+/// other content (including ```hubbot-card, ```md, and plain code blocks)
+/// stays prose.
 List<ChatVisualSegment> parseChatVisualSegments(String text) {
-  final multilineFenceMatches = _visualFenceRegex.allMatches(text).toList();
-  final inlineChartMatches = _inlineChartFenceRegex
-      .allMatches(text)
-      .where(
-        (m) => !multilineFenceMatches.any(
-          (f) => m.start >= f.start && m.end <= f.end,
-        ),
-      )
-      .toList();
-  final fenceMatches = <RegExpMatch>[
-    ...multilineFenceMatches,
-    ...inlineChartMatches,
-  ];
+  final fenceRanges = _scanVisualFenceRanges(text);
   // Raw <svg> blocks living inside a visual fence body are already consumed
   // by the fence match; skip them so they are not double-parsed.
   final rawSvgMatches = _rawSvgRegex
       .allMatches(text)
       .where(
-        (m) => !fenceMatches.any(
+        (m) => !fenceRanges.any(
           (f) => m.start >= f.start && m.end <= f.end,
         ),
       )
       .toList();
-  final matches = <RegExpMatch>[...fenceMatches, ...rawSvgMatches]
-    ..sort((a, b) => a.start.compareTo(b.start));
+  final entries = <({int start, int end, String tag, String body})>[
+    for (final f in fenceRanges)
+      (start: f.start, end: f.end, tag: f.tag, body: f.body),
+    for (final m in rawSvgMatches)
+      (start: m.start, end: m.end, tag: 'svg', body: m.group(0) ?? ''),
+  ]..sort((a, b) => a.start.compareTo(b.start));
 
   final segments = <ChatVisualSegment>[];
   var cursor = 0;
-  for (final match in matches) {
-    // Guard against overlapping matches (e.g. a fence opener inside a raw
-    // svg block): never rewind the cursor.
-    if (match.start < cursor) continue;
-    if (match.start > cursor) {
+  for (final entry in entries) {
+    // Guard against overlapping entries: never rewind the cursor.
+    if (entry.start < cursor) continue;
+    if (entry.start > cursor) {
       segments.add(
         ChatVisualSegment(
           kind: ChatVisualSegmentKind.prose,
-          text: text.substring(cursor, match.start),
+          text: text.substring(cursor, entry.start),
         ),
       );
     }
-    final isRawSvg = !fenceMatches.contains(match);
-    final tag = isRawSvg ? 'svg' : (match.group(1) ?? '').toLowerCase();
-    final body = isRawSvg
-        ? match.group(0) ?? ''
-        : match.group(2) ?? '';
     segments.add(
       ChatVisualSegment(
-        kind: _kindForFenceTag(tag),
-        text: body,
-        fenceTag: tag,
+        kind: _kindForFenceTag(entry.tag),
+        text: entry.body,
+        fenceTag: entry.tag,
       ),
     );
-    cursor = match.end;
+    cursor = entry.end;
   }
   if (cursor < text.length) {
     segments.add(
@@ -145,18 +330,31 @@ ChatVisualSegmentKind _kindForFenceTag(String tag) {
 /// True when [text] contains at least one visual fence block or an un-fenced
 /// raw `<svg>` block.
 bool hasChatVisualBlocks(String text) {
-  final t = text.trim();
-  if (_visualFenceRegex.hasMatch(t)) return true;
-  if (_inlineChartFenceRegex.hasMatch(t)) return true;
-  return _rawSvgRegex.hasMatch(t);
+  if (_scanVisualFenceRanges(text).isNotEmpty) return true;
+  return _rawSvgRegex.hasMatch(text.trim());
 }
 
 /// Removes visual fence blocks and raw `<svg>` blocks so TTS never reads
 /// JSON/SVG/Mermaid aloud.
-String stripVisualBlocksForTts(String text) => text
-    .replaceAllMapped(_visualFenceRegex, (_) => ' ')
-    .replaceAllMapped(_inlineChartFenceRegex, (_) => ' ')
-    .replaceAllMapped(_rawSvgRegex, (_) => ' ');
+String stripVisualBlocksForTts(String text) {
+  final ranges = _scanVisualFenceRanges(text);
+  final withoutFences = ranges.isEmpty
+      ? text
+      : (() {
+          final buf = StringBuffer();
+          var cursor = 0;
+          for (final r in ranges) {
+            if (r.start < cursor) continue;
+            buf
+              ..write(text.substring(cursor, r.start))
+              ..write(' ');
+            cursor = r.end;
+          }
+          buf.write(text.substring(cursor));
+          return buf.toString();
+        })();
+  return withoutFences.replaceAllMapped(_rawSvgRegex, (_) => ' ');
+}
 
 // ---------------------------------------------------------------------------
 // Chart model + parser

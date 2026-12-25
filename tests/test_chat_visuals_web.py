@@ -338,9 +338,11 @@ class ChatVisualsStaticTests(unittest.TestCase):
         fn = _extract_top_level_function(self.html, "cleanTextForChatSpeech")
         self.assertIn("stripChatVisualFencesForSpeech", fn)
         stripper = _extract_top_level_function(self.html, "stripChatVisualFencesForSpeech")
+        self.assertIn("scanChatVisualFenceRanges", stripper)
+        tags_const = _extract_const_line(self.html, "CHAT_VISUAL_TAGS")
         for kind in ("svg", "chart", "hubbot-chart", "mermaid", "diagram"):
             with self.subTest(kind=kind):
-                self.assertIn(kind, stripper)
+                self.assertIn(f"'{kind}'", tags_const)
 
     def test_skills_prompt_is_byte_for_byte_parity(self) -> None:
         skills = SKILLS_PATH.read_text(encoding="utf-8")
@@ -1124,6 +1126,133 @@ class ChatVisualMessageNodeTests(unittest.TestCase):
         )
         self.assertFalse(check_mixed["has"])
         self.assertEqual(check_mixed["stripped"], mixed)
+
+    def test_inline_chart_inside_outer_non_visual_fence_is_ignored(self) -> None:
+        inner = '```chart JSON({"type":"bar","title":"예시","items":[{"label":"fake","value":1}]})\n```'
+        cases = [
+            f"```md\n{inner}\n```",
+            f"```text\n{inner}\n```",
+            f"````md\n{inner}\n````",
+        ]
+        for msg in cases:
+            with self.subTest(prefix=msg.splitlines()[0]):
+                tree = self._render(msg)["tree"]
+                nodes: list[dict] = []
+
+                def walk(node: dict) -> None:
+                    nodes.append(node)
+                    for child in node["children"]:
+                        walk(child)
+
+                walk(tree)
+                classes = [n["attrs"].get("class", "") for n in nodes]
+                self.assertFalse(any("chat-visual-card" in c for c in classes))
+                self.assertTrue(any("kt-code-card" in c for c in classes))
+
+                check = _run_bun_json(
+                    _harness(
+                        f"const msg = {json.dumps(msg, ensure_ascii=False)};\n"
+                        "console.log(JSON.stringify({"
+                        " has: messageHasVisualBlocks(msg),"
+                        " stripped: stripChatVisualFencesForSpeech(msg)"
+                        " }));"
+                    )
+                )
+                self.assertFalse(check["has"])
+                self.assertEqual(check["stripped"], msg)
+
+        # A real chart after a 4-backtick outer markdown fence still renders.
+        real = '```chart JSON({"type":"bar","title":"실제","items":[{"label":"ok","value":2}]})\n```'
+        after = f"````md\n{inner}\n````\n{real}"
+        tree = self._render(after)["tree"]
+        nodes = []
+
+        def walk_after(node: dict) -> None:
+            nodes.append(node)
+            for child in node["children"]:
+                walk_after(child)
+
+        walk_after(tree)
+        self.assertEqual(sum(1 for n in nodes if "chat-visual-card" in n["attrs"].get("class", "")), 1)
+        self.assertEqual(sum(1 for n in nodes if "kt-code-card" in n["attrs"].get("class", "")), 1)
+        self.assertIn("실제", [n["text"] for n in nodes if n["text"]])
+        self.assertNotIn("fake", [n["text"] for n in nodes if n["tag"] == "TEXT"])
+
+    def test_col0_prose_with_trailing_text_before_bare_fence_stays_prose(self) -> None:
+        prose_cases = [
+            '```chart JSON({"type":"bar","items":[{"label":"a","value":1}]}) 설명\n다음 줄\n```\n코드\n```',
+            '```chart JSON({"type":"bar","items":[{"label":"a","value":1}]}) 설명 (참고)\n```\n코드\n```',
+        ]
+        for msg in prose_cases:
+            with self.subTest(first_line=msg.splitlines()[0][:40]):
+                tree = self._render(msg)["tree"]
+                nodes: list[dict] = []
+
+                def walk(node: dict) -> None:
+                    nodes.append(node)
+                    for child in node["children"]:
+                        walk(child)
+
+                walk(tree)
+                classes = [n["attrs"].get("class", "") for n in nodes]
+                self.assertFalse(any("chat-visual-card" in c for c in classes))
+                self.assertEqual(sum(1 for c in classes if "kt-code-card" in c), 1)
+                joined_text = "".join(n["text"] for n in nodes if n["text"])
+                self.assertIn("설명", joined_text)
+                self.assertIn("코드", joined_text)
+
+                check = _run_bun_json(
+                    _harness(
+                        f"const msg = {json.dumps(msg, ensure_ascii=False)};\n"
+                        "console.log(JSON.stringify({"
+                        " has: messageHasVisualBlocks(msg),"
+                        " stripped: stripChatVisualFencesForSpeech(msg)"
+                        " }));"
+                    )
+                )
+                self.assertFalse(check["has"])
+                self.assertEqual(check["stripped"], msg)
+
+    def test_inline_chart_crlf_live_9890_and_10771(self) -> None:
+        cases = [
+            (
+                '요약\r\n```chart JSON({"type":"horizontal_bar","title":"브랜드커넥트 실적 (12-02~12-20)","unit":"건","items":[{"label":"누적 클릭","value":0,"max":10,"color":"#9ca3af","note":"제휴 링크 클릭 없음"}]})\r\n```\r\n끝',
+                "브랜드커넥트 실적 (12-02~12-20)",
+            ),
+            (
+                '요약\r\n```chart JSON({"type":"horizontal_bar","title":"오늘 처리한 일","unit":"건","items":[{"label":"확정·완료","value":6,"max":9,"color":"#0f766e"},{"label":"진행 중","value":3,"max":9,"color":"#b45309"}]})\r\n```\r\n끝',
+                "오늘 처리한 일",
+            ),
+        ]
+        for msg, expected_title in cases:
+            with self.subTest(title=expected_title):
+                tree = self._render(msg)["tree"]
+                nodes: list[dict] = []
+
+                def walk(node: dict) -> None:
+                    nodes.append(node)
+                    for child in node["children"]:
+                        walk(child)
+
+                walk(tree)
+                self.assertEqual(sum(1 for n in nodes if "chat-visual-card" in n["attrs"].get("class", "")), 1)
+                self.assertEqual(sum(1 for n in nodes if n["tag"] == "SVG"), 1)
+                self.assertIn(expected_title, [n["text"] for n in nodes if n["text"]])
+
+                check = _run_bun_json(
+                    _harness(
+                        f"const msg = {json.dumps(msg, ensure_ascii=False)};\n"
+                        "console.log(JSON.stringify({"
+                        " has: messageHasVisualBlocks(msg),"
+                        " stripped: stripChatVisualFencesForSpeech(msg)"
+                        " }));"
+                    )
+                )
+                self.assertTrue(check["has"])
+                self.assertNotIn("```", check["stripped"])
+                self.assertNotIn("JSON(", check["stripped"])
+                self.assertIn("요약", check["stripped"])
+                self.assertIn("끝", check["stripped"])
 
 
 if __name__ == "__main__":
