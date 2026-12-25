@@ -72,11 +72,18 @@ def run_one(rsi, args, label, binary, name, rep):
         sb.refresh_heartbeats()
         last = sb.sqlite_all("SELECT COALESCE(MAX(id),0) AS m FROM messages")[0]["m"]
         mid = sb.send(PROBES[name])
-        try:
-            sb.wait_reply(mid, timeout=args.timeout)
-        except Exception as exc:  # noqa: BLE001
-            row["error"] = f"no direct reply: {exc}"
-        time.sleep(args.settle)
+        # A multi-step turn posts several messages and the last one carries no
+        # reply link, so wait until HubBot has gone quiet instead.
+        seen, quiet_since, deadline = 0, time.time(), time.time() + args.timeout
+        while time.time() < deadline:
+            count = sb.sqlite_all("SELECT COUNT(*) AS n FROM messages WHERE id > ? AND from_id = 'hubbot'", (mid,))[0]["n"]
+            if count != seen:
+                seen, quiet_since = count, time.time()
+            if seen and time.time() - quiet_since >= args.settle:
+                break
+            time.sleep(1)
+        if not seen:
+            row["error"] = "no reply"
         row["messages"] = [m["text"] for m in sb.sqlite_all(
             "SELECT text FROM messages WHERE id > ? AND from_id = 'hubbot' ORDER BY id", (max(last, mid),))]
         # The preview cuts long text, so approve it inside the sandbox and read
@@ -112,9 +119,10 @@ def main() -> int:
     p.add_argument("--bun")
     p.add_argument("--reps", type=int, default=2)
     p.add_argument("--only", nargs="*", choices=list(PROBES))
+    p.add_argument("--builds", nargs="*", choices=["before", "after"], default=["before", "after"])
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--timeout", type=float, default=300)
-    p.add_argument("--settle", type=float, default=3)
+    p.add_argument("--settle", type=float, default=75)
     p.add_argument("--out", required=True)
     args = p.parse_args()
     if args.mode == "live" and not args.prod_db:
@@ -124,7 +132,8 @@ def main() -> int:
 
     names = args.only or list(PROBES)
     jobs = [(label, binary, name, rep) for rep in range(1, args.reps + 1) for name in names
-            for label, binary in (("before", args.before), ("after", args.after))]
+            for label, binary in (("before", args.before), ("after", args.after))
+            if label in args.builds]
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(lambda j: run_one(rsi, args, *j), jobs))
     Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
