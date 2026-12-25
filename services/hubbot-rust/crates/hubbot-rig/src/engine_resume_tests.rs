@@ -202,3 +202,170 @@
             JournalDecision::UnknownInFlight { .. }
         ));
     }
+
+    #[tokio::test]
+    async fn outbound_failures_retry_only_when_nothing_was_sent() {
+        use crate::tool_journal::{JobJournal, JournalDecision, run_journaled};
+
+        let dir = TestTempDir::new();
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+        let redactor = secret_redactor_for_config(&HubBotConfig::default());
+        let broadcast = parse_tool_call(
+            "broadcast_message",
+            &json!({"text": "공지", "bot_ids": ["a", "b"]}),
+        )
+        .expect("action");
+        let args = serde_json::to_value(&broadcast).expect("args");
+        let delivered = json!([{"to_id": "a", "message_id": 1}]);
+        let failed = |error: &str| json!([{"to_id": "b", "error": error}]);
+        let rejected = "broker returned HTTP 400: missing recipient";
+        let broker_error = json!({"error": "broker_error"});
+        let cases: [(&str, Value, &str, bool); 7] = [
+            (
+                "partial delivery",
+                json!({"deliveries": delivered, "failures": failed(rejected)}),
+                "1명 전송 성공, 1명 전송 실패",
+                false,
+            ),
+            (
+                "gateway error",
+                json!({"deliveries": [], "failures": failed("broker returned HTTP 502: x")}),
+                "0명 전송 성공, 1명 전송 실패",
+                false,
+            ),
+            (
+                "timeout",
+                broker_error.clone(),
+                "전송 실행 실패: broker request failed: timed out",
+                false,
+            ),
+            (
+                "request timeout status",
+                broker_error.clone(),
+                "전송 실행 실패: broker returned HTTP 408: x",
+                false,
+            ),
+            (
+                "validation",
+                json!({"deliveries": [], "failures": failed(rejected)}),
+                "0명 전송 성공, 1명 전송 실패",
+                true,
+            ),
+            (
+                "4xx",
+                broker_error,
+                "전송 실행 실패: broker returned HTTP 404: peer not found",
+                true,
+            ),
+            ("missing recipient", Value::Null, "수신 봇이 없습니다.", true),
+        ];
+        for (job_id, (name, data, message, retryable)) in (1..).zip(cases) {
+            let mut first = JobJournal::new(pool.clone(), job_id);
+            let result = ActionExecutionResult {
+                ok: false,
+                message: message.to_owned(),
+                data,
+            };
+            run_journaled(Some(&mut first), &broadcast, &redactor, async { result }).await;
+
+            let mut resumed = JobJournal::new(pool.clone(), job_id);
+            let decision = resumed
+                .begin_side_effect_call("broadcast_message", &args)
+                .expect("begin");
+            if retryable {
+                assert_eq!(decision, JournalDecision::Execute { seq: 1 }, "{name}");
+            } else {
+                assert!(
+                    matches!(decision, JournalDecision::UnknownInFlight { .. }),
+                    "{name}: {decision:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_send_halts_every_outbound_messaging_tool() {
+        use crate::tool_journal::{JobJournal, JournalDecision};
+
+        let dir = TestTempDir::new();
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+        let args = json!({"bot_id": "a", "text": "x"});
+        let mut first = JobJournal::new(pool.clone(), 7);
+        first
+            .begin_side_effect_call("send_message_to_bot", &args)
+            .expect("begin");
+
+        let mut resumed = JobJournal::new(pool, 7);
+        for tool in ["broadcast_message", "ask_bot_status", "send_message_to_bot"] {
+            assert!(
+                matches!(
+                    resumed.begin_side_effect_call(tool, &args).expect("begin"),
+                    JournalDecision::UnknownInFlight { .. }
+                ),
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            resumed
+                .begin_side_effect_call("create_task", &args)
+                .expect("begin"),
+            JournalDecision::Execute { seq: 1 }
+        );
+    }
+
+    /// A broker that redacts credentials, like the real one.
+    async fn redacting_broker() -> MockHttpServer {
+        MockHttpServer::start(|request| {
+            let (status, mut body) = resume_broker_response(&request.path, "http://127.0.0.1:1/v1");
+            if let Some(config) = body.get_mut("config") {
+                config["api_key"] = json!("");
+                config["oauth_token"] = json!("");
+                config["provider"] = json!("openai");
+            }
+            (status, body)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn resume_waits_for_credentials_without_polling_or_burning_budget() {
+        let dir = TestTempDir::new();
+        let db = dir.path.join("jobs.db");
+        let job_id = seed_orphaned_job(&db, "background", 0);
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("완료"))).await;
+        let broker = redacting_broker().await;
+        let client = Arc::new(BrokerClient::new(&broker.base_url, "hub-token").expect("broker"));
+        let engine = HubBotEngine::open(client, &db, 1).expect("engine");
+
+        assert_eq!(engine.resume_recovered_jobs().expect("resume"), 1);
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        let context_calls = broker
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/api/hubbot/internal/context")
+            .count();
+        assert_eq!(context_calls, 1);
+        assert_eq!(engine.pool().recovery_attempts(job_id).unwrap(), 0);
+
+        engine.record_turn_config(&test_config(&llm.url("/v1")));
+        wait_for_terminal_job(&engine, job_id).await;
+        assert_eq!(engine.pool().recovery_attempts(job_id).unwrap(), 1);
+    }
+
+    #[test]
+    fn only_local_or_free_configs_count_as_keyless() {
+        let config = |provider: &str, model: &str, base_url: &str| HubBotConfig {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            base_url: base_url.to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert!(is_keyless_config(&config("ollama", "llama3", "")));
+        assert!(is_keyless_config(&config("opencode", "big-pickle", "")));
+        assert!(!is_keyless_config(&config("openai", "gpt-5", "")));
+        assert!(!is_keyless_config(&config(
+            "openai-compat",
+            "m",
+            "https://llm.example.com/v1"
+        )));
+    }

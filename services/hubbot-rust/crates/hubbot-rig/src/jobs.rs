@@ -32,6 +32,9 @@ pub const RESTART_BUDGET_EXHAUSTED_ERROR: &str =
 /// restart so a resumed job keeps its anti-loop and quiet-mode guards.
 pub(crate) const RESUME_FLAG_OUTREACH_FOLLOWUP: i64 = 1;
 pub(crate) const RESUME_FLAG_BOT_REPORT: i64 = 2;
+/// Set by startup recovery and cleared when the resumed run is dispatched,
+/// which is when the recovery attempt is consumed.
+const RESUME_FLAG_PENDING: i64 = 4;
 
 /// Structured failure reason for expired leases on job kinds that must never
 /// be re-queued automatically (detached turns already delivered effects).
@@ -942,8 +945,17 @@ impl PoolInner {
             let updated = {
                 let conn = self.lock_db();
                 let marked = conn.execute(
-                    "UPDATE hubbot_jobs SET status = ?, started_at = ? WHERE id = ? AND status = 'queued'",
-                    params![HubBotJobStatus::Running.as_str(), format_time(now), id],
+                    "UPDATE hubbot_jobs
+                     SET status = ?1, started_at = ?2,
+                         recovery_attempts = recovery_attempts + (resume_flags & ?4 != 0),
+                         resume_flags = resume_flags & ~?4
+                     WHERE id = ?3 AND status = 'queued'",
+                    params![
+                        HubBotJobStatus::Running.as_str(),
+                        format_time(now),
+                        id,
+                        RESUME_FLAG_PENDING
+                    ],
                 )?;
                 if marked > 0
                     && let Err(error) = acquire_job_lease(
@@ -1353,11 +1365,11 @@ impl WorkSessionPool {
                 requeued.push(id);
                 tx.execute(
                     "UPDATE hubbot_jobs
-                     SET status = 'queued', recovery_attempts = recovery_attempts + 1,
+                     SET status = 'queued', resume_flags = resume_flags | ?,
                          error = NULL, progress_detail = NULL,
                          lease_owner = NULL, lease_expires_at_ms = NULL, heartbeat_at_ms = NULL
                      WHERE id = ?",
-                    params![id],
+                    params![RESUME_FLAG_PENDING, id],
                 )?
             } else {
                 let error = if resumable {
@@ -1383,11 +1395,11 @@ impl WorkSessionPool {
     /// Re-queued rows that still have no executor in this process.
     pub fn resumable_jobs(&self) -> Result<Vec<HubBotJobRecord>, JobsError> {
         let queued: HashSet<i64> = self.inner.lock_queue().iter().map(|job| job.id).collect();
-        let ids = self.select_job_ids(
+        let ids = self.select_job_ids(&format!(
             "SELECT id FROM hubbot_jobs
-             WHERE status = 'queued' AND recovery_attempts > 0
-               AND kind IN ('background', 'routine') ORDER BY id",
-        )?;
+             WHERE status = 'queued' AND resume_flags & {RESUME_FLAG_PENDING} != 0
+               AND kind IN ('background', 'routine') ORDER BY id"
+        ))?;
         ids.into_iter()
             .filter(|id| !queued.contains(id))
             .map(|id| self.inner.require_job(id))
@@ -1436,7 +1448,7 @@ impl WorkSessionPool {
         Ok(())
     }
 
-    /// How many times this job has been re-queued after a restart.
+    /// How many resumed runs of this job were dispatched after a restart.
     pub fn recovery_attempts(&self, id: i64) -> Result<i64, JobsError> {
         self.job_integer("SELECT recovery_attempts FROM hubbot_jobs WHERE id = ?", id)
     }
@@ -4159,10 +4171,15 @@ mod tests {
         let pool = WorkSessionPool::new(&db.path, 1, callback).expect("pool");
         let job = pool.get_job(1).expect("get").expect("present");
         assert_eq!(job.status, HubBotJobStatus::Queued);
-        assert_eq!(pool.recovery_attempts(1).expect("attempts"), 1);
-        // A repeated call in the same process consumes no further attempt.
+        // Waiting for a resume costs nothing, in this process or the next.
+        assert_eq!(pool.recovery_attempts(1).expect("attempts"), 0);
         assert_eq!(pool.recover_interrupted_jobs().expect("again"), 0);
         assert!(reports.lock().expect("reports").is_empty());
+        drop(pool);
+        let (_, callback) = report_capture();
+        let pool = WorkSessionPool::new(&db.path, 1, callback).expect("second restart");
+        assert_eq!(pool.recovery_attempts(1).expect("attempts"), 0);
+        assert_eq!(pool.resumable_jobs().expect("resumable").len(), 1);
     }
 
     /// Insert one raw job row with full lease control for recovery tests.

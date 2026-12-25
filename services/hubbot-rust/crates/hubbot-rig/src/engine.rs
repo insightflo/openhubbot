@@ -20,7 +20,7 @@ use crate::config::{
     progress_heartbeat_interval_ms_from_env, progress_heartbeat_max_count_from_env,
     text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
 };
-use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
+use crate::config::{HubBotConfig, is_opencode_free_model, report_coalesce_ms_from_env};
 use crate::decision::{self, DecisionFactPlan};
 use crate::deferred_queue::{DeferredReportQueue, is_urgent_report_bypass};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 pub use tokio_util::sync::CancellationToken;
 
@@ -5653,6 +5653,8 @@ pub struct HubBotEngine {
     routine_scheduler_stats: Arc<Mutex<RoutineSchedulerStats>>,
     active_routine_claim_tokens: Arc<Mutex<Vec<String>>>,
     last_auth_config: Arc<Mutex<Option<HubBotConfig>>>,
+    /// Wakes restart recovery once a usable config has been recorded.
+    config_ready: Arc<Notify>,
     /// Shared fail-quiet defect telemetry sink (see [`DefectReportSink`]).
     /// Every runtime (foreground, confirmation, routine, background) reports
     /// through the same in-memory dedup window.
@@ -5834,6 +5836,7 @@ impl HubBotEngine {
             routine_scheduler_stats: Arc::new(Mutex::new(RoutineSchedulerStats::default())),
             active_routine_claim_tokens: Arc::new(Mutex::new(Vec::new())),
             last_auth_config: Arc::clone(&last_auth_config),
+            config_ready: Arc::new(Notify::new()),
             defect_sink: DefectReportSink {
                 broker: sink_broker,
                 cached_config: last_auth_config,
@@ -6031,12 +6034,17 @@ impl HubBotEngine {
             return;
         }
         let has_credentials = !cfg.api_key.trim().is_empty() || !cfg.oauth_token.trim().is_empty();
-        if has_credentials {
-            *guard = Some(cfg.clone());
-        } else if guard
+        let other_provider = guard
             .as_ref()
-            .is_some_and(|cached| cached.canonical_provider() != provider)
-        {
+            .is_some_and(|cached| cached.canonical_provider() != provider);
+        // A keyless config never displaces cached credentials of its provider.
+        let keep_cached = guard
+            .as_ref()
+            .is_some_and(|cached| !other_provider && config_has_credentials(cached));
+        if has_credentials || (!keep_cached && is_keyless_config(cfg)) {
+            *guard = Some(cfg.clone());
+            self.config_ready.notify_waiters();
+        } else if other_provider {
             *guard = None;
         }
     }
@@ -7614,7 +7622,12 @@ impl HubBotEngine {
             heartbeat: self.progress_heartbeat,
             llm_cooldowns: Arc::clone(&self.llm_cooldowns),
         };
-        tokio::spawn(resume_after_restart(runtime, jobs, alerts));
+        tokio::spawn(resume_after_restart(
+            runtime,
+            jobs,
+            alerts,
+            Arc::clone(&self.config_ready),
+        ));
         Ok(count)
     }
 
@@ -11152,6 +11165,34 @@ async fn run_outreach_followup_wakeup(
 /// Fetch a usable LLM configuration from the broker for background work,
 /// bounded by the report-config fetch timeout. Returns `None` when the
 /// broker has no usable provider/credentials.
+/// Whether `cfg` runs without any credential: local or keyless-by-design
+/// endpoints only, so a redacted cloud config is never mistaken for one.
+fn is_keyless_config(cfg: &HubBotConfig) -> bool {
+    let provider = cfg.canonical_provider();
+    let base_url = cfg.base_url.to_ascii_lowercase();
+    let keyless = matches!(provider.as_str(), "ollama" | "ocx-proxy")
+        || (provider == "opencode" && is_opencode_free_model(&cfg.model))
+        || ["://127.0.0.1", "://localhost", "://[::1]"]
+            .iter()
+            .any(|host| base_url.contains(host));
+    keyless && HubBotLlmClient::from_config(cfg).is_ok()
+}
+
+/// The broker's config if restart recovery can run a job with it.
+async fn fetch_broker_resume_config(broker: &BrokerClient) -> Option<HubBotConfig> {
+    let context = tokio::time::timeout(
+        Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
+        broker.fetch_context(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let config = context.config;
+    let usable = config.canonical_provider() != "none"
+        && (config_has_credentials(&config) || is_keyless_config(&config));
+    usable.then_some(config)
+}
+
 async fn fetch_broker_digestion_config(broker: &BrokerClient) -> Option<HubBotConfig> {
     let context = tokio::time::timeout(
         Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
@@ -11214,28 +11255,31 @@ async fn resume_after_restart(
     mut runtime: BackgroundRuntime,
     jobs: Vec<HubBotJobRecord>,
     alerts: Vec<HubBotJobRecord>,
+    config_ready: Arc<Notify>,
 ) {
+    // Alert delivery retries must not hold back resumable jobs.
     for job in alerts {
-        post_recovery_alert(&runtime, &job).await;
+        let runtime = runtime.clone();
+        tokio::spawn(async move { post_recovery_alert(&runtime, &job).await });
     }
     if jobs.is_empty() {
         return;
     }
-    // The broker redacts credentials from its context, so right after a
-    // restart they only arrive with the next authenticated turn or routine
-    // claim. Jobs stay `queued` until then rather than failing on auth.
-    loop {
+    // The broker redacts credentials from its context, so a keyed provider
+    // only becomes usable with the next authenticated turn or routine claim.
+    // Ask the broker once, then wait; jobs stay `queued` meanwhile.
+    let mut from_broker = fetch_broker_resume_config(&runtime.broker).await;
+    runtime.config = loop {
+        let ready = config_ready.notified();
+        tokio::pin!(ready);
+        // Register before reading the cache so no notification is missed.
+        ready.as_mut().enable();
         let cached = lock_mutex(&runtime.outreach_followups.cached_config).clone();
-        let config = match cached {
-            Some(config) => Some(config),
-            None => fetch_broker_digestion_config(&runtime.broker).await,
-        };
-        if let Some(config) = config {
-            runtime.config = config;
-            break;
+        if let Some(config) = cached.or_else(|| from_broker.take()) {
+            break config;
         }
-        tokio::time::sleep(RECOVERY_BROKER_RETRY).await;
-    }
+        ready.await;
+    };
     for job in jobs {
         let flags = runtime.pool.resume_flags(job.id).unwrap_or_else(|error| {
             // Unknown markers: assume the restrictive ones.
@@ -11661,7 +11705,7 @@ async fn run_background_job_inner(
     let mut brain_redactor = secret_redactor_for_config(&context.config);
     let mut external_tool_outcomes: Vec<String> = Vec::new();
     let mut rounds_since_todo_write = 0_usize;
-    let mut budget_ledger = if report_context.is_some() {
+    let mut budget_ledger = if report_context.is_some() || is_bot_report_child {
         TurnBudgetLedger::bot_report_default()
     } else {
         TurnBudgetLedger::background_default()
@@ -12003,6 +12047,7 @@ async fn run_background_job_inner(
         // legitimately answer with the [SILENT] marker, so intermediate
         // chatter would violate that contract.
         if report_context.is_none()
+            && !is_bot_report_child
             && !stripped_text.trim().is_empty()
             && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
         {

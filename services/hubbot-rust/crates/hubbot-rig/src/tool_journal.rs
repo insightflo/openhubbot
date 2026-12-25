@@ -10,7 +10,7 @@
 
 use crate::jobs::{JobsError, WorkSessionPool};
 use crate::redact::SecretRedactor;
-use crate::tools::{ActionExecutionResult, HubBotAction};
+use crate::tools::{ActionExecutionResult, BROKER_ERROR_RESULT_MARKER, HubBotAction};
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -28,7 +28,8 @@ pub enum JournalDecision {
         seq: i64,
         result_json: Option<String>,
     },
-    /// A call of this tool started and never reported back. Do not run it.
+    /// A call of this tool (or of its conflict group) has no known outcome.
+    /// Do not run it.
     UnknownInFlight { seq: i64 },
 }
 
@@ -48,6 +49,67 @@ pub struct JobJournal {
     pool: WorkSessionPool,
     job_id: i64,
     calls: HashMap<(String, String), i64>,
+}
+
+/// Tools that all post through `BrokerClient::send_message`.
+const OUTBOUND_MESSAGING_TOOLS: &[&str] =
+    &["send_message_to_bot", "broadcast_message", "ask_bot_status"];
+
+/// Tools that share one unknown-outcome gate: an unresolved call of any member
+/// halts all of them, so a model cannot resend through a sibling tool.
+fn conflict_group_tools<'a>(tool_name: &'a &'a str) -> &'a [&'a str] {
+    if OUTBOUND_MESSAGING_TOOLS.contains(tool_name) {
+        OUTBOUND_MESSAGING_TOOLS
+    } else {
+        std::slice::from_ref(tool_name)
+    }
+}
+
+/// A send error that shows the broker never accepted the message: a 4xx
+/// rejection or a body that was never encoded. Timeouts, connection errors,
+/// 5xx and undecodable replies may all follow a broker commit.
+fn is_pre_commit_rejection(error: &str) -> bool {
+    if error.starts_with("broker request body encode failed") {
+        return true;
+    }
+    error
+        .strip_prefix("broker returned HTTP ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|status| status.trim().parse::<u16>().ok())
+        .is_some_and(|status| (400..500).contains(&status) && status != 408)
+}
+
+/// Whether a failed call may safely be retried. `false` leaves the row
+/// `started` so it is never sent again without a human check.
+fn is_retryable_failure(tool_name: &str, result: &ActionExecutionResult) -> bool {
+    if !OUTBOUND_MESSAGING_TOOLS.contains(&tool_name) {
+        return true;
+    }
+    let items = |key: &str| {
+        result
+            .data
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+    };
+    if items("deliveries").is_some() {
+        return false;
+    }
+    if let Some(failures) = items("failures") {
+        return failures.iter().all(|failure| {
+            failure["error"]
+                .as_str()
+                .is_some_and(is_pre_commit_rejection)
+        });
+    }
+    if result.data["error"] == BROKER_ERROR_RESULT_MARKER {
+        return result
+            .message
+            .split_once("실행 실패: ")
+            .is_some_and(|(_, error)| is_pre_commit_rejection(error));
+    }
+    // Local validation refused the call before anything was sent.
+    true
 }
 
 fn canonicalize(value: &Value) -> Value {
@@ -90,20 +152,22 @@ impl JobJournal {
         *counter += 1;
         let seq = *counter;
         let conn = self.pool.lock_db();
-        // Any unresolved call of this tool halts the tool for the whole job:
-        // a resumed model may reword the arguments, which would change the
-        // hash and slip past a per-hash check.
-        let unresolved: Option<i64> = conn
-            .query_row(
-                "SELECT seq FROM hubbot_tool_journal
-                 WHERE job_id = ?1 AND tool_name = ?2 AND status = 'started'
-                 LIMIT 1",
-                params![self.job_id, tool_name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(seq) = unresolved {
-            return Ok(JournalDecision::UnknownInFlight { seq });
+        // Any unresolved call in the conflict group halts it for the whole
+        // job: a resumed model may reword the arguments or switch to a sibling
+        // tool, which would slip past a per-hash or per-tool check.
+        for tool in conflict_group_tools(&tool_name) {
+            let unresolved: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM hubbot_tool_journal
+                     WHERE job_id = ?1 AND tool_name = ?2 AND status = 'started'
+                     LIMIT 1",
+                    params![self.job_id, tool],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(seq) = unresolved {
+                return Ok(JournalDecision::UnknownInFlight { seq });
+            }
         }
         let prior: Option<(String, Option<String>)> = conn
             .query_row(
@@ -192,7 +256,7 @@ pub fn unknown_outcome_notice(entries: &[JournalEntry]) -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
-        "⚠️ 확인 요청: 재시작 전에 시작한 {list}의 실행 여부를 알 수 없어 다시 실행하지 않았습니다. 실제로 처리됐는지 확인해 주세요."
+        "⚠️ 확인 요청: 앞서 시작한 {list}의 실행 여부를 알 수 없어 다시 실행하지 않았습니다. 실제로 처리됐는지 확인해 주세요."
     ))
 }
 
@@ -233,7 +297,7 @@ where
         }
         Ok(JournalDecision::UnknownInFlight { .. }) => {
             let message = format!(
-                "unknown_in_flight: 재시작 전에 시작한 {tool} 호출의 결과를 알 수 없습니다. 다시 실행하지 말고, 대표님께 실제 처리 여부를 확인해 달라고 요청하세요."
+                "unknown_in_flight: 앞서 시작한 {tool} 또는 같은 계열 발송 호출의 결과를 알 수 없습니다. 다시 실행하지 말고, 대표님께 실제 처리 여부를 확인해 달라고 요청하세요."
             );
             (refuse(message, "unknown_in_flight"), true)
         }
@@ -256,7 +320,10 @@ where
             let stored = serde_json::to_string(&result)
                 .map(|raw| redactor.redact(&raw))
                 .unwrap_or_default();
-            if let Err(error) =
+            if !result.ok && !is_retryable_failure(tool, &result) {
+                // Partial or ambiguous delivery: the row stays `started`.
+                tracing::warn!(tool, "send outcome unknown; call will not be retried");
+            } else if let Err(error) =
                 journal.finish_side_effect_call(tool, &args, seq, result.ok, &stored)
             {
                 // The row stays `started`, so a re-run will not repeat it.
