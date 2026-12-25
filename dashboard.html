@@ -13615,7 +13615,7 @@ function clearSavedTokenCountdown(resetLabel = true) {
   btn.textContent = t('📋 현재 토큰 복사', '📋 Copy Current Token');
  }
 }
-function setConnection(connected, label) { live = connected; $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
+function setConnection(connected, label) { const changed = live !== connected; live = connected; if (changed && displayed) render(); $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
 function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
@@ -16476,7 +16476,8 @@ function hostAgentActivity(agent, childPeer) {
  return {state:'idle',label:'',detail:'',since:0};
 }
 function peerActivity(peer) {
- if (!peer || isHuman(peer)) return {state:'idle',label:'',detail:'',since:0};
+ // Without the live stream nobody knows whether a bot still works.
+ if (!peer || isHuman(peer) || (typeof live !== 'undefined' && !live)) return {state:'idle',label:'',detail:'',since:0};
  // HubBot is a built-in node, not a broker peer: read its dedicated snapshot instead of
  // relying on peer status fields (works even on older hubs without activity_updated_at).
  if (isHubBot(peer)) {
@@ -43548,7 +43549,7 @@ function normalizeHubBotSnapshot(raw) {
   name: text(raw.name).trim() || t('허브봇', 'HubBot'),
   display_name: text(raw.display_name || raw.name).trim() || t('허브봇', 'HubBot'),
   mode,
-  activity: text(raw.activity) === 'working' ? 'working' : 'idle',
+  activity: text(raw.activity) === 'working' && !(typeof live !== 'undefined' && !live) ? 'working' : 'idle',
   online: raw.online !== false,
   avatar_id: text(raw.avatar_id).trim() || 'spark',
   avatar_color: text(raw.avatar_color).trim() || 'teal',

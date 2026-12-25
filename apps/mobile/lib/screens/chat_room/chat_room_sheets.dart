@@ -202,7 +202,6 @@ List<_LiveWorkItem> _collectLiveWorkItems(
   HubController controller,
   List<PeerInfo> members,
 ) {
-  if (!controller.hearsHub) return const [];
   final items = <_LiveWorkItem>[];
   final seenAgentKeys = <String>{};
   final hostIds = <String>{};
@@ -249,7 +248,8 @@ List<_LiveWorkItem> _collectLiveWorkItems(
     }
   }
 
-  for (final hid in hostIds) {
+  final live = controller.connectionState == HubConnectionState.live;
+  for (final hid in live ? hostIds : const <String>{}) {
     final host = controller.peerById(hid);
     if (host == null || !host.isOnline || host.muted) continue;
     for (final meta in host.hostAgents.values) {

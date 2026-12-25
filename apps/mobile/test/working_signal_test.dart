@@ -153,7 +153,8 @@ Future<HubController> _connect(_Hub hub) async {
   final controller = HubController(
     enableNotifications: false,
     defaultLanguage: AppLanguage.ko,
-    reconnectDelays: const [Duration(milliseconds: 20)],
+    reconnectDelays: const [Duration(milliseconds: 100)],
+    maxReconnectAttempts: 40,
     clientFactory: hub.client,
   );
   await controller.init();
@@ -269,9 +270,15 @@ void main() {
           DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
-      expect(controller.connectionState, isNot(HubConnectionState.live));
       expect(_signs(controller, 'direct:b1'), isEmpty);
       expect(_signs(controller, 'direct:hubbot'), isEmpty);
+
+      hub.refuse = false;
+      while (_signs(controller, 'direct:b1').isEmpty &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(_signs(controller, 'direct:b1'), ['b1:working']);
     });
   });
 

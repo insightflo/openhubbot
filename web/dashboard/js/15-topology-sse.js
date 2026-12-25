@@ -636,7 +636,8 @@ function hostAgentActivity(agent, childPeer) {
  return {state:'idle',label:'',detail:'',since:0};
 }
 function peerActivity(peer) {
- if (!peer || isHuman(peer)) return {state:'idle',label:'',detail:'',since:0};
+ // Without the live stream nobody knows whether a bot still works.
+ if (!peer || isHuman(peer) || (typeof live !== 'undefined' && !live)) return {state:'idle',label:'',detail:'',since:0};
  // HubBot is a built-in node, not a broker peer: read its dedicated snapshot instead of
  // relying on peer status fields (works even on older hubs without activity_updated_at).
  if (isHubBot(peer)) {

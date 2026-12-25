@@ -1632,15 +1632,8 @@ class HubController extends ChangeNotifier {
     return out;
   }
 
-  /// Without the live stream nobody knows who works; one quick retry is fine.
-  bool get hearsHub =>
-      _connectionState == HubConnectionState.live ||
-      (_connectionState == HubConnectionState.reconnecting &&
-          _reconnectAttempt <= 1);
-
   /// Peers at work for [roomId], as in the dashboard's `roomTypingPeers()`.
   List<TypingPeerStatus> typingPeersForRoom(String roomId, {DateTime? now}) {
-    if (!hearsHub) return const [];
     final normalized = normalizeRoomId(roomId);
     final hb = _hubbot;
     final isHubBotRoom =
@@ -1655,8 +1648,7 @@ class HubController extends ChangeNotifier {
     final msgs = messagesForRoom(roomId);
     final isDirect = roomId.startsWith('direct:');
     const inferredWindowMs = 45 * 1000;
-    // A bot's own answer ends its work a moment later; no sign in between.
-    const afterAnswerQuietMs = 3000;
+    const afterAnswerQuietMs = 3000; // its answer ends the work a moment later
     final out = <TypingPeerStatus>[if (hubBotHere) ?_hubBotTypingStatus()];
 
     for (final bot in members) {
@@ -4259,6 +4251,7 @@ class HubController extends ChangeNotifier {
             _sseSub = null;
             if (err is HubApiException && err.isAuthGate) {
               _reconnectTimer?.cancel();
+              _forgetActivity();
               _connectionState = HubConnectionState.error;
               notifyListeners();
               return;
@@ -4276,6 +4269,13 @@ class HubController extends ChangeNotifier {
           },
           cancelOnError: true,
         );
+  }
+
+  /// With the hub out of reach nobody knows who works. The next snapshot does.
+  void _forgetActivity() {
+    _reconnectNeedsSnapshotFetch = true;
+    _hubbot = _hubbot?.copyWith(activity: 'idle', activityDetail: '');
+    _peers = [for (final p in _peers) p.copyWith(activity: 'idle')];
   }
 
   void _scheduleReconnect(int epoch) {
@@ -4301,7 +4301,7 @@ class HubController extends ChangeNotifier {
     }
     final delayIdx = _reconnectAttempt.clamp(0, _reconnectDelays.length - 1);
     final delay = _reconnectDelays[delayIdx];
-    _reconnectAttempt++;
+    if (_reconnectAttempt++ > 0) _forgetActivity();
     _connectionState = HubConnectionState.reconnecting;
     notifyListeners();
 

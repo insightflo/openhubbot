@@ -89,7 +89,7 @@ function normalizeHubBotSnapshot(raw) {
   name: text(raw.name).trim() || t('허브봇', 'HubBot'),
   display_name: text(raw.display_name || raw.name).trim() || t('허브봇', 'HubBot'),
   mode,
-  activity: text(raw.activity) === 'working' ? 'working' : 'idle',
+  activity: text(raw.activity) === 'working' && !(typeof live !== 'undefined' && !live) ? 'working' : 'idle',
   online: raw.online !== false,
   avatar_id: text(raw.avatar_id).trim() || 'spark',
   avatar_color: text(raw.avatar_color).trim() || 'teal',
