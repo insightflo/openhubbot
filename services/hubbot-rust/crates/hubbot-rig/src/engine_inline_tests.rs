@@ -4445,7 +4445,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
 }
 
 #[test]
-fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_internal_jargon() {
+fn bot_report_digestion_prompt_enforces_incident_first_and_no_internal_jargon() {
     let reports = vec![BotReportInput {
         bot_id: "bot-alpha".to_owned(),
         bot_name: "알파봇".to_owned(),
@@ -4459,13 +4459,27 @@ fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_interna
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
     let prompt = &job_input.prompt;
 
+    // Immediate share is restricted to decisions needed and outages
+    // (including partial-feature failures) with incident header prefixes.
+    for required in [
+        "즉시 공유하는 경우는 딱 두 가지뿐입니다",
+        "장애(일부 기능 장애 포함)",
+        "[장애] <대상>",
+        "[장애해소] <대상>",
+        "일상적 완료",
+        "장애가 아닌 조기경보",
+        "일일 브리핑용",
+        "자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요",
+        "upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고",
+    ] {
+        assert!(
+            prompt.contains(required),
+            "prompt must contain {required}: {prompt}"
+        );
+    }
     assert!(
-        prompt.contains("자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요"),
-        "{prompt}"
-    );
-    assert!(
-        prompt.contains("upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고"),
-        "{prompt}"
+        !prompt.contains("의미 있는 진척·완료 보고·인수인계·막힘이 있으면"),
+        "prompt must no longer broadcast every progress/completion report: {prompt}"
     );
     for forbidden_jargon_mention in [
         "\"도시에\"",
@@ -4494,6 +4508,47 @@ fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_interna
         "{prompt}"
     );
     assert!(!prompt.contains("2~4줄의 간결한 한국어 브리프"), "{prompt}");
+}
+
+#[test]
+fn background_prompt_context_sets_explicit_autonomy_and_decision_card_boundaries() {
+    let context = BrokerContext::default();
+    let updated = background_prompt_context(&context, "");
+    let extra = &updated.config.system_prompt_extra;
+
+    assert!(
+        !extra.contains("읽기 도구와 create_decision_card를 우선 사용하고"),
+        "must remove blanket create_decision_card bias: {extra}"
+    );
+    for autonomous_item in [
+        "읽기 전용 확인·점검(읽기 전용 SSH·진단 위임 포함)",
+        "측정 시점·담당자 배정",
+        "허브 내부 일정 중복 정리",
+        "추가 검토",
+        "기존 루틴에 읽기 전용 지표 추가",
+        "자율적으로 처리하고",
+    ] {
+        assert!(
+            extra.contains(autonomous_item),
+            "must list autonomous item {autonomous_item}: {extra}"
+        );
+    }
+    for restricted_item in [
+        "create_decision_card는 다음 항목에만 한정해 호출하세요",
+        "금전·결제·해지",
+        "외부 발행·발송",
+        "삭제",
+        "배포·재시작",
+        "계정·권한",
+        "개인정보·시크릿·계약",
+        "대량 데이터 변경",
+        "신규 루틴 생성 또는 타 봇 설정 변경",
+    ] {
+        assert!(
+            extra.contains(restricted_item),
+            "must list restricted decision-card item {restricted_item}: {extra}"
+        );
+    }
 }
 
 #[tokio::test]
