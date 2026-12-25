@@ -796,7 +796,7 @@ mod tests {
         // Dropped duplicates stay covered: the decision boundary and read-only
         // access to rooms HubBot is not in by the default operating guidelines,
         // the short spoken style by the voice block.
-        assert!(build_default_operating_guidelines_prompt().contains("읽기 전용으로 확인한다"));
+        assert!(build_default_operating_guidelines_prompt().contains("읽기 전용 확인한다"));
         assert!(
             build_default_operating_guidelines_prompt()
                 .contains("본인인증·결제·계정·토큰·최종 결정만")
