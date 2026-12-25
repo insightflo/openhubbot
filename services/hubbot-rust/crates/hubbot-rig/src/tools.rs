@@ -1859,7 +1859,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             "연결된 Google Drive에서 읽기 전용(drive.readonly)으로 파일을 검색합니다. 사용자가 설정한 접근 범위(전체 드라이브 또는 지정 폴더) 안에서만 조회되며, 결과는 메타데이터와 file_id 목록입니다.",
             schema_object(
                 json!({
-                    "query": str_schema("검색할 파일명 또는 본문 키워드(최대 200자, 빈 문자열이면 허용 폴더 목록 조회)"),
+                    "query": opt_str_schema("검색할 파일명 또는 본문 키워드(최대 200자, 생략 또는 빈 문자열이면 허용 폴더 목록 조회)"),
                     "limit": json!({
                         "type": ["integer", "null"],
                         "minimum": 1,
@@ -1868,7 +1868,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     }),
                     "folder_id": opt_str_schema("특정 폴더 ID로 검색 범위를 좁힐 때 지정(10-128자 영숫자/_/-)"),
                 }),
-                &["query"],
+                &[],
             ),
         ),
         tool_def(

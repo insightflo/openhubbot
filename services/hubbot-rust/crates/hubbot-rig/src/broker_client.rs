@@ -406,37 +406,47 @@ pub struct GdriveFileContentResult {
 
 /// Known expected Google Drive broker rejections mapped cleanly for the LLM
 /// and operator instead of bubbling up as opaque HTTP errors or defect issues.
+///
+/// Matches exact codes emitted by `broker/gdrive.ts`, `broker/gdrive_extract.ts`,
+/// and `broker/vault.ts` (PR #366).
 pub const GDRIVE_ERROR_CODES: &[&str] = &[
+    // PR #366 broker/gdrive.ts & broker/vault.ts
     "gdrive_not_configured",
-    "not_configured",
     "gdrive_not_connected",
-    "not_connected",
-    "revoked",
     "scope_not_selected",
     "folder_forbidden",
     "gdrive_reauth_required",
-    "token_expired",
-    "invalid_grant",
     "file_too_large",
     "file_not_found",
     "invalid_file_id",
     "invalid_folder_id",
     "peer_token_forbidden",
     "vault_unconfigured",
-    "vault_locked",
+    "vault_key_mismatch",
     "gdrive_download_failed",
     "gdrive_api_error",
     "gdrive_token_refresh_failed",
     "upstream_timeout",
     "upstream_fetch_failed",
     "upstream_redirect_blocked",
+    // PR #366 broker/gdrive_extract.ts ZipGuardError codes (HTTP 422)
     "zip_too_large",
     "zip_too_many_entries",
     "zip_encrypted",
     "zip_nested",
-    "zip_path_traversal",
-    "zip_bad_crc",
+    "zip_invalid_entry_name",
+    "zip_unsupported_method",
+    "zip_entry_too_large",
+    "zip_total_too_large",
+    "zip_entry_size_mismatch",
+    "zip_crc_mismatch",
     "zip_invalid",
+    // Generic compatibility aliases (not emitted directly by PR #366)
+    "not_configured",
+    "not_connected",
+    "revoked",
+    "token_expired",
+    "invalid_grant",
 ];
 
 /// Outcome of one read-only Google Drive broker call.
@@ -4980,7 +4990,7 @@ mod tests {
         .await;
 
         let out = client
-            .search_gdrive_files("회의록 & 요약", Some(0), Some("folder_0123456789"))
+            .search_gdrive_files("회의록 & 요약 #1?a+b", Some(0), Some("folder_0123456789"))
             .await
             .expect("limit 0 clamps to 1");
         match out {
@@ -5010,10 +5020,12 @@ mod tests {
             q0.contains("folder_id=folder_0123456789"),
             "expected folder_id in {q0}"
         );
-        assert!(
-            q0.contains("%26") || q0.contains("+"),
-            "query must be URL-encoded: {q0}"
-        );
+        for encoded in ["%26", "%23", "%3F", "%2B", "%ED%9A%8C"] {
+            assert!(
+                q0.contains(encoded),
+                "expected exact percent-encoding {encoded} in {q0}"
+            );
+        }
         let (p1, q1) = reqs[1]
             .path
             .split_once('?')
