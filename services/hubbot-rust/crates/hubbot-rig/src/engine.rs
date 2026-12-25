@@ -39,7 +39,8 @@ use crate::jobs::{
     render_working_plan_block, validate_scope_key,
 };
 use crate::live_turn::{
-    self, LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, tool_phase_label,
+    self, LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, drain_steering,
+    drain_steering_or_close, steering_prompt, tool_phase_label,
 };
 use crate::llm::{
     DEFAULT_PROVIDER_FAILURE_COOLDOWN, HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall,
@@ -3643,6 +3644,19 @@ fn record_verified_turn_digest(
     if let Err(error) = pool.record_turn_digest(&input, redactor) {
         tracing::warn!(error = %error, "failed to record verified turn digest");
     }
+}
+
+/// Append every instruction received so far to a handoff message. The handoff
+/// rebuilds the prompt from the original request, so anything left out here
+/// would silently steer the work back to the old direction.
+fn with_steering_carryover(message: String, received: &[String]) -> String {
+    if received.is_empty() {
+        return message;
+    }
+    format!(
+        "{message}\n\n[인계 경계에서 보존된 작업 중 추가 지시]\n{}",
+        received.join("\n")
+    )
 }
 
 fn stale_working_plan_reminder(pool: &WorkSessionPool, scope_key: Option<&str>) -> Option<String> {
@@ -8117,7 +8131,12 @@ impl HubBotEngine {
                     finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
                 detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace))
             });
-            match self.pool.register_detached(input, token.clone(), handle) {
+            match self.pool.register_detached(
+                input,
+                token.clone(),
+                progress_context.telemetry(),
+                handle,
+            ) {
                 Ok(job) => {
                     progress_context.set_job_id(job.id);
                     let ack = format!(
@@ -8258,7 +8277,12 @@ impl HubBotEngine {
                         let input = HubBotJobInput::background(title, request.text.clone())
                             .from_room(request.reply_room_id())
                             .requested_by(request.sender_id.clone());
-                        match self.pool.register_detached(input, detach_token, handle) {
+                        match self.pool.register_detached(
+                            input,
+                            detach_token,
+                            progress_context.telemetry(),
+                            handle,
+                        ) {
                             Ok(job) => {
                                 progress_context.set_job_id(job.id);
                                 tracing::info!(
@@ -8433,10 +8457,12 @@ impl HubBotEngine {
         let input = HubBotJobInput::background(title, previous.text.clone())
             .from_room(scope_room_id)
             .requested_by(previous.sender_id.clone());
-        match self
-            .pool
-            .register_detached(input, previous.token.clone(), handle)
-        {
+        match self.pool.register_detached(
+            input,
+            previous.token.clone(),
+            previous.progress_context.telemetry(),
+            handle,
+        ) {
             Ok(job) => {
                 previous.progress_context.set_job_id(job.id);
                 tracing::info!(
@@ -8508,6 +8534,7 @@ impl HubBotEngine {
             )),
         )
         .await;
+        progress_context.telemetry().close_steering();
         // No progress line may land once the final answer is due.
         progress_context.close().await;
         let outcome = outcome.map(|mut output| {
@@ -8857,6 +8884,7 @@ impl HubBotEngine {
         let mut base_messages_len = base_messages.len();
         let mut messages = base_messages.clone();
 
+        let mut received_steering = Vec::<String>::new();
         let mut pending_confirmation = Vec::<HubBotAction>::new();
         let mut denied_count = 0_usize;
         let mut overflow_count = 0_usize;
@@ -8914,6 +8942,14 @@ impl HubBotEngine {
                 })
             {
                 messages.remove(index);
+            }
+            // Non-empty only once the turn was adopted as a detached job.
+            let steering_notes = telemetry.take_steering();
+            if !steering_notes.is_empty() {
+                let steering_message = LlmMessage::user(steering_prompt(&steering_notes));
+                base_messages.push(steering_message.clone());
+                messages.push(steering_message);
+                received_steering.extend(steering_notes);
             }
             if round >= 1 {
                 compact_prior_tool_results(
@@ -9067,7 +9103,7 @@ impl HubBotEngine {
                     &peers,
                     request.voice_call,
                     &request.text,
-                    &packet_markdown,
+                    &with_steering_carryover(packet_markdown, &received_steering),
                     &active_checkpoint,
                     decision_snapshot.as_deref(),
                 );
@@ -9274,6 +9310,20 @@ impl HubBotEngine {
                     messages.push(LlmMessage::assistant(response.text.clone()));
                     messages.push(LlmMessage::user(KOREAN_PROMISE_RETRY_PROMPT.to_owned()));
                     continue;
+                }
+                // An instruction that arrived while the model wrote its final
+                // answer gets one more round instead of being lost.
+                if pending_confirmation.is_empty() && round + 1 < FOREGROUND_MAX_TOOL_ROUNDS {
+                    let steering_notes = telemetry.take_steering_or_close();
+                    if !steering_notes.is_empty() {
+                        let steering_message = LlmMessage::user(steering_prompt(&steering_notes));
+                        base_messages.push(steering_message.clone());
+                        messages.push(LlmMessage::assistant(response.text.clone()));
+                        messages.push(steering_message);
+                        received_steering.extend(steering_notes);
+                        needs_truncation_retry = false;
+                        continue;
+                    }
                 }
                 break;
             }
@@ -10134,6 +10184,7 @@ impl HubBotEngine {
             }
         }
 
+        telemetry.close_steering();
         if !pending_confirmation.is_empty() {
             record_verified_turn_digest(
                 &self.pool,
@@ -12190,6 +12241,7 @@ async fn run_background_job_inner(
         hubbot_chat_tool_definitions(runtime.extended_tools)
     };
     let mut journal = JobJournal::new(runtime.pool.clone(), job.id);
+    let mut received_steering = Vec::<String>::new();
     let mut final_text = String::new();
     let mut seen_read_calls: HashSet<String> = HashSet::new();
     let mut seen_read_results: HashMap<String, String> = HashMap::new();
@@ -12226,19 +12278,12 @@ async fn run_background_job_inner(
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
-        let mut steering_notes = Vec::new();
-        while let Ok(note) = steering.try_recv() {
-            if !note.trim().is_empty() {
-                steering_notes.push(note);
-            }
-        }
+        let steering_notes = drain_steering(&mut steering);
         if !steering_notes.is_empty() {
-            let steering_message = LlmMessage::user(format!(
-                "[작업 중 추가 지시]\n{}",
-                steering_notes.join("\n")
-            ));
+            let steering_message = LlmMessage::user(steering_prompt(&steering_notes));
             base_messages.push(steering_message.clone());
             messages.push(steering_message);
+            received_steering.extend(steering_notes);
         }
 
         if round >= 1 {
@@ -12381,19 +12426,9 @@ async fn run_background_job_inner(
                     Some(&job),
                 )
                 .with_compaction_stats(prior_stats);
-            let steering_carryover = if steering_notes.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n\n[인계 경계에서 보존된 작업 중 추가 지시]\n{}",
-                    steering_notes.join("\n")
-                )
-            };
-            let handoff_user_message = format!(
-                "백그라운드 작업 #{} 자동 인계
-
-{}{}",
-                job.id, packet_markdown, steering_carryover
+            let handoff_user_message = with_steering_carryover(
+                format!("백그라운드 작업 #{} 자동 인계\n\n{packet_markdown}", job.id),
+                &received_steering,
             );
             let prompt_assembly = prompt_engine.assemble_checkpoint_prompt(
                 &prompt_context,
@@ -12531,6 +12566,20 @@ async fn run_background_job_inner(
                 && !is_unexecuted_english_narration(&response.text, &job.prompt)
             {
                 final_text = response.text.clone();
+            }
+            // An instruction that arrived while the model wrote its final
+            // answer gets one more round instead of being lost.
+            if round + 1 < BACKGROUND_JOB_MAX_TOOL_ROUNDS {
+                let steering_notes = drain_steering_or_close(&mut steering);
+                if !steering_notes.is_empty() {
+                    let steering_message = LlmMessage::user(steering_prompt(&steering_notes));
+                    base_messages.push(steering_message.clone());
+                    messages.push(LlmMessage::assistant(response.text.clone()));
+                    messages.push(steering_message);
+                    received_steering.extend(steering_notes);
+                    needs_truncation_retry = false;
+                    continue;
+                }
             }
             break;
         }
@@ -12895,6 +12944,7 @@ async fn run_background_job_inner(
         messages.push(LlmMessage::tool_results(tool_results));
     }
 
+    steering.close();
     let mut final_text = strip_trailing_choice_blocks(&final_text);
     if needs_truncation_retry {
         match run_concise_truncation_retry(

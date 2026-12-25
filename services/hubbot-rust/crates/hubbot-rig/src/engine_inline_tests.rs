@@ -1489,6 +1489,148 @@ async fn soft_detached_text_turn_returns_empty_text_and_posts_llm_progress_and_f
     );
 }
 
+/// Drive one soft-detached text turn whose model answers with `responses`, and
+/// steer it once the model has been called `steer_after_calls` times.
+async fn steer_detached_turn(
+    responses: Vec<Value>,
+    steer_after_calls: usize,
+    note: &str,
+) -> (Vec<String>, HubBotJobRecord) {
+    let delay = Duration::from_millis(400);
+    let llm = SequencedSystemOneServer::start_with_delays(delay, delay, responses).await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 911}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let mut engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine with reporting pool");
+    engine.text_soft_detach_env = Some(100);
+
+    let response = engine
+        .handle_turn(turn_request("메모를 살펴봐줘", test_config(&llm.base_url)))
+        .await;
+    assert!(response.detached, "turn must detach: {response:?}");
+    let job_id = response.job_id.expect("detached job id");
+    timeout(Duration::from_secs(5), async {
+        while llm.requests().len() < steer_after_calls {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("model reached the steering point");
+    engine
+        .pool()
+        .steer_job(job_id, note)
+        .expect("a detached turn must accept a mid-flight instruction");
+    let job = wait_for_terminal_job(&engine, job_id).await;
+    (llm.requests(), job)
+}
+
+#[tokio::test]
+async fn detached_turn_applies_mid_flight_instruction_in_the_next_round() {
+    let note = "제주 말고 부산으로 바꿔줘";
+    let (llm_bodies, job) = steer_detached_turn(
+        vec![
+            openai_response_tool(&[(
+                "notify_user_progress",
+                json!({"message": "자료를 확인하고 있어요."}),
+            )]),
+            openai_response_text("부산 기준으로 정리했습니다."),
+        ],
+        1,
+        note,
+    )
+    .await;
+    assert_eq!(llm_bodies.len(), 2, "{llm_bodies:?}");
+    assert!(!llm_bodies[0].contains(note));
+    assert!(
+        llm_bodies[1].contains("작업 중 추가 지시") && llm_bodies[1].contains(note),
+        "the next model round must see the instruction: {}",
+        llm_bodies[1]
+    );
+    assert_eq!(job.steering_notes(), vec![note.to_owned()]);
+    assert_eq!(
+        job.result_summary.as_deref(),
+        Some("부산 기준으로 정리했습니다.")
+    );
+}
+
+#[tokio::test]
+async fn detached_turn_does_not_drop_an_instruction_that_arrives_during_the_last_answer() {
+    let note = "숫자는 표로 보여줘";
+    let (llm_bodies, job) = steer_detached_turn(
+        vec![
+            openai_response_text("문장으로 정리했습니다."),
+            openai_response_text("표로 다시 정리했습니다."),
+        ],
+        1,
+        note,
+    )
+    .await;
+    assert_eq!(llm_bodies.len(), 2, "{llm_bodies:?}");
+    assert!(llm_bodies[1].contains(note), "{}", llm_bodies[1]);
+    assert_eq!(
+        job.result_summary.as_deref(),
+        Some("표로 다시 정리했습니다.")
+    );
+}
+
+#[tokio::test]
+async fn background_job_does_not_drop_an_instruction_that_arrives_during_the_last_answer() {
+    let note = "숫자는 표로 보여줘";
+    let llm = SequencedSystemOneServer::start_with_delays(
+        Duration::from_millis(300),
+        Duration::ZERO,
+        vec![
+            openai_response_text("문장으로 정리했습니다."),
+            openai_response_text("표로 다시 정리했습니다."),
+        ],
+    )
+    .await;
+    let llm_url = llm.base_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": test_config(&llm_url), "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 912}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine with reporting pool");
+    engine.record_turn_config(&test_config(&llm.base_url));
+    let job = engine
+        .spawn_background_job(HubBotJobInput::background("정리", "자료를 정리해줘"))
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(5), async {
+        while llm.requests().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("model called");
+    engine.pool().steer_job(job.id, note).expect("steer");
+    let job = wait_for_terminal_job(&engine, job.id).await;
+    let bodies = llm.requests();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[1].contains(note));
+    assert_eq!(
+        job.result_summary.as_deref(),
+        Some("표로 다시 정리했습니다.")
+    );
+}
+
 #[tokio::test]
 async fn multi_round_tool_loop_without_llm_text_stays_silent() {
     // Three distinct read-only tool rounds, then a final text answer. The
@@ -2601,11 +2743,25 @@ impl Drop for DelayedSystemOneServer {
 /// text soft-detach deadline while the overall turn still detaches.
 struct SequencedSystemOneServer {
     base_url: String,
+    requests: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
 impl SequencedSystemOneServer {
     async fn start(delay_after_first: Duration, responses: Vec<Value>) -> Self {
+        Self::start_with_delays(Duration::ZERO, delay_after_first, responses).await
+    }
+
+    /// Request bodies received so far, in arrival order.
+    fn requests(&self) -> Vec<String> {
+        lock_mutex(&self.requests).clone()
+    }
+
+    async fn start_with_delays(
+        first_delay: Duration,
+        delay_after_first: Duration,
+        responses: Vec<Value>,
+    ) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -2621,6 +2777,8 @@ impl SequencedSystemOneServer {
                 .collect::<Vec<_>>(),
         );
         let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -2628,6 +2786,7 @@ impl SequencedSystemOneServer {
                 };
                 let bodies = Arc::clone(&bodies);
                 let calls = Arc::clone(&calls);
+                let recorded = Arc::clone(&recorded);
                 tokio::spawn(async move {
                     let mut buf = [0_u8; 4096];
                     let mut raw = Vec::new();
@@ -2662,11 +2821,15 @@ impl SequencedSystemOneServer {
                     if header_end.is_none() {
                         return;
                     }
+                    lock_mutex(&recorded).push(String::from_utf8_lossy(&raw).into_owned());
                     let index = calls.fetch_add(1, Ordering::SeqCst);
                     let body = bodies[index.min(bodies.len() - 1)].clone();
-                    if index > 0 {
-                        sleep(delay_after_first).await;
-                    }
+                    sleep(if index > 0 {
+                        delay_after_first
+                    } else {
+                        first_delay
+                    })
+                    .await;
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -2677,6 +2840,7 @@ impl SequencedSystemOneServer {
         });
         Self {
             base_url: format!("http://{addr}"),
+            requests,
             task,
         }
     }

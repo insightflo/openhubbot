@@ -21,6 +21,8 @@ void main() {
     expect(canDispatchMobileAlert('decisions', kind: 'approval'), isTrue);
     expect(canDispatchMobileAlert('decisions', kind: 'daily_briefing'), isTrue);
     expect(canDispatchMobileAlert('decisions', kind: 'direct_reply', isDirectReply: true), isFalse);
+    expect(canDispatchMobileAlert('decisions', kind: 'task_review'), isFalse);
+    expect(canDispatchMobileAlert('focus', kind: 'task_review'), isTrue);
     expect(canDispatchMobileAlert('focus', kind: 'direct_reply', isDirectReply: true), isTrue);
     expect(canDispatchMobileAlert('focus', kind: 'message', isDirectReply: false), isFalse);
     expect(canDispatchMobileAlert('all', kind: 'message', proactive: true), isTrue);

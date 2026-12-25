@@ -7,6 +7,8 @@ export type NotifyMode = (typeof NOTIFY_MODES)[number];
 
 export const DEFAULT_NOTIFY_MODE: NotifyMode = "all";
 export const DEFAULT_OUTAGE_OFFLINE_THRESHOLD_MS = 15 * 60 * 1000;
+/** An open incident nobody re-reported for this long rings again on the next report. */
+export const INCIDENT_REALERT_AFTER_MS = 6 * 60 * 60 * 1000;
 export const FOCUS_HUMAN_REPLY_WINDOW_MS = 15 * 60 * 1000;
 
 export type NotifyKind =
@@ -77,6 +79,20 @@ export function shouldOpenOfflineIncident(
   return nowMs - offlineSinceMs >= Math.max(0, thresholdMs);
 }
 
+/**
+ * Whether a repeated `[장애]` for an already-open incident must ring again.
+ * A lost or differently named `[장애해소]` would otherwise keep the incident
+ * open forever and swallow the next real outage of the same target.
+ */
+export function shouldRealertOpenIncident(
+  updatedAt: string | null | undefined,
+  nowMs: number,
+  windowMs: number = INCIDENT_REALERT_AFTER_MS,
+): boolean {
+  const lastMs = Date.parse(updatedAt ?? "");
+  return !Number.isFinite(lastMs) || nowMs - lastMs >= windowMs;
+}
+
 export function normalizeIncidentTargetKey(target: string): string {
   let cleaned = target
     .toLowerCase()
@@ -144,14 +160,15 @@ export function canDispatchNotify(mode: NotifyMode, kind: NotifyKind, ctx: Notif
     || kind === "incident_open"
     || kind === "incident_resolve"
     || kind === "daily_briefing"
-    || kind === "task_review"
-    || kind === "schedule_escalation"
     || ctx.isDailyBriefing === true;
 
   if (mode === "decisions") return isDecisionKind;
 
   // mode === "focus"
   if (isDecisionKind) return true;
+  // Review waits and unanswered schedules belong in the daily briefing, so
+  // only `focus` (and `all`) rings for them.
+  if (kind === "task_review" || kind === "schedule_escalation") return true;
   if (kind === "direct_reply") return ctx.proactive !== true && (ctx.fromKind ?? "") !== "system";
   if (kind === "message") {
     if (ctx.proactive === true) return false;

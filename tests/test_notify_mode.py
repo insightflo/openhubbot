@@ -96,14 +96,14 @@ console.log(JSON.stringify({ matrix, parser, flap, resolved }));
         # off blocks everything including approvals and incidents
         self.assertFalse(any(m["off"].values()))
 
-        # decisions allows approvals, incidents, briefings, task_review, schedule_escalation
-        for k in ("approval", "incident_open", "incident_resolve", "daily_briefing", "task_review", "schedule_escalation"):
+        # decisions allows approvals, incidents, briefings only
+        for k in ("approval", "incident_open", "incident_resolve", "daily_briefing"):
             self.assertTrue(m["decisions"][k], f"decisions should allow {k}")
-        for k in ("proactive", "direct_reply", "first_window_reply", "second_window_msg", "system_msg"):
+        for k in ("task_review", "schedule_escalation", "proactive", "direct_reply", "first_window_reply", "second_window_msg", "system_msg"):
             self.assertFalse(m["decisions"][k], f"decisions should block {k}")
 
         # focus adds direct replies + first window reply (non-system, non-proactive)
-        for k in ("approval", "incident_open", "incident_resolve", "daily_briefing", "direct_reply", "first_window_reply"):
+        for k in ("approval", "incident_open", "incident_resolve", "daily_briefing", "task_review", "schedule_escalation", "direct_reply", "first_window_reply"):
             self.assertTrue(m["focus"][k], f"focus should allow {k}")
         for k in ("proactive", "second_window_msg", "system_msg"):
             self.assertFalse(m["focus"][k], f"focus should block {k}")
@@ -140,7 +140,7 @@ console.log(JSON.stringify({ matrix, parser, flap, resolved }));
         self.assertEqual(data["resolved"]["default_inherit"], "focus")
 
 
-class NotifyModeIntegrationTests(unittest.TestCase):
+class NotifyModeBrokerCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tempdir.name) / "peers.db"
@@ -148,6 +148,8 @@ class NotifyModeIntegrationTests(unittest.TestCase):
         self.streams: list[SSEClient] = []
         self.process: subprocess.Popen[bytes] | None = None
         self.start_broker()
+
+    extra_env: dict[str, str] = {}
 
     def start_broker(self) -> None:
         self.port = _free_port()
@@ -158,6 +160,7 @@ class NotifyModeIntegrationTests(unittest.TestCase):
             CLAUDE_PEERS_DB=str(self.db_path),
             CLAUDE_PEERS_HUB_TOKEN=TOKEN,
             CLAUDE_PEERS_STALE_TIMEOUT_MS="60000",
+            **self.extra_env,
         )
         self.process = subprocess.Popen(
             ["bun", str(BROKER_PATH)],
@@ -239,6 +242,8 @@ class NotifyModeIntegrationTests(unittest.TestCase):
         res = self.req("POST", "/api/peers", {"alias": alias, "role": "human"}, status=201)
         return res["id"]
 
+
+class NotifyModeIntegrationTests(NotifyModeBrokerCase):
     def test_hubbot_notify_mode_no_premature_row_and_default_setting(self) -> None:
         self.assertIsNone(self.stored_setting("hubbot_notify_muted"))
         self.assertIsNone(self.stored_setting("hubbot_notify_mode"))
@@ -529,12 +534,114 @@ class NotifyModeIntegrationTests(unittest.TestCase):
         self.assertEqual(len(resolved_list), 1)
         self.assertEqual(resolved_list[0]["resolved_by"], bot_b)
 
+    def test_muted_bot_cannot_swallow_incident(self) -> None:
+        human_id = self._create_human()
+        muted = self._create_bot("MutedBot")
+        audible = self._create_bot("AudibleBot")
+        self.req("PATCH", f"/api/peers/{muted}", {"notify_mode": "off"})
+        self.req("PATCH", f"/api/peers/{audible}", {"notify_mode": "decisions"})
+        alerts = self.open_alerts()
+        self.req("POST", "/api/messages", {"from_id": muted, "to_id": human_id, "text": "[장애] 결제"}, status=201)
+        alerts.assert_no_event(0.25)
+        self.assertEqual(self.req("GET", "/api/incidents")["incidents"], [])
+        m = self.req("POST", "/api/messages", {"from_id": audible, "to_id": human_id, "text": "[장애] 결제"}, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual((ev, payload["id"]), ("message", m["id"]))
+
+    def test_stale_open_incident_rings_again_and_unknown_resolve_rings_once(self) -> None:
+        human_id = self._create_human()
+        bot = self._create_bot("WatchBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "decisions"})
+        alerts = self.open_alerts()
+
+        def send(text: str) -> int:
+            return self.req("POST", "/api/messages", {"from_id": bot, "to_id": human_id, "text": text}, status=201)["id"]
+
+        first = send("[장애] 검색")
+        self.assertEqual(alerts.next_event()[1]["id"], first)
+        send("[장애] 검색")
+        alerts.assert_no_event(0.25)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE hub_open_incidents SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 hours')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        again = send("[장애] 검색")
+        self.assertEqual(alerts.next_event()[1]["id"], again)
+
+        unknown = send("[장애해소] 이름이 다른 서비스")
+        self.assertEqual(alerts.next_event()[1]["id"], unknown)
+        send("[장애해소] 이름이 다른 서비스")
+        alerts.assert_no_event(0.25)
+
+    def test_review_wait_rings_in_focus_not_in_decisions(self) -> None:
+        bot = self._create_bot("Worker")
+        for mode, rings in (("decisions", False), ("focus", True)):
+            self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": mode})
+            task = self.req("POST", "/api/tasks", {"title": f"검토 {mode}", "assignees": [bot]}, status=201)
+            task_id = (task.get("task") or task)["id"]
+            alerts = self.open_alerts()
+            self.req("PATCH", f"/api/tasks/{task_id}", {"status": "review", "by": bot})
+            if rings:
+                self.assertEqual(alerts.next_event()[0], "task_review")
+            else:
+                alerts.assert_no_event(0.25)
+
     def test_web_four_tier_pill_contract(self) -> None:
         html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
         self.assertIn("ktm-notify-mode-seg", html)
         self.assertIn("setPeerNotifyMode", html)
         self.assertIn("syncNotifyModeSegmentedControl", html)
         self.assertNotIn("<select id=\"ktmNotifyMode", html)
+
+
+class WatchedHostOutageTests(NotifyModeBrokerCase):
+    """A watched host rings once when it goes silent and once when it is back."""
+
+    extra_env = {"OUTAGE_OFFLINE_THRESHOLD_MS": "1500"}
+
+    def _set_host(self, host_id: str, status: str, seen: str) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute(
+                "UPDATE peers SET status = ?, last_seen = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) WHERE id = ?",
+                (status, seen, host_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _sweep(self) -> None:
+        time.sleep(1.6)  # hub uptime must pass the threshold too
+        self.req("GET", "/api/peers")
+
+    def test_watched_host_rings_once_per_transition(self) -> None:
+        self._create_human()
+        watched = self._create_bot("Mac-Host")
+        ignored = self._create_bot("Sleepy-Host")
+        self.req("PATCH", "/api/hubbot/notify-mode", {"notify_mode": "decisions"})
+        self.req("PATCH", "/api/settings", {"outage_watch_host_ids": ["nope"]}, status=400)
+        saved = self.req("PATCH", "/api/settings", {"outage_watch_host_ids": [watched]})
+        self.assertEqual(saved["outage_watch_host_ids"], [watched])
+        alerts = self.open_alerts()
+        for host in (watched, ignored):
+            self._set_host(host, "offline", "-1 hours")
+
+        self._sweep()
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertTrue(payload["text"].startswith("[장애] Mac-Host 연결\n0분째"), payload["text"])
+        self._sweep()
+        alerts.assert_no_event(0.25)
+
+        self._set_host(watched, "online", "0 seconds")
+        self._sweep()
+        self.assertTrue(alerts.next_event()[1]["text"].startswith("[장애해소] Mac-Host 연결"))
+        self._sweep()
+        alerts.assert_no_event(0.25)
 
 
 if __name__ == "__main__":

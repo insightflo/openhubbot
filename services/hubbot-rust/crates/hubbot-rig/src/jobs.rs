@@ -1,5 +1,7 @@
 use crate::engine::{PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals};
-use crate::live_turn::{LiveTurnRegistry, TurnLiveSnapshot, clean_fragment, tool_phase_label};
+use crate::live_turn::{
+    LiveTurnRegistry, TurnLiveSnapshot, TurnLiveTelemetry, clean_fragment, tool_phase_label,
+};
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
@@ -1514,6 +1516,7 @@ impl WorkSessionPool {
         &self,
         mut input: HubBotJobInput,
         token: CancellationToken,
+        telemetry: &TurnLiveTelemetry,
         handle: JoinHandle<O>,
     ) -> Result<HubBotJobRecord, JobsError>
     where
@@ -1526,7 +1529,7 @@ impl WorkSessionPool {
             insert_job_row(&conn, &input, HubBotJobStatus::Running, true)?
         };
         let (steering_tx, steering_rx) = mpsc::channel(STEERING_CHANNEL_CAPACITY);
-        drop(steering_rx);
+        telemetry.attach_steering(steering_rx);
         self.inner.lock_running().insert(
             id,
             RunningJob {
@@ -1654,8 +1657,9 @@ impl WorkSessionPool {
         self.inner.require_job(id)
     }
 
-    /// Append a follow-up instruction durably and deliver it to the live job
-    /// steering channel when the job is queued or running.
+    /// Deliver a follow-up instruction to the live job steering channel, then
+    /// record it durably. An instruction the job can no longer take is refused
+    /// and never recorded, so the row lists only what the job received.
     pub fn steer_job(&self, id: i64, message: &str) -> Result<(), JobsError> {
         let message = message.trim();
         if message.is_empty() {
@@ -1663,18 +1667,8 @@ impl WorkSessionPool {
                 "steering message must not be empty".to_owned(),
             ));
         }
-        {
-            let conn = self.inner.lock_db();
-            let current = query_optional_record(&conn, id)?.ok_or(JobsError::NotFound(id))?;
-            if current.is_terminal() {
-                return Err(JobsError::NotActive(id));
-            }
-            let mut notes = current.steering_notes();
-            notes.push(message.to_owned());
-            conn.execute(
-                "UPDATE hubbot_jobs SET steering_notes_json = ? WHERE id = ?",
-                params![serde_json::to_string(&notes)?, id],
-            )?;
+        if self.inner.require_job(id)?.is_terminal() {
+            return Err(JobsError::NotActive(id));
         }
 
         let sender = self
@@ -1701,7 +1695,17 @@ impl WorkSessionPool {
                     format!("job {id} steering channel is closed")
                 }
             })
-        })
+        })?;
+
+        let conn = self.inner.lock_db();
+        let current = query_optional_record(&conn, id)?.ok_or(JobsError::NotFound(id))?;
+        let mut notes = current.steering_notes();
+        notes.push(message.to_owned());
+        conn.execute(
+            "UPDATE hubbot_jobs SET steering_notes_json = ? WHERE id = ?",
+            params![serde_json::to_string(&notes)?, id],
+        )?;
+        Ok(())
     }
 
     /// Cancel a queued or running job. Queued jobs are removed from the FIFO;
@@ -4075,6 +4079,7 @@ mod tests {
             .register_detached(
                 HubBotJobInput::background("foreground work", "prompt"),
                 token,
+                &TurnLiveTelemetry::new("direct:hubbot", None),
                 handle,
             )
             .expect("register");
