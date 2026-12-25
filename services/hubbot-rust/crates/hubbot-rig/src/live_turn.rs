@@ -10,13 +10,13 @@
 //! copies, and releases; a guard is never held across `.await`.
 
 use crate::config::HubBotConfig;
+use crate::jobs::WorkingPlan;
 use crate::llm::{LlmFailoverEvent, scope_failover_observer};
 use crate::redact::SecretRedactor;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// A failover older than this no longer describes the current provider health,
@@ -32,37 +32,109 @@ pub struct WaitingBotState {
     pub since: Instant,
 }
 
-/// Mid-flight instructions for a turn that was adopted by the job pool.
-enum TurnSteering {
-    /// Still an ordinary chat turn: nobody can steer it yet.
-    Detached,
-    Attached(mpsc::Receiver<String>),
-    /// The turn has settled on its final answer and takes no more input.
+/// Instructions a job accepts before they are applied.
+const STEERING_CAPACITY: usize = 64;
+
+/// Why an instruction could not be delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteeringRefused {
+    Full,
     Closed,
 }
 
-/// Take every waiting instruction; blank ones are dropped.
-pub(crate) fn drain_steering(receiver: &mut mpsc::Receiver<String>) -> Vec<String> {
-    std::iter::from_fn(|| receiver.try_recv().ok())
-        .filter(|note| !note.trim().is_empty())
-        .collect()
+/// Mid-flight instructions of one job. One lock covers "is anything waiting"
+/// and "stop accepting", so an accepted note is never lost and a job that
+/// keeps working never refuses one.
+#[derive(Default)]
+struct SteeringQueue {
+    notes: Vec<String>,
+    closed: bool,
 }
 
-/// Take waiting instructions before a turn ends. With none waiting the channel
-/// closes, so a later sender gets an error instead of a silently lost note.
-pub(crate) fn drain_steering_or_close(receiver: &mut mpsc::Receiver<String>) -> Vec<String> {
-    let notes = drain_steering(receiver);
-    if !notes.is_empty() {
-        return notes;
+fn lock_steering(queue: &Mutex<SteeringQueue>) -> MutexGuard<'_, SteeringQueue> {
+    queue.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Create the two ends of one job's instruction queue.
+pub fn steering_channel() -> (SteeringSender, SteeringReceiver) {
+    let queue = Arc::new(Mutex::new(SteeringQueue::default()));
+    (SteeringSender(Arc::clone(&queue)), SteeringReceiver(queue))
+}
+
+#[derive(Clone)]
+pub struct SteeringSender(Arc<Mutex<SteeringQueue>>);
+
+impl SteeringSender {
+    pub fn send(&self, note: &str) -> Result<(), SteeringRefused> {
+        let mut queue = lock_steering(&self.0);
+        if queue.closed {
+            return Err(SteeringRefused::Closed);
+        }
+        if queue.notes.len() >= STEERING_CAPACITY {
+            return Err(SteeringRefused::Full);
+        }
+        queue.notes.push(note.to_owned());
+        Ok(())
     }
-    receiver.close();
-    // A note sent between the drain and the close still has to be honoured.
-    drain_steering(receiver)
+}
+
+/// Reading end; dropping it refuses every later instruction.
+pub struct SteeringReceiver(Arc<Mutex<SteeringQueue>>);
+
+impl SteeringReceiver {
+    /// Take every waiting instruction.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut lock_steering(&self.0).notes)
+    }
+
+    /// Take waiting instructions, or stop accepting when there are none.
+    fn take_or_close(&self) -> Vec<String> {
+        let mut queue = lock_steering(&self.0);
+        let notes = std::mem::take(&mut queue.notes);
+        queue.closed = notes.is_empty();
+        notes
+    }
+}
+
+impl Drop for SteeringReceiver {
+    fn drop(&mut self) {
+        lock_steering(&self.0).closed = true;
+    }
 }
 
 /// Prompt line that carries mid-flight instructions into the next round.
 pub(crate) fn steering_prompt(notes: &[String]) -> String {
     format!("[작업 중 추가 지시]\n{}", notes.join("\n"))
+}
+
+/// Upper bound on direction checks per job, so a long job stays cheap.
+const MAX_DIRECTION_CHECKS: usize = 4;
+
+/// What the job card in chat needs from the running turn.
+#[derive(Default)]
+struct JobCardState {
+    /// Chat message that asked for this work.
+    request_message_id: Option<i64>,
+    /// A person asked for this work and may be watching its card.
+    watched: bool,
+    /// Last plan this turn itself wrote; the room's older plan is not ours.
+    plan: Option<WorkingPlan>,
+    plan_requested: bool,
+    direction_checks: usize,
+    /// Moves on when the person's input outdates a running check.
+    direction_epoch: u64,
+    direction_check_running: bool,
+    /// Steps and findings covered by the last direction check.
+    checked_steps: Option<String>,
+    off_request: Option<String>,
+    /// Finding the working model has not been told about yet.
+    pending_direction_note: Option<String>,
+}
+
+/// One reserved direction check: the plan to judge and the input it is based on.
+pub(crate) struct DirectionCheckTicket {
+    pub(crate) plan: WorkingPlan,
+    pub(crate) epoch: u64,
 }
 
 struct TurnLiveState {
@@ -83,7 +155,10 @@ struct TurnLiveState {
     last_user_visible_at: Instant,
     last_progress_text: Option<String>,
     cancellation: CancellationToken,
-    steering: TurnSteering,
+    /// `None` while an ordinary chat turn cannot be steered, or once it ended.
+    steering: Option<SteeringReceiver>,
+    steering_closed: bool,
+    job: JobCardState,
     /// LLM settings of the running loop, so the watchdog can build a client.
     /// Holds credentials: this struct intentionally implements no `Debug`.
     heartbeat_config: Option<HubBotConfig>,
@@ -162,7 +237,9 @@ impl TurnLiveTelemetry {
                 last_user_visible_at: now,
                 last_progress_text: None,
                 cancellation: CancellationToken::new(),
-                steering: TurnSteering::Detached,
+                steering: None,
+                steering_closed: false,
+                job: JobCardState::default(),
                 heartbeat_config: None,
             })),
         }
@@ -212,37 +289,154 @@ impl TurnLiveTelemetry {
     }
 
     /// Let the job pool deliver mid-flight instructions to this turn.
-    pub(crate) fn attach_steering(&self, receiver: mpsc::Receiver<String>) {
+    pub(crate) fn attach_steering(&self, receiver: SteeringReceiver) {
         let mut state = self.lock();
-        if matches!(state.steering, TurnSteering::Detached) {
-            state.steering = TurnSteering::Attached(receiver);
+        if !state.steering_closed {
+            state.steering = Some(receiver);
         }
     }
 
     /// Instructions that arrived since the previous round.
     pub(crate) fn take_steering(&self) -> Vec<String> {
-        match &mut self.lock().steering {
-            TurnSteering::Attached(receiver) => drain_steering(receiver),
-            TurnSteering::Detached | TurnSteering::Closed => Vec::new(),
-        }
+        self.collect_steering(SteeringReceiver::take)
     }
 
     /// Last look before the final answer; an empty result closes steering.
     pub(crate) fn take_steering_or_close(&self) -> Vec<String> {
+        self.collect_steering(SteeringReceiver::take_or_close)
+    }
+
+    fn collect_steering(&self, take: impl FnOnce(&SteeringReceiver) -> Vec<String>) -> Vec<String> {
         let mut state = self.lock();
-        let notes = match &mut state.steering {
-            TurnSteering::Attached(receiver) => drain_steering_or_close(receiver),
-            TurnSteering::Detached | TurnSteering::Closed => Vec::new(),
-        };
-        if notes.is_empty() {
-            state.steering = TurnSteering::Closed;
+        let notes = state.steering.as_ref().map(take).unwrap_or_default();
+        if !notes.is_empty() {
+            // A check that began before these instructions judges the old goal.
+            state.job.direction_epoch += 1;
+            state.job.pending_direction_note = None;
         }
         notes
     }
 
     /// Refuse further instructions; the turn is over.
     pub(crate) fn close_steering(&self) {
-        self.lock().steering = TurnSteering::Closed;
+        let mut state = self.lock();
+        state.steering = None;
+        state.steering_closed = true;
+    }
+
+    pub(crate) fn set_request_message_id(&self, message_id: Option<i64>) {
+        self.lock().job.request_message_id = message_id;
+    }
+
+    pub(crate) fn request_message_id(&self) -> Option<i64> {
+        self.lock().job.request_message_id
+    }
+
+    pub(crate) fn set_watched(&self, watched: bool) {
+        self.lock().job.watched = watched;
+    }
+
+    pub(crate) fn job_id(&self) -> Option<i64> {
+        self.lock().job_id
+    }
+
+    pub(crate) fn set_job_plan(&self, plan: WorkingPlan) {
+        self.lock().job.plan = Some(plan);
+    }
+
+    pub(crate) fn job_plan(&self) -> Option<WorkingPlan> {
+        self.lock().job.plan.clone()
+    }
+
+    /// Whether a watched job has worked for `after_rounds` rounds without a
+    /// plan. Answers `true` once, so the model is asked a single time.
+    pub(crate) fn should_request_plan(&self, after_rounds: usize) -> bool {
+        let mut state = self.lock();
+        let due = state.job_id.is_some()
+            && state.job.watched
+            && state.job.plan.is_none()
+            && !state.job.plan_requested
+            && state.round >= after_rounds;
+        state.job.plan_requested |= due;
+        due
+    }
+
+    /// Reserve one direction check for the current plan. `None` when the job
+    /// is unwatched, still young, already being checked, or out of checks.
+    pub(crate) fn begin_direction_check(&self, after: Duration) -> Option<DirectionCheckTicket> {
+        let mut state = self.lock();
+        if state.job_id.is_none() || !state.job.watched || state.started_at.elapsed() < after {
+            return None;
+        }
+        let job = &mut state.job;
+        if job.direction_check_running || job.direction_checks >= MAX_DIRECTION_CHECKS {
+            return None;
+        }
+        let plan = job.plan.clone().filter(|plan| plan.phase == "active")?;
+        let steps = plan
+            .steps
+            .iter()
+            .map(|step| format!("{}\u{1f}{:?}\n", step.content, step.evidence))
+            .collect::<String>();
+        if job.checked_steps.as_ref() == Some(&steps) {
+            return None;
+        }
+        job.checked_steps = Some(steps);
+        job.direction_checks += 1;
+        job.direction_check_running = true;
+        Some(DirectionCheckTicket {
+            plan,
+            epoch: job.direction_epoch,
+        })
+    }
+
+    /// Settle a check with its verdict: `None` when it reached none. `store`
+    /// gets the finding to show, with whether the job is off the request now.
+    /// It runs under this turn's lock, so it cannot overtake or be overtaken
+    /// by [`Self::accept_direction`]. A verdict that the person has answered
+    /// or outdated since the check began is dropped.
+    pub(crate) fn finish_direction_check(
+        &self,
+        epoch: u64,
+        verdict: Option<Option<String>>,
+        store: impl FnOnce(bool, String),
+    ) {
+        let mut state = self.lock();
+        let job = &mut state.job;
+        job.direction_check_running = false;
+        if job.direction_epoch != epoch {
+            // Nothing judged the current steps against the newest input yet.
+            job.checked_steps = None;
+            return;
+        }
+        match verdict {
+            Some(Some(finding)) => {
+                job.off_request = Some(finding.clone());
+                job.pending_direction_note = Some(finding.clone());
+                store(true, finding);
+            }
+            Some(None) => {
+                job.pending_direction_note = None;
+                if let Some(finding) = job.off_request.take() {
+                    store(false, finding);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The person said the off-request part is fine. `store` records it under
+    /// the same lock as [`Self::finish_direction_check`].
+    pub(crate) fn accept_direction<T>(&self, store: impl FnOnce() -> T) -> T {
+        let mut state = self.lock();
+        state.job.direction_epoch += 1;
+        state.job.off_request = None;
+        state.job.pending_direction_note = None;
+        store()
+    }
+
+    pub(crate) fn take_direction_note(&self) -> Option<String> {
+        self.lock().job.pending_direction_note.take()
     }
 
     pub fn set_round(&self, round: usize, max_rounds: usize) {
@@ -333,6 +527,14 @@ pub(crate) fn note_retry() {
     let _ = CURRENT_TURN.try_with(TurnLiveTelemetry::record_retry);
 }
 
+/// Chat message that started the current turn, if any.
+pub(crate) fn current_request_message_id() -> Option<i64> {
+    CURRENT_TURN
+        .try_with(TurnLiveTelemetry::request_message_id)
+        .ok()
+        .flatten()
+}
+
 /// Whether `telemetry` belongs to the turn running on this task.
 fn is_current_turn(telemetry: &TurnLiveTelemetry) -> bool {
     CURRENT_TURN
@@ -385,6 +587,14 @@ impl LiveTurnRegistry {
             .collect()
     }
 
+    /// Live handle of one running job.
+    pub(crate) fn for_job(&self, job_id: i64) -> Option<TurnLiveTelemetry> {
+        self.entries()
+            .iter()
+            .find(|(_, telemetry)| telemetry.job_id() == Some(job_id))
+            .map(|(_, telemetry)| telemetry.clone())
+    }
+
     pub fn clear_waiting_on_bot(&self, bot_id: &str) {
         for (_, telemetry) in self.entries().iter() {
             telemetry.clear_waiting_on_bot(bot_id);
@@ -407,6 +617,20 @@ impl Drop for LiveTurnGuard {
                 .unwrap_or_else(|error| error.into_inner())
                 .retain(|(key, _)| *key != self.key);
         }
+    }
+}
+
+/// Stable activity key for a tool; clients turn it into words.
+pub(crate) fn tool_activity(tool_name: Option<&str>) -> &'static str {
+    match tool_name {
+        None => "thinking",
+        Some("list_reports" | "get_report") => "reports",
+        Some("search_messages" | "read_room_messages") => "history",
+        Some("list_shared_states" | "search_ledger") => "ledger",
+        Some("ask_bot_status" | "send_message_to_bot") => "bot",
+        Some("web_fetch" | "web_search") => "web",
+        Some("todo_write") => "planning",
+        Some(_) => "working",
     }
 }
 
@@ -434,4 +658,108 @@ pub fn clean_fragment(value: &str, max_chars: usize) -> String {
         .filter(|ch| !matches!(ch, '[' | ']'))
         .take(max_chars)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::WorkingPlanStep;
+
+    fn plan(step: &str) -> WorkingPlan {
+        WorkingPlan {
+            scope_key: "job:1".to_owned(),
+            instance_id: "wp-1".to_owned(),
+            goal: "목표".to_owned(),
+            phase: "active".to_owned(),
+            blocked_reason: None,
+            steps: vec![WorkingPlanStep {
+                content: step.to_owned(),
+                status: "in_progress".to_owned(),
+                owner_bot_id: None,
+                evidence: None,
+            }],
+            facts: Vec::new(),
+            linked_mission_id: None,
+            revision: 1,
+            updated_at: 0,
+        }
+    }
+
+    fn watched_job(step: &str) -> TurnLiveTelemetry {
+        let telemetry = TurnLiveTelemetry::new("direct:hubbot", Some(1));
+        telemetry.set_watched(true);
+        telemetry.set_job_plan(plan(step));
+        telemetry
+    }
+
+    #[test]
+    fn a_job_that_takes_a_late_instruction_keeps_taking_them() {
+        let (sender, receiver) = steering_channel();
+        let telemetry = watched_job("a");
+        telemetry.attach_steering(receiver);
+        sender.send("첫 지시").expect("open");
+        assert_eq!(telemetry.take_steering_or_close(), ["첫 지시"]);
+        sender.send("둘째 지시").expect("still working, still open");
+        assert_eq!(telemetry.take_steering_or_close(), ["둘째 지시"]);
+        assert!(telemetry.take_steering_or_close().is_empty());
+        assert_eq!(sender.send("늦음"), Err(SteeringRefused::Closed));
+    }
+
+    #[test]
+    fn a_verdict_older_than_the_persons_answer_is_dropped() {
+        let telemetry = watched_job("a");
+        let ticket = telemetry
+            .begin_direction_check(Duration::ZERO)
+            .expect("due");
+        telemetry.accept_direction(|| {});
+        telemetry.finish_direction_check(
+            ticket.epoch,
+            Some(Some("벗어남".to_owned())),
+            |_, _| panic!("an answered finding must not come back"),
+        );
+        assert_eq!(telemetry.take_direction_note(), None);
+        // The same steps may be judged again, now with the person's answer.
+        assert!(telemetry.begin_direction_check(Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn a_new_instruction_outdates_a_running_check() {
+        let (sender, receiver) = steering_channel();
+        let telemetry = watched_job("a");
+        telemetry.attach_steering(receiver);
+        let ticket = telemetry
+            .begin_direction_check(Duration::ZERO)
+            .expect("due");
+        sender.send("여행 글감으로 바꿔줘").expect("open");
+        assert_eq!(telemetry.take_steering().len(), 1);
+        telemetry.finish_direction_check(
+            ticket.epoch,
+            Some(Some("벗어남".to_owned())),
+            |_, _| panic!("the check judged the old request"),
+        );
+        assert_eq!(telemetry.take_direction_note(), None);
+    }
+
+    #[test]
+    fn checks_are_bounded_and_a_failed_one_changes_nothing() {
+        let telemetry = watched_job("0");
+        for index in 0..MAX_DIRECTION_CHECKS {
+            telemetry.set_job_plan(plan(&index.to_string()));
+            let ticket = telemetry
+                .begin_direction_check(Duration::ZERO)
+                .expect("due");
+            assert!(
+                telemetry.begin_direction_check(Duration::ZERO).is_none(),
+                "one at a time"
+            );
+            telemetry.finish_direction_check(ticket.epoch, None, |_, _| panic!("no verdict"));
+            assert!(
+                telemetry.begin_direction_check(Duration::ZERO).is_none(),
+                "the same steps are judged once"
+            );
+        }
+        telemetry.set_job_plan(plan("more"));
+        assert!(telemetry.begin_direction_check(Duration::ZERO).is_none());
+        assert_eq!(telemetry.take_direction_note(), None);
+    }
 }

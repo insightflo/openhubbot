@@ -1850,7 +1850,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "content": str_schema("단계 내용(160자 이내)"),
+                                "content": str_schema("사용자의 작업 카드에 그대로 보이는 단계 이름. 도구 이름 없이 쉬운 말로(160자 이내)"),
                                 "status": str_schema("pending, in_progress, blocked, completed 중 하나"),
                                 "owner_bot_id": opt_str_schema("담당 봇의 안정적인 peer id"),
                                 "evidence": opt_str_schema("검증된 근거(240자 이내)"),

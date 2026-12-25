@@ -2401,7 +2401,7 @@ function rustRuntimeUnavailableResponse(): Response {
 
 function hubBotJobsQuery(url: URL): string {
   const params = new URLSearchParams();
-  for (const key of ["status", "limit"]) {
+  for (const key of ["status", "limit", "view"]) {
     const value = url.searchParams.get(key);
     if (value !== null && value.trim()) params.set(key, value);
   }
@@ -2413,11 +2413,14 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
   const runtime = hubBotRuntime();
   const timeoutMs = hubBotRustTimeoutMs(5_000);
   if (sub === "/jobs" && method === "GET") {
+    const cardView = url.searchParams.get("view")?.trim() === "card";
     if (runtime !== "rust") {
       return Response.json({ ok: true, jobs: [], runtime: "bun" }, { headers: { "Cache-Control": "no-store" } });
     }
     const result = await callRustHubBot<unknown>("GET", `/internal/jobs${hubBotJobsQuery(url)}`, undefined, { timeoutMs });
     if (!result.ok || result.status >= 500) {
+      // An empty list would read as "every job ended" and drop live cards.
+      if (cardView) return rustRuntimeUnavailableResponse();
       return Response.json({ ok: true, jobs: [], runtime: "rust" }, { headers: { "Cache-Control": "no-store" } });
     }
     return Response.json(result.data, { status: result.status, headers: { "Cache-Control": "no-store" } });

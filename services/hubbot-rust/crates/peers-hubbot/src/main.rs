@@ -326,6 +326,8 @@ async fn handle_clear_outreach(
 struct JobsQuery {
     status: Option<String>,
     limit: Option<usize>,
+    /// `card` returns the compact rows behind the job cards in chat.
+    view: Option<String>,
 }
 
 async fn list_jobs(
@@ -341,6 +343,18 @@ async fn list_jobs(
         })
         .transpose()?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    if query.view.as_deref() == Some("card") {
+        let result = state.engine.pool().job_cards(limit).map_err(|error| {
+            tracing::error!(error = %error, "failed to list HubBot job cards");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "job_list_failed")
+        })?;
+        return Ok(Json(json!({
+            "ok": true,
+            "cards": result.cards,
+            "pending": result.pending,
+            "runtime": "rust-rig",
+        })));
+    }
     let jobs = state
         .engine
         .pool()
@@ -409,6 +423,9 @@ async fn create_job(
 struct MessageJobRequest {
     message: Option<String>,
     text: Option<String>,
+    /// The message says the part a direction check flagged is fine.
+    #[serde(default)]
+    accept_direction: bool,
 }
 
 async fn message_job(
@@ -434,6 +451,13 @@ async fn message_job(
         .pool()
         .steer_job(id, &message)
         .map_err(|error| job_error_response(error, "job_message_failed"))?;
+    if request.accept_direction {
+        state
+            .engine
+            .pool()
+            .accept_job_direction(id)
+            .map_err(|error| job_error_response(error, "job_message_failed"))?;
+    }
     let job = get_job_or_error(&state, id)?;
     Ok(Json(json!({"ok": true, "job": job})))
 }

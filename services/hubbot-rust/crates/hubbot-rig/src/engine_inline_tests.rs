@@ -12414,6 +12414,7 @@ async fn empty_ok_text_after_meter_strip_uses_silent_fallback() {
 }
 
 include!("engine_handoff_tests.rs");
+include!("engine_job_card_tests.rs");
 include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
@@ -15788,6 +15789,7 @@ async fn heartbeat_cancelled_during_generation_never_posts_before_close() {
             progress_heartbeat_initial_ms: 20,
             progress_heartbeat_interval_ms: 10_000,
             progress_heartbeat_max_count: 1,
+            direction_check_after_ms: 45_000,
         },
         &progress,
         broker,
