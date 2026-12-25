@@ -1029,6 +1029,7 @@ function openKtmBotPanel(triggerEl = null) {
   showToast(t('봇 1:1·주제방·그룹 대화방에서만 봇 관리 패널을 열 수 있습니다.', 'The bot manager panel is available in bot, topic room, and group rooms.'), 'warn');
   return;
  }
+ if (typeof closeJobPanel === 'function') closeJobPanel(false);
  botPanelState.open = true;
  botPanelState.returnFocus = triggerEl || document.activeElement;
  if (typeof setMessengerSplitMode === 'function') setMessengerSplitMode('off', true);

@@ -166,6 +166,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  const needsMessageRebuild = scrollToBottom || log.dataset.renderSig !== msgSig;
  if (!needsMessageRebuild) {
   syncTypingHost(log, typingPeers);
+  if (typeof syncJobCards === 'function') syncJobCards(cfg, timeline);
   const didAutoJumpNoRebuild = maybeAutoJumpToUnanswered(cfg, timeline, unansweredIds);
   if (!didAutoJumpNoRebuild && wasNearBottom) log.scrollTop = log.scrollHeight;
   if (typeof renderThreadDrawerIfOpen === 'function') renderThreadDrawerIfOpen();
@@ -664,6 +665,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  }
  if (existingTypingHost) log.append(existingTypingHost);
  syncTypingHost(log, typingPeers);
+ if (typeof syncJobCards === 'function') syncJobCards(cfg, timeline);
  if (typeof syncKtmRoomSearchHighlights === 'function') syncKtmRoomSearchHighlights(false);
  const didAutoJump = maybeAutoJumpToUnanswered(cfg, timeline, unansweredIds);
  const didUnreadJump = typeof maybeScrollToUnreadDividerOnOpen === 'function' && maybeScrollToUnreadDividerOnOpen(cfg, log, scrollToBottom, didAutoJump);

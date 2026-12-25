@@ -325,6 +325,21 @@
    <div id="ktmSplitRoomMessages" class="ktm-split-list"></div>
   </div>
  </aside>
+ <aside id="ktmJobPanel" class="job-panel" aria-label="작업 진행" hidden>
+  <header class="job-panel-head">
+   <h2 id="ktmJobPanelTitle"></h2>
+   <button type="button" id="ktmJobStopBtn" class="job-panel-stop">멈추기</button>
+   <button type="button" id="ktmJobPanelClose" class="job-panel-close" aria-label="작업 진행 닫기">×</button>
+  </header>
+  <div id="ktmJobPanelBody" class="job-panel-body"></div>
+  <div class="job-panel-foot">
+   <p id="ktmJobError" class="job-panel-error" role="alert" hidden></p>
+   <form id="ktmJobForm">
+    <input id="ktmJobInput" type="text" autocomplete="off" maxlength="500" aria-label="이 작업에 전할 말" placeholder="이 작업에 전할 말…">
+    <button type="submit" id="ktmJobSendBtn" class="primary">전하기</button>
+   </form>
+  </div>
+ </aside>
  <aside id="ktmBotPanel" class="ktm-bot-panel" hidden aria-label="Bot inspector"></aside>
  <aside id="ktmThreadDrawer" class="ktm-thread-drawer" aria-label="답장 스레드" hidden>
   <header class="ktm-thread-head">
