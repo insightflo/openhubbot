@@ -5351,6 +5351,8 @@ async function handleHubBotMemoryBundleRoute(req: Request, url: URL, method: str
   const noStore: Record<string, string> = { "Cache-Control": "no-store" };
   const secrets = hubBotRustSecretValues();
   const detect = (text: string) => detectSecretOrPii(text, secrets, redactSecrets);
+  const detectPoison = (m: { title: string; rule: string; evidence: string }) =>
+    detectPromptPoison(`${m.title}\n${m.rule}\n${m.evidence}`);
   if (method === "GET") {
     const flag = (name: string) => ["1", "true"].includes(url.searchParams.get(name) ?? "");
     const bundle = exportMemoryBundle(hubBotOps.listMemories(false), {
@@ -5360,6 +5362,7 @@ async function handleHubBotMemoryBundleRoute(req: Request, url: URL, method: str
       include_defaults: flag("include_defaults"),
       include_flagged: flag("include_flagged"),
       kind: url.searchParams.get("kind") ?? undefined,
+      detectPoisonFn: detectPoison,
     });
     if (!bundle.ok) return Response.json({ ok: false, error: bundle.error }, { status: bundle.status, headers: noStore });
     if (flag("download")) {
@@ -5370,6 +5373,7 @@ async function handleHubBotMemoryBundleRoute(req: Request, url: URL, method: str
   // Raw text first: the byte cap is enforced before any JSON.parse.
   const plan = validateMemoryImportBundle(await req.text().catch(() => ""), hubBotOps.listMemories(false), {
     detectSecretOrPii: detect,
+    detectPoisonFn: detectPoison,
   });
   if (!plan.ok) return Response.json({ ok: false, error: plan.error }, { status: plan.status, headers: noStore });
   const created = plan.dry_run ? [] : hubBotOps.importMemoriesTransactional(plan.accepted);
