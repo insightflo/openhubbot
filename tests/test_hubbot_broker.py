@@ -866,8 +866,12 @@ class NoBrainGuidedReplyTests(HubBotBrokerTestCase):
         self.assertEqual(status, 200, payload)
         onboarding = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
         self._assert_guided(onboarding)
-        self.assertIn("첫 봇 연결", onboarding)
-        self.assertIn("허브봇과 시작하기", onboarding)
+        self.assertIn("⬜ 1. AI 두뇌 연결", onboarding)
+        self.assertIn("⬜ 2. 첫 봇 연결", onboarding)
+        self.assertIn("설정 진행 0/5 · 다음 단계: AI 두뇌 연결", onboarding)
+        self.assertIn("허브봇 설정", onboarding)
+        self.assertIn("봇부터 연결하셔도 돼요.", onboarding)
+        self.assertIn("봇 연결 방법 알려줘", onboarding)
         connect = self.ask_hubbot(human, "봇 연결 방법 알려줘", timeout=15.0)["text"]
         self._assert_guided(connect)
         for keyword in ("앱봇", "클라우드 봇", "내 PC·서버 봇", "AI 데스크톱 앱"):
@@ -895,8 +899,36 @@ class NoBrainGuidedReplyTests(HubBotBrokerTestCase):
         self.assertNotIn("Owner", status_text)
         onboarding = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
         self._assert_guided(onboarding)
-        self.assertIn("✅ 1. 첫 봇 연결", onboarding)
-        self.assertIn("AI 두뇌 연결", onboarding)
+        self.assertIn("⬜ 1. AI 두뇌 연결", onboarding)
+        self.assertIn("✅ 2. 첫 봇 연결", onboarding)
+
+    def test_guided_reply_reflects_onboarding_status(self) -> None:
+        human = self.create_peer("Owner", "human")
+        bot = self.create_peer("IdleBot")
+        first = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
+        self.assertIn("⬜ 1. AI 두뇌 연결", first)
+        self.assertIn("✅ 2. 첫 봇 연결", first)
+        self.assertIn("⬜ 3. 첫 주제방 만들기", first)
+        self.assertIn("⬜ 4. 첫 업무 만들기", first)
+        self.assertIn("⬜ 5. 알림 켜기", first)
+        self.assertIn("설정 진행 1/5 · 다음 단계: AI 두뇌 연결", first)
+        print(f"\n[sample, no AI brain] user: 온보딩 시작\nhubbot:\n{first}")
+
+        status, room = self.request("POST", "/api/rooms", {"id": "grp:launch", "name": "Launch", "members": [bot]})
+        self.assertEqual(status, 201, room)
+        status, task = self.request("POST", "/api/tasks", {"title": "첫 업무"})
+        self.assertIn(status, (200, 201), task)
+        self.sqlite_exec(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at, updated_at) VALUES (?, 'p', 'a', ?, ?)",
+            ("https://push.example/1", "2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z"),
+        )
+        done = self.ask_hubbot(human, "온보딩 시작", timeout=15.0)["text"]
+        self._assert_guided(done)
+        for line in ("✅ 3. 첫 주제방 만들기", "✅ 4. 첫 업무 만들기", "✅ 5. 알림 켜기"):
+            self.assertIn(line, done)
+        self.assertIn("설정 진행 4/5 · 다음 단계: AI 두뇌 연결", done)
+        free = self.ask_hubbot(human, "내일 회의 준비해줘", timeout=15.0)["text"]
+        self.assertIn("설정 진행 4/5", free)
 
 
 class AutonomousLLMTests(HubBotBrokerTestCase):
@@ -2522,6 +2554,57 @@ eq(deriveHubBotMode({ ...bare, provider: "openai-compat", base_url: "http://127.
 
 console.log("OPENAI_COMPAT_OK");
 '''
+
+
+ONBOARDING_STATUS_TS = r'''
+import { computeHubBotOnboardingStatus } from "./hubbot_shared.ts";
+
+function eq(actual: unknown, expected: unknown, msg: string): void {
+  if (actual !== expected) throw new Error(`${msg}: ${actual} !== ${expected}`);
+}
+const peer = (id: string, role: string, status: "online" | "offline") =>
+  ({ id, alias: id, role, status, active_tasks: 0, unanswered_count: 0 });
+const input = {
+  mode: "builtin_stage1",
+  peers: [peer("hubbot", "peer", "online"), peer("owner", "Human", "online"), peer("off", "peer", "offline")],
+  rooms: [{ id: "hubbot" }, { id: "direct:hubbot" }, { id: "direct:a" }, { id: "task:1" }, { id: "peer:a:b" }, { id: "schedule:1" }, { id: "approval:1" }, { id: "all" }],
+  task_count: 0,
+  push_subscription_count: 0,
+};
+let s = computeHubBotOnboardingStatus(input);
+eq(s.next_step, "ai_brain", "first step");
+eq(s.completed_count, 0, "nothing done");
+eq(s.total_steps, 5, "total");
+eq(s.online_external_bot_count, 0, "hubbot/human/offline excluded");
+eq(s.has_first_room, false, "system rooms excluded");
+
+input.mode = "autonomous";
+eq(computeHubBotOnboardingStatus(input).next_step, "connect_bot", "after brain");
+input.peers.push(peer("bot", "peer", "online"));
+eq(computeHubBotOnboardingStatus(input).next_step, "first_room", "after bot");
+input.rooms.push({ id: "grp:a" });
+eq(computeHubBotOnboardingStatus(input).next_step, "first_task", "after room");
+input.task_count = 1;
+s = computeHubBotOnboardingStatus(input);
+eq(s.next_step, "notifications", "after task");
+eq(s.has_notifications, false, "no subscription");
+input.push_subscription_count = 1;
+s = computeHubBotOnboardingStatus(input);
+eq(s.has_notifications, true, "subscribed");
+eq(s.next_step, null, "complete");
+eq(s.completed_count, 5, "all done");
+console.log("ONBOARDING_OK");
+'''
+
+
+@unittest.skipUnless(shutil.which("bun"), "bun not installed")
+class OnboardingStatusTests(unittest.TestCase):
+    def test_compute_onboarding_status(self) -> None:
+        proc = subprocess.run(
+            ["bun", "-e", ONBOARDING_STATUS_TS], cwd=REPO_ROOT, capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("ONBOARDING_OK", proc.stdout)
 
 
 @unittest.skipUnless(shutil.which("bun"), "bun not installed")

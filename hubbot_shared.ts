@@ -1141,6 +1141,84 @@ export function buildHubBotWelcomeMessage(peers: HubBotPeerView[]): string {
 
 const STAGE1_LIST_LIMIT = 8;
 
+// -- Onboarding status --------------------------------------------------------
+
+/** Setup steps in priority order; `next_step` is the first incomplete one. */
+export type HubBotOnboardingStep = "ai_brain" | "connect_bot" | "first_room" | "first_task" | "notifications";
+
+export interface HubBotOnboardingStatus {
+  ai_brain_connected: boolean;
+  has_online_bot: boolean;
+  online_external_bot_count: number;
+  has_first_room: boolean;
+  topic_room_count: number;
+  has_first_task: boolean;
+  task_count: number;
+  has_notifications: boolean;
+  push_subscription_count: number;
+  next_step: HubBotOnboardingStep | null;
+  completed_count: number;
+  total_steps: number;
+}
+
+const HUBBOT_ONBOARDING_STEP_LABELS: Record<HubBotOnboardingStep, string> = {
+  ai_brain: "AI 두뇌 연결",
+  connect_bot: "온라인 봇 연결",
+  first_room: "첫 주제방 만들기",
+  first_task: "첫 업무 만들기",
+  notifications: "알림 켜기",
+};
+
+// Rooms that exist without the user ever creating a topic.
+const NON_TOPIC_ROOM_PREFIXES = ["direct:", "task:", "peer:", "schedule:", "approval:"];
+const NON_TOPIC_ROOM_IDS = new Set([HUBBOT_ID, "all", "dashboard"]);
+
+/**
+ * Single source of truth for the 5-step setup state, shared by the Rust HubBot
+ * context and the no-brain guided replies. Callers must pass uncapped data.
+ */
+export function computeHubBotOnboardingStatus(input: {
+  mode: string;
+  peers: readonly HubBotPeerView[];
+  rooms: ReadonlyArray<{ id: string }>;
+  task_count: number;
+  push_subscription_count: number;
+}): HubBotOnboardingStatus {
+  const online = input.peers.filter(
+    (peer) => peer.id !== HUBBOT_ID && !isHuman(peer) && peer.status === "online",
+  ).length;
+  const topicRooms = input.rooms.filter(
+    (room) => !NON_TOPIC_ROOM_IDS.has(room.id) && !NON_TOPIC_ROOM_PREFIXES.some((prefix) => room.id.startsWith(prefix)),
+  ).length;
+  const done: Record<HubBotOnboardingStep, boolean> = {
+    ai_brain: input.mode !== "builtin_stage1",
+    connect_bot: online > 0,
+    first_room: topicRooms > 0,
+    first_task: input.task_count > 0,
+    notifications: input.push_subscription_count > 0,
+  };
+  const steps = Object.keys(HUBBOT_ONBOARDING_STEP_LABELS) as HubBotOnboardingStep[];
+  return {
+    ai_brain_connected: done.ai_brain,
+    has_online_bot: done.connect_bot,
+    online_external_bot_count: online,
+    has_first_room: done.first_room,
+    topic_room_count: topicRooms,
+    has_first_task: done.first_task,
+    task_count: input.task_count,
+    has_notifications: done.notifications,
+    push_subscription_count: input.push_subscription_count,
+    next_step: steps.find((step) => !done[step]) ?? null,
+    completed_count: steps.filter((step) => done[step]).length,
+    total_steps: steps.length,
+  };
+}
+
+function stage1ProgressLine(status: HubBotOnboardingStatus): string {
+  const next = status.next_step ? ` · 다음 단계: ${HUBBOT_ONBOARDING_STEP_LABELS[status.next_step]}` : "";
+  return `설정 진행 ${status.completed_count}/${status.total_steps}${next}`;
+}
+
 function stage1ExternalBots(peers: HubBotPeerView[]): HubBotPeerView[] {
   return peers.filter((peer) => peer.id !== HUBBOT_ID && !isHuman(peer));
 }
@@ -1194,10 +1272,21 @@ function stage1StatusLines(peers: HubBotPeerView[]): string[] {
  * Deterministic HubBot reply while no AI brain is connected. `peers` is the
  * broker's HubBot peer view (humans and the virtual hubbot are skipped).
  */
-export function buildHubBotStage1Reply(text: string, peers: HubBotPeerView[]): string {
+export function buildHubBotStage1Reply(
+  text: string,
+  peers: HubBotPeerView[],
+  onboardingStatus?: HubBotOnboardingStatus,
+): string {
   const choice = stage1NormalizeChoice(text);
   const bots = stage1ExternalBots(peers);
-  const online = bots.filter((peer) => peer.status === "online").length;
+  const status = onboardingStatus ?? computeHubBotOnboardingStatus({
+    mode: "builtin_stage1",
+    peers,
+    rooms: [],
+    task_count: 0,
+    push_subscription_count: 0,
+  });
+  const mark = (done: boolean): string => (done ? "✅" : "⬜");
   const hasBots = bots.length > 0;
   const nextChoices = hasBots
     ? ["AI 두뇌 연결하기", "봇 현황 보여줘", "허브봇 사용법"]
@@ -1209,15 +1298,18 @@ export function buildHubBotStage1Reply(text: string, peers: HubBotPeerView[]): s
       const lines = [
         "좋아요, 같이 시작해요. 지금 상태는 이래요.",
         "",
-        `${hasBots ? "✅" : "⬜"} 1. 첫 봇 연결${hasBots ? ` (연결 ${bots.length}대 · 온라인 ${online}대)` : ""}`,
-        "⬜ 2. AI 두뇌 연결 (허브봇이 직접 운영을 맡게 됩니다)",
-        "⬜ 3. 첫 주제방과 업무 만들기",
+        `${mark(status.ai_brain_connected)} 1. AI 두뇌 연결 (허브봇이 직접 운영을 맡게 됩니다)`,
+        `${mark(status.has_online_bot)} 2. 첫 봇 연결${hasBots ? ` (연결 ${bots.length}대 · 온라인 ${status.online_external_bot_count}대)` : ""}`,
+        `${mark(status.has_first_room)} 3. 첫 주제방 만들기`,
+        `${mark(status.has_first_task)} 4. 첫 업무 만들기`,
+        `${mark(status.has_notifications)} 5. 알림 켜기`,
         "",
-        hasBots ? "다음은 **AI 두뇌 연결**이에요." : "먼저 **첫 봇**을 연결해요.",
+        stage1ProgressLine(status),
         "",
-        ...(hasBots ? stage1BrainSteps() : stage1ConnectSteps()),
+        ...stage1BrainSteps(),
+        ...(hasBots ? [] : ["", "봇부터 연결하셔도 돼요."]),
         "",
-        choicesBlock(hasBots ? ["봇 현황 보여줘", "허브봇 사용법"] : ["AI 두뇌 연결하기", "허브봇 사용법"]),
+        choicesBlock(hasBots ? ["봇 현황 보여줘", "허브봇 사용법"] : ["봇 연결 방법 알려줘", "허브봇 사용법"]),
       ];
       return lines.join("\n");
     }
@@ -1256,6 +1348,7 @@ export function buildHubBotStage1Reply(text: string, peers: HubBotPeerView[]): s
         "지금은 AI 두뇌가 연결되지 않아 자유 대화는 아직 못 해요. 아래 항목은 바로 안내할 수 있어요.",
         "",
         ...stage1StatusLines(peers).slice(0, 1),
+        stage1ProgressLine(status),
         "",
         choicesBlock(["온보딩 시작", ...nextChoices]),
       ].join("\n");
