@@ -1,6 +1,4 @@
 import 'dart:convert';
-import 'notify_mode.dart';
-export 'notify_mode.dart';
 
 part 'hub_models/hubbot_decision_and_ops_models.dart';
 
@@ -350,7 +348,8 @@ class PeerInfo {
     this.summary = '',
     this.hostId,
     this.agentId,
-    this.muted = false, this.notifyMuted = false, this.notifyMode = 'all',
+    this.muted = false,
+    this.notifyMuted = false,
     this.undeliveredCount = 0,
     this.unansweredCount = 0,
     this.oldestUnansweredAt,
@@ -397,7 +396,8 @@ class PeerInfo {
   final String summary;
   final String? hostId;
   final String? agentId;
-  final bool muted, notifyMuted; final String notifyMode;
+  final bool muted;
+  final bool notifyMuted;
   final int undeliveredCount;
   final int unansweredCount;
   final String? oldestUnansweredAt;
@@ -541,7 +541,8 @@ class PeerInfo {
       summary: summary,
       hostId: hostId,
       agentId: agentId,
-      muted: muted, notifyMuted: notifyMuted, notifyMode: notifyMode,
+      muted: muted,
+      notifyMuted: notifyMuted,
       undeliveredCount: undeliveredCount,
       unansweredCount: unansweredCount,
       oldestUnansweredAt: oldestUnansweredAt,
@@ -590,7 +591,8 @@ class PeerInfo {
     String? summary,
     String? hostId,
     String? agentId,
-    bool? muted, bool? notifyMuted, String? notifyMode,
+    bool? muted,
+    bool? notifyMuted,
     int? undeliveredCount,
     int? unansweredCount,
     String? oldestUnansweredAt,
@@ -637,7 +639,8 @@ class PeerInfo {
       summary: summary ?? this.summary,
       hostId: hostId ?? this.hostId,
       agentId: agentId ?? this.agentId,
-      muted: muted ?? this.muted, notifyMuted: notifyMuted ?? this.notifyMuted, notifyMode: notifyMode ?? this.notifyMode,
+      muted: muted ?? this.muted,
+      notifyMuted: notifyMuted ?? this.notifyMuted,
       undeliveredCount: undeliveredCount ?? this.undeliveredCount,
       unansweredCount: unansweredCount ?? this.unansweredCount,
       oldestUnansweredAt: oldestUnansweredAt ?? this.oldestUnansweredAt,
@@ -709,7 +712,7 @@ class PeerInfo {
       hostId: json['host_id']?.toString(),
       agentId: json['agent_id']?.toString(),
       muted: json['muted'] == true || json['muted'] == 1,
-      notifyMuted: resolvePeerNotifyMode(json) == 'off', notifyMode: resolvePeerNotifyMode(json),
+      notifyMuted: json['notify_muted'] == true || json['notify_muted'] == 1,
       undeliveredCount: (json['undelivered_count'] as num?)?.toInt() ?? 0,
       unansweredCount: (json['unanswered_count'] as num?)?.toInt() ?? 0,
       oldestUnansweredAt: _stringOrNull(json['oldest_unanswered_at']),
