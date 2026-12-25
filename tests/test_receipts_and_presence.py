@@ -873,7 +873,7 @@ class PresenceEndToEndTests(HubBotRoutinesTestCase):
         self.assertEqual(len(hubbot.keys()), 27)
         # alert_init peers keep the exact {id, role, notify_muted} shape even
         # though presence_reason now exists on dashboard peers.
-        stream = SSEClient(f"{self.base}/api/stream?mode=alerts&token=test-hubbot-routines-token")
+        stream = SSEClient(f"{self.base}/api/stream?mode=alerts", headers={"Authorization": "Bearer test-hubbot-routines-token"})
         self._streams.append(stream)
         try:
             ev_name, init_payload, _raw = stream.next_event(timeout=5.0)

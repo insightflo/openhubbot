@@ -429,35 +429,8 @@ function requestCaller(req: Request): PeerTokenCaller | null {
   return requestCallers.get(req) ?? null;
 }
 // Which credential the gate accepted; CSRF rules apply to `cookie` only.
-type AuthSource = "bearer" | "query" | "cookie" | "cf_access";
+type AuthSource = "bearer" | "cookie" | "cf_access";
 const requestAuthSources = new WeakMap<Request, AuthSource>();
-
-// Deprecation telemetry for `?token=` auth: tells operators whether legacy
-// clients (< v0.8.75) still send it. Never log the token or the query string.
-const QUERY_AUTH_WARN_INTERVAL_MS = 60_000;
-const QUERY_AUTH_WARN_MAX_KEYS = 128;
-const queryAuthWarnedAt = new Map<string, number>();
-
-function warnDeprecatedQueryAuth(req: Request, path: string, caller: PeerTokenCaller): void {
-  const userAgent = (req.headers.get("User-Agent") ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "").slice(0, 80);
-  const key = `${path}|${userAgent}`;
-  const now = Date.now();
-  const last = queryAuthWarnedAt.get(key);
-  if (last !== undefined && now - last < QUERY_AUTH_WARN_INTERVAL_MS) return;
-  // Re-insert so the first key in iteration order is always the stalest one.
-  queryAuthWarnedAt.delete(key);
-  if (queryAuthWarnedAt.size >= QUERY_AUTH_WARN_MAX_KEYS) {
-    queryAuthWarnedAt.delete(queryAuthWarnedAt.keys().next().value!);
-  }
-  queryAuthWarnedAt.set(key, now);
-  console.warn("[auth][deprecated] ?token= query auth used", JSON.stringify({
-    method: req.method,
-    path,
-    callerKind: caller.kind,
-    peerId: caller.kind === "peer" ? caller.peerId : undefined,
-    userAgent,
-  }));
-}
 /** True when the gate resolved this request to the hub operator (Bearer or session cookie). */
 function isHubAuthenticated(req: Request): boolean {
   return requestCaller(req)?.kind === "hub";
@@ -23576,8 +23549,6 @@ async function route(req: Request, url: URL): Promise<Response> {
     const mcpRoute = rawPath === "/mcp" && path === "/mcp";
     const mcpAccessOk = mcpRoute
       && mcpOAuth.validAccessToken(bearer, mcpOAuth.canonicalResource(req, url)) !== null;
-    // Downloads also accept the SSE-style query token (legacy mobile/CLI
-    // clients; the web dashboard no longer sends it).
     // Session cookie: a hub `api` session reaches the `/api/*` dashboard
     // surface; a peer `stream` session only GET SSE streams and attachment
     // downloads. Cookie mutations must also pass the CSRF check below.
@@ -23586,18 +23557,11 @@ async function route(req: Request, url: URL): Promise<Response> {
     let authSource: AuthSource | null = null;
     if (bearer) {
       // A presented Bearer is authoritative: an invalid or revoked one never
-      // falls back to `?token=` or the cookie.
+      // falls back to the cookie.
       caller = resolveTokenCaller(bearer);
       if (caller) authSource = "bearer";
     } else {
-      if (sse || attachmentDownload) {
-        caller = resolveTokenCaller(url.searchParams.get("token") ?? "");
-        if (caller) {
-          authSource = "query";
-          warnDeprecatedQueryAuth(req, path, caller);
-        }
-      }
-      if (!caller && (cookieReadRoute || hubCookieApiAllowed)) {
+      if (cookieReadRoute || hubCookieApiAllowed) {
         const session = sseCookie.verifyCookie(req.headers.get("Cookie"));
         const accepted = session && (session.caller.kind === "hub"
           ? session.scope === "api"
@@ -23632,9 +23596,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       // stops instead of falling back to the hub token and re-issuing itself.
       // Only an existing, revoked row matches; unknown tokens (random strings,
       // a reset hub DB) keep the generic 401 below and its auto-recovery.
-      const revokedCandidate = bearer
-        || ((sse || attachmentDownload) ? (url.searchParams.get("token") ?? "") : "");
-      if (peerTokens.looksLikePeerToken(revokedCandidate) && peerTokens.isRevokedToken(revokedCandidate)) {
+      if (peerTokens.looksLikePeerToken(bearer) && peerTokens.isRevokedToken(bearer)) {
         return Response.json({
           error: "peer_token_revoked",
           message: "This peer token was revoked by the operator. Run 'peers connect --reissue-peer-token' to reconnect.",

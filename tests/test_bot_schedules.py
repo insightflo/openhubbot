@@ -114,8 +114,9 @@ def _now_iso() -> str:
 class SSEClient:
     """Small threaded SSE reader so assertions never block the test runner."""
 
-    def __init__(self, url: str) -> None:
-        self.resp = urllib.request.urlopen(url, timeout=5.0)
+    def __init__(self, url: str, headers: dict[str, str] | None = None) -> None:
+        req = urllib.request.Request(url, headers=headers or {})
+        self.resp = urllib.request.urlopen(req, timeout=5.0)
         self.events: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
         self._closed = False
         self._thread = threading.Thread(target=self._reader, daemon=True)
@@ -322,7 +323,7 @@ class BotScheduleTestCase(unittest.TestCase):
         return payload
 
     def open_stream(self) -> SSEClient:
-        stream = SSEClient(f"{self.base}/api/stream?token={urllib.parse.quote(TOKEN)}")
+        stream = SSEClient(f"{self.base}/api/stream", headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         return stream
 
@@ -765,8 +766,8 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     def _open_peer_events(self, peer_id: str) -> SSEClient:
-        url = f"{self.base}/events?id={urllib.parse.quote(peer_id)}&token={urllib.parse.quote(TOKEN)}"
-        stream = SSEClient(url)
+        url = f"{self.base}/events?id={urllib.parse.quote(peer_id)}"
+        stream = SSEClient(url, headers={"Authorization": f"Bearer {TOKEN}"})
         self.streams.append(stream)
         return stream
 
