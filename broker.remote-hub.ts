@@ -21953,6 +21953,7 @@ function buildPeerHandoffBundle(source: HandoffParty) {
       room_id: task.room_id,
       parent_room_id: task.parent_room_id,
       assignees: task.assignees,
+      auto_created: task.auto_created,
       latest_update: clip(task.latest_update, 240),
       next_schedule: task.next_schedule
         ? { ...task.next_schedule, title: clip(task.next_schedule.title, 140) }
@@ -22027,7 +22028,14 @@ function buildPeerHandoffBundle(source: HandoffParty) {
     schedules,
     schedule_series: series,
     completion_evidence: evidence.slice(0, HANDOFF_CAPS.completion_evidence),
-    counts: { ...totals, truncated },
+    counts: {
+      ...totals,
+      // Person-made work, counted in SQL so the open_tasks cap never hides it.
+      user_owned_open_tasks: count(
+        `SELECT COUNT(*) AS n FROM tasks WHERE status != 'done' AND auto_created = 0 AND ${HANDOFF_ASSIGNED_SQL}`,
+      ),
+      truncated,
+    },
   }, secrets);
 }
 

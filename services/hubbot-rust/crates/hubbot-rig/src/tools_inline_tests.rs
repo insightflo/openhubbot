@@ -10396,3 +10396,62 @@ async fn handoff_peer_card_warns_for_paused_and_hubbot_successors() {
         assert!(!card.contains("첫 지시에 함께 첨부"), "{card}");
     }
 }
+
+#[tokio::test]
+async fn handoff_peer_card_lists_user_owned_open_tasks() {
+    // (user-owned rows in the bundle, exact total, expected overflow line)
+    for (listed, total, overflow) in [
+        (2, 2, None),
+        (10, 41, Some("...외 33건")),
+        (2, 5, Some("...외 3건")),
+        (0, 4, Some("...외 4건")),
+        (0, 0, None),
+    ] {
+        let (client, _server) = client_and_server(move |request| {
+            if request.path == "/api/peers" {
+                return (200, json!({"peers": handoff_rows()}));
+            }
+            let mut tasks = vec![json!({"id": 900, "title": "봇 자동 업무", "auto_created": true})];
+            tasks.extend((1..=listed).map(|n| {
+                json!({"id": n, "title": format!("대표 업무 {n}\n{TOKEN}"), "auto_created": false})
+            }));
+            (
+                200,
+                json!({
+                    "source_peer": {"id": "bot-7", "alias": "리서처", "role": "worker"},
+                    "open_tasks": tasks,
+                    "counts": {"open_tasks": total + 1, "user_owned_open_tasks": total},
+                }),
+            )
+        })
+        .await;
+        let (action, refusal) = staged_handoff(
+            json!({"from_peer_id": "리서처", "to_peer_id": "라이터"}),
+            &client,
+        )
+        .await;
+        assert_eq!(refusal, None);
+        let lines = action_preview_lines(&action, &parse_peer_infos(&handoff_rows()));
+        let card = lines.join("\n");
+        assert!(
+            !card.contains("봇 자동 업무") && !card.contains("#900"),
+            "{card}"
+        );
+        assert!(!card.contains(TOKEN), "{card}");
+        let shown = lines.iter().filter(|line| line.starts_with("- #")).count();
+        assert_eq!(shown, listed.min(8), "{card}");
+        let extra = lines.iter().find(|line| line.starts_with("...외"));
+        assert_eq!(extra.map(String::as_str), overflow, "{card}");
+        let header = format!("담당이 바뀌는 대표님 업무 ({total}건):");
+        assert_eq!(card.contains(&header), total > 0, "{card}");
+        if listed > 0 {
+            assert!(card.contains("- #1 대표 업무 1 "), "{card}");
+            let at = |prefix: &str| lines.iter().position(|line| line.starts_with(prefix));
+            assert!(at("넘길 항목:") < at("담당이 바뀌는"), "{card}");
+            assert!(at("담당이 바뀌는") < at("최근 완료 근거:"), "{card}");
+        }
+        if total == 2 {
+            println!("{card}");
+        }
+    }
+}

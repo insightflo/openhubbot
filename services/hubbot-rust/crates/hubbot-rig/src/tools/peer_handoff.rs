@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 
 const TOOL: &str = "handoff_peer";
 const NOTE_MAX_CHARS: usize = 500;
+const USER_TASK_LINES: usize = 8;
+const USER_TASK_TITLE_CHARS: usize = 60;
 const HUBBOT_LABEL: &str = "허브봇";
 const FOOTER: &str = "진행 중인 소유권은 한 번에 모두 옮겨지거나 모두 취소됩니다. 완료된 이력은 기존 봇에 그대로 남습니다.";
 const SOURCE_HUBBOT: &str = "⛔ 허브봇의 업무는 이 방식으로 인계할 수 없습니다.";
@@ -36,6 +38,12 @@ pub struct HandoffCard {
     series: i64,
     states: i64,
     evidence: i64,
+    /// Open tasks a person created (`auto_created == false`): exact total.
+    #[serde(default)]
+    user_tasks_total: i64,
+    /// `(id, title)` of the first few, for the card.
+    #[serde(default)]
+    user_tasks: Vec<(i64, String)>,
 }
 
 pub(super) fn parse(args: &Value) -> Result<HubBotAction, String> {
@@ -217,6 +225,19 @@ async fn resolve(action: &mut HubBotAction, broker: &BrokerClient) -> Result<(),
         peer_label_for(&from_id, &peers)
     };
     let count = |key: &str| bundle["counts"][key].as_i64().unwrap_or(0);
+    let user_tasks = bundle["open_tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|task| task["auto_created"].as_bool() == Some(false))
+        .filter_map(|task| {
+            let title = broker.redact(task["title"].as_str().unwrap_or_default());
+            Some((
+                task["id"].as_i64()?,
+                clip_chars(&title, USER_TASK_TITLE_CHARS),
+            ))
+        })
+        .collect::<Vec<_>>();
     *card = Some(HandoffCard {
         from_label,
         to_label,
@@ -227,6 +248,8 @@ async fn resolve(action: &mut HubBotAction, broker: &BrokerClient) -> Result<(),
         series: count("schedule_series"),
         states: count("shared_states"),
         evidence: count("completion_evidence"),
+        user_tasks_total: count("user_owned_open_tasks").max(user_tasks.len() as i64),
+        user_tasks: user_tasks.into_iter().take(USER_TASK_LINES).collect(),
     });
     *note = note.take().map(|note| broker.redact(&note));
     *from_peer_id = from_id;
@@ -289,6 +312,21 @@ pub(super) fn preview(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<String> 
             "넘길 항목: 진행 중 업무 {}건 · 예정 일정 {}건 · 반복 규칙 {}건 · 진행 기록 {}건",
             card.tasks, card.schedules, card.series, card.states
         ));
+        if card.user_tasks_total > 0 {
+            lines.push(format!(
+                "담당이 바뀌는 대표님 업무 ({}건):",
+                card.user_tasks_total
+            ));
+            lines.extend(
+                card.user_tasks
+                    .iter()
+                    .map(|(id, title)| format!("- #{id} {title}")),
+            );
+            let hidden = card.user_tasks_total - card.user_tasks.len() as i64;
+            if hidden > 0 {
+                lines.push(format!("...외 {hidden}건"));
+            }
+        }
         lines.push(if delivers {
             format!(
                 "최근 완료 근거: {}건 (새 봇의 첫 지시에 함께 첨부)",

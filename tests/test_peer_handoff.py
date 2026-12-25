@@ -222,6 +222,27 @@ class PeerHandoffTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, text)
         self.assertNotIn(self.hub_token, text)
 
+    def test_bundle_marks_user_owned_open_tasks(self) -> None:
+        old = self.bot()
+        user_ids = [self.task([old], title=f"대표 업무 {n}") for n in range(3)]
+        bot_ids = [self.task([old], title=f"자동 업무 {n}") for n in range(2)]
+        for task_id in bot_ids:
+            self.execute("UPDATE tasks SET auto_created = 1 WHERE id = ?", (task_id,))
+        done = self.task([old], title="끝난 대표 업무")
+        self.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (done,))
+
+        bundle = self.bundle(old)
+        flags = {task["id"]: task["auto_created"] for task in bundle["open_tasks"]}
+        self.assertEqual(flags, {**{i: False for i in user_ids}, **{i: True for i in bot_ids}})
+        self.assertEqual(bundle["counts"]["user_owned_open_tasks"], 3)
+
+        # Past the 30-item cap the count stays exact.
+        for n in range(31):
+            self.task([old], title=f"추가 업무 {n}")
+        bundle = self.bundle(old)
+        self.assertEqual(len(bundle["open_tasks"]), 30)
+        self.assertEqual(bundle["counts"]["user_owned_open_tasks"], 34)
+
     def test_bundle_keeps_evidence_of_finished_work(self) -> None:
         old = self.bot()
         task_id = self.task([old], title="끝낸 일")
