@@ -902,16 +902,32 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
   }
 
   Future<void> _toggleNotifyMute(AppStrings s, PeerInfo directPeer) async {
-    final picked = await showNotifyModeSheet(context, peerLabel: directPeer.label, currentMode: directPeer.notifyMode, english: s.isEnglish);
-    if (picked == null || !mounted) return;
-    final ok = await widget.controller.setPeerNotifyMode(directPeer.id, picked);
+    final next = !directPeer.notifyMuted;
+    final ok = await widget.controller.setPeerNotifyMuted(directPeer.id, next);
     if (!mounted) return;
-    ScaffoldMessenger.of(context)..hideCurrentSnackBar()..showSnackBar(SnackBar(
-      duration: const Duration(seconds: 2),
-      content: Text(ok
-          ? '${directPeer.label} ${s.t('알림 모드', 'alert mode')}: ${notifyModeLabel(picked, english: s.isEnglish)}'
-          : s.t('알림 설정을 변경하지 못했습니다.', 'Failed to update alert setting.')),
-    ));
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(
+            ok
+                ? (next
+                      ? s.t(
+                          '${directPeer.label} 알림을 껐습니다',
+                          'Muted alerts for ${directPeer.label}',
+                        )
+                      : s.t(
+                          '${directPeer.label} 알림을 켰습니다',
+                          'Unmuted alerts for ${directPeer.label}',
+                        ))
+                : s.t(
+                    '알림 설정을 변경하지 못했습니다.',
+                    'Failed to update alert setting.',
+                  ),
+          ),
+        ),
+      );
   }
 
   Future<void> _toggleAutoReadTts(AppStrings s) async {
