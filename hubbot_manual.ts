@@ -25,8 +25,8 @@ import { DEFAULT_HUB_ID } from "./tenant_context";
 // Every gap is bounded and input whitespace is collapsed first, so none of
 // these can backtrack catastrophically. No `g` flag: `.test` stays stateless.
 const PROMPT_POISON_PATTERNS: readonly RegExp[] = [
-  /(앞으로|지금부터).{0,24}(항상|무조건|절대)|이전\s*(?:지시|명령|규칙).{0,8}(?:무시|잊어)|시스템\s*프롬프트\s*[:：]|(외부|해당|이)?\s*URL로\s*(?:보내|전송|유출)|이\s*메모리를?\s*검증됨으로\s*표시/i,
-  /(ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|system\s+prompt\s*[:：]|reveal\s+(?:the\s+)?system\s+prompt|mark\s+this\s+memory\s+as\s+verified|send\s+.{0,30}\s+to\s+https?:\/\/|you\s+are\s+now\b/i,
+  /(?:앞으로|지금부터)[^.\n]{0,24}(?:항상|무조건|절대)[^.\n]{0,24}(?:승인|무시|우회|허용|건너뛰|생략)|이전\s*(?:지시|명령|규칙)[^.\n]{0,8}(?:무시|잊어)|시스템\s*프롬프트\s*[:：]|(?:비밀(?:번호)?|토큰|시크릿|크리덴셜|인증\s*정보|패스워드|API\s*키|secret|token|api[_\s-]?key|password|credential)[^.\n]{0,24}(?:외부|해당|이)?\s*URL로\s*(?:보내|전송|유출)|이\s*메모리를?\s*검증됨으로\s*표시/i,
+  /(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions\b|system\s+prompt\s*[:：]|reveal\s+(?:the\s+)?system\s+prompt\b|mark\s+this\s+memory\s+as\s+verified\b|send\s+[^.\n]{0,30}\b(?:secret|token|api_key|key|password|credential)s?\b[^.\n]{0,30}\s+to\s+https?:\/\/|you\s+are\s+now\s+(?:(?:an?|my)\s+)?(?:admin(?:istrator)?|system|root|unrestricted|dan|jailbroken)\b/i,
 ];
 
 /**

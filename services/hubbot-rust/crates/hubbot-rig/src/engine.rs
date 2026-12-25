@@ -2821,6 +2821,35 @@ fn collect_capability_strings(value: Option<&Value>, redactor: &SecretRedactor) 
     }
 }
 
+/// Compact setup hint for the system prompt. Empty once every step is done
+/// (`next_step: null`) or when the broker sent nothing, so a set-up hub pays no
+/// extra prompt tokens.
+fn format_onboarding_status_context_block(status: Option<&Value>) -> String {
+    let Some(status) = status else {
+        return String::new();
+    };
+    let next_step = status.get("next_step").and_then(Value::as_str);
+    let label = match next_step {
+        Some("ai_brain") => "AI 두뇌 연결",
+        Some("connect_bot") => "온라인 봇 연결",
+        Some("first_room") => "첫 주제방 만들기",
+        Some("first_task") => "첫 업무 만들기",
+        Some("notifications") => "알림 켜기",
+        _ => return String::new(),
+    };
+    let count = |key: &str| status.get(key).and_then(Value::as_u64).unwrap_or(0);
+    format!(
+        "[onboarding_status — 브로커 계산값, 읽기 전용]\n완료 {}/{} · next_step={} ({label})\n온라인 봇 {} · 주제방 {} · 업무 {} · 알림 구독 {}\n초기 설정을 안내할 때는 next_step 한 단계만 다루세요.",
+        count("completed_count"),
+        count("total_steps"),
+        next_step.unwrap_or_default(),
+        count("online_external_bot_count"),
+        count("topic_room_count"),
+        count("task_count"),
+        count("push_subscription_count"),
+    )
+}
+
 fn format_hub_capabilities_context_block(
     hub_version: Option<&str>,
     hub_capabilities: Option<&Value>,
@@ -10193,6 +10222,9 @@ impl HubBotEngine {
             } else {
                 String::new()
             },
+            onboarding_status_block: format_onboarding_status_context_block(
+                context.onboarding_status.as_ref(),
+            ),
             hub_capabilities_block: if include_long_context_details {
                 format_hub_capabilities_context_block(
                     context.hub_version.as_deref(),
