@@ -1394,7 +1394,7 @@ class ReceiptDomRenderTests(unittest.TestCase):
                     "const toggleHubBotRoutine = () => {};",
                     "const deleteHubBotRoutine = () => {};",
                     "const HUBBOT_ROUTINE_KINDS = ['interval', 'daily', 'weekly'];",
-                    "const HUBBOT_ROUTINE_NOTIFY_POLICIES = ['changes_only', 'always', 'on_blocker'];",
+                    "const HUBBOT_ROUTINE_NOTIFY_POLICIES = ['changes_only', 'always', 'on_blocker', 'briefing'];",
                     "const HUBBOT_ROUTINE_DEFAULT_INTERVAL = 120;",
                     "const hubBotCount = value => { const n = Number(value); return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; };",
                     self._extract_function(self.html, "hubBotRoutineTimeValue"),

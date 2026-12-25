@@ -21,7 +21,7 @@ import type { Database } from "bun:sqlite";
 // ---------------------------------------------------------------------------
 
 export type HubBotRoutineScheduleKind = "interval" | "daily" | "weekly";
-export type HubBotRoutineNotifyPolicy = "changes_only" | "always" | "on_blocker";
+export type HubBotRoutineNotifyPolicy = "changes_only" | "always" | "on_blocker" | "briefing";
 export type HubBotRoutineLastStatus = "idle" | "running" | "ok" | "silent" | "error";
 export type HubBotRoutineRunStatus = "ok" | "silent" | "error";
 export type HubBotRoutineTrigger = "schedule" | "manual";
@@ -35,7 +35,10 @@ export const HUBBOT_ROUTINE_NOTIFY_POLICIES: readonly HubBotRoutineNotifyPolicy[
   "changes_only",
   "always",
   "on_blocker",
+  "briefing",
 ]);
+export const HUBBOT_BRIEFING_RETRY_DELAY_MS = 15 * 60_000;
+export const HUBBOT_BRIEFING_MAX_RETRIES = 3;
 export const HUBBOT_ROUTINE_TITLE_MAX = 120;
 export const HUBBOT_ROUTINE_PROMPT_MAX = 4000;
 export const HUBBOT_ROUTINE_SUMMARY_MAX = 500;
@@ -86,6 +89,8 @@ export interface HubBotRoutinePublic {
   quiet_hours_end: string;
   enabled: boolean;
   report_room_id: string;
+  is_daily_briefing: boolean;
+  retry_count: number;
   next_run_at: number;
   last_run_at: number;
   last_status: HubBotRoutineLastStatus;
@@ -129,6 +134,7 @@ export interface UpdateHubBotRoutineInput {
   quiet_hours_end?: unknown;
   enabled?: unknown;
   report_room_id?: unknown;
+  is_daily_briefing?: unknown;
   /** Explicit override (ops/testing only); normally derived from the schedule. */
   next_run_at?: unknown;
 }
@@ -192,6 +198,8 @@ interface HubBotRoutineRow {
   quiet_hours_end: string;
   enabled: number;
   report_room_id: string;
+  is_daily_briefing?: number;
+  retry_count?: number;
   next_run_at: number;
   last_run_at: number;
   last_status: string;
@@ -271,6 +279,8 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
       quiet_hours_end TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
       report_room_id TEXT NOT NULL DEFAULT '',
+      is_daily_briefing INTEGER NOT NULL DEFAULT 0,
+      retry_count INTEGER NOT NULL DEFAULT 0,
       next_run_at INTEGER NOT NULL DEFAULT 0,
       last_run_at INTEGER NOT NULL DEFAULT 0,
       last_status TEXT NOT NULL DEFAULT 'idle',
@@ -327,6 +337,12 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
   );
   if (!routineColumns.has("report_room_id")) {
     db.run("ALTER TABLE hubbot_routines ADD COLUMN report_room_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!routineColumns.has("is_daily_briefing")) {
+    db.run("ALTER TABLE hubbot_routines ADD COLUMN is_daily_briefing INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!routineColumns.has("retry_count")) {
+    db.run("ALTER TABLE hubbot_routines ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0");
   }
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_routines_due ON hubbot_routines(enabled, next_run_at)");
   db.run(
@@ -882,7 +898,7 @@ function requireNotifyPolicy(value: unknown): HubBotRoutineNotifyPolicy {
   if (!raw) return "changes_only";
   if (!(HUBBOT_ROUTINE_NOTIFY_POLICIES as readonly string[]).includes(raw)) {
     throw new HubBotRoutinesError(
-      "notify_policy는 changes_only, always, on_blocker 중 하나여야 합니다.",
+      "notify_policy는 changes_only, always, on_blocker, briefing 중 하나여야 합니다.",
       400,
       "invalid_notify_policy",
     );
@@ -1045,6 +1061,8 @@ export class HubBotRoutinesStore {
       quiet_hours_end: normalizeTimeOfDay(row.quiet_hours_end) ?? "",
       enabled: Boolean(row.enabled),
       report_room_id: row.report_room_id ?? "",
+      is_daily_briefing: Boolean(row.is_daily_briefing),
+      retry_count: Math.max(0, Number(row.retry_count) || 0),
       next_run_at: Number(row.next_run_at) || 0,
       last_run_at: Number(row.last_run_at) || 0,
       last_status: (["idle", "running", "ok", "silent", "error"] as readonly string[]).includes(row.last_status)
@@ -1106,6 +1124,7 @@ export class HubBotRoutinesStore {
     const quietEnd = requireQuietHours(input.quiet_hours_end);
     const enabled = asBoolean(input.enabled, true);
     const reportRoomId = normalizeRoutineReportRoomId(input.report_room_id);
+    const isDailyBriefing = asBoolean(input.is_daily_briefing, false);
     const schedule: HubBotRoutineScheduleSpec = {
       schedule_kind: scheduleKind,
       interval_minutes: intervalMinutes,
@@ -1120,9 +1139,10 @@ export class HubBotRoutinesStore {
       `INSERT INTO hubbot_routines (
         title, prompt, schedule_kind, interval_minutes, time_of_day, days_of_week_json, timezone,
         notify_policy, allow_bot_outreach, quiet_hours_start, quiet_hours_end, enabled,
-        report_room_id, next_run_at, last_run_at, last_status, last_summary, run_count, consecutive_failures,
+        report_room_id, is_daily_briefing, retry_count,
+        next_run_at, last_run_at, last_status, last_summary, run_count, consecutive_failures,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'idle', '', 0, 0, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 'idle', '', 0, 0, ?, ?)`,
       [
         title,
         prompt,
@@ -1137,6 +1157,7 @@ export class HubBotRoutinesStore {
         quietEnd,
         enabled ? 1 : 0,
         reportRoomId,
+        isDailyBriefing ? 1 : 0,
         nextRunAt,
         stamp,
         stamp,
@@ -1187,6 +1208,9 @@ export class HubBotRoutinesStore {
     const reportRoomId = patch.report_room_id === undefined
       ? (row.report_room_id ?? "")
       : normalizeRoutineReportRoomId(patch.report_room_id);
+    const isDailyBriefing = patch.is_daily_briefing === undefined
+      ? Boolean(row.is_daily_briefing)
+      : asBoolean(patch.is_daily_briefing, Boolean(row.is_daily_briefing));
 
     const schedule: HubBotRoutineScheduleSpec = {
       schedule_kind: scheduleKind,
@@ -1214,7 +1238,8 @@ export class HubBotRoutinesStore {
       `UPDATE hubbot_routines SET
         title = ?, prompt = ?, schedule_kind = ?, interval_minutes = ?, time_of_day = ?,
         days_of_week_json = ?, timezone = ?, notify_policy = ?, allow_bot_outreach = ?,
-        quiet_hours_start = ?, quiet_hours_end = ?, enabled = ?, report_room_id = ?, next_run_at = ?, updated_at = ?
+        quiet_hours_start = ?, quiet_hours_end = ?, enabled = ?, report_room_id = ?, is_daily_briefing = ?,
+        next_run_at = ?, updated_at = ?
        WHERE id = ?`,
       [
         title,
@@ -1230,6 +1255,7 @@ export class HubBotRoutinesStore {
         quietEnd,
         enabled ? 1 : 0,
         reportRoomId,
+        isDailyBriefing ? 1 : 0,
         nextRunAt,
         stamp,
         Number(id),
@@ -1316,14 +1342,52 @@ export class HubBotRoutinesStore {
   recordRunResult(
     id: number,
     run: RecordRoutineRunInput,
-  ): { routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic; deduplicated?: true } {
+  ): {
+    routine: HubBotRoutinePublic;
+    run: HubBotRoutineRunPublic;
+    deduplicated?: true;
+    briefing_retry_scheduled?: boolean;
+    briefing_fallback_needed?: boolean;
+  } {
     return this.db.transaction(() => this.writeRunResult(id, run)).immediate();
+  }
+
+  /**
+   * Resets `retry_count` and advances `next_run_at` to the normal schedule
+   * after a daily briefing fallback post and ack have completed.
+   */
+  completeBriefingFallback(id: number, now: number = Date.now()): HubBotRoutinePublic {
+    const numericId = Number(id);
+    const stamp = Number.isFinite(now) ? Math.round(now) : Date.now();
+    const row = this.getRow(numericId);
+    if (!row) throw new HubBotRoutinesError(`루틴 #${id}을(를) 찾을 수 없습니다.`, 404, "not_found");
+    const spec: HubBotRoutineScheduleSpec = {
+      schedule_kind: normalizeScheduleKind(row.schedule_kind),
+      interval_minutes: clampRoutineIntervalMinutes(row.interval_minutes),
+      time_of_day: normalizeTimeOfDay(row.time_of_day) ?? HUBBOT_ROUTINE_DEFAULT_TIME_OF_DAY,
+      days_of_week: parseStoredDays(row.days_of_week_json),
+      timezone: normalizeTimeZone(row.timezone),
+      quiet_hours_start: normalizeTimeOfDay(row.quiet_hours_start) ?? "",
+      quiet_hours_end: normalizeTimeOfDay(row.quiet_hours_end) ?? "",
+    };
+    const nextRunAt = row.enabled ? computeNextRunAt(spec, stamp) : 0;
+    this.db.run(
+      "UPDATE hubbot_routines SET retry_count = 0, next_run_at = ?, updated_at = ? WHERE id = ?",
+      [nextRunAt, stamp, numericId],
+    );
+    return this.getRoutine(numericId, true)!;
   }
 
   private writeRunResult(
     id: number,
     run: RecordRoutineRunInput,
-  ): { routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic; deduplicated?: true } {
+  ): {
+    routine: HubBotRoutinePublic;
+    run: HubBotRoutineRunPublic;
+    deduplicated?: true;
+    briefing_retry_scheduled?: boolean;
+    briefing_fallback_needed?: boolean;
+  } {
     const numericId = Number(id);
     const row = this.getRow(numericId);
     if (!row) throw new HubBotRoutinesError(`루틴 #${id}을(를) 찾을 수 없습니다.`, 404, "not_found");
@@ -1398,16 +1462,41 @@ export class HubBotRoutinesStore {
       [numericId, numericId, HUBBOT_ROUTINE_KEEP_RUNS],
     );
     const failures = status === "error" ? Number(row.consecutive_failures || 0) + 1 : 0;
+    const currentRetry = Math.max(0, Number(row.retry_count) || 0);
+    let nextRetry = currentRetry;
+    let nextRunAt = Number(row.next_run_at) || 0;
+    let briefingRetryScheduled = false;
+    let briefingFallbackNeeded = false;
+    if (trigger === "schedule" && Boolean(row.is_daily_briefing)) {
+      if (status === "error") {
+        if (currentRetry < HUBBOT_BRIEFING_MAX_RETRIES) {
+          nextRetry = currentRetry + 1;
+          nextRunAt = finishedAt + HUBBOT_BRIEFING_RETRY_DELAY_MS;
+          briefingRetryScheduled = true;
+        } else {
+          // Retries exhausted: schedule another +15m retry window so if the
+          // broker's raw fallback post fails, the routine does not stall until
+          // tomorrow. Only `completeBriefingFallback` (after ok && message_id > 0)
+          // resets `retry_count` and advances `next_run_at` to the normal schedule.
+          nextRunAt = finishedAt + HUBBOT_BRIEFING_RETRY_DELAY_MS;
+          briefingFallbackNeeded = true;
+        }
+      } else {
+        nextRetry = 0;
+      }
+    }
     this.db.run(
       `UPDATE hubbot_routines SET
         last_run_at = ?, last_status = ?, last_summary = ?, run_count = run_count + 1,
-        consecutive_failures = ?, updated_at = ?
+        consecutive_failures = ?, retry_count = ?, next_run_at = ?, updated_at = ?
        WHERE id = ?`,
-      [finishedAt, status, summary, failures, finishedAt, numericId],
+      [finishedAt, status, summary, failures, nextRetry, nextRunAt, finishedAt, numericId],
     );
     return {
       routine: this.getRoutine(numericId, true)!,
       run: rowToRunPublic(runRow),
+      ...(briefingRetryScheduled ? { briefing_retry_scheduled: true } : {}),
+      ...(briefingFallbackNeeded ? { briefing_fallback_needed: true } : {}),
     };
   }
 }

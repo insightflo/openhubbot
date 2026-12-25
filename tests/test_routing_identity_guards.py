@@ -374,7 +374,7 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_recent_human_message_in_task_or_grp_room_dedupes_peer_auto_escalation(self) -> None:
-        # Bot A just replied to CEO in task:3 -> subsequent peer: message must NOT auto-create approval
+        # Bot A just replied to CEO in task:3 -> subsequent explicit [승인요청] in peer: must be suppressed
         self._req(
             "POST",
             "/send-message",
@@ -393,13 +393,13 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
                 "from_id": self.bot_a,
                 "to_id": self.bot_b,
                 "room_id": self._canonical_peer_room(self.bot_a, self.bot_b),
-                "text": "지금 대표님 확인 중이야.",
+                "text": "[승인요청] task:3 배포 승인 요청합니다.",
             },
             expected=200,
         )
         self.assertEqual(len(self._pending_approvals()), 0)
 
-        # Bot B just replied to CEO in grp:shipmas -> subsequent peer: message must NOT auto-create approval
+        # Bot B just replied to CEO in grp:shipmas -> subsequent explicit [승인요청] in peer: must be suppressed
         self._req(
             "POST",
             "/send-message",
@@ -418,13 +418,14 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
                 "from_id": self.bot_b,
                 "to_id": self.bot_c,
                 "room_id": self._canonical_peer_room(self.bot_b, self.bot_c),
-                "text": "대표님 승인 대기 중이야.",
+                "text": "[승인요청] 그룹방 결정 사항 승인 요청합니다.",
             },
             expected=200,
         )
         self.assertEqual(len(self._pending_approvals()), 0)
 
-        # Control: Bot C has NOT sent any recent human message -> auto-escalation STILL fires
+        # Control: Bot C has NOT sent any recent human message.
+        # Verbal waiting phrasing enqueues briefing item instead of auto-card; explicit [승인요청] still fires.
         self._req(
             "POST",
             "/send-message",
@@ -433,6 +434,18 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
                 "to_id": self.bot_a,
                 "room_id": self._canonical_peer_room(self.bot_c, self.bot_a),
                 "text": "파일 검토 완료했고 지금은 대표님 승인 대기 중이야.",
+            },
+            expected=200,
+        )
+        self.assertEqual(len(self._pending_approvals()), 0)
+        self._req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": self.bot_c,
+                "to_id": self.bot_a,
+                "room_id": self._canonical_peer_room(self.bot_c, self.bot_a),
+                "text": "[승인요청] 파일 검토 완료, 배포 승인 요청합니다.",
             },
             expected=200,
         )
@@ -473,8 +486,10 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
                 expected=200,
             )
         self.assertEqual(len(self._pending_approvals()), 0)
+        _, briefing0 = self._req("GET", "/api/hubbot/internal/briefing-items", expected=200)
+        self.assertEqual(len([i for i in briefing0["items"] if i["kind"] == "approval_mention"]), 0)
 
-        # Genuine waiting clause with generic "파일 확인했고" must STILL trigger
+        # Genuine waiting clause enqueues an approval_mention briefing item (NO auto approval card).
         self._req(
             "POST",
             "/send-message",
@@ -486,9 +501,14 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
             },
             expected=200,
         )
-        self.assertEqual(len(self._pending_approvals()), 1)
+        self.assertEqual(len(self._pending_approvals()), 0)
+        _, briefing1 = self._req("GET", "/api/hubbot/internal/briefing-items", expected=200)
+        mentions = [i for i in briefing1["items"] if i["kind"] == "approval_mention"]
+        self.assertEqual(len(mentions), 1)
+        self.assertEqual(mentions[0]["bot_id"], self.bot_a)
+        self.assertEqual(mentions[0]["source_room_id"], peer_ab)
 
-        # Explicit [승인요청] STILL triggers even with conditional phrasing (in another peer room to avoid 5-min dedupe)
+        # Explicit [승인요청] STILL triggers even with conditional phrasing
         peer_bc = self._canonical_peer_room(self.bot_b, self.bot_c)
         self._req(
             "POST",
@@ -501,7 +521,7 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
             },
             expected=200,
         )
-        self.assertEqual(len(self._pending_approvals()), 2)
+        self.assertEqual(len(self._pending_approvals()), 1)
 
     # ------------------------------------------------------------------
     # 3. peer: Room Participant Guard

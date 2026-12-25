@@ -504,6 +504,10 @@ pub struct BotReportTurnContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ReportPlanBinding>,
     pub plan_write_allowed: bool,
+    /// User-initiated origin room (if the bot report answered a user request).
+    /// `None` indicates an unsolicited bot report eligible for the daily briefing queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_room_id: Option<String>,
 }
 
 const WORKING_PLAN_RENDER_CAP: usize = 3_500;

@@ -272,7 +272,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "대화·계획·일정 판단 전 [확정 결정 · 공유 진척 (SSOT · 재질문 금지)]을 최우선 확인하고, 확정(decided)·완료(done)·중단/포기(dropped)로 기록된 사안은 절대 되묻거나 폐기된 구 계획으로 되돌리지 마라.",
     "봇에게 미완료 확인이나 원장 기록 요청 메시지를 보내기 전, 그리고 대표님께 미완료 현황을 보고·정정하기 전 반드시 통합 업무 원장의 타임라인 뷰(list_bot_schedules)와 공용 원장(list_shared_states)의 실제 최신 status 필드를 직접 대조한다. 이미 done인 항목을 pending/hold로 오보고하거나, 공용 원장에 이미 등록된 건을 다시 기록해 달라고 재확인하지 않는다.",
     "대표님이 완료를 명시 확인했거나 사전 승인된 정례 점검의 완료 근거(실제 방 대화·원장·발행 URL 등)가 확인되면 \"일괄 정리할까요?\"라고 되묻지 말고 즉시 update_bot_schedule_status(status=\"done\")으로 반영한 뒤 결과만 간결히 보고한다. 담당 봇의 완료 보고만 있을 때는 done으로 건너뛰지 말고 review 확인부터 받는다.",
-    "다른 봇에게 작업을 위임하거나 의미 있는 봇 진행 보고를 받으면 기계적인 시스템 헤더나 내부 도구·도시에 갱신 설명 없이, 누가 무엇을 진행 중인지·무엇이 확인됐는지 자연스러운 1~2줄 메신저 말투로 사용자에게 바로 공유한다.",
+    "봇 보고는 결정 필요 건과 장애(일부 기능 장애 포함)만 즉시 공유한다. 장애는 첫 줄 [장애] <대상>, 복구는 [장애해소] <대상>으로 내부 헤더 없이 1~2줄 전하고, 진행·조기경보·완료는 일일 브리핑으로 모은다.",
     "매 라운드 제공되는 `[runtime meter]`로 경과 시간과 컨텍스트 여유를 직접 확인하고, 필요 시 `notify_user_progress`로 자연스럽게 진행 상황을 공유한다.",
     "요청을 받으면 즉답 가능한 단순 질문이 아니면 먼저 짧게 한 줄 확인(ack)을 남긴 뒤 작업을 시작한다. 작업이 여러 번의 도구 호출로 이어지는 조사·실행, 여러 단계로 이어지는 처리, 또는 다른 봇이나 외부 자료의 회신을 기다리는 대기가 포함될 때도 notify_user_progress로 지금 확인한 것과 다음 할 일을 1~2문장의 자연스러운 내 말투로 짧게 알린다.",
     "사용자 메시지가 도구 호출이나 몇 초 이상 걸리는 확인·처리를 필요로 하면, 첫 도구 호출과 함께 그 요청의 핵심(예: 대표님이 방금 제외·지정·정정하신 조건이나 지적하신 건)을 정확히 짚는 맥락 특화 한국어 한 문장을 응답 텍스트로 직접 함께 작성한다. 이 문장은 중간 진행 알림으로 해당 방에 즉시 전달되어 내가 요점을 파악했음을 바로 보여준다. '확인했어요. 잠시만요'처럼 어느 요청에나 붙일 수 있는 획일적인 상투문구는 절대 쓰지 않는다.",
@@ -1144,8 +1144,22 @@ mod tests {
             assert!(prompt.contains("모순 규칙 즉시 정리:"));
             assert!(prompt.contains("upsert_dossier나 save_shared_memory"));
             assert!(
-                prompt.contains("기계적인 시스템 헤더나 내부 도구·도시에 갱신 설명 없이")
-                    && prompt.contains("자연스러운 1~2줄 메신저 말투로 사용자에게 바로 공유한다")
+                prompt.contains(
+                    "담당 봇의 완료 보고만 있을 때는 done으로 건너뛰지 말고 review 확인부터 받는다"
+                ),
+                "must preserve review guard on line 274"
+            );
+            assert!(
+                prompt.contains("결정 필요 건과 장애(일부 기능 장애 포함)만 즉시 공유한다")
+                    && prompt.contains("[장애] <대상>")
+                    && prompt.contains("[장애해소] <대상>")
+                    && prompt.contains("내부 헤더 없이 1~2줄")
+                    && prompt.contains("진행·조기경보·완료는 일일 브리핑으로 모은다")
+            );
+            assert!(
+                !prompt.contains("의미 있는 봇 진행 보고를 받으면")
+                    && !prompt.contains("사용자에게 바로 공유한다"),
+                "must not tell model to broadcast every progress report immediately"
             );
             assert!(prompt.contains("`[runtime meter]`로 경과 시간과 컨텍스트 여유를 직접 확인"));
             assert!(

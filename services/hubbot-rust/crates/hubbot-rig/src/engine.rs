@@ -7,7 +7,10 @@
 //! orchestrates those primitives into the foreground/background lifecycle.
 
 use crate::activation_gate;
-use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
+use crate::broker_client::{
+    BriefingItem, BriefingItemEnqueueInput, BrokerClient, BrokerContext, BrokerError,
+    HubBotPostOptions,
+};
 use crate::compaction::{
     TokenCompactionConfig, TokenCompactionOutcome, apply_token_compaction,
     build_pi_compaction_summary, plan_token_compaction, token_compaction_needed,
@@ -5745,6 +5748,12 @@ fn text_mentions_job_id(text: &str, job_id: i64) -> bool {
     })
 }
 
+#[derive(Clone, Debug)]
+struct DigestOriginMeta {
+    bot_id: String,
+    origin_room_id: Option<String>,
+}
+
 /// Two-session HubBot engine. Clones are cheap handles over shared state.
 #[derive(Clone)]
 pub struct HubBotEngine {
@@ -5816,6 +5825,9 @@ pub struct HubBotEngine {
     /// Shared provider failure cooldown circuit breaker across foreground
     /// rounds, routines, and background jobs in this engine instance.
     llm_cooldowns: Arc<ProviderCooldownRegistry>,
+    /// In-memory map of queued bot-report digestion `job_id` -> origin metadata
+    /// so completion routing knows whether a report had a user-initiated origin room.
+    digest_origins: Arc<Mutex<HashMap<i64, DigestOriginMeta>>>,
 }
 
 impl HubBotEngine {
@@ -5835,9 +5847,36 @@ impl HubBotEngine {
         // reports without a cycle back into the engine.
         let deferred_queue = DeferredReportQueue::open_at_path(db_path.as_ref());
         let last_human_direct_activity_ms = Arc::new(AtomicI64::new(0));
+        let digest_origins: Arc<Mutex<HashMap<i64, DigestOriginMeta>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let queue_for_pool = deferred_queue.clone();
         let activity_for_pool = Arc::clone(&last_human_direct_activity_ms);
+        let digest_origins_for_pool = Arc::clone(&digest_origins);
         let pool = WorkSessionPool::new(&db_path, max_concurrent_jobs, move |report| {
+            // Drain origin metadata before any early return (including [SILENT])
+            // so entries never leak in `digest_origins`. Preserve `origin_room_id`
+            // if ANY sibling job in a coalesced batch carries one.
+            let digest_meta = {
+                let mut map = lock_mutex(&digest_origins_for_pool);
+                let mut combined_bot_id = String::new();
+                let mut combined_origin_room: Option<String> = None;
+                let mut saw_meta = false;
+                for job in &report.jobs {
+                    if let Some(meta) = map.remove(&job.id) {
+                        saw_meta = true;
+                        if !meta.bot_id.is_empty() {
+                            combined_bot_id = meta.bot_id;
+                        }
+                        if combined_origin_room.is_none() && meta.origin_room_id.is_some() {
+                            combined_origin_room = meta.origin_room_id;
+                        }
+                    }
+                }
+                saw_meta.then_some(DigestOriginMeta {
+                    bot_id: combined_bot_id,
+                    origin_room_id: combined_origin_room,
+                })
+            };
             if report.jobs.iter().all(is_silent_digest_result) {
                 tracing::debug!(
                     job_ids = ?report.jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
@@ -5887,30 +5926,109 @@ impl HubBotEngine {
             // lost.
             let is_digestion_report =
                 !report.jobs.is_empty() && report.jobs.iter().all(is_bot_report_digestion_job);
-            if should_defer_bot_report_to_queue(
-                &report_room_id,
-                is_digestion_report,
-                &report.text,
-                activity_for_pool.load(Ordering::Relaxed),
-                now_ms() as i64,
-            ) && queue_for_pool
-                .enqueue(
-                    HUBBOT_ROOM_ID,
-                    report
-                        .jobs
-                        .iter()
-                        .rev()
-                        .find_map(|job| {
+            let has_origin_room = digest_meta
+                .as_ref()
+                .is_some_and(|meta| meta.origin_room_id.is_some());
+            if should_enqueue_digest_report(is_digestion_report, has_origin_room, &report.text) {
+                let bot_id = digest_meta
+                    .as_ref()
+                    .map(|meta| meta.bot_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        report.jobs.iter().rev().find_map(|job| {
                             job.requested_by
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|bot| !bot.is_empty())
+                                .map(str::to_owned)
                         })
-                        .unwrap_or_default(),
+                    })
+                    .unwrap_or_default();
+                let latest_job_id = report
+                    .jobs
+                    .iter()
+                    .rev()
+                    .map(|job| job.id)
+                    .next()
+                    .unwrap_or(0);
+                let title = if bot_id.is_empty() {
+                    "봇 보고 요약".to_owned()
+                } else {
+                    format!("봇 보고 요약 ({bot_id})")
+                };
+                // Scope dedup_key by job id so distinct unsolicited reports from
+                // the same bot do not overwrite each other before the daily briefing.
+                let dedup_key = if bot_id.is_empty() {
+                    format!("digest:{report_room_id}:job-{latest_job_id}")
+                } else {
+                    format!("digest:{bot_id}:job-{latest_job_id}")
+                };
+                let enqueue_input = BriefingItemEnqueueInput {
+                    bot_id: (!bot_id.is_empty()).then_some(bot_id),
+                    source_room_id: Some(report_room_id.clone()),
+                    source_message_id: None,
+                    kind: "digest".to_owned(),
+                    priority: Some(0),
+                    title,
+                    summary: report.text.clone(),
+                    dedup_key: Some(dedup_key),
+                };
+                let broker = Arc::clone(&report_broker);
+                tokio::spawn(async move {
+                    if let Err(error) = broker.enqueue_briefing_item(&enqueue_input).await {
+                        tracing::warn!(
+                            error = %error,
+                            room = %report_room_id,
+                            "briefing queue enqueue failed; falling back to immediate post"
+                        );
+                        let trace = report.jobs.iter().rev().find_map(|job| job.trace.as_ref());
+                        if let Err(post_err) = broker
+                            .post_hubbot_message(
+                                &report.text,
+                                Some(&report_room_id),
+                                None,
+                                None,
+                                trace,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %post_err,
+                                "fallback immediate post after briefing enqueue failure also failed"
+                            );
+                        }
+                    }
+                });
+                return;
+            }
+            let decision_needed =
+                is_digestion_report && is_decision_needed_digest_report(&report.text);
+            if !decision_needed
+                && should_defer_bot_report_to_queue(
+                    &report_room_id,
+                    is_digestion_report,
                     &report.text,
+                    activity_for_pool.load(Ordering::Relaxed),
                     now_ms() as i64,
                 )
-                .is_ok()
+                && queue_for_pool
+                    .enqueue(
+                        HUBBOT_ROOM_ID,
+                        report
+                            .jobs
+                            .iter()
+                            .rev()
+                            .find_map(|job| {
+                                job.requested_by
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|bot| !bot.is_empty())
+                            })
+                            .unwrap_or_default(),
+                        &report.text,
+                        now_ms() as i64,
+                    )
+                    .is_ok()
             {
                 tracing::info!(
                     room = %report_room_id,
@@ -5924,8 +6042,20 @@ impl HubBotEngine {
                 // sibling's trace so the posted reply still exposes one
                 // representative execution timeline.
                 let trace = report.jobs.iter().rev().find_map(|job| job.trace.as_ref());
+                let options = HubBotPostOptions {
+                    daily_briefing: false,
+                    decision_needed,
+                    notify: decision_needed,
+                };
                 if let Err(error) = broker
-                    .post_hubbot_message(&report.text, Some(&report_room_id), None, None, trace)
+                    .post_hubbot_message_with_options(
+                        &report.text,
+                        Some(&report_room_id),
+                        None,
+                        None,
+                        trace,
+                        options,
+                    )
                     .await
                 {
                     tracing::warn!(error = %error, "failed to post HubBot job report");
@@ -5939,6 +6069,7 @@ impl HubBotEngine {
         engine.activation_store = Self::activation_store_at_path(db_path.as_ref());
         engine.deferred_queue = deferred_queue;
         engine.last_human_direct_activity_ms = last_human_direct_activity_ms;
+        engine.digest_origins = digest_origins;
         engine.activation_prune_stale_sources();
         // Rehydrate the durable pending-outreach wakeups so a restart never
         // silently abandons an unanswered outreach (Issue #209).
@@ -5988,6 +6119,7 @@ impl HubBotEngine {
             llm_cooldowns: Arc::new(ProviderCooldownRegistry::new(
                 llm_failure_cooldown_from_env(),
             )),
+            digest_origins: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -6984,6 +7116,14 @@ impl HubBotEngine {
         }
 
         let plan_write_allowed = binding.is_some() && missing_id_count == 0;
+        let resolved_origin_room_id = reports_to_digest.iter().rev().find_map(|report| {
+            report
+                .origin_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|room| !room.is_empty())
+                .map(str::to_owned)
+        });
         let input = bot_report_digestion_job_input_with_schedules(
             bot_id,
             &reports_to_digest,
@@ -6993,6 +7133,7 @@ impl HubBotEngine {
             stable_bot_id: bot_id.to_owned(),
             binding,
             plan_write_allowed,
+            origin_room_id: resolved_origin_room_id,
         });
         match self.spawn_background_job_with_config(input, config) {
             Ok(job) => tracing::info!(
@@ -7209,6 +7350,7 @@ impl HubBotEngine {
         let actor_label = format!("routine:{}", meta.trigger);
 
         let mut actions: Vec<String> = Vec::new();
+        let mut briefing_item_ids: Vec<i64> = Vec::new();
         let cancellation = CancellationToken::new();
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
         let synthesis_reserve_ms = routine_synthesis_reserve_ms(budget_ms);
@@ -7222,6 +7364,30 @@ impl HubBotEngine {
                 .and_then(Result::ok)
                 .unwrap_or_default();
             context.turn_room_id = Some(report_room_id.clone());
+            let briefing_block = if meta.is_daily_briefing {
+                match tokio::time::timeout(context_timeout, self.broker.list_briefing_items(BRIEFING_ITEMS_PER_POST))
+                    .await
+                {
+                    Ok(Ok(listed)) => {
+                        briefing_item_ids = listed.items.iter().map(|item| item.id).collect();
+                        format_pending_briefing_items_block(
+                            &listed.items,
+                            listed.overflow_count,
+                            listed.total_pending,
+                        )
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(error = %error, routine_id = meta.id, "failed to fetch briefing queue items");
+                        return Err(format!("briefing queue fetch failed: {error}"));
+                    }
+                    Err(_) => {
+                        tracing::warn!(routine_id = meta.id, "timed out fetching briefing queue items");
+                        return Err("briefing queue fetch timed out".to_owned());
+                    }
+                }
+            } else {
+                String::new()
+            };
             let peers = parse_peer_infos(&context.peers);
             let routine_tools = routine_tool_definitions(meta.allow_bot_outreach);
             let checkpoint = self.capture_scope_checkpoint(
@@ -7240,6 +7406,12 @@ impl HubBotEngine {
                 );
             }
             let mut messages = prompt_assembly.messages;
+            if !briefing_block.is_empty()
+                && let Some(user_msg) = messages.get_mut(1)
+            {
+                user_msg.content.push_str("\n\n");
+                user_msg.content.push_str(&briefing_block);
+            }
             let mut base_messages_len = messages.len();
             let routine_goal = if meta.prompt.trim().is_empty() {
                 meta.title.clone()
@@ -7629,6 +7801,38 @@ impl HubBotEngine {
         let cleaned = clean_routine_reply(&raw_text);
         let is_silent = cleaned.is_empty() || is_silent_reply_marker(&cleaned);
 
+        if is_silent && meta.is_daily_briefing && !briefing_item_ids.is_empty() {
+            let summary = clip_chars(
+                &format!(
+                    "{} · 대기 항목 {}건이 있으나 빈 응답/[SILENT]을 반환해 재시도합니다",
+                    meta.title,
+                    briefing_item_ids.len()
+                ),
+                400,
+            );
+            let receipt = job_guard.receipt();
+            let turn_trace = Some(job_guard.turn_trace(&receipt, &actor_label));
+            job_guard.finish(
+                false,
+                None,
+                Some(&summary),
+                None,
+                receipt.clone(),
+                turn_trace,
+            );
+            return RoutineRunResponse {
+                ok: false,
+                started: true,
+                posted: false,
+                status: "error".to_owned(),
+                notified: false,
+                actions,
+                summary,
+                job_id,
+                receipt: Some(receipt),
+            };
+        }
+
         if is_silent && meta.notify_policy != "always" {
             let summary = clip_chars(&format!("{} · 변경 사항 없음", meta.title), 400);
             let receipt = job_guard.receipt();
@@ -7673,24 +7877,107 @@ impl HubBotEngine {
             cleaned
         };
 
-        let post_text = format!(
-            "⏰ **[루틴 · {}]**\n\n{}",
-            clip_chars(&meta.title, 80),
-            body
-        );
+        // Producer routines with `notify_policy == "briefing"` (and not the
+        // daily briefing consumer itself) enqueue their summary into
+        // `hubbot_briefing_items` instead of interrupting the CEO room.
+        let is_incident = starts_with_incident_marker(&body);
+        if !meta.is_daily_briefing && meta.notify_policy == "briefing" && !is_incident {
+            let enqueue_input = BriefingItemEnqueueInput {
+                bot_id: Some("hubbot".to_owned()),
+                source_room_id: Some(report_room_id.clone()),
+                source_message_id: None,
+                kind: "routine".to_owned(),
+                priority: Some(0),
+                title: clip_chars(&meta.title, 120),
+                summary: clip_chars(&body, 580),
+                // Per run, so an hourly routine's earlier results stay in the briefing.
+                dedup_key: Some(format!(
+                    "routine:{}:job-{}",
+                    meta.id,
+                    job_id.unwrap_or_default()
+                )),
+            };
+            let receipt = job_guard.receipt();
+            let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
+            let summary = clip_chars(&body, 400);
+            return match self.broker.enqueue_briefing_item(&enqueue_input).await {
+                Ok(_) => {
+                    job_guard.finish(
+                        true,
+                        Some(&summary),
+                        None,
+                        None,
+                        receipt.clone(),
+                        Some(turn_trace),
+                    );
+                    RoutineRunResponse {
+                        ok: true,
+                        started: true,
+                        posted: false,
+                        status: "ok".to_owned(),
+                        notified: false,
+                        actions,
+                        summary,
+                        job_id,
+                        receipt: Some(receipt),
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        routine_id = meta.id,
+                        "failed to enqueue briefing-policy routine summary"
+                    );
+                    let err_summary = clip_chars(&format!("briefing enqueue failed: {error}"), 400);
+                    job_guard.finish(
+                        false,
+                        None,
+                        Some(&err_summary),
+                        None,
+                        receipt.clone(),
+                        Some(turn_trace),
+                    );
+                    RoutineRunResponse {
+                        ok: false,
+                        started: true,
+                        posted: false,
+                        status: "error".to_owned(),
+                        notified: false,
+                        actions,
+                        summary: err_summary,
+                        job_id,
+                        receipt: Some(receipt),
+                    }
+                }
+            };
+        }
+
+        let routine_title = clip_chars(&meta.title, 80);
+        // The broker rings for an outage only when its marker opens the first line.
+        let post_text = if is_incident {
+            format!("{}\n\n⏰ [루틴 · {routine_title}]", body.trim_start())
+        } else {
+            format!("⏰ **[루틴 · {routine_title}]**\n\n{body}")
+        };
         // The receipt/trace snapshot is taken just before posting so the
         // routine's `⏰ [루틴]` chat post and the durable `trace_json` row
         // describe the same execution.
         let receipt = job_guard.receipt();
         let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
+        let post_options = HubBotPostOptions {
+            daily_briefing: meta.is_daily_briefing,
+            decision_needed: false,
+            notify: false,
+        };
         let (posted, reply_message_id) = match self
             .broker
-            .post_hubbot_message(
+            .post_hubbot_message_with_options(
                 &post_text,
                 Some(&report_room_id),
                 None,
                 None,
                 Some(&turn_trace),
+                post_options,
             )
             .await
         {
@@ -7711,6 +7998,48 @@ impl HubBotEngine {
                 (false, None)
             }
         };
+
+        if meta.is_daily_briefing && (!posted || reply_message_id.is_none()) {
+            let summary = clip_chars(&format!("{} · 일일 브리핑 게시 실패", meta.title), 400);
+            job_guard.finish(
+                false,
+                None,
+                Some(&summary),
+                None,
+                receipt.clone(),
+                Some(turn_trace),
+            );
+            return RoutineRunResponse {
+                ok: false,
+                started: true,
+                posted: false,
+                status: "error".to_owned(),
+                notified: false,
+                actions,
+                summary,
+                job_id,
+                receipt: Some(receipt),
+            };
+        }
+
+        // Ack pending briefing items ONLY after post_hubbot_message returned ok && message_id > 0.
+        if meta.is_daily_briefing
+            && posted
+            && let Some(message_id) = reply_message_id
+            && message_id > 0
+            && !briefing_item_ids.is_empty()
+            && let Err(error) = self
+                .broker
+                .ack_briefing_items(&briefing_item_ids, None, message_id)
+                .await
+        {
+            tracing::warn!(
+                error = %error,
+                routine_id = meta.id,
+                message_id,
+                "failed to ack briefing items after successful daily briefing post"
+            );
+        }
 
         let summary = clip_chars(&body, 400);
         job_guard.finish(
@@ -7793,7 +8122,25 @@ impl HubBotEngine {
             heartbeat: self.progress_heartbeat,
             llm_cooldowns: Arc::clone(&self.llm_cooldowns),
         };
-        Ok(spawn_background_job_with_runtime(&runtime, input)?)
+        let digest_origin = input.report_context.as_ref().map(|ctx| DigestOriginMeta {
+            bot_id: ctx.stable_bot_id.clone(),
+            origin_room_id: ctx
+                .origin_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|room| !room.is_empty())
+                .map(str::to_owned),
+        });
+        if let Some(meta) = digest_origin {
+            // Hold digest_origins across enqueue so the completion callback can
+            // never observe a missing entry even for an instant job finish.
+            let mut map = lock_mutex(&self.digest_origins);
+            let job = spawn_background_job_with_runtime(&runtime, input)?;
+            map.insert(job.id, meta);
+            Ok(job)
+        } else {
+            Ok(spawn_background_job_with_runtime(&runtime, input)?)
+        }
     }
 
     /// Handle one foreground user turn. This function never blocks the new
@@ -10770,6 +11117,92 @@ fn is_bot_report_digestion_job(job: &HubBotJobRecord) -> bool {
         && (job.title.starts_with("봇 보고 통합 분석") || job.title.starts_with("봇 보고 분석"))
 }
 
+/// Daily briefing items read into one post; the broker allows at most 100.
+const BRIEFING_ITEMS_PER_POST: usize = 100;
+
+/// Whether `text` opens with `[장애]` or `[장애해소]`, as the broker's
+/// `parseIncidentMarker` requires before it rings.
+fn starts_with_incident_marker(text: &str) -> bool {
+    let first = text.trim_start();
+    first.starts_with("[장애]") || first.starts_with("[장애해소]")
+}
+
+/// Whether a bot-report digestion output asks for an explicit CEO decision
+/// (a `[선택지]` block) and therefore must post immediately with
+/// `decision_needed: true` so `decisions` mode delivers it.
+fn is_decision_needed_digest_report(text: &str) -> bool {
+    text.contains("[선택지]")
+}
+
+/// Whether a non-silent bot-report digestion output should be queued into
+/// `hubbot_briefing_items` rather than posted immediately to the CEO room.
+/// Reports with an explicit user-initiated `origin_room_id`, urgent/incident
+/// markers, or `[선택지]` decision prompts always post immediately.
+fn should_enqueue_digest_report(
+    is_digestion_report: bool,
+    has_origin_room: bool,
+    report_text: &str,
+) -> bool {
+    if !is_digestion_report || has_origin_room {
+        return false;
+    }
+    if is_silent_reply_marker(report_text) {
+        return false;
+    }
+    if is_urgent_report_bypass(report_text) {
+        return false;
+    }
+    if is_decision_needed_digest_report(report_text) {
+        return false;
+    }
+    true
+}
+
+/// Formats pending briefing queue items for the daily briefing routine prompt.
+fn format_pending_briefing_items_block(
+    items: &[BriefingItem],
+    overflow_count: i64,
+    total_pending: i64,
+) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![format!(
+        "[일일 브리핑 대기 항목 — 총 {}건 중 {}건 표시]",
+        total_pending.max(items.len() as i64),
+        items.len()
+    )];
+    for item in items {
+        let bot = item
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("{v} · "))
+            .unwrap_or_default();
+        let title = clip_chars(item.title.trim(), 100);
+        let summary = clip_chars(item.summary.trim(), 240);
+        if summary.is_empty() || summary == title {
+            lines.push(format!("- [#{} / {}] {}{}", item.id, item.kind, bot, title));
+        } else {
+            lines.push(format!(
+                "- [#{} / {}] {}{}: {}",
+                item.id, item.kind, bot, title, summary
+            ));
+        }
+    }
+    if overflow_count > 0 {
+        lines.push(format!(
+            "• 참고: 표시 한도를 넘긴 추가 대기 항목 {overflow_count}건이 남아 있습니다."
+        ));
+    }
+    lines.push(
+        "위 대기 항목을 주제·중요도별로 중복 없이 묶어 짧은 한국어 일일 브리핑으로 정리하세요. 대표님 확인/결정이 필요한 항목(완료 확인 대기 포함)을 맨 위에 배치하세요."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
 /// Whether a settled bot-report digestion report must be buffered in the
 /// durable deferred queue instead of posting immediately: the report targets
 /// the HubBot operations room, every sibling job is bot-report digestion, the
@@ -11011,7 +11444,7 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고하면 업무의 생성 주체(auto_created)에 따라 완료 확정을 2단계로 적용하세요. 자동 생성 업무·주제방(auto_created=true)은 원장(tasks SSOT)·타임라인과 대조해 완료가 사실로 확인되면 담당 봇/허브봇이 update_task(task_id, status=\"done\", evidence=확인한 메시지 #id·URL·경로, latest_update=...)로 곧바로 확정할 수 있습니다. 사용자가 직접 만든 업무·주제방(auto_created=false)은 곧바로 done으로 확정하지 마세요. update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 대표님께 완료 확인이 필요함을 알리세요. 사용자 생성 업무는 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료 보고·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~를 마쳤다고 해서 완료 확인이 필요합니다.\"). upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 완료 확인처럼 대표님의 명시적 결정이 꼭 필요한 경우에만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.\n9. 봇 보고에 재사용 가능한 운영·인프라 사실(호스트·SSH 접속 정보, 서비스 쿨다운·호출 한도, 담당자·runbook 매핑)이 담겨 있으면 대표님께 보고하는 것과 함께 record_shared_state(topic, summary)로 간결한 요약을 공용 원장에 저장하세요. 같은 봇·같은 주제는 자동 갱신(upsert)되므로 이후 턴에서 list_shared_states·search_ledger로 재질문 없이 바로 꺼내 쓸 수 있습니다.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고하면 업무의 생성 주체(auto_created)에 따라 완료 확정을 2단계로 적용하세요. 자동 생성 업무·주제방(auto_created=true)은 원장(tasks SSOT)·타임라인과 대조해 완료가 사실로 확인되면 담당 봇/허브봇이 update_task(task_id, status=\"done\", evidence=확인한 메시지 #id·URL·경로, latest_update=...)로 곧바로 확정할 수 있습니다. 사용자가 직접 만든 업무·주제방(auto_created=false)은 곧바로 done으로 확정하지 마세요. update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 일일 브리핑에서 대표님께 한꺼번에 확인을 요청하세요(건별 즉시 알림 금지). 사용자 생성 업무는 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 대표님께 즉시 공유하는 경우는 딱 두 가지뿐입니다: ① 대표님 결정이 필요한 건(승인, 금전·결제·해지, 외부 발행·발송, 삭제, 배포·재시작 요청, 계정·권한, 개인정보·시크릿·계약, 대량 데이터 변경, 신규 루틴·타 봇 설정 변경) ② 장애(일부 기능 장애 포함) — 원본 봇이 태그를 생략했더라도 내용상 장애·복구로 판단되면 첫 줄을 [장애] <대상> 또는 [장애해소] <대상>으로 직접 붙여 즉시 공유하세요. 그 밖의 진행 상황, 일상적 완료, 장애가 아닌 조기경보(예: 디스크 증가 추세), 단순 재시작, 위임 알림, 확인 에코는 대표님께 건별로 다시 알리지 말고 도구 갱신만 마친 뒤 최종 답변을 정확히 [SILENT]라고만 출력하세요(기록은 도구로 남기고 일일 브리핑용으로 묶습니다). 즉시 공유할 때도 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요. upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 즉시 결정이 꼭 필요할 때만(①의 승인·제한 영역 결정 등) [선택지] 블록을 포함하세요. 사용자 생성 업무의 완료 확인은 review 상태로만 두고 일일 브리핑에 모으며, 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.\n9. 봇 보고에 재사용 가능한 운영·인프라 사실(호스트·SSH 접속 정보, 서비스 쿨다운·호출 한도, 담당자·runbook 매핑)이 담겨 있으면 즉시 보고 여부와 관계없이([SILENT]로 마칠 때도) record_shared_state(topic, summary)로 간결한 요약을 공용 원장에 저장하세요. 같은 봇·같은 주제는 자동 갱신(upsert)되므로 이후 턴에서 list_shared_states·search_ledger로 재질문 없이 바로 꺼내 쓸 수 있습니다.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
@@ -11721,7 +12154,7 @@ fn background_prompt_context(context: &BrokerContext, report_plan_block: &str) -
         system_extra.push_str("\n\n");
     }
     system_extra.push_str(
-        "지금은 무인 백그라운드 작업 세션입니다. 읽기 도구와 create_decision_card를 우선 사용하고, 정책상 허용된 안전 outreach만 수행하세요. 사람 확인 없이 destructive mutation을 시도하지 마세요.",
+        "지금은 무인 백그라운드 작업 세션입니다. 읽기 전용 확인·점검(읽기 전용 SSH·진단 위임 포함), 측정 시점·담당자 배정, 허브 내부 일정 중복 정리, 추가 검토, 기존 루틴에 읽기 전용 지표 추가는 묻지 말고 자율적으로 처리하고, 정책상 허용된 안전 outreach만 수행하세요. create_decision_card는 다음 항목에만 한정해 호출하세요: 금전·결제·해지, 외부 발행·발송, 삭제, 배포·재시작, 계정·권한, 개인정보·시크릿·계약, 대량 데이터 변경, 신규 루틴 생성 또는 타 봇 설정 변경. 사람 확인 없이 destructive mutation을 시도하지 마세요.",
     );
     if !report_plan_block.is_empty() {
         system_extra.push_str("\n\n");
@@ -13804,6 +14237,10 @@ struct RoutineMeta {
     /// HubBot operations room (`direct:hubbot`). Resolved through
     /// [`resolve_routine_report_room_id`] before any chat post.
     report_room_id: String,
+    /// Explicit flag marking this routine as the daily briefing consumer
+    /// (fetches pending `hubbot_briefing_items`, posts with `daily_briefing: true`,
+    /// and acks ONLY after `post_hubbot_message` returns `ok && message_id > 0`).
+    is_daily_briefing: bool,
 }
 
 impl RoutineMeta {
@@ -13851,6 +14288,10 @@ impl RoutineMeta {
             .map(str::trim)
             .unwrap_or("")
             .to_owned();
+        let is_daily_briefing = routine
+            .get("is_daily_briefing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Self {
             id,
             title,
@@ -13860,6 +14301,7 @@ impl RoutineMeta {
             last_summary,
             trigger,
             report_room_id,
+            is_daily_briefing,
         }
     }
 }
@@ -14090,6 +14532,8 @@ fn build_routine_system_prompt(
 
     let notify_rule = if meta.notify_policy == "always" {
         "• 이 루틴은 항상 보고합니다. 변화가 없으면 '변경 사항 없음' 한 줄로만 답하세요."
+    } else if !meta.is_daily_briefing && meta.notify_policy == "briefing" {
+        "• 이 루틴의 결과는 대표님께 즉시 전송되지 않고 일일 브리핑 대기열에 적재됩니다. 변화나 핵심 사실만 1~3문장으로 간결히 요약하고, 변화가 없으면 `[SILENT]` 한 줄만 답하세요."
     } else {
         "• 보고할 변화가 없으면 `[SILENT]` 한 줄만 답하세요 (채팅에 게시되지 않습니다)."
     };

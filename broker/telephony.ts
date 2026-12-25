@@ -7,6 +7,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Database } from "bun:sqlite";
 
 import { RequestValidationError } from "./link_preview";
+import { canDispatchNotify, type NotifyMode } from "./notify_policy";
 
 // Structural subsets of broker.remote-hub.ts shapes used by this module.
 type Controller = ReadableStreamDefaultController<Uint8Array>;
@@ -42,6 +43,7 @@ export interface TelephonyDeps {
   push: (controller: Controller, data: string) => boolean;
   alertSubscribers: Set<Controller>;
   isPeerNotifyMuted: (peerId: string) => boolean;
+  getPeerNotifyMode?: (peerId: string) => NotifyMode;
   notifyMessage: (peerId: string, messageId: number) => void;
   sendWebPushToAll: (payload: {
     title: string;
@@ -92,6 +94,7 @@ export function createTelephonyModule(deps: TelephonyDeps) {
     push,
     alertSubscribers,
     isPeerNotifyMuted,
+    getPeerNotifyMode,
     notifyMessage,
     sendWebPushToAll,
     normalizeRoomId,
@@ -557,7 +560,13 @@ function deliverTelephonyHumanSummary(params: {
     null,
   );
 
-  if (!params.roomId.startsWith("peer:") && !isPeerNotifyMuted(params.senderId)) {
+  const senderNotifyMode: NotifyMode = getPeerNotifyMode
+    ? getPeerNotifyMode(params.senderId)
+    : (isPeerNotifyMuted(params.senderId) ? "off" : "all");
+  if (!params.roomId.startsWith("peer:") && canDispatchNotify(senderNotifyMode, "message", {
+    proactive: true,
+    fromKind: params.senderIsPeer ? "peer" : "system",
+  })) {
     const preview = clipTelephonyText(params.formattedSummary.trim(), 140) || "새 전화/문자 알림";
     void sendWebPushToAll({
       title: params.senderAlias,
