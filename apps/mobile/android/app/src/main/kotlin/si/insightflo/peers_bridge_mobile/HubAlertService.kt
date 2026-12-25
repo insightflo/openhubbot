@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -22,22 +23,32 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Pure reconnect policy for the background SSE loop so a dead or unauthorized
- * hub cannot keep waking the radio all night. Kept free of Android types so it
- * can be unit tested directly (see HubAlertRetryPolicyTest).
+ * Pure reconnect policy for the background SSE loop. Retries back off to ten
+ * minutes but never give up: a hub or network that comes back overnight must
+ * still deliver alerts. Only a rejected login stops the loop. Kept free of
+ * Android types so it can be unit tested directly (see HubAlertRetryPolicyTest).
  */
 object HubAlertRetryPolicy {
     val reconnectBackoffMs: LongArray =
         longArrayOf(10_000L, 30_000L, 60_000L, 180_000L, 600_000L)
-    const val MAX_CONSECUTIVE_FAILURES: Int = 12
+
+    /** About 15 minutes of failed reconnects with a working network. */
+    const val WARN_AFTER_CONSECUTIVE_FAILURES: Int = 6
+    const val OFFLINE_RETRY_DELAY_MS: Long = 60_000L
 
     fun backoffDelayMs(consecutiveFailures: Int): Long =
         reconnectBackoffMs[consecutiveFailures.coerceIn(0, reconnectBackoffMs.lastIndex)]
 
     fun shouldStopOnFailure(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
 
-    fun shouldStopOnConsecutiveFailures(consecutiveFailures: Int): Boolean =
-        consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
+    /** Cloudflare Access answers an expired login with a redirect, not a 401. */
+    fun isLoginRedirect(httpCode: Int, location: String): Boolean =
+        httpCode in 300..399 &&
+            (location.contains("cloudflareaccess.com", ignoreCase = true) ||
+                location.contains("/cdn-cgi/access", ignoreCase = true))
+
+    fun shouldWarnUnreachable(consecutiveFailures: Int): Boolean =
+        consecutiveFailures >= WARN_AFTER_CONSECUTIVE_FAILURES
 
     fun shouldRestoreLastSeenForUrl(previousUrl: String?, nextUrl: String?): Boolean {
         val prev = previousUrl?.trim()?.trimEnd('/').orEmpty()
@@ -95,6 +106,7 @@ class HubAlertService : Service() {
         private const val STATUS_CHANNEL_ID = "peers_bridge_bg_status"
         private const val ALERT_CHANNEL_ID = "peers_bridge_messages"
         private const val STATUS_NOTIFICATION_ID = 4100
+        private const val CONNECTION_ALERT_NOTIFICATION_ID = 4101
         private val nextAlertNotificationId = AtomicInteger(55000)
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         private val foregroundLock = Object()
@@ -570,10 +582,12 @@ class HubAlertService : Service() {
         val initialEndpoint = "$hubUrl/api/stream?mode=alerts"
         val initialHost = runCatching { URL(initialEndpoint).host.lowercase() }.getOrDefault("")
         var consecutiveFailures = 0
+        var unreachableNotified = false
 
         while (isCurrentWorker(workerGeneration)) {
             synchronized(foregroundLock) {
                 if (isCurrentWorker(workerGeneration) && MainActivity.isForeground) {
+                    consecutiveFailures = 0
                     updateConnectionState(HubAlertConnectionState.PAUSED_FOREGROUND, error = "")
                 }
                 while (isCurrentWorker(workerGeneration) && MainActivity.isForeground) {
@@ -603,6 +617,7 @@ class HubAlertService : Service() {
                 var currentUrl = initialEndpoint
                 var status = 0
                 var hop = 0
+                var loginRedirect = false
                 while (hop < 5 && isCurrentWorker(workerGeneration) && !MainActivity.isForeground) {
                     val target = URL(currentUrl)
                     val created = target.openConnection() as HttpURLConnection
@@ -656,9 +671,8 @@ class HubAlertService : Service() {
                     if (status in 300..399) {
                         val loc = created.getHeaderField("Location").orEmpty().trim()
                         created.disconnect()
-                        if (loc.isEmpty() || loc.contains("cloudflareaccess.com", ignoreCase = true)) {
-                            break
-                        }
+                        loginRedirect = HubAlertRetryPolicy.isLoginRedirect(status, loc)
+                        if (loc.isEmpty() || loginRedirect) break
                         currentUrl = URL(target, loc).toString()
                         hop++
                         continue
@@ -669,7 +683,7 @@ class HubAlertService : Service() {
                 val active = connection
                 if (active == null || MainActivity.isForeground) {
                     // Parked for foreground; skip error logging and backoff below.
-                } else if (HubAlertRetryPolicy.shouldStopOnFailure(status)) {
+                } else if (loginRedirect || HubAlertRetryPolicy.shouldStopOnFailure(status)) {
                     authFailureStatus = status
                     if (isCurrentWorker(workerGeneration)) {
                         Log.w(
@@ -701,6 +715,10 @@ class HubAlertService : Service() {
                             connectedAtMs = System.currentTimeMillis(),
                             error = "",
                         )
+                        if (unreachableNotified) {
+                            unreachableNotified = false
+                            showConnectionAlert("허브에 다시 연결됐습니다", "알림을 다시 받고 있습니다.")
+                        }
                         parseSseStream(workerGeneration, stream)
                     }
                 }
@@ -728,6 +746,10 @@ class HubAlertService : Service() {
                     terminalState = HubAlertConnectionState.AUTH_ERROR,
                     error = "HTTP $authFailureStatus",
                 )
+                showConnectionAlert(
+                    "알림이 멈췄습니다",
+                    "허브 로그인이 만료됐습니다. 앱을 열어 다시 로그인해 주세요.",
+                )
                 break
             }
             if (MainActivity.isForeground) {
@@ -735,26 +757,24 @@ class HubAlertService : Service() {
                 updateConnectionState(HubAlertConnectionState.PAUSED_FOREGROUND, error = "")
                 continue
             }
+            if (!hasActiveNetwork()) {
+                updateConnectionState(HubAlertConnectionState.RECONNECTING, error = "offline")
+                waitBeforeRetry(HubAlertRetryPolicy.OFFLINE_RETRY_DELAY_MS, workerGeneration)
+                continue
+            }
             consecutiveFailures += 1
-            if (HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(consecutiveFailures)) {
-                if (isCurrentWorker(workerGeneration)) {
-                    Log.w(
-                        TAG,
-                        "SSE reconnect failed $consecutiveFailures times in a row; stopping background alerts to save battery",
-                    )
-                }
-                stopBackgroundAlerts(
-                    "$consecutiveFailures consecutive reconnect failures",
-                    terminalState = HubAlertConnectionState.DISCONNECTED,
-                    error = "$consecutiveFailures consecutive reconnect failures",
+            if (!unreachableNotified && HubAlertRetryPolicy.shouldWarnUnreachable(consecutiveFailures)) {
+                unreachableNotified = true
+                showConnectionAlert(
+                    "허브에 연결할 수 없습니다",
+                    "약 15분째 연결되지 않아 새 알림을 받을 수 없습니다. 계속 다시 시도합니다.",
                 )
-                break
             }
             updateConnectionState(
                 HubAlertConnectionState.RECONNECTING,
                 error = failureDetail,
             )
-            sleepInterruptibly(
+            waitBeforeRetry(
                 HubAlertRetryPolicy.backoffDelayMs(consecutiveFailures - 1),
                 workerGeneration,
             )
@@ -774,13 +794,29 @@ class HubAlertService : Service() {
         stopSelf()
     }
 
-    private fun sleepInterruptibly(delayMs: Long, workerGeneration: Int) {
-        if (delayMs <= 0L || !isCurrentWorker(workerGeneration) || MainActivity.isForeground) return
-        try {
-            Thread.sleep(delayMs)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+    /** Waits on the foreground lock, so opening or leaving the app retries at once. */
+    private fun waitBeforeRetry(delayMs: Long, workerGeneration: Int) {
+        synchronized(foregroundLock) {
+            if (delayMs <= 0L || !isCurrentWorker(workerGeneration) || MainActivity.isForeground) return
+            try {
+                foregroundLock.wait(delayMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
+    }
+
+    private fun hasActiveNetwork(): Boolean {
+        val manager = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        return try {
+            manager.activeNetwork != null
+        } catch (_: SecurityException) {
+            true
+        }
+    }
+
+    private fun showConnectionAlert(title: String, body: String) {
+        showAlertNotification(title, body, notificationId = CONNECTION_ALERT_NOTIFICATION_ID)
     }
 
     private fun parseSseStream(workerGeneration: Int, input: InputStream) {

@@ -46,14 +46,23 @@ class HubAlertRetryPolicyTest {
     }
 
     @Test
-    fun `service stops only after twelve consecutive failures`() {
-        assertEquals(12, HubAlertRetryPolicy.MAX_CONSECUTIVE_FAILURES)
-        assertFalse(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(0))
-        assertFalse(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(1))
-        assertFalse(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(11))
-        assertTrue(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(12))
-        assertTrue(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(13))
-        assertTrue(HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(100))
+    fun `an unreachable hub is reported after about fifteen minutes of retries`() {
+        val waitedMs = (0 until HubAlertRetryPolicy.WARN_AFTER_CONSECUTIVE_FAILURES - 1)
+            .sumOf { HubAlertRetryPolicy.backoffDelayMs(it) }
+        assertEquals(880_000L, waitedMs)
+        assertFalse(HubAlertRetryPolicy.shouldWarnUnreachable(5))
+        assertTrue(HubAlertRetryPolicy.shouldWarnUnreachable(6))
+        assertTrue(HubAlertRetryPolicy.shouldWarnUnreachable(100))
+    }
+
+    @Test
+    fun `an expired Access login is told apart from other redirects`() {
+        assertTrue(
+            HubAlertRetryPolicy.isLoginRedirect(302, "https://team.cloudflareaccess.com/cdn-cgi/access/login/x"),
+        )
+        assertTrue(HubAlertRetryPolicy.isLoginRedirect(302, "/cdn-cgi/access/login"))
+        assertFalse(HubAlertRetryPolicy.isLoginRedirect(302, "https://hub.example.com/api/stream"))
+        assertFalse(HubAlertRetryPolicy.isLoginRedirect(200, "https://team.cloudflareaccess.com/"))
     }
 
     @Test
