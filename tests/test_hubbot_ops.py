@@ -4572,6 +4572,88 @@ class MemberFailureTemplateTests(unittest.TestCase):
         self.assertNotIn("sk-fake-secret-999", self.log)
         self.assertNotIn("internal.example.test", self.log)
 
+    def test_redacted_diagnostic_masks_extended_secret_patterns(self) -> None:
+        jwt_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        cases = {
+            "query_tokens": (
+                "err access_token=tok_access_123&refresh_token=tok_refresh_456"
+                "&api_key=key_789&client_secret=csec_012&id_token=idt_345&ok=1"
+            ),
+            "json_keys": (
+                '{"api_key":"json_api_1","access_token": "json_acc_2","token":"json_tok_3",'
+                '"authorization":"Bearer json_auth_4","secret":"json_sec_5","password":"json_pwd_6","author":"alice"}'
+            ),
+            "basic_auth": "Authorization: Basic dXNlcjpwYXNzMTIz rejected",
+            "bare_jwt": f"upstream rejected {jwt_token} expired",
+        }
+        preamble = MISSION_DAG_DIRECT_HARNESS_SCRIPT.split("const out = {};")[0]
+        script = (
+            preamble
+            + f"const redactionCases = {json.dumps(cases)};\n"
+            + """
+for (const [name, raw] of Object.entries(redactionCases)) {
+  const env = makeEnv();
+  env.host.createMissionTask = () => { throw new Error(`[${name}] ${raw}`); };
+  const mission = env.ops.createMission({ goal: "redact " + name, steps: [missionStep("s", "do it", "bot-a")] });
+  try { env.ops.launchMission(mission.id); } catch {}
+}
+console.log(JSON.stringify({ ok: true }));
+"""
+        ).replace("__OPS_PATH__", json.dumps(OPS_PATH.resolve().as_uri()))
+        proc = subprocess.run(["bun", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        log = proc.stderr
+        for leaked in (
+            "tok_access_123",
+            "tok_refresh_456",
+            "key_789",
+            "csec_012",
+            "idt_345",
+            "json_api_1",
+            "json_acc_2",
+            "json_tok_3",
+            "json_auth_4",
+            "json_sec_5",
+            "json_pwd_6",
+            "dXNlcjpwYXNzMTIz",
+            jwt_token,
+        ):
+            self.assertNotIn(leaked, log, f"secret leaked in diagnostic log: {leaked}")
+        self.assertIn('"author":"alice"', log)
+        self.assertIn("&ok=1", log)
+        self.assertIn("Authorization: Basic [secret]", log)
+
+    def test_classify_member_failure_kind_boundaries(self) -> None:
+        script = (
+            f'import {{ classifyMemberFailureKind }} from {json.dumps(OPS_PATH.resolve().as_uri())};\n'
+            """
+const samples = [
+  ["task 401 failed", "dispatch_failed"],
+  ["order #503", "dispatch_failed"],
+  ["count=404", "dispatch_failed"],
+  ["task 409", "dispatch_failed"],
+  ["author updated tokenizer", "dispatch_failed"],
+  ["HTTP 401", "auth"],
+  ["status 401", "auth"],
+  ["status: 403", "auth"],
+  ["401 Unauthorized", "auth"],
+  ["HTTP/1.1 502", "offline"],
+  ["status: 503", "offline"],
+  ["status=504", "offline"],
+  ["HTTP 409", "conflict"],
+  ["status: 409", "conflict"],
+  ["409 conflict", "conflict"],
+  ["request timed out", "timeout"],
+];
+const actual = samples.map(([msg]) => classifyMemberFailureKind(new Error(msg)));
+console.log(JSON.stringify({ expected: samples.map(([, kind]) => kind), actual }));
+"""
+        )
+        proc = subprocess.run(["bun", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(data["actual"], data["expected"])
+
 
 class MissionGuardrailTests(unittest.TestCase):
     @classmethod

@@ -217,6 +217,46 @@ class ImportTests(HubTestCase):
         before = len(self.hub.rows())
         status, payload = self.hub.req("POST", IMPORT, raw=b"x" * (256 * 1024 + 1))
         self.assertEqual((status, payload["error"]), (413, "payload_too_large"))
+        for path in (IMPORT, "/hubbot/memories/import"):
+            with self.subTest(path=path, case="oversized_content_length"):
+                # Raw socket sends an oversized Content-Length header with no body so the
+                # pre-read guard must reject with 413 without waiting for req.text().
+                host_port = self.hub.base.removeprefix("http://").split(":")
+                with socket.create_connection((host_port[0], int(host_port[1])), timeout=5) as sock:
+                    req_bytes = (
+                        f"POST {path} HTTP/1.1\r\n"
+                        f"Host: {host_port[0]}:{host_port[1]}\r\n"
+                        f"Authorization: Bearer {self.hub.token}\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {256 * 1024 + 1}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode()
+                    sock.sendall(req_bytes)
+                    resp = sock.recv(4096).decode(errors="replace")
+                self.assertTrue(resp.startswith("HTTP/1.1 413"), resp)
+                self.assertIn("payload_too_large", resp)
+        with self.subTest(case="chunked_oversized_body"):
+            host_port = self.hub.base.removeprefix("http://").split(":")
+            chunk = b"x" * (256 * 1024 + 1)
+            with socket.create_connection((host_port[0], int(host_port[1])), timeout=5) as sock:
+                req_head = (
+                    f"POST {IMPORT} HTTP/1.1\r\n"
+                    f"Host: {host_port[0]}:{host_port[1]}\r\n"
+                    f"Authorization: Bearer {self.hub.token}\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode()
+                sock.sendall(req_head + f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                resp = b""
+                while True:
+                    part = sock.recv(4096)
+                    if not part:
+                        break
+                    resp += part
+            decoded = resp.decode(errors="replace")
+            self.assertTrue(decoded.startswith("HTTP/1.1 413"), decoded)
+            self.assertIn("payload_too_large", decoded)
         for body, error in (
             ({"schema_version": 2, "memories": [item("a")]}, "unsupported_schema_version"),
             ({"schema_version": 1, "memories": []}, "memories_required"),

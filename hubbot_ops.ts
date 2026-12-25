@@ -923,9 +923,15 @@ export type HubBotMemberFailureKind = "timeout" | "auth" | "offline" | "conflict
 export function classifyMemberFailureKind(error: unknown): HubBotMemberFailureKind {
   const raw = errorMessage(error).toLowerCase();
   if (/timeout|timed out|aborted|deadline/.test(raw)) return "timeout";
-  if (/\b40[13]\b|token|auth|unauthorized/.test(raw)) return "auth";
-  if (/econnrefused|offline|unreachable|\b50[234]\b/.test(raw)) return "offline";
-  if (/conflict|\b409\b/.test(raw)) return "conflict";
+  if (/\b(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?)(?:[:=]\s*|\s+)40[13]|40[13]\s+(?:unauthorized|forbidden)|token|auth|unauthorized)\b/.test(raw)) {
+    return "auth";
+  }
+  if (/\b(?:econnrefused|offline|unreachable|(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?)(?:[:=]\s*|\s+)50[234]|50[234]\s+(?:bad\s+gateway|service\s+unavailable|gateway\s+timeout))\b/.test(raw)) {
+    return "offline";
+  }
+  if (/\b(?:conflict|(?:http(?:\/\d(?:\.\d)?)?|status(?:\s+code)?)(?:[:=]\s*|\s+)409)\b/.test(raw)) {
+    return "conflict";
+  }
   return "dispatch_failed";
 }
 
@@ -950,8 +956,18 @@ function redactedDiagnostic(error: unknown): string {
   return clip(
     errorMessage(error)
       .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[url]")
+      .replace(
+        /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|authorization|secret|password)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
+        '$1"[secret]"',
+      )
+      .replace(/\b(authorization\s*:\s*(?:basic|bearer)\s+)\S+/gi, "$1[secret]")
+      .replace(/\b(bearer\s+)\S+/gi, "$1[secret]")
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[secret]")
       .replace(/\bsk-[A-Za-z0-9_-]+/g, "[secret]")
-      .replace(/\b(bearer|(?:api[_-]?key|token|secret|password)\s*[=:])\s*\S+/gi, "$1 [secret]"),
+      .replace(
+        /\b((?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|secret|password)\s*[=:]\s*)[^\s&;,)}\]]+/gi,
+        "$1[secret]",
+      ),
     600,
   );
 }

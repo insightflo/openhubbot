@@ -148,7 +148,7 @@ import {
   detectPromptPoison,
   detectSecretOrPii,
 } from "./hubbot_manual";
-import { exportMemoryBundle, validateMemoryImportBundle } from "./hubbot_memory_bundle";
+import { MEMORY_BUNDLE_MAX_BYTES, exportMemoryBundle, validateMemoryImportBundle } from "./hubbot_memory_bundle";
 import {
   HUBBOT_ROUTINE_KEEP_RUNS,
   HubBotRoutinesError,
@@ -5369,6 +5369,11 @@ async function handleHubBotMemoryBundleRoute(req: Request, url: URL, method: str
       noStore["Content-Disposition"] = `attachment; filename="hubbot-memories-${bundle.exported_at.slice(0, 10)}.json"`;
     }
     return Response.json(bundle, { headers: noStore });
+  }
+  // Reject obviously oversized bodies before buffering; post-read byte check covers chunked/spoofed headers.
+  const declaredLength = Number(req.headers.get("Content-Length") ?? "");
+  if (Number.isFinite(declaredLength) && declaredLength > MEMORY_BUNDLE_MAX_BYTES) {
+    return Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore });
   }
   // Raw text first: the byte cap is enforced before any JSON.parse.
   const plan = validateMemoryImportBundle(await req.text().catch(() => ""), hubBotOps.listMemories(false), {
