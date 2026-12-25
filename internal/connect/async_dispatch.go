@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -21,6 +22,10 @@ const (
 	DefaultAsyncMaxConcurrentRooms = 6
 	defaultAsyncAckHTTPTimeout     = 10 * time.Second
 	defaultAsyncUpdateTaskTimeout  = 5 * time.Second
+	// defaultAsyncDeferRetry is how often a turn that the inner handler deferred
+	// is offered again. Such a turn already left the hub inbox, so the room
+	// worker keeps it.
+	defaultAsyncDeferRetry = 3 * time.Second
 	// maxAutoSplitTitleRunes keeps auto-split task room titles compact: a title
 	// reads like a work item, not like the raw spoken sentence that triggered it.
 	maxAutoSplitTitleRunes = 28
@@ -217,6 +222,7 @@ type AsyncDispatcher struct {
 	// splitDelay is deliberately decoupled from ackDelay so a short ack never
 	// implies an aggressive task-board split on casual conversational turns.
 	splitDelay time.Duration
+	deferRetry time.Duration
 	sem        chan struct{}
 
 	mu            sync.Mutex
@@ -259,6 +265,7 @@ func NewAsyncDispatcher(inner Handler, cfg AsyncReceptionConfig) *AsyncDispatche
 		activity:      cfg.Activity,
 		ackDelay:      ackDelay,
 		splitDelay:    splitDelay,
+		deferRetry:    defaultAsyncDeferRetry,
 		sem:           make(chan struct{}, maxConc),
 		queues:        make(map[string]*asyncRoomQueue),
 		inflight:      make(map[int64]bool),
@@ -337,6 +344,11 @@ func (d *AsyncDispatcher) Interrupt(reason string) {
 	if d.inner != nil {
 		d.inner.Interrupt(reason)
 	}
+}
+
+// DeferMessage forwards to inner when it can defer messages.
+func (d *AsyncDispatcher) DeferMessage(ctx context.Context, m hub.Message) bool {
+	return d != nil && deferMessage(ctx, d.inner, m)
 }
 
 func (d *AsyncDispatcher) claimMessage(m hub.Message) bool {
@@ -512,8 +524,22 @@ func (d *AsyncDispatcher) executeTurn(item asyncQueuedItem) {
 		close(ackDoneCh)
 	}
 
+	// A deferred turn has not started, so it must not be acknowledged as work in
+	// progress or split into a task room: stop the ack timer on the first deferral.
+	var stopAck sync.Once
+	endAck := func() { stopAck.Do(func() { close(doneCh) }) }
 	err := d.inner.HandleMessages(turnCtx, []hub.Message{m})
-	close(doneCh)
+	for errors.Is(err, ErrMessageDeferred) {
+		endAck()
+		if !sleepCtx(turnCtx, d.deferRetry) {
+			err = turnCtx.Err()
+			break
+		}
+		if !deferMessage(turnCtx, d.inner, m) {
+			err = d.inner.HandleMessages(turnCtx, []hub.Message{m})
+		}
+	}
+	endAck()
 	<-ackDoneCh
 
 	splitMu.Lock()

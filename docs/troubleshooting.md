@@ -157,6 +157,19 @@ peers doctor --env-file ~/.peers-bridge/hub.env --cdp off --json
 
 ---
 
+### 7. Herdr Bot Says `⏸️ … 메시지를 보관했습니다` (Terminal Waits on a Dialog)
+
+- **Symptom**: A bot attached with `peers connect --herdr` replies that its terminal shows a permission, question, or login dialog and that your message is held. Its status reads `터미널 … 응답 대기 중`.
+- **Root Cause**: The CLI inside the terminal waits for a person. Typing into it would answer the dialog, so the bridge keeps your messages in the hub inbox instead. It never answers the dialog and never uses `hc send --force`.
+- **Exact Fix Command**: Answer the dialog on the computer that runs the terminal. Held messages are then typed in order, once each. You do not need to send them again, and they survive a bridge restart.
+  ```bash
+  # On the Herdr host: see which terminal waits and what it asks
+  hc ls
+  hc read <terminal>
+  ```
+
+---
+
 ## Expected Output / Health Check (정상 동작 확인)
 
 After applying a fix, run `peers doctor --json`:
