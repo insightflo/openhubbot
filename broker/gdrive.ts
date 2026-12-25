@@ -24,6 +24,13 @@ import {
   classifyDriveFile,
   extractDriveContent,
 } from "./gdrive_extract";
+import {
+  GDRIVE_DRIVE_FILE_SCOPE,
+  GdriveRelayHttpError,
+  createGdriveRelayModule,
+  hasGoogleOAuthScope,
+  isRelayScopeEnabled,
+} from "./gdrive_relay";
 import { VaultHttpError, type VaultModule } from "./vault";
 
 // --- Constants ---------------------------------------------------------------
@@ -33,6 +40,7 @@ export const GDRIVE_CLIENT_SECRET_ENV = "GOOGLE_DRIVE_CLIENT_SECRET";
 export const GDRIVE_REDIRECT_URI_ENV = "GOOGLE_DRIVE_REDIRECT_URI";
 
 export const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly openid email";
+export const GDRIVE_SCOPE_WITH_RELAY = `https://www.googleapis.com/auth/drive.readonly ${GDRIVE_DRIVE_FILE_SCOPE} openid email`;
 export const GDRIVE_VAULT_ENTRY_NAME = "gdrive-refresh-token";
 
 export const GDRIVE_DEFAULT_AUTH_ORIGIN = "https://accounts.google.com";
@@ -66,6 +74,9 @@ interface GdriveConnectionRow {
   scope: string;
   scope_mode: string;
   allowed_folder_ids_json: string;
+  relay_enabled: number;
+  relay_folder_id: string | null;
+  relay_folder_name: string | null;
   vault_entry_name: string;
   connected_at: string | null;
   updated_at: string;
@@ -275,11 +286,27 @@ export function ensureGdriveSchema(db: Database): void {
       scope TEXT NOT NULL DEFAULT '',
       scope_mode TEXT NOT NULL DEFAULT 'unset',
       allowed_folder_ids_json TEXT NOT NULL DEFAULT '[]',
+      relay_enabled INTEGER NOT NULL DEFAULT 0,
+      relay_folder_id TEXT,
+      relay_folder_name TEXT,
       vault_entry_name TEXT NOT NULL DEFAULT 'gdrive-refresh-token',
       connected_at TEXT,
       updated_at TEXT NOT NULL
     )
   `);
+  // Additive migration for pre-PR-1.5 databases.
+  const existingCols = new Set(
+    (db.query("PRAGMA table_info(gdrive_connections)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  if (!existingCols.has("relay_enabled")) {
+    db.run("ALTER TABLE gdrive_connections ADD COLUMN relay_enabled INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!existingCols.has("relay_folder_id")) {
+    db.run("ALTER TABLE gdrive_connections ADD COLUMN relay_folder_id TEXT");
+  }
+  if (!existingCols.has("relay_folder_name")) {
+    db.run("ALTER TABLE gdrive_connections ADD COLUMN relay_folder_name TEXT");
+  }
   db.run(`
     CREATE TABLE IF NOT EXISTS gdrive_oauth_states (
       state_hash TEXT PRIMARY KEY,
@@ -735,12 +762,31 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     return false;
   }
 
+  const relay = createGdriveRelayModule({
+    db,
+    hubId,
+    env,
+    pinnedApiOrigin,
+    nowIso,
+    getConnection,
+    getAccessToken,
+    clearAccessTokenCache,
+    pinnedFetch,
+    assertPinnedUrl,
+    readBoundedBytes,
+    fetchDriveJson,
+    validateDriveId,
+    escapeDriveQueryLiteral,
+    httpTimeoutMs: GDRIVE_HTTP_TIMEOUT_MS,
+  });
+
   function statusPayload(): Record<string, unknown> {
     const creds = getOAuthCredentials();
     const vaultState = vault.isKeyReady();
     const conn = getConnection();
     const scopeMode = conn ? normalizeScopeMode(conn.scope_mode) : "unset";
     const allowedFolderIds = conn ? parseFolderIdList(conn.allowed_folder_ids_json) : [];
+    const relayEnabled = isRelayScopeEnabled(conn);
     return {
       ok: true,
       configured: creds !== null,
@@ -751,6 +797,10 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       scope: conn?.scope ?? "",
       scope_mode: scopeMode,
       allowed_folder_ids: allowedFolderIds,
+      relay_enabled: relayEnabled,
+      relay_folder_id: relayEnabled ? (conn?.relay_folder_id ?? null) : null,
+      relay_folder_name: relayEnabled ? (conn?.relay_folder_name ?? null) : null,
+      relay_max_bytes: relay.maxBytes,
       connected_at: conn?.connected_at ?? null,
       updated_at: conn?.updated_at ?? null,
       oauth_testing_mode_warning: GDRIVE_OAUTH_TESTING_WARNING,
@@ -780,6 +830,28 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       return jsonNoStore({ error: "vault_unconfigured", message: "Vault is not ready" }, 503);
     }
 
+    let enableRelay = false;
+    const rawBodyText = (await req.text()).trim();
+    if (rawBodyText) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBodyText);
+      } catch {
+        return jsonNoStore({ error: "invalid_request", message: "Invalid JSON body" }, 400);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return jsonNoStore({ error: "invalid_request", message: "Expected a JSON object" }, 400);
+      }
+      const bodyObj = parsed as Record<string, unknown>;
+      if (bodyObj.enable_relay !== undefined) {
+        if (typeof bodyObj.enable_relay !== "boolean") {
+          return jsonNoStore({ error: "invalid_request", message: "enable_relay must be a boolean" }, 400);
+        }
+        enableRelay = bodyObj.enable_relay;
+      }
+    }
+    const requestedScope = enableRelay ? GDRIVE_SCOPE_WITH_RELAY : GDRIVE_SCOPE;
+
     purgeExpiredStates();
     const state = randomBytes(32).toString("base64url");
     const stateHash = sha256Hex(state);
@@ -799,7 +871,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     authUrlObj.searchParams.set("client_id", creds.clientId);
     authUrlObj.searchParams.set("redirect_uri", redirectUri);
     authUrlObj.searchParams.set("response_type", "code");
-    authUrlObj.searchParams.set("scope", GDRIVE_SCOPE);
+    authUrlObj.searchParams.set("scope", requestedScope);
     authUrlObj.searchParams.set("access_type", "offline");
     authUrlObj.searchParams.set("prompt", "consent");
     authUrlObj.searchParams.set("state", state);
@@ -811,7 +883,8 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       auth_url: authUrlObj.toString(),
       expires_in: Math.floor(GDRIVE_OAUTH_STATE_TTL_MS / 1000),
       redirect_uri: redirectUri,
-      scope: GDRIVE_SCOPE,
+      scope: requestedScope,
+      relay_requested: enableRelay,
       oauth_testing_mode_warning: GDRIVE_OAUTH_TESTING_WARNING,
     });
   }
@@ -920,6 +993,8 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     const accessToken = typeof tokenData.access_token === "string" ? tokenData.access_token : "";
     const refreshToken = typeof tokenData.refresh_token === "string" ? tokenData.refresh_token : "";
     const scope = typeof tokenData.scope === "string" && tokenData.scope.trim() ? tokenData.scope.trim() : GDRIVE_SCOPE;
+    // Trust ONLY the actual granted scope string from Google (fails closed if omitted).
+    const relayEnabled = hasGoogleOAuthScope(scope, GDRIVE_DRIVE_FILE_SCOPE) ? 1 : 0;
     const expiresInSec = typeof tokenData.expires_in === "number" && Number.isFinite(tokenData.expires_in) && tokenData.expires_in > 0
       ? tokenData.expires_in
       : 3600;
@@ -958,20 +1033,38 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
 
     const tsDone = nowIso();
     // Always default to scope_mode = 'unset' after OAuth callback until user picks 'all' or 'folders'.
+    // Clear relay_folder_id/name unless the same account reconnects with drive.file still granted.
     try {
       db.run(
         `INSERT INTO gdrive_connections (
-           hub_id, connected_email, scope, scope_mode, allowed_folder_ids_json, vault_entry_name, connected_at, updated_at
-         ) VALUES (?, ?, ?, 'unset', '[]', ?, ?, ?)
+           hub_id, connected_email, scope, scope_mode, allowed_folder_ids_json,
+           relay_enabled, relay_folder_id, relay_folder_name,
+           vault_entry_name, connected_at, updated_at
+         ) VALUES (?, ?, ?, 'unset', '[]', ?, NULL, NULL, ?, ?, ?)
          ON CONFLICT(hub_id) DO UPDATE SET
            connected_email = excluded.connected_email,
            scope = excluded.scope,
            scope_mode = 'unset',
            allowed_folder_ids_json = '[]',
+           relay_enabled = excluded.relay_enabled,
+           relay_folder_id = CASE
+             WHEN excluded.relay_enabled = 1
+               AND gdrive_connections.connected_email IS NOT NULL
+               AND gdrive_connections.connected_email = excluded.connected_email
+             THEN gdrive_connections.relay_folder_id
+             ELSE NULL
+           END,
+           relay_folder_name = CASE
+             WHEN excluded.relay_enabled = 1
+               AND gdrive_connections.connected_email IS NOT NULL
+               AND gdrive_connections.connected_email = excluded.connected_email
+             THEN gdrive_connections.relay_folder_name
+             ELSE NULL
+           END,
            vault_entry_name = excluded.vault_entry_name,
            connected_at = excluded.connected_at,
            updated_at = excluded.updated_at`,
-        [hubId, email, scope, vaultWrite.entryName, tsDone, tsDone],
+        [hubId, email, scope, relayEnabled, vaultWrite.entryName, tsDone, tsDone],
       );
     } catch {
       // Roll back Vault mutation so we never orphan a newly written refresh_token.
@@ -1013,8 +1106,10 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
         ok: true,
         connected: true,
         email,
+        scope,
         scope_mode: "unset",
         allowed_folder_ids: [],
+        relay_enabled: relayEnabled === 1,
         oauth_testing_mode_warning: GDRIVE_OAUTH_TESTING_WARNING,
       },
       "Google Drive 연결 완료",
@@ -1037,50 +1132,101 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       return jsonNoStore({ error: "invalid_request", message: "Invalid JSON body" }, 400);
     }
 
-    const mode = body.scope_mode;
-    if (mode !== "all" && mode !== "folders") {
+    const hasScopeMode = body.scope_mode !== undefined;
+    const hasRelayFolder = body.relay_folder_id !== undefined;
+    if (!hasScopeMode && !hasRelayFolder) {
       return jsonNoStore({ error: "invalid_scope_mode", message: "scope_mode must be 'all' or 'folders'" }, 400);
     }
 
-    let allowedIds: string[] = [];
-    if (mode === "folders") {
-      if (!Array.isArray(body.allowed_folder_ids) || body.allowed_folder_ids.length === 0) {
-        return jsonNoStore({ error: "invalid_folder_ids", message: "allowed_folder_ids must contain at least 1 folder ID" }, 400);
-      }
-      const unique = new Set<string>();
-      for (const item of body.allowed_folder_ids) {
-        const valid = validateDriveId(item);
-        if (!valid) {
-          return jsonNoStore({ error: "invalid_folder_id", message: "Invalid Google Drive folder ID format" }, 400);
-        }
-        unique.add(valid);
-      }
-      if (unique.size > GDRIVE_MAX_ALLOWED_FOLDERS) {
-        return jsonNoStore({ error: "too_many_folders", message: `Maximum ${GDRIVE_MAX_ALLOWED_FOLDERS} folders allowed` }, 400);
-      }
-      allowedIds = [...unique];
+    let nextScopeMode = normalizeScopeMode(conn.scope_mode);
+    let nextAllowedIdsJson = conn.allowed_folder_ids_json;
+    let nextRelayFolderId = conn.relay_folder_id;
+    let nextRelayFolderName = conn.relay_folder_name;
 
-      // Validate each ID actually exists, is not trashed, and is a folder.
-      const accessToken = await getAccessToken();
-      for (const folderId of allowedIds) {
-        let meta: DriveFileMeta;
-        try {
-          meta = await fetchFileMeta(folderId, accessToken);
-        } catch (error) {
-          if (error instanceof GdriveHttpError && error.status === 404) {
-            return jsonNoStore({ error: "invalid_folder_id", folder_id: folderId, message: "Folder not found" }, 400);
-          }
-          throw error;
+    let accessToken: string | null = null;
+    const ensureAccessToken = async (): Promise<string> => {
+      if (!accessToken) accessToken = await getAccessToken();
+      return accessToken;
+    };
+
+    if (hasScopeMode) {
+      const mode = body.scope_mode;
+      if (mode !== "all" && mode !== "folders") {
+        return jsonNoStore({ error: "invalid_scope_mode", message: "scope_mode must be 'all' or 'folders'" }, 400);
+      }
+
+      let allowedIds: string[] = [];
+      if (mode === "folders") {
+        if (!Array.isArray(body.allowed_folder_ids) || body.allowed_folder_ids.length === 0) {
+          return jsonNoStore({ error: "invalid_folder_ids", message: "allowed_folder_ids must contain at least 1 folder ID" }, 400);
         }
-        if (meta.trashed || meta.mimeType !== GDRIVE_FOLDER_MIME) {
-          return jsonNoStore({ error: "invalid_folder_id", folder_id: folderId, message: "ID is not an active Drive folder" }, 400);
+        const unique = new Set<string>();
+        for (const item of body.allowed_folder_ids) {
+          const valid = validateDriveId(item);
+          if (!valid) {
+            return jsonNoStore({ error: "invalid_folder_id", message: "Invalid Google Drive folder ID format" }, 400);
+          }
+          unique.add(valid);
+        }
+        if (unique.size > GDRIVE_MAX_ALLOWED_FOLDERS) {
+          return jsonNoStore({ error: "too_many_folders", message: `Maximum ${GDRIVE_MAX_ALLOWED_FOLDERS} folders allowed` }, 400);
+        }
+        allowedIds = [...unique];
+
+        // Validate each ID actually exists, is not trashed, and is a folder.
+        const token = await ensureAccessToken();
+        for (const folderId of allowedIds) {
+          let meta: DriveFileMeta;
+          try {
+            meta = await fetchFileMeta(folderId, token);
+          } catch (error) {
+            if (error instanceof GdriveHttpError && error.status === 404) {
+              return jsonNoStore({ error: "invalid_folder_id", folder_id: folderId, message: "Folder not found" }, 400);
+            }
+            throw error;
+          }
+          if (meta.trashed || meta.mimeType !== GDRIVE_FOLDER_MIME) {
+            return jsonNoStore({ error: "invalid_folder_id", folder_id: folderId, message: "ID is not an active Drive folder" }, 400);
+          }
         }
       }
+      nextScopeMode = mode;
+      nextAllowedIdsJson = JSON.stringify(allowedIds);
+    }
+
+    if (hasRelayFolder) {
+      if (!isRelayScopeEnabled(conn)) {
+        return jsonNoStore(
+          { error: "relay_scope_not_enabled", message: "Google Drive relay scope (drive.file) is not enabled" },
+          403,
+        );
+      }
+      const relayFolderId = validateDriveId(body.relay_folder_id);
+      if (!relayFolderId) {
+        return jsonNoStore({ error: "invalid_folder_id", message: "Invalid Google Drive relay_folder_id format" }, 400);
+      }
+      const token = await ensureAccessToken();
+      let meta: DriveFileMeta;
+      try {
+        meta = await fetchFileMeta(relayFolderId, token);
+      } catch (error) {
+        if (error instanceof GdriveHttpError && error.status === 404) {
+          return jsonNoStore({ error: "invalid_folder_id", folder_id: relayFolderId, message: "Folder not found" }, 400);
+        }
+        throw error;
+      }
+      if (meta.trashed || meta.mimeType !== GDRIVE_FOLDER_MIME) {
+        return jsonNoStore({ error: "invalid_folder_id", folder_id: relayFolderId, message: "ID is not an active Drive folder" }, 400);
+      }
+      nextRelayFolderId = meta.id;
+      nextRelayFolderName = meta.name || "openhubbot-relay";
     }
 
     db.run(
-      "UPDATE gdrive_connections SET scope_mode = ?, allowed_folder_ids_json = ?, updated_at = ? WHERE hub_id = ?",
-      [mode, JSON.stringify(allowedIds), nowIso(), hubId],
+      `UPDATE gdrive_connections
+       SET scope_mode = ?, allowed_folder_ids_json = ?, relay_folder_id = ?, relay_folder_name = ?, updated_at = ?
+       WHERE hub_id = ?`,
+      [nextScopeMode, nextAllowedIdsJson, nextRelayFolderId, nextRelayFolderName, nowIso(), hubId],
     );
     return jsonNoStore(statusPayload());
   }
@@ -1366,6 +1512,9 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       revoked,
       scope_mode: "unset",
       allowed_folder_ids: [],
+      relay_enabled: false,
+      relay_folder_id: null,
+      relay_folder_name: null,
     });
   }
 
@@ -1414,11 +1563,18 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       if (method === "GET" && contentMatch) {
         return await handleReadFileContent(contentMatch[1]!);
       }
+      if (path.startsWith("/api/integrations/gdrive/relay/")) {
+        const relayResp = await relay.handleRoute(req, url, path, method);
+        if (relayResp) return relayResp;
+      }
 
       return jsonNoStore({ error: "not_found", message: "Google Drive route not found" }, 404);
     } catch (error) {
       if (error instanceof GdriveHttpError) {
         return jsonNoStore({ error: error.code, message: error.message, ...(error.extra ?? {}) }, error.status);
+      }
+      if (error instanceof GdriveRelayHttpError) {
+        return jsonNoStore({ error: error.code, message: error.message }, error.status);
       }
       if (error instanceof VaultHttpError) {
         return jsonNoStore({ error: error.code, message: error.message }, error.status);

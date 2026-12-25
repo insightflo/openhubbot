@@ -25398,6 +25398,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isGdriveOptionalBodyPost = method === "POST" && path === "/api/integrations/gdrive/oauth/start";
+  const isGdriveRelayUpload = method === "POST" && path === "/api/integrations/gdrive/relay/upload";
   const isHubBotOptionalBodyPost = method === "POST" &&
     /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel)|watchers\/\d+\/check|telegram\/test)$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
@@ -25405,7 +25406,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   const emptyOptionalBody = !contentType || (req.headers.get("Content-Length") ?? "") === "0";
-  if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&
+  if (api && !isUpload && !isVoiceTranscribe && !isGdriveRelayUpload && (method === "POST" || method === "PATCH" || method === "PUT") &&
       !(isTaskRoomOpen && !contentType) && !(isPeerUpdatePost && !contentType) &&
       !(isPeerReconnectPost && !contentType) &&
       !(isApprovalCancelPost && !contentType) &&
