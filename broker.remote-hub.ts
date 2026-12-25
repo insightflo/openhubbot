@@ -11660,7 +11660,7 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   const updated = attachNextScheduleToTask(toTaskPublic(finalRow));
   emitDelta("task", { task: updated, ...mutationEchoFields(body) });
   broadcastSnapshot();
-  syncHubBotMissionsForTask(id, status, finalLatest, { byHuman: !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
+  syncHubBotMissionsForTask(id, status, finalLatest, { byHuman: body.ceo_confirmed === true || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
     const actorNotifyMuted = actorPeer ? isPeerNotifyMuted(actorPeer.id) : false;

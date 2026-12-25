@@ -4358,7 +4358,8 @@ const expected = "HTML 보고서 URL과 핵심 수치 3건";
   const queued = env.ops.listMissionEffects(env.id).filter((row) => row.effect_type === "escalate").length;
   env.ops.cancelMission(env.id);
   const drained = drain();
-  out.cancelledReport = { queued, drained, reports: env.escalations().length };
+  const statuses = env.ops.listMissionEffects(env.id).filter((row) => row.effect_type === "escalate").map((row) => row.status);
+  out.cancelledReport = { queued, drained, reports: env.escalations().length, statuses };
 
   const retry = launch({ expected_output: expected });
   const original = retry.ops.retryRejectedStep.bind(retry.ops);
@@ -4459,6 +4460,38 @@ class MissionGuardrailActorTests(HubBotOpsTestCase):
         self.assertNotEqual(step["task_id"], task_id)
 
 
+    def test_bot_review_on_user_owned_task_is_guarded(self) -> None:
+        bot, mission_id, task_id = self._launch()
+        status, payload = self.request(
+            "PATCH", f"/api/tasks/{task_id}", {"status": "review", "latest_update": "완료", "actor": bot},
+        )
+        self.assertEqual(status, 200, payload)
+        step = self._step(mission_id)
+        self.assertEqual((step["status"], step["attempt"]), ("in_progress", 2))
+        retry_id = step["task_id"]
+        self.assertNotEqual(retry_id, task_id)
+
+        status, payload = self.request(
+            "PATCH", f"/api/tasks/{retry_id}",
+            {"status": "review", "latest_update": "보고서 https://example.test/r 수치 3건", "actor": bot},
+        )
+        self.assertEqual(status, 200, payload)
+        tasks = {task["id"]: task for task in self.snapshot()["tasks"]}
+        self.assertEqual(tasks[retry_id]["status"], "review")
+        step = self._step(mission_id)
+        self.assertEqual((step["status"], step["attempt"], step["task_id"]), ("in_progress", 2, retry_id))
+
+    def test_ceo_confirmed_done_with_bot_actor_skips_guardrail(self) -> None:
+        bot, mission_id, task_id = self._launch()
+        status, payload = self.request(
+            "PATCH", f"/api/tasks/{task_id}",
+            {"status": "done", "latest_update": "완료", "actor": bot, "ceo_confirmed": True},
+        )
+        self.assertEqual(status, 200, payload)
+        step = self._step(mission_id)
+        self.assertEqual((step["status"], step["attempt"], step["task_id"]), ("done", 1, task_id))
+
+
 class MissionGuardrailTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -4503,7 +4536,10 @@ class MissionGuardrailTests(unittest.TestCase):
         self.assertEqual((r["step"]["attempt"], r["tasks"], r["reports"]), (1, 1, 0))
 
     def test_cancelled_mission_emits_no_late_escalation_or_retry(self) -> None:
-        self.assertEqual(self.out["cancelledReport"], {"queued": 1, "drained": 0, "reports": 0})
+        self.assertEqual(
+            self.out["cancelledReport"],
+            {"queued": 1, "drained": 0, "reports": 0, "statuses": ["cancelled"]},
+        )
         self.assertEqual(
             self.out["cancelledRetry"],
             {"status": "cancelled", "step": "cancelled", "tasks": 1, "reports": 0},

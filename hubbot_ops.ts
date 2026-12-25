@@ -2708,9 +2708,15 @@ export class HubBotOps {
           ).get(row.id) as Record<string, unknown> | null;
           if (!effect) return;
           const mission = this.loadMission(row.mission_id);
-          if (!mission) return;
-          // Nothing to replan once the CEO has cancelled the mission.
-          if (effect.effect_type === "escalate" && mission.status === "cancelled") return;
+          // Nothing to report for a missing mission, nor to replan once the CEO
+          // has cancelled it: close the row so it is not re-drained forever.
+          if (!mission || (effect.effect_type === "escalate" && mission.status === "cancelled")) {
+            this.db.run(
+              "UPDATE hubbot_mission_effects SET status = 'cancelled' WHERE id = ? AND status = 'reserved'",
+              [row.id],
+            );
+            return;
+          }
           const report = effect.effect_type === "escalate"
             ? this.buildEscalationReport(mission, Number(effect.step_index), String(effect.evidence_summary ?? ""))
             : this.buildCompletionReport(mission);
@@ -2824,8 +2830,10 @@ export class HubBotOps {
         if (step.status === "done") continue;
         const mapped = mapTaskStatusToStepStatus(taskStatus);
         const update = (latestUpdate ?? "").trim();
-        // A human's `done` is authoritative: the guardrail only polices bot reports.
-        if (!byHuman && mapped === "done" && step.expected_output && !hasSubstantiveOutput(update)) {
+        // A human's verdict is authoritative: the guardrail only polices bot
+        // reports. `review` counts too, since bots cannot `done` user-owned tasks.
+        const submitted = mapped === "done" || taskStatus.toLowerCase() === "review";
+        if (!byHuman && submitted && step.expected_output && !hasSubstantiveOutput(update)) {
           const reason = clip(`기대 산출물 미충족(${step.expected_output}) — 완료 보고에 결과 내용이 없습니다: "${clip(update, 40)}"`, 500);
           step.status = "blocked";
           step.evidence = "";
