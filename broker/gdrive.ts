@@ -35,6 +35,7 @@ export const GDRIVE_REDIRECT_URI_ENV = "GOOGLE_DRIVE_REDIRECT_URI";
 export const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly openid email";
 export const GDRIVE_VAULT_ENTRY_NAME = "gdrive-refresh-token";
 
+export const GDRIVE_DEFAULT_AUTH_ORIGIN = "https://accounts.google.com";
 export const GDRIVE_DEFAULT_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 export const GDRIVE_DEFAULT_OAUTH_ORIGIN = "https://oauth2.googleapis.com";
 export const GDRIVE_DEFAULT_API_ORIGIN = "https://www.googleapis.com";
@@ -105,7 +106,7 @@ export interface GdriveModuleDeps {
   isBotPeerTokenCaller: (req: Request) => boolean;
   verifyCloudflareAccess?: (req: Request) => Promise<string | null>;
   hubToken?: string;
-  validToken?: (candidate: string) => boolean;
+  isHubToken?: (candidate: string) => boolean;
   inferPublicOrigin: (req: Request, url: URL) => string;
   /** Test-only endpoint overrides (never sourced from env vars). */
   authUrl?: string;
@@ -158,6 +159,7 @@ function htmlNoStore(html: string, status = 200): Response {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
     },
@@ -326,12 +328,14 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
 
   const pinnedOauthOrigin = validateOriginOrThrow(oauthOrigin, GDRIVE_DEFAULT_OAUTH_ORIGIN, "oauth");
   const pinnedApiOrigin = validateOriginOrThrow(apiOrigin, GDRIVE_DEFAULT_API_ORIGIN, "api");
+  validateOriginOrThrow(authEndpoint, GDRIVE_DEFAULT_AUTH_ORIGIN, "auth");
 
   ensureGdriveSchema(db);
 
   // In-memory access token cache (never persisted to SQLite).
   let cachedAccessToken: { token: string; expiresAtMs: number } | null = null;
   let refreshInFlight: Promise<string> | null = null;
+  let cacheEpoch = 0;
 
   function now(): Date {
     return nowFn();
@@ -348,10 +352,32 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     return { clientId, clientSecret };
   }
 
+  function validateExplicitRedirectUri(raw: string): string {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new GdriveHttpError(500, "invalid_redirect_uri", "GOOGLE_DRIVE_REDIRECT_URI is not a valid URL");
+    }
+    if (parsed.username || parsed.password || parsed.hash) {
+      throw new GdriveHttpError(500, "invalid_redirect_uri", "GOOGLE_DRIVE_REDIRECT_URI must not contain credentials or fragments");
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+      throw new GdriveHttpError(500, "invalid_redirect_uri", "GOOGLE_DRIVE_REDIRECT_URI must use https (or http on loopback)");
+    }
+    return parsed.toString();
+  }
+
   function resolveRedirectUri(req: Request, url: URL): string {
     const explicit = (env[GDRIVE_REDIRECT_URI_ENV] ?? "").trim();
-    if (explicit) return explicit;
-    return `${deps.inferPublicOrigin(req, url).replace(/\/+$/, "")}/api/integrations/gdrive/oauth/callback`;
+    if (explicit) return validateExplicitRedirectUri(explicit);
+    // Strip Origin header so a client-supplied Origin cannot poison redirect_uri.
+    const headers = new Headers(req.headers);
+    headers.delete("Origin");
+    const sanitizedReq = new Request(req.url, { method: req.method, headers });
+    return `${deps.inferPublicOrigin(sanitizedReq, url).replace(/\/+$/, "")}/api/integrations/gdrive/oauth/callback`;
   }
 
   function getConnection(): GdriveConnectionRow | null {
@@ -359,6 +385,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
   }
 
   function clearAccessTokenCache(): void {
+    cacheEpoch += 1;
     cachedAccessToken = null;
     refreshInFlight = null;
   }
@@ -366,7 +393,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
   async function isOperatorAuthorized(req: Request): Promise<boolean> {
     if (deps.isHubAuthenticated(req)) return true;
     const hubToken = deps.hubToken ?? "";
-    if (hubToken.length > 0 && deps.validToken && deps.validToken(bearerTokenFromRequest(req))) {
+    if (hubToken.length > 0 && deps.isHubToken && deps.isHubToken(bearerTokenFromRequest(req))) {
       return true;
     }
     if (deps.verifyCloudflareAccess && await deps.verifyCloudflareAccess(req)) {
@@ -413,6 +440,9 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       if (error instanceof Error && error.name === "AbortError") {
         throw new GdriveHttpError(504, "upstream_timeout", "Google API request timed out");
       }
+      if (error instanceof Error && /redirect/i.test(error.message)) {
+        throw new GdriveHttpError(502, "upstream_redirect_blocked", "Unexpected redirect from Google API");
+      }
       throw new GdriveHttpError(502, "upstream_fetch_failed", "Failed to reach Google API");
     } finally {
       clearTimeout(timer);
@@ -423,19 +453,29 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     return GDRIVE_VAULT_ENTRY_NAME;
   }
 
-  function upsertRefreshTokenInVault(refreshToken: string): string {
+  function upsertRefreshTokenInVault(refreshToken: string): { entryName: string; created: boolean; previousValue: string | null } {
     const entryName = vaultEntryNameForHub();
     const existing = vault.getInternalEntryByName(entryName);
     if (existing) {
-      vault.patchEntry(existing.id, {
-        value: refreshToken,
-        service_hint: "oauth2.googleapis.com",
-        allow_subdomains: false,
-        allow_proxy: false,
-        allow_lease: false,
-        allowed_bots: [],
-      });
-      return entryName;
+      let previousValue: string | null = null;
+      try {
+        previousValue = vault.readInternalEntryValue(entryName)?.value ?? null;
+      } catch {
+        previousValue = null;
+      }
+      vault.patchEntry(
+        existing.id,
+        {
+          value: refreshToken,
+          service_hint: "oauth2.googleapis.com",
+          allow_subdomains: false,
+          allow_proxy: false,
+          allow_lease: false,
+          allowed_bots: [],
+        },
+        { internal: true },
+      );
+      return { entryName, created: false, previousValue };
     }
     vault.insertEntry({
       name: entryName,
@@ -449,7 +489,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       value: refreshToken,
       created_by: "gdrive-oauth",
     });
-    return entryName;
+    return { entryName, created: true, previousValue: null };
   }
 
   function readRefreshTokenFromVault(entryName: string): string | null {
@@ -463,7 +503,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     vault.deleteEntry(existing.id);
   }
 
-  async function refreshAccessToken(): Promise<string> {
+  async function refreshAccessToken(expectedEpoch: number): Promise<string> {
     const creds = getOAuthCredentials();
     if (!creds) throw new GdriveHttpError(503, "gdrive_not_configured", "Google Drive OAuth is not configured");
     const conn = getConnection();
@@ -525,10 +565,12 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
     const expiresInSec = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0
       ? data.expires_in
       : 3600;
-    cachedAccessToken = {
-      token: accessToken,
-      expiresAtMs: now().getTime() + expiresInSec * 1000,
-    };
+    if (cacheEpoch === expectedEpoch) {
+      cachedAccessToken = {
+        token: accessToken,
+        expiresAtMs: now().getTime() + expiresInSec * 1000,
+      };
+    }
     return accessToken;
   }
 
@@ -538,9 +580,13 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       return cachedAccessToken.token;
     }
     if (!refreshInFlight) {
-      refreshInFlight = refreshAccessToken().finally(() => {
-        refreshInFlight = null;
+      const startEpoch = cacheEpoch;
+      const promise = refreshAccessToken(startEpoch).finally(() => {
+        if (refreshInFlight === promise) {
+          refreshInFlight = null;
+        }
       });
+      refreshInFlight = promise;
     }
     return refreshInFlight;
   }
@@ -611,22 +657,37 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
 
   /**
    * Server-side folder allowlist verification. Walks `parents` upward with
-   * cycle detection, bounded depth, and bounded API lookups.
+   * cycle detection, bounded depth, bounded API lookups, and trashed checks
+   * (including on directly matched allowed folders).
    */
   async function isFileInAllowedFolders(
     accessToken: string,
-    file: { id: string; parents: string[] },
+    file: { id: string; parents: string[]; trashed?: boolean },
     allowedFolderIds: string[],
     memo?: Map<string, boolean>,
   ): Promise<boolean> {
     const allowedSet = new Set(allowedFolderIds);
-    if (allowedSet.size === 0) return false;
-    if (allowedSet.has(file.id)) return true;
+    if (allowedSet.size === 0 || file.trashed) return false;
+
+    const isAllowedFolderActive = async (folderId: string): Promise<boolean> => {
+      if (memo?.has(folderId)) return memo.get(folderId) === true;
+      const info = await fetchParentInfo(folderId, accessToken);
+      const active = Boolean(info && !info.trashed);
+      memo?.set(folderId, active);
+      return active;
+    };
+
+    if (allowedSet.has(file.id)) {
+      return await isAllowedFolderActive(file.id);
+    }
 
     const visited = new Set<string>([file.id]);
     const queue: Array<{ id: string; depth: number }> = [];
     for (const p of file.parents) {
-      if (allowedSet.has(p)) return true;
+      if (allowedSet.has(p)) {
+        if (await isAllowedFolderActive(p)) return true;
+        continue;
+      }
       if (memo?.get(p) === true) return true;
       if (memo?.get(p) === false) continue;
       if (validateDriveId(p) && !visited.has(p)) {
@@ -649,9 +710,18 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
         memo?.set(current.id, false);
         continue;
       }
-      if (info.parents.some((p) => allowedSet.has(p) || memo?.get(p) === true)) {
-        memo?.set(current.id, true);
-        return true;
+      for (const p of info.parents) {
+        if (allowedSet.has(p)) {
+          if (await isAllowedFolderActive(p)) {
+            memo?.set(current.id, true);
+            return true;
+          }
+          continue;
+        }
+        if (memo?.get(p) === true) {
+          memo?.set(current.id, true);
+          return true;
+        }
       }
       if (current.depth < GDRIVE_MAX_ANCESTOR_DEPTH) {
         for (const p of info.parents) {
@@ -756,6 +826,7 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
   }
 
   async function handleOAuthCallback(req: Request, url: URL): Promise<Response> {
+    purgeExpiredStates();
     const state = url.searchParams.get("state") ?? "";
     if (!state) {
       return callbackResponse(req, 400, { error: "invalid_oauth_state" }, "Google Drive 연결 실패", "유효하지 않은 OAuth 요청입니다.");
@@ -877,35 +948,63 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       } catch { /* email is optional metadata */ }
     }
 
-    let vaultEntryName: string;
+    let vaultWrite: { entryName: string; created: boolean; previousValue: string | null };
     try {
-      vaultEntryName = upsertRefreshTokenInVault(refreshToken);
+      vaultWrite = upsertRefreshTokenInVault(refreshToken);
     } catch (error) {
       const codeName = error instanceof VaultHttpError ? error.code : "vault_write_failed";
       return callbackResponse(req, 503, { error: codeName }, "Google Drive 연결 실패", "토큰을 안전하게 저장하지 못했습니다.");
     }
 
+    const tsDone = nowIso();
+    // Always default to scope_mode = 'unset' after OAuth callback until user picks 'all' or 'folders'.
+    try {
+      db.run(
+        `INSERT INTO gdrive_connections (
+           hub_id, connected_email, scope, scope_mode, allowed_folder_ids_json, vault_entry_name, connected_at, updated_at
+         ) VALUES (?, ?, ?, 'unset', '[]', ?, ?, ?)
+         ON CONFLICT(hub_id) DO UPDATE SET
+           connected_email = excluded.connected_email,
+           scope = excluded.scope,
+           scope_mode = 'unset',
+           allowed_folder_ids_json = '[]',
+           vault_entry_name = excluded.vault_entry_name,
+           connected_at = excluded.connected_at,
+           updated_at = excluded.updated_at`,
+        [hubId, email, scope, vaultWrite.entryName, tsDone, tsDone],
+      );
+    } catch {
+      // Roll back Vault mutation so we never orphan a newly written refresh_token.
+      try {
+        if (vaultWrite.created) {
+          deleteRefreshTokenFromVault(vaultWrite.entryName);
+        } else if (vaultWrite.previousValue !== null) {
+          const existing = vault.getInternalEntryByName(vaultWrite.entryName);
+          if (existing) {
+            vault.patchEntry(
+              existing.id,
+              {
+                value: vaultWrite.previousValue,
+                service_hint: "oauth2.googleapis.com",
+                allow_subdomains: false,
+                allow_proxy: false,
+                allow_lease: false,
+                allowed_bots: [],
+              },
+              { internal: true },
+            );
+          }
+        }
+      } catch { /* best effort rollback */ }
+      return callbackResponse(req, 500, { error: "gdrive_db_error" }, "Google Drive 연결 실패", "연결 정보를 저장하지 못했습니다.");
+    }
+
+    cacheEpoch += 1;
+    refreshInFlight = null;
     cachedAccessToken = {
       token: accessToken,
       expiresAtMs: now().getTime() + expiresInSec * 1000,
     };
-
-    const tsDone = nowIso();
-    // Always default to scope_mode = 'unset' after OAuth callback until user picks 'all' or 'folders'.
-    db.run(
-      `INSERT INTO gdrive_connections (
-         hub_id, connected_email, scope, scope_mode, allowed_folder_ids_json, vault_entry_name, connected_at, updated_at
-       ) VALUES (?, ?, ?, 'unset', '[]', ?, ?, ?)
-       ON CONFLICT(hub_id) DO UPDATE SET
-         connected_email = excluded.connected_email,
-         scope = excluded.scope,
-         scope_mode = 'unset',
-         allowed_folder_ids_json = '[]',
-         vault_entry_name = excluded.vault_entry_name,
-         connected_at = excluded.connected_at,
-         updated_at = excluded.updated_at`,
-      [hubId, email, scope, vaultEntryName, tsDone, tsDone],
-    );
 
     return callbackResponse(
       req,
@@ -1059,16 +1158,21 @@ export function createGdriveModule(deps: GdriveModuleDeps) {
       const folderId = validateDriveId(folderIdRaw);
       if (!folderId) return jsonNoStore({ error: "invalid_folder_id", message: "Invalid folder_id format" }, 400);
       if (scopeMode === "folders") {
-        const ok = await isFileInAllowedFolders(accessToken, { id: folderId, parents: [] }, allowedFolderIds);
-        if (!ok) {
-          // Maybe folderId is a subfolder whose parents aren't yet loaded.
-          const folderMeta = await fetchFileMeta(folderId, accessToken).catch(() => null);
-          const allowed = folderMeta && !folderMeta.trashed
-            ? await isFileInAllowedFolders(accessToken, folderMeta, allowedFolderIds)
-            : false;
-          if (!allowed) {
+        let folderMeta: DriveFileMeta;
+        try {
+          folderMeta = await fetchFileMeta(folderId, accessToken);
+        } catch (error) {
+          if (error instanceof GdriveHttpError && error.status === 404) {
             return jsonNoStore({ error: "folder_forbidden", message: "Requested folder is outside allowed Drive scope" }, 403);
           }
+          throw error;
+        }
+        if (folderMeta.trashed) {
+          return jsonNoStore({ error: "folder_forbidden", message: "Requested folder is outside allowed Drive scope" }, 403);
+        }
+        const allowed = await isFileInAllowedFolders(accessToken, folderMeta, allowedFolderIds);
+        if (!allowed) {
+          return jsonNoStore({ error: "folder_forbidden", message: "Requested folder is outside allowed Drive scope" }, 403);
         }
       }
       clauses.push(`'${escapeDriveQueryLiteral(folderId)}' in parents`);

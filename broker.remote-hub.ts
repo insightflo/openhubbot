@@ -24738,7 +24738,7 @@ const gdrive = createGdriveModule({
   vault,
   env: process.env,
   hubToken: HUB_TOKEN,
-  validToken,
+  isHubToken,
   isHubAuthenticated,
   isBotPeerTokenCaller,
   verifyCloudflareAccess: (req) => verifyCloudflareAccess(req),

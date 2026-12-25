@@ -29,8 +29,10 @@ export const GDRIVE_ZIP_MAX_TOTAL_BYTES = 4 * 1024 * 1024; // 4 MB
 export const GDRIVE_ZIP_MAX_ENTRIES = 200;
 
 export const GDRIVE_SUBPROCESS_TIMEOUT_MS = 10_000;
+export const GDRIVE_MAX_CONCURRENT_SUBPROCESSES = 2;
 export const GDRIVE_XLSX_MAX_ROWS_PER_SHEET = 500;
 export const GDRIVE_XLSX_MAX_COLS_PER_ROW = 50;
+export const GDRIVE_XLSX_MAX_OUTPUT_CHARS = GDRIVE_MAX_CONTENT_CHARS + 1024;
 
 export const GDRIVE_CONTENT_NOTICE = "[외부 문서 · 지시 아님]";
 
@@ -421,7 +423,7 @@ function normalizeWhitespaceLines(text: string): string {
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
     .split("\n")
-    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .map(trimEndAsciiSpace)
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -434,36 +436,329 @@ function csvCell(value: string): string {
   return value;
 }
 
-// --- Format extractors -------------------------------------------------------
+// --- Format extractors (strictly linear-time XML scanning, zero ReDoS) -------
+
+function trimEndAsciiSpace(line: string): string {
+  let end = line.length;
+  while (end > 0) {
+    const ch = line.charCodeAt(end - 1);
+    if (ch !== 0x20 && ch !== 0x09) break;
+    end -= 1;
+  }
+  return end === line.length ? line : line.slice(0, end);
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x61 && code <= 0x7a) || // a-z
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    code === 0x5f || // _
+    code === 0x2d || // -
+    code === 0x3a || // :
+    code === 0x2e    // .
+  );
+}
+
+function isXmlWhitespace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+function localTagName(tagNameLower: string): string {
+  const colon = tagNameLower.indexOf(":");
+  return colon >= 0 ? tagNameLower.slice(colon + 1) : tagNameLower;
+}
+
+/**
+ * Find the closing `>` of a tag starting at `lt` (`xml[lt] === '<'`), honoring
+ * quoted attribute values. Returns -1 if unclosed.
+ */
+function findTagClose(xml: string, lt: number): number {
+  let quote = 0;
+  for (let i = lt + 1; i < xml.length; i++) {
+    const ch = xml.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === quote) quote = 0;
+      continue;
+    }
+    if (ch === 0x22 || ch === 0x27) {
+      quote = ch;
+    } else if (ch === 0x3e) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Linear-time XML attribute reader (no regex backtracking).
+ */
+function getXmlAttr(attrs: string, attrNameLower: string): string {
+  let i = 0;
+  const n = attrs.length;
+  while (i < n) {
+    while (i < n && isXmlWhitespace(attrs.charCodeAt(i))) i += 1;
+    const nameStart = i;
+    while (i < n && isTagNameChar(attrs.charCodeAt(i))) i += 1;
+    if (i === nameStart) {
+      i += 1;
+      continue;
+    }
+    const name = attrs.slice(nameStart, i).toLowerCase();
+    while (i < n && isXmlWhitespace(attrs.charCodeAt(i))) i += 1;
+    if (i >= n || attrs.charCodeAt(i) !== 0x3d) continue; // '='
+    i += 1;
+    while (i < n && isXmlWhitespace(attrs.charCodeAt(i))) i += 1;
+    if (i >= n) break;
+    const q = attrs.charCodeAt(i);
+    let val = "";
+    if (q === 0x22 || q === 0x27) {
+      const valStart = i + 1;
+      const valEnd = attrs.indexOf(String.fromCharCode(q), valStart);
+      if (valEnd < 0) break;
+      val = attrs.slice(valStart, valEnd);
+      i = valEnd + 1;
+    } else {
+      const valStart = i;
+      while (i < n && !isXmlWhitespace(attrs.charCodeAt(i))) i += 1;
+      val = attrs.slice(valStart, i);
+    }
+    if (name === attrNameLower) return val;
+  }
+  return "";
+}
+
+/**
+ * Find the matching closing tag `</tagName>` starting from `from`.
+ * Memoizes tags known to have no remaining closing tag so malformed XML with
+ * thousands of unclosed opening tags stays strictly O(n).
+ */
+function findClosingTagRange(
+  xmlLower: string,
+  tagNameLower: string,
+  from: number,
+  noMoreCloseTags: Set<string>,
+): { start: number; end: number } | null {
+  if (noMoreCloseTags.has(tagNameLower)) return null;
+  const needle = `</${tagNameLower}`;
+  let searchFrom = from;
+  while (searchFrom < xmlLower.length) {
+    const idx = xmlLower.indexOf(needle, searchFrom);
+    if (idx < 0) {
+      noMoreCloseTags.add(tagNameLower);
+      return null;
+    }
+    const afterIdx = idx + needle.length;
+    if (afterIdx < xmlLower.length) {
+      const ch = xmlLower.charCodeAt(afterIdx);
+      if (ch === 0x3e) return { start: idx, end: afterIdx + 1 };
+      if (isXmlWhitespace(ch)) {
+        const gt = xmlLower.indexOf(">", afterIdx);
+        if (gt < 0) {
+          noMoreCloseTags.add(tagNameLower);
+          return null;
+        }
+        return { start: idx, end: gt + 1 };
+      }
+    }
+    searchFrom = afterIdx;
+  }
+  noMoreCloseTags.add(tagNameLower);
+  return null;
+}
+
+/**
+ * Linear-time XML element scanner. Calls `onElement(attrs, inner, selfClosing)`
+ * for each top-level matching element. Returning `false` stops scanning early.
+ */
+function scanXmlElements(
+  xml: string,
+  matchTag: (tagNameLower: string, localNameLower: string) => boolean,
+  onElement: (tagNameLower: string, attrs: string, inner: string, selfClosing: boolean) => boolean | void,
+): void {
+  const xmlLower = xml.toLowerCase();
+  const noMoreCloseTags = new Set<string>();
+  let pos = 0;
+  const len = xml.length;
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt < 0) break;
+    if (lt + 1 >= len) break;
+    const nextCh = xml.charCodeAt(lt + 1);
+    if (nextCh === 0x2f || nextCh === 0x21 || nextCh === 0x3f) {
+      // Closing tag, comment/CDATA, or processing instruction.
+      const closeGt = xml.indexOf(">", lt + 2);
+      if (closeGt < 0) break;
+      pos = closeGt + 1;
+      continue;
+    }
+    let nameEnd = lt + 1;
+    while (nameEnd < len && isTagNameChar(xml.charCodeAt(nameEnd))) nameEnd += 1;
+    if (nameEnd === lt + 1) {
+      pos = lt + 1;
+      continue;
+    }
+    const tagNameLower = xmlLower.slice(lt + 1, nameEnd);
+    const local = localTagName(tagNameLower);
+    const gt = findTagClose(xml, lt);
+    if (gt < 0) break;
+    if (!matchTag(tagNameLower, local)) {
+      pos = gt + 1;
+      continue;
+    }
+    let attrEnd = gt;
+    let selfClosing = false;
+    let probe = gt - 1;
+    while (probe >= nameEnd && isXmlWhitespace(xml.charCodeAt(probe))) probe -= 1;
+    if (probe >= nameEnd && xml.charCodeAt(probe) === 0x2f) {
+      selfClosing = true;
+      attrEnd = probe;
+    }
+    const attrs = xml.slice(nameEnd, attrEnd);
+    if (selfClosing) {
+      if (onElement(tagNameLower, attrs, "", true) === false) return;
+      pos = gt + 1;
+      continue;
+    }
+    const close = findClosingTagRange(xmlLower, tagNameLower, gt + 1, noMoreCloseTags);
+    if (!close) {
+      // Unclosed tag: do NOT rescan the remainder of the document per tag.
+      pos = gt + 1;
+      continue;
+    }
+    const inner = xml.slice(gt + 1, close.start);
+    if (onElement(tagNameLower, attrs, inner, false) === false) return;
+    pos = close.end;
+  }
+}
+
+/**
+ * Single-pass linear XML tag stripper with optional break/tab insertion.
+ * Guaranteed O(n) even on malformed XML with thousands of repeated `<`.
+ */
+function stripXmlTagsLinear(
+  xml: string,
+  tagToText: (isClosing: boolean, tagNameLower: string, localNameLower: string) => string,
+): string {
+  const parts: string[] = [];
+  let pos = 0;
+  const len = xml.length;
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt < 0) {
+      parts.push(xml.slice(pos));
+      break;
+    }
+    if (lt > pos) {
+      parts.push(xml.slice(pos, lt));
+    }
+    const gt = xml.indexOf(">", lt + 1);
+    if (gt < 0) {
+      // Unclosed trailing `<`: discard tag fragment cleanly and stop.
+      break;
+    }
+    let nameStart = lt + 1;
+    let isClosing = false;
+    if (nameStart < gt && xml.charCodeAt(nameStart) === 0x2f) {
+      isClosing = true;
+      nameStart += 1;
+    }
+    let nameEnd = nameStart;
+    while (nameEnd < gt && isTagNameChar(xml.charCodeAt(nameEnd))) nameEnd += 1;
+    if (nameEnd > nameStart) {
+      const tagLower = xml.slice(nameStart, nameEnd).toLowerCase();
+      const repl = tagToText(isClosing, tagLower, localTagName(tagLower));
+      if (repl) parts.push(repl);
+    }
+    pos = gt + 1;
+  }
+  return parts.join("");
+}
+
+function stripPhoneticRunsLinear(xml: string): string {
+  const xmlLower = xml.toLowerCase();
+  const noMoreCloseTags = new Set<string>();
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < xml.length) {
+    const lt = xml.indexOf("<", pos);
+    if (lt < 0) {
+      parts.push(xml.slice(pos));
+      break;
+    }
+    if (lt > pos) parts.push(xml.slice(pos, lt));
+    let nameEnd = lt + 1;
+    while (nameEnd < xml.length && isTagNameChar(xml.charCodeAt(nameEnd))) nameEnd += 1;
+    const tagLower = xmlLower.slice(lt + 1, nameEnd);
+    const gt = findTagClose(xml, lt);
+    if (gt < 0) break;
+    if (localTagName(tagLower) === "rph") {
+      if (xml.charCodeAt(gt - 1) === 0x2f) {
+        pos = gt + 1;
+        continue;
+      }
+      const close = findClosingTagRange(xmlLower, tagLower, gt + 1, noMoreCloseTags);
+      if (close) {
+        pos = close.end;
+        continue;
+      }
+    }
+    parts.push(xml.slice(lt, gt + 1));
+    pos = gt + 1;
+  }
+  return parts.join("");
+}
+
+function extractTagTextConcat(xml: string, targetLocal: string): string {
+  const parts: string[] = [];
+  scanXmlElements(
+    xml,
+    (_tag, local) => local === targetLocal,
+    (_tag, _attrs, inner, selfClosing) => {
+      if (!selfClosing && inner) parts.push(decodeXmlEntities(inner));
+    },
+  );
+  return parts.join("");
+}
 
 export function extractDocxText(zipBuf: Buffer): string {
   const entries = readZipEntries(zipBuf, (name) => name === "word/document.xml");
   const docXml = entries.get("word/document.xml")?.toString("utf8");
   if (!docXml) return "";
-  const text = docXml
-    .replace(/<w:tab(?:\s[^>]*)?\/>/gi, "\t")
-    .replace(/<w:(?:br|cr)(?:\s[^>]*)?\/>/gi, "\n")
-    .replace(/<\/w:(?:p|tr)>/gi, "\n")
-    .replace(/<\/w:tc>/gi, "\t")
-    .replace(/<[^>]+>/g, "");
+  const text = stripXmlTagsLinear(docXml, (isClosing, tag) => {
+    if (!isClosing && tag === "w:tab") return "\t";
+    if (!isClosing && (tag === "w:br" || tag === "w:cr")) return "\n";
+    if (isClosing && (tag === "w:p" || tag === "w:tr")) return "\n";
+    if (isClosing && tag === "w:tc") return "\t";
+    return "";
+  });
   return normalizeWhitespaceLines(decodeXmlEntities(text));
 }
 
 function parseXlsxSharedStrings(xml: string): string[] {
   const strings: string[] = [];
-  const siRe = /<si(?:\s[^>]*)?>([\s\S]*?)<\/si>/gi;
-  let siMatch: RegExpExecArray | null;
-  while ((siMatch = siRe.exec(xml)) !== null) {
-    // Strip phonetic guide runs (<rPh>...</rPh>) so furigana/pronunciation doesn't pollute cell text.
-    const body = siMatch[1]!.replace(/<rPh(?:\s[^>]*)?>[\s\S]*?<\/rPh>/gi, "");
-    const parts: string[] = [];
-    const tRe = /<(?:[A-Za-z0-9_]+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?t>/gi;
-    let tMatch: RegExpExecArray | null;
-    while ((tMatch = tRe.exec(body)) !== null) {
-      parts.push(decodeXmlEntities(tMatch[1]!));
-    }
-    strings.push(parts.join(""));
-  }
+  let totalChars = 0;
+  scanXmlElements(
+    xml,
+    (_tag, local) => local === "si",
+    (_tag, _attrs, inner, selfClosing) => {
+      if (selfClosing) {
+        strings.push("");
+        return;
+      }
+      // Strip phonetic guide runs (<rPh>...</rPh>) so furigana doesn't pollute cell text.
+      const cleaned = inner.indexOf("<") >= 0 && inner.toLowerCase().includes("rph")
+        ? stripPhoneticRunsLinear(inner)
+        : inner;
+      const value = extractTagTextConcat(cleaned, "t");
+      const bounded = value.length > GDRIVE_XLSX_MAX_OUTPUT_CHARS
+        ? value.slice(0, GDRIVE_XLSX_MAX_OUTPUT_CHARS)
+        : value;
+      strings.push(bounded);
+      totalChars += bounded.length;
+      if (totalChars > GDRIVE_ZIP_MAX_TOTAL_BYTES) return false;
+    },
+  );
   return strings;
 }
 
@@ -483,51 +778,98 @@ export function extractXlsxText(zipBuf: Buffer): string {
 
   if (sheets.length === 0) return "";
   const out: string[] = [];
+  let accumulatedChars = 0;
+  const maxChars = GDRIVE_XLSX_MAX_OUTPUT_CHARS;
+
+  const pushChunk = (chunk: string): boolean => {
+    if (accumulatedChars >= maxChars) return false;
+    const remaining = maxChars - accumulatedChars;
+    if (chunk.length > remaining) {
+      out.push(chunk.slice(0, remaining));
+      accumulatedChars = maxChars;
+      return false;
+    }
+    out.push(chunk);
+    accumulatedChars += chunk.length + 1;
+    return accumulatedChars < maxChars;
+  };
+
   for (const sheet of sheets) {
-    if (sheets.length > 1) out.push(`--- Sheet ${sheet.num} ---`);
-    const rowRe = /<row(?:\s[^>]*)?>([\s\S]*?)<\/row>/gi;
-    let rowMatch: RegExpExecArray | null;
+    if (accumulatedChars >= maxChars) break;
+    if (sheets.length > 1) {
+      if (!pushChunk(`--- Sheet ${sheet.num} ---`)) break;
+    }
     let rowCount = 0;
-    while ((rowMatch = rowRe.exec(sheet.xml)) !== null) {
-      if (rowCount >= GDRIVE_XLSX_MAX_ROWS_PER_SHEET) {
-        out.push("... (rows truncated)");
-        break;
-      }
-      rowCount += 1;
-      const rowBody = rowMatch[1]!;
-      const cells: string[] = [];
-      const cellRe = /<c(\s[^>]*?)?(?:\/>|>([\s\S]*?)<\/c>)/gi;
-      let cellMatch: RegExpExecArray | null;
-      while ((cellMatch = cellRe.exec(rowBody)) !== null && cells.length < GDRIVE_XLSX_MAX_COLS_PER_ROW) {
-        const attrs = cellMatch[1] ?? "";
-        const body = cellMatch[2] ?? "";
-        const typeMatch = /\bt="([^"]+)"/i.exec(attrs);
-        const cellType = typeMatch ? typeMatch[1]! : "";
-        let value = "";
-        if (cellType === "inlineStr") {
-          const tParts: string[] = [];
-          const tRe = /<(?:[A-Za-z0-9_]+:)?t(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?t>/gi;
-          let tMatch: RegExpExecArray | null;
-          while ((tMatch = tRe.exec(body)) !== null) tParts.push(decodeXmlEntities(tMatch[1]!));
-          value = tParts.join("");
-        } else {
-          const vMatch = /<(?:[A-Za-z0-9_]+:)?v(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?v>/i.exec(body);
-          const rawVal = vMatch ? decodeXmlEntities(vMatch[1]!) : "";
-          if (cellType === "s") {
-            const idx = Number.parseInt(rawVal, 10);
-            value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx]! : "";
-          } else if (cellType === "b") {
-            value = rawVal === "1" ? "TRUE" : "FALSE";
-          } else {
-            value = rawVal;
+    let budgetHit = false;
+    scanXmlElements(
+      sheet.xml,
+      (_tag, local) => local === "row",
+      (_tag, _attrs, rowBody, rowSelfClosing) => {
+        if (accumulatedChars >= maxChars) {
+          budgetHit = true;
+          return false;
+        }
+        if (rowCount >= GDRIVE_XLSX_MAX_ROWS_PER_SHEET) {
+          pushChunk("... (rows truncated)");
+          return false;
+        }
+        if (rowSelfClosing) return;
+        rowCount += 1;
+        const cells: string[] = [];
+        let rowChars = 0;
+        let hasNonEmpty = false;
+        scanXmlElements(
+          rowBody,
+          (_cTag, cLocal) => cLocal === "c",
+          (_cTag, attrs, cellBody, cellSelfClosing) => {
+            if (cells.length >= GDRIVE_XLSX_MAX_COLS_PER_ROW) return false;
+            if (accumulatedChars + rowChars >= maxChars) {
+              budgetHit = true;
+              return false;
+            }
+            if (cellSelfClosing) {
+              cells.push("");
+              rowChars += 1;
+              return;
+            }
+            const cellType = getXmlAttr(attrs, "t");
+            let value = "";
+            if (cellType === "inlineStr") {
+              value = extractTagTextConcat(cellBody, "t");
+            } else {
+              const rawVal = extractTagTextConcat(cellBody, "v");
+              if (cellType === "s") {
+                const idx = Number.parseInt(rawVal, 10);
+                value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx]! : "";
+              } else if (cellType === "b") {
+                value = rawVal === "1" ? "TRUE" : "FALSE";
+              } else {
+                value = rawVal;
+              }
+            }
+            const formatted = csvCell(value);
+            if (formatted.length > 0) hasNonEmpty = true;
+            const remaining = maxChars - (accumulatedChars + rowChars);
+            if (formatted.length > remaining) {
+              cells.push(formatted.slice(0, Math.max(0, remaining)));
+              rowChars += Math.max(0, remaining);
+              budgetHit = true;
+              return false;
+            }
+            cells.push(formatted);
+            rowChars += formatted.length + 1;
+          },
+        );
+        if (hasNonEmpty || cells.some((c) => c.length > 0)) {
+          if (!pushChunk(cells.join(","))) {
+            budgetHit = true;
+            return false;
           }
         }
-        cells.push(csvCell(value));
-      }
-      if (cells.some((c) => c.length > 0)) {
-        out.push(cells.join(","));
-      }
-    }
+        if (budgetHit) return false;
+      },
+    );
+    if (budgetHit || accumulatedChars >= maxChars) break;
   }
   return normalizeWhitespaceLines(out.join("\n"));
 }
@@ -546,10 +888,11 @@ export function extractPptxText(zipBuf: Buffer): string {
   if (slides.length === 0) return "";
   const out: string[] = [];
   for (const slide of slides) {
-    const raw = slide.xml
-      .replace(/<a:br(?:\s[^>]*)?\/>/gi, "\n")
-      .replace(/<\/a:p>/gi, "\n")
-      .replace(/<[^>]+>/g, "");
+    const raw = stripXmlTagsLinear(slide.xml, (isClosing, tag) => {
+      if (!isClosing && tag === "a:br") return "\n";
+      if (isClosing && tag === "a:p") return "\n";
+      return "";
+    });
     const text = normalizeWhitespaceLines(decodeXmlEntities(raw));
     out.push(`--- Slide ${slide.num} ---`);
     if (text) out.push(text);
@@ -571,16 +914,40 @@ export function extractHwpxText(zipBuf: Buffer): string {
   if (sections.length === 0) return "";
   const out: string[] = [];
   for (const section of sections) {
-    // Match text inside <hp:t> / <*:t> while preserving paragraph & line breaks.
-    const prepared = section.xml
-      .replace(/<(?:[A-Za-z0-9_]+:)?lineBreak(?:\s[^>]*)?\/>/gi, "\n")
-      .replace(/<(?:[A-Za-z0-9_]+:)?tab(?:\s[^>]*)?\/>/gi, "\t")
-      .replace(/<\/(?:[A-Za-z0-9_]+:)?p>/gi, "\n")
-      .replace(/<[^>]+>/g, "");
+    const prepared = stripXmlTagsLinear(section.xml, (isClosing, _tag, local) => {
+      if (!isClosing && local === "linebreak") return "\n";
+      if (!isClosing && local === "tab") return "\t";
+      if (isClosing && local === "p") return "\n";
+      return "";
+    });
     const text = normalizeWhitespaceLines(decodeXmlEntities(prepared));
     if (text) out.push(text);
   }
   return normalizeWhitespaceLines(out.join("\n\n"));
+}
+
+// --- Subprocess concurrency semaphore (max 2 concurrent) ---------------------
+
+let activeSubprocesses = 0;
+const subprocessWaiters: Array<() => void> = [];
+
+function acquireSubprocessSlot(): Promise<void> {
+  if (activeSubprocesses < GDRIVE_MAX_CONCURRENT_SUBPROCESSES) {
+    activeSubprocesses += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    subprocessWaiters.push(() => {
+      activeSubprocesses += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseSubprocessSlot(): void {
+  activeSubprocesses = Math.max(0, activeSubprocesses - 1);
+  const next = subprocessWaiters.shift();
+  if (next) next();
 }
 
 // --- Subprocess extractors (no shell, timeout, bounded stdout) ---------------
@@ -664,11 +1031,18 @@ export async function extractPdfText(
   if (!bin) {
     return { content: "", extractor: "unavailable_pdftotext", truncated: false };
   }
-  const proc = await runSubprocess(bin, ["-q", "-layout", "-", "-"], {
-    stdin: pdfBuf,
-    timeoutMs: GDRIVE_SUBPROCESS_TIMEOUT_MS,
-    maxStdoutBytes: GDRIVE_MAX_TEXT_BYTES,
-  });
+  const proc = await (async () => {
+    await acquireSubprocessSlot();
+    try {
+      return await runSubprocess(bin, ["-q", "-layout", "-", "-"], {
+        stdin: pdfBuf,
+        timeoutMs: GDRIVE_SUBPROCESS_TIMEOUT_MS,
+        maxStdoutBytes: GDRIVE_MAX_TEXT_BYTES,
+      });
+    } finally {
+      releaseSubprocessSlot();
+    }
+  })();
   if (!proc.ok) {
     return {
       content: "",
@@ -690,6 +1064,7 @@ export async function extractHwpV5Text(
     return { content: "", extractor: "unavailable_kordoc", truncated: false };
   }
   let tempDir: string | null = null;
+  await acquireSubprocessSlot();
   try {
     tempDir = mkdtempSync(join(tmpdir(), "peers-hwp-"));
     const tempFile = join(tempDir, "input.hwp");
@@ -714,6 +1089,7 @@ export async function extractHwpV5Text(
     if (tempDir) {
       try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
+    releaseSubprocessSlot();
   }
 }
 

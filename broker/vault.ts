@@ -1170,9 +1170,26 @@ export function createVaultModule(deps: VaultModuleDeps) {
     return Number(res.changes) || 0;
   }
 
-  function patchEntry(id: number, body: Record<string, unknown>): VaultEntryRow {
+  function patchEntry(
+    id: number,
+    body: Record<string, unknown>,
+    opts?: { internal?: boolean },
+  ): VaultEntryRow {
     const row = getEntryById(id);
     if (!row) throw new VaultHttpError(404, "vault_entry_not_found", "Vault entry not found");
+    if (!opts?.internal && row.created_by === "gdrive-oauth") {
+      if (
+        Object.hasOwn(body, "allow_proxy")
+        || Object.hasOwn(body, "allow_lease")
+        || Object.hasOwn(body, "allowed_bots")
+      ) {
+        throw new VaultHttpError(
+          403,
+          "internal_vault_entry_protected",
+          "Cannot modify ACL or access flags of an internal OAuth vault entry",
+        );
+      }
+    }
     const { key } = resolveMasterKey();
     const ts = nowIso();
 
