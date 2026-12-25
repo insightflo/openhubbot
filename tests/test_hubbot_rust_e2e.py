@@ -997,6 +997,60 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertNotIn("[선택지]", reply)
         self.assert_no_rust_fallback()
 
+    def test_user_task_done_refusal_moves_to_review_and_asks_ceo(self) -> None:
+        human = self.create_human()
+        bot = self._create_bot("researcher")
+        status, payload = self.broker_request("PUT", "/api/hubbot/config", {"confirm_before_action": False})
+        self.assertEqual(status, 200, payload)
+        status, payload = self.broker_request(
+            "POST", "/api/tasks", {"title": "결제 연동", "assignees": [bot], "created_by": human}
+        )
+        self.assertEqual(status, 201, payload)
+        task_id = int(payload["task"]["id"])
+
+        def task_row() -> sqlite3.Row:
+            return self.sqlite_all(
+                "SELECT status, completed_at, auto_created FROM tasks WHERE id = ?", (task_id,)
+            )[0]
+
+        self.assertEqual(task_row()["auto_created"], 0)
+        # (tool result, task status seen right after that tool ran)
+        rounds: list[tuple[str, str]] = []
+        default_route = self.llm.route
+        ask = f"업무 #{task_id}은 검토(review)로 올렸습니다. 대시보드에서 완료 확인을 부탁드립니다."
+
+        def route(path: str, body: dict[str, Any]) -> dict[str, Any]:
+            messages = body.get("messages") or []
+            results = [_content_text(m.get("content")) for m in messages if m.get("role") == "tool"]
+            if not any("끝났으면 완료 처리" in _content_text(m.get("content")) for m in messages):
+                return default_route(path, body)
+            if len(results) > len(rounds):
+                rounds.append((results[-1], str(task_row()["status"])))
+            if not results:
+                return _openai_tools(
+                    [("update_task", {"task_id": task_id, "status": "done", "evidence": "메시지 #1234 확인"})]
+                )
+            if len(results) == 1:
+                return _openai_tools(
+                    [("update_task", {"task_id": task_id, "status": "review", "latest_update": "완료 확인 요청"})]
+                )
+            return _openai_text(ask)
+
+        self.llm.route = route  # type: ignore[method-assign]
+
+        reply = self._turn(human, f"업무 #{task_id} 끝났으면 완료 처리해줘")
+        self.assertEqual(len(rounds), 2, rounds)
+        refusal, status_after_done = rounds[0]
+        self.assertIn("ceo_confirmation_required", refusal)
+        self.assertIn("review", refusal)
+        self.assertNotIn(status_after_done, ("done", "review"))
+        self.assertEqual(rounds[1][1], "review")
+        self.assertEqual(task_row()["status"], "review")
+        self.assertIsNone(task_row()["completed_at"])
+        self.assertIn("대시보드에서 완료 확인", reply)
+        self.assertNotIn("⚠️ 요청 처리 중 오류", reply)
+        self.assert_no_rust_fallback()
+
     def test_graceful_error_reply_when_rust_sidecar_stops(self) -> None:
         # Rust-only runtime: the legacy Bun TS fallback engine is gone, so a
         # stopped sidecar must surface as a clean redacted error reply while the

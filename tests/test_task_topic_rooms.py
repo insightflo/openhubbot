@@ -591,7 +591,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         )
         self.assertEqual(status, 201, created)
         tid = created["task"]["id"]
-        for claim in ({"by": "hubbot"}, {"by": bot_a}, {"from_id": bot_a}):
+        for claim in ({"by": "hubbot"}, {"actor": "HubBot"}, {"by": bot_a}, {"from_id": bot_a}):
             with self.subTest(claim=claim):
                 status, err = self._req(
                     "PATCH", f"/api/tasks/{tid}", {"status": "done", "evidence": "메시지 #1", **claim}

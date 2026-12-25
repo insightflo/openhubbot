@@ -7143,7 +7143,7 @@ function botActorIdsForCompletionGuard(body: Record<string, unknown>, headerActo
   if (headerRaw) candidates.push(headerRaw);
   const resolved: string[] = [];
   for (const candidate of candidates) {
-    if (candidate === "hubbot") {
+    if (candidate.toLowerCase() === "hubbot") {
       resolved.push("hubbot");
       continue;
     }
@@ -11943,6 +11943,20 @@ function createLinkedTaskForSeries(input: {
   });
 }
 
+/** `by` of the update-log entry written when the schedule cascade asks for review. */
+const SCHEDULE_SYNC_ACTOR = "schedule-sync";
+
+/**
+ * True while a `review` status still is the one the schedule cascade set: its
+ * log entry is the newest and nothing has written the task row since. A review
+ * that a person or bot set (or touched) is never reopened by schedule changes.
+ */
+function isUntouchedScheduleReview(row: TaskRow): boolean {
+  if (row.status !== "review") return false;
+  const last = parseTaskUpdatesJson(row.updates_json).at(-1);
+  return last?.by === SCHEDULE_SYNC_ACTOR && last.at === row.updated_at;
+}
+
 function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: string): void {
   if (!Number.isInteger(taskId) || Number(taskId) <= 0) return;
   const id = Number(taskId);
@@ -11957,6 +11971,13 @@ function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: stri
       "UPDATE tasks SET status = 'queued', completed_at = NULL, updated_at = ?, version = version + 1 WHERE id = ? AND status = 'done'",
       [nowIso, id],
     );
+    const current = getTaskById(id);
+    if (current && isUntouchedScheduleReview(current)) {
+      db.run(
+        "UPDATE tasks SET status = 'queued', updated_at = ?, version = version + 1 WHERE id = ?",
+        [nowIso, id],
+      );
+    }
     return;
   }
   const totalSchedules = Number((db.query(
@@ -11966,6 +11987,25 @@ function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: stri
     "SELECT COUNT(*) AS cnt FROM bot_schedule_series WHERE task_id = ?",
   ).get(id) as { cnt: number }).cnt);
   if (totalSchedules + totalSeries > 0) {
+    // CEO completion policy, same ownership predicate as handlePatchTask:
+    // auto_created = 0 is user-owned, so finishing its schedules only asks for
+    // review. A schedule PATCH must never complete what a task PATCH would 403.
+    const task = getTaskById(id);
+    if (task?.auto_created === 0) {
+      if (task.status !== "review" && task.status !== "done") {
+        const updatesJson = appendTaskUpdate(task.updates_json, {
+          at: nowIso,
+          by: SCHEDULE_SYNC_ACTOR,
+          kind: "status",
+          text: "연결된 일정이 모두 끝나 완료 확인 대기",
+        });
+        db.run(
+          "UPDATE tasks SET status = 'review', updates_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+          [updatesJson, nowIso, id],
+        );
+      }
+      return;
+    }
     db.run(
       "UPDATE tasks SET status = 'done', completed_at = COALESCE(completed_at, ?), updated_at = ?, version = version + 1 WHERE id = ? AND status != 'done'",
       [nowIso, nowIso, id],

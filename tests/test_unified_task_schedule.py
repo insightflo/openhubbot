@@ -653,8 +653,8 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False})
         self.assertEqual(status, 200, patched)
         row = self.task_db_row(int(done_a["id"]))
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
         status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": True})
         self.assertEqual(status, 200, patched)
@@ -665,14 +665,14 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False})
         self.assertEqual(status, 200, patched)
         row = self.task_db_row(int(done_a["id"]))
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
         status, patched = self._req("PATCH", f"/api/schedule-series/{successor['id']}", {"active": False})
         self.assertEqual(status, 200, patched)
         row = self.task_db_row(int(done_b["id"]))
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
     def test_shared_state_insert_and_update_sync_linked_task_lifecycle(self) -> None:
         worker = self.create_worker("SharedStateSyncWorker")
@@ -705,8 +705,8 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         self.assertEqual(int(second["synced_schedule"]["task_id"]), task_id)
         self.assertEqual(second["synced_schedule"]["status"], "done")
         row = self.task_db_row(task_id)
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
     def test_done_schedule_waits_for_remaining_hold_schedule_or_active_series(self) -> None:
         worker = self.create_worker("SchedulePrecedenceWorker")
@@ -723,8 +723,8 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         status, patched = self._req("PATCH", f"/api/schedules/{hold['id']}", {"status": "done"})
         self.assertEqual(status, 200, patched)
         row = self.task_db_row(int(parent["id"]))
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
         series_parent = self.create_task("series precedence parent")
         series = self.create_series(worker, title="precedence series", task_id=int(series_parent["id"]))
@@ -738,8 +738,8 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False})
         self.assertEqual(status, 200, patched)
         row = self.task_db_row(int(series_parent["id"]))
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
     def test_rearm_done_schedule_reopens_parent_task(self) -> None:
         worker = self.create_worker("ScheduleRearmWorker")
@@ -748,8 +748,8 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         status, patched = self._req("PATCH", f"/api/schedules/{schedule['id']}", {"status": "done"})
         self.assertEqual(status, 200, patched)
         row = self.task_db_row(int(parent["id"]))
-        self.assertEqual(row[1], "done")
-        self.assertIsNotNone(row[2])
+        self.assertEqual(row[1], "review")
+        self.assertIsNone(row[2])
 
         status, patched = self._req(
             "PATCH",
@@ -760,6 +760,28 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         row = self.task_db_row(int(parent["id"]))
         self.assertEqual(row[1], "queued")
         self.assertIsNone(row[2])
+
+    def test_schedule_completion_respects_task_ownership(self) -> None:
+        worker = self.create_worker("OwnershipCascadeWorker")
+        # Bot-owned (auto_created = 1): finishing every schedule completes it.
+        owned = self.create_task("bot owned cascade")
+        task_id = int(owned["id"])
+        with sqlite3.connect(self.db_path, timeout=5) as conn:
+            conn.execute("UPDATE tasks SET auto_created = 1 WHERE id = ?", (task_id,))
+        schedule = self.create_schedule(worker, title="bot owned schedule", task_id=task_id)
+        status, patched = self._req("PATCH", f"/api/schedules/{schedule['id']}", {"status": "done"})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(task_id)
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+        # User-owned: a review somebody set by hand survives new schedule work.
+        manual = self.create_task("manual review parent")
+        task_id = int(manual["id"])
+        status, patched = self._req("PATCH", f"/api/tasks/{task_id}", {"status": "review"})
+        self.assertEqual(status, 200, patched)
+        self.create_schedule(worker, title="manual review schedule", task_id=task_id)
+        self.assertEqual(self.task_db_row(task_id)[1], "review")
 
     def test_task_done_cascades_to_schedule_and_series_but_review_does_not(self) -> None:
         worker = self.create_worker("TaskCascadeWorker")
