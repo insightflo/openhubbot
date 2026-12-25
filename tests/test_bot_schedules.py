@@ -1348,7 +1348,7 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(incidents("open"), [])
         self.assertEqual(incidents("resolved"), [target])
 
-    def test_lost_reply_and_recent_task_update_do_not_block_or_repeat_wakes(self) -> None:
+    def test_lost_reply_does_not_block_wakes_and_task_work_postpones_them(self) -> None:
         self.create_peer("CEO", role="human")
         bot_id = self.create_peer("TaskBot")
         base_dt = datetime(2027, 2, 7, 6, 0, 0, tzinfo=timezone.utc)
@@ -1366,13 +1366,13 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(len(sweep(0)["woken"]), 1)
         task_id = self.sqlite_all("SELECT task_id FROM bot_schedules WHERE id = ?", (sched["id"],))[0][0]
         self.assertIsNotNone(task_id)
-        # Task work without a reply postpones the next wake-up.
+        # A reply pointer whose message is gone counts from the wake-up itself, and
+        # work logged on the parent task postpones the next wake-up.
+        self.sqlite_exec("UPDATE bot_schedules SET last_wakeup_reply_message_id = 999999 WHERE id = ?", (sched["id"],))
         self.sqlite_exec(
             "UPDATE tasks SET updated_at = ? WHERE id = ?", (self._iso(base_dt + timedelta(minutes=20)), task_id),
         )
-        self.assertEqual(sweep(40)["woken"], [])
-        # A reply pointer whose message is gone must not block wake-ups for good.
-        self.sqlite_exec("UPDATE bot_schedules SET last_wakeup_reply_message_id = 999999 WHERE id = ?", (sched["id"],))
+        self.assertEqual(sweep(70)["skipped"][0]["reason"], "already_replied")
         self.assertEqual([w["wakeup_count"] for w in sweep(81)["woken"]], [2])
 
     def _assert_legacy_backfill_neither_order(self, *, reverse: bool) -> None:

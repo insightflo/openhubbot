@@ -14970,12 +14970,6 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       continue;
     }
 
-    // Work logged on the parent task counts even when the bot never answered.
-    if (!force && progressMs > lastWakeMs && nowMs - progressMs < stalledAfterMs) {
-      recordSkip(row, "recent_progress");
-      continue;
-    }
-
     if (!force && duplicateTopicCooldownMs > 0) {
       const normTheme = normalizeBotScheduleKeyPart(row.theme);
       const normTitle = normalizeBotScheduleKeyPart(row.title);

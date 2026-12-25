@@ -703,7 +703,6 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
     parent_done: _t('연결 작업 종료', 'Parent task finished'),
     max_wakeups_reached: _t('최대 깨우기 도달', 'Max wakeups reached'),
     already_replied: _t('이미 응답함', 'Already replied'),
-    recent_progress: _t('최근 진행 있음', 'Recent progress'),
     schedule_cooldown: _t('일정 쿨다운', 'Schedule cooldown'),
     duplicate_topic_cooldown: _t('중복 주제 쿨다운', 'Duplicate topic cooldown'),
     bot_cooldown: _t('봇 쿨다운', 'Bot cooldown'),
