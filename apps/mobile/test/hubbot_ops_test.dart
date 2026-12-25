@@ -114,7 +114,8 @@ Map<String, dynamic> _briefingPayload() => <String, dynamic>{
 };
 
 class _FakeHub {
-  _FakeHub();
+  _FakeHub({this.briefingOverride});
+  final Map<String, dynamic>? briefingOverride;
   final List<StreamController<List<int>>> _sse = [];
   final List<http.Request> requests = [];
   final List<Map<String, dynamic>> configPuts = [];
@@ -215,11 +216,11 @@ class _FakeHub {
       }
 
       if (p == '/hubbot/briefing' && req.method == 'GET') {
-        return _json(_briefingPayload());
+        return _json(briefingOverride ?? _briefingPayload());
       }
       if (p == '/hubbot/watchdog/scan' && req.method == 'POST') {
         return _json({
-          ..._briefingPayload(),
+          ...(briefingOverride ?? _briefingPayload()),
           'posted_to_chat': body['post_to_chat'] == true,
           'force': body['force'] == true,
         });
@@ -1687,5 +1688,179 @@ void main() {
         expect(tester.takeException(), isNull);
       }
     });
+  });
+
+  group('HubBotOpsSheet pending approval visual hierarchy', () {
+    for (final dark in [false, true]) {
+      testWidgets(
+        'renders pending approvals above demoted Outlined scan button in '
+        '${dark ? "dark" : "light"} theme',
+        (tester) async {
+          tester.view.physicalSize = const Size(360, 640);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.resetPhysicalSize);
+          addTearDown(tester.view.resetDevicePixelRatio);
+
+          final fake = _FakeHub();
+          final controller = await _createController(fake);
+          addTearDown(() async {
+            controller.dispose();
+            await fake.dispose();
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: dark ? buildDarkTheme() : buildLightTheme(),
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(360, 640),
+                  textScaler: TextScaler.linear(1.3),
+                ),
+                child: Scaffold(
+                  body: HubBotOpsSheet(
+                    controller: controller,
+                    onOpenRoom: (_, {approvalId}) {},
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 80));
+
+          final approvalItem = find.byKey(
+            const ValueKey('hubbot-ops-approval-item-11'),
+          );
+          final scanBtn = find.byKey(const ValueKey('hubbot-ops-scan-btn'));
+          expect(approvalItem, findsOneWidget);
+          expect(scanBtn, findsOneWidget);
+
+          expect(
+            tester.getTopLeft(approvalItem).dy,
+            lessThan(tester.getTopLeft(scanBtn).dy),
+          );
+          expect(tester.widget(scanBtn), isA<OutlinedButton>());
+          expect(tester.widget(scanBtn), isNot(isA<FilledButton>()));
+
+          final expectedAccent =
+              dark ? AppColors.teal : AppColors.chatUnreadLight;
+          final approvalMaterial = tester.widget<Material>(
+            find
+                .ancestor(
+                  of: approvalItem,
+                  matching: find.byType(Material),
+                )
+                .first,
+          );
+          expect(
+            approvalMaterial.color,
+            expectedAccent.withValues(alpha: dark ? 0.09 : 0.06),
+          );
+          final shape = approvalMaterial.shape! as RoundedRectangleBorder;
+          expect(
+            shape.side.color,
+            expectedAccent.withValues(alpha: dark ? 0.50 : 0.42),
+          );
+          expect(shape.side.width, 1.0);
+
+          final openLabel = tester.widget<Text>(
+            find.descendant(
+              of: approvalItem,
+              matching: find.text('열기'),
+            ),
+          );
+          expect(openLabel.style?.color, expectedAccent);
+          expect(openLabel.style?.fontWeight, FontWeight.w700);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+
+    testWidgets(
+      'keeps scan button as FilledButton when there are no pending approvals',
+      (tester) async {
+        final fake = _FakeHub(
+          briefingOverride: <String, dynamic>{
+            'ok': true,
+            'briefing': <String, dynamic>{
+              'generated_at': '2026-12-08T03:00:00Z',
+              'summary': '대기 중인 승인이 없습니다.',
+              'needs_you_count': 0,
+              'pending_approvals': const [],
+              'stalled_tasks': const [],
+              'degraded_bots': const [],
+              'idle_bots': const [],
+              'ops_watch_count': 0,
+              'mode': 'autonomous',
+              'proactive_watchdog': true,
+              'stall_threshold_minutes': 25,
+            },
+          },
+        );
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+
+        await tester.pumpWidget(
+          _scaledApp(HubBotOpsSheet(controller: controller)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        final scanBtn = find.byKey(const ValueKey('hubbot-ops-scan-btn'));
+        expect(scanBtn, findsOneWidget);
+        expect(tester.widget(scanBtn), isA<FilledButton>());
+        expect(tester.widget(scanBtn), isNot(isA<OutlinedButton>()));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'places fallback string pendingApprovals above Outlined scan button',
+      (tester) async {
+        final fake = _FakeHub(
+          briefingOverride: <String, dynamic>{
+            'ok': true,
+            'briefing': <String, dynamic>{
+              'generated_at': '2026-12-08T03:00:00Z',
+              'summary': '배포 승인이 대기 중입니다.',
+              'needs_you_count': 1,
+              'pending_approvals': ['배포 승인: 프로덕션'],
+              'stalled_tasks': const [],
+              'degraded_bots': const [],
+              'idle_bots': const [],
+              'ops_watch_count': 0,
+              'mode': 'autonomous',
+              'proactive_watchdog': true,
+              'stall_threshold_minutes': 25,
+            },
+          },
+        );
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+
+        await tester.pumpWidget(
+          _scaledApp(HubBotOpsSheet(controller: controller)),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        final fallbackItem = find.text('배포 승인: 프로덕션');
+        final scanBtn = find.byKey(const ValueKey('hubbot-ops-scan-btn'));
+        expect(fallbackItem, findsOneWidget);
+        expect(scanBtn, findsOneWidget);
+        expect(
+          tester.getTopLeft(fallbackItem).dy,
+          lessThan(tester.getTopLeft(scanBtn).dy),
+        );
+        expect(tester.widget(scanBtn), isA<OutlinedButton>());
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }
