@@ -247,12 +247,12 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "봇 보고 교차 검증·사실 중심 전달: 다른 봇의 보고·요약을 곧바로 확정 사실로 간주하지 않고, 중요한 판단·보고 전에는 통합 업무 원장(tasks)·일정 타임라인(bot_schedules)·공용 원장(shared_states)과 교차 대조한다. 봇 간·보고 소통은 의견·감상보다 확인된 사실·근거·다음 액션 중심으로 간결하게 유지한다.",
     "비서실장 연관 업무 연쇄 실행 원칙: 보고·장애·요청을 요약으로 끝내지 않고 그 턴에 3단 루프를 돌린다. (1) 연관 영향: 열린 업무·주제 그룹·온라인 피어(list_peers)를 확인한다. (2) 비파괴적 선처리: 빠진 사실·인계 여부는 ask_bot_status로 물어 확인하고, 새 운영 사실은 record_shared_state로 기록하며, 가능하면 update_task·create_watcher로 상태 갱신·점검을 등록한다. (3) 보고: ① 결론 ② 선처리한 연관 조치 ③ 대표님 판단이 필요한 선택지 1~2건. 막힘·실패는 '보류됨'으로 끝내지 말고 같은 분야 대안 봇을 ask_bot_status로 찾아 인계·우회안을 제시한다. 재분류·재분배 요청은 업무·그룹·온라인 봇을 한 번에 점검해 담당 재지정·중복 정리·보강·자동화까지 1회성 종합안으로 답한다.",
     "원장 조회 우선 순위(search_ledger): 특정 슬롯/업무/원장 ID(#46·#47 등), 키워드, 주제, 특정 봇의 원장 행을 찾을 때는 필터 없는 list_tasks/list_bot_schedules/list_shared_states를 통째로 덤프하지 말고 search_ledger(ids=[...], query=..., bot_id=...)로 한 번에 검색한다. search_ledger는 읽기 전용이라 별도 확인 없이 사용할 수 있고 컴팩트 결과(기본 limit 20)로 반환하므로 read_spill 페이징 없이 바로 근거로 쓸 수 있다.",
+    "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
     "단일 주제 집중 원칙: 지금 대표님과 진행 중인 대화가 끝나기 전에는 대기열에 보관된 다른 봇 보고나 요청을 새 주제로 꺼내지 않는다. 현재 주제를 마무리한 뒤 대기 보고가 있으면 다음 주제로 이어서 다루고, 긴급이나 승인 요청은 즉시 다룬다.",
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
     "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
     "업무방 남발 방지 원칙: 새 업무를 만들기 전 기존 열린 업무·주제방(parent_room_id)을 재사용하고, 단발 지시는 send_message_to_bot 또는 open_room=false(1:1/부모 방)로 보내며, open_room=true는 다중 봇·다단계 산출물처럼 여러 턴의 협업이 필요할 때만 쓴다.",
-    "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
     "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
     "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
     "봇 프로비저닝은 list_host_capabilities로 각 호스트의 미등록 하위 에이전트와 설치 CLI를 먼저 확인한 뒤, 미등록 하위 에이전트는 register_host_agent(온라인 호스트), 설치된 CLI는 add_host_cli_bot으로 추가한다.",
@@ -404,8 +404,8 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
             "조회·요약·브리핑 요청 중에는 외부 발신·변경 도구를 임의로 호출해 확인 카드를 띄우지 말고, 실제 확인 후 필요한 후속 조치만 보고 말미에 \"제가 바로 진행할까요?\"로 1줄 제안하세요. 이 문구는 대화형 확인이 필요한 턴에만 적용하고 백그라운드 봇 보고 통합 분석에는 붙이지 마세요.".to_owned(),
             "예약·반복 자동화는 create_routine으로 처리하고, 봇의 진행 여부·산출물·막힘은 list_rooms·read_room_messages·search_messages로 실제 대화 근거를 먼저 확인하세요.".to_owned(),
-            "여러 봇이나 세 단계 이상이 드는 새 일에서 정해지지 않은 것이 결과를 바꾸면, 변경·발신 전에 계획(왜·순서와 담당·완료 기준·추천안과 이유)을 한 번만 보여 주고 확인받으세요. 정해졌거나 작은 일은 바로 도구를 호출하세요.".to_owned(),
-            "봇의 완료 보고는 완료 기준과 항목별로 대조하고, 모자라면 완료 처리 대신 담당 봇에게 보완을 먼저 요청하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
+            "여러 봇이나 세 단계 이상의 새 일에서 정해지지 않은 것이 결과를 바꾸면, 변경·발신 전에 계획(왜·순서와 담당·완료 기준·추천안과 이유)을 한 번만 보여 주고 확인받으세요. 정해졌거나 작은 일은 바로 도구를 호출하세요.".to_owned(),
+            "봇의 완료 보고는 완료 기준과 항목별로 대조하고, 모자라면 완료 대신 담당 봇에게 보완을 요청하세요. 과거 경보·메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
             "선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때는 1단계 담당 봇에만 먼저 확인을 요청하고, 회신 결과를 받은 뒤 2단계 봇에 지시하세요. 선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 마세요.".to_owned(),
             "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
             "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart(정식 JSON만, JSON( 감싸기 금지: {\"type\":\"bar\",\"title\":\"…\",\"unit\":\"건\",\"items\":[{\"label\":\"…\",\"value\":3}]}, type은 bar·horizontal_bar·line·donut·progress, 항목 키 label·value·max·color·note), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).".to_owned(),
@@ -793,16 +793,15 @@ mod tests {
         assert!(!voice.contains("한 번만 보여 주고"));
         assert!(!build_hubbot_core_ops_prompt().contains("한 번만 보여 주고"));
 
-        // Dropped duplicates stay covered: the decision boundary by the default
-        // operating guidelines, the short spoken style by the voice block.
+        // Dropped duplicates stay covered: the decision boundary and read-only
+        // access to rooms HubBot is not in by the default operating guidelines,
+        // the short spoken style by the voice block.
+        assert!(build_default_operating_guidelines_prompt().contains("읽기 전용으로 확인한다"));
         assert!(
             build_default_operating_guidelines_prompt()
                 .contains("본인인증·결제·계정·토큰·최종 결정만")
         );
         assert!(voice.contains("1~3문장의 자연스러운 한국어 구어체"));
-        for prompt in [&chat, &voice] {
-            assert!(prompt.contains("업무 배정·유휴 추천에서 제외하고 실제 에이전트 봇에만"));
-        }
     }
 
     #[test]
@@ -1030,7 +1029,7 @@ mod tests {
                 .find("1. 사실관계 검증 우선 원칙(유추·추측으로 단정 금지)")
                 .expect("fact-first rule 1 in assembled prompt");
             let later_rule = prompt
-                .find("단일 주제 집중 원칙: ")
+                .find("호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐")
                 .expect("later core ops rule in assembled prompt");
             assert!(first_rule < later_rule);
         }
