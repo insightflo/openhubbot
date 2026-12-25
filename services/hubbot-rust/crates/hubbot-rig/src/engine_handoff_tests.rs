@@ -490,6 +490,17 @@
 
     #[tokio::test]
     async fn background_auto_handoff_preserves_steering_notes_and_job_identity() {
+        assert_background_handoff_preserves_steering(13).await;
+    }
+
+    /// The handoff rebuilds the prompt from the original request, so an
+    /// instruction applied many rounds earlier must be carried over as well.
+    #[tokio::test]
+    async fn background_auto_handoff_preserves_steering_from_an_earlier_round() {
+        assert_background_handoff_preserves_steering(3).await;
+    }
+
+    async fn assert_background_handoff_preserves_steering(steer_during_call: usize) {
         let steering_text = "STEERING_SAME_ROUND_인계 직전 추가 지시";
         let llm_calls = Arc::new(AtomicUsize::new(0));
         let steering_pool_slot = Arc::new(Mutex::new(None::<WorkSessionPool>));
@@ -502,7 +513,7 @@
             let steering_injected = Arc::clone(&steering_injected);
             MockHttpServer::start(move |_| {
                 let call = llm_calls.fetch_add(1, Ordering::SeqCst);
-                if call == 13 && !steering_injected.load(Ordering::SeqCst) {
+                if call == steer_during_call && !steering_injected.load(Ordering::SeqCst) {
                     for _ in 0..200 {
                         let job_id = steering_job_id.load(Ordering::SeqCst);
                         let pool = steering_pool_slot
