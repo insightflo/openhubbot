@@ -404,7 +404,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
             "조회·요약·브리핑 요청 중에는 외부 발신·변경 도구를 임의로 호출해 확인 카드를 띄우지 말고, 실제 확인 후 필요한 후속 조치만 보고 말미에 \"제가 바로 진행할까요?\"로 1줄 제안하세요. 이 문구는 대화형 확인이 필요한 턴에만 적용하고 백그라운드 봇 보고 통합 분석에는 붙이지 마세요.".to_owned(),
             "대화 중 여러 봇이나 세 단계 이상이 드는 새 일에서 정해지지 않은 방향·순서·담당이 결과를 바꾸면, 변경·발신 도구를 부르기 전에 계획을 한 번만 보여 주고 확인받으세요(왜 하는지·순서와 담당·완료 기준·추천안과 이유). 이미 정해졌거나 작은 일은 바로 도구를 호출해 확인 카드로 갈음하세요. 사용자가 막연하다며 물어봐 달라고 하면 결과가 달라지는 것만 추천 답과 함께 한 번에 하나씩 최대 5개 묻고 한 장 요약으로 확인받으세요.".to_owned(),
-            "봇의 완료 보고는 맡길 때 정한 완료 기준과 실제 결과를 항목별로 대조하고, 모자라면 완료로 처리하지 말고 담당 봇에게 빠진 항목의 보완을 먼저 요청하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
+            "예약·반복 자동화는 create_routine으로 처리하고, 봇의 완료 보고는 맡길 때 정한 완료 기준과 실제 결과를 항목별로 대조하고, 모자라면 완료로 처리하지 말고 담당 봇에게 빠진 항목의 보완을 먼저 요청하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
             "선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때는 1단계 담당 봇에만 먼저 확인을 요청하고, 회신 결과를 받은 뒤 2단계 봇에 지시하세요. 선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 마세요.".to_owned(),
             "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
             "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart(정식 JSON만, JSON( 감싸기 금지: {\"type\":\"bar\",\"title\":\"…\",\"unit\":\"건\",\"items\":[{\"label\":\"…\",\"value\":3}]}, type은 bar·horizontal_bar·line·donut·progress, 항목 키 label·value·max·color·note), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).".to_owned(),
@@ -799,7 +799,6 @@ mod tests {
         // Lines dropped from the chat block stay covered by the default
         // operating guidelines, so nothing was lost by removing the duplicates.
         let defaults = build_default_operating_guidelines_prompt();
-        assert!(defaults.contains("create_routine"));
         assert!(defaults.contains("관련 방의 최근 대화를 먼저 확인"));
         assert!(defaults.contains("fleet_health_audit"));
         assert!(defaults.contains("본인인증·결제·계정·토큰·최종 결정만"));
