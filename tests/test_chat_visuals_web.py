@@ -350,8 +350,61 @@ class ChatVisualsStaticTests(unittest.TestCase):
     def test_engine_prompt_has_chat_mode_visual_instruction(self) -> None:
         engine = ENGINE_PATH.read_text(encoding="utf-8")
         self.assertIn(ENGINE_CHAT_VISUAL_LINE, engine)
-        self.assertIn("type:'bar'|'horizontal_bar'|'line'|'donut'|'progress'", engine)
+        # The chat example must be strict JSON: the old pseudo-JSON example
+        # (`JSON({type:...})`, bare keys) was copied verbatim by the LLM and
+        # left raw source in the app and web chart cards.
+        self.assertIn('{\\"type\\":\\"bar\\",\\"title\\"', engine)
+        self.assertNotIn("```chart JSON(", engine)
         self.assertIn(ENGINE_VOICE_VISUAL_BAN, engine)
+
+
+# Real 12/25 executive briefing chart: pseudo-JSON with a JSON( ) wrapper,
+# bare keys and a trailing comma. It must render, not show raw source.
+PSEUDO_JSON_CHART = (
+    'JSON({type:"horizontal_bar", title:"12/25 하루 성과 (건)", unit:"건", '
+    'items:[{label:"업무 완료", value:3, color:"#0f766e", note:"#204·#119·#209"},'
+    "{label:'발행 완료', value:3, color:'#2563eb', note:'릴스·쇼츠·롱폼'},]})"
+)
+
+
+class ChatVisualRelaxedChartJsonTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.result = _run_bun_json(
+            _harness(
+                "const pseudo = " + json.dumps(PSEUDO_JSON_CHART, ensure_ascii=False) + ";\n"
+                "const svg = renderChartVisualSvg(pseudo);\n"
+                "const card = buildChatVisualCard('chart', pseudo);\n"
+                "console.log(JSON.stringify({"
+                " parsed: chatVisualRelaxedJson(pseudo),"
+                " svg: svg ? serialize(svg) : null,"
+                " cardHasSvg: !!card.querySelector('svg'),"
+                " strict: chatVisualRelaxedJson('{\"type\":\"bar\",\"items\":[{\"label\":\"a\",\"value\":1}]}'),"
+                " garbage: chatVisualRelaxedJson('{not json'),"
+                " unclosed: chatVisualRelaxedJson(\"{type:'bar\")"
+                " }));"
+            )
+        )
+
+    def test_pseudo_json_chart_is_parsed(self) -> None:
+        parsed = self.result["parsed"]
+        self.assertEqual(parsed["type"], "horizontal_bar")
+        self.assertEqual(parsed["unit"], "건")
+        self.assertEqual([i["label"] for i in parsed["items"]], ["업무 완료", "발행 완료"])
+        self.assertEqual(parsed["items"][0]["note"], "#204·#119·#209")
+
+    def test_pseudo_json_chart_renders_svg_card(self) -> None:
+        self.assertIsNotNone(self.result["svg"])
+        self.assertEqual(self.result["svg"]["tag"], "SVG")
+        self.assertTrue(self.result["cardHasSvg"])
+        joined = json.dumps(self.result["svg"], ensure_ascii=False)
+        self.assertIn("12/25 하루 성과 (건)", joined)
+        self.assertNotIn("JSON(", joined)
+
+    def test_strict_json_unchanged_and_garbage_still_null(self) -> None:
+        self.assertEqual(self.result["strict"], {"type": "bar", "items": [{"label": "a", "value": 1}]})
+        self.assertIsNone(self.result["garbage"])
+        self.assertIsNone(self.result["unclosed"])
 
 
 class ChatVisualSanitizerNodeTests(unittest.TestCase):

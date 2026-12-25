@@ -297,6 +297,27 @@ void main() {}
       expect(parseChatChartSpec(seriesJson)!.series.first.label, 'A');
     });
 
+    test('accepts pseudo-JSON charts written by the LLM', () {
+      // Real 12/25 executive briefing block: JSON( ) wrapper, bare keys,
+      // single quotes and a trailing comma.
+      const pseudo = 'JSON({type:"horizontal_bar", title:"12/25 하루 성과 (건)", '
+          'unit:"건", items:[{label:"업무 완료", value:3, color:"#0f766e", '
+          'note:"#204·#119·#209"},'
+          "{label:'발행 완료', value:3, color:'#2563eb', note:'릴스·쇼츠·롱폼'},]})";
+      final spec = parseChatChartSpec(pseudo);
+      expect(spec, isNotNull);
+      expect(spec!.type, ChatChartType.horizontalBar);
+      expect(spec.title, '12/25 하루 성과 (건)');
+      expect(spec.items.map((e) => e.label).toList(), ['업무 완료', '발행 완료']);
+      expect(spec.items.first.value, 3);
+
+      expect(
+        decodeRelaxedChartJson("{label:'it\\'s \"q\"', value:-2}"),
+        {'label': 'it\'s "q"', 'value': -2},
+      );
+      expect(decodeRelaxedChartJson("{type:'bar"), isNull);
+    });
+
     test('returns null on malformed JSON', () {
       expect(parseChatChartSpec('{not json'), isNull);
       expect(parseChatChartSpec('{"type":"nope","items":[]}'), isNull);
