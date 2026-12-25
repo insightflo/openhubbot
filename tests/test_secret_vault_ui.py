@@ -291,6 +291,12 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
         "requests": [],
         "next_key": 2,
         "next_entry": 2,
+        "admin_key_source": "env",
+        "admin_key_value": VAULT_ADMIN_KEY,
+        "session_token": VAULT_SESSION_TOKEN,
+        "session_seq": 1,
+        "hub_token_ready": True,
+        "master_key_state": "ready",
     }
 
     def reset_state() -> None:
@@ -306,6 +312,12 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
             state["requests"] = []
             state["next_key"] = 2
             state["next_entry"] = 2
+            state["admin_key_source"] = "env"
+            state["admin_key_value"] = VAULT_ADMIN_KEY
+            state["session_token"] = VAULT_SESSION_TOKEN
+            state["session_seq"] = 1
+            state["hub_token_ready"] = True
+            state["master_key_state"] = "ready"
 
     def approval_needs_vault_admin(target: dict[str, Any]) -> bool:
         if isinstance(target.get("vault_lease"), dict):
@@ -359,7 +371,7 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                 )
 
         def _has_admin_token(self) -> bool:
-            return self.headers.get("X-Vault-Admin-Token") == VAULT_SESSION_TOKEN
+            return self.headers.get("X-Vault-Admin-Token") == state["session_token"]
 
         def _require_admin(self) -> bool:
             if self._has_admin_token():
@@ -370,18 +382,91 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             body = self._read_json()
+            if path == "/__test_mode":
+                with lock:
+                    if "source" in body:
+                        state["admin_key_source"] = str(body["source"])
+                    if "hub_token_ready" in body:
+                        state["hub_token_ready"] = bool(body["hub_token_ready"])
+                    if "master_key_state" in body:
+                        state["master_key_state"] = str(body["master_key_state"])
+                    if "admin_key_value" in body:
+                        state["admin_key_value"] = str(body["admin_key_value"])
+                self._json({"ok": True})
+                return
             if path.startswith("/api/"):
                 self._record("POST", path, body)
 
             if path == "/api/auth/session":
                 self._json({"ok": True, "expires_in": 3600})
                 return
-            if path == "/api/vault/unlock":
-                if str(body.get("admin_key") or "") != VAULT_ADMIN_KEY:
-                    self._json({"error": "invalid_admin_key"}, status=403)
-                    return
+            if path == "/api/vault/admin-key/setup":
+                with lock:
+                    src = state["admin_key_source"]
+                    if src == "env":
+                        self._json({"error": "vault_admin_key_env_locked"}, status=409)
+                        return
+                    if src == "db":
+                        self._json({"error": "vault_admin_key_already_configured"}, status=409)
+                        return
+                    new_key = str(body.get("new_admin_key") or "").strip()
+                    confirm_key = str(body.get("confirm_admin_key") or "").strip() if "confirm_admin_key" in body else new_key
+                    if len(new_key) < 16:
+                        self._json({"error": "admin_key_too_short"}, status=400)
+                        return
+                    if new_key != confirm_key:
+                        self._json({"error": "admin_key_mismatch"}, status=400)
+                        return
+                    state["admin_key_source"] = "db"
+                    state["admin_key_value"] = new_key
+                    state["session_seq"] += 1
+                    tok = f"vault-session-setup-{state['session_seq']}"
+                    state["session_token"] = tok
                 expires = _utc_iso(datetime.now(timezone.utc) + timedelta(minutes=30))
-                self._json({"ok": True, "token": VAULT_SESSION_TOKEN, "expires_at": expires})
+                self._json({"ok": True, "source": "db", "token": tok, "expires_at": expires}, status=201)
+                return
+            if path == "/api/vault/admin-key/change":
+                with lock:
+                    src = state["admin_key_source"]
+                    if src == "env":
+                        self._json({"error": "vault_admin_key_env_locked"}, status=409)
+                        return
+                    if src == "none":
+                        self._json({"error": "vault_admin_key_not_configured"}, status=409)
+                        return
+                    cur = str(body.get("current_admin_key") or "").strip()
+                    new_key = str(body.get("new_admin_key") or "").strip()
+                    confirm_key = str(body.get("confirm_admin_key") or "").strip() if "confirm_admin_key" in body else new_key
+                    if cur != state["admin_key_value"]:
+                        self._json({"error": "vault_human_auth_required", "admin_key_source": "db"}, status=403)
+                        return
+                    if len(new_key) < 16:
+                        self._json({"error": "admin_key_too_short"}, status=400)
+                        return
+                    if new_key != confirm_key:
+                        self._json({"error": "admin_key_mismatch"}, status=400)
+                        return
+                    if new_key == cur:
+                        self._json({"error": "same_as_current"}, status=400)
+                        return
+                    state["admin_key_value"] = new_key
+                    state["session_seq"] += 1
+                    tok = f"vault-session-rotated-{state['session_seq']}"
+                    state["session_token"] = tok
+                expires = _utc_iso(datetime.now(timezone.utc) + timedelta(minutes=30))
+                self._json({"ok": True, "source": "db", "token": tok, "expires_at": expires})
+                return
+            if path == "/api/vault/unlock":
+                with lock:
+                    if state["admin_key_source"] == "none":
+                        self._json({"error": "vault_unconfigured", "admin_key_source": "none"}, status=503)
+                        return
+                    if str(body.get("admin_key") or "") != state["admin_key_value"]:
+                        self._json({"error": "invalid_admin_key", "admin_key_source": state["admin_key_source"]}, status=403)
+                        return
+                    tok = state["session_token"]
+                expires = _utc_iso(datetime.now(timezone.utc) + timedelta(minutes=30))
+                self._json({"ok": True, "token": tok, "expires_at": expires})
                 return
 
             if path == "/api/vault/entries":
@@ -678,6 +763,30 @@ def _make_handler(fixture: dict[str, Any], stop_event: threading.Event):
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
+                return
+            if path == "/api/vault/admin-key/status":
+                with lock:
+                    src = state["admin_key_source"]
+                    hub_ready = state["hub_token_ready"]
+                    master_state = state["master_key_state"]
+                    configured = src in ("env", "db") and hub_ready and master_state == "ready"
+                    can_setup = src == "none" and hub_ready and master_state == "ready"
+                    can_change = src == "db" and hub_ready and master_state == "ready"
+                    payload: dict[str, Any] = {
+                        "ok": True,
+                        "configured": configured,
+                        "source": src,
+                        "min_length": 16,
+                        "max_length": 512,
+                        "can_setup": can_setup,
+                        "can_change": can_change,
+                        "master_key_state": master_state,
+                        "hub_token_ready": hub_ready,
+                        "updated_at": None,
+                    }
+                    if src == "env":
+                        payload["reason"] = "env_locked"
+                self._json(payload)
                 return
             if path == "/api/vault/status":
                 self._json({"ok": True, "configured": True, "unlocked": self._has_admin_token()})
@@ -1220,6 +1329,113 @@ return {
 };
 """
 
+_SCENARIO_ADMIN_KEY_SETUP = _PREAMBLE_JS + r"""
+await fetch('/__test_mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: 'none', hub_token_ready: true, master_key_state: 'ready' }) });
+$id('secretVaultBtn').click();
+await waitUntil('setup mode shown', () => $id('secretVaultDialog').open && !$id('secretVaultSetup').hidden && !$id('vaultSetupForm').hidden);
+setValue($id('vaultSetupAdminKey'), 'short');
+setValue($id('vaultSetupAdminKeyConfirm'), 'short');
+$id('vaultSetupSubmitBtn').click();
+await waitUntil('short error shown', () => !$id('vaultSetupError').hidden && $id('vaultSetupError').textContent.includes('16'));
+const shortErr = $id('vaultSetupError').textContent;
+const shortCleared = $id('vaultSetupAdminKey').value === '' && $id('vaultSetupAdminKeyConfirm').value === '';
+
+setValue($id('vaultSetupAdminKey'), 'setup-admin-key-1234567890');
+setValue($id('vaultSetupAdminKeyConfirm'), 'mismatch-admin-key-1234567');
+$id('vaultSetupSubmitBtn').click();
+await waitUntil('mismatch error shown', () => !$id('vaultSetupError').hidden && $id('vaultSetupError').textContent.includes('일치'));
+const mismatchErr = $id('vaultSetupError').textContent;
+
+setValue($id('vaultSetupAdminKey'), 'setup-admin-key-1234567890');
+setValue($id('vaultSetupAdminKeyConfirm'), 'setup-admin-key-1234567890');
+$id('vaultSetupSubmitBtn').click();
+await waitUntil('vault opened after setup', () => !$id('secretVaultBody').hidden && !!q('#vaultPanelEntries .sv-entry-card'));
+return {
+ shortErr,
+ shortCleared,
+ mismatchErr,
+ token: $V.getToken(),
+ inputsCleared: $id('vaultSetupAdminKey').value === '' && $id('vaultSetupAdminKeyConfirm').value === '',
+ storageLeaked: storageContains('setup-admin-key-1234567890'),
+};
+"""
+
+_SCENARIO_ADMIN_KEY_INLINE_UNLOCK_SETUP = _PREAMBLE_JS + r"""
+await fetch('/__test_mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: 'none', hub_token_ready: true, master_key_state: 'ready' }) });
+$V.openMessengerRoom('direct:bot');
+const log = $id('ktmLog');
+await waitUntil('secret approval form 501', () => !!log.querySelector('.approval-form-card[data-approval-id="501"]'));
+const form = log.querySelector('.approval-form-card[data-approval-id="501"]');
+setValue(form.querySelector('input.ap-secret-input'), 'sk-inline-setup-secret-42');
+form.querySelector('.ap-form-submit').click();
+await waitUntil('inline setup form shown', () => $id('vaultUnlockDialog').open && !$id('vaultUnlockSetupForm').hidden && $id('vaultUnlockForm').hidden);
+setValue($id('vaultUnlockNewAdminKey'), 'inline-setup-key-1234567890');
+setValue($id('vaultUnlockConfirmAdminKey'), 'inline-setup-key-1234567890');
+$id('vaultUnlockSetupSubmitBtn').click();
+await waitUntil('approval 501 decided after inline setup', async () => {
+ const s = await testState();
+ return s.payloads.some(p => p.approval_id === 501);
+});
+const st = await testState();
+const payload = st.payloads.find(p => p.approval_id === 501);
+return {
+ dialogClosed: !$id('vaultUnlockDialog').open,
+ inputsCleared: $id('vaultUnlockNewAdminKey').value === '' && $id('vaultUnlockConfirmAdminKey').value === '',
+ token: $V.getToken(),
+ decided: !!payload,
+ decideHeaderMatchesToken: !!(payload && payload.headers['x-vault-admin-token'] === $V.getToken()),
+};
+"""
+
+_SCENARIO_ADMIN_KEY_CHANGE = _PREAMBLE_JS + r"""
+await fetch('/__test_mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: 'db', admin_key_value: 'db-initial-admin-key-1234' }) });
+await clickVaultTrigger();
+await unlockVaultModal('db-initial-admin-key-1234');
+const oldToken = $V.getToken();
+const details = $id('vaultBodyAdminKeyDetails');
+details.open = true;
+await waitUntil('change form rendered', () => !!$id('vaultBodyAdminKeyChangeForm'));
+setValue($id('vaultBodyCurrentAdminKey'), 'wrong-current-key-123456');
+setValue($id('vaultBodyNewAdminKey'), 'db-rotated-admin-key-5678');
+setValue($id('vaultBodyConfirmAdminKey'), 'db-rotated-admin-key-5678');
+$id('vaultBodyAdminKeyChangeSubmitBtn').click();
+await waitUntil('wrong current error', () => !$id('vaultBodyAdminKeyChangeError').hidden);
+const wrongErr = $id('vaultBodyAdminKeyChangeError').textContent;
+setValue($id('vaultBodyCurrentAdminKey'), 'db-initial-admin-key-1234');
+setValue($id('vaultBodyNewAdminKey'), 'db-rotated-admin-key-5678');
+setValue($id('vaultBodyConfirmAdminKey'), 'db-rotated-admin-key-5678');
+$id('vaultBodyAdminKeyChangeSubmitBtn').click();
+await waitUntil('token rotated', () => $V.getToken() && $V.getToken() !== oldToken);
+return {
+ wrongErr,
+ oldToken,
+ newToken: $V.getToken(),
+ detailsClosed: !$id('vaultBodyAdminKeyDetails').open,
+ bodyVisible: !$id('secretVaultBody').hidden,
+ inputsCleared: ($id('vaultBodyCurrentAdminKey')?.value || '') === '' && ($id('vaultBodyNewAdminKey')?.value || '') === '' && ($id('vaultBodyConfirmAdminKey')?.value || '') === '',
+};
+"""
+
+_SCENARIO_ADMIN_KEY_ENV_LOCKED = _PREAMBLE_JS + r"""
+await clickVaultTrigger();
+const details = $id('vaultLockedAdminKeyDetails');
+details.open = true;
+await waitUntil('env lock notice rendered', () => !!q('#vaultLockedAdminKeyBox .sv-env-lock-notice'));
+const noticeText = q('#vaultLockedAdminKeyBox .sv-env-lock-notice').textContent;
+const hasChangeForm = !!$id('vaultLockedAdminKeyChangeForm');
+return { noticeText, hasChangeForm };
+"""
+
+_SCENARIO_ADMIN_KEY_BLOCKED = _PREAMBLE_JS + r"""
+await fetch('/__test_mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: 'none', master_key_state: 'mismatch' }) });
+$id('secretVaultBtn').click();
+await waitUntil('blocked banner shown', () => $id('secretVaultDialog').open && !$id('secretVaultSetup').hidden && !$id('secretVaultSetupBlocked').hidden && $id('vaultSetupForm').hidden);
+return {
+ blockedText: $id('secretVaultSetupBlocked').textContent,
+ formHidden: $id('vaultSetupForm').hidden,
+};
+"""
+
 _SCENARIOS = [
     {"name": "vault_lock_unlock_tabs", "expr": _SCENARIO_VAULT_LOCK_UNLOCK},
     {"name": "vault_entry_create_rotate_delete", "expr": _SCENARIO_ENTRY_CRUD},
@@ -1230,6 +1446,11 @@ _SCENARIOS = [
     {"name": "vault_lease_reject_approval", "expr": _SCENARIO_VAULT_LEASE_REJECT_APPROVAL},
     {"name": "responsive_390", "expr": _SCENARIO_RESPONSIVE, "viewport": {"width": 390, "height": 844, "mobile": True}},
     {"name": "responsive_1280", "expr": _SCENARIO_RESPONSIVE, "viewport": {"width": 1280, "height": 900, "mobile": False}},
+    {"name": "admin_key_setup_dialog", "expr": _SCENARIO_ADMIN_KEY_SETUP},
+    {"name": "admin_key_inline_unlock_setup", "expr": _SCENARIO_ADMIN_KEY_INLINE_UNLOCK_SETUP},
+    {"name": "admin_key_change_flow", "expr": _SCENARIO_ADMIN_KEY_CHANGE},
+    {"name": "admin_key_env_locked_notice", "expr": _SCENARIO_ADMIN_KEY_ENV_LOCKED},
+    {"name": "admin_key_blocked_banner", "expr": _SCENARIO_ADMIN_KEY_BLOCKED},
 ]
 
 _HARNESS_JS = r"""
@@ -1914,13 +2135,56 @@ class SecretVaultBrowserTests(unittest.TestCase):
                 if width >= 1280:
                     self.assertGreaterEqual(value["formColumns"], 2)
 
+    def test_admin_key_web_setup_inline_unlock_change_and_env_lock(self) -> None:
+        setup = self.results["admin_key_setup_dialog"]["value"]
+        self.assertIn("16", setup["shortErr"])
+        self.assertTrue(setup["shortCleared"])
+        self.assertIn("일치", setup["mismatchErr"])
+        self.assertTrue(setup["token"].startswith("vault-session-setup-"))
+        self.assertTrue(setup["inputsCleared"])
+        self.assertFalse(setup["storageLeaked"])
+
+        inline = self.results["admin_key_inline_unlock_setup"]["value"]
+        self.assertTrue(inline["dialogClosed"])
+        self.assertTrue(inline["inputsCleared"])
+        self.assertTrue(inline["decided"])
+        self.assertTrue(inline["decideHeaderMatchesToken"])
+
+        change = self.results["admin_key_change_flow"]["value"]
+        self.assertIn("올바르지 않습니다", change["wrongErr"])
+        self.assertNotEqual(change["oldToken"], change["newToken"])
+        self.assertTrue(change["newToken"].startswith("vault-session-rotated-"))
+        self.assertTrue(change["detailsClosed"])
+        self.assertTrue(change["bodyVisible"])
+        self.assertTrue(change["inputsCleared"])
+
+        env_locked = self.results["admin_key_env_locked_notice"]["value"]
+        self.assertIn("CLAUDE_PEERS_VAULT_ADMIN_KEY", env_locked["noticeText"])
+        self.assertFalse(env_locked["hasChangeForm"])
+
+        blocked = self.results["admin_key_blocked_banner"]["value"]
+        self.assertTrue(blocked["formHidden"])
+        self.assertIn("마스터 키", blocked["blockedText"])
+
     def test_zero_console_and_page_errors_in_all_scenarios(self) -> None:
         for name, result in self.results.items():
             with self.subTest(scenario=name):
+                errors = list(result["errors"])
+                if name == "admin_key_change_flow":
+                    # Intentional wrong current_admin_key probe produces one 403 network log.
+                    errors = [
+                        e for e in errors
+                        if e != "log.network: Failed to load resource: the server responded with a status of 403 (Forbidden)"
+                    ]
+                    self.assertEqual(
+                        len(result["errors"]) - len(errors),
+                        1,
+                        f"Expected exactly one intentional 403 network log in {name}: {result['errors']}",
+                    )
                 self.assertEqual(
-                    result["errors"],
+                    errors,
                     [],
-                    f"Scenario {name} produced console/page errors: {result['errors']}",
+                    f"Scenario {name} produced console/page errors: {errors}",
                 )
 
 

@@ -2053,5 +2053,381 @@ class RateLimitAndAuthIsolationTests(unittest.TestCase):
         self.assertEqual(payload["error"], "vault_human_auth_required")
 
 
+class AdminKeyWebSetupTests(unittest.TestCase):
+    def test_setup_validation_scrypt_unlock_change_and_secret_survival(self) -> None:
+        new_key_1 = "web-setup-admin-key-alpha-123456"
+        new_key_2 = "web-rotated-admin-key-beta-654321"
+        secret_val = "sk_live_survives_admin_rotation_999"
+        result = run_bun_json(
+            """
+const dir = mkdtempSync(join(tmpdir(), "vault-admin-setup-"));
+const db = makeDb();
+const envNoAdmin = {
+  CLAUDE_PEERS_HUB_TOKEN: %s,
+  CLAUDE_PEERS_VAULT_MASTER_KEY: %s,
+};
+let currentIp = "203.0.113.50";
+const calls = [];
+const vault = V.createVaultModule({
+  db,
+  env: envNoAdmin,
+  dbDir: dir,
+  getRequestIp: () => currentIp,
+  resolveTargetFn: async (raw) => ({ url: new URL(raw), address: "93.184.216.34", family: 4 }),
+  transport: async (req) => {
+    calls.push(req.headers.Authorization);
+    return { status: 200, headers: { "content-type": "application/json" }, body: Buffer.from("ok") };
+  },
+});
+
+async function callRoute(method, path, body, headers = {}) {
+  const url = new URL("http://hub.local" + path);
+  const h = { ...headers };
+  let payload = undefined;
+  if (body !== undefined) {
+    h["content-type"] = "application/json";
+    payload = typeof body === "string" ? body : JSON.stringify(body);
+  }
+  const req = new Request(url, { method, headers: h, body: payload });
+  const res = await vault.handleRoute(req, url, path, method);
+  return { status: res.status, body: await res.json() };
+}
+
+// 1. Initial status when source === "none" (non-mutating, no 503).
+const st0 = await callRoute("GET", "/api/vault/admin-key/status");
+// Existing /api/vault/status stays 503 vault_unconfigured.
+const legacyStatus0 = await callRoute("GET", "/api/vault/status");
+// Unlock returns 503 with admin_key_source: "none".
+const unlock0 = await callRoute("POST", "/api/vault/unlock", { admin_key: "anything-1234567890" });
+
+// 2. Validation failures on /setup.
+const vShort = await callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: "short" });
+const vLong = await callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: "x".repeat(513) });
+const vMismatch = await callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: %s, confirm_admin_key: "different-key-123456" });
+const vHub = await callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: %s });
+const vMaster = await callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: %s });
+const vTooBig = await callRoute("POST", "/api/vault/admin-key/setup", JSON.stringify({ new_admin_key: %s, pad: "a".repeat(5000) }));
+
+// 3. Concurrent setup: exactly one wins, other gets 409.
+const [setupA, setupB] = await Promise.all([
+  callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: %s, confirm_admin_key: %s }),
+  callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: "concurrent-loser-key-1234567890", confirm_admin_key: "concurrent-loser-key-1234567890" }),
+]);
+const setupWinner = setupA.status === 201 ? setupA : setupB;
+const setupLoser = setupA.status === 201 ? setupB : setupA;
+const winningKey = setupA.status === 201 ? %s : "concurrent-loser-key-1234567890";
+
+// Duplicate setup fails 409.
+const dupSetup = await callRoute("POST", "/api/vault/admin-key/setup", { new_admin_key: "another-key-1234567890" });
+
+// DB row checks: scrypt params, 16-byte salt, 64-byte hash, no plaintext.
+const dbRow = db.query("SELECT * FROM secret_vault_admin_keys").get();
+const stAfterSetup = await callRoute("GET", "/api/vault/admin-key/status");
+
+// Create secret entry + bot key under initial session.
+const oldSession = setupWinner.body.token;
+const createdEntry = await callRoute("POST", "/api/vault/entries", {
+  name: "keep-secret",
+  label: "Keep",
+  kind: "api_key",
+  service_hint: "api.example.com",
+  value: %s,
+  allowed_bots: ["bot-a"],
+  allow_proxy: true,
+}, { "X-Vault-Admin-Token": oldSession });
+const botKeyRes = await callRoute("POST", "/api/vault/bot-keys", {
+  bot_id: "bot-a",
+  label: "k",
+}, { "X-Vault-Admin-Token": oldSession });
+
+// Raw DB admin key works on X-Vault-Admin-Token and /unlock.
+const rawHeaderOk = await callRoute("GET", "/api/vault/status", undefined, { "X-Vault-Admin-Token": winningKey });
+const unlockOk = await callRoute("POST", "/api/vault/unlock", { admin_key: winningKey });
+const unlockWrong = await callRoute("POST", "/api/vault/unlock", { admin_key: "wrong-admin-key-12345" });
+
+// Change validations.
+const chgWrong = await callRoute("POST", "/api/vault/admin-key/change", {
+  current_admin_key: "wrong-current-key-1234",
+  new_admin_key: %s,
+  confirm_admin_key: %s,
+});
+const chgSame = await callRoute("POST", "/api/vault/admin-key/change", {
+  current_admin_key: winningKey,
+  new_admin_key: winningKey,
+  confirm_admin_key: winningKey,
+});
+
+// Valid change invalidates old sessions and old key, returns fresh session.
+const chgOk = await callRoute("POST", "/api/vault/admin-key/change", {
+  current_admin_key: winningKey,
+  new_admin_key: %s,
+  confirm_admin_key: %s,
+});
+const oldSessionAfter = await callRoute("GET", "/api/vault/entries", undefined, { "X-Vault-Admin-Token": oldSession });
+const oldKeyAfter = await callRoute("POST", "/api/vault/unlock", { admin_key: winningKey });
+const newSessionAfter = await callRoute("GET", "/api/vault/entries", undefined, { "X-Vault-Admin-Token": chgOk.body.token });
+const newKeyUnlock = await callRoute("POST", "/api/vault/unlock", { admin_key: %s });
+
+// Existing encrypted secret is STILL decryptable via proxy-fetch after admin key change!
+const proxyAfter = await callRoute("POST", "/api/vault/proxy-fetch", {
+  vault_entry: "keep-secret",
+  method: "GET",
+  url: "https://api.example.com/ping",
+}, { "X-Vault-Bot-Key": botKeyRes.body.key });
+
+const auditRows = db.query("SELECT action, detail FROM secret_vault_audit ORDER BY id").all();
+
+// Rate-limit on wrong current_admin_key in /change (uses separate IP to test cleanly).
+currentIp = "203.0.113.99";
+const chgFails = [];
+for (let i = 0; i < 5; i++) {
+  chgFails.push((await callRoute("POST", "/api/vault/admin-key/change", {
+    current_admin_key: "wrong-key-brute-force",
+    new_admin_key: "never-used-key-1234567890",
+  })).status);
+}
+const chgRateLimited = await callRoute("POST", "/api/vault/admin-key/change", {
+  current_admin_key: %s,
+  new_admin_key: "never-used-key-1234567890",
+});
+
+// Env precedence: env wins even when DB row exists.
+const envOverride = {
+  CLAUDE_PEERS_HUB_TOKEN: %s,
+  CLAUDE_PEERS_VAULT_ADMIN_KEY: "env-override-admin-key-12345",
+  CLAUDE_PEERS_VAULT_MASTER_KEY: %s,
+};
+const vaultEnv = V.createVaultModule({ db, env: envOverride, dbDir: dir });
+async function callEnv(method, path, body) {
+  const url = new URL("http://hub.local" + path);
+  const req = new Request(url, {
+    method,
+    headers: body ? { "content-type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const res = await vaultEnv.handleRoute(req, url, path, method);
+  return { status: res.status, body: await res.json() };
+}
+const envStatus = await callEnv("GET", "/api/vault/admin-key/status");
+const envSetup = await callEnv("POST", "/api/vault/admin-key/setup", { new_admin_key: "should-be-blocked-12345" });
+const envChange = await callEnv("POST", "/api/vault/admin-key/change", { current_admin_key: %s, new_admin_key: "should-be-blocked-12345" });
+const envUnlockDbKey = await callEnv("POST", "/api/vault/unlock", { admin_key: %s });
+const envUnlockEnvKey = await callEnv("POST", "/api/vault/unlock", { admin_key: "env-override-admin-key-12345" });
+
+rmSync(dir, { recursive: true, force: true });
+console.log(JSON.stringify({
+  st0,
+  legacyStatus0,
+  unlock0,
+  vShort,
+  vLong,
+  vMismatch,
+  vHub,
+  vMaster,
+  vTooBig,
+  setupWinnerStatus: setupWinner.status,
+  setupWinnerSource: setupWinner.body.source,
+  setupLoser,
+  dupSetup,
+  dbAlgo: dbRow.algo,
+  dbSaltLen: Buffer.from(dbRow.salt_b64, "base64").length,
+  dbHashLen: Buffer.from(dbRow.hash_b64, "base64").length,
+  dbParams: JSON.parse(dbRow.params_json),
+  dbRowRaw: JSON.stringify(dbRow),
+  stAfterSetup,
+  createdEntryStatus: createdEntry.status,
+  rawHeaderOk,
+  unlockOkStatus: unlockOk.status,
+  unlockWrong,
+  chgWrong,
+  chgSame,
+  chgOkStatus: chgOk.status,
+  oldSessionAfter,
+  oldKeyAfter,
+  newSessionAfterStatus: newSessionAfter.status,
+  newKeyUnlockStatus: newKeyUnlock.status,
+  proxyAfter,
+  proxyAuthHeader: calls[0],
+  auditRows,
+  chgFails,
+  chgRateLimited,
+  envStatus,
+  envSetup,
+  envChange,
+  envUnlockDbKey,
+  envUnlockEnvKey,
+  saltHashLeaked: JSON.stringify(stAfterSetup).includes(dbRow.salt_b64) || JSON.stringify(stAfterSetup).includes(dbRow.hash_b64),
+}));
+""" % (
+                json.dumps(TOKEN),
+                json.dumps(MASTER),
+                json.dumps(new_key_1),
+                json.dumps(TOKEN),
+                json.dumps(MASTER),
+                json.dumps(new_key_1),
+                json.dumps(new_key_1),
+                json.dumps(new_key_1),
+                json.dumps(new_key_1),
+                json.dumps(secret_val),
+                json.dumps(new_key_2),
+                json.dumps(new_key_2),
+                json.dumps(new_key_2),
+                json.dumps(new_key_2),
+                json.dumps(new_key_2),
+                json.dumps(new_key_2),
+                json.dumps(TOKEN),
+                json.dumps(MASTER),
+                json.dumps(new_key_2),
+                json.dumps(new_key_2),
+            )
+        )
+        self.assertEqual(result["st0"]["status"], 200)
+        self.assertEqual(result["st0"]["body"]["source"], "none")
+        self.assertFalse(result["st0"]["body"]["configured"])
+        self.assertTrue(result["st0"]["body"]["can_setup"])
+        self.assertFalse(result["st0"]["body"]["can_change"])
+        self.assertEqual(result["st0"]["body"]["master_key_state"], "ready")
+        self.assertTrue(result["st0"]["body"]["hub_token_ready"])
+        self.assertEqual(result["legacyStatus0"]["status"], 503)
+        self.assertEqual(result["legacyStatus0"]["body"]["error"], "vault_unconfigured")
+        self.assertEqual(result["unlock0"]["status"], 503)
+        self.assertEqual(result["unlock0"]["body"]["error"], "vault_unconfigured")
+        self.assertEqual(result["unlock0"]["body"]["admin_key_source"], "none")
+
+        self.assertEqual(result["vShort"]["status"], 400)
+        self.assertEqual(result["vShort"]["body"]["error"], "admin_key_too_short")
+        self.assertEqual(result["vLong"]["status"], 400)
+        self.assertEqual(result["vLong"]["body"]["error"], "admin_key_too_long")
+        self.assertEqual(result["vMismatch"]["status"], 400)
+        self.assertEqual(result["vMismatch"]["body"]["error"], "admin_key_mismatch")
+        self.assertEqual(result["vHub"]["status"], 400)
+        self.assertEqual(result["vHub"]["body"]["error"], "admin_key_matches_hub_token")
+        self.assertEqual(result["vMaster"]["status"], 400)
+        self.assertEqual(result["vMaster"]["body"]["error"], "admin_key_matches_master_key")
+        self.assertEqual(result["vTooBig"]["status"], 413)
+
+        self.assertEqual(result["setupWinnerStatus"], 201)
+        self.assertEqual(result["setupWinnerSource"], "db")
+        self.assertEqual(result["setupLoser"]["status"], 409)
+        self.assertEqual(result["setupLoser"]["body"]["error"], "vault_admin_key_already_configured")
+        self.assertEqual(result["dupSetup"]["status"], 409)
+        self.assertEqual(result["dupSetup"]["body"]["error"], "vault_admin_key_already_configured")
+
+        self.assertEqual(result["dbAlgo"], "scrypt")
+        self.assertEqual(result["dbSaltLen"], 16)
+        self.assertEqual(result["dbHashLen"], 64)
+        self.assertEqual(result["dbParams"], {"N": 16384, "r": 8, "p": 1, "keylen": 64})
+        self.assertNotIn(new_key_1, result["dbRowRaw"])
+        self.assertNotIn(new_key_2, result["dbRowRaw"])
+        self.assertFalse(result["saltHashLeaked"])
+        self.assertEqual(result["stAfterSetup"]["body"]["source"], "db")
+        self.assertTrue(result["stAfterSetup"]["body"]["configured"])
+        self.assertFalse(result["stAfterSetup"]["body"]["can_setup"])
+        self.assertTrue(result["stAfterSetup"]["body"]["can_change"])
+
+        self.assertEqual(result["createdEntryStatus"], 201)
+        self.assertEqual(result["rawHeaderOk"]["status"], 200)
+        self.assertEqual(result["unlockOkStatus"], 200)
+        self.assertEqual(result["unlockWrong"]["status"], 403)
+        self.assertEqual(result["unlockWrong"]["body"]["admin_key_source"], "db")
+
+        self.assertEqual(result["chgWrong"]["status"], 403)
+        self.assertEqual(result["chgWrong"]["body"]["error"], "vault_human_auth_required")
+        self.assertEqual(result["chgSame"]["status"], 400)
+        self.assertEqual(result["chgSame"]["body"]["error"], "same_as_current")
+        self.assertEqual(result["chgOkStatus"], 200)
+        self.assertEqual(result["oldSessionAfter"]["status"], 403)
+        self.assertEqual(result["oldKeyAfter"]["status"], 403)
+        self.assertEqual(result["newSessionAfterStatus"], 200)
+        self.assertEqual(result["newKeyUnlockStatus"], 200)
+
+        self.assertEqual(result["proxyAfter"]["status"], 200)
+        self.assertEqual(result["proxyAuthHeader"], f"Bearer {secret_val}")
+
+        actions = [row["action"] for row in result["auditRows"]]
+        self.assertIn("admin_key_setup", actions)
+        self.assertIn("admin_key_change", actions)
+        audit_dump = json.dumps(result["auditRows"])
+        self.assertNotIn(new_key_1, audit_dump)
+        self.assertNotIn(new_key_2, audit_dump)
+        self.assertNotIn(secret_val, audit_dump)
+
+        self.assertEqual(result["chgFails"], [403, 403, 403, 403, 403])
+        self.assertEqual(result["chgRateLimited"]["status"], 429)
+        self.assertEqual(result["chgRateLimited"]["body"]["error"], "rate_limited")
+
+        self.assertEqual(result["envStatus"]["body"]["source"], "env")
+        self.assertFalse(result["envStatus"]["body"]["can_setup"])
+        self.assertFalse(result["envStatus"]["body"]["can_change"])
+        self.assertEqual(result["envStatus"]["body"]["reason"], "env_locked")
+        self.assertEqual(result["envSetup"]["status"], 409)
+        self.assertEqual(result["envSetup"]["body"]["error"], "vault_admin_key_env_locked")
+        self.assertEqual(result["envChange"]["status"], 409)
+        self.assertEqual(result["envChange"]["body"]["error"], "vault_admin_key_env_locked")
+        self.assertEqual(result["envUnlockDbKey"]["status"], 403)
+        self.assertEqual(result["envUnlockEnvKey"]["status"], 200)
+
+    def test_status_without_vault_key_file_does_not_create_it(self) -> None:
+        result = run_bun_json(
+            """
+const dir = mkdtempSync(join(tmpdir(), "vault-admin-nofile-"));
+const db = makeDb();
+const envNoAdminNoMaster = { CLAUDE_PEERS_HUB_TOKEN: %s };
+const vault = V.createVaultModule({ db, env: envNoAdminNoMaster, dbDir: dir });
+const url = new URL("http://hub.local/api/vault/admin-key/status");
+const st = await (await vault.handleRoute(new Request(url), url, "/api/vault/admin-key/status", "GET")).json();
+const keyFileAfterStatus = existsSync(join(dir, ".vault.key"));
+
+// Setup also succeeds without creating .vault.key when entries=0.
+const setupUrl = new URL("http://hub.local/api/vault/admin-key/setup");
+const setupRes = await vault.handleRoute(new Request(setupUrl, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ new_admin_key: "first-setup-key-1234567890" }),
+}), setupUrl, "/api/vault/admin-key/setup", "POST");
+const keyFileAfterSetup = existsSync(join(dir, ".vault.key"));
+
+// Missing HUB_TOKEN reports hub_token_ready: false and can_setup: false.
+const db2 = makeDb();
+const vaultNoHub = V.createVaultModule({ db: db2, env: {}, dbDir: dir });
+const stNoHub = await (await vaultNoHub.handleRoute(new Request(url), url, "/api/vault/admin-key/status", "GET")).json();
+
+rmSync(dir, { recursive: true, force: true });
+console.log(JSON.stringify({ st, keyFileAfterStatus, setupStatus: setupRes.status, keyFileAfterSetup, stNoHub }));
+""" % json.dumps(TOKEN)
+        )
+        self.assertEqual(result["st"]["source"], "none")
+        self.assertEqual(result["st"]["master_key_state"], "ready")
+        self.assertTrue(result["st"]["can_setup"])
+        self.assertFalse(result["keyFileAfterStatus"])
+        self.assertEqual(result["setupStatus"], 201)
+        self.assertFalse(result["keyFileAfterSetup"])
+        self.assertFalse(result["stNoHub"]["hub_token_ready"])
+        self.assertFalse(result["stNoHub"]["can_setup"])
+
+    def test_peer_token_forbidden_on_admin_key_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = launch_broker(Path(tmp).resolve(), hub_token=TOKEN, admin=None, master=MASTER)
+            try:
+                base = broker["base"]
+                bot_id = create_peer(base, "VaultPeerBot", "bot")
+                status, minted = http_req(
+                    base, "POST", f"/api/peers/{bot_id}/tokens", {"label": "bot-tok"}
+                )
+                self.assertEqual(status, 201, minted)
+                peer_token = minted["token"]
+
+                for method, path, body in (
+                    ("GET", "/api/vault/admin-key/status", None),
+                    ("POST", "/api/vault/admin-key/setup", {"new_admin_key": "peer-attempt-key-123456"}),
+                    ("POST", "/api/vault/admin-key/change", {"current_admin_key": "a", "new_admin_key": "peer-attempt-key-123456"}),
+                ):
+                    st, payload = http_req(base, method, path, body, token=peer_token)
+                    self.assertEqual(st, 403, (method, path, payload))
+                    self.assertEqual(payload["error"], "peer_token_forbidden")
+            finally:
+                stop_broker(broker)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1149,7 +1149,7 @@
  <form id="vaultUnlockForm" class="sv-form" autocomplete="off">
   <label class="sv-field" for="vaultUnlockAdminKey">
    <span class="sv-field-label">관리자 키</span>
-   <input type="password" id="vaultUnlockAdminKey" class="sv-input" autocomplete="current-password" placeholder="CLAUDE_PEERS_VAULT_ADMIN_KEY">
+   <input type="password" id="vaultUnlockAdminKey" class="sv-input" autocomplete="current-password" placeholder="관리자 키 입력">
   </label>
   <div id="vaultUnlockError" class="sv-error" role="alert" hidden></div>
   <div class="sv-actions">
@@ -1157,6 +1157,28 @@
    <button type="submit" id="vaultUnlockSubmitBtn" class="primary sv-btn">잠금 해제</button>
   </div>
  </form>
+ <form id="vaultUnlockSetupForm" class="sv-form" autocomplete="off" hidden>
+  <p id="vaultUnlockSetupNote" class="sv-setup-note">서버에 관리자 키가 아직 없습니다. 지금 설정하면 마스터 키(<code>.vault.key</code>)와 별도로 저장되어 기존 시크릿이 유실되지 않습니다.</p>
+  <label class="sv-field" for="vaultUnlockNewAdminKey">
+   <span class="sv-field-label">새 관리자 키 (16자 이상)</span>
+   <input type="password" id="vaultUnlockNewAdminKey" class="sv-input" autocomplete="new-password" placeholder="16자 이상 입력">
+  </label>
+  <label class="sv-field" for="vaultUnlockConfirmAdminKey">
+   <span class="sv-field-label">새 관리자 키 확인</span>
+   <input type="password" id="vaultUnlockConfirmAdminKey" class="sv-input" autocomplete="new-password" placeholder="새 관리자 키 다시 입력">
+  </label>
+  <div id="vaultUnlockSetupError" class="sv-error" role="alert" hidden></div>
+  <div class="sv-actions">
+   <button type="button" id="vaultUnlockSetupCancelBtn" class="sv-btn">취소</button>
+   <button type="submit" id="vaultUnlockSetupSubmitBtn" class="primary sv-btn">설정하고 계속</button>
+  </div>
+ </form>
+ <div id="vaultUnlockBlocked" class="sv-blocked-box" hidden>
+  <div id="vaultUnlockBlockedMsg" class="sv-error" role="alert"></div>
+  <div class="sv-actions">
+   <button type="button" id="vaultUnlockBlockedCloseBtn" class="sv-btn">닫기</button>
+  </div>
+ </div>
 </dialog>
 <dialog id="secretVaultDialog" class="sv-dialog sv-vault-dialog" aria-labelledby="secretVaultTitle">
  <div class="sv-head">
@@ -1168,13 +1190,23 @@
  </div>
  <div id="secretVaultStatus" class="sv-status" role="status" hidden></div>
  <section id="secretVaultSetup" class="sv-setup" hidden>
-  <h3 class="sv-setup-title">볼트가 아직 설정되지 않았습니다</h3>
-  <p class="sv-setup-desc">서버 환경 변수에 볼트 관리자 키와 마스터 키를 설정한 뒤 서버를 다시 시작해 주세요.</p>
-  <ul class="sv-setup-list">
-   <li><code>CLAUDE_PEERS_VAULT_ADMIN_KEY</code>: 볼트 관리자 세션을 여는 관리자 키입니다.</li>
-   <li><code>CLAUDE_PEERS_VAULT_MASTER_KEY</code>: 저장된 비밀값을 암호화하는 마스터 키입니다.</li>
-  </ul>
-  <p class="sv-setup-desc">두 환경 변수가 모두 없으면 비밀값 저장·프록시·임대 기능을 사용할 수 없습니다. 설정 전에는 아래 관리 버튼이 열리지 않습니다.</p>
+  <h3 id="secretVaultSetupTitle" class="sv-setup-title">볼트 관리자 키 설정</h3>
+  <p id="secretVaultSetupNote" class="sv-setup-desc">마스터 키(<code>.vault.key</code>)와 별도여서 기존 시크릿이 유실되지 않습니다. 서버 환경변수(<code>CLAUDE_PEERS_VAULT_ADMIN_KEY</code>) 설정 시 환경변수가 우선합니다.</p>
+  <div id="secretVaultSetupBlocked" class="sv-error" role="alert" hidden></div>
+  <form id="vaultSetupForm" class="sv-form" autocomplete="off">
+   <label class="sv-field" for="vaultSetupAdminKey">
+    <span class="sv-field-label">새 관리자 키 (16자 이상)</span>
+    <input type="password" id="vaultSetupAdminKey" class="sv-input" autocomplete="new-password" placeholder="16자 이상 입력">
+   </label>
+   <label class="sv-field" for="vaultSetupAdminKeyConfirm">
+    <span class="sv-field-label">새 관리자 키 확인</span>
+    <input type="password" id="vaultSetupAdminKeyConfirm" class="sv-input" autocomplete="new-password" placeholder="새 관리자 키 다시 입력">
+   </label>
+   <div id="vaultSetupError" class="sv-error" role="alert" hidden></div>
+   <div class="sv-actions">
+    <button type="submit" id="vaultSetupSubmitBtn" class="primary sv-btn">설정하고 열기</button>
+   </div>
+  </form>
  </section>
  <section id="secretVaultLocked" class="sv-locked" hidden>
   <h3 class="sv-locked-title">볼트 잠금 해제</h3>
@@ -1189,6 +1221,10 @@
     <button type="submit" id="vaultDialogUnlockBtn" class="primary sv-btn">잠금 해제</button>
    </div>
   </form>
+  <details id="vaultLockedAdminKeyDetails" class="sv-admin-key-details">
+   <summary class="sv-admin-key-summary">관리자 키 변경</summary>
+   <div id="vaultLockedAdminKeyBox" class="sv-admin-key-box"></div>
+  </details>
  </section>
  <section id="secretVaultBody" class="sv-body" hidden>
   <div class="sv-toolbar">
@@ -1204,6 +1240,12 @@
   <div id="vaultPanelBotKeys" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabBotKeys" hidden></div>
   <div id="vaultPanelLeases" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabLeases" hidden></div>
   <div id="vaultPanelAudit" class="sv-panel" role="tabpanel" aria-labelledby="vaultTabAudit" hidden></div>
+  <div id="vaultBodyAdminKeySection" class="sv-admin-key-footer">
+   <details id="vaultBodyAdminKeyDetails" class="sv-admin-key-details">
+    <summary class="sv-admin-key-summary">관리자 키 변경</summary>
+    <div id="vaultBodyAdminKeyBox" class="sv-admin-key-box"></div>
+   </details>
+  </div>
  </section>
 </dialog>
 <dialog id="vaultKeyRevealDialog" class="sv-dialog sv-key-reveal-dialog" aria-labelledby="vaultKeyRevealTitle">
