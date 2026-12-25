@@ -21898,6 +21898,385 @@ function removePeer(id: string, force: boolean): Response {
   return Response.json({ ok: true, id });
 }
 
+// --- Bot replacement / reassignment handoff (PR-B2) ---
+// Both routes are hub-token only: they are deliberately absent from
+// PEER_TOKEN_ALLOWED_ROUTES, so a per-peer token fails closed with 403.
+// `done` work stays on the retiring bot as audit history.
+const HANDOFF_OPEN_STATUSES = "('pending','hold','deferred')";
+// Offline auto-holds that may return to `pending` for the successor. Same guard
+// as rearmOfflineHeldSchedulesForBot: a finished task must never be woken again.
+const HANDOFF_REARMABLE_HOLD = `status = 'hold' AND last_wakeup_skip_reason = 'bot_offline_auto_hold'
+  AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status = 'done'))`;
+const HANDOFF_ACTIVE_STATE_STATUSES = "('in_progress','decided','blocked')";
+const HANDOFF_NOTE_MAX_CHARS = 500;
+const HANDOFF_CAPS = {
+  open_tasks: 30,
+  recent_updates: 20,
+  shared_states: 30,
+  schedules: 30,
+  schedule_series: 20,
+  completion_evidence: 15,
+} as const;
+
+/** SQL predicate: the task row is assigned to the bound bot id. */
+const HANDOFF_ASSIGNED_SQL =
+  "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tasks.assignees_json) THEN tasks.assignees_json ELSE '[]' END) a WHERE a.value = ?)";
+
+type HandoffParty = { id: string; alias: string | null; role: string; status: string; deleted: boolean };
+
+/** Active peer first, then the soft-delete archive (a retired bot can still be handed off). */
+function findHandoffSource(id: string): HandoffParty | null {
+  const live = getPeer(id);
+  if (live) {
+    return { id: live.id, alias: live.alias ?? null, role: live.role ?? "peer", status: live.status ?? "offline", deleted: false };
+  }
+  const archived = db.query("SELECT id, alias, role FROM deleted_peers WHERE id = ?").get(id) as
+    | { id: string; alias: string | null; role: string }
+    | null;
+  return archived ? { id: archived.id, alias: archived.alias, role: archived.role, status: "deleted", deleted: true } : null;
+}
+
+function handoffLabel(party: { id: string; alias: string | null }): string {
+  return resolveDirectPeerLabels([party.id]).get(party.id) ?? party.alias?.trim() ?? party.id;
+}
+
+function redactHandoffValue<T>(value: T, secrets: string[]): T {
+  if (typeof value === "string") return redactSecrets(value, secrets) as T;
+  if (Array.isArray(value)) return value.map((item) => redactHandoffValue(item, secrets)) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, redactHandoffValue(item, secrets)]),
+    ) as T;
+  }
+  return value;
+}
+
+/**
+ * Bounded, secret-redacted snapshot of everything a bot currently owns. The
+ * handoff transaction calls this before writing, so its counts describe exactly
+ * what moves.
+ */
+function buildPeerHandoffBundle(source: HandoffParty) {
+  const fromId = source.id;
+  const secrets = hubBotRustSecretValues();
+  // Redact before clipping so a cut can never leave half a secret behind.
+  const clip = (text: string | null | undefined, max: number): string =>
+    clipTaskSnippet(redactSecrets(text ?? "", secrets), max);
+  const count = (sql: string): number => (db.query(sql).get(fromId) as { n: number }).n;
+
+  const openRows = db.query(
+    `SELECT * FROM tasks WHERE status != 'done' AND ${HANDOFF_ASSIGNED_SQL} ORDER BY updated_at DESC, id DESC`,
+  ).all(fromId) as TaskRow[];
+  const openTasks = attachNextSchedulesToTasks(openRows.slice(0, HANDOFF_CAPS.open_tasks).map(toTaskPublic))
+    .map((task) => ({
+      id: task.id,
+      title: clip(task.title, 140),
+      status: task.status,
+      priority: task.priority,
+      due_at: task.due_at,
+      room_id: task.room_id,
+      parent_room_id: task.parent_room_id,
+      assignees: task.assignees,
+      auto_created: task.auto_created,
+      latest_update: clip(task.latest_update, 240),
+      next_schedule: task.next_schedule
+        ? { ...task.next_schedule, title: clip(task.next_schedule.title, 140) }
+        : null,
+    }));
+
+  const updatesOf = (rows: TaskRow[]) => rows.flatMap((row) =>
+    parseTaskUpdatesJson(row.updates_json).map((entry) => ({
+      task_id: row.id,
+      task_title: clip(row.title, 140),
+      at: entry.at,
+      by: entry.by,
+      kind: entry.kind,
+      text: clip(entry.text, 240),
+    }))
+  ).sort((a, b) => b.at.localeCompare(a.at) || b.task_id - a.task_id);
+
+  const allUpdates = updatesOf(openRows);
+  const assignedRows = db.query(`SELECT * FROM tasks WHERE ${HANDOFF_ASSIGNED_SQL}`).all(fromId) as TaskRow[];
+  const evidence = updatesOf(assignedRows).filter((entry) => entry.kind === "status");
+
+  const stateWhere = `bot_id = ? AND superseded_by IS NULL AND status IN ${HANDOFF_ACTIVE_STATE_STATUSES}`;
+  const sharedStates = (db.query(
+    `SELECT id, topic, status, summary, next_action, needs_ceo_decision, task_id, schedule_id, updated_at
+       FROM shared_states WHERE ${stateWhere} ORDER BY updated_at DESC, id DESC LIMIT ${HANDOFF_CAPS.shared_states}`,
+  ).all(fromId) as Array<Record<string, unknown> & { topic: string; summary: string; next_action: string }>)
+    .map((row) => ({
+      ...row,
+      topic: clip(row.topic, 120),
+      summary: clip(row.summary, 240),
+      next_action: clip(row.next_action, 240),
+    }));
+
+  const scheduleWhere = `bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`;
+  const schedules = (db.query(
+    // Report the status the successor will actually receive (see the transfer).
+    `SELECT id, theme, title, scheduled_at, duration_min,
+            CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END AS status,
+            task_id
+       FROM bot_schedules WHERE ${scheduleWhere} ORDER BY scheduled_at ASC, id ASC LIMIT ${HANDOFF_CAPS.schedules}`,
+  ).all(fromId) as Array<Record<string, unknown> & { theme: string; title: string; scheduled_at: string; status: string }>)
+    .map((row) => ({ ...row, theme: clip(row.theme, 120), title: clip(row.title, 140) }));
+
+  const seriesWhere = "bot_id = ? AND active = 1";
+  const series = (db.query(
+    `SELECT id, theme, title, recurrence_kind, time_of_day, days_of_week_json, timezone, task_id
+       FROM bot_schedule_series WHERE ${seriesWhere} ORDER BY id ASC LIMIT ${HANDOFF_CAPS.schedule_series}`,
+  ).all(fromId) as Array<Record<string, unknown> & { theme: string; title: string; recurrence_kind: string; time_of_day: string; timezone: string }>)
+    .map((row) => ({ ...row, theme: clip(row.theme, 120), title: clip(row.title, 140) }));
+
+  const totals = {
+    open_tasks: openRows.length,
+    schedules: count(`SELECT COUNT(*) AS n FROM bot_schedules WHERE ${scheduleWhere}`),
+    schedule_series: count(`SELECT COUNT(*) AS n FROM bot_schedule_series WHERE ${seriesWhere}`),
+    shared_states: count(`SELECT COUNT(*) AS n FROM shared_states WHERE ${stateWhere}`),
+    completion_evidence: evidence.length,
+  };
+  const truncated = allUpdates.length > HANDOFF_CAPS.recent_updates
+    || (Object.keys(totals) as Array<keyof typeof totals>).some((key) => totals[key] > HANDOFF_CAPS[key]);
+
+  return redactHandoffValue({
+    source_peer: {
+      id: source.id,
+      alias: source.alias,
+      role: source.role,
+      status: source.status,
+      deleted: source.deleted,
+    },
+    open_tasks: openTasks,
+    recent_updates: allUpdates.slice(0, HANDOFF_CAPS.recent_updates),
+    shared_states: sharedStates,
+    schedules,
+    schedule_series: series,
+    completion_evidence: evidence.slice(0, HANDOFF_CAPS.completion_evidence),
+    counts: {
+      ...totals,
+      // Person-made work, counted in SQL so the open_tasks cap never hides it.
+      user_owned_open_tasks: count(
+        `SELECT COUNT(*) AS n FROM tasks WHERE status != 'done' AND auto_created = 0 AND ${HANDOFF_ASSIGNED_SQL}`,
+      ),
+      truncated,
+    },
+  }, secrets);
+}
+
+type PeerHandoffBundle = ReturnType<typeof buildPeerHandoffBundle>;
+
+function handleGetPeerHandoffBundle(rawId: string): Response {
+  const source = findHandoffSource(rawId.trim());
+  if (!source) throw new PeerNotFoundError(`Peer ${rawId} not found`);
+  return Response.json(buildPeerHandoffBundle(source), { headers: { "Cache-Control": "no-store" } });
+}
+
+/** The successor's first instruction. Plain Korean: no API paths or table names. */
+function formatPeerHandoffMessage(bundle: PeerHandoffBundle, fromLabel: string, note: string): string {
+  const PER_SECTION = 10;
+  const taskStatus: Record<string, string> = { queued: "대기", in_progress: "진행 중", review: "검토 중", done: "완료" };
+  const stateStatus: Record<string, string> = { in_progress: "진행 중", decided: "결정됨", blocked: "막힘" };
+  const scheduleStatus: Record<string, string> = { pending: "예정", hold: "보류", deferred: "연기" };
+  const recurrence: Record<string, string> = { daily: "매일", weekly: "매주", weekdays: "평일" };
+  const kst = (iso: string) => {
+    const at = new Date(iso);
+    return Number.isNaN(at.getTime())
+      ? iso
+      : `${new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul", dateStyle: "short", timeStyle: "short" }).format(at)} KST`;
+  };
+  const lines = [
+    `## 업무 인계: ${fromLabel}의 일을 이어받습니다`,
+    "아래 항목의 담당이 지금부터 당신입니다. 내용을 확인하고 가장 급한 것부터 이어서 진행해 주세요.",
+  ];
+  if (note) lines.push("", `**인계 메모:** ${note}`);
+  const section = <T>(title: string, rows: T[], total: number, render: (row: T) => string) => {
+    if (total === 0) return;
+    lines.push("", `### ${title} ${total}건`);
+    for (const row of rows.slice(0, PER_SECTION)) lines.push(`- ${render(row)}`);
+    const hidden = total - Math.min(rows.length, PER_SECTION);
+    if (hidden > 0) lines.push(`- 외 ${hidden}건`);
+  };
+  section("진행 중 업무", bundle.open_tasks, bundle.counts.open_tasks, (task) =>
+    `#${task.id} ${task.title} (${taskStatus[task.status] ?? task.status}${task.due_at ? `, 마감 ${kst(task.due_at)}` : ""})${task.latest_update ? ` — ${task.latest_update}` : ""}`);
+  // Status entries are listed once, under the evidence heading below.
+  const notes = bundle.recent_updates.filter((entry) => entry.kind !== "status");
+  section("최근 진행 기록", notes, notes.length, (entry) =>
+    `#${entry.task_id} ${entry.text}`);
+  section("진행 상황 메모", bundle.shared_states, bundle.counts.shared_states, (state) =>
+    `${state.topic} (${stateStatus[String(state.status)] ?? state.status}): ${state.summary}${state.next_action ? ` / 다음: ${state.next_action}` : ""}`);
+  section("예정 일정", bundle.schedules, bundle.counts.schedules, (row) =>
+    `${kst(row.scheduled_at)} ${row.title} (${scheduleStatus[row.status] ?? row.status})`);
+  section("반복 규칙", bundle.schedule_series, bundle.counts.schedule_series, (row) =>
+    `${row.title} — ${recurrence[row.recurrence_kind] ?? row.recurrence_kind} ${row.time_of_day} (${row.timezone})`);
+  section("최근 완료 근거", bundle.completion_evidence, bundle.counts.completion_evidence, (entry) =>
+    `#${entry.task_id} ${entry.task_title}: ${entry.text.replace(/^근거: /, "")}`);
+  return lines.join("\n");
+}
+
+function handlePostPeerHandoff(rawFromId: string, body: Record<string, unknown>, headerActorId: string | null): Response {
+  const refuse = (status: number, error: string, message: string) =>
+    Response.json({ ok: false, error, message }, { status, headers: { "Cache-Control": "no-store" } });
+  const fromId = rawFromId.trim();
+  const toId = typeof body.to_peer_id === "string" ? body.to_peer_id.trim() : "";
+  if (!toId) throw new RequestValidationError("to_peer_id is required");
+  if (body.note !== undefined && body.note !== null && typeof body.note !== "string") {
+    throw new RequestValidationError("note must be a string");
+  }
+  const rawNote = typeof body.note === "string" ? body.note.trim() : "";
+  if ([...rawNote].length > HANDOFF_NOTE_MAX_CHARS) {
+    throw new RequestValidationError(`note must be at most ${HANDOFF_NOTE_MAX_CHARS} characters`);
+  }
+  if (body.notify_successor !== undefined && typeof body.notify_successor !== "boolean") {
+    throw new RequestValidationError("notify_successor must be a boolean");
+  }
+  if (fromId === toId) return refuse(400, "same_peer", "같은 봇에게는 인계할 수 없습니다.");
+  if (fromId === HUBBOT_ID) return refuse(400, "reserved_peer_id", "허브봇의 업무는 이 방식으로 인계할 수 없습니다.");
+  const source = findHandoffSource(fromId);
+  const toHubBot = toId === HUBBOT_ID;
+  const successor = toHubBot ? null : getPeer(toId);
+  const isHuman = (role: string | null | undefined) => (role ?? "").toLowerCase() === "human";
+  if (isHuman(source?.role) || isHuman(successor?.role)) {
+    return refuse(400, "human_peer_not_allowed", "사람 계정은 인계 대상이 될 수 없습니다.");
+  }
+  if (!source) return refuse(404, "peer_not_found", "인계할 봇을 찾을 수 없습니다.");
+  if (!toHubBot && !successor) return refuse(404, "successor_not_found", "이어받을 봇을 찾을 수 없습니다.");
+  if (successor && !isAssignableWorkerBot(objectThreadWorkerView(successor))) {
+    return refuse(400, "host_peer_not_allowed", "호스트는 감시·복구 대상일 뿐 업무를 맡을 수 없습니다. 작업 봇이나 허브봇을 선택해 주세요.");
+  }
+
+  const secrets = hubBotRustSecretValues();
+  const note = redactSecrets(rawNote, secrets);
+  const actor = clipTaskSnippet(
+    redactSecrets((typeof body.by === "string" && body.by.trim()) || headerActorId || "dashboard", secrets),
+    64,
+  );
+  const fromLabel = redactSecrets(handoffLabel(source), secrets);
+  const toLabel = toHubBot ? HUBBOT_NAME : redactSecrets(handoffLabel(successor!), secrets);
+  const toAlias = toHubBot ? HUBBOT_NAME : toLabel;
+  const summary = `봇 인계: ${fromLabel} → ${toLabel}`;
+  const now = new Date().toISOString();
+
+  const result = db.transaction(() => {
+    const bundle = buildPeerHandoffBundle(source);
+
+    const taskRows = db.query(
+      `SELECT * FROM tasks WHERE status != 'done' AND ${HANDOFF_ASSIGNED_SQL} ORDER BY id ASC`,
+    ).all(fromId) as TaskRow[];
+    for (const row of taskRows) {
+      const assignees = [...new Set(
+        parseRoomMembersJson(row.assignees_json).map((id) => (id === fromId ? toId : id)),
+      )];
+      const responded = parseRoomMembersJson(row.responded_json).filter((id) => id !== fromId);
+      const updates = appendTaskUpdate(row.updates_json, {
+        at: now,
+        by: actor,
+        kind: "note",
+        text: note ? `${summary} (메모: ${note})` : summary,
+      });
+      const revision = (Number(row.revision) >= 1 ? Number(row.revision) : 1) + 1;
+      db.run(
+        `UPDATE tasks SET assignees_json = ?, responded_json = ?, updates_json = ?, updated_at = ?,
+           revision = ?, version = version + 1 WHERE id = ?`,
+        [JSON.stringify(assignees), JSON.stringify(responded), updates, now, revision, row.id],
+      );
+      db.run(
+        "UPDATE chat_rooms SET members_json = ?, updated_at = ? WHERE id = ? AND deleted = 0",
+        [JSON.stringify(workerAssigneesOf(assignees)), now, `task:${row.id}`],
+      );
+      insertActivityEvent({
+        kind: "task",
+        objectKey: objectThreadKey("task", row.id),
+        roomId: row.room_id,
+        actorId: actor,
+        revision,
+        summary: `업무 담당 변경: ${row.title} (${fromLabel} → ${toLabel})`,
+        payload: { action: "updated", task_id: row.id, status: row.status, assignees },
+      });
+    }
+
+    const scheduleIds = (db.query(
+      `SELECT id FROM bot_schedules WHERE bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`,
+    ).all(fromId) as Array<{ id: number }>).map((row) => row.id);
+    // A hold the broker placed only because the old bot was offline must not
+    // follow the slot: clearing its reason alone would strand it in `hold`.
+    // Every wake counter restarts for the new owner.
+    db.run(
+      `UPDATE bot_schedules SET
+         status = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END,
+         bot_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1,
+         wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL,
+         last_wakeup_reply_message_id = NULL,
+         -- A slot that stays on hold keeps why and when it was skipped.
+         last_wakeup_skip_reason = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_reason END,
+         last_wakeup_skip_at = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL WHEN status = 'hold' THEN last_wakeup_skip_at END
+       WHERE bot_id = ? AND status IN ${HANDOFF_OPEN_STATUSES}`,
+      [toId, actor, now, fromId],
+    );
+    const series = db.run(
+      "UPDATE bot_schedule_series SET bot_id = ?, updated_by = ?, updated_at = ? WHERE bot_id = ? AND active = 1",
+      [toId, actor, now, fromId],
+    );
+    const states = db.run(
+      `UPDATE shared_states SET bot_id = ?, bot_alias = ?, revision = revision + 1, updated_at = ?
+        WHERE bot_id = ? AND superseded_by IS NULL AND status IN ${HANDOFF_ACTIVE_STATE_STATUSES}`,
+      [toId, toAlias, now, fromId],
+    );
+    const transferred = {
+      tasks: taskRows.length,
+      schedules: scheduleIds.length,
+      schedule_series: Number(series.changes),
+      shared_states: Number(states.changes),
+    };
+    insertActivityEvent({
+      kind: "peer",
+      objectKey: `peer:${fromId}`,
+      actorId: actor,
+      summary,
+      payload: { action: "handoff", from_id: fromId, to_id: toId, transferred },
+    });
+    return { bundle, transferred, taskIds: taskRows.map((row) => row.id), scheduleIds };
+  })();
+
+  for (const taskId of result.taskIds) {
+    const row = getTaskById(taskId);
+    if (row) emitDelta("task", { task: attachNextScheduleToTask(toTaskPublic(row)) });
+  }
+  emitBotScheduleDeltaForRows(result.scheduleIds);
+  notifyScheduleSeriesRevision();
+  broadcastSharedStatesUpdated({ from_id: fromId, to_id: toId });
+  broadcastSnapshot();
+
+  let notified = false;
+  let notifyReason: string | undefined;
+  let messageId: number | undefined;
+  if (toHubBot) notifyReason = "hubbot_owner";
+  else if (body.notify_successor === false) notifyReason = "notify_disabled";
+  else if (isPeerMuted(toId)) notifyReason = "peer_muted";
+  else {
+    // The transfer is already committed; a delivery failure must not read as a rollback.
+    try {
+      const text = formatPeerHandoffMessage(result.bundle, fromLabel, note);
+      messageId = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], `direct:${toId}`);
+      notifyMessage(toId, messageId);
+      notified = true;
+    } catch (error) {
+      console.error(`[broker] handoff_notify_failed ${error instanceof Error ? error.name : "UnknownError"}`);
+      notifyReason = "delivery_failed";
+    }
+  }
+
+  return Response.json({
+    ok: true,
+    from_id: fromId,
+    to_id: toId,
+    transferred: result.transferred,
+    notified,
+    ...(notifyReason ? { notify_reason: notifyReason } : {}),
+    ...(messageId !== undefined ? { message_id: messageId } : {}),
+    bundle_counts: result.bundle.counts,
+  }, { headers: { "Cache-Control": "no-store" } });
+}
+
 function isHubToken(candidate: string): boolean {
   const actual = Buffer.from(candidate, "utf8");
   const expected = Buffer.from(HUB_TOKEN, "utf8");
@@ -24240,6 +24619,10 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (inspectorRoute) {
         return await inspector.handleInspectorRequest(decodeURIComponent(inspectorRoute[1]));
       }
+      const handoffBundleRoute = /^\/api\/peers\/([^/]+)\/handoff-bundle$/.exec(path);
+      if (handoffBundleRoute) {
+        return handleGetPeerHandoffBundle(decodeURIComponent(handoffBundleRoute[1]));
+      }
       switch (path) {
         case "/api/peers":
           cleanStalePeers();
@@ -24628,6 +25011,12 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (requestCaller(req)?.kind === "peer") return peerTokenForbiddenResponse();
       const bBody = await readJsonObject(req, { allowEmpty: true });
       return createCloudBootstrap(decodeURIComponent(peerBootstrapRoute[1]), req, url, bBody);
+    }
+    const peerHandoffRoute = /^\/api\/peers\/([^/]+)\/handoff$/.exec(path);
+    if (method === "POST" && peerHandoffRoute) {
+      const hBody = await readJsonObject(req);
+      const actorId = (req.headers.get("X-Peers-Id") ?? req.headers.get("X-Peer-Id") ?? "").trim() || null;
+      return handlePostPeerHandoff(decodeURIComponent(peerHandoffRoute[1]), hBody, actorId);
     }
     const deletedPeerRestoreRoute = /^\/api\/peers\/deleted\/([^/]+)\/restore$/.exec(path);
     if (method === "POST" && deletedPeerRestoreRoute) {

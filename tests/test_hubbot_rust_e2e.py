@@ -938,6 +938,68 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertIn(bot, self._deleted_ids())
         self.assert_no_rust_fallback()
 
+    def test_confirmed_peer_handoff_round_trip(self) -> None:
+        human = self.create_human()
+        old = self._create_bot("researcher")
+        new = self._create_bot("writer")
+        status, payload = self.broker_request(
+            "POST", "/api/tasks", {"title": "시장 조사 보고서", "assignees": [old]}
+        )
+        self.assertIn(status, (200, 201), payload)
+        task_id = int((payload.get("task") or payload)["id"])
+        status, payload = self.broker_request(
+            "PATCH",
+            f"/api/tasks/{task_id}",
+            {"add_update": "경쟁사 3곳 정리 완료", "evidence": "초안 v1 검토 통과"},
+        )
+        self.assertEqual(status, 200, payload)
+        status, payload = self.broker_request(
+            "POST",
+            "/api/schedules",
+            {
+                "bot_id": old,
+                "theme": "조사",
+                "title": "주간 동향 점검",
+                "why": "정기 보고",
+                "scheduled_at": "2030-03-01T09:00:00+09:00",
+            },
+        )
+        self.assertIn(status, (200, 201), payload)
+        self._script_tool_turns(
+            {
+                "인계해줘": (
+                    "handoff_peer",
+                    {"from_peer_id": "researcher", "to_peer_id": "writer", "note": "보고서부터 마무리"},
+                )
+            }
+        )
+
+        def assignees() -> str:
+            return self.sqlite_all("SELECT assignees_json FROM tasks WHERE id = ?", (task_id,))[0][0]
+
+        card = self._turn(human, "researcher 업무를 writer에게 인계해줘")
+        self.assertIn("'researcher'의 업무·일정을 'writer'(으)로 인계합니다", card)
+        self.assertIn("진행 중 업무 2건 · 예정 일정 1건 · 반복 규칙 0건 · 진행 기록 0건", card)
+        self.assertIn("최근 완료 근거: 1건 (새 봇의 첫 지시에 함께 첨부)", card)
+        self.assertIn("인계 메모: 보고서부터 마무리", card)
+        self.assertIn("완료된 이력은 기존 봇에 그대로 남습니다", card)
+        for forbidden in ("/api/", "shared_states", "bot_schedules", "피어"):
+            self.assertNotIn(forbidden, card)
+        self.assertEqual(json.loads(assignees()), [old])
+
+        done = self._turn(human, "✅ 확인 · 바로 실행")
+        self.assertIn("인계했습니다", done)
+        _wait_for(lambda: json.loads(assignees()) == [new], description="confirmed handoff")
+        message = self.sqlite_all(
+            "SELECT text FROM messages WHERE from_id = 'hubbot' AND to_id = ? AND room_id = ?",
+            (new, f"direct:{new}"),
+        )[0][0]
+        if os.environ.get("HUBBOT_E2E_PRINT"):
+            print(f"\n[handoff message]\n{message}")
+        for needle in ("시장 조사 보고서", "주간 동향 점검", "초안 v1 검토 통과", "보고서부터 마무리"):
+            self.assertIn(needle, message)
+        self.assert_no_rust_fallback()
+
     def test_confirmed_external_bot_provisioning_round_trip(self) -> None:
         human = self.create_human()
         self._script_tool_turns(
