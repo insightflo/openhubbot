@@ -1165,6 +1165,17 @@ class GdriveGate3HardeningRegressionTests(unittest.TestCase):
         evil_docx = _make_zip_bytes({"word/document.xml": ("<w:p" * 20_000).encode("utf-8")})
         evil_pptx = _make_zip_bytes({"ppt/slides/slide1.xml": ("<a:p" * 20_000).encode("utf-8")})
         evil_hwpx = _make_zip_bytes({"Contents/section0.xml": ("<hp:p" * 20_000).encode("utf-8")})
+        # Gate 3 r2: unique namespace prefixes with no close tag, AND same prefix with single close at EOF
+        evil_unique_ns_ss = "".join(f"<p{i}:si>" for i in range(20_000)).encode("utf-8")
+        evil_single_close_ss = (("<p0:si>" * 20_000) + "</p0:si>").encode("utf-8")
+        evil_unique_ns_xlsx = _make_zip_bytes({
+            "xl/sharedStrings.xml": evil_unique_ns_ss,
+            "xl/worksheets/sheet1.xml": b'<worksheet><sheetData><row><c t="s"><v>0</v></c></row></sheetData></worksheet>',
+        })
+        evil_single_close_xlsx = _make_zip_bytes({
+            "xl/sharedStrings.xml": evil_single_close_ss,
+            "xl/worksheets/sheet1.xml": b'<worksheet><sheetData><row><c t="s"><v>0</v></c></row></sheetData></worksheet>',
+        })
 
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = {}
@@ -1174,6 +1185,8 @@ class GdriveGate3HardeningRegressionTests(unittest.TestCase):
                 ("evil_docx", evil_docx),
                 ("evil_pptx", evil_pptx),
                 ("evil_hwpx", evil_hwpx),
+                ("evil_unique_ns_xlsx", evil_unique_ns_xlsx),
+                ("evil_single_close_xlsx", evil_single_close_xlsx),
             ):
                 p = Path(tmpdir) / f"{key}.zip"
                 p.write_bytes(data)
@@ -1202,6 +1215,8 @@ const ex = extractXlsxText(readFileSync({json.dumps(paths["evil_xlsx"])}));
 const ed = extractDocxText(readFileSync({json.dumps(paths["evil_docx"])}));
 const ep = extractPptxText(readFileSync({json.dumps(paths["evil_pptx"])}));
 const eh = extractHwpxText(readFileSync({json.dumps(paths["evil_hwpx"])}));
+const eu = extractXlsxText(readFileSync({json.dumps(paths["evil_unique_ns_xlsx"])}));
+const es = extractXlsxText(readFileSync({json.dumps(paths["evil_single_close_xlsx"])}));
 const tEvil = performance.now() - t1;
 
 console.log(JSON.stringify({{
@@ -1210,14 +1225,14 @@ console.log(JSON.stringify({{
   ampMs: Math.round(tAmp),
   evilMs: Math.round(tEvil),
   maxChars: GDRIVE_MAX_CONTENT_CHARS,
-  evilLengths: [ex.length, ed.length, ep.length, eh.length],
+  evilLengths: [ex.length, ed.length, ep.length, eh.length, eu.length, es.length],
 }}));
 """
             res = _run_bun(code)
             self.assertTrue(res["ampTruncated"])
             self.assertEqual(res["ampLen"], res["maxChars"])
             self.assertLess(res["ampMs"], 1500, f"XLSX amplification took too long: {res['ampMs']}ms")
-            self.assertLess(res["evilMs"], 1500, f"Malformed XML scan took too long: {res['evilMs']}ms")
+            self.assertLess(res["evilMs"], 1000, f"Malformed XML scan took too long: {res['evilMs']}ms")
 
     def test_zip_crc_zipslip_zip64_multidisk_rejected(self) -> None:
         # CRC-32 mismatch

@@ -528,43 +528,75 @@ function getXmlAttr(attrs: string, attrNameLower: string): string {
   return "";
 }
 
+type CloseTagEntry = { starts: number[]; ends: number[] };
+
 /**
- * Find the matching closing tag `</tagName>` starting from `from`.
- * Memoizes tags known to have no remaining closing tag so malformed XML with
- * thousands of unclosed opening tags stays strictly O(n).
+ * Single linear pass indexing every closing tag `</tagName` (followed by `>`
+ * or ASCII whitespace) to its sorted start/end offsets. Guarantees strictly
+ * O(n log n) worst-case matching even against attacker-controlled unique
+ * namespace prefixes (`<p0:si><p1:si>...<pN:si>`) or a single closing tag at
+ * EOF (`<p0:si>...<p0:si></p0:si>`).
+ */
+function buildCloseTagIndex(xmlLower: string): Map<string, CloseTagEntry> {
+  const index = new Map<string, CloseTagEntry>();
+  const len = xmlLower.length;
+  let pos = 0;
+  while (pos < len) {
+    const idx = xmlLower.indexOf("</", pos);
+    if (idx < 0) break;
+    const nameStart = idx + 2;
+    let nameEnd = nameStart;
+    while (nameEnd < len && isTagNameChar(xmlLower.charCodeAt(nameEnd))) nameEnd += 1;
+    if (nameEnd === nameStart || nameEnd >= len) {
+      pos = nameStart;
+      continue;
+    }
+    const ch = xmlLower.charCodeAt(nameEnd);
+    let end = -1;
+    if (ch === 0x3e) {
+      end = nameEnd + 1;
+    } else if (isXmlWhitespace(ch)) {
+      const gt = xmlLower.indexOf(">", nameEnd + 1);
+      if (gt < 0) break;
+      end = gt + 1;
+    } else {
+      pos = nameEnd;
+      continue;
+    }
+    const tagName = xmlLower.slice(nameStart, nameEnd);
+    let bucket = index.get(tagName);
+    if (!bucket) {
+      bucket = { starts: [], ends: [] };
+      index.set(tagName, bucket);
+    }
+    bucket.starts.push(idx);
+    bucket.ends.push(end);
+    pos = end;
+  }
+  return index;
+}
+
+/**
+ * Binary-search the precomputed close-tag index for the first closing
+ * `</tagName>` with `start >= from`.
  */
 function findClosingTagRange(
-  xmlLower: string,
+  closeIndex: Map<string, CloseTagEntry>,
   tagNameLower: string,
   from: number,
-  noMoreCloseTags: Set<string>,
 ): { start: number; end: number } | null {
-  if (noMoreCloseTags.has(tagNameLower)) return null;
-  const needle = `</${tagNameLower}`;
-  let searchFrom = from;
-  while (searchFrom < xmlLower.length) {
-    const idx = xmlLower.indexOf(needle, searchFrom);
-    if (idx < 0) {
-      noMoreCloseTags.add(tagNameLower);
-      return null;
-    }
-    const afterIdx = idx + needle.length;
-    if (afterIdx < xmlLower.length) {
-      const ch = xmlLower.charCodeAt(afterIdx);
-      if (ch === 0x3e) return { start: idx, end: afterIdx + 1 };
-      if (isXmlWhitespace(ch)) {
-        const gt = xmlLower.indexOf(">", afterIdx);
-        if (gt < 0) {
-          noMoreCloseTags.add(tagNameLower);
-          return null;
-        }
-        return { start: idx, end: gt + 1 };
-      }
-    }
-    searchFrom = afterIdx;
+  const bucket = closeIndex.get(tagNameLower);
+  if (!bucket || bucket.starts.length === 0) return null;
+  const starts = bucket.starts;
+  let lo = 0;
+  let hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid]! < from) lo = mid + 1;
+    else hi = mid;
   }
-  noMoreCloseTags.add(tagNameLower);
-  return null;
+  if (lo >= starts.length) return null;
+  return { start: starts[lo]!, end: bucket.ends[lo]! };
 }
 
 /**
@@ -577,7 +609,7 @@ function scanXmlElements(
   onElement: (tagNameLower: string, attrs: string, inner: string, selfClosing: boolean) => boolean | void,
 ): void {
   const xmlLower = xml.toLowerCase();
-  const noMoreCloseTags = new Set<string>();
+  const closeIndex = buildCloseTagIndex(xmlLower);
   let pos = 0;
   const len = xml.length;
   while (pos < len) {
@@ -620,7 +652,7 @@ function scanXmlElements(
       pos = gt + 1;
       continue;
     }
-    const close = findClosingTagRange(xmlLower, tagNameLower, gt + 1, noMoreCloseTags);
+    const close = findClosingTagRange(closeIndex, tagNameLower, gt + 1);
     if (!close) {
       // Unclosed tag: do NOT rescan the remainder of the document per tag.
       pos = gt + 1;
@@ -677,7 +709,7 @@ function stripXmlTagsLinear(
 
 function stripPhoneticRunsLinear(xml: string): string {
   const xmlLower = xml.toLowerCase();
-  const noMoreCloseTags = new Set<string>();
+  const closeIndex = buildCloseTagIndex(xmlLower);
   const parts: string[] = [];
   let pos = 0;
   while (pos < xml.length) {
@@ -697,7 +729,7 @@ function stripPhoneticRunsLinear(xml: string): string {
         pos = gt + 1;
         continue;
       }
-      const close = findClosingTagRange(xmlLower, tagLower, gt + 1, noMoreCloseTags);
+      const close = findClosingTagRange(closeIndex, tagLower, gt + 1);
       if (close) {
         pos = close.end;
         continue;
