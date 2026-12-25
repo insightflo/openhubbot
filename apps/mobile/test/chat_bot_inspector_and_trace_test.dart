@@ -339,6 +339,9 @@ class _InspectorTraceFakeHub {
       }
 
       if (p.endsWith('/api/snapshot')) {
+        // The 404 fallback buckets cached tasks against the local calendar
+        // day, so the snapshot task must be stamped relative to now.
+        final now = DateTime.now().toUtc();
         return _jsonResp({
           'peers': [
             {
@@ -380,8 +383,10 @@ class _InspectorTraceFakeHub {
               'responded': const ['muse'],
               'room_id': 'direct:muse',
               'latest_update': '초안 3단락 중 2단락 작성 완료',
-              'created_at': '2026-12-24T00:30:00Z',
-              'updated_at': '2026-12-24T01:02:00Z',
+              'created_at': now
+                  .subtract(const Duration(minutes: 32))
+                  .toIso8601String(),
+              'updated_at': now.toIso8601String(),
               'updates': const <Map<String, dynamic>>[],
             },
           ],
