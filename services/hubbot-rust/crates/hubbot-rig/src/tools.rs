@@ -4776,11 +4776,11 @@ fn peer_lifecycle_preview(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<Stri
                     clip_chars(&names, 200)
                 ));
             }
+            lines.push("미전달 메시지는 삭제됩니다.".to_owned());
             lines.push(
-                "소프트 삭제: deleted_peers 보관함에 최근 50개까지 보관합니다. 미전달 메시지는 삭제됩니다."
+                "되살리기: 웹 봇 관리 → 삭제된 봇 → 복구 (모바일: 봇·설정 → 삭제된 봇 복구). 최근 삭제 50개까지 보관돼요."
                     .to_owned(),
             );
-            lines.push(format!("복원: POST /api/peers/deleted/{}/restore", peer.id));
         }
         HubBotAction::UpdatePeerProfile {
             alias,
@@ -9132,8 +9132,8 @@ async fn execute_peer_lifecycle(
     broker: &BrokerClient,
 ) -> ActionExecutionResult {
     let (verb, peer_id) = match action {
-        HubBotAction::RemovePeer { peer_id, .. } => ("피어 삭제", peer_id),
-        HubBotAction::UpdatePeerProfile { peer_id, .. } => ("피어 프로필 수정", peer_id),
+        HubBotAction::RemovePeer { peer_id, .. } => ("봇 삭제", peer_id),
+        HubBotAction::UpdatePeerProfile { peer_id, .. } => ("봇 프로필 수정", peer_id),
         _ => return ActionExecutionResult::failure("지원하지 않는 피어 작업입니다."),
     };
     let live_peers = match broker.list_peers().await {
@@ -9155,7 +9155,7 @@ async fn execute_peer_lifecycle(
                     let restore = format!("POST /api/peers/deleted/{}/restore", peer.id);
                     ActionExecutionResult::success(
                         format!(
-                            "{label}을(를) 삭제했습니다. 소프트 삭제라 deleted_peers 보관함(최근 50개)에서 복원할 수 있습니다: {restore} (목록: GET /api/peers/deleted)"
+                            "{label}을(를) 삭제했습니다. 되살리기: 웹 봇 관리 → 삭제된 봇 → 복구 (모바일: 봇·설정 → 삭제된 봇 복구). 최근 삭제 50개까지 보관돼요."
                         ),
                         json!({
                             "ok": true,
@@ -9163,7 +9163,7 @@ async fn execute_peer_lifecycle(
                             "soft_deleted": true,
                             "restore_endpoint": restore,
                             "list_deleted_endpoint": "GET /api/peers/deleted",
-                            "note": "소프트 삭제입니다. deleted_peers에 최근 50개까지 보관합니다.",
+                            "note": "최근 삭제 50개까지 보관됩니다.",
                         }),
                     )
                 }

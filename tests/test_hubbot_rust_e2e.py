@@ -813,10 +813,15 @@ class HubBotRustE2ETestCase(unittest.TestCase):
 
         card = self._turn(human, "온라인이어도 삭제해줘")
         self.assertIn("지금 온라인", card)
-        self.assertIn(f"POST /api/peers/deleted/{bot}/restore", card)
+        self.assertIn("삭제된 봇 → 복구", card)
+        self.assertIn("삭제된 봇 복구", card)
+        self.assertNotIn("deleted_peers", card)
+        self.assertNotIn("/api/peers/deleted", card)
         self.assertIsNotNone(self._peer(bot))
         done = self._turn(human, "✅ 확인 · 바로 실행")
-        self.assertIn(f"/api/peers/deleted/{bot}/restore", done)
+        self.assertIn("삭제된 봇 → 복구", done)
+        self.assertNotIn("deleted_peers", done)
+        self.assertNotIn("/api/peers/deleted", done)
         self.assertIsNone(self._peer(bot))
         self.assertIn(bot, self._deleted_ids())
 

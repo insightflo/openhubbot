@@ -9465,8 +9465,10 @@ async fn remove_peer_soft_deletes_offline_peer_and_returns_restore_guidance() {
         preview.contains("리서처") && preview.contains("ID: bot-7"),
         "{preview}"
     );
-    assert!(preview.contains("deleted_peers") && !preview.contains("지금 온라인"));
-    assert!(preview.contains("POST /api/peers/deleted/bot-7/restore"));
+    assert!(preview.contains("미전달 메시지는 삭제됩니다.") && !preview.contains("지금 온라인"));
+    assert!(preview.contains("웹 봇 관리 → 삭제된 봇 → 복구"));
+    assert!(preview.contains("모바일: 봇·설정 → 삭제된 봇 복구"));
+    assert!(!preview.contains("deleted_peers") && !preview.contains("/api/peers/deleted"));
 
     let result = execute_broker_action(&action, &client, &ctx, "human").await;
     assert!(result.ok, "{}", result.message);
@@ -9478,7 +9480,10 @@ async fn remove_peer_soft_deletes_offline_peer_and_returns_restore_guidance() {
         result.data["list_deleted_endpoint"],
         "GET /api/peers/deleted"
     );
-    assert!(result.message.contains("소프트 삭제"));
+    assert!(result.message.contains("웹 봇 관리 → 삭제된 봇 → 복구"));
+    assert!(
+        !result.message.contains("deleted_peers") && !result.message.contains("/api/peers/deleted")
+    );
     let last = server.requests().pop().expect("request");
     assert_eq!(
         (last.method.as_str(), last.path.as_str()),
