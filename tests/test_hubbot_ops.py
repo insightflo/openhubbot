@@ -4577,13 +4577,18 @@ class MemberFailureTemplateTests(unittest.TestCase):
         cases = {
             "query_tokens": (
                 "err access_token=tok_access_123&refresh_token=tok_refresh_456"
-                "&api_key=key_789&client_secret=csec_012&id_token=idt_345&ok=1"
+                "&api_key=key_789&client_secret=csec_012&id_token=idt_345"
+                "&token_count=42&max_tokens=100&api_key_id=123&ok=1"
             ),
             "json_keys": (
                 '{"api_key":"json_api_1","access_token": "json_acc_2","token":"json_tok_3",'
                 '"authorization":"Bearer json_auth_4","secret":"json_sec_5","password":"json_pwd_6","author":"alice"}'
             ),
+            "truncated_json": '{"api_key":"sk_live_truncated_999',
             "basic_auth": "Authorization: Basic dXNlcjpwYXNzMTIz rejected",
+            "token_auth": "Authorization: Token tok_hdr_777 rejected",
+            "auth_eq_quoted": 'authorization="Basic ZG90OnBhc3M=" failed',
+            "auth_eq_form": "authorization=auth_form_888&ok=1",
             "bare_jwt": f"upstream rejected {jwt_token} expired",
         }
         preamble = MISSION_DAG_DIRECT_HARNESS_SCRIPT.split("const out = {};")[0]
@@ -4615,13 +4620,21 @@ console.log(JSON.stringify({ ok: true }));
             "json_auth_4",
             "json_sec_5",
             "json_pwd_6",
+            "sk_live_truncated_999",
             "dXNlcjpwYXNzMTIz",
+            "tok_hdr_777",
+            "ZG90OnBhc3M=",
+            "auth_form_888",
             jwt_token,
         ):
             self.assertNotIn(leaked, log, f"secret leaked in diagnostic log: {leaked}")
         self.assertIn('"author":"alice"', log)
-        self.assertIn("&ok=1", log)
+        self.assertIn("&token_count=42&max_tokens=100&api_key_id=123&ok=1", log)
+        self.assertIn('{"api_key":"[secret]"', log)
         self.assertIn("Authorization: Basic [secret]", log)
+        self.assertIn("Authorization: Token [secret]", log)
+        self.assertIn('authorization="[secret]"', log)
+        self.assertIn("authorization=[secret]&ok=1", log)
 
     def test_classify_member_failure_kind_boundaries(self) -> None:
         script = (
@@ -4636,13 +4649,30 @@ const samples = [
   ["HTTP 401", "auth"],
   ["status 401", "auth"],
   ["status: 403", "auth"],
+  ["status_code=401", "auth"],
+  ["statusCode=401", "auth"],
+  ["error 401", "auth"],
   ["401 Unauthorized", "auth"],
+  ["authentication failed", "auth"],
+  ["unauthenticated", "auth"],
+  ["auth_failed", "auth"],
+  ["bad_auth", "auth"],
+  ["invalid_token", "auth"],
+  ["token_expired", "auth"],
+  ["access_token expired", "auth"],
+  ["api_token invalid", "auth"],
   ["HTTP/1.1 502", "offline"],
   ["status: 503", "offline"],
   ["status=504", "offline"],
+  ["status_code=503", "offline"],
+  ["statusCode: 503", "offline"],
+  ["502: bad gateway", "offline"],
+  ["error: 502", "offline"],
   ["HTTP 409", "conflict"],
   ["status: 409", "conflict"],
+  ["409: conflict", "conflict"],
   ["409 conflict", "conflict"],
+  ["mission_effect_conflict", "conflict"],
   ["request timed out", "timeout"],
 ];
 const actual = samples.map(([msg]) => classifyMemberFailureKind(new Error(msg)));

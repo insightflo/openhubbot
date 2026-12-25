@@ -232,9 +232,17 @@ class ImportTests(HubTestCase):
                         "Connection: close\r\n\r\n"
                     ).encode()
                     sock.sendall(req_bytes)
-                    resp = sock.recv(4096).decode(errors="replace")
+                    chunks = []
+                    while True:
+                        part = sock.recv(4096)
+                        if not part:
+                            break
+                        chunks.append(part)
+                resp = b"".join(chunks).decode(errors="replace")
                 self.assertTrue(resp.startswith("HTTP/1.1 413"), resp)
-                self.assertIn("payload_too_large", resp)
+                head, _, body_text = resp.partition("\r\n\r\n")
+                self.assertIn("cache-control: no-store", head.lower(), head)
+                self.assertEqual(json.loads(body_text).get("error"), "payload_too_large")
         with self.subTest(case="chunked_oversized_body"):
             host_port = self.hub.base.removeprefix("http://").split(":")
             chunk = b"x" * (256 * 1024 + 1)
@@ -248,15 +256,17 @@ class ImportTests(HubTestCase):
                     "Connection: close\r\n\r\n"
                 ).encode()
                 sock.sendall(req_head + f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
-                resp = b""
+                chunks = []
                 while True:
                     part = sock.recv(4096)
                     if not part:
                         break
-                    resp += part
-            decoded = resp.decode(errors="replace")
+                    chunks.append(part)
+            decoded = b"".join(chunks).decode(errors="replace")
             self.assertTrue(decoded.startswith("HTTP/1.1 413"), decoded)
-            self.assertIn("payload_too_large", decoded)
+            head, _, body_text = decoded.partition("\r\n\r\n")
+            self.assertIn("cache-control: no-store", head.lower(), head)
+            self.assertEqual(json.loads(body_text).get("error"), "payload_too_large")
         for body, error in (
             ({"schema_version": 2, "memories": [item("a")]}, "unsupported_schema_version"),
             ({"schema_version": 1, "memories": []}, "memories_required"),
