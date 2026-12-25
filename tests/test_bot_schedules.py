@@ -1833,7 +1833,8 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(self._attempt_rows(sched["id"])[-1]["reply_message_id"], exact_id)
 
     def test_parent_done_guard_precedes_offline_busy_and_force_bypasses(self) -> None:
-        base_dt = datetime(2027, 4, 3, 6, 0, 0, tzinfo=timezone.utc)
+        # Past relative to the real clock: the done cascade only closes due slots.
+        base_dt = datetime(2026, 4, 3, 6, 0, 0, tzinfo=timezone.utc)
         due = self._iso(base_dt)
         sweep_at = self._iso(base_dt + timedelta(minutes=5))
         online_bot = self.create_peer("ParentDoneOnline")

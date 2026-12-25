@@ -95,6 +95,7 @@ INTERNAL_CONTEXT_KEYS = {
     "shared_states",
     # Additive: schedules closed in the last 24h (issue #288).
     "recent_done_schedules",
+    "today_summary",
     "hub_version",
     "hub_capabilities",
     "custom_skills",
