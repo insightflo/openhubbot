@@ -4746,6 +4746,14 @@ fn read_only_tool_names_match_action_set() {
         },
         HubBotAction::ListRoutines,
         HubBotAction::ListMemories,
+        HubBotAction::ListReports {
+            q: None,
+            category: None,
+            room_id: None,
+            status: None,
+            limit: None,
+        },
+        HubBotAction::GetReport { id: 1 },
         HubBotAction::ListPendingApprovals,
         HubBotAction::ListBackgroundJobs {
             status: None,
@@ -4760,6 +4768,7 @@ fn read_only_tool_names_match_action_set() {
             bot_id: None,
             query: None,
         },
+        HubBotAction::ListWatchers { enabled: None },
         HubBotAction::ListSkills { slug: None },
         HubBotAction::WebFetch {
             url: "https://example.com/docs".to_owned(),

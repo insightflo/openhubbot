@@ -1766,11 +1766,14 @@ pub(crate) fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListSharedStates { .. }
             | HubBotAction::ListRoutines
             | HubBotAction::ListMemories
+            | HubBotAction::ListReports { .. }
+            | HubBotAction::GetReport { .. }
             | HubBotAction::ListPendingApprovals
             | HubBotAction::ListBackgroundJobs { .. }
             | HubBotAction::ListHostCapabilities { .. }
             | HubBotAction::ListMissions
             | HubBotAction::DiagnoseStuckTask { .. }
+            | HubBotAction::ListWatchers { .. }
             | HubBotAction::ListSkills { .. }
             | HubBotAction::ReadOperatorManual { .. }
     )
@@ -11289,26 +11292,29 @@ async fn run_outreach_followup_wakeup(
 /// broker has no usable provider/credentials.
 /// Whether `raw` is an HTTP(S) URL whose parsed host is a loopback address.
 fn is_loopback_base_url(raw: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
         return false;
     };
     if !matches!(url.scheme(), "http" | "https") {
         return false;
     }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || (lower.ends_with(".localhost") && lower.len() > ".localhost".len()) {
-        return true;
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let trimmed = domain.strip_suffix('.').unwrap_or(domain);
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.is_empty()
+                || lower.starts_with('.')
+                || lower.ends_with('.')
+                || lower.contains("..")
+            {
+                return false;
+            }
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
-    let unbracketed = lower
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&lower);
-    unbracketed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether `cfg` runs without any credential: local or keyless-by-design
@@ -11542,6 +11548,22 @@ fn resumed_job_context_block(
     redactor.redact(&block)
 }
 
+fn apply_unknown_outcome_notice(
+    result: Result<String, String>,
+    notice: Option<String>,
+) -> Result<String, String> {
+    match notice {
+        Some(notice) => match result {
+            Ok(text) if text.trim().is_empty() || is_silent_reply_marker(&text) => Ok(notice),
+            Ok(text) if text.contains(&notice) => Ok(text),
+            Ok(text) => Ok(format!("{text}\n\n{notice}")),
+            Err(error) if error.contains(&notice) => Err(error),
+            Err(error) => Err(format!("{error}\n\n{notice}")),
+        },
+        None => result,
+    }
+}
+
 async fn run_background_job(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
@@ -11588,20 +11610,14 @@ async fn run_background_job(
     progress_context.close().await;
     // Always ask about unresolved calls, on first runs and resumed runs alike,
     // whatever the model said.
-    let notice = journal_pool
+    let entries = journal_pool
         .tool_journal_entries(job_id)
-        .ok()
-        .and_then(|entries| unknown_outcome_notice(&entries));
-    let result = match notice {
-        Some(notice) => match result {
-            Ok(text) if text.trim().is_empty() || is_silent_reply_marker(&text) => Ok(notice),
-            Ok(text) if text.contains(&notice) => Ok(text),
-            Ok(text) => Ok(format!("{text}\n\n{notice}")),
-            Err(error) if error.contains(&notice) => Err(error),
-            Err(error) => Err(format!("{error}\n\n{notice}")),
-        },
-        None => result,
-    };
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, job_id, "failed to read tool journal");
+            Vec::new()
+        });
+    let notice = unknown_outcome_notice(&entries);
+    let result = apply_unknown_outcome_notice(result, notice);
     let receipt = finish_shared_usage(&usage, started.elapsed().as_millis() as u64);
     if let Err(error) = &result {
         record_turn_level_error_span(&trace, "job", error);
