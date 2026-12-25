@@ -424,6 +424,20 @@ export interface HubBotMissionStep {
   attempt: number;
   /** Bounded completion evidence copied from the finished upstream task. */
   evidence: string;
+  // Optional guardrail / stall fields: absent on legacy missions.
+  /** Required deliverable; when set, a bare "완료" cannot finish the step. */
+  expected_output?: string;
+  /** Dispatch attempts allowed before a rejected step is escalated (1..5, default 2). */
+  max_attempts?: number;
+  /** Stall windows counted for the current attempt. */
+  stall_count?: number;
+  /** Stall windows allowed before the step is blocked (1..5, default 2). */
+  max_stalls?: number;
+  last_guardrail_reason?: string;
+  /** Epoch ms of the last counted stall; makes counting once-per-window. */
+  last_stall_checked_at?: number;
+  /** Set when the step is escalated; cleared by a retry or an accepted completion. */
+  replan_required?: boolean;
 }
 
 export interface HubBotMission {
@@ -474,6 +488,26 @@ const MISSION_GOAL_MAX = 2000;
 const MISSION_STEP_TITLE_MAX = 140;
 const MISSION_STEP_INSTRUCTION_MAX = 2000;
 const MAX_MISSION_STEPS = 12;
+const MISSION_EXPECTED_OUTPUT_MAX = 300;
+const MISSION_DEFAULT_MAX_ATTEMPTS = 2;
+const MISSION_DEFAULT_MAX_STALLS = 2;
+const MISSION_LIMIT_CEILING = 5;
+const MISSION_MIN_OUTPUT_CHARS = 6;
+/** Completion texts that carry no deliverable (compared without spaces/punctuation). */
+const MISSION_BARE_COMPLETIONS: ReadonlySet<string> = new Set([
+  "완료", "완료했습니다", "완료하였습니다", "완료되었습니다", "작업완료", "작업완료했습니다",
+  "done", "ok", "okay", "끝", "completed", "finished", "taskcompleted", "허브봇미션단계실행",
+]);
+
+function hasSubstantiveOutput(update: string): boolean {
+  const text = update.trim();
+  const bare = text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  return text.length >= MISSION_MIN_OUTPUT_CHARS && bare.length > 0 && !MISSION_BARE_COMPLETIONS.has(bare);
+}
+
+function isMissionLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MISSION_LIMIT_CEILING;
+}
 
 function asString(value: unknown, max = 4000): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
@@ -573,6 +607,17 @@ function normalizeStoredStep(raw: unknown, idx: number): HubBotMissionStep {
       : [],
     attempt: typeof obj.attempt === "number" && Number.isInteger(obj.attempt) && obj.attempt >= 0 ? Number(obj.attempt) : 0,
     evidence: asString(obj.evidence, 500),
+    ...(asString(obj.expected_output) ? { expected_output: asString(obj.expected_output, MISSION_EXPECTED_OUTPUT_MAX) } : {}),
+    ...(isMissionLimit(obj.max_attempts) ? { max_attempts: obj.max_attempts } : {}),
+    ...(isMissionLimit(obj.max_stalls) ? { max_stalls: obj.max_stalls } : {}),
+    ...(typeof obj.stall_count === "number" && Number.isInteger(obj.stall_count) && obj.stall_count > 0
+      ? { stall_count: obj.stall_count }
+      : {}),
+    ...(asString(obj.last_guardrail_reason) ? { last_guardrail_reason: asString(obj.last_guardrail_reason, 500) } : {}),
+    ...(typeof obj.last_stall_checked_at === "number" && Number.isFinite(obj.last_stall_checked_at)
+      ? { last_stall_checked_at: obj.last_stall_checked_at }
+      : {}),
+    ...(obj.replan_required === true ? { replan_required: true } : {}),
   };
 }
 
@@ -1453,6 +1498,11 @@ export class HubBotOps {
     const now = Date.now();
     const settings = this.host.getWatchdogConfig();
     const briefing = this.computeBriefing(now);
+    try {
+      this.recordStalledMissionSteps(briefing.stalled_tasks, now);
+    } catch {
+      /* Mission bookkeeping must never break the watchdog scan. */
+    }
     const alerts = this.collectAlertKeys(briefing);
     const cooldownMs = Math.max(1, Math.round(settings.watchdog_cooldown_minutes || 240)) * 60_000;
     const force = input.force === true;
@@ -2053,6 +2103,23 @@ export class HubBotOps {
           return dep;
         });
       }
+      const guardrail: Pick<HubBotMissionStep, "expected_output" | "max_attempts" | "max_stalls"> = {};
+      if (obj.expected_output !== undefined && obj.expected_output !== null) {
+        if (typeof obj.expected_output !== "string") throw new HubBotOpsError("expected_output must be a string");
+        const expected = obj.expected_output.trim();
+        if (expected.length > MISSION_EXPECTED_OUTPUT_MAX) {
+          throw new HubBotOpsError(`expected_output must be at most ${MISSION_EXPECTED_OUTPUT_MAX} characters`);
+        }
+        if (expected) guardrail.expected_output = expected;
+      }
+      for (const field of ["max_attempts", "max_stalls"] as const) {
+        const value = obj[field];
+        if (value === undefined || value === null) continue;
+        if (!isMissionLimit(value)) {
+          throw new HubBotOpsError(`${field} must be an integer between 1 and ${MISSION_LIMIT_CEILING}`);
+        }
+        guardrail[field] = value;
+      }
       const hinted = asString(obj.assignee_id, 120);
       const hintedPeer = hinted
         ? available.find((peer) => peer.id === hinted) ?? available.find((peer) => peerLabelOf(peer) === hinted)
@@ -2072,6 +2139,7 @@ export class HubBotOps {
         depends_on: dependsOn,
         attempt: 0,
         evidence: "",
+        ...guardrail,
       });
     }
     if (!steps.length) throw new HubBotOpsError("at least one mission step is required");
@@ -2214,7 +2282,7 @@ export class HubBotOps {
 
   private hasOpenReservedEffect(missionId: number, stepIndex: number): boolean {
     const row = this.db.query(
-      "SELECT id FROM hubbot_mission_effects WHERE mission_id = ? AND step_index = ? AND status = 'reserved' LIMIT 1",
+      "SELECT id FROM hubbot_mission_effects WHERE mission_id = ? AND step_index = ? AND status = 'reserved' AND effect_type != 'escalate' LIMIT 1",
     ).get(missionId, stepIndex) as { id: number } | null;
     return Boolean(row);
   }
@@ -2313,6 +2381,9 @@ export class HubBotOps {
         step.attempt = nextAttempt;
         step.evidence = "";
         step.latest_update = "업무 생성·발송됨";
+        delete step.stall_count;
+        delete step.last_stall_checked_at;
+        delete step.replan_required;
         mission.status = "running";
         mission.updated_at = Date.now();
         this.saveMission(mission);
@@ -2388,14 +2459,18 @@ export class HubBotOps {
   }
 
   private buildStepDispatchDescription(mission: HubBotMission, step: HubBotMissionStep): string {
-    const base = step.instruction;
+    const extra = [
+      step.expected_output ? `\n[기대 산출물] ${step.expected_output}` : "",
+      step.last_guardrail_reason ? `\n[이전 반려 사유] ${clip(step.last_guardrail_reason, 300)}` : "",
+    ].join("");
+    const base = `${step.instruction}${extra}`;
     if (!step.depends_on.length) return base;
     const byIndex = new Map(mission.steps.map((entry) => [entry.index, entry]));
     const deps = step.depends_on
       .map((dep) => byIndex.get(dep))
       .filter((entry): entry is HubBotMissionStep => Boolean(entry));
     if (!deps.length) return base;
-    const cappedBase = base.length > MISSION_STEP_INSTRUCTION_MAX ? base.slice(0, MISSION_STEP_INSTRUCTION_MAX) : base;
+    const cappedBase = `${step.instruction.slice(0, MISSION_STEP_INSTRUCTION_MAX)}${extra}`;
     const header = "\n[선행 단계 결과]";
     const labels = deps.map((dep) => `\n- ${dep.index}. ${clip(dep.title, 80)}: `);
     const fixedOverhead = cappedBase.length + header.length + labels.reduce((sum, label) => sum + label.length, 0);
@@ -2586,9 +2661,41 @@ export class HubBotOps {
     return completed;
   }
 
+  private buildEscalationReport(mission: HubBotMission, stepIndex: number, reason: string): string {
+    const step = mission.steps.find((entry) => entry.index === stepIndex);
+    const who = step?.assignee_name || step?.assignee_id || "미지정";
+    return [
+      `⚠️ 미션 단계 막힘 · 재계획 필요 — **${mission.title}**`,
+      `${stepIndex}. ${step?.title ?? ""} — ${who}`,
+      `사유: ${reason}`,
+      ...(step?.expected_output ? [`미충족 기대 산출물: ${step.expected_output}`] : []),
+      "",
+      "[선택지]",
+      "미션 현황",
+      "봇 현황 보여줘",
+      "유휴 봇에 업무 배분",
+    ].join("\n");
+  }
+
+  /** Reserves one CEO report per step attempt; call inside the mission-save transaction. */
+  private queueEscalation(missionId: number, step: HubBotMissionStep, reason: string): void {
+    const key = `${this.effectKey(missionId, step.index, step.attempt)}:escalate`;
+    if (this.getEffectByKey(key)) return;
+    this.insertEffect({
+      mission_id: missionId,
+      step_index: step.index,
+      attempt: step.attempt,
+      effect_type: "escalate",
+      idempotency_key: key,
+      status: "reserved",
+      evidence_summary: reason,
+    });
+  }
+
+  /** Posts queued completion and escalation reports (outbox drain). */
   drainPendingCompletionReports(): number {
     const rows = this.db.query(
-      "SELECT id, mission_id FROM hubbot_mission_effects WHERE effect_type = 'complete' AND status = 'reserved' ORDER BY id ASC",
+      "SELECT id, mission_id FROM hubbot_mission_effects WHERE effect_type IN ('complete', 'escalate') AND status = 'reserved' ORDER BY id ASC",
     ).all() as Array<{ id: number; mission_id: number }>;
     let drained = 0;
     for (const row of rows) {
@@ -2602,7 +2709,10 @@ export class HubBotOps {
           if (!effect) return;
           const mission = this.loadMission(row.mission_id);
           if (!mission) return;
-          const posted = this.host.postToHubChat(this.buildCompletionReport(mission), { deferNotifications: true });
+          const report = effect.effect_type === "escalate"
+            ? this.buildEscalationReport(mission, Number(effect.step_index), String(effect.evidence_summary ?? ""))
+            : this.buildCompletionReport(mission);
+          const posted = this.host.postToHubChat(report, { deferNotifications: true });
           this.db.run(
             "UPDATE hubbot_mission_effects SET status = 'committed' WHERE id = ? AND status = 'reserved'",
             [row.id],
@@ -2622,26 +2732,120 @@ export class HubBotOps {
     return drained;
   }
 
+  /**
+   * Counts one stall window against an in-progress step. Repeated calls inside
+   * `windowMs` are no-ops; reaching `max_stalls` blocks the step, flags replan
+   * and queues a CEO report.
+   */
+  recordMissionStall(
+    missionId: number,
+    stepIndex: number,
+    reason: string,
+    opts: { now?: number; windowMs?: number } = {},
+  ): { counted: boolean; blocked: boolean; stall_count: number } {
+    const now = opts.now ?? Date.now();
+    const windowMs = opts.windowMs
+      ?? Math.max(1, Math.round(this.host.getWatchdogConfig().stall_threshold_minutes || 15)) * 60_000;
+    let result = { counted: false, blocked: false, stall_count: 0 };
+    try {
+      this.tx(() => {
+        const mission = this.loadMission(missionId);
+        if (!mission || mission.status !== "running") return;
+        const step = mission.steps.find((entry) => entry.index === stepIndex);
+        if (!step) return;
+        const count = step.stall_count ?? 0;
+        result = { counted: false, blocked: step.status === "blocked", stall_count: count };
+        if (step.status !== "in_progress") return;
+        if (step.last_stall_checked_at !== undefined && now - step.last_stall_checked_at < windowMs) return;
+        const next = count + 1;
+        const limit = step.max_stalls ?? MISSION_DEFAULT_MAX_STALLS;
+        const why = clip(reason || "진행 없음", 300);
+        step.stall_count = next;
+        step.last_stall_checked_at = now;
+        step.last_guardrail_reason = why;
+        if (next >= limit) {
+          step.status = "blocked";
+          step.replan_required = true;
+          step.latest_update = clip(`멈춤 ${next}/${limit} · 재계획 필요: ${why}`, 500);
+          mission.summary = `재계획 필요 · ${step.index}단계 ${step.title}`;
+          this.queueEscalation(mission.id, step, `멈춤 ${next}회: ${why}`);
+        } else {
+          step.latest_update = clip(`멈춤 감지 ${next}/${limit}: ${why}`, 500);
+        }
+        mission.updated_at = now;
+        this.saveMission(mission);
+        result = { counted: true, blocked: next >= limit, stall_count: next };
+      });
+    } catch {
+      // Rolled back (e.g. version conflict): the next watchdog tick recounts.
+      return { counted: false, blocked: false, stall_count: 0 };
+    }
+    if (result.counted && result.blocked) this.drainPendingCompletionReports();
+    return result;
+  }
+
+  /** Feeds briefing stall signals into the mission steps bound to those tasks. */
+  private recordStalledMissionSteps(stalled: readonly HubBotBriefingStalledTask[], now: number): void {
+    if (!stalled.length) return;
+    const idleByTask = new Map(stalled.map((task) => [task.id, task.idle_minutes]));
+    const rows = this.db.query("SELECT * FROM hubbot_missions WHERE status = 'running'").all() as Array<Record<string, unknown>>;
+    let changed = false;
+    for (const mission of rows.map((row) => this.rowToMission(row))) {
+      for (const step of mission.steps) {
+        if (step.status !== "in_progress" || step.task_id == null) continue;
+        const idle = idleByTask.get(step.task_id);
+        if (idle === undefined) continue;
+        const outcome = this.recordMissionStall(mission.id, step.index, `업무 #${step.task_id} ${idle}분 무응답`, { now });
+        changed = changed || outcome.counted;
+      }
+    }
+    if (changed) safeBroadcastSnapshot(this.host, "recordStalledMissionSteps");
+  }
+
   private applyUpstreamTaskTransition(
     missionId: number,
     taskId: number,
     taskStatus: string,
     latestUpdate: string,
-  ): { touched: boolean; changed: boolean } {
+  ): { touched: boolean; changed: boolean; retrySteps: number[] } {
     for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
       const mission = this.loadMission(missionId);
-      if (!mission || mission.status !== "running") return { touched: false, changed: false };
+      if (!mission || mission.status !== "running") return { touched: false, changed: false, retrySteps: [] };
       let touched = false;
       let changed = false;
+      const retrySteps: number[] = [];
+      const escalations: Array<{ step: HubBotMissionStep; reason: string }> = [];
       for (const step of mission.steps) {
         if (step.task_id == null || step.task_id !== taskId) continue;
         touched = true;
         if (step.status === "done") continue;
         const mapped = mapTaskStatusToStepStatus(taskStatus);
         const update = (latestUpdate ?? "").trim();
-        if (mapped) step.status = mapped;
+        if (mapped === "done" && step.expected_output && !hasSubstantiveOutput(update)) {
+          const reason = clip(`기대 산출물 미충족(${step.expected_output}) — 완료 보고에 결과 내용이 없습니다: "${clip(update, 40)}"`, 500);
+          step.status = "blocked";
+          step.evidence = "";
+          step.last_guardrail_reason = reason;
+          step.latest_update = reason;
+          if (step.attempt < (step.max_attempts ?? MISSION_DEFAULT_MAX_ATTEMPTS)) {
+            // Unbind the rejected task so only the new attempt can finish the step.
+            step.task_id = null;
+            step.room_id = "";
+            retrySteps.push(step.index);
+          } else {
+            step.replan_required = true;
+            escalations.push({ step, reason });
+          }
+          changed = true;
+          continue;
+        }
+        // An escalated step stays blocked until retried or completed with output.
+        const held = step.replan_required === true && (mapped === "in_progress" || mapped === "pending");
+        if (mapped && !held) step.status = mapped;
         if (update) step.latest_update = clip(update, 500);
         if (mapped === "done") {
+          delete step.replan_required;
+          delete step.last_guardrail_reason;
           const evidence = !update || update === "허브봇 미션 단계 실행" ? "완료" : update;
           if (!step.evidence) step.evidence = clip(evidence, 500);
           if (!step.latest_update || step.latest_update === "허브봇 미션 단계 실행") {
@@ -2650,19 +2854,61 @@ export class HubBotOps {
         }
         changed = true;
       }
-      if (!touched) return { touched: false, changed: false };
-      if (!changed) return { touched: true, changed: false };
+      if (!touched) return { touched: false, changed: false, retrySteps: [] };
+      if (!changed) return { touched: true, changed: false, retrySteps: [] };
       mission.updated_at = Date.now();
       try {
-        this.saveMission(mission);
-        return { touched: true, changed: true };
+        // A transaction only when a report must commit together with the block.
+        if (escalations.length) {
+          this.tx(() => {
+            this.saveMission(mission);
+            for (const entry of escalations) this.queueEscalation(mission.id, entry.step, entry.reason);
+          });
+        } else {
+          this.saveMission(mission);
+        }
+        return { touched: true, changed: true, retrySteps };
       } catch (error) {
         if (!(error instanceof HubBotOpsError) || error.code !== "mission_version_conflict" || casAttempt === 2) {
-          return { touched: true, changed: false };
+          return { touched: true, changed: false, retrySteps: [] };
         }
       }
     }
-    return { touched: true, changed: false };
+    return { touched: true, changed: false, retrySteps: [] };
+  }
+
+  /** Redispatches a guardrail-rejected step; a failed redispatch is escalated. */
+  private retryRejectedStep(
+    missionId: number,
+    stepIndex: number,
+    available: HubBotPeerView[],
+    allPeers: HubBotPeerView[],
+    labels: Map<string, string>,
+  ): void {
+    const mission = this.loadMission(missionId);
+    const step = mission?.steps.find((entry) => entry.index === stepIndex);
+    if (!mission || !step) return;
+    try {
+      this.assertStoredMissionGraph(mission);
+      const assignee = this.resolveStepAssignee(mission, step, available, allPeers, labels);
+      this.dispatchStepAttempt(mission.id, step.index, "retry", {
+        assigneeId: assignee.id,
+        assigneeName: assignee.name,
+        description: this.buildStepDispatchDescription(mission, step),
+      });
+    } catch (error) {
+      const attempt = error instanceof HubBotMissionDispatchExecutionError && error.attempt ? error.attempt : step.attempt + 1;
+      this.recordFailedAttempt(mission.id, step.index, attempt, "retry", error);
+      this.tx(() => {
+        const current = this.loadMission(missionId);
+        const target = current?.steps.find((entry) => entry.index === stepIndex);
+        if (!current || !target || target.status !== "blocked") return;
+        target.replan_required = true;
+        current.updated_at = Date.now();
+        this.saveMission(current);
+        this.queueEscalation(current.id, target, clip(`재발송 실패: ${errorMessage(error)}`, 300));
+      });
+    }
   }
 
   /**
@@ -2681,6 +2927,13 @@ export class HubBotOps {
       const upstream = this.applyUpstreamTaskTransition(missionRow.id, taskId, taskStatus, latestUpdate);
       if (!upstream.touched) continue;
       anyChanged = anyChanged || upstream.changed;
+      for (const stepIndex of upstream.retrySteps) {
+        try {
+          this.retryRejectedStep(missionRow.id, stepIndex, available, allPeers, labels);
+        } catch {
+          /* The step is already blocked with its reason; manual retry remains. */
+        }
+      }
       let mission = this.loadMission(missionRow.id);
       if (!mission || mission.status !== "running") continue;
       try {
