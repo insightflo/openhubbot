@@ -405,7 +405,7 @@ class HubController extends ChangeNotifier {
   /// HubBot never joins `_peers`, so the generic peer mute path cannot carry
   /// its `notify_muted`; this mirrors the optimistic/local state until a real
   /// `hubbot` broker peer appears in `_peers` (then that peer is the truth).
-  bool _hubBotNotifyMuted = false;
+  bool _hubBotNotifyMuted = false; String _hubBotNotifyMode = 'all';
 
   /// Built-in HubBot descriptor from the hub snapshot.
   ///
@@ -1299,23 +1299,18 @@ class HubController extends ChangeNotifier {
     return !isMySender(msg.fromId) && !isMySender(toId);
   }
 
-  /// True when alert notifications from [peerId] are muted.
-  bool isPeerNotifyMuted(String peerId) {
-    final trimmed = peerId.trim();
-    if (trimmed.isEmpty) return false;
-    final peer = peerById(trimmed);
-    if (peer != null) return peer.notifyMuted;
-    if (trimmed == 'hubbot') return _hubBotNotifyMuted;
-    return false;
-  }
-
-  /// True when [msg] should trigger a user-facing push notification.
+  /// Effective 4-tier notify mode for [peerId].
+  String peerNotifyMode(String peerId) { final t = peerId.trim(); final p = t.isEmpty ? null : peerById(t); if (p != null) return normalizeNotifyMode(p.notifyMode, notifyMuted: p.notifyMuted); return t == 'hubbot' ? _hubBotNotifyMode : kDefaultNotifyMode; }
+  bool isPeerNotifyMuted(String peerId) => peerNotifyMode(peerId) == 'off';
   bool shouldNotifyForMessage(ChatMessage msg, {required String roomId}) {
-    if (isPeerNotifyMuted(msg.fromId)) return false;
-    if (roomId == 'history' || roomId.startsWith('peer:')) return false;
-    if (isBotToBotMessage(msg, classifiedRoomId: roomId)) return false;
-    if (isMySender(msg.fromId)) return false;
-    return isMySender(msg.toId);
+    if (roomId == 'history' || roomId.startsWith('peer:') || isBotToBotMessage(msg, classifiedRoomId: roomId) || isMySender(msg.fromId) || !isMySender(msg.toId)) return false;
+    final mode = peerNotifyMode(msg.fromId);
+    final isApproval = _approvals.any((a) => a.isPending && a.relayMessageId == msg.id) || msg.text.trimLeft().startsWith('[승인요청 #');
+    if (isApproval) return canDispatchMobileAlert(mode, kind: 'approval');
+    final firstLine = msg.text.split(RegExp(r'\r?\n')).map((l) => l.trim()).firstWhere((l) => l.isNotEmpty, orElse: () => '');
+    if (RegExp(r'^\[(장애|장애해소)\]\s+\S').hasMatch(firstLine)) return canDispatchMobileAlert(mode, kind: firstLine.startsWith('[장애해소]') ? 'incident_resolve' : 'incident_open');
+    final isReply = msg.replyToId != null;
+    return canDispatchMobileAlert(mode, kind: isReply ? 'direct_reply' : 'message', isDirectReply: isReply);
   }
 
   static String _canonicalPeerRoomId(String a, String b) {
@@ -1381,7 +1376,7 @@ class HubController extends ChangeNotifier {
     if (hb == null) return null;
     return hb
         .toVirtualPeerInfo()
-        .copyWith(alias: 'hubbot', notifyMuted: _hubBotNotifyMuted);
+        .copyWith(alias: 'hubbot', notifyMuted: _hubBotNotifyMuted, notifyMode: _hubBotNotifyMode);
   }
 
   List<PeerInfo> roomMembers(String roomId) {
@@ -4371,7 +4366,7 @@ class HubController extends ChangeNotifier {
     // Hydration: when a real `hubbot` peer is present in the peer list, its
     // notify_muted row is the SSOT; otherwise the optimistic local flag stays
     // (the broker keeps HubBot virtual, so absence must not reset the state).
-    if (hubBotIdx >= 0) _hubBotNotifyMuted = _peers[hubBotIdx].notifyMuted;
+    if (hubBotIdx >= 0) { _hubBotNotifyMuted = _peers[hubBotIdx].notifyMuted; _hubBotNotifyMode = _peers[hubBotIdx].notifyMode; }
     _rooms = snap.rooms;
     _tasks = snap.tasks;
     _approvals = snap.approvals;
@@ -6261,86 +6256,49 @@ class HubController extends ChangeNotifier {
   ///
   /// Unlike [togglePeerMute], this does NOT block send/receive — only local and
   /// background alert notifications from this peer are silenced.
-  Future<bool> setPeerNotifyMuted(String peerId, bool muted) async {
+  Future<bool> setPeerNotifyMuted(String peerId, bool muted) => setPeerNotifyMode(peerId, muted ? 'off' : 'all');
+  Future<bool> setPeerNotifyMode(String peerId, String mode) async {
+    final nextMode = normalizeNotifyMode(mode); final muted = nextMode == 'off';
     final idx = _peers.indexWhere((p) => p.id == peerId);
-    if (idx < 0) {
-      if (peerId.trim() == 'hubbot') return _setHubBotNotifyMuted(muted);
-      return false;
-    }
-    final previous = _peers[idx];
-    final optimistic = List<PeerInfo>.from(_peers);
-    optimistic[idx] = previous.copyWith(notifyMuted: muted);
-    _peers = optimistic;
-    notifyListeners();
-
+    if (idx < 0) return peerId.trim() == 'hubbot' ? _setHubBotNotifyMode(nextMode) : false;
+    final previous = _peers[idx]; final optimistic = List<PeerInfo>.from(_peers);
+    optimistic[idx] = previous.copyWith(notifyMuted: muted, notifyMode: nextMode);
+    _peers = optimistic; notifyListeners();
     final c = _client;
     if (c == null) {
       if (isDemoMode) return true;
-      final rollback = List<PeerInfo>.from(_peers);
-      final curIdx = rollback.indexWhere((p) => p.id == peerId);
-      if (curIdx >= 0) {
-        rollback[curIdx] = previous;
-        _peers = rollback;
-        notifyListeners();
-      }
+      final rb = List<PeerInfo>.from(_peers); final ci = rb.indexWhere((p) => p.id == peerId);
+      if (ci >= 0) { rb[ci] = previous; _peers = rb; notifyListeners(); }
       return false;
     }
-
     try {
-      final updated = await c.setPeerNotifyMuted(peerId, muted);
+      final updated = await c.setPeerNotifyMode(peerId, nextMode);
       if (updated != null) {
-        final synced = List<PeerInfo>.from(_peers);
-        final curIdx = synced.indexWhere((p) => p.id == peerId);
-        if (curIdx >= 0) {
-          synced[curIdx] = synced[curIdx].copyWith(
-            notifyMuted: updated.notifyMuted,
-          );
-          _peers = synced;
-          notifyListeners();
-        }
+        final synced = List<PeerInfo>.from(_peers); final ci = synced.indexWhere((p) => p.id == peerId);
+        if (ci >= 0) { synced[ci] = synced[ci].copyWith(notifyMuted: updated.notifyMuted, notifyMode: updated.notifyMode); _peers = synced; notifyListeners(); }
       }
       return true;
     } catch (_) {
-      final rollback = List<PeerInfo>.from(_peers);
-      final curIdx = rollback.indexWhere((p) => p.id == peerId);
-      if (curIdx >= 0) {
-        rollback[curIdx] = previous;
-        _peers = rollback;
-        notifyListeners();
-      }
+      final rb = List<PeerInfo>.from(_peers); final ci = rb.indexWhere((p) => p.id == peerId);
+      if (ci >= 0) { rb[ci] = previous; _peers = rb; notifyListeners(); }
       return false;
     }
   }
-
-  /// Optimistic notify-mute toggle for the virtual HubBot peer.
-  ///
-  /// Updates [_hubBotNotifyMuted] locally, then persists through
-  /// `PATCH /api/peers/hubbot { notify_muted }`; a missing client rolls back
-  /// unless demo mode, and an HTTP failure rolls back and reports false.
-  Future<bool> _setHubBotNotifyMuted(bool muted) async {
-    final previous = _hubBotNotifyMuted;
-    _hubBotNotifyMuted = muted;
-    notifyListeners();
-
+  Future<bool> _setHubBotNotifyMode(String mode) async {
+    final nextMode = normalizeNotifyMode(mode); final muted = nextMode == 'off';
+    final prevMuted = _hubBotNotifyMuted; final prevMode = _hubBotNotifyMode;
+    _hubBotNotifyMuted = muted; _hubBotNotifyMode = nextMode; notifyListeners();
     final c = _client;
     if (c == null) {
       if (isDemoMode) return true;
-      _hubBotNotifyMuted = previous;
-      notifyListeners();
-      return false;
+      _hubBotNotifyMuted = prevMuted; _hubBotNotifyMode = prevMode; notifyListeners(); return false;
     }
     try {
-      // The PATCH response echoes the peer-shaped HubBot view (including the
-      // persisted notify_muted), so the local flag converges on server truth.
-      final confirmed = await c.setPeerNotifyMuted('hubbot', muted);
-      if (confirmed != null && confirmed.id == 'hubbot') {
-        _hubBotNotifyMuted = confirmed.notifyMuted;
-      }
+      final confirmed = await c.setPeerNotifyMode('hubbot', nextMode);
+      if (confirmed != null && confirmed.id == 'hubbot') { _hubBotNotifyMuted = confirmed.notifyMuted; _hubBotNotifyMode = confirmed.notifyMode; }
       return true;
     } catch (_) {
-      _hubBotNotifyMuted = previous;
-      notifyListeners();
-      return false;
+      _hubBotNotifyMuted = prevMuted; _hubBotNotifyMode = prevMode; notifyListeners(); return false;
     }
   }
 

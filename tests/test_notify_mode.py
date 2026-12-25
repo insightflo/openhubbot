@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from tests.test_alerts_stream import SSEClient
+from tests.test_broker_aliases import BROKER_PATH, REPO_ROOT, TOKEN, _create_legacy_db, _free_port
+
+
+class NotifyPolicyUnitTests(unittest.TestCase):
+    """Pure unit checks on broker/notify_policy.ts via bun."""
+
+    def _run_bun(self, script: str) -> dict:
+        proc = subprocess.run(
+            ["bun", "-e", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"bun failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        return json.loads(proc.stdout.strip())
+
+    def test_four_tier_matrix_and_incident_parser(self) -> None:
+        script = r"""
+import {
+  canDispatchNotify,
+  parseIncidentMarker,
+  resolveEffectiveNotifyMode,
+  shouldOpenOfflineIncident,
+} from "./broker/notify_policy.ts";
+
+const modes = ["all", "focus", "decisions", "off"];
+const matrix = {};
+for (const m of modes) {
+  matrix[m] = {
+    approval: canDispatchNotify(m, "approval"),
+    incident_open: canDispatchNotify(m, "incident_open"),
+    incident_resolve: canDispatchNotify(m, "incident_resolve"),
+    daily_briefing: canDispatchNotify(m, "daily_briefing"),
+    task_review: canDispatchNotify(m, "task_review"),
+    schedule_escalation: canDispatchNotify(m, "schedule_escalation"),
+    proactive: canDispatchNotify(m, "proactive"),
+    direct_reply: canDispatchNotify(m, "message", { replyToHuman: true }),
+    first_window_reply: canDispatchNotify(m, "message", { firstBotReplyInHumanWindow: true }),
+    second_window_msg: canDispatchNotify(m, "message", {}),
+    system_msg: canDispatchNotify(m, "message", { firstBotReplyInHumanWindow: true, fromKind: "system" }),
+  };
+}
+
+const parser = {
+  open: parseIncidentMarker("[장애] API-Gateway\n상세 내용"),
+  open_leading_blank: parseIncidentMarker("\n\n[장애] payments db"),
+  resolve: parseIncidentMarker("[장애해소] api-gateway"),
+  reject_code_fence: parseIncidentMarker("```\n[장애] api-gateway\n```"),
+  reject_tilde_fence: parseIncidentMarker("~~~\n[장애] api-gateway\n~~~"),
+  reject_quote: parseIncidentMarker("> [장애] api-gateway"),
+  reject_inline_backtick: parseIncidentMarker("`[장애] api-gateway`"),
+  reject_prose: parseIncidentMarker("참고: [장애] api-gateway 는 예시입니다"),
+  reject_empty_target: parseIncidentMarker("[장애]   "),
+};
+
+const flap = {
+  short: shouldOpenOfflineIncident(1000, 1000 + 60_000, 300_000),
+  exact: shouldOpenOfflineIncident(1000, 1000 + 300_000, 300_000),
+  none: shouldOpenOfflineIncident(null, 500_000, 300_000),
+};
+
+const resolved = {
+  explicit: resolveEffectiveNotifyMode({ notifyMode: "decisions", notifyMuted: true, defaultMode: "all" }),
+  legacy_muted: resolveEffectiveNotifyMode({ notifyMode: null, notifyMuted: true, defaultMode: "all" }),
+  default_inherit: resolveEffectiveNotifyMode({ notifyMode: null, notifyMuted: false, defaultMode: "focus" }),
+};
+
+console.log(JSON.stringify({ matrix, parser, flap, resolved }));
+"""
+        data = self._run_bun(script)
+        m = data["matrix"]
+
+        # all allows everything
+        self.assertTrue(all(m["all"].values()))
+        # off blocks everything including approvals and incidents
+        self.assertFalse(any(m["off"].values()))
+
+        # decisions allows approvals, incidents, briefings, task_review, schedule_escalation
+        for k in ("approval", "incident_open", "incident_resolve", "daily_briefing", "task_review", "schedule_escalation"):
+            self.assertTrue(m["decisions"][k], f"decisions should allow {k}")
+        for k in ("proactive", "direct_reply", "first_window_reply", "second_window_msg", "system_msg"):
+            self.assertFalse(m["decisions"][k], f"decisions should block {k}")
+
+        # focus adds direct replies + first window reply (non-system, non-proactive)
+        for k in ("approval", "incident_open", "incident_resolve", "daily_briefing", "direct_reply", "first_window_reply"):
+            self.assertTrue(m["focus"][k], f"focus should allow {k}")
+        for k in ("proactive", "second_window_msg", "system_msg"):
+            self.assertFalse(m["focus"][k], f"focus should block {k}")
+
+        # parser checks
+        self.assertEqual(data["parser"]["open"]["kind"], "open")
+        self.assertEqual(data["parser"]["open"]["targetKey"], "api-gateway")
+        self.assertEqual(data["parser"]["open_leading_blank"]["targetKey"], "payments db")
+        self.assertEqual(data["parser"]["resolve"]["kind"], "resolve")
+        self.assertEqual(data["parser"]["resolve"]["targetKey"], "api-gateway")
+        for rej in ("reject_code_fence", "reject_tilde_fence", "reject_quote", "reject_inline_backtick", "reject_prose", "reject_empty_target"):
+            self.assertIsNone(data["parser"][rej], f"{rej} should be rejected")
+
+        # flap guard
+        self.assertFalse(data["flap"]["short"])
+        self.assertTrue(data["flap"]["exact"])
+        self.assertFalse(data["flap"]["none"])
+
+        # effective mode resolution
+        self.assertEqual(data["resolved"]["explicit"], "decisions")
+        self.assertEqual(data["resolved"]["legacy_muted"], "off")
+        self.assertEqual(data["resolved"]["default_inherit"], "focus")
+
+
+class NotifyModeIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tempdir.name) / "peers.db"
+        _create_legacy_db(self.db_path)
+        self.streams: list[SSEClient] = []
+        self.process: subprocess.Popen[bytes] | None = None
+        self.start_broker()
+
+    def start_broker(self) -> None:
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        env = dict(
+            os.environ,
+            CLAUDE_PEERS_PORT=str(self.port),
+            CLAUDE_PEERS_DB=str(self.db_path),
+            CLAUDE_PEERS_HUB_TOKEN=TOKEN,
+            CLAUDE_PEERS_STALE_TIMEOUT_MS="60000",
+        )
+        self.process = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                self.fail(f"broker exited: {self.process.communicate()!r}")
+            try:
+                with urllib.request.urlopen(self.base + "/health", timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.02)
+        self.fail("broker did not become healthy")
+
+    def stop_broker(self) -> None:
+        if self.process:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=2)
+            try:
+                self.process.communicate(timeout=1)
+            except Exception:
+                pass
+            self.process = None
+
+    def tearDown(self) -> None:
+        for stream in self.streams:
+            stream.close()
+        self.stop_broker()
+        self.tempdir.cleanup()
+
+    def req(self, method: str, path: str, body: dict | None = None, status: int = 200) -> dict:
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        try:
+            response = urllib.request.urlopen(request, timeout=3)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode()
+            self.assertEqual(exc.code, status, f"{method} {path}: {raw}")
+            return json.loads(raw) if raw else {}
+        raw = response.read().decode()
+        self.assertEqual(response.status, status, f"{method} {path}: {raw}")
+        return json.loads(raw) if raw else {}
+
+    def open_alerts(self) -> SSEClient:
+        stream = SSEClient(f"{self.base}/api/stream?mode=alerts", headers={"Authorization": f"Bearer {TOKEN}"})
+        self.streams.append(stream)
+        ev, payload, _ = stream.next_event()
+        self.assertEqual(ev, "alert_init")
+        for peer in payload["peers"]:
+            self.assertEqual(set(peer.keys()), {"id", "role", "notify_muted"})
+        return stream
+
+    def stored_setting(self, key: str) -> str | None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute("SELECT value FROM hub_settings WHERE key = ?", (key,)).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    def _create_bot(self, alias: str) -> str:
+        res = self.req("POST", "/api/peers", {"alias": alias, "role": "peer"}, status=201)
+        return res["id"]
+
+    def _create_human(self, alias: str = "CEO") -> str:
+        res = self.req("POST", "/api/peers", {"alias": alias, "role": "human"}, status=201)
+        return res["id"]
+
+    def test_hubbot_notify_mode_no_premature_row_and_default_setting(self) -> None:
+        self.assertIsNone(self.stored_setting("hubbot_notify_muted"))
+        self.assertIsNone(self.stored_setting("hubbot_notify_mode"))
+        self.assertIsNone(self.stored_setting("default_notify_mode"))
+
+        settings = self.req("GET", "/api/settings")
+        self.assertEqual(settings["default_notify_mode"], "all")
+
+        hb = self.req("GET", "/api/hubbot/notify-mode")
+        self.assertEqual(hb["notify_mode"], "all")
+        self.assertIs(hb["notify_muted"], False)
+        self.assertIsNone(self.stored_setting("hubbot_notify_muted"))
+        self.assertIsNone(self.stored_setting("hubbot_notify_mode"))
+
+        # Setting default_notify_mode propagates to unset peers & unset hubbot
+        bot_id = self._create_bot("DefaultInheritBot")
+        patched_settings = self.req("PATCH", "/api/settings", {"default_notify_mode": "decisions"})
+        self.assertEqual(patched_settings["default_notify_mode"], "decisions")
+        self.req("PATCH", "/api/settings", {"default_notify_mode": "bogus"}, status=400)
+
+        peers_payload = self.req("GET", "/api/peers")
+        bot = next(p for p in peers_payload["peers"] if p["id"] == bot_id)
+        self.assertEqual(bot["notify_mode"], "decisions")
+        self.assertIs(bot["notify_muted"], False)
+        self.assertEqual(peers_payload["hubbot_peer"]["notify_mode"], "decisions")
+        self.assertIs(peers_payload["hubbot_peer"]["notify_muted"], False)
+
+        # Explicit PATCH /api/hubbot/notify-mode writes both keys and keeps 3-key alert contract
+        patched_hb = self.req("PATCH", "/api/hubbot/notify-mode", {"notify_mode": "off"})
+        self.assertEqual(patched_hb["notify_mode"], "off")
+        self.assertIs(patched_hb["notify_muted"], True)
+        self.assertEqual(self.stored_setting("hubbot_notify_mode"), "off")
+        self.assertEqual(self.stored_setting("hubbot_notify_muted"), "1")
+
+    def test_legacy_patch_and_precedence(self) -> None:
+        bot_id = self._create_bot("LegacyBot")
+        res = self.req("PATCH", f"/api/peers/{bot_id}", {"notify_muted": True})
+        self.assertEqual(res["notify_mode"], "off")
+        self.assertIs(res["notify_muted"], True)
+
+        res = self.req("PATCH", f"/api/peers/{bot_id}", {"notify_muted": False})
+        self.assertEqual(res["notify_mode"], "all")
+        self.assertIs(res["notify_muted"], False)
+
+        # When both are passed, notify_mode wins
+        res = self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "decisions", "notify_muted": True})
+        self.assertEqual(res["notify_mode"], "decisions")
+        self.assertIs(res["notify_muted"], False)
+
+        # alert_peers keeps notify_muted == False for decisions
+        stream = SSEClient(f"{self.base}/api/stream?mode=alerts", headers={"Authorization": f"Bearer {TOKEN}"})
+        self.streams.append(stream)
+        ev, payload, _ = stream.next_event()
+        self.assertEqual(ev, "alert_init")
+        entry = next(p for p in payload["peers"] if p["id"] == bot_id)
+        self.assertEqual(set(entry.keys()), {"id", "role", "notify_muted"})
+        self.assertIs(entry["notify_muted"], False)
+
+        self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "invalid"}, status=400)
+
+    def test_decisions_mode_approvals_briefing_and_off_blocks_sse(self) -> None:
+        human_id = self._create_human()
+        bot_id = self._create_bot("DecisionsBot")
+        self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "decisions"})
+        alerts = self.open_alerts()
+
+        # Regular proactive message suppressed in decisions
+        self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "text": "주기적 진행 보고입니다", "proactive": True,
+        }, status=201)
+        alerts.assert_no_event(0.25)
+
+        # Daily briefing passes in decisions
+        brief = self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "text": "오늘의 일일 브리핑", "daily_briefing": True,
+        }, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["id"], brief["id"])
+
+        # Approval card ALWAYS passes in decisions
+        appr = self.req("POST", "/api/approvals", {
+            "requester_id": bot_id, "target_human_id": human_id, "title": "배포 승인 요청", "summary": "v1.2",
+        }, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertIn(f"[승인요청 #{appr['approval']['id']}]", payload["text"])
+
+        # Now switch to off -> blocks even approval SSE at :10481!
+        self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "off"})
+        ev_p, _, _ = alerts.next_event()
+        self.assertEqual(ev_p, "alert_peers")
+
+        self.req("POST", "/api/approvals", {
+            "requester_id": bot_id, "target_human_id": human_id, "title": "끔 상태 승인", "summary": "blocked",
+        }, status=201)
+        self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "text": "[장애] db-down",
+        }, status=201)
+        alerts.assert_no_event(0.3)
+
+    def test_focus_mode_direct_and_first_reply_window(self) -> None:
+        human_id = self._create_human()
+        bot_id = self._create_bot("FocusBot")
+        self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "focus"})
+        alerts = self.open_alerts()
+        room = f"direct:{bot_id}"
+
+        # Proactive message without prior human msg -> suppressed
+        self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "room_id": room, "text": "자발적 보고", "proactive": True,
+        }, status=201)
+        alerts.assert_no_event(0.25)
+
+        # Human speaks
+        h = self.req("POST", "/api/messages", {
+            "from_id": human_id, "to_id": bot_id, "room_id": room, "text": "현재 상태 알려줘",
+        }, status=201)
+
+        # First bot reply in 15-min window (reply_to_id null) -> allowed!
+        r1 = self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "room_id": room, "text": "정상 가동 중입니다.",
+        }, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["id"], r1["id"])
+
+        # Second bot message in same window (reply_to_id null) -> suppressed!
+        self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "room_id": room, "text": "추가 잡담입니다.",
+        }, status=201)
+        alerts.assert_no_event(0.25)
+
+        # Explicit reply_to_id pointing to human -> allowed!
+        r3 = self.req("POST", "/api/messages", {
+            "from_id": bot_id, "to_id": human_id, "room_id": room, "reply_to_id": h["id"], "text": "명시적 답장입니다.",
+        }, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["id"], r3["id"])
+
+    def test_incident_dedup_across_two_bots_and_reject_spoofed(self) -> None:
+        human_id = self._create_human()
+        bot_a = self._create_bot("WatchBotA")
+        bot_b = self._create_bot("WatchBotB")
+        self.req("PATCH", f"/api/peers/{bot_a}", {"notify_mode": "decisions"})
+        self.req("PATCH", f"/api/peers/{bot_b}", {"notify_mode": "decisions"})
+        alerts = self.open_alerts()
+
+        # Quoted / code-fenced markers are ignored (no incident row, no decisions alert)
+        self.req("POST", "/api/messages", {
+            "from_id": bot_a, "to_id": human_id, "text": "> [장애] fake-db",
+        }, status=201)
+        self.req("POST", "/api/messages", {
+            "from_id": bot_a, "to_id": human_id, "text": "```\n[장애] fake-db-2\n```",
+        }, status=201)
+        alerts.assert_no_event(0.25)
+        self.assertEqual(self.req("GET", "/api/incidents")["incidents"], [])
+
+        # Bot A opens incident -> 1 alert
+        m1 = self.req("POST", "/api/messages", {
+            "from_id": bot_a, "to_id": human_id, "text": "[장애] Payments-DB\n응답 지연",
+        }, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["id"], m1["id"])
+
+        # Bot B repeats same normalized target -> NO second alert
+        self.req("POST", "/api/messages", {
+            "from_id": bot_b, "to_id": human_id, "text": "[장애] payments-db\n여전히 지연",
+        }, status=201)
+        alerts.assert_no_event(0.25)
+
+        open_list = self.req("GET", "/api/incidents?state=open")["incidents"]
+        self.assertEqual(len(open_list), 1)
+        self.assertEqual(open_list[0]["target_key"], "payments-db")
+        self.assertEqual(open_list[0]["opened_by"], bot_a)
+
+        # Bot B resolves -> 1 resolve alert
+        m3 = self.req("POST", "/api/messages", {
+            "from_id": bot_b, "to_id": human_id, "text": "[장애해소] payments-db\n정상 복구",
+        }, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(ev, "message")
+        self.assertEqual(payload["id"], m3["id"])
+
+        # Bot A repeats resolve -> NO duplicate alert
+        self.req("POST", "/api/messages", {
+            "from_id": bot_a, "to_id": human_id, "text": "[장애해소] Payments-DB",
+        }, status=201)
+        alerts.assert_no_event(0.25)
+        self.assertEqual(self.req("GET", "/api/incidents?state=open")["incidents"], [])
+        resolved_list = self.req("GET", "/api/incidents?state=resolved")["incidents"]
+        self.assertEqual(len(resolved_list), 1)
+        self.assertEqual(resolved_list[0]["resolved_by"], bot_b)
+
+    def test_web_four_tier_pill_contract(self) -> None:
+        html = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("ktm-notify-mode-seg", html)
+        self.assertIn("setPeerNotifyMode", html)
+        self.assertIn("syncNotifyModeSegmentedControl", html)
+        self.assertNotIn("<select id=\"ktmNotifyMode", html)
+
+
+if __name__ == "__main__":
+    unittest.main()
