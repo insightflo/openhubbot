@@ -6,8 +6,9 @@ use super::{
     action_preview_lines_with_context, action_summary, action_summary_with_context,
     approval_preflight_error, classify_target_peer, coalesce_actions, denial_message,
     evaluate_action, execute_broker_action, execute_broker_action_with_jobs,
-    is_broker_error_result, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
-    routine_tool_allowed, tool_spec,
+    execute_confirmed_broker_action, is_broker_error_result, is_read_only_inspection_tool,
+    parse_peer_infos, parse_tool_call, routine_tool_allowed, tool_spec, valid_task_priority,
+    valid_task_status,
 };
 use super::{
     TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
@@ -10550,4 +10551,144 @@ fn handoff_decision_and_memory_fields_say_what_to_write() {
     let rule = field("save_shared_memory", "rule");
     assert!(rule.contains("언제(적용 조건)"));
     assert!(rule.contains("왜 그래야 하는지(이유)"));
+}
+
+// ── task values the broker does not have ─────────────────────────────────
+
+/// Regression: HubBot staged `status="cancelled"` for "종결", and the card only
+/// failed with HTTP 400 after the CEO confirmed it.
+#[test]
+fn update_task_rejects_values_the_broker_does_not_have_before_staging() {
+    for status in ["cancelled", "canceled", "all", "hold", "closed"] {
+        let error = parse_tool_call("update_task", &json!({"task_id": 42, "status": status}))
+            .expect_err(status);
+        assert!(error.contains(status), "{error}");
+        assert!(
+            error.contains("queued, in_progress, review, done"),
+            "{error}"
+        );
+        assert!(
+            error.contains("evidence"),
+            "must say how to close it: {error}"
+        );
+    }
+    let error = parse_tool_call("update_task", &json!({"task_id": 42, "priority": "urgent"}))
+        .expect_err("urgent");
+    assert!(error.contains("low, normal, high"), "{error}");
+    for minutes in [0, 14, 1441] {
+        let error = parse_tool_call(
+            "upsert_bot_schedule",
+            &json!({"bot_id": "bot-1", "theme": "t", "title": "t", "why": "w",
+                    "scheduled_at": "2026-12-16T09:00:00+09:00", "duration_min": minutes}),
+        )
+        .expect_err("duration");
+        assert!(error.contains("15~1440"), "{error}");
+    }
+    parse_tool_call(
+        "update_task",
+        &json!({"task_id": 42, "status": "DONE", "priority": "High"}),
+    )
+    .expect("accepted values stay case-insensitive");
+}
+
+/// The broker owns the task vocabulary; this fails when either side drifts.
+#[test]
+fn update_task_vocabulary_matches_the_broker() {
+    let broker = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../broker.remote-hub.ts"),
+    )
+    .expect("broker source");
+    let set = |name: &str| -> Vec<String> {
+        let line = broker
+            .lines()
+            .find(|line| line.starts_with(&format!("const {name} = ")))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        line.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let statuses = set("VALID_TASK_STATUSES");
+    let priorities = set("VALID_TASK_PRIORITIES");
+    assert_eq!(statuses, ["queued", "in_progress", "review", "done"]);
+    assert_eq!(priorities, ["low", "normal", "high"]);
+    assert!(statuses.iter().all(|value| valid_task_status(value)));
+    assert!(priorities.iter().all(|value| valid_task_priority(value)));
+
+    let definition = hubbot_tool_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "update_task")
+        .expect("update_task definition");
+    let schema = definition.parameters["properties"].to_string();
+    for absent in ["cancelled", "urgent"] {
+        assert!(!schema.contains(absent), "schema offers {absent}: {schema}");
+    }
+}
+
+#[test]
+fn done_without_evidence_is_refused_before_the_confirmation_card() {
+    let missing =
+        parse_tool_call("update_task", &json!({"task_id": 42, "status": "done"})).expect("parses");
+    let error = action_preflight_error(&missing, &context(), "human").expect("refused");
+    assert!(
+        error.contains("evidence") && error.contains("review"),
+        "{error}"
+    );
+    let complete = parse_tool_call(
+        "update_task",
+        &json!({"task_id": 42, "status": "done", "evidence": "종결: 대표님 지시 #1234"}),
+    )
+    .expect("parses");
+    assert!(action_preflight_error(&complete, &context(), "human").is_none());
+}
+
+#[tokio::test]
+async fn only_a_confirmed_done_cites_the_confirming_message() {
+    let ctx = context();
+    // Model arguments can never assert the confirmation themselves.
+    let done = parse_tool_call(
+        "update_task",
+        &json!({"task_id": 42, "status": "done", "evidence": "종결: 대표님 지시",
+                "ceo_confirmed": true, "ceo_confirm_message_id": 9}),
+    )
+    .expect("parses");
+    let review = parse_tool_call("update_task", &json!({"task_id": 42, "status": "review"}))
+        .expect("parses");
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "task": {"id": 42}}))).await;
+
+    execute_confirmed_broker_action(&done, &client, &ctx, "human", None, Some(77)).await;
+    execute_confirmed_broker_action(&done, &client, &ctx, "human", None, None).await;
+    execute_confirmed_broker_action(&review, &client, &ctx, "human", None, Some(77)).await;
+    execute_broker_action(&done, &client, &ctx, "human").await;
+
+    let cited = server
+        .requests()
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_str(&request.body).expect("body");
+            assert_eq!(body["actor"], "hubbot");
+            assert!(body.get("ceo_confirmed").is_none());
+            body.get("ceo_confirm_message_id").and_then(Value::as_i64)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cited, [Some(77), None, None, None]);
+}
+
+#[test]
+fn update_task_card_names_the_task() {
+    let ctx = BrokerContext {
+        tasks: vec![json!({"id": 42, "title": "정기 점검 회차", "status": "in_progress"})],
+        ..context()
+    };
+    let peers = parse_peer_infos(&ctx.peers);
+    let args = json!({"task_id": 42, "status": "done", "evidence": "종결: 대표님 지시"});
+    let action = parse_tool_call("update_task", &args).expect("parses");
+    let named = "업무: 정기 점검 회차 (현재 in_progress)";
+    let lines = action_preview_lines_with_context(&action, &peers, Some(&ctx));
+    assert!(lines.iter().any(|line| line == named), "{lines:?}");
+    assert!(lines.iter().any(|line| line == "상태: done"), "{lines:?}");
+    let plain = action_preview_lines_with_context(&action, &peers, None);
+    assert!(!plain.iter().any(|line| line.contains("현재")), "{plain:?}");
 }
