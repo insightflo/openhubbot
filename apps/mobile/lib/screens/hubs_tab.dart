@@ -14,6 +14,7 @@ import '../services/notification_service.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
+import '../widgets/background_alert_status_line.dart';
 import '../widgets/bot_avatar.dart';
 import '../widgets/hub_auth_sheet.dart';
 import '../widgets/kubai_icon.dart';
@@ -1629,13 +1630,7 @@ class _HubsTabState extends State<HubsTab> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                subtitle: Text(
-                  s.t(
-                    '앱을 닫아도 SSE 연결을 유지해 푸시 수신',
-                    'Keep SSE connected so push arrives while closed',
-                  ),
-                  style: const TextStyle(fontSize: 12),
-                ),
+                subtitle: BackgroundAlertStatusLine(enabled: controller.backgroundAlertsEnabled, status: controller.backgroundAlertStatus, isEnglish: s.isEnglish),
                 value: controller.backgroundAlertsEnabled,
                 onChanged: (v) async {
                   await controller.setBackgroundAlertsEnabled(v);

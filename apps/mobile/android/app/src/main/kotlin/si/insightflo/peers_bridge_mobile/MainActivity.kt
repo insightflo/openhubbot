@@ -84,6 +84,11 @@ class MainActivity : FlutterActivity() {
         captureNotificationIntent(intent, dispatchLive = false)
         val bgChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BG_CHANNEL)
         bgAlertsChannel = bgChannel
+        HubAlertService.setStatusListener { snapshot ->
+            runOnUiThread {
+                bgAlertsChannel?.invokeMethod("onStatusChanged", snapshot)
+            }
+        }
         bgChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
@@ -126,6 +131,13 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "isRunning" -> result.success(HubAlertService.isRunning)
+                "getStatus" -> result.success(HubAlertService.getStatusSnapshot(this))
+                "getLastSeenMsgId" -> result.success(HubAlertService.getLastSeenMsgId(this))
+                "setLastSeenMsgId" -> {
+                    val rawId = call.argument<Number>("msgId")?.toLong() ?: 0L
+                    HubAlertService.setLastSeenMsgId(this, rawId)
+                    result.success(true)
+                }
                 "getPermissionStatus" -> {
                     val notifOk = NotificationManagerCompat.from(this).areNotificationsEnabled()
                     val micOk = ContextCompat.checkSelfPermission(
@@ -138,12 +150,16 @@ class MainActivity : FlutterActivity() {
                     } else {
                         true
                     }
+                    val statusSnap = HubAlertService.getStatusSnapshot(this)
                     result.success(
                         mapOf(
                             "notificationsGranted" to notifOk,
                             "micGranted" to micOk,
                             "batteryOptimizationIgnored" to batteryUnrestricted,
                             "backgroundServiceRunning" to HubAlertService.isRunning,
+                            "backgroundAlertState" to (statusSnap["state"] ?: HubAlertConnectionState.STOPPED),
+                            "backgroundAlertLastConnectedAtMs" to (statusSnap["lastConnectedAtMs"] ?: 0L),
+                            "backgroundAlertLastError" to (statusSnap["lastError"] ?: ""),
                         ),
                     )
                 }
@@ -364,6 +380,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         isForeground = false
+        HubAlertService.setStatusListener(null)
         HubAlertService.notifyForegroundChanged(false)
         voiceBridge?.dispose()
         voiceBridge = null
