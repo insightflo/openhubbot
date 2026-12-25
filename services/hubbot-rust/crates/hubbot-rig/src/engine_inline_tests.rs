@@ -15564,6 +15564,7 @@ async fn heartbeat_cancelled_during_generation_never_posts_before_close() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn child_job_of_bot_report_digestion_gets_no_heartbeat() {
+    const CHILD_PROMPT: &str = "자식-후속점검-확인";
     for from_bot_report in [true, false] {
         let llm = MockHttpServer::start(|request| {
             if request.body.contains(HEARTBEAT_MARKER) {
@@ -15582,7 +15583,7 @@ async fn child_job_of_bot_report_digestion_gets_no_heartbeat() {
                     200,
                     openai_response_tool(&[(
                         "start_background_job",
-                        json!({"title": "후속점검-자식", "prompt": "확인해줘"}),
+                        json!({"title": "후속점검-자식", "prompt": CHILD_PROMPT}),
                     )]),
                 )
             }
@@ -15615,13 +15616,24 @@ async fn child_job_of_bot_report_digestion_gets_no_heartbeat() {
 
         assert_eq!(child.title, "후속점검-자식");
         assert_eq!(child.requested_by.as_deref(), Some("bot-x"));
-        // The control run (a normal parent) proves the child is slow enough.
-        // Its parent is fast, so any heartbeat call belongs to the child.
-        assert_eq!(
-            heartbeat_requests(&llm),
-            usize::from(!from_bot_report),
-            "from_bot_report={from_bot_report}"
-        );
+        if from_bot_report {
+            // Neither the bot-report parent nor its child may emit a heartbeat.
+            assert_eq!(heartbeat_requests(&llm), 0, "from_bot_report=true");
+        } else {
+            // The control run proves the child is slow enough to trigger a
+            // heartbeat. Under CI load the normal parent job can also exceed
+            // 40ms and emit its own heartbeat, so count only requests carrying
+            // the child job's prompt.
+            let child_marker = format!("사용자 요청: {CHILD_PROMPT}");
+            let child_heartbeats = llm
+                .requests()
+                .iter()
+                .filter(|request| {
+                    request.body.contains(HEARTBEAT_MARKER) && request.body.contains(&child_marker)
+                })
+                .count();
+            assert_eq!(child_heartbeats, 1, "from_bot_report=false");
+        }
     }
 }
 
