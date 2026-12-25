@@ -3059,6 +3059,7 @@ fn format_closed_facts_context_block(
 ) -> String {
     let focus = RoomFocus::for_room(room_id, &context.tasks);
     [
+        format_today_summary_block(&context.today_summary, redactor),
         format_shared_states_context_block(&context.shared_states, &focus, user_tz, redactor),
         format_recent_done_schedules_block(
             &context.recent_done_schedules,
@@ -3071,6 +3072,57 @@ fn format_closed_facts_context_block(
     .filter(|block| !block.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// Bounded "today" ledger: true totals plus the first few titles per bucket.
+fn format_today_summary_block(summary: &Value, redactor: &SecretRedactor) -> String {
+    const ROWS: usize = 10;
+    let Some(date) = summary.get("date").and_then(Value::as_str) else {
+        return String::new();
+    };
+    let timezone = summary
+        .get("timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("UTC");
+    let mut lines = vec![format!(
+        "[오늘 원장 요약 {} ({}) · 일일 진행 보고의 기준]",
+        clip_chars(date, 10),
+        clip_chars(timezone, 40)
+    )];
+    for (key, label) in [
+        ("done_tasks_today", "오늘 완료 업무"),
+        ("done_schedules_today", "오늘 완료 일정"),
+        ("open_schedules_today", "오늘까지 미완료 일정"),
+    ] {
+        let rows = summary
+            .get(key)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let total = summary
+            .get(format!("{key}_total"))
+            .and_then(Value::as_u64)
+            .unwrap_or(rows.len() as u64);
+        lines.push(format!("- {label}: {total}건"));
+        for row in rows.iter().take(ROWS) {
+            let mut line = String::from("  ·");
+            if let Some(id) = row.get("id").and_then(Value::as_i64) {
+                line.push_str(&format!(" #{id}"));
+            }
+            if let Some(title) = row.get("title").and_then(Value::as_str) {
+                line.push(' ');
+                line.push_str(&clip_chars(
+                    &crate::live_turn::clean_fragment(&redactor.redact(title), usize::MAX),
+                    60,
+                ));
+            }
+            if row.get("overdue").and_then(Value::as_bool) == Some(true) {
+                line.push_str(" (지연)");
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
 }
 
 fn format_recent_done_schedules_block(

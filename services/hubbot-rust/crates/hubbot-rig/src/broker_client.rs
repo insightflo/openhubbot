@@ -165,6 +165,10 @@ pub struct BrokerContext {
     /// Recently completed timeline slots (absent on older brokers).
     #[serde(default)]
     pub recent_done_schedules: Vec<Value>,
+    /// Today's completed/open ledger rows in the user's timezone
+    /// (`Null` on older brokers).
+    #[serde(default)]
+    pub today_summary: Value,
     #[serde(default)]
     pub memories: Vec<Value>,
     #[serde(default)]
@@ -386,6 +390,7 @@ struct RawBrokerContext {
     shared_states: Vec<Value>,
     #[serde(default)]
     recent_done_schedules: Vec<Value>,
+    today_summary: Value,
     memories: Vec<Value>,
     skills: Vec<Value>,
     #[serde(default)]
@@ -442,6 +447,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             direct_rooms: raw.direct_rooms,
             shared_states: raw.shared_states,
             recent_done_schedules: raw.recent_done_schedules,
+            today_summary: raw.today_summary,
             memories: raw.memories,
             skills: raw.skills,
             custom_skills: raw.custom_skills,
@@ -474,6 +480,7 @@ impl Default for BrokerContext {
             direct_rooms: Vec::new(),
             shared_states: Vec::new(),
             recent_done_schedules: Vec::new(),
+            today_summary: Value::Null,
             memories: Vec::new(),
             skills: Vec::new(),
             custom_skills: Vec::new(),

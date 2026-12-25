@@ -764,7 +764,10 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
     def test_task_done_cascades_to_schedule_and_series_but_review_does_not(self) -> None:
         worker = self.create_worker("TaskCascadeWorker")
         parent = self.create_task("cascade parent")
-        schedule = self.create_schedule(worker, title="cascade schedule", task_id=int(parent["id"]))
+        # Past slot: the done cascade leaves future slots (and their series) open.
+        schedule = self.create_schedule(
+            worker, title="cascade schedule", task_id=int(parent["id"]), scheduled_at="2026-02-01T06:00:00Z"
+        )
         series = self.create_series(worker, title="cascade series", task_id=int(parent["id"]))
 
         status, patched_task = self._req("PATCH", f"/api/tasks/{parent['id']}", {"status": "review"})
