@@ -427,6 +427,22 @@ class BriefingQueueBrokerTests(unittest.TestCase):
         self.assertFalse(any("billing-api 500" in s for s in summaries))
         self.assertFalse(any("무음 상태 보고" in s for s in summaries))
 
+    def test_unflagged_self_started_message_is_queued_but_an_answer_is_not(self) -> None:
+        ceo = self.req("POST", "/api/peers", {"alias": "CEO", "role": "human"}, status=201)
+        bot = self.req("POST", "/api/peers", {"alias": "ReportBot", "role": "peer"}, status=201)
+        self.req("PATCH", f"/api/peers/{bot['id']}", {"notify_mode": "decisions"})
+
+        room = f"direct:{bot['id']}"
+
+        def say(sender: str, to: str, text: str) -> None:
+            self.req("POST", "/send-message", {"from_id": sender, "to_id": to, "text": text, "room_id": room}, status=200)
+
+        say(bot["id"], ceo["id"], "표시 없이 먼저 보낸 보고")
+        say(ceo["id"], bot["id"], "지금 어때?")
+        say(bot["id"], ceo["id"], "질문에 대한 답")
+        items = self.req("GET", "/api/hubbot/internal/briefing-items")["items"]
+        self.assertEqual([item["summary"] for item in items], ["표시 없이 먼저 보낸 보고"])
+
     def test_decision_needed_alerts_under_decisions_mode_and_blocks_spoof(self) -> None:
         ceo = self.req("POST", "/api/peers", {"alias": "CEO", "role": "human"}, status=201)
         bot = self.req("POST", "/api/peers", {"alias": "RogueBot", "role": "peer"}, status=201)

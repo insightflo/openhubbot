@@ -29,9 +29,12 @@ export const BRIEFING_DEFAULT_HUB_ID = "default";
 export const BRIEFING_TITLE_MAX = 160;
 export const BRIEFING_SUMMARY_MAX = 600;
 export const BRIEFING_DEDUP_KEY_MAX = 240;
-export const BRIEFING_DEFAULT_LIST_LIMIT = 40;
+/** One day of items must fit, or the oldest ones would wait forever. */
+export const BRIEFING_DEFAULT_LIST_LIMIT = 100;
 export const BRIEFING_MAX_LIST_LIMIT = 100;
 export const BRIEFING_MAX_ACK_IDS = 500;
+/** Unread items leave the queue after two briefings; the original message stays in its room. */
+export const BRIEFING_PENDING_TTL_MS = 48 * 60 * 60_000;
 export const BRIEFING_PROCESSED_TTL_MS = 14 * 86_400_000;
 export const BRIEFING_RETRY_DELAY_MS = 15 * 60_000;
 export const BRIEFING_MAX_RETRIES = 3;
@@ -212,7 +215,7 @@ export function enqueueBriefingItem(
   const title = clipText(rawTitle.replace(/\s+/g, " "), BRIEFING_TITLE_MAX);
   const rawSummary = typeof item.summary === "string" ? item.summary.trim() : "";
   const summary = clipText(rawSummary || title, BRIEFING_SUMMARY_MAX);
-  const expiresAt = optionalPositiveInt(item.expires_at);
+  const expiresAt = optionalPositiveInt(item.expires_at) ?? stamp + BRIEFING_PENDING_TTL_MS;
   const explicitDedup = optionalTrimmed(item.dedup_key, BRIEFING_DEDUP_KEY_MAX);
   const dedupKey = explicitDedup
     ?? `${hubId}:${kind}:${botId ?? ""}:${sourceRoomId ?? ""}:${title}`.slice(0, BRIEFING_DEDUP_KEY_MAX);
