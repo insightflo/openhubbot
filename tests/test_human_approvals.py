@@ -179,15 +179,16 @@ class LiveBrokerTestCase(unittest.TestCase):
         relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
         expected = (
             f"[승인요청 #{approval['id']}] 배포 진행해도 될까요?\n"
+            f"요청한 봇: {approval['requester_alias']}\n"
             "검수 완료\n\n"
             "[선택지]\n"
             "- ✅ 승인\n"
             "- ❌ 거절"
         )
         self.assertEqual(relay["text"], expected)
-        self.assertEqual(relay["from_id"], self.ids["bot_a"])
+        self.assertEqual(relay["from_id"], "hubbot")
         self.assertEqual(relay["to_id"], self.ids["human"])
-        self.assertEqual(relay["room_id"], f"direct:{self.ids['bot_a']}")
+        self.assertEqual(relay["room_id"], "direct:hubbot")
 
     def test_rest_create_approval_with_task_id_routes_card_and_relay_to_task_room(self) -> None:
         _, created_task = self._req(
@@ -422,6 +423,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(
             relay["text"],
             f"[승인요청 #{approval['id']}] Archil 제출용 YouTube 채널 선택\n"
+            f"요청한 봇: {approval['requester_alias']}\n"
             "어느 채널로 제출할까요?\n\n"
             "[선택지]\n"
             "- 인플로(추천)\n"
@@ -784,7 +786,9 @@ class LiveBrokerTestCase(unittest.TestCase):
         _, listing = self._req("GET", "/api/approvals?status=pending", expected=200)
         self.assertEqual(len(listing["approvals"]), 1)
         direct = next(row for row in listing["approvals"] if row["title"].startswith("외부 공개 배포"))
-        self.assertEqual(direct["source_message_id"], direct["relay_message_id"])
+        self.assertEqual(direct["relay_room_id"], "direct:hubbot")
+        source = next(m for m in self._messages() if m["id"] == direct["source_message_id"])
+        self.assertEqual((source["from_id"], source["text"]), (self.ids["bot_a"], direct_text))
         matching_texts = [m for m in self._messages() if m["text"] == direct_text]
         self.assertEqual(len(matching_texts), 1, "direct [승인요청] must not be duplicated")
 

@@ -503,7 +503,9 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         }, status=201)
         ev, payload, _ = alerts.next_event()
         self.assertEqual(ev, "message")
-        self.assertEqual(payload["id"], m1["id"])
+        self.assertNotEqual(payload["id"], m1["id"])
+        self.assertEqual((payload["from_id"], payload["room_id"]), ("hubbot", "direct:hubbot"))
+        self.assertEqual(payload["text"], "[장애] Payments-DB\n보고한 봇: WatchBotA\n응답 지연")
 
         # Bot B repeats same normalized target -> NO second alert
         self.req("POST", "/api/messages", {
@@ -517,12 +519,13 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         self.assertEqual(open_list[0]["opened_by"], bot_a)
 
         # Bot B resolves -> 1 resolve alert
-        m3 = self.req("POST", "/api/messages", {
+        self.req("POST", "/api/messages", {
             "from_id": bot_b, "to_id": human_id, "text": "[장애해소] payments-db\n정상 복구",
         }, status=201)
         ev, payload, _ = alerts.next_event()
         self.assertEqual(ev, "message")
-        self.assertEqual(payload["id"], m3["id"])
+        self.assertEqual(payload["from_id"], "hubbot")
+        self.assertEqual(payload["text"], "[장애해소] payments-db\n보고한 봇: WatchBotB\n정상 복구")
 
         # Bot A repeats resolve -> NO duplicate alert
         self.req("POST", "/api/messages", {
@@ -544,9 +547,65 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         self.req("POST", "/api/messages", {"from_id": muted, "to_id": human_id, "text": "[장애] 결제"}, status=201)
         alerts.assert_no_event(0.25)
         self.assertEqual(self.req("GET", "/api/incidents")["incidents"], [])
-        m = self.req("POST", "/api/messages", {"from_id": audible, "to_id": human_id, "text": "[장애] 결제"}, status=201)
+        self.req("POST", "/api/messages", {"from_id": audible, "to_id": human_id, "text": "[장애] 결제"}, status=201)
         ev, payload, _ = alerts.next_event()
-        self.assertEqual((ev, payload["id"]), ("message", m["id"]))
+        self.assertEqual((ev, payload["text"]), ("message", "[장애] 결제\n보고한 봇: AudibleBot"))
+
+    def test_hubbot_off_leaves_the_reporting_bot_ringing(self) -> None:
+        human_id = self._create_human()
+        bot = self._create_bot("WatchBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "decisions"})
+        self.req("PATCH", "/api/peers/hubbot", {"notify_mode": "off"})
+        alerts = self.open_alerts()
+        m = self.req("POST", "/api/messages", {"from_id": bot, "to_id": human_id, "text": "[장애] 결제"}, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual((ev, payload["id"], payload["from_id"]), ("message", m["id"], bot))
+        card = self.req("POST", "/api/approvals", {"requester_id": bot, "title": "배포"}, status=201)["approval"]
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual((payload["id"], payload["from_id"]), (card["relay_message_id"], bot))
+
+    def test_explicit_request_text_rings_once_as_a_hubbot_card(self) -> None:
+        human_id = self._create_human()
+        bot = self._create_bot("AskBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "focus"})
+        alerts = self.open_alerts()
+        self.req("POST", "/send-message", {
+            "from_id": bot, "to_id": human_id, "text": "[승인요청] 배포할까요?\n검수 완료",
+        })
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual((ev, payload["from_id"], payload["room_id"]), ("message", "hubbot", "direct:hubbot"))
+        self.assertIn("요청한 봇: AskBot", payload["text"])
+        alerts.assert_no_event(0.25)
+        # The bot's own text already became a card, so it must not wait for the briefing too.
+        self.assertEqual(self.req("GET", "/api/hubbot/internal/briefing-items")["items"], [])
+
+    def test_decision_on_hubbot_card_does_not_open_the_bots_reply_window(self) -> None:
+        human_id = self._create_human()
+        bot = self._create_bot("AskBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "focus"})
+        alerts = self.open_alerts()
+        card = self.req("POST", "/api/approvals", {"requester_id": bot, "title": "배포"}, status=201)["approval"]
+        self.assertEqual(alerts.next_event()[1]["from_id"], "hubbot")
+        note_id = self.req("POST", f"/api/approvals/{card['id']}/decide", {
+            "decision": "approved", "decided_by": human_id,
+        })["message_id"]
+        note = next(m for m in self.req("GET", "/api/messages?limit=50")["messages"] if m["id"] == note_id)
+        self.assertEqual((note["to_id"], note["room_id"]), (bot, f"direct:{bot}"))
+        self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "네, 배포를 시작합니다.",
+                                           "room_id": f"direct:{bot}"})
+        self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "배포가 끝났습니다.",
+                                           "room_id": f"direct:{bot}", "reply_to_id": note_id})
+        alerts.assert_no_event(0.4)
+
+        # Once the human writes to the bot, it answers and asks under its own name.
+        self.req("POST", "/api/messages", {"from_id": human_id, "to_id": bot, "text": "잘 됐어?",
+                                           "room_id": f"direct:{bot}"}, status=201)
+        self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "네, 잘 됐습니다.",
+                                           "room_id": f"direct:{bot}"})
+        self.assertEqual(alerts.next_event()[1]["text"], "네, 잘 됐습니다.")
+        self.req("POST", "/api/approvals", {"requester_id": bot, "title": "다음 단계"}, status=201)
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual((payload["from_id"], payload["room_id"]), (bot, f"direct:{bot}"))
 
     def test_stale_open_incident_rings_again_and_unknown_resolve_rings_once(self) -> None:
         human_id = self._create_human()
@@ -558,7 +617,7 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
             return self.req("POST", "/api/messages", {"from_id": bot, "to_id": human_id, "text": text}, status=201)["id"]
 
         first = send("[장애] 검색")
-        self.assertEqual(alerts.next_event()[1]["id"], first)
+        self.assertGreater(alerts.next_event()[1]["id"], first)
         send("[장애] 검색")
         alerts.assert_no_event(0.25)
         conn = sqlite3.connect(self.db_path)
@@ -570,10 +629,10 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         finally:
             conn.close()
         again = send("[장애] 검색")
-        self.assertEqual(alerts.next_event()[1]["id"], again)
+        self.assertGreater(alerts.next_event()[1]["id"], again)
 
         unknown = send("[장애해소] 이름이 다른 서비스")
-        self.assertEqual(alerts.next_event()[1]["id"], unknown)
+        self.assertGreater(alerts.next_event()[1]["id"], unknown)
         send("[장애해소] 이름이 다른 서비스")
         alerts.assert_no_event(0.25)
 
