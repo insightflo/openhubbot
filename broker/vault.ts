@@ -15,6 +15,7 @@ import {
   createHash,
   createHmac,
   randomBytes,
+  scryptSync,
   timingSafeEqual,
 } from "node:crypto";
 import https from "node:https";
@@ -40,6 +41,17 @@ export const VAULT_MAX_VALUE_BYTES = 8192;
 export const VAULT_PROXY_MIN_SECRET_CHARS = 16;
 export const VAULT_PROXY_MAX_RESPONSE_BYTES = 1024 * 1024;
 export const VAULT_PROXY_MAX_RETURN_CHARS = 256 * 1024;
+
+export const VAULT_ADMIN_KEY_MIN_LENGTH = 16;
+export const VAULT_ADMIN_KEY_MAX_LENGTH = 512;
+const VAULT_ADMIN_KEY_BODY_MAX_BYTES = 4096;
+const VAULT_SCRYPT_ALGO = "scrypt";
+const VAULT_SCRYPT_N = 16384;
+const VAULT_SCRYPT_R = 8;
+const VAULT_SCRYPT_P = 1;
+const VAULT_SCRYPT_KEYLEN = 64;
+const VAULT_SCRYPT_SALT_BYTES = 16;
+const VAULT_SCRYPT_MAXMEM = 64 * 1024 * 1024;
 
 const VAULT_SESSION_TTL_MS = 30 * 60_000;
 const VAULT_RATE_LIMIT_WINDOW_MS = 5 * 60_000;
@@ -170,6 +182,103 @@ function sha256Buffer(value: string): Buffer {
 
 function constantTimeEqualStrings(a: string, b: string): boolean {
   return timingSafeEqual(sha256Buffer(a), sha256Buffer(b));
+}
+
+export type VaultAdminKeySource = "env" | "db" | "none";
+export type VaultMasterKeyState = "ready" | "missing" | "invalid" | "mismatch";
+
+export interface VaultAdminKeyRow {
+  hub_id: string;
+  algo: string;
+  salt_b64: string;
+  hash_b64: string;
+  params_json: string;
+  updated_at: string;
+  updated_by: string;
+}
+
+interface ScryptParams {
+  N: number;
+  r: number;
+  p: number;
+  keylen: number;
+}
+
+function parseScryptParams(raw: string): ScryptParams | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return null;
+    const N = Number(parsed.N);
+    const r = Number(parsed.r);
+    const p = Number(parsed.p);
+    const keylen = Number(parsed.keylen ?? VAULT_SCRYPT_KEYLEN);
+    if (!Number.isInteger(N) || N !== VAULT_SCRYPT_N) return null;
+    if (!Number.isInteger(r) || r !== VAULT_SCRYPT_R) return null;
+    if (!Number.isInteger(p) || p !== VAULT_SCRYPT_P) return null;
+    if (!Number.isInteger(keylen) || keylen !== VAULT_SCRYPT_KEYLEN) return null;
+    return { N, r, p, keylen };
+  } catch {
+    return null;
+  }
+}
+
+function isValidDbAdminKeyRow(row: VaultAdminKeyRow | null): row is VaultAdminKeyRow {
+  if (!row || row.algo !== VAULT_SCRYPT_ALGO) return false;
+  if (!parseScryptParams(row.params_json)) return false;
+  try {
+    const salt = Buffer.from(row.salt_b64 || "", "base64");
+    const hash = Buffer.from(row.hash_b64 || "", "base64");
+    return salt.length === VAULT_SCRYPT_SALT_BYTES && hash.length === VAULT_SCRYPT_KEYLEN;
+  } catch {
+    return false;
+  }
+}
+
+function hashAdminKeyScrypt(raw: string): {
+  algo: string;
+  salt_b64: string;
+  hash_b64: string;
+  params_json: string;
+} {
+  const salt = randomBytes(VAULT_SCRYPT_SALT_BYTES);
+  const derived = scryptSync(raw, salt, VAULT_SCRYPT_KEYLEN, {
+    N: VAULT_SCRYPT_N,
+    r: VAULT_SCRYPT_R,
+    p: VAULT_SCRYPT_P,
+    maxmem: VAULT_SCRYPT_MAXMEM,
+  });
+  return {
+    algo: VAULT_SCRYPT_ALGO,
+    salt_b64: salt.toString("base64"),
+    hash_b64: derived.toString("base64"),
+    params_json: JSON.stringify({
+      N: VAULT_SCRYPT_N,
+      r: VAULT_SCRYPT_R,
+      p: VAULT_SCRYPT_P,
+      keylen: VAULT_SCRYPT_KEYLEN,
+    }),
+  };
+}
+
+function verifyAdminKeyScrypt(raw: string, row: VaultAdminKeyRow): boolean {
+  if (!raw || raw.length > VAULT_ADMIN_KEY_MAX_LENGTH) return false;
+  if (!isValidDbAdminKeyRow(row)) return false;
+  const params = parseScryptParams(row.params_json);
+  if (!params) return false;
+  try {
+    const salt = Buffer.from(row.salt_b64, "base64");
+    const expected = Buffer.from(row.hash_b64, "base64");
+    const derived = scryptSync(raw, salt, params.keylen, {
+      N: params.N,
+      r: params.r,
+      p: params.p,
+      maxmem: VAULT_SCRYPT_MAXMEM,
+    });
+    if (derived.length !== expected.length) return false;
+    return timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -522,6 +631,17 @@ export function ensureVaultSchema(db: Database): void {
     )
   `);
   db.run("CREATE INDEX IF NOT EXISTS idx_secret_vault_audit_hub ON secret_vault_audit(hub_id, id DESC)");
+  db.run(`
+    CREATE TABLE IF NOT EXISTS secret_vault_admin_keys (
+      hub_id TEXT PRIMARY KEY,
+      algo TEXT NOT NULL,
+      salt_b64 TEXT NOT NULL,
+      hash_b64 TEXT NOT NULL,
+      params_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      updated_by TEXT NOT NULL
+    )
+  `);
 }
 
 // --- Default hardened transport (DNS-pinned, TLS 443 only) --------------------
@@ -772,20 +892,213 @@ export function createVaultModule(deps: VaultModuleDeps) {
     return (env[VAULT_MASTER_KEY_ENV] ?? "").trim();
   }
 
-  function checkPreconditions(): void {
-    const token = hubToken();
-    if (!token) throw new VaultHttpError(503, "vault_unconfigured", "Vault requires HUB_TOKEN");
-    const admin = adminKey();
-    if (!admin || admin.length < 16) {
-      throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key is missing or too short");
+  function getDbDir(): string {
+    return deps.dbDir ?? dirname(typeof (db as unknown as { filename?: string }).filename === "string"
+      ? String((db as unknown as { filename?: string }).filename)
+      : "peers.db");
+  }
+
+  function readMasterKeyFileRaw(): string | null {
+    const keyPath = join(getDbDir(), VAULT_KEY_FILE_NAME);
+    try {
+      return readFileSync(keyPath, "utf8");
+    } catch {
+      return null;
     }
-    if (constantTimeEqualStrings(admin, token)) {
-      throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key must differ from HUB_TOKEN");
+  }
+
+  function getAdminKeyState(): {
+    source: VaultAdminKeySource;
+    updatedAt: string | null;
+    dbRecord: VaultAdminKeyRow | null;
+  } {
+    const envAdmin = adminKey();
+    if (envAdmin) {
+      return { source: "env", updatedAt: null, dbRecord: null };
+    }
+    const row = db.query(
+      "SELECT hub_id, algo, salt_b64, hash_b64, params_json, updated_at, updated_by FROM secret_vault_admin_keys WHERE hub_id = ?",
+    ).get(hubId) as VaultAdminKeyRow | null;
+    if (row) {
+      return { source: "db", updatedAt: row.updated_at, dbRecord: row };
+    }
+    return { source: "none", updatedAt: null, dbRecord: null };
+  }
+
+  function verifyAdminKey(provided: string): boolean {
+    if (typeof provided !== "string" || !provided) return false;
+    const state = getAdminKeyState();
+    if (state.source === "env") {
+      return constantTimeEqualStrings(provided, adminKey());
+    }
+    if (state.source === "db" && state.dbRecord) {
+      return verifyAdminKeyScrypt(provided.trim(), state.dbRecord);
+    }
+    return false;
+  }
+
+  function envAdminKeyValidationReason(): string | null {
+    const token = hubToken();
+    const admin = adminKey();
+    if (!admin || admin.length < VAULT_ADMIN_KEY_MIN_LENGTH) {
+      return "env_admin_key_too_short";
+    }
+    if (token && constantTimeEqualStrings(admin, token)) {
+      return "env_admin_key_matches_hub_token";
     }
     const master = masterRaw();
     if (master && constantTimeEqualStrings(admin, master)) {
-      throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key must differ from master key");
+      return "env_admin_key_matches_master_key";
     }
+    return null;
+  }
+
+  function inspectMasterKeyState(): VaultMasterKeyState {
+    const master = masterRaw();
+    const existingFingerprint = getSetting(VAULT_KEY_FINGERPRINT_SETTING);
+    const entriesCount = countEntries();
+    if (master) {
+      const key = parseMasterKey(master);
+      if (!key) return "invalid";
+      const fp = fingerprintForKey(key);
+      if (existingFingerprint && existingFingerprint !== fp) return "mismatch";
+      if (!existingFingerprint && entriesCount > 0) return "mismatch";
+      return "ready";
+    }
+    const fileContents = readMasterKeyFileRaw();
+    if (fileContents !== null) {
+      const key = parseMasterKey(fileContents);
+      if (!key) return "invalid";
+      const fp = fingerprintForKey(key);
+      if (existingFingerprint && existingFingerprint !== fp) return "mismatch";
+      if (!existingFingerprint && entriesCount > 0) return "mismatch";
+      return "ready";
+    }
+    if (entriesCount > 0 || existingFingerprint) return "missing";
+    return "ready";
+  }
+
+  function validateNewAdminKeyInput(body: Record<string, unknown>, opts: { requireConfirm?: boolean } = {}): string {
+    const rawNew = body.new_admin_key;
+    if (typeof rawNew !== "string") {
+      throw new VaultHttpError(400, "invalid_admin_key", "new_admin_key is required");
+    }
+    const newKey = rawNew.trim();
+    if (newKey.length < VAULT_ADMIN_KEY_MIN_LENGTH) {
+      throw new VaultHttpError(400, "admin_key_too_short", `Admin key must be at least ${VAULT_ADMIN_KEY_MIN_LENGTH} characters`);
+    }
+    if (newKey.length > VAULT_ADMIN_KEY_MAX_LENGTH) {
+      throw new VaultHttpError(400, "admin_key_too_long", `Admin key must be at most ${VAULT_ADMIN_KEY_MAX_LENGTH} characters`);
+    }
+    if (Object.hasOwn(body, "confirm_admin_key") || opts.requireConfirm) {
+      const rawConfirm = body.confirm_admin_key;
+      if (typeof rawConfirm !== "string") {
+        throw new VaultHttpError(400, "admin_key_mismatch", "confirm_admin_key does not match new_admin_key");
+      }
+      const confirmKey = rawConfirm.trim();
+      if (!constantTimeEqualStrings(newKey, confirmKey)) {
+        throw new VaultHttpError(400, "admin_key_mismatch", "confirm_admin_key does not match new_admin_key");
+      }
+    }
+    const token = hubToken();
+    if (token && constantTimeEqualStrings(newKey, token)) {
+      throw new VaultHttpError(400, "admin_key_matches_hub_token", "Admin key must differ from HUB_TOKEN");
+    }
+    const master = masterRaw();
+    if (master && constantTimeEqualStrings(newKey, master)) {
+      throw new VaultHttpError(400, "admin_key_matches_master_key", "Admin key must differ from master key");
+    }
+    const fileMaster = readMasterKeyFileRaw();
+    if (fileMaster && fileMaster.trim() && constantTimeEqualStrings(newKey, fileMaster.trim())) {
+      throw new VaultHttpError(400, "admin_key_matches_master_key", "Admin key must differ from master key");
+    }
+    return newKey;
+  }
+
+  function adminKeyStatusPayload(): Record<string, unknown> {
+    const hubTokenReady = Boolean(hubToken());
+    const masterKeyState = inspectMasterKeyState();
+    const state = getAdminKeyState();
+    let configured = false;
+    let canSetup = false;
+    let canChange = false;
+    let reason: string | undefined;
+
+    if (state.source === "env") {
+      const envReason = envAdminKeyValidationReason();
+      if (!hubTokenReady) {
+        reason = "hub_token_missing";
+      } else if (envReason) {
+        reason = envReason;
+      } else if (masterKeyState !== "ready") {
+        reason = `master_key_${masterKeyState}`;
+      } else {
+        configured = true;
+        reason = "env_locked";
+      }
+    } else if (state.source === "db") {
+      const dbValid = isValidDbAdminKeyRow(state.dbRecord);
+      if (!hubTokenReady) {
+        reason = "hub_token_missing";
+      } else if (!dbValid) {
+        reason = "db_admin_key_invalid";
+      } else if (masterKeyState !== "ready") {
+        reason = `master_key_${masterKeyState}`;
+      } else {
+        configured = true;
+        canChange = true;
+      }
+    } else {
+      if (!hubTokenReady) {
+        reason = "hub_token_missing";
+      } else if (masterKeyState !== "ready") {
+        reason = `master_key_${masterKeyState}`;
+      } else {
+        canSetup = true;
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      ok: true,
+      configured,
+      source: state.source,
+      min_length: VAULT_ADMIN_KEY_MIN_LENGTH,
+      max_length: VAULT_ADMIN_KEY_MAX_LENGTH,
+      can_setup: canSetup,
+      can_change: canChange,
+      master_key_state: masterKeyState,
+      hub_token_ready: hubTokenReady,
+      updated_at: state.updatedAt,
+    };
+    if (reason) payload.reason = reason;
+    return payload;
+  }
+
+  function checkPreconditions(): void {
+    const token = hubToken();
+    if (!token) throw new VaultHttpError(503, "vault_unconfigured", "Vault requires HUB_TOKEN");
+    const state = getAdminKeyState();
+    if (state.source === "none") {
+      throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key is missing or too short");
+    }
+    if (state.source === "env") {
+      const admin = adminKey();
+      if (!admin || admin.length < VAULT_ADMIN_KEY_MIN_LENGTH) {
+        throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key is missing or too short");
+      }
+      if (constantTimeEqualStrings(admin, token)) {
+        throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key must differ from HUB_TOKEN");
+      }
+      const master = masterRaw();
+      if (master && constantTimeEqualStrings(admin, master)) {
+        throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key must differ from master key");
+      }
+    } else if (state.source === "db") {
+      if (!isValidDbAdminKeyRow(state.dbRecord)) {
+        throw new VaultHttpError(503, "vault_unconfigured", "Vault admin key record is invalid");
+      }
+    }
+    const master = masterRaw();
     if (master && !parseMasterKey(master)) {
       throw new VaultHttpError(503, "vault_unconfigured", "Vault master key format is invalid");
     }
@@ -823,9 +1136,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
       key = parseMasterKey(master);
       if (!key) throw new VaultHttpError(503, "vault_unconfigured", "Vault master key format is invalid");
     } else {
-      const dbDir = deps.dbDir ?? dirname(typeof (db as unknown as { filename?: string }).filename === "string"
-        ? String((db as unknown as { filename?: string }).filename)
-        : "peers.db");
+      const dbDir = getDbDir();
       const keyPath = join(dbDir, VAULT_KEY_FILE_NAME);
       let fileContents: string | null = null;
       try {
@@ -1299,7 +1610,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
     if (!token) {
       return Response.json({ error: "vault_human_auth_required", message: "Vault human authentication required" }, { status: 403 });
     }
-    if (verifySessionToken(token) || constantTimeEqualStrings(token, adminKey())) {
+    if (verifySessionToken(token) || verifyAdminKey(token)) {
       clearFailures(ip);
       return null;
     }
@@ -1741,6 +2052,7 @@ export function createVaultModule(deps: VaultModuleDeps) {
   // --- Redaction helpers ------------------------------------------------------
 
   function collectSecretsForRedaction(): string[] {
+    if (countEntries() === 0) return [];
     try {
       const { key } = resolveMasterKey();
       const rows = db.query("SELECT * FROM secret_vault_entries WHERE hub_id = ?").all(hubId) as VaultEntryRow[];
@@ -1763,11 +2075,27 @@ export function createVaultModule(deps: VaultModuleDeps) {
 
   // --- HTTP route handling ----------------------------------------------------
 
-  async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
+  async function readJsonBody(req: Request, maxBytes?: number): Promise<Record<string, unknown>> {
     let parsed: unknown;
     try {
-      parsed = await req.json();
-    } catch {
+      if (maxBytes && maxBytes > 0) {
+        const lenHeader = req.headers.get("content-length");
+        if (lenHeader) {
+          const declared = Number(lenHeader);
+          if (Number.isFinite(declared) && declared > maxBytes) {
+            throw new VaultHttpError(413, "payload_too_large", "Request body is too large");
+          }
+        }
+        const raw = await req.text();
+        if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+          throw new VaultHttpError(413, "payload_too_large", "Request body is too large");
+        }
+        parsed = JSON.parse(raw);
+      } else {
+        parsed = await req.json();
+      }
+    } catch (error) {
+      if (error instanceof VaultHttpError) throw error;
       throw new VaultHttpError(400, "invalid_request", "Expected a JSON object");
     }
     if (!isPlainObject(parsed)) throw new VaultHttpError(400, "invalid_request", "Expected a JSON object");
@@ -1791,6 +2119,144 @@ export function createVaultModule(deps: VaultModuleDeps) {
 
   async function handleRoute(req: Request, url: URL, path: string, method: string): Promise<Response | null> {
     if (!path.startsWith("/api/vault/")) return null;
+
+    // Operator-authenticated admin-key lifecycle routes run BEFORE
+    // Vault human-auth and fail-closed preconditions so Web UI can inspect
+    // status and perform initial setup when source === "none".
+    try {
+      if (method === "GET" && path === "/api/vault/admin-key/status") {
+        return Response.json(adminKeyStatusPayload(), {
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+      if (method === "POST" && path === "/api/vault/admin-key/setup") {
+        const ip = sourceIp(req);
+        if (isRateLimited(ip)) {
+          return Response.json({ error: "rate_limited", message: "Too many failed vault auth attempts" }, { status: 429 });
+        }
+        const state = getAdminKeyState();
+        if (state.source === "env") {
+          throw new VaultHttpError(409, "vault_admin_key_env_locked", "Vault admin key is managed by environment variable");
+        }
+        if (state.source === "db") {
+          throw new VaultHttpError(409, "vault_admin_key_already_configured", "Vault admin key is already configured");
+        }
+        if (!hubToken()) {
+          throw new VaultHttpError(503, "vault_unconfigured", "Vault requires HUB_TOKEN");
+        }
+        const masterState = inspectMasterKeyState();
+        if (masterState === "invalid") {
+          throw new VaultHttpError(503, "vault_unconfigured", "Vault master key format is invalid");
+        }
+        if (masterState === "missing" || masterState === "mismatch") {
+          throw new VaultHttpError(503, "vault_key_mismatch", "Vault master key is missing or mismatched");
+        }
+        const body = await readJsonBody(req, VAULT_ADMIN_KEY_BODY_MAX_BYTES);
+        const newKey = validateNewAdminKeyInput(body);
+        const hashed = hashAdminKeyScrypt(newKey);
+        const ts = nowIso();
+        const inserted = db.transaction(() => {
+          const res = db.run(
+            `INSERT OR IGNORE INTO secret_vault_admin_keys
+             (hub_id, algo, salt_b64, hash_b64, params_json, updated_at, updated_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [hubId, hashed.algo, hashed.salt_b64, hashed.hash_b64, hashed.params_json, ts, "human"],
+          );
+          return Number(res.changes) || 0;
+        })();
+        if (inserted !== 1) {
+          throw new VaultHttpError(409, "vault_admin_key_already_configured", "Vault admin key is already configured");
+        }
+        clearFailures(ip);
+        audit({ action: "admin_key_setup", actor: "human", detail: "source=db" });
+        const issued = issueSessionToken();
+        return Response.json(
+          { ok: true, source: "db", token: issued.token, expires_at: issued.expires_at },
+          { status: 201, headers: { "Cache-Control": "no-store" } },
+        );
+      }
+      if (method === "POST" && path === "/api/vault/admin-key/change") {
+        const ip = sourceIp(req);
+        if (isRateLimited(ip)) {
+          return Response.json({ error: "rate_limited", message: "Too many failed vault auth attempts" }, { status: 429 });
+        }
+        const state = getAdminKeyState();
+        if (state.source === "env") {
+          throw new VaultHttpError(409, "vault_admin_key_env_locked", "Vault admin key is managed by environment variable");
+        }
+        if (state.source === "none" || !state.dbRecord) {
+          throw new VaultHttpError(409, "vault_admin_key_not_configured", "Vault admin key is not configured");
+        }
+        if (!hubToken()) {
+          throw new VaultHttpError(503, "vault_unconfigured", "Vault requires HUB_TOKEN");
+        }
+        const masterState = inspectMasterKeyState();
+        if (masterState === "invalid") {
+          throw new VaultHttpError(503, "vault_unconfigured", "Vault master key format is invalid");
+        }
+        if (masterState === "missing" || masterState === "mismatch") {
+          throw new VaultHttpError(503, "vault_key_mismatch", "Vault master key is missing or mismatched");
+        }
+        const body = await readJsonBody(req, VAULT_ADMIN_KEY_BODY_MAX_BYTES);
+        const currentKey = typeof body.current_admin_key === "string" ? body.current_admin_key.trim() : "";
+        if (!currentKey || currentKey.length > VAULT_ADMIN_KEY_MAX_LENGTH || !verifyAdminKeyScrypt(currentKey, state.dbRecord)) {
+          recordFailure(ip);
+          return Response.json(
+            {
+              error: "vault_human_auth_required",
+              message: "Current admin key is invalid",
+              admin_key_source: "db",
+            },
+            { status: 403 },
+          );
+        }
+        const newKey = validateNewAdminKeyInput(body);
+        if (constantTimeEqualStrings(newKey, currentKey)) {
+          throw new VaultHttpError(400, "same_as_current", "New admin key must differ from current admin key");
+        }
+        const hashed = hashAdminKeyScrypt(newKey);
+        const ts = nowIso();
+        const prevHash = state.dbRecord.hash_b64;
+        const updated = db.transaction(() => {
+          const res = db.run(
+            `UPDATE secret_vault_admin_keys
+             SET algo = ?, salt_b64 = ?, hash_b64 = ?, params_json = ?, updated_at = ?, updated_by = ?
+             WHERE hub_id = ? AND hash_b64 = ?`,
+            [hashed.algo, hashed.salt_b64, hashed.hash_b64, hashed.params_json, ts, "human", hubId, prevHash],
+          );
+          return Number(res.changes) || 0;
+        })();
+        if (updated !== 1) {
+          throw new VaultHttpError(409, "vault_admin_key_conflict", "Vault admin key was modified concurrently");
+        }
+        activeSessions.clear();
+        clearFailures(ip);
+        audit({ action: "admin_key_change", actor: "human", detail: "source=db" });
+        const issued = issueSessionToken();
+        return Response.json(
+          { ok: true, source: "db", token: issued.token, expires_at: issued.expires_at },
+          { headers: { "Cache-Control": "no-store" } },
+        );
+      }
+    } catch (error) {
+      if (error instanceof VaultHttpError) return vaultHttpErrorResponse(error);
+      throw error;
+    }
+
+    if (method === "POST" && path === "/api/vault/unlock") {
+      const state = getAdminKeyState();
+      if (state.source === "none") {
+        return Response.json(
+          {
+            error: "vault_unconfigured",
+            message: "Vault admin key is missing or too short",
+            admin_key_source: "none",
+          },
+          { status: 503 },
+        );
+      }
+    }
+
     try {
       checkPreconditions();
       resolveMasterKey();
@@ -1806,15 +2272,23 @@ export function createVaultModule(deps: VaultModuleDeps) {
         if (isRateLimited(ip)) {
           return Response.json({ error: "rate_limited", message: "Too many failed vault auth attempts" }, { status: 429 });
         }
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, VAULT_ADMIN_KEY_BODY_MAX_BYTES);
         const provided = typeof body.admin_key === "string" ? body.admin_key : "";
-        if (!constantTimeEqualStrings(provided, adminKey())) {
+        const adminState = getAdminKeyState();
+        if (!verifyAdminKey(provided)) {
           recordFailure(ip);
-          return Response.json({ error: "vault_human_auth_required", message: "Invalid admin_key" }, { status: 403 });
+          return Response.json(
+            {
+              error: "vault_human_auth_required",
+              message: "Invalid admin_key",
+              admin_key_source: adminState.source,
+            },
+            { status: 403 },
+          );
         }
         clearFailures(ip);
         const issued = issueSessionToken();
-        return Response.json({ ok: true, token: issued.token, expires_at: issued.expires_at });
+        return Response.json({ ok: true, token: issued.token, expires_at: issued.expires_at, source: adminState.source });
       }
 
       // Pattern A/B bot-key routes (must run before the human auth gate).
@@ -2018,6 +2492,8 @@ export function createVaultModule(deps: VaultModuleDeps) {
     hubId,
     ensureSchema: () => ensureVaultSchema(db),
     resolveMasterKey,
+    getAdminKeyState,
+    inspectMasterKeyState,
     requireHumanAuth,
     requireVaultHumanAuth: requireHumanAuth,
     requireBotAuth,

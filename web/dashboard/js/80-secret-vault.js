@@ -1,16 +1,20 @@
 // Phase 2 Track 3: Secret Vault admin UI (in-memory admin session only).
 // Never persists the Vault Admin session token in browser storage.
 const VAULT_ADMIN_DEFAULT_TTL_MS = 30 * 60 * 1000;
+const VAULT_ADMIN_KEY_MIN_LEN = 16;
+const VAULT_ADMIN_KEY_MAX_LEN = 512;
 const VAULT_TABS = ['entries', 'bot-keys', 'leases', 'audit'];
 let vaultAdminSessionToken = null;
 let vaultAdminSessionExpiresAt = 0;
 let vaultStatusCache = null;
+let vaultAdminKeyStatus = null;
 let vaultDialogMode = 'loading';
 let vaultActiveTab = 'entries';
 let vaultData = { entries: [], botKeys: [], leases: [], audit: [], loaded: false };
 let vaultEditingEntryName = null;
 let vaultUnlockDialogResolve = null;
 let vaultUnlockDialogPromise = null;
+let vaultUnlockModeToken = 0;
 let vaultUiWired = false;
 let vaultBusy = false;
 
@@ -157,11 +161,243 @@ function vaultSetUnlockError(errorNode, message) {
 
 function vaultUnlockErrorMessage(error) {
  const status = Number(error && error.status);
+ const code = error && error.body && typeof error.body === 'object' ? vaultText(error.body.error).trim() : '';
+ if (code === 'vault_unconfigured' || status === 503) {
+  return vaultT('볼트 관리자 키가 아직 설정되지 않았습니다. 먼저 설정해 주세요.', 'The vault admin key is not configured yet. Set it up first.');
+ }
  if (status === 403) return vaultT('관리자 키가 올바르지 않습니다. 다시 확인해 주세요.', 'The admin key is not valid. Check it and try again.');
  if (status === 429) return vaultT('시도 횟수가 너무 많습니다. 잠시 후 다시 시도해 주세요.', 'Too many attempts. Wait a moment and try again.');
  const detail = error && error.message ? vaultText(error.message) : '';
  return vaultT('볼트 잠금 해제에 실패했습니다. 잠시 후 다시 시도해 주세요.', 'Could not unlock the vault. Try again shortly.')
   + (detail ? ' (' + detail + ')' : '');
+}
+
+function vaultClearPasswordInputs(...ids) {
+ for (const id of ids) {
+  const input = vaultEl(id);
+  if (input && 'value' in input) input.value = '';
+ }
+}
+
+function vaultAdminKeyBlockerMessage(status) {
+ if (!status || typeof status !== 'object') return '';
+ if (status.hub_token_ready === false) {
+  return vaultT(
+   '서버에 HUB_TOKEN(CLAUDE_PEERS_HUB_TOKEN)이 설정되지 않아 볼트 관리자 키를 설정할 수 없습니다. 환경변수를 설정한 뒤 서버를 재시작해 주세요.',
+   'HUB_TOKEN (CLAUDE_PEERS_HUB_TOKEN) is not configured on the server. Set it and restart the server.',
+  );
+ }
+ const masterState = vaultText(status.master_key_state).trim();
+ if (masterState === 'missing') {
+  return vaultT(
+   '마스터 키(.vault.key 또는 CLAUDE_PEERS_VAULT_MASTER_KEY)를 찾을 수 없습니다. 기존 시크릿 보호를 위해 키를 복구한 뒤 다시 시도해 주세요.',
+   'Master key (.vault.key or CLAUDE_PEERS_VAULT_MASTER_KEY) is missing. Restore it and try again.',
+  );
+ }
+ if (masterState === 'invalid') {
+  return vaultT(
+   'CLAUDE_PEERS_VAULT_MASTER_KEY 형식이 올바르지 않습니다(64자리 16진수 또는 32바이트 base64). 수정 후 서버를 재시작해 주세요.',
+   'CLAUDE_PEERS_VAULT_MASTER_KEY format is invalid (64-char hex or 32-byte base64). Fix it and restart the server.',
+  );
+ }
+ if (masterState === 'mismatch') {
+  return vaultT(
+   '설정된 마스터 키가 저장된 지문과 일치하지 않습니다. 기존 마스터 키를 확인한 뒤 서버를 재시작해 주세요.',
+   'The configured master key does not match the stored fingerprint. Verify the key and restart the server.',
+  );
+ }
+ const reason = vaultText(status.reason).trim();
+ if (status.source === 'env' && status.configured === false) {
+  if (reason === 'env_admin_key_too_short') {
+   return vaultT(
+    '환경변수 CLAUDE_PEERS_VAULT_ADMIN_KEY가 16자 미만입니다. 16자 이상으로 수정한 뒤 서버를 재시작해 주세요.',
+    'CLAUDE_PEERS_VAULT_ADMIN_KEY is shorter than 16 characters. Update it and restart the server.',
+   );
+  }
+  if (reason === 'env_admin_key_matches_hub_token') {
+   return vaultT(
+    '환경변수 CLAUDE_PEERS_VAULT_ADMIN_KEY는 HUB_TOKEN과 달라야 합니다. 수정 후 서버를 재시작해 주세요.',
+    'CLAUDE_PEERS_VAULT_ADMIN_KEY must differ from HUB_TOKEN. Update it and restart the server.',
+   );
+  }
+  if (reason === 'env_admin_key_matches_master_key') {
+   return vaultT(
+    '환경변수 CLAUDE_PEERS_VAULT_ADMIN_KEY는 마스터 키와 달라야 합니다. 수정 후 서버를 재시작해 주세요.',
+    'CLAUDE_PEERS_VAULT_ADMIN_KEY must differ from the master key. Update it and restart the server.',
+   );
+  }
+ }
+ return '';
+}
+
+function vaultAdminKeyErrorMessage(error) {
+ const status = Number(error && error.status);
+ const code = error && error.body && typeof error.body === 'object' ? vaultText(error.body.error).trim() : '';
+ if (code === 'vault_admin_key_env_locked') {
+  return vaultT('환경변수(CLAUDE_PEERS_VAULT_ADMIN_KEY)로 관리 중입니다. 웹에서 덮어쓰려면 서버 환경변수를 비운 뒤 재시작하세요.', 'Managed by CLAUDE_PEERS_VAULT_ADMIN_KEY. Clear the server env var and restart to manage in Web UI.');
+ }
+ if (code === 'vault_admin_key_already_configured') {
+  return vaultT('이미 관리자 키가 설정되어 있습니다. 잠금 해제 후 변경 기능을 사용해 주세요.', 'An admin key is already configured. Unlock and use change instead.');
+ }
+ if (code === 'vault_admin_key_not_configured') {
+  return vaultT('아직 관리자 키가 설정되지 않았습니다. 먼저 설정해 주세요.', 'The admin key is not configured yet. Set it up first.');
+ }
+ if (code === 'admin_key_too_short') {
+  return vaultT('관리자 키는 16자 이상이어야 합니다.', 'Admin key must be at least 16 characters.');
+ }
+ if (code === 'admin_key_too_long') {
+  return vaultT('관리자 키는 512자 이하로 입력해 주세요.', 'Admin key must be at most 512 characters.');
+ }
+ if (code === 'admin_key_mismatch') {
+  return vaultT('새 관리자 키와 확인 입력이 일치하지 않습니다.', 'New admin key and confirmation do not match.');
+ }
+ if (code === 'admin_key_matches_hub_token') {
+  return vaultT('관리자 키는 HUB_TOKEN과 달라야 합니다.', 'Admin key must differ from HUB_TOKEN.');
+ }
+ if (code === 'admin_key_matches_master_key') {
+  return vaultT('관리자 키는 마스터 키와 달라야 합니다.', 'Admin key must differ from the master key.');
+ }
+ if (code === 'same_as_current') {
+  return vaultT('새 관리자 키는 현재 관리자 키와 달라야 합니다.', 'New admin key must differ from the current key.');
+ }
+ if (code === 'vault_human_auth_required' || status === 403) {
+  return vaultT('현재 관리자 키가 올바르지 않습니다. 다시 확인해 주세요.', 'Current admin key is invalid. Check it and try again.');
+ }
+ if (code === 'rate_limited' || status === 429) {
+  return vaultT('시도 횟수가 너무 많습니다. 잠시 후 다시 시도해 주세요.', 'Too many attempts. Wait a moment and try again.');
+ }
+ if (code === 'vault_admin_key_conflict') {
+  return vaultT('다른 요청에서 관리자 키가 먼저 변경되었습니다. 다시 시도해 주세요.', 'The admin key was changed by another request. Try again.');
+ }
+ const detail = error && error.message ? vaultText(error.message) : '';
+ return vaultT('요청에 실패했습니다. 잠시 후 다시 시도해 주세요.', 'Request failed. Try again shortly.')
+  + (detail ? ' (' + detail + ')' : '');
+}
+
+function vaultValidateNewAdminKey(newKeyRaw, confirmRaw, currentRaw) {
+ const newKey = vaultText(newKeyRaw).trim();
+ const confirmKey = confirmRaw === undefined ? undefined : vaultText(confirmRaw).trim();
+ const currentKey = currentRaw === undefined ? undefined : vaultText(currentRaw).trim();
+ if (!newKey) return vaultT('새 관리자 키를 입력해 주세요.', 'Enter a new admin key.');
+ if (newKey.length < VAULT_ADMIN_KEY_MIN_LEN) return vaultT('관리자 키는 16자 이상이어야 합니다.', 'Admin key must be at least 16 characters.');
+ if (newKey.length > VAULT_ADMIN_KEY_MAX_LEN) return vaultT('관리자 키는 512자 이하로 입력해 주세요.', 'Admin key must be at most 512 characters.');
+ if (confirmKey !== undefined && newKey !== confirmKey) return vaultT('새 관리자 키와 확인 입력이 일치하지 않습니다.', 'New admin key and confirmation do not match.');
+ if (currentKey !== undefined && currentKey && newKey === currentKey) return vaultT('새 관리자 키는 현재 관리자 키와 달라야 합니다.', 'New admin key must differ from the current key.');
+ return '';
+}
+
+async function fetchVaultAdminKeyStatus() {
+ const data = await vaultRequest('/api/vault/admin-key/status');
+ vaultAdminKeyStatus = data && typeof data === 'object' ? data : null;
+ return vaultAdminKeyStatus;
+}
+
+async function vaultSubmitSetupAdminKey(newKeyRaw, confirmRaw, errorNode) {
+ const newKey = vaultText(newKeyRaw).trim();
+ const confirmKey = vaultText(confirmRaw).trim();
+ const validationError = vaultValidateNewAdminKey(newKey, confirmKey);
+ if (validationError) {
+  vaultSetUnlockError(errorNode, validationError);
+  return null;
+ }
+ vaultSetUnlockError(errorNode, '');
+ try {
+  const result = await vaultRequest('/api/vault/admin-key/setup', {
+   method: 'POST',
+   body: { new_admin_key: newKey, confirm_admin_key: confirmKey },
+  });
+  const tokenValue = vaultExtractToken(result);
+  if (!tokenValue) {
+   vaultSetUnlockError(errorNode, vaultT('설정 응답에 세션 토큰이 없습니다.', 'The setup response did not include a session token.'));
+   return null;
+  }
+  setVaultAdminSession(tokenValue, vaultParseExpiry(result));
+  vaultAdminKeyStatus = {
+   ...(vaultAdminKeyStatus && typeof vaultAdminKeyStatus === 'object' ? vaultAdminKeyStatus : {}),
+   ok: true,
+   configured: true,
+   source: 'db',
+   can_setup: false,
+   can_change: true,
+  };
+  return tokenValue;
+ } catch (error) {
+  vaultSetUnlockError(errorNode, vaultAdminKeyErrorMessage(error));
+  return null;
+ }
+}
+
+async function vaultSubmitChangeAdminKey(currentRaw, newKeyRaw, confirmRaw, errorNode) {
+ const currentKey = vaultText(currentRaw).trim();
+ const newKey = vaultText(newKeyRaw).trim();
+ const confirmKey = vaultText(confirmRaw).trim();
+ if (!currentKey) {
+  vaultSetUnlockError(errorNode, vaultT('현재 관리자 키를 입력해 주세요.', 'Enter the current admin key.'));
+  return null;
+ }
+ const validationError = vaultValidateNewAdminKey(newKey, confirmKey, currentKey);
+ if (validationError) {
+  vaultSetUnlockError(errorNode, validationError);
+  return null;
+ }
+ vaultSetUnlockError(errorNode, '');
+ try {
+  const result = await vaultRequest('/api/vault/admin-key/change', {
+   method: 'POST',
+   body: { current_admin_key: currentKey, new_admin_key: newKey, confirm_admin_key: confirmKey },
+  });
+  const tokenValue = vaultExtractToken(result);
+  if (!tokenValue) {
+   vaultSetUnlockError(errorNode, vaultT('변경 응답에 세션 토큰이 없습니다.', 'The change response did not include a session token.'));
+   return null;
+  }
+  setVaultAdminSession(tokenValue, vaultParseExpiry(result));
+  return tokenValue;
+ } catch (error) {
+  vaultSetUnlockError(errorNode, vaultAdminKeyErrorMessage(error));
+  return null;
+ }
+}
+
+function vaultApplyUnlockDialogMode(status) {
+ const title = vaultEl('vaultUnlockTitle');
+ const desc = vaultEl('vaultUnlockDesc');
+ const unlockForm = vaultEl('vaultUnlockForm');
+ const setupForm = vaultEl('vaultUnlockSetupForm');
+ const blocked = vaultEl('vaultUnlockBlocked');
+ const blockedMsg = vaultEl('vaultUnlockBlockedMsg');
+ const isSetup = Boolean(status && status.source === 'none');
+ const blocker = vaultAdminKeyBlockerMessage(status);
+
+ if (blocker && (isSetup || (status && status.configured === false))) {
+  if (title) title.textContent = vaultT('🔐 볼트 설정 필요', '🔐 Vault setup required');
+  if (desc) desc.hidden = true;
+  if (unlockForm) unlockForm.hidden = true;
+  if (setupForm) setupForm.hidden = true;
+  if (blockedMsg) blockedMsg.textContent = blocker;
+  if (blocked) blocked.hidden = false;
+  return;
+ }
+ if (isSetup) {
+  if (title) title.textContent = vaultT('🔐 볼트 관리자 키 설정', '🔐 Set vault admin key');
+  if (desc) desc.textContent = vaultT('처음 한 번만 관리자 키를 설정하면 즉시 계속 진행할 수 있습니다. 관리자 키는 이 화면 메모리에만 보관됩니다.', 'Set the admin key once to continue right away. It is only kept in memory on this page.');
+  if (desc) desc.hidden = false;
+  if (unlockForm) unlockForm.hidden = true;
+  if (blocked) blocked.hidden = true;
+  if (setupForm) setupForm.hidden = false;
+  vaultSetUnlockError(vaultEl('vaultUnlockSetupError'), '');
+  const newInput = vaultEl('vaultUnlockNewAdminKey');
+  if (newInput && typeof newInput.focus === 'function') newInput.focus();
+  return;
+ }
+ if (title) title.textContent = vaultT('🔐 볼트 잠금 해제', '🔐 Unlock Vault');
+ if (desc) {
+  desc.textContent = vaultT('비밀값 저장·임대 승인에는 볼트 관리자 세션이 필요합니다. 관리자 키는 이 화면 메모리에만 보관됩니다.', 'A vault admin session is required to save secrets or approve leases. It is only kept in memory on this page.');
+  desc.hidden = false;
+ }
+ if (setupForm) setupForm.hidden = true;
+ if (blocked) blocked.hidden = true;
+ if (unlockForm) unlockForm.hidden = false;
 }
 
 async function vaultSubmitAdminKey(adminKey, errorNode) {
@@ -181,15 +417,26 @@ async function vaultSubmitAdminKey(adminKey, errorNode) {
   setVaultAdminSession(tokenValue, vaultParseExpiry(result));
   return tokenValue;
  } catch (error) {
+  const code = error && error.body && typeof error.body === 'object' ? vaultText(error.body.error).trim() : '';
+  const source = error && error.body && typeof error.body === 'object' ? vaultText(error.body.admin_key_source).trim() : '';
+  if (code === 'vault_unconfigured' && source === 'none') {
+   vaultAdminKeyStatus = { ...(vaultAdminKeyStatus || {}), source: 'none', configured: false, can_setup: true };
+   if (vaultEl('vaultUnlockDialog') && vaultEl('vaultUnlockDialog').open) {
+    vaultApplyUnlockDialogMode(vaultAdminKeyStatus);
+    return null;
+   }
+  }
   vaultSetUnlockError(errorNode, vaultUnlockErrorMessage(error));
   return null;
  }
 }
 
 function vaultResolveUnlock(tokenValue) {
+ vaultClearPasswordInputs('vaultUnlockAdminKey', 'vaultUnlockNewAdminKey', 'vaultUnlockConfirmAdminKey');
  const resolve = vaultUnlockDialogResolve;
  vaultUnlockDialogResolve = null;
  vaultUnlockDialogPromise = null;
+ vaultUnlockModeToken += 1;
  const dlg = vaultEl('vaultUnlockDialog');
  if (dlg && dlg.open) {
   try { dlg.close(); } catch {}
@@ -203,14 +450,27 @@ function ensureVaultAdminUnlocked() {
  if (vaultUnlockDialogPromise) return vaultUnlockDialogPromise;
  const dlg = vaultEl('vaultUnlockDialog');
  if (!dlg) return Promise.resolve(null);
- const keyInput = vaultEl('vaultUnlockAdminKey');
- if (keyInput) keyInput.value = '';
+ vaultClearPasswordInputs('vaultUnlockAdminKey', 'vaultUnlockNewAdminKey', 'vaultUnlockConfirmAdminKey');
  vaultSetUnlockError(vaultEl('vaultUnlockError'), '');
+ vaultSetUnlockError(vaultEl('vaultUnlockSetupError'), '');
+ vaultApplyUnlockDialogMode(vaultAdminKeyStatus && vaultAdminKeyStatus.source === 'none' ? vaultAdminKeyStatus : null);
  vaultUnlockDialogPromise = new Promise(resolve => { vaultUnlockDialogResolve = resolve; });
  if (!dlg.open) {
   try { dlg.showModal(); } catch { dlg.open = true; }
  }
+ const keyInput = vaultAdminKeyStatus && vaultAdminKeyStatus.source === 'none'
+  ? vaultEl('vaultUnlockNewAdminKey')
+  : vaultEl('vaultUnlockAdminKey');
  if (keyInput && typeof keyInput.focus === 'function') keyInput.focus();
+ const modeCheckId = ++vaultUnlockModeToken;
+ fetchVaultAdminKeyStatus()
+  .then(status => {
+   if (modeCheckId !== vaultUnlockModeToken || !dlg.open) return;
+   vaultApplyUnlockDialogMode(status);
+  })
+  .catch(() => {
+   // Leave the default unlock form active when status endpoint is unavailable.
+  });
  return vaultUnlockDialogPromise;
 }
 
@@ -303,24 +563,168 @@ function vaultShowLockedWithError(message) {
  if (keyInput && vaultEl('secretVaultDialog') && vaultEl('secretVaultDialog').open) keyInput.focus();
 }
 
+function renderAdminKeyManagement(container, status, prefix) {
+ if (!container) return;
+ container.replaceChildren();
+ const source = status && typeof status === 'object' ? vaultText(status.source).trim() : '';
+ const details = container.closest('.sv-admin-key-details');
+ if (source === 'env') {
+  if (details) details.hidden = false;
+  const notice = vaultNode('div', 'sv-env-lock-notice');
+  notice.append(vaultNode('span', 'sv-env-lock-badge', vaultT('환경변수 관리 중', 'Managed by env')));
+  notice.append(vaultNode('p', 'sv-desc', vaultT(
+   '환경변수(CLAUDE_PEERS_VAULT_ADMIN_KEY)로 관리 중입니다. 덮어쓰려면 서버 환경변수를 비운 뒤 재시작하세요.',
+   'Managed by CLAUDE_PEERS_VAULT_ADMIN_KEY. Clear the server env var and restart to change it in the Web UI.',
+  )));
+  container.append(notice);
+  return;
+ }
+ if (source !== 'db') {
+  if (details) details.hidden = true;
+  return;
+ }
+ if (details) details.hidden = false;
+ const form = vaultNode('form', 'sv-form sv-admin-key-change-form');
+ form.id = prefix + 'AdminKeyChangeForm';
+ form.autocomplete = 'off';
+ const curId = prefix + 'CurrentAdminKey';
+ const newId = prefix + 'NewAdminKey';
+ const confirmId = prefix + 'ConfirmAdminKey';
+ const errId = prefix + 'AdminKeyChangeError';
+ const submitId = prefix + 'AdminKeyChangeSubmitBtn';
+ const makePassField = (labelText, inputId, placeholder, autocomplete) => {
+  const label = vaultNode('label', 'sv-field');
+  label.htmlFor = inputId;
+  label.append(vaultNode('span', 'sv-field-label', labelText));
+  const input = vaultNode('input', 'sv-input');
+  input.type = 'password';
+  input.id = inputId;
+  input.autocomplete = autocomplete;
+  input.placeholder = placeholder;
+  label.append(input);
+  return { label, input };
+ };
+ const curField = makePassField(vaultT('현재 관리자 키', 'Current admin key'), curId, vaultT('현재 관리자 키 입력', 'Enter current admin key'), 'current-password');
+ const newField = makePassField(vaultT('새 관리자 키 (16자 이상)', 'New admin key (16+ chars)'), newId, vaultT('16자 이상 입력', 'Enter 16+ characters'), 'new-password');
+ const confirmField = makePassField(vaultT('새 관리자 키 확인', 'Confirm new admin key'), confirmId, vaultT('새 관리자 키 다시 입력', 'Re-enter new admin key'), 'new-password');
+ const errorNode = vaultNode('div', 'sv-error');
+ errorNode.id = errId;
+ errorNode.setAttribute('role', 'alert');
+ errorNode.hidden = true;
+ const actions = vaultNode('div', 'sv-actions');
+ const submitBtn = vaultNode('button', 'primary sv-btn', vaultT('관리자 키 변경', 'Change admin key'));
+ submitBtn.type = 'submit';
+ submitBtn.id = submitId;
+ actions.append(submitBtn);
+ form.append(
+  vaultNode('p', 'sv-field-hint', vaultT('변경 시 기존 관리자 세션은 모두 만료되며, 저장된 시크릿은 그대로 유지됩니다.', 'All existing admin sessions expire on change. Stored secrets remain intact.')),
+  curField.label,
+  newField.label,
+  confirmField.label,
+  errorNode,
+  actions,
+ );
+ form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const curVal = curField.input.value;
+  const newVal = newField.input.value;
+  const confirmVal = confirmField.input.value;
+  vaultClearPasswordInputs(curId, newId, confirmId);
+  submitBtn.disabled = true;
+  const tokenValue = await vaultSubmitChangeAdminKey(curVal, newVal, confirmVal, errorNode);
+  submitBtn.disabled = false;
+  if (!tokenValue) return;
+  if (details) details.open = false;
+  await refreshSecretVaultDialog();
+  vaultSetTransientStatus(vaultT('관리자 키를 변경했습니다. 기존 세션은 만료되었습니다.', 'Admin key changed. Previous sessions were revoked.'), 'success');
+ });
+ container.append(form);
+}
+
+function vaultRenderAdminKeyBoxes(status) {
+ renderAdminKeyManagement(vaultEl('vaultLockedAdminKeyBox'), status, 'vaultLocked');
+ renderAdminKeyManagement(vaultEl('vaultBodyAdminKeyBox'), status, 'vaultBody');
+ const bodyFooter = vaultEl('vaultBodyAdminKeySection');
+ if (bodyFooter) {
+  const source = status && typeof status === 'object' ? vaultText(status.source).trim() : '';
+  bodyFooter.hidden = source !== 'env' && source !== 'db';
+ }
+}
+
+function vaultShowSetupMode(blockerMessage) {
+ vaultSetMode('setup');
+ const blocked = vaultEl('secretVaultSetupBlocked');
+ const form = vaultEl('vaultSetupForm');
+ const title = vaultEl('secretVaultSetupTitle');
+ if (blockerMessage) {
+  if (title) title.textContent = vaultT('볼트 설정을 완료할 수 없습니다', 'Vault setup is blocked');
+  if (blocked) {
+   blocked.textContent = blockerMessage;
+   blocked.hidden = false;
+  }
+  if (form) form.hidden = true;
+ } else {
+  if (title) title.textContent = vaultT('볼트 관리자 키 설정', 'Set vault admin key');
+  if (blocked) {
+   blocked.textContent = '';
+   blocked.hidden = true;
+  }
+  if (form) form.hidden = false;
+  vaultSetUnlockError(vaultEl('vaultSetupError'), '');
+  const dlg = vaultEl('secretVaultDialog');
+  const setupInput = vaultEl('vaultSetupAdminKey');
+  if (dlg && dlg.open && setupInput && typeof setupInput.focus === 'function') setupInput.focus();
+ }
+ vaultSetStatusMessage('');
+}
+
 async function refreshSecretVaultDialog() {
  const dlg = vaultEl('secretVaultDialog');
  vaultSetMode('loading');
  vaultSetStatusMessage(vaultT('볼트 상태 확인 중…', 'Checking vault status…'));
- let status;
+ let keyStatus = null;
+ let usedLegacyStatus = false;
  try {
-  status = await vaultRequest('/api/vault/status');
+  keyStatus = await fetchVaultAdminKeyStatus();
  } catch (error) {
-  vaultStatusCache = null;
-  vaultSetMode('locked');
-  vaultSetStatusMessage(vaultT('볼트 상태를 확인하지 못했습니다.', 'Could not check vault status.') + (error && error.message ? ' (' + vaultText(error.message) + ')' : ''), 'error');
-  return;
+  if (error && Number(error.status) === 404) {
+   usedLegacyStatus = true;
+  } else {
+   vaultAdminKeyStatus = null;
+   vaultStatusCache = null;
+   vaultSetMode('locked');
+   vaultSetStatusMessage(vaultT('볼트 상태를 확인하지 못했습니다.', 'Could not check vault status.') + (error && error.message ? ' (' + vaultText(error.message) + ')' : ''), 'error');
+   return;
+  }
  }
- vaultStatusCache = status;
- if (status && status.configured === false) {
-  vaultSetMode('setup');
-  vaultSetStatusMessage('');
-  return;
+ if (usedLegacyStatus) {
+  let status;
+  try {
+   status = await vaultRequest('/api/vault/status');
+  } catch (error) {
+   vaultStatusCache = null;
+   vaultSetMode('locked');
+   vaultSetStatusMessage(vaultT('볼트 상태를 확인하지 못했습니다.', 'Could not check vault status.') + (error && error.message ? ' (' + vaultText(error.message) + ')' : ''), 'error');
+   return;
+  }
+  vaultStatusCache = status;
+  if (status && status.configured === false) {
+   vaultShowSetupMode('');
+   return;
+  }
+  vaultRenderAdminKeyBoxes(null);
+ } else {
+  vaultStatusCache = keyStatus;
+  vaultRenderAdminKeyBoxes(keyStatus);
+  const blocker = vaultAdminKeyBlockerMessage(keyStatus);
+  if (keyStatus && keyStatus.source === 'none') {
+   vaultShowSetupMode(blocker);
+   return;
+  }
+  if (blocker) {
+   vaultShowSetupMode(blocker);
+   return;
+  }
  }
  if (!getVaultAdminToken()) {
   vaultShowLockedWithError('');
@@ -1154,6 +1558,7 @@ function openSecretVaultDialog() {
 }
 
 function closeSecretVaultDialog() {
+ vaultClearPasswordInputs('vaultDialogAdminKey', 'vaultSetupAdminKey', 'vaultSetupAdminKeyConfirm', 'vaultLockedCurrentAdminKey', 'vaultLockedNewAdminKey', 'vaultLockedConfirmAdminKey', 'vaultBodyCurrentAdminKey', 'vaultBodyNewAdminKey', 'vaultBodyConfirmAdminKey');
  const dlg = vaultEl('secretVaultDialog');
  if (dlg && dlg.open) {
   try { dlg.close(); } catch {}
@@ -1201,14 +1606,35 @@ function wireSecretVaultUi() {
   unlockForm.addEventListener('submit', async event => {
    event.preventDefault();
    const submitBtn = vaultEl('vaultDialogUnlockBtn');
+   const keyInput = vaultEl('vaultDialogAdminKey');
+   const rawKey = keyInput ? keyInput.value : '';
+   vaultClearPasswordInputs('vaultDialogAdminKey');
    if (submitBtn) submitBtn.disabled = true;
-   const tokenValue = await vaultSubmitAdminKey(vaultEl('vaultDialogAdminKey') ? vaultEl('vaultDialogAdminKey').value : '', vaultEl('vaultDialogUnlockError'));
+   const tokenValue = await vaultSubmitAdminKey(rawKey, vaultEl('vaultDialogUnlockError'));
    if (submitBtn) submitBtn.disabled = false;
    if (!tokenValue) return;
-   const keyInput = vaultEl('vaultDialogAdminKey');
-   if (keyInput) keyInput.value = '';
    vaultSetStatusMessage('');
    await refreshSecretVaultDialog();
+  });
+ }
+
+ const setupForm = vaultEl('vaultSetupForm');
+ if (setupForm) {
+  setupForm.addEventListener('submit', async event => {
+   event.preventDefault();
+   const submitBtn = vaultEl('vaultSetupSubmitBtn');
+   const newInput = vaultEl('vaultSetupAdminKey');
+   const confirmInput = vaultEl('vaultSetupAdminKeyConfirm');
+   const newKey = newInput ? newInput.value : '';
+   const confirmKey = confirmInput ? confirmInput.value : '';
+   vaultClearPasswordInputs('vaultSetupAdminKey', 'vaultSetupAdminKeyConfirm');
+   if (submitBtn) submitBtn.disabled = true;
+   const tokenValue = await vaultSubmitSetupAdminKey(newKey, confirmKey, vaultEl('vaultSetupError'));
+   if (submitBtn) submitBtn.disabled = false;
+   if (!tokenValue) return;
+   vaultSetStatusMessage('');
+   await refreshSecretVaultDialog();
+   vaultSetTransientStatus(vaultT('볼트 관리자 키를 설정했습니다.', 'Vault admin key configured.'), 'success');
   });
  }
 
@@ -1241,17 +1667,40 @@ function wireSecretVaultUi() {
  if (unlockCloseBtn) unlockCloseBtn.addEventListener('click', () => vaultResolveUnlock(null));
  const unlockCancelBtn = vaultEl('vaultUnlockCancelBtn');
  if (unlockCancelBtn) unlockCancelBtn.addEventListener('click', () => vaultResolveUnlock(null));
+ const unlockSetupCancelBtn = vaultEl('vaultUnlockSetupCancelBtn');
+ if (unlockSetupCancelBtn) unlockSetupCancelBtn.addEventListener('click', () => vaultResolveUnlock(null));
+ const unlockBlockedCloseBtn = vaultEl('vaultUnlockBlockedCloseBtn');
+ if (unlockBlockedCloseBtn) unlockBlockedCloseBtn.addEventListener('click', () => vaultResolveUnlock(null));
  const unlockDialogForm = vaultEl('vaultUnlockForm');
  if (unlockDialogForm) {
   unlockDialogForm.addEventListener('submit', async event => {
    event.preventDefault();
    const submitBtn = vaultEl('vaultUnlockSubmitBtn');
-   if (submitBtn) submitBtn.disabled = true;
    const keyInput = vaultEl('vaultUnlockAdminKey');
-   const tokenValue = await vaultSubmitAdminKey(keyInput ? keyInput.value : '', vaultEl('vaultUnlockError'));
+   const rawKey = keyInput ? keyInput.value : '';
+   vaultClearPasswordInputs('vaultUnlockAdminKey');
+   if (submitBtn) submitBtn.disabled = true;
+   const tokenValue = await vaultSubmitAdminKey(rawKey, vaultEl('vaultUnlockError'));
    if (submitBtn) submitBtn.disabled = false;
    if (!tokenValue) return;
-   if (keyInput) keyInput.value = '';
+   vaultResolveUnlock(tokenValue);
+   if (vaultEl('secretVaultDialog') && vaultEl('secretVaultDialog').open) void refreshSecretVaultDialog();
+  });
+ }
+ const unlockSetupForm = vaultEl('vaultUnlockSetupForm');
+ if (unlockSetupForm) {
+  unlockSetupForm.addEventListener('submit', async event => {
+   event.preventDefault();
+   const submitBtn = vaultEl('vaultUnlockSetupSubmitBtn');
+   const newInput = vaultEl('vaultUnlockNewAdminKey');
+   const confirmInput = vaultEl('vaultUnlockConfirmAdminKey');
+   const newKey = newInput ? newInput.value : '';
+   const confirmKey = confirmInput ? confirmInput.value : '';
+   vaultClearPasswordInputs('vaultUnlockNewAdminKey', 'vaultUnlockConfirmAdminKey');
+   if (submitBtn) submitBtn.disabled = true;
+   const tokenValue = await vaultSubmitSetupAdminKey(newKey, confirmKey, vaultEl('vaultUnlockSetupError'));
+   if (submitBtn) submitBtn.disabled = false;
+   if (!tokenValue) return;
    vaultResolveUnlock(tokenValue);
    if (vaultEl('secretVaultDialog') && vaultEl('secretVaultDialog').open) void refreshSecretVaultDialog();
   });

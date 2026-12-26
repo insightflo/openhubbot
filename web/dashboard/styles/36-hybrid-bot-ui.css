@@ -351,11 +351,27 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .sv-status{margin:0;padding:9px 18px;border-bottom:1px solid var(--border-subtle);font-size:11.5px;line-height:1.4;color:var(--soft);background:var(--panel-2);overflow-wrap:anywhere}
 .sv-status.is-error{color:var(--error-text);background:var(--error-bg)}
 .sv-status.is-success{color:var(--success-text);background:var(--success-bg)}
-.sv-setup{margin:16px 18px;padding:14px 16px;border:1px solid var(--teal);border-radius:12px;background:color-mix(in srgb,var(--teal) 8%,var(--panel));color:var(--text);overflow-wrap:anywhere}
+.sv-setup{margin:16px 18px;padding:14px 16px;border:1px solid var(--teal);border-radius:12px;background:color-mix(in srgb,var(--teal) 8%,var(--panel));color:var(--text);overflow:auto;overflow-wrap:anywhere}
 .sv-setup-title{margin:0 0 8px;font-size:14px;color:var(--text)}
 .sv-setup-desc{margin:0 0 8px;font-size:12px;line-height:1.55;color:var(--text)}
 .sv-setup-list{margin:0 0 10px;padding-left:18px;display:grid;gap:5px;font-size:11.5px;line-height:1.5;color:var(--text)}
 .sv-setup-list code,.sv-desc code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:11px;padding:1px 4px;border-radius:4px;background:var(--input-bg);color:var(--text);overflow-wrap:anywhere}
+.sv-setup-note{margin:0;padding:8px 10px;border:1px solid color-mix(in srgb,var(--teal) 45%,var(--border));border-radius:8px;background:color-mix(in srgb,var(--teal) 8%,var(--panel));color:var(--text);font-size:11.5px;line-height:1.5;overflow-wrap:anywhere}
+.sv-setup-note code,.sv-env-lock-notice code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:11px;padding:1px 4px;border-radius:4px;background:var(--input-bg);color:var(--text);overflow-wrap:anywhere}
+.sv-unlock-dialog .sv-desc{padding:12px 18px 0}
+.sv-unlock-dialog .sv-form{padding:12px 18px 16px}
+.sv-blocked-box{padding:12px 18px 16px;display:grid;gap:10px}
+.sv-blocked-box[hidden]{display:none!important}
+.sv-admin-key-footer{padding:8px 18px 12px;border-top:1px solid var(--border-subtle);flex-shrink:0;background:var(--panel-card-head)}
+.sv-admin-key-details{border:1px solid var(--border);border-radius:10px;background:var(--panel-2);min-width:0}
+.sv-admin-key-summary{padding:8px 12px;font-size:11.5px;font-weight:700;color:var(--soft);cursor:pointer;list-style:none;transition:opacity 120ms ease}
+.sv-admin-key-summary::-webkit-details-marker{display:none}
+.sv-admin-key-summary::before{content:"+ ";color:var(--teal)}
+.sv-admin-key-details[open]>.sv-admin-key-summary::before{content:"- "}
+.sv-admin-key-summary:focus-visible{outline:2px solid var(--teal);outline-offset:1px;border-radius:8px}
+.sv-admin-key-box{padding:0 12px 12px;display:grid;gap:8px;min-width:0}
+.sv-env-lock-notice{display:grid;gap:6px;padding:9px 11px;border:1px solid var(--border);border-radius:8px;background:var(--panel);color:var(--text);font-size:11.5px;line-height:1.5;overflow-wrap:anywhere}
+.sv-env-lock-badge{display:inline-flex;align-items:center;width:fit-content;padding:2px 8px;border:1px solid var(--teal);border-radius:999px;background:color-mix(in srgb,var(--teal) 10%,var(--panel));color:var(--text);font-size:10.5px;font-weight:700}
 .sv-locked{padding:16px 18px 20px;display:grid;gap:10px;min-width:0;overflow:auto}
 .sv-locked-title{margin:0;font-size:14px;color:var(--text)}
 .sv-desc{margin:0;font-size:12px;line-height:1.55;color:var(--soft);overflow-wrap:anywhere}
@@ -454,8 +470,8 @@ textarea.ap-field-control{min-height:64px;resize:vertical}
 .ap-vault-lease-quote-text{white-space:pre-wrap;color:var(--soft);overflow-wrap:anywhere}
 .ap-vault-lease-warning{font-size:11px;line-height:1.45;color:var(--text);font-weight:600;overflow-wrap:anywhere}
 @media(max-width:760px){.top-actions .secret-vault-trigger{display:inline-flex!important;align-items:center;justify-content:center;min-width:34px;height:34px;padding:0 7px;font-size:15px;line-height:1}.top-actions .secret-vault-trigger .btn-lbl{display:none!important}}
-@media (prefers-reduced-motion:reduce){.sv-icon-btn,.sv-input,.sv-textarea,.sv-btn,.sv-tab{transition:none}}
-:root.reduced-motion .sv-icon-btn,:root.reduced-motion .sv-input,:root.reduced-motion .sv-textarea,:root.reduced-motion .sv-btn,:root.reduced-motion .sv-tab{transition:none}
+@media (prefers-reduced-motion:reduce){.sv-icon-btn,.sv-input,.sv-textarea,.sv-btn,.sv-tab,.sv-admin-key-summary{transition:none}}
+:root.reduced-motion .sv-icon-btn,:root.reduced-motion .sv-input,:root.reduced-motion .sv-textarea,:root.reduced-motion .sv-btn,:root.reduced-motion .sv-tab,:root.reduced-motion .sv-admin-key-summary{transition:none}
 
 /* --- PC/Server connect guidance card (#mcpPcGuideCard) --- */
 .mcp-pc-guide-card{display:grid;gap:8px;margin:8px 0;padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--panel);color:var(--text)}
