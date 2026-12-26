@@ -91,6 +91,7 @@ class _Hub {
   int failWrites = 0;
   final Map<String, Object> prefs = <String, Object>{
     'peers_bridge.language.v1': 'ko',
+    'peers_bridge.github_star_state.v1': 'starred',
   };
 
   late final List<Map<String, dynamic>> tasks = [
@@ -457,7 +458,7 @@ void main() {
     testWidgets('the button walks through every waiting task', (tester) async {
       await _pump(tester, _Hub());
       await _tapTab(tester, 1);
-      for (final id in [1, 2, 1]) {
+      for (final id in [2, 1, 2]) {
         await tester.tap(find.byKey(_nextBtn));
         await tester.pumpAndSettle();
         expect(_sheet(id), findsOneWidget);
@@ -645,7 +646,8 @@ void main() {
         tester.getSize(find.byKey(_nextBtn)).height,
         greaterThanOrEqualTo(48),
       );
-      await tester.tap(find.byKey(_nextBtn));
+      await tester.ensureVisible(_row(1));
+      await tester.tap(_row(1));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull, reason: 'review $name');
       await _shot(tester, 'badge-6-small-review-$name');

@@ -608,6 +608,19 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
     required Color mutedColor,
   }) {
     final nodeColor = isLatest ? accentFg : mutedColor;
+    final s = AppStrings.of(context, widget.controller);
+    final who = entry.by == kScheduleSyncActor
+        ? s.t('일정 연동', 'Schedule sync')
+        : entry.by.isNotEmpty
+        ? widget.controller.peerLabelById(entry.by)
+        : 'System';
+    final kind = switch (entry.kind) {
+      'reply' => s.t('보고', 'Report'),
+      'followup' => s.t('추가 지시', 'Follow-up'),
+      'status' => s.t('상태', 'Status'),
+      'note' => s.t('메모', 'Note'),
+      _ => entry.kind,
+    };
     final timestamp = _formatScheduleSlot(
       DateTime.tryParse(entry.at)?.toLocal(),
     );
@@ -673,14 +686,14 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                           ),
                         ),
                       Text(
-                        entry.by.isNotEmpty ? entry.by : 'System',
+                        who,
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                       Text(
-                        entry.kind,
+                        kind,
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,

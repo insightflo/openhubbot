@@ -137,12 +137,14 @@ extension _BoardReviewFocus on _BoardTabState {
     });
   }
 
-  /// Opens the review task after the one opened last, so repeated taps walk
-  /// through all of them.
+  /// Opens the review task after the one opened last, in the list's order, so
+  /// repeated taps walk through all of them.
   void _openNextReviewTask() {
-    final waiting = widget.controller.tasks
-        .where((task) => normalizeTaskStatus(task.status) == 'review')
-        .toList(growable: false);
+    final waiting = _sortTasks(
+      widget.controller.tasks
+          .where((task) => normalizeTaskStatus(task.status) == 'review')
+          .toList(),
+    );
     if (waiting.isEmpty) {
       _focusReviewTasks();
       return;
