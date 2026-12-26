@@ -1290,4 +1290,312 @@ void main() {
       expect(shown, isEmpty);
     });
   });
+
+  group('Gate 3 audit P1: registration loss → HubAlertService fallback', () {
+    test('(a) onTokenRefresh failure clears registration and falls back to HubAlertService', () async {
+      final bgCalls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(bgChannel, (call) async {
+        bgCalls.add(call);
+        return call.method == 'start' || call.method == 'isRunning'
+            ? true
+            : null;
+      });
+
+      var failRegister = false;
+      final sseStreams = <StreamController<List<int>>>[];
+      final hubClient = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.bytesToString();
+        if (request.url.path == '/api/stream') {
+          final ctrl = StreamController<List<int>>();
+          ctrl.add(utf8.encode(': connected\n\n'));
+          sseStreams.add(ctrl);
+          return http.StreamedResponse(
+            ctrl.stream,
+            200,
+            headers: const {'content-type': 'text/event-stream'},
+          );
+        }
+        if (request.url.path == '/api/snapshot') {
+          return _jsonResp({
+            'peers': [
+              {'id': 'op01', 'alias': 'Operator', 'role': 'human', 'status': 'online'},
+            ],
+            'recent_messages': const [],
+            'rooms': const [],
+            'tasks': const [],
+            'task_counts': const {},
+          });
+        }
+        if (request.url.path == '/api/push/capabilities') {
+          return _jsonResp({
+            'web_push': {'enabled': false, 'count': 0},
+            'fcm': {'enabled': true, 'project_id': 'demo', 'active_devices': 1},
+          });
+        }
+        if (request.url.path == '/api/push/fcm/register' &&
+            request.method == 'POST') {
+          return failRegister
+              ? _jsonResp({'ok': false}, 500)
+              : _jsonResp({'ok': true, 'id': 1, 'active_devices': 1});
+        }
+        return _jsonResp({'ok': true});
+      });
+      addTearDown(() {
+        for (final s in sseStreams) {
+          s.close();
+        }
+      });
+
+      final transport = _FakeFcmTransport(token: 'tok-initial');
+      addTearDown(transport.close);
+      final fcmService = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        deviceIdGenerator: () => 'dev-refresh-fail',
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {},
+      );
+
+      SharedPreferences.setMockInitialValues({
+        'peers_bridge.hubs.v1': jsonEncode([
+          {'id': 'hub-rf', 'name': 'Hub', 'url': 'https://hub.test', 'token': 'secret'},
+        ]),
+        'peers_bridge.active_hub.v1': 'hub-rf',
+        'peers_bridge.bg_alerts_enabled.v1': true,
+      });
+
+      final controller = HubController(
+        enableNotifications: true,
+        fcmPushService: fcmService,
+        backgroundAlertService: BackgroundAlertService(
+          channel: bgChannel,
+          isAndroidOverride: true,
+        ),
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: hubClient,
+        ),
+      );
+      addTearDown(() async {
+        controller.disconnect();
+        controller.dispose();
+        await Future<void>.delayed(Duration.zero);
+      });
+
+      await controller.init();
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(controller.fcmActiveForActiveHub, isTrue);
+      bgCalls.clear();
+
+      // Token refresh fails with HTTP 500 -> must drop FCM and start HubAlertService.
+      failRegister = true;
+      transport.tokenRefreshController.add('tok-rotated');
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      expect(controller.fcmActiveForActiveHub, isFalse);
+      expect(fcmService.isRegisteredForHub('hub-rf'), isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kFcmRegisteredHubIdPrefKey), isNull);
+      expect(prefs.getString(kFcmRegisteredTokenPrefKey), isNull);
+      expect(bgCalls.any((c) => c.method == 'start'), isTrue);
+    });
+
+    test('(b) resume detects server revocation (active_devices == 0): re-registers or falls back', () async {
+      final bgCalls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(bgChannel, (call) async {
+        bgCalls.add(call);
+        return call.method == 'start' || call.method == 'isRunning'
+            ? true
+            : null;
+      });
+
+      var activeDevices = 1;
+      var failRegister = false;
+      var registerPosts = 0;
+      final sseStreams = <StreamController<List<int>>>[];
+      final hubClient = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.bytesToString();
+        if (request.url.path == '/api/stream') {
+          final ctrl = StreamController<List<int>>();
+          ctrl.add(utf8.encode(': connected\n\n'));
+          sseStreams.add(ctrl);
+          return http.StreamedResponse(
+            ctrl.stream,
+            200,
+            headers: const {'content-type': 'text/event-stream'},
+          );
+        }
+        if (request.url.path == '/api/snapshot') {
+          return _jsonResp({
+            'peers': [
+              {'id': 'op01', 'alias': 'Operator', 'role': 'human', 'status': 'online'},
+            ],
+            'recent_messages': const [],
+            'rooms': const [],
+            'tasks': const [],
+            'task_counts': const {},
+          });
+        }
+        if (request.url.path == '/api/push/capabilities') {
+          return _jsonResp({
+            'web_push': {'enabled': false, 'count': 0},
+            'fcm': {
+              'enabled': true,
+              'project_id': 'demo',
+              'active_devices': activeDevices,
+            },
+          });
+        }
+        if (request.url.path == '/api/push/fcm/register' &&
+            request.method == 'POST') {
+          registerPosts++;
+          return failRegister
+              ? _jsonResp({'ok': false}, 503)
+              : _jsonResp({'ok': true, 'id': 1, 'active_devices': 1});
+        }
+        return _jsonResp({'ok': true});
+      });
+      addTearDown(() {
+        for (final s in sseStreams) {
+          s.close();
+        }
+      });
+
+      final transport = _FakeFcmTransport(token: 'tok-resume');
+      addTearDown(transport.close);
+      final fcmService = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        deviceIdGenerator: () => 'dev-resume',
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {},
+      );
+
+      SharedPreferences.setMockInitialValues({
+        'peers_bridge.hubs.v1': jsonEncode([
+          {'id': 'hub-rs', 'name': 'Hub', 'url': 'https://hub.test', 'token': 'secret'},
+        ]),
+        'peers_bridge.active_hub.v1': 'hub-rs',
+        'peers_bridge.bg_alerts_enabled.v1': true,
+      });
+
+      final controller = HubController(
+        enableNotifications: true,
+        fcmPushService: fcmService,
+        backgroundAlertService: BackgroundAlertService(
+          channel: bgChannel,
+          isAndroidOverride: true,
+        ),
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: hubClient,
+        ),
+      );
+      addTearDown(() async {
+        controller.disconnect();
+        controller.dispose();
+        await Future<void>.delayed(Duration.zero);
+      });
+
+      await controller.init();
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(controller.fcmActiveForActiveHub, isTrue);
+      expect(registerPosts, 1);
+
+      // Server revoked device -> pause/resume re-registers cleanly.
+      activeDevices = 0;
+      controller.pauseForegroundStream();
+      controller.resumeForegroundStream();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(registerPosts, 2);
+      expect(controller.fcmActiveForActiveHub, isTrue);
+
+      // Server revoked again AND re-register fails -> drops FCM and starts HubAlertService.
+      bgCalls.clear();
+      failRegister = true;
+      controller.pauseForegroundStream();
+      controller.resumeForegroundStream();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(registerPosts, 3);
+      expect(controller.fcmActiveForActiveHub, isFalse);
+      expect(bgCalls.any((c) => c.method == 'start'), isTrue);
+    });
+
+    test('(c) onTokenRefresh uses fresh client provider and ignores closed client', () async {
+      final transport = _FakeFcmTransport(token: 'tok-1');
+      addTearDown(transport.close);
+
+      var oldClientPosts = 0;
+      var newClientPosts = 0;
+      final oldClient = HubApiClient(
+        baseUrl: 'https://hub.test',
+        token: 'secret',
+        httpClient: MockClient((req) async {
+          if (req.url.path == '/api/push/fcm/register' && req.method == 'POST') {
+            oldClientPosts++;
+          }
+          if (req.url.path == '/api/push/capabilities') {
+            return http.Response(
+              jsonEncode({'web_push': {'enabled': false, 'count': 0}, 'fcm': {'enabled': true, 'active_devices': 1}}),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      final newClient = HubApiClient(
+        baseUrl: 'https://hub.test',
+        token: 'secret',
+        httpClient: MockClient((req) async {
+          if (req.url.path == '/api/push/fcm/register' && req.method == 'POST') {
+            newClientPosts++;
+          }
+          return http.Response('{"ok":true,"id":2,"active_devices":1}', 200);
+        }),
+      );
+      addTearDown(() {
+        oldClient.close();
+        newClient.close();
+      });
+
+      HubApiClient? liveClient = oldClient;
+      final service = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        deviceIdGenerator: () => 'dev-fresh-client',
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {},
+      );
+      service.setActiveClientProvider((hubId) => liveClient);
+
+      expect(
+        await service.syncRegistrationForHub(
+          client: oldClient,
+          hubId: 'hub-c',
+          appVersion: '0.8.79',
+        ),
+        isTrue,
+      );
+      expect(oldClientPosts, 1);
+
+      // Simulate reconnect replacing the client instance.
+      liveClient = newClient;
+      transport.tokenRefreshController.add('tok-2');
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(oldClientPosts, 1);
+      expect(newClientPosts, 1);
+    });
+  });
 }

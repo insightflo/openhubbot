@@ -794,6 +794,8 @@ class FcmPushService {
       StreamController<String>.broadcast();
   final StreamController<FcmAlertPayload> _foregroundPayloadController =
       StreamController<FcmAlertPayload>.broadcast();
+  final StreamController<String> _registrationLostController =
+      StreamController<String>.broadcast();
 
   StreamSubscription<String>? _tokenRefreshSub;
   StreamSubscription<FcmAlertPayload>? _fgSub;
@@ -807,6 +809,7 @@ class FcmPushService {
   final Set<String> _inFlightMessageKeys = <String>{};
 
   HubApiClient? _activeClient;
+  HubApiClient? Function(String hubId)? _activeClientProvider;
   String _activeAppVersion = '';
   String _activeLabel = '';
   String _activePrivacyMode = 'minimal';
@@ -828,6 +831,33 @@ class FcmPushService {
   Stream<String> get onNotificationTap => _tapController.stream;
   Stream<FcmAlertPayload> get onForegroundPayload =>
       _foregroundPayloadController.stream;
+  Stream<String> get onRegistrationLost => _registrationLostController.stream;
+
+  /// Supplies a live [HubApiClient] lookup so token refreshes never touch a
+  /// stale or closed client after disconnect/reconnect or hub switching.
+  void setActiveClientProvider(HubApiClient? Function(String hubId)? provider) {
+    _activeClientProvider = provider;
+  }
+
+  /// Clears cached client references when disconnecting or disposing.
+  void clearActiveClient() {
+    _activeClient = null;
+  }
+
+  /// Clears persisted registration state for [hubId] without issuing a network
+  /// revoke (used when the server already revoked or disabled FCM).
+  Future<void> clearLocalRegistrationForHub(String hubId) async {
+    final cleanHubId = hubId.trim();
+    if (cleanHubId.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final persisted = prefs.getString(kFcmRegisteredHubIdPrefKey)?.trim();
+    if (_registeredHubId == cleanHubId || persisted == cleanHubId) {
+      await _clearPersistedRegistration();
+      await prefs.remove(kFcmPendingRevokeHubIdPrefKey);
+      await prefs.remove(kFcmPendingRevokeTokenPrefKey);
+    }
+  }
 
   bool isRegisteredForHub(String? hubId) {
     final clean = hubId?.trim() ?? '';
@@ -953,22 +983,39 @@ class FcmPushService {
     final cleanToken = newToken.trim();
     if (cleanToken.isEmpty) return;
     _currentToken = cleanToken;
-    final client = _activeClient;
     final hubId = _registeredHubId;
-    if (client == null || hubId == null || !_activeNotificationsEnabled) return;
+    if (hubId == null || !_activeNotificationsEnabled) return;
+    final client = _activeClientProvider != null
+        ? _activeClientProvider!(hubId)
+        : _activeClient;
+    if (client == null) return;
     final deviceId = await getOrCreateDeviceId();
-    final result = await client.registerFcmToken(
-      deviceId: deviceId,
-      token: cleanToken,
-      platform: 'android',
-      appVersion: _activeAppVersion,
-      label: _activeLabel,
-      privacyMode: _activePrivacyMode,
-    );
+    FcmRegistrationResult? result;
+    try {
+      result = await client.registerFcmToken(
+        deviceId: deviceId,
+        token: cleanToken,
+        platform: 'android',
+        appVersion: _activeAppVersion,
+        label: _activeLabel,
+        privacyMode: _activePrivacyMode,
+      );
+    } catch (_) {
+      result = null;
+    }
     if (result?.ok == true) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(kFcmRegisteredHubIdPrefKey, hubId);
       await prefs.setString(kFcmRegisteredTokenPrefKey, cleanToken);
+      await prefs.remove(kFcmPendingRevokeHubIdPrefKey);
+      await prefs.remove(kFcmPendingRevokeTokenPrefKey);
+      return;
+    }
+    // Failed refresh registration: drop active status immediately and notify
+    // HubController so HubAlertService SSE fallback starts instead of going deaf.
+    await _clearPersistedRegistration();
+    if (!_registrationLostController.isClosed) {
+      _registrationLostController.add(hubId);
     }
   }
 
@@ -987,7 +1034,7 @@ class FcmPushService {
     final cleanHubId = hubId.trim();
     if (cleanHubId.isEmpty) return false;
 
-    _activeClient = client;
+    _activeClient = _activeClientProvider == null ? client : null;
     _activeAppVersion = appVersion;
     _activeLabel = label;
     _activePrivacyMode = privacyMode;
@@ -1223,6 +1270,7 @@ class FcmPushService {
     _registeredHubId = null;
     _pendingTapPayload = null;
     _activeClient = null;
+    _activeClientProvider = null;
   }
 
   void dispose() {

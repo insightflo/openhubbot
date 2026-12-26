@@ -206,9 +206,7 @@ class HubController extends ChangeNotifier {
     _backgroundStatusSub = _backgroundAlertService.onStatusChanged.listen(
       _applyBackgroundAlertStatus,
     );
-    _fcmForegroundSub = _fcmPushService.onForegroundPayload.listen(
-      _handleFcmForegroundPayload,
-    );
+    _attachFcmListeners();
   }
 
   static const _kHubsKey = 'peers_bridge.hubs.v1';
@@ -269,6 +267,7 @@ class HubController extends ChangeNotifier {
   StreamSubscription<LocalSttModelStatus>? _localSttProgressSub;
   StreamSubscription<BackgroundAlertStatus>? _backgroundStatusSub;
   StreamSubscription<FcmAlertPayload>? _fcmForegroundSub;
+  StreamSubscription<String>? _fcmRegLostSub;
   PushCapabilities? _pushCapabilities;
   PushCapabilities? get pushCapabilities => _pushCapabilities;
   String? _fcmActiveHubId;
@@ -2932,17 +2931,7 @@ class HubController extends ChangeNotifier {
 
   void disconnect() {
     _inboxRequestGen++;
-    final hubForFcmRevoke = activeHub;
-    if (hubForFcmRevoke != null &&
-        !isDemoHub(hubForFcmRevoke) &&
-        (_fcmActiveHubId == hubForFcmRevoke.id ||
-            _fcmPushService.isRegisteredForHub(hubForFcmRevoke.id))) {
-      _fcmActiveHubId = null;
-      unawaited(_revokeFcmRegistrationForHub(hubForFcmRevoke));
-    } else {
-      _fcmActiveHubId = null;
-    }
-    _pushCapabilities = null;
+    _onDisconnectFcmCleanup();
     if (_backgroundAlertsEnabled || _backgroundSyncKey != null) {
       _backgroundSyncKey = null;
       _applyBackgroundAlertStatus(const BackgroundAlertStatus.stopped());
@@ -6946,6 +6935,8 @@ PEERS_BIN="\$(command -v peers || echo "\$HOME/.local/bin/peers")" &&
     _localSttProgressSub?.cancel();
     _backgroundStatusSub?.cancel();
     _fcmForegroundSub?.cancel();
+    _fcmRegLostSub?.cancel();
+    _fcmPushService.clearActiveClient();
     if (_ownsPlayStoreUpdateService) {
       _playStoreUpdateService.dispose();
     }

@@ -406,7 +406,43 @@ extension HubControllerAlertsExt on HubController {
     }
   }
 
-  Future<void> _syncFcmRegistration(int epoch) async {
+  void _attachFcmListeners() {
+    _fcmPushService.setActiveClientProvider(
+      (hubId) => _disposed || activeHub?.id != hubId ? null : _client,
+    );
+    _fcmForegroundSub = _fcmPushService.onForegroundPayload.listen(
+      _handleFcmForegroundPayload,
+    );
+    _fcmRegLostSub = _fcmPushService.onRegistrationLost.listen(
+      _handleFcmRegistrationLost,
+    );
+  }
+
+  void _onDisconnectFcmCleanup() {
+    _fcmPushService.clearActiveClient();
+    final hubForFcmRevoke = activeHub;
+    if (hubForFcmRevoke != null &&
+        !isDemoHub(hubForFcmRevoke) &&
+        (_fcmActiveHubId == hubForFcmRevoke.id ||
+            _fcmPushService.isRegisteredForHub(hubForFcmRevoke.id))) {
+      _fcmActiveHubId = null;
+      unawaited(_revokeFcmRegistrationForHub(hubForFcmRevoke));
+    } else {
+      _fcmActiveHubId = null;
+    }
+    _pushCapabilities = null;
+  }
+
+  void _handleFcmRegistrationLost(String lostHubId) {
+    if (_disposed) return;
+    if (activeHub?.id != lostHubId) return;
+    if (_fcmActiveHubId != lostHubId) return;
+    _fcmActiveHubId = null;
+    unawaited(_syncBackgroundAlerts());
+    _notify();
+  }
+
+  Future<void> _syncFcmRegistration(int epoch, {bool isResume = false}) async {
     final hub = activeHub;
     final client = _client;
     if (hub == null ||
@@ -424,12 +460,28 @@ extension HubControllerAlertsExt on HubController {
     if (_disposed || epoch != _connectionEpoch) return;
     _pushCapabilities = capabilities;
 
-    if (capabilities == null || !capabilities.fcmEnabled) {
+    if (capabilities == null) {
+      if (isResume) return;
+      _notify();
+      return;
+    }
+
+    if (!capabilities.fcmEnabled) {
       final wasActive = _fcmActiveHubId == hub.id;
       if (wasActive) {
         _fcmActiveHubId = null;
+        await _fcmPushService.clearLocalRegistrationForHub(hub.id);
         await _syncBackgroundAlerts();
       }
+      _notify();
+      return;
+    }
+
+    // On resume, if server still lists active FCM devices and this hub is
+    // registered locally, skip redundant POST registration.
+    if (isResume &&
+        _fcmActiveHubId == hub.id &&
+        capabilities.fcmActiveDevices > 0) {
       _notify();
       return;
     }
@@ -458,6 +510,7 @@ extension HubControllerAlertsExt on HubController {
       _notify();
     } else if (_fcmActiveHubId == hub.id) {
       _fcmActiveHubId = null;
+      await _fcmPushService.clearLocalRegistrationForHub(hub.id);
       await _syncBackgroundAlerts();
       _notify();
     } else {
@@ -511,6 +564,9 @@ extension HubControllerAlertsExt on HubController {
 
   void _onResumeAlertSync() {
     unawaited(_syncLastSeenFromFcm());
+    if (enableNotifications && _notificationsEnabled && activeHub != null) {
+      unawaited(_syncFcmRegistration(_connectionEpoch, isResume: true));
+    }
     if (!_backgroundAlertsEnabled) return;
     unawaited(_syncLastSeenFromNative());
     unawaited(_syncBackgroundAlerts());
