@@ -333,3 +333,30 @@ fn the_result_of_a_confirmed_card_is_never_lost() {
     let failed = text(card(true).join(Err(TurnExecutionError::EmptyModelReply)));
     assert!(!failed.contains("✅ 결과") && failed.contains("이어 가지 못했습니다"));
 }
+
+#[tokio::test]
+async fn work_for_a_bot_that_is_not_up_yet_waits_even_without_confirmations() {
+    let llm = new_work_model(vec![
+        register_only(),
+        openai_response_tool(&[(
+            "create_and_assign_task",
+            json!({"title": "공모전 조사", "bot_id": "게임담당"}),
+        )]),
+    ])
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = || {
+        let mut config = test_config(&llm.url("/v1"));
+        config.confirm_before_action = false;
+        config
+    };
+    engine
+        .handle_turn(turn_request("게임 일을 새로 시작하고 싶어", config()))
+        .await;
+    let card = engine.handle_turn(turn_request("확인", config())).await;
+    assert!(card.staged, "{card:?}");
+    assert!(posted(&broker, "/api/tasks").is_empty(), "no task before its owner is up");
+    engine.handle_turn(turn_request("확인", config())).await;
+    assert_eq!(posted(&broker, "/api/tasks")[0]["assignees"], json!(["bot-new"]));
+}

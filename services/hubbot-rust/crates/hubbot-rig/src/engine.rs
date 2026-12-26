@@ -768,6 +768,7 @@ impl ConfirmedCard {
                 .to_owned();
         }
         next.job_id = next.job_id.or(self.output.job_id);
+        next.action_id = next.action_id.or(self.output.action_id);
         Ok(next)
     }
 }
@@ -8848,7 +8849,7 @@ impl HubBotEngine {
             ),
         );
         let mut context = context;
-        if let Some(carry_on) = &request.carried_on {
+        if let Some(carry_on) = &mut request.carried_on {
             carry_on.list_hired(&mut context);
         }
         let decision_snapshot =
@@ -9890,8 +9891,12 @@ impl HubBotEngine {
                 // confirmation waits on the same card.
                 let decision = if decision == DECISION_ALLOW
                     && !is_read_only_action(&action)
-                    && new_work::waits_for(&action, &pending_confirmation)
-                {
+                    && (new_work::waits_for(&action, &pending_confirmation)
+                        || request.carried_on.as_ref().is_some_and(|carry_on| {
+                            !carry_on
+                                .awaited_by(std::slice::from_ref(&action))
+                                .is_empty()
+                        })) {
                     DECISION_REQUIRE_CONFIRMATION
                 } else {
                     decision

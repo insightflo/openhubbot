@@ -121,7 +121,9 @@ pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[Pe
     let mut taken: HashSet<String> = calls
         .iter()
         .filter_map(|(_, action)| hired_alias(action))
-        .map(str::to_lowercase)
+        .chain(live_peers.iter().map(|peer| peer.id.as_str()))
+        .chain(live_peers.iter().filter_map(|peer| peer.alias.as_deref()))
+        .map(|name| name.trim().to_lowercase())
         .collect();
     // `None`: two new bots share this name, so it says nothing about which.
     let mut aliases = HashMap::<String, Option<String>>::new();
@@ -456,7 +458,7 @@ pub(crate) fn stops_at_hiring(actions: &[HubBotAction]) -> bool {
 pub struct CarryOn {
     /// What the person asked for.
     pub request: String,
-    /// The bots this card did add.
+    /// The bots this card did add; once the turn goes on, those not listed yet.
     pub hired: Vec<HubBotAction>,
 }
 
@@ -473,11 +475,12 @@ impl CarryOn {
 
     /// A host brings a new bot up on its next contact. The rest of the request
     /// can name it already, as on a card that adds it.
-    pub(crate) fn list_hired(&self, context: &mut BrokerContext) {
+    pub(crate) fn list_hired(&mut self, context: &mut BrokerContext) {
+        self.hired.retain(|action| {
+            hired_alias(action).is_some_and(|alias| !lists_bot(&context.peers, alias))
+        });
         for action in &self.hired {
-            if hired_alias(action).is_some_and(|alias| !lists_bot(&context.peers, alias)) {
-                plan_bot(action, context);
-            }
+            plan_bot(action, context);
         }
     }
 }
@@ -820,10 +823,13 @@ mod tests {
 
     #[test]
     fn two_new_bots_of_one_round_never_share_an_alias() {
-        let live = crate::tools::parse_peer_infos(&[json!({
-            "id": "host-1", "alias": "서버", "kind": "openbot-host", "status": "online",
-            "agents": [{"id": "a", "name": "리서처(팀)"}, {"id": "b", "name": "리서처[팀]"}, {"id": "c", "name": "리서처(팀)"}],
-        })]);
+        let live = crate::tools::parse_peer_infos(&[
+            json!({
+                "id": "host-1", "alias": "서버", "kind": "openbot-host", "status": "online",
+                "agents": [{"id": "a", "name": "리서처(팀)"}, {"id": "b", "name": "리서처[팀]"}, {"id": "c", "name": "리서처(팀)"}],
+            }),
+            json!({"id": "old", "alias": "리서처 팀 2", "kind": "openbot", "role": "openbot"}),
+        ]);
         let register = |agent: &str| HubBotAction::RegisterHostAgent {
             host_id: "서버".to_owned(),
             agent_id: agent.to_owned(),
@@ -842,9 +848,9 @@ mod tests {
         let names: Vec<_> = calls[..3].iter().map(|(_, a)| hired_alias(a)).collect();
         assert_eq!(
             names,
-            [Some("리서처 팀"), Some("리서처 팀 2"), Some("리서처 팀 3")]
+            [Some("리서처 팀"), Some("리서처 팀 3"), Some("리서처 팀 4")]
         );
-        assert!(refers_to_bot(&calls[3].1, "리서처 팀 2"));
+        assert!(refers_to_bot(&calls[3].1, "리서처 팀 3"));
         // Two of them carry this name: it is not guessed into one.
         assert!(refers_to_bot(&calls[4].1, "리서처(팀)"));
     }
