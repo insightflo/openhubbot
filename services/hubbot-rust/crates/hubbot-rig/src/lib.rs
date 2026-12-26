@@ -22,6 +22,7 @@ pub mod mention_boundary;
 pub(crate) mod new_work;
 pub mod operator_manual;
 pub mod redact;
+pub mod schedule_followups;
 pub mod skills;
 pub mod task_status_check;
 pub mod task_watch;
@@ -43,8 +44,9 @@ pub use deferred_queue::{
 };
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
-    ScopeCompactionStats, TaskStatusCheckRequest, WatchdogTriageRequest, WatchdogTriageResponse,
-    is_cancel_text, is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
+    ScheduleFollowupsRequest, ScopeCompactionStats, TaskStatusCheckRequest, WatchdogTriageRequest,
+    WatchdogTriageResponse, is_cancel_text, is_confirm_text, parse_job_status,
+    strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
@@ -65,6 +67,7 @@ pub use llm::{
     TraceSpan, TurnTrace, UsageReceipt, is_context_overflow_llm_error, new_trace_recorder,
 };
 pub use redact::SecretRedactor;
+pub use schedule_followups::{ScheduleFollowupItem, ScheduleFollowupsResponse};
 pub use skills::{
     HUBBOT_BUILTIN_SKILLS, HubBotBuiltinSkill, PROMPT_SECTION_MAX_CHARS,
     render_active_skills_section,
