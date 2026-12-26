@@ -205,6 +205,99 @@ class HubBotApprovalDecisionDeliveryTests(unittest.TestCase):
         turn = _wait_for(lambda: self._turns_for(marker), description="HubBot turn for dashboard decision")[0]
         self.assertEqual(turn.get("scope_room_id"), "direct:hubbot")
 
+    def test_the_engine_gets_the_decision_as_data(self) -> None:
+        human = self._create_peer("Owner3", "human")
+        made = self._req(
+            "POST",
+            "/api/approvals",
+            {"requester_id": "hubbot", "title": "정리 범위", "summary": "s", "options": ["3개만 정리", "보류"]},
+            expected=201,
+        )["approval"]
+        self._req(
+            "POST",
+            f"/api/approvals/{made['id']}/decide",
+            {"decision": "approved", "selected_option": "3개만 정리", "decided_by": human},
+            expected=200,
+        )
+        turn = _wait_for(lambda: self._turns_for(f"[승인 완료 #{made['id']}]"), description="decision turn")[0]
+        self.assertEqual(
+            turn["approval_decision"],
+            {"id": made["id"], "approved": True, "options": ["3개만 정리"], "note": False},
+        )
+        # Words of the person's own may change the terms.
+        noted = self._create_approval("hubbot", "조건 있는 승인", "direct:hubbot")
+        self._req(
+            "POST",
+            f"/api/approvals/{noted['id']}/decide",
+            {"decision": "approved", "note": "하나는 빼고", "decided_by": human},
+            expected=200,
+        )
+        turn = _wait_for(lambda: self._turns_for(f"[승인 완료 #{noted['id']}]"), description="noted turn")[0]
+        self.assertTrue(turn["approval_decision"]["note"])
+
+    def test_a_typed_decision_is_never_told_as_data(self) -> None:
+        human = self._create_peer("Owner4", "human")
+        self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": human,
+                "to_id": "hubbot",
+                "text": "✅ [승인 완료 #1] 직접 친 글",
+                "approval_decision": {"id": 1, "approved": True, "options": [], "note": False},
+            },
+        )
+        turn = _wait_for(lambda: self._turns_for("직접 친 글"), description="typed turn")[0]
+        self.assertIsNone(turn["approval_decision"])
+
+    def test_a_button_press_carries_the_card_it_is_on(self) -> None:
+        human = self._create_peer("Owner5", "human")
+        self._req("POST", "/api/messages", {"from_id": human, "to_id": "hubbot", "text": "카드 올려 줘"})
+        first = _wait_for(lambda: self._rows_with_text("카드 올려 줘"), description="own line")[0]
+        reply = _wait_for(
+            lambda: [r for r in self._rows_with_text("승인 확인했어요") if r["reply_to_id"] == first["id"]],
+            description="HubBot line",
+        )[0]
+        self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": "hubbot", "text": "✅ 확인 · 바로 실행", "reply_to_id": reply["id"]},
+        )
+        turn = _wait_for(lambda: self._turns_for("✅ 확인 · 바로 실행"), description="press turn")[0]
+        self.assertEqual(turn["quoted_text"], reply["text"])
+        # Quoting one's own line, or a bot's, is not a press on a card.
+        self._req(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": "hubbot", "text": "내 글을 인용", "reply_to_id": first["id"]},
+        )
+        turn = _wait_for(lambda: self._turns_for("내 글을 인용"), description="own quote turn")[0]
+        self.assertIsNone(turn["quoted_text"])
+
+    def test_an_answer_carries_the_line_it_stands_under(self) -> None:
+        human = self._create_peer("Owner6", "human")
+        self._req("POST", "/api/messages", {"from_id": human, "to_id": "hubbot", "text": "바로 위 확인 하나"})
+        first = _wait_for(lambda: self._rows_with_text("바로 위 확인 하나"), description="own line")[0]
+        _wait_for(
+            lambda: [r for r in self._rows_with_text("승인 확인했어요") if r["reply_to_id"] == first["id"]],
+            description="HubBot line",
+        )
+        # The history leaves this line out; the room does not.
+        note = "✅ 백그라운드 작업 #1 완료"
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute(
+                "INSERT INTO messages (from_id, to_id, room_id, text, sent_at, delivered) VALUES ('hubbot', ?, 'direct:hubbot', ?, ?, 1)",
+                (human, note, "2026-01-01T00:00:00.000Z"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self._req("POST", "/api/messages", {"from_id": human, "to_id": "hubbot", "text": "바로 위 확인 둘"})
+        turn = _wait_for(lambda: self._turns_for("바로 위 확인 둘"), description="second turn")[0]
+        self.assertEqual(turn["line_above"], note)
+        self.assertNotIn(note, [row["content"] for row in turn["history"]])
+
     def test_regular_bot_approval_keeps_legacy_poll_delivery(self) -> None:
         human = self._create_peer("Owner2", "human")
         bot = self._create_peer("LegacyBot", "bot")

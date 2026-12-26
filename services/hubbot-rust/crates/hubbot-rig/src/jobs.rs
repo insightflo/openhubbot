@@ -408,6 +408,36 @@ pub struct ToolSpillRead {
     pub next_offset: usize,
 }
 
+fn insert_confirm_card_row(conn: &Connection, row: &ConfirmCardRow) -> Result<(), JobsError> {
+    conn.execute(
+        "INSERT INTO hubbot_confirm_cards
+            (id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            row.id,
+            row.sender_id,
+            row.approval_id,
+            row.state,
+            row.replaced_by,
+            row.payload_json,
+            row.created_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Durable row of `hubbot_confirm_cards`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ConfirmCardRow {
+    pub id: String,
+    pub sender_id: String,
+    pub approval_id: Option<i64>,
+    pub state: String,
+    pub replaced_by: Option<String>,
+    pub payload_json: String,
+    pub created_at_ms: i64,
+}
+
 /// Durable row of `hubbot_pending_outreach`: one unanswered outreach
 /// auto-wakeup that survives engine restarts. Rehydrated timers rebuild the
 /// exact same LLM follow-up job from these fields, so every column the
@@ -2754,6 +2784,85 @@ impl WorkSessionPool {
         Ok(removed)
     }
 
+    /// Store one confirmation card (see `pending_cards`).
+    pub(crate) fn insert_confirm_card(&self, row: &ConfirmCardRow) -> Result<(), JobsError> {
+        insert_confirm_card_row(&self.inner.lock_db(), row)
+    }
+
+    /// Store a card, close the ones it takes over and forget those made before
+    /// `cutoff_ms`, all or nothing.
+    pub(crate) fn stage_confirm_card(
+        &self,
+        row: &ConfirmCardRow,
+        replaced: &[String],
+        cutoff_ms: i64,
+    ) -> Result<(), JobsError> {
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM hubbot_confirm_cards WHERE created_at_ms < ?",
+            params![cutoff_ms],
+        )?;
+        for id in replaced {
+            tx.execute(
+                "UPDATE hubbot_confirm_cards SET state = 'replaced', replaced_by = ?
+                 WHERE id = ? AND state = 'open'",
+                params![row.id, id],
+            )?;
+        }
+        insert_confirm_card_row(&tx, row)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Open a card again that was claimed but ran nothing.
+    pub(crate) fn reopen_confirm_card(&self, id: &str) -> Result<(), JobsError> {
+        self.inner.lock_db().execute(
+            "UPDATE hubbot_confirm_cards SET state = 'open' WHERE id = ? AND state = 'done'",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored confirmation card, oldest first.
+    pub(crate) fn list_confirm_cards(&self) -> Result<Vec<ConfirmCardRow>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms
+             FROM hubbot_confirm_cards ORDER BY created_at_ms ASC, rowid ASC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ConfirmCardRow {
+                    id: row.get("id")?,
+                    sender_id: row.get("sender_id")?,
+                    approval_id: row.get("approval_id")?,
+                    state: row.get("state")?,
+                    replaced_by: row.get("replaced_by")?,
+                    payload_json: row.get("payload_json")?,
+                    created_at_ms: row.get("created_at_ms")?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Move an open card to `state`. `false`: it was no longer open, so exactly
+    /// one press ever gets to run a card.
+    pub(crate) fn close_confirm_card(
+        &self,
+        id: &str,
+        state: &str,
+        replaced_by: Option<&str>,
+    ) -> Result<bool, JobsError> {
+        let changed = self.inner.lock_db().execute(
+            "UPDATE hubbot_confirm_cards SET state = ?, replaced_by = ?
+             WHERE id = ? AND state = 'open'",
+            params![state, replaced_by, id],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Remove and return every durable pending outreach row that this bot
     /// report answers: rows whose outreach message the report replies to, or
     /// rows targeting the reporting bot itself (ASCII case-insensitive, the
@@ -3272,6 +3381,17 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_hubbot_pending_outreach_target
             ON hubbot_pending_outreach(target_peer_id);
+        CREATE TABLE IF NOT EXISTS hubbot_confirm_cards (
+            id TEXT PRIMARY KEY,
+            sender_id TEXT NOT NULL,
+            approval_id INTEGER,
+            state TEXT NOT NULL,
+            replaced_by TEXT,
+            payload_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_confirm_cards_approval
+            ON hubbot_confirm_cards(approval_id);
         CREATE TABLE IF NOT EXISTS hubbot_compactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scope_key TEXT NOT NULL,

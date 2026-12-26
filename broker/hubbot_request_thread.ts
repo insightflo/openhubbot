@@ -1,11 +1,11 @@
 /**
  * What the human asked for in a room, for HubBot's conversational context.
  *
- * Bot replies, follow-up checks and confirmation cards pile up after a request.
+ * Bot replies and follow-up checks pile up after a request.
  * The history window then no longer holds the request itself, so HubBot answers
  * the last thing it sees instead of the question. This module reads the request
- * back from `messages`: the asks themselves, HubBot's first answer, the
- * confirmation cards nobody pressed, and which bots were asked for it.
+ * back from `messages`: the asks themselves, HubBot's first answer, and which
+ * bots were asked for it. The engine adds the confirmation cards still open.
  *
  * Read-only. Licensed under AGPL-3.0 (see LICENSE).
  */
@@ -14,20 +14,15 @@ import type { Database } from "bun:sqlite";
 
 /** Asks older than this are another conversation. */
 export const REQUEST_THREAD_LOOKBACK_MS = 12 * 60 * 60_000;
-/** Same lifetime as a staged batch in the Rust engine (`MAX_PENDING_BATCH_AGE_MS`). */
-export const CONFIRMATION_TTL_MS = 10 * 60_000;
 /** A turn answers within minutes; later lines are news about it. */
 const FIRST_ANSWER_WINDOW_MS = 10 * 60_000;
 const ROW_LIMIT = 200;
 const MAX_SUBSTANTIVE_ASKS = 3;
 const MAX_FOLLOW_UPS = 8;
-const MAX_UNCONFIRMED = 4;
 const MAX_ASKED_BOTS = 8;
 const MAX_OUTREACH = 100;
 const ASK_MAX_CHARS = 200;
 const ANSWER_MAX_CHARS = 500;
-const CARD_ACTION_MAX_CHARS = 110;
-const CARD_MAX_CHARS = 460;
 
 export interface RequestThreadAsk {
   id: number;
@@ -35,13 +30,6 @@ export interface RequestThreadAsk {
   text: string;
   /** The newest real ask: what a bare "so?" refers to. */
   current: boolean;
-}
-
-export interface RequestThreadCard {
-  id: number;
-  at: string;
-  text: string;
-  expired: boolean;
 }
 
 export interface RequestThreadBot {
@@ -56,7 +44,6 @@ export interface RequestThread {
   asks: RequestThreadAsk[];
   first_answer: { at: string; text: string } | null;
   last_answer: { at: string; text: string } | null;
-  unconfirmed: RequestThreadCard[];
   asked_bots: RequestThreadBot[];
 }
 
@@ -122,14 +109,6 @@ function askText(text: string): string {
   return clip(text.split("\n[응답 JSON]")[0], ASK_MAX_CHARS);
 }
 
-/** The actions a card would run: its numbered lines, or its first line, without details and buttons. */
-function cardActions(text: string): string[] {
-  const lines = text.split("[선택지]")[0].split("\n").slice(1).map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("⚠️"));
-  const numbered = lines.filter((line) => /^\d+\. /.test(line));
-  return (numbered.length ? numbered : lines.slice(0, 1)).map((line) => clip(line, CARD_ACTION_MAX_CHARS));
-}
-
 export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadInput): RequestThread | null {
   const { db, hubBotId } = deps;
   const nowMs = input.nowMs ?? Date.now();
@@ -153,7 +132,7 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
   if (!current) return null;
   const followUps = asks.filter((row) => row.id > current.id).slice(-MAX_FOLLOW_UPS);
 
-  // The first answer stands right after the ask, the open cards near the end.
+  // The first answer stands right after the ask, the last one near the end.
   const since = `${select} AND id > ? ORDER BY id`;
   const byId = new Map<number, Row>();
   for (const row of db.query(`${since} ASC LIMIT ${ROW_LIMIT}`).all(input.roomId, current.id) as Row[]) byId.set(row.id, row);
@@ -172,24 +151,6 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     ?? beforeNextAsk[0] ?? null;
   const lastAnswer = answers.at(-1) ?? null;
   const answer = (row: Row | null) => row ? { at: row.sent_at, text: clip(row.text, ANSWER_MAX_CHARS) } : null;
-
-  const cards = own.filter((row) => isConfirmationCard(row.text));
-  const unconfirmed = new Map<string, RequestThreadCard>();
-  cards.forEach((card, index) => {
-    const end = Date.parse(card.sent_at) + CONFIRMATION_TTL_MS;
-    // The engine stages one batch per person: only that person can press the
-    // card, and their next card replaces it.
-    const replacedBy = cards.slice(index + 1).find((next) => next.to_id === card.to_id)?.id ?? Number.MAX_SAFE_INTEGER;
-    const pressed = rows.some((row) => row.id > card.id && row.id < replacedBy && row.from_id === card.to_id
-      && Date.parse(row.sent_at) <= end && fromHuman(row) && answersCard(row.text));
-    const actions = cardActions(card.text);
-    const text = clip(actions.join(" "), CARD_MAX_CHARS);
-    if (!text) return;
-    const key = compact(actions.map((action) => action.replace(/^\d+\. /, "")).join("|"));
-    // Staged again with other wording: only the newest attempt counts.
-    unconfirmed.delete(key);
-    if (!pressed) unconfirmed.set(key, { id: card.id, at: card.sent_at, text, expired: end <= nowMs });
-  });
 
   const outreach = (db.query(
     `SELECT id, to_id, sent_at FROM messages
@@ -226,7 +187,6 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     })),
     first_answer: answer(firstAnswer),
     last_answer: lastAnswer && lastAnswer.id !== firstAnswer?.id ? answer(lastAnswer) : null,
-    unconfirmed: [...unconfirmed.values()].slice(-MAX_UNCONFIRMED),
     asked_bots: [...asked.values()].slice(-MAX_ASKED_BOTS),
   };
 }

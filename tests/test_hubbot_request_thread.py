@@ -94,7 +94,7 @@ class HubBotRequestThreadTests(unittest.TestCase):
             self._hub(33 + step, f"정리 결과 {step + 1}번째 소식입니다.")
         self._say(58, "✅ [승인 완료 #7] 선택: 4개 등록 (추천)\n[응답 JSON] {\"selected_option\":\"4개 등록\"}")
         self._hub(59, CARD.format(total=" (총 4건 일괄 실행)", action="1. 'Mac'의 하위 에이전트 'agent-1'을 새 봇으로 등록합니다\n   역할: ops"))
-        ids["card"] = self._hub(66, CARD.format(total=" (총 4건 일괄 실행)", action="1. 'Mac'의 하위 에이전트 'agent-1'을 새 봇으로 등록합니다\n   역할: assistant"))
+        self._hub(66, CARD.format(total=" (총 4건 일괄 실행)", action="1. 'Mac'의 하위 에이전트 'agent-1'을 새 봇으로 등록합니다\n   역할: assistant"))
         ids["so"] = self._say(129, "응? 그래서 결론이?")
         return ids
 
@@ -114,24 +114,6 @@ class HubBotRequestThreadTests(unittest.TestCase):
         self.assertIn("✅ [승인 완료 #7] 선택: 4개 등록 (추천)", [ask["text"] for ask in thread["asks"]])
         self.assertNotIn("응답 JSON", str(thread["asks"]))
         self.assertEqual(thread["first_answer"]["text"], ANSWER)
-
-    def test_only_cards_nobody_pressed_are_open_and_a_restaged_one_counts_once(self) -> None:
-        ids = self._replay()
-        cards = self._thread(ids["so"])["unconfirmed"]
-        self.assertEqual([card["id"] for card in cards], [ids["card"]], cards)
-        self.assertTrue(cards[0]["expired"])
-        self.assertIn("등록합니다", cards[0]["text"])
-        self.assertNotIn("실행 전 확인", cards[0]["text"])
-        self.assertNotIn("역할", cards[0]["text"])
-
-    def test_only_the_person_a_card_was_shown_to_can_answer_it(self) -> None:
-        guest = self._create_human("Guest")
-        self._say(0, QUESTION)
-        self._hub(1, CARD.format(total="", action="⚠️ 정책상 제외된 작업 1건은 건너뜁니다\nBeta에게 메시지를 보냅니다"))
-        self._seed_message(from_id=guest, to_id="hubbot", room_id=ROOM, text="네", sent_at=self._at(2))
-        self.assertEqual([card["text"] for card in self._thread()["unconfirmed"]], ["Beta에게 메시지를 보냅니다"])
-        self._say(3, "확인")
-        self.assertEqual(self._thread()["unconfirmed"], [])
 
     def test_a_late_reply_still_finds_its_request_behind_many_messages(self) -> None:
         self._say(0, QUESTION)

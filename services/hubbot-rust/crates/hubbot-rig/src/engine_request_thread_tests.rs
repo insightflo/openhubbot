@@ -13,14 +13,26 @@ fn request_thread_fixture() -> Value {
         ],
         "first_answer": {"at": "2026-01-05T07:37:00.000Z", "text": "정상 가동 중이고 구버전 봇 정리가 남았습니다."},
         "last_answer": null,
-        "unconfirmed": [
-            {"id": 30, "at": "2026-01-05T08:38:00.000Z", "text": "새 봇 4개를 등록합니다", "expired": true}
-        ],
         "asked_bots": [
             {"bot_id": "b1", "name": "Hunter", "asked_at": "2026-01-05T08:01:00.000Z", "replied_at": "2026-01-05T08:07:00.000Z"},
             {"bot_id": "b2", "name": "Scout", "asked_at": "2026-01-05T08:01:00.000Z", "replied_at": null}
         ]
     })
+}
+
+/// A card the person never pressed.
+fn leave_open_card(engine: &HubBotEngine) {
+    let action = HubBotAction::HideTaskRoom { task_id: 4 };
+    let card = PendingBatch {
+        id: "left".to_owned(),
+        sender_id: "human".to_owned(),
+        room_id: HUBBOT_ROOM_ID.to_owned(),
+        actions: vec![action],
+        summary: "새 봇 4개를 등록합니다".to_owned(),
+        created_at_ms: now_ms(),
+        ..PendingBatch::default()
+    };
+    Cards(engine.pool()).stage(&card).expect("card");
 }
 
 /// Broker double serving one bot roster and, when asked, the request thread.
@@ -112,6 +124,7 @@ async fn digest_report(
         .expect("engine")
         .with_report_coalesce_ms(0)
         .with_outreach_followup_ms(60_000);
+    leave_open_card(&engine);
     engine.record_turn_config(&test_config(&llm.url("/v1")));
     assert!(engine.handle_bot_report(report).await.digested);
     let job_id = timeout(Duration::from_secs(3), async {
@@ -217,7 +230,7 @@ async fn a_reply_to_a_request_is_digested_with_the_question_and_its_open_ends() 
         "2026-01-05 16:35 KST",
         "Hunter 2026-01-05 17:07 KST 답함",
         "아직 답 없음",
-        "누르지 않은 실행 확인",
+        "누르지 않은 확인 카드",
         "함께 물은 봇이 모두 답했을 때 한 번만",
     ] {
         assert!(prompt.contains(expected), "missing {expected}: {prompt}");
@@ -290,6 +303,7 @@ async fn a_bare_so_reaches_the_model_with_the_question_that_left_the_history() {
     let llm = MockHttpServer::start(|_| (200, openai_response_text("정상입니다."))).await;
     let broker = request_thread_broker(llm.url("/v1")).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    leave_open_card(&engine);
     let mut request = turn_request("그래서 결론이?", test_config(&llm.url("/v1")));
     request.message_id = Some(60);
     // Two dozen newer lines pushed the question out of the window.
@@ -310,7 +324,7 @@ async fn a_bare_so_reaches_the_model_with_the_question_that_left_the_history() {
         QUESTION,
         "정상 가동 중이고 구버전 봇 정리가 남았습니다.",
         "새 봇 4개를 등록합니다",
-        "실행되지 않음",
+        "바로 실행됨",
         "다른 봇의 신호를 주제로 삼지 마세요",
     ] {
         assert!(prompt.contains(expected), "missing {expected}: {prompt}");
@@ -327,6 +341,7 @@ async fn ask_over_an_unpressed_card(text: &str, then: Vec<Value>) -> (HubBotTurn
     .await;
     let broker = request_thread_broker(llm.url("/v1")).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    leave_open_card(&engine);
     let mut request = turn_request(text, test_config(&llm.url("/v1")));
     request.message_id = Some(60);
     let response = engine.handle_turn(request).await;

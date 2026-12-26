@@ -514,6 +514,7 @@ fn unattended_routine_allows_reads_decision_cards_and_only_preapproved_outreach(
             options: Vec::new(),
             multi_select: false,
             allow_other: false,
+            on_approve: Vec::new(),
             fields_json: None,
         },
     ];
@@ -727,6 +728,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 options: Vec::new(),
                 multi_select: false,
                 allow_other: false,
+                on_approve: Vec::new(),
                 fields_json: None,
             },
         ),
@@ -1192,6 +1194,7 @@ async fn executes_create_decision_card_with_resolved_requester_and_human_target(
         options: Vec::new(),
         multi_select: false,
         allow_other: false,
+        on_approve: Vec::new(),
         fields_json: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
@@ -1234,6 +1237,7 @@ async fn create_decision_card_parses_and_forwards_structured_options_and_fields(
             options,
             multi_select,
             allow_other,
+            on_approve: _,
             fields_json,
             ..
         } => {
@@ -7861,6 +7865,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         options: Vec::new(),
         multi_select: false,
         allow_other: false,
+        on_approve: Vec::new(),
         fields_json: None,
     };
     let card_result = execute_broker_action(&card_action, &client, &ctx, "human").await;
@@ -7911,6 +7916,7 @@ async fn turn_room_id_propagates_to_outreach_and_decision_card_provenance() {
         options: Vec::new(),
         multi_select: false,
         allow_other: false,
+        on_approve: Vec::new(),
         fields_json: None,
     };
     let dm_result = execute_broker_action(&dm_card, &client, &dm_ctx, "human").await;
