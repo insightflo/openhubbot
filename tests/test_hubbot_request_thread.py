@@ -87,6 +87,9 @@ class HubBotRequestThreadTests(unittest.TestCase):
         ids["ask_alpha"] = self._ask_bot(26.2, self.alpha)
         ids["ask_beta"] = self._ask_bot(26.3, self.beta)
         self._bot_says(32, self.alpha, "5개 모두 사용하지 않습니다.")
+        self._sql("UPDATE messages SET replied_at = ? WHERE id = ?", (self._at(32), ids["ask_alpha"]))
+        # Beta's own signal is not an answer to what it was asked.
+        self._bot_says(40, self.beta, "정기 확인 종료 예정")
         for step in range(22):
             self._hub(33 + step, f"정리 결과 {step + 1}번째 소식입니다.")
         self._say(58, "✅ [승인 완료 #7] 선택: 4개 등록 (추천)\n[응답 JSON] {\"selected_option\":\"4개 등록\"}")
@@ -120,6 +123,31 @@ class HubBotRequestThreadTests(unittest.TestCase):
         self.assertIn("등록합니다", cards[0]["text"])
         self.assertNotIn("실행 전 확인", cards[0]["text"])
         self.assertNotIn("역할", cards[0]["text"])
+
+    def test_only_the_person_a_card_was_shown_to_can_answer_it(self) -> None:
+        guest = self._create_human("Guest")
+        self._say(0, QUESTION)
+        self._hub(1, CARD.format(total="", action="⚠️ 정책상 제외된 작업 1건은 건너뜁니다\nBeta에게 메시지를 보냅니다"))
+        self._seed_message(from_id=guest, to_id="hubbot", room_id=ROOM, text="네", sent_at=self._at(2))
+        self.assertEqual([card["text"] for card in self._thread()["unconfirmed"]], ["Beta에게 메시지를 보냅니다"])
+        self._say(3, "확인")
+        self.assertEqual(self._thread()["unconfirmed"], [])
+
+    def test_a_late_reply_still_finds_its_request_behind_many_messages(self) -> None:
+        self._say(0, QUESTION)
+        self._hub(1, ANSWER)
+        outreach = self._ask_bot(2, self.alpha)
+        rows = [("hubbot", self.human, f"소식 {i}", self._at(3 + i / 10), ROOM) for i in range(450)]
+        for start in range(0, len(rows), 90):
+            chunk = rows[start:start + 90]
+            self._sql(
+                "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_kind, attachments, room_id) VALUES "
+                + ", ".join(["(?, ?, ?, ?, 1, 'peer', '[]', ?)"] * len(chunk)),
+                tuple(value for row in chunk for value in row),
+            )
+        thread = self._thread(outreach)
+        self.assertEqual([ask["text"] for ask in thread["asks"]], [QUESTION])
+        self.assertEqual(thread["last_answer"]["text"], "소식 449")
 
     def test_bots_asked_for_the_request_show_who_still_owes_an_answer(self) -> None:
         ids = self._replay()
@@ -159,6 +187,24 @@ class HubBotRequestThreadTests(unittest.TestCase):
         report = self._poll_until(lambda: self.stub.bot_reports())[-1]
         self.assertEqual(report["origin_room_id"], ROOM)
         self.assertEqual(report["origin_outreach_id"], outreach)
+
+        # A later status question asks for a quoted reply, so an unquoted one
+        # still answers the person's request.
+        gamma = self._create_bot("Gamma", pid=7104)
+        asked = self._seed_message(
+            from_id="hubbot", to_id=gamma, room_id=f"direct:{gamma}", text="사용 여부 확인", source_room_id=ROOM,
+        )
+        self._seed_message(
+            from_id="hubbot", to_id=gamma, room_id=f"direct:{gamma}", text="[업무 확인 요청 · #3 다른 업무]\n끝났나요?",
+        )
+        status, sent = self._req(
+            "POST", "/api/messages", {"from_id": gamma, "to_id": "hubbot", "text": "4개는 매일 씁니다."},
+        )
+        self.assertEqual(status, 201, sent)
+        report = self._poll_until(
+            lambda: [item for item in self.stub.bot_reports() if item["bot_id"] == gamma]
+        )[-1]
+        self.assertEqual((report["origin_room_id"], report["origin_outreach_id"]), (ROOM, asked))
 
         # A signal the bot sends on its own leads back to nobody.
         self._ask_bot(129, self.beta, source=None)

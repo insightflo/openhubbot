@@ -16,6 +16,9 @@ import type { Database } from "bun:sqlite";
 export const REQUEST_THREAD_LOOKBACK_MS = 12 * 60 * 60_000;
 /** Same lifetime as a staged batch in the Rust engine (`MAX_PENDING_BATCH_AGE_MS`). */
 export const CONFIRMATION_TTL_MS = 10 * 60_000;
+/** A turn answers within minutes; later lines are news about it. */
+const FIRST_ANSWER_WINDOW_MS = 10 * 60_000;
+const ROW_LIMIT = 200;
 const MAX_SUBSTANTIVE_ASKS = 3;
 const MAX_FOLLOW_UPS = 8;
 const MAX_UNCONFIRMED = 4;
@@ -72,7 +75,7 @@ export interface RequestThreadDeps {
   isNoise: (fromId: string, text: string) => boolean;
 }
 
-type Row = { id: number; from_id: string; text: string; sent_at: string };
+type Row = { id: number; from_id: string; to_id: string | null; text: string; sent_at: string };
 
 function compact(text: string): string {
   return text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -120,7 +123,8 @@ function askText(text: string): string {
 
 /** The actions a card would run: its numbered lines, or its first line, without details and buttons. */
 function cardActions(text: string): string[] {
-  const lines = text.split("[선택지]")[0].split("\n").slice(1).map((line) => line.trim()).filter(Boolean);
+  const lines = text.split("[선택지]")[0].split("\n").slice(1).map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("⚠️"));
   const numbered = lines.filter((line) => /^\d+\. /.test(line));
   return (numbered.length ? numbered : lines.slice(0, 1)).map((line) => clip(line, CARD_ACTION_MAX_CHARS));
 }
@@ -130,11 +134,7 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
   const nowMs = input.nowMs ?? Date.now();
   const cutoff = new Date(nowMs - REQUEST_THREAD_LOOKBACK_MS).toISOString();
   const before = Number(input.beforeMessageId ?? 0) > 0 ? Number(input.beforeMessageId) : Number.MAX_SAFE_INTEGER;
-  const rows = db.query(
-    `SELECT id, from_id, COALESCE(text, '') AS text, sent_at FROM messages
-     WHERE room_id = ? AND sent_at >= ? ORDER BY id DESC LIMIT 400`,
-  ).all(input.roomId, cutoff) as Row[];
-  rows.reverse();
+  const select = "SELECT id, from_id, to_id, COALESCE(text, '') AS text, sent_at FROM messages WHERE room_id = ?";
   const human = new Map<string, boolean>();
   const fromHuman = (row: Row): boolean => {
     let known = human.get(row.from_id);
@@ -145,18 +145,30 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     return known;
   };
 
-  const asks = rows.filter((row) => row.id < before && row.text.trim() && fromHuman(row));
+  const asks = (db.query(`${select} AND sent_at >= ? AND id < ? ORDER BY id DESC LIMIT ${ROW_LIMIT}`)
+    .all(input.roomId, cutoff, before) as Row[]).reverse().filter((row) => row.text.trim() && fromHuman(row));
   const substantive = asks.filter((row) => !continuesRequest(row.text)).slice(-MAX_SUBSTANTIVE_ASKS);
   const current = substantive.at(-1);
   if (!current) return null;
   const followUps = asks.filter((row) => row.id > current.id).slice(-MAX_FOLLOW_UPS);
 
-  const own = rows.filter((row) => row.id > current.id && row.from_id === hubBotId && row.text.trim());
+  // The first answer stands right after the ask, the open cards near the end.
+  const since = `${select} AND id > ? ORDER BY id`;
+  const byId = new Map<number, Row>();
+  for (const row of db.query(`${since} ASC LIMIT ${ROW_LIMIT}`).all(input.roomId, current.id) as Row[]) byId.set(row.id, row);
+  for (const row of db.query(`${since} DESC LIMIT ${ROW_LIMIT}`).all(input.roomId, current.id) as Row[]) byId.set(row.id, row);
+  const rows = [...byId.values()].sort((a, b) => a.id - b.id);
+  const own = rows.filter((row) => row.from_id === hubBotId && row.text.trim());
   const answers = own.filter((row) =>
     !isConfirmationCard(row.text) && !/^\[승인요청 #\d+\]/.test(row.text.trim()) && !deps.isNoise(row.from_id, row.text));
-  // Progress lines come before the answer, so the first answer is the last line before the next ask.
-  const nextAskId = rows.find((row) => row.id > current.id && fromHuman(row))?.id ?? Number.MAX_SAFE_INTEGER;
-  const firstAnswer = answers.filter((row) => row.id < nextAskId).at(-1) ?? null;
+  // One-line progress notes come before the answer and bot news after it: the answer is the longest of them.
+  const nextAskId = rows.find(fromHuman)?.id ?? Number.MAX_SAFE_INTEGER;
+  const answerBy = Date.parse(current.sent_at) + FIRST_ANSWER_WINDOW_MS;
+  const beforeNextAsk = answers.filter((row) => row.id < nextAskId);
+  const firstAnswer = beforeNextAsk
+    .filter((row) => Date.parse(row.sent_at) <= answerBy)
+    .reduce<Row | null>((best, row) => (best && best.text.length >= row.text.length ? best : row), null)
+    ?? beforeNextAsk[0] ?? null;
   const lastAnswer = answers.at(-1) ?? null;
   const answer = (row: Row | null) => row ? { at: row.sent_at, text: clip(row.text, ANSWER_MAX_CHARS) } : null;
 
@@ -164,34 +176,39 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
   const unconfirmed = new Map<string, RequestThreadCard>();
   cards.forEach((card, index) => {
     const end = Date.parse(card.sent_at) + CONFIRMATION_TTL_MS;
-    // A newer card replaces the staged one, so a later press answers that card.
-    const replacedBy = cards[index + 1]?.id ?? Number.MAX_SAFE_INTEGER;
-    const pressed = rows.some((row) => row.id > card.id && row.id < replacedBy
+    // The engine stages one batch per person: only that person can press the
+    // card, and their next card replaces it.
+    const replacedBy = cards.slice(index + 1).find((next) => next.to_id === card.to_id)?.id ?? Number.MAX_SAFE_INTEGER;
+    const pressed = rows.some((row) => row.id > card.id && row.id < replacedBy && row.from_id === card.to_id
       && Date.parse(row.sent_at) <= end && fromHuman(row) && answersCard(row.text));
     const actions = cardActions(card.text);
     const text = clip(actions.join(" "), CARD_MAX_CHARS);
-    const key = compact(actions[0] ?? "").slice(0, 80);
+    if (!text) return;
+    const key = compact(actions.map((action) => action.replace(/^\d+\. /, "")).join("|"));
     // Staged again with other wording: only the newest attempt counts.
     unconfirmed.delete(key);
     if (!pressed) unconfirmed.set(key, { id: card.id, at: card.sent_at, text, expired: end <= nowMs });
   });
 
+  // `replied_at` is set on the message a reply answers, so a bot's unrelated
+  // signal or its answer to another question does not count.
   const outreach = db.query(
-    `SELECT id, to_id, sent_at, replied_at FROM messages
+    `SELECT to_id, sent_at, replied_at FROM messages
      WHERE from_id = ? AND source_room_id = ? AND id > ? AND COALESCE(from_kind, '') != 'system'
      ORDER BY id ASC LIMIT 100`,
-  ).all(hubBotId, input.roomId, current.id) as Array<{ id: number; to_id: string; sent_at: string; replied_at: string | null }>;
+  ).all(hubBotId, input.roomId, current.id) as Array<{ to_id: string | null; sent_at: string; replied_at: string | null }>;
   const asked = new Map<string, RequestThreadBot>();
   for (const row of outreach) {
-    if (!row.to_id || deps.isHuman(row.to_id) || row.to_id === hubBotId) continue;
-    const reply = db.query(
-      "SELECT sent_at FROM messages WHERE from_id = ? AND to_id = ? AND id > ? ORDER BY id ASC LIMIT 1",
-    ).get(row.to_id, hubBotId, row.id) as { sent_at: string } | null;
+    if (!row.to_id || row.to_id === hubBotId || deps.isHuman(row.to_id)) continue;
+    const known = asked.get(row.to_id);
+    const replies = [known?.replied_at, row.replied_at].filter((at): at is string => Boolean(at)).sort();
+    const replied = replies.at(-1) ?? null;
     asked.set(row.to_id, {
       bot_id: row.to_id,
       name: deps.peerLabel(row.to_id) || row.to_id,
       asked_at: row.sent_at,
-      replied_at: reply?.sent_at ?? row.replied_at ?? null,
+      // An answer older than the latest question answered an earlier one.
+      replied_at: replied && replied >= row.sent_at ? replied : null,
     });
   }
 

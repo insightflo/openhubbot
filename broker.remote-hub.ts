@@ -58,7 +58,7 @@ import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
-import { createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
 import { resolveHubTenantContext } from "./tenant_context";
@@ -2064,8 +2064,9 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
   return db.query(
     `SELECT id, sent_at FROM messages
      WHERE from_id = ? AND (to_id = ? OR room_id = ?) AND sent_at >= ?
-     ORDER BY id DESC LIMIT 1`,
-  ).get(HUBBOT_ID, botId, directRoom, cutoff) as { id: number; sent_at: string } | null;
+     ORDER BY (text LIKE ?) ASC, id DESC LIMIT 1`,
+  // A status question asks for a quoted reply, so an unquoted one answers the other message.
+  ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as { id: number; sent_at: string } | null;
 }
 
 /**
@@ -2109,8 +2110,8 @@ function recoverHubBotOrigin(
          AND COALESCE(from_kind, '') != 'system'
          AND (to_id = ? OR room_id = ?)
          AND sent_at >= ?
-       ORDER BY id DESC LIMIT 1`,
-    ).get(HUBBOT_ID, botId, directRoom, cutoff) as OriginRow | null;
+       ORDER BY (text LIKE ?) ASC, id DESC LIMIT 1`,
+    ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as OriginRow | null;
     if (!outreach) return null;
 
     // A newer schedule wake (or any newer system wake in direct:<bot>) owns
