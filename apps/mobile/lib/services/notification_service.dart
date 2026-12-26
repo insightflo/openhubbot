@@ -97,11 +97,13 @@ class NotificationService {
     required String body,
     String? payload,
     int? id,
+    String? tag,
   }) async {
     await init();
     if (!_initialized) return;
     try {
-      const androidDetails = AndroidNotificationDetails(
+      final cleanTag = tag?.trim();
+      final androidDetails = AndroidNotificationDetails(
         'peers_bridge_messages',
         'peers-bridge 알림',
         channelDescription: 'AI 봇 답장 및 업무 검토 알림',
@@ -109,9 +111,10 @@ class NotificationService {
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
+        tag: (cleanTag != null && cleanTag.isNotEmpty) ? cleanTag : null,
       );
       const iosDetails = DarwinNotificationDetails();
-      const details = NotificationDetails(
+      final details = NotificationDetails(
         android: androidDetails,
         iOS: iosDetails,
       );

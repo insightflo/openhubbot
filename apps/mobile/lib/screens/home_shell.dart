@@ -71,6 +71,7 @@ class _HomeShellState extends State<HomeShell> {
   bool _appliedPersistedDefaultTab = false;
   StreamSubscription<String>? _localNotifSub;
   StreamSubscription<String>? _bgNotifSub;
+  StreamSubscription<String>? _fcmNotifSub;
   final ValueNotifier<BoardNavigationIntent?> _boardNavigationIntent =
       ValueNotifier<BoardNavigationIntent?>(null);
   int? _pendingApprovalObjectId;
@@ -101,6 +102,9 @@ class _HomeShellState extends State<HomeShell> {
       _handleNotificationPayload,
     );
     _bgNotifSub = widget.controller.onBackgroundNotificationTap.listen(
+      _handleNotificationPayload,
+    );
+    _fcmNotifSub = widget.controller.onFcmNotificationTap.listen(
       _handleNotificationPayload,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -264,6 +268,7 @@ class _HomeShellState extends State<HomeShell> {
     widget.controller.removeListener(_onControllerApprovalLinkStateChanged);
     _localNotifSub?.cancel();
     _bgNotifSub?.cancel();
+    _fcmNotifSub?.cancel();
     _boardNavigationIntent.dispose();
     super.dispose();
   }
@@ -272,6 +277,12 @@ class _HomeShellState extends State<HomeShell> {
     final localPayload = NotificationService.instance.consumePendingPayload();
     if (localPayload != null && localPayload.isNotEmpty) {
       _handleNotificationPayload(localPayload);
+      return;
+    }
+    final fcmPayload = await widget.controller
+        .consumePendingFcmNotificationPayload();
+    if (mounted && fcmPayload != null && fcmPayload.isNotEmpty) {
+      _handleNotificationPayload(fcmPayload);
       return;
     }
     final bgPayload = await widget.controller
