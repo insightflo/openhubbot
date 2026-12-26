@@ -1,0 +1,334 @@
+"""Checks and deadlines that a bot reports end up on the schedule.
+
+A real broker talks to a mock HubBot engine whose answers the test sets.
+Bot names here are arbitrary: the look must work on any hub.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+from tests.test_hubbot_ops import HubBotOpsTestCase, _wait_for
+
+ZONE = ZoneInfo("Asia/Tokyo")
+
+
+def local(**delta: int) -> str:
+    """A wall-clock time in the hub user's zone, as the model answers it."""
+    return (datetime.now(ZONE) + timedelta(**delta)).strftime("%Y-%m-%d %H:%M")
+
+
+def utc(local_time: str) -> str:
+    stamp = datetime.strptime(local_time, "%Y-%m-%d %H:%M").replace(tzinfo=ZONE).astimezone(timezone.utc)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+class EngineMock:
+    def __init__(self) -> None:
+        self.asked: list[dict[str, Any]] = []
+        self.answer: Callable[[dict[str, Any]], list[dict[str, Any]] | None] = lambda _bot: []
+        self.verdict = "working"
+        self.status_asked: list[int] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def reply(self, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self.reply({"ok": True, "cards": [], "pending": 0, "active": []})
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if self.path == "/internal/schedule-followups":
+                    items = outer.answer(body["bot"])
+                    outer.asked.append(body["bot"])
+                    self.reply({"ok": items is not None, "items": items or []})
+                elif self.path == "/internal/task-status-check":
+                    outer.status_asked.extend(task["task_id"] for task in body["tasks"])
+                    self.reply({"ok": True, "results": [
+                        {"task_id": task["task_id"], "verdict": outer.verdict, "reason": "보고에 근거가 있음", "ask": None}
+                        for task in body["tasks"]]})
+                else:
+                    self.reply({"ok": True, "digested": True})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class ScheduleFollowupTests(HubBotOpsTestCase):
+    def setUp(self) -> None:
+        self.engine = EngineMock()
+        self.addCleanup(self.engine.close)
+        self.env_overrides = {
+            "HUBBOT_RUST_URL": self.engine.base_url,
+            "PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS": "50",
+            "PEERS_SCHEDULE_FOLLOWUP_SETTLE_MS": "0",
+            "PEERS_TASK_STATUS_CHECK_INTERVAL_MS": "50",
+            "PEERS_TASK_STATUS_CHECK_SETTLE_MS": "0",
+        }
+        super().setUp()
+        self.human = self.create_peer("Owner", role="human")
+        self.worker = self.create_peer("Worker")
+        status, payload = self.put_config({
+            "provider": "openai-compat", "base_url": f"{self.engine.base_url}/v1", "model": "mock", "api_key": "sk-test",
+            "user_timezone": "Asia/Tokyo",
+        })
+        self.assertEqual(status, 200, payload)
+
+    # -- helpers -----------------------------------------------------------
+
+    def new_task(self, title: str = "성능 평가") -> int:
+        return int(self.create_task(title, [self.worker], status="in_progress", open_room=False)["id"])
+
+    def record(self, next_action: str, summary: str = "평가 실행 중", **extra: Any) -> None:
+        code, payload = self.request("POST", "/api/shared-states", {
+            "topic": "평가 현황", "bot_id": self.worker, "status": "in_progress", "summary": summary,
+            "next_action": next_action, **extra})
+        self.assertEqual(code, 201, payload)
+
+    def look(self, items: Callable[[dict[str, Any]], list[dict[str, Any]] | None], next_action: str, **extra: Any) -> dict[str, Any]:
+        """The bot writes to the ledger, HubBot answers, and the answer is applied."""
+        seen = len(self.engine.asked)
+        self.engine.answer = items
+        self.record(next_action, **extra)
+        _wait_for(lambda: len(self.engine.asked) > seen, description="a look")
+        self.settle()
+        return self.engine.asked[seen]
+
+    def item(self, bot: dict[str, Any], quote: str, at: str, action: str = "add", **extra: Any) -> dict[str, Any]:
+        return {"action": action, "kind": "check", "ref": bot["ledger"][-1]["ref"], "quote": quote, "at": at,
+                "title": "진행 점검", "why": "결과를 확인하기 위함", "task_id": None, "slot_id": None, **extra}
+
+    def slots(self, bot: str | None = None) -> list[dict[str, Any]]:
+        status, payload = self.request("GET", "/api/schedules?status=all&limit=200")
+        self.assertEqual(status, 200)
+        rows = [row for row in payload["schedules"] if row["bot_id"] == (bot or self.worker)]
+        return sorted(rows, key=lambda row: row["scheduled_at"])
+
+    def briefing(self) -> list[tuple[Any, ...]]:
+        return self.sqlite_all("SELECT title, summary FROM hubbot_briefing_items ORDER BY id")
+
+    def settle(self, seconds: float = 0.3) -> None:
+        time.sleep(seconds)
+
+    # -- registering -------------------------------------------------------
+
+    def test_a_check_and_a_deadline_left_in_the_ledger_get_slots(self) -> None:
+        """The case that started this: both dates stood in `next_action`, and nobody put them on the schedule."""
+        task_id = self.new_task()
+        check, due = local(hours=15), local(days=11)
+        bot = self.look(lambda b: [
+            self.item(b, f"{check} 진행 점검", check, task_id=task_id),
+            self.item(b, f"마감 {due}", due, kind="deadline", title="평가 제출 마감", task_id=task_id),
+        ], f"{check} 진행 점검 후 결과 보고. 마감 {due}.")
+        self.assertEqual(bot["tasks"][0]["task_id"], task_id)
+        self.assertEqual(bot["open_slots"], [])
+
+        first, ahead, deadline = self.slots()
+        self.assertEqual([row["task_id"] for row in (first, ahead, deadline)], [task_id] * 3)
+        self.assertEqual((first["scheduled_at"], first["status"]), (utc(check), "pending"), "local time became UTC")
+        self.assertEqual(deadline["scheduled_at"], utc(due))
+        self.assertEqual(deadline["title"], "평가 제출 마감")
+        self.assertIn("결과를 보고", deadline["details"])
+        self.assertIn("하루 전", ahead["title"])
+        self.assertEqual(
+            datetime.fromisoformat(deadline["scheduled_at"][:-1]) - datetime.fromisoformat(ahead["scheduled_at"][:-1]),
+            timedelta(days=1))
+        self.assertEqual(self.briefing(), [], "nobody is asked")
+        self.assertEqual(self.sqlite_all("SELECT id FROM messages WHERE from_id = 'hubbot'"), [], "and nobody is told")
+
+    def test_a_report_sent_to_hubbot_counts_too(self) -> None:
+        when = local(hours=20)
+        self.engine.answer = lambda b: [{
+            "action": "add", "kind": "check", "ref": b["reports"][-1]["ref"], "quote": f"다음 점검 {when}", "at": when,
+            "title": "다음 점검", "why": "", "task_id": None, "slot_id": None}]
+        status, payload = self.request("POST", "/api/messages", {
+            "from_id": self.worker, "to_id": "hubbot", "proactive": True, "text": f"1단계 완료. 다음 점검 {when}"})
+        self.assertEqual(status, 201, payload)
+        slot = _wait_for(lambda: self.slots(), description="a slot")[0]
+        self.assertEqual(slot["scheduled_at"], utc(when))
+        task = self.sqlite_one("SELECT title, auto_created FROM tasks WHERE id = ?", (slot["task_id"],))
+        self.assertEqual(task, ("다음 점검", 1), "a slot never stands without a task")
+
+    def test_a_day_without_an_hour_gets_a_plain_hour_and_says_so(self) -> None:
+        day = local(days=5)[:10]
+        self.look(lambda b: [self.item(b, f"{day} 재측정", day)], f"{day} 재측정")
+        slot = self.slots()[0]
+        self.assertEqual(slot["scheduled_at"], utc(f"{day} 10:00"))
+        self.assertIn("보고에 시각이 없어 10:00", slot["details"])
+
+    def test_answers_without_backing_change_nothing(self) -> None:
+        when, past = local(hours=5), local(hours=-5)
+        self.look(lambda b: [
+            self.item(b, "보고에 없는 말", when),
+            self.item(b, f"{when} 점검", when, ref="ledger-9999"),
+            self.item(b, f"{past} 완료", past),
+            self.item(b, f"{when} 점검", "언젠가"),
+            self.item(b, f"{when} 점검", when, title=""),
+            self.item(b, f"{when} 점검", when, action="delete"),
+        ], f"{past} 완료, {when} 점검")
+        self.assertEqual(self.slots(), [])
+
+    # -- no duplicates -----------------------------------------------------
+
+    def test_a_repeated_report_adds_nothing(self) -> None:
+        task_id = self.new_task()
+        when = local(hours=9)
+        again = lambda b: [self.item(b, f"{when} 점검", when, task_id=task_id, title=f"점검 {len(self.engine.asked)}")]
+        self.look(again, f"{when} 점검")
+        bot = self.look(again, f"{when} 점검", summary="실행 40%")
+        self.assertEqual(len(bot["open_slots"]), 1, "HubBot sees what stands")
+        self.assertEqual(len(self.slots()), 1)
+
+        # Deleted by a person: it stays away.
+        self.request("DELETE", f"/api/schedules/{self.slots()[0]['id']}")
+        self.look(again, f"{when} 점검", summary="실행 50%")
+        self.assertEqual(self.slots(), [])
+
+    def test_one_look_per_report(self) -> None:
+        self.look(lambda _b: [], "결과가 나오면 보고")
+        self.settle(0.5)
+        self.assertEqual(len(self.engine.asked), 1)
+
+    def test_a_slot_hubbot_registered_itself_is_enough(self) -> None:
+        task_id = self.new_task()
+        when = local(hours=9)
+        body = {"bot_id": self.worker, "theme": "평가", "title": "평가 실행 점검", "why": "시험",
+                "scheduled_at": utc(when), "task_id": task_id, "created_by": "hubbot"}
+        self.assertEqual(self.request("POST", "/api/schedules", body)[0], 201)
+        self.look(lambda b: [self.item(b, f"{when} 점검", when, task_id=task_id)], f"{when} 점검")
+        self.assertEqual([row["title"] for row in self.slots()], ["평가 실행 점검"])
+
+    def test_hubbot_registering_later_updates_the_same_slot(self) -> None:
+        task_id = self.new_task()
+        when = local(hours=9)
+        self.look(lambda b: [self.item(b, f"{when} 점검", when, task_id=task_id)], f"{when} 점검")
+        body = {"bot_id": self.worker, "theme": "평가", "title": "다르게 쓴 제목", "why": "시험",
+                "scheduled_at": utc(when), "task_id": task_id, "created_by": "hubbot"}
+        self.assertEqual(self.request("POST", "/api/schedules", body)[0], 200)
+        self.assertEqual([row["title"] for row in self.slots()], ["다르게 쓴 제목"])
+        # A person may still put a second thing there.
+        self.assertEqual(self.request("POST", "/api/schedules", {**body, "title": "사람이 더한 일", "created_by": "human"})[0], 201)
+
+    def test_two_deadlines_at_one_moment_both_stand(self) -> None:
+        when = local(days=9)
+        first, second = self.new_task("가 대회"), self.new_task("나 대회")
+        self.look(lambda b: [
+            self.item(b, f"가·나 대회 마감 {when}", when, kind="deadline", title="가 대회 마감", task_id=first),
+            self.item(b, f"가·나 대회 마감 {when}", when, kind="deadline", title="나 대회 마감", task_id=second),
+        ], f"가·나 대회 마감 {when}")
+        self.assertEqual([row["title"] for row in self.slots() if row["scheduled_at"] == utc(when)], ["가 대회 마감", "나 대회 마감"])
+
+    # -- asking ------------------------------------------------------------
+
+    def test_what_needs_a_decision_waits_for_the_briefing(self) -> None:
+        when = local(days=3)
+        ask = lambda b: [self.item(b, f"{when} 착수", when, action="ask", title="본 구현 착수", why="대표님 승인이 먼저 필요합니다.")]
+        self.look(ask, f"승인되면 {when} 착수")
+        self.look(ask, f"승인되면 {when} 착수", summary="승인 대기 중")
+        self.assertEqual(self.slots(), [])
+        items = self.briefing()
+        self.assertEqual(len(items), 1, "asked once")
+        self.assertIn("본 구현 착수", items[0][0])
+        self.assertIn("한 번 여쭙니다", items[0][1])
+
+    def test_a_flood_of_dates_is_not_registered_blindly(self) -> None:
+        times = [local(days=2, hours=hour) for hour in range(16)]
+        for start in (0, 8):
+            batch = times[start:start + 8]
+            self.look(lambda b: [self.item(b, when, when, title=f"점검 {when}") for when in batch], ", ".join(batch))
+        self.assertEqual(len(self.slots()), 10)
+        self.assertEqual(len(self.briefing()), 6)
+
+    # -- moving and ending -------------------------------------------------
+
+    def test_a_new_time_moves_the_slot_and_its_check_ahead(self) -> None:
+        task_id = self.new_task()
+        old, new = local(days=6), local(days=8)
+        self.look(lambda b: [self.item(b, f"마감 {old}", old, kind="deadline", task_id=task_id)], f"마감 {old}")
+        slot_id = self.slots()[1]["id"]
+        self.sqlite_exec("UPDATE bot_schedules SET wakeup_count = 2 WHERE id = ?", (slot_id,))
+        self.look(lambda b: [self.item(b, f"마감이 {new}로 연장", new, action="move", slot_id=slot_id)], f"마감이 {new}로 연장")
+        ahead, slot = self.slots()
+        self.assertEqual((slot["id"], slot["scheduled_at"], slot["wakeup_count"]), (slot_id, utc(new), 0))
+        self.assertEqual(ahead["scheduled_at"], (datetime.fromisoformat(utc(new)[:-1]) - timedelta(days=1)).isoformat() + ".000Z")
+
+        # An old note that still names the first date does not bring it back.
+        self.look(lambda b: [self.item(b, f"마감 {old}", old, kind="deadline", task_id=task_id)], f"마감 {old}", summary="옛 메모")
+        self.assertEqual(len(self.slots()), 2)
+
+    def test_a_time_set_by_a_person_is_never_moved(self) -> None:
+        task_id = self.new_task()
+        first, theirs, reported = local(days=2), local(days=3), local(days=4)
+        self.look(lambda b: [self.item(b, f"{first} 점검", first, task_id=task_id)], f"{first} 점검")
+        slot_id = self.slots()[0]["id"]
+        status, _ = self.request("PATCH", f"/api/schedules/{slot_id}", {"scheduled_at": utc(theirs), "updated_by": "human"})
+        self.assertEqual(status, 200)
+        move = lambda b: [self.item(b, f"{reported} 점검", reported, action="move", slot_id=slot_id)]
+        self.look(move, f"{reported} 점검")
+        self.look(move, f"{reported} 점검", summary="다시 보고")
+        self.assertEqual(self.slots()[0]["scheduled_at"], utc(theirs))
+        self.assertEqual(len(self.briefing()), 1)
+
+    def test_work_that_ends_early_closes_its_slots_and_the_task_is_looked_at(self) -> None:
+        task_id = self.new_task()
+        due = local(days=6)
+        self.look(lambda b: [self.item(b, f"마감 {due}", due, kind="deadline", task_id=task_id)], f"마감 {due}")
+        slot_id = self.slots()[1]["id"]
+        self.engine.verdict = "finished"
+        self.look(lambda b: [self.item(b, "제출을 마침", "", action="over", slot_id=slot_id)], "제출을 마침")
+        self.assertEqual([row["status"] for row in self.slots()], ["done", "done"])
+        _wait_for(lambda: task_id in self.engine.status_asked, description="the task status check")
+        _wait_for(lambda: self.sqlite_one("SELECT status FROM tasks WHERE id = ?", (task_id,)) == ("review",), description="review")
+
+    def test_only_slots_made_here_are_closed(self) -> None:
+        task_id = self.new_task()
+        when = local(hours=9)
+        status, payload = self.request("POST", "/api/schedules", {
+            "bot_id": self.worker, "theme": "평가", "title": "사람이 정한 점검", "why": "시험",
+            "scheduled_at": utc(when), "task_id": task_id, "created_by": "human"})
+        self.assertEqual(status, 201)
+        slot_id = payload["schedule"]["id"]
+        self.look(lambda b: [self.item(b, "모두 마침", "", action="over", slot_id=slot_id)], "모두 마침")
+        self.assertEqual(self.slots()[0]["status"], "pending")
+
+    # -- when no answer comes ----------------------------------------------
+
+    def test_no_answer_is_tried_again_and_nothing_is_lost(self) -> None:
+        when = local(hours=9)
+        self.look(lambda _b: None, f"{when} 점검")
+        self.assertEqual(self.slots(), [])
+        self.engine.answer = lambda b: [self.item(b, f"{when} 점검", when)]
+        self.sqlite_exec("UPDATE schedule_followup_cursors SET next_at = ''")
+        _wait_for(lambda: self.slots(), description="a slot")
+
+    def test_a_hub_without_a_brain_stays_quiet(self) -> None:
+        self.assertEqual(self.put_config({"provider": "none"})[0], 200)
+        self.record(f"{local(hours=9)} 점검")
+        self.settle(0.5)
+        self.assertEqual((self.engine.asked, self.slots()), ([], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

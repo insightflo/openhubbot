@@ -4340,6 +4340,16 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(job_input.prompt.contains("#212"));
     assert!(!job_input.prompt.contains("#213"));
 
+    // A reported date is registered in this very job, not only noted in the ledger.
+    assert!(job_input.prompt.contains(
+        "맞는 슬롯이 없으면 upsert_bot_schedule로 그 봇 일정에 바로 등록하세요"
+    ));
+    assert!(
+        job_input
+            .prompt
+            .contains("원장의 next_action에만 적고 끝내지 마세요")
+    );
+
     // Closed-loop unified-ledger instructions & preserved Instruction #7.
     assert!(
         job_input.prompt.contains(
@@ -4531,6 +4541,7 @@ fn background_prompt_context_sets_explicit_autonomy_and_decision_card_boundaries
     for autonomous_item in [
         "읽기 전용 확인·점검(읽기 전용 SSH·진단 위임 포함)",
         "측정 시점·담당자 배정",
+        "봇이 보고한 다음 점검·마감의 일정 등록",
         "허브 내부 일정 중복 정리",
         "추가 검토",
         "기존 루틴에 읽기 전용 지표 추가",

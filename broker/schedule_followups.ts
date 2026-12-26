@@ -1,0 +1,550 @@
+// Schedule follow-ups: puts the next checks and deadlines that bots report on
+// the schedule.
+//
+// HubBot may register them while it reads a report, but it reads many things in
+// that turn and sometimes leaves a date as plain text in the ledger. This look
+// comes a few minutes later. It hands HubBot (Rust `/internal/schedule-followups`,
+// no tools) one bot's new reports and ledger rows next to the slots that already
+// stand, and asks what is missing.
+//
+// The model only answers. This module decides what an answer may change:
+//   - `add`: a dated next step of the bot's own work becomes a slot. A deadline
+//     also gets a check one day ahead, or the wake-up would leave no time.
+//   - `move` and `over` touch only slots made here that nobody changed since.
+//   - `ask`, and any change to somebody else's slot, waits for the daily
+//     briefing, once.
+//   - The same moment is never handled twice, even when a report repeats it or a
+//     person deleted the slot.
+//
+// Times are local wall-clock times in the answer. The conversion happens here.
+// Runtime dependencies are injected, so this module never imports the broker.
+
+import type { Database } from "bun:sqlite";
+
+export const FOLLOWUP_SOURCE = "report_followup";
+
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const LOOKBACK_MS = 2 * DAY_MS;
+const HORIZON_MS = 366 * DAY_MS;
+/** Too close to register: the bot is already on it. */
+const MIN_LEAD_MS = 10 * MINUTE_MS;
+const SAME_TIME_MS = 5 * MINUTE_MS;
+const RETRY_BASE_MS = 5 * MINUTE_MS;
+const MAX_ATTEMPTS = 3;
+const MAX_REPORTS = 20;
+const MAX_LEDGER = 12;
+const MAX_ITEMS = 8;
+const MAX_ADDS_PER_DAY = 10;
+const SLOT_MIN = 15;
+/** Used when a report names a day but no hour. */
+const CHECK_HOUR = "10:00";
+const DEADLINE_HOUR = "18:00";
+
+type SlotStatus = "pending" | "done" | "hold" | "deferred";
+
+export interface FollowupSlot {
+  id: number;
+  bot_id: string;
+  theme: string;
+  title: string;
+  details: string;
+  scheduled_at: string;
+  status: SlotStatus;
+  task_id: number | null;
+  source: string;
+  created_by: string;
+  updated_by: string;
+}
+
+export interface ScheduleFollowupDeps {
+  db: Database;
+  /** True only while HubBot has a usable LLM. */
+  isReady: () => boolean;
+  /** Returns the raw `items` array, or null when no answer came. */
+  askHubBot: (bot: Record<string, unknown>) => Promise<unknown[] | null>;
+  listBots: () => Array<{ id: string; name: string }>;
+  humanIds: () => string[];
+  timeZone: () => string;
+  toUtc: (localDate: string, timeOfDay: string, timeZone: string) => string | null;
+  redact: (text: string) => string;
+  /** Both write through the normal schedule path, as HubBot. */
+  createSlot: (body: Record<string, unknown>) => FollowupSlot;
+  updateSlot: (id: number, body: Record<string, unknown>) => void;
+  /** Called once the writes are committed. */
+  onSlotsChanged: (slots: Array<{ id: number; created: boolean }>) => void;
+  queueBriefing: (item: { botId: string; title: string; summary: string; dedupKey: string }) => void;
+  hubBotId: string;
+  settings: { intervalMs: number; settleMs: number };
+}
+
+interface CursorRow {
+  bot_id: string;
+  message_id: number;
+  state_at: string;
+  attempts: number;
+  next_at: string;
+}
+
+interface FollowupRow {
+  id: number;
+  bot_id: string;
+  task_id: number | null;
+  due_at: string;
+  kind: string;
+  outcome: string;
+  slot_id: number | null;
+  ahead_slot_id: number | null;
+  created_at: string;
+}
+
+type Source = { ref: string; text: string };
+type Look = {
+  bot: { id: string; name: string };
+  cursor: { message_id: number; state_at: string };
+  sources: Source[];
+  tasks: Map<number, { title: string }>;
+  slots: Map<number, FollowupSlot>;
+  payload: Record<string, unknown>;
+};
+
+type Item = {
+  action: "add" | "move" | "over" | "ask";
+  kind: "check" | "deadline";
+  title: string;
+  why: string;
+  quote: string;
+  dueMs: number;
+  dayOnly: boolean;
+  taskId: number | null;
+  slotId: number | null;
+};
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function flat(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function clip(text: string, max: number): string {
+  const line = flat(text);
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+}
+
+/** Dates often stand at the end of a report, so keep both ends. */
+function ends(text: string, head: number, tail: number): string {
+  const line = flat(text);
+  return line.length <= head + tail ? line : `${line.slice(0, head)} … ${line.slice(-tail)}`;
+}
+
+function localTime(isoTime: string, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(isoTime));
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
+}
+
+function weekday(isoTime: string, timeZone: string): string {
+  return new Intl.DateTimeFormat("ko-KR", { timeZone, weekday: "long" }).format(new Date(isoTime));
+}
+
+export function ensureScheduleFollowupSchema(db: Database): void {
+  db.run(`CREATE TABLE IF NOT EXISTS schedule_followup_cursors (
+    bot_id TEXT PRIMARY KEY,
+    message_id INTEGER NOT NULL DEFAULT 0,
+    state_at TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL DEFAULT ''
+  )`);
+  db.run(`CREATE TABLE IF NOT EXISTS schedule_followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    task_id INTEGER,
+    due_at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    slot_id INTEGER,
+    ahead_slot_id INTEGER,
+    created_at TEXT NOT NULL
+  )`);
+  db.run("CREATE INDEX IF NOT EXISTS idx_schedule_followups_bot ON schedule_followups(bot_id, due_at)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_schedule_followups_slot ON schedule_followups(slot_id)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, id)");
+}
+
+export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
+  const { db, settings } = deps;
+  let running = false;
+  /** Who was looked at last, so that a talkative bot never keeps the others waiting. */
+  let lastBotId = "";
+  let changed: Array<{ id: number; created: boolean }> = [];
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  function getCursor(botId: string): CursorRow {
+    return db.query("SELECT * FROM schedule_followup_cursors WHERE bot_id = ?").get(botId) as CursorRow | null
+      ?? { bot_id: botId, message_id: 0, state_at: "", attempts: 0, next_at: "" };
+  }
+
+  function saveCursor(botId: string, patch: Partial<CursorRow>): void {
+    const next = { ...getCursor(botId), ...patch };
+    db.run(
+      `INSERT INTO schedule_followup_cursors (bot_id, message_id, state_at, attempts, next_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(bot_id) DO UPDATE SET message_id = excluded.message_id, state_at = excluded.state_at,
+         attempts = excluded.attempts, next_at = excluded.next_at`,
+      [botId, next.message_id, next.state_at, next.attempts, next.next_at],
+    );
+  }
+
+  function getSlot(id: number): FollowupSlot | null {
+    return db.query("SELECT * FROM bot_schedules WHERE id = ?").get(id) as FollowupSlot | null;
+  }
+
+  /** The bot's reports and ledger rows since the last look, or null when it is not time yet. */
+  function collect(bot: { id: string; name: string }, nowMs: number): Look | null {
+    const cursor = getCursor(bot.id);
+    if (cursor.next_at > iso(nowMs)) return null;
+    const floor = iso(nowMs - LOOKBACK_MS);
+    const readers = [deps.hubBotId, "dashboard", ...deps.humanIds()];
+    const reports = db.query(
+      `SELECT id, text, sent_at FROM messages
+        WHERE from_id = ? AND id > ? AND sent_at >= ? AND COALESCE(from_kind, '') != 'system'
+          AND to_id IN (${readers.map(() => "?").join(", ")})
+        ORDER BY id DESC LIMIT ?`,
+    ).all(bot.id, cursor.message_id, floor, ...readers, MAX_REPORTS) as Array<{ id: number; text: string; sent_at: string }>;
+    const ledger = db.query(
+      `SELECT id, topic, status, summary, next_action, updated_at FROM shared_states
+        WHERE bot_id = ? AND updated_at > ? AND updated_at >= ? AND superseded_by IS NULL AND poison_flagged = 0
+        ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    ).all(bot.id, cursor.state_at, floor, MAX_LEDGER) as
+      Array<{ id: number; topic: string; status: string; summary: string; next_action: string; updated_at: string }>;
+    const times = [...reports.map((row) => row.sent_at), ...ledger.map((row) => row.updated_at)].sort();
+    if (!times.length) return null;
+    // Let HubBot finish reading the report first, but never wait for a bot that keeps talking.
+    if (times.at(-1)! > iso(nowMs - settings.settleMs) && times[0]! > iso(nowMs - 4 * settings.settleMs)) return null;
+
+    const zone = deps.timeZone();
+    const text = (value: string | null | undefined, max: number) => deps.redact(clip(value ?? "", max));
+    const reportRows = reports.reverse().map((row) => ({
+      ref: `report-${row.id}`, at: localTime(row.sent_at, zone), text: deps.redact(ends(row.text, 700, 400)),
+    }));
+    const ledgerRows = ledger.reverse().map((row) => ({
+      ref: `ledger-${row.id}`, at: localTime(row.updated_at, zone), topic: text(row.topic, 120), status: row.status,
+      summary: text(row.summary, 600), next_action: text(row.next_action, 240),
+    }));
+    const open = db.query(
+      `SELECT * FROM bot_schedules WHERE status IN ('pending', 'hold', 'deferred')
+        ORDER BY (bot_id = ?) DESC, scheduled_at ASC LIMIT 40`,
+    ).all(bot.id) as FollowupSlot[];
+    const closed = db.query(
+      "SELECT * FROM bot_schedules WHERE bot_id = ? AND status = 'done' AND updated_at >= ? ORDER BY updated_at DESC LIMIT 8",
+    ).all(bot.id, floor) as FollowupSlot[];
+    const repeating = db.query(
+      "SELECT title, recurrence_kind, time_of_day FROM bot_schedule_series WHERE bot_id = ? AND active = 1 LIMIT 10",
+    ).all(bot.id) as Array<{ title: string; recurrence_kind: string; time_of_day: string }>;
+    const tasks = db.query(
+      `SELECT id, title, description, status, due_at FROM tasks
+        WHERE status IN ('queued', 'in_progress', 'review')
+          AND EXISTS (SELECT 1 FROM json_each(tasks.assignees_json) a WHERE a.value = ?)
+        ORDER BY updated_at DESC LIMIT 20`,
+    ).all(bot.id) as Array<{ id: number; title: string; description: string; status: string; due_at: string | null }>;
+    const names = new Map(deps.listBots().map((item) => [item.id, item.name]));
+    const slotView = (slot: FollowupSlot) => ({
+      slot_id: slot.id, at: localTime(slot.scheduled_at, zone), title: text(slot.title, 120), status: slot.status,
+      task_id: slot.task_id, bot: slot.bot_id === bot.id ? "이 봇" : (names.get(slot.bot_id) ?? "다른 봇"),
+    });
+    return {
+      bot,
+      cursor: {
+        message_id: Math.max(cursor.message_id, ...reports.map((row) => row.id)),
+        state_at: [cursor.state_at, ...ledger.map((row) => row.updated_at)].sort().at(-1)!,
+      },
+      sources: [
+        ...reportRows.map((row) => ({ ref: row.ref, text: row.text })),
+        ...ledgerRows.map((row) => ({ ref: row.ref, text: `${row.topic}\n${row.summary}\n${row.next_action}` })),
+      ],
+      tasks: new Map(tasks.map((task) => [task.id, { title: task.title }])),
+      slots: new Map([...open, ...closed].map((slot) => [slot.id, slot])),
+      payload: {
+        bot: bot.name,
+        now: `${localTime(iso(nowMs), zone)} ${weekday(iso(nowMs), zone)}`,
+        reports: reportRows,
+        ledger: ledgerRows,
+        open_slots: open.map(slotView),
+        closed_slots: closed.map(slotView),
+        repeating: repeating.map((row) => ({ title: text(row.title, 120), every: row.recurrence_kind, at: row.time_of_day })),
+        tasks: tasks.map((task) => ({
+          task_id: task.id, title: text(task.title, 140), about: text(task.description, 200), status: task.status,
+          due: task.due_at ? localTime(task.due_at, zone) : null,
+        })),
+      },
+    };
+  }
+
+  /** Reads the answer. Anything not backed by the offered material is dropped. */
+  function parseItems(look: Look, raw: unknown[], nowMs: number): Item[] {
+    const zone = deps.timeZone();
+    const out: Item[] = [];
+    for (const entry of raw.slice(0, MAX_ITEMS)) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      const { action } = row;
+      if (action !== "add" && action !== "move" && action !== "over" && action !== "ask") continue;
+      const line = (value: unknown, max: number) => deps.redact(clip(typeof value === "string" ? value : "", max));
+      const quote = flat(typeof row.quote === "string" ? row.quote : "");
+      const source = look.sources.find((item) => item.ref === row.ref);
+      if (!source || quote.length < 2 || !flat(source.text).includes(quote)) continue;
+      const kind = row.kind === "deadline" ? "deadline" : "check";
+      const slotId = typeof row.slot_id === "number" && look.slots.has(row.slot_id) ? row.slot_id : null;
+      const taskId = typeof row.task_id === "number" && look.tasks.has(row.task_id) ? row.task_id : null;
+      const title = line(row.title, 120);
+      const why = line(row.why, 300);
+      const when = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(typeof row.at === "string" ? row.at.trim() : "");
+      const at = when ? deps.toUtc(when[1]!, when[2] ?? (kind === "deadline" ? DEADLINE_HOUR : CHECK_HOUR), zone) : null;
+      const dueMs = at ? Date.parse(at) : Number.NaN;
+      if (action === "over") {
+        if (slotId !== null) out.push({ action, kind, title, why, quote, dueMs, dayOnly: false, taskId, slotId });
+        continue;
+      }
+      if (!title || !Number.isFinite(dueMs) || dueMs < nowMs + MIN_LEAD_MS || dueMs > nowMs + HORIZON_MS) continue;
+      if (action === "move" && slotId === null) continue;
+      out.push({ action, kind, title, why, quote, dueMs, dayOnly: !when![2], taskId, slotId });
+    }
+    return out;
+  }
+
+  /**
+   * True when this step was handled before or already stands on the schedule.
+   * One bot can have two things due at one moment, so another slot at that time
+   * counts only when it is the same task or title, or when HubBot did not see it.
+   */
+  function known(look: Look, item: Item): boolean {
+    const range = [look.bot.id, iso(item.dueMs - SAME_TIME_MS), iso(item.dueMs + SAME_TIME_MS)] as const;
+    const slots = db.query("SELECT * FROM bot_schedules WHERE bot_id = ? AND scheduled_at BETWEEN ? AND ?")
+      .all(...range) as FollowupSlot[];
+    if (slots.some((slot) => (item.taskId !== null && slot.task_id === item.taskId)
+      || flat(slot.title).toLowerCase() === item.title.toLowerCase()
+      || (slot.status !== "done" && !look.slots.has(slot.id)))) return true;
+    const handled = db.query("SELECT * FROM schedule_followups WHERE bot_id = ? AND due_at BETWEEN ? AND ?")
+      .all(...range) as FollowupRow[];
+    const open = new Set(slots.filter((slot) => slot.status !== "done").map((slot) => slot.id));
+    return handled.some((row) => row.task_id !== null && item.taskId !== null
+      ? row.task_id === item.taskId
+      : row.slot_id === null || !open.has(row.slot_id));
+  }
+
+  function remember(botId: string, item: Item, outcome: string, slotId: number | null, aheadId: number | null, taskId = item.taskId): void {
+    db.run(
+      `INSERT INTO schedule_followups (bot_id, task_id, due_at, kind, outcome, slot_id, ahead_slot_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [botId, taskId, iso(item.dueMs), item.kind, outcome, slotId, aheadId, iso(Date.now())],
+    );
+  }
+
+  function madeHere(slotId: number): FollowupRow | null {
+    return db.query("SELECT * FROM schedule_followups WHERE slot_id = ? ORDER BY id DESC LIMIT 1").get(slotId) as FollowupRow | null;
+  }
+
+  /** An open slot made here that still stands as it was made. Otherwise somebody else's word counts. */
+  function ownSlot(slotId: number | null, dueAt: string): FollowupSlot | null {
+    const slot = slotId === null ? null : getSlot(slotId);
+    if (!slot || slot.source !== FOLLOWUP_SOURCE || slot.status === "done" || slot.scheduled_at !== dueAt) return null;
+    return slot.updated_by === deps.hubBotId || slot.updated_by === slot.bot_id ? slot : null;
+  }
+
+  function create(look: Look, body: Record<string, unknown>): FollowupSlot {
+    const slot = deps.createSlot(body);
+    // The rest of this answer was given with this slot in mind.
+    look.slots.set(slot.id, slot);
+    changed.push({ id: slot.id, created: true });
+    return slot;
+  }
+
+  function update(id: number, body: Record<string, unknown>): void {
+    deps.updateSlot(id, body);
+    changed.push({ id, created: false });
+  }
+
+  function dayAhead(dueMs: number): string {
+    return iso(dueMs - DAY_MS);
+  }
+
+  /** The check before a deadline, unless one of this work already stands in the last two days before it. */
+  function addDayAhead(look: Look, item: Item, slot: FollowupSlot, nowMs: number): number | null {
+    if (item.kind !== "deadline" || item.dueMs - DAY_MS < nowMs + MIN_LEAD_MS) return null;
+    const near = db.query(
+      `SELECT 1 FROM bot_schedules WHERE bot_id = ? AND task_id IS ? AND id != ? AND status != 'done'
+          AND scheduled_at >= ? AND scheduled_at < ? LIMIT 1`,
+    ).get(look.bot.id, slot.task_id, slot.id, iso(item.dueMs - 2 * DAY_MS), iso(item.dueMs));
+    if (near) return null;
+    return create(look, {
+      bot_id: look.bot.id, theme: slot.theme, title: clip(`마감 하루 전 점검: ${item.title}`, 140),
+      why: `마감 ${localTime(iso(item.dueMs), deps.timeZone())}에 늦지 않게 준비 상태와 남은 일을 확인하기 위함`,
+      details: "남은 일과 막힌 점을 보고해 주세요. 이미 끝났으면 done으로 바꿔 주세요.",
+      scheduled_at: dayAhead(item.dueMs), duration_min: SLOT_MIN, task_id: slot.task_id,
+    }).id;
+  }
+
+  function themeFor(look: Look, item: Item): string {
+    const last = item.taskId === null ? null : db.query(
+      "SELECT theme FROM bot_schedules WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+    ).get(item.taskId) as { theme: string } | null;
+    return last?.theme || clip((item.taskId !== null && look.tasks.get(item.taskId)?.title) || item.title, 80);
+  }
+
+  function details(item: Item): string {
+    return [
+      `보고에 적힌 말: "${item.quote.length > 200 ? `${item.quote.slice(0, 199)}…` : item.quote}"`,
+      item.kind === "deadline" ? "마감 시각입니다. 끝냈는지 결과를 보고해 주세요." : "",
+      item.dayOnly ? `보고에 시각이 없어 ${item.kind === "deadline" ? DEADLINE_HOUR : CHECK_HOUR}으로 두었습니다.` : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  function ask(look: Look, item: Item): void {
+    if (item.action !== "move" && known(look, item)) return;
+    const when = localTime(iso(item.dueMs), deps.timeZone());
+    deps.queueBriefing({
+      botId: look.bot.id,
+      title: clip(item.action === "move" ? `일정을 옮길지 확인: ${item.title}` : `일정에 올릴지 확인: ${item.title}`, 140),
+      summary: item.action === "move"
+        ? `${look.bot.name} 보고에 시각이 ${when}(으)로 적혀 있습니다. 지금 일정 #${item.slotId}은(는) 다른 시각입니다. ${item.why} 옮길지 대표님께 한 번 여쭙니다.`
+        : `${look.bot.name}: ${when} ${item.title}. ${item.why} 일정에 올릴지 대표님께 한 번 여쭙니다.`,
+      dedupKey: `schedule-followup:${look.bot.id}:${iso(item.dueMs)}:${item.slotId ?? item.taskId ?? ""}`,
+    });
+    remember(look.bot.id, item, "asked", null, null);
+  }
+
+  function addedToday(botId: string, nowMs: number): number {
+    return Number((db.query(
+      "SELECT COUNT(*) AS n FROM schedule_followups WHERE bot_id = ? AND outcome = 'added' AND created_at >= ?",
+    ).get(botId, iso(nowMs - DAY_MS)) as { n: number }).n);
+  }
+
+  function apply(look: Look, item: Item, nowMs: number): void {
+    if (item.action === "over") {
+      const made = item.slotId === null ? null : madeHere(item.slotId);
+      if (!made) return;
+      for (const slot of [ownSlot(made.ahead_slot_id, dayAhead(Date.parse(made.due_at))), ownSlot(made.slot_id, made.due_at)]) {
+        if (slot) {
+          update(slot.id, {
+            status: "done", details: `${slot.details.slice(0, 1_200)}\n먼저 끝났다는 보고로 닫음: "${clip(item.quote, 200)}"`,
+          });
+        }
+      }
+      return;
+    }
+    if (item.action === "ask") {
+      ask(look, item);
+      return;
+    }
+    if (item.action === "move") {
+      const slot = item.slotId === null ? null : getSlot(item.slotId);
+      if (!slot || slot.bot_id !== look.bot.id || slot.status === "done") return;
+      if (Math.abs(Date.parse(slot.scheduled_at) - item.dueMs) <= SAME_TIME_MS) return;
+      const made = madeHere(slot.id);
+      const before = db.query("SELECT 1 FROM schedule_followups WHERE bot_id = ? AND due_at = ? AND outcome IN ('asked', 'moved') LIMIT 1")
+        .get(look.bot.id, iso(item.dueMs));
+      if (before) return;
+      if (!made || !ownSlot(slot.id, made.due_at)) {
+        ask(look, item);
+        return;
+      }
+      const kind = made.kind === "deadline" ? "deadline" : "check";
+      const moved: Item = { ...item, kind, taskId: slot.task_id };
+      update(slot.id, { scheduled_at: iso(item.dueMs), status: "pending", re_arm: true, details: details(moved) });
+      const ahead = ownSlot(made.ahead_slot_id, dayAhead(Date.parse(made.due_at)));
+      if (ahead && item.dueMs - DAY_MS >= nowMs + MIN_LEAD_MS) {
+        update(ahead.id, {
+          scheduled_at: dayAhead(item.dueMs), status: "pending", re_arm: true,
+          why: `마감 ${localTime(iso(item.dueMs), deps.timeZone())}에 늦지 않게 준비 상태와 남은 일을 확인하기 위함`,
+        });
+      }
+      remember(look.bot.id, moved, "moved", slot.id, ahead?.id ?? null);
+      return;
+    }
+    if (known(look, item)) return;
+    if (addedToday(look.bot.id, nowMs) >= MAX_ADDS_PER_DAY) {
+      ask(look, item);
+      return;
+    }
+    const slot = create(look, {
+      bot_id: look.bot.id, theme: themeFor(look, item), title: item.title,
+      why: item.why || `${look.bot.name}의 보고에 적힌 ${item.kind === "deadline" ? "마감" : "다음 점검"}`,
+      details: details(item), scheduled_at: iso(item.dueMs), duration_min: SLOT_MIN,
+      ...(item.taskId === null ? {} : { task_id: item.taskId }),
+    });
+    const aheadId = addDayAhead(look, item, slot, nowMs);
+    remember(look.bot.id, item, "added", slot.id, aheadId, slot.task_id);
+  }
+
+  /**
+   * An open slot made here for the same step: same moment, and the same task or
+   * title. HubBot may register it a second time later, worded differently.
+   */
+  function findSameStep(botId: string, scheduledAt: string, taskId: number | null, title: string): number | null {
+    const row = db.query(
+      `SELECT id FROM bot_schedules WHERE bot_id = ?1 AND scheduled_at = ?2 AND source = ?3 AND status != 'done'
+          AND (task_id = ?4 OR lower(trim(title)) = ?5) ORDER BY id ASC LIMIT 1`,
+    ).get(botId, scheduledAt, FOLLOWUP_SOURCE, taskId, title.trim().toLowerCase()) as { id: number } | null;
+    return row?.id ?? null;
+  }
+
+  /** One look at one bot. Safe to call at any time; overlapping calls return at once. */
+  async function sweep(): Promise<{ checked: number }> {
+    if (running || settings.intervalMs <= 0 || !deps.isReady()) return { checked: 0 };
+    running = true;
+    try {
+      const bots = deps.listBots();
+      const from = bots.findIndex((bot) => bot.id === lastBotId) + 1;
+      for (const bot of [...bots.slice(from), ...bots.slice(0, from)]) {
+        const look = collect(bot, Date.now());
+        if (!look) continue;
+        lastBotId = bot.id;
+        const raw = await deps.askHubBot(look.payload).catch(() => null);
+        if (raw === null) {
+          const attempts = getCursor(bot.id).attempts + 1;
+          saveCursor(bot.id, attempts < MAX_ATTEMPTS
+            ? { attempts, next_at: iso(Date.now() + RETRY_BASE_MS * 2 ** (attempts - 1)) }
+            : { ...look.cursor, attempts: 0, next_at: "" });
+          return { checked: 1 };
+        }
+        const now = Date.now();
+        changed = [];
+        db.transaction(() => {
+          for (const item of parseItems(look, raw, now)) {
+            try {
+              // A slot that cannot be written must not undo the others.
+              db.transaction(() => apply(look, item, now))();
+            } catch (error) {
+              changed = changed.filter((slot) => getSlot(slot.id) !== null);
+              console.warn(`[schedule-followups] ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          saveCursor(bot.id, { ...look.cursor, attempts: 0, next_at: "" });
+        })();
+        if (changed.length) deps.onSlotsChanged(changed);
+        return { checked: 1 };
+      }
+      return { checked: 0 };
+    } finally {
+      running = false;
+    }
+  }
+
+  function start(): void {
+    if (timer || settings.intervalMs <= 0) return;
+    timer = setInterval(() => {
+      void sweep().catch((error) => console.warn(`[schedule-followups] ${error instanceof Error ? error.message : String(error)}`));
+    }, settings.intervalMs);
+    timer.unref?.();
+  }
+
+  function stop(): void {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
+  return { findSameStep, sweep, start, stop };
+}

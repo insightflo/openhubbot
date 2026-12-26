@@ -59,6 +59,7 @@ import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper,
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema } from "./broker/schedule_followups";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
 import { resolveHubTenantContext } from "./tenant_context";
@@ -8362,6 +8363,7 @@ db.run(`
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_exceptions_effective ON bot_schedule_exceptions(series_id, override_scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedule_series(active, id)");
 ensureTaskStatusCheckSchema(db);
+ensureScheduleFollowupSchema(db);
 
 function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
   return status === "done" ? "done" : "queued";
@@ -13303,8 +13305,12 @@ function upsertBotSchedule(body: Record<string, unknown>, headerActorId?: string
       scheduledAtMs,
       incomingTaskId,
     );
-    if (matched) {
-      return { row: updateBotScheduleRow(matched, body, headerActorId), created: false };
+    // A bot's write only: the follow-up look may have registered this very step already.
+    const byBot = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by });
+    const target = matched
+      ?? (byBot === null ? null : getBotScheduleRow(scheduleFollowups.findSameStep(bot.id, scheduledAt, incomingTaskId, title) ?? 0));
+    if (target) {
+      return { row: updateBotScheduleRow(target, body, headerActorId), created: false };
     }
   }
   return { row: insertBotSchedule(body, headerActorId), created: true };
@@ -25320,6 +25326,53 @@ const taskStatusChecks = createTaskStatusCheckModule({
   },
 });
 
+const scheduleFollowups = createScheduleFollowupModule({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  askHubBot: async (bot) => {
+    const result = await callRustHubBot<{ ok?: unknown; items?: unknown }>("POST", "/internal/schedule-followups", {
+      bot,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    if (!result.ok || result.status < 200 || result.status >= 300) return null;
+    return result.data?.ok === true && Array.isArray(result.data.items) ? result.data.items : null;
+  },
+  listBots: () => assignableBotScheduleBots().map((bot) => ({ id: String(bot.id), name: String(bot.name) })),
+  humanIds: () => (db.query("SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human'").all() as Array<{ id: string }>).map((row) => row.id),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  toUtc: resolveZonedWallClockOccurrence,
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  createSlot: (body) => insertBotSchedule({ ...body, source: FOLLOWUP_SOURCE, created_by: HUBBOT_ID, updated_by: HUBBOT_ID }, HUBBOT_ID),
+  updateSlot: (id, body) => {
+    const row = getBotScheduleRow(id);
+    if (row) updateBotScheduleRow(row, { ...body, updated_by: HUBBOT_ID }, HUBBOT_ID);
+  },
+  onSlotsChanged: (slots) => {
+    for (const { id, created } of slots) {
+      const row = getBotScheduleRow(id);
+      if (row) emitDelta("schedule", { schedule: botScheduleToPublic(row), created });
+    }
+    broadcastSnapshot();
+  },
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: "approval_mention",
+      bot_id: item.botId,
+      source_room_id: `direct:${item.botId}`,
+      title: item.title,
+      summary: item.summary,
+      dedup_key: item.dedupKey,
+    });
+  },
+  hubBotId: HUBBOT_ID,
+  settings: {
+    // `PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS=0` turns the look off.
+    intervalMs: parseNonNegativeEnvNumber("PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS", 60_000),
+    // HubBot reads the report first and may register the date itself.
+    settleMs: parseNonNegativeEnvNumber("PEERS_SCHEDULE_FOLLOWUP_SETTLE_MS", 3 * 60_000),
+  },
+});
+
 const watchers = createWatchersModule({
   db,
   hubToken: HUB_TOKEN,
@@ -27938,6 +27991,7 @@ const botScheduleWakeupTimer = PEERS_SCHEDULE_WAKEUP_INTERVAL_MS > 0 && isSchedu
 // only checks due enabled watchers; unchanged fingerprints cost zero tokens.
 watchers.start();
 taskStatusChecks.start();
+scheduleFollowups.start();
 // Telegram Bot API polling loop: starts only when a config with enabled +
 // bot_token is already stored; `CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL=1`
 // skips even that probe (tests / operators who drive polling manually).
@@ -27997,6 +28051,7 @@ function shutdownBroker(): void {
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);
   taskStatusChecks.stop();
+  scheduleFollowups.stop();
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
   wakeRetryTimers.clear();
