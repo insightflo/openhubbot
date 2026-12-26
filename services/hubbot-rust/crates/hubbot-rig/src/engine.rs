@@ -11577,8 +11577,8 @@ fn bot_report_digestion_job_input_with_schedules(
 
 /// In-memory execution markers extracted from a [`HubBotJobInput`] before
 /// enqueue: the server-resolved bot-report reconciliation context and the
-/// strict outreach-followup anti-loop flag. Neither is persisted into the
-/// durable job row.
+/// strict outreach-followup anti-loop flag. The reconciliation context is
+/// never persisted; the markers and the request anchor survive a restart.
 #[derive(Clone, Default)]
 struct BackgroundJobExtras {
     report_context: Option<BotReportTurnContext>,

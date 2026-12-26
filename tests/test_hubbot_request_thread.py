@@ -87,7 +87,7 @@ class HubBotRequestThreadTests(unittest.TestCase):
         ids["ask_alpha"] = self._ask_bot(26.2, self.alpha)
         ids["ask_beta"] = self._ask_bot(26.3, self.beta)
         self._bot_says(32, self.alpha, "5개 모두 사용하지 않습니다.")
-        self._sql("UPDATE messages SET replied_at = ? WHERE id = ?", (self._at(32), ids["ask_alpha"]))
+        self._sql("UPDATE messages SET reply_to_id = ? WHERE text = ?", (ids["ask_alpha"], "5개 모두 사용하지 않습니다."))
         # Beta's own signal is not an answer to what it was asked.
         self._bot_says(40, self.beta, "정기 확인 종료 예정")
         for step in range(22):
@@ -157,6 +157,19 @@ class HubBotRequestThreadTests(unittest.TestCase):
         self.assertEqual(set(bots), {self.alpha, self.beta})
         self.assertIsNotNone(bots[self.alpha])
         self.assertIsNone(bots[self.beta])
+
+    def test_a_bots_own_signal_is_not_taken_for_the_answer_it_owes(self) -> None:
+        self._say(125, QUESTION)
+        outreach = self._ask_bot(126, self.alpha)
+        # Long unanswered, so the signal below cannot pass for a reply.
+        self._sql("UPDATE messages SET sent_at = ? WHERE id = ?", (self._at(65), outreach))
+        send = lambda body: self._req("POST", "/api/messages", {"from_id": self.alpha, "to_id": "hubbot", **body})  # noqa: E731
+        status, sent = send({"text": "정기 확인 종료 예정"})
+        self.assertEqual(status, 201, sent)
+        self.assertIsNone(self._thread()["asked_bots"][0]["replied_at"])
+        status, sent = send({"text": "5개 모두 사용하지 않습니다.", "reply_to_id": outreach})
+        self.assertEqual(status, 201, sent)
+        self.assertIsNotNone(self._thread()["asked_bots"][0]["replied_at"])
 
     def test_a_reply_leads_back_to_the_request_it_answers_not_to_a_newer_one(self) -> None:
         ids = self._replay()
