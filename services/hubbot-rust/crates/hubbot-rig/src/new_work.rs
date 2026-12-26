@@ -5,12 +5,15 @@
 //! calls of one round fit together: a task may name a bot or a room that the
 //! same card is about to create, and a room for work is not staged without one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
 use crate::broker_client::BrokerContext;
-use crate::tools::{HUBBOT_ID, HubBotAction, PeerInfo, is_hubbot_owner_target, resolve_peer};
+use crate::tools::{
+    HUBBOT_ID, HubBotAction, PeerInfo, is_hubbot_owner_target, peer_label_for, resolve_host_peer,
+    resolve_peer,
+};
 
 /// Tool result for a room that would be left without a task.
 pub(crate) const ROOM_WITHOUT_WORK: &str = "방을 만들지 않았습니다. 방만 있으면 맡은 봇도 할 일도 없습니다. 새 일을 시작할 방이면 create_room과 create_and_assign_task를 같은 턴에 함께 부르세요. 담당은 에이전트 봇 목록의 담당=·역할·진행 업무 수(tasks=)를 보고 고르고, 맞는 봇이 없으면 list_host_capabilities로 확인해 register_host_agent나 add_host_cli_bot도 같은 턴에 부르고 그 새 별칭을 bot_id에 넣으세요. 첫 할 일을 정할 수 없으면 담당 후보를 들어 그 한 가지만 물으세요. 업무 없이 대화만 할 방이면 talk_only=true로 다시 부르세요.";
@@ -57,7 +60,7 @@ pub(crate) fn host_refusal(action: &HubBotAction, live_peers: &[PeerInfo]) -> Op
         return None;
     };
     // An unknown host gets its own message from the live preflight.
-    let host = resolve_peer(host_id, live_peers)?;
+    let host = resolve_host_peer(host_id, live_peers)?;
     let offline = host
         .status
         .as_deref()
@@ -88,22 +91,104 @@ fn same_target(left: &str, right: &str, peers: &[PeerInfo]) -> bool {
         )
 }
 
+/// Whether a call registers a bot without saying what to call it.
+fn needs_alias(action: &HubBotAction) -> bool {
+    matches!(action, HubBotAction::RegisterHostAgent { .. }) && hired_alias(action).is_none()
+}
+
+/// Whether this round registers a bot by its host's name for it while other
+/// calls may already be using that name.
+pub(crate) fn has_unnamed_bot<T>(calls: &[(T, HubBotAction)]) -> bool {
+    calls.iter().any(|(_, action)| needs_alias(action))
+        && calls.iter().any(|(_, action)| {
+            matches!(
+                action,
+                HubBotAction::CreateRoom { .. }
+                    | HubBotAction::CreateAndAssignTask { .. }
+                    | HubBotAction::SendMessageToBot { .. }
+                    | HubBotAction::UpsertBotSchedule { .. }
+            )
+        })
+}
+
+/// Gives every unnamed registration of this round the alias it will get, and
+/// points the calls that used the agent's own name or id at that alias.
+/// A registration that cannot go through stays as it is: its preflight says why.
+pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[PeerInfo]) {
+    let mut aliases = HashMap::<String, String>::new();
+    for (_, action) in calls.iter_mut() {
+        if !needs_alias(action) {
+            continue;
+        }
+        let HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        let Some(host) = resolve_host_peer(host_id, live_peers) else {
+            continue;
+        };
+        let Ok(name) =
+            crate::tools::live_register_host_agent_alias(host, agent_id, None, live_peers)
+        else {
+            continue;
+        };
+        for known in [
+            Some(agent_id.trim()),
+            crate::tools::host_agent_name(host, agent_id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            aliases.insert(known.to_lowercase(), name.clone());
+        }
+        *alias = Some(name);
+    }
+    if aliases.is_empty() {
+        return;
+    }
+    let rename = |target: &mut String| {
+        if let Some(alias) = aliases.get(&target.trim().to_lowercase()) {
+            target.clone_from(alias);
+        }
+    };
+    for (_, action) in calls.iter_mut() {
+        match action {
+            HubBotAction::CreateRoom { members, .. } => members.iter_mut().for_each(rename),
+            HubBotAction::CreateAndAssignTask {
+                bot_id: Some(bot_id),
+                ..
+            }
+            | HubBotAction::SendMessageToBot { bot_id, .. }
+            | HubBotAction::UpsertBotSchedule { bot_id, .. } => rename(bot_id),
+            _ => {}
+        }
+    }
+}
+
 /// Orders one round's calls and ties its tasks to the rooms it creates.
 ///
 /// A task finds its room by the name the model gave; with a single new work
 /// room, a task that names none belongs there. The room then gets a fixed id,
-/// the owners as members, and HubBot, so the card already shows who is in it.
+/// the owners as members, the person who asked, and HubBot, so the card already
+/// shows who is in it.
 /// Returns the ids of the rooms that tasks of this round depend on.
 pub(crate) fn arrange_round<T>(
     calls: &mut [(T, HubBotAction)],
     peers: &[PeerInfo],
+    requester: &str,
     mut next_room_id: impl FnMut() -> String,
 ) -> HashSet<String> {
     let mut linked = HashSet::new();
-    // Without a task nothing refers to a new bot or room, so the order stays.
-    let split = if calls
-        .iter()
-        .any(|(_, action)| matches!(action, HubBotAction::CreateAndAssignTask { .. }))
+    // When nothing refers to a new bot or room, the model's order stays.
+    let split = if !hires_with_work(calls).is_empty()
+        || calls
+            .iter()
+            .any(|(_, action)| matches!(action, HubBotAction::CreateAndAssignTask { .. }))
     {
         calls.sort_by_key(|(_, action)| setup_rank(action));
         calls.partition_point(|(_, action)| setup_rank(action) < 2)
@@ -171,6 +256,13 @@ pub(crate) fn arrange_round<T>(
             {
                 members.push(owner.to_owned());
             }
+        }
+        // Whoever asked for the room is in it, unless the model named people.
+        if !members.is_empty()
+            && is_human(requester, peers)
+            && !members.iter().any(|member| is_human(member, peers))
+        {
+            members.insert(0, requester.to_owned());
         }
         // HubBot runs work rooms, and it is the only one left to answer in a
         // room of people. An empty list stays empty so the preflight names it.
@@ -265,13 +357,18 @@ pub(crate) fn lists_bot(rows: &[Value], alias: &str) -> bool {
     resolve_peer(alias, &crate::tools::parse_peer_infos(rows)).is_some()
 }
 
-/// What the card does when the new bot did not come up in time: HubBot keeps
-/// the task, so it is never without an owner, and the task says who it is for.
-pub(crate) fn hold_for_missing_bot(action: &HubBotAction, alias: &str) -> HubBotAction {
+/// The action to run instead when the new bot did not come up in time. HubBot
+/// keeps its tasks, so none is without an owner, and each says who it is for.
+/// `None` when the action makes no sense without that bot.
+pub(crate) fn hold_for_missing_bot(action: &HubBotAction, alias: &str) -> Option<HubBotAction> {
     let mut held = action.clone();
     match &mut held {
         HubBotAction::CreateRoom { members, .. } => {
             members.retain(|member| !member.trim().eq_ignore_ascii_case(alias.trim()));
+            // Someone in the room still answers.
+            if !members.iter().any(|member| is_hubbot_owner_target(member)) {
+                members.push(HUBBOT_ID.to_owned());
+            }
         }
         HubBotAction::CreateAndAssignTask {
             bot_id,
@@ -285,9 +382,121 @@ pub(crate) fn hold_for_missing_bot(action: &HubBotAction, alias: &str) -> HubBot
                 _ => note,
             });
         }
-        _ => {}
+        _ => return None,
     }
-    held
+    Some(held)
+}
+
+/// What the person reads about a new bot that did not come up in time.
+pub(crate) fn missing_bot_note(alias: &str, later: &[HubBotAction]) -> String {
+    let holds_task = later.iter().any(|action| {
+        matches!(action, HubBotAction::CreateAndAssignTask { .. }) && refers_to_bot(action, alias)
+    });
+    if holds_task {
+        format!(
+            "'{alias}'이(가) 아직 연결되지 않아, 맡길 업무는 우선 제가 담당으로 잡아 두겠습니다."
+        )
+    } else {
+        format!("'{alias}'이(가) 아직 연결되지 않았습니다.")
+    }
+}
+
+/// What an action that only that bot could take reports instead of running.
+pub(crate) fn skipped_without_bot(alias: &str) -> String {
+    format!("'{alias}'이(가) 아직 연결되지 않아 실행하지 않았습니다. 연결된 뒤 다시 맡겨 주세요.")
+}
+
+/// Whether a confirmed card added a bot but gave it nothing to do. The request
+/// behind it is then most likely unfinished, so the turn goes on.
+pub(crate) fn stops_at_hiring(actions: &[HubBotAction]) -> bool {
+    actions.iter().any(|action| {
+        matches!(action, HubBotAction::RegisterHostAgent { .. }) || hired_alias(action).is_some()
+    }) && !actions.iter().any(|action| {
+        matches!(
+            action,
+            HubBotAction::CreateAndAssignTask { .. }
+                | HubBotAction::SendMessageToBot { .. }
+                | HubBotAction::UpsertBotSchedule { .. }
+        )
+    })
+}
+
+/// The turn that carries on after [`stops_at_hiring`].
+pub(crate) fn carry_on_request(original: &str, result: &str) -> String {
+    format!(
+        "{}\n\n[방금 확인된 카드의 실행 결과]\n{}\n\n[이어서 할 일]\n위 요청에서 봇 추가까지만 끝났습니다. 요청에 이 봇이 할 일이 있으면 지금 create_and_assign_task로 맡기고, 그 일을 이어 갈 방이 필요하면 create_room도 같은 턴에 부르세요. 실패한 단계는 이유를 고쳐 다시 부르세요. 요청이 봇 추가뿐이었으면 도구 없이 결과를 한 문장으로 알리세요.",
+        original.trim(),
+        result.trim()
+    )
+}
+
+/// The room this turn is held in, so "here" and "this room" mean something and
+/// work agreed in it stays in it. Empty outside rooms with a member list.
+pub(crate) fn current_room_block(
+    context: &BrokerContext,
+    room_id: &str,
+    peers: &[PeerInfo],
+    redact: impl Fn(&str) -> String,
+) -> String {
+    const MEMBERS: usize = 12;
+    const TASKS: usize = 5;
+    let text = |row: &Value, key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .map(|value| redact(value.trim()).replace(['\n', '\r'], " "))
+            .unwrap_or_default()
+    };
+    let Some(room) = context
+        .rooms
+        .iter()
+        .find(|room| room.get("id").and_then(Value::as_str) == Some(room_id))
+    else {
+        return String::new();
+    };
+    let ids = |row: &Value, key: &str| -> Vec<String> {
+        row.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(MEMBERS)
+            .map(|id| redact(&peer_label_for(id, peers)))
+            .collect()
+    };
+    let work: Vec<String> = context
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.get("room_id").and_then(Value::as_str) == Some(room_id)
+                && task.get("status").and_then(Value::as_str) != Some("done")
+        })
+        .take(TASKS)
+        .map(|task| {
+            format!(
+                "#{} {} ({}, 담당 {})",
+                task.get("id").and_then(Value::as_i64).unwrap_or_default(),
+                text(task, "title").chars().take(60).collect::<String>(),
+                text(task, "status"),
+                ids(task, "assignees").join(", ")
+            )
+        })
+        .collect();
+    let mut block = format!(
+        "[지금 대화하는 방]\n이름: {} · id: {room_id}\n참여자: {}\n이 방에서 진행 중인 업무: {}",
+        text(room, "name").chars().take(80).collect::<String>(),
+        ids(room, "members").join(", "),
+        if work.is_empty() {
+            "없음".to_owned()
+        } else {
+            work.join(" / ")
+        }
+    );
+    if room_id.starts_with("grp:") {
+        block.push_str(
+            "\n이 방에서 나온 새 일은 새 방을 만들지 말고 parent_room_id에 이 id를 넣어 업무로 만드세요.",
+        );
+    }
+    block
 }
 
 #[cfg(test)]
@@ -340,7 +549,7 @@ mod tests {
     fn arrange(actions: Vec<HubBotAction>) -> (Vec<HubBotAction>, HashSet<String>) {
         let mut serial = 0;
         let mut calls: Vec<((), HubBotAction)> = actions.into_iter().map(|a| ((), a)).collect();
-        let linked = arrange_round(&mut calls, &peers(), || {
+        let linked = arrange_round(&mut calls, &peers(), "owner-1", || {
             serial += 1;
             format!("grp:new-{serial}")
         });
@@ -452,11 +661,11 @@ mod tests {
     #[test]
     fn work_waits_with_hubbot_when_the_new_bot_does_not_come_up() {
         let held = hold_for_missing_bot(&task(Some("새담당"), None), "새담당");
-        let HubBotAction::CreateAndAssignTask {
+        let Some(HubBotAction::CreateAndAssignTask {
             bot_id,
             description,
             ..
-        } = &held
+        }) = &held
         else {
             panic!("task expected");
         };
@@ -468,7 +677,113 @@ mod tests {
                 .contains("담당 예정: 새담당")
         );
 
-        let held = hold_for_missing_bot(&room("방", &["대표", "새담당"], false), "새담당");
-        assert_eq!(members_of(&held), ["대표"]);
+        // Someone still answers in the room, also when the bot was alone in it.
+        for (members, left) in [
+            (vec!["대표", "새담당"], vec!["대표", HUBBOT_ID]),
+            (vec!["새담당"], vec![HUBBOT_ID]),
+        ] {
+            let held = hold_for_missing_bot(&room("방", &members, true), "새담당");
+            assert_eq!(members_of(&held.expect("room")), left);
+        }
+
+        let message = send("새담당");
+        assert!(hold_for_missing_bot(&message, "새담당").is_none());
+        // Only a held task is announced as held.
+        assert!(!missing_bot_note("새담당", &[message]).contains("담당으로"));
+        assert!(missing_bot_note("새담당", &[task(Some("새담당"), None)]).contains("담당으로"));
+    }
+
+    fn send(bot: &str) -> HubBotAction {
+        crate::tools::parse_tool_call(
+            "send_message_to_bot",
+            &json!({"bot_id": bot, "text": "시작해 주세요"}),
+        )
+        .expect("message")
+    }
+
+    #[test]
+    fn a_new_bot_comes_before_any_call_that_names_it() {
+        let (actions, _) = arrange(vec![send("새담당"), hire("새담당")]);
+        assert!(matches!(actions[0], HubBotAction::AddHostCliBot { .. }));
+        // Nothing names this one, so the order stays.
+        let (actions, _) = arrange(vec![send("알파"), hire("새담당")]);
+        assert!(matches!(actions[1], HubBotAction::AddHostCliBot { .. }));
+    }
+
+    #[test]
+    fn the_person_who_asked_is_in_the_new_room() {
+        let (actions, _) = arrange(vec![
+            room("새 일방", &["알파"], false),
+            task(Some("알파"), None),
+            room("봇방", &["알파"], true),
+        ]);
+        assert_eq!(members_of(&actions[0]), ["owner-1", "알파", HUBBOT_ID]);
+        assert_eq!(members_of(&actions[1]), ["owner-1", "알파"]);
+    }
+
+    #[test]
+    fn an_unnamed_registration_gets_a_usable_alias_that_the_task_follows() {
+        let live = crate::tools::parse_peer_infos(&[json!({
+            "id": "host-1", "alias": "서버", "kind": "openbot-host", "status": "online",
+            "agents": [{"id": "agent-1", "name": "리서처(미등록)"}],
+        })]);
+        let register = HubBotAction::RegisterHostAgent {
+            host_id: "서버".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            alias: None,
+            role: None,
+            summary: None,
+        };
+        let mut calls = vec![
+            ((), task(Some("리서처(미등록)"), None)),
+            ((), task(Some("agent-1"), None)),
+            ((), register),
+        ];
+        name_new_bots(&mut calls, &live);
+        assert_eq!(hired_alias(&calls[2].1), Some("리서처 미등록"));
+        assert!(refers_to_bot(&calls[0].1, "리서처 미등록"));
+        assert!(refers_to_bot(&calls[1].1, "리서처 미등록"));
+    }
+
+    #[test]
+    fn only_a_card_that_stops_at_hiring_is_carried_on() {
+        assert!(stops_at_hiring(&[hire("새담당")]));
+        assert!(stops_at_hiring(&[
+            hire("새담당"),
+            room("방", &["대표"], true)
+        ]));
+        assert!(!stops_at_hiring(&[
+            hire("새담당"),
+            task(Some("새담당"), None)
+        ]));
+        assert!(!stops_at_hiring(&[hire("새담당"), send("새담당")]));
+        assert!(!stops_at_hiring(&[room("방", &["대표"], true)]));
+    }
+
+    #[test]
+    fn the_current_room_is_named_with_its_people_and_open_work() {
+        let context = BrokerContext {
+            rooms: vec![
+                json!({"id": "grp:a", "name": "게임 업무", "members": ["owner-1", "hubbot"]}),
+            ],
+            tasks: vec![
+                json!({"id": 3, "title": "조사", "status": "in_progress", "room_id": "grp:a", "assignees": ["bot-1"]}),
+                json!({"id": 4, "title": "끝난 일", "status": "done", "room_id": "grp:a"}),
+                json!({"id": 5, "title": "다른 방 일", "status": "pending", "room_id": "grp:b"}),
+            ],
+            ..BrokerContext::default()
+        };
+        let block = current_room_block(&context, "grp:a", &peers(), str::to_owned);
+        assert!(block.contains("게임 업무 · id: grp:a"), "{block}");
+        assert!(block.contains("참여자: 대표, 허브봇"), "{block}");
+        assert!(
+            block.contains("#3 조사 (in_progress, 담당 알파)"),
+            "{block}"
+        );
+        assert!(
+            !block.contains("끝난 일") && !block.contains("다른 방 일"),
+            "{block}"
+        );
+        assert!(current_room_block(&context, "direct:hubbot", &peers(), str::to_owned).is_empty());
     }
 }

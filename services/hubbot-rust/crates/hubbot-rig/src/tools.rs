@@ -2519,7 +2519,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "register_host_agent",
-            "온라인 호스트에 있는 미등록 하위 에이전트를 허브 봇으로 새로 등록합니다. 먼저 list_host_capabilities로 확인하세요.",
+            "온라인 호스트에 있는 미등록 하위 에이전트를 허브 봇으로 새로 등록합니다. 먼저 list_host_capabilities로 확인하세요. 이 봇이 할 일이 있으면 bot_id에 새 별칭을 넣은 create_and_assign_task를 같은 턴에 함께 부르세요.",
             schema_object(
                 json!({
                     "host_id": str_schema("호스트 id/표시 이름"),
@@ -2533,7 +2533,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "add_host_cli_bot",
-            "호스트에 설치된 CLI(claude/codex/agy/pi/gemini/opencode)로 새 CLI 봇을 추가합니다. 호스트가 오프라인이면 다음 연결 때 자동 반영됩니다.",
+            "호스트에 설치된 CLI(claude/codex/agy/pi/gemini/opencode)로 새 CLI 봇을 추가합니다. 호스트가 오프라인이면 다음 연결 때 자동 반영됩니다. 이 봇이 할 일이 있으면 bot_id에 새 별칭을 넣은 create_and_assign_task를 같은 턴에 함께 부르세요.",
             schema_object(
                 json!({
                     "host_id": str_schema("호스트 id/표시 이름"),
@@ -4451,7 +4451,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     clipped
 }
 
-fn peer_label_for(target: &str, peers: &[PeerInfo]) -> String {
+pub(crate) fn peer_label_for(target: &str, peers: &[PeerInfo]) -> String {
     resolve_peer(target, peers)
         .map(PeerInfo::display_label)
         .unwrap_or_else(|| {
@@ -4967,7 +4967,7 @@ fn peer_lifecycle_preview(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<Stri
 }
 
 /// Resolve an `openbot-host` peer target by id/alias/display/agent name.
-fn resolve_host_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
+pub(crate) fn resolve_host_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
     peers
         .iter()
         .find(|peer| peer.matches_target(target) && classify_peer_info(peer) == TARGET_HOST)
@@ -4982,13 +4982,32 @@ fn effective_register_alias(host: &PeerInfo, agent_id: &str, explicit: Option<&S
     {
         return alias.to_owned();
     }
-    host_agent_name(host, agent_id)
-        .unwrap_or_else(|| agent_id.trim())
+    default_bot_alias(host_agent_name(host, agent_id).unwrap_or_else(|| agent_id.trim()))
+}
+
+/// Characters the broker takes in a bot alias (its `validAlias`).
+fn is_alias_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '.' | '_' | '@' | ' ' | '-')
+}
+
+/// A host names its agents freely ("조사(베타)"); this is the closest alias.
+fn default_bot_alias(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .map(|ch| if is_alias_char(ch) { ch } else { ' ' })
+        .collect();
+    let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    words
+        .trim_start_matches(|ch: char| !ch.is_alphanumeric())
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .trim_end()
         .to_owned()
 }
 
 /// Non-blank display name a host reports for one of its sub-agents.
-fn host_agent_name<'a>(host: &'a PeerInfo, agent_id: &str) -> Option<&'a str> {
+pub(crate) fn host_agent_name<'a>(host: &'a PeerInfo, agent_id: &str) -> Option<&'a str> {
     host.agents
         .iter()
         .find(|agent| {
@@ -5006,7 +5025,7 @@ fn host_agent_name<'a>(host: &'a PeerInfo, agent_id: &str) -> Option<&'a str> {
 /// return the alias to register. Turn context peers are slimmed by the broker
 /// (no `agents`, no `agent_id`), so only live rows can prove membership,
 /// duplication, and the default alias. Shared by pre-staging and execution.
-fn live_register_host_agent_alias(
+pub(crate) fn live_register_host_agent_alias(
     host: &PeerInfo,
     agent_id: &str,
     explicit: Option<&String>,
@@ -5055,9 +5074,10 @@ fn live_register_host_agent_alias(
         ));
     }
     let alias = explicit
-        .map(|alias| alias.trim())
+        .filter(|alias| !alias.trim().is_empty())
+        .map(|alias| alias.trim().to_owned())
+        .or_else(|| host_agent_name(host, agent_id).map(default_bot_alias))
         .filter(|alias| !alias.is_empty())
-        .or_else(|| host_agent_name(host, agent_id))
         .ok_or_else(|| {
             format!(
                 "⛔ 호스트 '{}'의 실시간 목록에서 하위 에이전트 '{}'의 이름을 확인할 수 없어 봇 별칭을 자동으로 정할 수 없습니다. 별칭(alias)을 지정해 주세요.",
@@ -5065,22 +5085,22 @@ fn live_register_host_agent_alias(
                 agent_id
             )
         })?;
-    if let Some(error) = alias_preflight_error(alias) {
+    if let Some(error) = alias_preflight_error(&alias) {
         return Err(error);
     }
     // The broker compares new aliases against existing `alias` and `id`.
     if live_peers.iter().any(|peer| {
-        peer.id.eq_ignore_ascii_case(alias)
+        peer.id.eq_ignore_ascii_case(&alias)
             || peer
                 .alias
                 .as_deref()
-                .is_some_and(|existing| existing.eq_ignore_ascii_case(alias))
+                .is_some_and(|existing| existing.eq_ignore_ascii_case(&alias))
     }) {
         return Err(format!(
             "⛔ 봇 별칭 '{alias}'은(는) 이미 등록된 피어가 사용 중입니다. 다른 별칭을 지정해 주세요."
         ));
     }
-    Ok(alias.to_owned())
+    Ok(alias)
 }
 
 /// One host's registration inventory derived from the live peer list.
@@ -8700,6 +8720,11 @@ fn alias_preflight_error(alias: &str) -> Option<String> {
     }
     if trimmed.chars().count() > 64 {
         return Some("⛔ 봇 별칭은 최대 64자까지 지정할 수 있습니다.".to_owned());
+    }
+    if !trimmed.starts_with(char::is_alphanumeric) || !trimmed.chars().all(is_alias_char) {
+        return Some(format!(
+            "⛔ 봇 별칭 '{trimmed}'은(는) 쓸 수 없습니다. 글자나 숫자로 시작하고 글자·숫자·공백과 . _ @ - 만 쓸 수 있습니다."
+        ));
     }
     if reserved_peer_alias(trimmed) {
         return Some(

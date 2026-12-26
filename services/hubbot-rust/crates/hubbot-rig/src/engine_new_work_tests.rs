@@ -23,6 +23,15 @@ async fn new_work_hub(comes_up: bool) -> MockHttpServer {
             json!({"id": "host-1", "alias": "서버", "kind": "openbot-host", "status": "online",
                    "host_capabilities": {"installed_clis": [{"cli": "claude", "installed": true}]}}),
         ];
+        let looks = looks_after_hire.load(Ordering::SeqCst);
+        if looks > 0 && comes_up {
+            if request.method == "GET" && request.path == "/api/peers" {
+                looks_after_hire.store(looks + 1, Ordering::SeqCst);
+            }
+            if looks >= 3 {
+                peers.push(json!({"id": "bot-new", "alias": "게임담당", "kind": "openbot", "role": "openbot", "status": "online"}));
+            }
+        }
         match (request.method.as_str(), request.path.as_str()) {
             (_, "/api/hubbot/internal/context") => {
                 (200, json!({"config": {}, "peers": peers, "rooms": [
@@ -33,15 +42,7 @@ async fn new_work_hub(comes_up: bool) -> MockHttpServer {
                 looks_after_hire.store(1, Ordering::SeqCst);
                 (200, json!({"ok": true}))
             }
-            ("GET", "/api/peers") => {
-                if looks_after_hire.load(Ordering::SeqCst) > 0
-                    && looks_after_hire.fetch_add(1, Ordering::SeqCst) >= 3
-                    && comes_up
-                {
-                    peers.push(json!({"id": "bot-new", "alias": "게임담당", "kind": "openbot", "role": "openbot", "status": "online"}));
-                }
-                (200, json!({"peers": peers}))
-            }
+            ("GET", "/api/peers") => (200, json!({"peers": peers})),
             ("POST", "/api/rooms") => (200, json!({"id": "grp:made"})),
             ("POST", "/api/tasks") => (200, json!({"task": {"id": 7}})),
             _ => (200, json!({"ok": true})),
@@ -189,4 +190,91 @@ async fn a_task_can_name_an_existing_room() {
         .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
         .await;
     assert_eq!(posted(&broker, "/api/tasks")[0]["parent_room_id"], json!("grp:old"));
+}
+
+/// A round that adds the bot and leaves the work for later.
+fn register_only() -> Value {
+    openai_response_tool(&[(
+        "add_host_cli_bot",
+        json!({"host_id": "서버", "alias": "게임담당", "cli": "claude"}),
+    )])
+}
+
+#[tokio::test]
+async fn a_card_that_only_adds_the_bot_goes_on_to_the_work() {
+    let llm = new_work_model(vec![
+        register_only(),
+        openai_response_tool(&[
+            ("create_room", json!({"name": "게임 업무", "members": ["대표"]})),
+            ("create_and_assign_task", json!({"title": "공모전 조사", "bot_id": "게임담당"})),
+        ]),
+    ])
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = || test_config(&llm.url("/v1"));
+
+    let first = engine
+        .handle_turn(turn_request("게임 일을 새로 시작하고 싶어", config()))
+        .await;
+    assert!(first.staged, "{first:?}");
+    let second = engine.handle_turn(turn_request("확인", config())).await;
+    assert!(second.staged, "the turn goes on to a card for the work: {second:?}");
+    assert_ne!(first.action_id, second.action_id);
+    assert!(second.text.contains("담당: 게임담당"), "{}", second.text);
+    let carried = &llm.requests()[1].body;
+    assert!(carried.contains("게임 일을 새로 시작하고 싶어"), "the original request is kept");
+    assert!(carried.contains("[방금 확인된 카드의 실행 결과]"));
+    let shown = posted(&broker, "/api/hubbot/internal/post");
+    assert!(
+        shown.iter().any(|row| row.to_string().contains("1건을 모두 실행했습니다")),
+        "the result is shown before the turn goes on: {shown:?}"
+    );
+
+    let done = engine.handle_turn(turn_request("확인", config())).await;
+    assert!(done.text.contains("2건을 모두 실행했습니다"), "{}", done.text);
+    assert_eq!(posted(&broker, "/api/tasks").len(), 1);
+    assert_eq!(llm.requests().len(), 2, "a finished setup needs no further turn");
+}
+
+#[tokio::test]
+async fn a_failed_follow_up_still_reports_the_card() {
+    let llm = MockHttpServer::start({
+        let calls = AtomicUsize::new(0);
+        move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => (200, register_only()),
+            _ => (400, json!({"error": {"message": "bad request"}})),
+        }
+    })
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    engine
+        .handle_turn(turn_request("게임 일을 새로 시작하고 싶어", test_config(&llm.url("/v1"))))
+        .await;
+    let done = engine
+        .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
+        .await;
+    assert!(done.text.contains("1건을 모두 실행했습니다"), "{}", done.text);
+    assert!(done.text.contains("이어 가지 못했습니다"), "{}", done.text);
+}
+
+#[tokio::test]
+async fn a_message_for_a_bot_that_did_not_come_up_is_not_called_done() {
+    let llm = new_work_model(vec![openai_response_tool(&[
+        ("send_message_to_bot", json!({"bot_id": "게임담당", "text": "시작해 주세요"})),
+        ("add_host_cli_bot", json!({"host_id": "서버", "alias": "게임담당", "cli": "claude"})),
+    ])])
+    .await;
+    let broker = new_work_hub(false).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    engine
+        .handle_turn(turn_request("새 담당에게 시작하라고 해", test_config(&llm.url("/v1"))))
+        .await;
+    let done = engine
+        .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
+        .await;
+    assert!(done.text.contains("1건 성공 · 1건 실패"), "{}", done.text);
+    assert!(done.text.contains("실행하지 않았습니다"), "{}", done.text);
+    assert!(!done.text.contains("담당으로 잡아"), "{}", done.text);
 }
