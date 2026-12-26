@@ -187,6 +187,7 @@ def main() -> int:
     p.add_argument("--bun")
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--only", nargs="*", choices=list(SCENARIOS))
+    p.add_argument("--builds", nargs="*", choices=["before", "after"], default=["before", "after"])
     p.add_argument("--jobs", type=int, default=3)
     p.add_argument("--timeout", type=float, default=480)
     p.add_argument("--settle-scale", type=float, default=1.0)
@@ -197,7 +198,7 @@ def main() -> int:
     import hubbot_rsi_suite as rsi
 
     jobs = [(label, name, rep) for rep in range(1, args.reps + 1)
-            for name in (args.only or list(SCENARIOS)) for label in ("before", "after")]
+            for name in (args.only or list(SCENARIOS)) for label in args.builds]
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(lambda j: run_one(rsi, args, *j), jobs))
     Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
