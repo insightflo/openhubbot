@@ -34,10 +34,17 @@ const SAME_TIME_MS = 5 * MINUTE_MS;
 const RETRY_BASE_MS = 5 * MINUTE_MS;
 const RETRY_MAX_MS = 60 * MINUTE_MS;
 const MAX_ATTEMPTS = 8;
-const MAX_REPORTS = 20;
-const MAX_LEDGER = 12;
+/** Kept small: a long read makes the LLM slow enough to time out. A backlog takes several looks. */
+const MAX_REPORTS = 8;
+const MAX_LEDGER = 5;
+/** After a look without an answer, the next one reads less. */
+const RETRY_REPORTS = 3;
+const RETRY_LEDGER = 2;
 const MAX_ITEMS = 8;
 const MAX_ADDS_PER_DAY = 10;
+/** A decision due later than this is not asked now. It gets a slot a week before the date instead. */
+const ASK_NOW_MS = 14 * DAY_MS;
+const ASK_AHEAD_MS = 7 * DAY_MS;
 const SLOT_MIN = 15;
 /** Used when a report names a day but no hour. */
 const CHECK_HOUR = "10:00";
@@ -234,13 +241,13 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         WHERE from_id = ? AND id > ? AND sent_at >= ? AND COALESCE(from_kind, '') != 'system'
           AND to_id IN (${readers.map(() => "?").join(", ")})
         ORDER BY id ASC LIMIT ?`,
-    ).all(bot.id, cursor.message_id, floor, ...readers, MAX_REPORTS) as Array<{ id: number; text: string; sent_at: string }>;
+    ).all(bot.id, cursor.message_id, floor, ...readers, cursor.attempts ? RETRY_REPORTS : MAX_REPORTS) as Array<{ id: number; text: string; sent_at: string }>;
     const ledger = db.query(
       `SELECT id, topic, status, summary, next_action, updated_at FROM shared_states
         WHERE bot_id = ?1 AND (updated_at > ?2 OR (updated_at = ?2 AND id > ?3)) AND updated_at >= ?4
           AND superseded_by IS NULL AND poison_flagged = 0
         ORDER BY updated_at ASC, id ASC LIMIT ?5`,
-    ).all(bot.id, cursor.state_at, cursor.state_id, floor, MAX_LEDGER) as
+    ).all(bot.id, cursor.state_at, cursor.state_id, floor, cursor.attempts ? RETRY_LEDGER : MAX_LEDGER) as
       Array<{ id: number; topic: string; status: string; summary: string; next_action: string; updated_at: string }>;
     const times = [...reports.map((row) => row.sent_at), ...ledger.map((row) => row.updated_at)].sort();
     if (!times.length) return null;
@@ -272,6 +279,10 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
           AND EXISTS (SELECT 1 FROM json_each(tasks.assignees_json) a WHERE a.value = ?)
         ORDER BY updated_at DESC LIMIT 20`,
     ).all(bot.id) as Array<{ id: number; title: string; description: string; status: string; due_at: string | null }>;
+    const asked = db.query(
+      `SELECT title, MAX(due_at) AS due_at FROM schedule_followups WHERE bot_id = ? AND outcome = 'asked' AND due_at >= ?
+        GROUP BY title ORDER BY MAX(id) DESC LIMIT 20`,
+    ).all(bot.id, iso(nowMs)) as Array<{ title: string; due_at: string }>;
     const names = new Map(deps.listBots().map((item) => [item.id, item.name]));
     const slotView = (slot: FollowupSlot) => ({
       slot_id: slot.id, at: localTime(slot.scheduled_at, zone), title: text(slot.title, 120), status: slot.status,
@@ -298,6 +309,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         ledger: ledgerRows,
         open_slots: open.map(slotView),
         closed_slots: closed.map(slotView),
+        asked: asked.map((row) => ({ title: text(row.title, 120), at: localTime(row.due_at, zone) })),
         repeating: repeating.map((row) => ({ title: text(row.title, 120), every: row.recurrence_kind, at: row.time_of_day })),
         tasks: tasks.map((task) => ({
           task_id: task.id, title: text(task.title, 140), about: text(task.description, 200), status: task.status,
@@ -357,7 +369,8 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     if (slots.some((slot) => same(slot) || (slot.status !== "done" && !look.slots.has(slot.id)))) return true;
     const handled = db.query("SELECT * FROM schedule_followups WHERE bot_id = ? AND due_at BETWEEN ? AND ?")
       .all(...range) as FollowupRow[];
-    return handled.some(same);
+    // Once the decision is made, a step that was only asked about may still go on the schedule.
+    return handled.some((row) => same(row) && !(item.action === "add" && row.outcome === "asked" && row.slot_id === null));
   }
 
   function remember(botId: string, item: Item, outcome: string, slotId: number | null, aheadId: number | null, taskId = item.taskId): void {
@@ -446,6 +459,22 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     remember(look.bot.id, item, "asked", item.slotId, null);
   }
 
+  /** A decision that is still far off: the bot brings it up a week before the date. */
+  function askLater(look: Look, item: Item): void {
+    if (known(look, item)) return;
+    const when = localTime(iso(item.dueMs), deps.timeZone());
+    const question: Item = { ...item, title: clip(`대표님께 여쭙기: ${item.title}`, 120), dueMs: item.dueMs - ASK_AHEAD_MS };
+    const slot = create(look, {
+      bot_id: look.bot.id, theme: themeFor(look, item), title: question.title,
+      why: item.why || `${when} 전에 대표님의 결정이 필요함`,
+      details: `보고에 적힌 말: "${clip(item.quote, 200)}"\n${when} 전에 정해야 하는 일입니다. 지금 상황을 확인하고 대표님께 결정을 여쭤 주세요.`,
+      scheduled_at: iso(question.dueMs), duration_min: SLOT_MIN,
+      ...(item.taskId === null ? {} : { task_id: item.taskId }),
+    });
+    remember(look.bot.id, question, "added", slot.id, null, slot.task_id);
+    remember(look.bot.id, item, "asked", null, null, slot.task_id);
+  }
+
   function addedToday(botId: string, nowMs: number): number {
     return Number((db.query(
       "SELECT COUNT(*) AS n FROM schedule_followups WHERE bot_id = ? AND outcome = 'added' AND created_at >= ?",
@@ -465,7 +494,8 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       return;
     }
     if (item.action === "ask") {
-      ask(look, item);
+      const later = item.dueMs - nowMs > ASK_NOW_MS && addedToday(look.bot.id, nowMs) < MAX_ADDS_PER_DAY;
+      (later ? askLater : ask)(look, item);
       return;
     }
     if (item.action === "move") {

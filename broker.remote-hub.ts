@@ -25333,7 +25333,7 @@ const scheduleFollowups = createScheduleFollowupModule({
     const result = await callRustHubBot<{ ok?: unknown; items?: unknown }>("POST", "/internal/schedule-followups", {
       bot,
       config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    }, { timeoutMs: hubBotRustRoutineTimeoutMs() });
     if (!result.ok || result.status < 200 || result.status >= 300) return null;
     return result.data?.ok === true && Array.isArray(result.data.items) ? result.data.items : null;
   },

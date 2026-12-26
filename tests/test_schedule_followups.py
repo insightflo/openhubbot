@@ -194,9 +194,23 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         for number in range(15):
             self.record(f"{number}번 기록", topic=f"주제 {number}")
         self.connect_brain()
-        _wait_for(lambda: len(self.engine.asked) >= 2, description="two looks")
-        seen = [row["next_action"] for bot in self.engine.asked for row in bot["ledger"]]
-        self.assertEqual(seen, [f"{number}번 기록" for number in range(15)])
+        seen = lambda: [row["next_action"] for bot in self.engine.asked for row in bot["ledger"]]
+        _wait_for(lambda: len(seen()) >= 15, description="the whole backlog")
+        self.assertEqual(seen(), [f"{number}번 기록" for number in range(15)])
+        self.assertLessEqual(max(len(bot["ledger"]) for bot in self.engine.asked), 5, "a small read each time")
+
+    def test_a_look_without_an_answer_reads_less_next_time(self) -> None:
+        self.assertEqual(self.put_config({"provider": "none"})[0], 200)
+        for number in range(5):
+            self.record(f"{number}번 기록", topic=f"주제 {number}")
+        self.engine.answer = lambda _b: None
+        self.connect_brain()
+        _wait_for(lambda: len(self.engine.asked) == 1, description="a look")
+        self.settle(0.2)
+        self.engine.answer = lambda _b: []
+        self.sqlite_exec("UPDATE schedule_followup_cursors SET next_at = ''")
+        _wait_for(lambda: len(self.engine.asked) >= 3, description="the rest")
+        self.assertEqual([len(bot["ledger"]) for bot in self.engine.asked], [5, 2, 3])
 
     def test_answers_without_backing_change_nothing(self) -> None:
         when, past = local(hours=5), local(hours=-5)
@@ -375,6 +389,29 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.assertEqual(self.slots()[0]["status"], "pending")
 
     # -- when no answer comes ----------------------------------------------
+
+    def test_a_far_decision_is_planned_and_not_asked_today(self) -> None:
+        near, far = local(days=5), local(days=60)
+        asks = lambda b: [
+            self.item(b, f"{near} 갱신 결정", near, action="ask", kind="deadline", title="갱신 결정"),
+            self.item(b, f"{far} 해지 결정", far, action="ask", kind="deadline", title="해지 결정"),
+        ]
+        self.look(asks, f"{near} 갱신 결정, {far} 해지 결정")
+        bot = self.look(asks, f"{near} 갱신 결정, {far} 해지 결정", summary="다시 보고")
+        self.assertEqual([title for title, _ in self.briefing()], ["일정에 올릴지 확인: 갱신 결정"])
+        slot, = self.slots()
+        self.assertEqual(slot["title"], "대표님께 여쭙기: 해지 결정")
+        self.assertEqual(datetime.fromisoformat(utc(far)[:-1]) - datetime.fromisoformat(slot["scheduled_at"][:-1]), timedelta(days=7))
+        self.assertEqual({row["title"]: row["at"] for row in bot["asked"]}, {"갱신 결정": near, "해지 결정": far})
+
+    def test_a_step_that_was_asked_about_is_added_once_decided(self) -> None:
+        due = local(days=5)
+        item = lambda action: lambda b: [self.item(b, f"{due} 참가", due, action=action, title="대회 참가")]
+        self.look(item("ask"), f"{due} 참가")
+        self.look(item("add"), f"{due} 참가", summary="참가하기로 정함")
+        self.look(item("ask"), f"{due} 참가", summary="다시 보고")
+        self.assertEqual([row["title"] for row in self.slots()], ["대회 참가"])
+        self.assertEqual(len(self.briefing()), 1)
 
     def test_no_answer_is_tried_again_and_nothing_is_lost(self) -> None:
         when = local(hours=9)
