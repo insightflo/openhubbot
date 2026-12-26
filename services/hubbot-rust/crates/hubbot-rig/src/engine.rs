@@ -53,6 +53,10 @@ use crate::llm::{
 };
 use crate::redact::SecretRedactor;
 use crate::skills::{CustomSkillPrompt, render_active_skills_with_custom};
+use crate::task_status_check::{
+    TASK_STATUS_CHECK_MAX_TASKS, TASK_STATUS_CHECK_SYSTEM_PROMPT, TaskStatusCheckResponse,
+    parse_task_status_results, task_status_check_user_prompt,
+};
 use crate::tool_journal::{JobJournal, run_journaled, unknown_outcome_notice};
 use crate::tools::{
     ActionExecutionResult, CUSTOM_SKILL_CONFIRMATION_MAX_CHARS,
@@ -945,6 +949,15 @@ impl WatchdogTriageResponse {
             error: None,
         }
     }
+}
+
+/// Tasks whose remaining work the broker asks about, with their evidence.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TaskStatusCheckRequest {
+    #[serde(default)]
+    pub tasks: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
 }
 
 const WATCHDOG_TRIAGE_SYSTEM_PROMPT: &str = "당신은 HubBot의 백그라운드 허브 감시 분류기입니다. 도구는 사용할 수 없고 세션 상태도 변경하지 않습니다. 입력 신호와 최근 대화만 보고, 운영자가 이미 알고 있거나 우선순위가 낮은 잡음이면 정확히 `[SILENT]` 한 줄로 답하세요. 정말 새롭고 급하며 지금 행동이 필요할 때만 자연스러운 한국어 1~2문장으로 짧게 알리세요. 기계적 템플릿, 항목 나열, `[선택지]`는 쓰지 마세요.";
@@ -7169,24 +7182,12 @@ impl HubBotEngine {
         fetch_broker_digestion_config(&self.broker).await
     }
 
-    /// Evaluate one background watchdog signal bundle without exposing tools
-    /// or touching foreground/session state. Any configuration, transport, or
-    /// model failure is intentionally fail-quiet so autonomous ticks never
-    /// surface a mechanical fallback or crash the sidecar.
-    pub async fn evaluate_watchdog_triage(
+    /// LLM client for a tool-free background call: the caller's config first,
+    /// then cached credentials, then the digestion config.
+    async fn background_llm_client(
         &self,
-        request: WatchdogTriageRequest,
-    ) -> WatchdogTriageResponse {
-        let trigger = if request.prompt.trim().is_empty() {
-            request.trigger_text.trim()
-        } else {
-            request.prompt.trim()
-        };
-        if trigger.is_empty() {
-            return WatchdogTriageResponse::quiet_error("watchdog triage prompt is empty");
-        }
-
-        let incoming_config = request.config.clone();
+        incoming_config: Option<HubBotConfig>,
+    ) -> Result<HubBotLlmClient, String> {
         if let Some(cfg) = incoming_config.as_ref()
             && cfg.canonical_provider() != "none"
             && config_has_credentials(cfg)
@@ -7216,12 +7217,66 @@ impl HubBotEngine {
             _ => self.resolve_digestion_config().await,
         };
 
-        let Some(config) = active_config else {
-            return WatchdogTriageResponse::quiet_error("LLM config unavailable");
-        };
-        let llm = match self.build_llm_client(&config, false) {
+        let config = active_config.ok_or_else(|| "LLM config unavailable".to_owned())?;
+        self.build_llm_client(&config, false)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Ask whether work is left on each task. Any failure is "no answer": the
+    /// broker keeps the task as it is and asks again later.
+    pub async fn check_task_status(
+        &self,
+        request: TaskStatusCheckRequest,
+    ) -> TaskStatusCheckResponse {
+        let mut tasks = request.tasks;
+        tasks.truncate(TASK_STATUS_CHECK_MAX_TASKS);
+        if tasks.is_empty() {
+            return TaskStatusCheckResponse::failed("no tasks to check");
+        }
+        let llm = match self.background_llm_client(request.config).await {
             Ok(client) => client,
-            Err(error) => return WatchdogTriageResponse::quiet_error(error.to_string()),
+            Err(error) => return TaskStatusCheckResponse::failed(error),
+        };
+        let messages = vec![
+            LlmMessage::system(TASK_STATUS_CHECK_SYSTEM_PROMPT),
+            LlmMessage::user(task_status_check_user_prompt(&tasks)),
+        ];
+        match llm
+            .complete(&messages, &[], None, CancellationToken::new())
+            .await
+        {
+            Ok(response) => match parse_task_status_results(&response.text, &tasks) {
+                Some(results) => TaskStatusCheckResponse {
+                    ok: true,
+                    results,
+                    error: None,
+                },
+                None => TaskStatusCheckResponse::failed("unusable task status reply"),
+            },
+            Err(error) => TaskStatusCheckResponse::failed(error.to_string()),
+        }
+    }
+
+    /// Evaluate one background watchdog signal bundle without exposing tools
+    /// or touching foreground/session state. Any configuration, transport, or
+    /// model failure is intentionally fail-quiet so autonomous ticks never
+    /// surface a mechanical fallback or crash the sidecar.
+    pub async fn evaluate_watchdog_triage(
+        &self,
+        request: WatchdogTriageRequest,
+    ) -> WatchdogTriageResponse {
+        let trigger = if request.prompt.trim().is_empty() {
+            request.trigger_text.trim()
+        } else {
+            request.prompt.trim()
+        };
+        if trigger.is_empty() {
+            return WatchdogTriageResponse::quiet_error("watchdog triage prompt is empty");
+        }
+
+        let llm = match self.background_llm_client(request.config.clone()).await {
+            Ok(client) => client,
+            Err(error) => return WatchdogTriageResponse::quiet_error(error),
         };
 
         let mut messages = Vec::with_capacity(14);

@@ -58,6 +58,7 @@ import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
+import { createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
 import { resolveHubTenantContext } from "./tenant_context";
@@ -6889,7 +6890,7 @@ function recordSharedState(
           [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, bot.id, bot.id, now, now]);
         scheduleRow = getBotScheduleRow(Number(inserted.lastInsertRowid));
         if (!scheduleRow) throw new Error("failed to create shared-state schedule");
-        syncTaskFromLinkedItems(insertedTaskId, now, bot.id);
+        syncTaskFromLinkedItems(insertedTaskId, now, bot.id, initialStatus === "done");
         scheduleCreated = true;
         scheduleChanged = true;
         insertActivityEvent({ kind: "schedule", objectKey: objectThreadKey("schedule", scheduleRow.id), roomId: objectThreadKey("schedule", scheduleRow.id), actorId: bot.id, revision: Number(scheduleRow.revision) || 1, summary: `일정 생성: ${topic}`, payload: { action: "create", schedule_id: scheduleRow.id, status: scheduleRow.status, scheduled_at: scheduledAt } });
@@ -6916,6 +6917,7 @@ function recordSharedState(
     if (scheduleRow && !scheduleCreated) {
       const mapped = status === "blocked" ? "hold" : (status === "done" || status === "dropped" ? "done" : status === "in_progress" || status === "decided" ? (scheduleRow.status === "hold" && input.needs_ceo_decision !== true && input.needs_ceo_decision !== 1 ? "pending" : scheduleRow.status) : scheduleRow.status);
       const nextStatus = mapped;
+      const closedNow = scheduleRow.status !== "done" && nextStatus === "done";
       const body = `${status === "dropped" ? "[중단/종료] " : ""}${summary}${nextAction ? ` / 다음: ${nextAction}` : ""}`;
       const noteBody = body.slice(0, 700);
       const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(now));
@@ -6935,7 +6937,7 @@ function recordSharedState(
         scheduleChanged = true;
         scheduleRow = getBotScheduleRow(scheduleRow.id);
       }
-      if (scheduleRow) syncTaskFromLinkedItems(scheduleRow.task_id, now, botId);
+      if (scheduleRow) syncTaskFromLinkedItems(scheduleRow.task_id, now, botId, closedNow);
     }
     const scheduleId = scheduleRow?.id ?? null;
     const sharedStateTaskId = scheduleRow?.task_id ?? linkedTaskId;
@@ -8211,6 +8213,7 @@ db.run(`
 if (!hasColumn("tasks", "parent_room_id")) {
   db.run("ALTER TABLE tasks ADD COLUMN parent_room_id TEXT");
 }
+ensureTaskStatusCheckSchema(db);
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_parent_room_id ON tasks(parent_room_id)");
 ensureTopicColors();
 db.run("UPDATE tasks SET assignees_json = '[\"hubbot\"]' WHERE assignees_json IS NULL OR trim(assignees_json) IN ('', '[]')");
@@ -12423,6 +12426,11 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       if (!currentRow) throw new PeerNotFoundError(`Task ${id} not found`);
       throw new VersionConflictError(committedRowVersion(currentRow), toTaskPublic(currentRow));
     }
+    if (status !== existing.status) {
+      const botIds = botActorIdsForCompletionGuard(body, opts?.actorId);
+      const byBot = !ceoConfirmation && body.ceo_confirmed !== true && isBotActor(botIds, completionGuardActorRole(body));
+      recordTaskStatusActor(id, byBot ? (botIds[0] ?? HUBBOT_ID) : null);
+    }
     // SSOT cascade: close linked bot_schedules on EVERY done PATCH, not just the
     // first transition. A stale pending/hold/deferred row that re-appeared
     // (re-opened schedule, legacy desync, idempotent re-PATCH) must never
@@ -12779,6 +12787,11 @@ function createLinkedTaskForSeries(input: {
 /** `by` of the update-log entry written when the schedule cascade asks for review. */
 const SCHEDULE_SYNC_ACTOR = "schedule-sync";
 
+/** Names who made the status change just written. `null` is a person. */
+function recordTaskStatusActor(taskId: number, botActor: string | null | undefined): void {
+  db.run("UPDATE tasks SET status_changed_by = ? WHERE id = ?", [botActor || "human", taskId]);
+}
+
 /**
  * True while a `review` status still is the one the schedule cascade set: its
  * log entry is the newest and nothing has written the task row since. A review
@@ -12786,8 +12799,12 @@ const SCHEDULE_SYNC_ACTOR = "schedule-sync";
  */
 function isUntouchedScheduleReview(row: TaskRow): boolean {
   if (row.status !== "review") return false;
-  const last = parseTaskUpdatesJson(row.updates_json).at(-1);
-  return last?.by === SCHEDULE_SYNC_ACTOR && last.at === row.updated_at;
+  // HubBot's own look writes a hub entry and then its evidence, at one time.
+  const [before, last] = parseTaskUpdatesJson(row.updates_json).slice(-2);
+  const newest = last ?? before;
+  if (newest?.at !== row.updated_at) return false;
+  return newest.by === SCHEDULE_SYNC_ACTOR
+    || (newest.by === HUBBOT_ID && before?.by === SCHEDULE_SYNC_ACTOR && before.at === newest.at);
 }
 
 /**
@@ -12801,7 +12818,16 @@ function scheduleSyncActor(body: Record<string, unknown>, headerActorId?: string
     ?? (completionGuardActorRole(body) === "bot" ? "hubbot" : null);
 }
 
-function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: string, actor?: string | null): void {
+/**
+ * `closed`: this very write ended a schedule. A bot that only edits a schedule
+ * that ended earlier says nothing new about the task, so nothing moves then.
+ */
+function syncTaskFromLinkedItems(
+  taskId: number | null | undefined,
+  nowIso: string,
+  actor: string | null,
+  closed: boolean,
+): void {
   if (!Number.isInteger(taskId) || Number(taskId) <= 0) return;
   const id = Number(taskId);
   const activeSchedules = Number((db.query(
@@ -12843,8 +12869,21 @@ function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: stri
     // 403; a human closing the last schedule is the confirmation itself.
     const task = getTaskById(id);
     const isBot = actor ? isBotActor(botActorIdsForCompletionGuard({ actor }), null) : false;
+    if (isBot && !closed) return;
     if (isBot && task?.auto_created === 0) {
       if (task.status !== "review" && task.status !== "done") {
+        // The end of a schedule is not the end of the work. With an LLM, HubBot
+        // checks first whether work is left; the task stays open meanwhile.
+        if (taskStatusChecks.enabled()) {
+          taskStatusChecks.request(id, nowIso);
+          if (task.status === "queued") {
+            db.run(
+              "UPDATE tasks SET status = 'in_progress', updated_at = ?, version = version + 1 WHERE id = ? AND status = 'queued'",
+              [nowIso, id],
+            );
+          }
+          return;
+        }
         const updatesJson = appendTaskUpdate(task.updates_json, {
           at: nowIso,
           by: SCHEDULE_SYNC_ACTOR,
@@ -12855,13 +12894,15 @@ function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: stri
           "UPDATE tasks SET status = 'review', updates_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
           [updatesJson, nowIso, id],
         );
+        recordTaskStatusActor(id, SCHEDULE_SYNC_ACTOR);
       }
       return;
     }
-    db.run(
+    const finished = db.run(
       "UPDATE tasks SET status = 'done', completed_at = COALESCE(completed_at, ?), updated_at = ?, version = version + 1 WHERE id = ? AND status != 'done'",
       [nowIso, nowIso, id],
     );
+    if (Number(finished.changes) > 0) recordTaskStatusActor(id, isBot ? actor : null);
   }
 }
 
@@ -13062,7 +13103,7 @@ function insertBotSchedule(body: Record<string, unknown>, headerActorId?: string
       [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
     );
     const scheduleId = Number(result.lastInsertRowid);
-    syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }));
+    syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }), status === "done");
     insertActivityEvent({
       kind: "schedule",
       objectKey: objectThreadKey("schedule", scheduleId),
@@ -13184,9 +13225,10 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
       });
     }
     const syncActor = scheduleSyncActor(body, headerActorId);
-    syncTaskFromLinkedItems(effectiveTaskId, now, syncActor);
+    const wasOpen = existing.status !== "done";
+    syncTaskFromLinkedItems(effectiveTaskId, now, syncActor, wasOpen && status === "done");
     if (previousTaskId !== null && previousTaskId !== effectiveTaskId) {
-      syncTaskFromLinkedItems(previousTaskId, now, syncActor);
+      syncTaskFromLinkedItems(previousTaskId, now, syncActor, wasOpen);
     }
   })();
   const row = getBotScheduleRow(existing.id);
@@ -13609,7 +13651,7 @@ function insertBotScheduleSeries(body: Record<string, unknown>, headerActorId?: 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, taskId, input.room_id, input.active ? 1 : 0, input.actor, input.actor, now, now],
     );
-    syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }));
+    syncTaskFromLinkedItems(taskId, now, scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor({ by: body.created_by }), !input.active);
     return getBotScheduleSeriesRow(Number(result.lastInsertRowid))!;
   })();
 }
@@ -13660,9 +13702,10 @@ function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<st
       [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, taskId, input.room_id, input.active ? 1 : 0, input.actor, now, existing.id],
     );
     const syncActor = scheduleSyncActor(body, headerActorId);
-    syncTaskFromLinkedItems(taskId, now, syncActor);
+    const wasActive = existing.active === 1;
+    syncTaskFromLinkedItems(taskId, now, syncActor, wasActive && !input.active);
     if (existing.task_id !== null && existing.task_id !== taskId) {
-      syncTaskFromLinkedItems(existing.task_id, now, syncActor);
+      syncTaskFromLinkedItems(existing.task_id, now, syncActor, wasActive);
     }
     return getBotScheduleSeriesRow(existing.id)!;
   })();
@@ -13856,9 +13899,9 @@ function handleSplitScheduleSeries(id: number, body: Record<string, unknown>, he
     }
     const patch = typeof body.new_series === "object" && body.new_series !== null ? body.new_series as Record<string, unknown> : {};
     const syncActor = scheduleSyncActor(body, headerActorId) ?? scheduleSyncActor(patch);
-    syncTaskFromLinkedItems(successor.task_id, now, syncActor);
+    syncTaskFromLinkedItems(successor.task_id, now, syncActor, predecessorActiveChanged);
     if (existing.task_id !== null && (existing.task_id !== successor.task_id || predecessorActiveChanged)) {
-      syncTaskFromLinkedItems(existing.task_id, now, syncActor);
+      syncTaskFromLinkedItems(existing.task_id, now, syncActor, predecessorActiveChanged);
     }
     return getBotScheduleSeriesRow(successorId)!;
   })();
@@ -14477,11 +14520,25 @@ function handlePatchBotSchedule(id: number, body: Record<string, unknown>, heade
   normalizeMutationId(body);
   const existing = getBotScheduleRow(id);
   if (!existing) return null;
+  const statusBefore = existing.task_id === null ? null : getTaskById(existing.task_id)?.status ?? null;
   const row = updateBotScheduleRow(existing, body, headerActorId);
   const schedule = botScheduleToPublic(row);
   emitDelta("schedule", { schedule, created: false, ...mutationEchoFields(body) });
   broadcastSnapshot();
-  return { ok: true, schedule, ...mutationEchoFields(body) };
+  const linked = row.task_id === null ? null : getTaskById(row.task_id);
+  // What this write did to the task, so the caller sees it without a lookup.
+  const taskSync = linked && existing.status !== "done" && row.status === "done"
+    ? {
+      task_id: linked.id,
+      previous_status: statusBefore,
+      status: linked.status,
+      open_schedules_left: Number((db.query(
+        "SELECT COUNT(*) AS cnt FROM bot_schedules WHERE task_id = ? AND status != 'done'",
+      ).get(linked.id) as { cnt: number }).cnt),
+      checking_remaining_work: taskStatusChecks.isPending(linked.id),
+    }
+    : null;
+  return { ok: true, schedule, ...(taskSync ? { task_sync: taskSync } : {}), ...mutationEchoFields(body) };
 }
 
 function handleDeleteBotSchedule(id: number): { ok: true; deleted_id: number } | null {
@@ -25190,6 +25247,76 @@ async function runHubBotWatcherTurn(
     redactHubBotRustError(rustResult.ok ? `http_${rustResult.status}` : rustResult.error),
   );
 }
+const taskStatusChecks = createTaskStatusCheckModule({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  askHubBot: async (tasks) => {
+    const result = await callRustHubBot<{ ok?: unknown; results?: unknown }>("POST", "/internal/task-status-check", {
+      tasks,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    if (!result.ok || result.status < 200 || result.status >= 300) return null;
+    return result.data?.ok === true && Array.isArray(result.data.results) ? result.data.results : null;
+  },
+  parseUpdates: parseTaskUpdatesJson,
+  appendUpdate: appendTaskUpdate,
+  peerLabel: (id) => id === HUBBOT_ID ? HUBBOT_NAME : (id === "dashboard" ? "대표님" : (getPeer(id)?.alias ?? id)),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  listPartners: () => {
+    const assignable = new Map(botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => [peer.id, peer]));
+    return slimInternalContextPeers().flatMap((slim) => {
+      const id = String(slim.id ?? "");
+      const peer = assignable.get(id);
+      const external = [peer?.kind, peer?.role, slim.peer_category].some((value) => String(value ?? "").trim().toLowerCase() === "external");
+      if (!peer || external || peer.status !== "online" || isPeerMuted(id)) return [];
+      return [{ id, name: String(slim.display_name ?? slim.alias ?? id), hint: String(slim.capability_hint ?? "") }];
+    });
+  },
+  sendQuestion: (botId, text) => {
+    try {
+      // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
+      const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, text, proactive: true });
+      return sent.ok && sent.message_id ? sent.message_id : null;
+    } catch {
+      return null;
+    }
+  },
+  onTaskChanged: (id, change) => {
+    const row = getTaskById(id);
+    if (!row) return;
+    insertActivityEvent({
+      kind: "task",
+      objectKey: objectThreadKey("task", id),
+      roomId: row.room_id,
+      actorId: HUBBOT_ID,
+      revision: Number(row.revision) || 1,
+      summary: `허브봇 상태 확인: ${row.title} (${change.summary})`,
+      payload: { action: "status_check", task_id: id, status: change.status, verdict: change.verdict },
+    });
+    emitDelta("task", { task: attachNextScheduleToTask(toTaskPublic(row)) });
+    broadcastSnapshot();
+  },
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: "approval_mention",
+      bot_id: item.botId,
+      source_room_id: `task:${item.taskId}`,
+      title: item.title,
+      summary: item.summary,
+      dedup_key: item.dedupKey,
+    });
+  },
+  scheduleSyncActor: SCHEDULE_SYNC_ACTOR,
+  hubBotId: HUBBOT_ID,
+  settings: {
+    // `PEERS_TASK_STATUS_CHECK_INTERVAL_MS=0` turns the check off.
+    intervalMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_INTERVAL_MS", 60_000),
+    // Reports and notes of the same turn land right after the schedule closes.
+    settleMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_SETTLE_MS", 60_000),
+    replyWaitMs: parseNonNegativeEnvNumber("PEERS_TASK_STATUS_CHECK_REPLY_WAIT_MS", 2 * 60 * 60_000),
+  },
+});
+
 const watchers = createWatchersModule({
   db,
   hubToken: HUB_TOKEN,
@@ -27807,6 +27934,7 @@ const botScheduleWakeupTimer = PEERS_SCHEDULE_WAKEUP_INTERVAL_MS > 0 && isSchedu
 // disables the timer entirely (tests). Default is a lightweight 30s tick that
 // only checks due enabled watchers; unchanged fingerprints cost zero tokens.
 watchers.start();
+taskStatusChecks.start();
 // Telegram Bot API polling loop: starts only when a config with enabled +
 // bot_token is already stored; `CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL=1`
 // skips even that probe (tests / operators who drive polling manually).
@@ -27865,6 +27993,7 @@ function shutdownBroker(): void {
   if (hubBotWatchdogTimer) clearInterval(hubBotWatchdogTimer);
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);
+  taskStatusChecks.stop();
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
   wakeRetryTimers.clear();

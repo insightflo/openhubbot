@@ -1,5 +1,6 @@
 use super::hubbot_chat_tool_definitions;
 use super::hubbot_core_tool_definitions;
+use super::task_sync_note;
 use super::{
     HubBotAction, PeerInfo, ProgressNotificationContext, action_live_preflight_error,
     action_live_preflight_pinning_alias, action_preflight_error, action_preview_lines,
@@ -10691,4 +10692,31 @@ fn update_task_card_names_the_task() {
     assert!(lines.iter().any(|line| line == "상태: done"), "{lines:?}");
     let plain = action_preview_lines_with_context(&action, &peers, None);
     assert!(!plain.iter().any(|line| line.contains("현재")), "{plain:?}");
+}
+
+#[test]
+fn closing_the_last_schedule_tells_the_model_about_the_task() {
+    let sync = |status: &str, left: i64, checking: bool| {
+        task_sync_note(&json!({"task_sync": {
+            "task_id": 41, "previous_status": "in_progress", "status": status,
+            "open_schedules_left": left, "checking_remaining_work": checking,
+        }}))
+    };
+    let checking = sync("in_progress", 0, true);
+    assert!(
+        checking.contains("#41") && checking.contains("자동으로 확인"),
+        "{checking}"
+    );
+    assert!(sync("review", 0, false).contains("in_progress로 되돌리세요"));
+    assert!(sync("done", 0, false).ends_with("'done'입니다."));
+    assert_eq!(
+        sync("in_progress", 2, false),
+        "",
+        "other schedules carry the task"
+    );
+    assert_eq!(
+        task_sync_note(&json!({"ok": true})),
+        "",
+        "older brokers send nothing"
+    );
 }
