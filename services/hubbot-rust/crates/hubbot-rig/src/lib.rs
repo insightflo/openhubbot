@@ -21,6 +21,7 @@ pub mod llm;
 pub mod mention_boundary;
 pub(crate) mod new_work;
 pub mod operator_manual;
+pub mod org_review;
 pub mod redact;
 pub mod request_thread;
 pub mod schedule_followups;
@@ -67,6 +68,7 @@ pub use llm::{
     HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse, TraceRecorder,
     TraceSpan, TurnTrace, UsageReceipt, is_context_overflow_llm_error, new_trace_recorder,
 };
+pub use org_review::OrgReviewResponse;
 pub use redact::SecretRedactor;
 pub use schedule_followups::{ScheduleFollowupItem, ScheduleFollowupsResponse};
 pub use skills::{

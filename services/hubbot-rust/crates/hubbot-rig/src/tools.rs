@@ -2432,7 +2432,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "ops_self_audit",
-            "허브봇 자체 운영 상태(설정·기억·작업 드리프트)를 읽기 전용으로 감사합니다. 운영 이상을 의심하면 먼저 호출하세요.",
+            "허브봇 자체 운영 상태(설정·기억·작업 드리프트)와 조직 점검 결과(org_review: 찾은 문제, 원인, 맡긴 봇, 다음 확인)를 읽기 전용으로 감사합니다. 조직이 잘 돌아가는지 묻거나 운영 이상을 의심하면 먼저 호출하세요.",
             schema_object(json!({}), &[]),
         ),
         tool_def(

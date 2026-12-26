@@ -53,6 +53,7 @@ SELF_AUDIT_KEYS = {
     "memory_hygiene",
     "pending_approvals_count",
     "hideable_completed_rooms_count",
+    "org_review",
     "rust_health",
 }
 

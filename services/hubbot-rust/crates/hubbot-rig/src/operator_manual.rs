@@ -221,6 +221,7 @@ const TROUBLESHOOTING: &str = r#"[OpenHubBot 자가 운영 매뉴얼 · troubles
 - 오프라인 호스트/터미널: list_peers와 fleet_health_audit로 상태를 확인하고, 브리지 프로세스·사용자 서비스(systemctl 또는 launchctl)와 로컬 CLI/Herdr 터미널이 살아있는지 확인합니다.
 - 같은 머신에서 두 브리지가 충돌: 각 프로세스에 다른 --state-dir, 겹치지 않는 host_name/terminal을 사용합니다.
 - 명령 플래그가 맞는지: peers help <command>로 해당 하위 명령 도움말을 확인합니다.
+- 일이 멈춰 있거나 담당이 없음: 허브봇이 조직 점검으로 스스로 찾아 [조직 점검] 메시지로 알맞은 봇에게 맡기고, 결과와 한 주 뒤를 다시 확인합니다. 사람이 정할 일은 일일 브리핑에 하루 3건까지 올립니다. 찾은 문제와 지금 상태는 허브봇 자체 감사의 조직 점검 항목에 있습니다.
 
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 허브 상태를 먼저 확인합니다.
