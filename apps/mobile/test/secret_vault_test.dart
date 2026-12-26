@@ -180,11 +180,15 @@ class _UnconfiguredVaultDemoClient extends DemoHubApiClient {
   _UnconfiguredVaultDemoClient() : super(korean: true, replyDelay: Duration.zero);
 
   @override
-  Future<VaultStatus> fetchVaultStatus() async => const VaultStatus(
-    configured: false,
-    adminKeyConfigured: false,
-    masterKeyConfigured: false,
-  );
+  Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() async => null;
+
+  @override
+  Future<VaultStatus> fetchVaultStatus({String? vaultAdminToken}) async =>
+      const VaultStatus(
+        configured: false,
+        adminKeyConfigured: false,
+        masterKeyConfigured: false,
+      );
 }
 
 class _ErroringUnlockDemoClient extends DemoHubApiClient {
@@ -892,11 +896,18 @@ void main() {
   group('DemoHubApiClient vault lifecycle', () {
     test('locked calls 403, unlock + entry CRUD + bot key once + lease revoke + audit', () async {
       final demo = DemoHubApiClient(korean: true, replyDelay: Duration.zero);
-      final status = await demo.fetchVaultStatus();
-      expect(status.configured, isTrue);
-      expect(status.adminKeyConfigured, isTrue);
-      expect(status.masterKeyConfigured, isTrue);
-      expect(status.entryCount, 2);
+      // Real #369 contract: /api/vault/status requires X-Vault-Admin-Token.
+      await expectLater(
+        demo.fetchVaultStatus(),
+        throwsA(
+          predicate(
+            (e) =>
+                e is HubApiException &&
+                e.statusCode == 403 &&
+                e.errorCode == 'vault_human_auth_required',
+          ),
+        ),
+      );
 
       await expectLater(
         demo.fetchVaultEntries(),
@@ -918,6 +929,13 @@ void main() {
       final session = await demo.unlockVault('demo-admin-key');
       expect(session.token, isNotEmpty);
       final token = session.token;
+
+      final status = await demo.fetchVaultStatus(vaultAdminToken: token);
+      expect(status.configured, isTrue);
+      expect(status.unlocked, isTrue);
+      expect(status.adminKeyConfigured, isTrue);
+      expect(status.masterKeyConfigured, isTrue);
+      expect(status.entryCount, 2);
 
       final entries = await demo.fetchVaultEntries(vaultAdminToken: token);
       expect(entries.map((e) => e.name), containsAll(['stripe_key', 'github_token']));
@@ -2160,4 +2178,1015 @@ void main() {
       expect(overflow.errors, isEmpty);
     });
   });
+
+  group('Vault admin key setup & rotation', () {
+    test('VaultAdminKeyStatus parses none/db/env and VaultUnlockSession redacts token', () {
+      final none = VaultAdminKeyStatus.fromJson({
+        'ok': true,
+        'configured': false,
+        'source': 'none',
+        'min_length': 16,
+        'max_length': 512,
+        'can_setup': true,
+        'can_change': false,
+        'master_key_state': 'ready',
+        'hub_token_ready': true,
+      });
+      expect(none.isNone, isTrue);
+      expect(none.canSetup, isTrue);
+      expect(none.canChange, isFalse);
+      expect(none.minLength, 16);
+      expect(none.maxLength, 512);
+      expect(none.updatedAt, isNull);
+
+      final env = VaultAdminKeyStatus.fromJson({
+        'ok': true,
+        'configured': true,
+        'source': 'env',
+        'can_setup': false,
+        'can_change': false,
+        'master_key_state': 'ready',
+        'hub_token_ready': true,
+        'reason': 'env_locked',
+      });
+      expect(env.isEnv, isTrue);
+      expect(env.isEnvLocked, isTrue);
+      expect(env.toJson()['reason'], 'env_locked');
+
+      final db = VaultAdminKeyStatus.fromJson({
+        'ok': true,
+        'configured': true,
+        'source': 'db',
+        'can_setup': false,
+        'can_change': true,
+        'master_key_state': 'ready',
+        'hub_token_ready': true,
+        'updated_at': '2026-12-26T00:00:00Z',
+      });
+      expect(db.isDb, isTrue);
+      expect(db.canChange, isTrue);
+      expect(db.updatedAt, isNotNull);
+
+      const session = VaultUnlockSession(token: 'vad_super_secret_token');
+      expect(session.toString(), isNot(contains('vad_super_secret_token')));
+    });
+
+    test('HubApiClient handles admin-key status 404 fallback, setup, change and error codes', () async {
+      final requests = <http.Request>[];
+      var nextStatus = 200;
+      Map<String, dynamic> nextBody = {};
+      final mock = MockClient((req) async {
+        requests.add(req);
+        return _jsonResponse(nextBody, nextStatus);
+      });
+      final api = HubApiClient(
+        baseUrl: 'https://hub.example.com',
+        token: 'hub-token',
+        httpClient: mock,
+      );
+
+      // Legacy 404 -> null fallback.
+      nextStatus = 404;
+      nextBody = {'error': 'not_found'};
+      expect(await api.fetchVaultAdminKeyStatus(), isNull);
+      expect(requests.last.method, 'GET');
+      expect(requests.last.url.path, '/api/vault/admin-key/status');
+
+      // Setup success (201).
+      nextStatus = 201;
+      nextBody = {
+        'ok': true,
+        'source': 'db',
+        'token': 'vad_setup_tok',
+        'expires_at': '2026-12-26T01:00:00Z',
+      };
+      final setupSession = await api.setupVaultAdminKey(
+        newAdminKey: '  1234567890abcdef  ',
+        confirmAdminKey: '  1234567890abcdef  ',
+      );
+      expect(setupSession.token, 'vad_setup_tok');
+      expect(requests.last.method, 'POST');
+      expect(requests.last.url.path, '/api/vault/admin-key/setup');
+      expect(jsonDecode(requests.last.body), {
+        'new_admin_key': '1234567890abcdef',
+        'confirm_admin_key': '1234567890abcdef',
+      });
+
+      // Change success (200).
+      nextStatus = 200;
+      nextBody = {
+        'ok': true,
+        'source': 'db',
+        'token': 'vad_rotated_tok',
+        'expires_at': '2026-12-26T01:30:00Z',
+      };
+      final changeSession = await api.changeVaultAdminKey(
+        currentAdminKey: '1234567890abcdef',
+        newAdminKey: 'abcdef1234567890',
+        confirmAdminKey: 'abcdef1234567890',
+      );
+      expect(changeSession.token, 'vad_rotated_tok');
+      expect(requests.last.url.path, '/api/vault/admin-key/change');
+      expect(jsonDecode(requests.last.body), {
+        'current_admin_key': '1234567890abcdef',
+        'new_admin_key': 'abcdef1234567890',
+        'confirm_admin_key': 'abcdef1234567890',
+      });
+
+      // Error code propagation.
+      nextStatus = 409;
+      nextBody = {
+        'error': 'vault_admin_key_env_locked',
+        'message': 'Vault admin key is managed by environment variable',
+      };
+      await expectLater(
+        api.setupVaultAdminKey(
+          newAdminKey: '1234567890abcdef',
+          confirmAdminKey: '1234567890abcdef',
+        ),
+        throwsA(
+          predicate(
+            (e) =>
+                e is HubApiException &&
+                e.statusCode == 409 &&
+                e.errorCode == 'vault_admin_key_env_locked',
+          ),
+        ),
+      );
+    });
+
+    test('DemoHubApiClient setup & change lifecycle enforces length, match and rotation', () async {
+      final demo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: true,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+      );
+      await expectLater(
+        demo.setupVaultAdminKey(newAdminKey: 'short', confirmAdminKey: 'short'),
+        throwsA(
+          predicate(
+            (e) =>
+                e is HubApiException && e.errorCode == 'admin_key_too_short',
+          ),
+        ),
+      );
+      await expectLater(
+        demo.setupVaultAdminKey(
+          newAdminKey: '1234567890abcdef',
+          confirmAdminKey: 'different12345678',
+        ),
+        throwsA(
+          predicate(
+            (e) => e is HubApiException && e.errorCode == 'admin_key_mismatch',
+          ),
+        ),
+      );
+      final s1 = await demo.setupVaultAdminKey(
+        newAdminKey: '1234567890abcdef',
+        confirmAdminKey: '1234567890abcdef',
+      );
+      expect(s1.token, isNotEmpty);
+
+      await expectLater(
+        demo.changeVaultAdminKey(
+          currentAdminKey: 'wrong-current-key',
+          newAdminKey: 'rotated-key-123456',
+          confirmAdminKey: 'rotated-key-123456',
+        ),
+        throwsA(
+          predicate(
+            (e) =>
+                e is HubApiException &&
+                e.statusCode == 403 &&
+                e.errorCode == 'vault_human_auth_required',
+          ),
+        ),
+      );
+      await expectLater(
+        demo.changeVaultAdminKey(
+          currentAdminKey: '1234567890abcdef',
+          newAdminKey: '1234567890abcdef',
+          confirmAdminKey: '1234567890abcdef',
+        ),
+        throwsA(
+          predicate(
+            (e) => e is HubApiException && e.errorCode == 'same_as_current',
+          ),
+        ),
+      );
+      final s2 = await demo.changeVaultAdminKey(
+        currentAdminKey: '1234567890abcdef',
+        newAdminKey: 'rotated-key-123456',
+        confirmAdminKey: 'rotated-key-123456',
+      );
+      expect(s2.token, isNotEmpty);
+      expect(
+        (await demo.unlockVault('rotated-key-123456')).token,
+        isNotEmpty,
+      );
+    });
+
+    testWidgets('promptVaultAdminUnlock inline setup when source is none (approval card flow)', (tester) async {
+      final demo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: true,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+      );
+      final controller = await _demoController(demo: demo);
+      String? result;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Center(
+                child: ElevatedButton(
+                  key: const ValueKey('open-unlock-setup'),
+                  onPressed: () async {
+                    result = await promptVaultAdminUnlock(context, controller);
+                  },
+                  child: const Text('Unlock'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.byKey(const ValueKey('open-unlock-setup')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('vault-unlock-setup-new-input')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('vault-unlock-setup-new-input')),
+        'new-admin-key-1234',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('vault-unlock-setup-confirm-input')),
+        'mismatch-admin-key',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('vault-unlock-setup-submit-btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('vault-unlock-admin-key-error')),
+        findsOneWidget,
+      );
+      expect(controller.isVaultUnlocked, isFalse);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('vault-unlock-setup-confirm-input')),
+        'new-admin-key-1234',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('vault-unlock-setup-submit-btn')),
+      );
+      await tester.pumpAndSettle();
+
+      expect(controller.isVaultUnlocked, isTrue);
+      expect(result, controller.vaultAdminToken);
+
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs.getKeys()) {
+        final raw = prefs.get(key)?.toString() ?? '';
+        expect(raw, isNot(contains('new-admin-key-1234')));
+        expect(raw, isNot(contains(result!)));
+      }
+    });
+
+    testWidgets('promptVaultAdminUnlock env_locked shows notice with no change button', (tester) async {
+      final demo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: true,
+          source: 'env',
+          canSetup: false,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+          reason: 'env_locked',
+        ),
+      );
+      final controller = await _demoController(demo: demo);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const ValueKey('open-unlock-env'),
+                onPressed: () => promptVaultAdminUnlock(context, controller),
+                child: const Text('Unlock'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('open-unlock-env')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('vault-admin-key-env-locked-notice')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('CLAUDE_PEERS_VAULT_ADMIN_KEY'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('vault-unlock-open-change-btn')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('vault-unlock-setup-submit-btn')),
+        findsNothing,
+      );
+    });
+
+    testWidgets('promptVaultAdminUnlock legacy 404 falls back to unlock-only UI', (tester) async {
+      final demo = _AdminKeyDemoClient(initialStatus: null);
+      final controller = await _demoController(demo: demo);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const ValueKey('open-unlock-legacy'),
+                onPressed: () => promptVaultAdminUnlock(context, controller),
+                child: const Text('Unlock'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('open-unlock-legacy')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('vault-unlock-key-input')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('vault-unlock-open-change-btn')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('vault-unlock-setup-new-input')),
+        findsNothing,
+      );
+    });
+
+    testWidgets('promptVaultAdminUnlock prerequisite-blocked none hides setup button', (tester) async {
+      final demo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: false,
+          canChange: false,
+          masterKeyState: 'missing',
+          hubTokenReady: true,
+          reason: 'master_key_missing',
+        ),
+      );
+      final controller = await _demoController(demo: demo);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const ValueKey('open-unlock-blocked'),
+                onPressed: () => promptVaultAdminUnlock(context, controller),
+                child: const Text('Unlock'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('open-unlock-blocked')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('vault-unlock-prerequisite-notice')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('vault-unlock-setup-submit-btn')),
+        findsNothing,
+      );
+    });
+
+    testWidgets('SecretVaultSheet setup, rotation and env_locked at 360x640 @ 1.3x with zero overflow', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      // 1) source=none setup flow -> unlocks immediately into entries tab.
+      for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+        final setupDemo = _AdminKeyDemoClient(
+          initialStatus: const VaultAdminKeyStatus(
+            configured: false,
+            source: 'none',
+            canSetup: true,
+            canChange: false,
+            masterKeyState: 'ready',
+            hubTokenReady: true,
+          ),
+        );
+        final controller = await _demoController(demo: setupDemo);
+        await _pumpVaultSheet(tester, controller, mode: mode);
+        expect(
+          find.byKey(const ValueKey('secret-vault-admin-key-setup')),
+          findsOneWidget,
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('secret-vault-setup-new-input')),
+          'setup-admin-key-5678',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('secret-vault-setup-confirm-input')),
+          'setup-admin-key-5678',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('secret-vault-setup-submit-btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.isVaultUnlocked, isTrue);
+        expect(
+          find.byKey(const ValueKey('secret-vault-entries-list')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+
+      // 2) source=db change flow from locked screen.
+      final dbDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: true,
+          source: 'db',
+          canSetup: false,
+          canChange: true,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+      );
+      final dbController = await _demoController(demo: dbDemo);
+      await _pumpVaultSheet(tester, dbController, mode: ThemeMode.dark);
+      await tester.tap(find.byKey(const ValueKey('secret-vault-open-change-btn')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-change-current-input')),
+        'initial-admin-key-123',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-change-new-input')),
+        'rotated-admin-key-999',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-change-confirm-input')),
+        'rotated-admin-key-999',
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('secret-vault-change-submit-btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(dbController.isVaultUnlocked, isTrue);
+      expect(
+        find.byKey(const ValueKey('secret-vault-entries-list')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+
+      // 3) source=env env_locked notice with no dead button.
+      final envDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: true,
+          source: 'env',
+          canSetup: false,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+          reason: 'env_locked',
+        ),
+      );
+      final envController = await _demoController(demo: envDemo);
+      await _pumpVaultSheet(tester, envController, mode: ThemeMode.light);
+      expect(
+        find.byKey(const ValueKey('secret-vault-env-locked-notice')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('secret-vault-open-change-btn')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+
+      // 4) source=none with master_key_missing shows only CLAUDE_PEERS_VAULT_MASTER_KEY.
+      final missingMasterDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: false,
+          canChange: false,
+          masterKeyState: 'missing',
+          hubTokenReady: true,
+          reason: 'master_key_missing',
+        ),
+      );
+      final missingMasterController = await _demoController(
+        demo: missingMasterDemo,
+      );
+      await _pumpVaultSheet(
+        tester,
+        missingMasterController,
+        mode: ThemeMode.light,
+      );
+      expect(
+        find.byKey(const ValueKey('secret-vault-unconfigured')),
+        findsOneWidget,
+      );
+      expect(find.text('CLAUDE_PEERS_VAULT_MASTER_KEY'), findsOneWidget);
+      expect(find.text('CLAUDE_PEERS_VAULT_ADMIN_KEY'), findsNothing);
+      expect(tester.takeException(), isNull);
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('live #369 contract: env locked -> wrong key -> valid key -> list', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      final envDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: true,
+          source: 'env',
+          canSetup: false,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+          reason: 'env_locked',
+        ),
+        envKey: 'correct-env-key-1234',
+        strictBrokerStatusAuth: true,
+      );
+      final controller = await _demoController(demo: envDemo);
+      await _pumpVaultSheet(tester, controller, mode: ThemeMode.dark);
+
+      // Must show unlock input directly without hitting tokenless /status 403 error screen.
+      expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+      expect(find.byKey(const ValueKey('secret-vault-locked')), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-vault-env-locked-notice')), findsOneWidget);
+      expect(envDemo.tokenlessStatusCalls, 0);
+
+      // Wrong key keeps unlock input visible and shows wrong-key message.
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-admin-key-input')),
+        'wrong-env-key-0000',
+      );
+      await tester.tap(find.byKey(const ValueKey('secret-vault-unlock-btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('secret-vault-locked')), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-vault-error')), findsOneWidget);
+      expect(find.textContaining('올바르지 않습니다'), findsOneWidget);
+
+      // Valid key unlocks and displays entries list.
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-admin-key-input')),
+        'correct-env-key-1234',
+      );
+      await tester.tap(find.byKey(const ValueKey('secret-vault-unlock-btn')));
+      await tester.pumpAndSettle();
+      expect(controller.isVaultUnlocked, isTrue);
+      expect(find.byKey(const ValueKey('secret-vault-entries-list')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('live #369 contract: none -> setup -> immediate list -> close & reopen shows locked DB input', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      final demo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: true,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+        strictBrokerStatusAuth: true,
+      );
+      final controller = await _demoController(demo: demo);
+      await _pumpVaultSheet(tester, controller, mode: ThemeMode.light);
+
+      expect(find.byKey(const ValueKey('secret-vault-admin-key-setup')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-setup-new-input')),
+        'setup-live-key-12345',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-setup-confirm-input')),
+        'setup-live-key-12345',
+      );
+      await tester.tap(find.byKey(const ValueKey('secret-vault-setup-submit-btn')));
+      await tester.pumpAndSettle();
+
+      // Immediately shows unlocked entries list without hitting 403 error screen.
+      expect(controller.isVaultUnlocked, isTrue);
+      expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+      expect(find.byKey(const ValueKey('secret-vault-entries-list')), findsOneWidget);
+
+      // Simulate close + lock + reopen -> shows DB locked input (NOT error screen).
+      controller.lockVault();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      await _pumpVaultSheet(tester, controller, mode: ThemeMode.dark);
+      expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+      expect(find.byKey(const ValueKey('secret-vault-locked')), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-vault-open-change-btn')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('live #369 contract: db locked -> unlock without error screen', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      final dbDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: true,
+          source: 'db',
+          canSetup: false,
+          canChange: true,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+        initialDbKey: 'db-secret-key-123456',
+        strictBrokerStatusAuth: true,
+      );
+      final controller = await _demoController(demo: dbDemo);
+      await _pumpVaultSheet(tester, controller, mode: ThemeMode.light);
+
+      expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+      expect(find.byKey(const ValueKey('secret-vault-locked')), findsOneWidget);
+      expect(dbDemo.tokenlessStatusCalls, 0);
+
+      await tester.enterText(
+        find.byKey(const ValueKey('secret-vault-admin-key-input')),
+        'db-secret-key-123456',
+      );
+      await tester.tap(find.byKey(const ValueKey('secret-vault-unlock-btn')));
+      await tester.pumpAndSettle();
+      expect(controller.isVaultUnlocked, isTrue);
+      expect(find.byKey(const ValueKey('secret-vault-entries-list')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('legacy 404 hub: 403 on /status shows unlock input, 503 shows unconfigured', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      // 404 admin-key/status + 403 on /status -> unlock input.
+      final legacyLocked = _AdminKeyDemoClient(
+        initialStatus: null,
+        legacyStatusCode: 403,
+        legacyStatusErrorCode: 'vault_human_auth_required',
+        strictBrokerStatusAuth: true,
+      );
+      final lockedCtrl = await _demoController(demo: legacyLocked);
+      await _pumpVaultSheet(tester, lockedCtrl, mode: ThemeMode.dark);
+      expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+      expect(find.byKey(const ValueKey('secret-vault-locked')), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+
+      // 404 admin-key/status + 503 vault_unconfigured on /status -> unconfigured guidance.
+      final legacyUnconf = _AdminKeyDemoClient(
+        initialStatus: null,
+        legacyStatusCode: 503,
+        legacyStatusErrorCode: 'vault_unconfigured',
+        strictBrokerStatusAuth: true,
+      );
+      final unconfCtrl = await _demoController(demo: legacyUnconf);
+      await _pumpVaultSheet(tester, unconfCtrl, mode: ThemeMode.light);
+      expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+      expect(find.byKey(const ValueKey('secret-vault-unconfigured')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('configured=false on env/db shows prerequisite reason, not unlock input', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      for (final source in ['env', 'db']) {
+        final demo = _AdminKeyDemoClient(
+          initialStatus: VaultAdminKeyStatus(
+            configured: false,
+            source: source,
+            canSetup: false,
+            canChange: false,
+            masterKeyState: 'missing',
+            hubTokenReady: true,
+            reason: 'master_key_missing',
+          ),
+          strictBrokerStatusAuth: true,
+        );
+        final ctrl = await _demoController(demo: demo);
+        await _pumpVaultSheet(tester, ctrl, mode: ThemeMode.light);
+        expect(find.byKey(const ValueKey('secret-vault-locked')), findsNothing);
+        expect(find.byKey(const ValueKey('secret-vault-status-error')), findsNothing);
+        expect(find.byKey(const ValueKey('secret-vault-unconfigured')), findsOneWidget);
+        expect(find.text('CLAUDE_PEERS_VAULT_MASTER_KEY'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pumpAndSettle();
+      }
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('expired token on list fetch locks vault with re-lock message (not wrong key)', (tester) async {
+      _setViewport360(tester);
+      final overflow = _OverflowCapture()..install();
+      addTearDown(overflow.restore);
+
+      final dbDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: true,
+          source: 'db',
+          canSetup: false,
+          canChange: true,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+        initialDbKey: 'db-secret-key-123456',
+        strictBrokerStatusAuth: true,
+      );
+      final ctrl = await _demoController(demo: dbDemo);
+      await ctrl.unlockVault('db-secret-key-123456');
+      expect(ctrl.isVaultUnlocked, isTrue);
+
+      // Simulate hub restart / expired in-memory token before entries load.
+      dbDemo.expireSessionOnNextFetch = true;
+      await _pumpVaultSheet(tester, ctrl, mode: ThemeMode.dark);
+
+      expect(ctrl.isVaultUnlocked, isFalse);
+      expect(find.byKey(const ValueKey('secret-vault-locked')), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-vault-error')), findsOneWidget);
+      expect(find.textContaining('다시 잠겼습니다'), findsOneWidget);
+      expect(find.textContaining('올바르지 않습니다'), findsNothing);
+      expect(tester.takeException(), isNull);
+      expect(overflow.errors, isEmpty);
+    });
+
+    testWidgets('approval card #53 secret flow: none -> setup -> submit secret', (tester) async {
+      final demo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: true,
+          canChange: false,
+          masterKeyState: 'ready',
+          hubTokenReady: true,
+        ),
+        strictBrokerStatusAuth: true,
+      );
+      final ctrl = await _demoController(demo: demo);
+      final approval = HumanApproval.fromJson(_secretApprovalJson(id: 53));
+      String? decided;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => SingleChildScrollView(
+                padding: const EdgeInsets.all(10),
+                child: ApprovalFormWidget(
+                  approval: approval,
+                  draft: ApprovalFormDraft(),
+                  strings: const AppStrings.ko(),
+                  onRequestVaultUnlock: () async {
+                    final tok = await promptVaultAdminUnlock(context, ctrl);
+                    return tok != null && tok.isNotEmpty;
+                  },
+                  onDecide: ({
+                    required String decision,
+                    String? note,
+                    Map<String, dynamic>? answers,
+                    String? selectedOption,
+                    List<String>? selectedOptions,
+                    String? otherText,
+                    bool secretCapable = false,
+                  }) async {
+                    decided = decision;
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const ValueKey('approval-form-53-field-api_key-input')),
+        'sk_live_test_53_value',
+      );
+      await tester.tap(find.byKey(const ValueKey('approval-form-53-approve')));
+      await tester.pumpAndSettle();
+
+      // Opens inline setup dialog for source=none.
+      expect(find.byKey(const ValueKey('vault-unlock-setup-new-input')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('vault-unlock-setup-new-input')),
+        'card53-admin-key-123',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('vault-unlock-setup-confirm-input')),
+        'card53-admin-key-123',
+      );
+      await tester.tap(find.byKey(const ValueKey('vault-unlock-setup-submit-btn')));
+      await tester.pumpAndSettle();
+
+      expect(ctrl.isVaultUnlocked, isTrue);
+      expect(decided, 'approved');
+      expect(find.byKey(const ValueKey('vault-unlock-dialog')), findsNothing);
+    });
+  });
+}
+
+class _AdminKeyDemoClient extends DemoHubApiClient {
+  _AdminKeyDemoClient({
+    required VaultAdminKeyStatus? initialStatus,
+    this.strictBrokerStatusAuth = false,
+    String? initialDbKey,
+    this.envKey,
+    this.legacyStatusCode,
+    this.legacyStatusErrorCode,
+  }) : _status = initialStatus,
+       _dbKey = initialDbKey,
+       super(korean: true, replyDelay: Duration.zero);
+
+  VaultAdminKeyStatus? _status;
+  String? _dbKey;
+  final String? envKey;
+  final bool strictBrokerStatusAuth;
+  final int? legacyStatusCode;
+  final String? legacyStatusErrorCode;
+  bool expireSessionOnNextFetch = false;
+  int tokenlessStatusCalls = 0;
+
+  @override
+  Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() async => _status;
+
+  @override
+  Future<VaultStatus> fetchVaultStatus({String? vaultAdminToken}) async {
+    if (strictBrokerStatusAuth) {
+      if (_status == null && legacyStatusCode != null) {
+        tokenlessStatusCalls++;
+        throw HubApiException(
+          'legacy status error',
+          statusCode: legacyStatusCode,
+          errorCode: legacyStatusErrorCode,
+        );
+      }
+      if (_status != null && _status!.isNone) {
+        throw HubApiException(
+          'Vault admin key is missing or too short',
+          statusCode: 503,
+          errorCode: 'vault_unconfigured',
+        );
+      }
+      if ((vaultAdminToken ?? '').trim().isEmpty) {
+        tokenlessStatusCalls++;
+        throw HubApiException(
+          'Vault human admin authentication required',
+          statusCode: 403,
+          errorCode: 'vault_human_auth_required',
+        );
+      }
+      return const VaultStatus(configured: true, unlocked: true);
+    }
+    final configured = _status == null ? true : _status!.configured;
+    return VaultStatus(
+      configured: configured,
+      unlocked: (vaultAdminToken ?? '').trim().isNotEmpty,
+      adminKeyConfigured: configured,
+      masterKeyConfigured: true,
+    );
+  }
+
+  @override
+  Future<List<VaultEntry>> fetchVaultEntries({String? vaultAdminToken}) async {
+    if (expireSessionOnNextFetch) {
+      expireSessionOnNextFetch = false;
+      throw HubApiException(
+        'Vault human admin authentication required',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
+    }
+    return super.fetchVaultEntries(vaultAdminToken: vaultAdminToken);
+  }
+
+  @override
+  Future<VaultUnlockSession> setupVaultAdminKey({
+    required String newAdminKey,
+    String? confirmAdminKey,
+  }) async {
+    if (_status?.isEnv == true) {
+      throw HubApiException(
+        'env locked',
+        statusCode: 409,
+        errorCode: 'vault_admin_key_env_locked',
+      );
+    }
+    if (newAdminKey.trim().length < 16) {
+      throw HubApiException(
+        'too short',
+        statusCode: 400,
+        errorCode: 'admin_key_too_short',
+      );
+    }
+    if (confirmAdminKey != null && confirmAdminKey.trim() != newAdminKey.trim()) {
+      throw HubApiException(
+        'mismatch',
+        statusCode: 400,
+        errorCode: 'admin_key_mismatch',
+      );
+    }
+    _dbKey = newAdminKey.trim();
+    _status = const VaultAdminKeyStatus(
+      configured: true,
+      source: 'db',
+      canSetup: false,
+      canChange: true,
+      masterKeyState: 'ready',
+      hubTokenReady: true,
+    );
+    return super.unlockVault(_dbKey!);
+  }
+
+  @override
+  Future<VaultUnlockSession> changeVaultAdminKey({
+    required String currentAdminKey,
+    required String newAdminKey,
+    String? confirmAdminKey,
+  }) async {
+    if (_dbKey != null && currentAdminKey.trim() != _dbKey) {
+      throw HubApiException(
+        'invalid current',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
+    }
+    if (newAdminKey.trim() == currentAdminKey.trim()) {
+      throw HubApiException(
+        'same as current',
+        statusCode: 400,
+        errorCode: 'same_as_current',
+      );
+    }
+    _dbKey = newAdminKey.trim();
+    return super.unlockVault(_dbKey!);
+  }
+
+  @override
+  Future<VaultUnlockSession> unlockVault(String adminKey) async {
+    final trimmed = adminKey.trim();
+    if (_status?.isEnv == true && envKey != null && trimmed != envKey) {
+      throw HubApiException(
+        'Invalid admin_key',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
+    }
+    if (_dbKey != null && trimmed != _dbKey) {
+      throw HubApiException(
+        'invalid key',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
+    }
+    return super.unlockVault(adminKey);
+  }
 }

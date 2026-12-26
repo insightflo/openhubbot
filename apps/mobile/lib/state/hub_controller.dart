@@ -22,6 +22,7 @@ import 'ui_mode_prefs.dart';
 
 part 'hub_controller/hub_controller_alerts.dart';
 part 'hub_controller/hub_controller_hubbot_and_voice.dart';
+part 'hub_controller/hub_controller_vault_admin_key.dart';
 
 enum HubConnectionState { disconnected, connecting, live, reconnecting, error }
 
@@ -600,8 +601,10 @@ class HubController extends ChangeNotifier {
   String? _vaultAdminToken;
   DateTime? _vaultAdminExpiresAt;
   VaultStatus? _vaultStatus;
+  VaultAdminKeyStatus? _vaultAdminKeyStatus;
 
   VaultStatus? get vaultStatus => _vaultStatus;
+  VaultAdminKeyStatus? get vaultAdminKeyStatus => _vaultAdminKeyStatus;
   DateTime? get vaultAdminExpiresAt => _vaultAdminExpiresAt;
 
   /// Current in-memory admin token, or null when locked/expired.
@@ -621,6 +624,7 @@ class HubController extends ChangeNotifier {
     _vaultAdminToken = null;
     _vaultAdminExpiresAt = null;
     _vaultStatus = null;
+    _vaultAdminKeyStatus = null;
   }
 
   void lockVault({bool notify = true}) {
@@ -648,7 +652,7 @@ class HubController extends ChangeNotifier {
 
   Future<VaultStatus> refreshVaultStatus() async {
     final c = _vaultClientOrThrow();
-    final status = await c.fetchVaultStatus();
+    final status = await c.fetchVaultStatus(vaultAdminToken: vaultAdminToken);
     _vaultStatus = status;
     notifyListeners();
     return status;
