@@ -33,7 +33,7 @@ pub(crate) const SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT: &str = r#"당신은 HubBot의
 [각 항목]
 - ref: 날짜가 적힌 보고나 원장의 ref
 - quote: 그 글에서 날짜가 들어 있는 부분을 한 글자도 바꾸지 말고 옮긴 짧은 구절
-- at: now와 같은 시간대의 "YYYY-MM-DD HH:MM". 글에 다른 시간대가 적혀 있으면(예: UTC, 끝의 Z) now의 시간대로 바꿉니다. 시각 없이 날짜만 있으면 "YYYY-MM-DD"만 씁니다. 연도가 없으면 now 다음에 오는 그 날짜입니다. "내일" 같은 말은 그 글의 at을 기준으로 셉니다.
+- at: time_zone 기준의 "YYYY-MM-DD HH:MM". 시간대 표시는 붙이지 않습니다. 입력의 at과 now는 이미 time_zone 기준입니다. 글 속 시각에 다른 시간대가 적혀 있으면(예: UTC, 끝의 Z) time_zone으로 바꿉니다. 시각 없이 날짜만 있으면 "YYYY-MM-DD"만 씁니다. 연도가 없으면 now 다음에 오는 그 날짜입니다. "내일" 같은 말은 그 글의 at을 기준으로 셉니다.
 - title: 무엇을 하는지 바로 알 수 있는 짧은 한국어 제목(40자 이내). 마감이면 "마감"을 넣습니다.
 - why: 왜 필요한지 쉬운 한국어 한 문장. 글 번호, 비밀값, 링크는 쓰지 않습니다.
 - task_id: tasks에서 이 일이 속한 업무. 내용이 맞는 것이 없으면 null입니다. 억지로 고르지 마세요.

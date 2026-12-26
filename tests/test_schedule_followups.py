@@ -90,21 +90,24 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         super().setUp()
         self.human = self.create_peer("Owner", role="human")
         self.worker = self.create_peer("Worker")
+        self.connect_brain()
+
+    # -- helpers -----------------------------------------------------------
+
+    def connect_brain(self) -> None:
         status, payload = self.put_config({
             "provider": "openai-compat", "base_url": f"{self.engine.base_url}/v1", "model": "mock", "api_key": "sk-test",
             "user_timezone": "Asia/Tokyo",
         })
         self.assertEqual(status, 200, payload)
 
-    # -- helpers -----------------------------------------------------------
-
     def new_task(self, title: str = "성능 평가") -> int:
         return int(self.create_task(title, [self.worker], status="in_progress", open_room=False)["id"])
 
-    def record(self, next_action: str, summary: str = "평가 실행 중", **extra: Any) -> None:
+    def record(self, next_action: str, summary: str = "평가 실행 중", topic: str = "평가 현황") -> None:
         code, payload = self.request("POST", "/api/shared-states", {
-            "topic": "평가 현황", "bot_id": self.worker, "status": "in_progress", "summary": summary,
-            "next_action": next_action, **extra})
+            "topic": topic, "bot_id": self.worker, "status": "in_progress", "summary": summary,
+            "next_action": next_action})
         self.assertEqual(code, 201, payload)
 
     def look(self, items: Callable[[dict[str, Any]], list[dict[str, Any]] | None], next_action: str, **extra: Any) -> dict[str, Any]:
@@ -178,6 +181,23 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.assertEqual(slot["scheduled_at"], utc(f"{day} 10:00"))
         self.assertIn("보고에 시각이 없어 10:00", slot["details"])
 
+    def test_an_answer_with_its_own_offset_is_converted(self) -> None:
+        when = local(hours=30)
+        stamp = utc(when)
+        bot = self.look(lambda b: [self.item(b, f"{stamp} 점검", stamp)], f"{stamp} 점검")
+        self.assertEqual(bot["time_zone"], "Asia/Tokyo (UTC+09:00)")
+        self.assertEqual(self.slots()[0]["scheduled_at"], stamp)
+
+    def test_a_backlog_is_read_in_full(self) -> None:
+        """More ledger rows than one look holds, all written while HubBot had no brain."""
+        self.assertEqual(self.put_config({"provider": "none"})[0], 200)
+        for number in range(15):
+            self.record(f"{number}번 기록", topic=f"주제 {number}")
+        self.connect_brain()
+        _wait_for(lambda: len(self.engine.asked) >= 2, description="two looks")
+        seen = [row["next_action"] for bot in self.engine.asked for row in bot["ledger"]]
+        self.assertEqual(seen, [f"{number}번 기록" for number in range(15)])
+
     def test_answers_without_backing_change_nothing(self) -> None:
         when, past = local(hours=5), local(hours=-5)
         self.look(lambda b: [
@@ -231,6 +251,15 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         # A person may still put a second thing there.
         self.assertEqual(self.request("POST", "/api/schedules", {**body, "title": "사람이 더한 일", "created_by": "human"})[0], 201)
 
+    def test_the_same_title_in_another_task_is_another_step(self) -> None:
+        first, second = self.new_task("가 측정"), self.new_task("나 측정")
+        when = local(hours=9)
+        self.look(lambda b: [self.item(b, f"{when} 점검", when, task_id=first, title="점검")], f"{when} 점검")
+        body = {"bot_id": self.worker, "theme": "평가", "title": "점검", "why": "시험",
+                "scheduled_at": utc(when), "task_id": second, "created_by": "hubbot"}
+        self.assertEqual(self.request("POST", "/api/schedules", body)[0], 201)
+        self.assertEqual(sorted(row["task_id"] for row in self.slots()), [first, second])
+
     def test_two_deadlines_at_one_moment_both_stand(self) -> None:
         when = local(days=9)
         first, second = self.new_task("가 대회"), self.new_task("나 대회")
@@ -277,6 +306,24 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         # An old note that still names the first date does not bring it back.
         self.look(lambda b: [self.item(b, f"마감 {old}", old, kind="deadline", task_id=task_id)], f"마감 {old}", summary="옛 메모")
         self.assertEqual(len(self.slots()), 2)
+
+    def test_a_deadline_pulled_into_the_next_day_drops_the_check_ahead(self) -> None:
+        task_id = self.new_task()
+        old, new = local(days=6), local(hours=20)
+        self.look(lambda b: [self.item(b, f"마감 {old}", old, kind="deadline", task_id=task_id)], f"마감 {old}")
+        slot_id = self.slots()[1]["id"]
+        self.look(lambda b: [self.item(b, f"마감 {new}로 당겨짐", new, action="move", slot_id=slot_id)], f"마감 {new}로 당겨짐")
+        slot, ahead = self.slots()
+        self.assertEqual((slot["id"], slot["scheduled_at"], slot["status"]), (slot_id, utc(new), "pending"))
+        self.assertEqual(ahead["status"], "done")
+
+    def test_two_slots_may_move_to_one_moment(self) -> None:
+        tasks = [self.new_task("가 측정"), self.new_task("나 측정")]
+        times, new = [local(days=2), local(days=3)], local(days=5)
+        self.look(lambda b: [self.item(b, when, when, task_id=task, title=f"{task} 점검") for when, task in zip(times, tasks)], " ".join(times))
+        ids = [row["id"] for row in self.slots()]
+        self.look(lambda b: [self.item(b, f"둘 다 {new}", new, action="move", slot_id=slot_id) for slot_id in ids], f"둘 다 {new}")
+        self.assertEqual([row["scheduled_at"] for row in self.slots()], [utc(new)] * 2)
 
     def test_a_time_set_by_a_person_is_never_moved(self) -> None:
         task_id = self.new_task()

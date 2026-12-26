@@ -82,6 +82,7 @@ interface CursorRow {
   bot_id: string;
   message_id: number;
   state_at: string;
+  state_id: number;
   attempts: number;
   next_at: string;
 }
@@ -90,6 +91,7 @@ interface FollowupRow {
   id: number;
   bot_id: string;
   task_id: number | null;
+  title: string;
   due_at: string;
   kind: string;
   outcome: string;
@@ -101,7 +103,7 @@ interface FollowupRow {
 type Source = { ref: string; text: string };
 type Look = {
   bot: { id: string; name: string };
-  cursor: { message_id: number; state_at: string };
+  cursor: { message_id: number; state_at: string; state_id: number };
   sources: Source[];
   tasks: Map<number, { title: string }>;
   slots: Map<number, FollowupSlot>;
@@ -128,6 +130,10 @@ function flat(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+function sameTitle(a: string, b: string): boolean {
+  return flat(a).toLowerCase() === flat(b).toLowerCase();
+}
+
 function clip(text: string, max: number): string {
   const line = flat(text);
   return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
@@ -151,11 +157,20 @@ function weekday(isoTime: string, timeZone: string): string {
   return new Intl.DateTimeFormat("ko-KR", { timeZone, weekday: "long" }).format(new Date(isoTime));
 }
 
+function utcOffset(ms: number, timeZone: string): string {
+  const name = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
+    .formatToParts(new Date(ms)).find((item) => item.type === "timeZoneName")?.value ?? "";
+  return name.replace("GMT", "") || "+00:00";
+}
+
+const WHEN = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?\s*(Z|UTC|[+-]\d{2}:\d{2})?)?$/i;
+
 export function ensureScheduleFollowupSchema(db: Database): void {
   db.run(`CREATE TABLE IF NOT EXISTS schedule_followup_cursors (
     bot_id TEXT PRIMARY KEY,
     message_id INTEGER NOT NULL DEFAULT 0,
     state_at TEXT NOT NULL DEFAULT '',
+    state_id INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_at TEXT NOT NULL DEFAULT ''
   )`);
@@ -163,6 +178,7 @@ export function ensureScheduleFollowupSchema(db: Database): void {
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     bot_id TEXT NOT NULL,
     task_id INTEGER,
+    title TEXT NOT NULL DEFAULT '',
     due_at TEXT NOT NULL,
     kind TEXT NOT NULL,
     outcome TEXT NOT NULL,
@@ -185,16 +201,16 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
 
   function getCursor(botId: string): CursorRow {
     return db.query("SELECT * FROM schedule_followup_cursors WHERE bot_id = ?").get(botId) as CursorRow | null
-      ?? { bot_id: botId, message_id: 0, state_at: "", attempts: 0, next_at: "" };
+      ?? { bot_id: botId, message_id: 0, state_at: "", state_id: 0, attempts: 0, next_at: "" };
   }
 
   function saveCursor(botId: string, patch: Partial<CursorRow>): void {
     const next = { ...getCursor(botId), ...patch };
     db.run(
-      `INSERT INTO schedule_followup_cursors (bot_id, message_id, state_at, attempts, next_at) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO schedule_followup_cursors (bot_id, message_id, state_at, state_id, attempts, next_at) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(bot_id) DO UPDATE SET message_id = excluded.message_id, state_at = excluded.state_at,
-         attempts = excluded.attempts, next_at = excluded.next_at`,
-      [botId, next.message_id, next.state_at, next.attempts, next.next_at],
+         state_id = excluded.state_id, attempts = excluded.attempts, next_at = excluded.next_at`,
+      [botId, next.message_id, next.state_at, next.state_id, next.attempts, next.next_at],
     );
   }
 
@@ -202,7 +218,10 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     return db.query("SELECT * FROM bot_schedules WHERE id = ?").get(id) as FollowupSlot | null;
   }
 
-  /** The bot's reports and ledger rows since the last look, or null when it is not time yet. */
+  /**
+   * The bot's next reports and ledger rows, oldest first, or null when it is not
+   * time yet. A backlog is read in several looks, so nothing is passed over.
+   */
   function collect(bot: { id: string; name: string }, nowMs: number): Look | null {
     const cursor = getCursor(bot.id);
     if (cursor.next_at > iso(nowMs)) return null;
@@ -212,13 +231,14 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       `SELECT id, text, sent_at FROM messages
         WHERE from_id = ? AND id > ? AND sent_at >= ? AND COALESCE(from_kind, '') != 'system'
           AND to_id IN (${readers.map(() => "?").join(", ")})
-        ORDER BY id DESC LIMIT ?`,
+        ORDER BY id ASC LIMIT ?`,
     ).all(bot.id, cursor.message_id, floor, ...readers, MAX_REPORTS) as Array<{ id: number; text: string; sent_at: string }>;
     const ledger = db.query(
       `SELECT id, topic, status, summary, next_action, updated_at FROM shared_states
-        WHERE bot_id = ? AND updated_at > ? AND updated_at >= ? AND superseded_by IS NULL AND poison_flagged = 0
-        ORDER BY updated_at DESC, id DESC LIMIT ?`,
-    ).all(bot.id, cursor.state_at, floor, MAX_LEDGER) as
+        WHERE bot_id = ?1 AND (updated_at > ?2 OR (updated_at = ?2 AND id > ?3)) AND updated_at >= ?4
+          AND superseded_by IS NULL AND poison_flagged = 0
+        ORDER BY updated_at ASC, id ASC LIMIT ?5`,
+    ).all(bot.id, cursor.state_at, cursor.state_id, floor, MAX_LEDGER) as
       Array<{ id: number; topic: string; status: string; summary: string; next_action: string; updated_at: string }>;
     const times = [...reports.map((row) => row.sent_at), ...ledger.map((row) => row.updated_at)].sort();
     if (!times.length) return null;
@@ -227,10 +247,10 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
 
     const zone = deps.timeZone();
     const text = (value: string | null | undefined, max: number) => deps.redact(clip(value ?? "", max));
-    const reportRows = reports.reverse().map((row) => ({
-      ref: `report-${row.id}`, at: localTime(row.sent_at, zone), text: deps.redact(ends(row.text, 700, 400)),
+    const reportRows = reports.map((row) => ({
+      ref: `report-${row.id}`, at: localTime(row.sent_at, zone), text: deps.redact(ends(row.text, 1_500, 900)),
     }));
-    const ledgerRows = ledger.reverse().map((row) => ({
+    const ledgerRows = ledger.map((row) => ({
       ref: `ledger-${row.id}`, at: localTime(row.updated_at, zone), topic: text(row.topic, 120), status: row.status,
       summary: text(row.summary, 600), next_action: text(row.next_action, 240),
     }));
@@ -259,7 +279,8 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       bot,
       cursor: {
         message_id: Math.max(cursor.message_id, ...reports.map((row) => row.id)),
-        state_at: [cursor.state_at, ...ledger.map((row) => row.updated_at)].sort().at(-1)!,
+        state_at: ledger.at(-1)?.updated_at ?? cursor.state_at,
+        state_id: ledger.at(-1)?.id ?? cursor.state_id,
       },
       sources: [
         ...reportRows.map((row) => ({ ref: row.ref, text: row.text })),
@@ -270,6 +291,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       payload: {
         bot: bot.name,
         now: `${localTime(iso(nowMs), zone)} ${weekday(iso(nowMs), zone)}`,
+        time_zone: `${zone} (UTC${utcOffset(nowMs, zone)})`,
         reports: reportRows,
         ledger: ledgerRows,
         open_slots: open.map(slotView),
@@ -301,8 +323,11 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       const taskId = typeof row.task_id === "number" && look.tasks.has(row.task_id) ? row.task_id : null;
       const title = line(row.title, 120);
       const why = line(row.why, 300);
-      const when = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/.exec(typeof row.at === "string" ? row.at.trim() : "");
-      const at = when ? deps.toUtc(when[1]!, when[2] ?? (kind === "deadline" ? DEADLINE_HOUR : CHECK_HOUR), zone) : null;
+      const when = WHEN.exec(typeof row.at === "string" ? row.at.trim() : "");
+      // Local time was asked for. When the answer still names an offset, the offset counts.
+      const at = !when ? null
+        : when[3] ? `${when[1]}T${when[2]}:00${/^[+-]/.test(when[3]) ? when[3] : "Z"}`
+        : deps.toUtc(when[1]!, when[2] ?? (kind === "deadline" ? DEADLINE_HOUR : CHECK_HOUR), zone);
       const dueMs = at ? Date.parse(at) : Number.NaN;
       if (action === "over") {
         if (slotId !== null) out.push({ action, kind, title, why, quote, dueMs, dayOnly: false, taskId, slotId });
@@ -325,26 +350,26 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     const slots = db.query("SELECT * FROM bot_schedules WHERE bot_id = ? AND scheduled_at BETWEEN ? AND ?")
       .all(...range) as FollowupSlot[];
     if (slots.some((slot) => (item.taskId !== null && slot.task_id === item.taskId)
-      || flat(slot.title).toLowerCase() === item.title.toLowerCase()
+      || sameTitle(slot.title, item.title)
       || (slot.status !== "done" && !look.slots.has(slot.id)))) return true;
     const handled = db.query("SELECT * FROM schedule_followups WHERE bot_id = ? AND due_at BETWEEN ? AND ?")
       .all(...range) as FollowupRow[];
-    const open = new Set(slots.filter((slot) => slot.status !== "done").map((slot) => slot.id));
     return handled.some((row) => row.task_id !== null && item.taskId !== null
       ? row.task_id === item.taskId
-      : row.slot_id === null || !open.has(row.slot_id));
+      : sameTitle(row.title, item.title));
   }
 
   function remember(botId: string, item: Item, outcome: string, slotId: number | null, aheadId: number | null, taskId = item.taskId): void {
     db.run(
-      `INSERT INTO schedule_followups (bot_id, task_id, due_at, kind, outcome, slot_id, ahead_slot_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [botId, taskId, iso(item.dueMs), item.kind, outcome, slotId, aheadId, iso(Date.now())],
+      `INSERT INTO schedule_followups (bot_id, task_id, title, due_at, kind, outcome, slot_id, ahead_slot_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [botId, taskId, item.title, iso(item.dueMs), item.kind, outcome, slotId, aheadId, iso(Date.now())],
     );
   }
 
   function madeHere(slotId: number): FollowupRow | null {
-    return db.query("SELECT * FROM schedule_followups WHERE slot_id = ? ORDER BY id DESC LIMIT 1").get(slotId) as FollowupRow | null;
+    return db.query("SELECT * FROM schedule_followups WHERE slot_id = ? AND outcome IN ('added', 'moved') ORDER BY id DESC LIMIT 1")
+      .get(slotId) as FollowupRow | null;
   }
 
   /** An open slot made here that still stands as it was made. Otherwise somebody else's word counts. */
@@ -365,6 +390,10 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
   function update(id: number, body: Record<string, unknown>): void {
     deps.updateSlot(id, body);
     changed.push({ id, created: false });
+  }
+
+  function closeEarly(slot: FollowupSlot | null, note: string): void {
+    if (slot) update(slot.id, { status: "done", details: `${slot.details.slice(0, 1_200)}\n${note}` });
   }
 
   function dayAhead(dueMs: number): string {
@@ -413,7 +442,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         : `${look.bot.name}: ${when} ${item.title}. ${item.why} 일정에 올릴지 대표님께 한 번 여쭙니다.`,
       dedupKey: `schedule-followup:${look.bot.id}:${iso(item.dueMs)}:${item.slotId ?? item.taskId ?? ""}`,
     });
-    remember(look.bot.id, item, "asked", null, null);
+    remember(look.bot.id, item, "asked", item.slotId, null);
   }
 
   function addedToday(botId: string, nowMs: number): number {
@@ -424,15 +453,14 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
 
   function apply(look: Look, item: Item, nowMs: number): void {
     if (item.action === "over") {
-      const made = item.slotId === null ? null : madeHere(item.slotId);
-      if (!made) return;
-      for (const slot of [ownSlot(made.ahead_slot_id, dayAhead(Date.parse(made.due_at))), ownSlot(made.slot_id, made.due_at)]) {
-        if (slot) {
-          update(slot.id, {
-            status: "done", details: `${slot.details.slice(0, 1_200)}\n먼저 끝났다는 보고로 닫음: "${clip(item.quote, 200)}"`,
-          });
-        }
-      }
+      if (item.slotId === null) return;
+      const made = madeHere(item.slotId);
+      const checkOnly = made ? null : db.query("SELECT * FROM schedule_followups WHERE ahead_slot_id = ? ORDER BY id DESC LIMIT 1")
+        .get(item.slotId) as FollowupRow | null;
+      const row = made ?? checkOnly;
+      if (!row) return;
+      closeEarly(ownSlot(row.ahead_slot_id, dayAhead(Date.parse(row.due_at))), `먼저 끝났다는 보고로 닫음: "${clip(item.quote, 200)}"`);
+      if (made) closeEarly(ownSlot(row.slot_id, row.due_at), `먼저 끝났다는 보고로 닫음: "${clip(item.quote, 200)}"`);
       return;
     }
     if (item.action === "ask") {
@@ -444,8 +472,8 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       if (!slot || slot.bot_id !== look.bot.id || slot.status === "done") return;
       if (Math.abs(Date.parse(slot.scheduled_at) - item.dueMs) <= SAME_TIME_MS) return;
       const made = madeHere(slot.id);
-      const before = db.query("SELECT 1 FROM schedule_followups WHERE bot_id = ? AND due_at = ? AND outcome IN ('asked', 'moved') LIMIT 1")
-        .get(look.bot.id, iso(item.dueMs));
+      const before = db.query("SELECT 1 FROM schedule_followups WHERE slot_id = ? AND due_at = ? LIMIT 1")
+        .get(slot.id, iso(item.dueMs));
       if (before) return;
       if (!made || !ownSlot(slot.id, made.due_at)) {
         ask(look, item);
@@ -455,13 +483,16 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       const moved: Item = { ...item, kind, taskId: slot.task_id };
       update(slot.id, { scheduled_at: iso(item.dueMs), status: "pending", re_arm: true, details: details(moved) });
       const ahead = ownSlot(made.ahead_slot_id, dayAhead(Date.parse(made.due_at)));
-      if (ahead && item.dueMs - DAY_MS >= nowMs + MIN_LEAD_MS) {
+      const inTime = item.dueMs - DAY_MS >= nowMs + MIN_LEAD_MS;
+      if (ahead && inTime) {
         update(ahead.id, {
           scheduled_at: dayAhead(item.dueMs), status: "pending", re_arm: true,
           why: `마감 ${localTime(iso(item.dueMs), deps.timeZone())}에 늦지 않게 준비 상태와 남은 일을 확인하기 위함`,
         });
+      } else {
+        closeEarly(ahead, "마감이 하루 안으로 당겨져 닫음");
       }
-      remember(look.bot.id, moved, "moved", slot.id, ahead?.id ?? null);
+      remember(look.bot.id, moved, "moved", slot.id, ahead && inTime ? ahead.id : null);
       return;
     }
     if (known(look, item)) return;
@@ -480,15 +511,15 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
   }
 
   /**
-   * An open slot made here for the same step: same moment, and the same task or
-   * title. HubBot may register it a second time later, worded differently.
+   * An open slot made here for the same step: same moment and the same task, or
+   * the same title when no task is named. HubBot may register it a second time later, worded differently.
    */
   function findSameStep(botId: string, scheduledAt: string, taskId: number | null, title: string): number | null {
-    const row = db.query(
-      `SELECT id FROM bot_schedules WHERE bot_id = ?1 AND scheduled_at = ?2 AND source = ?3 AND status != 'done'
-          AND (task_id = ?4 OR lower(trim(title)) = ?5) ORDER BY id ASC LIMIT 1`,
-    ).get(botId, scheduledAt, FOLLOWUP_SOURCE, taskId, title.trim().toLowerCase()) as { id: number } | null;
-    return row?.id ?? null;
+    const rows = db.query(
+      `SELECT id, task_id, title FROM bot_schedules WHERE bot_id = ? AND scheduled_at = ? AND source = ? AND status != 'done'
+          ORDER BY id ASC`,
+    ).all(botId, scheduledAt, FOLLOWUP_SOURCE) as Array<{ id: number; task_id: number | null; title: string }>;
+    return rows.find((row) => (taskId === null ? sameTitle(row.title, title) : row.task_id === taskId))?.id ?? null;
   }
 
   /** One look at one bot. Safe to call at any time; overlapping calls return at once. */
@@ -514,11 +545,13 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         changed = [];
         db.transaction(() => {
           for (const item of parseItems(look, raw, now)) {
+            const before = { changed: [...changed], slots: new Map(look.slots) };
             try {
               // A slot that cannot be written must not undo the others.
               db.transaction(() => apply(look, item, now))();
             } catch (error) {
-              changed = changed.filter((slot) => getSlot(slot.id) !== null);
+              changed = before.changed;
+              look.slots = before.slots;
               console.warn(`[schedule-followups] ${error instanceof Error ? error.message : String(error)}`);
             }
           }
