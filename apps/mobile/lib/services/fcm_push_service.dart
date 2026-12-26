@@ -21,10 +21,23 @@ const String kFcmDeviceIdPrefKey = 'peers_bridge.fcm.device_id.v1';
 const String kFcmRegisteredHubIdPrefKey =
     'peers_bridge.fcm.registered_hub_id.v1';
 const String kFcmRegisteredTokenPrefKey = 'peers_bridge.fcm.registered_token.v1';
+const String kFcmPendingRevokeHubIdPrefKey =
+    'peers_bridge.fcm.pending_revoke_hub_id.v1';
+const String kFcmPendingRevokeTokenPrefKey =
+    'peers_bridge.fcm.pending_revoke_token.v1';
 const String kFcmLastSeenMsgIdPrefKey = 'peers_bridge.fcm.last_seen_msg_id.v1';
 
 const String _kNotifEnabledPrefKey = 'peers_bridge.notif_enabled.v1';
 const String _kQuietHoursPrefKey = 'peers_bridge.quietHours';
+
+/// Returns a hub-scoped watermark key so switching between hubs with
+/// different message ID sequences never suppresses alerts for another hub.
+String fcmLastSeenMsgIdPrefKeyForHub(String? hubId) {
+  final raw = hubId?.trim() ?? '';
+  if (raw.isEmpty) return '$kFcmLastSeenMsgIdPrefKey.default';
+  final sanitized = raw.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  return '$kFcmLastSeenMsgIdPrefKey.${sanitized.isEmpty ? 'default' : sanitized}';
+}
 
 /// Deterministic notification ID aligned with `HubAlertService.kt` and
 /// `HubControllerAlertsExt`: `4200 + (messageId % 50000)`.
@@ -187,10 +200,16 @@ class FcmAlertPayload {
     messageId: messageId,
     type: type,
     objectId: primaryObjectId,
-    tag: resolveTag(),
+    tag: resolveTag() ?? (roomId.isNotEmpty ? 'room-$roomId' : type),
   );
 
-  String resolveTag() {
+  /// Returns the Android notification tag.
+  ///
+  /// When [messageId] is present, intentionally returns `null` so Android's
+  /// `(tag, id)` dedup key matches `(null, 4200 + (messageId % 50000))` used by
+  /// `HubAlertService.kt` and `HubControllerAlertsExt`.
+  String? resolveTag() {
+    if (messageId != null && messageId! > 0) return null;
     if (tag.isNotEmpty) return tag;
     if (approvalId != null) return 'approval-$approvalId';
     if (taskId != null) return 'task-$taskId';
@@ -397,9 +416,18 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
 
   final payload = FcmAlertPayload.fromMap(message.data);
   final prefs = await SharedPreferences.getInstance();
+  await prefs.reload();
   final notificationsEnabled = prefs.getBool(_kNotifEnabledPrefKey) ?? true;
   final quietHours = isWithinQuietHoursPrefs(prefs);
-  final lastSeen = prefs.getInt(kFcmLastSeenMsgIdPrefKey) ?? 0;
+  // Scope the watermark to the registered local HubProfile.id when available
+  // (self-hosted hubs commonly share broker hub_id == "default").
+  final registeredHubId = prefs.getString(kFcmRegisteredHubIdPrefKey)?.trim();
+  final watermarkScope =
+      (registeredHubId != null && registeredHubId.isNotEmpty)
+      ? registeredHubId
+      : (payload.hubId.isNotEmpty ? payload.hubId : 'default');
+  final watermarkKey = fcmLastSeenMsgIdPrefKeyForHub(watermarkScope);
+  final lastSeen = prefs.getInt(watermarkKey) ?? 0;
 
   if (!shouldShowFcmAlert(
     notificationsEnabled: notificationsEnabled,
@@ -412,7 +440,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   }
 
   if (payload.messageId != null && payload.messageId! > lastSeen) {
-    await prefs.setInt(kFcmLastSeenMsgIdPrefKey, payload.messageId!);
+    await prefs.setInt(watermarkKey, payload.messageId!);
   }
 
   await NotificationService.instance.init();
@@ -465,6 +493,7 @@ class FcmPushService {
   String? _currentToken;
   String? _registeredHubId;
   String? _pendingTapPayload;
+  final Set<String> _inFlightMessageKeys = <String>{};
 
   HubApiClient? _activeClient;
   String _activeAppVersion = '';
@@ -532,17 +561,21 @@ class FcmPushService {
     return created;
   }
 
-  Future<int> getLastSeenMessageId() async {
+  Future<int> getLastSeenMessageId({String? hubId}) async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getInt(kFcmLastSeenMsgIdPrefKey) ?? 0;
+    await prefs.reload();
+    final key = fcmLastSeenMsgIdPrefKeyForHub(hubId ?? _registeredHubId);
+    return prefs.getInt(key) ?? 0;
   }
 
-  Future<void> recordLastSeenMessageId(int messageId) async {
+  Future<void> recordLastSeenMessageId(int messageId, {String? hubId}) async {
     if (messageId <= 0) return;
     final prefs = await SharedPreferences.getInstance();
-    final prev = prefs.getInt(kFcmLastSeenMsgIdPrefKey) ?? 0;
+    await prefs.reload();
+    final key = fcmLastSeenMsgIdPrefKeyForHub(hubId ?? _registeredHubId);
+    final prev = prefs.getInt(key) ?? 0;
     if (messageId > prev) {
-      await prefs.setInt(kFcmLastSeenMsgIdPrefKey, messageId);
+      await prefs.setInt(key, messageId);
     }
   }
 
@@ -650,19 +683,28 @@ class FcmPushService {
 
     _currentToken = token;
     _registeredHubId = cleanHubId;
+    // Single-device registration model: registering the active hub updates the
+    // persisted target hub so background FCM watermarks align with it.
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kFcmRegisteredHubIdPrefKey, cleanHubId);
     await prefs.setString(kFcmRegisteredTokenPrefKey, token);
+    await prefs.remove(kFcmPendingRevokeHubIdPrefKey);
+    await prefs.remove(kFcmPendingRevokeTokenPrefKey);
     return true;
   }
 
-  /// Revokes registration on the hub (`DELETE /api/push/fcm/register`) and
-  /// clears local active-registration state while keeping `device_id` stable.
+  /// Revokes registration on the hub (`DELETE /api/push/fcm/register`).
+  ///
+  /// When the server confirms revocation (or no client/token exists), clears
+  /// persisted registration state while keeping `device_id` stable. On offline
+  /// or failed revocation, keeps the persisted registration and marks it
+  /// pending revoke so the stale server token is not forgotten.
   Future<bool> revokeRegistration({
     HubApiClient? client,
     String? hubId,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
     final deviceId = prefs.getString(kFcmDeviceIdPrefKey)?.trim() ?? '';
     final token =
         (_currentToken?.trim().isNotEmpty == true
@@ -685,7 +727,21 @@ class FcmPushService {
     }
 
     if (matchesCurrent) {
-      await _clearPersistedRegistration();
+      if (revoked) {
+        await _clearPersistedRegistration();
+        await prefs.remove(kFcmPendingRevokeHubIdPrefKey);
+        await prefs.remove(kFcmPendingRevokeTokenPrefKey);
+      } else {
+        // Keep persisted registration retryable so offline failures never drop
+        // knowledge of a stale server token.
+        _registeredHubId = null;
+        if (cleanHubId != null && cleanHubId.isNotEmpty) {
+          await prefs.setString(kFcmPendingRevokeHubIdPrefKey, cleanHubId);
+        }
+        if (token.isNotEmpty) {
+          await prefs.setString(kFcmPendingRevokeTokenPrefKey, token);
+        }
+      }
       if (_activeClient == client) {
         _activeClient = null;
       }
@@ -706,6 +762,7 @@ class FcmPushService {
     required bool notificationsEnabled,
     required bool isQuietHours,
     required int highestNotifiedMsgId,
+    String? hubId,
     String? currentlyOpenRoomId,
     bool Function(int messageId)? hasAlreadyRung,
     void Function(int messageId)? onAdvanceMsgId,
@@ -715,34 +772,49 @@ class FcmPushService {
       return false;
     }
 
-    final persistedWatermark = await getLastSeenMessageId();
-    final effectiveWatermark = max(highestNotifiedMsgId, persistedWatermark);
-    if (!shouldShowFcmAlert(
-      notificationsEnabled: notificationsEnabled,
-      isQuietHours: isQuietHours,
-      lastSeenMsgId: effectiveWatermark,
-      messageId: msgId,
-      roomId: payload.roomId,
-      currentlyOpenRoomId: currentlyOpenRoomId,
-    )) {
+    // Reserve (hubId, messageId) before awaiting prefs.reload() so back-to-back
+    // duplicate foreground deliveries cannot race past the watermark check.
+    final inflightKey = (msgId != null && msgId > 0)
+        ? '${hubId ?? _registeredHubId ?? 'default'}:$msgId'
+        : null;
+    if (inflightKey != null && !_inFlightMessageKeys.add(inflightKey)) {
       return false;
     }
 
-    if (msgId != null && msgId > 0) {
-      await recordLastSeenMessageId(msgId);
-      onAdvanceMsgId?.call(msgId);
-    }
+    try {
+      final persistedWatermark = await getLastSeenMessageId(hubId: hubId);
+      final effectiveWatermark = max(highestNotifiedMsgId, persistedWatermark);
+      if (!shouldShowFcmAlert(
+        notificationsEnabled: notificationsEnabled,
+        isQuietHours: isQuietHours,
+        lastSeenMsgId: effectiveWatermark,
+        messageId: msgId,
+        roomId: payload.roomId,
+        currentlyOpenRoomId: currentlyOpenRoomId,
+      )) {
+        return false;
+      }
 
-    final display = payload.resolveDisplayContent();
-    final route = payload.resolveRoute();
-    await _localAlertDispatcher(
-      id: payload.notificationId(),
-      title: display.title,
-      body: display.body,
-      payload: route.isEmpty ? null : route,
-      tag: payload.resolveTag(),
-    );
-    return true;
+      if (msgId != null && msgId > 0) {
+        onAdvanceMsgId?.call(msgId);
+        await recordLastSeenMessageId(msgId, hubId: hubId);
+      }
+
+      final display = payload.resolveDisplayContent();
+      final route = payload.resolveRoute();
+      await _localAlertDispatcher(
+        id: payload.notificationId(),
+        title: display.title,
+        body: display.body,
+        payload: route.isEmpty ? null : route,
+        tag: payload.resolveTag(),
+      );
+      return true;
+    } finally {
+      if (inflightKey != null) {
+        _inFlightMessageKeys.remove(inflightKey);
+      }
+    }
   }
 
   @visibleForTesting

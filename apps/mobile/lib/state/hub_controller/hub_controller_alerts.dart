@@ -75,7 +75,12 @@ extension HubControllerAlertsExt on HubController {
         unawaited(_backgroundAlertService.setLastSeenMsgId(msgId));
       }
       if (fcmActiveForActiveHub) {
-        unawaited(_fcmPushService.recordLastSeenMessageId(msgId));
+        unawaited(
+          _fcmPushService.recordLastSeenMessageId(
+            msgId,
+            hubId: activeHub?.id,
+          ),
+        );
       }
     }
   }
@@ -339,7 +344,9 @@ extension HubControllerAlertsExt on HubController {
   }
 
   Future<void> _syncLastSeenFromFcm() async {
-    final fcmId = await _fcmPushService.getLastSeenMessageId();
+    final fcmId = await _fcmPushService.getLastSeenMessageId(
+      hubId: activeHub?.id,
+    );
     if (_disposed || fcmId <= 0) return;
     if (fcmId > _highestNotifiedMsgId) {
       _highestNotifiedMsgId = fcmId;
@@ -390,7 +397,10 @@ extension HubControllerAlertsExt on HubController {
       _fcmActiveHubId = hub.id;
       if (_highestNotifiedMsgId > 0) {
         unawaited(
-          _fcmPushService.recordLastSeenMessageId(_highestNotifiedMsgId),
+          _fcmPushService.recordLastSeenMessageId(
+            _highestNotifiedMsgId,
+            hubId: hub.id,
+          ),
         );
       }
       // FCM is live for this hub: ensure the always-on foreground service stops.
@@ -438,6 +448,7 @@ extension HubControllerAlertsExt on HubController {
         notificationsEnabled: _notificationsEnabled && enableNotifications,
         isQuietHours: isWithinQuietHours(),
         highestNotifiedMsgId: _highestNotifiedMsgId,
+        hubId: activeHub?.id,
         currentlyOpenRoomId: _currentlyOpenRoomId,
         hasAlreadyRung: (id) => _rungAlertMessageIds.contains(id),
         onAdvanceMsgId: (id) {

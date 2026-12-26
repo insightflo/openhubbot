@@ -190,7 +190,9 @@ void main() {
       });
       expect(payload.messageId, 1234);
       expect(payload.notificationId(), 4200 + (1234 % 50000));
-      expect(payload.resolveTag(), 'room-topic:ops');
+      // When message_id is present, tag is omitted so (null, 4200+id) matches
+      // HubAlertService.kt and foreground SSE notifications directly.
+      expect(payload.resolveTag(), isNull);
       expect(payload.resolveRoute(), '#room=topic:ops');
       expect(payload.isMinimal, isTrue);
     });
@@ -516,7 +518,7 @@ void main() {
       expect(dispatched, hasLength(1));
       expect(dispatched.single.id, 4200 + (200 % 50000));
       expect(dispatched.single.title, '새 알림');
-      expect(dispatched.single.tag, 'room-direct:bot1');
+      expect(dispatched.single.tag, isNull);
       expect(dispatched.single.payload, '#room=direct:bot1');
 
       // Opting out of notifications revokes FCM token.
@@ -531,6 +533,117 @@ void main() {
         ),
         isTrue,
       );
+    });
+    test('hub-scoped watermarks prevent Hub A message IDs from suppressing Hub B', () async {
+      final transport = _FakeFcmTransport(token: 'tok-live');
+      final dispatched = <int?>[];
+      final service = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          dispatched.add(id);
+        },
+      );
+      addTearDown(transport.close);
+
+      await service.recordLastSeenMessageId(5000, hubId: 'hub-alpha');
+      expect(await service.getLastSeenMessageId(hubId: 'hub-alpha'), 5000);
+      expect(await service.getLastSeenMessageId(hubId: 'hub-beta'), 0);
+
+      // Message ID 100 on hub-beta must still notify even though hub-alpha is at 5000.
+      final shown = await service.handleForegroundPayload(
+        FcmAlertPayload.fromMap({
+          'type': 'message',
+          'room_id': 'direct:bot1',
+          'message_id': '100',
+        }),
+        notificationsEnabled: true,
+        isQuietHours: false,
+        highestNotifiedMsgId: 0,
+        hubId: 'hub-beta',
+      );
+      expect(shown, isTrue);
+      expect(dispatched, [4200 + (100 % 50000)]);
+      expect(await service.getLastSeenMessageId(hubId: 'hub-beta'), 100);
+      expect(await service.getLastSeenMessageId(hubId: 'hub-alpha'), 5000);
+    });
+
+    test('failed offline revoke preserves persisted registration and marks pending revoke', () async {
+      final transport = _FakeFcmTransport(token: 'tok-stale');
+      var failDelete = true;
+      final client = HubApiClient(
+        baseUrl: 'https://hub.test',
+        token: 'secret',
+        httpClient: MockClient((request) async {
+          if (request.url.path == '/api/push/capabilities') {
+            return http.Response(
+              jsonEncode({
+                'web_push': {'enabled': false, 'count': 0},
+                'fcm': {'enabled': true, 'active_devices': 1},
+              }),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/push/fcm/register' &&
+              request.method == 'POST') {
+            return http.Response(
+              jsonEncode({'ok': true, 'id': 1, 'active_devices': 1}),
+              200,
+              headers: const {'content-type': 'application/json'},
+            );
+          }
+          if (request.url.path == '/api/push/fcm/register' &&
+              request.method == 'DELETE') {
+            return failDelete
+                ? http.Response('{"ok":false}', 503)
+                : http.Response('{"ok":true,"revoked":true}', 200);
+          }
+          return http.Response('{"ok":true}', 200);
+        }),
+      );
+      addTearDown(() async {
+        client.close();
+        await transport.close();
+      });
+
+      final service = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        deviceIdGenerator: () => 'dev-offline-test',
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {},
+      );
+      final registered = await service.syncRegistrationForHub(
+        client: client,
+        hubId: 'hub1',
+        appVersion: '0.8.78',
+      );
+      expect(registered, isTrue);
+
+      // Offline DELETE failure keeps persisted registration + marks pending revoke.
+      final firstRevoke = await service.revokeRegistration(
+        client: client,
+        hubId: 'hub1',
+      );
+      expect(firstRevoke, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kFcmRegisteredHubIdPrefKey), 'hub1');
+      expect(prefs.getString(kFcmRegisteredTokenPrefKey), 'tok-stale');
+      expect(prefs.getString(kFcmPendingRevokeHubIdPrefKey), 'hub1');
+      expect(prefs.getString(kFcmPendingRevokeTokenPrefKey), 'tok-stale');
+      expect(service.isRegisteredForHub('hub1'), isFalse);
+
+      // Subsequent successful revoke clears persisted + pending-revoke keys.
+      failDelete = false;
+      final retryRevoke = await service.revokeRegistration(
+        client: client,
+        hubId: 'hub1',
+      );
+      expect(retryRevoke, isTrue);
+      expect(prefs.getString(kFcmRegisteredHubIdPrefKey), isNull);
+      expect(prefs.getString(kFcmRegisteredTokenPrefKey), isNull);
+      expect(prefs.getString(kFcmPendingRevokeHubIdPrefKey), isNull);
+      expect(prefs.getString(kFcmPendingRevokeTokenPrefKey), isNull);
     });
   });
 }
