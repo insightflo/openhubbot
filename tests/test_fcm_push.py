@@ -98,7 +98,7 @@ console.log(JSON.stringify({
 """
         res = self._run_bun(script)
         self.assertFalse(res["disabledEnabled"])
-        self.assertEqual(res["capsDisabled"], {"enabled": False, "active_devices": 0})
+        self.assertEqual(res["capsDisabled"], {"enabled": False, "active_devices": 0, "consecutive_failures": 0})
         self.assertNotIn("project_id", res["capsDisabled"])
         self.assertEqual(res["sendDisabled"], {"enabled": False, "sent": 0, "failed": 0, "revoked": 0})
         self.assertFalse(res["badJsonEnabled"])
@@ -212,7 +212,7 @@ console.log(JSON.stringify({
         self.assertEqual(res["callsBeforeExpiry"], 1)
         self.assertEqual(res["callsAfterExpiry"], 2)
         self.assertEqual(res["lastAuth"], "Bearer tok-2")
-        self.assertEqual(res["caps"], {"enabled": True, "project_id": "proj-jwt-test", "active_devices": 2})
+        self.assertEqual(res["caps"], {"enabled": True, "project_id": "proj-jwt-test", "active_devices": 2, "consecutive_failures": 0})
         self.assertFalse(res["leaksEmail"])
         self.assertFalse(res["leaksKey"])
         self.assertFalse(res["leaksToken"])
@@ -636,6 +636,7 @@ const fcmOauthFail = createFcmPushModule({
   fetchImpl: (async () => new Response("secret error detail", { status: 500 })) as typeof fetch,
   tokenUrl: "https://oauth.test/token",
   warn: (m) => warnings.push(m),
+  sleep: async () => {},
 });
 fcmOauthFail.registerToken("default", { device_id: "p1", token: "t1" });
 const oauthFailRes = await fcmOauthFail.sendToAll({ type: "test" });
@@ -654,6 +655,7 @@ const fcmNetFail = createFcmPushModule({
   tokenUrl: "https://oauth.test/token",
   fcmBaseUrl: "https://fcm.test",
   warn: (m) => warnings.push(m),
+  sleep: async () => {},
 });
 const netFailRes = await fcmNetFail.sendToAll({ type: "test" });
 console.log(JSON.stringify({ oauthFailRes, netFailRes, warnings }));
@@ -663,11 +665,151 @@ console.log(JSON.stringify({ oauthFailRes, netFailRes, warnings }));
         self.assertEqual(res["netFailRes"], {"enabled": True, "sent": 0, "failed": 1, "revoked": 0})
         self.assertFalse(any("secret error detail" in w for w in res["warnings"]))
 
+    def test_transient_retries_401_refresh_and_consecutive_failures(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-retry",
+  client_email: "sender@proj-retry.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+
+function makeModule(
+  handler: (url: string, init?: RequestInit) => Promise<Response>,
+  delays: number[],
+  warnings: string[],
+  customDelays?: number[],
+) {
+  const db = new Database(":memory:");
+  const mod = createFcmPushModule({
+    db,
+    env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => handler(String(input), init)) as typeof fetch,
+    tokenUrl: "https://oauth.test/token",
+    fcmBaseUrl: "https://fcm.test",
+    warn: (m) => warnings.push(m),
+    sleep: async (ms) => { delays.push(ms); },
+    ...(customDelays ? { retryDelaysMs: customDelays } : {}),
+  });
+  mod.registerToken("default", { device_id: "d1", token: "SECRET_FCM_TOKEN_VALUE" });
+  return mod;
+}
+
+// 1) 503 then 200 -> 1 success, consecutive_failures == 0
+const d1: number[] = [];
+const w1: string[] = [];
+let c1 = 0;
+const m1 = makeModule(async (url) => {
+  if (url.includes("oauth")) return new Response(JSON.stringify({ access_token: "t1", expires_in: 3600 }), { status: 200 });
+  c1 += 1;
+  if (c1 === 1) return new Response(JSON.stringify({ error: { status: "UNAVAILABLE" } }), { status: 503 });
+  return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+}, d1, w1);
+const r1 = await m1.sendToAll({ type: "message", body: "SENSITIVE_BODY_TEXT" });
+const caps1 = m1.capabilities("default");
+
+// 2) Persistent 503 -> 3 retries (4 total attempts), default [1000, 5000, 30000] backoff, content-free warning, consecutive_failures incremented
+const d2: number[] = [];
+const w2: string[] = [];
+let c2 = 0;
+const m2 = makeModule(async (url) => {
+  if (url.includes("oauth")) return new Response(JSON.stringify({ access_token: "t2", expires_in: 3600 }), { status: 200 });
+  c2 += 1;
+  return new Response(JSON.stringify({
+    error: {
+      status: "UNAVAILABLE",
+      message: "INTERNAL_SECRET_MSG",
+      details: [{ errorCode: "UNAVAILABLE" }],
+    },
+  }), { status: 503 });
+}, d2, w2);
+const r2 = await m2.sendToAll({ type: "message", body: "SENSITIVE_BODY_TEXT" });
+const caps2 = m2.capabilities("default");
+const warnLeak = w2.some((w) => w.includes("SECRET_FCM_TOKEN_VALUE") || w.includes("SENSITIVE_BODY_TEXT") || w.includes("INTERNAL_SECRET_MSG"));
+
+// 3) 429 retries and succeeds on retry
+const d3: number[] = [];
+const w3: string[] = [];
+let c3 = 0;
+const m3 = makeModule(async (url) => {
+  if (url.includes("oauth")) return new Response(JSON.stringify({ access_token: "t3", expires_in: 3600 }), { status: 200 });
+  c3 += 1;
+  if (c3 === 1) return new Response(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED" } }), { status: 429 });
+  return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+}, d3, w3);
+const r3 = await m3.sendToAll({ type: "test" });
+
+// 4) 401 refreshes OAuth token once and succeeds
+const d4: number[] = [];
+const w4: string[] = [];
+let oauth4 = 0;
+let fcm4 = 0;
+const authSeen4: string[] = [];
+const m4 = makeModule(async (url, init) => {
+  if (url.includes("oauth")) {
+    oauth4 += 1;
+    return new Response(JSON.stringify({ access_token: `acc-${oauth4}`, expires_in: 3600 }), { status: 200 });
+  }
+  fcm4 += 1;
+  authSeen4.push(new Headers(init?.headers).get("Authorization") ?? "");
+  if (fcm4 === 1) return new Response(JSON.stringify({ error: { status: "UNAUTHENTICATED" } }), { status: 401 });
+  return new Response(JSON.stringify({ name: "ok" }), { status: 200 });
+}, d4, w4);
+const r4 = await m4.sendToAll({ type: "test" });
+const caps4 = m4.capabilities("default");
+
+// 5) Permanent 404/UNREGISTERED does NOT retry
+const d5: number[] = [];
+const w5: string[] = [];
+let c5 = 0;
+const m5 = makeModule(async (url) => {
+  if (url.includes("oauth")) return new Response(JSON.stringify({ access_token: "t5", expires_in: 3600 }), { status: 200 });
+  c5 += 1;
+  return new Response(JSON.stringify({ error: { status: "UNREGISTERED" } }), { status: 404 });
+}, d5, w5);
+const r5 = await m5.sendToAll({ type: "test" });
+
+console.log(JSON.stringify({
+  case1: { r: r1, attempts: c1, delays: d1, cf: caps1.consecutive_failures },
+  case2: { r: r2, attempts: c2, delays: d2, warnings: w2, warnLeak, cf: caps2.consecutive_failures },
+  case3: { r: r3, attempts: c3, delays: d3 },
+  case4: { r: r4, oauthCalls: oauth4, fcmCalls: fcm4, authSeen: authSeen4, delays: d4, cf: caps4.consecutive_failures },
+  case5: { r: r5, attempts: c5, delays: d5 },
+}));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["case1"], {"r": {"enabled": True, "sent": 1, "failed": 0, "revoked": 0}, "attempts": 2, "delays": [1000], "cf": 0})
+        self.assertEqual(res["case2"]["r"], {"enabled": True, "sent": 0, "failed": 1, "revoked": 0})
+        self.assertEqual(res["case2"]["attempts"], 4)
+        self.assertEqual(res["case2"]["delays"], [1000, 5000, 30000])
+        self.assertEqual(res["case2"]["cf"], 1)
+        self.assertFalse(res["case2"]["warnLeak"])
+        self.assertTrue(any("503" in w and "UNAVAILABLE" in w for w in res["case2"]["warnings"]))
+        self.assertEqual(res["case3"], {"r": {"enabled": True, "sent": 1, "failed": 0, "revoked": 0}, "attempts": 2, "delays": [1000]})
+        self.assertEqual(res["case4"], {
+            "r": {"enabled": True, "sent": 1, "failed": 0, "revoked": 0},
+            "oauthCalls": 2,
+            "fcmCalls": 2,
+            "authSeen": ["Bearer acc-1", "Bearer acc-2"],
+            "delays": [],
+            "cf": 0,
+        })
+        self.assertEqual(res["case5"], {"r": {"enabled": True, "sent": 0, "failed": 0, "revoked": 1}, "attempts": 1, "delays": []})
+
 
 class FcmPushBrokerE2ETests(unittest.TestCase):
     """End-to-end HTTP, auth boundary, schema, and escalation tests against broker.remote-hub.ts."""
 
-    def _start_broker(self, extra_env: dict[str, str] | None = None) -> tuple[subprocess.Popen[str], str, Path, tempfile.TemporaryDirectory[str]]:
+    def _start_broker(
+        self,
+        extra_env: dict[str, str] | None = None,
+        *,
+        preload_path: Path | None = None,
+    ) -> tuple[subprocess.Popen[str], str, Path, tempfile.TemporaryDirectory[str]]:
         tmpdir = tempfile.TemporaryDirectory()
         db_path = Path(tmpdir.name) / "hub.db"
         _create_legacy_db(db_path)
@@ -683,8 +825,12 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
         }
         if extra_env:
             env.update(extra_env)
+        cmd = ["bun"]
+        if preload_path is not None:
+            cmd.extend(["--preload", str(preload_path)])
+        cmd.append(str(BROKER_PATH))
         proc = subprocess.Popen(
-            ["bun", str(BROKER_PATH)],
+            cmd,
             cwd=REPO_ROOT,
             env=env,
             stdout=subprocess.DEVNULL,
@@ -753,7 +899,7 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
             status, caps = self._req(base_url, "GET", "/api/push/capabilities")
             self.assertEqual(status, 200)
             self.assertEqual(caps["web_push"], {"enabled": True, "count": 0})
-            self.assertEqual(caps["fcm"], {"enabled": False, "active_devices": 0})
+            self.assertEqual(caps["fcm"], {"enabled": False, "active_devices": 0, "consecutive_failures": 0})
             self.assertNotIn("project_id", caps["fcm"])
 
             # Validation failures
@@ -855,7 +1001,7 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
         try:
             st, caps = self._req(base_url, "GET", "/api/push/capabilities")
             self.assertEqual(st, 200)
-            self.assertEqual(caps["fcm"], {"enabled": True, "project_id": "test-fcm-e2e", "active_devices": 0})
+            self.assertEqual(caps["fcm"], {"enabled": True, "project_id": "test-fcm-e2e", "active_devices": 0, "consecutive_failures": 0})
             self.assertNotIn("PRIVATE KEY", json.dumps(caps))
             self.assertNotIn("example.invalid", json.dumps(caps))
 
@@ -902,15 +1048,16 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
             self.assertEqual(st, 200)
             task_key = f"task:{task_id}"
 
-            # Off mode suppresses fcm_push escalation claims.
-            st, off_appr = self._req(base_url, "POST", "/api/approvals", {
+            # #379: When HubBot is NOT `off`, a muted (`off`) bot's approval card
+            # still claims fcm_push under HubBot.
+            st, off_appr_fronted = self._req(base_url, "POST", "/api/approvals", {
                 "requester_id": off_bot["id"],
                 "target_human_id": human["id"],
-                "title": "차단 승인",
-                "summary": "muted",
+                "title": "허브봇 대리 승인",
+                "summary": "fronted by hubbot",
             })
             self.assertEqual(st, 201)
-            off_key = f"approval:{off_appr['approval']['id']}"
+            off_fronted_key = f"approval:{off_appr_fronted['approval']['id']}"
 
             # Message alert still records hub_alert_dispatch_log / hub.alert_message_ids (#363 contract).
             st, msg = self._req(base_url, "POST", "/send-message", {
@@ -919,6 +1066,18 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
                 "text": "FCM 알림 로그 보존 확인",
             })
             self.assertIn(st, (200, 201))
+
+            # Turning HubBot `off` suppresses the muted bot's approval claims too.
+            st, _ = self._req(base_url, "PATCH", "/api/peers/hubbot", {"notify_mode": "off"})
+            self.assertEqual(st, 200)
+            st, off_appr_silent = self._req(base_url, "POST", "/api/approvals", {
+                "requester_id": off_bot["id"],
+                "target_human_id": human["id"],
+                "title": "차단 승인",
+                "summary": "muted",
+            })
+            self.assertEqual(st, 201)
+            off_silent_key = f"approval:{off_appr_silent['approval']['id']}"
 
             conn = sqlite3.connect(db_path)
             try:
@@ -938,8 +1097,13 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
                         "SELECT channel FROM escalation_dispatches WHERE object_key = ?", (task_key,)
                     ).fetchall()
                 ]
-                off_claims = conn.execute(
-                    "SELECT COUNT(*) FROM escalation_dispatches WHERE object_key = ?", (off_key,)
+                off_fronted_channels = [
+                    r[0] for r in conn.execute(
+                        "SELECT channel FROM escalation_dispatches WHERE object_key = ?", (off_fronted_key,)
+                    ).fetchall()
+                ]
+                off_silent_claims = conn.execute(
+                    "SELECT COUNT(*) FROM escalation_dispatches WHERE object_key = ?", (off_silent_key,)
                 ).fetchone()[0]
                 alert_log = conn.execute(
                     "SELECT kind FROM hub_alert_dispatch_log WHERE message_id = ?", (msg_id,)
@@ -949,13 +1113,199 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
 
             self.assertEqual(appr_channels, ["fcm_push"])
             self.assertEqual(task_channels, ["fcm_push"])
-            self.assertEqual(off_claims, 0)
+            self.assertEqual(off_fronted_channels, ["fcm_push"])
+            self.assertEqual(off_silent_claims, 0)
             self.assertIsNotNone(alert_log)
             st, snap = self._req(base_url, "GET", "/api/snapshot")
             self.assertEqual(st, 200)
             self.assertIn(msg_id, snap.get("hub", {}).get("alert_message_ids", []))
         finally:
             self._stop_broker(proc, tmpdir)
+
+    def test_muted_bot_decisions_and_incidents_dispatch_fcm_via_hubbot(self) -> None:
+        """#379 parity for FCM: muted bot decisions/outages ring once under HubBot; normal chat and HubBot=off stay silent."""
+        sa_json = _generate_ephemeral_service_account_json("test-fcm-379")
+        capture_dir = tempfile.TemporaryDirectory()
+        log_path = Path(capture_dir.name) / "fcm_calls.ndjson"
+        preload_path = Path(capture_dir.name) / "intercept_fcm.ts"
+        preload_path.write_text(
+            f"""
+import {{ appendFileSync }} from "node:fs";
+const LOG_PATH = {json.dumps(str(log_path))};
+const origFetch = globalThis.fetch;
+globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {{
+  const url = String(input);
+  if (url === "https://oauth2.googleapis.com/token") {{
+    return new Response(JSON.stringify({{ access_token: "mock-fcm-token", expires_in: 3600 }}), {{
+      status: 200,
+      headers: {{ "Content-Type": "application/json" }},
+    }});
+  }}
+  if (url.startsWith("https://fcm.googleapis.com/")) {{
+    appendFileSync(LOG_PATH, String(init?.body ?? "{{}}") + "\\n", "utf8");
+    return new Response(JSON.stringify({{ name: "projects/test-fcm-379/messages/mock" }}), {{ status: 200 }});
+  }}
+  return origFetch(input, init);
+}}) as typeof fetch;
+""",
+            encoding="utf-8",
+        )
+        proc, base_url, db_path, tmpdir = self._start_broker(
+            {"FCM_SERVICE_ACCOUNT_JSON": sa_json},
+            preload_path=preload_path,
+        )
+
+        def read_fcm_calls() -> list[dict]:
+            if not log_path.exists():
+                return []
+            lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            return [json.loads(ln)["message"] for ln in lines]
+
+        def wait_for_count(expected: int, timeout: float = 3.0) -> list[dict]:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                calls = read_fcm_calls()
+                if len(calls) >= expected:
+                    return calls
+                time.sleep(0.05)
+            return read_fcm_calls()
+
+        try:
+            st, _ = self._req(base_url, "POST", "/api/push/fcm/register", {
+                "device_id": "fcm-379-dev",
+                "token": "fcm-379-tok",
+                "privacy_mode": "preview",
+            })
+            self.assertEqual(st, 201)
+            st, human = self._req(base_url, "POST", "/api/peers", {"id": "ceo379", "role": "human", "alias": "CEO"})
+            self.assertEqual(st, 201)
+            st, muted_bot = self._req(base_url, "POST", "/api/peers", {"id": "muted379", "role": "worker", "alias": "MutedBot"})
+            self.assertEqual(st, 201)
+            st, _ = self._req(base_url, "PATCH", f"/api/peers/{muted_bot['id']}", {"notify_mode": "off"})
+            self.assertEqual(st, 200)
+            st, _ = self._req(base_url, "PATCH", "/api/peers/hubbot", {"notify_mode": "decisions"})
+            self.assertEqual(st, 200)
+
+            # Even with a recent human message in the muted bot's room, shouldHubBotFrontCard routes via HubBot.
+            st, _ = self._req(base_url, "POST", "/send-message", {
+                "from_id": human["id"],
+                "to_id": muted_bot["id"],
+                "text": "안녕",
+            })
+            self.assertIn(st, (200, 201))
+
+            # 1a) Muted bot decision card (POST /api/approvals) -> 1x FCM approval push under HubBot.
+            st, appr = self._req(base_url, "POST", "/api/approvals", {
+                "requester_id": muted_bot["id"],
+                "target_human_id": human["id"],
+                "title": "배포 승인",
+                "summary": "muted bot decision",
+            })
+            self.assertEqual(st, 201)
+            appr_id = str(appr["approval"]["id"])
+            calls = wait_for_count(1)
+            self.assertEqual(len(calls), 1, f"expected 1 FCM call for approval, got {calls}")
+            self.assertNotIn("notification", calls[0])
+            self.assertEqual(calls[0]["android"]["priority"], "HIGH")
+            self.assertEqual(calls[0]["data"]["type"], "approval")
+            self.assertEqual(calls[0]["data"]["approval_id"], appr_id)
+            self.assertEqual(calls[0]["data"]["room_id"], f"approval:{appr_id}")
+            self.assertIn("허브봇", calls[0]["data"].get("title", ""))
+            self.assertIn("MutedBot", calls[0]["data"].get("body", ""))
+
+            # 1b) Muted bot [승인요청] message -> 1x FCM approval push under HubBot (no duplicate message push).
+            st, _ = self._req(base_url, "POST", "/send-message", {
+                "from_id": muted_bot["id"],
+                "to_id": human["id"],
+                "text": "[승인요청] 예산 증액 확인\n100만원 추가 필요",
+            })
+            self.assertIn(st, (200, 201))
+            calls = wait_for_count(2)
+            time.sleep(0.2)
+            calls = read_fcm_calls()
+            self.assertEqual(len(calls), 2, f"expected exactly 1 FCM call for [승인요청], got {calls}")
+            self.assertEqual(calls[1]["data"]["type"], "approval")
+            self.assertIn("허브봇", calls[1]["data"].get("title", ""))
+
+            # 2a) Muted bot [장애] -> 1x FCM incident_open push under HubBot.
+            st, _ = self._req(base_url, "POST", "/send-message", {
+                "from_id": muted_bot["id"],
+                "to_id": human["id"],
+                "text": "[장애] fcm-muted-db\n응답 없음",
+            })
+            self.assertIn(st, (200, 201))
+            calls = wait_for_count(3)
+            time.sleep(0.2)
+            calls = read_fcm_calls()
+            self.assertEqual(len(calls), 3, f"expected 1 FCM call for [장애], got {calls}")
+            self.assertEqual(calls[2]["data"]["type"], "incident_open")
+            self.assertEqual(calls[2]["data"]["room_id"], "direct:hubbot")
+            self.assertIn("허브봇", calls[2]["data"].get("title", ""))
+            self.assertIn("MutedBot", calls[2]["data"].get("body", ""))
+
+            # 2b) Muted bot [장애해소] -> 1x FCM incident_resolve push under HubBot.
+            st, _ = self._req(base_url, "POST", "/send-message", {
+                "from_id": muted_bot["id"],
+                "to_id": human["id"],
+                "text": "[장애해소] fcm-muted-db\n정상 복구",
+            })
+            self.assertIn(st, (200, 201))
+            calls = wait_for_count(4)
+            time.sleep(0.2)
+            calls = read_fcm_calls()
+            self.assertEqual(len(calls), 4, f"expected 1 FCM call for [장애해소], got {calls}")
+            self.assertEqual(calls[3]["data"]["type"], "incident_resolve")
+            self.assertEqual(calls[3]["data"]["room_id"], "direct:hubbot")
+            self.assertIn("허브봇", calls[3]["data"].get("title", ""))
+            self.assertIn("MutedBot", calls[3]["data"].get("body", ""))
+
+            # 3) Muted bot normal message -> 0 additional FCM pushes.
+            st, _ = self._req(base_url, "POST", "/send-message", {
+                "from_id": muted_bot["id"],
+                "to_id": human["id"],
+                "text": "일반 채팅 메시지 (무음이어야 함)",
+            })
+            self.assertIn(st, (200, 201))
+            time.sleep(0.3)
+            self.assertEqual(len(read_fcm_calls()), 4, "muted bot normal message must not trigger FCM")
+
+            # 4) HubBot off + muted bot -> 0 additional FCM pushes for approval, [승인요청], [장애], [장애해소], normal chat.
+            st, _ = self._req(base_url, "PATCH", "/api/peers/hubbot", {"notify_mode": "off"})
+            self.assertEqual(st, 200)
+            st, silent_appr = self._req(base_url, "POST", "/api/approvals", {
+                "requester_id": muted_bot["id"],
+                "target_human_id": human["id"],
+                "title": "무음 승인",
+                "summary": "hubbot off",
+            })
+            self.assertEqual(st, 201)
+            for txt in (
+                "[승인요청] 무음 신호\n안 울려야 함",
+                "[장애] fcm-both-off\n안 울려야 함",
+                "[장애해소] fcm-both-off\n안 울려야 함",
+                "둘 다 꺼짐 일반 채팅",
+            ):
+                st, _ = self._req(base_url, "POST", "/send-message", {
+                    "from_id": muted_bot["id"],
+                    "to_id": human["id"],
+                    "text": txt,
+                })
+                self.assertIn(st, (200, 201))
+            time.sleep(0.3)
+            self.assertEqual(len(read_fcm_calls()), 4, "HubBot off + muted bot must send 0 FCM pushes")
+
+            conn = sqlite3.connect(db_path)
+            try:
+                silent_claims = conn.execute(
+                    "SELECT COUNT(*) FROM escalation_dispatches WHERE object_key = ?",
+                    (f"approval:{silent_appr['approval']['id']}",),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(silent_claims, 0)
+        finally:
+            self._stop_broker(proc, tmpdir)
+            capture_dir.cleanup()
 
 
 if __name__ == "__main__":

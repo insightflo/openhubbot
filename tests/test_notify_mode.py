@@ -349,10 +349,11 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         finally:
             conn.close()
 
-        # Now switch to off -> blocks both approval SSE and WebPush claim!
-        self.req("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "off"})
-        ev_p, _, _ = alerts.next_event()
-        self.assertEqual(ev_p, "alert_peers")
+        # With HubBot off too, nobody rings: no approval SSE and no WebPush claim.
+        for peer in (bot_id, "hubbot"):
+            self.req("PATCH", f"/api/peers/{peer}", {"notify_mode": "off"})
+            ev_p, _, _ = alerts.next_event()
+            self.assertEqual(ev_p, "alert_peers")
 
         blocked_appr = self.req("POST", "/api/approvals", {
             "requester_id": bot_id, "target_human_id": human_id, "title": "끔 상태 승인", "summary": "blocked",
@@ -537,19 +538,36 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         self.assertEqual(len(resolved_list), 1)
         self.assertEqual(resolved_list[0]["resolved_by"], bot_b)
 
+    def test_muted_bot_outage_rings_under_hubbot(self) -> None:
+        human_id = self._create_human()
+        muted = self._create_bot("MutedBot")
+        self.req("PATCH", f"/api/peers/{muted}", {"notify_muted": True})
+        self.req("PATCH", "/api/peers/hubbot", {"notify_mode": "decisions"})
+        alerts = self.open_alerts()
+        for text in ("[장애] 결제\n응답 없음", "[장애해소] 결제\n정상"):
+            self.req("POST", "/api/messages", {"from_id": muted, "to_id": human_id, "text": text}, status=201)
+            ev, payload, _ = alerts.next_event()
+            head, detail = text.split("\n")
+            self.assertEqual((ev, payload["from_id"]), ("message", "hubbot"))
+            self.assertEqual(payload["text"], f"{head}\n보고한 봇: MutedBot\n{detail}")
+        # Everything else the muted bot says stays silent.
+        self.req("POST", "/api/messages", {"from_id": muted, "to_id": human_id, "text": "작업을 마쳤습니다."}, status=201)
+        alerts.assert_no_event(0.3)
+
     def test_muted_bot_cannot_swallow_incident(self) -> None:
         human_id = self._create_human()
         muted = self._create_bot("MutedBot")
         audible = self._create_bot("AudibleBot")
         self.req("PATCH", f"/api/peers/{muted}", {"notify_mode": "off"})
         self.req("PATCH", f"/api/peers/{audible}", {"notify_mode": "decisions"})
+        self.req("PATCH", "/api/peers/hubbot", {"notify_mode": "off"})
         alerts = self.open_alerts()
         self.req("POST", "/api/messages", {"from_id": muted, "to_id": human_id, "text": "[장애] 결제"}, status=201)
         alerts.assert_no_event(0.25)
         self.assertEqual(self.req("GET", "/api/incidents")["incidents"], [])
         self.req("POST", "/api/messages", {"from_id": audible, "to_id": human_id, "text": "[장애] 결제"}, status=201)
         ev, payload, _ = alerts.next_event()
-        self.assertEqual((ev, payload["text"]), ("message", "[장애] 결제\n보고한 봇: AudibleBot"))
+        self.assertEqual((ev, payload["from_id"], payload["text"]), ("message", audible, "[장애] 결제"))
 
     def test_hubbot_off_leaves_the_reporting_bot_ringing(self) -> None:
         human_id = self._create_human()
@@ -564,18 +582,40 @@ class NotifyModeIntegrationTests(NotifyModeBrokerCase):
         ev, payload, _ = alerts.next_event()
         self.assertEqual((payload["id"], payload["from_id"]), (card["relay_message_id"], bot))
 
-    def test_muted_bot_card_stays_in_its_own_room(self) -> None:
+    def test_muted_bot_card_rings_under_hubbot(self) -> None:
         human_id = self._create_human()
         bot = self._create_bot("MutedBot")
         self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "off"})
+        self.req("PATCH", "/api/peers/hubbot", {"notify_mode": "decisions"})
+        # The human just wrote to the bot: its own card would not ring, so HubBot still asks.
+        self.req("POST", "/api/messages", {"from_id": human_id, "to_id": bot, "text": "진행해 줘"}, status=201)
+        alerts = self.open_alerts()
+        card = self.req("POST", "/api/approvals", {"requester_id": bot, "title": "배포"}, status=201)["approval"]
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual((ev, payload["id"], payload["from_id"], payload["room_id"]),
+                         ("message", card["relay_message_id"], "hubbot", "direct:hubbot"))
+        self.assertIn("요청한 봇: MutedBot", payload["text"])
+        self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "[승인요청] 이전할까요?"})
+        ev, payload, _ = alerts.next_event()
+        self.assertEqual(payload["from_id"], "hubbot")
+        alerts.assert_no_event(0.3)
+
+    def test_card_is_silent_when_bot_and_hubbot_are_both_muted(self) -> None:
+        self._create_human()
+        bot = self._create_bot("MutedBot")
+        self.req("PATCH", f"/api/peers/{bot}", {"notify_mode": "off"})
+        self.req("PATCH", "/api/peers/hubbot", {"notify_mode": "off"})
         alerts = self.open_alerts()
         self.req("POST", "/api/approvals", {"requester_id": bot, "title": "배포"}, status=201)
-        self.req("POST", "/send-message", {"from_id": bot, "to_id": human_id, "text": "[승인요청] 배포할까요?"})
         alerts.assert_no_event(0.3)
-        messages = self.req("GET", "/api/messages?limit=50")["messages"]
-        self.assertEqual({m["from_id"] for m in messages}, {bot})
-        rooms = {a["relay_room_id"] for a in self.req("GET", "/api/approvals?status=pending")["approvals"]}
-        self.assertNotIn("direct:hubbot", rooms)
+
+    def test_unmute_returns_to_the_mode_before_muting(self) -> None:
+        bot = self._create_bot("ToggleBot")
+        for target in (bot, "hubbot"):
+            self.req("PATCH", f"/api/peers/{target}", {"notify_mode": "decisions"})
+            for muted, mode in ((False, "decisions"), (True, "off"), (True, "off"), (False, "decisions")):
+                res = self.req("PATCH", f"/api/peers/{target}", {"notify_muted": muted})
+                self.assertEqual(res["notify_mode"], mode)
 
     def test_marker_named_inside_a_sentence_is_not_a_request(self) -> None:
         human_id = self._create_human()

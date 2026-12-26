@@ -56,6 +56,7 @@ export interface FcmCapabilities {
   enabled: boolean;
   project_id?: string;
   active_devices: number;
+  consecutive_failures: number;
 }
 
 export interface FcmRegisterResult {
@@ -78,6 +79,8 @@ export interface FcmPushDeps {
   fcmBaseUrl?: string;
   nowMs?: () => number;
   warn?: (message: string) => void;
+  retryDelaysMs?: number[];
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface FcmServiceAccountConfig {
@@ -106,6 +109,7 @@ const DEFAULT_FCM_BASE_URL = "https://fcm.googleapis.com";
 const FCM_OAUTH_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 const OAUTH_EXPIRY_SAFETY_MS = 60_000;
 const OAUTH_DEFAULT_TTL_SEC = 3600;
+const DEFAULT_RETRY_DELAYS_MS = [1_000, 5_000, 30_000];
 const DEVICE_ID_RE = /^[A-Za-z0-9._:-]+$/;
 const DEVICE_ID_MAX_LEN = 128;
 const TOKEN_MAX_LEN = 4096;
@@ -370,6 +374,44 @@ export function shouldRevokeTokenFromFcmError(status: number, bodyText: string):
   return false;
 }
 
+function isTransientFcmStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+function extractFcmErrorCode(bodyText: string): string {
+  if (!bodyText) return "";
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+    const err = (parsed as Record<string, unknown>).error;
+    if (!err || typeof err !== "object" || Array.isArray(err)) return "";
+    const errObj = err as Record<string, unknown>;
+    if (Array.isArray(errObj.details)) {
+      for (const detail of errObj.details) {
+        if (!detail || typeof detail !== "object" || Array.isArray(detail)) continue;
+        const code = (detail as Record<string, unknown>).errorCode;
+        if (typeof code === "string" && /^[A-Z0-9_]+$/.test(code)) return code;
+      }
+    }
+    if (typeof errObj.status === "string" && /^[A-Z0-9_]+$/.test(errObj.status)) return errObj.status;
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+class OAuthExchangeError extends Error {
+  readonly transient: boolean;
+  readonly status?: number;
+
+  constructor(message: string, transient: boolean, status?: number) {
+    super(message);
+    this.name = "OAuthExchangeError";
+    this.transient = transient;
+    this.status = status;
+  }
+}
+
 export function createFcmPushModule(deps: FcmPushDeps) {
   const { db } = deps;
   const env = deps.env ?? process.env;
@@ -378,12 +420,15 @@ export function createFcmPushModule(deps: FcmPushDeps) {
   const fcmBaseUrl = (deps.fcmBaseUrl ?? DEFAULT_FCM_BASE_URL).trim().replace(/\/+$/, "");
   const nowMs = deps.nowMs ?? (() => Date.now());
   const warn = deps.warn ?? ((msg: string) => console.warn(msg));
+  const retryDelaysMs = deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   ensureFcmDeviceTokensSchema(db);
 
   const config = loadServiceAccountConfig(env, warn);
   let cachedAccessToken: CachedAccessToken | null = null;
   let inFlightTokenPromise: Promise<string> | null = null;
+  let consecutiveFailures = 0;
 
   function isEnabled(): boolean {
     return config !== null;
@@ -424,21 +469,30 @@ export function createFcmPushModule(deps: FcmPushDeps) {
           grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
           assertion,
         });
-        const resp = await fetchImpl(tokenUrl, {
-          method: "POST",
-          signal: AbortSignal.timeout(10_000),
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: form.toString(),
-        });
+        let resp: Response;
+        try {
+          resp = await fetchImpl(tokenUrl, {
+            method: "POST",
+            signal: AbortSignal.timeout(10_000),
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: form.toString(),
+          });
+        } catch {
+          throw new OAuthExchangeError("FCM OAuth token exchange network error", true);
+        }
         if (!resp.ok) {
-          throw new Error(`FCM OAuth token exchange failed (HTTP ${resp.status})`);
+          throw new OAuthExchangeError(
+            `FCM OAuth token exchange failed (HTTP ${resp.status})`,
+            isTransientFcmStatus(resp.status),
+            resp.status,
+          );
         }
         const json = await resp.json() as Record<string, unknown>;
         const accessToken = typeof json.access_token === "string" ? json.access_token.trim() : "";
         if (!accessToken) {
-          throw new Error("FCM OAuth token exchange returned empty access_token");
+          throw new OAuthExchangeError("FCM OAuth token exchange returned empty access_token", false);
         }
         const expiresInRaw = Number(json.expires_in);
         const expiresInSec = Number.isFinite(expiresInRaw) && expiresInRaw > 0
@@ -457,6 +511,27 @@ export function createFcmPushModule(deps: FcmPushDeps) {
     return inFlightTokenPromise;
   }
 
+  async function getAccessTokenWithRetry(): Promise<string> {
+    let retryIdx = 0;
+    while (true) {
+      try {
+        return await getAccessToken();
+      } catch (err) {
+        const transient = err instanceof OAuthExchangeError ? err.transient : true;
+        if (transient && retryIdx < retryDelaysMs.length) {
+          await sleep(retryDelaysMs[retryIdx]);
+          retryIdx += 1;
+          continue;
+        }
+        const statusInfo = err instanceof OAuthExchangeError && err.status !== undefined
+          ? `status=${err.status}`
+          : "error=network";
+        warn(`[fcm] OAuth2 token exchange failed after ${retryIdx + 1} attempts (${statusInfo})`);
+        throw err;
+      }
+    }
+  }
+
   function countActiveDevices(hubId?: string): number {
     const cleanHubId = normalizeHubId(hubId);
     const row = db.query(
@@ -468,12 +543,13 @@ export function createFcmPushModule(deps: FcmPushDeps) {
   function capabilities(hubId?: string): FcmCapabilities {
     const active_devices = countActiveDevices(hubId);
     if (!config) {
-      return { enabled: false, active_devices };
+      return { enabled: false, active_devices, consecutive_failures: consecutiveFailures };
     }
     return {
       enabled: true,
       project_id: config.projectId,
       active_devices,
+      consecutive_failures: consecutiveFailures,
     };
   }
 
@@ -654,9 +730,9 @@ export function createFcmPushModule(deps: FcmPushDeps) {
 
     let accessToken: string;
     try {
-      accessToken = await getAccessToken();
+      accessToken = await getAccessTokenWithRetry();
     } catch {
-      warn("[fcm] failed to obtain OAuth2 access token; skipping send batch");
+      consecutiveFailures += 1;
       return { enabled: true, sent: 0, failed: rows.length, revoked: 0 };
     }
 
@@ -667,35 +743,60 @@ export function createFcmPushModule(deps: FcmPushDeps) {
     let revoked = 0;
 
     await Promise.all(rows.map(async (row) => {
-      try {
-        const data = buildFcmDataPayload(row, { ...payload, hub_id: hubId }, sentAtIso);
-        const resp = await fetchImpl(endpoint, {
-          method: "POST",
-          signal: AbortSignal.timeout(10_000),
-          headers: {
-            "Authorization": `Bearer ${accessToken}`,
-            "Content-Type": "application/json",
+      const data = buildFcmDataPayload(row, { ...payload, hub_id: hubId }, sentAtIso);
+      const bodyJson = JSON.stringify({
+        message: {
+          token: row.token,
+          data,
+          android: {
+            priority: "HIGH",
           },
-          body: JSON.stringify({
-            message: {
-              token: row.token,
-              data,
-              android: {
-                priority: "HIGH",
-              },
+        },
+      });
+      let rowAccessToken = accessToken;
+      let refreshed401 = false;
+      let retryIdx = 0;
+
+      while (true) {
+        try {
+          const resp = await fetchImpl(endpoint, {
+            method: "POST",
+            signal: AbortSignal.timeout(10_000),
+            headers: {
+              "Authorization": `Bearer ${rowAccessToken}`,
+              "Content-Type": "application/json",
             },
-          }),
-        });
-        const updateIso = new Date(nowMs()).toISOString();
-        if (resp.ok) {
-          db.run(
-            "UPDATE fcm_device_tokens SET last_sent_at = ?, updated_at = ? WHERE id = ?",
-            [updateIso, updateIso, row.id],
-          );
-          sent += 1;
-        } else {
-          if (resp.status === 401 && cachedAccessToken?.accessToken === accessToken) {
-            cachedAccessToken = null;
+            body: bodyJson,
+          });
+          const updateIso = new Date(nowMs()).toISOString();
+          if (resp.ok) {
+            db.run(
+              "UPDATE fcm_device_tokens SET last_sent_at = ?, updated_at = ? WHERE id = ?",
+              [updateIso, updateIso, row.id],
+            );
+            sent += 1;
+            consecutiveFailures = 0;
+            return;
+          }
+          if (resp.status === 401) {
+            if (cachedAccessToken?.accessToken === rowAccessToken) {
+              cachedAccessToken = null;
+            }
+            if (!refreshed401) {
+              refreshed401 = true;
+              try {
+                rowAccessToken = await getAccessTokenWithRetry();
+              } catch {
+                failed += 1;
+                consecutiveFailures += 1;
+                return;
+              }
+              continue;
+            }
+            warn("[fcm] send failed (status=401 after token refresh)");
+            failed += 1;
+            consecutiveFailures += 1;
+            return;
           }
           const errText = await resp.text().catch(() => "");
           if (shouldRevokeTokenFromFcmError(resp.status, errText)) {
@@ -704,12 +805,30 @@ export function createFcmPushModule(deps: FcmPushDeps) {
               [updateIso, updateIso, row.id],
             );
             revoked += 1;
-          } else {
-            failed += 1;
+            return;
           }
+          if (isTransientFcmStatus(resp.status) && retryIdx < retryDelaysMs.length) {
+            await sleep(retryDelaysMs[retryIdx]);
+            retryIdx += 1;
+            continue;
+          }
+          const errCode = extractFcmErrorCode(errText);
+          const detail = errCode ? `status=${resp.status}, errorCode=${errCode}` : `status=${resp.status}`;
+          warn(`[fcm] send failed after ${retryIdx + 1} attempts (${detail})`);
+          failed += 1;
+          consecutiveFailures += 1;
+          return;
+        } catch {
+          if (retryIdx < retryDelaysMs.length) {
+            await sleep(retryDelaysMs[retryIdx]);
+            retryIdx += 1;
+            continue;
+          }
+          warn(`[fcm] send failed after ${retryIdx + 1} attempts (error=network)`);
+          failed += 1;
+          consecutiveFailures += 1;
+          return;
         }
-      } catch {
-        failed += 1;
       }
     }));
 
