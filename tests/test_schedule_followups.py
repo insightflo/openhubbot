@@ -379,6 +379,11 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
     def test_no_answer_is_tried_again_and_nothing_is_lost(self) -> None:
         when = local(hours=9)
         self.look(lambda _b: None, f"{when} 점검")
+        for _ in range(4):  # the provider stays over its limit for a while
+            seen = len(self.engine.asked)
+            self.sqlite_exec("UPDATE schedule_followup_cursors SET next_at = ''")
+            _wait_for(lambda: len(self.engine.asked) > seen, description="another try")
+            self.settle(0.1)
         self.assertEqual(self.slots(), [])
         self.engine.answer = lambda b: [self.item(b, f"{when} 점검", when)]
         self.sqlite_exec("UPDATE schedule_followup_cursors SET next_at = ''")
