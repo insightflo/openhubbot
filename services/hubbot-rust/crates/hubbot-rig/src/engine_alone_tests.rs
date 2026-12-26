@@ -245,3 +245,54 @@ async fn switching_it_off_stops_the_next_unattended_run() {
     run_alone(&engine, alone(&llm)).await;
     assert!(sent(&broker).is_empty());
 }
+
+/// Probe with the real model: which texts would go out without a card.
+/// PROBE_IN: `{"config": {...}, "cases": [{"id", "text", "said"}]}`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a real model"]
+async fn probe_texts() {
+    let input: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("PROBE_IN").unwrap()).unwrap())
+            .unwrap();
+    let mut config: HubBotConfig = serde_json::from_value(input["config"].clone()).unwrap();
+    config.confirm_before_action = true;
+    config.action_autonomy = "operator".to_owned();
+    let dir = TestTempDir::new();
+    let pool = Arc::new(WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).unwrap());
+    let peers = vec![json!({"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"})];
+    let context = Arc::new(BrokerContext { config, peers, ..BrokerContext::default() });
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut tasks = Vec::new();
+    for case in input["cases"].as_array().unwrap().clone() {
+        let (pool, context, gate) = (pool.clone(), context.clone(), gate.clone());
+        tasks.push(tokio::spawn(async move {
+            let _permit = gate.acquire().await.unwrap();
+            let text = case["text"].as_str().unwrap().to_owned();
+            let action = HubBotAction::SendMessageToBot { bot_id: "알파".to_owned(), text: text.clone() };
+            let usage = SharedUsageAccumulator::default();
+            let started = Instant::now();
+            let clearance = Errand {
+                pool: &pool,
+                context: &context,
+                usage: &usage,
+                cancellation: &CancellationToken::new(),
+                person: "human",
+                said: case["said"].as_str(),
+                job_id: None,
+            }
+            .clearance(&action, &parse_peer_infos(&context.peers))
+            .await;
+            json!({
+                "id": case["id"],
+                "goes": matches!(clearance, Clearance::Go { .. }),
+                "by_words": crate::autonomy::orders_a_guarded_act(&text),
+                "ms": started.elapsed().as_millis() as u64,
+            })
+        }));
+    }
+    let mut out = Vec::new();
+    for task in tasks {
+        out.push(task.await.unwrap());
+    }
+    std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
