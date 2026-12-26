@@ -30,8 +30,10 @@ const HORIZON_MS = 366 * DAY_MS;
 /** Too close to register: the bot is already on it. */
 const MIN_LEAD_MS = 10 * MINUTE_MS;
 const SAME_TIME_MS = 5 * MINUTE_MS;
+/** A provider that is down or over its limit must not cost a deadline: about five hours of tries. */
 const RETRY_BASE_MS = 5 * MINUTE_MS;
-const MAX_ATTEMPTS = 3;
+const RETRY_MAX_MS = 60 * MINUTE_MS;
+const MAX_ATTEMPTS = 8;
 const MAX_REPORTS = 20;
 const MAX_LEDGER = 12;
 const MAX_ITEMS = 8;
@@ -537,7 +539,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         if (raw === null) {
           const attempts = getCursor(bot.id).attempts + 1;
           saveCursor(bot.id, attempts < MAX_ATTEMPTS
-            ? { attempts, next_at: iso(Date.now() + RETRY_BASE_MS * 2 ** (attempts - 1)) }
+            ? { attempts, next_at: iso(Date.now() + Math.min(RETRY_BASE_MS * 2 ** (attempts - 1), RETRY_MAX_MS)) }
             : { ...look.cursor, attempts: 0, next_at: "" });
           return { checked: 1 };
         }
