@@ -469,6 +469,7 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .split(['\n', '.', '!', ';', '。'])
         .flat_map(|line| line.split_inclusive('?'))
         .map(str::trim)
+        .filter(|line| !is_a_list_of_bans(line))
         .find(|line| {
             line.split(CLAUSE_ENDS)
                 .any(|clause| NEVER.iter().any(|word| clause.contains(word)) && !forbids_ko(clause))
@@ -477,6 +478,14 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
                 || orders_in_english(line)
         })
         .map(str::to_owned)
+}
+
+/// "- 금지: main 수정, git push --force".
+fn is_a_list_of_bans(line: &str) -> bool {
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    ["금지:", "금지 :", "금지사항", "금지 사항"]
+        .iter()
+        .any(|head| line.starts_with(head))
 }
 
 /// The verb closes a Korean clause, so what turns it into a ban or a question
@@ -492,10 +501,10 @@ fn orders_in_korean(line: &str) -> bool {
                 .find_map(|particle| rest.strip_prefix(particle))
                 .unwrap_or(rest)
                 .trim_matches(|c: char| !c.is_alphanumeric());
-            if rest.is_empty() {
-                // Only the act, as a step ("- 기존 글 삭제") or in a list, whose
-                // last word may forbid all of it ("배포, 삭제는 하지 마세요").
-                return !forbids_ko(after) && !forbids_ko(line);
+            if after.trim().is_empty() {
+                // Only the act, as a step: "- 기존 글 삭제". In the middle of a
+                // list ("조회·구독·좋아요") a bare word orders nothing.
+                return !forbids_ko(line);
             }
             DO_IT_KO.iter().any(|verb| rest.starts_with(verb)) && !forbids_ko(clause)
         })
@@ -705,6 +714,9 @@ mod tests {
             "배포해도 될까요?",
             "배포, 삭제, 결제는 하지 마세요",
             "배포·재시작 금지",
+            "- 금지: main 수정, git push --force",
+            "조회·구독·좋아요와 배포·주간 지표를 표로 정리해 주세요",
+            "성과 데이터(블로그·구독·유튜브 등)를 모아 주세요",
             "하위 에이전트는 새로 만들지 마세요",
             "각 봇이 맡은 일을 표로 정리해 주세요",
             "--force도 절대 사용 금지입니다",
