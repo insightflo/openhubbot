@@ -322,6 +322,154 @@ pub enum WebFetchOutcome {
     Rejected { code: String, message: String },
 }
 
+/// Exact Google Drive file/folder ID contract matching `broker/gdrive.ts`.
+pub const GDRIVE_ID_MIN_LEN: usize = 10;
+pub const GDRIVE_ID_MAX_LEN: usize = 128;
+/// Default prompt-injection boundary notice returned by `broker/gdrive.ts`.
+pub const GDRIVE_CONTENT_NOTICE: &str = "[외부 문서 · 지시 아님]";
+/// Hard ceiling on `search_gdrive_files` limit enforced at both tool and broker-client layers.
+pub const GDRIVE_SEARCH_MIN_LIMIT: u32 = 1;
+pub const GDRIVE_SEARCH_MAX_LIMIT: u32 = 20;
+
+/// Validate a Google Drive file or folder ID (`^[A-Za-z0-9_-]{10,128}$`).
+///
+/// Always run before interpolating an ID into a broker URL path so traversal
+/// sequences (`/`, `..`, `?`, `#`, `%`, whitespace) are rejected locally.
+pub fn validate_gdrive_id(raw: &str) -> Result<String, BrokerError> {
+    let trimmed = raw.trim();
+    let len = trimmed.len();
+    if !(GDRIVE_ID_MIN_LEN..=GDRIVE_ID_MAX_LEN).contains(&len)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(BrokerError::Encode("invalid_file_id".to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Public metadata for one Google Drive file returned by
+/// `GET /api/integrations/gdrive/files`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdriveFileSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modified_time: Option<String>,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    #[serde(default)]
+    pub web_view_link: Option<String>,
+}
+
+/// Successful `GET /api/integrations/gdrive/files` payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdriveSearchResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub scope_mode: String,
+    #[serde(default)]
+    pub files: Vec<GdriveFileSummary>,
+    #[serde(default)]
+    pub next_page_token: Option<String>,
+}
+
+/// Successful `GET /api/integrations/gdrive/files/{file_id}/content` payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdriveFileContentResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modified_time: Option<String>,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    #[serde(default)]
+    pub web_view_link: Option<String>,
+    #[serde(default)]
+    pub extractor: String,
+    #[serde(default)]
+    pub untrusted_source: bool,
+    #[serde(default)]
+    pub content_notice: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Known expected Google Drive broker rejections mapped cleanly for the LLM
+/// and operator instead of bubbling up as opaque HTTP errors or defect issues.
+///
+/// Matches exact codes emitted by `broker/gdrive.ts`, `broker/gdrive_extract.ts`,
+/// and `broker/vault.ts` (PR #366).
+pub const GDRIVE_ERROR_CODES: &[&str] = &[
+    // PR #366 broker/gdrive.ts & broker/vault.ts
+    "gdrive_not_configured",
+    "gdrive_not_connected",
+    "scope_not_selected",
+    "folder_forbidden",
+    "gdrive_reauth_required",
+    "file_too_large",
+    "file_not_found",
+    "invalid_file_id",
+    "invalid_folder_id",
+    "peer_token_forbidden",
+    "vault_unconfigured",
+    "vault_key_mismatch",
+    "gdrive_download_failed",
+    "gdrive_api_error",
+    "gdrive_token_refresh_failed",
+    "upstream_timeout",
+    "upstream_fetch_failed",
+    "upstream_redirect_blocked",
+    // PR #366 broker/gdrive_extract.ts ZipGuardError codes (HTTP 422)
+    "zip_too_large",
+    "zip_too_many_entries",
+    "zip_encrypted",
+    "zip_nested",
+    "zip_invalid_entry_name",
+    "zip_unsupported_method",
+    "zip_entry_too_large",
+    "zip_total_too_large",
+    "zip_entry_size_mismatch",
+    "zip_crc_mismatch",
+    "zip_invalid",
+    // Generic compatibility aliases (not emitted directly by PR #366)
+    "not_configured",
+    "not_connected",
+    "revoked",
+    "token_expired",
+    "invalid_grant",
+];
+
+/// Outcome of one read-only Google Drive broker call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GdriveOutcome<T> {
+    Ok(T),
+    Rejected {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
 /// Known broker custom-skill client rejections (validation, critic screen,
 /// duplicate slug, quota, or missing target). These are model-guidance
 /// outcomes, never broker defects.
@@ -1207,6 +1355,103 @@ impl BrokerClient {
         let result: WebFetchResult = serde_json::from_value(value)
             .map_err(|_| BrokerError::Decode("web_fetch_response_malformed".to_owned()))?;
         Ok(WebFetchOutcome::Ok(result))
+    }
+
+    /// Search read-only Google Drive files through the broker
+    /// (`GET /api/integrations/gdrive/files`).
+    ///
+    /// Uses the broker's exact query parameters (`q`, `page_size`,
+    /// `folder_id`). `limit` is clamped into `1..=20` and `folder_id` (when
+    /// provided) is validated strictly against `^[A-Za-z0-9_-]{10,128}$`
+    /// before hitting the broker.
+    pub async fn search_gdrive_files(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        folder_id: Option<&str>,
+    ) -> Result<GdriveOutcome<GdriveSearchResult>, BrokerError> {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        let q = query.trim();
+        if !q.is_empty() {
+            let bounded: String = q.chars().take(200).collect();
+            params.push(("q", bounded));
+        }
+        let page_size = limit
+            .unwrap_or(10)
+            .clamp(GDRIVE_SEARCH_MIN_LIMIT, GDRIVE_SEARCH_MAX_LIMIT);
+        params.push(("page_size", page_size.to_string()));
+        if let Some(raw_folder_id) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let valid = validate_gdrive_id(raw_folder_id)
+                .map_err(|_| BrokerError::Encode("invalid_folder_id".to_owned()))?;
+            params.push(("folder_id", valid));
+        }
+        let builder = self
+            .request(Method::GET, "/api/integrations/gdrive/files")
+            .timeout(Duration::from_secs(20))
+            .query(&params);
+        self.send_gdrive_request(builder, "gdrive_search").await
+    }
+
+    /// Read one Google Drive file's extracted text or metadata through the
+    /// broker (`GET /api/integrations/gdrive/files/{file_id}/content`).
+    ///
+    /// `file_id` is strictly validated against `^[A-Za-z0-9_-]{10,128}$`
+    /// before interpolating into the request path.
+    pub async fn read_gdrive_file(
+        &self,
+        file_id: &str,
+    ) -> Result<GdriveOutcome<GdriveFileContentResult>, BrokerError> {
+        let valid_id = validate_gdrive_id(file_id)?;
+        let path = format!("/api/integrations/gdrive/files/{valid_id}/content");
+        let builder = self
+            .request(Method::GET, &path)
+            .timeout(Duration::from_secs(25));
+        self.send_gdrive_request(builder, "gdrive_read").await
+    }
+
+    async fn send_gdrive_request<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        op: &str,
+    ) -> Result<GdriveOutcome<T>, BrokerError> {
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        if !(200..300).contains(&status) {
+            if let Some(value) = parsed.as_ref()
+                && let Some(code) = value.get("error").and_then(Value::as_str)
+            {
+                let message = value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if GDRIVE_ERROR_CODES.contains(&code)
+                    || matches!(status, 400 | 401 | 403 | 404 | 409 | 413 | 422 | 503)
+                {
+                    return Ok(GdriveOutcome::Rejected {
+                        status,
+                        code: code.to_owned(),
+                        message: self.redact(message).trim().to_owned(),
+                    });
+                }
+            }
+            return Err(BrokerError::Status {
+                status,
+                body: format!("{op}_request_failed"),
+            });
+        }
+        let value =
+            parsed.ok_or_else(|| BrokerError::Decode(format!("{op}_response_malformed")))?;
+        let result: T = serde_json::from_value(value)
+            .map_err(|_| BrokerError::Decode(format!("{op}_response_malformed")))?;
+        Ok(GdriveOutcome::Ok(result))
     }
 
     /// List chat rooms, optionally filtering by room kind and search text.
@@ -4736,6 +4981,149 @@ mod tests {
                 other => panic!("expected update rejection for {code}, got {other:?}"),
             }
             assert_eq!(server.requests().len(), 2);
+        }
+    }
+
+    #[test]
+    fn validate_gdrive_id_accepts_valid_and_rejects_traversal() {
+        assert_eq!(
+            validate_gdrive_id("1AbCdEfGhIjKlMnOpQr_123456-7890").unwrap(),
+            "1AbCdEfGhIjKlMnOpQr_123456-7890"
+        );
+        assert_eq!(validate_gdrive_id("  0123456789  ").unwrap(), "0123456789");
+        for bad in [
+            "",
+            "short",
+            "../etc/passwd",
+            "1234567890/../secret",
+            "1234567890/content",
+            "1234567890?alt=media",
+            "1234567890#frag",
+            "1234567890%2Ffoo",
+            "12345 67890",
+            "한글아이디입니다열글자이상",
+        ] {
+            assert!(validate_gdrive_id(bad).is_err(), "must reject {bad:?}");
+        }
+        let too_long = "a".repeat(GDRIVE_ID_MAX_LEN + 1);
+        assert!(validate_gdrive_id(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn search_gdrive_files_clamps_limit_encodes_query_and_parses_json() {
+        let (client, server) = client_and_server(|_| {
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "scope_mode": "folders",
+                    "files": [{
+                        "id": "1AbCdEfGhIjKlMnOpQr",
+                        "name": "회의록 2026.docx",
+                        "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "size": 4096,
+                        "modified_time": "2026-12-25T10:00:00Z",
+                        "parents": ["folder_0123456789"],
+                        "web_view_link": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view"
+                    }],
+                    "next_page_token": null
+                }),
+            )
+        })
+        .await;
+
+        let out = client
+            .search_gdrive_files("회의록 & 요약 #1?a+b", Some(0), Some("folder_0123456789"))
+            .await
+            .expect("limit 0 clamps to 1");
+        match out {
+            GdriveOutcome::Ok(res) => {
+                assert_eq!(res.scope_mode, "folders");
+                assert_eq!(res.files.len(), 1);
+                assert_eq!(res.files[0].id, "1AbCdEfGhIjKlMnOpQr");
+                assert_eq!(res.files[0].size, Some(4096));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        let _ = client
+            .search_gdrive_files("roadmap", Some(99), None)
+            .await
+            .expect("limit 99 clamps to 20");
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        let (p0, q0) = reqs[0]
+            .path
+            .split_once('?')
+            .expect("expected query string on first request");
+        assert_eq!(p0, "/api/integrations/gdrive/files");
+        assert!(q0.contains("page_size=1"), "expected page_size=1 in {q0}");
+        assert!(
+            q0.contains("folder_id=folder_0123456789"),
+            "expected folder_id in {q0}"
+        );
+        for encoded in ["%26", "%23", "%3F", "%2B", "%ED%9A%8C"] {
+            assert!(
+                q0.contains(encoded),
+                "expected exact percent-encoding {encoded} in {q0}"
+            );
+        }
+        let (p1, q1) = reqs[1]
+            .path
+            .split_once('?')
+            .expect("expected query string on second request");
+        assert_eq!(p1, "/api/integrations/gdrive/files");
+        assert!(q1.contains("page_size=20"), "expected page_size=20 in {q1}");
+    }
+
+    #[tokio::test]
+    async fn gdrive_rejects_invalid_ids_before_http_call() {
+        let (client, server) = client_and_server(|_| (200, json!({"ok": true, "files": []}))).await;
+        assert!(client.read_gdrive_file("../secret").await.is_err());
+        assert!(
+            client
+                .search_gdrive_files("x", Some(5), Some("bad/id"))
+                .await
+                .is_err()
+        );
+        assert_eq!(server.requests().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_gdrive_file_maps_expected_error_codes_cleanly() {
+        for (status, code) in [
+            (409_u16, "scope_not_selected"),
+            (403, "folder_forbidden"),
+            (503, "gdrive_not_configured"),
+            (409, "gdrive_not_connected"),
+            (401, "gdrive_reauth_required"),
+            (413, "file_too_large"),
+        ] {
+            let (client, server) = client_and_server(move |_| {
+                (status, json!({"error": code, "message": "broker detail"}))
+            })
+            .await;
+            let outcome = client
+                .read_gdrive_file("1AbCdEfGhIjKlMnOpQr")
+                .await
+                .expect("mapped outcome");
+            match outcome {
+                GdriveOutcome::Rejected {
+                    status: got_status,
+                    code: got_code,
+                    ..
+                } => {
+                    assert_eq!(got_status, status);
+                    assert_eq!(got_code, code);
+                }
+                other => panic!("expected rejection for {code}, got {other:?}"),
+            }
+            assert_eq!(server.requests().len(), 1);
+            assert_eq!(
+                server.requests()[0].path,
+                "/api/integrations/gdrive/files/1AbCdEfGhIjKlMnOpQr/content"
+            );
         }
     }
 }
