@@ -74,7 +74,7 @@ use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ProgressNotificationContext,
     ToolSpec, action_live_preflight_error, action_live_preflight_pinning_alias,
     action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
-    denial_message, evaluate_action, execute_broker_action_with_jobs,
+    classify_peer_info, denial_message, evaluate_action, execute_broker_action_with_jobs,
     execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
     hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
     parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer, resolve_peer_id,
@@ -84,7 +84,8 @@ use crate::tools::{
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
-    ACTION_READ, DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, clamp_staged_batch,
+    ACTION_READ, DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, TARGET_HUMAN,
+    clamp_staged_batch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -10154,9 +10155,11 @@ impl HubBotEngine {
                     person: &request.sender_id,
                     said: person_said(request),
                     job_id: None,
+                    reporter: None,
                 };
                 let clearance = if decision == DECISION_REQUIRE_CONFIRMATION
                     && !is_unattended_routine
+                    && a_person_is_here(request, peers)
                     && pending_confirmation.is_empty()
                 {
                     errand.clearance(&action, peers).await
@@ -10425,7 +10428,7 @@ impl HubBotEngine {
                         track_tool_start(&telemetry, &action);
                         // The person's own message asked to close this task, so
                         // it is the confirmation the broker asks for.
-                        let closes_as_told = clearance == Clearance::Go { told: true }
+                        let closes_as_told = matches!(clearance, Clearance::Go { told: true, .. })
                             && matches!(action, HubBotAction::UpdateTask { .. });
                         let result = if closes_as_told {
                             execute_confirmed_broker_action(
@@ -10448,9 +10451,7 @@ impl HubBotEngine {
                             )
                             .await
                         };
-                        if on_its_own {
-                            errand.record(&action, peers, result.ok);
-                        }
+                        errand.record(&action, peers, result.ok, clearance);
                         track_tool_finish(&telemetry, &action, &result, peers);
                         // Genuine broker/tool failures (HTTP 4xx/5xx, validation
                         // or schema rejections, e.g. a broker-side task_id
@@ -11983,8 +11984,21 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
 /// hub around what a bot wrote, and a turn that carries on after a card answers
 /// nothing new, so neither counts.
 fn person_said(request: &HubBotTurnRequest) -> Option<&str> {
-    (request.approval_decision.is_none() && request.carried_on.is_none())
-        .then_some(request.text.as_str())
+    (request.approval_decision.is_none()
+        && request.carried_on.is_none()
+        && request.message_id.is_some_and(|id| id > 0))
+    .then_some(request.text.as_str())
+}
+
+/// Whether a person's message or press set this turn off. The hub also runs
+/// turns of its own (a watched page changed, an inspection) that carry text from
+/// outside and no message; nothing goes without a card there.
+fn a_person_is_here(request: &HubBotTurnRequest, peers: &[PeerInfo]) -> bool {
+    (request.carried_on.is_some()
+        || request.approval_decision.is_some()
+        || request.message_id.is_some_and(|id| id > 0))
+        && resolve_peer(&request.sender_id, peers)
+            .is_none_or(|sender| classify_peer_info(sender) == TARGET_HUMAN)
 }
 
 /// Tool result for work an unattended run may not do by itself.
@@ -12801,7 +12815,7 @@ async fn resume_after_restart(
         let flags = runtime.pool.resume_flags(job.id).unwrap_or_else(|error| {
             // Unknown markers: assume the restrictive ones.
             tracing::warn!(error = %error, job_id = job.id, "failed to read resume flags");
-            RESUME_FLAG_OUTREACH_FOLLOWUP
+            RESUME_FLAG_OUTREACH_FOLLOWUP | RESUME_FLAG_BOT_REPORT
         });
         let extras = BackgroundJobExtras {
             report_context: None,
@@ -13681,6 +13695,12 @@ async fn run_background_job_inner(
                 person: "",
                 said: None,
                 job_id: Some(job.id),
+                // A follow-up is worded by the hub, so it counts as its own work.
+                reporter: match &report_context {
+                    Some(report) => Some(report.stable_bot_id.as_str()),
+                    None if is_bot_report_child => Some(""),
+                    None => None,
+                },
             };
             let clearance = if decision == DECISION_DENY {
                 errand.clearance(&action, &peers).await
@@ -13889,9 +13909,7 @@ async fn run_background_job_inner(
                 )
                 .await;
                 track_tool_finish(&telemetry, &action, &result, &peers);
-                if on_its_own {
-                    errand.record(&action, &peers, result.ok);
-                }
+                errand.record(&action, &peers, result.ok, clearance);
                 // Background jobs (including bot-report digestion with its
                 // upsert_bot_schedule bookkeeping) report genuine broker/tool
                 // failures as automatic GitHub issue telemetry, fail-quiet.

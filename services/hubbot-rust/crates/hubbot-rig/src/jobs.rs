@@ -2901,6 +2901,53 @@ impl WorkSessionPool {
         Ok(())
     }
 
+    /// Take a place for one message to a bot, unless `per_run` or `per_hour`
+    /// is used up. Counting and taking are one step, so runs side by side can
+    /// never share a place.
+    pub(crate) fn claim_own_send(
+        &self,
+        act: &OwnActRow,
+        since_ms: i64,
+        per_run: usize,
+        per_hour: usize,
+    ) -> Result<Option<i64>, JobsError> {
+        let conn = self.inner.lock_db();
+        let taken = conn.execute(
+            "INSERT INTO hubbot_own_acts (at_ms, job_id, tool, target_id, summary, ok)
+             SELECT ?1, ?2, ?3, ?4, ?5, 0
+             WHERE (SELECT COUNT(*) FROM hubbot_own_acts
+                    WHERE target_id = ?4 AND job_id = ?2) < ?6
+               AND (SELECT COUNT(*) FROM hubbot_own_acts
+                    WHERE target_id = ?4 AND job_id IS NOT NULL AND at_ms >= ?7) < ?8",
+            params![
+                act.at_ms,
+                act.job_id,
+                act.tool,
+                act.target_id,
+                act.summary,
+                per_run,
+                since_ms,
+                per_hour
+            ],
+        )?;
+        Ok((taken > 0).then(|| conn.last_insert_rowid()))
+    }
+
+    pub(crate) fn settle_own_send(&self, id: i64, ok: bool) -> Result<(), JobsError> {
+        self.inner.lock_db().execute(
+            "UPDATE hubbot_own_acts SET ok = ? WHERE id = ?",
+            params![ok, id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn release_own_send(&self, id: i64) -> Result<(), JobsError> {
+        self.inner
+            .lock_db()
+            .execute("DELETE FROM hubbot_own_acts WHERE id = ?", params![id])?;
+        Ok(())
+    }
+
     /// Acts done without a card since `since_ms`, oldest first.
     pub(crate) fn list_own_acts_since(&self, since_ms: i64) -> Result<Vec<OwnActRow>, JobsError> {
         let conn = self.inner.lock_db();

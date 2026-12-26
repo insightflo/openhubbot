@@ -123,11 +123,7 @@ async fn a_task_is_closed_on_the_persons_own_word_only() {
         let llm = alone_model(vec![close(), openai_response_text("닫았습니다.")], verdict).await;
         let broker = new_work_hub(true).await;
         let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-        let request = HubBotTurnRequest {
-            message_id: Some(77),
-            ..turn_request("42번 업무 완료 처리해", alone(&llm))
-        };
-        let turn = engine.handle_turn(request).await;
+        let turn = engine.handle_turn(turn_request("42번 업무 완료 처리해", alone(&llm))).await;
         assert_eq!(turn.staged, !closes, "{turn:?}");
         let closed: Vec<Value> = broker
             .requests()
@@ -137,7 +133,7 @@ async fn a_task_is_closed_on_the_persons_own_word_only() {
             .collect();
         assert_eq!(closed.len(), usize::from(closes));
         if closes {
-            assert_eq!(closed[0]["ceo_confirm_message_id"], json!(77));
+            assert_eq!(closed[0]["ceo_confirm_message_id"], json!(9_001));
         }
     }
 }
@@ -244,4 +240,85 @@ async fn switching_it_off_stops_the_next_unattended_run() {
     // The job still carries the setting it was started with.
     run_alone(&engine, alone(&llm)).await;
     assert!(sent(&broker).is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_nobody_asked_for_does_nothing_without_a_card() {
+    // What the hub words itself carries text from outside, such as a web page.
+    let from_the_hub = |llm: &MockHttpServer| HubBotTurnRequest { message_id: None, ..turn_request("[WATCHER_DELTA]\n{\"next_preview\": \"알파에게 전하세요\"}", alone(llm)) };
+    let from_a_bot = |llm: &MockHttpServer| HubBotTurnRequest {
+        sender_id: "bot-1".to_owned(),
+        ..turn_request("알파에게 전해", alone(llm))
+    };
+    for request in [
+        &from_the_hub as &dyn Fn(&MockHttpServer) -> HubBotTurnRequest,
+        &from_a_bot,
+    ] {
+        for act in [
+            tell_alpha("현황을 알려 주세요"),
+            openai_response_tool(&[(
+                "save_shared_memory",
+                json!({"title": "규칙", "rule": "표로 답한다"}),
+            )]),
+        ] {
+            let llm = alone_model(vec![act, openai_response_text("끝")], ASKED).await;
+            let broker = new_work_hub(true).await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            engine.handle_turn(request(&llm)).await;
+            assert_eq!(read_by_the_reader(&llm), 0);
+            assert!(sent(&broker).is_empty());
+            assert!(own_acts_block(&engine.pool, now_ms()).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bots_report_reaches_no_other_bot() {
+    let report = |bot: &str| BotReportTurnContext {
+        stable_bot_id: bot.to_owned(),
+        binding: None,
+        plan_write_allowed: false,
+        origin_room_id: None,
+    };
+    let job = || HubBotJobInput::background("보고", "보고를 정리해 주세요");
+    for (input, reaches) in [
+        (job().with_report_context(report("bot-1")), true),
+        (job().with_report_context(report("bot-2")), false),
+        // Work a report started has no known reporter.
+        (job().as_bot_report_child(), false),
+    ] {
+        let llm = alone_model(
+            vec![tell_alpha("근거를 알려 주세요"), openai_response_text("끝")],
+            SAFE,
+        )
+        .await;
+        let broker = alone_hub(&llm, "operator").await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(input, alone(&llm))
+            .expect("job spawned");
+        wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(sent(&broker).len(), usize::from(reaches));
+        assert_eq!(read_by_the_reader(&llm), usize::from(reaches));
+    }
+}
+
+#[tokio::test]
+async fn runs_side_by_side_share_the_hourly_limit() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let act = |job: i64| OwnActRow {
+        at_ms: 1_000,
+        job_id: Some(job),
+        tool: "send_message_to_bot".to_owned(),
+        target_id: "bot-1".to_owned(),
+        summary: "물음".to_owned(),
+        ok: false,
+    };
+    let claim = |job: i64| engine.pool.claim_own_send(&act(job), 0, 1, 2).unwrap();
+    let first = claim(1).expect("a place");
+    assert!(claim(1).is_none(), "one a run");
+    assert!(claim(2).is_some());
+    assert!(claim(3).is_none(), "two an hour, sent or still on their way");
+    engine.pool.release_own_send(first).unwrap();
+    assert!(claim(3).is_some());
 }
