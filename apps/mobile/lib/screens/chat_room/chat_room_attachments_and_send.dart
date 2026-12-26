@@ -640,6 +640,23 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     }
   }
 
+  /// Why a message was not sent, under its bubble.
+  Widget _buildSendFailureReason(_OptimisticMessage opt, Color color) {
+    final reason = (opt.errorText ?? '').trim();
+    if (reason.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 3, right: 2),
+      child: Text(
+        reason,
+        key: ValueKey('optimistic-reason-${opt.localId}'),
+        textAlign: TextAlign.end,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11, color: color),
+      ),
+    );
+  }
+
   Future<void> _retryOptimisticMessage(_OptimisticMessage opt) async {
     if (opt.status == _OptimisticSendStatus.sending) return;
     _mutate(() {
