@@ -120,7 +120,7 @@ type Look = {
 };
 
 type Item = {
-  action: "add" | "move" | "over" | "ask";
+  action: "add" | "ahead" | "move" | "over" | "ask";
   kind: "check" | "deadline";
   title: string;
   why: string;
@@ -170,6 +170,12 @@ function utcOffset(ms: number, timeZone: string): string {
   const name = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
     .formatToParts(new Date(ms)).find((item) => item.type === "timeZoneName")?.value ?? "";
   return name.replace("GMT", "") || "+00:00";
+}
+
+/** HubBot often puts the label in the title itself. Never show it twice. */
+function labelled(label: string, title: string, max: number): string {
+  const plain = title.replace(/^(?:(?:대표님께 여쭙기|마감 하루 전 점검|마감)\s*:\s*)+/, "") || title;
+  return clip(`${label}: ${plain}`, max);
 }
 
 const WHEN = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?\s*(Z|UTC|[+-]\d{2}:\d{2})?)?$/i;
@@ -327,8 +333,15 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       if (!entry || typeof entry !== "object") continue;
       const row = entry as Record<string, unknown>;
       const { action } = row;
-      if (action !== "add" && action !== "move" && action !== "over" && action !== "ask") continue;
+      if (action !== "add" && action !== "ahead" && action !== "move" && action !== "over" && action !== "ask") continue;
       const line = (value: unknown, max: number) => deps.redact(clip(typeof value === "string" ? value : "", max));
+      if (action === "ahead") {
+        const slot = typeof row.slot_id === "number" ? look.slots.get(row.slot_id) : undefined;
+        if (slot) {
+          out.push({ action, kind: "deadline", title: slot.title, why: "", quote: "", dueMs: Date.parse(slot.scheduled_at), dayOnly: false, taskId: slot.task_id, slotId: slot.id });
+        }
+        continue;
+      }
       const quote = flat(typeof row.quote === "string" ? row.quote : "");
       const source = look.sources.find((item) => item.ref === row.ref);
       if (!source || quote.length < 2 || !flat(source.text).includes(quote)) continue;
@@ -414,6 +427,10 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     return iso(dueMs - DAY_MS);
   }
 
+  function aheadTitle(item: Item): string {
+    return labelled("마감 하루 전 점검", item.title, 140);
+  }
+
   /** The check before a deadline, unless one of this work already stands in the last two days before it. */
   function addDayAhead(look: Look, item: Item, slot: FollowupSlot, nowMs: number): number | null {
     if (item.kind !== "deadline" || item.dueMs - DAY_MS < nowMs + MIN_LEAD_MS) return null;
@@ -423,7 +440,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     ).get(look.bot.id, slot.task_id, slot.id, iso(item.dueMs - 2 * DAY_MS), iso(item.dueMs));
     if (near) return null;
     return create(look, {
-      bot_id: look.bot.id, theme: slot.theme, title: clip(`마감 하루 전 점검: ${item.title}`, 140),
+      bot_id: look.bot.id, theme: slot.theme, title: aheadTitle(item),
       why: `마감 ${localTime(iso(item.dueMs), deps.timeZone())}에 늦지 않게 준비 상태와 남은 일을 확인하기 위함`,
       details: "남은 일과 막힌 점을 보고해 주세요. 이미 끝났으면 done으로 바꿔 주세요.",
       scheduled_at: dayAhead(item.dueMs), duration_min: SLOT_MIN, task_id: slot.task_id,
@@ -463,7 +480,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
   function askLater(look: Look, item: Item): void {
     if (known(look, item)) return;
     const when = localTime(iso(item.dueMs), deps.timeZone());
-    const question: Item = { ...item, title: clip(`대표님께 여쭙기: ${item.title}`, 120), dueMs: item.dueMs - ASK_AHEAD_MS };
+    const question: Item = { ...item, title: labelled("대표님께 여쭙기", item.title, 120), dueMs: item.dueMs - ASK_AHEAD_MS };
     const slot = create(look, {
       bot_id: look.bot.id, theme: themeFor(look, item), title: question.title,
       why: item.why || `${when} 전에 대표님의 결정이 필요함`,
@@ -491,6 +508,16 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       if (!row) return;
       closeEarly(ownSlot(row.ahead_slot_id, dayAhead(Date.parse(row.due_at))), `먼저 끝났다는 보고로 닫음: "${clip(item.quote, 200)}"`);
       if (made) closeEarly(ownSlot(row.slot_id, row.due_at), `먼저 끝났다는 보고로 닫음: "${clip(item.quote, 200)}"`);
+      return;
+    }
+    if (item.action === "ahead") {
+      // A deadline that stood here before: it stays as it is and gets its check.
+      const slot = getSlot(item.slotId!);
+      if (!slot || slot.bot_id !== look.bot.id || slot.status === "done" || addedToday(look.bot.id, nowMs) >= MAX_ADDS_PER_DAY) return;
+      const check: Item = { ...item, kind: "check", title: aheadTitle(item), dueMs: item.dueMs - DAY_MS };
+      if (known(look, check)) return;
+      const checkId = addDayAhead(look, item, slot, nowMs);
+      if (checkId !== null) remember(look.bot.id, check, "added", checkId, null, slot.task_id);
       return;
     }
     if (item.action === "ask") {

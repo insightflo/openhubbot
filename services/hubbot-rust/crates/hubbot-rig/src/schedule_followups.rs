@@ -20,7 +20,8 @@ pub(crate) const SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT: &str = r#"당신은 HubBot의
 [action] 찾은 일마다 하나를 고릅니다.
 - add: 이 봇이 맡아 하고 있는 일의 다음 단계나 마감이고, 일정에 아직 없음. 대표님께 묻지 않고 올립니다.
 - ask: 시작하려면 대표님의 결정·확인·승인·결제·로그인이 먼저 있어야 하거나, 아직 하기로 정해지지 않은 새 일이라고 기록에 적혀 있음. "대표님 확인 후", "승인되면" 같은 조건이 붙은 일은 날짜가 분명해도 add가 아니라 ask입니다. 단순한 점검·결과 보고는 ask가 아닙니다.
-- 마감은 이미 하고 있는 일이면 add, 할지 말지 아직 정하지 않은 일이면 ask입니다. 같은 일의 착수가 확인을 기다린다는 이유만으로 마감까지 ask로 바꾸지 마세요.
+- 마감은 이미 하고 있는 일이면 add, 할지 말지 아직 정하지 않은 일이면 ask입니다. 신청·지원·접수 마감이나 혜택·쿠폰 만료가 목록에 날짜만 적혀 있고, 하기로 했거나 이미 진행 중이라는 말이 기록에 없으면 ask입니다. 같은 일의 착수가 확인을 기다린다는 이유만으로 마감까지 ask로 바꾸지 마세요.
+- ahead: open_slots에 있는 "이 봇"의 마감 일정인데, 그 마감 전 이틀 안에 같은 일의 점검 일정이 없음. slot_id에 그 마감 일정을 적고 나머지는 비웁니다. 하루 전 점검은 허브가 만듭니다. add로 올리는 새 마감에는 적지 않아도 됩니다.
 - move: open_slots에 이미 있는 "이 봇"의 같은 일인데, 더 최근 보고에서 시각이 바뀌었음. slot_id에 그 일정, at에 새 시각을 적습니다.
 - over: open_slots에 있는 "이 봇"의 일정이 기다리던 결과가 이미 나왔거나 그 일이 취소됐다고 보고에 분명히 적혀 있음. slot_id에 그 일정을 적습니다. 중간 진행 보고만으로는 over가 아닙니다.
 
@@ -37,7 +38,7 @@ pub(crate) const SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT: &str = r#"당신은 HubBot의
 - quote: 그 글에서 날짜가 들어 있는 부분을 한 글자도 바꾸지 말고 옮긴 짧은 구절
 - at: time_zone 기준의 "YYYY-MM-DD HH:MM". 시간대 표시는 붙이지 않습니다. 입력의 at과 now는 이미 time_zone 기준입니다. 글 속 시각에 다른 시간대가 적혀 있으면(예: UTC, 끝의 Z) time_zone으로 바꿉니다. 시각 없이 날짜만 있으면 "YYYY-MM-DD"만 씁니다. 연도가 없으면 now 다음에 오는 그 날짜입니다. "내일" 같은 말은 그 글의 at을 기준으로 셉니다.
 - title: 무엇을 하는지 바로 알 수 있는 짧은 한국어 제목(40자 이내). 마감이면 "마감"을 넣습니다.
-- why: 왜 필요한지 쉬운 한국어 한 문장. 글 번호, 비밀값, 링크는 쓰지 않습니다.
+- why: 왜 필요한지 쉬운 한국어 한 문장. 기록에 있는 만큼만 말합니다. 글 번호, 비밀값, 링크는 쓰지 않습니다.
 - task_id: tasks에서 이 일이 속한 업무. title뿐 아니라 about과 latest도 봅니다. title이 한 단계만 말해도 같은 대회·같은 프로젝트를 이어 가는 업무면 그 업무입니다. 다른 대회나 다른 프로젝트뿐이면 null입니다.
 - 같은 일이 여러 글에 나오면 가장 최근 글로 한 번만 적습니다. 점검과 마감은 따로 적습니다.
 
@@ -89,7 +90,7 @@ pub(crate) fn parse_schedule_followups(content: &str) -> Option<Vec<ScheduleFoll
 
 fn read_item(row: &Value) -> Option<ScheduleFollowupItem> {
     let action = text(row, "action").to_ascii_lowercase();
-    if !matches!(action.as_str(), "add" | "ask" | "move" | "over") {
+    if !matches!(action.as_str(), "add" | "ahead" | "ask" | "move" | "over") {
         return None;
     }
     let kind = if text(row, "kind").eq_ignore_ascii_case("deadline") {

@@ -413,6 +413,34 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.assertEqual([row["title"] for row in self.slots()], ["대회 참가"])
         self.assertEqual(len(self.briefing()), 1)
 
+    def test_a_label_is_not_put_twice(self) -> None:
+        far, due = local(days=60), local(days=9)
+        self.look(lambda b: [
+            self.item(b, f"{far} 해제", far, action="ask", title="대표님께 여쭙기: 일시정지 해제"),
+            self.item(b, f"{due} 제출", due, kind="deadline", title="마감: 대회 제출"),
+        ], f"{far} 해제, {due} 제출")
+        self.assertEqual({row["title"] for row in self.slots()},
+                         {"대표님께 여쭙기: 일시정지 해제", "마감: 대회 제출", "마감 하루 전 점검: 대회 제출"})
+
+    def test_a_deadline_that_stood_before_gets_its_check(self) -> None:
+        task_id = self.new_task()
+        due = local(days=9)
+        status, payload = self.request("POST", "/api/schedules", {
+            "bot_id": self.worker, "theme": "평가", "title": "평가 마감", "why": "시험",
+            "scheduled_at": utc(due), "task_id": task_id, "created_by": "human"})
+        self.assertEqual(status, 201)
+        slot_id = payload["schedule"]["id"]
+        ahead = lambda _b: [{"action": "ahead", "slot_id": slot_id}]
+        self.look(ahead, "준비 중")
+        self.look(ahead, "준비 중", summary="다시 보고")
+        check, deadline = self.slots()
+        self.assertEqual((check["title"], check["task_id"]), ("마감 하루 전 점검: 평가 마감", task_id))
+        self.assertEqual((deadline["id"], deadline["scheduled_at"], deadline["updated_by"]), (slot_id, utc(due), "human"))
+        # Deleted by a person: it stays away.
+        self.request("DELETE", f"/api/schedules/{check['id']}")
+        self.look(ahead, "준비 중", summary="또 보고")
+        self.assertEqual([row["id"] for row in self.slots()], [slot_id])
+
     def test_no_answer_is_tried_again_and_nothing_is_lost(self) -> None:
         when = local(hours=9)
         self.look(lambda _b: None, f"{when} 점검")
