@@ -630,7 +630,12 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
         opt.status = _OptimisticSendStatus.failed;
         opt.errorText = isAuthErr
             ? null
-            : (e is HubApiException ? e.message : e.toString());
+            : (e is HubApiException
+                  ? e.message
+                  : AppStrings.of(context, widget.controller).t(
+                      '허브에 연결하지 못했습니다. 잠시 뒤 다시 시도해 주세요.',
+                      'Could not reach the hub. Please try again shortly.',
+                    ));
       });
     }
   }

@@ -2298,6 +2298,18 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
               ),
             ],
           ),
+          if (isFailed && (opt.errorText ?? '').trim().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 3, right: 2),
+              child: Text(
+                opt.errorText!.trim(),
+                key: ValueKey('optimistic-reason-${opt.localId}'),
+                textAlign: TextAlign.end,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: statusColor),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.only(top: 3, right: 2),
             child: isFailed
