@@ -168,3 +168,36 @@
             assert!(response.error.is_some());
         }
     }
+
+    // So does the look for reported checks and deadlines.
+    #[tokio::test]
+    async fn schedule_followups_are_tool_free_and_an_empty_list_is_an_answer() {
+        let missing = json!({"items": [{
+            "action": "add", "kind": "check", "ref": "report-5", "quote": "내일 10:00 점검",
+            "at": "2031-01-02 10:00", "title": "측정 점검", "why": "결과 확인", "task_id": null, "slot_id": null,
+        }]});
+        for (reply, expected) in [(missing, 1), (json!({"items": []}), 0)] {
+            let llm = MockHttpServer::start(move |_| (200, openai_response_text(&reply.to_string()))).await;
+            let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+            let response = engine
+                .find_schedule_followups(ScheduleFollowupsRequest {
+                    bot: json!({"bot": "측정봇", "reports": [{"ref": "report-5", "text": "내일 10:00 점검"}]}),
+                    config: Some(test_config(&llm.base_url)),
+                })
+                .await;
+            assert!(response.ok, "{response:?}");
+            assert_eq!(response.items.len(), expected);
+            let wire: Value = serde_json::from_str(&llm.requests()[0].body).expect("wire json");
+            assert!(wire.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+            assert!(wire["messages"].to_string().contains("내일 10:00 점검"));
+        }
+        let llm = MockHttpServer::start(move |_| (200, openai_response_text("[SILENT]"))).await;
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let response = engine
+            .find_schedule_followups(ScheduleFollowupsRequest {
+                bot: json!({"bot": "측정봇"}),
+                config: Some(test_config(&llm.base_url)),
+            })
+            .await;
+        assert!(!response.ok && response.error.is_some());
+    }
