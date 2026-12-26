@@ -21,6 +21,7 @@ pub mod llm;
 pub mod mention_boundary;
 pub mod operator_manual;
 pub mod redact;
+pub mod request_thread;
 pub mod skills;
 pub mod task_status_check;
 pub mod task_watch;

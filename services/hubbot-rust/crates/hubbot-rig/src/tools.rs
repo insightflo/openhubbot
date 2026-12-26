@@ -9546,6 +9546,9 @@ pub struct ProgressNotificationContext {
     /// after [`Self::close`] returns. Never held during an LLM call.
     publish_gate: Arc<tokio::sync::Mutex<bool>>,
     watchdog: Arc<Mutex<Option<CancellationToken>>>,
+    /// Nobody asked for this run, or it may end in silence: only its final
+    /// answer may reach the room.
+    final_answer_only: Arc<AtomicBool>,
 }
 
 impl ProgressNotificationContext {
@@ -9571,7 +9574,13 @@ impl ProgressNotificationContext {
             telemetry,
             publish_gate: Arc::new(tokio::sync::Mutex::new(false)),
             watchdog: Arc::new(Mutex::new(None)),
+            final_answer_only: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Refuse every progress post of this run; see the field.
+    pub(crate) fn keep_final_answer_only(&self) {
+        self.final_answer_only.store(true, Ordering::Relaxed);
     }
 
     pub fn room_id(&self) -> &str {
@@ -9667,6 +9676,9 @@ impl ProgressNotificationContext {
         if trimmed.is_empty() {
             return false;
         }
+        if self.final_answer_only.load(Ordering::Relaxed) {
+            return false;
+        }
         // Full-paragraph TL;DR replies and multi-line structured reports
         // are final-answer material: posting them mid-turn would leak the
         // complete answer twice. The final reply delivers them once.
@@ -9756,6 +9768,12 @@ async fn execute_notify_user_progress(
         return ActionExecutionResult::success(
             "최종 답변 단계라 진행 메시지는 게시하지 않았습니다.",
             json!({"ok": true, "posted": false, "reason": "closed"}),
+        );
+    }
+    if progress.final_answer_only.load(Ordering::Relaxed) {
+        return ActionExecutionResult::success(
+            "이 작업은 최종 답변만 전달됩니다. 진행 메시지는 게시하지 않았습니다.",
+            json!({"ok": true, "posted": false, "reason": "final_answer_only"}),
         );
     }
     let mut dedup = progress.dedup.lock().await;
@@ -10775,7 +10793,7 @@ pub async fn execute_broker_action_with_jobs(
                 question.trim()
             );
             match broker
-                .send_message(&target, &outbound, None, ctx.turn_room_id.as_deref())
+                .send_message(&target, &outbound, None, ctx.outreach_source_room())
                 .await
             {
                 Ok(response) => {
@@ -10806,7 +10824,7 @@ pub async fn execute_broker_action_with_jobs(
                 return skip_result;
             }
             match broker
-                .send_message(&target, text, None, ctx.turn_room_id.as_deref())
+                .send_message(&target, text, None, ctx.outreach_source_room())
                 .await
             {
                 Ok(response) => {
@@ -10832,7 +10850,7 @@ pub async fn execute_broker_action_with_jobs(
                 // broadcast goes to the dashboard recipient scoped to the
                 // `all` public room instead of a nonexistent `all` peer.
                 return match broker
-                    .send_message("dashboard", text, Some("all"), ctx.turn_room_id.as_deref())
+                    .send_message("dashboard", text, Some("all"), ctx.outreach_source_room())
                     .await
                 {
                     Ok(response) => {
@@ -10855,7 +10873,7 @@ pub async fn execute_broker_action_with_jobs(
             let mut failures = Vec::new();
             for recipient in &recipients {
                 match broker
-                    .send_message(recipient, text, None, ctx.turn_room_id.as_deref())
+                    .send_message(recipient, text, None, ctx.outreach_source_room())
                     .await
                 {
                     Ok(response) => deliveries.push(json!({

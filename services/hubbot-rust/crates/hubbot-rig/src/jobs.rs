@@ -7,6 +7,7 @@ use crate::live_turn::{
 };
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
+use crate::request_thread::RequestAnchor;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,11 @@ pub struct HubBotJobInput {
     /// an earlier child): nobody asked for it, so it never posts automatic
     /// heartbeats. Lives only in memory, exactly like `report_context`.
     pub is_bot_report_child: bool,
+    /// The human request this job serves. A bot-report job without one was
+    /// started by the bot itself: its outreach stays out of the operations
+    /// room and nothing waits for the answer. In-memory only.
+    #[serde(default, skip)]
+    pub request_anchor: Option<RequestAnchor>,
     #[serde(default, skip_serializing)]
     pub report_context: Option<BotReportTurnContext>,
 }
@@ -166,6 +172,7 @@ impl HubBotJobInput {
             allow_safe_outreach: false,
             is_outreach_followup: false,
             is_bot_report_child: false,
+            request_anchor: None,
             report_context: None,
         }
     }
@@ -210,6 +217,13 @@ impl HubBotJobInput {
     #[must_use]
     pub fn as_bot_report_child(mut self) -> Self {
         self.is_bot_report_child = true;
+        self
+    }
+
+    /// See [`HubBotJobInput::request_anchor`].
+    #[must_use]
+    pub fn for_request(mut self, anchor: Option<RequestAnchor>) -> Self {
+        self.request_anchor = anchor;
         self
     }
 

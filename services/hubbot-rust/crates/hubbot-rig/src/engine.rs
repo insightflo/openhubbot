@@ -52,6 +52,7 @@ use crate::llm::{
     record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::redact::SecretRedactor;
+use crate::request_thread::{RequestAnchor, RequestThread, RequestThreadReader};
 use crate::skills::{CustomSkillPrompt, render_active_skills_with_custom};
 use crate::task_status_check::{
     TASK_STATUS_CHECK_MAX_TASKS, TASK_STATUS_CHECK_SYSTEM_PROMPT, TaskStatusCheckResponse,
@@ -144,6 +145,8 @@ const MAX_HISTORY_MESSAGES: usize = 48;
 /// on Frontier until this long passes without a turn (sliding window), which
 /// keeps the prompt cache warm and the tone consistent during a complex topic.
 const FRONTIER_STICKY_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// The request thread is a local read; a slow broker must not hold the turn.
+const REQUEST_THREAD_TIMEOUT: Duration = Duration::from_secs(2);
 const HISTORY_USER_COALESCE_WINDOW_MS: u64 = 20_000;
 const HISTORY_USER_COALESCE_MAX_FRAGMENTS: usize = 6;
 const HISTORY_MESSAGE_MAX_CHARS: usize = 1_500;
@@ -836,6 +839,10 @@ pub struct BotReportInput {
     /// the resolved origin is absent (Issue #239).
     #[serde(default)]
     pub origin_room_resolved: bool,
+    /// HubBot message this report answers: the human request is read back
+    /// from the origin room up to this point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_outreach_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -5658,6 +5665,8 @@ struct EngineJobActionHandler {
     requested_by: Option<String>,
     /// Jobs started here descend from bot-report digestion.
     bot_report_origin: bool,
+    /// The human request the parent serves, inherited by its children.
+    request_anchor: Option<RequestAnchor>,
 }
 
 impl EngineJobActionHandler {
@@ -5676,7 +5685,7 @@ impl EngineJobActionHandler {
         if self.bot_report_origin {
             input = input.as_bot_report_child();
         }
-        input
+        input.for_request(self.request_anchor.clone())
     }
 }
 
@@ -7140,11 +7149,21 @@ impl HubBotEngine {
                 .filter(|room| !room.is_empty())
                 .map(str::to_owned)
         });
+        let request_anchor = resolved_origin_room_id
+            .clone()
+            .map(|room_id| RequestAnchor {
+                room_id,
+                before_id: reports_to_digest
+                    .iter()
+                    .filter_map(|report| report.origin_outreach_id)
+                    .max(),
+            });
         let input = bot_report_digestion_job_input_with_schedules(
             bot_id,
             &reports_to_digest,
             active_schedules.as_ref(),
         )
+        .for_request(request_anchor)
         .with_report_context(BotReportTurnContext {
             stable_bot_id: bot_id.to_owned(),
             binding,
@@ -8943,7 +8962,27 @@ impl HubBotEngine {
         // Trusted active-turn room drives durable outbound `source_room_id`
         // provenance and decision-card placement (Issue #239).
         context.turn_room_id = Some(request.reply_room_id().to_owned());
+        context.request_thread = self.load_request_thread(request).await;
         context
+    }
+
+    /// The request this turn continues, as the room recorded it. Fail-open:
+    /// without it the turn still has its history window.
+    async fn load_request_thread(&self, request: &HubBotTurnRequest) -> Option<RequestThread> {
+        let anchor = RequestAnchor {
+            room_id: request.reply_room_id().to_owned(),
+            before_id: request.message_id,
+        };
+        match tokio::time::timeout(REQUEST_THREAD_TIMEOUT, self.broker.request_thread(&anchor))
+            .await
+        {
+            Ok(Ok(thread)) => thread,
+            Ok(Err(error)) => {
+                tracing::debug!(error = %error, "request thread unavailable");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     /// Re-fetch live broker state for an in-task handoff. This is fail-open:
@@ -8970,6 +9009,7 @@ impl HubBotEngine {
                     fresh.recent_messages = request.history.clone();
                 }
                 fresh.turn_room_id = Some(request.reply_room_id().to_owned());
+                fresh.request_thread = current.request_thread.clone();
                 fresh
             }
             Err(error) => {
@@ -9601,6 +9641,7 @@ impl HubBotEngine {
                 source_room_id: Some(request.reply_room_id().to_owned()),
                 requested_by: Some(request.sender_id.clone()),
                 bot_report_origin: false,
+                request_anchor: None,
             };
 
             let mut duplicate_read_count = 0_usize;
@@ -10674,6 +10715,25 @@ impl HubBotEngine {
                 extra.push_str(brain_block);
             }
         }
+        if matches!(
+            checkpoint.map(|checkpoint| &checkpoint.scope),
+            Some(TurnScope::Foreground { .. })
+        ) && let Some(thread) = &context.request_thread
+        {
+            let block = thread.render(
+                RequestThreadReader::Turn,
+                &context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned()),
+                &secret_redactor_for_config(&context.config),
+            );
+            if !block.is_empty() {
+                if !extra.trim().is_empty() {
+                    extra.push_str("\n\n");
+                }
+                extra.push_str(&block);
+            }
+        }
         // Compact work-session ledger so the ChatSession can answer status
         // questions or steer/cancel running work sessions without raw work
         // transcripts ever entering the conversational chat history.
@@ -11009,6 +11069,7 @@ impl HubBotEngine {
             source_room_id: Some(request.reply_room_id().to_owned()),
             requested_by: Some(request.sender_id.clone()),
             bot_report_origin: false,
+            request_anchor: None,
         };
 
         // The message that pressed this card, cited as the human confirmation
@@ -11528,6 +11589,18 @@ struct BackgroundJobExtras {
     report_context: Option<BotReportTurnContext>,
     is_outreach_followup: bool,
     is_bot_report_child: bool,
+    request_anchor: Option<RequestAnchor>,
+}
+
+impl BackgroundJobExtras {
+    fn is_bot_report(&self) -> bool {
+        self.report_context.is_some() || self.is_bot_report_child
+    }
+
+    /// A bot started this work on its own; no person waits for it.
+    fn is_unrequested(&self) -> bool {
+        self.is_bot_report() && self.request_anchor.is_none()
+    }
 }
 
 fn spawn_background_job_with_runtime(
@@ -11539,6 +11612,7 @@ fn spawn_background_job_with_runtime(
         report_context: input.report_context.clone(),
         is_outreach_followup: input.is_outreach_followup,
         is_bot_report_child: input.is_bot_report_child,
+        request_anchor: input.request_anchor.clone(),
     };
     runtime
         .pool
@@ -11977,6 +12051,10 @@ fn outreach_followup_job_input(entry: &PendingOutreachFollowup, elapsed_ms: i64)
     .from_room(entry.scope_room_id.clone())
     .requested_by(HUBBOT_ID)
     .marked_outreach_followup()
+    .for_request(Some(RequestAnchor {
+        room_id: entry.scope_room_id.clone(),
+        before_id: Some(entry.outreach_message_id),
+    }))
 }
 
 const RECOVERY_BROKER_ATTEMPTS: u32 = 30;
@@ -12021,6 +12099,7 @@ async fn resume_after_restart(
             report_context: None,
             is_outreach_followup: flags & RESUME_FLAG_OUTREACH_FOLLOWUP != 0,
             is_bot_report_child: flags & RESUME_FLAG_BOT_REPORT != 0,
+            request_anchor: None,
         };
         let job_runtime = runtime.clone();
         runtime
@@ -12249,6 +12328,7 @@ async fn refresh_background_context_for_handoff(
                 fresh.config = fresh.config.overlay_cached_credentials(&runtime.config);
             }
             fresh.turn_room_id = current.turn_room_id.clone();
+            fresh.unrequested = current.unrequested;
             fresh
         }
         Err(error) => {
@@ -12274,10 +12354,17 @@ async fn run_background_job_inner(
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
     }
+    let unrequested = extras.is_unrequested();
+    if extras.is_bot_report() || extras.is_outreach_followup {
+        // These runs may end in `[SILENT]`. A progress line would then stay
+        // behind as the newest topic of the room with no conclusion.
+        progress_context.keep_final_answer_only();
+    }
     let BackgroundJobExtras {
         report_context,
         is_outreach_followup,
         is_bot_report_child,
+        request_anchor,
     } = extras;
     let mut context = match runtime.broker.fetch_context().await {
         Ok(mut context) => {
@@ -12301,6 +12388,7 @@ async fn run_background_job_inner(
             .unwrap_or(HUBBOT_ROOM_ID)
             .to_owned(),
     );
+    context.unrequested = unrequested;
     let mut peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
         Ok(client) => client.with_cooldown_registry(Arc::clone(&runtime.llm_cooldowns)),
@@ -12383,10 +12471,38 @@ async fn run_background_job_inner(
         job.source_room_id.as_deref(),
         Some(&job),
     );
-    let job_user_message = format!(
+    let mut job_user_message = format!(
         "백그라운드 작업 #{}\n제목: {}\n\n{}",
         job.id, job.title, job.prompt
     );
+    // Read at run time, not when the job was queued: other bots may have
+    // answered the same request while this job waited for its turn.
+    if let Some(anchor) = &request_anchor {
+        let reader = if is_outreach_followup {
+            RequestThreadReader::FollowUp
+        } else {
+            RequestThreadReader::BotReport
+        };
+        match runtime.broker.request_thread(anchor).await {
+            Ok(Some(thread)) => {
+                let block = thread.render(
+                    reader,
+                    &context
+                        .effective_user_timezone()
+                        .unwrap_or_else(|| "UTC".to_owned()),
+                    &secret_redactor_for_config(&context.config),
+                );
+                if !block.is_empty() {
+                    job_user_message.push_str("\n\n");
+                    job_user_message.push_str(&block);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(job_id = job.id, error = %error, "request thread unavailable");
+            }
+        }
+    }
     let prompt_assembly = prompt_engine.assemble_checkpoint_prompt(
         &prompt_context,
         &peers,
@@ -12838,6 +12954,7 @@ async fn run_background_job_inner(
             source_room_id: job.source_room_id.clone(),
             requested_by: job.requested_by.clone(),
             bot_report_origin: report_context.is_some() || is_bot_report_child,
+            request_anchor: request_anchor.clone(),
         };
 
         let mut duplicate_read_count = 0_usize;
@@ -13039,7 +13156,10 @@ async fn run_background_job_inner(
                     // Bounded auto-wakeup for background outreach, with the
                     // strict anti-loop guard: a job that is itself an
                     // outreach follow-up wakeup can never arm another timer.
+                    // Nobody waits for the answer to a message that a bot's
+                    // own signal caused, so it arms no timer either.
                     if !is_outreach_followup
+                        && context.outreach_source_room().is_some()
                         && !not_executed
                         && let Some((bot_id, outreach_text, _was_status_inquiry)) =
                             outreach_dedup_parts(&action)

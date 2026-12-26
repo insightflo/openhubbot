@@ -74,6 +74,7 @@ import {
   formatRawBriefingFallback,
   listPendingBriefingItems,
 } from "./broker/hubbot_briefing";
+import { readRequestThread } from "./broker/hubbot_request_thread";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -1888,7 +1889,8 @@ function handleHubBotBotReport(input: {
   // 2h rejection window independent of the 1h reply-intake window, and the
   // incoming row only carries `task:`/`grp:` origins (never `direct:hubbot`,
   // which would break same-room schedule reply matching).
-  const originRoomId = recoverHubBotOriginRoomId(input.from_id, originalReplyToId);
+  const origin = recoverHubBotOrigin(input.from_id, originalReplyToId);
+  const originRoomId = origin?.roomId ?? null;
   const replyRowSourceRoomId = originRoomId
     ? (originRoomId.startsWith("task:") || originRoomId.startsWith("grp:") ? originRoomId : null)
     : sourceRoomId;
@@ -1971,6 +1973,7 @@ function handleHubBotBotReport(input: {
       reportMessageId: id,
       roomId: `direct:${input.from_id}`,
       originRoomId,
+      originOutreachId: origin?.outreachId ?? null,
     });
     return {
       ok: true,
@@ -2042,6 +2045,7 @@ function handleHubBotBotReport(input: {
     reportMessageId: id,
     roomId: `direct:${input.from_id}`,
     originRoomId,
+    originOutreachId: origin?.outreachId ?? null,
   });
   return accepted;
 }
@@ -2080,11 +2084,11 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
  * `direct:<bot>` after the outreach) takes over the turn and returns `null`
  * so schedule reply correlation keeps working without a stale `task:*` tag.
  */
-function recoverHubBotOriginRoomId(
+function recoverHubBotOrigin(
   botId: string,
   replyToId: number | null,
   replyMsgId: number | null = null,
-): string | null {
+): { roomId: string; outreachId: number } | null {
   const directRoom = `direct:${botId}`;
   type OriginRow = { id: number; source_room_id: string | null };
   let outreach: OriginRow | null = null;
@@ -2139,7 +2143,8 @@ function recoverHubBotOriginRoomId(
   }
   const rawOrigin = typeof outreach.source_room_id === "string" ? outreach.source_room_id.trim() : "";
   if (!rawOrigin) return null;
-  return validateHubBotOriginRoomId(rawOrigin);
+  const roomId = validateHubBotOriginRoomId(rawOrigin);
+  return roomId ? { roomId, outreachId: outreach.id } : null;
 }
 
 type HubBotRuntimeKind = "bun" | "rust";
@@ -4095,6 +4100,8 @@ async function processHubBotBotReport(input: {
   roomId?: string;
   /** Recovered owner-facing origin room (validated before forwarding/relay). */
   originRoomId?: string | null;
+  /** HubBot message this report answers; anchors the human request behind it. */
+  originOutreachId?: number | null;
 }): Promise<void> {
   try {
     const report = (input.text ?? "").trim();
@@ -4110,6 +4117,7 @@ async function processHubBotBotReport(input: {
         room_id: input.roomId ?? null,
         origin_room_id: originRoomId,
         origin_room_resolved: true,
+        origin_outreach_id: originRoomId ? input.originOutreachId ?? null : null,
         config,
       }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
       if (
@@ -4686,6 +4694,22 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       { ok: true, items: listed.items, overflow_count: listed.overflow_count, total_pending: listed.total_pending },
       { headers: { "Cache-Control": "no-store" } },
     );
+  }
+  if (method === "GET" && sub === "/internal/request-thread") {
+    const roomId = validateHubBotOriginRoomId(url.searchParams.get("room_id"));
+    if (!roomId) throw new RequestValidationError("room_id must be a HubBot, group or task room");
+    const beforeId = Number(url.searchParams.get("before_id") ?? 0);
+    const thread = readRequestThread(
+      {
+        db,
+        hubBotId: HUBBOT_ID,
+        isHuman: isHumanPeerId,
+        peerLabel: hubBotPeerLabel,
+        isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+      },
+      { roomId, beforeMessageId: Number.isSafeInteger(beforeId) && beforeId > 0 ? beforeId : null },
+    );
+    return Response.json({ ok: true, thread }, { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "POST" && sub === "/internal/briefing-items/ack") {
     const body = await readJsonObject(req);
@@ -25639,6 +25663,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/briefing-items") ||
+    (method === "GET" && path === "/hubbot/internal/request-thread") ||
     (method === "GET" && path === "/hubbot/internal/briefing-items") ||
     (method === "POST" && path === "/hubbot/internal/briefing-items/ack") ||
     (method === "POST" && path === "/hubbot/internal/report-defect") ||
