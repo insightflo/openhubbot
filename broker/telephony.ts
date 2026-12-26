@@ -60,6 +60,23 @@ export interface TelephonyDeps {
     kind?: string;
     badge?: number;
   }) => Promise<{ sent: number; failed: number; pruned: number }>;
+  dispatchPushToAll?: (payload: {
+    title: string;
+    body: string;
+    url?: string;
+    route?: string;
+    tag?: string;
+    kind?: string;
+    type?: "message" | "approval" | "decision" | "task_review" | "schedule_escalation" | "incident_open" | "incident_resolve" | "test";
+    badge?: number;
+    hub_id?: string;
+    room_id?: string | null;
+    message_id?: string | number | null;
+    approval_id?: string | number | null;
+    task_id?: string | number | null;
+    schedule_id?: string | number | null;
+    revision?: string | number | null;
+  }) => Promise<unknown>;
   normalizeRoomId: (value: unknown) => string | null;
   resolvePeer: (address: string) => PeerWithAlias | null;
   resolveRecipient: (address: string) => PeerWithAlias | null;
@@ -106,6 +123,7 @@ export function createTelephonyModule(deps: TelephonyDeps) {
     getPeerNotifyMode,
     notifyMessage,
     sendWebPushToAll,
+    dispatchPushToAll,
     normalizeRoomId,
     resolvePeer,
     resolveRecipient,
@@ -578,13 +596,21 @@ function deliverTelephonyHumanSummary(params: {
     fromKind: params.senderIsPeer ? "peer" : "system",
   })) {
     const preview = clipTelephonyText(params.formattedSummary.trim(), 140) || "새 전화/문자 알림";
-    void sendWebPushToAll({
+    const pushPayload = {
       title: params.senderAlias,
       body: preview,
       url: `/dashboard#room=${encodeURIComponent(params.roomId)}`,
+      room_id: params.roomId,
+      message_id: String(messageId),
       tag: `room-${params.roomId}`,
       kind: "message",
-    });
+      type: "message" as const,
+    };
+    if (dispatchPushToAll) {
+      void dispatchPushToAll(pushPayload);
+    } else {
+      void sendWebPushToAll(pushPayload);
+    }
     dispatchedAlert = dispatchAlertMessage
       ? dispatchAlertMessage({ messageId, roomId: params.roomId, kind: "telephony", emitForeground: false })
       : null;
