@@ -12,6 +12,7 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:peers_bridge_mobile/l10n/app_strings.dart';
+import 'package:peers_bridge_mobile/models/hub_models.dart';
 import 'package:peers_bridge_mobile/screens/chat_room_screen.dart';
 import 'package:peers_bridge_mobile/screens/hubbot_ops_sheet.dart';
 import 'package:peers_bridge_mobile/screens/hubbot_settings_sheet.dart';
