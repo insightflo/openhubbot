@@ -2062,6 +2062,38 @@ async fn update_task_forwards_expected_revision_and_surfaces_409_conflict() {
 }
 
 #[tokio::test]
+async fn a_pressed_card_survives_a_note_the_bot_left_meanwhile() {
+    let action = parse_tool_call(
+        "update_task",
+        &json!({"task_id": 42, "status": "done", "evidence": "메시지 #7", "expected_revision": 5}),
+    )
+    .expect("valid action");
+    let hub = || {
+        client_and_server(|request| {
+            if request.body.contains("expected_revision") {
+                return (
+                    409,
+                    json!({"ok": false, "error": "version_conflict", "current_revision": 6}),
+                );
+            }
+            (200, json!({"task": {"id": 42, "status": "done"}}))
+        })
+    };
+    for (pressed, sends) in [(Some(77), 2), (None, 1)] {
+        let (client, server) = hub().await;
+        let result =
+            execute_confirmed_broker_action(&action, &client, &context(), "human", None, pressed)
+                .await;
+        assert_eq!(result.ok, pressed.is_some(), "{}", result.message);
+        assert_eq!(server.requests().len(), sends);
+        if pressed.is_none() {
+            // Nobody decided on it, so the model reads the task again.
+            assert_eq!(result.data["error"], "revision_conflict");
+        }
+    }
+}
+
+#[tokio::test]
 async fn record_shared_state_forwards_expected_revision_and_surfaces_409_conflict() {
     let (client, server) = client_and_server(|_| {
         (
