@@ -166,10 +166,8 @@ impl Cards<'_> {
             let is_it =
                 |line: Option<&str>| line.is_some_and(|line| shows(line, &card.batch.preview));
             let meant = match answer.above {
-                Above::Line(line) if is_it(line) => age < CARD_LIFETIME_MS,
-                // HubBot said something else since: a "네" is about that.
-                Above::Line(Some(_)) => false,
-                Above::Line(None) => answer.plain && age < FRESH_MS,
+                // Under any other line, whoever wrote it, a "네" is about that.
+                Above::Line(line) => is_it(line) && age < CARD_LIFETIME_MS,
                 Above::Guess(line) => (answer.plain || is_it(line)) && age < FRESH_MS,
             };
             return if meant && self.claim(&card.row.id, to) {
@@ -312,8 +310,10 @@ fn shows(line: &str, preview: &str) -> bool {
 /// one with the same tool, the same target and, when it carries text, much the
 /// same text. A card that also does something else stays.
 fn same_matter(old: &[HubBotAction], new: &[HubBotAction]) -> bool {
-    old.iter()
-        .all(|left| new.iter().any(|right| same_action(left, right)))
+    !old.is_empty()
+        && old
+            .iter()
+            .all(|left| new.iter().any(|right| same_action(left, right)))
 }
 
 fn same_action(left: &HubBotAction, right: &HubBotAction) -> bool {
@@ -531,11 +531,12 @@ mod tests {
         cards.stage(&newest).unwrap();
         let yes = |plain, last, now| cards.confirm(said("ceo", plain, None, last, now));
         let line = |text| Above::Line(Some(text));
-        // An alert came in between: a yes, in any words, is about that.
+        // An alert or someone else's line came in between: a yes, in any
+        // words, is about that.
         for plain in [true, false] {
             assert_eq!(yes(plain, line("[장애] 허브 연결"), 9), Press::None);
+            assert_eq!(yes(plain, Above::Line(None), 9), Press::None);
         }
-        assert_eq!(yes(true, Above::Line(None), HOUR), Press::None);
         // Without the room's own line a card counts only while it is fresh.
         assert_eq!(
             yes(false, Above::Guess(Some(&newest.preview)), HOUR),
@@ -567,7 +568,7 @@ mod tests {
         );
         // The newer card in the other room neither replaces nor hides it.
         assert_eq!(
-            ran(cards.confirm(said("ceo", true, None, Above::Line(None), 9))),
+            ran(cards.confirm(said("ceo", true, None, Above::Line(quoted), 9))),
             "a"
         );
         cards.reopen("a");
