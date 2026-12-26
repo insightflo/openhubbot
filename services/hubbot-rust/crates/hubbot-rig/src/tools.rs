@@ -13,6 +13,7 @@ use crate::broker_client::{
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::live_turn::TurnLiveTelemetry;
 use crate::llm::{LlmToolDef, TraceSpanEnrichment};
+use crate::on_approve::OnApprove;
 use crate::operator_manual::{
     canonical_operator_manual_topic, detect_manual_note_secret_or_pii,
     format_untrusted_existing_note_for_conflict, is_valid_operator_manual_topic,
@@ -596,6 +597,9 @@ pub enum HubBotAction {
         allow_other: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fields_json: Option<String>,
+        /// What an approval of this card runs by itself (see `on_approve`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        on_approve: Vec<OnApprove>,
     },
     AskBotStatus {
         bot_id: String,
@@ -2147,6 +2151,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "options": str_array_schema("선택지 목록(2~6개면 선택형 카드, 비우면 단순 승인/거절)"),
                     "multi_select": bool_schema("true면 여러 선택지 동시 선택 허용"),
                     "allow_other": bool_schema("true면 선택지 외 기타 입력 허용"),
+                    "on_approve_json": opt_str_schema(crate::on_approve::SCHEMA_HINT),
                     "fields_json": opt_str_schema("추가 입력 필드를 담은 JSON 배열 문자열. 예: [{\"id\":\"email\",\"label\":\"이메일\",\"type\":\"text\",\"required\":true}]. 비밀번호·API 키·토큰은 평문 입력 필드로 요청하지 마세요. 대신 type:\"secret\" 필드(vault_name 필수, vault_kind·service_hint 선택)를 정의하면 평문 대신 암호화 Vault로 바로 저장됩니다."),
                 }),
                 &["title"],
@@ -3145,6 +3150,14 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             if let Some(raw) = fields_json.as_deref() {
                 parse_json_array_text(raw, name, "fields_json")?;
             }
+            let on_approve = match opt_string(args, "on_approve_json") {
+                Some(raw) => crate::on_approve::parse(&parse_json_array_text(
+                    &raw,
+                    name,
+                    "on_approve_json",
+                )?)?,
+                None => Vec::new(),
+            };
             Ok(HubBotAction::CreateDecisionCard {
                 title: req_string(args, "title", name)?,
                 summary: opt_string(args, "summary"),
@@ -3155,6 +3168,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
                 multi_select: opt_bool(args, "multi_select").unwrap_or(false),
                 allow_other: opt_bool(args, "allow_other").unwrap_or(false),
                 fields_json,
+                on_approve,
             })
         }
         "ask_bot_status" => Ok(HubBotAction::AskBotStatus {
@@ -7404,6 +7418,24 @@ pub trait JobActionHandler: Send + Sync {
     ) -> Result<Value, String>;
     fn message_background_job(&self, job_id: i64, message: &str) -> Result<Value, String>;
     fn cancel_background_job(&self, job_id: i64, reason: Option<&str>) -> Result<Value, String>;
+    /// Keep what a decision card runs when it is approved.
+    fn bind_on_approve(
+        &self,
+        _approval_id: i64,
+        _title: &str,
+        _summary: Option<&str>,
+        _bound: &[OnApprove],
+    ) -> Result<(), String> {
+        Err("이 실행에서는 묶을 수 없습니다".to_owned())
+    }
+}
+
+fn approval_id_from_response(value: &Value) -> Option<i64> {
+    value
+        .pointer("/approval/id")
+        .or_else(|| value.get("id"))
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
 }
 
 /// Machine-readable marker written into [`ActionExecutionResult::data`] by
@@ -10811,6 +10843,7 @@ pub async fn execute_broker_action_with_jobs(
             multi_select,
             allow_other,
             fields_json,
+            on_approve,
         } => {
             let requester = peer_id
                 .as_deref()
@@ -10837,6 +10870,33 @@ pub async fn execute_broker_action_with_jobs(
                     }
                 }
             };
+            // Checked first, and with the names and rooms the check looked up, so
+            // the card shows and an approval runs the very same calls.
+            let mut on_approve = on_approve.clone();
+            for bound in &mut on_approve {
+                if let Some(refusal) =
+                    action_live_preflight_pinning_alias(&mut bound.action, ctx, broker, actor_id)
+                        .await
+                {
+                    return ActionExecutionResult::failure(refusal);
+                }
+            }
+            let summary = if on_approve.is_empty() {
+                summary.clone()
+            } else {
+                let checked = crate::on_approve::card_summary(
+                    &on_approve,
+                    summary.as_deref().unwrap_or_default(),
+                    options,
+                    fields.is_some() || requester != HUBBOT_ID,
+                    &peers,
+                    ctx,
+                );
+                match checked {
+                    Ok(text) => Some(text),
+                    Err(message) => return ActionExecutionResult::failure(message),
+                }
+            };
             let request = CreateDecisionCardRequest {
                 requester_id: requester,
                 target_human_id: primary_human_id(&peers),
@@ -10850,10 +10910,27 @@ pub async fn execute_broker_action_with_jobs(
                 fields,
             };
             match broker.create_decision_card(&request).await {
-                Ok(value) => ActionExecutionResult::success(
-                    format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60)),
-                    value,
-                ),
+                Ok(value) => {
+                    let mut message =
+                        format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60));
+                    if !on_approve.is_empty() {
+                        let bound = approval_id_from_response(&value)
+                            .ok_or_else(|| "카드 번호를 받지 못했습니다".to_owned())
+                            .and_then(|id| {
+                                job_handler
+                                    .ok_or_else(|| "이 실행에서는 묶을 수 없습니다".to_owned())?
+                                    .bind_on_approve(id, title, summary.as_deref(), &on_approve)
+                            });
+                        message.push_str(&match bound {
+                            Ok(()) => " 승인되면 카드에 적은 일이 바로 실행됩니다. 같은 일을 다시 부르지 마세요.".to_owned(),
+                            Err(error) => {
+                                tracing::error!(%error, "actions could not be bound to a decision card");
+                                " 다만 승인하면 할 일을 카드에 묶지 못했으니, 승인된 뒤 직접 실행하세요.".to_owned()
+                            }
+                        });
+                    }
+                    ActionExecutionResult::success(message, value)
+                }
                 Err(error) => broker_error("결정 카드 생성", error),
             }
         }

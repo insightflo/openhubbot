@@ -730,6 +730,9 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         mode: "chat".to_owned(),
         history: Vec::new(),
         scope_room_id: None,
+        quoted_text: None,
+        line_above: None,
+        approval_decision: None,
         carried_on: None,
     }
 }
@@ -12452,6 +12455,7 @@ include!("engine_watchdog_triage_tests.rs");
 include!("engine_resume_tests.rs");
 include!("engine_request_thread_tests.rs");
 include!("engine_new_work_tests.rs");
+include!("engine_card_tests.rs");
 
 fn visual_svg_block(group_count: usize) -> String {
     let groups: String = (0..group_count)
