@@ -24,6 +24,7 @@ pub mod on_approve;
 pub mod operator_manual;
 pub(crate) mod pending_cards;
 pub mod redact;
+pub mod request_thread;
 pub mod schedule_followups;
 pub mod skills;
 pub mod task_status_check;

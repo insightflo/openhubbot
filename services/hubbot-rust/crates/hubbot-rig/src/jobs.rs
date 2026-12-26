@@ -7,6 +7,7 @@ use crate::live_turn::{
 };
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
+use crate::request_thread::RequestAnchor;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,12 @@ pub struct HubBotJobInput {
     /// an earlier child): nobody asked for it, so it never posts automatic
     /// heartbeats. Lives only in memory, exactly like `report_context`.
     pub is_bot_report_child: bool,
+    /// The human request this job serves. A bot-report job without one was
+    /// started by the bot itself: its outreach stays out of the operations
+    /// room and nothing waits for the answer. Stored with the job, so a
+    /// restart cannot turn a person's request into the bot's own signal.
+    #[serde(default, skip)]
+    pub request_anchor: Option<RequestAnchor>,
     #[serde(default, skip_serializing)]
     pub report_context: Option<BotReportTurnContext>,
 }
@@ -166,6 +173,7 @@ impl HubBotJobInput {
             allow_safe_outreach: false,
             is_outreach_followup: false,
             is_bot_report_child: false,
+            request_anchor: None,
             report_context: None,
         }
     }
@@ -210,6 +218,13 @@ impl HubBotJobInput {
     #[must_use]
     pub fn as_bot_report_child(mut self) -> Self {
         self.is_bot_report_child = true;
+        self
+    }
+
+    /// See [`HubBotJobInput::request_anchor`].
+    #[must_use]
+    pub fn for_request(mut self, anchor: Option<RequestAnchor>) -> Self {
+        self.request_anchor = anchor;
         self
     }
 
@@ -1471,6 +1486,16 @@ impl WorkSessionPool {
 
     pub(crate) fn resume_flags(&self, id: i64) -> Result<i64, JobsError> {
         self.job_integer("SELECT resume_flags FROM hubbot_jobs WHERE id = ?", id)
+    }
+
+    /// The human request a job serves, as stored when it was queued.
+    pub(crate) fn request_anchor(&self, id: i64) -> Option<RequestAnchor> {
+        let stored = self.inner.lock_db().query_row(
+            "SELECT request_anchor FROM hubbot_jobs WHERE id = ?",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        );
+        serde_json::from_str(&stored.ok()??).ok()
     }
 
     fn job_integer(&self, sql: &str, id: i64) -> Result<i64, JobsError> {
@@ -3060,7 +3085,7 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
     let existing = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<HashSet<_>, _>>()?;
-    const COLUMNS: [(&str, &str); 6] = [
+    const COLUMNS: [(&str, &str); 7] = [
         ("lease_owner", "lease_owner TEXT"),
         ("lease_expires_at_ms", "lease_expires_at_ms INTEGER"),
         ("heartbeat_at_ms", "heartbeat_at_ms INTEGER"),
@@ -3073,6 +3098,7 @@ fn ensure_lease_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
             "recovery_alert_pending INTEGER NOT NULL DEFAULT 0",
         ),
         ("resume_flags", "resume_flags INTEGER NOT NULL DEFAULT 0"),
+        ("request_anchor", "request_anchor TEXT"),
     ];
     for (name, definition) in COLUMNS {
         if !existing.contains(name) {
@@ -3400,8 +3426,8 @@ fn insert_job_row(
             batch_id, title, prompt, kind, source_room_id, requested_by,
             allow_safe_outreach, status, progress_detail, steering_notes_json,
             result_summary, error, reply_message_id, created_at, started_at, finished_at,
-            resume_flags
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?)",
+            resume_flags, request_anchor
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, NULL, NULL, ?, ?, NULL, ?, ?)",
         params![
             input
                 .batch_id
@@ -3431,6 +3457,10 @@ fn insert_job_row(
             } else {
                 0
             },
+            input
+                .request_anchor
+                .as_ref()
+                .and_then(|anchor| serde_json::to_string(anchor).ok()),
         ],
     )?;
     Ok(conn.last_insert_rowid())
