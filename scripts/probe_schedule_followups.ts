@@ -8,6 +8,7 @@ import { createScheduleFollowupModule, ensureScheduleFollowupSchema, FOLLOWUP_SO
 const [dbPath, engine, configPath, at, zone, only] = process.argv.slice(2) as [string, string, string, string, string, string];
 const db = new Database(dbPath);
 const config = JSON.parse(await Bun.file(configPath).text());
+if (process.env.PROBE_EFFORT) config.reasoning_effort = process.env.PROBE_EFFORT;
 const base = Date.parse(at);
 const started = performance.now();
 Date.now = () => base + Math.round(performance.now() - started);
@@ -28,12 +29,17 @@ const module = createScheduleFollowupModule({
   db, isReady: () => true,
   askHubBot: async (bot) => {
     const asked = performance.now();
-    const res = await fetch(`${engine}/internal/schedule-followups`, {
-      method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.PROBE_TOKEN}` },
-      body: JSON.stringify({ bot, config }),
-    });
-    const data = await res.json() as { ok: boolean; items: unknown[]; error?: string };
-    current = { seconds: Math.round((performance.now() - asked) / 1000), bot: bot.bot, now: bot.now, reports: (bot.reports as unknown[]).length, ledger: (bot.ledger as unknown[]).length,
+    let data: { ok: boolean; items: unknown[]; error?: string };
+    try {
+      const res = await fetch(`${engine}/internal/schedule-followups`, {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.PROBE_TOKEN}` },
+        body: JSON.stringify({ bot, config }), signal: AbortSignal.timeout(300_000),
+      });
+      data = await res.json() as typeof data;
+    } catch (error) {
+      data = { ok: false, items: [], error: `no answer: ${error}` };
+    }
+    current = { seconds: Math.round((performance.now() - asked) / 1000), bot: bot.bot, now: bot.now, effort: config.reasoning_effort ?? null, reports: (bot.reports as unknown[]).length, ledger: (bot.ledger as unknown[]).length,
       input: process.env.PROBE_INPUT ? bot : undefined, answer: data.items, error: data.error ?? null, slots: [], closed_or_moved: [], briefing: [] };
     out.push(current);
     console.error(`${bot.bot} ${data.ok ? (data.items as unknown[]).length : data.error}`);
@@ -69,5 +75,9 @@ const module = createScheduleFollowupModule({
 });
 // Stop in time with what there is; a provider at its limit must not cost the whole run.
 const budget = Number(process.env.PROBE_SECONDS ?? "240") * 1000;
-for (let i = 0; i < 80 && performance.now() - started < budget; i += 1) if (!(await module.sweep()).checked) break;
+// A look without an answer is tried again at once, as the hub would a few minutes later.
+for (let i = 0; i < 80 && performance.now() - started < budget; i += 1) {
+  db.run("UPDATE schedule_followup_cursors SET next_at = ''");
+  if (!(await module.sweep()).checked) break;
+}
 console.log(JSON.stringify(out, null, 1));
