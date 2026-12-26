@@ -10517,6 +10517,42 @@ fn routine_notify_policy_aligns_with_ts_and_normalizes_legacy_aliases() {
     }
 }
 
+#[test]
+fn handoff_decision_and_memory_fields_say_what_to_write() {
+    let field = |tool: &str, field: &str| {
+        let defs = hubbot_tool_definitions();
+        let def = defs
+            .iter()
+            .find(|def| def.name == tool)
+            .unwrap_or_else(|| panic!("{tool} definition"));
+        let schema = serde_json::to_string(&def.parameters["properties"][field])
+            .expect("serializable field schema");
+        assert_ne!(schema, "null", "{tool}.{field} must exist");
+        schema
+    };
+    for (tool, name) in [
+        ("send_message_to_bot", "text"),
+        ("create_and_assign_task", "description"),
+    ] {
+        let schema = field(tool, name);
+        for part in ["왜 하는", "목표", "제약", "완료 기준", "확인 가능한 것"] {
+            assert!(schema.contains(part), "{tool}.{name} must ask for {part}");
+        }
+    }
+    let message = field("send_message_to_bot", "text");
+    assert!(message.contains("지어내지 말고"));
+    assert!(message.contains("단순 회신이나 재촉은 1~2줄"));
+
+    let summary = field("create_decision_card", "summary");
+    assert!(summary.contains("추천안과 고른 이유"));
+    assert!(summary.contains("되돌릴 수 있는지"));
+    assert!(summary.contains("확인 필요"));
+
+    let rule = field("save_shared_memory", "rule");
+    assert!(rule.contains("언제(적용 조건)"));
+    assert!(rule.contains("왜 그래야 하는지(이유)"));
+}
+
 // ── task values the broker does not have ─────────────────────────────────
 
 /// Regression: HubBot staged `status="cancelled"` for "종결", and the card only
