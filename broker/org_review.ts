@@ -721,7 +721,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       } : {}),
     } : null;
     const payload = {
-      key: signal.key, about: AREA_LABEL[signal.area], title: deps.redact(signal.title), seen: signal.seen, ...signal.records(),
+      key: signal.key, area: AREA_LABEL[signal.area], title: deps.redact(signal.title), seen: signal.seen, ...signal.records(),
       ...(before ? { before } : {}),
     };
     return { signal, row, payload, text: JSON.stringify(payload) };
