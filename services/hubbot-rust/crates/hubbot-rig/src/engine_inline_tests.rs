@@ -4341,9 +4341,11 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(!job_input.prompt.contains("#213"));
 
     // A reported date is registered in this very job, not only noted in the ledger.
-    assert!(job_input.prompt.contains(
-        "맞는 슬롯이 없으면 upsert_bot_schedule로 그 봇 일정에 바로 등록하세요"
-    ));
+    assert!(
+        job_input
+            .prompt
+            .contains("맞는 슬롯이 없으면 upsert_bot_schedule로 그 봇 일정에 바로 등록하세요")
+    );
     assert!(
         job_input
             .prompt
