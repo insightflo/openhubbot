@@ -19,6 +19,9 @@ db.run("DELETE FROM shared_states WHERE created_at > ?", [at]);
 db.run("DELETE FROM bot_schedules WHERE created_at > ?", [at]);
 db.run("DELETE FROM tasks WHERE created_at > ?", [at]);
 ensureScheduleFollowupSchema(db);
+// The copy may already hold what production did after the moment looked at.
+db.run("DELETE FROM schedule_followup_cursors");
+db.run("DELETE FROM schedule_followups");
 
 const peers = db.query("SELECT id, alias, role, kind FROM peers").all() as Array<{ id: string; alias: string; role: string; kind: string }>;
 const bots = peers.filter((p) => p.role !== "human" && p.kind !== "openbot-host" && p.id !== "hubbot" && (only === "all" || only.split(",").includes(p.id)));
