@@ -243,12 +243,12 @@ void main() {
       expect(board.resolveRoute(), '/board');
     });
 
-    test('shouldShowFcmAlert enforces enabled, quiet hours, watermark, and open room', () {
+    test('shouldShowFcmAlert enforces enabled, quiet hours, seen-ID set, and open room', () {
       expect(
         shouldShowFcmAlert(
           notificationsEnabled: false,
           isQuietHours: false,
-          lastSeenMsgId: 0,
+          seenMsgIds: const {},
           messageId: 10,
         ),
         isFalse,
@@ -257,7 +257,7 @@ void main() {
         shouldShowFcmAlert(
           notificationsEnabled: true,
           isQuietHours: true,
-          lastSeenMsgId: 0,
+          seenMsgIds: const {},
           messageId: 10,
         ),
         isFalse,
@@ -266,16 +266,26 @@ void main() {
         shouldShowFcmAlert(
           notificationsEnabled: true,
           isQuietHours: false,
-          lastSeenMsgId: 50,
+          seenMsgIds: const {50},
           messageId: 50,
         ),
         isFalse,
+      );
+      // Out-of-order lower ID (49) must still show when only 50 was seen.
+      expect(
+        shouldShowFcmAlert(
+          notificationsEnabled: true,
+          isQuietHours: false,
+          seenMsgIds: const {50},
+          messageId: 49,
+        ),
+        isTrue,
       );
       expect(
         shouldShowFcmAlert(
           notificationsEnabled: true,
           isQuietHours: false,
-          lastSeenMsgId: 50,
+          seenMsgIds: const {50},
           messageId: 51,
           roomId: 'direct:bot1',
           currentlyOpenRoomId: 'direct:bot1',
@@ -286,13 +296,60 @@ void main() {
         shouldShowFcmAlert(
           notificationsEnabled: true,
           isQuietHours: false,
-          lastSeenMsgId: 50,
+          seenMsgIds: const {50},
           messageId: 51,
           roomId: 'direct:bot1',
           currentlyOpenRoomId: 'direct:bot2',
         ),
         isTrue,
       );
+    });
+
+    test('out-of-order seen-ID list shows 101 then 100 once, dedups duplicate 100, and caps at 200', () async {
+      final capped = List<int>.generate(205, (i) => i + 1).fold<List<int>>(
+        const [],
+        (acc, id) => appendBoundedSeenMsgId(acc, id),
+      );
+      expect(capped, hasLength(kFcmMaxSeenMsgIds));
+      expect(capped.first, 6);
+      expect(capped.last, 205);
+
+      SharedPreferences.setMockInitialValues({
+        kFcmRegisteredHubIdPrefKey: 'hub-ooo',
+      });
+      final shown = <int?>[];
+      Future<void> sink({
+        int? id,
+        required String title,
+        required String body,
+        String? payload,
+        String? tag,
+      }) async {
+        shown.add(id);
+      }
+
+      expect(
+        await handleBackgroundFcmData(
+          {'type': 'message', 'room_id': 'direct:bot1', 'message_id': '101'},
+          localAlertDispatcher: sink,
+        ),
+        isTrue,
+      );
+      expect(
+        await handleBackgroundFcmData(
+          {'type': 'message', 'room_id': 'direct:bot1', 'message_id': '100'},
+          localAlertDispatcher: sink,
+        ),
+        isTrue,
+      );
+      expect(
+        await handleBackgroundFcmData(
+          {'type': 'message', 'room_id': 'direct:bot1', 'message_id': '100'},
+          localAlertDispatcher: sink,
+        ),
+        isFalse,
+      );
+      expect(shown, [4200 + 101, 4200 + 100]);
     });
 
     test('shouldStartBackgroundSseService suppresses HubAlertService when FCM is active', () {
@@ -644,6 +701,178 @@ void main() {
       expect(prefs.getString(kFcmRegisteredTokenPrefKey), isNull);
       expect(prefs.getString(kFcmPendingRevokeHubIdPrefKey), isNull);
       expect(prefs.getString(kFcmPendingRevokeTokenPrefKey), isNull);
+    });
+  });
+
+  group('Minimal-mode background preview fetch', () {
+    Map<String, Object> seedHubPrefs({
+      String hubId = 'hub-1',
+      String token = 'tok-secret',
+    }) => {
+      kFcmRegisteredHubIdPrefKey: hubId,
+      'peers_bridge.hubs.v1': jsonEncode([
+        {
+          'id': hubId,
+          'name': 'Hub 1',
+          'url': 'https://hub1.test',
+          'token': token,
+          'cfAccessClientId': 'cf-id',
+          'cfAccessClientSecret': 'cf-sec',
+          'extraHeaders': {'Cookie': 'CF_Authorization=abc'},
+        },
+      ]),
+    };
+
+    test('① fetch success shows sender and clipped text once', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs());
+      Uri? requestedUri;
+      Map<String, String>? requestedHeaders;
+      final longText = List.filled(40, '배포완료').join(' ');
+      final mockHttp = MockClient((request) async {
+        requestedUri = request.url;
+        requestedHeaders = request.headers;
+        return http.Response(
+          jsonEncode({
+            'messages': [
+              {
+                'id': 321,
+                'from_alias': '릴리스봇',
+                'text': longText,
+              },
+            ],
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+      addTearDown(mockHttp.close);
+
+      final shown = <({String title, String body})>[];
+      final result = await handleBackgroundFcmData(
+        {
+          'type': 'message',
+          'hub_id': 'default',
+          'room_id': 'topic:ops',
+          'message_id': '321',
+        },
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) =>
+            fetchMinimalFcmPreview(
+              payload: payload,
+              prefs: prefs,
+              registeredHubId: registeredHubId,
+              httpClient: mockHttp,
+            ),
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add((title: title, body: body));
+        },
+      );
+      expect(result, isTrue);
+      expect(requestedUri?.path, '/api/messages');
+      expect(requestedUri?.queryParameters['since_id'], '320');
+      expect(requestedUri?.queryParameters['limit'], '10');
+      expect(requestedUri?.queryParameters['room_id'], 'topic:ops');
+      expect(requestedHeaders?['Authorization'], 'Bearer tok-secret');
+      expect(requestedHeaders?['CF-Access-Client-Id'], 'cf-id');
+      expect(requestedHeaders?['Cookie'], 'CF_Authorization=abc');
+      expect(shown, hasLength(1));
+      expect(shown.single.title, '릴리스봇');
+      expect(shown.single.body.length, lessThanOrEqualTo(kFcmPreviewMaxChars + 1));
+      expect(shown.single.body.endsWith('…'), isTrue);
+    });
+
+    test('② timeout falls back cleanly and shows generic notification once', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs());
+      final slowClient = MockClient((request) async {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        return http.Response('{"messages":[]}', 200);
+      });
+      addTearDown(slowClient.close);
+
+      final shown = <({String title, String body})>[];
+      final result = await handleBackgroundFcmData(
+        {
+          'type': 'message',
+          'hub_id': 'default',
+          'room_id': 'topic:ops',
+          'message_id': '322',
+        },
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) =>
+            fetchMinimalFcmPreview(
+              payload: payload,
+              prefs: prefs,
+              registeredHubId: registeredHubId,
+              httpClient: slowClient,
+              timeout: const Duration(milliseconds: 20),
+            ),
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add((title: title, body: body));
+        },
+      );
+      expect(result, isTrue);
+      expect(shown, [(title: '새 알림', body: '탭하여 확인')]);
+    });
+
+    test('③ HTTP 401 falls back cleanly and shows generic notification once', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs());
+      final unauthClient = MockClient((request) async {
+        return http.Response('{"error":"unauthorized"}', 401);
+      });
+      addTearDown(unauthClient.close);
+
+      final shown = <({String title, String body})>[];
+      final result = await handleBackgroundFcmData(
+        {
+          'type': 'message',
+          'hub_id': 'default',
+          'room_id': 'topic:ops',
+          'message_id': '323',
+        },
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) =>
+            fetchMinimalFcmPreview(
+              payload: payload,
+              prefs: prefs,
+              registeredHubId: registeredHubId,
+              httpClient: unauthClient,
+            ),
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add((title: title, body: body));
+        },
+      );
+      expect(result, isTrue);
+      expect(shown, [(title: '새 알림', body: '탭하여 확인')]);
+    });
+
+    test('④ hub-id mismatch does not fetch from wrong hub and falls back once', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs(hubId: 'hub-1'));
+      var fetchCount = 0;
+      final mockClient = MockClient((request) async {
+        fetchCount++;
+        return http.Response('{"messages":[{"id":324,"from_alias":"Wrong","text":"Leak"}]}', 200);
+      });
+      addTearDown(mockClient.close);
+
+      final shown = <({String title, String body})>[];
+      final result = await handleBackgroundFcmData(
+        {
+          'type': 'message',
+          'hub_id': 'hub-other',
+          'room_id': 'topic:ops',
+          'message_id': '324',
+        },
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) =>
+            fetchMinimalFcmPreview(
+              payload: payload,
+              prefs: prefs,
+              registeredHubId: registeredHubId,
+              httpClient: mockClient,
+            ),
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add((title: title, body: body));
+        },
+      );
+      expect(result, isTrue);
+      expect(fetchCount, 0);
+      expect(shown, [(title: '새 알림', body: '탭하여 확인')]);
     });
   });
 }

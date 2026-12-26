@@ -69,6 +69,11 @@ extension HubControllerAlertsExt on HubController {
 
   void _advanceHighestNotifiedMsgId(int msgId) {
     if (msgId <= 0) return;
+    if (fcmActiveForActiveHub) {
+      unawaited(
+        _fcmPushService.recordSeenMessageId(msgId, hubId: activeHub?.id),
+      );
+    }
     if (msgId > _highestNotifiedMsgId) {
       _highestNotifiedMsgId = msgId;
       if (_backgroundAlertsEnabled) {

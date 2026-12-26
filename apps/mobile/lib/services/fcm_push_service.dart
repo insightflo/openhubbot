@@ -6,8 +6,10 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/hub_models.dart';
 import '../models/workspace_route.dart';
 import 'hub_api_client.dart';
 import 'notification_service.dart';
@@ -26,17 +28,179 @@ const String kFcmPendingRevokeHubIdPrefKey =
 const String kFcmPendingRevokeTokenPrefKey =
     'peers_bridge.fcm.pending_revoke_token.v1';
 const String kFcmLastSeenMsgIdPrefKey = 'peers_bridge.fcm.last_seen_msg_id.v1';
+const String kFcmSeenMsgIdsPrefKey = 'peers_bridge.fcm.seen_msg_ids.v1';
+const int kFcmMaxSeenMsgIds = 200;
 
+const String _kHubsPrefKey = 'peers_bridge.hubs.v1';
 const String _kNotifEnabledPrefKey = 'peers_bridge.notif_enabled.v1';
 const String _kQuietHoursPrefKey = 'peers_bridge.quietHours';
+const Duration kFcmPreviewFetchTimeout = Duration(seconds: 5);
+const int kFcmPreviewMaxChars = 140;
+
+String _sanitizeHubPrefSuffix(String? hubId) {
+  final raw = hubId?.trim() ?? '';
+  if (raw.isEmpty) return 'default';
+  final sanitized = raw.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+  return sanitized.isEmpty ? 'default' : sanitized;
+}
 
 /// Returns a hub-scoped watermark key so switching between hubs with
 /// different message ID sequences never suppresses alerts for another hub.
-String fcmLastSeenMsgIdPrefKeyForHub(String? hubId) {
-  final raw = hubId?.trim() ?? '';
-  if (raw.isEmpty) return '$kFcmLastSeenMsgIdPrefKey.default';
-  final sanitized = raw.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-  return '$kFcmLastSeenMsgIdPrefKey.${sanitized.isEmpty ? 'default' : sanitized}';
+String fcmLastSeenMsgIdPrefKeyForHub(String? hubId) =>
+    '$kFcmLastSeenMsgIdPrefKey.${_sanitizeHubPrefSuffix(hubId)}';
+
+/// Returns a hub-scoped bounded seen-ID list key so out-of-order FCM delivery
+/// never drops an unseen lower message ID.
+String fcmSeenMsgIdsPrefKeyForHub(String? hubId) =>
+    '$kFcmSeenMsgIdsPrefKey.${_sanitizeHubPrefSuffix(hubId)}';
+
+/// Appends [messageId] to an insertion-ordered bounded seen-ID list.
+List<int> appendBoundedSeenMsgId(
+  Iterable<int> existing,
+  int messageId, {
+  int maxSize = kFcmMaxSeenMsgIds,
+}) {
+  final out = <int>[];
+  final seen = <int>{};
+  for (final id in existing) {
+    if (id > 0 && seen.add(id)) out.add(id);
+  }
+  if (messageId > 0 && seen.add(messageId)) {
+    out.add(messageId);
+  }
+  while (out.length > maxSize) {
+    out.removeAt(0);
+  }
+  return out;
+}
+
+/// Normalizes and clips a preview body for minimal-mode notifications.
+String clipFcmPreviewText(String text, {int maxChars = kFcmPreviewMaxChars}) {
+  final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return '${normalized.substring(0, maxChars).trimRight()}…';
+}
+
+/// Callback signature for resolving a minimal-mode preview from the hub.
+typedef FcmPreviewFetcher =
+    Future<({String title, String body})?> Function({
+      required FcmAlertPayload payload,
+      required SharedPreferences prefs,
+      required String registeredHubId,
+    });
+
+/// Fetches a single message preview directly from the registered hub when an
+/// FCM payload is `minimal` (no `title`/`body`). Never logs tokens or bodies
+/// and degrades quietly to `null` on timeout, auth failure, hub mismatch, or
+/// malformed responses.
+Future<({String title, String body})?> fetchMinimalFcmPreview({
+  required FcmAlertPayload payload,
+  required SharedPreferences prefs,
+  required String registeredHubId,
+  http.Client? httpClient,
+  Duration timeout = kFcmPreviewFetchTimeout,
+}) async {
+  final messageId = payload.messageId;
+  final targetHubId = registeredHubId.trim();
+  if (messageId == null || messageId <= 0 || targetHubId.isEmpty) return null;
+
+  // Never fetch from a different hub when a non-default tenant/hub id mismatches.
+  if (payload.hubId.isNotEmpty &&
+      payload.hubId != 'default' &&
+      payload.hubId != targetHubId) {
+    return null;
+  }
+
+  final rawHubs = prefs.getString(_kHubsPrefKey);
+  if (rawHubs == null || rawHubs.isEmpty) return null;
+
+  HubProfile? matchedHub;
+  try {
+    final decoded = jsonDecode(rawHubs);
+    if (decoded is! List) return null;
+    for (final entry in decoded) {
+      if (entry is Map) {
+        final map = Map<String, dynamic>.from(entry);
+        final profile = HubProfile.fromJson(map);
+        if (profile.id == targetHubId) {
+          matchedHub = profile;
+          break;
+        }
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+  if (matchedHub == null) return null;
+
+  final baseUrl = normalizeHubUrl(matchedHub.url);
+  if (baseUrl.isEmpty) return null;
+
+  final token = matchedHub.token.trim();
+  final headers = <String, String>{
+    'Accept': 'application/json',
+    ...matchedHub.serviceAuthHeaders,
+  };
+  if (token.isNotEmpty) {
+    headers['Authorization'] = token.startsWith('Bearer ')
+        ? token
+        : 'Bearer $token';
+  }
+  if (token.isEmpty && !matchedHub.hasServiceAuth) return null;
+
+  final query = <String, String>{
+    'since_id': '${messageId - 1}',
+    'limit': '10',
+    if (payload.roomId.isNotEmpty &&
+        payload.roomId != 'all' &&
+        payload.roomId != 'history')
+      'room_id': payload.roomId,
+  };
+  final uri = Uri.parse('$baseUrl/api/messages').replace(queryParameters: query);
+
+  final ownsClient = httpClient == null;
+  final client = httpClient ?? http.Client();
+  try {
+    final response = await client.get(uri, headers: headers).timeout(timeout);
+    if (response.statusCode != 200) return null;
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map) return null;
+    final rawMessages = decoded['messages'];
+    if (rawMessages is! List) return null;
+    for (final item in rawMessages) {
+      if (item is! Map) continue;
+      final msg = Map<String, dynamic>.from(item);
+      final rawId = msg['id'];
+      final id = rawId is num
+          ? rawId.toInt()
+          : int.tryParse(rawId?.toString().trim() ?? '');
+      if (id != messageId) continue;
+
+      final sender =
+          (msg['from_display_name'] ?? msg['from_alias'] ?? msg['from_id'])
+              ?.toString()
+              .trim() ??
+          '';
+      final rawText = msg['text']?.toString() ?? '';
+      final clipped = clipFcmPreviewText(rawText);
+      final attachments = msg['attachments'];
+      final body = clipped.isNotEmpty
+          ? clipped
+          : (attachments is List && attachments.isNotEmpty
+                ? '📎 첨부파일 ${attachments.length}개'
+                : '');
+      if (sender.isEmpty && body.isEmpty) return null;
+      return (
+        title: sender.isNotEmpty ? sender : '새 알림',
+        body: body.isNotEmpty ? body : '탭하여 확인',
+      );
+    }
+    return null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (ownsClient) client.close();
+  }
 }
 
 /// Deterministic notification ID aligned with `HubAlertService.kt` and
@@ -87,17 +251,20 @@ bool shouldStartBackgroundSseService({
 }
 
 /// Pure gating helper used by both foreground and background FCM handlers.
+///
+/// Deduplicates against a bounded [seenMsgIds] set instead of a monotonic
+/// watermark so out-of-order FCM delivery never drops an unseen lower ID.
 bool shouldShowFcmAlert({
   required bool notificationsEnabled,
   required bool isQuietHours,
-  required int lastSeenMsgId,
+  Set<int> seenMsgIds = const <int>{},
   int? messageId,
   String? roomId,
   String? currentlyOpenRoomId,
 }) {
   if (!notificationsEnabled || isQuietHours) return false;
-  if (messageId != null && messageId > 0 && lastSeenMsgId > 0) {
-    if (messageId <= lastSeenMsgId) return false;
+  if (messageId != null && messageId > 0 && seenMsgIds.contains(messageId)) {
+    return false;
   }
   final cleanRoom = roomId?.trim() ?? '';
   final openRoom = currentlyOpenRoomId?.trim() ?? '';
@@ -399,7 +566,7 @@ class _FirebaseFcmTransport implements FcmTransport {
 ///
 /// Displays `data`-only FCM payloads via `NotificationService` using the
 /// `peers_bridge_alerts_v2` channel while respecting quiet hours,
-/// notification opt-out, and `last_seen_msg_id` deduplication.
+/// notification opt-out, and per-hub seen-ID deduplication.
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -414,45 +581,104 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   // When a server includes a `notification` block, Android already shows it.
   if (message.notification != null) return;
 
-  final payload = FcmAlertPayload.fromMap(message.data);
+  await handleBackgroundFcmData(
+    message.data,
+    localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+      await NotificationService.instance.init();
+      await NotificationService.instance.showAlert(
+        id: id,
+        title: title,
+        body: body,
+        payload: payload,
+        tag: tag,
+      );
+    },
+  );
+}
+
+/// Testable background FCM data handler used by
+/// [firebaseMessagingBackgroundHandler].
+@visibleForTesting
+Future<bool> handleBackgroundFcmData(
+  Map<String, dynamic> data, {
+  FcmPreviewFetcher? previewFetcher,
+  required FcmLocalAlertDispatcher localAlertDispatcher,
+}) async {
+  final payload = FcmAlertPayload.fromMap(data);
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
   final notificationsEnabled = prefs.getBool(_kNotifEnabledPrefKey) ?? true;
   final quietHours = isWithinQuietHoursPrefs(prefs);
-  // Scope the watermark to the registered local HubProfile.id when available
+  // Scope dedup to the registered local HubProfile.id when available
   // (self-hosted hubs commonly share broker hub_id == "default").
-  final registeredHubId = prefs.getString(kFcmRegisteredHubIdPrefKey)?.trim();
-  final watermarkScope =
-      (registeredHubId != null && registeredHubId.isNotEmpty)
+  final registeredHubId =
+      prefs.getString(kFcmRegisteredHubIdPrefKey)?.trim() ?? '';
+  final scopeHubId = registeredHubId.isNotEmpty
       ? registeredHubId
       : (payload.hubId.isNotEmpty ? payload.hubId : 'default');
-  final watermarkKey = fcmLastSeenMsgIdPrefKeyForHub(watermarkScope);
-  final lastSeen = prefs.getInt(watermarkKey) ?? 0;
+  final seenKey = fcmSeenMsgIdsPrefKeyForHub(scopeHubId);
+  final existingSeen = _readSeenMsgIdsList(prefs, seenKey);
 
   if (!shouldShowFcmAlert(
     notificationsEnabled: notificationsEnabled,
     isQuietHours: quietHours,
-    lastSeenMsgId: lastSeen,
+    seenMsgIds: existingSeen.toSet(),
     messageId: payload.messageId,
     roomId: payload.roomId,
   )) {
-    return;
+    return false;
   }
 
-  if (payload.messageId != null && payload.messageId! > lastSeen) {
-    await prefs.setInt(watermarkKey, payload.messageId!);
+  if (payload.messageId != null && payload.messageId! > 0) {
+    final updatedSeen = appendBoundedSeenMsgId(existingSeen, payload.messageId!);
+    await prefs.setStringList(
+      seenKey,
+      updatedSeen.map((id) => id.toString()).toList(growable: false),
+    );
+    final watermarkKey = fcmLastSeenMsgIdPrefKeyForHub(scopeHubId);
+    final lastSeen = prefs.getInt(watermarkKey) ?? 0;
+    if (payload.messageId! > lastSeen) {
+      await prefs.setInt(watermarkKey, payload.messageId!);
+    }
   }
 
-  await NotificationService.instance.init();
-  final display = payload.resolveDisplayContent();
+  ({String title, String body})? preview;
+  if (payload.isMinimal &&
+      payload.messageId != null &&
+      payload.messageId! > 0 &&
+      registeredHubId.isNotEmpty) {
+    final fetch = previewFetcher ?? fetchMinimalFcmPreview;
+    preview = await fetch(
+      payload: payload,
+      prefs: prefs,
+      registeredHubId: registeredHubId,
+    );
+  }
+
+  final display = payload.resolveDisplayContent(
+    fallbackTitle: preview?.title,
+    fallbackBody: preview?.body,
+  );
   final route = payload.resolveRoute();
-  await NotificationService.instance.showAlert(
+  await localAlertDispatcher(
     id: payload.notificationId(),
     title: display.title,
     body: display.body,
     payload: route.isEmpty ? null : route,
     tag: payload.resolveTag(),
   );
+  return true;
+}
+
+List<int> _readSeenMsgIdsList(SharedPreferences prefs, String key) {
+  final raw = prefs.getStringList(key);
+  if (raw == null || raw.isEmpty) return const <int>[];
+  final ids = <int>[];
+  for (final entry in raw) {
+    final parsed = int.tryParse(entry.trim());
+    if (parsed != null && parsed > 0) ids.add(parsed);
+  }
+  return ids;
 }
 
 /// Runtime-gated Firebase Cloud Messaging coordinator.
@@ -559,6 +785,27 @@ class FcmPushService {
     final created = _deviceIdGenerator();
     await prefs.setString(kFcmDeviceIdPrefKey, created);
     return created;
+  }
+
+  Future<Set<int>> getSeenMessageIds({String? hubId}) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final key = fcmSeenMsgIdsPrefKeyForHub(hubId ?? _registeredHubId);
+    return _readSeenMsgIdsList(prefs, key).toSet();
+  }
+
+  Future<void> recordSeenMessageId(int messageId, {String? hubId}) async {
+    if (messageId <= 0) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final key = fcmSeenMsgIdsPrefKeyForHub(hubId ?? _registeredHubId);
+    final existing = _readSeenMsgIdsList(prefs, key);
+    if (existing.contains(messageId)) return;
+    final updated = appendBoundedSeenMsgId(existing, messageId);
+    await prefs.setStringList(
+      key,
+      updated.map((id) => id.toString()).toList(growable: false),
+    );
   }
 
   Future<int> getLastSeenMessageId({String? hubId}) async {
@@ -782,12 +1029,11 @@ class FcmPushService {
     }
 
     try {
-      final persistedWatermark = await getLastSeenMessageId(hubId: hubId);
-      final effectiveWatermark = max(highestNotifiedMsgId, persistedWatermark);
+      final seenIds = await getSeenMessageIds(hubId: hubId);
       if (!shouldShowFcmAlert(
         notificationsEnabled: notificationsEnabled,
         isQuietHours: isQuietHours,
-        lastSeenMsgId: effectiveWatermark,
+        seenMsgIds: seenIds,
         messageId: msgId,
         roomId: payload.roomId,
         currentlyOpenRoomId: currentlyOpenRoomId,
@@ -797,6 +1043,7 @@ class FcmPushService {
 
       if (msgId != null && msgId > 0) {
         onAdvanceMsgId?.call(msgId);
+        await recordSeenMessageId(msgId, hubId: hubId);
         await recordLastSeenMessageId(msgId, hubId: hubId);
       }
 
