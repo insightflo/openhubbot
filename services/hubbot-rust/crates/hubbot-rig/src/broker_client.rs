@@ -1,6 +1,8 @@
 use crate::config::HubBotConfig;
 use crate::llm::TurnTrace;
 use crate::redact::SecretRedactor;
+use crate::request_thread::{RequestAnchor, RequestThread};
+use crate::tools::HUBBOT_ROOM_ID;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -211,6 +213,14 @@ pub struct BrokerContext {
     /// and decision cards (Issue #239).
     #[serde(default)]
     pub turn_room_id: Option<String>,
+    /// Set for work a bot started on its own, with no person waiting for it.
+    /// Its messages to bots must not name the operations room as their origin,
+    /// or the reply would be delivered there as the answer to a request.
+    #[serde(skip)]
+    pub unrequested: bool,
+    /// The human request behind this turn, read back from the room.
+    #[serde(skip)]
+    pub request_thread: Option<RequestThread>,
 }
 
 /// One persisted, HubBot-authored living-manual field note.
@@ -469,6 +479,8 @@ impl<'de> Deserialize<'de> for BrokerContext {
             hub_capabilities: raw.hub_capabilities,
             onboarding_status: raw.onboarding_status,
             turn_room_id: raw.turn_room_id,
+            unrequested: false,
+            request_thread: None,
         })
     }
 }
@@ -503,11 +515,20 @@ impl Default for BrokerContext {
             hub_capabilities: None,
             onboarding_status: None,
             turn_room_id: None,
+            unrequested: false,
+            request_thread: None,
         }
     }
 }
 
 impl BrokerContext {
+    /// Origin room stamped on messages to bots (`source_room_id`).
+    pub fn outreach_source_room(&self) -> Option<&str> {
+        self.turn_room_id
+            .as_deref()
+            .filter(|room| !(self.unrequested && room.trim() == HUBBOT_ROOM_ID))
+    }
+
     /// Prompt block anchoring every date/time interpretation on the user's
     /// current local time. Prefers the broker's formatted current-time
     /// string; otherwise falls back to a clean UTC timestamp so no
@@ -1589,6 +1610,29 @@ impl BrokerClient {
             )
             .await?;
         Ok(envelope.hits)
+    }
+
+    /// Read the human request behind `anchor` back from its room. `None` when
+    /// the room holds no recent request.
+    pub async fn request_thread(
+        &self,
+        anchor: &RequestAnchor,
+    ) -> Result<Option<RequestThread>, BrokerError> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default)]
+            thread: Option<RequestThread>,
+        }
+        let envelope: Envelope = self
+            .send_json(
+                self.request(Method::GET, "/api/hubbot/internal/request-thread")
+                    .query(&[
+                        ("room_id", anchor.room_id.clone()),
+                        ("before_id", anchor.before_id.unwrap_or(0).to_string()),
+                    ]),
+            )
+            .await?;
+        Ok(envelope.thread)
     }
 
     /// List the full peer roster as raw broker JSON rows.

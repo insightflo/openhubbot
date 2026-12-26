@@ -4174,6 +4174,7 @@ fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
         report_message_id: Some(777),
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -4197,6 +4198,7 @@ fn bot_report_digestion_prompt_requires_persisting_durable_operational_facts() {
         report_message_id: Some(999),
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -4241,6 +4243,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
         report_message_id: Some(888),
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     }];
     let long_theme = "가".repeat(40);
@@ -4475,6 +4478,7 @@ fn bot_report_digestion_prompt_enforces_incident_first_and_no_internal_jargon() 
         report_message_id: Some(901),
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -4635,6 +4639,7 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
             room_id: Some("direct:bot-alpha".to_owned()),
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -4753,6 +4758,7 @@ async fn handle_bot_report_with_redacted_config_preserves_cached_credentials() {
                 room_id: Some("direct:bot-beta".to_owned()),
                 origin_room_id: None,
                 origin_room_resolved: false,
+                origin_outreach_id: None,
                 config: Some(cfg),
             })
             .await;
@@ -6476,6 +6482,7 @@ async fn bot_report_digest_exact_silent_length_makes_one_llm_request_and_zero_po
             room_id: Some("direct:bot-alpha".to_owned()),
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -9565,6 +9572,7 @@ fn scope_checkpoint_routine_drops_all_history_and_reports() {
         room_id: None,
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     }];
     let checkpoint = ScopeContextCheckpoint::new(
@@ -9852,6 +9860,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         room_id: None,
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     });
     let context = BrokerContext::default();
@@ -9880,6 +9889,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         room_id: None,
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     });
     let _late_job = engine
@@ -10289,6 +10299,7 @@ async fn background_job_bot_reports_match_exact_job_id_boundary() {
             room_id: None,
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: None,
         });
     }
@@ -10331,6 +10342,7 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
             room_id: None,
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: None,
         })
         .collect::<Vec<_>>();
@@ -10430,6 +10442,7 @@ async fn checkpoint_mandatory_overflow_preserves_mandatory_content_intact() {
         room_id: None,
         origin_room_id: None,
         origin_room_resolved: false,
+        origin_outreach_id: None,
         config: None,
     }];
     let checkpoint = ScopeContextCheckpoint::new(
@@ -11092,11 +11105,14 @@ async fn foreground_todo_write_executes_locally_without_digest_or_broker_dispatc
             .is_empty(),
         "local todo_write alone must not mint a verified external digest"
     );
-    assert_eq!(
-        broker.requests().len(),
-        1,
-        "todo_write must not fan out to broker mutation endpoints: {:?}",
-        broker.requests()
+    assert!(
+        broker.requests().iter().all(|request| {
+            request.path == "/api/hubbot/internal/context"
+                || request
+                    .path
+                    .starts_with("/api/hubbot/internal/request-thread")
+        }),
+        "todo_write must execute through the local pool, without broker dispatch"
     );
     assert_eq!(broker.requests()[0].path, "/api/hubbot/internal/context");
     let second: Value = serde_json::from_str(&llm.requests()[1].body).expect("second llm body");
@@ -11960,6 +11976,7 @@ async fn bot_reply_clears_outreach_dedup_allowing_followup_without_explicit_send
             room_id: Some("direct:bot-1".to_owned()),
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: None,
         })
         .await;
@@ -12433,6 +12450,7 @@ include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
 include!("engine_resume_tests.rs");
+include!("engine_request_thread_tests.rs");
 include!("engine_new_work_tests.rs");
 
 fn visual_svg_block(group_count: usize) -> String {
@@ -12866,6 +12884,7 @@ async fn outreach_followup_cancelled_when_bot_replies_in_time() {
             room_id: Some("direct:Hunter".to_owned()),
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: None,
         })
         .await;
@@ -13118,6 +13137,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
             room_id: Some(room_id.to_owned()),
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: None,
         };
         let task_reports = vec![topic_report("task:42")];
@@ -13206,6 +13226,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
                 room_id: Some("direct:bot-1".to_owned()),
                 origin_room_id: None,
                 origin_room_resolved: false,
+                origin_outreach_id: None,
                 config: Some(test_config(&llm_url)),
             })
             .await;
@@ -13361,6 +13382,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
                 room_id: Some("direct:bot-1".to_owned()),
                 origin_room_id: None,
                 origin_room_resolved: false,
+                origin_outreach_id: None,
                 config: None,
             })
             .await;
@@ -13728,6 +13750,7 @@ async fn pending_outreach_persists_across_engine_restart_and_cancels_on_reply() 
             room_id: Some("direct:Hunter".to_owned()),
             origin_room_id: None,
             origin_room_resolved: false,
+            origin_outreach_id: None,
             config: None,
         })
         .await;
@@ -14944,6 +14967,7 @@ async fn bot_report_coalescing_partitions_by_origin_room() {
                 room_id: Some("direct:bot-alpha".to_owned()),
                 origin_room_id: Some(origin.to_owned()),
                 origin_room_resolved: true,
+                origin_outreach_id: None,
                 config: Some(test_config(&llm_url)),
             })
             .await;
@@ -15040,6 +15064,7 @@ async fn resolved_roomless_origin_does_not_resurrect_pending_outreach_room() {
             room_id: Some("direct:bot-alpha".to_owned()),
             origin_room_id: None,
             origin_room_resolved: true,
+            origin_outreach_id: None,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -16289,6 +16314,7 @@ fn report_diet_pr2_digest_queue_and_prompt_rules() {
         room_id: Some("direct:bot-a".to_owned()),
         origin_room_id: None,
         origin_room_resolved: true,
+        origin_outreach_id: None,
         report_message_id: Some(42),
         text: "작업이 끝났습니다.".to_owned(),
         config: None,
