@@ -24,8 +24,8 @@ class _TaskReviewPanel extends StatefulWidget {
   final VoidCallback onConfirmDone;
   final ValueChanged<String> onSendMore;
 
-  /// Room and message of the report, when known.
-  final void Function(String? roomId, int? messageId) onOpenChat;
+  /// Room and message of the report, when known. Null: no chat to open.
+  final void Function(String? roomId, int? messageId)? onOpenChat;
 
   @override
   State<_TaskReviewPanel> createState() => _TaskReviewPanelState();
@@ -37,7 +37,7 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
   bool _showWholeReport = false;
   ChatMessage? _fullReport;
   String? _fullReportRoomId;
-  int? _requestedMessageId;
+  int _loadGen = 0;
 
   @override
   void initState() {
@@ -72,12 +72,11 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
     final client = widget.controller.client;
     if (messageId == null || report == null || client == null) return;
     if (!report.text.trim().endsWith('…')) return;
-    if (_requestedMessageId == messageId) return;
-    _requestedMessageId = messageId;
+    final gen = ++_loadGen;
     final taskRoom = widget.task.roomId?.trim() ?? '';
     for (final roomId in <String>{
       if (taskRoom.isNotEmpty) taskRoom,
-      'direct:${report.by}',
+      if (report.by.isNotEmpty) 'direct:${report.by}',
     }) {
       try {
         final page = await client.fetchRoomMessages(
@@ -85,7 +84,7 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
           limit: 1,
           beforeId: messageId + 1,
         );
-        if (!mounted || _requestedMessageId != messageId) return;
+        if (!mounted || gen != _loadGen) return;
         for (final message in page.messages) {
           if (message.id == messageId &&
               isFullTextOfTaskReport(message, report)) {
@@ -260,10 +259,12 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
                     ? AppColors.teal
                     : AppColors.chatUnreadLight,
               ),
-              onPressed: () => widget.onOpenChat(
-                full == null ? null : _fullReportRoomId,
-                task.latestMessageId,
-              ),
+              onPressed: widget.onOpenChat == null
+                  ? null
+                  : () => widget.onOpenChat!(
+                      full == null ? null : _fullReportRoomId,
+                      task.latestMessageId,
+                    ),
               icon: const Icon(Icons.forum_outlined, size: 18),
               label: Text(s.t('대화에서 보기', 'Open the chat')),
             ),
@@ -308,7 +309,7 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
                   key: const Key('task-review-more-field'),
                   controller: _moreCtrl,
                   autofocus: true,
-                  enabled: !widget.busy,
+                  enabled: !widget.busy && widget.canSendMore,
                   minLines: 1,
                   maxLines: 4,
                   decoration: InputDecoration(
@@ -327,7 +328,7 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
                   minimumSize: const Size(48, 48),
                   visualDensity: VisualDensity.standard,
                 ),
-                onPressed: widget.busy
+                onPressed: widget.busy || !widget.canSendMore
                     ? null
                     : () {
                         final text = _moreCtrl.text.trim();

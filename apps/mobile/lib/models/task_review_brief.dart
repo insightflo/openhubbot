@@ -51,7 +51,12 @@ class TaskReviewBrief {
       if (entry.by == kScheduleSyncActor) {
         // The hub writes one entry when it asks for review and another when a
         // schedule opens again.
-        moveIndex = entry.text.contains('완료 확인 대기') ? i : -1;
+        if (entry.text.contains('완료 확인 대기')) {
+          moveIndex = i;
+        } else {
+          moveIndex = -1;
+          evidence = '';
+        }
       } else if (entry.kind == 'followup') {
         // A follow-up puts the task back in progress.
         moveIndex = -1;

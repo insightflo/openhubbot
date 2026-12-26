@@ -812,7 +812,7 @@ class _BoardTabState extends State<BoardTab> {
       };
 
   int get _activeMultiFilterCount =>
-      (_statusFilter != 'all' ? 1 : 0) +
+      (_statusFilter != 'all' && !_isReviewFocused ? 1 : 0) +
       (_priorityFilter != 'all' ? 1 : 0) +
       (_assigneeFilter != null ? 1 : 0) +
       (_hasSubtasksFilter != 'all' ? 1 : 0) +
@@ -1558,7 +1558,7 @@ class _BoardTabState extends State<BoardTab> {
     }
 
     final activeMultiCount = _activeMultiFilterCount;
-    final hasActiveFilter = activeMultiCount > 0;
+    final hasActiveFilter = activeMultiCount > 0 || _statusFilter != 'all';
     final now = DateTime.now();
 
     final filtered = widget.controller.tasks

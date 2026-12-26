@@ -52,7 +52,7 @@ class _BoardFilterMemory {
     required this.hasSubtasks,
     required this.age,
     required this.query,
-    required this.viewMode,
+    required this.collapsedLanes,
     required this.presetId,
   });
 
@@ -64,7 +64,7 @@ class _BoardFilterMemory {
   final String hasSubtasks;
   final String age;
   final String query;
-  final String viewMode;
+  final Set<String> collapsedLanes;
   final String? presetId;
 }
 
@@ -96,7 +96,7 @@ extension _BoardReviewFocus on _BoardTabState {
             hasSubtasks: _hasSubtasksFilter,
             age: _ageFilter,
             query: _queryFilter,
-            viewMode: _viewMode,
+            collapsedLanes: Set<String>.of(_collapsedLanes),
             presetId: _activePresetId,
           );
     _mutate(() {
@@ -110,10 +110,8 @@ extension _BoardReviewFocus on _BoardTabState {
       _ageFilter = 'any';
       _queryFilter = '';
       _activePresetId = null;
-      // The dated timeline view spreads the tasks out; the list keeps them
-      // together. This does not touch the saved view preference.
-      if (_viewMode == 'timeline') _viewMode = 'list';
-      _viewPreferenceVersion++;
+      // A folded lane would hide what the badge counts.
+      _collapsedLanes.clear();
     });
   }
 
@@ -132,7 +130,9 @@ extension _BoardReviewFocus on _BoardTabState {
       _hasSubtasksFilter = before.hasSubtasks;
       _ageFilter = before.age;
       _queryFilter = before.query;
-      _viewMode = before.viewMode;
+      _collapsedLanes
+        ..clear()
+        ..addAll(before.collapsedLanes);
       _activePresetId = before.presetId;
     });
   }

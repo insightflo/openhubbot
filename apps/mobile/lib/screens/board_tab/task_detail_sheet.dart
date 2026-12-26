@@ -811,8 +811,10 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                         s.t('추가 지시를 전송했습니다.', 'Follow-up sent.'),
                       ),
                     ),
-                    onOpenChat: (roomId, messageId) =>
-                        _openReviewChat(liveTask, roomId, messageId),
+                    onOpenChat: sourceRoomId.isEmpty && savedAssignees.isEmpty
+                        ? null
+                        : (roomId, messageId) =>
+                              _openReviewChat(liveTask, roomId, messageId),
                   ),
                   const SizedBox(height: 14),
                   const Divider(height: 1),

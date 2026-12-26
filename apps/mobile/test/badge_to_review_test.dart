@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -70,6 +71,17 @@ Map<String, dynamic> _update(
   Duration ago,
 ) => <String, dynamic>{'at': _ago(ago), 'by': by, 'kind': kind, 'text': text};
 
+/// Keeps the live stream open and silent, so that no reconnect timer runs.
+class _QuietClient extends HubApiClient {
+  _QuietClient({required super.baseUrl, required super.token, super.httpClient});
+
+  @override
+  Stream<SseEvent> connectSse({
+    Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
+  }) => StreamController<SseEvent>().stream;
+}
+
 class _Hub {
   _Hub({this.approvals = 0});
 
@@ -77,6 +89,9 @@ class _Hub {
   final List<Map<String, dynamic>> patches = [];
   final List<Map<String, dynamic>> followups = [];
   int failWrites = 0;
+  final Map<String, Object> prefs = <String, Object>{
+    'peers_bridge.language.v1': 'ko',
+  };
 
   late final List<Map<String, dynamic>> tasks = [
     // The schedules ended after the last report: work may still be going on.
@@ -204,14 +219,12 @@ class _Hub {
   }
 
   Future<HubController> connect() async {
-    SharedPreferences.setMockInitialValues(<String, Object>{
-      'peers_bridge.language.v1': 'ko',
-    });
+    SharedPreferences.setMockInitialValues(prefs);
     final mock = MockClient(_handle);
     final controller = HubController(
       enableNotifications: false,
       defaultLanguage: AppLanguage.ko,
-      clientFactory: (profile) => HubApiClient(
+      clientFactory: (profile) => _QuietClient(
         baseUrl: profile.url,
         token: profile.token,
         httpClient: mock,
@@ -420,6 +433,17 @@ void main() {
       expect(_row(4), findsNothing);
     });
 
+    testWidgets('unfolds a folded review section', (tester) async {
+      final hub = _Hub()..prefs['peers_bridge.boardGroupBy'] = 'priority';
+      await _pump(tester, hub);
+      await _tapTab(tester, 1);
+      await tester.tap(find.byKey(const ValueKey('board-swimlane-header-high')));
+      await tester.pumpAndSettle();
+      expect(_row(2), findsNothing);
+      await _tapTab(tester, 1);
+      expect(_row(2), findsOneWidget);
+    });
+
     testWidgets('leaves the timeline for the review list', (tester) async {
       await _pump(tester, _Hub());
       await _tapTab(tester, 1);
@@ -573,7 +597,9 @@ void main() {
       await tester.tap(
         find.byKey(const ValueKey('manage-pending-approval-801')),
       );
-      await tester.pumpAndSettle();
+      // The approval card keeps animating, so the room never settles.
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
       final room = tester.widget<ChatRoomScreen>(find.byType(ChatRoomScreen));
       expect(room.initialApprovalId, 801);
       expect(room.roomId, 'direct:bot1');
