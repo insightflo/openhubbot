@@ -197,7 +197,7 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         seen = lambda: [row["next_action"] for bot in self.engine.asked for row in bot["ledger"]]
         _wait_for(lambda: len(seen()) >= 15, description="the whole backlog")
         self.assertEqual(seen(), [f"{number}번 기록" for number in range(15)])
-        self.assertLessEqual(max(len(bot["ledger"]) for bot in self.engine.asked), 5, "a small read each time")
+        self.assertLessEqual(max(len(bot["ledger"]) for bot in self.engine.asked), 3, "a small read each time")
 
     def test_a_look_without_an_answer_reads_less_next_time(self) -> None:
         self.assertEqual(self.put_config({"provider": "none"})[0], 200)
@@ -209,8 +209,8 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.settle(0.2)
         self.engine.answer = lambda _b: []
         self.sqlite_exec("UPDATE schedule_followup_cursors SET next_at = ''")
-        _wait_for(lambda: len(self.engine.asked) >= 3, description="the rest")
-        self.assertEqual([len(bot["ledger"]) for bot in self.engine.asked], [5, 2, 3])
+        _wait_for(lambda: len(self.engine.asked) >= 4, description="the rest")
+        self.assertEqual([len(bot["ledger"]) for bot in self.engine.asked], [3, 1, 3, 1])
 
     def test_answers_without_backing_change_nothing(self) -> None:
         when, past = local(hours=5), local(hours=-5)
