@@ -420,6 +420,7 @@ function applyHubBotDecisionProviderDefaults() {
 function renderHubBotApiProviderOptions() {}
 function renderHubBotDecisionSection() {}
 function syncHubBotReasoningGroup() {}
+function syncHubBotAutonomyToggle() {}
 function hubBotWatchdogEnabled(cfg) { return true; }
 function hubBotMainKeyStatusText(cfg) { return ''; }
 function hubBotKeyPlaceholder(hasSavedKey) { return ''; }

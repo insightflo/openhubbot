@@ -5024,6 +5024,17 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   }
   if (method === "PUT" && sub === "/config") {
     const patch = await readJsonObject(req, { allowEmpty: true });
+    // Only a person widens what HubBot does without asking. HubBot has no tool
+    // for it, and a bot that says who it is gets no further here either.
+    if (
+      patch.action_autonomy === "operator" &&
+      isBotActor(botActorIdsForCompletionGuard(patch, peerActorIdFromRequest(req)), completionGuardActorRole(patch))
+    ) {
+      return Response.json(
+        { ok: false, error: "human_only", message: "Only a person can let HubBot work without asking" },
+        { status: 403 },
+      );
+    }
     // Resolve aliases (openai-compat/custom/z.ai/ocx/...) BEFORE catalog lookup
     // so legacy UIs and mobile clients never hit `unknown HubBot provider`.
     const rawProvider = typeof patch.provider === "string" ? patch.provider : "";
@@ -5180,6 +5191,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.oauth_refresh_token === "string" ? { oauth_refresh_token: patch.oauth_refresh_token } : {}),
       ...(typeof patch.oauth_refresh_url === "string" ? { oauth_refresh_url: patch.oauth_refresh_url } : {}),
       ...(typeof patch.confirm_before_action === "boolean" ? { confirm_before_action: patch.confirm_before_action } : {}),
+      ...(typeof patch.action_autonomy === "string" ? { action_autonomy: patch.action_autonomy } : {}),
       ...(typeof patch.auto_welcome === "boolean" ? { auto_welcome: patch.auto_welcome } : {}),
       ...(typeof patch.proactive_watchdog === "boolean" ? { proactive_watchdog: patch.proactive_watchdog } : {}),
       ...(typeof patch.stall_threshold_minutes === "number" ? { stall_threshold_minutes: patch.stall_threshold_minutes } : {}),

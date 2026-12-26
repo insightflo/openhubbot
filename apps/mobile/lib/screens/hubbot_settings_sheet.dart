@@ -335,6 +335,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// 주 모델 provider id: any subscription / gateway or API-key provider.
   String _primaryProvider = 'openai';
   bool _confirmBeforeAction = true;
+
+  /// `null`: the hub does not know this setting, so it is not shown.
+  bool? _worksAlone;
   bool _autoWelcome = true;
   bool _proactiveWatchdog = true;
 
@@ -1272,6 +1275,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
     if (!opsDirty) {
       _confirmBeforeAction = cfg.confirmBeforeAction;
+      _worksAlone = cfg.worksAlone;
       _autoWelcome = cfg.autoWelcome;
       _proactiveWatchdog = cfg.proactiveWatchdog;
       _stallThresholdCtrl.text = '${cfg.stallThresholdMinutes}';
@@ -1907,39 +1911,6 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         _applyConfig(savedCfg);
       });
       _setFeedback(s.t('허브봇 설정을 저장했습니다.', 'HubBot settings saved.'));
-    } catch (e) {
-      if (!mounted) return;
-      _setFeedback(e.toString(), isError: true);
-    } finally {
-      if (mounted) setState(() => _saving = false);
-    }
-  }
-
-  /// Dedicated `'ops'` save intent: ONLY ops/timezone/system-prompt fields.
-  Future<void> _saveOps() async {
-    final s = AppStrings.of(context, _controller);
-    setState(() {
-      _saving = true;
-      _feedback = null;
-    });
-    try {
-      final body = <String, dynamic>{
-        'confirm_before_action': _confirmBeforeAction,
-        'auto_welcome': _autoWelcome,
-        'proactive_watchdog': _proactiveWatchdog,
-        'stall_threshold_minutes': _stallThresholdMinutes(),
-        'user_timezone': _userTimezoneCtrl.text.trim(),
-        'system_prompt_extra': _systemPromptCtrl.text.trim(),
-      };
-      final cfg = await _controller.saveHubBotConfig(body);
-      if (!mounted) return;
-      setState(() {
-        _opsDirty = false;
-        _applyConfig(cfg);
-      });
-      _setFeedback(
-        s.t('운영 설정을 저장했습니다.', 'Operating settings saved.'),
-      );
     } catch (e) {
       if (!mounted) return;
       _setFeedback(e.toString(), isError: true);

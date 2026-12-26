@@ -264,7 +264,7 @@ pub fn resolve_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerI
     peers.iter().find(|peer| peer.matches_target(target))
 }
 
-fn classify_peer_info(peer: &PeerInfo) -> u8 {
+pub(crate) fn classify_peer_info(peer: &PeerInfo) -> u8 {
     let id = peer.id.trim().to_ascii_lowercase();
     let kind = peer
         .kind
@@ -7749,7 +7749,10 @@ pub const REVISION_CONFLICT_RESULT_MARKER: &str = "revision_conflict";
 /// changed the row after the caller last read it.
 fn is_revision_conflict(error: &BrokerError) -> bool {
     match error {
-        BrokerError::Status { status: 409, body } => body.contains("revision_conflict"),
+        // Tasks answer with `version_conflict`, the shared ledger with the other.
+        BrokerError::Status { status: 409, body } => {
+            body.contains("revision_conflict") || body.contains("version_conflict")
+        }
         _ => false,
     }
 }
@@ -7999,7 +8002,7 @@ fn resolve_room_target(
     resolve_peer(target, peers).map(|peer| format!("direct:{}", peer.id))
 }
 
-fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
+pub(crate) fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
     resolve_peer(target, peers)
         .map(|peer| peer.id.clone())
         .unwrap_or_else(|| target.trim().to_owned())
@@ -10032,7 +10035,18 @@ async fn execute_update_task(
     if let Some(expected_revision) = expected_revision {
         payload.insert("expected_revision".to_owned(), json!(expected_revision));
     }
-    match broker.update_task(*task_id, &Value::Object(payload)).await {
+    let mut updated = broker
+        .update_task(*task_id, &Value::Object(payload.clone()))
+        .await;
+    // A bot noted its progress while the card waited. What the person decided
+    // stands, so their press is not lost over it.
+    if confirm_message_id.is_some()
+        && updated.as_ref().err().is_some_and(is_revision_conflict)
+        && payload.remove("expected_revision").is_some()
+    {
+        updated = broker.update_task(*task_id, &Value::Object(payload)).await;
+    }
+    match updated {
         Ok(value) => {
             ActionExecutionResult::success(format!("업무 #{task_id}을(를) 수정했습니다."), value)
         }

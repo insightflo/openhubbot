@@ -1764,6 +1764,9 @@ class DemoHubApiClient extends HubApiClient {
       confirmBeforeAction: body['confirm_before_action'] == null
           ? _hubBotConfig.confirmBeforeAction
           : body['confirm_before_action'] == true,
+      worksAlone: body['action_autonomy'] == null
+          ? _hubBotConfig.worksAlone
+          : body['action_autonomy'] == 'operator',
       autoWelcome: body['auto_welcome'] == null
           ? _hubBotConfig.autoWelcome
           : body['auto_welcome'] == true,

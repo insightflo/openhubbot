@@ -88,3 +88,33 @@ class VaultAdminKeyStatus {
   String toString() =>
       'VaultAdminKeyStatus(source: $source, configured: $configured, canSetup: $canSetup, canChange: $canChange, reason: $reason)';
 }
+
+/// Vault session returned by `POST /api/vault/unlock`, `/setup`, or `/change`.
+class VaultUnlockSession {
+  const VaultUnlockSession({required this.token, this.expiresAt});
+
+  final String token;
+  final DateTime? expiresAt;
+
+  @override
+  String toString() => 'VaultUnlockSession(expiresAt: $expiresAt)';
+
+  factory VaultUnlockSession.fromJson(Map<String, dynamic> json) {
+    final token = _vaultString(json, const [
+      'admin_token',
+      'vault_admin_token',
+      'token',
+    ]);
+    DateTime? expiresAt;
+    final rawTtl = json['expires_in'] ?? json['expiresIn'] ?? json['ttl_seconds'];
+    if (rawTtl is num && rawTtl > 0) {
+      expiresAt = DateTime.now().toUtc().add(Duration(seconds: rawTtl.toInt()));
+    } else {
+      final rawExpires = json['expires_at'] ?? json['expiresAt'];
+      if (rawExpires != null) {
+        expiresAt = DateTime.tryParse(rawExpires.toString())?.toUtc();
+      }
+    }
+    return VaultUnlockSession(token: token, expiresAt: expiresAt);
+  }
+}

@@ -773,6 +773,7 @@ Every hub ships with **HubBot**, a built-in AI Chief of Staff that works out of 
 - **Cross-room context, unattended routines & long-horizon missions:** reads cross-room context and shared state, runs scheduled background routines & multi-bot missions with Pi-style **token-budget compaction** and **in-task auto-handoff**, and escalates crisp **TL;DR decisions + 2+ concrete alternatives** to the human operator.
 - **Shared-state & capability discovery:** uses `hub_capabilities` auto-discovery alongside `list_shared_states` and `record_shared_state` so HubBot and connected peers share a single operational source of truth.
 - **Safety gate by default:** write/destructive actions default to `confirm_before_action: true`, requiring explicit human approval before executing state-mutating or external actions.
+- **Finish reversible work without asking (off by default):** with `action_autonomy: "operator"` HubBot instructs your own bots, keeps tasks in order and reconnects bots without a confirmation card. Money, deletion, publishing or sending outside, deploys, restarts, installs, accounts, secrets, new bots and new routines still ask, and so does anything it cannot judge. Only a person can turn it on (Settings → Operations).
 
 ### Unified Bot Schedule Management (Web Timeline, Card View & Mobile App)
 

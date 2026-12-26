@@ -637,6 +637,19 @@ export interface HubBotSettingStore {
   credentialsPath?: string;
 }
 
+/**
+ * What HubBot does while "ask before acting" is on: "ask_each" shows a card for
+ * every act; "operator" finishes reversible work inside the hub by itself and
+ * keeps the card for money, deletion, sending outside, deploys, secrets and
+ * direction (the Rust engine's `autonomy.rs` holds the rules).
+ */
+export type HubBotActionAutonomy = "ask_each" | "operator";
+
+/** Anything but the exact opt-in asks about every act. */
+export function normalizeHubBotActionAutonomy(raw: unknown): HubBotActionAutonomy {
+  return raw === "operator" ? "operator" : "ask_each";
+}
+
 export interface HubBotConfig {
   provider: string;
   auth_type: HubBotAuthType;
@@ -647,6 +660,7 @@ export interface HubBotConfig {
   oauth_refresh_token: string;
   oauth_refresh_url: string;
   confirm_before_action: boolean;
+  action_autonomy: HubBotActionAutonomy;
   auto_welcome: boolean;
   proactive_watchdog: boolean;
   stall_threshold_minutes: number;
@@ -700,6 +714,7 @@ export interface HubBotPublicConfig {
   oauth_token_hint: string;
   oauth_refresh_url: string;
   confirm_before_action: boolean;
+  action_autonomy: HubBotActionAutonomy;
   auto_welcome: boolean;
   proactive_watchdog: boolean;
   stall_threshold_minutes: number;
@@ -762,6 +777,7 @@ interface StoredHubBotConfig {
   api_key?: string;
   oauth_refresh_url?: string;
   confirm_before_action?: boolean;
+  action_autonomy?: string;
   auto_welcome?: boolean;
   proactive_watchdog?: boolean;
   stall_threshold_minutes?: number;
@@ -1805,6 +1821,7 @@ function loadHubBotConfigInternal(
     oauth_refresh_token: oauthRefreshToken,
     oauth_refresh_url: asTrimmedString(stored.oauth_refresh_url ?? cred.oauth_refresh_url),
     confirm_before_action: stored.confirm_before_action !== false,
+    action_autonomy: normalizeHubBotActionAutonomy(stored.action_autonomy),
     auto_welcome: stored.auto_welcome !== false,
     proactive_watchdog: stored.proactive_watchdog !== false,
     stall_threshold_minutes: clampStallThresholdMinutes(
@@ -2018,6 +2035,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
     ...(typeof patch.base_url === "string" ? { base_url: normalizeHubBotBaseUrl(patch.base_url) } : {}),
     ...(typeof patch.oauth_refresh_url === "string" ? { oauth_refresh_url: patch.oauth_refresh_url.trim() } : {}),
     ...(typeof patch.confirm_before_action === "boolean" ? { confirm_before_action: patch.confirm_before_action } : {}),
+    ...(patch.action_autonomy !== undefined ? { action_autonomy: normalizeHubBotActionAutonomy(patch.action_autonomy) } : {}),
     ...(typeof patch.auto_welcome === "boolean" ? { auto_welcome: patch.auto_welcome } : {}),
     ...(typeof patch.proactive_watchdog === "boolean" ? { proactive_watchdog: patch.proactive_watchdog } : {}),
     ...(patch.stall_threshold_minutes !== undefined
@@ -2491,6 +2509,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Omit<Partial<H
       : {}),
     oauth_refresh_url: next.oauth_refresh_url,
     confirm_before_action: next.confirm_before_action,
+    action_autonomy: next.action_autonomy,
     auto_welcome: next.auto_welcome,
     proactive_watchdog: next.proactive_watchdog,
     ...(persistStallThreshold ? { stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes) } : {}),
@@ -2589,6 +2608,7 @@ export function toPublicHubBotConfig(config: HubBotConfig): HubBotPublicConfig {
     oauth_token_hint: maskSecret(config.oauth_token),
     oauth_refresh_url: config.oauth_refresh_url,
     confirm_before_action: config.confirm_before_action,
+    action_autonomy: config.action_autonomy,
     auto_welcome: config.auto_welcome,
     proactive_watchdog: config.proactive_watchdog,
     stall_threshold_minutes: config.stall_threshold_minutes,
@@ -3302,6 +3322,7 @@ export class HubBotAuthController {
           model: nextModel,
           base_url: config.base_url || spec.default_base_url,
           confirm_before_action: config.confirm_before_action,
+    action_autonomy: config.action_autonomy,
           auto_welcome: config.auto_welcome,
           system_prompt_extra: config.system_prompt_extra,
         });
@@ -3422,6 +3443,7 @@ function hostSetConfig(host: HubBotSettingStore, patch: Record<string, unknown>)
     confirm_before_action: typeof patch.confirm_before_action === "boolean"
       ? patch.confirm_before_action
       : stored.confirm_before_action,
+    action_autonomy: normalizeHubBotActionAutonomy(patch.action_autonomy ?? stored.action_autonomy),
     auto_welcome: typeof patch.auto_welcome === "boolean" ? patch.auto_welcome : stored.auto_welcome,
     system_prompt_extra: typeof patch.system_prompt_extra === "string"
       ? patch.system_prompt_extra

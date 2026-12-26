@@ -568,6 +568,10 @@ pub struct HubBotConfig {
     pub oauth_refresh_url: String,
     #[serde(default = "default_true")]
     pub confirm_before_action: bool,
+    /// `"operator"`: HubBot finishes reversible work inside the hub without a
+    /// card (see `autonomy`). Anything else asks about every act.
+    #[serde(default)]
+    pub action_autonomy: String,
     #[serde(default = "default_true")]
     pub auto_welcome: bool,
     #[serde(default = "default_true")]
@@ -697,6 +701,7 @@ impl fmt::Debug for HubBotConfig {
             )
             .field("oauth_refresh_url", &self.oauth_refresh_url)
             .field("confirm_before_action", &self.confirm_before_action)
+            .field("action_autonomy", &self.action_autonomy)
             .field("auto_welcome", &self.auto_welcome)
             .field("proactive_watchdog", &self.proactive_watchdog)
             .field("watchdog_enabled", &self.watchdog_enabled)
@@ -766,6 +771,12 @@ impl HubBotConfig {
     /// back to [`ReasoningEffort::Auto`], which sends no reasoning field).
     pub fn effective_reasoning_effort(&self) -> ReasoningEffort {
         ReasoningEffort::parse(self.reasoning_effort.as_deref())
+    }
+
+    /// Whether HubBot finishes reversible work inside the hub without a card.
+    /// Off unless the owner chose it, and moot where nothing asks at all.
+    pub fn works_alone(&self) -> bool {
+        self.confirm_before_action && self.action_autonomy.trim() == crate::autonomy::OPERATOR
     }
 
     /// Whether the watchdog is enabled after considering both field names.

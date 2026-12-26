@@ -240,6 +240,7 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
   system_prompt_extra: text(v.systemPromptExtra).trim(),
   user_timezone: text(v.userTimezone).trim(),
  };
+ if (typeof v.worksAlone === 'boolean') payload.action_autonomy = v.worksAlone ? 'operator' : 'ask_each';
  if (saveIntent === 'preserve') {
   // Preserve mode never touches provider/model/base/auth or OAuth fields.
   payload.reasoning_effort = hubBotNormalizeReasoningEffort(v.reasoningEffort, hubBotReasoningLevelsFor(ex, text(ex.provider).trim(), text(ex.model).trim()));
@@ -1177,6 +1178,8 @@ function syncHubBotDialog() {
  if ($('hubbotOauthRefreshUrl')) $('hubbotOauthRefreshUrl').value = text(cfg.oauth_refresh_url);
  if ($('hubbotOauthRefreshToken')) $('hubbotOauthRefreshToken').value = '';
  if ($('hubbotConfirmBeforeAction')) $('hubbotConfirmBeforeAction').checked = cfg.confirm_before_action !== false;
+ if ($('hubbotActionAutonomy')) $('hubbotActionAutonomy').checked = cfg.action_autonomy === 'operator';
+ syncHubBotAutonomyToggle();
  if ($('hubbotAutoWelcome')) $('hubbotAutoWelcome').checked = cfg.auto_welcome !== false;
  if ($('hubbotProactiveWatchdog')) $('hubbotProactiveWatchdog').checked = hubBotWatchdogEnabled(cfg);
  if ($('hubbotStallMinutes')) $('hubbotStallMinutes').value = String(hubBotClampStallMinutes(cfg.stall_threshold_minutes));
@@ -1390,6 +1393,7 @@ function collectHubBotConfigFormValues() {
   oauthRefreshUrl: $('hubbotOauthRefreshUrl') ? $('hubbotOauthRefreshUrl').value : '',
   oauthRefreshToken: $('hubbotOauthRefreshToken') ? $('hubbotOauthRefreshToken').value : '',
   confirmBeforeAction: Boolean($('hubbotConfirmBeforeAction') && $('hubbotConfirmBeforeAction').checked),
+  worksAlone: $('hubbotActionAutonomy') ? Boolean($('hubbotActionAutonomy').checked) : undefined,
   autoWelcome: Boolean($('hubbotAutoWelcome') && $('hubbotAutoWelcome').checked),
   proactiveWatchdog: $('hubbotProactiveWatchdog') ? Boolean($('hubbotProactiveWatchdog').checked) : true,
   stallThresholdMinutes: $('hubbotStallMinutes') ? $('hubbotStallMinutes').value : 15,
@@ -1764,6 +1768,14 @@ function syncHubBotReasoningGroup() {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotReasoningEffort = hubBotNormalizeReasoningEffort(text(cfg.reasoning_effort).trim(), null);
  renderHubBotReasoningGroup();
+}
+// Working alone only means something while HubBot asks before acting.
+function syncHubBotAutonomyToggle() {
+ const asks = $('hubbotConfirmBeforeAction');
+ const alone = $('hubbotActionAutonomy');
+ if (!asks || !alone) return;
+ alone.disabled = !asks.checked;
+ asks.onchange = syncHubBotAutonomyToggle;
 }
 function renderHubBotDecisionSection() {
  const section = $('hubbotDecisionSection');

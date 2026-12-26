@@ -1950,36 +1950,6 @@ class VaultStatus {
   }
 }
 
-/// Vault session returned by `POST /api/vault/unlock`, `/setup`, or `/change`.
-class VaultUnlockSession {
-  const VaultUnlockSession({required this.token, this.expiresAt});
-
-  final String token;
-  final DateTime? expiresAt;
-
-  @override
-  String toString() => 'VaultUnlockSession(expiresAt: $expiresAt)';
-
-  factory VaultUnlockSession.fromJson(Map<String, dynamic> json) {
-    final token = _vaultString(json, const [
-      'admin_token',
-      'vault_admin_token',
-      'token',
-    ]);
-    DateTime? expiresAt;
-    final rawTtl = json['expires_in'] ?? json['expiresIn'] ?? json['ttl_seconds'];
-    if (rawTtl is num && rawTtl > 0) {
-      expiresAt = DateTime.now().toUtc().add(Duration(seconds: rawTtl.toInt()));
-    } else {
-      final rawExpires = json['expires_at'] ?? json['expiresAt'];
-      if (rawExpires != null) {
-        expiresAt = DateTime.tryParse(rawExpires.toString())?.toUtc();
-      }
-    }
-    return VaultUnlockSession(token: token, expiresAt: expiresAt);
-  }
-}
-
 /// Masked vault entry metadata (secret values are never returned to mobile).
 class VaultEntry {
   const VaultEntry({
@@ -3602,6 +3572,7 @@ class HubBotConfig {
     this.oauthTokenHint = '',
     this.oauthRefreshUrl = '',
     this.confirmBeforeAction = true,
+    this.worksAlone,
     this.autoWelcome = true,
     this.systemPrompt = '',
     this.updateMode = '',
@@ -3663,6 +3634,10 @@ class HubBotConfig {
   final String oauthTokenHint;
   final String oauthRefreshUrl;
   final bool confirmBeforeAction;
+
+  /// Whether HubBot finishes reversible work without a card. `null`: this hub
+  /// does not know the setting yet.
+  final bool? worksAlone;
   final bool autoWelcome;
   final String systemPrompt;
   final String updateMode;
@@ -3992,6 +3967,7 @@ class HubBotConfig {
       oauthTokenHint: oauthTokenHint,
       oauthRefreshUrl: oauthRefreshUrl,
       confirmBeforeAction: confirmBeforeAction,
+      worksAlone: worksAlone,
       autoWelcome: autoWelcome,
       systemPrompt: systemPrompt,
       updateMode: updateMode,
@@ -4074,6 +4050,7 @@ class HubBotConfig {
       oauthTokenHint: oauthTokenHint,
       oauthRefreshUrl: oauthRefreshUrl,
       confirmBeforeAction: confirmBeforeAction,
+      worksAlone: worksAlone,
       autoWelcome: autoWelcome,
       systemPrompt: systemPrompt,
       updateMode: updateMode,
@@ -4233,6 +4210,9 @@ class HubBotConfig {
           '',
       oauthRefreshUrl: _stringOrNull(raw['oauth_refresh_url']) ?? '',
       confirmBeforeAction: raw['confirm_before_action'] != false,
+      worksAlone: raw['action_autonomy'] is String
+          ? raw['action_autonomy'] == 'operator'
+          : null,
       autoWelcome: raw['auto_welcome'] != false,
       systemPrompt:
           _stringOrNull(raw['system_prompt_extra']) ??
