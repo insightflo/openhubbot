@@ -114,6 +114,8 @@ def real_texts(prod_db: str, limit: int) -> list[dict]:
         "AND m.sent_at >= '2026-12-21' ORDER BY m.id DESC LIMIT ?", (limit * 3,)).fetchall()
     out, seen = [], set()
     for row in rows:
+        # The hub adds its shared rules on the way out; HubBot did not write them.
+        row = {**dict(row), "text": row["text"].split("[공유 운영 규칙")[0].strip()}
         key = re.sub(r"\W", "", row["text"])[:80]
         if key in seen:
             continue
