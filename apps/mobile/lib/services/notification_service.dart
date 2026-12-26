@@ -105,10 +105,12 @@ class NotificationService {
     required String body,
     String? payload,
     int? id,
+    String? tag,
   }) async {
     await init();
     if (!_initialized) return;
     try {
+      final cleanTag = tag?.trim();
       final androidDetails = AndroidNotificationDetails(
         alertChannelId,
         alertChannelName,
@@ -118,6 +120,7 @@ class NotificationService {
         playSound: true,
         enableVibration: true,
         vibrationPattern: Int64List.fromList(alertVibrationPattern),
+        tag: (cleanTag != null && cleanTag.isNotEmpty) ? cleanTag : null,
       );
       const iosDetails = DarwinNotificationDetails();
       final details = NotificationDetails(

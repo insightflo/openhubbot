@@ -69,8 +69,7 @@ class _HomeShellState extends State<HomeShell> {
   ];
   bool _hasExplicitTabOverride = false;
   bool _appliedPersistedDefaultTab = false;
-  StreamSubscription<String>? _localNotifSub;
-  StreamSubscription<String>? _bgNotifSub;
+  final List<StreamSubscription<String>> _notifSubs = [];
   final ValueNotifier<BoardNavigationIntent?> _boardNavigationIntent =
       ValueNotifier<BoardNavigationIntent?>(null);
   int? _pendingApprovalObjectId;
@@ -97,12 +96,13 @@ class _HomeShellState extends State<HomeShell> {
       _tabIndex = widget.controller.defaultTabIndex.clamp(0, 2);
       widget.controller.addListener(_onControllerUpdatedForDefaultTab);
     }
-    _localNotifSub = NotificationService.instance.onNotificationTap.listen(
-      _handleNotificationPayload,
-    );
-    _bgNotifSub = widget.controller.onBackgroundNotificationTap.listen(
-      _handleNotificationPayload,
-    );
+    for (final s in [
+      NotificationService.instance.onNotificationTap,
+      widget.controller.onBackgroundNotificationTap,
+      widget.controller.onFcmNotificationTap,
+    ]) {
+      _notifSubs.add(s.listen(_handleNotificationPayload));
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_consumePendingNotificationLaunches());
     });
@@ -262,22 +262,19 @@ class _HomeShellState extends State<HomeShell> {
   void dispose() {
     widget.controller.removeListener(_onControllerUpdatedForDefaultTab);
     widget.controller.removeListener(_onControllerApprovalLinkStateChanged);
-    _localNotifSub?.cancel();
-    _bgNotifSub?.cancel();
+    for (final s in _notifSubs) {
+      s.cancel();
+    }
     _boardNavigationIntent.dispose();
     super.dispose();
   }
 
   Future<void> _consumePendingNotificationLaunches() async {
-    final localPayload = NotificationService.instance.consumePendingPayload();
-    if (localPayload != null && localPayload.isNotEmpty) {
-      _handleNotificationPayload(localPayload);
-      return;
-    }
-    final bgPayload = await widget.controller
-        .consumePendingBackgroundNotificationPayload();
-    if (mounted && bgPayload != null && bgPayload.isNotEmpty) {
-      _handleNotificationPayload(bgPayload);
+    final payload = NotificationService.instance.consumePendingPayload() ??
+        await widget.controller.consumePendingFcmNotificationPayload() ??
+        await widget.controller.consumePendingBackgroundNotificationPayload();
+    if (mounted && payload != null && payload.isNotEmpty) {
+      _handleNotificationPayload(payload);
     }
   }
 

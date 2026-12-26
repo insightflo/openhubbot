@@ -67,12 +67,25 @@ extension HubControllerAlertsExt on HubController {
     }
   }
 
-  void _advanceHighestNotifiedMsgId(int msgId) {
+  void _advanceHighestNotifiedMsgId(int msgId, {bool recordFcmSeen = true}) {
     if (msgId <= 0) return;
+    if (recordFcmSeen && fcmActiveForActiveHub) {
+      unawaited(
+        _fcmPushService.recordSeenMessageId(msgId, hubId: activeHub?.id),
+      );
+    }
     if (msgId > _highestNotifiedMsgId) {
       _highestNotifiedMsgId = msgId;
       if (_backgroundAlertsEnabled) {
         unawaited(_backgroundAlertService.setLastSeenMsgId(msgId));
+      }
+      if (recordFcmSeen && fcmActiveForActiveHub) {
+        unawaited(
+          _fcmPushService.recordLastSeenMessageId(
+            msgId,
+            hubId: activeHub?.id,
+          ),
+        );
       }
     }
   }
@@ -96,8 +109,17 @@ extension HubControllerAlertsExt on HubController {
     return null;
   }
 
-  bool _canEmitAlertNow() =>
-      _notificationsEnabled && enableNotifications && !isWithinQuietHours();
+  bool _isUrgentAlertTypeOrText({String? type, String? text}) {
+    if (type != null && fcmBypassesQuietHours(type)) return true;
+    final clean = text ?? '';
+    if (clean.isEmpty) return false;
+    return isDecisionLikeText(clean) || clean.contains('[결정필요]');
+  }
+
+  bool _canEmitAlertNow({bool urgent = false}) =>
+      _notificationsEnabled &&
+      enableNotifications &&
+      (urgent || !isWithinQuietHours());
 
   bool _isMessageAlreadyReadOrOpen(int msgId, String roomId) {
     if (_currentlyOpenRoomId == roomId) return true;
@@ -171,13 +193,26 @@ extension HubControllerAlertsExt on HubController {
       return;
     }
 
+    final payloadAlertType =
+        (payload['type'] ?? payload['alert_kind'] ?? payload['kind'])
+            ?.toString();
     if (cached != null) {
       final resolvedRoom = roomId.isNotEmpty
           ? roomId
           : _classifyRoomForMessage(cached);
-      addBoundedId(_rungAlertMessageIds, messageId);
-      _advanceHighestNotifiedMsgId(messageId);
-      if (_canEmitAlertNow() &&
+      final urgent = _isUrgentAlertTypeOrText(
+        type: payloadAlertType,
+        text: cached.text,
+      );
+      final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+      if (!suppressedByQuietHours) {
+        addBoundedId(_rungAlertMessageIds, messageId);
+      }
+      _advanceHighestNotifiedMsgId(
+        messageId,
+        recordFcmSeen: !suppressedByQuietHours,
+      );
+      if (_canEmitAlertNow(urgent: urgent) &&
           !_isMessageAlreadyReadOrOpen(messageId, resolvedRoom)) {
         _dispatchMessageNotification(cached, roomId: resolvedRoom);
       }
@@ -189,9 +224,19 @@ extension HubControllerAlertsExt on HubController {
     // frame rings once with full sender + body text.
     final explicitBody = (payload['body'] ?? payload['text'])?.toString().trim() ?? '';
     if (explicitBody.isNotEmpty) {
-      addBoundedId(_rungAlertMessageIds, messageId);
-      _advanceHighestNotifiedMsgId(messageId);
-      if (_canEmitAlertNow() &&
+      final urgent = _isUrgentAlertTypeOrText(
+        type: payloadAlertType,
+        text: explicitBody,
+      );
+      final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+      if (!suppressedByQuietHours) {
+        addBoundedId(_rungAlertMessageIds, messageId);
+      }
+      _advanceHighestNotifiedMsgId(
+        messageId,
+        recordFcmSeen: !suppressedByQuietHours,
+      );
+      if (_canEmitAlertNow(urgent: urgent) &&
           (roomId.isEmpty || !_isMessageAlreadyReadOrOpen(messageId, roomId))) {
         final fromId = payload['from_id']?.toString().trim() ?? '';
         final peer = fromId.isNotEmpty ? peerById(fromId) : null;
@@ -228,9 +273,17 @@ extension HubControllerAlertsExt on HubController {
           addBoundedId(_rungAlertMessageIds, msg.id);
           continue;
         }
-        addBoundedId(_rungAlertMessageIds, msg.id);
-        _advanceHighestNotifiedMsgId(msg.id);
-        if (_canEmitAlertNow() && !_isMessageAlreadyReadOrOpen(msg.id, roomId)) {
+        final urgent = _isUrgentAlertTypeOrText(text: msg.text);
+        final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+        if (!suppressedByQuietHours) {
+          addBoundedId(_rungAlertMessageIds, msg.id);
+        }
+        _advanceHighestNotifiedMsgId(
+          msg.id,
+          recordFcmSeen: !suppressedByQuietHours,
+        );
+        if (_canEmitAlertNow(urgent: urgent) &&
+            !_isMessageAlreadyReadOrOpen(msg.id, roomId)) {
           candidates.add(entry);
         }
       }
@@ -239,9 +292,14 @@ extension HubControllerAlertsExt on HubController {
         final msg = entry.$1;
         final roomId = entry.$2;
         if (msg.id <= _highestNotifiedMsgId) continue;
-        _advanceHighestNotifiedMsgId(msg.id);
+        final urgent = _isUrgentAlertTypeOrText(text: msg.text);
+        final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+        _advanceHighestNotifiedMsgId(
+          msg.id,
+          recordFcmSeen: !suppressedByQuietHours,
+        );
         if (_shouldLegacyNotifyWithMode(msg, roomId: roomId) &&
-            _canEmitAlertNow() &&
+            _canEmitAlertNow(urgent: urgent) &&
             !_isMessageAlreadyReadOrOpen(msg.id, roomId)) {
           candidates.add(entry);
         }
@@ -258,8 +316,15 @@ extension HubControllerAlertsExt on HubController {
 
   String? _computeDesiredBackgroundSyncKey() {
     final hub = activeHub;
-    if (!_backgroundAlertsEnabled || hub == null || isDemoHub(hub)) return null;
-    final cookie = hub.extraHeaders['Cookie'] ?? '';
+    if (!shouldStartBackgroundSseService(
+      backgroundAlertsEnabled: _backgroundAlertsEnabled,
+      hasActiveHub: hub != null,
+      isDemoHub: hub != null && isDemoHub(hub),
+      fcmActiveForActiveHub: fcmActiveForActiveHub,
+    )) {
+      return null;
+    }
+    final cookie = hub!.extraHeaders['Cookie'] ?? '';
     final userAgent = hub.extraHeaders['User-Agent'] ?? '';
     return '${hub.id}|${hub.url}|${hub.token}|${hub.cfAccessClientId}|${hub.cfAccessClientSecret}|$cookie|$userAgent';
   }
@@ -328,7 +393,176 @@ extension HubControllerAlertsExt on HubController {
     }
   }
 
+  Future<void> _syncLastSeenFromFcm() async {
+    final fcmId = await _fcmPushService.getLastSeenMessageId(
+      hubId: activeHub?.id,
+    );
+    if (_disposed || fcmId <= 0) return;
+    if (fcmId > _highestNotifiedMsgId) {
+      _highestNotifiedMsgId = fcmId;
+    }
+    if (fcmId > _alertBaselineMsgId) {
+      _alertBaselineMsgId = fcmId;
+    }
+  }
+
+  void _attachFcmListeners() {
+    _fcmPushService.setActiveClientProvider(
+      (hubId) => _disposed || activeHub?.id != hubId ? null : _client,
+    );
+    _fcmForegroundSub = _fcmPushService.onForegroundPayload.listen(
+      _handleFcmForegroundPayload,
+    );
+    _fcmRegLostSub = _fcmPushService.onRegistrationLost.listen(
+      _handleFcmRegistrationLost,
+    );
+  }
+
+  void _onDisconnectFcmCleanup() {
+    _fcmPushService.clearActiveClient();
+    final hubForFcmRevoke = activeHub;
+    if (hubForFcmRevoke != null &&
+        !isDemoHub(hubForFcmRevoke) &&
+        (_fcmActiveHubId == hubForFcmRevoke.id ||
+            _fcmPushService.isRegisteredForHub(hubForFcmRevoke.id))) {
+      _fcmActiveHubId = null;
+      unawaited(_revokeFcmRegistrationForHub(hubForFcmRevoke));
+    } else {
+      _fcmActiveHubId = null;
+    }
+    _pushCapabilities = null;
+  }
+
+  void _handleFcmRegistrationLost(String lostHubId) {
+    if (_disposed) return;
+    if (activeHub?.id != lostHubId) return;
+    if (_fcmActiveHubId != lostHubId) return;
+    _fcmActiveHubId = null;
+    unawaited(_syncBackgroundAlerts());
+    _notify();
+  }
+
+  Future<void> _syncFcmRegistration(int epoch, {bool isResume = false}) async {
+    final hub = activeHub;
+    final client = _client;
+    if (hub == null ||
+        client == null ||
+        isDemoHub(hub) ||
+        !enableNotifications) {
+      return;
+    }
+    if (!_notificationsEnabled) {
+      await _revokeFcmForActiveHub();
+      return;
+    }
+
+    final capabilities = await client.fetchPushCapabilities();
+    if (_disposed || epoch != _connectionEpoch) return;
+    _pushCapabilities = capabilities;
+
+    if (capabilities == null && isResume) return;
+
+    if (capabilities == null || !capabilities.fcmEnabled) {
+      final wasActive = _fcmActiveHubId == hub.id;
+      if (wasActive) {
+        _fcmActiveHubId = null;
+        await _fcmPushService.clearLocalRegistrationForHub(hub.id);
+        await _syncBackgroundAlerts();
+      }
+      _notify();
+      return;
+    }
+
+    // On resume, if server still lists active FCM devices and this hub is
+    // registered locally, skip redundant POST registration.
+    if (isResume &&
+        _fcmActiveHubId == hub.id &&
+        capabilities.fcmActiveDevices > 0) {
+      _notify();
+      return;
+    }
+
+    final registered = await _fcmPushService.syncRegistrationForHub(
+      client: client,
+      hubId: hub.id,
+      appVersion: appVersion,
+      notificationsEnabled: _notificationsEnabled,
+      preloadedCapabilities: capabilities,
+    );
+    if (_disposed || epoch != _connectionEpoch) return;
+
+    if (registered) {
+      _fcmActiveHubId = hub.id;
+      if (_highestNotifiedMsgId > 0) {
+        unawaited(
+          _fcmPushService.recordLastSeenMessageId(
+            _highestNotifiedMsgId,
+            hubId: hub.id,
+          ),
+        );
+      }
+      // FCM is live for this hub: ensure the always-on foreground service stops.
+      await _syncBackgroundAlerts();
+      _notify();
+    } else if (_fcmActiveHubId == hub.id) {
+      _fcmActiveHubId = null;
+      await _fcmPushService.clearLocalRegistrationForHub(hub.id);
+      await _syncBackgroundAlerts();
+      _notify();
+    } else {
+      _notify();
+    }
+  }
+
+  Future<void> _revokeFcmForActiveHub() async {
+    final hub = activeHub;
+    final hadActive = _fcmActiveHubId != null;
+    _fcmActiveHubId = null;
+    if (hub != null && !isDemoHub(hub)) {
+      await _revokeFcmRegistrationForHub(hub);
+    }
+    if (hadActive && !_disposed) {
+      await _syncBackgroundAlerts();
+      _notify();
+    }
+  }
+
+  Future<void> _revokeFcmRegistrationForHub(HubProfile hub) async {
+    final tempClient = _createClient(hub);
+    try {
+      await _fcmPushService.revokeRegistration(
+        client: tempClient,
+        hubId: hub.id,
+      );
+    } finally {
+      tempClient.close();
+    }
+  }
+
+  void _handleFcmForegroundPayload(FcmAlertPayload payload) {
+    if (_disposed) return;
+    unawaited(
+      _fcmPushService.handleForegroundPayload(
+        payload,
+        notificationsEnabled: _notificationsEnabled && enableNotifications,
+        isQuietHours: isWithinQuietHours(),
+        highestNotifiedMsgId: _highestNotifiedMsgId,
+        hubId: activeHub?.id,
+        currentlyOpenRoomId: _currentlyOpenRoomId,
+        hasAlreadyRung: (id) => _rungAlertMessageIds.contains(id),
+        onAdvanceMsgId: (id) {
+          addBoundedId(_rungAlertMessageIds, id);
+          _advanceHighestNotifiedMsgId(id);
+        },
+      ),
+    );
+  }
+
   void _onResumeAlertSync() {
+    unawaited(_syncLastSeenFromFcm());
+    if (enableNotifications && _notificationsEnabled && activeHub != null) {
+      unawaited(_syncFcmRegistration(_connectionEpoch, isResume: true));
+    }
     if (!_backgroundAlertsEnabled) return;
     unawaited(_syncLastSeenFromNative());
     unawaited(_syncBackgroundAlerts());

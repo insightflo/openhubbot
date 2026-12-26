@@ -12,6 +12,7 @@ import '../services/app_update_service.dart';
 import '../services/attachment_image_cache.dart';
 import '../services/background_alert_service.dart';
 import '../services/demo_hub_client.dart';
+import '../services/fcm_push_service.dart';
 import '../services/hub_api_client.dart';
 import '../services/notification_service.dart';
 import '../services/play_store_update_service.dart';
@@ -141,6 +142,7 @@ class HubController extends ChangeNotifier {
     this.enableNotifications = true,
     this.appVersion = kAppVersion,
     BackgroundAlertService? backgroundAlertService,
+    FcmPushService? fcmPushService,
     WebAuthService? webAuthService,
     AppUpdateService? appUpdateService,
     PlayStoreUpdateService? playStoreUpdateService,
@@ -166,6 +168,7 @@ class HubController extends ChangeNotifier {
        _customClientFactory = clientFactory,
        _backgroundAlertService =
            backgroundAlertService ?? BackgroundAlertService(),
+       _fcmPushService = fcmPushService ?? FcmPushService.instance,
        _webAuthService = webAuthService ?? WebAuthService(),
        _appUpdateService = appUpdateService ?? AppUpdateService(),
        _ownsPlayStoreUpdateService = playStoreUpdateService == null,
@@ -204,6 +207,7 @@ class HubController extends ChangeNotifier {
     _backgroundStatusSub = _backgroundAlertService.onStatusChanged.listen(
       _applyBackgroundAlertStatus,
     );
+    _attachFcmListeners();
   }
 
   static const _kHubsKey = 'peers_bridge.hubs.v1';
@@ -254,6 +258,7 @@ class HubController extends ChangeNotifier {
   }
 
   final BackgroundAlertService _backgroundAlertService;
+  final FcmPushService _fcmPushService;
   final WebAuthService _webAuthService;
   final AppUpdateService _appUpdateService;
   final bool _ownsPlayStoreUpdateService;
@@ -262,6 +267,15 @@ class HubController extends ChangeNotifier {
   StreamSubscription<void>? _playUpdateDownloadedSub;
   StreamSubscription<LocalSttModelStatus>? _localSttProgressSub;
   StreamSubscription<BackgroundAlertStatus>? _backgroundStatusSub;
+  StreamSubscription<FcmAlertPayload>? _fcmForegroundSub;
+  StreamSubscription<String>? _fcmRegLostSub;
+  PushCapabilities? _pushCapabilities;
+  PushCapabilities? get pushCapabilities => _pushCapabilities;
+  String? _fcmActiveHubId;
+  bool get fcmActiveForActiveHub {
+    final hubId = activeHub?.id;
+    return hubId != null && hubId.isNotEmpty && _fcmActiveHubId == hubId;
+  }
   BackgroundAlertStatus _backgroundAlertStatus =
       const BackgroundAlertStatus.stopped();
   BackgroundAlertStatus get backgroundAlertStatus => _backgroundAlertStatus;
@@ -2723,6 +2737,11 @@ class HubController extends ChangeNotifier {
   Future<String?> consumePendingBackgroundNotificationPayload() =>
       _backgroundAlertService.consumePendingNotificationPayload();
 
+  Stream<String> get onFcmNotificationTap => _fcmPushService.onNotificationTap;
+
+  Future<String?> consumePendingFcmNotificationPayload() async =>
+      _fcmPushService.consumePendingTapPayload();
+
   Future<void> setBackgroundAlertsEnabled(bool enabled) async {
     if (enabled && enableNotifications) {
       await NotificationService.instance.requestPermission();
@@ -2745,6 +2764,11 @@ class HubController extends ChangeNotifier {
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kNotifEnabledKey, enabled);
+    if (!enabled) {
+      await _revokeFcmForActiveHub();
+    } else {
+      unawaited(_syncFcmRegistration(_connectionEpoch));
+    }
     return true;
   }
 
@@ -2880,6 +2904,21 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> removeHub(String hubId) async {
+    HubProfile? removedHub;
+    for (final h in _hubs) {
+      if (h.id == hubId) {
+        removedHub = h;
+        break;
+      }
+    }
+    final shouldRevokeFcm =
+        removedHub != null &&
+        !isDemoHub(removedHub) &&
+        (_fcmActiveHubId == hubId || _fcmPushService.isRegisteredForHub(hubId));
+    if (shouldRevokeFcm) {
+      if (_fcmActiveHubId == hubId) _fcmActiveHubId = null;
+      unawaited(_revokeFcmRegistrationForHub(removedHub));
+    }
     _hubs = _hubs.where((h) => h.id != hubId).toList();
     if (_activeHubId == hubId) {
       _activeHubId = _hubs.isNotEmpty ? _hubs.first.id : null;
@@ -2896,6 +2935,7 @@ class HubController extends ChangeNotifier {
 
   void disconnect() {
     _inboxRequestGen++;
+    _onDisconnectFcmCleanup();
     if (_backgroundAlertsEnabled || _backgroundSyncKey != null) {
       _backgroundSyncKey = null;
       _applyBackgroundAlertStatus(const BackgroundAlertStatus.stopped());
@@ -3517,6 +3557,7 @@ class HubController extends ChangeNotifier {
         unawaited(flushOutbox());
       }
       unawaited(_syncBackgroundAlerts());
+      unawaited(_syncFcmRegistration(epoch));
       _startSse(epoch);
       unawaited(_reconcileHiddenTaskRooms());
       // Non-blocking: the update check runs in the background and must never
@@ -6897,6 +6938,9 @@ PEERS_BIN="\$(command -v peers || echo "\$HOME/.local/bin/peers")" &&
     _playUpdateDownloadedSub?.cancel();
     _localSttProgressSub?.cancel();
     _backgroundStatusSub?.cancel();
+    _fcmForegroundSub?.cancel();
+    _fcmRegLostSub?.cancel();
+    _fcmPushService.clearActiveClient();
     if (_ownsPlayStoreUpdateService) {
       _playStoreUpdateService.dispose();
     }

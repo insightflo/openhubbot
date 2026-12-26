@@ -7,6 +7,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Optional Firebase / FCM support: apply Google Services only when
+// google-services.json is present so OSS forks and builds without the secret
+// continue compiling cleanly.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "si.insightflo.peers_bridge_mobile"
     compileSdk = flutter.compileSdkVersion
@@ -25,7 +32,7 @@ android {
         applicationId = "si.insightflo.peers_bridge_mobile"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = maxOf(flutter.minSdkVersion, 23)
+        minSdk = maxOf(flutter.minSdkVersion, 24)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
