@@ -29,15 +29,19 @@ const module = createScheduleFollowupModule({
   db, isReady: () => true,
   askHubBot: async (bot) => {
     const asked = performance.now();
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 300_000);
     let data: { ok: boolean; items: unknown[]; error?: string };
     try {
       const res = await fetch(`${engine}/internal/schedule-followups`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.PROBE_TOKEN}` },
-        body: JSON.stringify({ bot, config }), signal: AbortSignal.timeout(300_000),
+        body: JSON.stringify({ bot, config }), signal: stop.signal,
       });
       data = await res.json() as typeof data;
     } catch (error) {
       data = { ok: false, items: [], error: `no answer: ${error}` };
+    } finally {
+      clearTimeout(timer);
     }
     current = { seconds: Math.round((performance.now() - asked) / 1000), bot: bot.bot, now: bot.now, effort: config.reasoning_effort ?? null, reports: (bot.reports as unknown[]).length, ledger: (bot.ledger as unknown[]).length,
       input: process.env.PROBE_INPUT ? bot : undefined, answer: data.items, error: data.error ?? null, slots: [], closed_or_moved: [], briefing: [] };
