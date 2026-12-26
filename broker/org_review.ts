@@ -695,12 +695,19 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     for (const task of db.query("SELECT * FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY id").all() as TaskRow[]) {
       for (const id of idList(task.assignees_json)) if (bots.has(id)) byBot.set(id, [...(byBot.get(id) ?? []), task]);
     }
+    const nextSlot = db.query("SELECT title, scheduled_at FROM bot_schedules WHERE task_id = ? AND status != 'done' ORDER BY scheduled_at LIMIT 1");
     return [...byBot].filter(([, tasks]) => tasks.length >= HEAVY_LOAD).map(([botId, tasks]): Signal => ({
       key: `load:${botId}`, area: "owner", title: `${deps.peerLabel(botId)}에게 몰린 일 ${tasks.length}건`, rank: 6,
       fingerprint: String(tasks.length), onChange: true, again: 72, seen: [`열린 업무 ${tasks.length}건을 혼자 맡고 있음`],
       records: () => ({
         owner: { bot_id: botId, name: deps.peerLabel(botId), online: bots.get(botId)?.online ?? false },
-        tasks: tasks.slice(0, 10).map((task) => ({ task_id: task.id, title: text(task.title, 100), due: task.due_at ? localTime(task.due_at) : null })),
+        tasks: tasks.slice(0, 12).map((task) => {
+          const slot = nextSlot.get(task.id) as { title: string; scheduled_at: string } | null;
+          return {
+            task_id: task.id, title: text(task.title, 100), due: task.due_at ? localTime(task.due_at) : null,
+            next_slot: slot ? { at: localTime(slot.scheduled_at), title: text(slot.title, 80) } : null,
+          };
+        }),
       }),
     }));
   }
@@ -829,7 +836,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   }
 
   /** The hub at a glance: who does what, and how much each one carries. */
-  function overview(nowMs: number): Record<string, unknown> {
+  function overview(nowMs: number, reading: string[]): Record<string, unknown> {
     const load = new Map<string, number>();
     for (const row of db.query("SELECT assignees_json FROM tasks WHERE status IN ('queued', 'in_progress')").all() as Array<{ assignees_json: string }>) {
       for (const id of idList(row.assignees_json)) load.set(id, (load.get(id) ?? 0) + 1);
@@ -839,6 +846,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       now: localTime(iso(nowMs)), time_zone: zone,
       bots: deps.listBots().filter((bot) => bot.online && !bot.muted).slice(0, 40)
         .map((bot) => ({ bot_id: bot.id, name: bot.name, does: text(bot.does, 90), open_tasks: load.get(bot.id) ?? 0 })),
+      // One matter often shows in several places. It is raised once.
+      already_raised: (db.query("SELECT * FROM org_review_cases WHERE state IN ('problem', 'person') ORDER BY opened_at DESC LIMIT 20").all() as CaseRow[])
+        .filter((row) => !reading.includes(row.key)).map((row) => ({ key: row.key, title: clip(row.title, 80), summary: clip(row.summary, 140) })),
     };
   }
 
@@ -1071,7 +1081,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         return { checked: 0 };
       }
       const cases = waiting.slice(0, failures ? RETRY_CASES : MAX_CASES).map(build);
-      const answer = await deps.askHubBot({ ...overview(startMs), cases: cases.map((item) => item.payload) }).catch(() => null);
+      const answer = await deps.askHubBot({ ...overview(startMs, cases.map((item) => item.signal.key)), cases: cases.map((item) => item.payload) }).catch(() => null);
       const nowMs = Date.now();
       // Written before anything goes out, and counted with each message: a restart must not lift the limits.
       const lookId = Number(db.run(
