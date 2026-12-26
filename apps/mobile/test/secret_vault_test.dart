@@ -2673,6 +2673,36 @@ void main() {
         findsNothing,
       );
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+
+      // 4) source=none with master_key_missing shows only CLAUDE_PEERS_VAULT_MASTER_KEY.
+      final missingMasterDemo = _AdminKeyDemoClient(
+        initialStatus: const VaultAdminKeyStatus(
+          configured: false,
+          source: 'none',
+          canSetup: false,
+          canChange: false,
+          masterKeyState: 'missing',
+          hubTokenReady: true,
+          reason: 'master_key_missing',
+        ),
+      );
+      final missingMasterController = await _demoController(
+        demo: missingMasterDemo,
+      );
+      await _pumpVaultSheet(
+        tester,
+        missingMasterController,
+        mode: ThemeMode.light,
+      );
+      expect(
+        find.byKey(const ValueKey('secret-vault-unconfigured')),
+        findsOneWidget,
+      );
+      expect(find.text('CLAUDE_PEERS_VAULT_MASTER_KEY'), findsOneWidget);
+      expect(find.text('CLAUDE_PEERS_VAULT_ADMIN_KEY'), findsNothing);
+      expect(tester.takeException(), isNull);
       expect(overflow.errors, isEmpty);
     });
   });
