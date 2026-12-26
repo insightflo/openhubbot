@@ -58,7 +58,9 @@ import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
+import { createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
+import { resolveHubTenantContext } from "./tenant_context";
 import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
 import { createHubBotDefectsModule } from "./broker/hubbot_defects";
 import { createHubBotReportsModule } from "./broker/hubbot_reports";
@@ -8708,6 +8710,42 @@ function countPushSubscriptions(): number {
   return Number(row?.n ?? 0) || 0;
 }
 
+function countFcmActiveDevices(hubId?: string): number {
+  return fcmPush.isEnabled() ? fcmPush.countActiveDevices(hubId) : 0;
+}
+
+function hasAnyPushTarget(hubId?: string): boolean {
+  return countPushSubscriptions() > 0 || countFcmActiveDevices(hubId) > 0;
+}
+
+async function dispatchPushToAll(
+  payload: FcmPushPayload & { title: string; body: string; badge?: number },
+  opts?: { webPush?: boolean; fcm?: boolean; hubId?: string },
+): Promise<{
+  web_push: { sent: number; failed: number; pruned: number };
+  fcm: { enabled: boolean; sent: number; failed: number; revoked: number };
+}> {
+  const runWeb = opts?.webPush !== false;
+  const runFcm = opts?.fcm !== false;
+  const [web_push, fcm] = await Promise.all([
+    runWeb
+      ? sendWebPushToAll({
+          title: payload.title,
+          body: payload.body,
+          url: payload.url,
+          tag: payload.tag,
+          kind: payload.kind,
+          badge: payload.badge,
+        }).catch(() => ({ sent: 0, failed: 0, pruned: 0 }))
+      : Promise.resolve({ sent: 0, failed: 0, pruned: 0 }),
+    runFcm
+      ? fcmPush.sendToAll(payload, opts?.hubId ? { hubId: opts.hubId } : undefined)
+          .catch(() => ({ enabled: fcmPush.isEnabled(), sent: 0, failed: 0, revoked: 0 }))
+      : Promise.resolve({ enabled: fcmPush.isEnabled(), sent: 0, failed: 0, revoked: 0 }),
+  ]);
+  return { web_push, fcm };
+}
+
 function parseObjectThreadRoomId(raw: unknown): { kind: "schedule" | "approval"; id: number } | null {
   if (typeof raw !== "string") return null;
   const match = /^(schedule|approval):([1-9]\d{0,15})$/.exec(raw.trim());
@@ -10651,18 +10689,27 @@ function dispatchApprovalEscalationPush(
   url: string,
   frontedByHubBot = false,
 ): boolean {
-  if (countPushSubscriptions() <= 0) return false;
+  if (!hasAnyPushTarget()) return false;
   if (!canDispatchNotify(getPeerNotifyMode(approval.requester_id), "approval")) return false;
   const revision = Number.isInteger(Number(approval.revision)) && Number(approval.revision) >= 1 ? Number(approval.revision) : 1;
   const objectKey = objectThreadKey("approval", approval.id);
-  if (!tryClaimEscalationDispatch(objectKey, revision, "web_push", "human")) return false;
+  const claimedWeb = countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, revision, "web_push", "human");
+  const claimedFcm = countFcmActiveDevices() > 0 && tryClaimEscalationDispatch(objectKey, revision, "fcm_push", "human");
+  if (!claimedWeb && !claimedFcm) return false;
   const requesterLabel = approval.requester_alias || approval.requester_id;
-  void sendWebPushToAll({
+  void dispatchPushToAll({
     title: `🔔 승인 요청 · ${frontedByHubBot ? HUBBOT_NAME : requesterLabel}`,
     body: frontedByHubBot ? `${body} (요청한 봇: ${requesterLabel})` : body,
     url,
+    route: `#object=approval:${approval.id}`,
     tag: `approval-${approval.id}-r${revision}`,
     kind: "approval",
+    type: "approval",
+    approval_id: String(approval.id),
+    room_id: objectKey,
+  }, {
+    webPush: claimedWeb,
+    fcm: claimedFcm,
   });
   return true;
 }
@@ -12440,13 +12487,21 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       || assignees.some((aid) => canDispatchNotify(getPeerNotifyMode(aid), "task_review"));
     if (actorAllowed && anyAssigneeAllowed) {
       const objectKey = objectThreadKey("task", id);
-      if (countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "web_push", "human")) {
-        void sendWebPushToAll({
+      const claimedWeb = countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "web_push", "human");
+      const claimedFcm = countFcmActiveDevices() > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "fcm_push", "human");
+      if (claimedWeb || claimedFcm) {
+        void dispatchPushToAll({
           title: `📋 검토 대기 · #${id}`,
           body: title,
           url: "/board",
+          route: "/board",
           tag: `task-${id}-r${nextRevision}`,
           kind: "task",
+          type: "task_review",
+          task_id: String(id),
+        }, {
+          webPush: claimedWeb,
+          fcm: claimedFcm,
         });
       }
       if (alertSubscribers.size > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "alert_sse", "human")) {
@@ -14694,13 +14749,22 @@ function dispatchScheduleEscalationIfEligible(row: BotScheduleRow): void {
   if (!canDispatchNotify(getPeerNotifyMode(row.bot_id), "schedule_escalation")) return;
   const revision = normalizedBotScheduleRevision(row);
   const objectKey = objectThreadKey("schedule", row.id);
-  if (countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_push", "human")) {
-    void sendWebPushToAll({
+  const claimedWeb = countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_push", "human");
+  const claimedFcm = countFcmActiveDevices() > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_fcm", "human");
+  if (claimedWeb || claimedFcm) {
+    void dispatchPushToAll({
       title: `⏰ 일정 응답 없음 · #${row.id}`,
       body: `${row.title} — ${row.wakeup_count ?? 0}회 깨우기 후 응답이 없습니다.`,
       url: `/dashboard#room=${encodeURIComponent(objectKey)}`,
+      route: `#room=${encodeURIComponent(objectKey)}`,
       tag: `schedule-${row.id}-r${revision}`,
       kind: "schedule",
+      type: "schedule_escalation",
+      schedule_id: String(row.id),
+      room_id: objectKey,
+    }, {
+      webPush: claimedWeb,
+      fcm: claimedFcm,
     });
   }
   if (alertSubscribers.size > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_sse", "human")) {
@@ -16525,12 +16589,16 @@ function maybeMirrorSplitTaskReplyToSourceRoom(params: {
   broadcastDashboardMessage(mirrorId);
   // Push only (never notifyMessage/dispatch): the mirror must not wake or re-trigger any bot.
   if (canDispatchNotify(getPeerNotifyMode(senderId), "direct_reply", { replyToHuman: true })) {
-    void sendWebPushToAll({
+    void dispatchPushToAll({
       title: `업무 #${taskId} 답변 도착`,
       body: preview || header,
       url: `/dashboard#room=${encodeURIComponent(sourceRoomId)}`,
+      room_id: sourceRoomId,
+      message_id: String(mirrorId),
+      task_id: String(taskId),
       tag: `room-${sourceRoomId}`,
       kind: "message",
+      type: "message",
     });
   }
   return mirrorId;
@@ -17169,17 +17237,21 @@ function postHubBotFrontedIncident(params: {
     HUBBOT_ID, resolvePrimaryHumanRecipient().id, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID,
   );
   broadcastDashboardMessage(id);
-  void sendWebPushToAll({
+  const incidentKind = params.marker.kind === "open" ? "incident_open" : "incident_resolve";
+  void dispatchPushToAll({
     title: HUBBOT_NAME,
     body: text.slice(0, 140),
     url: `/dashboard#room=${encodeURIComponent(HUBBOT_ROOM_ID)}`,
+    room_id: HUBBOT_ROOM_ID,
+    message_id: String(id),
     tag: `room-${HUBBOT_ROOM_ID}`,
     kind: "message",
+    type: incidentKind,
   });
   dispatchAndRecordAlertMessage({
     messageId: id,
     roomId: HUBBOT_ROOM_ID,
-    kind: params.marker.kind === "open" ? "incident_open" : "incident_resolve",
+    kind: incidentKind,
   });
   broadcastSnapshot();
 }
@@ -17282,21 +17354,6 @@ function dispatchBotHumanMessageAlerts(params: {
     return;
   }
   const preview = params.text.trim().slice(0, 140) || (params.attachmentsCount ? `📎 첨부파일 ${params.attachmentsCount}개` : "새 메시지");
-  if (linkedApproval) {
-    dispatchApprovalEscalationPush(
-      linkedApproval,
-      linkedApproval.title,
-      `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", linkedApproval.id))}`,
-    );
-  } else {
-    void sendWebPushToAll({
-      title: params.senderLabel,
-      body: preview,
-      url: `/dashboard#room=${encodeURIComponent(params.targetRoom)}`,
-      tag: `room-${params.targetRoom}`,
-      kind: "message",
-    });
-  }
   const alertKind = linkedApproval
     ? "approval"
     : (incidentMarker
@@ -17306,6 +17363,27 @@ function dispatchBotHumanMessageAlerts(params: {
             : (isTrustedDecisionNeeded
                 ? "decision"
                 : (params.proactive ? "proactive" : "message"))));
+  if (linkedApproval) {
+    dispatchApprovalEscalationPush(
+      linkedApproval,
+      linkedApproval.title,
+      `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", linkedApproval.id))}`,
+    );
+  } else {
+    const fcmType = alertKind === "incident_open" || alertKind === "incident_resolve"
+      ? alertKind
+      : "message";
+    void dispatchPushToAll({
+      title: params.senderLabel,
+      body: preview,
+      url: `/dashboard#room=${encodeURIComponent(params.targetRoom)}`,
+      room_id: params.targetRoom,
+      message_id: String(params.messageId),
+      tag: `room-${params.targetRoom}`,
+      kind: "message",
+      type: fcmType,
+    });
+  }
   return dispatchAndRecordAlertMessage({
     messageId: params.messageId,
     roomId: params.targetRoom,
@@ -24894,6 +24972,7 @@ const { getVersionStatus, handleSystemUpdate } = createUpdateSyncModule({
 // Implementation: broker/web_push.ts
 
 const { getOrCreateVapidKeys, savePushSubscription, removePushSubscription, sendWebPushToAll } = createWebPushModule({ db });
+const fcmPush = createFcmPushModule({ db });
 
 // Voice / STT / TTS / Realtime / Voice Transcript subsystem (broker/voice.ts):
 // created with this broker's runtime deps injected, keeping the module
@@ -24948,6 +25027,7 @@ const telephony = createTelephonyModule({
   getPeerNotifyMode,
   notifyMessage,
   sendWebPushToAll,
+  dispatchPushToAll,
   normalizeRoomId,
   resolvePeer,
   resolveRecipient,
@@ -25628,6 +25708,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel)|watchers\/\d+\/check|telegram\/test)$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
+  const isFcmTestOptionalBodyPost = method === "POST" && path === "/api/push/fcm/test";
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   const emptyOptionalBody = !contentType || (req.headers.get("Content-Length") ?? "") === "0";
@@ -25639,6 +25720,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       !(isHubBotOptionalBodyPost && emptyOptionalBody) &&
       !(isHiddenTaskRoomsOptionalBodyPost && !contentType) &&
       !(isScheduleWakeupSweepOptionalBodyPost && !contentType) &&
+      !(isFcmTestOptionalBodyPost && emptyOptionalBody) &&
       !(isSharedStatesListRpc && emptyOptionalBody) &&
       !contentType.startsWith("application/json")) {
     return Response.json({ error: "unsupported_media_type" }, { status: 415 });
@@ -26012,6 +26094,17 @@ async function route(req: Request, url: URL): Promise<Response> {
           const vapid = getOrCreateVapidKeys();
           const count = (db.query("SELECT COUNT(*) AS n FROM push_subscriptions").get() as { n: number }).n;
           return Response.json({ publicKey: vapid.publicKeyB64Url, count });
+        }
+        case "/api/push/capabilities": {
+          const { hubId } = resolveHubTenantContext(req);
+          const webCount = countPushSubscriptions();
+          return Response.json(
+            {
+              web_push: { enabled: true, count: webCount },
+              fcm: fcmPush.capabilities(hubId),
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          );
         }
         case "/api/activity": {
           const requested = Number(url.searchParams.get("limit") ?? "50");
@@ -26427,6 +26520,23 @@ async function route(req: Request, url: URL): Promise<Response> {
       }
       return Response.json(removePushSubscription(endpoint));
     }
+    if (method === "DELETE" && path === "/api/push/fcm/register") {
+      const { hubId } = resolveHubTenantContext(req);
+      let deviceId = (url.searchParams.get("device_id") ?? "").trim();
+      let token = (url.searchParams.get("token") ?? "").trim();
+      if (!deviceId && !token) {
+        const dBody = await req.json().catch(() => null);
+        if (dBody && typeof dBody === "object" && !Array.isArray(dBody)) {
+          const rec = dBody as Record<string, unknown>;
+          if (typeof rec.device_id === "string") deviceId = rec.device_id.trim();
+          if (typeof rec.token === "string") token = rec.token.trim();
+        }
+      }
+      return Response.json(
+        fcmPush.revokeToken(hubId, { device_id: deviceId || undefined, token: token || undefined }),
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
     const taskRoute = /^\/api\/tasks\/(\d+)$/.exec(path);
     const taskFollowupRoute = /^\/api\/tasks\/(\d+)\/followup$/.exec(path);
     const taskRoomRoute = /^\/api\/tasks\/(\d+)\/room$/.exec(path);
@@ -26544,6 +26654,40 @@ async function route(req: Request, url: URL): Promise<Response> {
         }),
         { headers: { "Cache-Control": "no-store" } },
       );
+    }
+    if (method === "POST" && path === "/api/push/fcm/test") {
+      const { hubId } = resolveHubTenantContext(req);
+      const rawBody = await req.text();
+      let payload: Record<string, unknown> = {};
+      if (rawBody.trim()) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          throw new RequestValidationError("Expected a JSON object");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new RequestValidationError("Expected a JSON object");
+        }
+        payload = parsed as Record<string, unknown>;
+      }
+      const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "peers-bridge";
+      const text = typeof payload.body === "string" && payload.body.trim() ? payload.body.trim() : "FCM 푸시 알림이 정상 연결되었습니다.";
+      const deviceId = typeof payload.device_id === "string" && payload.device_id.trim() ? payload.device_id.trim() : undefined;
+      const res = await fcmPush.sendToAll(
+        {
+          type: "test",
+          kind: "test",
+          title,
+          body: text,
+          url: "/dashboard",
+          route: "/dashboard",
+          tag: "peers-test",
+          hub_id: hubId,
+        },
+        { hubId, deviceId },
+      );
+      return Response.json({ ok: true, ...res }, { headers: { "Cache-Control": "no-store" } });
     }
     if (path.startsWith("/api/hubbot/")) {
       return await handleHubBotRoute(req, url, path, method);
@@ -26669,6 +26813,10 @@ async function route(req: Request, url: URL): Promise<Response> {
         }
         case "/api/push/subscribe":
           return Response.json(await savePushSubscription(body), { status: 201 });
+        case "/api/push/fcm/register": {
+          const { hubId } = resolveHubTenantContext(req);
+          return Response.json(fcmPush.registerToken(hubId, body), { status: 201, headers: { "Cache-Control": "no-store" } });
+        }
         case "/api/push/test": {
           const title = typeof body.title === "string" && body.title.trim() ? body.title.trim() : "peers-bridge";
           const text = typeof body.body === "string" && body.body.trim() ? body.body.trim() : "푸시 알림이 정상 연결되었습니다.";

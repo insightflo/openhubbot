@@ -1,0 +1,802 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from tests.test_broker_aliases import BROKER_PATH, REPO_ROOT, TOKEN, _create_legacy_db, _free_port
+
+
+def _generate_ephemeral_service_account_json(project_id: str = "test-fcm-proj") -> str:
+    """Generate an ephemeral RSA service-account JSON at test time (never committed)."""
+    proc = subprocess.run(
+        [
+            "bun",
+            "-e",
+            f"""
+import {{ generateKeyPairSync }} from "node:crypto";
+const {{ privateKey }} = generateKeyPairSync("rsa", {{ modulusLength: 2048 }});
+const pem = privateKey.export({{ type: "pkcs8", format: "pem" }});
+console.log(JSON.stringify({{
+  type: "service_account",
+  project_id: {json.dumps(project_id)},
+  client_email: "fcm-test@example.invalid",
+  private_key: pem,
+}}));
+""",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to generate ephemeral RSA key: {proc.stderr}")
+    return proc.stdout.strip()
+
+
+class FcmPushUnitTests(unittest.TestCase):
+    """Pure unit tests for broker/fcm_push.ts via bun."""
+
+    def _run_bun(self, script: str) -> dict:
+        proc = subprocess.run(
+            ["bun", "-e", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"bun failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        return json.loads(proc.stdout.strip())
+
+    def test_disabled_env_and_invalid_credentials_never_crash_or_leak(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+
+const warnings: string[] = [];
+const db = new Database(":memory:");
+const disabled = createFcmPushModule({ db, env: {}, warn: (m) => warnings.push(m) });
+const capsDisabled = disabled.capabilities("default");
+const sendDisabled = await disabled.sendToAll({ type: "test", title: "hi", body: "secret" });
+
+const secretMarker = "SUPER_SECRET_PRIVATE_KEY_MATERIAL_DO_NOT_LOG";
+const badJson = createFcmPushModule({
+  db: new Database(":memory:"),
+  env: { FCM_SERVICE_ACCOUNT_JSON: `{"private_key":"${secretMarker}",` },
+  warn: (m) => warnings.push(m),
+});
+const missingPath = createFcmPushModule({
+  db: new Database(":memory:"),
+  env: { FCM_SERVICE_ACCOUNT_PATH: "/nonexistent/path/service-account.json" },
+  warn: (m) => warnings.push(m),
+});
+const missingFields = createFcmPushModule({
+  db: new Database(":memory:"),
+  env: { FCM_SERVICE_ACCOUNT_JSON: JSON.stringify({ project_id: "p", private_key: secretMarker }) },
+  warn: (m) => warnings.push(m),
+});
+
+const leaked = warnings.some((w) => w.includes(secretMarker));
+console.log(JSON.stringify({
+  disabledEnabled: disabled.isEnabled(),
+  capsDisabled,
+  sendDisabled,
+  badJsonEnabled: badJson.isEnabled(),
+  missingPathEnabled: missingPath.isEnabled(),
+  missingFieldsEnabled: missingFields.isEnabled(),
+  warningsCount: warnings.length,
+  leaked,
+}));
+"""
+        res = self._run_bun(script)
+        self.assertFalse(res["disabledEnabled"])
+        self.assertEqual(res["capsDisabled"], {"enabled": False, "active_devices": 0})
+        self.assertNotIn("project_id", res["capsDisabled"])
+        self.assertEqual(res["sendDisabled"], {"enabled": False, "sent": 0, "failed": 0, "revoked": 0})
+        self.assertFalse(res["badJsonEnabled"])
+        self.assertFalse(res["missingPathEnabled"])
+        self.assertFalse(res["missingFieldsEnabled"])
+        self.assertEqual(res["warningsCount"], 3)
+        self.assertFalse(res["leaked"])
+
+    def test_rs256_jwt_token_cache_and_stampede_dedup(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { createVerify, generateKeyPairSync } from "node:crypto";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+
+const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-jwt-test",
+  client_email: "sender@proj-jwt-test.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+
+let now = 1_700_000_000_000;
+let tokenCalls = 0;
+let fcmCalls = 0;
+const capturedAssertions: string[] = [];
+const capturedFcmAuths: string[] = [];
+
+const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+  const url = String(input);
+  if (url === "https://oauth.test/token") {
+    tokenCalls += 1;
+    const body = new URLSearchParams(String(init?.body ?? ""));
+    const assertion = body.get("assertion") ?? "";
+    capturedAssertions.push(assertion);
+    // Slight delay so concurrent sends test in-flight dedup.
+    await new Promise((r) => setTimeout(r, 15));
+    return new Response(JSON.stringify({ access_token: `tok-${tokenCalls}`, expires_in: 3600 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+  fcmCalls += 1;
+  capturedFcmAuths.push(new Headers(init?.headers).get("Authorization") ?? "");
+  return new Response(JSON.stringify({ name: "projects/proj-jwt-test/messages/1" }), { status: 200 });
+};
+
+const db = new Database(":memory:");
+const fcm = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: mockFetch as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  fcmBaseUrl: "https://fcm.test",
+  nowMs: () => now,
+});
+
+fcm.registerToken("default", { device_id: "d1", token: "fcm-tok-1" });
+fcm.registerToken("default", { device_id: "d2", token: "fcm-tok-2" });
+
+// Concurrent send shares a single OAuth token exchange.
+await Promise.all([
+  fcm.sendToAll({ type: "test" }),
+  fcm.sendToAll({ type: "test" }),
+]);
+const callsAfterBurst = tokenCalls;
+
+// Verify RS256 signature and claims on the JWT assertion.
+const parts = capturedAssertions[0].split(".");
+const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+const verifier = createVerify("RSA-SHA256");
+verifier.update(`${parts[0]}.${parts[1]}`);
+const sigValid = verifier.verify(publicKey, Buffer.from(parts[2], "base64url"));
+
+// Still cached at exp - 61s.
+now += (3600 - 61) * 1000;
+await fcm.sendToAll({ type: "test" });
+const callsBeforeExpiry = tokenCalls;
+
+// Refreshes at exp - 60s.
+now += 1000;
+await fcm.sendToAll({ type: "test" });
+const callsAfterExpiry = tokenCalls;
+
+const caps = fcm.capabilities("default");
+const capsStr = JSON.stringify(caps);
+
+console.log(JSON.stringify({
+  header,
+  claims,
+  sigValid,
+  callsAfterBurst,
+  callsBeforeExpiry,
+  callsAfterExpiry,
+  fcmCalls,
+  lastAuth: capturedFcmAuths[capturedFcmAuths.length - 1],
+  caps,
+  leaksEmail: capsStr.includes("iam.gserviceaccount.com"),
+  leaksKey: capsStr.includes("PRIVATE KEY"),
+  leaksToken: capsStr.includes("tok-"),
+}));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["header"], {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(res["claims"]["iss"], "sender@proj-jwt-test.iam.gserviceaccount.com")
+        self.assertEqual(res["claims"]["aud"], "https://oauth.test/token")
+        self.assertEqual(res["claims"]["scope"], "https://www.googleapis.com/auth/firebase.messaging")
+        self.assertEqual(res["claims"]["exp"] - res["claims"]["iat"], 3600)
+        self.assertTrue(res["sigValid"])
+        self.assertEqual(res["callsAfterBurst"], 1)
+        self.assertEqual(res["callsBeforeExpiry"], 1)
+        self.assertEqual(res["callsAfterExpiry"], 2)
+        self.assertEqual(res["lastAuth"], "Bearer tok-2")
+        self.assertEqual(res["caps"], {"enabled": True, "project_id": "proj-jwt-test", "active_devices": 2})
+        self.assertFalse(res["leaksEmail"])
+        self.assertFalse(res["leaksKey"])
+        self.assertFalse(res["leaksToken"])
+
+    def test_privacy_mode_minimal_vs_preview_and_data_only_contract(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-privacy",
+  client_email: "sender@proj-privacy.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+
+const sentMessages: Array<Record<string, unknown>> = [];
+const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+  if (String(input).includes("oauth")) {
+    return new Response(JSON.stringify({ access_token: "acc-1", expires_in: 3600 }), { status: 200 });
+  }
+  sentMessages.push(JSON.parse(String(init?.body ?? "{}")));
+  return new Response(JSON.stringify({ name: "msg/1" }), { status: 200 });
+};
+
+const db = new Database(":memory:");
+const fcm = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: mockFetch as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  fcmBaseUrl: "https://fcm.test",
+  nowMs: () => 1_700_000_000_000,
+});
+
+// Default privacy_mode must be minimal.
+const regMin = fcm.registerToken("default", { device_id: "dev-min", token: "tok-min" });
+const regPrev = fcm.registerToken("default", { device_id: "dev-prev", token: "tok-prev", privacy_mode: "preview" });
+
+const secretBody = "CONFIDENTIAL_BODY_" + "가".repeat(200);
+const longTitle = "🔔".repeat(100);
+await fcm.sendToAll({
+  type: "approval",
+  title: longTitle,
+  body: secretBody,
+  url: "/dashboard#object=approval:7",
+  room_id: "approval:7",
+  message_id: 42,
+  approval_id: 7,
+  task_id: 9,
+  schedule_id: 11,
+  tag: "approval-7-r2",
+});
+
+const byTok = new Map<string, any>();
+for (const m of sentMessages as any[]) {
+  byTok.set(m.message.token, m.message);
+}
+const minMsg = byTok.get("tok-min");
+const prevMsg = byTok.get("tok-prev");
+const allMinStringValues = Object.values(minMsg.data).every((v) => typeof v === "string");
+const allPrevStringValues = Object.values(prevMsg.data).every((v) => typeof v === "string");
+
+console.log(JSON.stringify({
+  regMinMode: regMin.privacy_mode,
+  regPrevMode: regPrev.privacy_mode,
+  minHasNotification: "notification" in minMsg,
+  prevHasNotification: "notification" in prevMsg,
+  minPriority: minMsg.android?.priority,
+  minData: minMsg.data,
+  prevData: prevMsg.data,
+  prevTitleLen: Array.from(prevMsg.data.title ?? "").length,
+  prevBodyLen: Array.from(prevMsg.data.body ?? "").length,
+  allMinStringValues,
+  allPrevStringValues,
+}));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["regMinMode"], "minimal")
+        self.assertEqual(res["regPrevMode"], "preview")
+        self.assertFalse(res["minHasNotification"])
+        self.assertFalse(res["prevHasNotification"])
+        self.assertEqual(res["minPriority"], "HIGH")
+        self.assertTrue(res["allMinStringValues"])
+        self.assertTrue(res["allPrevStringValues"])
+        min_data = res["minData"]
+        self.assertNotIn("title", min_data)
+        self.assertNotIn("body", min_data)
+        self.assertEqual(min_data["type"], "approval")
+        self.assertEqual(min_data["hub_id"], "default")
+        self.assertEqual(min_data["room_id"], "approval:7")
+        self.assertEqual(min_data["message_id"], "42")
+        self.assertEqual(min_data["approval_id"], "7")
+        self.assertEqual(min_data["task_id"], "9")
+        self.assertEqual(min_data["schedule_id"], "11")
+        self.assertEqual(min_data["route"], "#object=approval:7")
+        self.assertEqual(min_data["tag"], "approval-7-r2")
+        self.assertIn("sent_at", min_data)
+        self.assertEqual(res["prevTitleLen"], 80)
+        self.assertEqual(res["prevBodyLen"], 140)
+        self.assertIn("CONFIDENTIAL_BODY_", res["prevData"]["body"])
+
+    def test_rotation_multitenant_isolation_and_unregistered_revocation(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import { createFcmPushModule, shouldRevokeTokenFromFcmError } from "./broker/fcm_push.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-revoke",
+  client_email: "sender@proj-revoke.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+
+const statusByToken: Record<string, { status: number; body: string }> = {
+  "tok-ok": { status: 200, body: JSON.stringify({ name: "ok" }) },
+  "tok-404": { status: 404, body: JSON.stringify({ error: { status: "NOT_FOUND", message: "gone" } }) },
+  "tok-unreg": {
+    status: 404,
+    body: JSON.stringify({
+      error: {
+        status: "UNREGISTERED",
+        details: [{ "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", errorCode: "UNREGISTERED" }],
+      },
+    }),
+  },
+  "tok-invalid-arg-token": {
+    status: 400,
+    body: JSON.stringify({
+      error: {
+        status: "INVALID_ARGUMENT",
+        message: "The registration token is not a valid FCM registration token",
+      },
+    }),
+  },
+  "tok-invalid-arg-payload": {
+    status: 400,
+    body: JSON.stringify({
+      error: {
+        status: "INVALID_ARGUMENT",
+        message: "Unknown field foo in payload",
+      },
+    }),
+  },
+  "tok-hub-b": { status: 200, body: JSON.stringify({ name: "ok-b" }) },
+};
+
+const deliveredTokens: string[] = [];
+const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+  if (String(input).includes("oauth")) {
+    return new Response(JSON.stringify({ access_token: "acc-r", expires_in: 3600 }), { status: 200 });
+  }
+  const msg = JSON.parse(String(init?.body ?? "{}"));
+  const tok = msg.message.token as string;
+  deliveredTokens.push(tok);
+  const plan = statusByToken[tok] ?? { status: 500, body: "boom" };
+  return new Response(plan.body, { status: plan.status });
+};
+
+const db = new Database(":memory:");
+const fcm = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: mockFetch as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  fcmBaseUrl: "https://fcm.test",
+});
+
+// Token rotation on same (hub_id, device_id) revokes stale row atomically.
+const r1 = fcm.registerToken("hub-a", { device_id: "phone-1", token: "tok-stale" });
+const r2 = fcm.registerToken("hub-a", { device_id: "phone-1", token: "tok-ok" });
+// Re-registering previously revoked token revokes current active row cleanly.
+const r3 = fcm.registerToken("hub-a", { device_id: "phone-1", token: "tok-stale" });
+const r4 = fcm.registerToken("hub-a", { device_id: "phone-1", token: "tok-ok" });
+
+// Register remaining test tokens in hub-a and same device_id in hub-b.
+fcm.registerToken("hub-a", { device_id: "phone-2", token: "tok-404" });
+fcm.registerToken("hub-a", { device_id: "phone-3", token: "tok-unreg" });
+fcm.registerToken("hub-a", { device_id: "phone-4", token: "tok-invalid-arg-token" });
+fcm.registerToken("hub-a", { device_id: "phone-5", token: "tok-invalid-arg-payload" });
+fcm.registerToken("hub-b", { device_id: "phone-1", token: "tok-hub-b" });
+
+// Cross-tenant revoke must not affect hub-b.
+const crossRevoke = fcm.revokeToken("hub-a", { token: "tok-hub-b" });
+
+const sendRes = await fcm.sendToAll({ type: "message", room_id: "all" }, { hubId: "hub-a" });
+const activeRowsA = db.query("SELECT device_id, token, last_sent_at FROM fcm_device_tokens WHERE hub_id = 'hub-a' AND revoked_at IS NULL ORDER BY device_id").all();
+const revokedRowsA = db.query("SELECT device_id, token FROM fcm_device_tokens WHERE hub_id = 'hub-a' AND revoked_at IS NOT NULL ORDER BY id").all();
+const activeB = fcm.countActiveDevices("hub-b");
+
+// Unrelated 400 must not trigger revoke; token 400/404/UNREGISTERED must.
+const revokeHelper = {
+  r404: shouldRevokeTokenFromFcmError(404, ""),
+  unreg: shouldRevokeTokenFromFcmError(400, JSON.stringify({ error: { status: "UNREGISTERED" } })),
+  tokArg: shouldRevokeTokenFromFcmError(400, statusByToken["tok-invalid-arg-token"].body),
+  payloadArg: shouldRevokeTokenFromFcmError(400, statusByToken["tok-invalid-arg-payload"].body),
+  badJson: shouldRevokeTokenFromFcmError(400, "not-json"),
+};
+
+// Re-sending after auto-revoke skips revoked tokens and leaves only tok-ok + tok-invalid-arg-payload.
+const resultStr = JSON.stringify(sendRes);
+console.log(JSON.stringify({
+  r1Active: r1.active_devices,
+  r2Active: r2.active_devices,
+  r3Active: r3.active_devices,
+  r4Active: r4.active_devices,
+  crossRevoke,
+  sendRes,
+  activeCountA: activeRowsA.length,
+  activeDevicesA: (activeRowsA as any[]).map((r) => r.device_id),
+  okHasLastSent: Boolean((activeRowsA as any[]).find((r) => r.device_id === "phone-1")?.last_sent_at),
+  revokedTokensA: (revokedRowsA as any[]).map((r) => r.token),
+  deliveredHubB: deliveredTokens.includes("tok-hub-b"),
+  activeB,
+  revokeHelper,
+  leaksTokenInResult: resultStr.includes("tok-"),
+}));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["r1Active"], 1)
+        self.assertEqual(res["r2Active"], 1)
+        self.assertEqual(res["r3Active"], 1)
+        self.assertEqual(res["r4Active"], 1)
+        self.assertEqual(res["crossRevoke"], {"ok": True, "revoked": 0})
+        self.assertEqual(res["sendRes"], {"enabled": True, "sent": 1, "failed": 1, "revoked": 3})
+        self.assertEqual(res["activeDevicesA"], ["phone-1", "phone-5"])
+        self.assertTrue(res["okHasLastSent"])
+        self.assertIn("tok-stale", res["revokedTokensA"])
+        self.assertIn("tok-404", res["revokedTokensA"])
+        self.assertIn("tok-unreg", res["revokedTokensA"])
+        self.assertIn("tok-invalid-arg-token", res["revokedTokensA"])
+        self.assertFalse(res["deliveredHubB"])
+        self.assertEqual(res["activeB"], 1)
+        self.assertEqual(res["revokeHelper"], {
+            "r404": True,
+            "unreg": True,
+            "tokArg": True,
+            "payloadArg": False,
+            "badJson": False,
+        })
+        self.assertFalse(res["leaksTokenInResult"])
+
+    def test_send_error_isolation_on_oauth_and_network_failure(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-fail",
+  client_email: "sender@proj-fail.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+
+const warnings: string[] = [];
+const db = new Database(":memory:");
+const fcmOauthFail = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: (async () => new Response("secret error detail", { status: 500 })) as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  warn: (m) => warnings.push(m),
+});
+fcmOauthFail.registerToken("default", { device_id: "p1", token: "t1" });
+const oauthFailRes = await fcmOauthFail.sendToAll({ type: "test" });
+
+let call = 0;
+const fcmNetFail = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: (async () => {
+    call += 1;
+    if (call === 1) {
+      return new Response(JSON.stringify({ access_token: "acc-ok", expires_in: 3600 }), { status: 200 });
+    }
+    throw new Error("socket hang up");
+  }) as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  fcmBaseUrl: "https://fcm.test",
+  warn: (m) => warnings.push(m),
+});
+const netFailRes = await fcmNetFail.sendToAll({ type: "test" });
+console.log(JSON.stringify({ oauthFailRes, netFailRes, warnings }));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["oauthFailRes"], {"enabled": True, "sent": 0, "failed": 1, "revoked": 0})
+        self.assertEqual(res["netFailRes"], {"enabled": True, "sent": 0, "failed": 1, "revoked": 0})
+        self.assertFalse(any("secret error detail" in w for w in res["warnings"]))
+
+
+class FcmPushBrokerE2ETests(unittest.TestCase):
+    """End-to-end HTTP, auth boundary, schema, and escalation tests against broker.remote-hub.ts."""
+
+    def _start_broker(self, extra_env: dict[str, str] | None = None) -> tuple[subprocess.Popen[str], str, Path, tempfile.TemporaryDirectory[str]]:
+        tmpdir = tempfile.TemporaryDirectory()
+        db_path = Path(tmpdir.name) / "hub.db"
+        _create_legacy_db(db_path)
+        port = _free_port()
+        env = {
+            **os.environ,
+            "CLAUDE_PEERS_PORT": str(port),
+            "CLAUDE_PEERS_DB": str(db_path),
+            "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+            "CLAUDE_PEERS_STALE_TIMEOUT_MS": "60000",
+            "FCM_SERVICE_ACCOUNT_PATH": "",
+            "FCM_SERVICE_ACCOUNT_JSON": "",
+        }
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        return proc, base_url, db_path, tmpdir
+            except Exception:
+                time.sleep(0.05)
+        proc.kill()
+        proc.wait(timeout=5)
+        tmpdir.cleanup()
+        raise RuntimeError("broker did not become healthy in time")
+
+    def _stop_broker(self, proc: subprocess.Popen[str], tmpdir: tempfile.TemporaryDirectory[str]) -> None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+            proc.wait(timeout=5)
+        tmpdir.cleanup()
+
+    def _req(
+        self,
+        base_url: str,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        token: str = TOKEN,
+        raw_body: bytes | None = None,
+        content_type: str | None = "application/json",
+    ) -> tuple[int, dict]:
+        headers = {"Authorization": f"Bearer {token}"}
+        data = None
+        if raw_body is not None:
+            data = raw_body
+            if content_type:
+                headers["Content-Type"] = content_type
+        elif body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            text = err.read().decode("utf-8")
+            try:
+                payload = json.loads(text)
+            except Exception:
+                payload = {"raw": text}
+            return err.code, payload
+
+    def test_routes_validation_peer_token_boundary_and_disabled_fallback(self) -> None:
+        proc, base_url, db_path, tmpdir = self._start_broker()
+        try:
+            # Disabled capabilities
+            status, caps = self._req(base_url, "GET", "/api/push/capabilities")
+            self.assertEqual(status, 200)
+            self.assertEqual(caps["web_push"], {"enabled": True, "count": 0})
+            self.assertEqual(caps["fcm"], {"enabled": False, "active_devices": 0})
+            self.assertNotIn("project_id", caps["fcm"])
+
+            # Validation failures
+            for bad in (
+                {"device_id": "bad id", "token": "t1"},
+                {"device_id": "dev-1", "token": ""},
+                {"device_id": "dev-1", "token": "t1", "platform": "windows"},
+                {"device_id": "dev-1", "token": "t1", "privacy_mode": "full"},
+            ):
+                st, _ = self._req(base_url, "POST", "/api/push/fcm/register", bad)
+                self.assertEqual(st, 400, f"expected 400 for {bad}")
+
+            # Register + rotate on same device_id
+            st, r1 = self._req(base_url, "POST", "/api/push/fcm/register", {
+                "device_id": "android-1",
+                "token": "fcm-token-v1",
+                "platform": "android",
+                "app_version": "0.8.78",
+                "label": "Pixel",
+            })
+            self.assertEqual(st, 201)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["active_devices"], 1)
+            self.assertEqual(r1["privacy_mode"], "minimal")
+
+            st, r2 = self._req(base_url, "POST", "/api/push/fcm/register", {
+                "device_id": "android-1",
+                "token": "fcm-token-v2",
+                "privacy_mode": "preview",
+            })
+            self.assertEqual(st, 201)
+            self.assertEqual(r2["active_devices"], 1)
+            self.assertEqual(r2["privacy_mode"], "preview")
+            self.assertNotEqual(r1["id"], r2["id"])
+
+            # push_subscriptions untouched
+            conn = sqlite3.connect(db_path)
+            try:
+                web_count = conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0]
+                revoked_v1 = conn.execute(
+                    "SELECT revoked_at FROM fcm_device_tokens WHERE token = 'fcm-token-v1'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(web_count, 0)
+            self.assertIsNotNone(revoked_v1)
+
+            # Test push while disabled works (empty body and JSON body) without leaking tokens.
+            st, test_empty = self._req(base_url, "POST", "/api/push/fcm/test", content_type=None)
+            self.assertEqual(st, 200)
+            self.assertEqual(test_empty, {"ok": True, "enabled": False, "sent": 0, "failed": 0, "revoked": 0})
+            st, test_bad = self._req(base_url, "POST", "/api/push/fcm/test", raw_body=b"{not-json")
+            self.assertEqual(st, 400)
+            st, test_ok = self._req(base_url, "POST", "/api/push/fcm/test", {"device_id": "android-1"})
+            self.assertEqual(st, 200)
+            self.assertNotIn("fcm-token-v2", json.dumps(test_ok))
+
+            # Peer-token callers must be denied on all /api/push/* routes.
+            st, created_bot = self._req(base_url, "POST", "/api/peers", {"id": "bot-push-guard", "role": "worker", "alias": "Bot"})
+            self.assertIn(st, (200, 201), f"create peer failed: {created_bot}")
+            bot_id = created_bot["peer"]["id"] if "peer" in created_bot else created_bot["id"]
+            st, tok_resp = self._req(base_url, "POST", f"/api/peers/{bot_id}/tokens", {"label": "guard-test"})
+            self.assertIn(st, (200, 201), f"issue token failed: {tok_resp}")
+            peer_tok = tok_resp["token"]
+            for m, p, b in (
+                ("GET", "/api/push/capabilities", None),
+                ("POST", "/api/push/fcm/register", {"device_id": "d", "token": "t"}),
+                ("DELETE", "/api/push/fcm/register?device_id=android-1", None),
+                ("POST", "/api/push/fcm/test", {}),
+            ):
+                pst, _ = self._req(base_url, m, p, b, token=peer_tok)
+                self.assertEqual(pst, 403, f"peer token must be forbidden on {m} {p}")
+
+            # Soft-revoke via query param and JSON body.
+            st, del_empty = self._req(base_url, "DELETE", "/api/push/fcm/register")
+            self.assertEqual(st, 400)
+            st, del_q = self._req(base_url, "DELETE", "/api/push/fcm/register?device_id=android-1")
+            self.assertEqual(st, 200)
+            self.assertEqual(del_q, {"ok": True, "revoked": 1})
+
+            st, _ = self._req(base_url, "POST", "/api/push/fcm/register", {"device_id": "android-2", "token": "fcm-tok-b"})
+            self.assertEqual(st, 201)
+            st, del_body = self._req(base_url, "DELETE", "/api/push/fcm/register", {"token": "fcm-tok-b"})
+            self.assertEqual(st, 200)
+            self.assertEqual(del_body, {"ok": True, "revoked": 1})
+
+            # Capabilities shows 0 active devices after revocations.
+            st, caps_after = self._req(base_url, "GET", "/api/push/capabilities")
+            self.assertEqual(st, 200)
+            self.assertEqual(caps_after["fcm"]["active_devices"], 0)
+        finally:
+            self._stop_broker(proc, tmpdir)
+
+    def test_fcm_only_device_fires_escalations_and_preserves_alert_log(self) -> None:
+        sa_json = _generate_ephemeral_service_account_json("test-fcm-e2e")
+        proc, base_url, db_path, tmpdir = self._start_broker({"FCM_SERVICE_ACCOUNT_JSON": sa_json})
+        try:
+            st, caps = self._req(base_url, "GET", "/api/push/capabilities")
+            self.assertEqual(st, 200)
+            self.assertEqual(caps["fcm"], {"enabled": True, "project_id": "test-fcm-e2e", "active_devices": 0})
+            self.assertNotIn("PRIVATE KEY", json.dumps(caps))
+            self.assertNotIn("example.invalid", json.dumps(caps))
+
+            st, reg = self._req(base_url, "POST", "/api/push/fcm/register", {
+                "device_id": "fcm-only-1",
+                "token": "fcm-only-token",
+            })
+            self.assertEqual(st, 201)
+            self.assertEqual(reg["active_devices"], 1)
+
+            # Create human + bots (no push_subscriptions rows at all).
+            st, human = self._req(base_url, "POST", "/api/peers", {"id": "ceo", "role": "human", "alias": "CEO"})
+            self.assertEqual(st, 201)
+            st, bot = self._req(base_url, "POST", "/api/peers", {"id": "worker1", "role": "worker", "alias": "Worker1"})
+            self.assertEqual(st, 201)
+            st, _ = self._req(base_url, "PATCH", f"/api/peers/{bot['id']}", {"notify_mode": "all"})
+            self.assertEqual(st, 200)
+            st, off_bot = self._req(base_url, "POST", "/api/peers", {"id": "offbot", "role": "worker", "alias": "OffBot"})
+            self.assertEqual(st, 201)
+            st, _ = self._req(base_url, "PATCH", f"/api/peers/{off_bot['id']}", {"notify_mode": "off"})
+            self.assertEqual(st, 200)
+
+            # Approval escalation claims fcm_push (and NOT web_push since web count is 0).
+            st, appr = self._req(base_url, "POST", "/api/approvals", {
+                "requester_id": bot["id"],
+                "target_human_id": human["id"],
+                "title": "FCM 승인 테스트",
+                "summary": "only fcm device",
+            })
+            self.assertEqual(st, 201)
+            appr_key = f"approval:{appr['approval']['id']}"
+
+            # Task review escalation claims fcm_push when transitioned by a bot actor.
+            st, task_resp = self._req(base_url, "POST", "/api/tasks", {
+                "title": "FCM 검토 테스트",
+                "assignees": [bot["id"]],
+            })
+            self.assertEqual(st, 201)
+            task_id = task_resp["task"]["id"] if "task" in task_resp else task_resp["id"]
+            st, _ = self._req(base_url, "PATCH", f"/api/tasks/{task_id}", {
+                "status": "review",
+                "by": bot["id"],
+            })
+            self.assertEqual(st, 200)
+            task_key = f"task:{task_id}"
+
+            # Off mode suppresses fcm_push escalation claims.
+            st, off_appr = self._req(base_url, "POST", "/api/approvals", {
+                "requester_id": off_bot["id"],
+                "target_human_id": human["id"],
+                "title": "차단 승인",
+                "summary": "muted",
+            })
+            self.assertEqual(st, 201)
+            off_key = f"approval:{off_appr['approval']['id']}"
+
+            # Message alert still records hub_alert_dispatch_log / hub.alert_message_ids (#363 contract).
+            st, msg = self._req(base_url, "POST", "/send-message", {
+                "from_id": bot["id"],
+                "to_id": human["id"],
+                "text": "FCM 알림 로그 보존 확인",
+            })
+            self.assertIn(st, (200, 201))
+
+            conn = sqlite3.connect(db_path)
+            try:
+                msg_row = conn.execute(
+                    "SELECT id FROM messages WHERE from_id = ? AND text = ? ORDER BY id DESC LIMIT 1",
+                    (bot["id"], "FCM 알림 로그 보존 확인"),
+                ).fetchone()
+                self.assertIsNotNone(msg_row)
+                msg_id = msg_row[0]
+                appr_channels = [
+                    r[0] for r in conn.execute(
+                        "SELECT channel FROM escalation_dispatches WHERE object_key = ?", (appr_key,)
+                    ).fetchall()
+                ]
+                task_channels = [
+                    r[0] for r in conn.execute(
+                        "SELECT channel FROM escalation_dispatches WHERE object_key = ?", (task_key,)
+                    ).fetchall()
+                ]
+                off_claims = conn.execute(
+                    "SELECT COUNT(*) FROM escalation_dispatches WHERE object_key = ?", (off_key,)
+                ).fetchone()[0]
+                alert_log = conn.execute(
+                    "SELECT kind FROM hub_alert_dispatch_log WHERE message_id = ?", (msg_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+
+            self.assertEqual(appr_channels, ["fcm_push"])
+            self.assertEqual(task_channels, ["fcm_push"])
+            self.assertEqual(off_claims, 0)
+            self.assertIsNotNone(alert_log)
+            st, snap = self._req(base_url, "GET", "/api/snapshot")
+            self.assertEqual(st, 200)
+            self.assertIn(msg_id, snap.get("hub", {}).get("alert_message_ids", []))
+        finally:
+            self._stop_broker(proc, tmpdir)
+
+
+if __name__ == "__main__":
+    unittest.main()
