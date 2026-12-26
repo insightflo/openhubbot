@@ -18,7 +18,7 @@ pub(crate) const TASK_STATUS_CHECK_SYSTEM_PROMPT: &str = r#"당신은 HubBot의 
 [verdict]
 - working: 이 업무에 속한 실행·대기·후속 단계가 남았다는 기록이 있음. 업무 제목의 첫 목적이 끝났어도, 같은 업무 기록에서 이어진 다음 단계가 진행 중이거나 예정이면 working입니다.
 - finished: 이 업무로 맡긴 결과가 나왔다는 담당 봇의 보고가 있고, 이 업무에 남은 단계가 없음. 매일·매주 하는 일의 다음 회차가 다른 업무(other_tasks_next_schedules)에 잡혀 있으면, 이번 회차는 finished입니다.
-- unclear: 기록만으로는 알 수 없음. 추측으로 working이나 finished를 고르지 마세요.
+- unclear: 기록만으로는 알 수 없음. 추측으로 working이나 finished를 고르지 마세요. 담당 봇의 보고나 진행 기록이 하나도 없으면, 완료 보고가 없다는 것만으로 working이라고 하지 말고 unclear입니다.
 
 [판단 기준]
 - 일정이 끝난 것(ended_schedules)은 업무가 끝난 근거가 아닙니다. 일정 메모에 "이어서 진행" 같은 말이 있으면 working의 근거입니다.
@@ -28,6 +28,7 @@ pub(crate) const TASK_STATUS_CHECK_SYSTEM_PROMPT: &str = r#"당신은 HubBot의 
 [ask] verdict가 unclear이고 partners가 비어 있지 않을 때만, 물어볼 봇 하나를 고릅니다. 그 밖에는 null입니다.
 - 이 업무의 담당 봇(assigned=true)이 있으면 먼저 고릅니다.
 - 없으면 does(역할·소개·최근에 한 일)를 보고 이 업무의 남은 일을 실제로 알 만한 봇을 고릅니다. 이름이 비슷하거나 대표라는 이유로 고르지 마세요.
+- bot_id는 partners에 있는 값만 씁니다. 거기 없는 담당 봇은 지금 답할 수 없으니 쓰지 마세요.
 - 알 만한 봇이 없으면 null로 둡니다. 억지로 고르지 마세요.
 - question은 무엇이 남았는지, 끝났는지 한 번에 답할 수 있게 한국어 1~2문장으로 씁니다. 새 일을 시키지 않습니다.
 
@@ -77,11 +78,9 @@ pub(crate) fn parse_task_status_results(
     content: &str,
     tasks: &[Value],
 ) -> Option<Vec<TaskStatusResult>> {
-    let start = content.find('{')?;
-    let end = content.rfind('}')?;
-    let value: Value = serde_json::from_str(content.get(start..=end)?).ok()?;
+    let rows = first_results(content)?;
     let mut results: Vec<TaskStatusResult> = Vec::new();
-    for row in value.get("results")?.as_array()? {
+    for row in &rows {
         let Some(task_id) = row.get("task_id").and_then(Value::as_i64) else {
             continue;
         };
@@ -113,6 +112,18 @@ pub(crate) fn parse_task_status_results(
         });
     }
     (!results.is_empty()).then_some(results)
+}
+
+/// The first JSON object with a `results` list. Models add words around it,
+/// sometimes with braces of their own.
+fn first_results(content: &str) -> Option<Vec<Value>> {
+    content.match_indices('{').find_map(|(start, _)| {
+        let mut values = serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>();
+        match values.next()?.ok()?.get_mut("results")?.take() {
+            Value::Array(rows) => Some(rows),
+            _ => None,
+        }
+    })
 }
 
 fn is_offered_partner(task: &Value, bot_id: &str) -> bool {
@@ -162,6 +173,15 @@ mod tests {
         assert_eq!(results[0].verdict, "working");
         assert_eq!(results[0].reason, "평가가 아직 돌고 있음");
         assert_eq!(results[0].ask, None, "only an unclear task asks");
+    }
+
+    #[test]
+    fn braces_around_the_answer_do_not_hide_it() {
+        let reply = r#"{판단} 업무 {1}은 아래와 같습니다.
+{"results":[{"task_id":1,"verdict":"finished","reason":"결과를 보고함","ask":null}]}
+(끝 {참고})"#;
+        let results = parse_task_status_results(reply, &tasks()).expect("results");
+        assert_eq!(results[0].verdict, "finished");
     }
 
     #[test]

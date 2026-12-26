@@ -2023,6 +2023,17 @@ function handleHubBotBotReport(input: {
   }
   broadcastDashboardMessage(id);
   broadcastSnapshot();
+  const accepted = {
+    ok: true,
+    message_id: id,
+    to_id: HUBBOT_ID,
+    to_alias: HUBBOT_NAME,
+    room_id: HUBBOT_ROOM_ID,
+    accepted_as: "bot_report",
+  };
+  // An answer to HubBot's own status question is read by that check. It is no
+  // report for the CEO. Only an explicit quote counts: anything else may be news.
+  if (originalReplyToId !== null && taskStatusChecks.isQuestion(input.from_id, originalReplyToId)) return accepted;
   const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
   void processHubBotBotReport({
     botId: input.from_id,
@@ -2032,14 +2043,7 @@ function handleHubBotBotReport(input: {
     roomId: `direct:${input.from_id}`,
     originRoomId,
   });
-  return {
-    ok: true,
-    message_id: id,
-    to_id: HUBBOT_ID,
-    to_alias: HUBBOT_NAME,
-    room_id: HUBBOT_ROOM_ID,
-    accepted_as: "bot_report",
-  };
+  return accepted;
 }
 
 function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: number; sent_at: string } | null {
@@ -8213,7 +8217,6 @@ db.run(`
 if (!hasColumn("tasks", "parent_room_id")) {
   db.run("ALTER TABLE tasks ADD COLUMN parent_room_id TEXT");
 }
-ensureTaskStatusCheckSchema(db);
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_parent_room_id ON tasks(parent_room_id)");
 ensureTopicColors();
 db.run("UPDATE tasks SET assignees_json = '[\"hubbot\"]' WHERE assignees_json IS NULL OR trim(assignees_json) IN ('', '[]')");
@@ -8358,6 +8361,7 @@ db.run(`
 `);
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_exceptions_effective ON bot_schedule_exceptions(series_id, override_scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedule_series(active, id)");
+ensureTaskStatusCheckSchema(db);
 
 function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
   return status === "done" ? "done" : "queued";
@@ -12819,8 +12823,9 @@ function scheduleSyncActor(body: Record<string, unknown>, headerActorId?: string
 }
 
 /**
- * `closed`: this very write ended a schedule. A bot that only edits a schedule
- * that ended earlier says nothing new about the task, so nothing moves then.
+ * `closed`: this very write ended a schedule. Editing a schedule that ended
+ * earlier says nothing new about the task, so nothing moves then. The one
+ * exception: a person's edit confirms a task that is waiting for review.
  */
 function syncTaskFromLinkedItems(
   taskId: number | null | undefined,
@@ -12869,7 +12874,7 @@ function syncTaskFromLinkedItems(
     // 403; a human closing the last schedule is the confirmation itself.
     const task = getTaskById(id);
     const isBot = actor ? isBotActor(botActorIdsForCompletionGuard({ actor }), null) : false;
-    if (isBot && !closed) return;
+    if (!closed && (isBot || task?.status !== "review")) return;
     if (isBot && task?.auto_created === 0) {
       if (task.status !== "review" && task.status !== "done") {
         // The end of a schedule is not the end of the work. With an LLM, HubBot
@@ -14532,9 +14537,7 @@ function handlePatchBotSchedule(id: number, body: Record<string, unknown>, heade
       task_id: linked.id,
       previous_status: statusBefore,
       status: linked.status,
-      open_schedules_left: Number((db.query(
-        "SELECT COUNT(*) AS cnt FROM bot_schedules WHERE task_id = ? AND status != 'done'",
-      ).get(linked.id) as { cnt: number }).cnt),
+      open_schedules_left: taskStatusChecks.openScheduleCount(linked.id),
       checking_remaining_work: taskStatusChecks.isPending(linked.id),
     }
     : null;
@@ -25275,7 +25278,7 @@ const taskStatusChecks = createTaskStatusCheckModule({
   sendQuestion: (botId, text) => {
     try {
       // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
-      const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, text, proactive: true });
+      const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true });
       return sent.ok && sent.message_id ? sent.message_id : null;
     } catch {
       return null;

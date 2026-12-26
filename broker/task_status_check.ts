@@ -76,7 +76,7 @@ interface CheckRow {
   attempts: number;
   seen_at: string;
   asked_for: string;
-  /** Partners asked since the last clear answer. */
+  /** Partners asked since the last clear answer. Kept when a person decides, so a late answer still counts. */
   asked_json: string;
 }
 
@@ -158,6 +158,8 @@ export function ensureTaskStatusCheckSchema(db: Database): void {
     asked_for TEXT NOT NULL DEFAULT '',
     asked_json TEXT NOT NULL DEFAULT '[]'
   )`);
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, id)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_task ON bot_schedule_series(task_id, active)");
 }
 
 export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
@@ -236,13 +238,40 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     }
   }
 
-  /** What a partner wrote back: a quoted reply, or its next message to HubBot. */
-  function partnerAnswer(asked: Asked): { text: string; at: string } | null {
-    return db.query(
-      `SELECT text, sent_at AS at FROM messages
+  /**
+   * What a partner wrote to HubBot since the question, oldest first. All of its
+   * newest messages, because "checking" often comes before the real answer.
+   * `quoted`: it replied to the question itself, so it is no other report.
+   */
+  function partnerAnswer(asked: Asked): { text: string; at: string; quoted: boolean } | null {
+    const rows = db.query(
+      `SELECT text, sent_at AS at, (reply_to_id IS ?2 AND COALESCE(reply_to_inferred, 0) = 0) AS quoted FROM messages
         WHERE from_id = ?1 AND id > ?2 AND (reply_to_id = ?2 OR to_id = ?3)
-        ORDER BY (reply_to_id = ?2) DESC, id DESC LIMIT 1`,
-    ).get(asked.bot_id, asked.message_id, deps.hubBotId) as { text: string; at: string } | null;
+        ORDER BY id DESC LIMIT 3`,
+    ).all(asked.bot_id, asked.message_id, deps.hubBotId) as Array<{ text: string; at: string; quoted: number }>;
+    if (!rows.length) return null;
+    return {
+      text: rows.map((row) => tail(row.text, 600)).reverse().join(" / "),
+      at: rows[0]!.at,
+      quoted: rows.some((row) => row.quoted === 1),
+    };
+  }
+
+  function newestAnswerAt(asked: Asked[], since: string): string {
+    return asked.map((item) => partnerAnswer(item)?.at ?? "").filter((at) => at > since).sort().at(-1) ?? "";
+  }
+
+  /** True when this message is a question of this check to that bot. */
+  function isQuestion(botId: string, messageId: number): boolean {
+    return db.query(
+      `SELECT 1 FROM task_status_checks c, json_each(c.asked_json) q
+        WHERE json_extract(q.value, '$.bot_id') = ? AND json_extract(q.value, '$.message_id') = ? LIMIT 1`,
+    ).get(botId, messageId) !== null;
+  }
+
+  /** Still inside the time a partner has to answer. */
+  function partnerHasTime(check: CheckRow | null, nowMs: number): boolean {
+    return check?.state === "waiting" && check.deadline_at !== null && check.deadline_at > iso(nowMs);
   }
 
   /** Time of the newest report after `since`; "" when there is none. */
@@ -284,17 +313,18 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       }
       if (check.next_at > now) continue;
       const asked = parseAsked(check);
-      const newest = [
-        newestReportAt(task, check.seen_at, false),
-        ...asked.map((item) => partnerAnswer(item)?.at ?? "").filter((at) => at > check.seen_at),
-      ].sort().at(-1) ?? "";
+      const newest = [newestReportAt(task, check.seen_at, false), newestAnswerAt(asked, check.seen_at)].sort().at(-1) ?? "";
       const expired = check.deadline_at !== null && check.deadline_at <= now;
       if (check.state === "waiting" && !newest && !expired) continue;
       const tried = new Set(asked.map((item) => item.bot_id));
       partners ??= deps.listPartners();
+      // One question at a time: the next partner waits until this one replied or ran out of time.
+      const last = asked.at(-1);
+      const mayAsk = asked.length < MAX_PARTNERS_ASKED
+        && (!last || !partnerHasTime(check, nowMs) || partnerAnswer(last)?.quoted === true);
       out.push({
         task, why: "schedule_ended", check, newest: newest || check.seen_at, asked,
-        partners: asked.length >= MAX_PARTNERS_ASKED ? [] : rankPartners(task, partners.filter((bot) => !tried.has(bot.id))),
+        partners: mayAsk ? rankPartners(task, partners.filter((bot) => !tried.has(bot.id))) : [],
       });
     }
 
@@ -312,8 +342,9 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
       if (!isReview && check?.asked_for === changedAt) continue;
       if (check && check.next_at > now && (check.attempts > 0 || check.seen_at > changedAt)) continue;
       const since = check && check.seen_at > changedAt ? check.seen_at : changedAt;
-      const newest = newestReportAt(task, since, true);
-      if (newest) out.push({ task, why: isReview ? "review" : "done", check, newest, asked: [], partners: [] });
+      const asked = isReview ? parseAsked(check) : [];
+      const newest = [newestReportAt(task, since, true), newestAnswerAt(asked, since)].sort().at(-1) ?? "";
+      if (newest) out.push({ task, why: isReview ? "review" : "done", check, newest, asked, partners: [] });
     }
     return out.slice(0, TASK_STATUS_CHECK_BATCH);
   }
@@ -375,21 +406,22 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     task: TaskStatusCheckTaskRow,
     status: string,
     lines: Array<{ by: string; text: string }>,
-    opts: { verdict: string; summary: string; touch: boolean },
+    opts: { verdict: string; summary: string },
   ): boolean {
+    // `updated_at` is the clock the stalled-bot check reads. Keeping a task in
+    // progress is not progress, so that alone never restarts the clock.
+    const touch = status === "review" || task.status === "review" || task.status === "done";
     const now = new Date().toISOString();
     let updates = task.updates_json ?? "[]";
     for (const line of lines) updates = deps.appendUpdate(updates, { at: now, by: line.by, kind: "status", text: line.text });
     const changed = db.transaction(() => {
-      // `updated_at` is the clock the stalled-bot check reads. Keeping a task
-      // in progress is not progress, so only a move to review touches it.
       const written = db.run(
         `UPDATE tasks SET status = ?1, updates_json = ?2, updated_at = ?3,
                 completed_at = CASE WHEN ?1 = 'done' THEN completed_at ELSE NULL END,
                 responded_json = CASE WHEN status IN ('review', 'done') AND ?1 = 'in_progress' THEN '[]' ELSE responded_json END,
                 revision = COALESCE(revision, 1) + 1, version = version + 1
           WHERE id = ?4 AND version = ?5`,
-        [status, updates, opts.touch ? now : task.updated_at, task.id, Number(task.version ?? 1)],
+        [status, updates, touch ? now : task.updated_at, task.id, Number(task.version ?? 1)],
       );
       if (Number(written.changes) !== 1) return false;
       db.run("UPDATE tasks SET status_changed_by = ? WHERE id = ? AND status_changed_by IS NULL AND ? != ?",
@@ -412,14 +444,14 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
         { by: deps.hubBotId, text: `근거: ${reason}` },
       ];
     return writeStatus(task, "review", lines, {
-      verdict: reason === null ? "no_answer" : "finished", summary: "완료 확인 대기", touch: true,
+      verdict: reason === null ? "no_answer" : "finished", summary: "완료 확인 대기",
     });
   }
 
   function toInProgress(task: TaskStatusCheckTaskRow, reason: string): boolean {
     return writeStatus(task, "in_progress", [
       { by: deps.scheduleSyncActor, text: `허브봇 확인: 아직 남은 일이 있어 진행 중 · ${reason}` },
-    ], { verdict: "working", summary: "아직 남은 일이 있어 진행 중", touch: false });
+    ], { verdict: "working", summary: "아직 남은 일이 있어 진행 중" });
   }
 
   /** Asks the partner HubBot picked. False when it picked nobody on the list. */
@@ -429,7 +461,7 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     if (!ask || !partner) return false;
     const messageId = deps.sendQuestion(
       partner.id,
-      `[업무 확인 요청 · #${task.id} ${clip(task.title, 80)}]\n${ask.question}\n(아는 만큼만 답해 주세요. 새 작업은 시작하지 않아도 됩니다.)`,
+      `[업무 확인 요청 · #${task.id} ${deps.redact(clip(task.title, 80))}]\n${ask.question}\n(이 메시지에 답글로, 아는 만큼만 답해 주세요. 새 작업은 시작하지 않아도 됩니다.)`,
     );
     if (messageId === null) return false;
     const asked: Asked[] = [...candidate.asked, { bot_id: partner.id, message_id: messageId, at: iso(nowMs), question: ask.question }];
@@ -455,7 +487,12 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
         return;
       }
       if (askPartner(candidate, answer.ask, nowMs)) return;
-      if (toReview(task, null)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null });
+      if (partnerHasTime(candidate.check, nowMs)) {
+        // Something else arrived meanwhile. The partner keeps its time to answer.
+        saveCheck(task.id, { attempts: 0, seen_at: seen.seen_at });
+        return;
+      }
+      if (toReview(task, null)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null, asked_json: JSON.stringify(candidate.asked) });
       return;
     }
     const isReview = why === "review";
@@ -528,7 +565,10 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
 
   /** The LLM was disconnected before it could answer: do what a hub without one does. */
   function releaseWithoutHubBot(): void {
-    const due = db.query("SELECT task_id FROM task_status_checks WHERE state = 'due'").all() as Array<{ task_id: number }>;
+    // Work already judged as going on (`waiting` without a deadline) stays watched until the LLM is back.
+    const due = db.query(
+      "SELECT task_id FROM task_status_checks WHERE state = 'due' OR (state = 'waiting' AND deadline_at IS NOT NULL)",
+    ).all() as Array<{ task_id: number }>;
     for (const { task_id: id } of due) {
       const task = getTask(id);
       const open = task !== null && (task.status === "queued" || task.status === "in_progress") && openScheduleCount(id) === 0;
@@ -599,5 +639,5 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     return getCheck(taskId)?.state === "due";
   }
 
-  return { enabled, isPending, request, sweep, start, stop };
+  return { enabled, isPending, isQuestion, openScheduleCount, request, sweep, start, stop };
 }
