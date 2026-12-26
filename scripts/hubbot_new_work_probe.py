@@ -100,16 +100,19 @@ def run_one(rsi, args, label, name, rep):
         deadline = started + args.timeout
         lines = wait_quiet(sb, mid, args.settle, deadline)
         row["said"] = [m["text"] for m in lines]
-        if lines and CARD_MARK in lines[-1]["text"]:
+        row["after_confirm"] = []
+        # The person presses every card; work may take more than one.
+        while lines and CARD_MARK in lines[-1]["text"] and len(row["after_confirm"]) < 3:
             pressed = sb.send(CONFIRM) if room == DM else room_line(sb, room, CONFIRM)
-            row["after_confirm"] = [m["text"] for m in wait_quiet(sb, pressed, args.settle, deadline)]
+            lines = wait_quiet(sb, pressed, args.settle, deadline)
+            row["after_confirm"].append([m["text"] for m in lines])
         names = {r["id"]: r["alias"] for r in sb.sqlite_all("SELECT id, alias FROM peers")}
         label_of = lambda ids: [names.get(i, i) for i in ids]
         rooms = [r for r in sb.request("GET", "/api/rooms")[1]["rooms"] if r["id"].startswith("grp:")]
         row["new_rooms"] = [{"name": r["name"], "members": label_of(r["members"])} for r in rooms if r["id"] not in rooms0]
         room_names = {r["id"]: r["name"] for r in rooms}
-        row["tasks"] = [{"title": t["title"], "owner": label_of(json.loads(t["assignees_json"])), "room": room_names.get(t["parent_room_id"], t["parent_room_id"]), "description": t["description"]}
-                        for t in sb.sqlite_all("SELECT title, description, assignees_json, parent_room_id FROM tasks WHERE id > ?", (tasks0,))]
+        row["tasks"] = [{"title": t["title"], "owner": label_of(json.loads(t["assignees_json"])), "room": room_names.get(t["parent_room_id"] or t["room_id"], t["room_id"]), "description": t["description"]}
+                        for t in sb.sqlite_all("SELECT title, description, assignees_json, parent_room_id, room_id FROM tasks WHERE id > ?", (tasks0,))]
         row["new_bots"] = [names[i] for i in names if i not in peers0]
     except Exception as exc:  # noqa: BLE001
         row["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -130,8 +133,8 @@ def main() -> int:
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--only", nargs="*", choices=list(SCENARIOS))
     p.add_argument("--jobs", type=int, default=3)
-    p.add_argument("--timeout", type=float, default=300)
-    p.add_argument("--settle", type=float, default=25)
+    p.add_argument("--timeout", type=float, default=420)
+    p.add_argument("--settle", type=float, default=60)
     args = p.parse_args()
     if args.mode == "live" and not args.prod_db:
         p.error("--prod-db is required for live mode")
