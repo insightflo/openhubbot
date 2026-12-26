@@ -2064,7 +2064,7 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
   return db.query(
     `SELECT id, sent_at FROM messages
      WHERE from_id = ? AND (to_id = ? OR room_id = ?) AND sent_at >= ?
-     ORDER BY (text LIKE ?) ASC, id DESC LIMIT 1`,
+     ORDER BY (COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
   // A status question asks for a quoted reply, so an unquoted one answers the other message.
   ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as { id: number; sent_at: string } | null;
 }
@@ -2110,7 +2110,7 @@ function recoverHubBotOrigin(
          AND COALESCE(from_kind, '') != 'system'
          AND (to_id = ? OR room_id = ?)
          AND sent_at >= ?
-       ORDER BY (text LIKE ?) ASC, id DESC LIMIT 1`,
+       ORDER BY (COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
     ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as OriginRow | null;
     if (!outreach) return null;
 

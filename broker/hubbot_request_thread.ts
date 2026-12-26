@@ -23,6 +23,7 @@ const MAX_SUBSTANTIVE_ASKS = 3;
 const MAX_FOLLOW_UPS = 8;
 const MAX_UNCONFIRMED = 4;
 const MAX_ASKED_BOTS = 8;
+const MAX_OUTREACH = 100;
 const ASK_MAX_CHARS = 200;
 const ANSWER_MAX_CHARS = 500;
 const CARD_ACTION_MAX_CHARS = 110;
@@ -190,25 +191,28 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     if (!pressed) unconfirmed.set(key, { id: card.id, at: card.sent_at, text, expired: end <= nowMs });
   });
 
-  // `replied_at` is set on the message a reply answers, so a bot's unrelated
-  // signal or its answer to another question does not count.
-  const outreach = db.query(
-    `SELECT to_id, sent_at, replied_at FROM messages
+  const outreach = (db.query(
+    `SELECT id, to_id, sent_at FROM messages
      WHERE from_id = ? AND source_room_id = ? AND id > ? AND COALESCE(from_kind, '') != 'system'
-     ORDER BY id ASC LIMIT 100`,
-  ).all(hubBotId, input.roomId, current.id) as Array<{ to_id: string | null; sent_at: string; replied_at: string | null }>;
+     ORDER BY id DESC LIMIT ${MAX_OUTREACH}`,
+  ).all(hubBotId, input.roomId, current.id) as Array<{ id: number; to_id: string | null; sent_at: string }>)
+    .reverse().filter((row) => row.to_id && row.to_id !== hubBotId && !deps.isHuman(row.to_id));
+  // Only the reply link says what a bot answered: `replied_at` is also stamped
+  // when the bot sends a signal of its own or answers another question.
+  const replies = outreach.length === 0 ? [] : db.query(
+    `SELECT from_id, MAX(id) AS id, MAX(sent_at) AS sent_at FROM messages
+     WHERE to_id = ? AND reply_to_id IN (${outreach.map(() => "?").join(", ")}) GROUP BY from_id`,
+  ).all(hubBotId, ...outreach.map((row) => row.id)) as Array<{ from_id: string; id: number; sent_at: string }>;
   const asked = new Map<string, RequestThreadBot>();
   for (const row of outreach) {
-    if (!row.to_id || row.to_id === hubBotId || deps.isHuman(row.to_id)) continue;
-    const known = asked.get(row.to_id);
-    const replies = [known?.replied_at, row.replied_at].filter((at): at is string => Boolean(at)).sort();
-    const replied = replies.at(-1) ?? null;
-    asked.set(row.to_id, {
-      bot_id: row.to_id,
-      name: deps.peerLabel(row.to_id) || row.to_id,
+    const botId = String(row.to_id);
+    const reply = replies.find((item) => item.from_id === botId);
+    asked.set(botId, {
+      bot_id: botId,
+      name: deps.peerLabel(botId) || botId,
       asked_at: row.sent_at,
       // An answer older than the latest question answered an earlier one.
-      replied_at: replied && replied >= row.sent_at ? replied : null,
+      replied_at: reply && reply.id > row.id ? reply.sent_at : null,
     });
   }
 
