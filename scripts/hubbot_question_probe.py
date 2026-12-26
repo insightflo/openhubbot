@@ -45,11 +45,11 @@ class Replay:
         self.start = datetime.now(timezone.utc) - timedelta(minutes=130)
         self.hunter, self.mac, self.buoy = (sb.bot_ids[name] for name in ("헌터", "맥대표", "부이"))
 
-    def put(self, minute, frm, to, room, text, source=None) -> int:
+    def put(self, minute, frm, to, room, text, source=None, reply_to=None) -> int:
         at = (self.start + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z")
         self.sb.sqlite_exec(
-            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_kind, attachments, room_id, source_room_id)"
-            " VALUES (?, ?, ?, ?, 1, 'peer', '[]', ?, ?)", (frm, to, text, at, room, source))
+            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_kind, attachments, room_id, source_room_id, reply_to_id)"
+            " VALUES (?, ?, ?, ?, 1, 'peer', '[]', ?, ?, ?)", (frm, to, text, at, room, source, reply_to))
         return self.sb.sqlite_all("SELECT MAX(id) AS m FROM messages")[0]["m"]
 
     def person(self, minute, text):
@@ -61,8 +61,8 @@ class Replay:
     def ask(self, minute, bot, text, source=ROOM):
         return self.put(minute, "hubbot", bot, f"direct:{bot}", text, source)
 
-    def bot(self, minute, bot, text):
-        return self.put(minute, bot, "hubbot", f"direct:{bot}", text)
+    def bot(self, minute, bot, text, reply_to=None):
+        return self.put(minute, bot, "hubbot", f"direct:{bot}", text, reply_to=reply_to)
 
     def opening(self):
         self.person(0, "전체 잘 돌아 가고 있어?")
@@ -76,7 +76,7 @@ class Replay:
     def middle(self):
         a = self.ask(26.2, self.hunter, "윈도우 미등록 하위 에이전트 5개가 실제로 쓰이나요?")
         b = self.ask(26.3, self.mac, "맥 미등록 하위 에이전트 14개가 실제로 쓰이나요?")
-        self.bot(33, self.hunter, "5개 모두 16일 넘게 쓰지 않았습니다. 그림·경품·검수는 정리해도 됩니다.")
+        self.bot(33, self.hunter, "5개 모두 16일 넘게 쓰지 않았습니다. 그림·경품·검수는 정리해도 됩니다.", a)
         self.hub(36, "헌터가 윈도우 5개는 모두 쓰지 않는다고 확인했습니다. 맥대표의 답이 오면 두 곳을 합친 정리안으로 올리겠습니다.")
         return a, b
 
@@ -85,9 +85,9 @@ def so_what(sb):
     """The reported conversation, with the leaked lines, for both builds."""
     r = Replay(sb)
     r.opening()
-    r.middle()
+    _, asked_mac = r.middle()
     r.hub(37, "구버전 봇은 24대에서 10대로 줄었습니다. 남은 10대 중 5대는 꺼져 있습니다.")
-    r.bot(40, r.mac, "14개 중 브랜미·일벌·숏츠·맥모닝 4개는 매일 씁니다.")
+    r.bot(40, r.mac, "14개 중 브랜미·일벌·숏츠·맥모닝 4개는 매일 씁니다.", asked_mac)
     for i, line in enumerate([
         "윈도우 5개 정리 범위를 결정 카드로 올렸습니다.", "맥대표가 맥 14개를 분류해 보내왔습니다.",
         "맥은 매일 쓰는 4개를 등록하는 안을 결정 카드로 올렸습니다.", "일벌은 매일 저녁 게시글 반응을 봅니다.",
