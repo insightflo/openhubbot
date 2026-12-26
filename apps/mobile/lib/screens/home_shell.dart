@@ -133,6 +133,29 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
+  /// A tap on the bar or rail also takes the user to what the badge counts.
+  /// The Manage tab always lists its pending approvals on top.
+  void _onDestinationTapped(int index) {
+    _selectTab(index);
+    if (index == 1) {
+      _boardNavigationIntent.value = const BoardNavigationIntent.fromBadge();
+    }
+  }
+
+  /// Opens the approval's card in its chat. Back returns to the Manage tab.
+  void _openBadgeApproval(HumanApproval approval) {
+    final c = widget.controller;
+    unawaited(
+      _executeSheetAction(
+        _OpenRoomSheetAction(
+          c.resolveApprovalRoomId(approval),
+          jumpMessageId: c.resolveApprovalJumpMessageId(approval),
+          approvalId: approval.id,
+        ),
+      ),
+    );
+  }
+
   void _onControllerUpdatedForDefaultTab() {
     if (_appliedPersistedDefaultTab || _hasExplicitTabOverride) {
       widget.controller.removeListener(_onControllerUpdatedForDefaultTab);
@@ -1053,6 +1076,7 @@ class _HomeShellState extends State<HomeShell> {
                 launcher: widget.launcher,
                 isPlayStoreBuild: isPlayStore,
                 onOpenTab: (i) => _selectTab(i),
+                onOpenApproval: _openBadgeApproval,
               ),
             ],
           ),
@@ -1061,71 +1085,46 @@ class _HomeShellState extends State<HomeShell> {
       ),
     );
 
-    final chatsBadgeIcon = Badge(
-      isLabelVisible: c.totalUnreadCount > 0,
+    Widget countBadge(int count, Widget icon) => Badge(
+      isLabelVisible: count > 0,
       backgroundColor: isDark
           ? AppColors.unreadBadgeDarkBg
           : AppColors.roseLightText,
       textColor: AppColors.unreadBadgeDarkFg,
-      label: Text('${c.totalUnreadCount}'),
-      child: const KubaiDuoIcon(KubaiIconName.chat, size: 22),
+      label: Text('$count'),
+      child: icon,
     );
-    final chatsSelectedBadgeIcon = Badge(
-      isLabelVisible: c.totalUnreadCount > 0,
-      backgroundColor: isDark
-          ? AppColors.unreadBadgeDarkBg
-          : AppColors.roseLightText,
-      textColor: AppColors.unreadBadgeDarkFg,
-      label: Text('${c.totalUnreadCount}'),
-      child: const KubaiDuoIcon(KubaiIconName.chat, size: 22, active: true),
+    final chatsBadgeIcon = countBadge(
+      c.totalUnreadCount,
+      const KubaiDuoIcon(KubaiIconName.chat, size: 22),
     );
-    final boardBadgeIcon = Badge(
-      isLabelVisible: c.reviewTaskCount > 0,
-      backgroundColor: isDark
-          ? AppColors.unreadBadgeDarkBg
-          : AppColors.roseLightText,
-      textColor: AppColors.unreadBadgeDarkFg,
-      label: Text('${c.reviewTaskCount}'),
-      child: const KubaiDuoIcon(
+    final chatsSelectedBadgeIcon = countBadge(
+      c.totalUnreadCount,
+      const KubaiDuoIcon(KubaiIconName.chat, size: 22, active: true),
+    );
+    final boardBadgeIcon = countBadge(
+      c.reviewTaskCount,
+      const KubaiDuoIcon(
         KubaiIconName.board,
         size: 22,
         compatIcon: Icons.view_kanban_outlined,
       ),
     );
-    final boardSelectedBadgeIcon = Badge(
-      isLabelVisible: c.reviewTaskCount > 0,
-      backgroundColor: isDark
-          ? AppColors.unreadBadgeDarkBg
-          : AppColors.roseLightText,
-      textColor: AppColors.unreadBadgeDarkFg,
-      label: Text('${c.reviewTaskCount}'),
-      child: const KubaiDuoIcon(KubaiIconName.board, size: 22, active: true),
+    final boardSelectedBadgeIcon = countBadge(
+      c.reviewTaskCount,
+      const KubaiDuoIcon(KubaiIconName.board, size: 22, active: true),
     );
-    final manageBadgeIcon = Badge(
-      isLabelVisible: c.pendingApprovals.isNotEmpty,
-      backgroundColor: isDark
-          ? AppColors.unreadBadgeDarkBg
-          : AppColors.roseLightText,
-      textColor: AppColors.unreadBadgeDarkFg,
-      label: Text('${c.pendingApprovals.length}'),
-      child: const KubaiDuoIcon(
+    final manageBadgeIcon = countBadge(
+      c.pendingApprovals.length,
+      const KubaiDuoIcon(
         KubaiIconName.tune,
         size: 22,
         compatIcon: Icons.smart_toy_outlined,
       ),
     );
-    final manageSelectedBadgeIcon = Badge(
-      isLabelVisible: c.pendingApprovals.isNotEmpty,
-      backgroundColor: isDark
-          ? AppColors.unreadBadgeDarkBg
-          : AppColors.roseLightText,
-      textColor: AppColors.unreadBadgeDarkFg,
-      label: Text('${c.pendingApprovals.length}'),
-      child: const KubaiDuoIcon(
-        KubaiIconName.tune,
-        size: 22,
-        active: true,
-      ),
+    final manageSelectedBadgeIcon = countBadge(
+      c.pendingApprovals.length,
+      const KubaiDuoIcon(KubaiIconName.tune, size: 22, active: true),
     );
     // Keys whichever of icon / selectedIcon is showing, never both: the bar
     // can keep the pair mounted together while it cross-fades.
@@ -1342,7 +1341,7 @@ class _HomeShellState extends State<HomeShell> {
                       indicatorColor:
                           (isDark ? AppColors.teal : AppColors.lightTeal)
                               .withValues(alpha: 0.16),
-                      onDestinationSelected: _selectTab,
+                      onDestinationSelected: _onDestinationTapped,
                       destinations: [
                         NavigationRailDestination(
                           icon: chatsIcon,
@@ -1407,7 +1406,7 @@ class _HomeShellState extends State<HomeShell> {
                     labelBehavior:
                         NavigationDestinationLabelBehavior.alwaysHide,
                     selectedIndex: _tabIndex,
-                    onDestinationSelected: _selectTab,
+                    onDestinationSelected: _onDestinationTapped,
                     destinations: [
                       NavigationDestination(
                         icon: chatsIcon,
