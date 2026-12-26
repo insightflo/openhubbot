@@ -67,9 +67,9 @@ extension HubControllerAlertsExt on HubController {
     }
   }
 
-  void _advanceHighestNotifiedMsgId(int msgId) {
+  void _advanceHighestNotifiedMsgId(int msgId, {bool recordFcmSeen = true}) {
     if (msgId <= 0) return;
-    if (fcmActiveForActiveHub) {
+    if (recordFcmSeen && fcmActiveForActiveHub) {
       unawaited(
         _fcmPushService.recordSeenMessageId(msgId, hubId: activeHub?.id),
       );
@@ -79,7 +79,7 @@ extension HubControllerAlertsExt on HubController {
       if (_backgroundAlertsEnabled) {
         unawaited(_backgroundAlertService.setLastSeenMsgId(msgId));
       }
-      if (fcmActiveForActiveHub) {
+      if (recordFcmSeen && fcmActiveForActiveHub) {
         unawaited(
           _fcmPushService.recordLastSeenMessageId(
             msgId,
@@ -109,8 +109,17 @@ extension HubControllerAlertsExt on HubController {
     return null;
   }
 
-  bool _canEmitAlertNow() =>
-      _notificationsEnabled && enableNotifications && !isWithinQuietHours();
+  bool _isUrgentAlertTypeOrText({String? type, String? text}) {
+    if (type != null && fcmBypassesQuietHours(type)) return true;
+    final clean = text ?? '';
+    if (clean.isEmpty) return false;
+    return isDecisionLikeText(clean) || clean.contains('[결정필요]');
+  }
+
+  bool _canEmitAlertNow({bool urgent = false}) =>
+      _notificationsEnabled &&
+      enableNotifications &&
+      (urgent || !isWithinQuietHours());
 
   bool _isMessageAlreadyReadOrOpen(int msgId, String roomId) {
     if (_currentlyOpenRoomId == roomId) return true;
@@ -184,13 +193,26 @@ extension HubControllerAlertsExt on HubController {
       return;
     }
 
+    final payloadAlertType =
+        (payload['type'] ?? payload['alert_kind'] ?? payload['kind'])
+            ?.toString();
     if (cached != null) {
       final resolvedRoom = roomId.isNotEmpty
           ? roomId
           : _classifyRoomForMessage(cached);
-      addBoundedId(_rungAlertMessageIds, messageId);
-      _advanceHighestNotifiedMsgId(messageId);
-      if (_canEmitAlertNow() &&
+      final urgent = _isUrgentAlertTypeOrText(
+        type: payloadAlertType,
+        text: cached.text,
+      );
+      final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+      if (!suppressedByQuietHours) {
+        addBoundedId(_rungAlertMessageIds, messageId);
+      }
+      _advanceHighestNotifiedMsgId(
+        messageId,
+        recordFcmSeen: !suppressedByQuietHours,
+      );
+      if (_canEmitAlertNow(urgent: urgent) &&
           !_isMessageAlreadyReadOrOpen(messageId, resolvedRoom)) {
         _dispatchMessageNotification(cached, roomId: resolvedRoom);
       }
@@ -202,9 +224,19 @@ extension HubControllerAlertsExt on HubController {
     // frame rings once with full sender + body text.
     final explicitBody = (payload['body'] ?? payload['text'])?.toString().trim() ?? '';
     if (explicitBody.isNotEmpty) {
-      addBoundedId(_rungAlertMessageIds, messageId);
-      _advanceHighestNotifiedMsgId(messageId);
-      if (_canEmitAlertNow() &&
+      final urgent = _isUrgentAlertTypeOrText(
+        type: payloadAlertType,
+        text: explicitBody,
+      );
+      final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+      if (!suppressedByQuietHours) {
+        addBoundedId(_rungAlertMessageIds, messageId);
+      }
+      _advanceHighestNotifiedMsgId(
+        messageId,
+        recordFcmSeen: !suppressedByQuietHours,
+      );
+      if (_canEmitAlertNow(urgent: urgent) &&
           (roomId.isEmpty || !_isMessageAlreadyReadOrOpen(messageId, roomId))) {
         final fromId = payload['from_id']?.toString().trim() ?? '';
         final peer = fromId.isNotEmpty ? peerById(fromId) : null;
@@ -241,9 +273,17 @@ extension HubControllerAlertsExt on HubController {
           addBoundedId(_rungAlertMessageIds, msg.id);
           continue;
         }
-        addBoundedId(_rungAlertMessageIds, msg.id);
-        _advanceHighestNotifiedMsgId(msg.id);
-        if (_canEmitAlertNow() && !_isMessageAlreadyReadOrOpen(msg.id, roomId)) {
+        final urgent = _isUrgentAlertTypeOrText(text: msg.text);
+        final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+        if (!suppressedByQuietHours) {
+          addBoundedId(_rungAlertMessageIds, msg.id);
+        }
+        _advanceHighestNotifiedMsgId(
+          msg.id,
+          recordFcmSeen: !suppressedByQuietHours,
+        );
+        if (_canEmitAlertNow(urgent: urgent) &&
+            !_isMessageAlreadyReadOrOpen(msg.id, roomId)) {
           candidates.add(entry);
         }
       }
@@ -252,9 +292,14 @@ extension HubControllerAlertsExt on HubController {
         final msg = entry.$1;
         final roomId = entry.$2;
         if (msg.id <= _highestNotifiedMsgId) continue;
-        _advanceHighestNotifiedMsgId(msg.id);
+        final urgent = _isUrgentAlertTypeOrText(text: msg.text);
+        final suppressedByQuietHours = isWithinQuietHours() && !urgent;
+        _advanceHighestNotifiedMsgId(
+          msg.id,
+          recordFcmSeen: !suppressedByQuietHours,
+        );
         if (_shouldLegacyNotifyWithMode(msg, roomId: roomId) &&
-            _canEmitAlertNow() &&
+            _canEmitAlertNow(urgent: urgent) &&
             !_isMessageAlreadyReadOrOpen(msg.id, roomId)) {
           candidates.add(entry);
         }

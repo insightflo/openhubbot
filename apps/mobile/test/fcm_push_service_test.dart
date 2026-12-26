@@ -1106,5 +1106,188 @@ void main() {
       expect(ok, isTrue);
       expect(shown, [(title: '리서처', body: '포그라운드 프리뷰 본문')]);
     });
+
+    test('Duet final ① quiet hours: SSE approval rings once + FCM dedups; regular message stays quiet and unrecorded', () async {
+      final sseStreams = <StreamController<List<int>>>[];
+      final hubClient = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.bytesToString();
+        if (request.url.path == '/api/stream') {
+          final ctrl = StreamController<List<int>>();
+          ctrl.add(utf8.encode(': connected\n\n'));
+          sseStreams.add(ctrl);
+          return http.StreamedResponse(
+            ctrl.stream,
+            200,
+            headers: const {'content-type': 'text/event-stream'},
+          );
+        }
+        if (request.url.path == '/api/snapshot') {
+          return _jsonResp({
+            'peers': [
+              {'id': 'op01', 'alias': 'Operator', 'role': 'human', 'status': 'online'},
+              {'id': 'hubbot', 'alias': '허브봇', 'role': 'hubbot', 'status': 'online'},
+            ],
+            'recent_messages': const [],
+            'rooms': const [],
+            'tasks': const [],
+            'task_counts': const {},
+            'hub': {'alert_message_ids': const []},
+          });
+        }
+        if (request.url.path == '/api/push/capabilities') {
+          return _jsonResp({
+            'web_push': {'enabled': false, 'count': 0},
+            'fcm': {'enabled': true, 'project_id': 'demo', 'active_devices': 1},
+          });
+        }
+        if (request.url.path == '/api/push/fcm/register') {
+          return _jsonResp({'ok': true, 'id': 1, 'active_devices': 1});
+        }
+        return _jsonResp({'ok': true});
+      });
+      addTearDown(() {
+        for (final s in sseStreams) {
+          s.close();
+        }
+      });
+
+      final transport = _FakeFcmTransport(token: 'tok-qh-sse');
+      addTearDown(transport.close);
+      final dispatched = <({int? id, String title, String body})>[];
+      final fcmService = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        deviceIdGenerator: () => 'dev-qh-sse',
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          dispatched.add((id: id, title: title, body: body));
+        },
+      );
+
+      SharedPreferences.setMockInitialValues({
+        'peers_bridge.hubs.v1': jsonEncode([
+          {'id': 'hub-qh-sse', 'name': 'Hub', 'url': 'https://hub.test', 'token': 'secret'},
+        ]),
+        'peers_bridge.active_hub.v1': 'hub-qh-sse',
+        'peers_bridge.quietHours': jsonEncode({'enabled': true, 'startHour': 5, 'endHour': 5}),
+      });
+
+      final controller = HubController(
+        enableNotifications: true,
+        fcmPushService: fcmService,
+        alertDispatcher: ({id, required title, required body, payload}) {
+          dispatched.add((id: id, title: title, body: body));
+        },
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: hubClient,
+        ),
+      );
+      addTearDown(() async {
+        controller.disconnect();
+        controller.dispose();
+        await Future<void>.delayed(Duration.zero);
+      });
+
+      await controller.init();
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(controller.fcmActiveForActiveHub, isTrue);
+
+      // Regular message via SSE during quiet hours -> 0 alerts, NOT recorded in FCM seen keys.
+      sseStreams.single.add(
+        utf8.encode(
+          'event: alert\ndata: ${jsonEncode({'message_id': 910, 'room_id': 'direct:hubbot', 'body': '일반 안내'})}\n\n',
+        ),
+      );
+      // Urgent approval via SSE during quiet hours -> rings once and records seen key.
+      sseStreams.single.add(
+        utf8.encode(
+          'event: alert\ndata: ${jsonEncode({'message_id': 911, 'room_id': 'direct:hubbot', 'type': 'approval', 'body': '[승인요청] 배포 승인'})}\n\n',
+        ),
+      );
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      // Subsequent FCM approval rev 1 for 911 must dedup (still 1 alert total).
+      transport.foregroundController.add(
+        FcmAlertPayload.fromMap({
+          'type': 'approval',
+          'message_id': '911',
+          'revision': '1',
+          'title': '허브봇',
+          'body': '[승인요청] 배포 승인',
+        }),
+      );
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      expect(dispatched, hasLength(1));
+      expect(dispatched.single.id, 4200 + 911);
+      final seenKeys = await fcmService.getSeenKeys(hubId: 'hub-qh-sse');
+      expect(seenKeys.contains('910'), isFalse);
+      expect(seenKeys.contains('911'), isTrue);
+    });
+
+    test('Duet final ② preview race: SSE marking msgId rung mid-fetch suppresses FCM alert', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs(hubId: 'hub-race'));
+      final transport = _FakeFcmTransport();
+      addTearDown(transport.close);
+      final shown = <int?>[];
+      final service = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add(id);
+        },
+      );
+
+      var sseWon = false;
+      final okFg = await service.handleForegroundPayload(
+        FcmAlertPayload.fromMap({
+          'type': 'message',
+          'hub_id': 'default',
+          'room_id': 'direct:bot1',
+          'message_id': '950',
+        }),
+        notificationsEnabled: true,
+        isQuietHours: false,
+        highestNotifiedMsgId: 0,
+        hubId: 'hub-race',
+        hasAlreadyRung: (id) => sseWon && id == 950,
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) async {
+          // Simulate SSE winning the race while the 5s preview fetch is in flight.
+          sseWon = true;
+          return (title: '봇', body: '프리뷰');
+        },
+      );
+      expect(okFg, isFalse);
+      expect(shown, isEmpty);
+
+      // Background isolate re-check: SSE persists seen key while preview is in flight.
+      final okBg = await handleBackgroundFcmData(
+        {
+          'type': 'message',
+          'hub_id': 'default',
+          'room_id': 'direct:bot1',
+          'message_id': '951',
+        },
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) async {
+          await prefs.setStringList(
+            fcmSeenMsgIdsPrefKeyForHub('hub-race'),
+            const ['951'],
+          );
+          return (title: '봇', body: '프리뷰');
+        },
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add(id);
+        },
+      );
+      expect(okBg, isFalse);
+      expect(shown, isEmpty);
+    });
   });
 }

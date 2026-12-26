@@ -692,16 +692,33 @@ Future<bool> handleBackgroundFcmData(
   }
 
   ({String title, String body})? preview;
-  if (payload.isMinimal &&
+  final shouldFetchPreview =
+      payload.isMinimal &&
       payload.messageId != null &&
       payload.messageId! > 0 &&
-      registeredHubId.isNotEmpty) {
+      registeredHubId.isNotEmpty;
+  if (shouldFetchPreview) {
     final fetch = previewFetcher ?? fetchMinimalFcmPreview;
     preview = await fetch(
       payload: payload,
       prefs: prefs,
       registeredHubId: registeredHubId,
     );
+    // Re-check seen keys after the async preview fetch so an alert rung by
+    // foreground SSE during that window suppresses this duplicate delivery.
+    await prefs.reload();
+    final latestBeforeShow = _readSeenKeysList(prefs, seenKey).toSet();
+    if (!shouldShowFcmAlert(
+      notificationsEnabled: notificationsEnabled,
+      isQuietHours: quietHours,
+      type: payload.type,
+      seenKeys: latestBeforeShow,
+      dedupKey: dedupKey,
+      messageId: payload.messageId,
+      roomId: payload.roomId,
+    )) {
+      return false;
+    }
   }
 
   final display = payload.resolveDisplayContent(
@@ -1132,10 +1149,12 @@ class FcmPushService {
       }
 
       ({String title, String body})? preview;
-      if (payload.isMinimal &&
+      final shouldFetchPreview =
+          payload.isMinimal &&
           msgId != null &&
           msgId > 0 &&
-          targetHubId.isNotEmpty) {
+          targetHubId.isNotEmpty;
+      if (shouldFetchPreview) {
         final prefs = await SharedPreferences.getInstance();
         final fetch =
             previewFetcher ?? _previewFetcher ?? fetchMinimalFcmPreview;
@@ -1144,6 +1163,26 @@ class FcmPushService {
           prefs: prefs,
           registeredHubId: targetHubId,
         );
+        // Re-check in-memory and persisted seen state after preview fetch so
+        // if SSE won the race during that window, FCM stays quiet.
+        if (!isRevisionUpdate &&
+            msgId > 0 &&
+            hasAlreadyRung?.call(msgId) == true) {
+          return false;
+        }
+        final latestKeys = await getSeenKeys(hubId: hubId);
+        if (!shouldShowFcmAlert(
+          notificationsEnabled: notificationsEnabled,
+          isQuietHours: isQuietHours,
+          type: payload.type,
+          seenKeys: latestKeys,
+          dedupKey: dedupKey,
+          messageId: msgId,
+          roomId: payload.roomId,
+          currentlyOpenRoomId: currentlyOpenRoomId,
+        )) {
+          return false;
+        }
       }
 
       final display = payload.resolveDisplayContent(
