@@ -8,9 +8,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hubbot_rig::engine::{
-    CancellationToken, RoutineRunRequest, RoutineRunResponse, TaskStatusCheckRequest,
-    WatchdogTriageRequest, WatchdogTriageResponse,
+    CancellationToken, RoutineRunRequest, RoutineRunResponse, ScheduleFollowupsRequest,
+    TaskStatusCheckRequest, WatchdogTriageRequest, WatchdogTriageResponse,
 };
+use hubbot_rig::schedule_followups::ScheduleFollowupsResponse;
 use hubbot_rig::task_status_check::TaskStatusCheckResponse;
 use hubbot_rig::{
     BotReportInput, BrokerClient, HubBotEngine, HubBotJobInput, HubBotJobRecord, HubBotRuntimeEnv,
@@ -171,6 +172,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/routine-run", post(handle_routine_run))
         .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/task-status-check", post(handle_task_status_check))
+        .route("/schedule-followups", post(handle_schedule_followups))
         .route("/outreach/clear", post(handle_clear_outreach))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}/message", post(message_job))
@@ -308,6 +310,13 @@ async fn handle_task_status_check(
     Json(request): Json<TaskStatusCheckRequest>,
 ) -> Json<TaskStatusCheckResponse> {
     Json(state.engine.check_task_status(request).await)
+}
+
+async fn handle_schedule_followups(
+    State(state): State<AppState>,
+    Json(request): Json<ScheduleFollowupsRequest>,
+) -> Json<ScheduleFollowupsResponse> {
+    Json(state.engine.find_schedule_followups(request).await)
 }
 
 #[derive(Debug, Deserialize)]
