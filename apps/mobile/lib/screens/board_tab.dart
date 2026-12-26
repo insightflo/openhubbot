@@ -7,17 +7,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/task_review_brief.dart';
 import '../models/workspace_route.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
+import '../widgets/rich_message_body.dart';
 import 'board_tab/board_jobs_view.dart';
 import 'bot_schedule_view.dart';
 import 'chat_room_screen.dart';
 
+part 'board_tab/review_focus.dart';
 part 'board_tab/task_detail_sheet.dart';
+part 'board_tab/task_review_panel.dart';
 
 const String _kBoardViewPrefKey = 'peers_bridge.boardView';
 const String _kBoardGroupByPrefKey = 'peers_bridge.boardGroupBy';
@@ -332,41 +336,6 @@ class _SavedBoardPreset {
   }
 }
 
-/// One-shot deep-link request consumed by [BoardTab].
-///
-/// The first two fields are the original pre-A11 contract; all filter and
-/// schedule route fields are optional additions so existing callers remain
-/// source-compatible.
-class BoardNavigationIntent {
-  const BoardNavigationIntent({
-    this.taskId,
-    this.openScheduleMode = false,
-    this.status,
-    this.priority,
-    this.assignee,
-    this.query,
-    this.sort,
-    this.view,
-    this.scheduleDate,
-    this.scheduleBotId,
-    this.scheduleStatus,
-    this.scheduleId,
-  });
-
-  final int? taskId;
-  final bool openScheduleMode;
-  final String? status;
-  final String? priority;
-  final String? assignee;
-  final String? query;
-  final String? sort;
-  final String? view;
-  final String? scheduleDate;
-  final String? scheduleBotId;
-  final String? scheduleStatus;
-  final int? scheduleId;
-}
-
 class BoardTab extends StatefulWidget {
   const BoardTab({
     super.key,
@@ -413,6 +382,8 @@ class _BoardTabState extends State<BoardTab> {
   bool _sheetOpen = false;
   bool _quickAdding = false;
   bool _scheduleChipLoadRequested = false;
+  _BoardFilterMemory? _beforeReviewFocus;
+  int? _lastReviewTaskId;
   final _quickAddCtrl = TextEditingController();
 
   @override
@@ -449,6 +420,8 @@ class _BoardTabState extends State<BoardTab> {
     }
   }
 
+  void _mutate(VoidCallback change) => setState(change);
+
   void _handleNavigationIntent() {
     final notifier = widget.navigationIntent;
     final intent = notifier?.value;
@@ -456,6 +429,10 @@ class _BoardTabState extends State<BoardTab> {
     notifier.value = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (intent.reviewBadge) {
+        _openFromBadge();
+        return;
+      }
       if (intent.openScheduleMode) {
         setState(() {
           _boardMode = 'schedule';
@@ -835,7 +812,7 @@ class _BoardTabState extends State<BoardTab> {
       };
 
   int get _activeMultiFilterCount =>
-      (_statusFilter != 'all' ? 1 : 0) +
+      (_statusFilter != 'all' && !_isReviewFocused ? 1 : 0) +
       (_priorityFilter != 'all' ? 1 : 0) +
       (_assigneeFilter != null ? 1 : 0) +
       (_hasSubtasksFilter != 'all' ? 1 : 0) +
@@ -1581,7 +1558,7 @@ class _BoardTabState extends State<BoardTab> {
     }
 
     final activeMultiCount = _activeMultiFilterCount;
-    final hasActiveFilter = activeMultiCount > 0;
+    final hasActiveFilter = activeMultiCount > 0 || _statusFilter != 'all';
     final now = DateTime.now();
 
     final filtered = widget.controller.tasks
@@ -1993,6 +1970,8 @@ class _BoardTabState extends State<BoardTab> {
           else if (_boardMode == 'jobs')
             Expanded(child: BoardJobsView(controller: widget.controller))
           else ...[
+            if (widget.controller.reviewTaskCount > 0)
+              _buildNextReviewButton(s, isDark),
             if (_showQuickAdd)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),

@@ -23,6 +23,11 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
   bool _savingSchedule = false;
   bool _sendingFollowup = false;
   bool _updatingChecklist = false;
+  bool _confirmingReview = false;
+  bool _reviewAnswerFailed = false;
+
+  /// A task in review opens on what to check; the form unfolds on demand.
+  bool _editingReviewTask = false;
   String? _errorText;
 
   @override
@@ -166,6 +171,55 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
     } finally {
       if (mounted) setState(() => _sendingFollowup = false);
     }
+  }
+
+  /// Runs one answer from the review panel, then closes the sheet.
+  Future<void> _answerReview(
+    Future<void> Function() send,
+    String confirmation,
+  ) async {
+    if (_confirmingReview) return;
+    setState(() {
+      _confirmingReview = true;
+      _reviewAnswerFailed = false;
+    });
+    try {
+      await send();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      Navigator.of(context).pop();
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 2),
+            content: Text(confirmation),
+          ),
+        );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _confirmingReview = false;
+        _reviewAnswerFailed = true;
+      });
+    }
+  }
+
+  void _openReviewChat(TaskItem liveTask, String? reportRoomId, int? reportId) {
+    final taskRoomId = liveTask.roomId?.trim() ?? '';
+    final roomId =
+        reportRoomId ??
+        (taskRoomId.isNotEmpty
+            ? taskRoomId
+            : liveTask.assignees.isNotEmpty
+            ? 'direct:${liveTask.assignees.first}'
+            : '');
+    if (roomId.isEmpty) return;
+    final holdsReport = reportRoomId != null || roomId.startsWith('task:');
+    if (reportId != null && holdsReport) {
+      widget.controller.setPendingJumpMessage(roomId, reportId);
+    }
+    Navigator.of(context).pop(roomId);
   }
 
   Future<void> _scheduleTask(TaskItem liveTask, AppStrings s) async {
@@ -554,6 +608,19 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
     required Color mutedColor,
   }) {
     final nodeColor = isLatest ? accentFg : mutedColor;
+    final s = AppStrings.of(context, widget.controller);
+    final who = entry.by == kScheduleSyncActor
+        ? s.t('일정 연동', 'Schedule sync')
+        : entry.by.isNotEmpty
+        ? widget.controller.peerLabelById(entry.by)
+        : 'System';
+    final kind = switch (entry.kind) {
+      'reply' => s.t('보고', 'Report'),
+      'followup' => s.t('추가 지시', 'Follow-up'),
+      'status' => s.t('상태', 'Status'),
+      'note' => s.t('메모', 'Note'),
+      _ => entry.kind,
+    };
     final timestamp = _formatScheduleSlot(
       DateTime.tryParse(entry.at)?.toLocal(),
     );
@@ -619,14 +686,14 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                           ),
                         ),
                       Text(
-                        entry.by.isNotEmpty ? entry.by : 'System',
+                        who,
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                       Text(
-                        entry.kind,
+                        kind,
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
@@ -673,6 +740,11 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
         final canFollowup =
             savedAssignees.isNotEmpty && activeSavedAssignees.isNotEmpty;
         final sourceRoomId = liveTask.roomId?.trim() ?? '';
+        // Keep the panel until the sheet closes, also once the answer landed.
+        final isReview =
+            _confirmingReview ||
+            normalizeTaskStatus(liveTask.status) == 'review';
+        final showForm = !isReview || _editingReviewTask;
 
         return DraggableScrollableSheet(
           expand: false,
@@ -726,192 +798,247 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                     ),
                   ),
                 ],
-                const SizedBox(height: 10),
-                TextField(
-                  key: const Key('task-detail-title-field'),
-                  controller: _titleCtrl,
-                  decoration: InputDecoration(labelText: s.t('업무 제목', 'Title')),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  key: const Key('task-detail-desc-field'),
-                  controller: _descCtrl,
-                  maxLines: 3,
-                  decoration: InputDecoration(
-                    labelText: s.t('상세 설명', 'Description'),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  s.t('상태', 'Status'),
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    for (final item in [
-                      ('queued', s.t('⏳ 대기', '⏳ Queued')),
-                      ('in_progress', s.t('⚡ 진행중', '⚡ In Progress')),
-                      ('review', s.t('👀 확인필요', '👀 Review')),
-                      ('done', s.t('✅ 완료', '✅ Done')),
-                    ])
-                      ChoiceChip(
-                        key: ValueKey('task-detail-status-${item.$1}'),
-                        showCheckmark: false,
-                        shape: const StadiumBorder(),
-                        label: Text(item.$2),
-                        selected: _status == item.$1,
-                        onSelected: (_) => setState(() => _status = item.$1),
+                if (isReview) ...[
+                  const SizedBox(height: 6),
+                  _TaskReviewPanel(
+                    controller: widget.controller,
+                    task: liveTask,
+                    busy: _confirmingReview,
+                    failed: _reviewAnswerFailed,
+                    canSendMore: canFollowup,
+                    onConfirmDone: () => unawaited(
+                      _answerReview(
+                        () => widget.controller.updateTaskStatus(
+                          liveTask.id,
+                          'done',
+                        ),
+                        s.t(
+                          '완료로 확인했습니다 · 업무 #${liveTask.id}',
+                          'Marked done · Task #${liveTask.id}',
+                        ),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  s.t('우선순위', 'Priority'),
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    for (final pr in [
-                      ('low', s.t('낮음', 'Low')),
-                      ('normal', s.t('보통', 'Normal')),
-                      ('high', s.t('🔥 높음', '🔥 High')),
-                    ])
-                      ChoiceChip(
-                        key: ValueKey('task-detail-priority-${pr.$1}'),
-                        showCheckmark: false,
-                        shape: const StadiumBorder(),
-                        label: Text(pr.$2),
-                        selected: _priority == pr.$1,
-                        onSelected: (_) => setState(() => _priority = pr.$1),
+                    ),
+                    onSendMore: (text) => unawaited(
+                      _answerReview(
+                        () => widget.controller.followupTask(liveTask.id, text),
+                        s.t('추가 지시를 전송했습니다.', 'Follow-up sent.'),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  s.t('담당 봇', 'Assignees'),
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
+                    ),
+                    onOpenChat: sourceRoomId.isEmpty && savedAssignees.isEmpty
+                        ? null
+                        : (roomId, messageId) =>
+                              _openReviewChat(liveTask, roomId, messageId),
                   ),
-                ),
-                const SizedBox(height: 6),
-                if (bots.isEmpty)
+                  const SizedBox(height: 14),
+                  const Divider(height: 1),
+                  if (!_editingReviewTask)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        key: const Key('task-review-edit-btn'),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          visualDensity: VisualDensity.standard,
+                          foregroundColor: mutedColor,
+                        ),
+                        onPressed: () =>
+                            setState(() => _editingReviewTask = true),
+                        icon: const Icon(Icons.edit_outlined, size: 17),
+                        label: Text(s.t('업무 내용 고치기', 'Edit this task')),
+                      ),
+                    ),
+                ],
+                if (showForm) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: const Key('task-detail-title-field'),
+                    controller: _titleCtrl,
+                    decoration: InputDecoration(labelText: s.t('업무 제목', 'Title')),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: const Key('task-detail-desc-field'),
+                    controller: _descCtrl,
+                    maxLines: 3,
+                    decoration: InputDecoration(
+                      labelText: s.t('상세 설명', 'Description'),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
                   Text(
-                    s.t('등록된 봇이 없습니다.', 'No bots registered.'),
-                    style: TextStyle(fontSize: 12.5, color: mutedColor),
-                  )
-                else
+                    s.t('상태', 'Status'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
                     children: [
-                      for (final b in bots)
-                        FilterChip(
-                          key: ValueKey('task-detail-assignee-${b.id}'),
-                          selected: _assignees.contains(b.id),
-                          label: Text(
-                            b.muted
-                                ? '${b.label} (${s.t('일시정지', 'Paused')})'
-                                : b.label,
-                          ),
-                          onSelected: (sel) => setState(() {
-                            if (sel) {
-                              _assignees.add(b.id);
-                            } else {
-                              _assignees.remove(b.id);
-                            }
-                          }),
+                      for (final item in [
+                        ('queued', s.t('⏳ 대기', '⏳ Queued')),
+                        ('in_progress', s.t('⚡ 진행중', '⚡ In Progress')),
+                        ('review', s.t('👀 확인필요', '👀 Review')),
+                        ('done', s.t('✅ 완료', '✅ Done')),
+                      ])
+                        ChoiceChip(
+                          key: ValueKey('task-detail-status-${item.$1}'),
+                          showCheckmark: false,
+                          shape: const StadiumBorder(),
+                          label: Text(item.$2),
+                          selected: _status == item.$1,
+                          onSelected: (_) => setState(() => _status = item.$1),
                         ),
                     ],
                   ),
-                const SizedBox(height: 12),
-                _buildScheduleSection(
-                  s,
-                  liveTask,
-                  isDark: isDark,
-                  accentFg: accentFg,
-                  mutedColor: mutedColor,
-                ),
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      key: const Key('task-detail-save-btn'),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        visualDensity: VisualDensity.standard,
-                      ),
-                      onPressed: _saving
-                          ? null
-                          : () => _saveChanges(liveTask, s),
-                      icon: const Icon(Icons.save_outlined, size: 18),
-                      label: Text(s.t('변경사항 저장', 'Save Changes')),
+                  const SizedBox(height: 12),
+                  Text(
+                    s.t('우선순위', 'Priority'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
                     ),
-                    OutlinedButton.icon(
-                      key: const Key('task-detail-schedule-btn'),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        visualDensity: VisualDensity.standard,
-                      ),
-                      onPressed: savedAssignees.isEmpty
-                          ? null
-                          : () => unawaited(_scheduleTask(liveTask, s)),
-                      icon: Icon(
-                        Icons.event_available_outlined,
-                        size: 17,
-                        color: accentFg,
-                      ),
-                      label: Text(s.t('일정 예약', 'Schedule')),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final pr in [
+                        ('low', s.t('낮음', 'Low')),
+                        ('normal', s.t('보통', 'Normal')),
+                        ('high', s.t('🔥 높음', '🔥 High')),
+                      ])
+                        ChoiceChip(
+                          key: ValueKey('task-detail-priority-${pr.$1}'),
+                          showCheckmark: false,
+                          shape: const StadiumBorder(),
+                          label: Text(pr.$2),
+                          selected: _priority == pr.$1,
+                          onSelected: (_) => setState(() => _priority = pr.$1),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    s.t('담당 봇', 'Assignees'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
                     ),
-                    if (sourceRoomId.isNotEmpty)
+                  ),
+                  const SizedBox(height: 6),
+                  if (bots.isEmpty)
+                    Text(
+                      s.t('등록된 봇이 없습니다.', 'No bots registered.'),
+                      style: TextStyle(fontSize: 12.5, color: mutedColor),
+                    )
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final b in bots)
+                          FilterChip(
+                            key: ValueKey('task-detail-assignee-${b.id}'),
+                            selected: _assignees.contains(b.id),
+                            label: Text(
+                              b.muted
+                                  ? '${b.label} (${s.t('일시정지', 'Paused')})'
+                                  : b.label,
+                            ),
+                            onSelected: (sel) => setState(() {
+                              if (sel) {
+                                _assignees.add(b.id);
+                              } else {
+                                _assignees.remove(b.id);
+                              }
+                            }),
+                          ),
+                      ],
+                    ),
+                  const SizedBox(height: 12),
+                  _buildScheduleSection(
+                    s,
+                    liveTask,
+                    isDark: isDark,
+                    accentFg: accentFg,
+                    mutedColor: mutedColor,
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        key: const Key('task-detail-save-btn'),
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          visualDensity: VisualDensity.standard,
+                        ),
+                        onPressed: _saving
+                            ? null
+                            : () => _saveChanges(liveTask, s),
+                        icon: const Icon(Icons.save_outlined, size: 18),
+                        label: Text(s.t('변경사항 저장', 'Save Changes')),
+                      ),
                       OutlinedButton.icon(
-                        key: const Key('task-detail-jump-source-btn'),
+                        key: const Key('task-detail-schedule-btn'),
                         style: OutlinedButton.styleFrom(
                           minimumSize: const Size(48, 48),
                           visualDensity: VisualDensity.standard,
                         ),
-                        onPressed: () {
-                          if (liveTask.sourceMessageId != null) {
-                            widget.controller.setPendingJumpMessage(
-                              sourceRoomId,
-                              liveTask.sourceMessageId!,
-                            );
-                          }
-                          Navigator.of(context).pop(sourceRoomId);
-                        },
+                        onPressed: savedAssignees.isEmpty
+                            ? null
+                            : () => unawaited(_scheduleTask(liveTask, s)),
                         icon: Icon(
-                          Icons.open_in_new_rounded,
+                          Icons.event_available_outlined,
                           size: 17,
                           color: accentFg,
                         ),
-                        label: Text(s.t('원본 방으로 이동', 'Jump to Source Room')),
+                        label: Text(s.t('일정 예약', 'Schedule')),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                _buildChecklistSection(
-                  context,
-                  s,
-                  liveTask,
-                  isDark: isDark,
-                  cs: cs,
-                  accentFg: accentFg,
-                  mutedColor: mutedColor,
-                ),
+                      if (sourceRoomId.isNotEmpty)
+                        OutlinedButton.icon(
+                          key: const Key('task-detail-jump-source-btn'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            visualDensity: VisualDensity.standard,
+                          ),
+                          onPressed: () {
+                            if (liveTask.sourceMessageId != null) {
+                              widget.controller.setPendingJumpMessage(
+                                sourceRoomId,
+                                liveTask.sourceMessageId!,
+                              );
+                            }
+                            Navigator.of(context).pop(sourceRoomId);
+                          },
+                          icon: Icon(
+                            Icons.open_in_new_rounded,
+                            size: 17,
+                            color: accentFg,
+                          ),
+                          label: Text(s.t('원본 방으로 이동', 'Jump to Source Room')),
+                        ),
+                    ],
+                  ),
+                ],
+                if (showForm ||
+                    parseTaskChecklist(liveTask.description).isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  _buildChecklistSection(
+                    context,
+                    s,
+                    liveTask,
+                    isDark: isDark,
+                    cs: cs,
+                    accentFg: accentFg,
+                    mutedColor: mutedColor,
+                  ),
+                ],
                 const SizedBox(height: 18),
                 const Divider(),
                 const SizedBox(height: 12),
@@ -939,64 +1066,66 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                     accentFg: accentFg,
                     mutedColor: mutedColor,
                   ),
-                const SizedBox(height: 12),
-                Text(
-                  s.t('이어서 지시 보내기', 'Send Follow-up'),
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                if (!canFollowup) ...[
+                if (showForm) ...[
+                  const SizedBox(height: 12),
                   Text(
-                    s.t(
-                      '담당 봇이 없거나 모두 일시정지 상태라 이어서 지시를 보낼 수 없습니다. 활성 담당 봇을 지정하고 저장해 주세요.',
-                      'Assign at least one active (non-paused) bot and save before sending a follow-up.',
-                    ),
-                    key: const Key('task-detail-followup-disabled-hint'),
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: amberFg,
+                    s.t('이어서 지시 보내기', 'Send Follow-up'),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                   const SizedBox(height: 6),
-                ],
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        key: const Key('task-detail-followup-field'),
-                        controller: _followupCtrl,
-                        enabled: canFollowup && !_sendingFollowup,
-                        maxLines: 2,
-                        minLines: 1,
-                        decoration: InputDecoration(
-                          hintText: s.t(
-                            '담당 봇에게 추가 지시 입력…',
-                            'Enter follow-up instruction…',
+                  if (!canFollowup) ...[
+                    Text(
+                      s.t(
+                        '담당 봇이 없거나 모두 일시정지 상태라 이어서 지시를 보낼 수 없습니다. 활성 담당 봇을 지정하고 저장해 주세요.',
+                        'Assign at least one active (non-paused) bot and save before sending a follow-up.',
+                      ),
+                      key: const Key('task-detail-followup-disabled-hint'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: amberFg,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                  ],
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          key: const Key('task-detail-followup-field'),
+                          controller: _followupCtrl,
+                          enabled: canFollowup && !_sendingFollowup,
+                          maxLines: 2,
+                          minLines: 1,
+                          decoration: InputDecoration(
+                            hintText: s.t(
+                              '담당 봇에게 추가 지시 입력…',
+                              'Enter follow-up instruction…',
+                            ),
+                            isDense: true,
                           ),
-                          isDense: true,
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton.tonalIcon(
-                      key: const Key('task-detail-followup-btn'),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        visualDensity: VisualDensity.standard,
+                      const SizedBox(width: 8),
+                      FilledButton.tonalIcon(
+                        key: const Key('task-detail-followup-btn'),
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          visualDensity: VisualDensity.standard,
+                        ),
+                        onPressed: (!canFollowup || _sendingFollowup)
+                            ? null
+                            : () => _sendFollowup(liveTask, s),
+                        icon: const Icon(Icons.send_rounded, size: 17),
+                        label: Text(s.t('전송', 'Send')),
                       ),
-                      onPressed: (!canFollowup || _sendingFollowup)
-                          ? null
-                          : () => _sendFollowup(liveTask, s),
-                      icon: const Icon(Icons.send_rounded, size: 17),
-                      label: Text(s.t('전송', 'Send')),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),

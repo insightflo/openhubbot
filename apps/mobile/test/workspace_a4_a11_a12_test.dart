@@ -1065,6 +1065,8 @@ void main() {
           id: 501,
           title: 'Prepare the final launch checklist',
           description: 'Reserve uninterrupted focus time for launch checks.',
+          // A task in review opens on its review panel, not on the form.
+          status: 'in_progress',
           roomId: 'task:501',
           dueAt: dueAt,
         );

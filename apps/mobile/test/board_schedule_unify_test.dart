@@ -1082,7 +1082,7 @@ void main() {
           (olderNode.decoration! as BoxDecoration).border! as Border;
       expect(olderBorder.top.color, isNot(AppColors.chatUnreadLight));
       expect(
-        find.descendant(of: timeline, matching: find.text('note')),
+        find.descendant(of: timeline, matching: find.text('메모')),
         findsOneWidget,
       );
       expect(
