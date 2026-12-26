@@ -222,6 +222,7 @@ const TROUBLESHOOTING: &str = r#"[OpenHubBot 자가 운영 매뉴얼 · troubles
 - 오프라인 호스트/터미널: list_peers와 fleet_health_audit로 상태를 확인하고, 브리지 프로세스·사용자 서비스(systemctl 또는 launchctl)와 로컬 CLI/Herdr 터미널이 살아있는지 확인합니다.
 - 같은 머신에서 두 브리지가 충돌: 각 프로세스에 다른 --state-dir, 겹치지 않는 host_name/terminal을 사용합니다.
 - 명령 플래그가 맞는지: peers help <command>로 해당 하위 명령 도움말을 확인합니다.
+- 확인 카드가 너무 잦음: 설정의 운영 동작에서 '되돌릴 수 있는 일은 알아서 하기'를 켜면 우리 봇에게 묻고 일 시키기, 업무 정리, 봇 다시 연결은 카드 없이 끝냅니다. 돈·삭제·외부 발행과 발송·배포와 재시작과 설치·계정과 비밀값·새 봇과 루틴, 판단이 서지 않는 일은 계속 카드로 묻습니다. 기본은 꺼짐이고 사람만 켤 수 있습니다. 허브봇이 묻지 않고 한 일은 일일 브리핑에 모아 알립니다.
 
 로컬 환경 확인 체크리스트:
 1) list_peers와 fleet_health_audit로 허브 상태를 먼저 확인합니다.
