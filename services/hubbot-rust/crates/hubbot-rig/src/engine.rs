@@ -11997,8 +11997,9 @@ fn a_person_is_here(request: &HubBotTurnRequest, peers: &[PeerInfo]) -> bool {
     (request.carried_on.is_some()
         || request.approval_decision.is_some()
         || request.message_id.is_some_and(|id| id > 0))
-        && resolve_peer(&request.sender_id, peers)
-            .is_none_or(|sender| classify_peer_info(sender) == TARGET_HUMAN)
+        && (request.sender_id == "dashboard"
+            || resolve_peer(&request.sender_id, peers)
+                .is_some_and(|sender| classify_peer_info(sender) == TARGET_HUMAN))
 }
 
 /// Tool result for work an unattended run may not do by itself.
@@ -13669,7 +13670,10 @@ async fn run_background_job_inner(
             batch_id: job.batch_id.clone(),
             source_room_id: job.source_room_id.clone(),
             requested_by: job.requested_by.clone(),
-            bot_report_origin: report_context.is_some() || is_bot_report_child,
+            bot_report_origin: report_context.is_some()
+                || is_bot_report_child
+                // What a follow-up starts is held to the same limits as itself.
+                || (is_outreach_followup && context.config.works_alone()),
             request_anchor: request_anchor.clone(),
         };
 
@@ -13695,14 +13699,14 @@ async fn run_background_job_inner(
                 person: "",
                 said: None,
                 job_id: Some(job.id),
-                // A follow-up is worded by the hub, so it counts as its own work.
+                // A follow-up reads what bots wrote back, from any of them.
                 reporter: match &report_context {
                     Some(report) => Some(report.stable_bot_id.as_str()),
-                    None if is_bot_report_child => Some(""),
+                    None if is_bot_report_child || is_outreach_followup => Some(""),
                     None => None,
                 },
             };
-            let clearance = if decision == DECISION_DENY {
+            let mut clearance = if decision == DECISION_DENY {
                 errand.clearance(&action, &peers).await
             } else {
                 Clearance::Person
@@ -13894,6 +13898,7 @@ async fn run_background_job_inner(
                 record_shared_tool_calls(&usage, group_calls.len());
                 let tool_start = trace_elapsed_ms(&trace);
                 track_tool_start(&telemetry, &action);
+                clearance.going();
                 let (result, not_executed) = run_journaled(
                     Some(&mut journal),
                     &action,
