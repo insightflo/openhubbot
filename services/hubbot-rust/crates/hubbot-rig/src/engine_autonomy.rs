@@ -41,6 +41,18 @@ impl Drop for Claim {
     }
 }
 
+impl Clearance {
+    /// The act is about to go out; from here on its place stays taken.
+    pub(super) fn going(&mut self) {
+        if let Self::Go {
+            claim: Some(claim), ..
+        } = self
+        {
+            claim.sent = true;
+        }
+    }
+}
+
 const ALREADY_SENT: &str = "이 봇에게는 방금 전에 이미 보냈습니다. 또 보내지 말고 답을 기다리세요. 답이 와야 이어지는 일이면 그 사실만 기록하고 마치세요.";
 
 /// One turn or job, and whose words it has.
@@ -199,12 +211,8 @@ impl Errand<'_> {
         let kept = match clearance {
             Clearance::Person | Clearance::Wait(_) => return,
             Clearance::Go {
-                claim: Some(mut claim),
-                ..
-            } => {
-                claim.sent = true;
-                self.pool.settle_own_send(claim.id, ok)
-            }
+                claim: Some(claim), ..
+            } => self.pool.settle_own_send(claim.id, ok),
             Clearance::Go { claim: None, .. } => {
                 self.pool.record_own_act(&self.act(action, peers, ok))
             }

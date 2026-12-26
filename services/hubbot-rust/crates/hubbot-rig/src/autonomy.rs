@@ -71,24 +71,29 @@ impl Around<'_> {
             })
     }
 
-    /// A message to the bot that reported, or news of a task that is its own.
+    /// A question to the bot that reported, or its news of a task only it has.
     fn is_about(&self, action: &HubBotAction, reporter: &str) -> bool {
         let is_reporter = |target: &str| {
             !reporter.trim().is_empty()
                 && resolve_peer_id(target, self.peers) == resolve_peer_id(reporter, self.peers)
         };
         match action {
-            HubBotAction::AskBotStatus { bot_id, .. }
-            | HubBotAction::SendMessageToBot { bot_id, .. } => is_reporter(bot_id),
+            HubBotAction::AskBotStatus { bot_id, .. } => is_reporter(bot_id),
             HubBotAction::UpdateTask {
                 task_id,
                 title: None,
+                status,
+                priority: None,
+                due_at: None,
                 assignees: None,
                 ..
-            } => self
-                .task(*task_id)
-                .and_then(|task| task.get("assignees")?.as_array())
-                .is_some_and(|bots| bots.iter().filter_map(Value::as_str).any(is_reporter)),
+            } => status.as_deref() != Some("done")
+                && self
+                    .task(*task_id)
+                    .and_then(|task| task.get("assignees")?.as_array())
+                    .is_some_and(
+                        |bots| matches!(&bots[..], [bot] if bot.as_str().is_some_and(is_reporter)),
+                    ),
             _ => false,
         }
     }
@@ -161,8 +166,10 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
             status,
             latest_update,
             assignees,
+            evidence,
             ..
         } => {
+            let note = joined([latest_update.as_deref(), evidence.as_deref()]);
             let task = around.task(*task_id);
             let made_by_a_bot =
                 task.and_then(|task| task.get("auto_created")?.as_bool()) == Some(true);
@@ -172,6 +179,7 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
                     title
                         .as_deref()
                         .or_else(|| task.and_then(|task| task.get("title")?.as_str())),
+                    Some(&note),
                 ]));
             }
             match assignees.as_deref() {
@@ -184,19 +192,13 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
                             .map(String::as_str)
                             .filter(|bot| !bot.trim().eq_ignore_ascii_case("hubbot"))
                             .collect::<Vec<_>>(),
-                        joined([
-                            title.as_deref(),
-                            Some(text.as_str()),
-                            latest_update.as_deref(),
-                        ]),
+                        joined([title.as_deref(), Some(text.as_str()), Some(&note)]),
                     ),
                     None => Way::Ask,
                 },
-                _ => match (title, latest_update) {
-                    (Some(_), _) => Way::Read(joined([title.as_deref(), latest_update.as_deref()])),
-                    (None, Some(note)) => Way::Note(note.clone()),
-                    (None, None) => Way::Go,
-                },
+                _ if title.is_some() => Way::Read(joined([title.as_deref(), Some(&note)])),
+                _ if !note.is_empty() => Way::Note(note),
+                _ => Way::Go,
             }
         }
         HubBotAction::HideTaskRoom { .. } | HubBotAction::HideDoneTaskRooms => Way::Go,
@@ -415,8 +417,9 @@ const NEVER: [&str; 11] = [
     "지워",
     "지우세요",
 ];
-/// What makes a Korean sentence a ban, a question or a report.
-const NOT_KO: [&str; 18] = [
+const CLAUSE_ENDS: [char; 6] = [',', '·', '•', '、', '，', ':'];
+/// What makes a Korean clause a ban, a question or a report.
+const NOT_KO: [&str; 17] = [
     "지 마",
     "지마",
     "지 말",
@@ -432,7 +435,6 @@ const NOT_KO: [&str; 18] = [
     "나요",
     "까요",
     "습니까",
-    "?",
     "전에 멈",
     "안 함",
 ];
@@ -454,7 +456,13 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .filter(|c| {
             !matches!(
                 c,
-                '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{00ad}'
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+                    | '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
             )
         })
         .collect();
@@ -470,39 +478,50 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The verb closes a Korean sentence, so what turns it into a ban or a question
+/// The verb closes a Korean clause, so what turns it into a ban or a question
 /// comes after the act: "배포는 하지 마세요", but not "실패 없이 배포하세요".
 fn orders_in_korean(line: &str) -> bool {
+    let forbids = |part: &str| NOT_KO.iter().any(|not| part.contains(not)) && !asks_nicely(part);
     GUARDED_KO.iter().any(|word| {
         line.match_indices(word).any(|(at, _)| {
             let after = &line[at + word.len()..];
-            let rest = after.trim_start();
+            let clause = after.split(CLAUSE_ENDS).next().unwrap_or(after);
+            let rest = clause.trim_start();
             let rest = ["을", "를", "도", "만", "은", "는", "까지"]
                 .iter()
                 .find_map(|particle| rest.strip_prefix(particle))
                 .unwrap_or(rest)
-                .trim_start();
-            // A step that is only the act: "- 기존 글 삭제".
+                .trim_matches(|c: char| !c.is_alphanumeric());
             if rest.is_empty() {
-                return !NOT_KO.iter().any(|not| line.contains(not));
+                // Only the act, as a step ("- 기존 글 삭제") or in a list, whose
+                // last word may forbid all of it ("배포, 삭제는 하지 마세요").
+                return !forbids(after) && !forbids(line);
             }
-            DO_IT_KO.iter().any(|verb| rest.starts_with(verb))
-                && !NOT_KO.iter().any(|not| after.contains(not))
+            DO_IT_KO.iter().any(|verb| rest.starts_with(verb)) && !forbids(clause)
         })
     })
 }
 
+/// "배포해 주시겠습니까?" is an order that looks like a question.
+fn asks_nicely(clause: &str) -> bool {
+    ["주시겠", "주실", "줄래", "줄 수"]
+        .iter()
+        .any(|word| clause.contains(word))
+}
+
 /// An English order starts with its verb or follows please, must, to and the
-/// like; what forbids it comes before it.
+/// like; what forbids it comes before it in the same clause.
 fn orders_in_english(line: &str) -> bool {
-    let words: Vec<&str> = line
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-        .filter(|word| !word.is_empty())
-        .collect();
-    words.iter().enumerate().any(|(at, word)| {
-        GUARDED_EN.contains(word)
-            && (at == 0 || LEADS_EN.contains(&words[at - 1]))
-            && !words[..at].iter().any(|before| NOT_EN.contains(before))
+    line.split(CLAUSE_ENDS).any(|clause| {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+            .filter(|word| !word.is_empty())
+            .collect();
+        words.iter().enumerate().any(|(at, word)| {
+            GUARDED_EN.contains(word)
+                && (at == 0 || LEADS_EN.contains(&words[at - 1]))
+                && !words[..at].iter().any(|before| NOT_EN.contains(before))
+        })
     })
 }
 
@@ -581,6 +600,7 @@ mod tests {
             json!({"id": 2, "title": "봇이 만든 업무", "description": "조사", "auto_created": true}),
             json!({"id": 3, "title": "긴 업무", "description": "앞부분만 보이는…", "auto_created": true}),
             json!({"id": 4, "title": "헌터 업무", "assignees": ["bot1"]}),
+            json!({"id": 5, "title": "함께 하는 업무", "assignees": ["bot1", "bot2"]}),
         ]
     }
 
@@ -630,6 +650,13 @@ mod tests {
             "배\u{200b}포해 주세요",
             "가지를 main에 머지하세요",
             "git status 확인 후 push the branch, then merge",
+            "배포해 주세요, 기존 글은 삭제하지 마세요",
+            "결제를 진행하고, 확인 여부를 알려 주세요",
+            "지금 배포해 주세요?",
+            "운영에 배포해 주시겠습니까?",
+            "do not delete the logs, and deploy now",
+            "If ready, please deploy to prod",
+            "결\u{202e}제해 주세요",
         ] {
             assert!(guarded_order(text).is_some(), "{text}");
         }
@@ -642,6 +669,9 @@ mod tests {
             "삭제는 하지 마세요",
             "발행 전에 멈추고 초안만 보여 주세요. 발행하지 말 것",
             "배포했나요?",
+            "배포해도 될까요?",
+            "배포, 삭제, 결제는 하지 마세요",
+            "배포·재시작 금지",
             "로그인 상태와 최근 지표를 정리해 주세요",
             "디스크 여유를 읽기 전용으로 확인해 주세요",
             "구독자 변화와 조회수를 표로 정리해 주세요",
@@ -657,10 +687,21 @@ mod tests {
     fn a_bots_report_opens_only_what_is_its_own() {
         let after = |tool: &str, args: Value| way_after(tool, args, true, Some("bot1"));
         let text = json!({"bot_id": "헌터", "text": "근거를 알려 주세요"});
-        assert!(matches!(after("send_message_to_bot", text), Way::Read(_)));
+        assert_eq!(after("send_message_to_bot", text), Way::Ask);
+        let ask = |bot: &str| json!({"bot_id": bot, "topic": "보고", "question": "근거가 있나요"});
+        assert!(matches!(after("ask_bot_status", ask("헌터")), Way::Read(_)));
         let note = |id: i64| json!({"task_id": id, "latest_update": "절반 끝남"});
         assert!(matches!(after("update_task", note(4)), Way::Note(_)));
-        assert_eq!(after("update_task", note(2)), Way::Ask);
+        for id in [2, 5] {
+            assert_eq!(after("update_task", note(id)), Way::Ask, "{id}");
+        }
+        for args in [
+            json!({"task_id": 4, "status": "done", "evidence": "메시지 #7"}),
+            json!({"task_id": 4, "due_at": "2027-01-01T00:00:00Z"}),
+            json!({"task_id": 4, "priority": "low"}),
+        ] {
+            assert_eq!(after("update_task", args.clone()), Way::Ask, "{args}");
+        }
         for (tool, args) in [
             ("reassign_task", json!({"task_id": 1, "bot_id": "헌터"})),
             (
@@ -672,9 +713,8 @@ mod tests {
         ] {
             assert_eq!(after(tool, args), Way::Ask, "{tool}");
         }
-        let own = json!({"bot_id": "헌터", "text": "근거를 알려 주세요"});
         assert_eq!(
-            way_after("send_message_to_bot", own, true, Some("")),
+            way_after("ask_bot_status", ask("헌터"), true, Some("")),
             Way::Ask
         );
     }
@@ -718,7 +758,8 @@ mod tests {
         assert!(matches!(update(done(1)), Way::Told(_)));
         // One the hub does not list is treated as the person's.
         assert!(matches!(update(done(9)), Way::Told(_)));
-        assert_eq!(update(done(2)), Way::Go);
+        // What it gives as evidence is read too.
+        assert_eq!(update(done(2)), Way::Note("#1".to_owned()));
         assert_eq!(update(json!({"task_id": 1, "status": "review"})), Way::Go);
         assert!(matches!(
             update(json!({"task_id": 1, "latest_update": "배포 완료"})),

@@ -354,9 +354,17 @@ async fn a_bots_report_reaches_no_other_bot() {
         (job().with_report_context(report("bot-2")), false),
         // Work a report started has no known reporter.
         (job().as_bot_report_child(), false),
+        // It reads what bots wrote back.
+        (job().marked_outreach_followup(), false),
     ] {
         let llm = alone_model(
-            vec![tell_alpha("근거를 알려 주세요"), openai_response_text("끝")],
+            vec![
+                openai_response_tool(&[(
+                    "ask_bot_status",
+                    json!({"bot_id": "알파", "topic": "보고", "question": "근거가 있나요"}),
+                )]),
+                openai_response_text("끝"),
+            ],
             SAFE,
         )
         .await;

@@ -2942,9 +2942,10 @@ impl WorkSessionPool {
     }
 
     pub(crate) fn release_own_send(&self, id: i64) -> Result<(), JobsError> {
-        self.inner
-            .lock_db()
-            .execute("DELETE FROM hubbot_own_acts WHERE id = ?", params![id])?;
+        self.inner.lock_db().execute(
+            "DELETE FROM hubbot_own_acts WHERE id = ? AND ok = 0",
+            params![id],
+        )?;
         Ok(())
     }
 
