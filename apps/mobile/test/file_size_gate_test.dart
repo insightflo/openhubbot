@@ -20,7 +20,7 @@ const Map<String, int> kLegacyLineCaps = <String, int>{
   'lib/screens/hubs_tab.dart': 4520,
   'lib/screens/bot_schedule_view.dart': 3579,
   'lib/screens/chat_room/chat_room_sheets.dart': 3664,
-  'lib/screens/hubbot_ops_sheet.dart': 3633,
+  'lib/screens/hubbot_ops_sheet.dart': 3225,
   'lib/screens/chat_room/chat_room_timeline.dart': 3579,
   'lib/services/hub_api_client.dart': 3257,
   'lib/screens/chat_room/chat_room_inspector_sheet.dart': 2833,

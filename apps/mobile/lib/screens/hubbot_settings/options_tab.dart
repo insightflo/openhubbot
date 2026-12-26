@@ -56,7 +56,16 @@ extension _HubBotSettingsOptionsPart on _HubBotSettingsSheetState {
           ),
           onPressed: _busy
               ? null
-              : () => showHubBotOpsSheet(context, _controller),
+              : () => showHubBotOpsSheet(
+                  context,
+                  _controller,
+                  onOpenRoom: (roomId, {approvalId}) => openHubBotOpsRoom(
+                    Navigator.of(context),
+                    _controller,
+                    roomId,
+                    approvalId: approvalId,
+                  ),
+                ),
           icon: const Icon(Icons.hub_outlined, size: 17),
           label: Text(
             s.t('운영 센터 열기', 'Open operations center'),
