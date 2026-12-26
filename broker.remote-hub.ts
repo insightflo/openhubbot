@@ -1700,11 +1700,29 @@ interface HubBotCoalesceBuffer {
   scopeRoomId: string;
   parts: string[];
   latestMessageId: number;
+  quotedText: string | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
 /** Rapid human chat bubbles are merged per senderId before a single turn fires. */
 const hubBotCoalesceBuffers = new Map<string, HubBotCoalesceBuffer>();
+
+/** How a person answered one of HubBot's own cards, told to the engine as data. */
+interface HubBotApprovalDecision {
+  id: number;
+  approved: boolean;
+  options: string[];
+  /** The person added words of their own, which may change the terms. */
+  note: boolean;
+}
+
+/** The HubBot message a person answers: a button press quotes the card it is on. */
+function quotedHubBotText(replyToId: number | null): string | null {
+  if (!replyToId) return null;
+  const row = db.query("SELECT from_id, text FROM messages WHERE id = ?").get(replyToId) as
+    { from_id: string; text: string | null } | null;
+  return row?.from_id === HUBBOT_ID ? row.text ?? null : null;
+}
 
 function isHubBotInstantReplyText(text: string): boolean {
   if (text.startsWith("/")) return true;
@@ -1722,6 +1740,7 @@ function dispatchHubBotCoalescedTurn(senderId: string): void {
     userMessageId: buffer.latestMessageId,
     voiceCall: false,
     scopeRoomId: buffer.scopeRoomId,
+    quotedText: buffer.quotedText,
   });
 }
 
@@ -1759,6 +1778,8 @@ function handleHubBotSendMessage(input: {
   reply_to_id: number | null;
   source_room_id?: string | null;
   voice_call?: boolean;
+  /** Set only by the approval decision path; never read from a request body. */
+  approval_decision?: HubBotApprovalDecision;
 }): {
   ok: boolean;
   error?: string;
@@ -1805,14 +1826,18 @@ function handleHubBotSendMessage(input: {
   // mode for this turn (see processHubBotTurn).
   const voiceCall = input.voice_call === true;
   flushOtherHubBotCoalesceSenders(senderId);
-  if (voiceCall || HUBBOT_INPUT_COALESCE_MS === 0 || isHubBotInstantReplyText(text)) {
+  if (voiceCall || HUBBOT_INPUT_COALESCE_MS === 0 || input.approval_decision || isHubBotInstantReplyText(text)) {
     // Bypass the debounce entirely. Any pending same-sender burst is cleared
     // (timer cancelled) so a later timer can never fire out-of-order behind
     // this immediate turn; another sender's pending burst is flushed first so
     // turn order still follows arrival order.
     flushOtherHubBotCoalesceSenders(senderId);
     cancelHubBotCoalesceBuffer(senderId);
-    void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall, scopeRoomId });
+    void processHubBotTurn({
+      senderId, text, userMessageId: id, voiceCall, scopeRoomId,
+      quotedText: quotedHubBotText(input.reply_to_id),
+      approvalDecision: input.approval_decision,
+    });
     return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
   }
   const buffer = hubBotCoalesceBuffers.get(senderId);
@@ -1825,6 +1850,8 @@ function handleHubBotSendMessage(input: {
   if (existing) {
     existing.parts.push(text);
     existing.latestMessageId = id;
+    // Several bubbles are a request of their own, not an answer to one card.
+    existing.quotedText = null;
     if (existing.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
       dispatchHubBotCoalescedTurn(senderId);
     } else {
@@ -1836,6 +1863,7 @@ function handleHubBotSendMessage(input: {
       scopeRoomId,
       parts: [text],
       latestMessageId: id,
+      quotedText: quotedHubBotText(input.reply_to_id),
       timer: null,
     });
     scheduleHubBotCoalesceFlush(senderId);
@@ -4136,7 +4164,7 @@ async function processHubBotBotReport(input: {
   } catch { /* a relay failure must never break the bot's message path */ }
 }
 
-async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null }): Promise<void> {
+async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null; quotedText?: string | null; approvalDecision?: HubBotApprovalDecision }): Promise<void> {
   // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
   // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
   // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
@@ -4167,6 +4195,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           (row) => !(typeof input.userMessageId === "number" && input.userMessageId > 0 && row.id === input.userMessageId),
         ).slice(-24),
         scope_room_id: roomId,
+        quoted_text: input.quotedText ?? null,
+        approval_decision: input.approvalDecision ?? null,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;
       let failureReason = "";
@@ -11781,6 +11811,14 @@ function applyHumanApprovalDecision(
       attachments: [],
       reply_to_id: approval.relay_message_id,
       source_room_id: finalReplyRoomId,
+      approval_decision: {
+        id: approval.id,
+        approved: input.decision === "approved",
+        options: approvedOptions(approval, selectedOption),
+        note: Boolean(input.note)
+          || Boolean(typeof approval.answers?.other_text === "string" && approval.answers.other_text.trim())
+          || approval.fields.length > 0,
+      },
     });
     if (hubBotResult.ok && typeof hubBotResult.message_id === "number") {
       // Match the legacy row: the decision itself never counts as unanswered.
@@ -11805,6 +11843,13 @@ function applyHumanApprovalDecision(
   );
   notifyMessage(approval.requester_id, replyId);
   return { ok: true, status: 200, approval, message_id: replyId };
+}
+
+/** The choices the person picked on a card, in the card's own words. */
+function approvedOptions(approval: HumanApprovalPublic, selectedOption: string): string[] {
+  const picked = approval.answers?.selected_options;
+  if (Array.isArray(picked)) return picked.map((entry) => String(entry));
+  return selectedOption ? [selectedOption] : [];
 }
 
 function cancelForbiddenResponse(): Response {

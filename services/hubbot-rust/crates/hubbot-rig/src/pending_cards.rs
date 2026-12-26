@@ -1,0 +1,539 @@
+//! Confirmation cards that wait for the person.
+//!
+//! A card used to live in memory for ten minutes, one per person: a newer card
+//! silently took its place, a restart dropped it, and a press on an old card
+//! ran whichever card was newest. Now every card is stored, a press runs the
+//! card it was made on, each card runs once, and one that nobody pressed is
+//! still there for the next briefing.
+
+use std::collections::HashSet;
+
+use crate::engine::PendingBatch;
+use crate::jobs::{ConfirmCardRow, JobsError, WorkSessionPool};
+use crate::tools::HubBotAction;
+
+/// How long a card can be pressed.
+pub(crate) const CARD_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+/// A bare "네" this soon after a card means that card.
+const FRESH_MS: u64 = 10 * 60 * 1000;
+/// Closed cards are kept this long, so a late press gets a true answer.
+const KEEP_MS: u64 = 7 * CARD_LIFETIME_MS;
+/// Below this share of common letter pairs two texts are about different things.
+const SAME_TEXT: f64 = 0.45;
+/// What a card says before its buttons.
+const CARD_MARK: &str = "실행 전 확인이 필요합니다";
+
+const OPEN: &str = "open";
+const DONE: &str = "done";
+const CANCELLED: &str = "cancelled";
+const REPLACED: &str = "replaced";
+
+pub(crate) const ALREADY_RUN: &str = "이 카드는 이미 실행했습니다. 다시 실행하지 않았습니다.";
+pub(crate) const ALREADY_CANCELLED: &str = "이 카드는 이미 취소했습니다. 실행하지 않았습니다.";
+pub(crate) const REPLACED_OPEN: &str =
+    "같은 일을 고쳐 올린 더 새 카드가 있어 이 카드는 실행하지 않았습니다. 새 카드에서 눌러 주세요.";
+pub(crate) const REPLACED_DONE: &str =
+    "같은 일을 고쳐 올린 새 카드로 이미 처리했습니다. 다시 실행하지 않았습니다.";
+
+/// What a message does to the cards.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Press {
+    /// Run this card; it is closed already, so nothing else can run it.
+    Run(Box<PendingBatch>),
+    /// The pressed card has nothing left to run.
+    Settled(&'static str),
+    /// A card we no longer hold: what it was going to do.
+    Forgotten(String),
+    /// Not about a card.
+    None,
+}
+
+/// The cards of one engine, kept in its job database.
+#[derive(Clone, Copy)]
+pub(crate) struct Cards<'a>(pub &'a WorkSessionPool);
+
+struct Stored {
+    row: ConfirmCardRow,
+    batch: PendingBatch,
+}
+
+impl Cards<'_> {
+    fn all(&self) -> Vec<Stored> {
+        let rows = self.0.list_confirm_cards().unwrap_or_else(|error| {
+            tracing::error!(%error, "stored confirmation cards could not be read");
+            Vec::new()
+        });
+        rows.into_iter()
+            .filter_map(|row| {
+                let batch = serde_json::from_str(&row.payload_json).ok()?;
+                Some(Stored { row, batch })
+            })
+            .collect()
+    }
+
+    /// Store a new card. Open cards of this person about the same matter are
+    /// replaced by it; cards about anything else stay as they are.
+    pub(crate) fn stage(&self, batch: &PendingBatch) -> Result<(), JobsError> {
+        let now = batch.created_at_ms;
+        self.0
+            .drop_confirm_cards_before(now.saturating_sub(KEEP_MS) as i64)?;
+        for card in self.all() {
+            if card.row.state == OPEN
+                && card.row.sender_id == batch.sender_id
+                && card.row.approval_id.is_none()
+                && same_matter(&card.batch.actions, &batch.actions)
+            {
+                self.0
+                    .close_confirm_card(&card.row.id, REPLACED, Some(&batch.id))?;
+            }
+        }
+        self.insert(batch, None)
+    }
+
+    /// Store what the choices of a decision card run when it is approved.
+    pub(crate) fn bind(&self, approval_id: i64, batches: &[PendingBatch]) -> Result<(), JobsError> {
+        batches
+            .iter()
+            .try_for_each(|batch| self.insert(batch, Some(approval_id)))
+    }
+
+    fn insert(&self, batch: &PendingBatch, approval_id: Option<i64>) -> Result<(), JobsError> {
+        self.0.insert_confirm_card(&ConfirmCardRow {
+            id: batch.id.clone(),
+            sender_id: batch.sender_id.clone(),
+            approval_id,
+            state: OPEN.to_owned(),
+            replaced_by: None,
+            payload_json: serde_json::to_string(batch)
+                .map_err(|error| JobsError::Validation(error.to_string()))?,
+            created_at_ms: batch.created_at_ms as i64,
+        })
+    }
+
+    fn claim(&self, id: &str, state: &str) -> bool {
+        self.0
+            .close_confirm_card(id, state, None)
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "confirmation card could not be claimed");
+                false
+            })
+    }
+
+    /// A "yes" from `sender`: `quoted` is the card it was pressed on, `last` the
+    /// newest line HubBot wrote in the room. `plain` marks the exact words of
+    /// the button; any other yes counts only right under its card.
+    pub(crate) fn confirm(
+        &self,
+        sender: &str,
+        plain: bool,
+        quoted: Option<&str>,
+        last: Option<&str>,
+        now: u64,
+    ) -> Press {
+        self.press(sender, plain, quoted, last, now, DONE)
+    }
+
+    pub(crate) fn cancel(
+        &self,
+        sender: &str,
+        quoted: Option<&str>,
+        last: Option<&str>,
+        now: u64,
+    ) -> Press {
+        self.press(sender, true, quoted, last, now, CANCELLED)
+    }
+
+    fn press(
+        &self,
+        sender: &str,
+        plain: bool,
+        quoted: Option<&str>,
+        last: Option<&str>,
+        now: u64,
+        to: &str,
+    ) -> Press {
+        let mut cards: Vec<Stored> = self
+            .all()
+            .into_iter()
+            .filter(|card| card.row.sender_id == sender && card.row.approval_id.is_none())
+            .collect();
+        let quoted = quoted.filter(|text| is_card(text));
+        let Some(quoted) = quoted else {
+            // Only the newest card: a second "네" must not reach an older one.
+            let Some(card) = cards.pop().filter(|card| card.row.state == OPEN) else {
+                return Press::None;
+            };
+            let age = now.saturating_sub(card.batch.created_at_ms);
+            let right_under = last.is_some_and(|line| shows(line, &card.batch.preview));
+            return if (right_under && age < CARD_LIFETIME_MS || plain && age < FRESH_MS)
+                && self.claim(&card.row.id, to)
+            {
+                Press::Run(Box::new(card.batch))
+            } else {
+                Press::None
+            };
+        };
+        let mut shown: Vec<Stored> = Vec::new();
+        let mut rest: Vec<Stored> = Vec::new();
+        for card in cards {
+            if shows(quoted, &card.batch.preview) {
+                shown.push(card);
+            } else {
+                rest.push(card);
+            }
+        }
+        // The same words can stand on two cards; the open one is meant.
+        let open = shown.iter().rposition(|card| card.row.state == OPEN);
+        let Some(card) = open
+            .map(|index| shown.remove(index))
+            .or_else(|| shown.pop())
+        else {
+            return Press::Forgotten(card_body(quoted));
+        };
+        if now.saturating_sub(card.batch.created_at_ms) >= CARD_LIFETIME_MS
+            && card.row.state == OPEN
+        {
+            return Press::Forgotten(card_body(quoted));
+        }
+        match card.row.state.as_str() {
+            OPEN if self.claim(&card.row.id, to) => Press::Run(Box::new(card.batch)),
+            OPEN | DONE => Press::Settled(ALREADY_RUN),
+            CANCELLED => Press::Settled(ALREADY_CANCELLED),
+            _ => {
+                let newer_open = card.row.replaced_by.as_deref().is_some_and(|id| {
+                    rest.iter()
+                        .chain(&shown)
+                        .any(|other| other.row.id == id && other.row.state == OPEN)
+                });
+                Press::Settled(if newer_open {
+                    REPLACED_OPEN
+                } else {
+                    REPLACED_DONE
+                })
+            }
+        }
+    }
+
+    /// The actions bound to the approved choices of a decision card, each set
+    /// at most once. `run` is false when the person changed the terms: then the
+    /// bound actions are dropped and nothing runs by itself.
+    pub(crate) fn approve(
+        &self,
+        approval_id: i64,
+        chosen: &[String],
+        run: bool,
+    ) -> Vec<PendingBatch> {
+        let chosen: HashSet<&str> = chosen.iter().map(|option| option.trim()).collect();
+        let mut approved = Vec::new();
+        for card in self.all() {
+            if card.row.approval_id != Some(approval_id) || card.row.state != OPEN {
+                continue;
+            }
+            let picked = card
+                .batch
+                .option
+                .as_deref()
+                .is_none_or(|option| chosen.contains(option.trim()));
+            if run && picked {
+                if self.claim(&card.row.id, DONE) {
+                    approved.push(card.batch);
+                }
+            } else {
+                self.claim(&card.row.id, CANCELLED);
+            }
+        }
+        approved
+    }
+
+    /// Open cards that have waited at least `min_age` and can still be pressed.
+    pub(crate) fn waiting(&self, now: u64, min_age: u64) -> Vec<PendingBatch> {
+        self.all()
+            .into_iter()
+            .filter(|card| card.row.state == OPEN && card.row.approval_id.is_none())
+            .filter(|card| {
+                (min_age..CARD_LIFETIME_MS).contains(&now.saturating_sub(card.batch.created_at_ms))
+            })
+            .map(|card| card.batch)
+            .collect()
+    }
+}
+
+/// Whether `text` is one of our confirmation cards.
+pub(crate) fn is_card(text: &str) -> bool {
+    text.trim_start().starts_with("🔎") && text.contains(CARD_MARK)
+}
+
+/// A card's text without its buttons, on one line.
+fn card_body(text: &str) -> String {
+    text.split("[선택지]")
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `line` is the message that shows `preview`. A long card is cut when
+/// a detached turn posts it, so a cut line still counts.
+fn shows(line: &str, preview: &str) -> bool {
+    if !is_card(line) {
+        return false;
+    }
+    let (line, preview) = (card_body(line), card_body(preview));
+    line == preview || {
+        let cut = line.trim_end_matches('…').trim_end();
+        cut.chars().count() >= 400 && preview.starts_with(cut)
+    }
+}
+
+/// Whether two cards are about the same matter: one action of each has the same
+/// tool, the same target and, when it carries text, much the same text.
+fn same_matter(old: &[HubBotAction], new: &[HubBotAction]) -> bool {
+    old.iter()
+        .any(|left| new.iter().any(|right| same_action(left, right)))
+}
+
+fn same_action(left: &HubBotAction, right: &HubBotAction) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.tool_name() != right.tool_name() {
+        return false;
+    }
+    let (left, right) = (parts(left), parts(right));
+    left.0 == right.0 && (left.1.is_empty() && right.1.is_empty() || alike(&left.1, &right.1))
+}
+
+/// An action split into what it points at (ids, short names) and what it says.
+fn parts(action: &HubBotAction) -> (Vec<(String, String)>, String) {
+    const TARGETS: [&str; 14] = [
+        "task_id",
+        "bot_id",
+        "bot_ids",
+        "peer_id",
+        "from_peer_id",
+        "host_id",
+        "agent_id",
+        "room_id",
+        "routine_id",
+        "approval_id",
+        "mission_id",
+        "id",
+        "id_or_slug",
+        "slug",
+    ];
+    const TEXTS: [&str; 6] = ["text", "title", "name", "rule", "prompt", "question"];
+    let value = serde_json::to_value(action).unwrap_or_default();
+    let mut targets = Vec::new();
+    let mut says = String::new();
+    for (key, field) in value.as_object().into_iter().flatten() {
+        if TARGETS.contains(&key.as_str()) && !field.is_null() {
+            targets.push((key.clone(), field.to_string().to_lowercase()));
+        } else if TEXTS.contains(&key.as_str())
+            && let Some(text) = field.as_str()
+        {
+            says.push_str(text);
+            says.push(' ');
+        }
+    }
+    (targets, says)
+}
+
+fn alike(left: &str, right: &str) -> bool {
+    let pairs = |text: &str| -> HashSet<(char, char)> {
+        let letters: Vec<char> = text
+            .to_lowercase()
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .collect();
+        letters.windows(2).map(|pair| (pair[0], pair[1])).collect()
+    };
+    let (left, right) = (pairs(left), pairs(right));
+    let smaller = left.len().min(right.len());
+    smaller > 0 && left.intersection(&right).count() as f64 / smaller as f64 >= SAME_TEXT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool() -> WorkSessionPool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hubbot-cards-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        WorkSessionPool::new(dir.join("jobs.db"), 1, |_| {}).unwrap()
+    }
+
+    fn message(bot: &str, text: &str) -> HubBotAction {
+        HubBotAction::SendMessageToBot {
+            bot_id: bot.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    fn done(task_id: i64) -> HubBotAction {
+        serde_json::from_value(
+            serde_json::json!({"type": "update_task", "task_id": task_id, "status": "done"}),
+        )
+        .unwrap()
+    }
+
+    fn card(id: &str, at: u64, action: HubBotAction) -> PendingBatch {
+        PendingBatch {
+            id: id.to_owned(),
+            sender_id: "ceo".to_owned(),
+            room_id: "direct:hubbot".to_owned(),
+            preview: format!(
+                "🔎 {CARD_MARK}.\n{}\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+                serde_json::to_string(&action).unwrap()
+            ),
+            actions: vec![action],
+            created_at_ms: at,
+            ..PendingBatch::default()
+        }
+    }
+
+    fn ran(press: Press) -> String {
+        match press {
+            Press::Run(batch) => batch.id,
+            other => panic!("nothing ran: {other:?}"),
+        }
+    }
+
+    const HOUR: u64 = 60 * 60 * 1000;
+
+    #[test]
+    fn the_pressed_card_runs_not_the_newest_one() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        let first = card("a", 1, message("헌터", "디스크 여유를 확인해 줘"));
+        let second = card("b", 2, message("맥대표", "블로그 초안을 정리해 줘"));
+        cards.stage(&first).unwrap();
+        cards.stage(&second).unwrap();
+        assert_eq!(
+            ran(cards.confirm("ceo", true, Some(&first.preview), None, 5 * HOUR)),
+            "a"
+        );
+        assert_eq!(
+            cards.confirm("ceo", true, Some(&first.preview), None, 5 * HOUR),
+            Press::Settled(ALREADY_RUN)
+        );
+        assert_eq!(
+            ran(cards.confirm("ceo", true, Some(&second.preview), None, 6 * HOUR)),
+            "b"
+        );
+    }
+
+    #[test]
+    fn a_reworded_card_replaces_the_one_before_it() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        let old = card(
+            "a",
+            1,
+            message("맥대표", "스튜디오 심층 지표 수집 지시, 최근 28일"),
+        );
+        let new = card(
+            "b",
+            2,
+            message(
+                "맥대표",
+                "스튜디오 심층 지표 수집 지시, 최근 28일과 표 하나",
+            ),
+        );
+        let other = card("c", 3, message("맥대표", "디스크 정리 후보를 찾아 줘"));
+        for item in [&old, &new, &other] {
+            cards.stage(item).unwrap();
+        }
+        let press = |item: &PendingBatch| cards.confirm("ceo", true, Some(&item.preview), None, 9);
+        assert_eq!(press(&old), Press::Settled(REPLACED_OPEN));
+        assert_eq!(ran(press(&new)), "b");
+        assert_eq!(press(&old), Press::Settled(REPLACED_DONE));
+        assert_eq!(ran(press(&other)), "c");
+    }
+
+    #[test]
+    fn a_bare_yes_reaches_only_the_newest_card_right_after_it() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        cards.stage(&card("a", 1, done(7))).unwrap();
+        let newest = card("b", 2, done(8));
+        cards.stage(&newest).unwrap();
+        let yes = |plain, last, now| cards.confirm("ceo", plain, None, last, now);
+        assert_eq!(yes(false, Some("다른 이야기입니다"), 9), Press::None);
+        assert_eq!(yes(true, None, HOUR), Press::None);
+        assert_eq!(cards.confirm("other", true, None, None, 9), Press::None);
+        assert_eq!(ran(yes(false, Some(&newest.preview), HOUR)), "b");
+        // The older card is still open, but this "yes" was not about it.
+        assert_eq!(yes(true, None, 9), Press::None);
+        assert_eq!(cards.waiting(HOUR, 0).len(), 1);
+    }
+
+    #[test]
+    fn cards_survive_a_restart_and_go_after_a_day() {
+        let dir = std::env::temp_dir().join(format!("hubbot-cards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jobs.db");
+        let item = card("a", 1, done(7));
+        Cards(&WorkSessionPool::new(&path, 1, |_| {}).unwrap())
+            .stage(&item)
+            .unwrap();
+        let pool = WorkSessionPool::new(&path, 1, |_| {}).unwrap();
+        let cards = Cards(&pool);
+        assert!(matches!(
+            cards.confirm("ceo", true, Some(&item.preview), None, 25 * HOUR),
+            Press::Forgotten(_)
+        ));
+        assert_eq!(
+            ran(cards.confirm("ceo", true, Some(&item.preview), None, 23 * HOUR)),
+            "a"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_approval_runs_only_what_its_choice_says_and_only_once() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        for (id, option) in [("a", "정리"), ("b", "보류")] {
+            let mut item = card(id, 1, message("헌터", id));
+            item.option = Some(option.to_owned());
+            cards.bind(96, &[item]).unwrap();
+        }
+        // A bound set is not a card anyone can press or that waits for a press.
+        assert_eq!(cards.confirm("ceo", true, None, None, 2), Press::None);
+        assert!(cards.waiting(HOUR, 0).is_empty());
+        let picked = vec!["정리".to_owned()];
+        assert!(cards.approve(95, &picked, true).is_empty());
+        let ids: Vec<String> = cards
+            .approve(96, &picked, true)
+            .into_iter()
+            .map(|batch| batch.id)
+            .collect();
+        assert_eq!(ids, ["a"]);
+        assert!(cards.approve(96, &picked, true).is_empty());
+        assert!(cards.approve(96, &["보류".to_owned()], true).is_empty());
+    }
+
+    #[test]
+    fn changed_terms_run_nothing() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        cards.bind(5, &[card("a", 1, done(7))]).unwrap();
+        assert!(cards.approve(5, &[], false).is_empty());
+        assert!(cards.approve(5, &[], true).is_empty());
+    }
+
+    #[test]
+    fn a_cut_card_still_counts_and_a_look_alike_does_not() {
+        let long = card("a", 1, message("헌터", &"가나다라마바사 ".repeat(120)));
+        let cut: String = long.preview.chars().take(600).collect::<String>() + "…";
+        assert!(shows(&cut, &long.preview));
+        assert!(!shows("실행 전 확인이 필요합니다", &long.preview));
+        assert!(!shows(&card("b", 1, done(1)).preview, &long.preview));
+    }
+}

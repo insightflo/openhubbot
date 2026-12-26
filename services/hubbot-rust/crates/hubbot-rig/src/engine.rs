@@ -52,6 +52,8 @@ use crate::llm::{
     record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::new_work;
+use crate::on_approve::{self, OnApprove};
+use crate::pending_cards::{Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::schedule_followups::{
     SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT, ScheduleFollowupsResponse, parse_schedule_followups,
@@ -651,7 +653,6 @@ const KOREAN_PROMISE_RETRY_PROMPT: &str = "방금 응답은 실제 도구를 호
 const ENGLISH_NARRATION_FOREGROUND_FALLBACK: &str = "죄송합니다. 필요한 확인을 끝까지 완료하지 못했습니다. 실제 확인이 끝나지 않은 상태라 결과를 확정해 보고드릴 수 없습니다.";
 const ENGLISH_NARRATION_BACKGROUND_ERROR: &str =
     "모델이 도구 실행 없이 영문 중간 문구만 반환했습니다";
-const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 /// How long a confirmed card waits for a bot it added before HubBot holds the
 /// bot's work itself. Hosts pick up a new bot on their next contact.
 const NEW_BOT_WAIT: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 60_000 });
@@ -714,7 +715,8 @@ pub enum EngineError {
 }
 
 /// One pending multi-action confirmation batch.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PendingBatch {
     pub id: String,
     pub sender_id: String,
@@ -728,13 +730,21 @@ pub struct PendingBatch {
     pub summary: String,
     pub preview: String,
     pub created_at_ms: u64,
-    pub expires_at_ms: u64,
+    /// The choice of a decision card that runs this batch; `None` runs it on
+    /// any approval of that card.
+    pub option: Option<String>,
 }
 
-impl PendingBatch {
-    fn expired(&self, now_ms: u64) -> bool {
-        now_ms >= self.expires_at_ms
-    }
+/// How the person answered a decision card, told by the broker as data.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalDecision {
+    pub id: i64,
+    pub approved: bool,
+    /// The choices the person picked, in the card's own words.
+    pub options: Vec<String>,
+    /// The person added words of their own, which may change the terms.
+    pub note: bool,
 }
 
 /// Result of a confirmed card whose turn carries on (see `new_work`).
@@ -793,6 +803,11 @@ pub struct HubBotTurnRequest {
     /// sender identity or from mixed-room rows.
     #[serde(default)]
     pub scope_room_id: Option<String>,
+    /// The HubBot message this one answers, such as the card whose button was
+    /// pressed.
+    pub quoted_text: Option<String>,
+    /// Set when this message is the decision on one of HubBot's own cards.
+    pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
     #[serde(skip)]
     pub carried_on: Option<new_work::CarryOn>,
@@ -1176,6 +1191,81 @@ pub fn is_confirm_text(text: &str) -> bool {
             | "좋아"
             | "go"
     )
+}
+
+/// A yes in everyday words. It counts only right under the card it answers.
+fn is_yes_text(text: &str) -> bool {
+    const YES: [&str; 14] = [
+        "그렇게해줘",
+        "그렇게해",
+        "오케이",
+        "그래요",
+        "그래",
+        "넵",
+        "넹",
+        "예",
+        "네",
+        "응",
+        "어",
+        "ㅇㅇ",
+        "ㅇㅋ",
+        "ok",
+    ];
+    const GO: [&str; 6] = [
+        "해줘",
+        "승인",
+        "승인해",
+        "바로실행",
+        "바로실행해",
+        "바로진행해",
+    ];
+    // "응?" asks back.
+    if text.contains(['?', '？']) {
+        return false;
+    }
+    let compact = compact_control_text(text);
+    let compact = compact.as_str();
+    GO.contains(&compact)
+        || YES.iter().any(|yes| {
+            compact
+                .strip_prefix(yes)
+                .is_some_and(|rest| rest.is_empty() || GO.contains(&rest) || is_confirm_text(rest))
+        })
+}
+
+/// The newest line of the room, when HubBot wrote it.
+fn last_hubbot_line(rows: &[Value]) -> Option<&str> {
+    let row = rows.last().filter(|row| history_row_is_assistant(row))?;
+    row.get("content")
+        .or_else(|| row.get("text"))
+        .and_then(Value::as_str)
+}
+
+/// The turn after an approval ran what its card showed.
+fn approved_request(decision: &str, original: &str, result: &str) -> String {
+    let original = original.trim();
+    let mut out = decision.trim().to_owned();
+    if !original.is_empty() {
+        out.push_str("\n\n[이 결정 카드를 올릴 때 하던 일]\n");
+        out.push_str(&clip_chars(original, 1_200));
+    }
+    out.push_str("\n\n[승인과 함께 이미 실행한 일]\n");
+    out.push_str(result.trim());
+    out.push_str("\n\n[이어서 할 일]\n위 일은 끝났으니 같은 도구를 다시 부르지 마세요. 실패한 단계가 있으면 이유를 고쳐 다시 부르고, 승인된 일에서 남은 단계가 있으면 지금 이어서 하세요. 남은 것이 없으면 도구 없이 결과를 한 문장으로 알리세요.");
+    out
+}
+
+/// A card that ran, what is left of its request, and the text the turn goes on
+/// with.
+type Followed = (TurnExecutionOutput, new_work::CarryOn, String);
+
+/// What a message means for the confirmation cards.
+enum CardAnswer {
+    Run(Box<PendingBatch>),
+    Say(String),
+    /// Nothing ran; the turn goes on with this text instead.
+    Ask(String),
+    None,
 }
 
 /// Whether the user reply cancels a staged batch.
@@ -5798,6 +5888,25 @@ impl JobActionHandler for EngineJobActionHandler {
             .map_err(|error| format!("백그라운드 작업 취소 실패: {error}"))?;
         Ok(json!({"job": job, "job_id": job_id}))
     }
+
+    fn bind_on_approve(
+        &self,
+        approval_id: i64,
+        title: &str,
+        summary: Option<&str>,
+        bound: &[OnApprove],
+    ) -> Result<(), String> {
+        let cards = on_approve::batches(
+            approval_id,
+            &format!("{}\n{}", title.trim(), summary.unwrap_or_default().trim()),
+            self.source_room_id.as_deref().unwrap_or(HUBBOT_ROOM_ID),
+            bound,
+            now_ms(),
+        );
+        Cards(&self.runtime.pool)
+            .bind(approval_id, &cards)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Live telemetry for the Rust-owned routine scheduler loop exposed on `/health`.
@@ -5844,7 +5953,6 @@ pub struct HubBotEngine {
     http: reqwest::Client,
     pool: WorkSessionPool,
     foreground: Arc<Mutex<HashMap<String, ForegroundSlot>>>,
-    pending_batches: Arc<Mutex<HashMap<String, PendingBatch>>>,
     recent_executed_outreach: Arc<Mutex<ExecutedOutreachMap>>,
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
     /// Coalescing buffers partitioned by (bot_id, origin_room_id) so reports
@@ -6170,7 +6278,6 @@ impl HubBotEngine {
             live_turns,
             progress_heartbeat: HeartbeatSettings::from_env(),
             foreground: Arc::new(Mutex::new(HashMap::new())),
-            pending_batches: Arc::new(Mutex::new(HashMap::new())),
             recent_executed_outreach: Arc::new(Mutex::new(HashMap::new())),
             bot_reports: Arc::new(Mutex::new(VecDeque::new())),
             bot_report_coalesce: Arc::new(Mutex::new(HashMap::new())),
@@ -7526,11 +7633,19 @@ impl HubBotEngine {
                 {
                     Ok(Ok(listed)) => {
                         briefing_item_ids = listed.items.iter().map(|item| item.id).collect();
-                        format_pending_briefing_items_block(
+                        let items = format_pending_briefing_items_block(
                             &listed.items,
                             listed.overflow_count,
                             listed.total_pending,
-                        )
+                        );
+                        let now = now_ms();
+                        let cards =
+                            waiting_cards_block(&Cards(&self.pool).waiting(now, CARD_LEFT_MS), now);
+                        [items, cards]
+                            .into_iter()
+                            .filter(|block| !block.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, routine_id = meta.id, "failed to fetch briefing queue items");
@@ -7745,7 +7860,7 @@ impl HubBotEngine {
                             tool_name: call.name.clone(),
                             content: json!({
                                 "ok": false,
-                                "error": denial_message(&action, &peers),
+                                "error": unattended_denial(&action, &peers),
                             })
                             .to_string(),
                             is_error: true,
@@ -7787,6 +7902,22 @@ impl HubBotEngine {
                     }
                     record_shared_tool_calls(&usage, 1);
                     let tool_start = trace_elapsed_ms(&trace);
+                    let handler = EngineJobActionHandler {
+                        runtime: BackgroundRuntime {
+                            broker: Arc::clone(&self.broker),
+                            pool: self.pool.clone(),
+                            config: context.config.clone(),
+                            extended_tools: self.extended_tools,
+                            outreach_followups: self.outreach_followup_state(),
+                            defect_sink: self.defect_sink.clone(),
+                            heartbeat: self.progress_heartbeat,
+                            llm_cooldowns: Arc::clone(&self.llm_cooldowns),
+                        },
+                        batch_id: None,
+                        source_room_id: Some(report_room_id.clone()),
+                        requested_by: None,
+                        bot_report_origin: false,
+                    };
                     let (result, not_executed) = run_journaled(
                         journal.as_mut(),
                         &action,
@@ -7796,7 +7927,7 @@ impl HubBotEngine {
                             &self.broker,
                             &context,
                             "hubbot",
-                            None,
+                            Some(&handler),
                             None,
                         ),
                     )
@@ -8309,7 +8440,6 @@ impl HubBotEngine {
     /// and interim guidance is returned with `detached: true` and the job id.
     pub async fn handle_turn(&self, request: HubBotTurnRequest) -> HubBotTurnResponse {
         let foreground_guard = self.pool.enter_foreground_turn();
-        self.prune_expired_batches();
 
         if request.sender_id.trim().is_empty() || request.text.trim().is_empty() {
             return HubBotTurnResponse::text("보내실 내용을 입력해 주세요.");
@@ -8744,11 +8874,6 @@ impl HubBotEngine {
         }
     }
 
-    fn prune_expired_batches(&self) {
-        let now = now_ms();
-        lock_mutex(&self.pending_batches).retain(|_, batch| !batch.expired(now));
-    }
-
     async fn execute_turn_request(
         &self,
         request: HubBotTurnRequest,
@@ -8846,37 +8971,52 @@ impl HubBotEngine {
             return Err(TurnExecutionError::Cancelled);
         }
 
-        if is_cancel_text(&request.text)
-            && let Some(cancelled) = self.cancel_pending_batch(&request.sender_id)
-        {
-            return Ok(TurnExecutionOutput {
-                text: cancelled,
-                ..TurnExecutionOutput::default()
-            });
-        }
         let mut confirmed: Option<ConfirmedCard> = None;
-        if is_confirm_text(&request.text)
-            && let Some((output, carry_on)) = self
-                .confirm_pending_batch(
+        let mut followed: Option<Followed> = None;
+        if let Some(decision) = request.approval_decision.clone() {
+            followed = self
+                .run_approved(
+                    &decision,
                     &request,
-                    cancellation.clone(),
-                    Arc::clone(&entered_work_phase),
+                    &cancellation,
+                    &entered_work_phase,
                     &trace,
                 )
-                .await?
-        {
-            // A card that only added a bot leaves the request behind it
-            // unfinished: show the result now and carry on in the same turn.
-            let Some(carry_on) = carry_on else {
-                return Ok(output);
-            };
+                .await?;
+        } else {
+            match self.press_card(&request) {
+                CardAnswer::Say(text) => {
+                    return Ok(TurnExecutionOutput {
+                        text,
+                        ..TurnExecutionOutput::default()
+                    });
+                }
+                CardAnswer::Ask(text) => request.text = text,
+                CardAnswer::Run(batch) => {
+                    entered_work_phase.store(true, Ordering::SeqCst);
+                    let (output, carry_on) = self
+                        .run_card(*batch, &request, cancellation.clone(), &trace)
+                        .await?;
+                    // A card that only added a bot leaves the request behind it
+                    // unfinished: carry on in the same turn.
+                    let Some(carry_on) = carry_on else {
+                        return Ok(output);
+                    };
+                    let next = new_work::carry_on_request(&carry_on.request, &output.text);
+                    followed = Some((output, carry_on, next));
+                }
+                CardAnswer::None => {}
+            }
+        }
+        if let Some((output, carry_on, next)) = followed {
+            // Show the result now; what is left of the request follows.
             let line = output.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let shown = !request.voice_call
                 && line.chars().count() <= crate::tools::NOTIFY_USER_PROGRESS_MAX_CHARS
                 && progress_context
                     .post_intermediate_assistant_text(&line, &self.broker)
                     .await;
-            request.text = new_work::carry_on_request(&carry_on.request, &output.text);
+            request.text = next;
             request.carried_on = Some(carry_on);
             confirmed = Some(ConfirmedCard { output, shown });
         }
@@ -11145,8 +11285,6 @@ impl HubBotEngine {
         overflow_count: usize,
     ) -> TurnExecutionOutput {
         let id = self.next_batch_id("confirm");
-        let created_at_ms = now_ms();
-        let expires_at_ms = created_at_ms.saturating_add(MAX_PENDING_BATCH_AGE_MS);
         let summaries = actions
             .iter()
             .map(|action| action_summary_with_context(action, peers, context))
@@ -11171,10 +11309,17 @@ impl HubBotEngine {
             awaited_bots,
             summary,
             preview: preview.clone(),
-            created_at_ms,
-            expires_at_ms,
+            created_at_ms: now_ms(),
+            option: None,
         };
-        lock_mutex(&self.pending_batches).insert(request.sender_id.clone(), batch);
+        if let Err(error) = Cards(&self.pool).stage(&batch) {
+            tracing::error!(%error, "confirmation card could not be stored");
+            return TurnExecutionOutput {
+                text: "확인 카드를 저장하지 못해 올리지 않았습니다. 잠시 뒤 다시 요청해 주세요."
+                    .to_owned(),
+                ..TurnExecutionOutput::default()
+            };
+        }
         TurnExecutionOutput {
             text: preview,
             staged: true,
@@ -11208,29 +11353,86 @@ impl HubBotEngine {
         }
     }
 
-    fn cancel_pending_batch(&self, sender_id: &str) -> Option<String> {
-        lock_mutex(&self.pending_batches)
-            .remove(sender_id)
-            .map(|_| "❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.".to_owned())
+    /// What this message does to the person's cards. A card it runs or cancels
+    /// is closed by the time this returns.
+    fn press_card(&self, request: &HubBotTurnRequest) -> CardAnswer {
+        let cards = Cards(&self.pool);
+        let quoted = request.quoted_text.as_deref();
+        let last = last_hubbot_line(&request.history);
+        if is_cancel_text(&request.text) {
+            return match cards.cancel(&request.sender_id, quoted, last, now_ms()) {
+                Press::Run(_) => CardAnswer::Say(
+                    "❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.".to_owned(),
+                ),
+                Press::Settled(text) => CardAnswer::Say(text.to_owned()),
+                Press::Forgotten(_) => CardAnswer::Say(
+                    "이 카드는 오래되어 이미 실행할 수 없습니다. 이번에 실행한 작업은 없습니다."
+                        .to_owned(),
+                ),
+                Press::None => CardAnswer::None,
+            };
+        }
+        let plain = is_confirm_text(&request.text);
+        if !plain && !is_yes_text(&request.text) {
+            return CardAnswer::None;
+        }
+        match cards.confirm(&request.sender_id, plain, quoted, last, now_ms()) {
+            Press::Run(batch) => CardAnswer::Run(batch),
+            Press::Settled(text) => CardAnswer::Say(text.to_owned()),
+            Press::Forgotten(card) => CardAnswer::Ask(format!(
+                "{}\n\n[누른 확인 카드]\n{}\n이 카드는 오래되어 실행하지 못했습니다. 같은 일이 아직 필요한지 지금 상태를 확인하고, 필요하면 같은 도구를 다시 불러 새 카드로 올리세요.",
+                request.text.trim(),
+                clip_chars(&card, 1_200)
+            )),
+            Press::None => CardAnswer::None,
+        }
     }
 
-    /// Runs the staged card. The second value is the request behind a card that
-    /// stopped at adding a bot, for the caller to carry on with.
-    async fn confirm_pending_batch(
+    /// Runs what the person approved on a decision card, exactly as the card
+    /// showed it. `None`: the card had nothing bound to this choice.
+    async fn run_approved(
         &self,
+        decision: &ApprovalDecision,
         request: &HubBotTurnRequest,
-        cancellation: CancellationToken,
-        entered_work_phase: Arc<AtomicBool>,
+        cancellation: &CancellationToken,
+        entered_work_phase: &AtomicBool,
         trace: &SharedTraceRecorder,
-    ) -> Result<Option<(TurnExecutionOutput, Option<new_work::CarryOn>)>, TurnExecutionError> {
-        self.prune_expired_batches();
-        let Some(batch) = lock_mutex(&self.pending_batches).remove(&request.sender_id) else {
+    ) -> Result<Option<Followed>, TurnExecutionError> {
+        let run = decision.approved && !decision.note;
+        let batches = Cards(&self.pool).approve(decision.id, &decision.options, run);
+        let Some(first) = batches.first().cloned() else {
             return Ok(None);
         };
         entered_work_phase.store(true, Ordering::SeqCst);
-        if cancellation.is_cancelled() {
-            return Err(TurnExecutionError::Cancelled);
-        }
+        let batch = PendingBatch {
+            actions: batches
+                .into_iter()
+                .flat_map(|batch| batch.actions)
+                .collect(),
+            ..first
+        };
+        let request_text = batch.request_text.clone();
+        let (output, carry_on) = self
+            .run_card(batch, request, cancellation.clone(), trace)
+            .await?;
+        let next = approved_request(&request.text, &request_text, &output.text);
+        let carry_on = carry_on.unwrap_or(new_work::CarryOn {
+            request: request_text,
+            hired: Vec::new(),
+        });
+        Ok(Some((output, carry_on, next)))
+    }
+
+    /// Runs one card the person approved. The second value is the request
+    /// behind a card that stopped at adding a bot, for the caller to carry on
+    /// with.
+    async fn run_card(
+        &self,
+        batch: PendingBatch,
+        request: &HubBotTurnRequest,
+        cancellation: CancellationToken,
+        trace: &SharedTraceRecorder,
+    ) -> Result<(TurnExecutionOutput, Option<new_work::CarryOn>), TurnExecutionError> {
         let mut context = self.load_context(request).await;
         let mut peers = parse_peer_infos(&context.peers);
         let handler = EngineJobActionHandler {
@@ -11459,7 +11661,7 @@ impl HubBotEngine {
             request: batch.request_text,
             hired,
         });
-        Ok(Some((
+        Ok((
             TurnExecutionOutput {
                 text,
                 staged: false,
@@ -11468,7 +11670,7 @@ impl HubBotEngine {
                 trace: None,
             },
             carry_on,
-        )))
+        ))
     }
 }
 
@@ -11576,6 +11778,42 @@ fn format_pending_briefing_items_block(
             .to_owned(),
     );
     lines.join("\n")
+}
+
+/// A card this old was left, not just not pressed yet.
+const CARD_LEFT_MS: u64 = 30 * 60 * 1000;
+
+/// Cards nobody pressed, for the daily briefing: work stands still behind each.
+fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
+    if cards.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![format!("[아직 누르지 않은 확인 카드 {}장]", cards.len())];
+    for card in cards {
+        let minutes = now.saturating_sub(card.created_at_ms) / 60_000;
+        let age = if minutes < 60 {
+            format!("{minutes}분 전")
+        } else {
+            format!("{}시간 전", minutes / 60)
+        };
+        lines.push(format!("- {age}: {}", clip_chars(&card.summary, 220)));
+    }
+    lines.push(
+        "이 일들은 카드를 눌러야 시작됩니다. '결정하실 일'에 한 줄씩 넣고, 대화방에 남아 있는 그 카드를 누르면 바로 실행된다고 알리세요. 이미 끝났거나 필요 없어진 일이면 그렇게 적으세요."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+/// Tool result for work an unattended run may not do by itself.
+fn unattended_denial(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+    let mut text = denial_message(action, peers);
+    if on_approve::can_be_bound(action)
+        && evaluate_action(action, peers, true, true, false, false) == DECISION_ALLOW
+    {
+        text.push_str(" 사람이 정할 일이면 create_decision_card의 on_approve_json에 이 호출을 그대로 넣어 올리세요. 승인 한 번으로 실행됩니다.");
+    }
+    text
 }
 
 /// Whether a settled bot-report digestion report must be buffered in the
@@ -13167,7 +13405,7 @@ async fn run_background_job_inner(
                 round_had_todo_write = matches!(action, HubBotAction::TodoWrite { .. });
                 if decision != DECISION_ALLOW {
                     non_duplicate_count = non_duplicate_count.saturating_add(1);
-                    let denied = denial_message(&action, &peers);
+                    let denied = unattended_denial(&action, &peers);
                     executed_tool_summaries.push(denied.clone());
                     executed_tool_details.push(denied.clone());
                     for (index, call) in group_calls {
@@ -13420,7 +13658,7 @@ async fn run_background_job_inner(
                 runtime
                     .defect_sink
                     .report_target_unknown_denial(&action, &peers);
-                let denied = denial_message(&action, &peers);
+                let denied = unattended_denial(&action, &peers);
                 executed_tool_summaries.push(denied.clone());
                 executed_tool_details.push(denied.clone());
                 for (index, call) in group_calls {
@@ -15055,6 +15293,8 @@ mod activation_gate_turn_exit_tests {
             mode: "chat".to_owned(),
             history: Vec::new(),
             scope_room_id: None,
+            quoted_text: None,
+            approval_decision: None,
             carried_on: None,
         }
     }

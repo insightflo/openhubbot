@@ -1,0 +1,224 @@
+// Confirmation cards and approvals that carry their work (see `pending_cards`
+// and `on_approve`). Included inside `engine::tests`; uses the hub double of
+// `engine_new_work_tests.rs`.
+
+fn tell_alpha(text: &str) -> Value {
+    openai_response_tool(&[(
+        "send_message_to_bot",
+        json!({"bot_id": "알파", "text": text}),
+    )])
+}
+
+fn sent(broker: &MockHttpServer) -> Vec<String> {
+    posted(broker, "/api/messages")
+        .iter()
+        .filter(|body| body["to_id"] == json!("bot-1"))
+        .filter_map(|body| body["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn press_on(card: &str, config: HubBotConfig) -> HubBotTurnRequest {
+    HubBotTurnRequest {
+        quoted_text: Some(card.to_owned()),
+        ..turn_request("✅ 확인 · 바로 실행", config)
+    }
+}
+
+#[tokio::test]
+async fn a_press_runs_the_card_it_is_on_and_runs_it_once() {
+    let llm = new_work_model(vec![
+        tell_alpha("디스크 여유를 확인해 주세요"),
+        tell_alpha("블로그 초안 목록을 정리해 주세요"),
+    ])
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let first = engine
+        .handle_turn(turn_request("디스크 좀 봐 달라고 해", config.clone()))
+        .await;
+    let second = engine
+        .handle_turn(turn_request("초안도 정리하라고 해", config.clone()))
+        .await;
+    assert!(first.staged && second.staged, "{first:?} {second:?}");
+
+    engine.handle_turn(press_on(&first.text, config.clone())).await;
+    assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
+    let again = engine.handle_turn(press_on(&first.text, config.clone())).await;
+    assert_eq!(again.text, crate::pending_cards::ALREADY_RUN);
+    engine.handle_turn(press_on(&second.text, config)).await;
+    assert_eq!(
+        sent(&broker),
+        ["디스크 여유를 확인해 주세요", "블로그 초안 목록을 정리해 주세요"]
+    );
+}
+
+#[tokio::test]
+async fn an_everyday_yes_right_under_the_card_runs_it() {
+    let llm = new_work_model(vec![
+        tell_alpha("디스크 여유를 확인해 주세요"),
+        openai_response_text("무엇을 진행할까요?"),
+    ])
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let card = engine
+        .handle_turn(turn_request("디스크 좀 봐 달라고 해", config.clone()))
+        .await;
+    let yes = |last: &str| HubBotTurnRequest {
+        history: vec![
+            json!({"id": 1, "role": "user", "content": "디스크 좀 봐 달라고 해"}),
+            json!({"id": 2, "role": "assistant", "content": last}),
+        ],
+        ..turn_request("응, 진행해", config.clone())
+    };
+    // Something else was said after the card: this "응" answers that.
+    engine.handle_turn(yes("주간 보고도 볼까요?")).await;
+    assert!(sent(&broker).is_empty());
+    engine.handle_turn(yes(&card.text)).await;
+    assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
+}
+
+/// Hub that also takes decision cards.
+async fn approval_hub() -> MockHttpServer {
+    MockHttpServer::start(move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            (_, "/api/hubbot/internal/context") => (
+                200,
+                json!({"config": {}, "rooms": [], "peers": [
+                    {"id": "human", "alias": "대표", "role": "human", "status": "online"},
+                    {"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"},
+                ]}),
+            ),
+            ("POST", "/api/approvals") => (201, json!({"ok": true, "approval": {"id": 96}})),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await
+}
+
+fn tidy_card(on_approve: Value) -> Value {
+    openai_response_tool(&[(
+        "create_decision_card",
+        json!({
+            "title": "미사용 봇 정리 범위",
+            "summary": "16일 넘게 안 쓴 봇이 5개입니다.",
+            "options": ["3개만 정리", "보류"],
+            "on_approve_json": on_approve.to_string(),
+        }),
+    )])
+}
+
+fn decided(option: &str, note: bool, config: HubBotConfig) -> HubBotTurnRequest {
+    HubBotTurnRequest {
+        approval_decision: Some(ApprovalDecision {
+            id: 96,
+            approved: true,
+            options: vec![option.to_owned()],
+            note,
+        }),
+        ..turn_request(&format!("✅ [승인 완료 #96] 선택: {option}"), config)
+    }
+}
+
+#[tokio::test]
+async fn one_approval_carries_the_act_through() {
+    let bound = json!([{
+        "option": "3개만 정리",
+        "tool": "send_message_to_bot",
+        "args": {"bot_id": "알파", "text": "그림·경품·검수 3개를 정리해 주세요"},
+    }]);
+    let llm = new_work_model(vec![
+        tidy_card(bound),
+        openai_response_text("카드를 올렸습니다."),
+        openai_response_text("알파에게 정리를 맡겼습니다."),
+    ])
+    .await;
+    let broker = approval_hub().await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    engine
+        .handle_turn(turn_request("안 쓰는 봇 정리하자", config.clone()))
+        .await;
+    let card = &posted(&broker, "/api/approvals")[0];
+    let summary = card["summary"].as_str().unwrap();
+    assert!(summary.contains("다시 묻지 않고 바로 실행"), "{summary}");
+    assert!(summary.contains("그림·경품·검수 3개를 정리해 주세요"), "{summary}");
+    assert!(sent(&broker).is_empty(), "nothing runs before the approval");
+
+    let done = engine.handle_turn(decided("3개만 정리", false, config.clone())).await;
+    assert!(!done.staged, "no second card: {done:?}");
+    assert_eq!(sent(&broker), ["그림·경품·검수 3개를 정리해 주세요"]);
+    assert!(done.text.contains("알파에게 정리를 맡겼습니다."), "{}", done.text);
+    assert!(
+        llm.requests()[2].body.contains("승인과 함께 이미 실행한 일"),
+        "the model knows what already ran"
+    );
+    engine.handle_turn(decided("3개만 정리", false, config)).await;
+    assert_eq!(sent(&broker).len(), 1, "an approval runs its work once");
+}
+
+#[tokio::test]
+async fn another_choice_or_changed_terms_run_nothing_by_themselves() {
+    for (option, note) in [("보류", false), ("3개만 정리", true)] {
+        let bound = json!([{
+            "option": "3개만 정리",
+            "tool": "send_message_to_bot",
+            "args": {"bot_id": "알파", "text": "3개를 정리해 주세요"},
+        }]);
+        let llm = new_work_model(vec![
+            tidy_card(bound),
+            openai_response_text("카드를 올렸습니다."),
+            openai_response_text("알겠습니다."),
+        ])
+        .await;
+        let broker = approval_hub().await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let config = test_config(&llm.url("/v1"));
+        engine
+            .handle_turn(turn_request("안 쓰는 봇 정리하자", config.clone()))
+            .await;
+        engine.handle_turn(decided(option, note, config)).await;
+        assert!(sent(&broker).is_empty(), "{option} note={note}");
+    }
+}
+
+#[tokio::test]
+async fn a_card_that_cannot_keep_its_promise_is_not_made() {
+    let bound = json!([{
+        "option": "전부 정리",
+        "tool": "send_message_to_bot",
+        "args": {"bot_id": "알파", "text": "정리해 주세요"},
+    }]);
+    let llm = new_work_model(vec![tidy_card(bound), openai_response_text("다시 올리겠습니다")]).await;
+    let broker = approval_hub().await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    engine
+        .handle_turn(turn_request("안 쓰는 봇 정리하자", test_config(&llm.url("/v1"))))
+        .await;
+    assert!(posted(&broker, "/api/approvals").is_empty());
+    assert!(llm.requests()[1].body.contains("options에 없습니다"));
+}
+
+#[test]
+fn everyday_words_for_yes() {
+    for text in ["응", "응, 진행해", "네 진행해줘", "그래", "응 바로 진행해", "오케이", "그렇게 해줘", "승인"] {
+        assert!(is_yes_text(text), "{text}");
+    }
+    for text in ["응?", "응 그건 방금 했어.", "네가 정리해", "어제 왔는데", "그래서?", "예산은 얼마야", "아니", "취소", ""] {
+        assert!(!is_yes_text(text), "{text}");
+    }
+}
+
+#[test]
+fn the_briefing_names_cards_nobody_pressed() {
+    assert_eq!(waiting_cards_block(&[], 0), "");
+    let card = PendingBatch {
+        summary: "알파에게 메시지를 보냅니다: 정리".to_owned(),
+        ..PendingBatch::default()
+    };
+    let text = waiting_cards_block(&[card], 3 * 60 * 60 * 1000);
+    assert!(text.contains("- 3시간 전: 알파에게 메시지를 보냅니다: 정리"), "{text}");
+    assert!(text.contains("결정하실 일"));
+}
