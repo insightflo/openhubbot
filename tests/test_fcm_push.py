@@ -405,9 +405,11 @@ const activeRowsA = db.query("SELECT device_id, token, last_sent_at FROM fcm_dev
 const revokedRowsA = db.query("SELECT device_id, token FROM fcm_device_tokens WHERE hub_id = 'hub-a' AND revoked_at IS NOT NULL ORDER BY id").all();
 const activeB = fcm.countActiveDevices("hub-b");
 
-// Unrelated 400 must not trigger revoke; token 400/404/UNREGISTERED must.
+// Unrelated 400 and bare/HTML 404 must not trigger revoke; structured FCM errors must.
 const revokeHelper = {
-  r404: shouldRevokeTokenFromFcmError(404, ""),
+  r404Empty: shouldRevokeTokenFromFcmError(404, ""),
+  r404Html: shouldRevokeTokenFromFcmError(404, "<html>404 Not Found</html>"),
+  r404NotFoundJson: shouldRevokeTokenFromFcmError(404, statusByToken["tok-404"].body),
   unreg: shouldRevokeTokenFromFcmError(400, JSON.stringify({ error: { status: "UNREGISTERED" } })),
   tokArg: shouldRevokeTokenFromFcmError(400, statusByToken["tok-invalid-arg-token"].body),
   payloadArg: shouldRevokeTokenFromFcmError(400, statusByToken["tok-invalid-arg-payload"].body),
@@ -449,13 +451,169 @@ console.log(JSON.stringify({
         self.assertFalse(res["deliveredHubB"])
         self.assertEqual(res["activeB"], 1)
         self.assertEqual(res["revokeHelper"], {
-            "r404": True,
+            "r404Empty": False,
+            "r404Html": False,
+            "r404NotFoundJson": True,
             "unreg": True,
             "tokArg": True,
             "payloadArg": False,
             "badJson": False,
         })
         self.assertFalse(res["leaksTokenInResult"])
+
+    def test_cross_tenant_active_token_hijack_rejected_and_reassignment_clears_last_sent(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import { FcmTokenConflictError, createFcmPushModule } from "./broker/fcm_push.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-tenant",
+  client_email: "sender@proj-tenant.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+const mockFetch = async (input: string | URL | Request) => {
+  if (String(input).includes("oauth")) {
+    return new Response(JSON.stringify({ access_token: "acc-t", expires_in: 3600 }), { status: 200 });
+  }
+  return new Response(JSON.stringify({ name: "msg/ok" }), { status: 200 });
+};
+
+const db = new Database(":memory:");
+const fcm = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: mockFetch as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  fcmBaseUrl: "https://fcm.test",
+});
+
+fcm.registerToken("hub-a", { device_id: "phone-a", token: "tok-shared" });
+await fcm.sendToAll({ type: "test" }, { hubId: "hub-a" });
+const beforeLastSent = (db.query("SELECT last_sent_at FROM fcm_device_tokens WHERE token = 'tok-shared'").get() as any).last_sent_at;
+
+// Hub B owns its own device token before attempting hijack.
+fcm.registerToken("hub-b", { device_id: "phone-b", token: "tok-b-orig" });
+let hijackError = "";
+try {
+  fcm.registerToken("hub-b", { device_id: "phone-b", token: "tok-shared" });
+} catch (err) {
+  hijackError = err instanceof FcmTokenConflictError ? "conflict" : String(err);
+}
+
+const afterAttemptShared = db.query("SELECT hub_id, device_id, revoked_at FROM fcm_device_tokens WHERE token = 'tok-shared'").get() as any;
+const afterAttemptHubBOrig = db.query("SELECT hub_id, device_id, revoked_at FROM fcm_device_tokens WHERE token = 'tok-b-orig'").get() as any;
+
+// Once Hub A revokes tok-shared, Hub B may claim it and last_sent_at must reset to NULL.
+fcm.revokeToken("hub-a", { token: "tok-shared" });
+fcm.registerToken("hub-b", { device_id: "phone-b", token: "tok-shared" });
+const reassigned = db.query("SELECT hub_id, device_id, revoked_at, last_sent_at FROM fcm_device_tokens WHERE token = 'tok-shared'").get() as any;
+
+console.log(JSON.stringify({
+  hadLastSent: Boolean(beforeLastSent),
+  hijackError,
+  afterAttemptShared,
+  afterAttemptHubBOrig,
+  reassigned,
+}));
+"""
+        res = self._run_bun(script)
+        self.assertTrue(res["hadLastSent"])
+        self.assertEqual(res["hijackError"], "conflict")
+        self.assertEqual(res["afterAttemptShared"], {"hub_id": "hub-a", "device_id": "phone-a", "revoked_at": None})
+        self.assertEqual(res["afterAttemptHubBOrig"], {"hub_id": "hub-b", "device_id": "phone-b", "revoked_at": None})
+        self.assertEqual(res["reassigned"], {
+            "hub_id": "hub-b",
+            "device_id": "phone-b",
+            "revoked_at": None,
+            "last_sent_at": None,
+        })
+
+    def test_late_401_does_not_evict_concurrently_refreshed_access_token(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { generateKeyPairSync } from "node:crypto";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+
+const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const saJson = JSON.stringify({
+  project_id: "proj-401",
+  client_email: "sender@proj-401.iam.gserviceaccount.com",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+
+let now = 1_700_000_000_000;
+let tokenCalls = 0;
+let releaseLate401!: () => void;
+const late401Gate = new Promise<void>((resolve) => { releaseLate401 = resolve; });
+let fcmCall = 0;
+
+const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+  if (String(input).includes("oauth")) {
+    tokenCalls += 1;
+    return new Response(JSON.stringify({ access_token: `tok-${tokenCalls}`, expires_in: 120 }), { status: 200 });
+  }
+  fcmCall += 1;
+  const auth = new Headers(init?.headers).get("Authorization") ?? "";
+  if (fcmCall === 1) {
+    // Hold first request (using tok-1) until after tok-2 is minted and cached.
+    await late401Gate;
+    return new Response(JSON.stringify({ error: { status: "UNAUTHENTICATED" } }), { status: 401 });
+  }
+  return new Response(JSON.stringify({ name: `ok-${auth}` }), { status: 200 });
+};
+
+const db = new Database(":memory:");
+const fcm = createFcmPushModule({
+  db,
+  env: { FCM_SERVICE_ACCOUNT_JSON: saJson },
+  fetchImpl: mockFetch as typeof fetch,
+  tokenUrl: "https://oauth.test/token",
+  fcmBaseUrl: "https://fcm.test",
+  nowMs: () => now,
+});
+fcm.registerToken("default", { device_id: "d1", token: "fcm-1" });
+
+// Kick off send #1 with tok-1 (in-flight).
+const firstSend = fcm.sendToAll({ type: "test" });
+await new Promise((r) => setTimeout(r, 15));
+
+// Advance past tok-1 cache window (120 - 60 = 60s) and run send #2 to mint tok-2.
+now += 61_000;
+await fcm.sendToAll({ type: "test" });
+const tokensAfterSecond = tokenCalls;
+
+// Now let the late 401 for tok-1 complete.
+releaseLate401();
+await firstSend;
+
+// Send #3 must reuse tok-2 (no extra OAuth token exchange).
+await fcm.sendToAll({ type: "test" });
+console.log(JSON.stringify({ tokensAfterSecond, tokensAfterThird: tokenCalls }));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["tokensAfterSecond"], 2)
+        self.assertEqual(res["tokensAfterThird"], 2)
+
+    def test_disabled_send_still_validates_device_id(self) -> None:
+        script = r"""
+import { Database } from "bun:sqlite";
+import { createFcmPushModule } from "./broker/fcm_push.ts";
+import { RequestValidationError } from "./broker/link_preview.ts";
+
+const db = new Database(":memory:");
+const disabled = createFcmPushModule({ db, env: {} });
+let errKind = "";
+try {
+  await disabled.sendToAll({ type: "test" }, { deviceId: "bad device id!" });
+} catch (err) {
+  errKind = err instanceof RequestValidationError ? "validation" : String(err);
+}
+console.log(JSON.stringify({ errKind }));
+"""
+        res = self._run_bun(script)
+        self.assertEqual(res["errKind"], "validation")
 
     def test_send_error_isolation_on_oauth_and_network_failure(self) -> None:
         script = r"""
@@ -648,6 +806,8 @@ class FcmPushBrokerE2ETests(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertEqual(test_empty, {"ok": True, "enabled": False, "sent": 0, "failed": 0, "revoked": 0})
             st, test_bad = self._req(base_url, "POST", "/api/push/fcm/test", raw_body=b"{not-json")
+            self.assertEqual(st, 400)
+            st, test_bad_dev = self._req(base_url, "POST", "/api/push/fcm/test", {"device_id": "bad id!"})
             self.assertEqual(st, 400)
             st, test_ok = self._req(base_url, "POST", "/api/push/fcm/test", {"device_id": "android-1"})
             self.assertEqual(st, 200)

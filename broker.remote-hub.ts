@@ -58,7 +58,7 @@ import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
-import { createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
+import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
 import { resolveHubTenantContext } from "./tenant_context";
 import { createHubBotBackgroundWork } from "./broker/hubbot_background_work";
@@ -27528,7 +27528,7 @@ async function route(req: Request, url: URL): Promise<Response> {
         current: e.current,
       }, { status: 409 });
     }
-    if (e instanceof RequestConflictError) {
+    if (e instanceof RequestConflictError || e instanceof FcmTokenConflictError) {
       return Response.json({ error: "conflict", message: e.message }, { status: 409 });
     }
     if (e instanceof RequestVolumeError) {

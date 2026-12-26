@@ -11,6 +11,13 @@ import { readFileSync } from "node:fs";
 import { DEFAULT_HUB_ID } from "../tenant_context";
 import { RequestValidationError } from "./link_preview";
 
+export class FcmTokenConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FcmTokenConflictError";
+  }
+}
+
 export type FcmPlatform = "android" | "ios";
 export type FcmPrivacyMode = "minimal" | "preview";
 export type FcmPushType =
@@ -324,7 +331,6 @@ export function buildFcmDataPayload(
 }
 
 export function shouldRevokeTokenFromFcmError(status: number, bodyText: string): boolean {
-  if (status === 404) return true;
   if (!bodyText) return false;
   let parsed: unknown;
   try {
@@ -482,6 +488,12 @@ export function createFcmPushModule(deps: FcmPushDeps) {
     privacyMode: FcmPrivacyMode;
     nowIso: string;
   }): FcmRegisterResult => {
+    const existing = db.query(
+      "SELECT id, hub_id, revoked_at FROM fcm_device_tokens WHERE token = ?",
+    ).get(params.token) as { id: number; hub_id: string; revoked_at: string | null } | null;
+    if (existing && existing.revoked_at === null && existing.hub_id !== params.hubId) {
+      throw new FcmTokenConflictError("FCM token is already registered to another hub");
+    }
     // Soft-revoke any older active token for this (hub_id, device_id) before
     // upserting by token so the unique partial index is never violated.
     db.run(
@@ -490,7 +502,7 @@ export function createFcmPushModule(deps: FcmPushDeps) {
         WHERE hub_id = ? AND device_id = ? AND revoked_at IS NULL AND token != ?`,
       [params.nowIso, params.nowIso, params.hubId, params.deviceId, params.token],
     );
-    db.run(
+    const upsertResult = db.run(
       `INSERT INTO fcm_device_tokens (
          hub_id, peer_id, device_id, token, platform, app_version, label,
          privacy_mode, revoked_at, created_at, updated_at
@@ -505,7 +517,16 @@ export function createFcmPushModule(deps: FcmPushDeps) {
          label = excluded.label,
          privacy_mode = excluded.privacy_mode,
          revoked_at = NULL,
-         updated_at = excluded.updated_at`,
+         last_sent_at = CASE
+           WHEN fcm_device_tokens.hub_id != excluded.hub_id
+             OR fcm_device_tokens.device_id != excluded.device_id
+             OR fcm_device_tokens.revoked_at IS NOT NULL
+           THEN NULL
+           ELSE fcm_device_tokens.last_sent_at
+         END,
+         updated_at = excluded.updated_at
+       WHERE fcm_device_tokens.hub_id = excluded.hub_id
+          OR fcm_device_tokens.revoked_at IS NOT NULL`,
       [
         params.hubId,
         params.peerId,
@@ -519,6 +540,9 @@ export function createFcmPushModule(deps: FcmPushDeps) {
         params.nowIso,
       ],
     );
+    if (Number(upsertResult.changes ?? 0) === 0) {
+      throw new FcmTokenConflictError("FCM token is already registered to another hub");
+    }
     const idRow = db.query("SELECT id FROM fcm_device_tokens WHERE token = ?").get(params.token) as { id: number };
     const activeRow = db.query(
       "SELECT COUNT(*) AS n FROM fcm_device_tokens WHERE hub_id = ? AND revoked_at IS NULL",
@@ -604,13 +628,13 @@ export function createFcmPushModule(deps: FcmPushDeps) {
     payload: FcmPushPayload,
     opts?: { hubId?: string; deviceId?: string },
   ): Promise<FcmSendResult> {
-    if (!config) {
-      return { enabled: false, sent: 0, failed: 0, revoked: 0 };
-    }
     const hubId = normalizeHubId(opts?.hubId ?? payload.hub_id);
     const deviceId = typeof opts?.deviceId === "string" && opts.deviceId.trim()
       ? normalizeDeviceId(opts.deviceId)
       : "";
+    if (!config) {
+      return { enabled: false, sent: 0, failed: 0, revoked: 0 };
+    }
 
     const rows = (deviceId
       ? db.query(
@@ -670,7 +694,7 @@ export function createFcmPushModule(deps: FcmPushDeps) {
           );
           sent += 1;
         } else {
-          if (resp.status === 401) {
+          if (resp.status === 401 && cachedAccessToken?.accessToken === accessToken) {
             cachedAccessToken = null;
           }
           const errText = await resp.text().catch(() => "");
