@@ -10870,11 +10870,22 @@ pub async fn execute_broker_action_with_jobs(
                     }
                 }
             };
+            // Checked first, and with the names and rooms the check looked up, so
+            // the card shows and an approval runs the very same calls.
+            let mut on_approve = on_approve.clone();
+            for bound in &mut on_approve {
+                if let Some(refusal) =
+                    action_live_preflight_pinning_alias(&mut bound.action, ctx, broker, actor_id)
+                        .await
+                {
+                    return ActionExecutionResult::failure(refusal);
+                }
+            }
             let summary = if on_approve.is_empty() {
                 summary.clone()
             } else {
                 let checked = crate::on_approve::card_summary(
-                    on_approve,
+                    &on_approve,
                     summary.as_deref().unwrap_or_default(),
                     options,
                     fields.is_some() || requester != HUBBOT_ID,
@@ -10886,13 +10897,6 @@ pub async fn execute_broker_action_with_jobs(
                     Err(message) => return ActionExecutionResult::failure(message),
                 }
             };
-            for bound in on_approve {
-                if let Some(refusal) =
-                    action_live_preflight_error(&bound.action, ctx, broker, actor_id).await
-                {
-                    return ActionExecutionResult::failure(refusal);
-                }
-            }
             let request = CreateDecisionCardRequest {
                 requester_id: requester,
                 target_human_id: primary_human_id(&peers),
@@ -10915,7 +10919,7 @@ pub async fn execute_broker_action_with_jobs(
                             .and_then(|id| {
                                 job_handler
                                     .ok_or_else(|| "이 실행에서는 묶을 수 없습니다".to_owned())?
-                                    .bind_on_approve(id, title, summary.as_deref(), on_approve)
+                                    .bind_on_approve(id, title, summary.as_deref(), &on_approve)
                             });
                         message.push_str(&match bound {
                             Ok(()) => " 승인되면 카드에 적은 일이 바로 실행됩니다. 같은 일을 다시 부르지 마세요.".to_owned(),

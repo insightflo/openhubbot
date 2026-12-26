@@ -138,7 +138,7 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
                 task.and_then(|task| task.get("auto_created")?.as_bool()) == Some(true);
             if status.as_deref() == Some("done") && !made_by_a_bot {
                 return Way::Told(joined([
-                    Some(&format!("업무 #{task_id} 완료 처리")),
+                    Some(format!("업무 #{task_id} 완료 처리").as_str()),
                     title.as_deref().or_else(|| task.and_then(|task| task.get("title")?.as_str())),
                 ]));
             }
@@ -150,7 +150,7 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
                             .map(String::as_str)
                             .filter(|bot| !bot.trim().eq_ignore_ascii_case("hubbot"))
                             .collect::<Vec<_>>(),
-                        joined([title.as_deref(), Some(&text), latest_update.as_deref()]),
+                        joined([title.as_deref(), Some(text.as_str()), latest_update.as_deref()]),
                     ),
                     None => Way::Ask,
                 },

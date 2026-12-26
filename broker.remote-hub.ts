@@ -1718,11 +1718,22 @@ interface HubBotApprovalDecision {
 }
 
 /** The HubBot message a person answers: a button press quotes the card it is on. */
-function quotedHubBotText(replyToId: number | null): string | null {
+function quotedHubBotText(replyToId: number | null, roomId: string): string | null {
   if (!replyToId) return null;
-  const row = db.query("SELECT from_id, text FROM messages WHERE id = ?").get(replyToId) as
+  const row = db.query("SELECT from_id, text FROM messages WHERE id = ? AND room_id = ?").get(replyToId, roomId) as
     { from_id: string; text: string | null } | null;
   return row?.from_id === HUBBOT_ID ? row.text ?? null : null;
+}
+
+/**
+ * The newest line above a message when HubBot wrote it, else "". Read from the
+ * room itself: the history HubBot gets leaves alerts and progress notes out, and
+ * a "네" under one of those is not about the card above it.
+ */
+function hubBotLineAbove(messageId: number, roomId: string): string {
+  const row = db.query("SELECT from_id, text FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT 1").get(roomId, messageId) as
+    { from_id: string; text: string | null } | null;
+  return row?.from_id === HUBBOT_ID ? row.text ?? "" : "";
 }
 
 function isHubBotInstantReplyText(text: string): boolean {
@@ -1836,7 +1847,7 @@ function handleHubBotSendMessage(input: {
     cancelHubBotCoalesceBuffer(senderId);
     void processHubBotTurn({
       senderId, text, userMessageId: id, voiceCall, scopeRoomId,
-      quotedText: quotedHubBotText(input.reply_to_id),
+      quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
       approvalDecision: input.approval_decision,
     });
     return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
@@ -1864,7 +1875,7 @@ function handleHubBotSendMessage(input: {
       scopeRoomId,
       parts: [text],
       latestMessageId: id,
-      quotedText: quotedHubBotText(input.reply_to_id),
+      quotedText: quotedHubBotText(input.reply_to_id, scopeRoomId),
       timer: null,
     });
     scheduleHubBotCoalesceFlush(senderId);
@@ -4205,6 +4216,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         ).slice(-24),
         scope_room_id: roomId,
         quoted_text: input.quotedText ?? null,
+        line_above: input.userMessageId > 0 ? hubBotLineAbove(input.userMessageId, roomId) : null,
         approval_decision: input.approvalDecision ?? null,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;

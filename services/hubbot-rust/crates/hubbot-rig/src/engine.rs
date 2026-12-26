@@ -53,7 +53,7 @@ use crate::llm::{
 };
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
-use crate::pending_cards::{Cards, Press};
+use crate::pending_cards::{Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
     ANSWER_BEFORE_CARD_GUIDANCE, RequestAnchor, RequestThread, RequestThreadReader, UnconfirmedCard,
@@ -811,6 +811,9 @@ pub struct HubBotTurnRequest {
     /// The HubBot message this one answers, such as the card whose button was
     /// pressed.
     pub quoted_text: Option<String>,
+    /// The newest line of the room above this message when HubBot wrote it,
+    /// blank when someone else did. Missing from an older broker.
+    pub line_above: Option<String>,
     /// Set when this message is the decision on one of HubBot's own cards.
     pub approval_decision: Option<ApprovalDecision>,
     /// Set by the engine on a turn that carries on after a confirmed card.
@@ -9019,9 +9022,16 @@ impl HubBotEngine {
                 CardAnswer::Ask(text) => request.text = text,
                 CardAnswer::Run(batch) => {
                     entered_work_phase.store(true, Ordering::SeqCst);
-                    let (output, carry_on) = self
+                    let card_id = batch.id.clone();
+                    let ran = self
                         .run_card(*batch, &request, cancellation.clone(), &trace)
-                        .await?;
+                        .await;
+                    // Stopped before its first action: nothing ran, so the
+                    // card can still be pressed.
+                    if matches!(ran, Err(TurnExecutionError::Cancelled)) {
+                        Cards(&self.pool).reopen(&card_id);
+                    }
+                    let (output, carry_on) = ran?;
                     // A card that only added a bot leaves the request behind it
                     // unfinished: carry on in the same turn.
                     let Some(carry_on) = carry_on else {
@@ -11499,10 +11509,23 @@ impl HubBotEngine {
     /// is closed by the time this returns.
     fn press_card(&self, request: &HubBotTurnRequest) -> CardAnswer {
         let cards = Cards(&self.pool);
-        let quoted = request.quoted_text.as_deref();
-        let last = last_hubbot_line(&request.history);
+        let plain = is_confirm_text(&request.text);
+        let answer = Answer {
+            sender: &request.sender_id,
+            room: request.reply_room_id(),
+            plain: plain || is_cancel_text(&request.text),
+            quoted: request.quoted_text.as_deref(),
+            // A spoken card is worded differently in the room than on the card.
+            above: match request.line_above.as_deref() {
+                Some(line) if !request.voice_call => {
+                    Above::Line(Some(line).filter(|line| !line.trim().is_empty()))
+                }
+                _ => Above::Guess(last_hubbot_line(&request.history)),
+            },
+            now: now_ms(),
+        };
         if is_cancel_text(&request.text) {
-            return match cards.cancel(&request.sender_id, quoted, last, now_ms()) {
+            return match cards.cancel(answer) {
                 Press::Run(_) => CardAnswer::Say(
                     "❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.".to_owned(),
                 ),
@@ -11514,11 +11537,10 @@ impl HubBotEngine {
                 Press::None => CardAnswer::None,
             };
         }
-        let plain = is_confirm_text(&request.text);
         if !plain && !is_yes_text(&request.text) {
             return CardAnswer::None;
         }
-        match cards.confirm(&request.sender_id, plain, quoted, last, now_ms()) {
+        match cards.confirm(answer) {
             Press::Run(batch) => CardAnswer::Run(batch),
             Press::Settled(text) => CardAnswer::Say(text.to_owned()),
             Press::Forgotten(card) => CardAnswer::Ask(format!(
@@ -11551,6 +11573,10 @@ impl HubBotEngine {
                 .into_iter()
                 .flat_map(|batch| batch.actions)
                 .collect(),
+            // The decision names its card by number, so whoever decided and
+            // wherever they did is the confirmation.
+            sender_id: request.sender_id.clone(),
+            room_id: request.reply_room_id().to_owned(),
             ..first
         };
         let request_text = batch.request_text.clone();
@@ -11596,9 +11622,7 @@ impl HubBotEngine {
         };
 
         // The message that pressed this card, cited as the human confirmation
-        // only when it was written in the room that shows the card. A bare
-        // "네" in another room still runs the batch as before, but it does not
-        // count as the CEO closing a task.
+        // only when it was written in the room that shows the card.
         let confirm_message_id = request
             .message_id
             .filter(|id| *id > 0 && batch.room_id == request.reply_room_id());
@@ -11649,7 +11673,13 @@ impl HubBotEngine {
             }
             let action = held.as_ref().unwrap_or(action);
             if cancellation.is_cancelled() {
-                return Err(TurnExecutionError::Cancelled);
+                if index == 0 {
+                    return Err(TurnExecutionError::Cancelled);
+                }
+                let left = total - index;
+                failed = failed.saturating_add(left);
+                sections.push(format!("중단되어 남은 {left}건은 실행하지 않았습니다."));
+                break;
             }
             let decision = evaluate_action(
                 action,
@@ -11925,6 +11955,8 @@ fn format_pending_briefing_items_block(
 
 /// A card this old was left, not just not pressed yet.
 const CARD_LEFT_MS: u64 = 30 * 60 * 1000;
+/// Cards the briefing names one by one, newest first.
+const BRIEFING_CARDS: usize = 8;
 
 /// Cards nobody pressed, for the daily briefing: work stands still behind each.
 fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
@@ -11932,7 +11964,7 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
         return String::new();
     }
     let mut lines = vec![format!("[아직 누르지 않은 확인 카드 {}장]", cards.len())];
-    for card in cards {
+    for card in cards.iter().rev().take(BRIEFING_CARDS) {
         let minutes = now.saturating_sub(card.created_at_ms) / 60_000;
         let age = if minutes < 60 {
             format!("{minutes}분 전")
@@ -11940,6 +11972,9 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
             format!("{}시간 전", minutes / 60)
         };
         lines.push(format!("- {age}: {}", clip_chars(&card.summary, 220)));
+    }
+    if cards.len() > BRIEFING_CARDS {
+        lines.push(format!("- 그 밖에 {}장", cards.len() - BRIEFING_CARDS));
     }
     lines.push(
         "이 일들은 카드를 눌러야 시작됩니다. '결정하실 일'에 한 줄씩 넣고, 대화방에 남아 있는 그 카드를 누르면 바로 실행된다고 알리세요. 이미 끝났거나 필요 없어진 일이면 그렇게 적으세요."
@@ -15589,6 +15624,7 @@ mod activation_gate_turn_exit_tests {
             history: Vec::new(),
             scope_room_id: None,
             quoted_text: None,
+            line_above: None,
             approval_decision: None,
             carried_on: None,
         }

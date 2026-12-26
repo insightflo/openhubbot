@@ -160,6 +160,42 @@ async fn one_approval_carries_the_act_through() {
 }
 
 #[tokio::test]
+async fn an_approval_in_the_tasks_own_room_can_close_that_task() {
+    // The card goes to the task's room although it was asked for elsewhere.
+    let bound = json!([{
+        "option": "3개만 정리",
+        "tool": "update_task",
+        "args": {"task_id": 42, "status": "done", "evidence": "메시지 #7"},
+    }]);
+    let llm = new_work_model(vec![
+        tidy_card(bound),
+        openai_response_text("카드를 올렸습니다."),
+        openai_response_text("업무를 닫았습니다."),
+    ])
+    .await;
+    let broker = approval_hub().await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    engine
+        .handle_turn(turn_request("정리 끝났는지 물어봐", config.clone()))
+        .await;
+    let press = HubBotTurnRequest {
+        scope_room_id: Some("task:42".to_owned()),
+        message_id: Some(77),
+        ..decided("3개만 정리", false, config)
+    };
+    engine.handle_turn(press).await;
+    let closed: Vec<Value> = broker
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/api/tasks/42" && request.method != "GET")
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["ceo_confirm_message_id"], json!(77));
+}
+
+#[tokio::test]
 async fn another_choice_or_changed_terms_run_nothing_by_themselves() {
     for (option, note) in [("보류", false), ("3개만 정리", true)] {
         let bound = json!([{
@@ -221,4 +257,34 @@ fn the_briefing_names_cards_nobody_pressed() {
     let text = waiting_cards_block(&[card], 3 * 60 * 60 * 1000);
     assert!(text.contains("- 3시간 전: 알파에게 메시지를 보냅니다: 정리"), "{text}");
     assert!(text.contains("결정하실 일"));
+}
+
+#[tokio::test]
+async fn an_answer_to_an_alert_below_the_card_does_not_press_it() {
+    let llm = new_work_model(vec![
+        tell_alpha("디스크 여유를 확인해 주세요"),
+        openai_response_text("장애 알림은 확인했습니다."),
+        openai_response_text("다시 확인했습니다."),
+    ])
+    .await;
+    let broker = new_work_hub(true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = test_config(&llm.url("/v1"));
+    let card = engine
+        .handle_turn(turn_request("디스크 좀 봐 달라고 해", config.clone()))
+        .await;
+    // The history HubBot gets leaves the alert out and still ends on the card.
+    let answer = |text: &str, above: &str| HubBotTurnRequest {
+        history: vec![json!({"role": "assistant", "content": card.text})],
+        line_above: Some(above.to_owned()),
+        ..turn_request(text, config.clone())
+    };
+    for word in ["응", "네"] {
+        engine
+            .handle_turn(answer(word, "[장애] 알파 연결 끊김"))
+            .await;
+        assert!(sent(&broker).is_empty(), "{word}");
+    }
+    engine.handle_turn(answer("응", &card.text)).await;
+    assert_eq!(sent(&broker), ["디스크 여유를 확인해 주세요"]);
 }
