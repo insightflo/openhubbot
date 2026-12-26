@@ -12,7 +12,7 @@ part 'hub_models/vault_admin_key_models.dart';
 /// `app_update_available`.
 const String kAppVersion = String.fromEnvironment(
   'APP_VERSION',
-  defaultValue: '0.8.78',
+  defaultValue: '0.8.79',
 );
 
 /// Distribution channel injected at build time via `--dart-define=DISTRIBUTION=play`.
