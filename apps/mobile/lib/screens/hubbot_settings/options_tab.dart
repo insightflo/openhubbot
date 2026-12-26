@@ -1,6 +1,41 @@
 part of '../hubbot_settings_sheet.dart';
 
 extension _HubBotSettingsOptionsPart on _HubBotSettingsSheetState {
+  /// Dedicated `'ops'` save intent: ONLY ops/timezone/system-prompt fields.
+  Future<void> _saveOps() async {
+    final s = AppStrings.of(context, _controller);
+    _setSheetState(() {
+      _saving = true;
+      _feedback = null;
+    });
+    try {
+      final body = <String, dynamic>{
+        'confirm_before_action': _confirmBeforeAction,
+        if (_worksAlone != null)
+          'action_autonomy': _worksAlone! ? 'operator' : 'ask_each',
+        'auto_welcome': _autoWelcome,
+        'proactive_watchdog': _proactiveWatchdog,
+        'stall_threshold_minutes': _stallThresholdMinutes(),
+        'user_timezone': _userTimezoneCtrl.text.trim(),
+        'system_prompt_extra': _systemPromptCtrl.text.trim(),
+      };
+      final cfg = await _controller.saveHubBotConfig(body);
+      if (!mounted) return;
+      _setSheetState(() {
+        _opsDirty = false;
+        _applyConfig(cfg);
+      });
+      _setFeedback(
+        s.t('운영 설정을 저장했습니다.', 'Operating settings saved.'),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      _setFeedback(e.toString(), isError: true);
+    } finally {
+      if (mounted) _setSheetState(() => _saving = false);
+    }
+  }
+
   Widget _buildOptionsPane(
     BuildContext context,
     AppStrings s,

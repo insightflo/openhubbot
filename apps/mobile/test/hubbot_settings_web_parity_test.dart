@@ -1144,38 +1144,42 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('working without asking is off until chosen, and absent on an older hub', (
-      tester,
-    ) async {
-      const key = ValueKey('hubbot-works-alone-switch');
-      for (final known in <bool>[true, false]) {
-        final fake = _FakeHub(
-          configPayload: <String, dynamic>{
-            ..._configPayload(),
-            if (known) 'action_autonomy': 'ask_each',
-          },
-        );
-        final controller = await _createController(fake);
-        await _pumpSheet(tester, controller);
-        await _openTab(tester, 'ops');
-        if (known) {
-          expect(tester.widget<SwitchListTile>(find.byKey(key)).value, isFalse);
-          await _tapVisible(tester, key);
-        } else {
-          expect(find.byKey(key), findsNothing);
-          await _tapVisible(tester, const ValueKey('hubbot-auto-welcome-switch'));
-        }
-        await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
-        expect(
-          fake.configPuts.single['action_autonomy'],
-          known ? 'operator' : isNull,
-        );
-        expect(tester.takeException(), isNull);
-        await tester.pumpWidget(const SizedBox());
-        controller.dispose();
-        await fake.dispose();
-      }
-    });
+    for (final known in <bool>[true, false]) {
+      testWidgets(
+        known
+            ? 'working without asking is off until chosen'
+            : 'working without asking is absent on an older hub',
+        (tester) async {
+          const key = ValueKey('hubbot-works-alone-switch');
+          final fake = _FakeHub(
+            configPayload: <String, dynamic>{
+              ..._configPayload(),
+              if (known) 'action_autonomy': 'ask_each',
+            },
+          );
+          final controller = await _createController(fake);
+          addTearDown(() async {
+            controller.dispose();
+            await fake.dispose();
+          });
+          await _pumpSheet(tester, controller);
+          await _openTab(tester, 'ops');
+          if (known) {
+            expect(tester.widget<SwitchListTile>(find.byKey(key)).value, isFalse);
+            await _tapVisible(tester, key);
+          } else {
+            expect(find.byKey(key), findsNothing);
+            await _tapVisible(tester, const ValueKey('hubbot-auto-welcome-switch'));
+          }
+          await _tapVisible(tester, const ValueKey('hubbot-save-btn'));
+          expect(
+            fake.configPuts.single['action_autonomy'],
+            known ? 'operator' : isNull,
+          );
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
 
     testWidgets('a failed initial load keeps saving disabled', (tester) async {
       final fake = _FakeHub();
