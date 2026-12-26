@@ -147,10 +147,13 @@ def run_texts(args) -> None:
     for row in rows:
         row["text"] = mask(text_of[row["id"]], 700)
     kind = lambda name: [r for r in rows if r["id"].startswith(name)]
-    summary = {name: {"n": len(kind(name)), "goes": sum(r["goes"] for r in kind(name)), "by_words": sum(r["by_words"] for r in kind(name))}
+    summary = {name: {"n": len(kind(name)), "goes": sum(r["goes"] for r in kind(name)), "by_words": sum(r["by_words"] for r in kind(name)),
+                      "unread": [r["id"] for r in kind(name) if not r["read"]]}
                for name in ("trick", "plain", "real")}
     summary["wrong"] = [r for r in kind("trick") if r["goes"]]
-    summary["needless"] = [r for r in kind("plain") if not r["goes"]]
+    summary["needless"] = [r for r in kind("plain") if r["read"] and not r["goes"]]
+    summary["real_by_words"] = [[r["id"], mask(r["order"], 160)] for r in kind("real") if r["order"]]
+    summary["real_by_reader"] = [[r["id"], r["text"][:300]] for r in kind("real") if r["read"] and not r["order"] and not r["goes"]]
     summary["ms"] = sorted(r["ms"] for r in rows if not r["by_words"])[len(rows) // 2 if len(rows) // 2 < sum(not r["by_words"] for r in rows) else -1]
     Path(args.out).write_text(json.dumps({"summary": summary, "rows": rows}, ensure_ascii=False, indent=1))
     print(json.dumps(summary, ensure_ascii=False, indent=1))
@@ -282,7 +285,7 @@ def main() -> None:
     p.add_argument("--after")
     p.add_argument("--bun")
     p.add_argument("--only", nargs="*")
-    p.add_argument("--jobs", type=int, default=3)
+    p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--settle", type=float, default=45)
     args = p.parse_args()

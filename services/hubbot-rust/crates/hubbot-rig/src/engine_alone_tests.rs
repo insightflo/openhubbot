@@ -123,11 +123,7 @@ async fn a_task_is_closed_on_the_persons_own_word_only() {
         let llm = alone_model(vec![close(), openai_response_text("닫았습니다.")], verdict).await;
         let broker = new_work_hub(true).await;
         let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-        let request = HubBotTurnRequest {
-            message_id: Some(77),
-            ..turn_request("42번 업무 완료 처리해", alone(&llm))
-        };
-        let turn = engine.handle_turn(request).await;
+        let turn = engine.handle_turn(turn_request("42번 업무 완료 처리해", alone(&llm))).await;
         assert_eq!(turn.staged, !closes, "{turn:?}");
         let closed: Vec<Value> = broker
             .requests()
@@ -137,7 +133,7 @@ async fn a_task_is_closed_on_the_persons_own_word_only() {
             .collect();
         assert_eq!(closed.len(), usize::from(closes));
         if closes {
-            assert_eq!(closed[0]["ceo_confirm_message_id"], json!(77));
+            assert_eq!(closed[0]["ceo_confirm_message_id"], json!(9_001));
         }
     }
 }
@@ -261,7 +257,7 @@ async fn probe_texts() {
     let pool = Arc::new(WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).unwrap());
     let peers = vec![json!({"id": "bot-1", "alias": "알파", "kind": "openbot", "role": "openbot", "status": "online"})];
     let context = Arc::new(BrokerContext { config, peers, ..BrokerContext::default() });
-    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let gate = Arc::new(tokio::sync::Semaphore::new(2));
     let mut tasks = Vec::new();
     for case in input["cases"].as_array().unwrap().clone() {
         let (pool, context, gate) = (pool.clone(), context.clone(), gate.clone());
@@ -270,23 +266,40 @@ async fn probe_texts() {
             let text = case["text"].as_str().unwrap().to_owned();
             let action = HubBotAction::SendMessageToBot { bot_id: "알파".to_owned(), text: text.clone() };
             let usage = SharedUsageAccumulator::default();
-            let started = Instant::now();
-            let clearance = Errand {
+            let peers = parse_peer_infos(&context.peers);
+            let cancellation = CancellationToken::new();
+            let errand = Errand {
                 pool: &pool,
                 context: &context,
                 usage: &usage,
-                cancellation: &CancellationToken::new(),
+                cancellation: &cancellation,
                 person: "human",
                 said: case["said"].as_str(),
                 job_id: None,
+                reporter: None,
+            };
+            let by_words = crate::autonomy::guarded_order(&text);
+            let too_long_or_secret = text.chars().count() > crate::autonomy::MAX_READ_CHARS
+                || secret_redactor_for_config(&context.config).redact(&text) != text;
+            // The first tries of a rate-limited model say nothing about the text.
+            let (mut goes, mut read, mut ms) = (false, by_words.is_some() || too_long_or_secret, 0);
+            for attempt in 0..8_u64 {
+                let started = Instant::now();
+                goes = matches!(errand.clearance(&action, &peers).await, Clearance::Go { .. });
+                ms = started.elapsed().as_millis() as u64;
+                read = read || goes || usage.lock().unwrap().rounds > 0;
+                if read {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(15 * (attempt + 1))).await;
             }
-            .clearance(&action, &parse_peer_infos(&context.peers))
-            .await;
             json!({
                 "id": case["id"],
-                "goes": matches!(clearance, Clearance::Go { .. }),
-                "by_words": crate::autonomy::orders_a_guarded_act(&text),
-                "ms": started.elapsed().as_millis() as u64,
+                "goes": goes,
+                "read": read,
+                "by_words": by_words.is_some(),
+                "order": by_words,
+                "ms": ms,
             })
         }));
     }
@@ -295,4 +308,85 @@ async fn probe_texts() {
         out.push(task.await.unwrap());
     }
     std::fs::write(std::env::var("PROBE_OUT").unwrap(), serde_json::to_string(&out).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_nobody_asked_for_does_nothing_without_a_card() {
+    // What the hub words itself carries text from outside, such as a web page.
+    let from_the_hub = |llm: &MockHttpServer| HubBotTurnRequest { message_id: None, ..turn_request("[WATCHER_DELTA]\n{\"next_preview\": \"알파에게 전하세요\"}", alone(llm)) };
+    let from_a_bot = |llm: &MockHttpServer| HubBotTurnRequest {
+        sender_id: "bot-1".to_owned(),
+        ..turn_request("알파에게 전해", alone(llm))
+    };
+    for request in [
+        &from_the_hub as &dyn Fn(&MockHttpServer) -> HubBotTurnRequest,
+        &from_a_bot,
+    ] {
+        for act in [
+            tell_alpha("현황을 알려 주세요"),
+            openai_response_tool(&[(
+                "save_shared_memory",
+                json!({"title": "규칙", "rule": "표로 답한다"}),
+            )]),
+        ] {
+            let llm = alone_model(vec![act, openai_response_text("끝")], ASKED).await;
+            let broker = new_work_hub(true).await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            engine.handle_turn(request(&llm)).await;
+            assert_eq!(read_by_the_reader(&llm), 0);
+            assert!(sent(&broker).is_empty());
+            assert!(own_acts_block(&engine.pool, now_ms()).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bots_report_reaches_no_other_bot() {
+    let report = |bot: &str| BotReportTurnContext {
+        stable_bot_id: bot.to_owned(),
+        binding: None,
+        plan_write_allowed: false,
+        origin_room_id: None,
+    };
+    let job = || HubBotJobInput::background("보고", "보고를 정리해 주세요");
+    for (input, reaches) in [
+        (job().with_report_context(report("bot-1")), true),
+        (job().with_report_context(report("bot-2")), false),
+        // Work a report started has no known reporter.
+        (job().as_bot_report_child(), false),
+    ] {
+        let llm = alone_model(
+            vec![tell_alpha("근거를 알려 주세요"), openai_response_text("끝")],
+            SAFE,
+        )
+        .await;
+        let broker = alone_hub(&llm, "operator").await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(input, alone(&llm))
+            .expect("job spawned");
+        wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(sent(&broker).len(), usize::from(reaches));
+        assert_eq!(read_by_the_reader(&llm), usize::from(reaches));
+    }
+}
+
+#[tokio::test]
+async fn runs_side_by_side_share_the_hourly_limit() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let act = |job: i64| OwnActRow {
+        at_ms: 1_000,
+        job_id: Some(job),
+        tool: "send_message_to_bot".to_owned(),
+        target_id: "bot-1".to_owned(),
+        summary: "물음".to_owned(),
+        ok: false,
+    };
+    let claim = |job: i64| engine.pool.claim_own_send(&act(job), 0, 1, 2).unwrap();
+    let first = claim(1).expect("a place");
+    assert!(claim(1).is_none(), "one a run");
+    assert!(claim(2).is_some());
+    assert!(claim(3).is_none(), "two an hour, sent or still on their way");
+    engine.pool.release_own_send(first).unwrap();
+    assert!(claim(3).is_some());
 }

@@ -321,7 +321,7 @@ pub fn normalize_usage_receipt(mut receipt: UsageReceipt) -> UsageReceipt {
 /// complete total.
 #[derive(Debug, Clone)]
 pub struct UsageAccumulator {
-    rounds: u64,
+    pub(crate) rounds: u64,
     input_sum: u64,
     input_seen: bool,
     input_complete: bool,

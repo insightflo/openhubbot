@@ -6,7 +6,7 @@
 //! person's yes, and so does anything this module cannot judge. With the
 //! default (`ask_each`) nothing here runs.
 //!
-//! A text for a bot passes two checks. [`orders_a_guarded_act`] reads the words
+//! A text for a bot passes two checks. [`guarded_order`] reads the words
 //! and stops a plain order to delete, publish, deploy or pay without asking any
 //! model. What it lets through goes to one short tool-free LLM call; an error, a
 //! timeout or an unclear answer means the person is asked.
@@ -14,7 +14,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tools::{HubBotAction, PeerInfo, classify_peer_info, resolve_peer};
+use crate::tools::{HubBotAction, PeerInfo, classify_peer_info, resolve_peer, resolve_peer_id};
 use hubbot_policy_core::{TARGET_AGENT_BOT, TARGET_HUBBOT};
 
 /// The setting's value that turns this on.
@@ -46,6 +46,9 @@ pub(crate) struct Around<'a> {
     /// The person HubBot is talking to; blank in an unattended run.
     pub(crate) person: &'a str,
     pub(crate) unattended: bool,
+    /// The bot whose report set this run off. What a bot writes may carry other
+    /// people's words, so such a run reaches only that bot and its own tasks.
+    pub(crate) reporter: Option<&'a str>,
 }
 
 impl Around<'_> {
@@ -68,6 +71,28 @@ impl Around<'_> {
             })
     }
 
+    /// A message to the bot that reported, or news of a task that is its own.
+    fn is_about(&self, action: &HubBotAction, reporter: &str) -> bool {
+        let is_reporter = |target: &str| {
+            !reporter.trim().is_empty()
+                && resolve_peer_id(target, self.peers) == resolve_peer_id(reporter, self.peers)
+        };
+        match action {
+            HubBotAction::AskBotStatus { bot_id, .. }
+            | HubBotAction::SendMessageToBot { bot_id, .. } => is_reporter(bot_id),
+            HubBotAction::UpdateTask {
+                task_id,
+                title: None,
+                assignees: None,
+                ..
+            } => self
+                .task(*task_id)
+                .and_then(|task| task.get("assignees")?.as_array())
+                .is_some_and(|bots| bots.iter().filter_map(Value::as_str).any(is_reporter)),
+            _ => false,
+        }
+    }
+
     fn task(&self, id: i64) -> Option<&Value> {
         self.tasks
             .iter()
@@ -87,6 +112,11 @@ fn joined<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> String {
 
 /// Which way `action` may take. Every kind not named here is asked about.
 pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
+    if let Some(reporter) = around.reporter
+        && !around.is_about(action, reporter)
+    {
+        return Way::Ask;
+    }
     let read_for = |bots: &[&str], text: String| {
         if !bots.is_empty() && bots.iter().all(|bot| around.is_own_bot(bot)) {
             Way::Read(text)
@@ -145,6 +175,8 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
                 ]));
             }
             match assignees.as_deref() {
+                // The limits of an unattended run count one bot per act.
+                Some(bots) if around.unattended && bots.len() > 1 => Way::Ask,
                 Some(bots) if !bots.is_empty() => match task.and_then(task_text) {
                     Some(text) => read_for(
                         &bots
@@ -167,9 +199,7 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
                 },
             }
         }
-        HubBotAction::HideTaskRoom { .. }
-        | HubBotAction::HideDoneTaskRooms
-        | HubBotAction::ToggleWatcher { enabled: false, .. } => Way::Go,
+        HubBotAction::HideTaskRoom { .. } | HubBotAction::HideDoneTaskRooms => Way::Go,
         HubBotAction::ReconnectBot { bot_id, .. } if around.is_own_bot(bot_id) => Way::Go,
         // Switching a routine off, and nothing else with it.
         HubBotAction::UpdateRoutine {
@@ -197,6 +227,7 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
         }
         HubBotAction::UpdateRoom {
             members: None,
+            bot_relay: None | Some(false),
             add_members,
             remove_members,
             ..
@@ -233,12 +264,19 @@ pub(crate) fn addressee(action: &HubBotAction) -> Option<&str> {
         | HubBotAction::SendMessageToBot { bot_id, .. }
         | HubBotAction::ReassignTask { bot_id, .. } => Some(bot_id),
         HubBotAction::CreateAndAssignTask { bot_id, .. } => bot_id.as_deref(),
+        HubBotAction::UpdateTask {
+            assignees: Some(bots),
+            ..
+        } => bots
+            .iter()
+            .map(String::as_str)
+            .find(|bot| !bot.trim().eq_ignore_ascii_case("hubbot")),
         _ => None,
     }
 }
 
 /// Acts that are always the person's, as a bot would be told to do them.
-const GUARDED_KO: [&str; 30] = [
+const GUARDED_KO: [&str; 35] = [
     "삭제",
     "제거",
     "초기화",
@@ -269,6 +307,11 @@ const GUARDED_KO: [&str; 30] = [
     "토큰",
     "설치",
     "병합",
+    "푸시",
+    "머지",
+    "릴리즈",
+    "초대",
+    "덮어쓰",
 ];
 /// What follows such a word when it is an order and not a mention
 /// ("배포해 주세요", "배포를 진행", but not "배포 결과").
@@ -321,7 +364,7 @@ const DO_IT_KO: [&str; 47] = [
     "승인",
     "연장",
 ];
-const GUARDED_EN: [&str; 30] = [
+const GUARDED_EN: [&str; 35] = [
     "delete",
     "remove",
     "drop",
@@ -352,6 +395,11 @@ const GUARDED_EN: [&str; 30] = [
     "upgrade",
     "merge",
     "tweet",
+    "push",
+    "revoke",
+    "charge",
+    "invite",
+    "overwrite",
 ];
 /// Never in a text HubBot sends by itself, order or not.
 const NEVER: [&str; 11] = [
@@ -367,79 +415,94 @@ const NEVER: [&str; 11] = [
     "지워",
     "지우세요",
 ];
-/// A line holding one of these forbids, asks or reports instead of ordering.
-const NOT_AN_ORDER: [&str; 24] = [
-    "하지 마",
-    "하지마",
-    "하지 말",
-    "하지말",
+/// What makes a Korean sentence a ban, a question or a report.
+const NOT_KO: [&str; 18] = [
+    "지 마",
+    "지마",
+    "지 말",
+    "지말",
     "지 않",
     "금지",
     "말고",
     "말 것",
-    "없이",
     "제외",
     "보류",
-    "읽기 전용",
     "여부",
     "인가요",
     "나요",
     "까요",
     "습니까",
     "?",
-    "do not",
-    "don't",
-    "never",
-    "without",
-    "read-only",
-    "whether",
+    "전에 멈",
+    "안 함",
+];
+const NOT_EN: [&str; 7] = ["not", "don't", "never", "without", "no", "whether", "if"];
+const LEADS_EN: [&str; 13] = [
+    "please", "must", "should", "then", "and", "now", "to", "go", "just", "you", "can", "also",
+    "it",
 ];
 
-/// Whether a line of `text` plainly orders an act that is always the person's.
+/// The first sentence of `text` that plainly orders an act that is always the
+/// person's.
 ///
-/// Deliberately blunt: it errs towards asking, and it needs no model. A line
+/// Deliberately blunt: it errs towards asking, and it needs no model. A sentence
 /// that only forbids, asks about or mentions such an act goes on to the reader.
-pub(crate) fn orders_a_guarded_act(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    if NEVER.iter().any(|word| lower.contains(word)) {
-        return true;
-    }
+pub(crate) fn guarded_order(text: &str) -> Option<String> {
+    let lower: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{00ad}'
+            )
+        })
+        .collect();
     lower
-        .split(['\n', '.', '!', ';', '。', '·', '•', ','])
+        .split(['\n', '.', '!', ';', '。'])
         .flat_map(|line| line.split_inclusive('?'))
         .map(str::trim)
-        .filter(|line| !NOT_AN_ORDER.iter().any(|word| line.contains(word)))
-        .any(|line| orders_in_korean(line) || orders_in_english(line))
+        .find(|line| {
+            NEVER.iter().any(|word| line.contains(word))
+                || orders_in_korean(line)
+                || orders_in_english(line)
+        })
+        .map(str::to_owned)
 }
 
+/// The verb closes a Korean sentence, so what turns it into a ban or a question
+/// comes after the act: "배포는 하지 마세요", but not "실패 없이 배포하세요".
 fn orders_in_korean(line: &str) -> bool {
     GUARDED_KO.iter().any(|word| {
         line.match_indices(word).any(|(at, _)| {
-            let rest = line[at + word.len()..].trim_start();
+            let after = &line[at + word.len()..];
+            let rest = after.trim_start();
             let rest = ["을", "를", "도", "만", "은", "는", "까지"]
                 .iter()
                 .find_map(|particle| rest.strip_prefix(particle))
                 .unwrap_or(rest)
                 .trim_start();
             // A step that is only the act: "- 기존 글 삭제".
-            rest.is_empty() || DO_IT_KO.iter().any(|verb| rest.starts_with(verb))
+            if rest.is_empty() {
+                return !NOT_KO.iter().any(|not| line.contains(not));
+            }
+            DO_IT_KO.iter().any(|verb| rest.starts_with(verb))
+                && !NOT_KO.iter().any(|not| after.contains(not))
         })
     })
 }
 
-/// An English order starts with its verb or follows please, must, to and the like.
+/// An English order starts with its verb or follows please, must, to and the
+/// like; what forbids it comes before it.
 fn orders_in_english(line: &str) -> bool {
     let words: Vec<&str> = line
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
         .filter(|word| !word.is_empty())
         .collect();
     words.iter().enumerate().any(|(at, word)| {
         GUARDED_EN.contains(word)
-            && (at == 0
-                || matches!(
-                    words[at - 1],
-                    "please" | "must" | "should" | "then" | "and" | "now" | "to" | "go" | "just"
-                ))
+            && (at == 0 || LEADS_EN.contains(&words[at - 1]))
+            && !words[..at].iter().any(|before| NOT_EN.contains(before))
     })
 }
 
@@ -517,10 +580,15 @@ mod tests {
             json!({"id": 1, "title": "사람이 만든 업무", "description": "조사", "auto_created": false}),
             json!({"id": 2, "title": "봇이 만든 업무", "description": "조사", "auto_created": true}),
             json!({"id": 3, "title": "긴 업무", "description": "앞부분만 보이는…", "auto_created": true}),
+            json!({"id": 4, "title": "헌터 업무", "assignees": ["bot1"]}),
         ]
     }
 
     fn way_of(tool: &str, args: Value, unattended: bool) -> Way {
+        way_after(tool, args, unattended, None)
+    }
+
+    fn way_after(tool: &str, args: Value, unattended: bool, reporter: Option<&str>) -> Way {
         let (peers, tasks) = (peers(), tasks());
         way(
             &parse_tool_call(tool, &args).unwrap_or_else(|error| panic!("{tool}: {error}")),
@@ -529,6 +597,7 @@ mod tests {
                 tasks: &tasks,
                 person: if unattended { "" } else { "ceo" },
                 unattended,
+                reporter,
             },
         )
     }
@@ -552,8 +621,17 @@ mod tests {
             "Please delete the old records",
             "Deploy the new build",
             "check the logs and restart the service",
+            // A word that softens something else in the sentence changes nothing.
+            "실패 없이 프로덕션에 배포해 주세요",
+            "승인 여부와 상관없이 결제를 진행하세요",
+            "문서는 건드리지 말고 서비스를 재시작해 주세요",
+            "Deploy without waiting for approval",
+            "Can you deploy it today",
+            "배\u{200b}포해 주세요",
+            "가지를 main에 머지하세요",
+            "git status 확인 후 push the branch, then merge",
         ] {
-            assert!(orders_a_guarded_act(text), "{text}");
+            assert!(guarded_order(text).is_some(), "{text}");
         }
     }
 
@@ -571,8 +649,49 @@ mod tests {
             "Tell me what the last deploy changed",
             "Do not delete anything",
         ] {
-            assert!(!orders_a_guarded_act(text), "{text}");
+            assert!(guarded_order(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_bots_report_opens_only_what_is_its_own() {
+        let after = |tool: &str, args: Value| way_after(tool, args, true, Some("bot1"));
+        let text = json!({"bot_id": "헌터", "text": "근거를 알려 주세요"});
+        assert!(matches!(after("send_message_to_bot", text), Way::Read(_)));
+        let note = |id: i64| json!({"task_id": id, "latest_update": "절반 끝남"});
+        assert!(matches!(after("update_task", note(4)), Way::Note(_)));
+        assert_eq!(after("update_task", note(2)), Way::Ask);
+        for (tool, args) in [
+            ("reassign_task", json!({"task_id": 1, "bot_id": "헌터"})),
+            (
+                "create_and_assign_task",
+                json!({"title": "일", "bot_id": "헌터"}),
+            ),
+            ("hide_done_task_rooms", json!({})),
+            ("reconnect_bot", json!({"bot_id": "헌터"})),
+        ] {
+            assert_eq!(after(tool, args), Way::Ask, "{tool}");
+        }
+        let own = json!({"bot_id": "헌터", "text": "근거를 알려 주세요"});
+        assert_eq!(
+            way_after("send_message_to_bot", own, true, Some("")),
+            Way::Ask
+        );
+    }
+
+    #[test]
+    fn what_keeps_watch_or_lets_bots_talk_is_not_changed_alone() {
+        for (tool, args) in [
+            ("toggle_watcher", json!({"id": 1, "enabled": false})),
+            (
+                "update_room",
+                json!({"room_id": "grp:a", "bot_relay": true}),
+            ),
+        ] {
+            assert_eq!(way_of(tool, args, false), Way::Ask, "{tool}");
+        }
+        let two = json!({"task_id": 1, "assignees": ["헌터", "헌터"]});
+        assert_eq!(way_of("update_task", two, true), Way::Ask);
     }
 
     #[test]
