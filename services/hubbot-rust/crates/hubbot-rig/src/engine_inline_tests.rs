@@ -731,6 +731,7 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         history: Vec::new(),
         scope_room_id: None,
         quoted_text: None,
+        line_above: None,
         approval_decision: None,
         carried_on: None,
     }

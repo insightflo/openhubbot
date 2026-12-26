@@ -408,6 +408,24 @@ pub struct ToolSpillRead {
     pub next_offset: usize,
 }
 
+fn insert_confirm_card_row(conn: &Connection, row: &ConfirmCardRow) -> Result<(), JobsError> {
+    conn.execute(
+        "INSERT INTO hubbot_confirm_cards
+            (id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            row.id,
+            row.sender_id,
+            row.approval_id,
+            row.state,
+            row.replaced_by,
+            row.payload_json,
+            row.created_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Durable row of `hubbot_confirm_cards`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConfirmCardRow {
@@ -2768,19 +2786,40 @@ impl WorkSessionPool {
 
     /// Store one confirmation card (see `pending_cards`).
     pub(crate) fn insert_confirm_card(&self, row: &ConfirmCardRow) -> Result<(), JobsError> {
+        insert_confirm_card_row(&self.inner.lock_db(), row)
+    }
+
+    /// Store a card, close the ones it takes over and forget those made before
+    /// `cutoff_ms`, all or nothing.
+    pub(crate) fn stage_confirm_card(
+        &self,
+        row: &ConfirmCardRow,
+        replaced: &[String],
+        cutoff_ms: i64,
+    ) -> Result<(), JobsError> {
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM hubbot_confirm_cards WHERE created_at_ms < ?",
+            params![cutoff_ms],
+        )?;
+        for id in replaced {
+            tx.execute(
+                "UPDATE hubbot_confirm_cards SET state = 'replaced', replaced_by = ?
+                 WHERE id = ? AND state = 'open'",
+                params![row.id, id],
+            )?;
+        }
+        insert_confirm_card_row(&tx, row)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Open a card again that was claimed but ran nothing.
+    pub(crate) fn reopen_confirm_card(&self, id: &str) -> Result<(), JobsError> {
         self.inner.lock_db().execute(
-            "INSERT INTO hubbot_confirm_cards
-                (id, sender_id, approval_id, state, replaced_by, payload_json, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![
-                row.id,
-                row.sender_id,
-                row.approval_id,
-                row.state,
-                row.replaced_by,
-                row.payload_json,
-                row.created_at_ms,
-            ],
+            "UPDATE hubbot_confirm_cards SET state = 'open' WHERE id = ? AND state = 'done'",
+            params![id],
         )?;
         Ok(())
     }
@@ -2822,14 +2861,6 @@ impl WorkSessionPool {
             params![state, replaced_by, id],
         )?;
         Ok(changed == 1)
-    }
-
-    /// Forget cards made before `cutoff_ms`.
-    pub(crate) fn drop_confirm_cards_before(&self, cutoff_ms: i64) -> Result<usize, JobsError> {
-        Ok(self.inner.lock_db().execute(
-            "DELETE FROM hubbot_confirm_cards WHERE created_at_ms < ?",
-            params![cutoff_ms],
-        )?)
     }
 
     /// Remove and return every durable pending outreach row that this bot

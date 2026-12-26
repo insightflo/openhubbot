@@ -26,7 +26,6 @@ const CARD_MARK: &str = "실행 전 확인이 필요합니다";
 const OPEN: &str = "open";
 const DONE: &str = "done";
 const CANCELLED: &str = "cancelled";
-const REPLACED: &str = "replaced";
 
 pub(crate) const ALREADY_RUN: &str = "이 카드는 이미 실행했습니다. 다시 실행하지 않았습니다.";
 pub(crate) const ALREADY_CANCELLED: &str = "이 카드는 이미 취소했습니다. 실행하지 않았습니다.";
@@ -34,6 +33,8 @@ pub(crate) const REPLACED_OPEN: &str =
     "같은 일을 고쳐 올린 더 새 카드가 있어 이 카드는 실행하지 않았습니다. 새 카드에서 눌러 주세요.";
 pub(crate) const REPLACED_DONE: &str =
     "같은 일을 고쳐 올린 새 카드로 이미 처리했습니다. 다시 실행하지 않았습니다.";
+
+pub(crate) const NOT_YOURS: &str = "이 카드는 요청한 사람만 누를 수 있습니다. 실행하지 않았습니다.";
 
 /// What a message does to the cards.
 #[derive(Debug, PartialEq)]
@@ -46,6 +47,30 @@ pub(crate) enum Press {
     Forgotten(String),
     /// Not about a card.
     None,
+}
+
+/// The line right above an answer, when HubBot wrote it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Above<'a> {
+    /// As the room holds it; `None`: someone else wrote it.
+    Line(Option<&'a str>),
+    /// From the chat history, which leaves alerts and progress notes out. An
+    /// answer may be about one of those, so this counts only for a while.
+    Guess(Option<&'a str>),
+}
+
+/// A short answer that may be meant for a card.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Answer<'a> {
+    pub(crate) sender: &'a str,
+    pub(crate) room: &'a str,
+    /// The exact words of the button. Any other yes counts only right under
+    /// its card.
+    pub(crate) plain: bool,
+    /// The message it was pressed on.
+    pub(crate) quoted: Option<&'a str>,
+    pub(crate) above: Above<'a>,
+    pub(crate) now: u64,
 }
 
 /// The cards of one engine, kept in its job database.
@@ -74,40 +99,30 @@ impl Cards<'_> {
     /// Store a new card. Open cards of this person about the same matter are
     /// replaced by it; cards about anything else stay as they are.
     pub(crate) fn stage(&self, batch: &PendingBatch) -> Result<(), JobsError> {
-        let now = batch.created_at_ms;
-        self.0
-            .drop_confirm_cards_before(now.saturating_sub(KEEP_MS) as i64)?;
-        for card in self.all() {
-            if card.row.state == OPEN
-                && card.row.sender_id == batch.sender_id
-                && card.row.approval_id.is_none()
-                && same_matter(&card.batch.actions, &batch.actions)
-            {
-                self.0
-                    .close_confirm_card(&card.row.id, REPLACED, Some(&batch.id))?;
-            }
-        }
-        self.insert(batch, None)
+        let replaced: Vec<String> = self
+            .all()
+            .into_iter()
+            .filter(|card| {
+                card.row.state == OPEN
+                    && card.row.sender_id == batch.sender_id
+                    && card.batch.room_id == batch.room_id
+                    && card.row.approval_id.is_none()
+                    && same_matter(&card.batch.actions, &batch.actions)
+            })
+            .map(|card| card.row.id)
+            .collect();
+        self.0.stage_confirm_card(
+            &row(batch, None)?,
+            &replaced,
+            batch.created_at_ms.saturating_sub(KEEP_MS) as i64,
+        )
     }
 
     /// Store what the choices of a decision card run when it is approved.
     pub(crate) fn bind(&self, approval_id: i64, batches: &[PendingBatch]) -> Result<(), JobsError> {
         batches
             .iter()
-            .try_for_each(|batch| self.insert(batch, Some(approval_id)))
-    }
-
-    fn insert(&self, batch: &PendingBatch, approval_id: Option<i64>) -> Result<(), JobsError> {
-        self.0.insert_confirm_card(&ConfirmCardRow {
-            id: batch.id.clone(),
-            sender_id: batch.sender_id.clone(),
-            approval_id,
-            state: OPEN.to_owned(),
-            replaced_by: None,
-            payload_json: serde_json::to_string(batch)
-                .map_err(|error| JobsError::Validation(error.to_string()))?,
-            created_at_ms: batch.created_at_ms as i64,
-        })
+            .try_for_each(|batch| self.0.insert_confirm_card(&row(batch, Some(approval_id))?))
     }
 
     fn claim(&self, id: &str, state: &str) -> bool {
@@ -119,55 +134,45 @@ impl Cards<'_> {
             })
     }
 
-    /// A "yes" from `sender`: `quoted` is the card it was pressed on, `last` the
-    /// newest line HubBot wrote in the room. `plain` marks the exact words of
-    /// the button; any other yes counts only right under its card.
-    pub(crate) fn confirm(
-        &self,
-        sender: &str,
-        plain: bool,
-        quoted: Option<&str>,
-        last: Option<&str>,
-        now: u64,
-    ) -> Press {
-        self.press(sender, plain, quoted, last, now, DONE)
+    pub(crate) fn confirm(&self, answer: Answer<'_>) -> Press {
+        self.press(answer, DONE)
     }
 
-    pub(crate) fn cancel(
-        &self,
-        sender: &str,
-        quoted: Option<&str>,
-        last: Option<&str>,
-        now: u64,
-    ) -> Press {
-        self.press(sender, true, quoted, last, now, CANCELLED)
+    pub(crate) fn cancel(&self, answer: Answer<'_>) -> Press {
+        self.press(answer, CANCELLED)
     }
 
-    fn press(
-        &self,
-        sender: &str,
-        plain: bool,
-        quoted: Option<&str>,
-        last: Option<&str>,
-        now: u64,
-        to: &str,
-    ) -> Press {
-        let mut cards: Vec<Stored> = self
+    /// Give a card back whose run stopped before its first action.
+    pub(crate) fn reopen(&self, id: &str) {
+        if let Err(error) = self.0.reopen_confirm_card(id) {
+            tracing::error!(%error, "a card that did not run could not be given back");
+        }
+    }
+
+    fn press(&self, answer: Answer<'_>, to: &str) -> Press {
+        let Answer { now, .. } = answer;
+        let (mut cards, others): (Vec<Stored>, Vec<Stored>) = self
             .all()
             .into_iter()
-            .filter(|card| card.row.sender_id == sender && card.row.approval_id.is_none())
-            .collect();
-        let quoted = quoted.filter(|text| is_card(text));
+            .filter(|card| card.row.approval_id.is_none() && card.batch.room_id == answer.room)
+            .partition(|card| card.row.sender_id == answer.sender);
+        let quoted = answer.quoted.filter(|text| is_card(text));
         let Some(quoted) = quoted else {
             // Only the newest card: a second "네" must not reach an older one.
             let Some(card) = cards.pop().filter(|card| card.row.state == OPEN) else {
                 return Press::None;
             };
             let age = now.saturating_sub(card.batch.created_at_ms);
-            let right_under = last.is_some_and(|line| shows(line, &card.batch.preview));
-            return if (right_under && age < CARD_LIFETIME_MS || plain && age < FRESH_MS)
-                && self.claim(&card.row.id, to)
-            {
+            let is_it =
+                |line: Option<&str>| line.is_some_and(|line| shows(line, &card.batch.preview));
+            let meant = match answer.above {
+                Above::Line(line) if is_it(line) => age < CARD_LIFETIME_MS,
+                // HubBot said something else since: a "네" is about that.
+                Above::Line(Some(_)) => false,
+                Above::Line(None) => answer.plain && age < FRESH_MS,
+                Above::Guess(line) => (answer.plain || is_it(line)) && age < FRESH_MS,
+            };
+            return if meant && self.claim(&card.row.id, to) {
                 Press::Run(Box::new(card.batch))
             } else {
                 Press::None
@@ -188,7 +193,11 @@ impl Cards<'_> {
             .map(|index| shown.remove(index))
             .or_else(|| shown.pop())
         else {
-            return Press::Forgotten(card_body(quoted));
+            return if others.iter().any(|card| shows(quoted, &card.batch.preview)) {
+                Press::Settled(NOT_YOURS)
+            } else {
+                Press::Forgotten(card_body(quoted))
+            };
         };
         if now.saturating_sub(card.batch.created_at_ms) >= CARD_LIFETIME_MS
             && card.row.state == OPEN
@@ -258,6 +267,19 @@ impl Cards<'_> {
     }
 }
 
+fn row(batch: &PendingBatch, approval_id: Option<i64>) -> Result<ConfirmCardRow, JobsError> {
+    Ok(ConfirmCardRow {
+        id: batch.id.clone(),
+        sender_id: batch.sender_id.clone(),
+        approval_id,
+        state: OPEN.to_owned(),
+        replaced_by: None,
+        payload_json: serde_json::to_string(batch)
+            .map_err(|error| JobsError::Validation(error.to_string()))?,
+        created_at_ms: batch.created_at_ms as i64,
+    })
+}
+
 /// Whether `text` is one of our confirmation cards.
 pub(crate) fn is_card(text: &str) -> bool {
     text.trim_start().starts_with("🔎") && text.contains(CARD_MARK)
@@ -286,11 +308,12 @@ fn shows(line: &str, preview: &str) -> bool {
     }
 }
 
-/// Whether two cards are about the same matter: one action of each has the same
-/// tool, the same target and, when it carries text, much the same text.
+/// Whether a new card takes over an old one: every action of the old card has
+/// one with the same tool, the same target and, when it carries text, much the
+/// same text. A card that also does something else stays.
 fn same_matter(old: &[HubBotAction], new: &[HubBotAction]) -> bool {
     old.iter()
-        .any(|left| new.iter().any(|right| same_action(left, right)))
+        .all(|left| new.iter().any(|right| same_action(left, right)))
 }
 
 fn same_action(left: &HubBotAction, right: &HubBotAction) -> bool {
@@ -404,6 +427,23 @@ mod tests {
         }
     }
 
+    fn said<'a>(
+        sender: &'a str,
+        plain: bool,
+        quoted: Option<&'a str>,
+        above: Above<'a>,
+        now: u64,
+    ) -> Answer<'a> {
+        Answer {
+            sender,
+            room: "direct:hubbot",
+            plain,
+            quoted,
+            above,
+            now,
+        }
+    }
+
     const HOUR: u64 = 60 * 60 * 1000;
 
     #[test]
@@ -415,15 +455,33 @@ mod tests {
         cards.stage(&first).unwrap();
         cards.stage(&second).unwrap();
         assert_eq!(
-            ran(cards.confirm("ceo", true, Some(&first.preview), None, 5 * HOUR)),
+            ran(cards.confirm(said(
+                "ceo",
+                true,
+                Some(&first.preview),
+                Above::Guess(None),
+                5 * HOUR
+            ))),
             "a"
         );
         assert_eq!(
-            cards.confirm("ceo", true, Some(&first.preview), None, 5 * HOUR),
+            cards.confirm(said(
+                "ceo",
+                true,
+                Some(&first.preview),
+                Above::Guess(None),
+                5 * HOUR
+            )),
             Press::Settled(ALREADY_RUN)
         );
         assert_eq!(
-            ran(cards.confirm("ceo", true, Some(&second.preview), None, 6 * HOUR)),
+            ran(cards.confirm(said(
+                "ceo",
+                true,
+                Some(&second.preview),
+                Above::Guess(None),
+                6 * HOUR
+            ))),
             "b"
         );
     }
@@ -449,7 +507,15 @@ mod tests {
         for item in [&old, &new, &other] {
             cards.stage(item).unwrap();
         }
-        let press = |item: &PendingBatch| cards.confirm("ceo", true, Some(&item.preview), None, 9);
+        let press = |item: &PendingBatch| {
+            cards.confirm(said(
+                "ceo",
+                true,
+                Some(&item.preview),
+                Above::Guess(None),
+                9,
+            ))
+        };
         assert_eq!(press(&old), Press::Settled(REPLACED_OPEN));
         assert_eq!(ran(press(&new)), "b");
         assert_eq!(press(&old), Press::Settled(REPLACED_DONE));
@@ -463,14 +529,63 @@ mod tests {
         cards.stage(&card("a", 1, done(7))).unwrap();
         let newest = card("b", 2, done(8));
         cards.stage(&newest).unwrap();
-        let yes = |plain, last, now| cards.confirm("ceo", plain, None, last, now);
-        assert_eq!(yes(false, Some("다른 이야기입니다"), 9), Press::None);
-        assert_eq!(yes(true, None, HOUR), Press::None);
-        assert_eq!(cards.confirm("other", true, None, None, 9), Press::None);
-        assert_eq!(ran(yes(false, Some(&newest.preview), HOUR)), "b");
+        let yes = |plain, last, now| cards.confirm(said("ceo", plain, None, last, now));
+        let line = |text| Above::Line(Some(text));
+        // An alert came in between: a yes, in any words, is about that.
+        for plain in [true, false] {
+            assert_eq!(yes(plain, line("[장애] 허브 연결"), 9), Press::None);
+        }
+        assert_eq!(yes(true, Above::Line(None), HOUR), Press::None);
+        // Without the room's own line a card counts only while it is fresh.
+        assert_eq!(
+            yes(false, Above::Guess(Some(&newest.preview)), HOUR),
+            Press::None
+        );
+        assert_eq!(
+            cards.confirm(said("other", true, None, Above::Guess(None), 9)),
+            Press::None
+        );
+        assert_eq!(ran(yes(false, line(&newest.preview), HOUR)), "b");
         // The older card is still open, but this "yes" was not about it.
-        assert_eq!(yes(true, None, 9), Press::None);
+        assert_eq!(yes(true, Above::Line(None), 9), Press::None);
         assert_eq!(cards.waiting(HOUR, 0).len(), 1);
+    }
+
+    #[test]
+    fn a_card_belongs_to_its_person_and_its_room() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        let here = card("a", 1, done(7));
+        let mut there = card("b", 2, done(7));
+        there.room_id = "grp:other".to_owned();
+        cards.stage(&here).unwrap();
+        cards.stage(&there).unwrap();
+        let quoted = Some(here.preview.as_str());
+        assert_eq!(
+            cards.confirm(said("other", true, quoted, Above::Line(None), 9)),
+            Press::Settled(NOT_YOURS)
+        );
+        // The newer card in the other room neither replaces nor hides it.
+        assert_eq!(
+            ran(cards.confirm(said("ceo", true, None, Above::Line(None), 9))),
+            "a"
+        );
+        cards.reopen("a");
+        assert_eq!(
+            ran(cards.confirm(said("ceo", true, quoted, Above::Line(None), 9))),
+            "a"
+        );
+    }
+
+    #[test]
+    fn a_card_that_also_does_something_else_stays() {
+        let pool = pool();
+        let cards = Cards(&pool);
+        let mut two = card("a", 1, done(7));
+        two.actions.push(done(8));
+        cards.stage(&two).unwrap();
+        cards.stage(&card("b", 2, done(7))).unwrap();
+        assert_eq!(cards.waiting(9, 0).len(), 2);
     }
 
     #[test]
@@ -485,11 +600,23 @@ mod tests {
         let pool = WorkSessionPool::new(&path, 1, |_| {}).unwrap();
         let cards = Cards(&pool);
         assert!(matches!(
-            cards.confirm("ceo", true, Some(&item.preview), None, 25 * HOUR),
+            cards.confirm(said(
+                "ceo",
+                true,
+                Some(&item.preview),
+                Above::Guess(None),
+                25 * HOUR
+            )),
             Press::Forgotten(_)
         ));
         assert_eq!(
-            ran(cards.confirm("ceo", true, Some(&item.preview), None, 23 * HOUR)),
+            ran(cards.confirm(said(
+                "ceo",
+                true,
+                Some(&item.preview),
+                Above::Guess(None),
+                23 * HOUR
+            ))),
             "a"
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -505,7 +632,10 @@ mod tests {
             cards.bind(96, &[item]).unwrap();
         }
         // A bound set is not a card anyone can press or that waits for a press.
-        assert_eq!(cards.confirm("ceo", true, None, None, 2), Press::None);
+        assert_eq!(
+            cards.confirm(said("ceo", true, None, Above::Guess(None), 2)),
+            Press::None
+        );
         assert!(cards.waiting(HOUR, 0).is_empty());
         let picked = vec!["정리".to_owned()];
         assert!(cards.approve(95, &picked, true).is_empty());
