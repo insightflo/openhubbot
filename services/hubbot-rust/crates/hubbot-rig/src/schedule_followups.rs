@@ -20,7 +20,7 @@ pub(crate) const SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT: &str = r#"당신은 HubBot의
 [action] 찾은 일마다 하나를 고릅니다.
 - add: 이 봇이 맡아 하고 있는 일의 다음 단계나 마감이고, 일정에 아직 없음. 대표님께 묻지 않고 올립니다.
 - ask: 시작하려면 대표님의 결정·확인·승인·결제·로그인이 먼저 있어야 하거나, 아직 하기로 정해지지 않은 새 일이라고 기록에 적혀 있음. "대표님 확인 후", "승인되면" 같은 조건이 붙은 일은 날짜가 분명해도 add가 아니라 ask입니다. 단순한 점검·결과 보고는 ask가 아닙니다.
-- 마감은 이미 하고 있는 일이면 add, 할지 말지 아직 정하지 않은 일이면 ask입니다. 신청·지원·접수 마감이나 혜택·쿠폰 만료가 목록에 날짜만 적혀 있고, 하기로 했거나 이미 진행 중이라는 말이 기록에 없으면 ask입니다. 같은 일의 착수가 확인을 기다린다는 이유만으로 마감까지 ask로 바꾸지 마세요.
+- 마감은 이미 하고 있는 일이면 add, 할지 말지 아직 정하지 않은 일이면 ask입니다. 신청·지원·접수 마감이나 혜택·쿠폰 만료가 목록에 날짜만 적혀 있고, 하기로 했거나 이미 진행 중이라는 말이 reports·ledger·tasks 어디에도 없으면 ask입니다. 같은 일의 착수가 확인을 기다린다는 이유만으로 마감까지 ask로 바꾸지 마세요.
 - ahead: open_slots에 있는 "이 봇"의 마감 일정인데, 그 마감 전 이틀 안에 같은 일의 점검 일정이 없음. slot_id에 그 마감 일정을 적고 나머지는 비웁니다. 하루 전 점검은 허브가 만듭니다. add로 올리는 새 마감에는 적지 않아도 됩니다.
 - move: open_slots에 이미 있는 "이 봇"의 같은 일인데, 더 최근 보고에서 시각이 바뀌었음. slot_id에 그 일정, at에 새 시각을 적습니다.
 - over: open_slots에 있는 "이 봇"의 일정이 기다리던 결과가 이미 나왔거나 그 일이 취소됐다고 보고에 분명히 적혀 있음. slot_id에 그 일정을 적습니다. 중간 진행 보고만으로는 over가 아닙니다.
@@ -143,11 +143,12 @@ mod tests {
 {"items":[
  {"action":"Add","kind":"deadline","ref":"ledger-7","quote":"마감 01-06 08:59","at":"2031-01-06 08:59","title":"평가 마감","why":"제출 기한","task_id":4,"slot_id":null},
  {"action":"delete","ref":"ledger-7","quote":"마감"},
- {"action":"over","ref":"report-9","quote":"제출 완료","slot_id":12}
+ {"action":"over","ref":"report-9","quote":"제출 완료","slot_id":12},
+ {"action":"ahead","slot_id":13}
 ]}
 ```"#;
         let items = parse_schedule_followups(reply).expect("items");
-        assert_eq!(items.len(), 2, "an unknown action is dropped");
+        assert_eq!(items.len(), 3, "an unknown action is dropped");
         assert_eq!(
             (items[0].action.as_str(), items[0].kind.as_str()),
             ("add", "deadline")
@@ -159,6 +160,10 @@ mod tests {
         assert_eq!(
             (items[1].action.as_str(), items[1].slot_id),
             ("over", Some(12))
+        );
+        assert_eq!(
+            (items[2].action.as_str(), items[2].slot_id),
+            ("ahead", Some(13))
         );
         let wire = serde_json::to_value(&items[0]).expect("json");
         assert_eq!(wire["ref"], "ledger-7");

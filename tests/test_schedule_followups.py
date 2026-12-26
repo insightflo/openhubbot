@@ -441,6 +441,29 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.look(ahead, "준비 중", summary="또 보고")
         self.assertEqual([row["id"] for row in self.slots()], [slot_id])
 
+    def test_a_removed_check_is_not_brought_back(self) -> None:
+        task_id = self.new_task()
+        due = local(days=9)
+        self.look(lambda b: [self.item(b, f"마감 {due}", due, kind="deadline", title="평가 마감", task_id=task_id)], f"마감 {due}")
+        check, deadline = self.slots()
+        self.request("DELETE", f"/api/schedules/{check['id']}")
+        self.look(lambda _b: [{"action": "ahead", "slot_id": deadline["id"]}], "준비 중")
+        self.assertEqual([row["id"] for row in self.slots()], [deadline["id"]])
+
+    def test_a_deadline_moved_while_hubbot_reads_gets_no_check(self) -> None:
+        due, moved = local(days=9), local(days=12)
+        status, payload = self.request("POST", "/api/schedules", {
+            "bot_id": self.worker, "theme": "평가", "title": "평가 마감", "why": "시험",
+            "scheduled_at": utc(due), "task_id": self.new_task(), "created_by": "human"})
+        self.assertEqual(status, 201)
+        slot_id = payload["schedule"]["id"]
+
+        def answer(_b: dict[str, Any]) -> list[dict[str, Any]]:
+            self.request("PATCH", f"/api/schedules/{slot_id}", {"scheduled_at": utc(moved), "updated_by": "human"})
+            return [{"action": "ahead", "slot_id": slot_id}]
+        self.look(answer, "준비 중")
+        self.assertEqual([(row["id"], row["scheduled_at"]) for row in self.slots()], [(slot_id, utc(moved))])
+
     def test_what_another_bot_asked_is_shown(self) -> None:
         due = local(days=5)
         self.look(lambda b: [self.item(b, f"{due} 만료", due, action="ask", title="혜택 만료")], f"{due} 만료")

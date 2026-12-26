@@ -174,8 +174,8 @@ function utcOffset(ms: number, timeZone: string): string {
 
 /** HubBot often puts the label in the title itself. Never show it twice. */
 function labelled(label: string, title: string, max: number): string {
-  const plain = title.replace(/^(?:(?:대표님께 여쭙기|마감 하루 전 점검|마감)\s*:\s*)+/, "") || title;
-  return clip(`${label}: ${plain}`, max);
+  const plain = flat(title).replace(/^(?:(?:대표님께 여쭙기|마감 하루 전 점검|마감)\s*:\s*)+/, "");
+  return clip(plain ? `${label}: ${plain}` : label, max);
 }
 
 const WHEN = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?\s*(Z|UTC|[+-]\d{2}:\d{2})?)?$/i;
@@ -514,7 +514,12 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     if (item.action === "ahead") {
       // A deadline that stood here before: it stays as it is and gets its check.
       const slot = getSlot(item.slotId!);
-      if (!slot || slot.bot_id !== look.bot.id || slot.status === "done" || addedToday(look.bot.id, nowMs) >= MAX_ADDS_PER_DAY) return;
+      if (!slot || slot.bot_id !== look.bot.id || slot.status !== "pending" || addedToday(look.bot.id, nowMs) >= MAX_ADDS_PER_DAY) return;
+      // Changed while HubBot was reading: the next look sees it as it is now.
+      const seen = look.slots.get(slot.id);
+      if (!seen || seen.scheduled_at !== slot.scheduled_at || seen.title !== slot.title || seen.task_id !== slot.task_id) return;
+      // It had its check already. If that one is gone, somebody took it away.
+      if (db.query("SELECT 1 FROM schedule_followups WHERE slot_id = ? AND due_at = ? AND ahead_slot_id IS NOT NULL LIMIT 1").get(slot.id, slot.scheduled_at)) return;
       const check: Item = { ...item, kind: "check", title: aheadTitle(item), dueMs: item.dueMs - DAY_MS };
       if (known(look, check)) return;
       const checkId = addDayAhead(look, item, slot, nowMs);
