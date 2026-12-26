@@ -122,3 +122,49 @@
             "recent_messages alias was not included: {wire}"
         );
     }
+
+    // The task status check shares the background LLM path above.
+    #[tokio::test]
+    async fn task_status_check_is_tool_free_and_returns_the_judgement() {
+        let reply = json!({"results": [{
+            "task_id": 41, "verdict": "unclear", "reason": "마지막 보고에 결과가 없음",
+            "ask": {"bot_id": "bot-qa", "question": "측정이 끝났나요?"},
+        }]});
+        let llm = MockHttpServer::start(move |_| (200, openai_response_text(&reply.to_string()))).await;
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let response = engine
+            .check_task_status(TaskStatusCheckRequest {
+                tasks: vec![json!({
+                    "task_id": 41, "title": "성능 측정",
+                    "partners": [{"bot_id": "bot-qa", "does": "성능 시험"}],
+                })],
+                config: Some(test_config(&llm.base_url)),
+            })
+            .await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.results[0].verdict, "unclear");
+        assert_eq!(response.results[0].ask.as_ref().map(|ask| ask.bot_id.as_str()), Some("bot-qa"));
+        let wire: Value = serde_json::from_str(&llm.requests()[0].body).expect("wire json");
+        assert!(wire.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+        assert!(wire["messages"].to_string().contains("성능 시험"));
+    }
+
+    #[tokio::test]
+    async fn task_status_check_failures_are_no_answer() {
+        for (status, wire) in [
+            (500, json!({"error": {"message": "upstream exploded"}})),
+            (200, openai_response_text("[SILENT]")),
+        ] {
+            let llm = MockHttpServer::start(move |_| (status, wire.clone())).await;
+            let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+            let response = engine
+                .check_task_status(TaskStatusCheckRequest {
+                    tasks: vec![json!({"task_id": 1})],
+                    config: Some(test_config(&llm.base_url)),
+                })
+                .await;
+            assert!(!response.ok);
+            assert!(response.results.is_empty());
+            assert!(response.error.is_some());
+        }
+    }

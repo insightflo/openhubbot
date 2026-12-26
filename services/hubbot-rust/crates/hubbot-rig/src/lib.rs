@@ -22,6 +22,7 @@ pub mod mention_boundary;
 pub mod operator_manual;
 pub mod redact;
 pub mod skills;
+pub mod task_status_check;
 pub mod task_watch;
 pub mod tool_journal;
 pub mod tools;
@@ -41,8 +42,8 @@ pub use deferred_queue::{
 };
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
-    ScopeCompactionStats, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
-    is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
+    ScopeCompactionStats, TaskStatusCheckRequest, WatchdogTriageRequest, WatchdogTriageResponse,
+    is_cancel_text, is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
@@ -67,6 +68,7 @@ pub use skills::{
     HUBBOT_BUILTIN_SKILLS, HubBotBuiltinSkill, PROMPT_SECTION_MAX_CHARS,
     render_active_skills_section,
 };
+pub use task_status_check::{TaskStatusAsk, TaskStatusCheckResponse, TaskStatusResult};
 pub use tools::{
     ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
     action_preview_lines, action_summary, action_targets_unknown_peer, approval_preflight_error,

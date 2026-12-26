@@ -1,0 +1,643 @@
+// Task status check: keeps a task's status true to the work behind it.
+//
+// Closing the last schedule of a task used to move it to `review`, even while
+// its bot was still working. With an LLM connected the broker now leaves the
+// task open and asks HubBot (Rust `/internal/task-status-check`, no tools)
+// whether work is left. The same check looks again at tasks that already sit
+// in `review` or `done` when their bot reports later.
+//
+// The model only answers. This module decides what an answer may change:
+//   - it never marks a task done;
+//   - it never reopens a task or a review that a person set, it leaves one
+//     line for the daily briefing instead;
+//   - it looks once per new report, and falls back to plain `review` when no
+//     answer comes.
+//
+// When the reports do not settle it, HubBot asks a partner. It picks one from
+// the bots that are online on this hub by what they do, never by a fixed name.
+// The broker sends the question only to a bot on that list. When no bot fits,
+// or two did not help, a person decides.
+//
+// Runtime dependencies are injected, so this module never imports the broker.
+
+import type { Database } from "bun:sqlite";
+
+export const TASK_STATUS_CHECK_BATCH = 5;
+const DAY_MS = 24 * 60 * 60_000;
+const DONE_LOOKBACK_MS = 3 * DAY_MS;
+const REVIEW_COOLDOWN_MS = 30 * 60_000;
+const DONE_COOLDOWN_MS = 3 * 60 * 60_000;
+const RETRY_BASE_MS = 5 * 60_000;
+const MAX_ATTEMPTS = 3;
+const OPEN_COOLDOWN_MS = 30 * 60_000;
+const REASON_MAX = 160;
+const QUESTION_MAX = 400;
+const MAX_PARTNERS_ASKED = 2;
+const PARTNER_LIST_MAX = 40;
+
+export type TaskStatusVerdict = "working" | "finished" | "unclear";
+
+export interface TaskStatusCheckTaskRow {
+  id: number;
+  title: string;
+  description: string;
+  status: string;
+  assignees_json: string;
+  updates_json?: string;
+  room_id: string | null;
+  latest_message_id: number | null;
+  auto_created: number;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+  revision?: number;
+  version?: number;
+  status_changed_at?: string | null;
+  status_changed_by?: string | null;
+}
+
+/** A bot on this hub that could be asked. `hint` says what it does. */
+export interface TaskStatusCheckPartner {
+  id: string;
+  name: string;
+  hint: string;
+}
+
+type Asked = { bot_id: string; message_id: number; at: string; question: string };
+
+type UpdateEntry = { at: string; by: string; kind: string; text: string };
+
+interface CheckRow {
+  task_id: number;
+  /** `due`: schedules just ended. `waiting`: answered, look again on a new report. */
+  state: "due" | "waiting" | "idle";
+  next_at: string;
+  deadline_at: string | null;
+  attempts: number;
+  seen_at: string;
+  asked_for: string;
+  /** Partners asked since the last clear answer. Kept when a person decides, so a late answer still counts. */
+  asked_json: string;
+}
+
+export interface TaskStatusCheckDeps {
+  db: Database;
+  /** True only while HubBot has a usable LLM. */
+  isReady: () => boolean;
+  /** Returns the raw `results` array, or null when no answer came. */
+  askHubBot: (tasks: Array<Record<string, unknown>>) => Promise<unknown[] | null>;
+  parseUpdates: (raw: string | undefined | null) => UpdateEntry[];
+  appendUpdate: (raw: string | undefined | null, entry: UpdateEntry & { kind: "status" }) => string;
+  peerLabel: (id: string) => string;
+  redact: (text: string) => string;
+  /** Online bots that may be asked, best known first. Read fresh on every look. */
+  listPartners: () => TaskStatusCheckPartner[];
+  /** Sends a question as HubBot and returns the message id, or null when it did not go out. */
+  sendQuestion: (botId: string, text: string) => number | null;
+  onTaskChanged: (taskId: number, change: { status: string; verdict: string; summary: string }) => void;
+  queueBriefing: (item: { taskId: number; botId: string | null; title: string; summary: string; dedupKey: string }) => void;
+  scheduleSyncActor: string;
+  hubBotId: string;
+  settings: { intervalMs: number; settleMs: number; replyWaitMs: number };
+}
+
+type Candidate = {
+  task: TaskStatusCheckTaskRow;
+  why: "schedule_ended" | "review" | "done";
+  check: CheckRow | null;
+  /** Newest report this look covers. */
+  newest: string;
+  asked: Asked[];
+  partners: TaskStatusCheckPartner[];
+};
+
+type Answer = { verdict: TaskStatusVerdict; reason: string; ask: { bot_id: string; question: string } | null };
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function clip(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+}
+
+function tail(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `…${flat.slice(flat.length - max + 1)}`;
+}
+
+function idList(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed.map((item) => String(item).trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function ensureTaskStatusCheckSchema(db: Database): void {
+  const columns = new Set((db.query("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).map((c) => c.name));
+  if (!columns.has("status_changed_at")) db.run("ALTER TABLE tasks ADD COLUMN status_changed_at TEXT");
+  if (!columns.has("status_changed_by")) db.run("ALTER TABLE tasks ADD COLUMN status_changed_by TEXT");
+  // A trigger, so every writer is covered. Who changed it is set by the writer
+  // right after; an unknown writer stays NULL and counts as a person.
+  db.run(`CREATE TRIGGER IF NOT EXISTS tasks_status_changed
+    AFTER UPDATE OF status ON tasks WHEN NEW.status IS NOT OLD.status
+    BEGIN
+      UPDATE tasks SET status_changed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), status_changed_by = NULL
+       WHERE id = NEW.id;
+    END`);
+  db.run(`CREATE TABLE IF NOT EXISTS task_status_checks (
+    task_id INTEGER PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'due',
+    next_at TEXT NOT NULL,
+    deadline_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    seen_at TEXT NOT NULL DEFAULT '',
+    asked_for TEXT NOT NULL DEFAULT '',
+    asked_json TEXT NOT NULL DEFAULT '[]'
+  )`);
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, id)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_task ON bot_schedule_series(task_id, active)");
+}
+
+export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
+  const { db, settings } = deps;
+  let running = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const enabled = (): boolean => settings.intervalMs > 0 && deps.isReady();
+
+  function getTask(id: number): TaskStatusCheckTaskRow | null {
+    return db.query("SELECT * FROM tasks WHERE id = ?").get(id) as TaskStatusCheckTaskRow | null;
+  }
+
+  function getCheck(id: number): CheckRow | null {
+    return db.query("SELECT * FROM task_status_checks WHERE task_id = ?").get(id) as CheckRow | null;
+  }
+
+  function saveCheck(id: number, patch: Partial<Omit<CheckRow, "task_id">>): void {
+    const next = {
+      state: "idle", next_at: "", deadline_at: null, attempts: 0, seen_at: "", asked_for: "", asked_json: "[]",
+      ...(getCheck(id) ?? {}), ...patch,
+    } as CheckRow;
+    db.run(
+      `INSERT INTO task_status_checks (task_id, state, next_at, deadline_at, attempts, seen_at, asked_for, asked_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(task_id) DO UPDATE SET state = excluded.state, next_at = excluded.next_at,
+         deadline_at = excluded.deadline_at, attempts = excluded.attempts,
+         seen_at = excluded.seen_at, asked_for = excluded.asked_for, asked_json = excluded.asked_json`,
+      [id, next.state, next.next_at, next.deadline_at, next.attempts, next.seen_at, next.asked_for, next.asked_json],
+    );
+  }
+
+  /** Called by the schedule sync, inside its transaction, when a bot closed the last schedule. */
+  function request(taskId: number, nowIso: string): void {
+    saveCheck(taskId, {
+      state: "due",
+      next_at: iso(Date.parse(nowIso) + settings.settleMs),
+      deadline_at: null,
+      attempts: 0,
+      asked_json: "[]",
+    });
+  }
+
+  function openScheduleCount(taskId: number): number {
+    return Number((db.query(
+      `SELECT (SELECT COUNT(*) FROM bot_schedules WHERE task_id = ?1 AND status IN ('pending', 'hold', 'deferred'))
+            + (SELECT COUNT(*) FROM bot_schedule_series WHERE task_id = ?1 AND active = 1) AS cnt`,
+    ).get(taskId) as { cnt: number }).cnt);
+  }
+
+  type StateRow = { topic: string; status: string; summary: string; next_action: string; task_id: number | null; updated_at: string };
+
+  /** The assignees' newest ledger rows that belong to this task or to no task. */
+  function ledgerRows(task: TaskStatusCheckTaskRow, since: string, limit: number): StateRow[] {
+    const bots = idList(task.assignees_json);
+    if (!bots.length) return [];
+    return db.query(
+      `SELECT topic, status, summary, next_action, task_id, updated_at FROM shared_states
+        WHERE superseded_by IS NULL AND updated_at > ?
+          AND (task_id = ? OR (task_id IS NULL AND bot_id IN (${bots.map(() => "?").join(", ")})))
+        ORDER BY (task_id IS NOT NULL) DESC, updated_at DESC LIMIT ?`,
+    ).all(since, task.id, ...bots, limit) as StateRow[];
+  }
+
+  function replies(task: TaskStatusCheckTaskRow): UpdateEntry[] {
+    const bots = new Set(idList(task.assignees_json));
+    return deps.parseUpdates(task.updates_json).filter((entry) => entry.kind === "reply" && bots.has(entry.by));
+  }
+
+  function parseAsked(check: CheckRow | null): Asked[] {
+    try {
+      const parsed = JSON.parse(check?.asked_json || "[]");
+      return Array.isArray(parsed) ? parsed as Asked[] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * What a partner wrote to HubBot since the question, oldest first. All of its
+   * newest messages, because "checking" often comes before the real answer.
+   * `quoted`: it replied to the question itself, so it is no other report.
+   */
+  function partnerAnswer(asked: Asked): { text: string; at: string; quoted: boolean } | null {
+    const rows = db.query(
+      `SELECT text, sent_at AS at, (reply_to_id IS ?2 AND COALESCE(reply_to_inferred, 0) = 0) AS quoted FROM messages
+        WHERE from_id = ?1 AND id > ?2 AND (reply_to_id = ?2 OR to_id = ?3)
+        ORDER BY id DESC LIMIT 3`,
+    ).all(asked.bot_id, asked.message_id, deps.hubBotId) as Array<{ text: string; at: string; quoted: number }>;
+    if (!rows.length) return null;
+    return {
+      text: rows.map((row) => tail(row.text, 600)).reverse().join(" / "),
+      at: rows[0]!.at,
+      quoted: rows.some((row) => row.quoted === 1),
+    };
+  }
+
+  function newestAnswerAt(asked: Asked[], since: string): string {
+    return asked.map((item) => partnerAnswer(item)?.at ?? "").filter((at) => at > since).sort().at(-1) ?? "";
+  }
+
+  /** True when this message is a question of this check to that bot. */
+  function isQuestion(botId: string, messageId: number): boolean {
+    return db.query(
+      `SELECT 1 FROM task_status_checks c, json_each(c.asked_json) q
+        WHERE json_extract(q.value, '$.bot_id') = ? AND json_extract(q.value, '$.message_id') = ? LIMIT 1`,
+    ).get(botId, messageId) !== null;
+  }
+
+  /** Still inside the time a partner has to answer. */
+  function partnerHasTime(check: CheckRow | null, nowMs: number): boolean {
+    return check?.state === "waiting" && check.deadline_at !== null && check.deadline_at > iso(nowMs);
+  }
+
+  /** Time of the newest report after `since`; "" when there is none. */
+  function newestReportAt(task: TaskStatusCheckTaskRow, since: string, onlyOpen: boolean): string {
+    const times = replies(task).map((entry) => entry.at);
+    for (const row of ledgerRows(task, since, 20)) {
+      if (!onlyOpen || row.status === "in_progress" || row.status === "blocked") times.push(row.updated_at);
+    }
+    return times.filter((at) => at > since).sort().at(-1) ?? "";
+  }
+
+  function setByPerson(task: TaskStatusCheckTaskRow): boolean {
+    return !task.status_changed_by || task.status_changed_by === "human";
+  }
+
+  /** Bots already involved in this task first, so a long list never cuts them off. */
+  function rankPartners(task: TaskStatusCheckTaskRow, partners: TaskStatusCheckPartner[]): TaskStatusCheckPartner[] {
+    const assignees = new Set(idList(task.assignees_json));
+    const involved = new Set(deps.parseUpdates(task.updates_json).map((entry) => entry.by));
+    const rank = (bot: TaskStatusCheckPartner) => (assignees.has(bot.id) ? 0 : involved.has(bot.id) ? 1 : 2);
+    return [...partners].sort((a, b) => rank(a) - rank(b)).slice(0, PARTNER_LIST_MAX);
+  }
+
+  function collect(nowMs: number): Candidate[] {
+    const now = iso(nowMs);
+    const out: Candidate[] = [];
+    let partners: TaskStatusCheckPartner[] | null = null;
+    adoptUnwatched(now);
+
+    const open = db.query(
+      "SELECT * FROM task_status_checks WHERE state IN ('due', 'waiting') ORDER BY next_at ASC, task_id ASC",
+    ).all() as CheckRow[];
+    for (const check of open) {
+      const task = getTask(check.task_id);
+      // Somebody settled it, or a new schedule carries the work on.
+      if (!task || (task.status !== "queued" && task.status !== "in_progress") || openScheduleCount(task.id) > 0) {
+        saveCheck(check.task_id, { state: "idle", deadline_at: null, attempts: 0 });
+        continue;
+      }
+      if (check.next_at > now) continue;
+      const asked = parseAsked(check);
+      const newest = [newestReportAt(task, check.seen_at, false), newestAnswerAt(asked, check.seen_at)].sort().at(-1) ?? "";
+      const expired = check.deadline_at !== null && check.deadline_at <= now;
+      if (check.state === "waiting" && !newest && !expired) continue;
+      const tried = new Set(asked.map((item) => item.bot_id));
+      partners ??= deps.listPartners();
+      // One question at a time: the next partner waits until this one replied or ran out of time.
+      const last = asked.at(-1);
+      const mayAsk = asked.length < MAX_PARTNERS_ASKED
+        && (!last || !partnerHasTime(check, nowMs) || partnerAnswer(last)?.quoted === true);
+      out.push({
+        task, why: "schedule_ended", check, newest: newest || check.seen_at, asked,
+        partners: mayAsk ? rankPartners(task, partners.filter((bot) => !tried.has(bot.id))) : [],
+      });
+    }
+
+    const settled = db.query(
+      `SELECT * FROM tasks
+        WHERE status_changed_at IS NOT NULL
+          AND (status = 'review' OR (status = 'done' AND status_changed_at >= ?))
+        ORDER BY status_changed_at DESC LIMIT 200`,
+    ).all(iso(nowMs - DONE_LOOKBACK_MS)) as TaskStatusCheckTaskRow[];
+    for (const task of settled) {
+      const isReview = task.status === "review";
+      if (isReview && setByPerson(task)) continue;
+      const check = getCheck(task.id);
+      const changedAt = task.status_changed_at ?? "";
+      if (!isReview && check?.asked_for === changedAt) continue;
+      if (check && check.next_at > now && (check.attempts > 0 || check.seen_at > changedAt)) continue;
+      const since = check && check.seen_at > changedAt ? check.seen_at : changedAt;
+      const asked = isReview ? parseAsked(check) : [];
+      const newest = [newestReportAt(task, since, true), newestAnswerAt(asked, since)].sort().at(-1) ?? "";
+      if (newest) out.push({ task, why: isReview ? "review" : "done", check, newest, asked, partners: [] });
+    }
+    return out.slice(0, TASK_STATUS_CHECK_BATCH);
+  }
+
+  function evidence(candidate: Candidate, nowMs: number): Record<string, unknown> {
+    const { task } = candidate;
+    const text = (value: string | null | undefined, max: number) => deps.redact(clip(value ?? "", max));
+    const bots = idList(task.assignees_json);
+    const since = iso(nowMs - 2 * DAY_MS);
+    // The log keeps a short cut of each report, so the newest one goes in full.
+    const latest = task.latest_message_id
+      ? db.query("SELECT from_id, text, sent_at FROM messages WHERE id = ?").get(task.latest_message_id) as
+        { from_id: string; text: string; sent_at: string } | null
+      : null;
+    const closed = db.query(
+      `SELECT title, details, defer_reason, updated_at FROM bot_schedules
+        WHERE task_id = ? AND status = 'done' ORDER BY updated_at DESC, id DESC LIMIT 3`,
+    ).all(task.id) as Array<{ title: string; details: string; defer_reason: string; updated_at: string }>;
+    const upcoming = bots.length ? db.query(
+      `SELECT title, task_id, scheduled_at FROM bot_schedules
+        WHERE bot_id IN (${bots.map(() => "?").join(", ")}) AND status = 'pending' AND task_id IS NOT ?
+        ORDER BY scheduled_at ASC LIMIT 5`,
+    ).all(...bots, task.id) as Array<{ title: string; task_id: number | null; scheduled_at: string }> : [];
+    return {
+      task_id: task.id,
+      why: candidate.why,
+      title: text(task.title, 140),
+      description: text(task.description, 600),
+      status: task.status,
+      status_changed_at: task.status_changed_at ?? null,
+      assignees: bots.map((id) => deps.peerLabel(id)),
+      log: deps.parseUpdates(task.updates_json).slice(-10).map((entry) => ({
+        at: entry.at, by: entry.by === deps.scheduleSyncActor ? "hub" : deps.peerLabel(entry.by), kind: entry.kind, text: text(entry.text, 240),
+      })),
+      latest_report: latest && bots.includes(latest.from_id)
+        ? { at: latest.sent_at, by: deps.peerLabel(latest.from_id), text: deps.redact(tail(latest.text, 1_200)) }
+        : null,
+      ledger: ledgerRows(task, since, 6).map((row) => ({
+        at: row.updated_at, topic: text(row.topic, 100), status: row.status,
+        summary: text(row.summary, 400), next_action: text(row.next_action, 200),
+        linked_to_this_task: row.task_id === task.id,
+      })),
+      ended_schedules: closed.map((row) => ({
+        at: row.updated_at, title: text(row.title, 140), note: deps.redact(tail(`${row.defer_reason} ${row.details}`, 500)),
+      })),
+      asked_partners: candidate.asked.map((item) => ({
+        name: deps.peerLabel(item.bot_id), asked_at: item.at, question: item.question,
+        answer: deps.redact(tail(partnerAnswer(item)?.text ?? "", 800)) || null,
+      })),
+      partners: candidate.partners.map((bot) => ({
+        bot_id: bot.id, name: bot.name, does: deps.redact(clip(bot.hint, 200)), assigned: bots.includes(bot.id),
+      })),
+      other_tasks_next_schedules: upcoming.map((row) => ({ at: row.scheduled_at, title: text(row.title, 100), task_id: row.task_id })),
+    };
+  }
+
+  /** Writes a status and its log lines, unless the task changed since `task` was read. */
+  function writeStatus(
+    task: TaskStatusCheckTaskRow,
+    status: string,
+    lines: Array<{ by: string; text: string }>,
+    opts: { verdict: string; summary: string },
+  ): boolean {
+    // `updated_at` is the clock the stalled-bot check reads. Keeping a task in
+    // progress is not progress, so that alone never restarts the clock.
+    const touch = status === "review" || task.status === "review" || task.status === "done";
+    const now = new Date().toISOString();
+    let updates = task.updates_json ?? "[]";
+    for (const line of lines) updates = deps.appendUpdate(updates, { at: now, by: line.by, kind: "status", text: line.text });
+    const changed = db.transaction(() => {
+      const written = db.run(
+        `UPDATE tasks SET status = ?1, updates_json = ?2, updated_at = ?3,
+                completed_at = CASE WHEN ?1 = 'done' THEN completed_at ELSE NULL END,
+                responded_json = CASE WHEN status IN ('review', 'done') AND ?1 = 'in_progress' THEN '[]' ELSE responded_json END,
+                revision = COALESCE(revision, 1) + 1, version = version + 1
+          WHERE id = ?4 AND version = ?5`,
+        [status, updates, touch ? now : task.updated_at, task.id, Number(task.version ?? 1)],
+      );
+      if (Number(written.changes) !== 1) return false;
+      db.run("UPDATE tasks SET status_changed_by = ? WHERE id = ? AND status_changed_by IS NULL AND ? != ?",
+        [deps.hubBotId, task.id, status, task.status]);
+      if (task.status === "done") {
+        db.run("UPDATE chat_rooms SET status = 'active', completed_at = NULL, updated_at = ? WHERE id = ? AND deleted = 0", [now, `task:${task.id}`]);
+      }
+      return true;
+    })();
+    if (changed) deps.onTaskChanged(task.id, { status, verdict: opts.verdict, summary: opts.summary });
+    return changed;
+  }
+
+  /** `reason` null: nobody could tell, so the log says only that the schedules ended. */
+  function toReview(task: TaskStatusCheckTaskRow, reason: string | null): boolean {
+    const lines = reason === null
+      ? [{ by: deps.scheduleSyncActor, text: "연결된 일정이 모두 끝나 완료 확인 대기" }]
+      : [
+        { by: deps.scheduleSyncActor, text: "허브봇 확인: 남은 일 없음" },
+        { by: deps.hubBotId, text: `근거: ${reason}` },
+      ];
+    return writeStatus(task, "review", lines, {
+      verdict: reason === null ? "no_answer" : "finished", summary: "완료 확인 대기",
+    });
+  }
+
+  function toInProgress(task: TaskStatusCheckTaskRow, reason: string): boolean {
+    return writeStatus(task, "in_progress", [
+      { by: deps.scheduleSyncActor, text: `허브봇 확인: 아직 남은 일이 있어 진행 중 · ${reason}` },
+    ], { verdict: "working", summary: "아직 남은 일이 있어 진행 중" });
+  }
+
+  /** Asks the partner HubBot picked. False when it picked nobody on the list. */
+  function askPartner(candidate: Candidate, ask: Answer["ask"], nowMs: number): boolean {
+    const { task } = candidate;
+    const partner = ask ? candidate.partners.find((bot) => bot.id === ask.bot_id) : undefined;
+    if (!ask || !partner) return false;
+    const messageId = deps.sendQuestion(
+      partner.id,
+      `[업무 확인 요청 · #${task.id} ${deps.redact(clip(task.title, 80))}]\n${ask.question}\n(이 메시지에 답글로, 아는 만큼만 답해 주세요. 새 작업은 시작하지 않아도 됩니다.)`,
+    );
+    if (messageId === null) return false;
+    const asked: Asked[] = [...candidate.asked, { bot_id: partner.id, message_id: messageId, at: iso(nowMs), question: ask.question }];
+    saveCheck(task.id, {
+      state: "waiting", attempts: 0, seen_at: candidate.newest || iso(nowMs), next_at: iso(nowMs),
+      deadline_at: iso(nowMs + settings.replyWaitMs), asked_json: JSON.stringify(asked),
+    });
+    return true;
+  }
+
+  function apply(candidate: Candidate, answer: Answer, nowMs: number): void {
+    const { task, why, newest } = candidate;
+    const { verdict, reason } = answer;
+    const seen = { seen_at: newest || iso(nowMs), attempts: 0, asked_json: "[]" };
+    if (why === "schedule_ended") {
+      if (verdict === "finished") {
+        if (toReview(task, reason)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null });
+        return;
+      }
+      if (verdict === "working") {
+        // Open work without a schedule: look again when the bot reports.
+        if (toInProgress(task, reason)) saveCheck(task.id, { ...seen, state: "waiting", next_at: iso(nowMs + OPEN_COOLDOWN_MS), deadline_at: null });
+        return;
+      }
+      if (askPartner(candidate, answer.ask, nowMs)) return;
+      if (partnerHasTime(candidate.check, nowMs)) {
+        // Something else arrived meanwhile. The partner keeps its time to answer.
+        saveCheck(task.id, { attempts: 0, seen_at: seen.seen_at });
+        return;
+      }
+      if (toReview(task, null)) saveCheck(task.id, { ...seen, state: "idle", deadline_at: null, asked_json: JSON.stringify(candidate.asked) });
+      return;
+    }
+    const isReview = why === "review";
+    const byPerson = !isReview && setByPerson(task);
+    const patch: Partial<CheckRow> = {
+      ...seen, state: "idle", next_at: iso(nowMs + (isReview ? REVIEW_COOLDOWN_MS : DONE_COOLDOWN_MS)),
+    };
+    if (verdict === "working" && byPerson) {
+      // A person closed it. Their word stands; mention it once per closing.
+      const bot = idList(task.assignees_json)[0] ?? null;
+      deps.queueBriefing({
+        taskId: task.id,
+        botId: bot,
+        title: `완료한 업무 #${task.id}에 남은 일이 있어 보임`,
+        summary: `${clip(task.title, 80)}: ${reason} 계속할 일이면 다시 진행 중으로 돌릴지 대표님께 한 번 여쭙니다.`,
+        dedupKey: `task-status-check:${task.id}:${task.status_changed_at ?? ""}`,
+      });
+      patch.asked_for = task.status_changed_at ?? "";
+    } else if (verdict === "working") {
+      if (!toInProgress(task, reason)) return;
+      // From here on it is open work without a schedule, like any other.
+      // A bot closes its own ledger tasks (`auto_created`), so those need no watch.
+      if (task.auto_created === 0 && openScheduleCount(task.id) === 0) {
+        patch.state = "waiting";
+        patch.next_at = iso(nowMs + OPEN_COOLDOWN_MS);
+        patch.deadline_at = null;
+      }
+    }
+    saveCheck(task.id, patch);
+  }
+
+  function noAnswer(candidate: Candidate, nowMs: number): void {
+    const attempts = (candidate.check?.attempts ?? 0) + 1;
+    if (attempts < MAX_ATTEMPTS) {
+      const wait = Math.min(RETRY_BASE_MS, Math.max(settings.intervalMs, 1)) * 2 ** (attempts - 1);
+      saveCheck(candidate.task.id, {
+        attempts, next_at: iso(nowMs + wait),
+        ...(candidate.why === "schedule_ended" ? {} : { seen_at: candidate.check?.seen_at ?? "" }),
+      });
+      return;
+    }
+    if (candidate.why === "schedule_ended") {
+      toReview(candidate.task, null);
+      saveCheck(candidate.task.id, { state: "idle", attempts: 0, deadline_at: null });
+    } else {
+      saveCheck(candidate.task.id, { attempts: 0, seen_at: candidate.newest });
+    }
+  }
+
+  function parseResults(raw: unknown[]): Map<number, Answer> {
+    const out = new Map<number, Answer>();
+    const line = (value: unknown, max: number) => deps.redact(clip(typeof value === "string" ? value : "", max));
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const { verdict } = row;
+      if (typeof row.task_id !== "number" || (verdict !== "working" && verdict !== "finished" && verdict !== "unclear")) continue;
+      const reason = line(row.reason, REASON_MAX);
+      const rawAsk = row.ask && typeof row.ask === "object" ? row.ask as Record<string, unknown> : null;
+      const question = line(rawAsk?.question, QUESTION_MAX);
+      out.set(row.task_id, {
+        // A status change must say why.
+        verdict: reason ? verdict : "unclear",
+        reason,
+        ask: typeof rawAsk?.bot_id === "string" && question ? { bot_id: rawAsk.bot_id.trim(), question } : null,
+      });
+    }
+    return out;
+  }
+
+  /** The LLM was disconnected before it could answer: do what a hub without one does. */
+  function releaseWithoutHubBot(): void {
+    // Work already judged as going on (`waiting` without a deadline) stays watched until the LLM is back.
+    const due = db.query(
+      "SELECT task_id FROM task_status_checks WHERE state = 'due' OR (state = 'waiting' AND deadline_at IS NOT NULL)",
+    ).all() as Array<{ task_id: number }>;
+    for (const { task_id: id } of due) {
+      const task = getTask(id);
+      const open = task !== null && (task.status === "queued" || task.status === "in_progress") && openScheduleCount(id) === 0;
+      if (!open || toReview(task, null)) saveCheck(id, { state: "idle", deadline_at: null, attempts: 0 });
+    }
+  }
+
+  /**
+   * Open tasks whose schedules all ended, and that nobody is watching (reopened
+   * by a person, or from before this check existed). Wait for the next report.
+   */
+  function adoptUnwatched(now: string): void {
+    db.run(
+      `INSERT INTO task_status_checks (task_id, state, next_at, seen_at)
+       SELECT t.id, 'waiting', ?1, ?1 FROM tasks t
+         LEFT JOIN task_status_checks c ON c.task_id = t.id
+        WHERE t.status IN ('queued', 'in_progress') AND t.auto_created = 0 AND (c.task_id IS NULL OR c.state = 'idle')
+          AND EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id)
+          AND NOT EXISTS (SELECT 1 FROM bot_schedules s WHERE s.task_id = t.id AND s.status != 'done')
+          AND NOT EXISTS (SELECT 1 FROM bot_schedule_series r WHERE r.task_id = t.id AND r.active = 1)
+       ON CONFLICT(task_id) DO UPDATE SET state = 'waiting', next_at = excluded.next_at,
+         seen_at = MAX(task_status_checks.seen_at, excluded.seen_at), deadline_at = NULL, attempts = 0, asked_json = '[]'`,
+      [now],
+    );
+  }
+
+  /** One look. Safe to call at any time; overlapping calls return at once. */
+  async function sweep(): Promise<{ checked: number }> {
+    if (running || settings.intervalMs <= 0) return { checked: 0 };
+    if (!deps.isReady()) {
+      releaseWithoutHubBot();
+      return { checked: 0 };
+    }
+    running = true;
+    try {
+      const candidates = collect(Date.now());
+      if (!candidates.length) return { checked: 0 };
+      const raw = await deps.askHubBot(candidates.map((candidate) => evidence(candidate, Date.now()))).catch(() => null);
+      const results = raw ? parseResults(raw) : new Map<number, Answer>();
+      for (const candidate of candidates) {
+        const answer = results.get(candidate.task.id);
+        // The task moved while HubBot was thinking: the next look decides.
+        if (Number(getTask(candidate.task.id)?.version) !== Number(candidate.task.version)) continue;
+        if (answer) apply(candidate, answer, Date.now());
+        else noAnswer(candidate, Date.now());
+      }
+      return { checked: candidates.length };
+    } finally {
+      running = false;
+    }
+  }
+
+  function start(): void {
+    if (timer || settings.intervalMs <= 0) return;
+    timer = setInterval(() => {
+      void sweep().catch((error) => console.warn(`[task-status-check] ${error instanceof Error ? error.message : String(error)}`));
+    }, settings.intervalMs);
+    timer.unref?.();
+  }
+
+  function stop(): void {
+    if (timer) clearInterval(timer);
+    timer = null;
+  }
+
+  /** True while the last schedule of this task ended and HubBot has not answered yet. */
+  function isPending(taskId: number): boolean {
+    return getCheck(taskId)?.state === "due";
+  }
+
+  return { enabled, isPending, isQuestion, openScheduleCount, request, sweep, start, stop };
+}

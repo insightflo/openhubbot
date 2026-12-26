@@ -7741,6 +7741,29 @@ fn ceo_confirmation_failure(task_id: i64) -> ActionExecutionResult {
     )
 }
 
+/// Tells the model what closing a schedule did to its task. Without this, work
+/// that goes on after its last schedule was lost from sight.
+fn task_sync_note(value: &Value) -> String {
+    let sync = &value["task_sync"];
+    let Some(task_id) = sync["task_id"].as_i64() else {
+        return String::new();
+    };
+    if sync["open_schedules_left"].as_i64() != Some(0) {
+        return String::new();
+    }
+    let status = sync["status"].as_str().unwrap_or("unknown");
+    let next = if sync["checking_remaining_work"].as_bool() == Some(true) {
+        "일이 남았으면 다음 일정을 등록하세요. 등록하지 않으면 잠시 뒤 남은 일이 있는지 자동으로 확인합니다."
+    } else if status == "review" {
+        "일이 남았으면 다음 일정을 등록하거나 update_task로 in_progress로 되돌리세요."
+    } else {
+        ""
+    };
+    format!(" 연결 업무 #{task_id}에 열린 일정이 더 없고, 업무 상태는 '{status}'입니다. {next}")
+        .trim_end()
+        .to_owned()
+}
+
 fn unavailable(action: &str) -> ActionExecutionResult {
     ActionExecutionResult::failure(format!(
         "{action}은(는) 현재 Rust 브로커 클라이언트 표면에 아직 연결되지 않았습니다."
@@ -10470,7 +10493,10 @@ pub async fn execute_broker_action_with_jobs(
             put_opt_string(&mut payload, "why", why.as_ref());
             match broker.update_schedule(*id, &Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
-                    format!("봇 일정 #{id} 상태를 '{status}'(으)로 변경했습니다."),
+                    format!(
+                        "봇 일정 #{id} 상태를 '{status}'(으)로 변경했습니다.{}",
+                        task_sync_note(&value)
+                    ),
                     value,
                 ),
                 Err(error) => broker_error("봇 일정 상태 변경", error),
