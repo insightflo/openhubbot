@@ -730,7 +730,7 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         mode: "chat".to_owned(),
         history: Vec::new(),
         scope_room_id: None,
-        carried_request: None,
+        carried_on: None,
     }
 }
 

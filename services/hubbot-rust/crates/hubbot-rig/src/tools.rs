@@ -9575,7 +9575,7 @@ async fn execute_peer_lifecycle(
     }
 }
 
-const NOTIFY_USER_PROGRESS_MAX_CHARS: usize = 500;
+pub(crate) const NOTIFY_USER_PROGRESS_MAX_CHARS: usize = 500;
 const NOTIFY_USER_PROGRESS_COOLDOWN: Duration = Duration::from_secs(5);
 const NOTIFY_USER_PROGRESS_PREFIX_CHARS: usize = 60;
 

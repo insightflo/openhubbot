@@ -255,8 +255,31 @@ async fn a_failed_follow_up_still_reports_the_card() {
     let done = engine
         .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
         .await;
-    assert!(done.text.contains("1건을 모두 실행했습니다"), "{}", done.text);
     assert!(done.text.contains("이어 가지 못했습니다"), "{}", done.text);
+    let shown = posted(&broker, "/api/hubbot/internal/post");
+    assert!(shown.iter().any(|row| row.to_string().contains("1건을 모두 실행했습니다")), "{shown:?}");
+}
+
+#[tokio::test]
+async fn work_from_a_later_card_waits_with_hubbot_when_the_bot_never_came_up() {
+    let llm = new_work_model(vec![
+        register_only(),
+        openai_response_tool(&[(
+            "create_and_assign_task",
+            json!({"title": "공모전 조사", "bot_id": "게임담당"}),
+        )]),
+    ])
+    .await;
+    let broker = new_work_hub(false).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let config = || test_config(&llm.url("/v1"));
+    for text in ["게임 일을 새로 시작하고 싶어", "확인"] {
+        let card = engine.handle_turn(turn_request(text, config())).await;
+        assert!(card.staged, "{card:?}");
+    }
+    let done = engine.handle_turn(turn_request("확인", config())).await;
+    assert!(done.text.contains("제가 담당으로 잡아"), "{}", done.text);
+    assert_eq!(posted(&broker, "/api/tasks")[0]["assignees"], json!(["hubbot"]));
 }
 
 #[tokio::test]
@@ -277,4 +300,36 @@ async fn a_message_for_a_bot_that_did_not_come_up_is_not_called_done() {
     assert!(done.text.contains("1건 성공 · 1건 실패"), "{}", done.text);
     assert!(done.text.contains("실행하지 않았습니다"), "{}", done.text);
     assert!(!done.text.contains("담당으로 잡아"), "{}", done.text);
+}
+
+#[test]
+fn the_result_of_a_confirmed_card_is_never_lost() {
+    let card = |shown| ConfirmedCard {
+        output: TurnExecutionOutput {
+            text: "✅ 결과".to_owned(),
+            job_id: Some(3),
+            ..TurnExecutionOutput::default()
+        },
+        shown,
+    };
+    let next = |text: &str| {
+        Ok(TurnExecutionOutput {
+            text: text.to_owned(),
+            ..TurnExecutionOutput::default()
+        })
+    };
+    let text = |result: TurnExecutionResult| result.expect("reply").text;
+
+    assert_eq!(text(card(true).join(next("다음"))), "다음");
+    assert_eq!(text(card(false).join(next("다음"))), "✅ 결과\n\n다음");
+    assert_eq!(text(card(false).join(next(""))), "✅ 결과");
+    let cancelled = || Err(TurnExecutionError::Cancelled);
+    assert!(text(card(false).join(cancelled())).starts_with("✅ 결과"));
+    assert!(matches!(
+        card(true).join(cancelled()),
+        Err(TurnExecutionError::Cancelled)
+    ));
+    // Already shown: only what is left is said.
+    let failed = text(card(true).join(Err(TurnExecutionError::EmptyModelReply)));
+    assert!(!failed.contains("✅ 결과") && failed.contains("이어 가지 못했습니다"));
 }

@@ -3530,6 +3530,7 @@ function slimInternalContextTasks(): Array<Record<string, unknown>> {
       updated_at: task.updated_at,
     };
     if (typeof task.room_id === "string" && task.room_id.trim()) slim.room_id = task.room_id;
+    if (typeof task.parent_room_id === "string" && task.parent_room_id.trim()) slim.parent_room_id = task.parent_room_id;
     if (task.source_message_id !== null && task.source_message_id !== undefined) {
       slim.source_message_id = task.source_message_id;
     }

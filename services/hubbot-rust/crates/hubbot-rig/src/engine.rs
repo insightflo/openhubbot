@@ -719,6 +719,8 @@ pub struct PendingBatch {
     pub actions: Vec<HubBotAction>,
     /// What the person asked for in the turn that staged this card.
     pub request_text: String,
+    /// Bots an earlier card added that this one counts on.
+    pub awaited_bots: Vec<String>,
     pub summary: String,
     pub preview: String,
     pub created_at_ms: u64,
@@ -742,27 +744,31 @@ impl ConfirmedCard {
     /// One reply for the card and what followed. The card has run either way,
     /// so a failure after it never hides its result.
     fn join(self, next: TurnExecutionResult) -> TurnExecutionResult {
-        match next {
-            Ok(mut next) => {
-                if !self.shown && !next.text.trim().is_empty() {
-                    next.text = format!("{}\n\n{}", self.output.text, next.text);
-                }
-                next.job_id = next.job_id.or(self.output.job_id);
-                Ok(next)
+        const NOT_CARRIED_ON: &str = "남은 단계(업무 맡기기)는 지금 이어 가지 못했습니다. '이어서 해 줘'라고 보내 주시면 계속하겠습니다.";
+        let mut next = match next {
+            Ok(next) => next,
+            Err(TurnExecutionError::Cancelled) if self.shown => {
+                return Err(TurnExecutionError::Cancelled);
             }
-            Err(TurnExecutionError::Cancelled) => Err(TurnExecutionError::Cancelled),
             Err(error) => {
                 tracing::warn!(
                     ?error,
                     "turn after a confirmed card failed; reporting the card"
                 );
-                let mut output = self.output;
-                output.text.push_str(
-                    "\n\n남은 단계(업무 맡기기)는 지금 이어 가지 못했습니다. '이어서 해 줘'라고 보내 주시면 계속하겠습니다.",
-                );
-                Ok(output)
+                TurnExecutionOutput {
+                    text: NOT_CARRIED_ON.to_owned(),
+                    action_id: self.output.action_id.clone(),
+                    ..TurnExecutionOutput::default()
+                }
             }
+        };
+        if !self.shown {
+            next.text = format!("{}\n\n{}", self.output.text, next.text)
+                .trim_end()
+                .to_owned();
         }
+        next.job_id = next.job_id.or(self.output.job_id);
+        Ok(next)
     }
 }
 
@@ -782,10 +788,9 @@ pub struct HubBotTurnRequest {
     /// sender identity or from mixed-room rows.
     #[serde(default)]
     pub scope_room_id: Option<String>,
-    /// Set by the engine on a turn that carries on after a confirmed card: the
-    /// request the person made, without the engine's own text around it.
+    /// Set by the engine on a turn that carries on after a confirmed card.
     #[serde(skip)]
-    pub carried_request: Option<String>,
+    pub carried_on: Option<new_work::CarryOn>,
 }
 
 /// Immediate response returned to the broker for one foreground turn.
@@ -8804,7 +8809,7 @@ impl HubBotEngine {
         }
         let mut confirmed: Option<ConfirmedCard> = None;
         if is_confirm_text(&request.text)
-            && let Some((output, original)) = self
+            && let Some((output, carry_on)) = self
                 .confirm_pending_batch(
                     &request,
                     cancellation.clone(),
@@ -8815,16 +8820,17 @@ impl HubBotEngine {
         {
             // A card that only added a bot leaves the request behind it
             // unfinished: show the result now and carry on in the same turn.
-            let Some(original) = original else {
+            let Some(carry_on) = carry_on else {
                 return Ok(output);
             };
             let line = output.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let shown = !request.voice_call
+                && line.chars().count() <= crate::tools::NOTIFY_USER_PROGRESS_MAX_CHARS
                 && progress_context
                     .post_intermediate_assistant_text(&line, &self.broker)
                     .await;
-            request.text = new_work::carry_on_request(&original, &output.text);
-            request.carried_request = Some(original);
+            request.text = new_work::carry_on_request(&carry_on.request, &output.text);
+            request.carried_on = Some(carry_on);
             confirmed = Some(ConfirmedCard { output, shown });
         }
 
@@ -8842,6 +8848,9 @@ impl HubBotEngine {
             ),
         );
         let mut context = context;
+        if let Some(carry_on) = &request.carried_on {
+            carry_on.list_hired(&mut context);
+        }
         let decision_snapshot =
             resolve_decision_fact_snapshot(decision_plan.as_ref(), &context, &trace);
         let decision_escalate_frontier =
@@ -11094,15 +11103,21 @@ impl HubBotEngine {
         let summary = summaries.join("; ");
         let preview =
             render_confirmation_preview(&actions, peers, context, denied_count, overflow_count);
+        let awaited_bots = request
+            .carried_on
+            .as_ref()
+            .map(|carry_on| carry_on.awaited_by(&actions))
+            .unwrap_or_default();
         let batch = PendingBatch {
             id: id.clone(),
             sender_id: request.sender_id.clone(),
             room_id: request.reply_room_id().to_owned(),
             actions,
             request_text: request
-                .carried_request
-                .clone()
-                .unwrap_or_else(|| request.text.clone()),
+                .carried_on
+                .as_ref()
+                .map_or_else(|| request.text.clone(), |carry_on| carry_on.request.clone()),
+            awaited_bots,
             summary,
             preview: preview.clone(),
             created_at_ms,
@@ -11156,7 +11171,7 @@ impl HubBotEngine {
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
         trace: &SharedTraceRecorder,
-    ) -> Result<Option<(TurnExecutionOutput, Option<String>)>, TurnExecutionError> {
+    ) -> Result<Option<(TurnExecutionOutput, Option<new_work::CarryOn>)>, TurnExecutionError> {
         self.prune_expired_batches();
         let Some(batch) = lock_mutex(&self.pending_batches).remove(&request.sender_id) else {
             return Ok(None);
@@ -11206,7 +11221,23 @@ impl HubBotEngine {
         let mut confirmation_outcomes: Vec<String> = Vec::new();
         // New bots of this card that did not come up in time.
         let mut missing_bots: Vec<String> = Vec::new();
-        let carries_on = new_work::stops_at_hiring(&batch.actions);
+        for alias in &batch.awaited_bots {
+            if new_work::lists_bot(&context.peers, alias) {
+                continue;
+            }
+            match self.wait_for_new_bot(alias, &cancellation).await {
+                Some(rows) => {
+                    context.peers = rows;
+                    peers = parse_peer_infos(&context.peers);
+                }
+                None => {
+                    sections.push(new_work::missing_bot_note(alias, &batch.actions));
+                    missing_bots.push(alias.clone());
+                }
+            }
+        }
+        // Bots this card did add.
+        let mut hired: Vec<HubBotAction> = Vec::new();
         for (index, action) in batch.actions.iter().enumerate() {
             let mut held: Option<HubBotAction> = None;
             let mut skipped = None;
@@ -11319,11 +11350,13 @@ impl HubBotEngine {
                 failed = failed.saturating_add(1);
             }
             let mut message = message;
+            if ok && new_work::hired_alias(action).is_some() {
+                hired.push(action.clone());
+            }
             if let Some(alias) = new_work::hired_alias(action)
-                && (carries_on
-                    || batch.actions[index + 1..]
-                        .iter()
-                        .any(|later| new_work::refers_to_bot(later, alias)))
+                && batch.actions[index + 1..]
+                    .iter()
+                    .any(|later| new_work::refers_to_bot(later, alias))
             {
                 let listed = if ok {
                     self.wait_for_new_bot(alias, &cancellation).await
@@ -11371,7 +11404,10 @@ impl HubBotEngine {
             &confirmation_outcomes,
             &confirmation_redactor,
         );
-        let carry_on = carries_on.then_some(batch.request_text);
+        let carry_on = new_work::stops_at_hiring(&batch.actions).then_some(new_work::CarryOn {
+            request: batch.request_text,
+            hired,
+        });
         Ok(Some((
             TurnExecutionOutput {
                 text,
@@ -14968,7 +15004,7 @@ mod activation_gate_turn_exit_tests {
             mode: "chat".to_owned(),
             history: Vec::new(),
             scope_room_id: None,
-            carried_request: None,
+            carried_on: None,
         }
     }
 

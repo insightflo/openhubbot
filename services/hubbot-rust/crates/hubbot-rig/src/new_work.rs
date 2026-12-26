@@ -15,6 +15,9 @@ use crate::tools::{
     resolve_peer,
 };
 
+/// The broker takes this many members in a room.
+const ROOM_MEMBERS_MAX: usize = 64;
+
 /// Tool result for a room that would be left without a task.
 pub(crate) const ROOM_WITHOUT_WORK: &str = "방을 만들지 않았습니다. 방만 있으면 맡은 봇도 할 일도 없습니다. 새 일을 시작할 방이면 create_room과 create_and_assign_task를 같은 턴에 함께 부르세요. 담당은 에이전트 봇 목록의 담당=·역할·진행 업무 수(tasks=)를 보고 고르고, 맞는 봇이 없으면 list_host_capabilities로 확인해 register_host_agent나 add_host_cli_bot도 같은 턴에 부르고 그 새 별칭을 bot_id에 넣으세요. 첫 할 일을 정할 수 없으면 담당 후보를 들어 그 한 가지만 물으세요. 업무 없이 대화만 할 방이면 talk_only=true로 다시 부르세요.";
 
@@ -115,7 +118,13 @@ pub(crate) fn has_unnamed_bot<T>(calls: &[(T, HubBotAction)]) -> bool {
 /// points the calls that used the agent's own name or id at that alias.
 /// A registration that cannot go through stays as it is: its preflight says why.
 pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[PeerInfo]) {
-    let mut aliases = HashMap::<String, String>::new();
+    let mut taken: HashSet<String> = calls
+        .iter()
+        .filter_map(|(_, action)| hired_alias(action))
+        .map(str::to_lowercase)
+        .collect();
+    // `None`: two new bots share this name, so it says nothing about which.
+    let mut aliases = HashMap::<String, Option<String>>::new();
     for (_, action) in calls.iter_mut() {
         if !needs_alias(action) {
             continue;
@@ -132,11 +141,18 @@ pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[Pe
         let Some(host) = resolve_host_peer(host_id, live_peers) else {
             continue;
         };
-        let Ok(name) =
+        let Ok(base) =
             crate::tools::live_register_host_agent_alias(host, agent_id, None, live_peers)
         else {
             continue;
         };
+        let mut name = base.clone();
+        for serial in 2.. {
+            if taken.insert(name.to_lowercase()) {
+                break;
+            }
+            name = format!("{base} {serial}");
+        }
         for known in [
             Some(agent_id.trim()),
             crate::tools::host_agent_name(host, agent_id),
@@ -144,7 +160,18 @@ pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[Pe
         .into_iter()
         .flatten()
         {
-            aliases.insert(known.to_lowercase(), name.clone());
+            // A name that a listed bot already answers to stays that bot's.
+            if resolve_peer(known, live_peers).is_some() {
+                continue;
+            }
+            aliases
+                .entry(known.to_lowercase())
+                .and_modify(|alias| {
+                    if alias.as_ref() != Some(&name) {
+                        *alias = None;
+                    }
+                })
+                .or_insert_with(|| Some(name.clone()));
         }
         *alias = Some(name);
     }
@@ -152,7 +179,7 @@ pub(crate) fn name_new_bots<T>(calls: &mut [(T, HubBotAction)], live_peers: &[Pe
         return;
     }
     let rename = |target: &mut String| {
-        if let Some(alias) = aliases.get(&target.trim().to_lowercase()) {
+        if let Some(Some(alias)) = aliases.get(&target.trim().to_lowercase()) {
             target.clone_from(alias);
         }
     };
@@ -258,7 +285,7 @@ pub(crate) fn arrange_round<T>(
             }
         }
         // Whoever asked for the room is in it, unless the model named people.
-        if !members.is_empty()
+        if (1..ROOM_MEMBERS_MAX).contains(&members.len())
             && is_human(requester, peers)
             && !members.iter().any(|member| is_human(member, peers))
         {
@@ -268,7 +295,10 @@ pub(crate) fn arrange_round<T>(
         // room of people. An empty list stays empty so the preflight names it.
         let has_hubbot = members.iter().any(|member| is_hubbot_owner_target(member));
         let only_people = members.iter().all(|member| is_human(member, peers));
-        if !members.is_empty() && !has_hubbot && (!*talk_only || only_people) {
+        if (1..ROOM_MEMBERS_MAX).contains(&members.len())
+            && !has_hubbot
+            && (!*talk_only || only_people)
+        {
             members.push(HUBBOT_ID.to_owned());
         }
     }
@@ -421,6 +451,37 @@ pub(crate) fn stops_at_hiring(actions: &[HubBotAction]) -> bool {
     })
 }
 
+/// What is left of a card that [`stops_at_hiring`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarryOn {
+    /// What the person asked for.
+    pub request: String,
+    /// The bots this card did add.
+    pub hired: Vec<HubBotAction>,
+}
+
+impl CarryOn {
+    /// New bots that these calls count on.
+    pub(crate) fn awaited_by(&self, actions: &[HubBotAction]) -> Vec<String> {
+        self.hired
+            .iter()
+            .filter_map(hired_alias)
+            .filter(|alias| actions.iter().any(|action| refers_to_bot(action, alias)))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A host brings a new bot up on its next contact. The rest of the request
+    /// can name it already, as on a card that adds it.
+    pub(crate) fn list_hired(&self, context: &mut BrokerContext) {
+        for action in &self.hired {
+            if hired_alias(action).is_some_and(|alias| !lists_bot(&context.peers, alias)) {
+                plan_bot(action, context);
+            }
+        }
+    }
+}
+
 /// The turn that carries on after [`stops_at_hiring`].
 pub(crate) fn carry_on_request(original: &str, result: &str) -> String {
     format!(
@@ -453,21 +514,33 @@ pub(crate) fn current_room_block(
     else {
         return String::new();
     };
-    let ids = |row: &Value, key: &str| -> Vec<String> {
-        row.get(key)
+    let ids = |row: &Value, key: &str| -> String {
+        let all: Vec<&str> = row
+            .get(key)
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .collect();
+        let mut shown: Vec<String> = all
+            .iter()
             .take(MEMBERS)
-            .map(|id| redact(&peer_label_for(id, peers)))
-            .collect()
+            .map(|id| redact(&peer_label_for(id, peers)).replace(['\n', '\r'], " "))
+            .collect();
+        match all.len() {
+            0 => shown.push("없음".to_owned()),
+            total if total > MEMBERS => shown.push(format!("외 {}", total - MEMBERS)),
+            _ => {}
+        }
+        shown.join(", ")
     };
     let work: Vec<String> = context
         .tasks
         .iter()
         .filter(|task| {
-            task.get("room_id").and_then(Value::as_str) == Some(room_id)
+            ["room_id", "parent_room_id"]
+                .iter()
+                .any(|key| task.get(*key).and_then(Value::as_str) == Some(room_id))
                 && task.get("status").and_then(Value::as_str) != Some("done")
         })
         .take(TASKS)
@@ -477,14 +550,14 @@ pub(crate) fn current_room_block(
                 task.get("id").and_then(Value::as_i64).unwrap_or_default(),
                 text(task, "title").chars().take(60).collect::<String>(),
                 text(task, "status"),
-                ids(task, "assignees").join(", ")
+                ids(task, "assignees")
             )
         })
         .collect();
     let mut block = format!(
         "[지금 대화하는 방]\n이름: {} · id: {room_id}\n참여자: {}\n이 방에서 진행 중인 업무: {}",
         text(room, "name").chars().take(80).collect::<String>(),
-        ids(room, "members").join(", "),
+        ids(room, "members"),
         if work.is_empty() {
             "없음".to_owned()
         } else {
@@ -746,6 +819,37 @@ mod tests {
     }
 
     #[test]
+    fn two_new_bots_of_one_round_never_share_an_alias() {
+        let live = crate::tools::parse_peer_infos(&[json!({
+            "id": "host-1", "alias": "서버", "kind": "openbot-host", "status": "online",
+            "agents": [{"id": "a", "name": "리서처(팀)"}, {"id": "b", "name": "리서처[팀]"}, {"id": "c", "name": "리서처(팀)"}],
+        })]);
+        let register = |agent: &str| HubBotAction::RegisterHostAgent {
+            host_id: "서버".to_owned(),
+            agent_id: agent.to_owned(),
+            alias: None,
+            role: None,
+            summary: None,
+        };
+        let mut calls = vec![
+            ((), register("a")),
+            ((), register("b")),
+            ((), register("c")),
+            ((), task(Some("b"), None)),
+            ((), task(Some("리서처(팀)"), None)),
+        ];
+        name_new_bots(&mut calls, &live);
+        let names: Vec<_> = calls[..3].iter().map(|(_, a)| hired_alias(a)).collect();
+        assert_eq!(
+            names,
+            [Some("리서처 팀"), Some("리서처 팀 2"), Some("리서처 팀 3")]
+        );
+        assert!(refers_to_bot(&calls[3].1, "리서처 팀 2"));
+        // Two of them carry this name: it is not guessed into one.
+        assert!(refers_to_bot(&calls[4].1, "리서처(팀)"));
+    }
+
+    #[test]
     fn only_a_card_that_stops_at_hiring_is_carried_on() {
         assert!(stops_at_hiring(&[hire("새담당")]));
         assert!(stops_at_hiring(&[
@@ -769,6 +873,7 @@ mod tests {
             tasks: vec![
                 json!({"id": 3, "title": "조사", "status": "in_progress", "room_id": "grp:a", "assignees": ["bot-1"]}),
                 json!({"id": 4, "title": "끝난 일", "status": "done", "room_id": "grp:a"}),
+                json!({"id": 6, "title": "딸린 일", "status": "pending", "room_id": "task:6", "parent_room_id": "grp:a"}),
                 json!({"id": 5, "title": "다른 방 일", "status": "pending", "room_id": "grp:b"}),
             ],
             ..BrokerContext::default()
@@ -777,7 +882,7 @@ mod tests {
         assert!(block.contains("게임 업무 · id: grp:a"), "{block}");
         assert!(block.contains("참여자: 대표, 허브봇"), "{block}");
         assert!(
-            block.contains("#3 조사 (in_progress, 담당 알파)"),
+            block.contains("#3 조사 (in_progress, 담당 알파) / #6 딸린 일 (pending, 담당 없음)"),
             "{block}"
         );
         assert!(
