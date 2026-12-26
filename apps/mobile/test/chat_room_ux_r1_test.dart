@@ -946,6 +946,8 @@ void main() {
           findsOneWidget,
         );
         expect(find.text('전송 실패'), findsOneWidget);
+        // The bubble says why, in the hub's own words.
+        expect(find.text('network boom'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('optimistic-retry-opt-2')),
           findsOneWidget,
