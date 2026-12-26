@@ -3,7 +3,7 @@
 use super::*;
 use crate::autonomy::{self, Around, Way};
 
-const READER_TIMEOUT: Duration = Duration::from_secs(25);
+const READER_TIMEOUT: Duration = Duration::from_secs(40);
 const HOUR_MS: i64 = 60 * 60 * 1000;
 /// What the daily briefing looks back on.
 const DAY_MS: i64 = 24 * HOUR_MS;

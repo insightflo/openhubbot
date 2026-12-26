@@ -9,7 +9,7 @@ const int kMaxModuleLines = 2500;
 /// Never raise a cap. Lower it when a file shrinks, and drop the entry once the
 /// file is at or under [kMaxModuleLines].
 const Map<String, int> kLegacyLineCaps = <String, int>{
-  'lib/models/hub_models.dart': 6579,
+  'lib/models/hub_models.dart': 6559,
   'lib/state/hub_controller.dart': 6962,
   'lib/screens/peers_tab.dart': 6042,
   'lib/screens/board_tab.dart': 5735,
@@ -27,7 +27,6 @@ const Map<String, int> kLegacyLineCaps = <String, int>{
   'lib/screens/chat_room/chat_room_banners_and_chrome.dart': 2700,
   'lib/widgets/bot_avatar.dart': 2663,
   'lib/widgets/chat_visual_blocks.dart': 2653,
-  'lib/screens/hubbot_settings_sheet.dart': 2527,
 };
 
 void main() {

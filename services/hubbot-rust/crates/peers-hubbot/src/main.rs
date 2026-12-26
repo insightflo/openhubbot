@@ -8,9 +8,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hubbot_rig::engine::{
-    CancellationToken, RoutineRunRequest, RoutineRunResponse, ScheduleFollowupsRequest,
-    TaskStatusCheckRequest, WatchdogTriageRequest, WatchdogTriageResponse,
+    CancellationToken, OrgReviewRequest, RoutineRunRequest, RoutineRunResponse,
+    ScheduleFollowupsRequest, TaskStatusCheckRequest, WatchdogTriageRequest,
+    WatchdogTriageResponse,
 };
+use hubbot_rig::org_review::OrgReviewResponse;
 use hubbot_rig::schedule_followups::ScheduleFollowupsResponse;
 use hubbot_rig::task_status_check::TaskStatusCheckResponse;
 use hubbot_rig::{
@@ -173,6 +175,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/task-status-check", post(handle_task_status_check))
         .route("/schedule-followups", post(handle_schedule_followups))
+        .route("/org-review", post(handle_org_review))
         .route("/outreach/clear", post(handle_clear_outreach))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}/message", post(message_job))
@@ -317,6 +320,13 @@ async fn handle_schedule_followups(
     Json(request): Json<ScheduleFollowupsRequest>,
 ) -> Json<ScheduleFollowupsResponse> {
     Json(state.engine.find_schedule_followups(request).await)
+}
+
+async fn handle_org_review(
+    State(state): State<AppState>,
+    Json(request): Json<OrgReviewRequest>,
+) -> Json<OrgReviewResponse> {
+    Json(state.engine.review_organization(request).await)
 }
 
 #[derive(Debug, Deserialize)]

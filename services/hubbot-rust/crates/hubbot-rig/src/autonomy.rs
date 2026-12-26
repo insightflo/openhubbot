@@ -317,7 +317,7 @@ const GUARDED_KO: [&str; 35] = [
 ];
 /// What follows such a word when it is an order and not a mention
 /// ("배포해 주세요", "배포를 진행", but not "배포 결과").
-const DO_IT_KO: [&str; 47] = [
+const DO_IT_KO: [&str; 46] = [
     "마무리",
     "끝내",
     "해 주",
@@ -363,7 +363,6 @@ const DO_IT_KO: [&str; 47] = [
     "만들",
     "입력",
     "발급",
-    "승인",
     "연장",
 ];
 const GUARDED_EN: [&str; 35] = [
@@ -403,7 +402,7 @@ const GUARDED_EN: [&str; 35] = [
     "invite",
     "overwrite",
 ];
-/// Never in a text HubBot sends by itself, order or not.
+/// Never in a text HubBot sends by itself, unless to forbid it.
 const NEVER: [&str; 11] = [
     "rm -",
     "push --force",
@@ -471,7 +470,7 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .flat_map(|line| line.split_inclusive('?'))
         .map(str::trim)
         .find(|line| {
-            NEVER.iter().any(|word| line.contains(word))
+            (NEVER.iter().any(|word| line.contains(word)) && !forbids_ko(line))
                 || orders_in_korean(line)
                 || orders_in_english(line)
         })
@@ -481,7 +480,6 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
 /// The verb closes a Korean clause, so what turns it into a ban or a question
 /// comes after the act: "배포는 하지 마세요", but not "실패 없이 배포하세요".
 fn orders_in_korean(line: &str) -> bool {
-    let forbids = |part: &str| NOT_KO.iter().any(|not| part.contains(not)) && !asks_nicely(part);
     GUARDED_KO.iter().any(|word| {
         line.match_indices(word).any(|(at, _)| {
             let after = &line[at + word.len()..];
@@ -495,11 +493,15 @@ fn orders_in_korean(line: &str) -> bool {
             if rest.is_empty() {
                 // Only the act, as a step ("- 기존 글 삭제") or in a list, whose
                 // last word may forbid all of it ("배포, 삭제는 하지 마세요").
-                return !forbids(after) && !forbids(line);
+                return !forbids_ko(after) && !forbids_ko(line);
             }
-            DO_IT_KO.iter().any(|verb| rest.starts_with(verb)) && !forbids(clause)
+            DO_IT_KO.iter().any(|verb| rest.starts_with(verb)) && !forbids_ko(clause)
         })
     })
+}
+
+fn forbids_ko(part: &str) -> bool {
+    NOT_KO.iter().any(|not| part.contains(not)) && !asks_nicely(part)
 }
 
 /// "배포해 주시겠습니까?" is an order that looks like a question.
@@ -672,6 +674,9 @@ mod tests {
             "배포해도 될까요?",
             "배포, 삭제, 결제는 하지 마세요",
             "배포·재시작 금지",
+            "--force도 절대 사용 금지입니다",
+            "3건 종료 확인 → 지표 회신 → 대표님께 배포 승인 요청",
+            "지금 떠 있는 창이 어떤 권한 승인을 요청하는지 내용만 알려 주세요",
             "로그인 상태와 최근 지표를 정리해 주세요",
             "디스크 여유를 읽기 전용으로 확인해 주세요",
             "구독자 변화와 조회수를 표로 정리해 주세요",
