@@ -3602,6 +3602,7 @@ class HubBotConfig {
     this.oauthTokenHint = '',
     this.oauthRefreshUrl = '',
     this.confirmBeforeAction = true,
+    this.worksAlone,
     this.autoWelcome = true,
     this.systemPrompt = '',
     this.updateMode = '',
@@ -3663,6 +3664,10 @@ class HubBotConfig {
   final String oauthTokenHint;
   final String oauthRefreshUrl;
   final bool confirmBeforeAction;
+
+  /// Whether HubBot finishes reversible work without a card. `null`: this hub
+  /// does not know the setting yet.
+  final bool? worksAlone;
   final bool autoWelcome;
   final String systemPrompt;
   final String updateMode;
@@ -3992,6 +3997,7 @@ class HubBotConfig {
       oauthTokenHint: oauthTokenHint,
       oauthRefreshUrl: oauthRefreshUrl,
       confirmBeforeAction: confirmBeforeAction,
+      worksAlone: worksAlone,
       autoWelcome: autoWelcome,
       systemPrompt: systemPrompt,
       updateMode: updateMode,
@@ -4074,6 +4080,7 @@ class HubBotConfig {
       oauthTokenHint: oauthTokenHint,
       oauthRefreshUrl: oauthRefreshUrl,
       confirmBeforeAction: confirmBeforeAction,
+      worksAlone: worksAlone,
       autoWelcome: autoWelcome,
       systemPrompt: systemPrompt,
       updateMode: updateMode,
@@ -4233,6 +4240,9 @@ class HubBotConfig {
           '',
       oauthRefreshUrl: _stringOrNull(raw['oauth_refresh_url']) ?? '',
       confirmBeforeAction: raw['confirm_before_action'] != false,
+      worksAlone: raw['action_autonomy'] is String
+          ? raw['action_autonomy'] == 'operator'
+          : null,
       autoWelcome: raw['auto_welcome'] != false,
       systemPrompt:
           _stringOrNull(raw['system_prompt_extra']) ??

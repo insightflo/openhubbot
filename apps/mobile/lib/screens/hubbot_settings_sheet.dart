@@ -335,6 +335,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   /// 주 모델 provider id: any subscription / gateway or API-key provider.
   String _primaryProvider = 'openai';
   bool _confirmBeforeAction = true;
+
+  /// `null`: the hub does not know this setting, so it is not shown.
+  bool? _worksAlone;
   bool _autoWelcome = true;
   bool _proactiveWatchdog = true;
 
@@ -1272,6 +1275,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
     if (!opsDirty) {
       _confirmBeforeAction = cfg.confirmBeforeAction;
+      _worksAlone = cfg.worksAlone;
       _autoWelcome = cfg.autoWelcome;
       _proactiveWatchdog = cfg.proactiveWatchdog;
       _stallThresholdCtrl.text = '${cfg.stallThresholdMinutes}';
@@ -1925,6 +1929,8 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     try {
       final body = <String, dynamic>{
         'confirm_before_action': _confirmBeforeAction,
+        if (_worksAlone != null)
+          'action_autonomy': _worksAlone! ? 'operator' : 'ask_each',
         'auto_welcome': _autoWelcome,
         'proactive_watchdog': _proactiveWatchdog,
         'stall_threshold_minutes': _stallThresholdMinutes(),

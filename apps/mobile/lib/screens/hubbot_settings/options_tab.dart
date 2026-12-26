@@ -119,6 +119,29 @@ extension _HubBotSettingsOptionsPart on _HubBotSettingsSheetState {
               ? null
               : (value) => _setSheetState(() { _confirmBeforeAction = value; _markOpsDirty(); }),
         ),
+        if (_worksAlone != null)
+          SwitchListTile(
+            key: const ValueKey('hubbot-works-alone-switch'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(
+              s.t(
+                '되돌릴 수 있는 일은 알아서 하기',
+                'Finish reversible work without asking',
+              ),
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              s.t(
+                '봇에게 일 시키기, 업무 정리는 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.',
+                'Instructing your bots and tidying tasks need no card. Money, deletion, publishing or sending outside, deploys and secrets still ask.',
+              ),
+              style: const TextStyle(fontSize: 11.5),
+            ),
+            value: _worksAlone!,
+            onChanged: _busy || !_confirmBeforeAction
+                ? null
+                : (value) => _setSheetState(() { _worksAlone = value; _markOpsDirty(); }),
+          ),
         SwitchListTile(
           key: const ValueKey('hubbot-auto-welcome-switch'),
           contentPadding: EdgeInsets.zero,
