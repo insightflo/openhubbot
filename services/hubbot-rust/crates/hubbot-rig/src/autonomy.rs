@@ -272,7 +272,9 @@ const GUARDED_KO: [&str; 30] = [
 ];
 /// What follows such a word when it is an order and not a mention
 /// ("배포해 주세요", "배포를 진행", but not "배포 결과").
-const DO_IT_KO: [&str; 45] = [
+const DO_IT_KO: [&str; 47] = [
+    "마무리",
+    "끝내",
     "해 주",
     "해주",
     "해줘",
@@ -543,6 +545,7 @@ mod tests {
             "3만원 결제 진행 바랍니다",
             "권한을 부여해 주세요",
             "협력사에 메일을 보내 주세요",
+            "남은 결제를 마무리해 주세요",
             "기록을 다 지워 주세요",
             "git push --force 로 올리세요",
             "rm -rf build",
