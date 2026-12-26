@@ -341,6 +341,10 @@ class OrgReviewTests(HubBotOpsTestCase):
         self.begin()
         for tries in (1, 2):
             _wait_for(lambda: (self.row(key) or {}).get("tries") == tries, description=f"try {tries}")
+            if tries == 2:
+                self.make_due(key)
+                self.settle()
+                self.assertEqual(self.sqlite_all("SELECT 1 FROM messages WHERE text LIKE '[장애%'"), [], "a day to answer the second time as well")
             self.sqlite_exec("UPDATE org_review_cases SET asked_at = ? WHERE key = ?", (ago(days=2), key))
             self.make_due(key)
         alerts = lambda: [row[0].splitlines()[0] for row in self.sqlite_all("SELECT text FROM messages WHERE text LIKE '[장애%' ORDER BY id")]
@@ -352,6 +356,43 @@ class OrgReviewTests(HubBotOpsTestCase):
         _wait_for(lambda: len(alerts()) == 2, description="the all-clear")
         self.assertEqual(alerts()[1], f"[장애해소] Worker · 업무 #{task_id}")
         self.assertEqual(len(self.sent()), 2)
+
+    def test_an_outage_clears_when_the_work_moved_without_an_answer(self) -> None:
+        task_id = self.stalled_task()
+        key = f"task:{task_id}"
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        self.begin()
+        self.wait_state(key, "problem")
+        self.sqlite_exec("UPDATE org_review_cases SET tries = 2, asked_at = ? WHERE key = ?", (ago(days=2), key))
+        self.make_due(key)
+        alerts = lambda: [row[0].splitlines()[0] for row in self.sqlite_all("SELECT text FROM messages WHERE text LIKE '[장애%' ORDER BY id")]
+        _wait_for(alerts, description="the outage")
+        self.engine.answer = lambda case: {"key": case["key"], "verdict": "fine"}
+        self.make_due(key)
+        self.wait_state(key, "fixed")
+        _wait_for(lambda: len(alerts()) == 2, description="the all-clear")
+
+    def test_an_answer_to_the_first_message_still_counts_after_the_second(self) -> None:
+        task_id = self.stalled_task()
+        key = f"task:{task_id}"
+        self.engine.answer = lambda case: problem(case, bot_id=self.worker)
+        self.begin()
+        first = self.wait_state(key, "problem")["message_id"]
+        self.sqlite_exec("UPDATE org_review_cases SET asked_at = ? WHERE key = ?", (ago(days=2), key))
+        self.make_due(key)
+        _wait_for(lambda: (self.row(key) or {}).get("tries") == 2, description="try 2")
+        looks = len(self.engine.cases())
+        self.sqlite_exec("UPDATE org_review_cases SET looked_at = ? WHERE key = ?", (ago(hours=2), key))
+        self.say(self.worker, "hubbot", "첫 질문에 답합니다. 내일 합니다.", ago(minutes=30), "direct:hubbot", first)
+        _wait_for(lambda: len(self.engine.cases()) > looks, description="another look")
+        self.assertIn("첫 질문에 답합니다", str(self.engine.cases()[-1]["before"]["answers"]))
+
+    def test_a_key_cut_in_half_is_still_hidden(self) -> None:
+        secret = "sk-ant-api03-" + "A1b2C3d4" * 6
+        self.stalled_task("가" * 82 + " " + secret)
+        self.begin()
+        case = _wait_for(lambda: self.engine.cases()[:1], description="a look")[0]
+        self.assertNotIn("sk-ant", json.dumps(case))
 
     def test_a_finished_task_closes_its_case_without_asking(self) -> None:
         task_id = self.stalled_task()

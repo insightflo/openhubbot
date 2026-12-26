@@ -278,6 +278,7 @@ export function ensureOrgReviewSchema(db: Database): void {
     duration_ms INTEGER NOT NULL DEFAULT 0
   )`);
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_id, id)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id)");
 }
 
 export function createOrgReviewModule(deps: OrgReviewDeps) {
@@ -288,8 +289,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   /** Not before this time. Lost on restart, which only means one look sooner. */
   let notBefore = 0;
 
-  const text = (value: string | null | undefined, max: number): string => deps.redact(clip(value ?? "", max));
-  const both = (value: string | null | undefined, head: number, tail: number): string => deps.redact(ends(value ?? "", head, tail));
+  // Clean first, cut second: half a key no longer looks like one.
+  const text = (value: string | null | undefined, max: number): string => clip(deps.redact(value ?? ""), max);
+  const both = (value: string | null | undefined, head: number, tail: number): string => ends(deps.redact(value ?? ""), head, tail);
 
   function localTime(isoTime: string): string {
     const ms = Date.parse(isoTime);
@@ -392,7 +394,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       }
       if (!seen.length) continue;
       out.push({
-        key: `task:${task.id}`, area, title: clip(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}`, again: 24, seen,
+        key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}`, again: 24, seen,
         records: () => ({
           task_id: task.id, title: text(task.title, 140), about: text(task.description, 300), status: task.status,
           owners: owners.map((id) => ({ bot_id: id, name: deps.peerLabel(id), online: bots.get(id)?.online ?? false })),
@@ -423,10 +425,12 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
 
   /** How things stand by now: an old text may speak of work that is long done. */
   function sinceThen(subject: string, sinceIso: string, untilIso: string, limit: number, ledgerId = 0): Record<string, unknown> {
-    const named = [...subject.matchAll(/(\S*\s?)#(\d{1,9})/gu)].filter((match) => !/(이슈|issue|pr|메시지|message|카드|승인)\s?$/iu.test(match[1]!)).map((match) => Number(match[2]));
+    const named = [...subject.matchAll(/(\S*\s?)#(\d{1,9})/gu)].filter((match) => !/(이슈|issue|pr|메시지|message|카드|승인|일정|slot|schedule)\s?$/iu.test(match[1]!)).map((match) => Number(match[2]));
     const slotIds = [...subject.matchAll(/(?:일정|slot|schedule)\s*#?(\d{1,9})/giu)].map((match) => Number(match[1]));
     const tasks = db.query("SELECT id, title, status, updated_at FROM tasks ORDER BY id DESC LIMIT 400").all() as Array<{ id: number; title: string; status: string; updated_at: string }>;
-    const about = [...new Set([...tasks.filter((task) => named.includes(task.id)), ...nearest(subject, tasks, (task) => task.title, limit, 2)])].slice(0, limit + 1);
+    const byId = named.slice(0, 6).flatMap((id) => tasks.find((task) => task.id === id)
+      ?? (db.query("SELECT id, title, status, updated_at FROM tasks WHERE id = ?").all(id) as typeof tasks));
+    const about = [...new Set([...byId, ...nearest(subject, tasks, (task) => task.title, limit, 2)])].slice(0, limit + 1);
     const done = db.query(
       "SELECT id, bot_id, title, details, updated_at FROM bot_schedules WHERE status = 'done' AND updated_at > ? AND updated_at <= ? ORDER BY id DESC LIMIT 200",
     ).all(sinceIso, untilIso) as Array<{ id: number; bot_id: string; title: string; details: string; updated_at: string }>;
@@ -500,7 +504,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         if (spoke || Date.parse(row.decided_at) > nowMs - 2 * HOUR_MS) return [];
       }
       return [{
-        key: `approval:${row.id}`, area: "promise", title: clip(row.title, 120), rank: 1, fingerprint: row.decided_at, again: "never",
+        key: `approval:${row.id}`, area: "promise", title: text(row.title, 120), rank: 1, fingerprint: row.decided_at, again: "never",
         seen: [own ? "대표님이 승인함. 그 뒤 실제로 실행됐는지 확인할 차례" : "승인된 뒤 요청한 봇이 아무 말이 없음"],
         records: () => ({
           title: text(row.title, 160), asked_by: deps.peerLabel(row.requester_id), summary: text(row.summary, 420),
@@ -531,7 +535,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         const botId = room.slice("direct:".length);
         if (later.some((row) => row.from_id === botId) || Date.parse(ask.sent_at) > nowMs - 2 * HOUR_MS) continue;
         out.push({
-          key: `request:${ask.id}`, area: "promise", title: clip(ask.text, 100), rank: 2, fingerprint: String(ask.id), again: "never",
+          key: `request:${ask.id}`, area: "promise", title: text(ask.text, 100), rank: 2, fingerprint: String(ask.id), again: "never",
           seen: [`대표님 말씀에 ${deps.peerLabel(botId)}의 답이 2시간 넘게 없음`],
           records: () => ({ asked_at: localTime(ask.sent_at), ask: text(ask.text, 300), room_bot: { bot_id: botId, name: deps.peerLabel(botId) } }),
         });
@@ -543,7 +547,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const before = own.filter((row) => !nextAsk || row.id < nextAsk.id);
       const people = later.filter((row) => deps.isHuman(row.from_id) && (!nextAsk || row.id <= nextAsk.id)).slice(0, 4);
       out.push({
-        key: `request:${ask.id}`, area: "promise", title: clip(ask.text, 100), rank: own.length ? 4 : 2, fingerprint: String(ask.id), again: "never",
+        key: `request:${ask.id}`, area: "promise", title: text(ask.text, 100), rank: own.length ? 4 : 2, fingerprint: String(ask.id), again: "never",
         seen: [own.length ? "대표님 요청. 끝까지 처리되고 결론이 났는지 확인할 차례" : "대표님 요청에 허브봇의 답이 없음"],
         records: () => ({
           asked_at: localTime(ask.sent_at), ask: text(ask.text, 300),
@@ -579,7 +583,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       if (new Set(talk.map((row) => row.from_id)).size > 1) seen.push("여럿이 이야기한 뒤 조용해짐. 정한 일에 담당과 날짜가 있는지 확인할 차례");
       if (!seen.length) return [];
       return [{
-        key: `room:${room.id}`, area: "owner", title: clip(room.name || room.id, 100), rank: workers.length && tasks.length ? 6 : 2,
+        key: `room:${room.id}`, area: "owner", title: text(room.name || room.id, 100), rank: workers.length && tasks.length ? 6 : 2,
         fingerprint: `${room.last_id ?? 0}|${tasks.length}|${workers.length}`, onChange: true, again: 24, seen,
         records: () => ({
           room: text(room.name, 100), created_at: localTime(room.created_at), members: members.map((id) => deps.isHuman(id) ? "대표님" : deps.peerLabel(id)),
@@ -629,7 +633,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       if (row.runs >= 20 && row.silent / row.runs >= 0.95) seen.push(`최근 5일 ${row.runs}번 돌았는데 알린 것이 거의 없음`);
       if (!seen.length) continue;
       out.push({
-        key: `routine:${row.id}`, area: "failure", title: `루틴 · ${clip(row.title, 100)}`, rank: 3,
+        key: `routine:${row.id}`, area: "failure", title: `루틴 · ${text(row.title, 100)}`, rank: 3,
         fingerprint: `${Math.round((row.errors / row.runs) * 5)}`, again: 7 * 24, seen,
         records: () => ({
           routine: text(row.title, 120), does: text(row.prompt, 500), every: row.schedule_kind === "interval" ? `${row.interval_minutes}분마다` : row.schedule_kind,
@@ -639,11 +643,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         }),
       });
     }
-    const incidents = db.query("SELECT target_key, title, opened_at, opened_by FROM hub_open_incidents WHERE state = 'open' AND opened_at <= ? ORDER BY opened_at DESC LIMIT 10")
+    const incidents = db.query("SELECT target_key, title, opened_at, opened_by FROM hub_open_incidents WHERE state = 'open' AND opened_at <= ? AND title NOT IN (SELECT incident FROM org_review_cases) ORDER BY opened_at DESC LIMIT 10")
       .all(iso(nowMs - INCIDENT_AGE_MS)) as Array<{ target_key: string; title: string; opened_at: string; opened_by: string }>;
     for (const row of incidents) {
       out.push({
-        key: `incident:${row.target_key}`, area: "failure", title: clip(row.title, 120), rank: 3, fingerprint: row.opened_at, again: 72,
+        key: `incident:${row.target_key}`, area: "failure", title: text(row.title, 120), rank: 3, fingerprint: row.opened_at, again: 72,
         seen: [`장애가 ${localTime(row.opened_at)}부터 풀리지 않음. 대표님께는 그때 이미 알림`],
         records: () => ({
           incident: text(row.title, 160), opened_at: localTime(row.opened_at), opened_by: deps.peerLabel(row.opened_by),
@@ -657,7 +661,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     ).all(iso(nowMs - DEFECT_FRESH_MS)) as Array<{ id: number; source: string; tool_name: string; summary: string; occurrences: number; updated_at: string }>;
     for (const row of defects) {
       out.push({
-        key: `defect:${row.id}`, area: "failure", title: clip(row.summary, 120), rank: 4, fingerprint: String(Math.floor(Math.log2(row.occurrences))),
+        key: `defect:${row.id}`, area: "failure", title: text(row.summary, 120), rank: 4, fingerprint: String(Math.floor(Math.log2(row.occurrences))),
         again: 7 * 24, seen: [`같은 오류가 ${row.occurrences}번 되풀이됨`],
         records: () => ({ error: text(row.summary, 300), where: row.tool_name || row.source, times: row.occurrences, last_at: localTime(row.updated_at) }),
       });
@@ -703,14 +707,14 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
 
   // -- Cases that are due --------------------------------------------------
 
-  /** What the bot replied to this case's messages since the last one, oldest first. Only a quote counts as an answer. */
+  /** What the bot replied to this case's messages, oldest first. Only a quote counts as an answer. */
   function answersTo(row: Pick<CaseRow, "bot_id" | "message_id" | "message_ids">): MessageRow[] {
-    if (!row.message_id) return [];
-    const ids = [...new Set([row.message_id, ...parseList(row.message_ids).map(Number)])].filter(Number.isSafeInteger);
+    const ids = [...new Set([row.message_id, ...parseList(row.message_ids).map(Number)])].filter((id): id is number => Number.isSafeInteger(id));
+    if (!row.message_id || !ids.length) return [];
     return (db.query(
       `SELECT * FROM messages WHERE from_id = ? AND id > ? AND reply_to_id IN (${marks(ids)}) AND COALESCE(reply_to_inferred, 0) = 0
         ORDER BY id DESC LIMIT 3`,
-    ).all(row.bot_id, row.message_id, ...ids) as MessageRow[]).reverse();
+    ).all(row.bot_id, Math.min(...ids), ...ids) as MessageRow[]).reverse();
   }
 
   /** What the bot wrote to HubBot without a quote. It may be about something else. */
@@ -747,8 +751,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     return [
       ...taskSignals(nowMs, bots), ...approvalSignals(nowMs), ...requestSignals(nowMs),
       ...roomSignals(nowMs, bots), ...failureSignals(nowMs), ...loadSignals(bots), ...ledgerSignals(nowMs, bots),
-      // A title goes to messages, briefings and the audit, so it is cleaned once, here.
-    ].map((signal) => ({ ...signal, title: deps.redact(signal.title) }));
+    ];
   }
 
   /** The signals to read now, most pressing first. Also settles cases whose subject is over. */
@@ -759,11 +762,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const rows = new Map((db.query("SELECT * FROM org_review_cases WHERE state != 'closed'").all() as CaseRow[]).map((row) => [row.key, row]));
     for (const row of rows.values()) {
       const over = subjectGone(row);
-      if (row.incident && (over || answersTo(row).length > 0 || saidSince(row).length > 0)) {
-        deps.setIncident(row.incident, over ? "맡은 일이 끝나 닫습니다." : "다시 답이 왔습니다.", false);
-        row.incident = "";
-        saveCase(row.key, row);
-      }
+      if (over || answersTo(row).length > 0 || saidSince(row).length > 0) clearIncident(row, over ? "맡은 일이 끝나 닫습니다." : "다시 답이 왔습니다.");
       if (over) {
         settle(row, nowMs, true);
         rows.delete(row.key);
@@ -851,7 +850,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     if (row.key !== item.signal.key) return null;
     const { verdict, act } = row;
     if (verdict !== "fine" && verdict !== "waiting" && verdict !== "problem") return null;
-    const line = (value: unknown, max: number) => deps.redact(clip(typeof value === "string" ? value : "", max));
+    const line = (value: unknown, max: number) => text(typeof value === "string" ? value : "", max);
     const quote = typeof row.quote === "string" ? row.quote.replace(/\s+/g, " ").trim() : "";
     return {
       verdict,
@@ -872,13 +871,21 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   function counts(nowMs: number): { today: number; open: number; busy: Set<string> } {
     const open = db.query("SELECT bot_id, message_id, message_ids, asked_at FROM org_review_cases WHERE state = 'problem' AND message_id IS NOT NULL").all() as
       Array<Pick<CaseRow, "bot_id" | "message_id" | "message_ids" | "asked_at">>;
-    const busy = open.filter((row) => row.asked_at > iso(nowMs - REPLY_WAIT_MS) && !answersTo(row).length).map((row) => row.bot_id);
+    const busy = open.filter((row) => row.asked_at > iso(nowMs - REPLY_WAIT_MS) && !answersTo(row).some((answer) => answer.id > row.message_id!)).map((row) => row.bot_id);
     const today = Number((db.query("SELECT COALESCE(SUM(messages), 0) AS n FROM org_review_looks WHERE at >= ?").get(iso(nowMs - DAY_MS)) as { n: number }).n);
     return { today, open: open.length, busy: new Set(busy) };
   }
 
+  function clearIncident(row: CaseRow, why: string): void {
+    if (!row.incident) return;
+    deps.setIncident(row.incident, why, false);
+    row.incident = "";
+    saveCase(row.key, row);
+  }
+
   /** Ends a case. A problem that is over is worth one line, anything else is not. */
   function settle(row: CaseRow, nowMs: number, over = false): void {
+    clearIncident(row, "일이 풀려 닫습니다.");
     if (row.state === "fixed" || (row.state !== "problem" && row.state !== "person")) {
       if (row.state === "fixed") saveCase(row.key, { ...row, state: "closed", next_at: "" });
       else db.run("DELETE FROM org_review_cases WHERE key = ?", [row.key]);
@@ -964,7 +971,12 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       return false;
     }
     if (tries >= MAX_TRIES) {
-      if (signal.key.startsWith("task:") && row && !answersTo(row).length && !saidSince(row).length
+      const silent = row !== null && row.message_id !== null && !answersTo(row).length && !saidSince(row).length;
+      if (silent && nowMs - Date.parse(row.asked_at) < REPLY_WAIT_MS) {
+        saveCase(signal.key, { ...found, state: "problem", next_at: iso(Date.parse(row.asked_at) + REPLY_WAIT_MS) });
+        return false;
+      }
+      if (silent && signal.key.startsWith("task:")
         && deps.listBots().some((bot) => bot.id === row.bot_id && bot.online && !bot.muted && !bot.working)) {
         // Online, and silent to every message: that is an outage, and outages do not wait for the briefing.
         const incident = `${deps.peerLabel(row.bot_id)} · 업무 #${signal.key.slice(5)}`;
@@ -977,10 +989,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     }
     const bot = deps.listBots().find((candidate) => candidate.id === answer.botId);
     const { today, open, busy } = counts(nowMs);
-    const room = sent < MAX_ASKS_PER_LOOK && today + sent < MAX_ASKS_PER_DAY && (wasProblem || open < MAX_OPEN_FIXES);
+    const room = sent < MAX_ASKS_PER_LOOK && today < MAX_ASKS_PER_DAY && (wasProblem || open < MAX_OPEN_FIXES);
     if (!bot || !bot.online || bot.muted || !answer.message) {
       // Nobody fits, so a person should know. An owner that is away is not a decision.
-      tell(item, answer, found, nowMs, false, bot && !bot.online ? `${bot.name}의 연결이 끊겨 있어 맡기지 못했습니다.` : "맡길 만한 봇을 찾지 못했습니다.");
+      tell(item, answer, found, nowMs, false, bot && !bot.online ? `${bot.name}의 연결이 끊겨 있어 맡기지 못했습니다.`
+        : bot?.muted ? `${bot.name}의 알림이 꺼져 있어 말을 걸지 않았습니다.` : "맡길 만한 봇을 찾지 못했습니다.");
       return false;
     }
     if (!room || busy.has(bot.id) || bot.working) {
@@ -1060,27 +1073,26 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const cases = waiting.slice(0, failures ? RETRY_CASES : MAX_CASES).map(build);
       const answer = await deps.askHubBot({ ...overview(startMs), cases: cases.map((item) => item.payload) }).catch(() => null);
       const nowMs = Date.now();
-      let problems = 0;
+      // Written before anything goes out, and counted with each message: a restart must not lift the limits.
+      const lookId = Number(db.run(
+        "INSERT INTO org_review_looks (at, ok, cases, problems, messages, input_tokens, output_tokens, duration_ms) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+        [iso(nowMs), answer ? 1 : 0, cases.length, answer?.inputTokens ?? null, answer?.outputTokens ?? null, nowMs - startMs],
+      ).lastInsertRowid);
       let sent = 0;
-      if (answer) {
-        for (const item of cases) {
-          const verdict = answer.cases.map((raw) => parse(item, raw)).find((parsed) => parsed !== null) ?? null;
-          if (!verdict) {
-            // Left out of the answer. Read it again later, not at once.
-            saveCase(item.signal.key, {
-              state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
-              looked_at: iso(nowMs), next_at: iso(nowMs + 3 * HOUR_MS),
-            });
-            continue;
-          }
-          if (verdict.verdict === "problem") problems += 1;
-          if (apply(item, verdict, nowMs, sent)) sent += 1;
+      for (const item of answer ? cases : []) {
+        const verdict = answer!.cases.map((raw) => parse(item, raw)).find((parsed) => parsed !== null) ?? null;
+        if (!verdict) {
+          // Left out of the answer. Read it again later, not at once.
+          saveCase(item.signal.key, {
+            state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
+            looked_at: iso(nowMs), next_at: iso(nowMs + 3 * HOUR_MS),
+          });
+          continue;
         }
+        const went = apply(item, verdict, nowMs, sent);
+        if (went) sent += 1;
+        db.run("UPDATE org_review_looks SET problems = problems + ?, messages = messages + ? WHERE id = ?", [verdict.verdict === "problem" ? 1 : 0, went ? 1 : 0, lookId]);
       }
-      db.run(
-        "INSERT INTO org_review_looks (at, ok, cases, problems, messages, input_tokens, output_tokens, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [iso(nowMs), answer ? 1 : 0, cases.length, problems, sent, answer?.inputTokens ?? null, answer?.outputTokens ?? null, nowMs - startMs],
-      );
       if (!answer) {
         failures = Math.min(failures + 1, MAX_ATTEMPTS);
         notBefore = nowMs + Math.min(settings.gapMs, BACKLOG_GAP_MS) * 2 ** (failures - 1);
