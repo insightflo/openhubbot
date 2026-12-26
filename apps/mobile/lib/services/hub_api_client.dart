@@ -7,15 +7,19 @@ import 'package:http_parser/http_parser.dart';
 import '../models/hub_models.dart';
 import '../models/hubbot_provider_logic.dart';
 
+part 'hub_api_client/hub_api_client_vault_admin_key.dart';
+
 class HubApiException implements Exception {
   HubApiException(
     this.message, {
     this.statusCode,
+    this.errorCode,
     this.isAuthGate = false,
     this.authGate = AuthGateType.none,
   });
   final String message;
   final int? statusCode;
+  final String? errorCode;
   final bool isAuthGate;
   final AuthGateType authGate;
 
@@ -383,19 +387,7 @@ class HubApiClient {
       }
     } catch (_) {}
     if (resp.statusCode >= 400) {
-      final err =
-          (decoded['message'] ??
-                  decoded['error'] ??
-                  (resp.statusCode == 401
-                      ? '인증 실패: 허브 토큰을 확인하세요.'
-                      : resp.reasonPhrase ?? 'Request failed'))
-              .toString();
-      throw HubApiException(
-        err,
-        statusCode: resp.statusCode,
-        isAuthGate: resp.statusCode == 401 || resp.statusCode == 403,
-        authGate: AuthGateType.none,
-      );
+      _throwHubHttpError(decoded, resp);
     }
     if (rawText.isNotEmpty && !validJson) {
       throw HubApiException(
@@ -556,37 +548,33 @@ class HubApiClient {
     return items;
   }
 
-  /// `GET /api/vault/status` — vault key configuration state.
-  Future<VaultStatus> fetchVaultStatus() async {
-    final data = await _requestJson('GET', '/api/vault/status');
-    final status = data['status'];
-    if (status is Map) {
-      return VaultStatus.fromJson(Map<String, dynamic>.from(status));
-    }
-    return VaultStatus.fromJson(data);
-  }
+  /// `GET /api/vault/status`: vault configuration/unlocked state.
+  Future<VaultStatus> fetchVaultStatus({String? vaultAdminToken}) =>
+      _fetchVaultStatus(vaultAdminToken: vaultAdminToken);
 
-  /// `POST /api/vault/unlock` — exchanges the admin key for a short-lived
-  /// in-memory admin token.
-  Future<VaultUnlockSession> unlockVault(String adminKey) async {
-    final data = await _requestJson(
-      'POST',
-      '/api/vault/unlock',
-      body: {'admin_key': adminKey.trim()},
-    );
-    final session = data['session'];
-    final map = session is Map
-        ? Map<String, dynamic>.from(session)
-        : data;
-    final merged = <String, dynamic>{...map};
-    if (merged['token'] == null && data['token'] != null) {
-      merged['token'] = data['token'];
-    }
-    if (merged['admin_token'] == null && data['admin_token'] != null) {
-      merged['admin_token'] = data['admin_token'];
-    }
-    return VaultUnlockSession.fromJson(merged);
-  }
+  Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() =>
+      _fetchVaultAdminKeyStatus();
+
+  Future<VaultUnlockSession> setupVaultAdminKey({
+    required String newAdminKey,
+    String? confirmAdminKey,
+  }) => _setupVaultAdminKey(
+    newAdminKey: newAdminKey,
+    confirmAdminKey: confirmAdminKey,
+  );
+
+  Future<VaultUnlockSession> changeVaultAdminKey({
+    required String currentAdminKey,
+    required String newAdminKey,
+    String? confirmAdminKey,
+  }) => _changeVaultAdminKey(
+    currentAdminKey: currentAdminKey,
+    newAdminKey: newAdminKey,
+    confirmAdminKey: confirmAdminKey,
+  );
+
+  Future<VaultUnlockSession> unlockVault(String adminKey) =>
+      _unlockVault(adminKey);
 
   Future<List<VaultEntry>> fetchVaultEntries({String? vaultAdminToken}) async {
     final data = await _requestJson(

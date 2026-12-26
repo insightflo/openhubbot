@@ -132,7 +132,11 @@ extension _DemoHubSeedDataPart on DemoHubApiClient {
     }
     if (_activeVaultAdminToken == null ||
         normalized != _activeVaultAdminToken) {
-      throw HubApiException('볼트가 잠겨 있습니다.', statusCode: 403);
+      throw HubApiException(
+        '볼트가 잠겨 있습니다.',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
     }
     return normalized;
   }

@@ -10,6 +10,8 @@ import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 
+part 'secret_vault/vault_admin_key_widgets.dart';
+
 /// Opens the Secret Vault sheet as a modal bottom sheet.
 Future<void> showSecretVaultSheet(
   BuildContext context,
@@ -25,193 +27,6 @@ Future<void> showSecretVaultSheet(
       );
     },
   );
-}
-
-String _vaultAdminErrorMessage(Object error, AppStrings s) {
-  if (error is HubApiException) {
-    if (error.statusCode == 403) {
-      return s.t(
-        '관리자 키가 올바르지 않습니다. (403)',
-        'Invalid vault admin key. (403)',
-      );
-    }
-    if (error.statusCode == 429) {
-      return s.t(
-        '시도 횟수가 너무 많습니다. 잠시 후 다시 시도해 주세요. (429)',
-        'Too many attempts. Please try again shortly. (429)',
-      );
-    }
-    if (error.message.contains('not_configured')) {
-      return s.t(
-        '비밀값 보관함이 아직 설정되지 않았습니다.',
-        'The Secret Vault is not configured yet.',
-      );
-    }
-    return error.message;
-  }
-  return '$error';
-}
-
-/// Prompts for the Secret Vault admin key and unlocks it in memory.
-///
-/// Returns the short-lived admin token when unlocked, or `null` if the user
-/// cancelled. When the vault is already unlocked this returns the existing
-/// in-memory token without showing a dialog.
-Future<String?> promptVaultAdminUnlock(
-  BuildContext context,
-  HubController controller,
-) async {
-  final existing = controller.vaultAdminToken;
-  if (existing != null && existing.isNotEmpty) return existing;
-  return showDialog<String>(
-    context: context,
-    builder: (ctx) => _VaultUnlockDialog(controller: controller),
-  );
-}
-
-class _VaultUnlockDialog extends StatefulWidget {
-  const _VaultUnlockDialog({required this.controller});
-
-  final HubController controller;
-
-  @override
-  State<_VaultUnlockDialog> createState() => _VaultUnlockDialogState();
-}
-
-class _VaultUnlockDialogState extends State<_VaultUnlockDialog> {
-  final TextEditingController _keyController = TextEditingController();
-  bool _obscure = true;
-  bool _busy = false;
-  String? _error;
-
-  @override
-  void dispose() {
-    _keyController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _submit() async {
-    if (_busy) return;
-    final s = AppStrings.of(context, widget.controller);
-    final key = _keyController.text.trim();
-    if (key.isEmpty) {
-      setState(
-        () => _error = s.t('관리자 키를 입력해 주세요.', 'Enter the admin key.'),
-      );
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _error = null;
-    });
-    try {
-      await widget.controller.unlockVault(key);
-      if (!mounted) return;
-      Navigator.of(context).pop(widget.controller.vaultAdminToken);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = _vaultAdminErrorMessage(e, s);
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final s = AppStrings.of(context, widget.controller);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
-    return AlertDialog(
-      key: const ValueKey('vault-unlock-dialog'),
-      scrollable: true,
-      title: Row(
-        children: [
-          const Icon(Icons.lock_outline_rounded, color: AppColors.teal),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              s.t('비밀값 보관함 잠금 해제', 'Unlock Secret Vault'),
-              style: const TextStyle(fontWeight: FontWeight.w800),
-            ),
-          ),
-        ],
-      ),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            s.t(
-              '관리자 키는 이 기기 메모리에만 남고 저장되지 않습니다.',
-              'The admin key stays in memory only and is never saved.',
-            ),
-            style: TextStyle(fontSize: 12, height: 1.35, color: muted),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            key: const ValueKey('vault-unlock-key-input'),
-            controller: _keyController,
-            enabled: !_busy,
-            obscureText: _obscure,
-            autofocus: true,
-            maxLength: 200,
-            onSubmitted: (_) => _submit(),
-            decoration: InputDecoration(
-              isDense: true,
-              counterText: '',
-              labelText: s.t('관리자 키', 'Admin key'),
-              border: const OutlineInputBorder(),
-              suffixIcon: IconButton(
-                key: const ValueKey('vault-unlock-eye'),
-                onPressed: () => setState(() => _obscure = !_obscure),
-                icon: Icon(
-                  _obscure
-                      ? Icons.visibility_outlined
-                      : Icons.visibility_off_outlined,
-                ),
-              ),
-            ),
-          ),
-          if (_error != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              _error!,
-              key: const ValueKey('vault-unlock-error'),
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: isDark ? AppColors.rose : AppColors.roseLightText,
-              ),
-            ),
-          ],
-        ],
-      ),
-      actions: [
-        TextButton(
-          key: const ValueKey('vault-unlock-cancel'),
-          onPressed: _busy ? null : () => Navigator.of(context).pop(),
-          child: Text(s.t('취소', 'Cancel')),
-        ),
-        FilledButton(
-          key: const ValueKey('vault-unlock-submit-btn'),
-          style: FilledButton.styleFrom(
-            backgroundColor: AppColors.teal,
-            foregroundColor: AppColors.darkOnTeal,
-            minimumSize: const Size(48, 44),
-          ),
-          onPressed: _busy ? null : _submit,
-          child: _busy
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : Text(s.t('잠금 해제', 'Unlock')),
-        ),
-      ],
-    );
-  }
 }
 
 /// Secret Vault management sheet: entries, bot keys, leases, and audit log.
@@ -233,9 +48,12 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
   final TextEditingController _keyController = TextEditingController();
 
   VaultStatus? _status;
+  VaultAdminKeyStatus? _adminKeyStatus;
   bool _statusLoading = false;
   String? _statusError;
 
+  bool _showChangeForm = false;
+  bool _obscureUnlockKey = true;
   bool _unlocking = false;
   String? _unlockError;
 
@@ -272,20 +90,79 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
       _statusLoading = true;
       _statusError = null;
     });
+    VaultAdminKeyStatus? adminKeyStatus;
+    try {
+      adminKeyStatus = await widget.controller.refreshVaultAdminKeyStatus();
+    } catch (_) {
+      // Legacy/transient fallback: proceed with /api/vault/status.
+      adminKeyStatus = null;
+    }
+    if (!mounted) return;
+    // Bug 5: any source (none/env/db) with configured == false must show the
+    // setup/prerequisite screen directly instead of hitting /api/vault/status.
+    if (adminKeyStatus != null && !adminKeyStatus.configured) {
+      setState(() {
+        _adminKeyStatus = adminKeyStatus;
+        _status = const VaultStatus(configured: false, unlocked: false);
+        _statusLoading = false;
+      });
+      return;
+    }
+    // Bug 1: when admin-key/status says configured == true (env or db), never
+    // call tokenless GET /api/vault/status (it returns 403 behind auth gate).
+    if (adminKeyStatus != null && adminKeyStatus.configured) {
+      final unlocked = widget.controller.isVaultUnlocked;
+      setState(() {
+        _adminKeyStatus = adminKeyStatus;
+        _status = VaultStatus(configured: true, unlocked: unlocked);
+        _statusLoading = false;
+      });
+      if (unlocked) {
+        await _loadData();
+      }
+      return;
+    }
+    // Bug 3: legacy hub (GET /api/vault/admin-key/status returned 404).
     try {
       final status = await widget.controller.refreshVaultStatus();
       if (!mounted) return;
       setState(() {
+        _adminKeyStatus = null;
         _status = status;
         _statusLoading = false;
       });
       if (widget.controller.isVaultUnlocked) {
         await _loadData();
       }
+    } on HubApiException catch (e) {
+      if (!mounted) return;
+      if (e.statusCode == 403 || e.errorCode == 'vault_human_auth_required') {
+        setState(() {
+          _adminKeyStatus = null;
+          _status = const VaultStatus(configured: true, unlocked: false);
+          _statusLoading = false;
+        });
+        return;
+      }
+      if (e.statusCode == 503 || e.errorCode == 'vault_unconfigured') {
+        setState(() {
+          _adminKeyStatus = null;
+          _status = const VaultStatus(configured: false, unlocked: false);
+          _statusLoading = false;
+        });
+        return;
+      }
+      final s = AppStrings.of(context, widget.controller);
+      setState(() {
+        _adminKeyStatus = null;
+        _statusLoading = false;
+        _statusError = _vaultAdminErrorMessage(e, s);
+      });
     } catch (e) {
       if (!mounted) return;
       final s = AppStrings.of(context, widget.controller);
       setState(() {
+        _adminKeyStatus = null;
         _statusLoading = false;
         _statusError = _vaultAdminErrorMessage(e, s);
       });
@@ -310,6 +187,34 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
         _leases = leases;
         _audit = audit;
         _dataLoading = false;
+      });
+    } on HubApiException catch (e) {
+      if (!mounted) return;
+      final s = AppStrings.of(context, widget.controller);
+      // Bug 4: expired or restarted hub session token must re-lock with a
+      // clear re-lock message instead of blaming the user for a wrong key.
+      if (e.statusCode == 403 || e.errorCode == 'vault_human_auth_required') {
+        _keyController.clear();
+        widget.controller.lockVault();
+        setState(() {
+          _entries = const <VaultEntry>[];
+          _botKeys = const <VaultBotKey>[];
+          _leases = const <VaultLease>[];
+          _audit = const <VaultAuditEntry>[];
+          _dataLoading = false;
+          _dataError = null;
+          _showChangeForm = false;
+          _status = const VaultStatus(configured: true, unlocked: false);
+          _unlockError = s.t(
+            '다시 잠겼습니다. 관리자 키를 다시 입력해 주세요.',
+            'Vault locked again. Re-enter your admin key.',
+          );
+        });
+        return;
+      }
+      setState(() {
+        _dataLoading = false;
+        _dataError = _vaultAdminErrorMessage(e, s);
       });
     } catch (e) {
       if (!mounted) return;
@@ -362,6 +267,7 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
       _audit = const <VaultAuditEntry>[];
       _dataError = null;
       _unlockError = null;
+      _showChangeForm = false;
     });
     widget.controller.lockVault();
   }
@@ -766,6 +672,12 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
     if (_status == null && _statusError != null) {
       return _buildStatusError(s, isDark);
     }
+    if (_adminKeyStatus != null && !_adminKeyStatus!.configured) {
+      if (_adminKeyStatus!.isNone && _adminKeyStatus!.canSetup) {
+        return _buildAdminKeySetup(s, isDark, _adminKeyStatus!);
+      }
+      return _buildUnconfigured(s, isDark, adminKeyStatus: _adminKeyStatus);
+    }
     if (_status != null && !_status!.configured) {
       return _buildUnconfigured(s, isDark);
     }
@@ -773,6 +685,116 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
       return _buildLocked(s, isDark);
     }
     return _buildUnlocked(context, s, isDark);
+  }
+
+  Widget _buildAdminKeySetup(
+    AppStrings s,
+    bool isDark,
+    VaultAdminKeyStatus status,
+  ) {
+    final textColor = isDark ? AppColors.darkText : AppColors.lightText;
+    return ListView(
+      key: const ValueKey('secret-vault-admin-key-setup'),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+      children: [
+        Icon(
+          Icons.key_rounded,
+          size: 34,
+          color: isDark ? AppColors.teal : AppColors.lightTeal,
+        ),
+        const SizedBox(height: 10),
+        Text(
+          s.t('새 관리자 키 설정', 'Set admin key'),
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 14,
+            fontWeight: FontWeight.w800,
+            color: textColor,
+          ),
+        ),
+        const SizedBox(height: 12),
+        _VaultAdminKeyForm(
+          controller: widget.controller,
+          mode: _VaultAdminKeyFormMode.setup,
+          minLength: status.minLength,
+          maxLength: status.maxLength,
+          keyPrefix: 'secret-vault',
+          onSuccess: () async {
+            if (!mounted) return;
+            _showSnack(
+              s.t(
+                '관리자 키를 설정하고 보관함 잠금을 해제했습니다.',
+                'Admin key saved and Vault unlocked.',
+              ),
+            );
+            setState(() {
+              _adminKeyStatus = widget.controller.vaultAdminKeyStatus;
+              _status = const VaultStatus(configured: true, unlocked: true);
+              _statusError = null;
+              _statusLoading = false;
+            });
+            try {
+              final refreshed = await widget.controller
+                  .refreshVaultAdminKeyStatus();
+              if (mounted && refreshed != null && refreshed.configured) {
+                setState(() => _adminKeyStatus = refreshed);
+              }
+            } catch (_) {
+              // Keep optimistic configured=true status from successful setup.
+            }
+            if (!mounted) return;
+            await _loadData();
+          },
+        ),
+      ],
+    );
+  }
+
+  Future<void> _openChangeAdminKeyDialog(VaultAdminKeyStatus status) async {
+    final s = AppStrings.of(context, widget.controller);
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final dialogIsDark = Theme.of(ctx).brightness == Brightness.dark;
+        return AlertDialog(
+          key: const ValueKey('secret-vault-change-key-dialog'),
+          scrollable: true,
+          title: Row(
+            children: [
+              Icon(
+                Icons.key_rounded,
+                color: dialogIsDark ? AppColors.teal : AppColors.lightTeal,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.t('관리자 키 변경', 'Change admin key'),
+                  style: const TextStyle(fontWeight: FontWeight.w800),
+                ),
+              ),
+            ],
+          ),
+          content: _VaultAdminKeyForm(
+            controller: widget.controller,
+            mode: _VaultAdminKeyFormMode.change,
+            minLength: status.minLength,
+            maxLength: status.maxLength,
+            keyPrefix: 'secret-vault-dialog',
+            onCancel: () => Navigator.of(ctx).pop(false),
+            onSuccess: () => Navigator.of(ctx).pop(true),
+          ),
+        );
+      },
+    );
+    if (changed != true || !mounted) return;
+    setState(() => _adminKeyStatus = widget.controller.vaultAdminKeyStatus);
+    _showSnack(
+      s.t(
+        '관리자 키를 변경했습니다. 기존 세션은 종료되고 새 세션으로 전환되었습니다.',
+        'Admin key changed. Prior sessions ended and a new session is active.',
+      ),
+    );
+    await _loadData();
   }
 
   Widget _buildStatusError(AppStrings s, bool isDark) {
@@ -822,9 +844,36 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
     );
   }
 
-  Widget _buildUnconfigured(AppStrings s, bool isDark) {
+  Widget _buildUnconfigured(
+    AppStrings s,
+    bool isDark, {
+    VaultAdminKeyStatus? adminKeyStatus,
+  }) {
     final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
     final textColor = isDark ? AppColors.darkText : AppColors.lightText;
+    final reason = adminKeyStatus?.reason;
+    final envVars = switch (reason) {
+      'hub_token_missing' => const <String>['HUB_TOKEN'],
+      'master_key_missing' ||
+      'master_key_invalid' ||
+      'master_key_mismatch' => const <String>['CLAUDE_PEERS_VAULT_MASTER_KEY'],
+      'env_admin_key_too_short' ||
+      'env_admin_key_matches_hub_token' ||
+      'env_admin_key_matches_master_key' => const <String>[
+        'CLAUDE_PEERS_VAULT_ADMIN_KEY',
+      ],
+      'db_admin_key_invalid' => const <String>[],
+      _ => const <String>[
+        'CLAUDE_PEERS_VAULT_ADMIN_KEY',
+        'CLAUDE_PEERS_VAULT_MASTER_KEY',
+      ],
+    };
+    final reasonText = adminKeyStatus != null && adminKeyStatus.reason != null
+        ? _vaultPrerequisiteMessage(adminKeyStatus, s)
+        : s.t(
+            '허브 서버에 아래 두 환경변수를 설정한 뒤 허브를 재시작하세요.',
+            'Set both environment variables on the hub server, then restart the hub.',
+          );
     return ListView(
       key: const ValueKey('secret-vault-unconfigured'),
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
@@ -843,10 +892,10 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
             children: [
               Row(
                 children: [
-                  const Icon(
+                  Icon(
                     Icons.info_outline_rounded,
                     size: 18,
-                    color: AppColors.teal,
+                    color: isDark ? AppColors.teal : AppColors.lightTeal,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -866,16 +915,14 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
               ),
               const SizedBox(height: 8),
               Text(
-                s.t(
-                  '허브 서버에 아래 두 환경변수를 설정한 뒤 허브를 재시작하세요.',
-                  'Set both environment variables on the hub server, then restart the hub.',
-                ),
+                reasonText,
                 style: TextStyle(fontSize: 12, height: 1.4, color: muted),
               ),
               const SizedBox(height: 10),
-              const _VaultCodeLine(text: 'CLAUDE_PEERS_VAULT_ADMIN_KEY'),
-              const SizedBox(height: 6),
-              const _VaultCodeLine(text: 'CLAUDE_PEERS_VAULT_MASTER_KEY'),
+              for (var i = 0; i < envVars.length; i++) ...[
+                if (i > 0) const SizedBox(height: 6),
+                _VaultCodeLine(text: envVars[i]),
+              ],
               const SizedBox(height: 10),
               Text(
                 s.t(
@@ -894,6 +941,58 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
   Widget _buildLocked(AppStrings s, bool isDark) {
     final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
     final textColor = isDark ? AppColors.darkText : AppColors.lightText;
+    final adminKeyStatus = _adminKeyStatus;
+    final isEnvLocked = adminKeyStatus != null && adminKeyStatus.isEnv;
+    final canChange =
+        adminKeyStatus != null && adminKeyStatus.isDb && adminKeyStatus.canChange;
+
+    if (_showChangeForm && canChange) {
+      return ListView(
+        key: const ValueKey('secret-vault-change-key-view'),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+        children: [
+          Icon(
+          Icons.key_rounded,
+          size: 34,
+          color: isDark ? AppColors.teal : AppColors.lightTeal,
+        ),
+          const SizedBox(height: 10),
+          Text(
+            s.t('관리자 키 변경', 'Change admin key'),
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w800,
+              color: textColor,
+            ),
+          ),
+          const SizedBox(height: 12),
+          _VaultAdminKeyForm(
+            controller: widget.controller,
+            mode: _VaultAdminKeyFormMode.change,
+            minLength: adminKeyStatus.minLength,
+            maxLength: adminKeyStatus.maxLength,
+            keyPrefix: 'secret-vault',
+            onCancel: () => setState(() => _showChangeForm = false),
+            onSuccess: () async {
+              if (!mounted) return;
+              setState(() {
+                _showChangeForm = false;
+                _adminKeyStatus = widget.controller.vaultAdminKeyStatus;
+              });
+              _showSnack(
+                s.t(
+                  '관리자 키를 변경했습니다. 기존 세션은 종료되고 새 세션으로 전환되었습니다.',
+                  'Admin key changed. Prior sessions ended and a new session is active.',
+                ),
+              );
+              await _loadData();
+            },
+          ),
+        ],
+      );
+    }
+
     return ListView(
       key: const ValueKey('secret-vault-locked'),
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
@@ -922,19 +1021,45 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 12, height: 1.4, color: muted),
         ),
+        if (isEnvLocked) ...[
+          const SizedBox(height: 12),
+          _VaultAdminKeyNoticeBanner(
+            key: const ValueKey('secret-vault-env-locked-notice'),
+            message: adminKeyStatus.isEnvLocked
+                ? _vaultEnvLockedMessage(s)
+                : _vaultPrerequisiteMessage(adminKeyStatus, s),
+            isDark: isDark,
+            icon: Icons.shield_outlined,
+          ),
+        ],
         const SizedBox(height: 14),
         TextField(
           key: const ValueKey('secret-vault-admin-key-input'),
           controller: _keyController,
           enabled: !_unlocking,
-          obscureText: true,
-          maxLength: 200,
+          obscureText: _obscureUnlockKey,
+          autocorrect: false,
+          enableSuggestions: false,
+          maxLength: adminKeyStatus?.maxLength ?? 512,
           onSubmitted: (_) => _unlock(),
           decoration: InputDecoration(
             isDense: true,
             counterText: '',
             labelText: s.t('관리자 키', 'Admin key'),
             border: const OutlineInputBorder(),
+            suffixIcon: IconButton(
+              key: const ValueKey('secret-vault-admin-key-eye'),
+              tooltip: _obscureUnlockKey
+                  ? s.t('키 표시', 'Show key')
+                  : s.t('키 숨기기', 'Hide key'),
+              onPressed: () =>
+                  setState(() => _obscureUnlockKey = !_obscureUnlockKey),
+              icon: Icon(
+                _obscureUnlockKey
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+              ),
+            ),
           ),
         ),
         if (_unlockError != null) ...[
@@ -970,6 +1095,20 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
                   style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
         ),
+        if (canChange) ...[
+          const SizedBox(height: 6),
+          TextButton(
+            key: const ValueKey('secret-vault-open-change-btn'),
+            style: TextButton.styleFrom(minimumSize: const Size(48, 44)),
+            onPressed: _unlocking
+                ? null
+                : () => setState(() {
+                    _unlockError = null;
+                    _showChangeForm = true;
+                  }),
+            child: Text(s.t('관리자 키 변경', 'Change admin key')),
+          ),
+        ],
       ],
     );
   }
@@ -1144,6 +1283,42 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
                 ? null
                 : () => unawaited(_deleteEntry(entry)),
           ),
+        if (_adminKeyStatus != null &&
+            ((_adminKeyStatus!.isDb && _adminKeyStatus!.canChange) ||
+                _adminKeyStatus!.isEnv)) ...[
+          const SizedBox(height: 8),
+          Divider(
+            height: 1,
+            color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+          ),
+          const SizedBox(height: 12),
+          if (_adminKeyStatus!.isDb && _adminKeyStatus!.canChange)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const ValueKey('secret-vault-unlocked-change-key-btn'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(48, 44),
+                ),
+                onPressed: _actionBusy
+                    ? null
+                    : () => unawaited(
+                        _openChangeAdminKeyDialog(_adminKeyStatus!),
+                      ),
+                icon: const Icon(Icons.key_rounded, size: 16),
+                label: Text(s.t('관리자 키 변경', 'Change admin key')),
+              ),
+            )
+          else if (_adminKeyStatus!.isEnv)
+            _VaultAdminKeyNoticeBanner(
+              key: const ValueKey('secret-vault-unlocked-env-locked-notice'),
+              message: _adminKeyStatus!.isEnvLocked
+                  ? _vaultEnvLockedMessage(s)
+                  : _vaultPrerequisiteMessage(_adminKeyStatus!, s),
+              isDark: isDark,
+              icon: Icons.shield_outlined,
+            ),
+        ],
       ],
     );
   }

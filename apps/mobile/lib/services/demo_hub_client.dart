@@ -9,6 +9,7 @@ import 'hub_api_client.dart';
 
 part 'demo_hub_client/demo_hub_seed_data.dart';
 part 'demo_hub_client/demo_job_cards.dart';
+part 'demo_hub_client/demo_vault_admin_key.dart';
 
 /// Reserved hub identifier for the built-in interactive Demo Mode sandbox.
 const String kDemoHubId = '__demo_hub__';
@@ -217,6 +218,9 @@ class DemoHubApiClient extends HubApiClient {
 
   // Built-in demo Secret Vault state (masked entries, bot keys, leases, audit).
   bool _vaultConfigured = true;
+  String _vaultAdminKeySource = 'db';
+  String? _demoDbAdminKey;
+  DateTime? _vaultAdminKeyUpdatedAt;
   String? _activeVaultAdminToken;
   final Map<String, VaultEntry> _vaultEntries = <String, VaultEntry>{};
   final List<VaultBotKey> _vaultBotKeys = <VaultBotKey>[];
@@ -981,41 +985,19 @@ class DemoHubApiClient extends HubApiClient {
   }
 
   @override
-  Future<VaultStatus> fetchVaultStatus() async {
-    final activeLeases = _vaultLeases.where((lease) => lease.isActive).length;
-    return VaultStatus(
-      configured: _vaultConfigured,
-      adminKeyConfigured: _vaultConfigured,
-      masterKeyConfigured: _vaultConfigured,
-      entryCount: _vaultEntries.length,
-      botKeyCount: _vaultBotKeys.where((key) => !key.isRevoked).length,
-      activeLeaseCount: activeLeases,
-    );
-  }
+  Future<VaultStatus> fetchVaultStatus({String? vaultAdminToken}) =>
+      _demoFetchVaultStatus(vaultAdminToken: vaultAdminToken);
 
   @override
-  Future<VaultUnlockSession> unlockVault(String adminKey) async {
-    if (!_vaultConfigured) {
-      throw HubApiException(
-        '비밀값 보관함이 설정되지 않았습니다.',
-        statusCode: 400,
-      );
-    }
-    final trimmed = adminKey.trim();
-    if (trimmed.length < 4) {
-      throw HubApiException('invalid_vault_admin_key', statusCode: 403);
-    }
-    final token = 'vad_demo_${DateTime.now().microsecondsSinceEpoch}';
-    _activeVaultAdminToken = token;
-    _vaultAuditLog(
-      action: 'vault_unlocked',
-      detail: 'Demo admin session opened',
-    );
-    return VaultUnlockSession(
-      token: token,
-      expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 15)),
-    );
-  }
+  Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() => _demoFetchVaultAdminKeyStatus();
+  @override
+  Future<VaultUnlockSession> setupVaultAdminKey({required String newAdminKey, String? confirmAdminKey}) =>
+      _demoSetupVaultAdminKey(newAdminKey: newAdminKey, confirmAdminKey: confirmAdminKey);
+  @override
+  Future<VaultUnlockSession> changeVaultAdminKey({required String currentAdminKey, required String newAdminKey, String? confirmAdminKey}) =>
+      _demoChangeVaultAdminKey(currentAdminKey: currentAdminKey, newAdminKey: newAdminKey, confirmAdminKey: confirmAdminKey);
+  @override
+  Future<VaultUnlockSession> unlockVault(String adminKey) => _demoUnlockVault(adminKey);
 
   @override
   Future<List<VaultEntry>> fetchVaultEntries({
