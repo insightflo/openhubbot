@@ -35,6 +35,7 @@ const module = createScheduleFollowupModule({
     current = { bot: bot.bot, now: bot.now, reports: (bot.reports as unknown[]).length, ledger: (bot.ledger as unknown[]).length,
       input: process.env.PROBE_INPUT ? bot : undefined, answer: data.items, error: data.error ?? null, slots: [], closed_or_moved: [], briefing: [] };
     out.push(current);
+    console.error(`${bot.bot} ${data.ok ? (data.items as unknown[]).length : data.error}`);
     return data.ok ? data.items : null;
   },
   listBots: () => bots.map((p) => ({ id: p.id, name: p.alias || p.id })),
@@ -65,5 +66,7 @@ const module = createScheduleFollowupModule({
   hubBotId: "hubbot",
   settings: { intervalMs: 1, settleMs: 0 },
 });
-for (let i = 0; i < 60; i += 1) if (!(await module.sweep()).checked) break;
+// Stop in time with what there is; a provider at its limit must not cost the whole run.
+const budget = Number(process.env.PROBE_SECONDS ?? "240") * 1000;
+for (let i = 0; i < 80 && performance.now() - started < budget; i += 1) if (!(await module.sweep()).checked) break;
 console.log(JSON.stringify(out, null, 1));

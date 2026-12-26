@@ -39,16 +39,18 @@ with tempfile.TemporaryDirectory(prefix="probe-followups-") as tmp:
             except Exception:
                 time.sleep(0.1)
 
-        def one(rep):
+        def one(rep, group):
             copy = root / f"copy{rep}.db"
             with sqlite3.connect(copy) as dst:
                 src_local = sqlite3.connect(f"file:{args.prod_db}?mode=ro", uri=True); src_local.backup(dst); src_local.close()
             run = subprocess.run(["bun", str(HERE / "probe_schedule_followups.ts"), str(copy), f"http://127.0.0.1:{port}",
-                                  str(root / "config.json"), args.at, args.zone, args.bots], env=env, capture_output=True, text=True, timeout=900)
+                                  str(root / "config.json"), args.at, args.zone, group], env=env, capture_output=True, text=True, timeout=900)
             return json.loads(run.stdout) if run.returncode == 0 else {"error": run.stderr[-800:]}
 
+        # Several groups of bots side by side ("a,b;c,d"), each on its own copy.
+        groups = args.bots.split(";")
         with cf.ThreadPoolExecutor(3) as pool:
-            results = list(pool.map(one, range(args.reps)))
+            results = list(pool.map(one, range(args.reps * len(groups)), groups * args.reps))
     finally:
         engine.terminate(); engine.wait(timeout=10)
 Path(args.out).write_text(json.dumps(results, ensure_ascii=False, indent=1))
