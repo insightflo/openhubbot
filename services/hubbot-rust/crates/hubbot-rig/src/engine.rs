@@ -56,7 +56,7 @@ use crate::on_approve::{self, OnApprove};
 use crate::pending_cards::{Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
-    ANSWER_BEFORE_CARD_GUIDANCE, RequestAnchor, RequestThread, RequestThreadReader,
+    ANSWER_BEFORE_CARD_GUIDANCE, RequestAnchor, RequestThread, RequestThreadReader, UnconfirmedCard,
 };
 use crate::schedule_followups::{
     SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT, ScheduleFollowupsResponse, parse_schedule_followups,
@@ -7938,6 +7938,7 @@ impl HubBotEngine {
                         source_room_id: Some(report_room_id.clone()),
                         requested_by: None,
                         bot_report_origin: false,
+                        request_anchor: None,
                     };
                     let (result, not_executed) = run_journaled(
                         journal.as_mut(),
@@ -9234,6 +9235,7 @@ impl HubBotEngine {
     async fn load_request_thread(&self, request: &HubBotTurnRequest) -> Option<RequestThread> {
         fetch_request_thread(
             &self.broker,
+            &self.pool,
             &RequestAnchor {
                 room_id: request.reply_room_id().to_owned(),
                 before_id: request.message_id,
@@ -12635,13 +12637,38 @@ fn outreach_followup_job_input(entry: &PendingOutreachFollowup, elapsed_ms: i64)
     }))
 }
 
+/// The newest cards of this room that still wait for a press.
+fn open_cards(pool: &WorkSessionPool, room_id: &str) -> Vec<UnconfirmedCard> {
+    const SHOWN: usize = 4;
+    let mut cards = Cards(pool).waiting(now_ms(), 0);
+    cards.retain(|card| card.room_id == room_id);
+    cards
+        .split_off(cards.len().saturating_sub(SHOWN))
+        .into_iter()
+        .map(|card| UnconfirmedCard {
+            at: iso_from_ms(card.created_at_ms),
+            text: clip_chars(&card.summary, 460),
+        })
+        .collect()
+}
+
+fn iso_from_ms(ms: u64) -> String {
+    DateTime::from_timestamp_millis(ms as i64)
+        .unwrap_or_default()
+        .to_rfc3339()
+}
+
 /// Fail-open read of the request thread, bounded so it never holds the work.
 async fn fetch_request_thread(
     broker: &BrokerClient,
+    pool: &WorkSessionPool,
     anchor: &RequestAnchor,
 ) -> Option<RequestThread> {
     match tokio::time::timeout(REQUEST_THREAD_TIMEOUT, broker.request_thread(anchor)).await {
-        Ok(Ok(thread)) => thread,
+        Ok(Ok(thread)) => thread.map(|mut thread| {
+            thread.unconfirmed = open_cards(pool, &anchor.room_id);
+            thread
+        }),
         Ok(Err(error)) => {
             tracing::debug!(error = %error, "request thread unavailable");
             None
@@ -13076,7 +13103,7 @@ async fn run_background_job_inner(
         } else {
             RequestThreadReader::BotReport
         };
-        if let Some(thread) = fetch_request_thread(&runtime.broker, anchor).await {
+        if let Some(thread) = fetch_request_thread(&runtime.broker, &runtime.pool, anchor).await {
             let block = thread.render(
                 reader,
                 &context

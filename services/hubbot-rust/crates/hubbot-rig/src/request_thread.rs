@@ -2,8 +2,8 @@
 //!
 //! Bot replies, follow-up checks and confirmation cards push a question out of
 //! the history window, and history never shows cards nobody pressed. The broker
-//! reads the request back from the room (`broker/hubbot_request_thread.ts`);
-//! this module renders it for the prompt.
+//! reads the request back from the room (`broker/hubbot_request_thread.ts`), the
+//! engine adds the cards still open; this module renders both for the prompt.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,8 @@ pub struct RequestThread {
     pub asks: Vec<RequestAsk>,
     pub first_answer: Option<RequestAnswer>,
     pub last_answer: Option<RequestAnswer>,
+    /// Set by the engine from its own cards, never by the broker.
+    #[serde(skip)]
     pub unconfirmed: Vec<UnconfirmedCard>,
     pub asked_bots: Vec<AskedBot>,
 }
@@ -49,7 +51,6 @@ pub struct RequestAnswer {
 pub struct UnconfirmedCard {
     pub at: String,
     pub text: String,
-    pub expired: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ pub enum RequestThreadReader {
     FollowUp,
 }
 
-const TURN_RULE: &str = "대상 없이 결론이나 진행을 물으면('그래서?', '결론은?') '지금 이어지는 요청'을 가리킵니다. 그 사이의 자동 점검이나 다른 봇의 신호를 주제로 삼지 마세요. 그 요청에 대한 지금의 답을 첫 문장에 말하고, 끝난 일, 남은 일, 사용자가 눌러야 할 일을 구분하세요. 묻는 말에는 실행 도구를 먼저 부르지 말고 답으로 끝내세요(확인 카드를 올리면 답을 쓰기 전에 턴이 끝납니다). 누르지 않은 실행 확인은 남은 일로 알리고, 다시 올릴지 마지막에 한 번만 물으세요. 사용자가 실행을 지시했으면 그대로 실행하고, 새 주제를 꺼냈으면 그 주제를 따르세요.";
+const TURN_RULE: &str = "대상 없이 결론이나 진행을 물으면('그래서?', '결론은?') '지금 이어지는 요청'을 가리킵니다. 그 사이의 자동 점검이나 다른 봇의 신호를 주제로 삼지 마세요. 그 요청에 대한 지금의 답을 첫 문장에 말하고, 끝난 일, 남은 일, 사용자가 눌러야 할 일을 구분하세요. 묻는 말에는 실행 도구를 먼저 부르지 말고 답으로 끝내세요(확인 카드를 올리면 답을 쓰기 전에 턴이 끝납니다). 누르지 않은 확인 카드는 남은 일로 알리고, 대화방의 그 카드를 누르면 바로 실행된다고 말하세요. 같은 카드를 다시 올리지 마세요. 사용자가 실행을 지시했으면 그대로 실행하고, 새 주제를 꺼냈으면 그 주제를 따르세요.";
 const BOT_REPORT_RULE: &str = "이 보고는 사용자가 직접 시작한 요청의 답입니다. 결정이 필요하거나 장애면 바로 공유하세요. 그 밖에는 함께 물은 봇이 모두 답했을 때 한 번만, 이 보고 하나가 아니라 '지금 이어지는 요청'에 대한 결론을 2~4문장으로 말하세요(끝난 일, 남은 일, 사용자가 눌러야 할 일). 이때는 진행 상황이라도 [SILENT]로 끝내지 마세요. 아직 답하지 않은 봇이 있거나 같은 결론을 이미 올렸으면 기록만 남기고 [SILENT]로 끝내세요.";
 const FOLLOW_UP_RULE: &str = "사용자에게 올릴 때는 이 봇의 사정만 말하지 말고, 이미 답한 봇의 내용까지 묶어 '지금 이어지는 요청'에 대해 지금까지 확인된 것과 남은 것을 한 번에 말하세요. 최종 답변만 전달됩니다.";
 
@@ -133,13 +134,8 @@ impl RequestThread {
             lines.push(format!("- 이 요청으로 물은 봇: {}", bots.join(" / ")));
         }
         for card in &self.unconfirmed {
-            let state = if card.expired {
-                "확인 시간이 지나 실행되지 않음, 사용자가 다시 진행하라고 하면 새 확인 카드가 필요함"
-            } else {
-                "사용자 확인을 기다리는 중, 아직 실행되지 않음"
-            };
             lines.push(format!(
-                "- {} 누르지 않은 실행 확인({state}): {}",
+                "- {} 누르지 않은 확인 카드(아직 실행되지 않음, 대화방의 그 카드를 누르면 바로 실행됨): {}",
                 clock(&card.at),
                 card.text
             ));
