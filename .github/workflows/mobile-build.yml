@@ -169,6 +169,18 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=/tmp/peers-bridge-release.jks" >> "$GITHUB_ENV"
           fi
 
+      - name: Decode Google Services config (optional)
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
+            echo "Google Services config decoded for FCM push."
+          else
+            echo "::notice::GOOGLE_SERVICES_JSON_BASE64 secret is absent; building without Firebase (OSS fallback)."
+          fi
+
       - name: Build Android APK
         shell: bash
         env:
@@ -210,6 +222,11 @@ jobs:
 
       - name: Run Android Kotlin unit tests
         run: cd android && ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Remove Google Services config
+        if: always()
+        shell: bash
+        run: rm -f android/app/google-services.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -338,6 +355,19 @@ jobs:
             echo "::warning::ANDROID_KEYSTORE_BASE64 secret is absent; skipping signed Play Store AAB build."
           fi
 
+      - name: Decode Google Services config (optional)
+        if: env.HAS_RELEASE_KEYSTORE == 'true' || github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > android/app/google-services.json
+            echo "Google Services config decoded for FCM push."
+          else
+            echo "::notice::GOOGLE_SERVICES_JSON_BASE64 secret is absent; building without Firebase (OSS fallback)."
+          fi
+
       - name: Build Play Store AAB
         if: env.HAS_RELEASE_KEYSTORE == 'true' || github.event_name == 'pull_request'
         shell: bash
@@ -451,3 +481,8 @@ jobs:
           name: peers-bridge-android-play.aab
           path: apps/mobile/build/app/outputs/bundle/release/peers-bridge-android-play.aab
           retention-days: 30
+
+      - name: Remove Google Services config
+        if: always()
+        shell: bash
+        run: rm -f android/app/google-services.json

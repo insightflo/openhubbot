@@ -6,6 +6,7 @@ import 'package:http_parser/http_parser.dart';
 
 import '../models/hub_models.dart';
 import '../models/hubbot_provider_logic.dart';
+part 'hub_api_client/hub_api_client_fcm.dart';
 
 part 'hub_api_client/hub_api_client_vault_admin_key.dart';
 
@@ -3239,7 +3240,5 @@ class HubApiClient {
     );
   }
 
-  void close() {
-    _client.close();
-  }
+  void close() => _client.close();
 }

@@ -18,6 +18,8 @@ dependencies:
   flutter_local_notifications: ^18.0.1
   intl: ^0.20.2
   livekit_client: ^2.15.0
+  firebase_core: ^5.1.0
+  firebase_messaging: ^17.0.1
 
 dev_dependencies:
   flutter_test:
