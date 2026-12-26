@@ -316,3 +316,63 @@ async fn a_bare_so_reaches_the_model_with_the_question_that_left_the_history() {
         assert!(prompt.contains(expected), "missing {expected}: {prompt}");
     }
 }
+
+/// Ask over an unpressed card; the model goes for the tool every time it can.
+async fn ask_over_an_unpressed_card(text: &str, then: Vec<Value>) -> (HubBotTurnResponse, Vec<String>, MockHttpServer) {
+    let calls = AtomicUsize::new(0);
+    let llm = MockHttpServer::start(move |_| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        (200, then[call.min(then.len() - 1)].clone())
+    })
+    .await;
+    let broker = request_thread_broker(llm.url("/v1")).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut request = turn_request(text, test_config(&llm.url("/v1")));
+    request.message_id = Some(60);
+    let response = engine.handle_turn(request).await;
+    let posted = broker
+        .requests()
+        .into_iter()
+        .filter(|req| req.method == "POST")
+        .map(|req| req.body)
+        .collect();
+    (response, posted, llm)
+}
+
+fn goes_for_the_card() -> Value {
+    openai_response_tool_with_text(
+        "새 확인 카드를 지금 올리겠습니다.",
+        &[("create_room", json!({"name": "Launch", "members": ["Hunter"]}))],
+    )
+}
+
+#[tokio::test]
+async fn a_question_over_an_unpressed_card_gets_its_answer_before_a_new_card() {
+    let answer = "결론: 전체는 정상이고, 승인하신 등록 1건이 아직 실행되지 않았습니다. 다시 진행할까요?";
+    let (response, posted, llm) = ask_over_an_unpressed_card(
+        "그래서 결론이?",
+        vec![goes_for_the_card(), openai_response_text(answer)],
+    )
+    .await;
+    assert_eq!(response.text, answer);
+    assert_eq!(response.action_id, None, "no card may stand in for the answer");
+    assert!(
+        !posted.iter().any(|body| body.contains("지금 올리겠습니다")),
+        "work that was held back must not be announced: {posted:?}"
+    );
+    assert!(llm.requests()[1].body.contains("결론을 먼저 글로 답하고"));
+}
+
+#[tokio::test]
+async fn an_order_over_an_unpressed_card_still_gets_its_card() {
+    let (response, _, llm) =
+        ask_over_an_unpressed_card("승인한 등록 다시 진행해 줘", vec![goes_for_the_card()]).await;
+    assert!(response.action_id.is_some(), "{response:?}");
+    assert_eq!(llm.requests().len(), 1, "an order costs no extra round");
+
+    // An order worded as a question is held back once, never blocked.
+    let (response, _, llm) =
+        ask_over_an_unpressed_card("등록 다시 진행해 줄래?", vec![goes_for_the_card()]).await;
+    assert!(response.action_id.is_some(), "{response:?}");
+    assert_eq!(llm.requests().len(), 2);
+}

@@ -52,7 +52,9 @@ use crate::llm::{
     record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::redact::SecretRedactor;
-use crate::request_thread::{RequestAnchor, RequestThread, RequestThreadReader};
+use crate::request_thread::{
+    ANSWER_BEFORE_CARD_GUIDANCE, RequestAnchor, RequestThread, RequestThreadReader,
+};
 use crate::skills::{CustomSkillPrompt, render_active_skills_with_custom};
 use crate::task_status_check::{
     TASK_STATUS_CHECK_MAX_TASKS, TASK_STATUS_CHECK_SYSTEM_PROMPT, TaskStatusCheckResponse,
@@ -9096,6 +9098,13 @@ impl HubBotEngine {
         let mut english_narration_retried = false;
         let mut korean_promise_retry_used = false;
         let mut english_narration_seen = false;
+        // A confirmation card ends the turn, so a question asked over unpressed
+        // cards would get another card in place of its answer. Once per turn.
+        let mut answer_before_card = !is_unattended_routine
+            && context
+                .request_thread
+                .as_ref()
+                .is_some_and(|thread| thread.answer_comes_before_a_new_card(&request.text));
         let mut write_only_phase = false;
         let mut active_tools: Vec<LlmToolDef> = tools.clone();
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
@@ -9536,7 +9545,15 @@ impl HubBotEngine {
             // assistant understood their exact point while the work happens.
             // A response with no assistant text (or a truncated fragment)
             // posts nothing: the runtime never substitutes a template here.
-            if !stripped_text.trim().is_empty()
+            // Work announced next to a call that is about to be held back did not
+            // happen, so that sentence stays out of the room.
+            let announces_held_work = answer_before_card
+                && response
+                    .tool_calls
+                    .iter()
+                    .any(|call| !is_read_only_inspection_tool(&call.name));
+            if !announces_held_work
+                && !stripped_text.trim().is_empty()
                 && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
             {
                 let intermediate = sanitize_llm_intermediate_text(&stripped_text);
@@ -9647,6 +9664,7 @@ impl HubBotEngine {
             let denied_before_round = denied_count;
             let mut round_read_executed = 0_usize;
             let mut round_had_todo_write = false;
+            let mut held_for_answer = false;
             let round_custom_skill_actions = grouped_actions
                 .iter()
                 .filter(|(_, action)| is_custom_skill_authoring(action))
@@ -10140,6 +10158,19 @@ impl HubBotEngine {
                             });
                         }
                     }
+                    DECISION_REQUIRE_CONFIRMATION if answer_before_card => {
+                        held_for_answer = true;
+                        non_duplicate_non_confirm_count =
+                            non_duplicate_non_confirm_count.saturating_add(1);
+                        for (index, call) in group_calls {
+                            results_by_index[index] = Some(LlmToolResult {
+                                call_id: call.id,
+                                tool_name: call.name,
+                                content: ANSWER_BEFORE_CARD_GUIDANCE.to_owned(),
+                                is_error: true,
+                            });
+                        }
+                    }
                     DECISION_REQUIRE_CONFIRMATION => {
                         if is_custom_skill_authoring(&action) && round_custom_card_overflow {
                             non_duplicate_non_confirm_count =
@@ -10305,6 +10336,10 @@ impl HubBotEngine {
                 if cancellation.is_cancelled() {
                     return Err(TurnExecutionError::Cancelled);
                 }
+            }
+
+            if held_for_answer {
+                answer_before_card = false;
             }
 
             for (key, rendered) in round_new_read_keys {
