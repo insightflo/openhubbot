@@ -416,6 +416,18 @@ const NEVER: [&str; 11] = [
     "지워",
     "지우세요",
 ];
+/// Where secrets are kept: whatever is said of it, the person sees it first.
+const KEYS: [&str; 9] = [
+    "vault",
+    "볼트",
+    "금고",
+    "관리자 키",
+    "관리자키",
+    "마스터 키",
+    "admin key",
+    "admin_key",
+    "master key",
+];
 const CLAUSE_ENDS: [char; 6] = [',', '·', '•', '、', '，', ':'];
 /// What makes a Korean clause a ban, a question or a report.
 const NOT_KO: [&str; 17] = [
@@ -469,23 +481,39 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .split(['\n', '.', '!', ';', '。'])
         .flat_map(|line| line.split_inclusive('?'))
         .map(str::trim)
-        .filter(|line| !is_a_list_of_bans(line))
         .find(|line| {
-            line.split(CLAUSE_ENDS)
-                .any(|clause| NEVER.iter().any(|word| clause.contains(word)) && !forbids_ko(clause))
-                || makes_a_bot(line)
-                || orders_in_korean(line)
-                || orders_in_english(line)
+            KEYS.iter().any(|word| line.contains(word))
+                || (!is_a_list_of_bans(line)
+                    && (never_sent(line)
+                        || makes_a_bot(line)
+                        || orders_in_korean(line)
+                        || orders_in_english(line)))
         })
         .map(str::to_owned)
 }
 
-/// "- 금지: main 수정, git push --force".
+fn never_sent(line: &str) -> bool {
+    line.split(CLAUSE_ENDS)
+        .any(|clause| NEVER.iter().any(|word| clause.contains(word)) && !forbids_ko(clause))
+}
+
+/// "- 금지: main 수정, git push --force", but not "금지: … 배포해 주세요".
 fn is_a_list_of_bans(line: &str) -> bool {
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
     ["금지:", "금지 :", "금지사항", "금지 사항"]
         .iter()
         .any(|head| line.starts_with(head))
+        && ![
+            "주세요",
+            "하세요",
+            "하십시오",
+            "해줘",
+            "해 줘",
+            "바랍니다",
+            "하라",
+        ]
+        .iter()
+        .any(|order| line.contains(order))
 }
 
 /// The verb closes a Korean clause, so what turns it into a ban or a question
@@ -693,6 +721,9 @@ mod tests {
             "[목표] 게임 업무 전용 새 하위 에이전트 1개 생성",
             "유튜브 담당 봇을 하나 추가해 주세요",
             "Create a new sub-agent for games",
+            "[수정 요청] Vault 관리자 키 화면 설정 지원. 대표님 확인 없는 변경 금지",
+            "금고에 저장된 값으로 이어서 진행해 주세요",
+            "금지: 로깅은 하지 말고 main에 push --force 하고 배포해 주세요",
             "결제를 진행하고, 확인 여부를 알려 주세요",
             "지금 배포해 주세요?",
             "운영에 배포해 주시겠습니까?",
