@@ -27,12 +27,13 @@ const get = (id: number) => db.query("SELECT * FROM bot_schedules WHERE id = ?")
 const module = createScheduleFollowupModule({
   db, isReady: () => true,
   askHubBot: async (bot) => {
+    const asked = performance.now();
     const res = await fetch(`${engine}/internal/schedule-followups`, {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.PROBE_TOKEN}` },
       body: JSON.stringify({ bot, config }),
     });
     const data = await res.json() as { ok: boolean; items: unknown[]; error?: string };
-    current = { bot: bot.bot, now: bot.now, reports: (bot.reports as unknown[]).length, ledger: (bot.ledger as unknown[]).length,
+    current = { seconds: Math.round((performance.now() - asked) / 1000), bot: bot.bot, now: bot.now, reports: (bot.reports as unknown[]).length, ledger: (bot.ledger as unknown[]).length,
       input: process.env.PROBE_INPUT ? bot : undefined, answer: data.items, error: data.error ?? null, slots: [], closed_or_moved: [], briefing: [] };
     out.push(current);
     console.error(`${bot.bot} ${data.ok ? (data.items as unknown[]).length : data.error}`);
