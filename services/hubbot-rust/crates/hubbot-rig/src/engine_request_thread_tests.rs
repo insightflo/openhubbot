@@ -342,7 +342,10 @@ async fn ask_over_an_unpressed_card(text: &str, then: Vec<Value>) -> (HubBotTurn
 fn goes_for_the_card() -> Value {
     openai_response_tool_with_text(
         "새 확인 카드를 지금 올리겠습니다.",
-        &[("create_room", json!({"name": "Launch", "members": ["Hunter"]}))],
+        &[(
+            "send_message_to_bot",
+            json!({"bot_id": "Hunter", "text": "승인된 3개를 정리해 주세요."}),
+        )],
     )
 }
 
