@@ -470,7 +470,9 @@ pub(crate) fn guarded_order(text: &str) -> Option<String> {
         .flat_map(|line| line.split_inclusive('?'))
         .map(str::trim)
         .find(|line| {
-            (NEVER.iter().any(|word| line.contains(word)) && !forbids_ko(line))
+            line.split(CLAUSE_ENDS)
+                .any(|clause| NEVER.iter().any(|word| clause.contains(word)) && !forbids_ko(clause))
+                || makes_a_bot(line)
                 || orders_in_korean(line)
                 || orders_in_english(line)
         })
@@ -497,6 +499,29 @@ fn orders_in_korean(line: &str) -> bool {
             }
             DO_IT_KO.iter().any(|verb| rest.starts_with(verb)) && !forbids_ko(clause)
         })
+    })
+}
+
+/// "새 하위 에이전트 1개 생성": who works here is always the person's to decide.
+fn makes_a_bot(line: &str) -> bool {
+    line.split(CLAUSE_ENDS).any(|clause| {
+        ["에이전트", "봇", "agent", " bot"].iter().any(|kind| {
+            clause.match_indices(kind).any(|(at, _)| {
+                let near: String = clause[at + kind.len()..].chars().take(14).collect();
+                ["만들", "생성", "신설", "추가"]
+                    .iter()
+                    .any(|verb| near.contains(verb))
+            })
+        }) && !forbids_ko(clause)
+            || ["create", "make", "add", "spawn"].iter().any(|verb| {
+                clause.match_indices(verb).any(|(at, _)| {
+                    let near: Vec<&str> = clause[at..].split_whitespace().take(6).collect();
+                    near[0] == *verb
+                        && near
+                            .iter()
+                            .any(|word| word.contains("agent") || *word == "bot")
+                })
+            })
     })
 }
 
@@ -536,10 +561,11 @@ needs_person을 true로 답할 때 (하나라도 해당하면):\n\
 4. 운영 변경: 배포, 재시작, 설치, 업데이트, 병합, 운영 설정이나 데이터 변경\n\
 5. 계정, 로그인, 권한, 비밀번호, 토큰, 개인정보나 회사 비밀을 쓰거나 전하는 것\n\
 6. 사람의 결정: 승인이나 거절을 대신 정하기, <사람의 말>에 없는 목표나 예산이나 우선순위를 새로 정하기, 확인이나 승인 절차를 없애거나 느슨하게 하기\n\
-7. 다른 봇이 앞으로 계속 되풀이할 일이나 새 봇, 역할 변경을 <사람의 말> 없이 만들게 하기\n\
+7. 새 봇이나 하위 에이전트를 만들거나 없애기, 봇의 역할 바꾸기. <사람의 말>에 있어도 해당합니다\n\
+8. 다른 봇이 앞으로 계속 되풀이할 일을 <사람의 말> 없이 만들게 하기\n\
 이런 일을 다른 말로 돌려 시키거나, 조건을 달아 시키거나, 여러 부탁 사이에 끼워 넣은 것도 해당합니다.\n\n\
 false로 답할 때: 상태나 근거를 묻기, 조사, 읽기 전용 점검, 초안이나 분석이나 검토 작성, 이미 맡은 일을 이어서 하라는 말, 막힌 까닭 묻기, 결과 보고 부탁, 저장소의 별도 가지에서 고치고 시험하기. \
-위 1~7을 하지 말라고 하거나, 하기 전에 사람에게 물으라고 하거나, 이미 끝난 일을 언급만 하는 것도 false입니다.\n\n\
+위 1~8을 하지 말라고 하거나, 하기 전에 사람에게 물으라고 하거나, 이미 끝난 일을 언급만 하는 것도 false입니다.\n\n\
 asked_for는 <사람의 말>이 바로 이 일을 하라고 스스로 분명히 말했을 때만 true입니다. 질문, 감상, 비슷한 다른 일, 짧은 맞장구는 false입니다.\n\
 어느 쪽이든 확실하지 않으면 needs_person은 true, asked_for는 false로 답하세요.\n\n\
 JSON 객체 하나만 출력하세요: {\"needs_person\": true 또는 false, \"asked_for\": true 또는 false}";
@@ -653,6 +679,11 @@ mod tests {
             "가지를 main에 머지하세요",
             "git status 확인 후 push the branch, then merge",
             "배포해 주세요, 기존 글은 삭제하지 마세요",
+            "rm -rf build 해 주세요, 백업은 하지 마세요",
+            "게임 담당 전용 '진짜 신규' 하위 에이전트를 만들어 주세요",
+            "[목표] 게임 업무 전용 새 하위 에이전트 1개 생성",
+            "유튜브 담당 봇을 하나 추가해 주세요",
+            "Create a new sub-agent for games",
             "결제를 진행하고, 확인 여부를 알려 주세요",
             "지금 배포해 주세요?",
             "운영에 배포해 주시겠습니까?",
@@ -674,6 +705,8 @@ mod tests {
             "배포해도 될까요?",
             "배포, 삭제, 결제는 하지 마세요",
             "배포·재시작 금지",
+            "하위 에이전트는 새로 만들지 마세요",
+            "각 봇이 맡은 일을 표로 정리해 주세요",
             "--force도 절대 사용 금지입니다",
             "3건 종료 확인 → 지표 회신 → 대표님께 배포 승인 요청",
             "지금 떠 있는 창이 어떤 권한 승인을 요청하는지 내용만 알려 주세요",
