@@ -460,13 +460,9 @@ extension HubControllerAlertsExt on HubController {
     if (_disposed || epoch != _connectionEpoch) return;
     _pushCapabilities = capabilities;
 
-    if (capabilities == null) {
-      if (isResume) return;
-      _notify();
-      return;
-    }
+    if (capabilities == null && isResume) return;
 
-    if (!capabilities.fcmEnabled) {
+    if (capabilities == null || !capabilities.fcmEnabled) {
       final wasActive = _fcmActiveHubId == hub.id;
       if (wasActive) {
         _fcmActiveHubId = null;

@@ -1597,5 +1597,113 @@ void main() {
       expect(oldClientPosts, 1);
       expect(newClientPosts, 1);
     });
+
+    test('(d) non-resume capabilities == null while active clears FCM and starts HubAlertService', () async {
+      final bgCalls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(bgChannel, (call) async {
+        bgCalls.add(call);
+        return call.method == 'start' || call.method == 'isRunning'
+            ? true
+            : null;
+      });
+
+      var capabilitiesStatus = 200;
+      final sseStreams = <StreamController<List<int>>>[];
+      final hubClient = MockClient.streaming((request, bodyStream) async {
+        await bodyStream.bytesToString();
+        if (request.url.path == '/api/stream') {
+          final ctrl = StreamController<List<int>>();
+          ctrl.add(utf8.encode(': connected\n\n'));
+          sseStreams.add(ctrl);
+          return http.StreamedResponse(
+            ctrl.stream,
+            200,
+            headers: const {'content-type': 'text/event-stream'},
+          );
+        }
+        if (request.url.path == '/api/snapshot') {
+          return _jsonResp({
+            'peers': [
+              {'id': 'op01', 'alias': 'Operator', 'role': 'human', 'status': 'online'},
+            ],
+            'recent_messages': const [],
+            'rooms': const [],
+            'tasks': const [],
+            'task_counts': const {},
+          });
+        }
+        if (request.url.path == '/api/push/capabilities') {
+          return capabilitiesStatus == 200
+              ? _jsonResp({
+                  'web_push': {'enabled': false, 'count': 0},
+                  'fcm': {'enabled': true, 'project_id': 'demo', 'active_devices': 1},
+                })
+              : _jsonResp({'error': 'not found'}, capabilitiesStatus);
+        }
+        if (request.url.path == '/api/push/fcm/register' &&
+            request.method == 'POST') {
+          return _jsonResp({'ok': true, 'id': 1, 'active_devices': 1});
+        }
+        return _jsonResp({'ok': true});
+      });
+      addTearDown(() {
+        for (final s in sseStreams) {
+          s.close();
+        }
+      });
+
+      final transport = _FakeFcmTransport(token: 'tok-downgrade');
+      addTearDown(transport.close);
+      final fcmService = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        deviceIdGenerator: () => 'dev-downgrade',
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {},
+      );
+
+      SharedPreferences.setMockInitialValues({
+        'peers_bridge.hubs.v1': jsonEncode([
+          {'id': 'hub-dg', 'name': 'Hub', 'url': 'https://hub.test', 'token': 'secret'},
+        ]),
+        'peers_bridge.active_hub.v1': 'hub-dg',
+        'peers_bridge.bg_alerts_enabled.v1': true,
+      });
+
+      final controller = HubController(
+        enableNotifications: true,
+        fcmPushService: fcmService,
+        backgroundAlertService: BackgroundAlertService(
+          channel: bgChannel,
+          isAndroidOverride: true,
+        ),
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: hubClient,
+        ),
+      );
+      addTearDown(() async {
+        controller.disconnect();
+        controller.dispose();
+        await Future<void>.delayed(Duration.zero);
+      });
+
+      await controller.init();
+      for (var i = 0; i < 6; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(controller.fcmActiveForActiveHub, isTrue);
+
+      // Simulate hub downgrade/404 on reconnect (non-resume capabilities == null).
+      bgCalls.clear();
+      capabilitiesStatus = 404;
+      await controller.connectActiveHub();
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(controller.fcmActiveForActiveHub, isFalse);
+      expect(fcmService.isRegisteredForHub('hub-dg'), isFalse);
+      expect(bgCalls.any((c) => c.method == 'start'), isTrue);
+    });
   });
 }
