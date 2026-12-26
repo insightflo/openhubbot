@@ -770,7 +770,7 @@ void main() {
       expect(requestedUri?.path, '/api/messages');
       expect(requestedUri?.queryParameters['since_id'], '320');
       expect(requestedUri?.queryParameters['limit'], '10');
-      expect(requestedUri?.queryParameters['room_id'], 'topic:ops');
+      expect(requestedUri?.queryParameters.containsKey('room_id'), isFalse);
       expect(requestedHeaders?['Authorization'], 'Bearer tok-secret');
       expect(requestedHeaders?['CF-Access-Client-Id'], 'cf-id');
       expect(requestedHeaders?['Cookie'], 'CF_Authorization=abc');
@@ -873,6 +873,238 @@ void main() {
       expect(result, isTrue);
       expect(fetchCount, 0);
       expect(shown, [(title: '새 알림', body: '탭하여 확인')]);
+    });
+
+    test('Duet ① approval push omits room_id query param and fetches HubBot card title', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs(hubId: 'hub-1'));
+      Uri? capturedUri;
+      final mockClient = MockClient((request) async {
+        capturedUri = request.url;
+        return http.Response(
+          jsonEncode({
+            'messages': [
+              {
+                'id': 501,
+                'from_display_name': '허브봇',
+                'text': '[승인요청] 프로덕션 배포 승인',
+              },
+            ],
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+      addTearDown(mockClient.close);
+
+      final shown = <({int? id, String title, String body})>[];
+      final result = await handleBackgroundFcmData(
+        {
+          'type': 'approval',
+          'hub_id': 'default',
+          'room_id': 'approval:7',
+          'approval_id': '7',
+          'message_id': '501',
+          'revision': '1',
+        },
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) =>
+            fetchMinimalFcmPreview(
+              payload: payload,
+              prefs: prefs,
+              registeredHubId: registeredHubId,
+              httpClient: mockClient,
+            ),
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add((id: id, title: title, body: body));
+        },
+      );
+      expect(result, isTrue);
+      expect(capturedUri?.queryParameters.containsKey('room_id'), isFalse);
+      expect(capturedUri?.queryParameters['since_id'], '500');
+      expect(shown, [(id: 4200 + 501, title: '허브봇', body: '[승인요청] 프로덕션 배포 승인')]);
+    });
+
+    test('Duet ②③ approval rev 1 dedups with dup rev 1 & SSE plain messageId, while rev 2 re-alerts', () async {
+      SharedPreferences.setMockInitialValues({
+        kFcmRegisteredHubIdPrefKey: 'hub-rev',
+      });
+      final shown = <int?>[];
+      Future<void> sink({
+        int? id,
+        required String title,
+        required String body,
+        String? payload,
+        String? tag,
+      }) async {
+        shown.add(id);
+      }
+
+      // SSE rings plain messageId 500 first.
+      final service = FcmPushService(
+        transport: _FakeFcmTransport(),
+        isAndroidOverride: true,
+        localAlertDispatcher: sink,
+      );
+      await service.recordSeenMessageId(500, hubId: 'hub-rev');
+
+      // FCM approval rev 1 for messageId 500 must dedup against SSE plain 500.
+      final rev1AfterSse = await handleBackgroundFcmData(
+        {
+          'type': 'approval',
+          'approval_id': '7',
+          'message_id': '500',
+          'revision': '1',
+        },
+        localAlertDispatcher: sink,
+      );
+      expect(rev1AfterSse, isFalse);
+
+      // FCM approval rev 2 for same messageId 500 MUST re-alert cleanly.
+      final rev2 = await handleBackgroundFcmData(
+        {
+          'type': 'approval',
+          'approval_id': '7',
+          'message_id': '500',
+          'revision': '2',
+        },
+        localAlertDispatcher: sink,
+      );
+      expect(rev2, isTrue);
+
+      // Duplicate rev 2 must be suppressed.
+      final dupRev2 = await handleBackgroundFcmData(
+        {
+          'type': 'approval',
+          'approval_id': '7',
+          'message_id': '500',
+          'revision': '2',
+        },
+        localAlertDispatcher: sink,
+      );
+      expect(dupRev2, isFalse);
+      expect(shown, [4200 + 500]);
+    });
+
+    test('Duet ④ throwing during show does not record seen key so retry still alerts', () async {
+      SharedPreferences.setMockInitialValues({
+        kFcmRegisteredHubIdPrefKey: 'hub-retry',
+      });
+      var attempt = 0;
+      final shown = <int?>[];
+      Future<void> flakySink({
+        int? id,
+        required String title,
+        required String body,
+        String? payload,
+        String? tag,
+      }) async {
+        attempt++;
+        if (attempt == 1) throw StateError('simulated OS kill mid-show');
+        shown.add(id);
+      }
+
+      await expectLater(
+        () => handleBackgroundFcmData(
+          {'type': 'message', 'room_id': 'direct:bot1', 'message_id': '777'},
+          localAlertDispatcher: flakySink,
+        ),
+        throwsStateError,
+      );
+
+      final retry = await handleBackgroundFcmData(
+        {'type': 'message', 'room_id': 'direct:bot1', 'message_id': '777'},
+        localAlertDispatcher: flakySink,
+      );
+      expect(retry, isTrue);
+      expect(shown, [4200 + 777]);
+    });
+
+    test('Duet ⑤ quiet hours bypass for approval/decision/incident_open/incident_resolve only', () async {
+      final allDayQuiet = jsonEncode({'enabled': true, 'startHour': 5, 'endHour': 5});
+      SharedPreferences.setMockInitialValues({
+        kFcmRegisteredHubIdPrefKey: 'hub-qh',
+        'peers_bridge.quietHours': allDayQuiet,
+      });
+
+      final shown = <String>[];
+      Future<void> sink({
+        int? id,
+        required String title,
+        required String body,
+        String? payload,
+        String? tag,
+      }) async {
+        shown.add(title);
+      }
+
+      final types = [
+        ('approval', '901', true),
+        ('decision', '902', true),
+        ('incident_open', '903', true),
+        ('incident_resolve', '904', true),
+        ('message', '905', false),
+        ('schedule_escalation', '906', false),
+      ];
+      for (final (type, msgId, expected) in types) {
+        final ok = await handleBackgroundFcmData(
+          {'type': type, 'message_id': msgId, 'title': type, 'body': 'test'},
+          localAlertDispatcher: sink,
+        );
+        expect(ok, expected, reason: 'type=$type during quiet hours');
+      }
+      expect(shown, ['approval', 'decision', 'incident_open', 'incident_resolve']);
+    });
+
+    test('Duet ⑥ foreground handleForegroundPayload fetches minimal preview', () async {
+      SharedPreferences.setMockInitialValues(seedHubPrefs(hubId: 'hub-fg'));
+      final mockClient = MockClient((request) async {
+        return http.Response(
+          jsonEncode({
+            'messages': [
+              {
+                'id': 801,
+                'from_alias': '리서처',
+                'text': '포그라운드 프리뷰 본문',
+              },
+            ],
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+      addTearDown(mockClient.close);
+
+      final transport = _FakeFcmTransport();
+      addTearDown(transport.close);
+      final shown = <({String title, String body})>[];
+      final service = FcmPushService(
+        transport: transport,
+        isAndroidOverride: true,
+        previewFetcher: ({required payload, required prefs, required registeredHubId}) =>
+            fetchMinimalFcmPreview(
+              payload: payload,
+              prefs: prefs,
+              registeredHubId: registeredHubId,
+              httpClient: mockClient,
+            ),
+        localAlertDispatcher: ({id, required title, required body, payload, tag}) async {
+          shown.add((title: title, body: body));
+        },
+      );
+
+      final ok = await service.handleForegroundPayload(
+        FcmAlertPayload.fromMap({
+          'type': 'message',
+          'hub_id': 'default',
+          'room_id': 'direct:bot1',
+          'message_id': '801',
+        }),
+        notificationsEnabled: true,
+        isQuietHours: false,
+        highestNotifiedMsgId: 0,
+        hubId: 'hub-fg',
+      );
+      expect(ok, isTrue);
+      expect(shown, [(title: '리서처', body: '포그라운드 프리뷰 본문')]);
     });
   });
 }
