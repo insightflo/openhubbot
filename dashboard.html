@@ -6135,6 +6135,7 @@ dialog.kt-messenger.job-panel-open[open]{grid-template-columns:276px minmax(0,1f
   </div>
   <div id="hubbotPanelOps" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabOps" tabindex="0" hidden>
    <label class="hubbot-toggle-row" for="hubbotConfirmBeforeAction"><span><strong id="hubbotConfirmBeforeActionLabel">실행 전 확인 받기</strong><br><span class="hubbot-key-hint">업무 배분 · 재배정 · 재시작 전에 155자 미리보기로 먼저 확인합니다.</span></span><input id="hubbotConfirmBeforeAction" name="confirm_before_action" type="checkbox" checked></label>
+   <label class="hubbot-toggle-row" for="hubbotActionAutonomy"><span><strong id="hubbotActionAutonomyLabel">되돌릴 수 있는 일은 알아서 하기</strong><br><span id="hubbotActionAutonomyHint" class="hubbot-key-hint">봇에게 일 시키기, 업무 정리처럼 되돌릴 수 있는 일은 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.</span></span><input id="hubbotActionAutonomy" name="action_autonomy" type="checkbox"></label>
    <label class="hubbot-toggle-row" for="hubbotAutoWelcome"><span><strong id="hubbotAutoWelcomeLabel">첫 진입 자동 환영 안내</strong><br><span class="hubbot-key-hint">허브봇 대화방을 처음 열면 안내와 선택지를 먼저 보여줍니다.</span></span><input id="hubbotAutoWelcome" name="auto_welcome" type="checkbox" checked></label>
    <details id="hubbotDefaultGuidelinesDetails" class="hubbot-guidelines-box hidden" hidden>
     <summary><span id="hubbotDefaultGuidelinesTitle">기본 탑재 운영 지침 (공용 · 항상 적용)</span><span id="hubbotDefaultGuidelinesCount" class="hubbot-card-state">0개</span></summary>
@@ -20775,6 +20776,8 @@ function applyStaticLang() {
  setTxt('#hubbotApiKeyHint', '저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
  setTxt('#hubbotApiKeyClearLabel', '저장된 API 키 삭제', 'Delete saved API key');
  setTxt('#hubbotConfirmBeforeActionLabel', '실행 전 확인 받기', 'Confirm before actions');
+ setTxt('#hubbotActionAutonomyLabel', '되돌릴 수 있는 일은 알아서 하기', 'Finish reversible work without asking');
+ setTxt('#hubbotActionAutonomyHint', '봇에게 일 시키기, 업무 정리처럼 되돌릴 수 있는 일은 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.', 'Reversible work, such as instructing your bots or tidying tasks, is done without a card. Money, deletion, publishing or sending outside, deploys and secrets still ask.');
  setTxt('#hubbotAutoWelcomeLabel', '첫 진입 자동 환영 안내', 'Automatic welcome on first visit');
  setTxt('#hubbotSystemPromptExtraLabel', '추가 지시사항 (선택)', 'Extra instructions (optional)');
  setTxt('#hubbotSystemPromptHint', '위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.', 'The built-in operating guidelines above always apply. Anything typed here adds workspace-specific custom instructions on top.');
@@ -43764,6 +43767,7 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
   system_prompt_extra: text(v.systemPromptExtra).trim(),
   user_timezone: text(v.userTimezone).trim(),
  };
+ if (typeof v.worksAlone === 'boolean') payload.action_autonomy = v.worksAlone ? 'operator' : 'ask_each';
  if (saveIntent === 'preserve') {
   // Preserve mode never touches provider/model/base/auth or OAuth fields.
   payload.reasoning_effort = hubBotNormalizeReasoningEffort(v.reasoningEffort, hubBotReasoningLevelsFor(ex, text(ex.provider).trim(), text(ex.model).trim()));
@@ -44701,6 +44705,8 @@ function syncHubBotDialog() {
  if ($('hubbotOauthRefreshUrl')) $('hubbotOauthRefreshUrl').value = text(cfg.oauth_refresh_url);
  if ($('hubbotOauthRefreshToken')) $('hubbotOauthRefreshToken').value = '';
  if ($('hubbotConfirmBeforeAction')) $('hubbotConfirmBeforeAction').checked = cfg.confirm_before_action !== false;
+ if ($('hubbotActionAutonomy')) $('hubbotActionAutonomy').checked = cfg.action_autonomy === 'operator';
+ syncHubBotAutonomyToggle();
  if ($('hubbotAutoWelcome')) $('hubbotAutoWelcome').checked = cfg.auto_welcome !== false;
  if ($('hubbotProactiveWatchdog')) $('hubbotProactiveWatchdog').checked = hubBotWatchdogEnabled(cfg);
  if ($('hubbotStallMinutes')) $('hubbotStallMinutes').value = String(hubBotClampStallMinutes(cfg.stall_threshold_minutes));
@@ -44914,6 +44920,7 @@ function collectHubBotConfigFormValues() {
   oauthRefreshUrl: $('hubbotOauthRefreshUrl') ? $('hubbotOauthRefreshUrl').value : '',
   oauthRefreshToken: $('hubbotOauthRefreshToken') ? $('hubbotOauthRefreshToken').value : '',
   confirmBeforeAction: Boolean($('hubbotConfirmBeforeAction') && $('hubbotConfirmBeforeAction').checked),
+  worksAlone: $('hubbotActionAutonomy') ? Boolean($('hubbotActionAutonomy').checked) : undefined,
   autoWelcome: Boolean($('hubbotAutoWelcome') && $('hubbotAutoWelcome').checked),
   proactiveWatchdog: $('hubbotProactiveWatchdog') ? Boolean($('hubbotProactiveWatchdog').checked) : true,
   stallThresholdMinutes: $('hubbotStallMinutes') ? $('hubbotStallMinutes').value : 15,
@@ -45288,6 +45295,14 @@ function syncHubBotReasoningGroup() {
  const cfg = hubBotPlainObject(hubBotConfigCache) || {};
  hubBotReasoningEffort = hubBotNormalizeReasoningEffort(text(cfg.reasoning_effort).trim(), null);
  renderHubBotReasoningGroup();
+}
+// Working alone only means something while HubBot asks before acting.
+function syncHubBotAutonomyToggle() {
+ const asks = $('hubbotConfirmBeforeAction');
+ const alone = $('hubbotActionAutonomy');
+ if (!asks || !alone) return;
+ alone.disabled = !asks.checked;
+ asks.onchange = syncHubBotAutonomyToggle;
 }
 function renderHubBotDecisionSection() {
  const section = $('hubbotDecisionSection');

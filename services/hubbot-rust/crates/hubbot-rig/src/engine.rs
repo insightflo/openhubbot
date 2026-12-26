@@ -34,10 +34,10 @@ use crate::handoff::{
 use crate::job_progress::DETACHED_JOB_PREFIX;
 use crate::jobs::{
     BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
-    HubBotJobRecord, HubBotJobStatus, JobsError, OwnActRow, PendingOutreachRow, RESUME_FLAG_BOT_REPORT,
-    RESUME_FLAG_OUTREACH_FOLLOWUP, TurnDigestInput, WorkSessionPool, WorkingPlanWrite,
-    format_job_start_ack, format_jobs_context_block, format_jobs_context_block_with_live,
-    render_working_plan_block, validate_scope_key,
+    HubBotJobRecord, HubBotJobStatus, JobsError, OwnActRow, PendingOutreachRow,
+    RESUME_FLAG_BOT_REPORT, RESUME_FLAG_OUTREACH_FOLLOWUP, TurnDigestInput, WorkSessionPool,
+    WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
+    format_jobs_context_block_with_live, render_working_plan_block, validate_scope_key,
 };
 use crate::live_turn::{
     self, LiveTurnRegistry, SteeringReceiver, TurnLiveSnapshot, TurnLiveTelemetry, steering_prompt,
@@ -10164,11 +10164,7 @@ impl HubBotEngine {
                     Clearance::Person
                 };
                 let on_its_own = matches!(clearance, Clearance::Go { .. });
-                let decision = if on_its_own {
-                    DECISION_ALLOW
-                } else {
-                    decision
-                };
+                let decision = if on_its_own { DECISION_ALLOW } else { decision };
                 // What needs a bot or room that still waits for the person's
                 // confirmation waits on the same card.
                 let decision = if decision == DECISION_ALLOW
@@ -13720,11 +13716,7 @@ async fn run_background_job_inner(
                 continue;
             }
             let on_its_own = matches!(clearance, Clearance::Go { .. });
-            let decision = if on_its_own {
-                DECISION_ALLOW
-            } else {
-                decision
-            };
+            let decision = if on_its_own { DECISION_ALLOW } else { decision };
             if is_local_brain_action(&action) {
                 round_had_todo_write = matches!(action, HubBotAction::TodoWrite { .. });
                 if decision != DECISION_ALLOW {

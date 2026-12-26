@@ -171,7 +171,10 @@ pub(super) fn own_acts_block(pool: &WorkSessionPool, now: u64) -> String {
     if done.is_empty() {
         return String::new();
     }
-    let mut lines = vec![format!("[묻지 않고 처리한 일 {}건 — 지난 하루]", done.len())];
+    let mut lines = vec![format!(
+        "[묻지 않고 처리한 일 {}건 — 지난 하루]",
+        done.len()
+    )];
     lines.extend(
         done.iter()
             .rev()

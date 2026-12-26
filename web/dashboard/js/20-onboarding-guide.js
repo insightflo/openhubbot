@@ -1616,6 +1616,8 @@ function applyStaticLang() {
  setTxt('#hubbotApiKeyHint', '저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
  setTxt('#hubbotApiKeyClearLabel', '저장된 API 키 삭제', 'Delete saved API key');
  setTxt('#hubbotConfirmBeforeActionLabel', '실행 전 확인 받기', 'Confirm before actions');
+ setTxt('#hubbotActionAutonomyLabel', '되돌릴 수 있는 일은 알아서 하기', 'Finish reversible work without asking');
+ setTxt('#hubbotActionAutonomyHint', '봇에게 일 시키기, 업무 정리처럼 되돌릴 수 있는 일은 묻지 않고 끝냅니다. 돈, 삭제, 외부 발행·발송, 배포, 비밀값은 계속 묻습니다.', 'Reversible work, such as instructing your bots or tidying tasks, is done without a card. Money, deletion, publishing or sending outside, deploys and secrets still ask.');
  setTxt('#hubbotAutoWelcomeLabel', '첫 진입 자동 환영 안내', 'Automatic welcome on first visit');
  setTxt('#hubbotSystemPromptExtraLabel', '추가 지시사항 (선택)', 'Extra instructions (optional)');
  setTxt('#hubbotSystemPromptHint', '위의 기본 탑재 운영 지침은 항상 자동 적용됩니다. 여기에 적은 내용은 작업 공간 전용 추가 지시로 그 위에 더해집니다.', 'The built-in operating guidelines above always apply. Anything typed here adds workspace-specific custom instructions on top.');

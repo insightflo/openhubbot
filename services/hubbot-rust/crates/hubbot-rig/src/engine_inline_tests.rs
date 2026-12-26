@@ -12456,6 +12456,7 @@ include!("engine_resume_tests.rs");
 include!("engine_request_thread_tests.rs");
 include!("engine_new_work_tests.rs");
 include!("engine_card_tests.rs");
+include!("engine_alone_tests.rs");
 
 fn visual_svg_block(group_count: usize) -> String {
     let groups: String = (0..group_count)
