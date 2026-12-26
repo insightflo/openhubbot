@@ -448,6 +448,7 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
                         "name": "COO Created Room",
                         "members": ["DesignBot", "ReviewBot", "DesignBot"],
                         "bot_relay": True,
+                        "talk_only": True,
                     },
                 )
             ]
@@ -457,7 +458,8 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
         preview = self.ask_hubbot(human, "디자인·리뷰 방을 만들어줘", timeout=15.0)
         self.assertIn("🔎 실행 전 확인이 필요합니다.", preview["text"])
         self.assertIn("그룹방 'COO Created Room'을(를) 만듭니다", preview["text"])
-        self.assertIn("참여자: DesignBot, ReviewBot, DesignBot", preview["text"])
+        # The person who asked is in the room without being named.
+        self.assertIn("참여자: Owner, DesignBot, ReviewBot, DesignBot", preview["text"])
         self.assertIn("봇 릴레이: 허용", preview["text"])
         # The preview must offer the engine's real quick-reply choices.
         self.assertIn("[선택지]\n✅ 확인 · 바로 실행\n❌ 취소", preview["text"])
@@ -471,7 +473,7 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
         self.assertIn("grp:coo-created", rooms)
         created = rooms["grp:coo-created"]
         self.assertEqual(created["name"], "COO Created Room")
-        self.assertEqual(created["members"], [designer, reviewer])
+        self.assertEqual(created["members"], [human, designer, reviewer])
         self.assertTrue(created["bot_relay"])
 
 

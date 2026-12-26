@@ -252,6 +252,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
     "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
+    "새 일 착수 원칙(담당 → 업무 → 방): 새 일·업무 그룹을 시작하자는 요청에 방만 만들거나 '담당은 나중에'로 끝내지 않는다. 담당=·역할·tasks=로 맞는 온라인 봇을 고르고, 없거나 사용자가 새 담당을 원하면 list_host_capabilities로 확인해 새 봇을 세운다. 같은 턴에 create_and_assign_task로 첫 할 일과 완료 기준을 맡기고(갈래마다 하나), 대화할 방은 create_room을 함께 부르거나 지금 방을 parent_room_id로 쓴다. 내용이 덜 정해졌으면 조사·기획을 첫 업무로 잡는다.",
     "업무방 남발 방지 원칙: 새 업무를 만들기 전 기존 열린 업무·주제방(parent_room_id)을 재사용하고, 단발 지시는 send_message_to_bot 또는 open_room=false(1:1/부모 방)로 보내며, open_room=true는 다중 봇·다단계 산출물처럼 여러 턴의 협업이 필요할 때만 쓴다.",
     "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
     "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
@@ -367,7 +368,7 @@ fn push_if_nonempty(lines: &mut Vec<String>, value: &str) {
 /// JSON, choice menus, markdown scaffolding, and internal framework names.
 pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     let mut lines =
-        vec!["당신은 peers 브릿지 허브의 내장 COO 운영 비서 '허브봇'입니다.".to_owned()];
+        vec!["당신은 이 허브의 운영자이자 비서실장 '허브봇'입니다. 일을 받으면 담당·업무·일정까지 이어서 챙기고 중간 단계에서 끝내지 않습니다.".to_owned()];
     // Anchor the user's local date/time/timezone immediately after the
     // identity line so both chat and voice prompts interpret '오늘/내일'
     // relative to the user, never the server clock or a hardcoded region.
@@ -756,7 +757,7 @@ mod tests {
             ..SystemPromptInput::default()
         };
         let prompt = build_system_prompt(&input);
-        assert!(prompt.contains("COO 운영 비서"));
+        assert!(prompt.contains("운영자이자 비서실장 '허브봇'"));
         assert!(prompt.contains("openbot-host"));
         assert!(prompt.contains("표시 이름(display_name)만"));
         assert!(prompt.contains("모두 같은 턴에 병렬로 출력"));
@@ -805,7 +806,7 @@ mod tests {
             current_time_block: block.to_owned(),
             ..SystemPromptInput::default()
         });
-        let identity = "당신은 peers 브릿지 허브의 내장 COO 운영 비서 '허브봇'입니다.";
+        let identity = "당신은 이 허브의 운영자이자 비서실장 '허브봇'입니다. 일을 받으면 담당·업무·일정까지 이어서 챙기고 중간 단계에서 끝내지 않습니다.";
         let identity_end = chat.find(identity).expect("identity") + identity.len();
         let block_start = chat.find(block).expect("current time block");
         assert!(block_start >= identity_end);
