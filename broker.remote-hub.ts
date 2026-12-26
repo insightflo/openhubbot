@@ -58,7 +58,7 @@ import { createMcpOAuthModule, isMcpOAuthPath } from "./broker/mcp_oauth";
 import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper, type VerifiedCookie } from "./broker/sse_cookie";
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
-import { createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema } from "./broker/schedule_followups";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
@@ -75,6 +75,7 @@ import {
   formatRawBriefingFallback,
   listPendingBriefingItems,
 } from "./broker/hubbot_briefing";
+import { readRequestThread } from "./broker/hubbot_request_thread";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -1889,7 +1890,8 @@ function handleHubBotBotReport(input: {
   // 2h rejection window independent of the 1h reply-intake window, and the
   // incoming row only carries `task:`/`grp:` origins (never `direct:hubbot`,
   // which would break same-room schedule reply matching).
-  const originRoomId = recoverHubBotOriginRoomId(input.from_id, originalReplyToId);
+  const origin = recoverHubBotOrigin(input.from_id, originalReplyToId);
+  const originRoomId = origin?.roomId ?? null;
   const replyRowSourceRoomId = originRoomId
     ? (originRoomId.startsWith("task:") || originRoomId.startsWith("grp:") ? originRoomId : null)
     : sourceRoomId;
@@ -1972,6 +1974,7 @@ function handleHubBotBotReport(input: {
       reportMessageId: id,
       roomId: `direct:${input.from_id}`,
       originRoomId,
+      originOutreachId: origin?.outreachId ?? null,
     });
     return {
       ok: true,
@@ -2043,6 +2046,7 @@ function handleHubBotBotReport(input: {
     reportMessageId: id,
     roomId: `direct:${input.from_id}`,
     originRoomId,
+    originOutreachId: origin?.outreachId ?? null,
   });
   return accepted;
 }
@@ -2061,8 +2065,9 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
   return db.query(
     `SELECT id, sent_at FROM messages
      WHERE from_id = ? AND (to_id = ? OR room_id = ?) AND sent_at >= ?
-     ORDER BY id DESC LIMIT 1`,
-  ).get(HUBBOT_ID, botId, directRoom, cutoff) as { id: number; sent_at: string } | null;
+     ORDER BY (COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
+  // A status question asks for a quoted reply, so an unquoted one answers the other message.
+  ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as { id: number; sent_at: string } | null;
 }
 
 /**
@@ -2081,11 +2086,11 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
  * `direct:<bot>` after the outreach) takes over the turn and returns `null`
  * so schedule reply correlation keeps working without a stale `task:*` tag.
  */
-function recoverHubBotOriginRoomId(
+function recoverHubBotOrigin(
   botId: string,
   replyToId: number | null,
   replyMsgId: number | null = null,
-): string | null {
+): { roomId: string; outreachId: number } | null {
   const directRoom = `direct:${botId}`;
   type OriginRow = { id: number; source_room_id: string | null };
   let outreach: OriginRow | null = null;
@@ -2106,8 +2111,8 @@ function recoverHubBotOriginRoomId(
          AND COALESCE(from_kind, '') != 'system'
          AND (to_id = ? OR room_id = ?)
          AND sent_at >= ?
-       ORDER BY id DESC LIMIT 1`,
-    ).get(HUBBOT_ID, botId, directRoom, cutoff) as OriginRow | null;
+       ORDER BY (COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
+    ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as OriginRow | null;
     if (!outreach) return null;
 
     // A newer schedule wake (or any newer system wake in direct:<bot>) owns
@@ -2140,7 +2145,8 @@ function recoverHubBotOriginRoomId(
   }
   const rawOrigin = typeof outreach.source_room_id === "string" ? outreach.source_room_id.trim() : "";
   if (!rawOrigin) return null;
-  return validateHubBotOriginRoomId(rawOrigin);
+  const roomId = validateHubBotOriginRoomId(rawOrigin);
+  return roomId ? { roomId, outreachId: outreach.id } : null;
 }
 
 type HubBotRuntimeKind = "bun" | "rust";
@@ -3531,6 +3537,7 @@ function slimInternalContextTasks(): Array<Record<string, unknown>> {
       updated_at: task.updated_at,
     };
     if (typeof task.room_id === "string" && task.room_id.trim()) slim.room_id = task.room_id;
+    if (typeof task.parent_room_id === "string" && task.parent_room_id.trim()) slim.parent_room_id = task.parent_room_id;
     if (task.source_message_id !== null && task.source_message_id !== undefined) {
       slim.source_message_id = task.source_message_id;
     }
@@ -4096,6 +4103,8 @@ async function processHubBotBotReport(input: {
   roomId?: string;
   /** Recovered owner-facing origin room (validated before forwarding/relay). */
   originRoomId?: string | null;
+  /** HubBot message this report answers; anchors the human request behind it. */
+  originOutreachId?: number | null;
 }): Promise<void> {
   try {
     const report = (input.text ?? "").trim();
@@ -4111,6 +4120,7 @@ async function processHubBotBotReport(input: {
         room_id: input.roomId ?? null,
         origin_room_id: originRoomId,
         origin_room_resolved: true,
+        origin_outreach_id: originRoomId ? input.originOutreachId ?? null : null,
         config,
       }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
       if (
@@ -4687,6 +4697,22 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       { ok: true, items: listed.items, overflow_count: listed.overflow_count, total_pending: listed.total_pending },
       { headers: { "Cache-Control": "no-store" } },
     );
+  }
+  if (method === "GET" && sub === "/internal/request-thread") {
+    const roomId = validateHubBotOriginRoomId(url.searchParams.get("room_id"));
+    if (!roomId) throw new RequestValidationError("room_id must be a HubBot, group or task room");
+    const beforeId = Number(url.searchParams.get("before_id") ?? 0);
+    const thread = readRequestThread(
+      {
+        db,
+        hubBotId: HUBBOT_ID,
+        isHuman: isHumanPeerId,
+        peerLabel: hubBotPeerLabel,
+        isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+      },
+      { roomId, beforeMessageId: Number.isSafeInteger(beforeId) && beforeId > 0 ? beforeId : null },
+    );
+    return Response.json({ ok: true, thread }, { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "POST" && sub === "/internal/briefing-items/ack") {
     const body = await readJsonObject(req);
@@ -6594,11 +6620,46 @@ function parseRoomMembersJson(raw: string): string[] {
   }
 }
 
-function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
+/** Of these peer ids, or of all peers, the bots that can answer a message. */
+function usableBotIds(ids?: string[]): Set<string> {
+  if (ids && ids.length === 0) return new Set();
+  const rows = db.query(
+    `SELECT id FROM peers
+      WHERE LOWER(COALESCE(role, '')) <> 'human' AND COALESCE(kind, '') <> 'openbot-host'
+        ${ids ? `AND id IN (${ids.map(() => "?").join(", ")})` : ""}`,
+  ).all(...(ids ?? [])) as Array<{ id: string }>;
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
+ * Members a client can talk to. A `grp:*` room without one usable bot (only the
+ * person, or bots that were all removed) falls to HubBot, which every client
+ * already treats as the receiver of plain messages in a room it is listed in.
+ * Derived on read, so the stored member list stays what the person chose.
+ */
+function reachableRoomMembers(roomId: string, members: string[], botIds?: Set<string>): string[] {
+  if (!roomId.startsWith("grp:") || members.includes(HUBBOT_ID)) return members;
+  const bots = botIds ?? usableBotIds(members);
+  return members.some((id) => bots.has(id)) ? members : [...members, HUBBOT_ID];
+}
+
+/** The bots a task is dispatched to answer in its `grp:*` room, so they join it. */
+function joinRoomForDispatch(roomId: string, botIds: string[], now: string): void {
+  if (!roomId.startsWith("grp:")) return;
+  const row = db.query("SELECT members_json FROM chat_rooms WHERE id = ? AND deleted = 0").get(roomId) as { members_json: string } | null;
+  if (!row) return;
+  const members = parseRoomMembersJson(row.members_json);
+  const joined = [...new Set([...members, ...botIds])];
+  if (joined.length === members.length || joined.length > 64) return;
+  db.run("UPDATE chat_rooms SET members_json = ?, updated_at = ? WHERE id = ?", [JSON.stringify(joined), now, roomId]);
+}
+
+/** `botIds`: every usable bot, loaded once by callers that map many rows. */
+function toChatRoomPublic(row: ChatRoomRow, botIds?: Set<string>): ChatRoomPublic {
   const room: ChatRoomPublic = {
     id: row.id,
     name: row.name,
-    members: parseRoomMembersJson(row.members_json),
+    members: reachableRoomMembers(row.id, parseRoomMembersJson(row.members_json), botIds),
     bot_relay: Boolean(row.bot_relay),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -6660,8 +6721,9 @@ function listChatRooms(): ChatRoomPublic[] {
   for (const countRow of countRows) {
     taskMessageCounts.set(countRow.room_id, Number(countRow.cnt) || 0);
   }
+  const botIds = usableBotIds();
   const rooms = rows.map((row) => {
-    const room = toChatRoomPublic(row);
+    const room = toChatRoomPublic(row, botIds);
     if (room.id.startsWith("task:")) {
       const count = taskMessageCounts.get(room.id) ?? 0;
       room.message_count = count;
@@ -12284,10 +12346,13 @@ ${rawDesc}` : (rawDesc || title);
     if (dispatched.length > 0) {
       const now = new Date().toISOString();
       const finalSourceMsgId = sourceMessageId ?? dispatched[0];
-      db.run(
-        "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-        [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
-      );
+      db.transaction(() => {
+        db.run(
+          "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+          [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
+        );
+        joinRoomForDispatch(dispatchRoom, pendingNotify.map((item) => item.targetId), now);
+      })();
     }
   }
   if (topicRoom && topicRoom.id.startsWith("task:")) {
@@ -25692,6 +25757,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/hubbot/internal/web-fetch") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "POST" && path === "/hubbot/internal/briefing-items") ||
+    (method === "GET" && path === "/hubbot/internal/request-thread") ||
     (method === "GET" && path === "/hubbot/internal/briefing-items") ||
     (method === "POST" && path === "/hubbot/internal/briefing-items/ack") ||
     (method === "POST" && path === "/hubbot/internal/report-defect") ||
