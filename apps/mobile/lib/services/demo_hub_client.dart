@@ -217,6 +217,9 @@ class DemoHubApiClient extends HubApiClient {
 
   // Built-in demo Secret Vault state (masked entries, bot keys, leases, audit).
   bool _vaultConfigured = true;
+  String _vaultAdminKeySource = 'db';
+  String? _demoDbAdminKey;
+  DateTime? _vaultAdminKeyUpdatedAt;
   String? _activeVaultAdminToken;
   final Map<String, VaultEntry> _vaultEntries = <String, VaultEntry>{};
   final List<VaultBotKey> _vaultBotKeys = <VaultBotKey>[];
@@ -994,6 +997,150 @@ class DemoHubApiClient extends HubApiClient {
   }
 
   @override
+  Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() async {
+    final source = _vaultConfigured ? _vaultAdminKeySource : 'none';
+    final isEnv = source == 'env';
+    final isDb = source == 'db';
+    return VaultAdminKeyStatus(
+      configured: _vaultConfigured && (isEnv || isDb),
+      source: source,
+      minLength: 16,
+      maxLength: 512,
+      canSetup: source == 'none',
+      canChange: isDb,
+      masterKeyState: 'ready',
+      hubTokenReady: true,
+      updatedAt: _vaultAdminKeyUpdatedAt,
+      reason: isEnv ? 'env_locked' : null,
+    );
+  }
+
+  @override
+  Future<VaultUnlockSession> setupVaultAdminKey({
+    required String newAdminKey,
+    String? confirmAdminKey,
+  }) async {
+    if (_vaultAdminKeySource == 'env') {
+      throw HubApiException(
+        'Vault admin key is managed by environment variable',
+        statusCode: 409,
+        errorCode: 'vault_admin_key_env_locked',
+      );
+    }
+    if (_vaultConfigured && _vaultAdminKeySource == 'db') {
+      throw HubApiException(
+        'Vault admin key is already configured',
+        statusCode: 409,
+        errorCode: 'vault_admin_key_already_configured',
+      );
+    }
+    final next = newAdminKey.trim();
+    if (next.length < 16) {
+      throw HubApiException(
+        'Admin key must be at least 16 characters',
+        statusCode: 400,
+        errorCode: 'admin_key_too_short',
+      );
+    }
+    if (next.length > 512) {
+      throw HubApiException(
+        'Admin key must be at most 512 characters',
+        statusCode: 400,
+        errorCode: 'admin_key_too_long',
+      );
+    }
+    if (confirmAdminKey != null && confirmAdminKey.trim() != next) {
+      throw HubApiException(
+        'confirm_admin_key does not match new_admin_key',
+        statusCode: 400,
+        errorCode: 'admin_key_mismatch',
+      );
+    }
+    _vaultConfigured = true;
+    _vaultAdminKeySource = 'db';
+    _demoDbAdminKey = next;
+    _vaultAdminKeyUpdatedAt = DateTime.now().toUtc();
+    final token = 'vad_demo_${DateTime.now().microsecondsSinceEpoch}';
+    _activeVaultAdminToken = token;
+    _vaultAuditLog(action: 'admin_key_setup', detail: 'source=db');
+    return VaultUnlockSession(
+      token: token,
+      expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 15)),
+    );
+  }
+
+  @override
+  Future<VaultUnlockSession> changeVaultAdminKey({
+    required String currentAdminKey,
+    required String newAdminKey,
+    String? confirmAdminKey,
+  }) async {
+    if (_vaultAdminKeySource == 'env') {
+      throw HubApiException(
+        'Vault admin key is managed by environment variable',
+        statusCode: 409,
+        errorCode: 'vault_admin_key_env_locked',
+      );
+    }
+    if (!_vaultConfigured || _vaultAdminKeySource != 'db') {
+      throw HubApiException(
+        'Vault admin key is not configured',
+        statusCode: 409,
+        errorCode: 'vault_admin_key_not_configured',
+      );
+    }
+    final current = currentAdminKey.trim();
+    final matchesCurrent = _demoDbAdminKey == null
+        ? current.length >= 4
+        : current == _demoDbAdminKey;
+    if (!matchesCurrent) {
+      throw HubApiException(
+        'Current admin key is invalid',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
+    }
+    final next = newAdminKey.trim();
+    if (next.length < 16) {
+      throw HubApiException(
+        'Admin key must be at least 16 characters',
+        statusCode: 400,
+        errorCode: 'admin_key_too_short',
+      );
+    }
+    if (next.length > 512) {
+      throw HubApiException(
+        'Admin key must be at most 512 characters',
+        statusCode: 400,
+        errorCode: 'admin_key_too_long',
+      );
+    }
+    if (confirmAdminKey != null && confirmAdminKey.trim() != next) {
+      throw HubApiException(
+        'confirm_admin_key does not match new_admin_key',
+        statusCode: 400,
+        errorCode: 'admin_key_mismatch',
+      );
+    }
+    if (next == current) {
+      throw HubApiException(
+        'New admin key must differ from current admin key',
+        statusCode: 400,
+        errorCode: 'same_as_current',
+      );
+    }
+    _demoDbAdminKey = next;
+    _vaultAdminKeyUpdatedAt = DateTime.now().toUtc();
+    final token = 'vad_demo_${DateTime.now().microsecondsSinceEpoch}';
+    _activeVaultAdminToken = token;
+    _vaultAuditLog(action: 'admin_key_change', detail: 'source=db');
+    return VaultUnlockSession(
+      token: token,
+      expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 15)),
+    );
+  }
+
+  @override
   Future<VaultUnlockSession> unlockVault(String adminKey) async {
     if (!_vaultConfigured) {
       throw HubApiException(
@@ -1002,8 +1149,15 @@ class DemoHubApiClient extends HubApiClient {
       );
     }
     final trimmed = adminKey.trim();
-    if (trimmed.length < 4) {
-      throw HubApiException('invalid_vault_admin_key', statusCode: 403);
+    final valid = _demoDbAdminKey == null
+        ? trimmed.length >= 4
+        : trimmed == _demoDbAdminKey;
+    if (!valid) {
+      throw HubApiException(
+        'invalid_vault_admin_key',
+        statusCode: 403,
+        errorCode: 'vault_human_auth_required',
+      );
     }
     final token = 'vad_demo_${DateTime.now().microsecondsSinceEpoch}';
     _activeVaultAdminToken = token;
