@@ -35,11 +35,11 @@ const RETRY_BASE_MS = 5 * MINUTE_MS;
 const RETRY_MAX_MS = 60 * MINUTE_MS;
 const MAX_ATTEMPTS = 8;
 /** Kept small: a long read makes the LLM slow enough to time out. A backlog takes several looks. */
-const MAX_REPORTS = 8;
-const MAX_LEDGER = 5;
+const MAX_REPORTS = 6;
+const MAX_LEDGER = 3;
 /** After a look without an answer, the next one reads less. */
-const RETRY_REPORTS = 3;
-const RETRY_LEDGER = 2;
+const RETRY_REPORTS = 2;
+const RETRY_LEDGER = 1;
 const MAX_ITEMS = 8;
 const MAX_ADDS_PER_DAY = 10;
 /** A decision due later than this is not asked now. It gets a slot a week before the date instead. */
