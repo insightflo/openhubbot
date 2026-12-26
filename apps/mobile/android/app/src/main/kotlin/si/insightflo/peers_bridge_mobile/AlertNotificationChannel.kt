@@ -33,6 +33,7 @@ internal object AlertNotificationChannel {
             ?: NotificationManager.IMPORTANCE_HIGH
 
     /** Safe to call on every start: an existing channel is left as the user set it. */
+    @Synchronized
     fun ensure(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -44,19 +45,21 @@ internal object AlertNotificationChannel {
                     description = DESCRIPTION
                     enableVibration(true)
                     vibrationPattern = VIBRATION_PATTERN
-                    // The old channel had the default sound, so any other value,
-                    // silence included, is what the user picked.
-                    setSound(
-                        if (legacy != null) {
-                            legacy.sound
-                        } else {
-                            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                        },
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build(),
-                    )
+                    if (legacy == null) {
+                        setSound(
+                            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION),
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build(),
+                        )
+                    } else {
+                        // The old channel had the default sound, so any other value,
+                        // silence included, is what the user picked.
+                        setSound(legacy.sound, legacy.audioAttributes)
+                        setShowBadge(legacy.canShowBadge())
+                        lockscreenVisibility = legacy.lockscreenVisibility
+                    }
                 },
             )
         }

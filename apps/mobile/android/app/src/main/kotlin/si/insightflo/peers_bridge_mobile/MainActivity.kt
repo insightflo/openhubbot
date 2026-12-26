@@ -81,8 +81,6 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        // Before any Dart alert, so the plugin finds this channel instead of creating it.
-        AlertNotificationChannel.ensure(this)
         captureNotificationIntent(intent, dispatchLive = false)
         val bgChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BG_CHANNEL)
         bgAlertsChannel = bgChannel
