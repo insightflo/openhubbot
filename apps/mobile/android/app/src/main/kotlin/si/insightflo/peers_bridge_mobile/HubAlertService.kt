@@ -104,7 +104,6 @@ class HubAlertService : Service() {
         private const val PREF_LAST_CONNECTED_AT_MS = "last_connected_at_ms"
         private const val PREF_LAST_ERROR = "last_error"
         private const val STATUS_CHANNEL_ID = "peers_bridge_bg_status"
-        private const val ALERT_CHANNEL_ID = "peers_bridge_messages"
         private const val STATUS_NOTIFICATION_ID = 4100
         private const val CONNECTION_ALERT_NOTIFICATION_ID = 4101
         private val nextAlertNotificationId = AtomicInteger(55000)
@@ -1081,15 +1080,8 @@ class HubAlertService : Service() {
             enableVibration(false)
             setSound(null, null)
         }
-        val alertChannel = NotificationChannel(
-            ALERT_CHANNEL_ID,
-            "peers-bridge 알림",
-            NotificationManager.IMPORTANCE_HIGH,
-        ).apply {
-            description = "AI 봇 답장 및 업무 검토 알림"
-        }
         manager.createNotificationChannel(statusChannel)
-        manager.createNotificationChannel(alertChannel)
+        AlertNotificationChannel.ensure(this)
     }
 
     @Suppress("DEPRECATION")
@@ -1127,7 +1119,7 @@ class HubAlertService : Service() {
         payload: String? = null,
     ) {
         createNotificationChannels()
-        val notification = notificationBuilder(ALERT_CHANNEL_ID)
+        val notification = notificationBuilder(AlertNotificationChannel.ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
             .setContentText(body)
