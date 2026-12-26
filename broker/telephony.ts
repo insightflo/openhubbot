@@ -67,7 +67,7 @@ export interface TelephonyDeps {
     route?: string;
     tag?: string;
     kind?: string;
-    type?: "message" | "approval" | "task_review" | "schedule_escalation" | "incident_open" | "incident_resolve" | "test";
+    type?: "message" | "approval" | "decision" | "task_review" | "schedule_escalation" | "incident_open" | "incident_resolve" | "test";
     badge?: number;
     hub_id?: string;
     room_id?: string | null;
@@ -75,6 +75,7 @@ export interface TelephonyDeps {
     approval_id?: string | number | null;
     task_id?: string | number | null;
     schedule_id?: string | number | null;
+    revision?: string | number | null;
   }) => Promise<unknown>;
   normalizeRoomId: (value: unknown) => string | null;
   resolvePeer: (address: string) => PeerWithAlias | null;

@@ -23,6 +23,7 @@ export type FcmPrivacyMode = "minimal" | "preview";
 export type FcmPushType =
   | "message"
   | "approval"
+  | "decision"
   | "task_review"
   | "schedule_escalation"
   | "incident_open"
@@ -43,6 +44,7 @@ export interface FcmPushPayload {
   approval_id?: string | number | null;
   task_id?: string | number | null;
   schedule_id?: string | number | null;
+  revision?: string | number | null;
 }
 
 export interface FcmSendResult {
@@ -122,6 +124,7 @@ const PREVIEW_BODY_MAX_CHARS = 140;
 const ALLOWED_PUSH_TYPES = new Set<FcmPushType>([
   "message",
   "approval",
+  "decision",
   "task_review",
   "schedule_escalation",
   "incident_open",
@@ -226,6 +229,8 @@ function resolvePushType(payload: FcmPushPayload): FcmPushType {
   switch (payload.kind) {
     case "approval":
       return "approval";
+    case "decision":
+      return "decision";
     case "task":
     case "task_review":
       return "task_review";
@@ -313,6 +318,7 @@ export function buildFcmDataPayload(
   const approvalId = normalizeOptionalId(payload.approval_id);
   const taskId = normalizeOptionalId(payload.task_id);
   const scheduleId = normalizeOptionalId(payload.schedule_id);
+  const revision = normalizeOptionalId(payload.revision);
   const route = deriveRoute(payload);
   const tag = normalizeOptionalId(payload.tag);
 
@@ -321,6 +327,7 @@ export function buildFcmDataPayload(
   if (approvalId) data.approval_id = approvalId;
   if (taskId) data.task_id = taskId;
   if (scheduleId) data.schedule_id = scheduleId;
+  if (revision) data.revision = revision;
   if (route) data.route = route;
   if (tag) data.tag = tag;
 

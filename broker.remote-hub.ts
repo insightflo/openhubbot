@@ -10710,6 +10710,9 @@ function dispatchApprovalEscalationPush(
   const claimedFcm = countFcmActiveDevices() > 0 && tryClaimEscalationDispatch(objectKey, revision, "fcm_push", "human");
   if (!claimedWeb && !claimedFcm) return false;
   const requesterLabel = approval.requester_alias || approval.requester_id;
+  const relayMessageId = Number.isInteger(Number(approval.relay_message_id)) && Number(approval.relay_message_id) > 0
+    ? String(approval.relay_message_id)
+    : undefined;
   void dispatchPushToAll({
     title: `🔔 승인 요청 · ${frontedByHubBot ? HUBBOT_NAME : requesterLabel}`,
     body: frontedByHubBot ? `${body} (요청한 봇: ${requesterLabel})` : body,
@@ -10720,6 +10723,8 @@ function dispatchApprovalEscalationPush(
     type: "approval",
     approval_id: String(approval.id),
     room_id: objectKey,
+    ...(relayMessageId ? { message_id: relayMessageId } : {}),
+    revision: String(revision),
   }, {
     webPush: claimedWeb,
     fcm: claimedFcm,
@@ -17406,7 +17411,7 @@ function dispatchBotHumanMessageAlerts(params: {
       `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", linkedApproval.id))}`,
     );
   } else {
-    const fcmType = alertKind === "incident_open" || alertKind === "incident_resolve"
+    const fcmType = alertKind === "incident_open" || alertKind === "incident_resolve" || alertKind === "decision"
       ? alertKind
       : "message";
     void dispatchPushToAll({

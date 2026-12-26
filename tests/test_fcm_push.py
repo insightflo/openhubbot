@@ -1210,6 +1210,8 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
             self.assertEqual(calls[0]["data"]["type"], "approval")
             self.assertEqual(calls[0]["data"]["approval_id"], appr_id)
             self.assertEqual(calls[0]["data"]["room_id"], f"approval:{appr_id}")
+            self.assertEqual(calls[0]["data"]["message_id"], str(appr["approval"]["relay_message_id"]))
+            self.assertEqual(calls[0]["data"]["revision"], "1")
             self.assertIn("허브봇", calls[0]["data"].get("title", ""))
             self.assertIn("MutedBot", calls[0]["data"].get("body", ""))
 
@@ -1225,6 +1227,16 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
             calls = read_fcm_calls()
             self.assertEqual(len(calls), 2, f"expected exactly 1 FCM call for [승인요청], got {calls}")
             self.assertEqual(calls[1]["data"]["type"], "approval")
+            self.assertEqual(calls[1]["data"]["revision"], "1")
+            conn_chk = sqlite3.connect(db_path)
+            try:
+                sig_relay_id = conn_chk.execute(
+                    "SELECT relay_message_id FROM human_approvals WHERE id = ?",
+                    (int(calls[1]["data"]["approval_id"]),),
+                ).fetchone()[0]
+            finally:
+                conn_chk.close()
+            self.assertEqual(calls[1]["data"]["message_id"], str(sig_relay_id))
             self.assertIn("허브봇", calls[1]["data"].get("title", ""))
 
             # 2a) Muted bot [장애] -> 1x FCM incident_open push under HubBot.
@@ -1303,6 +1315,143 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
             finally:
                 conn.close()
             self.assertEqual(silent_claims, 0)
+        finally:
+            self._stop_broker(proc, tmpdir)
+            capture_dir.cleanup()
+
+    def test_decision_alert_emits_fcm_type_decision_and_approval_revision(self) -> None:
+        """[결정필요]/decision emits data.type='decision' (body-free in minimal) and approval carries relay_message_id + revision."""
+        sa_json = _generate_ephemeral_service_account_json("test-fcm-dec")
+        capture_dir = tempfile.TemporaryDirectory()
+        log_path = Path(capture_dir.name) / "fcm_calls.ndjson"
+        preload_path = Path(capture_dir.name) / "intercept_fcm.ts"
+        preload_path.write_text(
+            f"""
+import {{ appendFileSync }} from "node:fs";
+const LOG_PATH = {json.dumps(str(log_path))};
+const origFetch = globalThis.fetch;
+globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {{
+  const url = String(input);
+  if (url === "https://oauth2.googleapis.com/token") {{
+    return new Response(JSON.stringify({{ access_token: "mock-dec-token", expires_in: 3600 }}), {{
+      status: 200,
+      headers: {{ "Content-Type": "application/json" }},
+    }});
+  }}
+  if (url.startsWith("https://fcm.googleapis.com/")) {{
+    appendFileSync(LOG_PATH, String(init?.body ?? "{{}}") + "\\n", "utf8");
+    return new Response(JSON.stringify({{ name: "projects/test-fcm-dec/messages/mock" }}), {{ status: 200 }});
+  }}
+  return origFetch(input, init);
+}}) as typeof fetch;
+""",
+            encoding="utf-8",
+        )
+        proc, base_url, db_path, tmpdir = self._start_broker(
+            {"FCM_SERVICE_ACCOUNT_JSON": sa_json},
+            preload_path=preload_path,
+        )
+
+        def read_fcm_calls() -> list[dict]:
+            if not log_path.exists():
+                return []
+            lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            return [json.loads(ln)["message"] for ln in lines]
+
+        def wait_for_count(expected: int, timeout: float = 3.0) -> list[dict]:
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                calls = read_fcm_calls()
+                if len(calls) >= expected:
+                    return calls
+                time.sleep(0.05)
+            return read_fcm_calls()
+
+        try:
+            # Default privacy_mode is minimal -> no title/body sent to Google.
+            st, reg = self._req(base_url, "POST", "/api/push/fcm/register", {
+                "device_id": "fcm-dec-dev",
+                "token": "fcm-dec-tok",
+            })
+            self.assertEqual(st, 201)
+            self.assertEqual(reg["privacy_mode"], "minimal")
+            st, human = self._req(base_url, "POST", "/api/peers", {"id": "ceodec", "role": "human", "alias": "CEO"})
+            self.assertEqual(st, 201)
+            st, bot = self._req(base_url, "POST", "/api/peers", {"id": "botdec", "role": "worker", "alias": "DecBot"})
+            self.assertEqual(st, 201)
+            st, _ = self._req(base_url, "PATCH", "/api/peers/hubbot", {"notify_mode": "decisions"})
+            self.assertEqual(st, 200)
+
+            # 1) HubBot decision_needed message emits data.type == "decision" with no title/body in minimal.
+            st, dec_msg = self._req(base_url, "POST", "/api/hubbot/internal/post", {
+                "text": "[결정필요] 내일 배포 일정 확정 부탁드립니다. 비밀 내용 포함",
+                "to_id": human["id"],
+                "decision_needed": True,
+                "proactive": True,
+            })
+            self.assertEqual(st, 200)
+            calls = wait_for_count(1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["data"]["type"], "decision")
+            self.assertEqual(calls[0]["data"]["message_id"], str(dec_msg["message_id"]))
+            self.assertNotIn("title", calls[0]["data"])
+            self.assertNotIn("body", calls[0]["data"])
+            self.assertNotIn("notification", calls[0])
+
+            # 2) Approval emits relay_message_id and revision="1", and re-escalation at revision=2 emits revision="2".
+            st, appr = self._req(base_url, "POST", "/api/approvals", {
+                "requester_id": bot["id"],
+                "target_human_id": human["id"],
+                "title": "리비전 테스트 승인",
+                "summary": "rev 1",
+            })
+            self.assertEqual(st, 201)
+            appr_id = appr["approval"]["id"]
+            relay_id = appr["approval"]["relay_message_id"]
+            calls = wait_for_count(2)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1]["data"]["type"], "approval")
+            self.assertEqual(calls[1]["data"]["approval_id"], str(appr_id))
+            self.assertEqual(calls[1]["data"]["message_id"], str(relay_id))
+            self.assertEqual(calls[1]["data"]["revision"], "1")
+            self.assertEqual(calls[1]["data"]["tag"], f"approval-{appr_id}-r1")
+            self.assertNotIn("title", calls[1]["data"])
+            self.assertNotIn("body", calls[1]["data"])
+
+            # Verify payload helper emits revision="2" and type="decision" cleanly in minimal mode.
+            unit_check = subprocess.run(
+                [
+                    "bun",
+                    "-e",
+                    r"""
+import { buildFcmDataPayload } from "./broker/fcm_push.ts";
+const rev2 = buildFcmDataPayload(
+  { hub_id: "default", privacy_mode: "minimal" },
+  { type: "approval", approval_id: 7, message_id: 99, revision: 2, title: "SECRET", body: "SECRET", tag: "approval-7-r2" },
+  "2026-12-26T00:00:00.000Z",
+);
+const dec = buildFcmDataPayload(
+  { hub_id: "default", privacy_mode: "minimal" },
+  { type: "decision", kind: "decision", message_id: 100, title: "SECRET", body: "SECRET" },
+  "2026-12-26T00:00:00.000Z",
+);
+console.log(JSON.stringify({ rev2, dec }));
+""",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(unit_check.returncode, 0, unit_check.stderr)
+            payload_res = json.loads(unit_check.stdout.strip())
+            self.assertEqual(payload_res["rev2"]["revision"], "2")
+            self.assertEqual(payload_res["rev2"]["message_id"], "99")
+            self.assertNotIn("title", payload_res["rev2"])
+            self.assertNotIn("body", payload_res["rev2"])
+            self.assertEqual(payload_res["dec"]["type"], "decision")
+            self.assertNotIn("title", payload_res["dec"])
+            self.assertNotIn("body", payload_res["dec"])
         finally:
             self._stop_broker(proc, tmpdir)
             capture_dir.cleanup()
