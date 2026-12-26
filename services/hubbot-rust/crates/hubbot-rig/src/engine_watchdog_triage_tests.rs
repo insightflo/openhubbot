@@ -201,3 +201,24 @@
             .await;
         assert!(!response.ok && response.error.is_some());
     }
+
+    // And the review of the organization.
+    #[tokio::test]
+    async fn org_review_is_tool_free_and_no_list_is_no_answer() {
+        let answer = json!({"cases": [{"key": "task:4", "verdict": "fine", "summary": "잘 되고 있음"}]});
+        for (reply, expected) in [(answer.to_string(), Some(1)), ("[SILENT]".to_owned(), None)] {
+            let llm = MockHttpServer::start(move |_| (200, openai_response_text(&reply))).await;
+            let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+            let response = engine
+                .review_organization(OrgReviewRequest {
+                    look: json!({"cases": [{"key": "task:4", "seen": ["다음 단계가 없음"]}]}),
+                    config: Some(test_config(&llm.base_url)),
+                })
+                .await;
+            assert_eq!(response.ok, expected.is_some(), "{response:?}");
+            assert_eq!(response.cases.len(), expected.unwrap_or(0));
+            let wire: Value = serde_json::from_str(&llm.requests()[0].body).expect("wire json");
+            assert!(wire.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+            assert!(wire["messages"].to_string().contains("다음 단계가 없음"));
+        }
+    }

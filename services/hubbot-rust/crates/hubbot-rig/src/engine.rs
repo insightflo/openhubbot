@@ -46,13 +46,14 @@ use crate::live_turn::{
 use crate::llm::{
     DEFAULT_PROVIDER_FAILURE_COOLDOWN, HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall,
     LlmToolDef, LlmToolResult, LlmTurnResponse, ProviderCooldownRegistry, SharedTraceRecorder,
-    SharedUsageAccumulator, TraceSpanEnrichment, TurnTrace, UsageReceipt, finish_shared_trace,
-    finish_shared_usage, is_context_overflow_llm_error, lock_trace_recorder,
+    SharedUsageAccumulator, TraceSpanEnrichment, TurnTrace, UsageReceipt, UsageRound,
+    finish_shared_trace, finish_shared_usage, is_context_overflow_llm_error, lock_trace_recorder,
     new_shared_usage_accumulator, new_trace_recorder, record_shared_llm_response,
     record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
+use crate::org_review::{ORG_REVIEW_SYSTEM_PROMPT, OrgReviewResponse, parse_org_review};
 use crate::pending_cards::{Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
@@ -1048,6 +1049,15 @@ pub struct TaskStatusCheckRequest {
 pub struct ScheduleFollowupsRequest {
     #[serde(default)]
     pub bot: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
+/// The organization at a glance, with the cases HubBot should read this time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrgReviewRequest {
+    #[serde(default)]
+    pub look: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -7483,6 +7493,41 @@ impl HubBotEngine {
                 None => ScheduleFollowupsResponse::failed("unusable schedule follow-up reply"),
             },
             Err(error) => ScheduleFollowupsResponse::failed(error.to_string()),
+        }
+    }
+
+    /// Read what the broker noticed across the organization and say what is
+    /// wrong and what to do. Any failure is "no answer": the broker asks again.
+    pub async fn review_organization(&self, request: OrgReviewRequest) -> OrgReviewResponse {
+        if !request.look.is_object() {
+            return OrgReviewResponse::failed("nothing to review");
+        }
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return OrgReviewResponse::failed(error),
+        };
+        let messages = vec![
+            LlmMessage::system(ORG_REVIEW_SYSTEM_PROMPT),
+            LlmMessage::user(request.look.to_string()),
+        ];
+        match llm
+            .complete(&messages, &[], None, CancellationToken::new())
+            .await
+        {
+            Ok(response) => {
+                let usage = UsageRound::from_response(&response);
+                match parse_org_review(&response.text) {
+                    Some(cases) => OrgReviewResponse {
+                        ok: true,
+                        cases,
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        error: None,
+                    },
+                    None => OrgReviewResponse::failed("unusable organization review reply"),
+                }
+            }
+            Err(error) => OrgReviewResponse::failed(error.to_string()),
         }
     }
 
