@@ -2264,10 +2264,8 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
                     constraints: BoxConstraints(
                       maxWidth: MediaQuery.sizeOf(context).width * 0.78,
                     ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11.5,
-                      vertical: 8,
-                    ),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 11.5, vertical: 8),
                     decoration: BoxDecoration(
                       color: bubbleBg,
                       border: isFailed
@@ -2298,6 +2296,7 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
               ),
             ],
           ),
+          if (isFailed) _buildSendFailureReason(opt, statusColor),
           Padding(
             padding: const EdgeInsets.only(top: 3, right: 2),
             child: isFailed
