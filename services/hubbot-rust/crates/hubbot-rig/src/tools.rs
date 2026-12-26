@@ -264,7 +264,7 @@ pub fn resolve_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerI
     peers.iter().find(|peer| peer.matches_target(target))
 }
 
-fn classify_peer_info(peer: &PeerInfo) -> u8 {
+pub(crate) fn classify_peer_info(peer: &PeerInfo) -> u8 {
     let id = peer.id.trim().to_ascii_lowercase();
     let kind = peer
         .kind
@@ -7999,7 +7999,7 @@ fn resolve_room_target(
     resolve_peer(target, peers).map(|peer| format!("direct:{}", peer.id))
 }
 
-fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
+pub(crate) fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
     resolve_peer(target, peers)
         .map(|peer| peer.id.clone())
         .unwrap_or_else(|| target.trim().to_owned())

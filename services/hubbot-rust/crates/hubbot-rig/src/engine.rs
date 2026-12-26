@@ -34,7 +34,7 @@ use crate::handoff::{
 use crate::job_progress::DETACHED_JOB_PREFIX;
 use crate::jobs::{
     BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
-    HubBotJobRecord, HubBotJobStatus, JobsError, PendingOutreachRow, RESUME_FLAG_BOT_REPORT,
+    HubBotJobRecord, HubBotJobStatus, JobsError, OwnActRow, PendingOutreachRow, RESUME_FLAG_BOT_REPORT,
     RESUME_FLAG_OUTREACH_FOLLOWUP, TurnDigestInput, WorkSessionPool, WorkingPlanWrite,
     format_job_start_ack, format_jobs_context_block, format_jobs_context_block_with_live,
     render_working_plan_block, validate_scope_key,
@@ -77,7 +77,7 @@ use crate::tools::{
     denial_message, evaluate_action, execute_broker_action_with_jobs,
     execute_confirmed_broker_action, format_iso_in_user_tz, hubbot_chat_tool_definitions,
     hubbot_tool_definitions, is_broker_error_result, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
+    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer, resolve_peer_id,
     resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
     routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
     tool_spec, unknown_peer_target,
@@ -1134,6 +1134,9 @@ fn track_tool_finish(
     }
 }
 
+#[path = "engine_autonomy.rs"]
+mod alone;
+use alone::{Clearance, Errand, own_acts_block};
 #[path = "engine_direction.rs"]
 mod direction;
 use direction::{DirectionCheck, direction_prompts, track_plan_write};
@@ -7662,7 +7665,7 @@ impl HubBotEngine {
                         let now = now_ms();
                         let cards =
                             waiting_cards_block(&Cards(&self.pool).waiting(now, CARD_LEFT_MS), now);
-                        [items, cards]
+                        [items, cards, own_acts_block(&self.pool, now)]
                             .into_iter()
                             .filter(|block| !block.is_empty())
                             .collect::<Vec<_>>()
@@ -10130,6 +10133,32 @@ impl HubBotEngine {
                     is_unattended_routine,
                     false,
                 );
+                // An act that needs no person goes ahead, unless this turn
+                // already ends on a card: then it waits there with the rest, so
+                // nothing runs ahead of what the person has yet to decide.
+                let errand = Errand {
+                    pool: &self.pool,
+                    context,
+                    usage: &usage,
+                    cancellation: &cancellation,
+                    person: &request.sender_id,
+                    said: person_said(request),
+                    job_id: None,
+                };
+                let clearance = if decision == DECISION_REQUIRE_CONFIRMATION
+                    && !is_unattended_routine
+                    && pending_confirmation.is_empty()
+                {
+                    errand.clearance(&action, peers).await
+                } else {
+                    Clearance::Person
+                };
+                let on_its_own = matches!(clearance, Clearance::Go { .. });
+                let decision = if on_its_own {
+                    DECISION_ALLOW
+                } else {
+                    decision
+                };
                 // What needs a bot or room that still waits for the person's
                 // confirmation waits on the same card.
                 let decision = if decision == DECISION_ALLOW
@@ -10388,15 +10417,34 @@ impl HubBotEngine {
                         record_shared_tool_calls(&usage, group_calls.len());
                         let tool_start = trace_elapsed_ms(&trace);
                         track_tool_start(&telemetry, &action);
-                        let result = execute_broker_action_with_jobs(
-                            &action,
-                            &self.broker,
-                            context,
-                            &request.sender_id,
-                            Some(&handler),
-                            Some(progress_context.clone()),
-                        )
-                        .await;
+                        // The person's own message asked to close this task, so
+                        // it is the confirmation the broker asks for.
+                        let closes_as_told = clearance == Clearance::Go { told: true }
+                            && matches!(action, HubBotAction::UpdateTask { .. });
+                        let result = if closes_as_told {
+                            execute_confirmed_broker_action(
+                                &action,
+                                &self.broker,
+                                context,
+                                &request.sender_id,
+                                Some(&handler),
+                                request.message_id.filter(|id| *id > 0),
+                            )
+                            .await
+                        } else {
+                            execute_broker_action_with_jobs(
+                                &action,
+                                &self.broker,
+                                context,
+                                &request.sender_id,
+                                Some(&handler),
+                                Some(progress_context.clone()),
+                            )
+                            .await
+                        };
+                        if on_its_own {
+                            errand.record(&action, peers, result.ok);
+                        }
                         track_tool_finish(&telemetry, &action, &result, peers);
                         // Genuine broker/tool failures (HTTP 4xx/5xx, validation
                         // or schema rejections, e.g. a broker-side task_id
@@ -11223,6 +11271,7 @@ impl HubBotEngine {
             },
             current_time_block: context.formatted_current_time_block(),
             cross_room_activity_block,
+            works_alone: context.config.works_alone(),
         })
     }
 
@@ -11897,6 +11946,14 @@ fn waiting_cards_block(cards: &[PendingBatch], now: u64) -> String {
             .to_owned(),
     );
     lines.join("\n")
+}
+
+/// The person's own words of this turn. A decision on a card is worded by the
+/// hub around what a bot wrote, and a turn that carries on after a card answers
+/// nothing new, so neither counts.
+fn person_said(request: &HubBotTurnRequest) -> Option<&str> {
+    (request.approval_decision.is_none() && request.carried_on.is_none())
+        .then_some(request.text.as_str())
 }
 
 /// Tool result for work an unattended run may not do by itself.
@@ -13585,6 +13642,54 @@ async fn run_background_job_inner(
                 true,
                 job.allow_safe_outreach,
             );
+            let errand = Errand {
+                pool: &runtime.pool,
+                context: &context,
+                usage: &usage,
+                cancellation: &cancellation,
+                person: "",
+                said: None,
+                job_id: Some(job.id),
+            };
+            let clearance = if decision == DECISION_DENY {
+                errand.clearance(&action, &peers).await
+            } else {
+                Clearance::Person
+            };
+            // Without a card nothing checked yet that the act can work.
+            let held = match &clearance {
+                Clearance::Wait(reason) => Some((*reason).to_owned()),
+                Clearance::Go { .. } => {
+                    action_live_preflight_error(
+                        &action,
+                        &context,
+                        &runtime.broker,
+                        job.requested_by.as_deref().unwrap_or(HUBBOT_ID),
+                    )
+                    .await
+                }
+                Clearance::Person => None,
+            };
+            if let Some(held) = held {
+                non_duplicate_count = non_duplicate_count.saturating_add(1);
+                executed_tool_summaries.push(held.clone());
+                executed_tool_details.push(held.clone());
+                for (index, call) in group_calls {
+                    results_by_index[index] = Some(LlmToolResult {
+                        call_id: call.id,
+                        tool_name: call.name,
+                        content: held.clone(),
+                        is_error: true,
+                    });
+                }
+                continue;
+            }
+            let on_its_own = matches!(clearance, Clearance::Go { .. });
+            let decision = if on_its_own {
+                DECISION_ALLOW
+            } else {
+                decision
+            };
             if is_local_brain_action(&action) {
                 round_had_todo_write = matches!(action, HubBotAction::TodoWrite { .. });
                 if decision != DECISION_ALLOW {
@@ -13757,6 +13862,9 @@ async fn run_background_job_inner(
                 )
                 .await;
                 track_tool_finish(&telemetry, &action, &result, &peers);
+                if on_its_own {
+                    errand.record(&action, &peers, result.ok);
+                }
                 // Background jobs (including bot-report digestion with its
                 // upsert_bot_schedule bookkeeping) report genuine broker/tool
                 // failures as automatic GitHub issue telemetry, fail-quiet.

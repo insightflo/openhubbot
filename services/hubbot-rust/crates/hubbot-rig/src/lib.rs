@@ -6,6 +6,7 @@
 
 pub mod activation_gate;
 pub mod approval_policy;
+pub(crate) mod autonomy;
 pub mod broker_client;
 pub mod compaction;
 pub mod config;

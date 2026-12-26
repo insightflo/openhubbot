@@ -408,6 +408,22 @@ pub struct ToolSpillRead {
     pub next_offset: usize,
 }
 
+/// How long an act done without a card is remembered.
+const OWN_ACTS_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// One act HubBot did without a card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnActRow {
+    pub(crate) at_ms: i64,
+    /// The job of an unattended run; `None` in a chat with the person.
+    pub(crate) job_id: Option<i64>,
+    pub(crate) tool: String,
+    /// Who it was sent to, blank when to nobody.
+    pub(crate) target_id: String,
+    pub(crate) summary: String,
+    pub(crate) ok: bool,
+}
+
 /// Durable row of `hubbot_confirm_cards`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConfirmCardRow {
@@ -2832,6 +2848,66 @@ impl WorkSessionPool {
         )?)
     }
 
+    /// Keep one act HubBot did without a card; older ones are forgotten.
+    pub(crate) fn record_own_act(&self, act: &OwnActRow) -> Result<(), JobsError> {
+        let conn = self.inner.lock_db();
+        conn.execute(
+            "INSERT INTO hubbot_own_acts (at_ms, job_id, tool, target_id, summary, ok)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                act.at_ms,
+                act.job_id,
+                act.tool,
+                act.target_id,
+                act.summary,
+                act.ok
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM hubbot_own_acts WHERE at_ms < ?",
+            params![act.at_ms - OWN_ACTS_KEEP_MS],
+        )?;
+        Ok(())
+    }
+
+    /// Acts done without a card since `since_ms`, oldest first.
+    pub(crate) fn list_own_acts_since(&self, since_ms: i64) -> Result<Vec<OwnActRow>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT at_ms, job_id, tool, target_id, summary, ok
+             FROM hubbot_own_acts WHERE at_ms >= ? ORDER BY at_ms ASC, id ASC",
+        )?;
+        let rows = statement
+            .query_map(params![since_ms], |row| {
+                Ok(OwnActRow {
+                    at_ms: row.get("at_ms")?,
+                    job_id: row.get("job_id")?,
+                    tool: row.get("tool")?,
+                    target_id: row.get("target_id")?,
+                    summary: row.get("summary")?,
+                    ok: row.get("ok")?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// What unattended runs already sent to one bot: in this run, and in all
+    /// of them since `since_ms`. A failed send counts, it may have arrived.
+    pub(crate) fn count_own_sends(
+        &self,
+        target_id: &str,
+        job_id: i64,
+        since_ms: i64,
+    ) -> Result<(usize, usize), JobsError> {
+        Ok(self.inner.lock_db().query_row(
+            "SELECT COALESCE(SUM(job_id = ?2), 0), COALESCE(SUM(at_ms >= ?3), 0)
+             FROM hubbot_own_acts WHERE target_id = ?1 AND job_id IS NOT NULL",
+            params![target_id, job_id, since_ms],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     /// Remove and return every durable pending outreach row that this bot
     /// report answers: rows whose outreach message the report replies to, or
     /// rows targeting the reporting bot itself (ASCII case-insensitive, the
@@ -3361,6 +3437,17 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_hubbot_confirm_cards_approval
             ON hubbot_confirm_cards(approval_id);
+        CREATE TABLE IF NOT EXISTS hubbot_own_acts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at_ms INTEGER NOT NULL,
+            job_id INTEGER,
+            tool TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            ok INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_own_acts_target
+            ON hubbot_own_acts(target_id, at_ms);
         CREATE TABLE IF NOT EXISTS hubbot_compactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scope_key TEXT NOT NULL,

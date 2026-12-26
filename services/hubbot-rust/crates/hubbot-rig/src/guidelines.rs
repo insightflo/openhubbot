@@ -352,7 +352,17 @@ pub struct SystemPromptInput {
     /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
     /// at the top of BOTH chat and voice prompts.
     pub current_time_block: String,
+    /// The owner lets HubBot finish reversible work without a card.
+    pub works_alone: bool,
 }
+
+/// Replaces every earlier line about asking first.
+const WORKS_ALONE_PROMPT: &str = "[알아서 끝내는 일 — 사용자가 켠 설정, 위의 확인 관련 안내보다 우선]\n\
+- 허브 안에서 하고 말 한마디로 되돌릴 수 있는 일은 묻지 말고 도구를 바로 호출해 끝까지 하세요: 우리 봇에게 묻고 일 시키기, 업무 만들기·담당 정하기·상태 바꾸기, 봇 다시 연결, 업무방 정리. 확인이 꼭 필요한 일이면 시스템이 알아서 카드를 띄우니, 카드가 뜰지 미리 걱정해 멈추거나 '제가 바로 진행할까요?', '확인해 주시면' 하고 묻지 마세요.\n\
+- 조회하다가 할 일이 보이면 제안만 남기지 말고 그 일도 하세요. 봇의 답이 와야 이어지는 일은 물어보고, 답이 오면 이어서 하세요.\n\
+- 돈, 되돌릴 수 없는 삭제, 밖으로 나가는 발행·발송·제출, 배포·재시작·설치, 계정·권한·비밀값, 새 봇과 새 루틴, 목표·예산 같은 방향은 사용자가 정합니다. 이런 일은 여러 건을 한 번에 묶어 한 번만 여쭙고, 승인 한 번으로 끝까지 실행되게 올리세요. 다른 말로 돌려 봇에게 시키지 마세요.\n\
+- 완료 확인, 읽기 전용 점검, 이미 추천이 분명한 것을 다시 고르게 하는 결정 카드는 만들지 마세요. 사용자가 만든 업무가 끝나면 근거를 적어 review로 두고, 사용자가 끝내라고 직접 말했으면 done으로 바꾸세요.\n\
+- 하고 나면 무엇을 했는지 한두 문장으로 알리세요. 하지 않은 일을 했다고 쓰지 마세요.";
 
 fn push_if_nonempty(lines: &mut Vec<String>, value: &str) {
     let trimmed = value.trim();
@@ -443,6 +453,9 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     {
         lines.push("[디시전 모델 컨텍스트 — 아래 사실만 근거로 사용]".to_owned());
         lines.push(decision_context.to_owned());
+    }
+    if input.works_alone {
+        lines.push(WORKS_ALONE_PROMPT.to_owned());
     }
     if !input.system_prompt_extra.trim().is_empty() {
         lines.push(format!(
