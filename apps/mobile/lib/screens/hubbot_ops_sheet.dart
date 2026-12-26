@@ -730,7 +730,77 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     final briefing = _controller.hubBotBriefing;
     final hubbot = _controller.hubbot;
     final needsYou = followingNeedsYouCount(briefing, hubbot);
+    final hasPendingApprovals =
+        briefing.approvalItems.isNotEmpty ||
+        briefing.pendingApprovals.isNotEmpty;
     final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final scanIcon = _scanning
+        ? const SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : const Icon(Icons.radar_rounded, size: 17);
+    final scanLabel = Text(s.t('지금 점검', 'Scan now'));
+    final actionButtons = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        if (hasPendingApprovals)
+          OutlinedButton.icon(
+            key: const ValueKey('hubbot-ops-scan-btn'),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+            onPressed: _busy ? null : _runScan,
+            icon: scanIcon,
+            label: scanLabel,
+          )
+        else
+          FilledButton.icon(
+            key: const ValueKey('hubbot-ops-scan-btn'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+            onPressed: _busy ? null : _runScan,
+            icon: scanIcon,
+            label: scanLabel,
+          ),
+        OutlinedButton.icon(
+          key: const ValueKey('hubbot-ops-needs-you-missions-btn'),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: () => _switchTab('missions'),
+          icon: const Icon(Icons.flag_outlined, size: 17),
+          label: Text(s.t('규칙·미션', 'Rules & missions')),
+        ),
+      ],
+    );
+    Widget buildPendingApprovals() {
+      if (briefing.approvalItems.isNotEmpty) {
+        return _buildApprovalItemsSection(
+          s,
+          cs,
+          briefing.approvalItems,
+          accent: accent,
+          isDark: isDark,
+        );
+      }
+      return _buildBriefingGroup(
+        s,
+        cs,
+        label: s.t('대기 중인 승인', 'Pending approvals'),
+        items: briefing.pendingApprovals,
+        icon: Icons.verified_user_outlined,
+        accent: accent,
+        isDark: isDark,
+      );
+    }
+
     return Column(
       key: const ValueKey('hubbot-ops-pane-needs-you'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -788,39 +858,14 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            FilledButton.icon(
-              key: const ValueKey('hubbot-ops-scan-btn'),
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                tapTargetSize: MaterialTapTargetSize.padded,
-              ),
-              onPressed: _busy ? null : _runScan,
-              icon: _scanning
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.radar_rounded, size: 17),
-              label: Text(s.t('지금 점검', 'Scan now')),
-            ),
-            OutlinedButton.icon(
-              key: const ValueKey('hubbot-ops-needs-you-missions-btn'),
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                tapTargetSize: MaterialTapTargetSize.padded,
-              ),
-              onPressed: () => _switchTab('missions'),
-              icon: const Icon(Icons.flag_outlined, size: 17),
-              label: Text(s.t('규칙·미션', 'Rules & missions')),
-            ),
-          ],
-        ),
+        if (hasPendingApprovals && !_loading) ...[
+          buildPendingApprovals(),
+          const SizedBox(height: 8),
+          actionButtons,
+        ] else ...[
+          const SizedBox(height: 10),
+          actionButtons,
+        ],
         const SizedBox(height: 4),
         if (_loading)
           const Padding(
@@ -834,16 +879,6 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
             ),
           )
         else ...[
-          if (briefing.approvalItems.isNotEmpty) ...[
-            _buildApprovalItemsSection(s, cs, briefing.approvalItems),
-          ] else if (briefing.pendingApprovals.isNotEmpty)
-            _buildBriefingGroup(
-              s,
-              cs,
-              label: s.t('대기 중인 승인', 'Pending approvals'),
-              items: briefing.pendingApprovals,
-              icon: Icons.verified_user_outlined,
-            ),
           if (briefing.isAutonomous)
             if (briefing.stalledTaskItems.isNotEmpty)
               _buildStalledTasksSection(s, cs, briefing.stalledTaskItems)
@@ -902,8 +937,10 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   Widget _buildApprovalItemsSection(
     AppStrings s,
     ColorScheme cs,
-    List<HubBotBriefingApproval> items,
-  ) {
+    List<HubBotBriefingApproval> items, {
+    required Color accent,
+    required bool isDark,
+  }) {
     return Padding(
       padding: const EdgeInsets.only(top: 10),
       child: Column(
@@ -914,7 +951,7 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               Icon(
                 Icons.verified_user_outlined,
                 size: 15,
-                color: cs.onSurface.withValues(alpha: 0.7),
+                color: accent,
               ),
               const SizedBox(width: 6),
               Expanded(
@@ -948,6 +985,8 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                 item.targetRoomId,
                 approvalId: item.id,
               ),
+              accent: accent,
+              isDark: isDark,
             ),
         ],
       ),
@@ -1023,14 +1062,30 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     required String title,
     required String subtitle,
     required VoidCallback? onTap,
+    Color? accent,
+    bool isDark = false,
   }) {
     final cs = Theme.of(context).colorScheme;
     final enabled = onTap != null;
+    final surfaceColor = accent != null
+        ? accent.withValues(alpha: isDark ? 0.09 : 0.06)
+        : cs.onSurface.withValues(alpha: 0.04);
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(AppRadius.sm),
+      side: accent != null
+          ? BorderSide(
+              color: accent.withValues(alpha: isDark ? 0.50 : 0.42),
+              width: 1.0,
+            )
+          : BorderSide.none,
+    );
+    final trailingColor = accent ?? cs.onSurface.withValues(alpha: 0.55);
+    final chevronColor = accent ?? cs.onSurface.withValues(alpha: 0.45);
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: Material(
-        color: cs.onSurface.withValues(alpha: 0.04),
-        borderRadius: BorderRadius.circular(AppRadius.sm),
+        color: surfaceColor,
+        shape: shape,
         child: InkWell(
           key: key,
           borderRadius: BorderRadius.circular(AppRadius.sm),
@@ -1081,13 +1136,13 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
-                        color: cs.onSurface.withValues(alpha: 0.55),
+                        color: trailingColor,
                       ),
                     ),
                     Icon(
                       Icons.chevron_right_rounded,
                       size: 18,
-                      color: cs.onSurface.withValues(alpha: 0.45),
+                      color: chevronColor,
                     ),
                   ],
                 ],
@@ -1112,6 +1167,8 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
     required String label,
     required List<String> items,
     required IconData icon,
+    Color? accent,
+    bool isDark = false,
   }) {
     if (items.isEmpty) return const SizedBox.shrink();
     return Padding(
@@ -1121,7 +1178,11 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         children: [
           Row(
             children: [
-              Icon(icon, size: 15, color: cs.onSurface.withValues(alpha: 0.7)),
+              Icon(
+                icon,
+                size: 15,
+                color: accent ?? cs.onSurface.withValues(alpha: 0.7),
+              ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -1143,7 +1204,15 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               margin: const EdgeInsets.only(bottom: 4),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: cs.onSurface.withValues(alpha: 0.04),
+                color: accent != null
+                    ? accent.withValues(alpha: isDark ? 0.09 : 0.06)
+                    : cs.onSurface.withValues(alpha: 0.04),
+                border: accent != null
+                    ? Border.all(
+                        color: accent.withValues(alpha: isDark ? 0.50 : 0.42),
+                        width: 1.0,
+                      )
+                    : null,
                 borderRadius: BorderRadius.circular(AppRadius.sm),
               ),
               child: Text(
