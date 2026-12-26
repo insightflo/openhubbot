@@ -560,6 +560,7 @@ fn unattended_routine_blocks_task_room_infra_routine_and_approval_mutations() {
             members: vec!["bot-1".to_owned()],
             id: None,
             bot_relay: false,
+            talk_only: false,
         },
         create_routine_action("차단되어야 할 루틴"),
         HubBotAction::UpdateRoutine {
@@ -794,6 +795,7 @@ fn parse_tool_call_round_trips_key_coo_tools() {
                 members: vec!["bot-1".to_owned(), "human".to_owned()],
                 id: Some("grp:ops".to_owned()),
                 bot_relay: true,
+                talk_only: false,
             },
         ),
         (
@@ -4764,6 +4766,7 @@ fn coo_previews_are_human_readable_without_raw_ids() {
         members: vec!["리서처봇".to_owned(), "대표".to_owned()],
         id: None,
         bot_relay: false,
+        talk_only: false,
     };
     let create_summary = action_summary_with_context(&create, &peers, Some(&ctx));
     assert!(
@@ -4865,6 +4868,7 @@ fn sync_preflight_refuses_room_and_member_violations_upfront() {
         members: vec![],
         id: None,
         bot_relay: false,
+        talk_only: false,
     };
     let error = action_preflight_error(&empty_create, &ctx, "human").expect("empty create");
     assert!(error.contains("1명 이상"), "error: {error}");
@@ -4873,6 +4877,7 @@ fn sync_preflight_refuses_room_and_member_violations_upfront() {
         members: vec!["랩 호스트".to_owned()],
         id: None,
         bot_relay: false,
+        talk_only: false,
     };
     let error = action_preflight_error(&host_create, &ctx, "human").expect("host create");
     assert!(error.contains("참여자가 될 수 없습니다"), "error: {error}");
