@@ -259,6 +259,9 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
                 "scheduled_at": utc(when), "task_id": second, "created_by": "hubbot"}
         self.assertEqual(self.request("POST", "/api/schedules", body)[0], 201)
         self.assertEqual(sorted(row["task_id"] for row in self.slots()), [first, second])
+        third = self.new_task("다 측정")
+        self.look(lambda b: [self.item(b, f"{when} 점검", when, task_id=third, title="점검")], f"{when} 점검", summary="셋째도 같은 시각")
+        self.assertEqual(sorted(row["task_id"] for row in self.slots()), [first, second, third])
 
     def test_two_deadlines_at_one_moment_both_stand(self) -> None:
         when = local(days=9)
@@ -316,6 +319,17 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         slot, ahead = self.slots()
         self.assertEqual((slot["id"], slot["scheduled_at"], slot["status"]), (slot_id, utc(new), "pending"))
         self.assertEqual(ahead["status"], "done")
+
+    def test_going_back_to_an_earlier_time_is_asked(self) -> None:
+        task_id = self.new_task()
+        old, new = local(days=6), local(days=8)
+        self.look(lambda b: [self.item(b, f"{old} 점검", old, task_id=task_id)], f"{old} 점검")
+        slot_id = self.slots()[0]["id"]
+        for when in (new, old, old):
+            self.look(lambda b: [self.item(b, f"{when} 점검", when, action="move", slot_id=slot_id)], f"{when} 점검",
+                      summary=f"보고 {len(self.engine.asked)}")
+        self.assertEqual(self.slots()[0]["scheduled_at"], utc(new))
+        self.assertEqual(len(self.briefing()), 1)
 
     def test_two_slots_may_move_to_one_moment(self) -> None:
         tasks = [self.new_task("가 측정"), self.new_task("나 측정")]

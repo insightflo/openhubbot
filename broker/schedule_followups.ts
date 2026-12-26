@@ -349,14 +349,13 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     const range = [look.bot.id, iso(item.dueMs - SAME_TIME_MS), iso(item.dueMs + SAME_TIME_MS)] as const;
     const slots = db.query("SELECT * FROM bot_schedules WHERE bot_id = ? AND scheduled_at BETWEEN ? AND ?")
       .all(...range) as FollowupSlot[];
-    if (slots.some((slot) => (item.taskId !== null && slot.task_id === item.taskId)
-      || sameTitle(slot.title, item.title)
-      || (slot.status !== "done" && !look.slots.has(slot.id)))) return true;
+    const same = (row: { task_id: number | null; title: string }) => row.task_id !== null && item.taskId !== null
+      ? row.task_id === item.taskId
+      : sameTitle(row.title, item.title);
+    if (slots.some((slot) => same(slot) || (slot.status !== "done" && !look.slots.has(slot.id)))) return true;
     const handled = db.query("SELECT * FROM schedule_followups WHERE bot_id = ? AND due_at BETWEEN ? AND ?")
       .all(...range) as FollowupRow[];
-    return handled.some((row) => row.task_id !== null && item.taskId !== null
-      ? row.task_id === item.taskId
-      : sameTitle(row.title, item.title));
+    return handled.some(same);
   }
 
   function remember(botId: string, item: Item, outcome: string, slotId: number | null, aheadId: number | null, taskId = item.taskId): void {
@@ -472,10 +471,11 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       if (!slot || slot.bot_id !== look.bot.id || slot.status === "done") return;
       if (Math.abs(Date.parse(slot.scheduled_at) - item.dueMs) <= SAME_TIME_MS) return;
       const made = madeHere(slot.id);
-      const before = db.query("SELECT 1 FROM schedule_followups WHERE slot_id = ? AND due_at = ? LIMIT 1")
-        .get(slot.id, iso(item.dueMs));
-      if (before) return;
-      if (!made || !ownSlot(slot.id, made.due_at)) {
+      const before = db.query("SELECT outcome FROM schedule_followups WHERE slot_id = ? AND due_at = ? ORDER BY (outcome = 'asked') DESC LIMIT 1")
+        .get(slot.id, iso(item.dueMs)) as { outcome: string } | null;
+      if (before?.outcome === "asked") return;
+      // Back to a time it already had is as likely an old note as a real change.
+      if (before || !made || !ownSlot(slot.id, made.due_at)) {
         ask(look, item);
         return;
       }
