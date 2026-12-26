@@ -547,9 +547,16 @@ class LiveBrokerHubBotTopicRoomTests(unittest.TestCase):
 
     def test_a_host_is_not_someone_who_answers_in_a_room(self) -> None:
         human_id = self._create_peer("TopicHuman7", "human")
-        status, host = self._request("POST", "/api/peers", {"alias": "TopicHost7", "kind": "openbot-host"})
-        self.assertIn(status, (200, 201), host)
-        host_id = (host.get("peer") or host)["id"]
+        status, host = self._request(
+            "POST",
+            "/register",
+            {
+                "pid": os.getpid(), "parent_pid": 1, "logical_name": "TopicHost7", "cwd": "/host/topic7",
+                "git_root": None, "tty": None, "summary": "OpenBot host", "kind": "openbot-host", "agents": [],
+            },
+        )
+        self.assertEqual(status, 200, host)
+        host_id = host["id"]
         self._create_room("grp:host-only", "새 업무방", [human_id, host_id])
         self.assertEqual(self._room("grp:host-only")["members"], [human_id, host_id, "hubbot"])
 
