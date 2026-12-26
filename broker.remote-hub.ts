@@ -59,6 +59,7 @@ import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper,
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { ORG_REVIEW_MESSAGE_PREFIX, createOrgReviewModule, ensureOrgReviewSchema } from "./broker/org_review";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema } from "./broker/schedule_followups";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
 import { createWebPushModule } from "./broker/web_push";
@@ -2037,7 +2038,9 @@ function handleHubBotBotReport(input: {
   };
   // An answer to HubBot's own status question is read by that check. It is no
   // report for the CEO. Only an explicit quote counts: anything else may be news.
-  if (originalReplyToId !== null && taskStatusChecks.isQuestion(input.from_id, originalReplyToId)) return accepted;
+  if (originalReplyToId !== null && (
+    taskStatusChecks.isQuestion(input.from_id, originalReplyToId) || orgReview.isQuestion(input.from_id, originalReplyToId)
+  )) return accepted;
   const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
   void processHubBotBotReport({
     botId: input.from_id,
@@ -2065,9 +2068,9 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
   return db.query(
     `SELECT id, sent_at FROM messages
      WHERE from_id = ? AND (to_id = ? OR room_id = ?) AND sent_at >= ?
-     ORDER BY (COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
+     ORDER BY (COALESCE(text, '') LIKE ? OR COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
   // A status question asks for a quoted reply, so an unquoted one answers the other message.
-  ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as { id: number; sent_at: string } | null;
+  ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`, `${ORG_REVIEW_MESSAGE_PREFIX}%`) as { id: number; sent_at: string } | null;
 }
 
 /**
@@ -2111,8 +2114,8 @@ function recoverHubBotOrigin(
          AND COALESCE(from_kind, '') != 'system'
          AND (to_id = ? OR room_id = ?)
          AND sent_at >= ?
-       ORDER BY (COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
-    ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`) as OriginRow | null;
+       ORDER BY (COALESCE(text, '') LIKE ? OR COALESCE(text, '') LIKE ?) ASC, id DESC LIMIT 1`,
+    ).get(HUBBOT_ID, botId, directRoom, cutoff, `${TASK_STATUS_QUESTION_PREFIX}%`, `${ORG_REVIEW_MESSAGE_PREFIX}%`) as OriginRow | null;
     if (!outreach) return null;
 
     // A newer schedule wake (or any newer system wake in direct:<bot>) owns
@@ -4000,6 +4003,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
       memory_hygiene: memoryHygiene,
       pending_approvals_count: countPendingApprovals(),
       hideable_completed_rooms_count: hideableCompletedRooms,
+      org_review: orgReview.report(),
       rust_health: rustHealth,
     },
     { headers: { "Cache-Control": "no-store" } },
@@ -8426,6 +8430,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_exceptions_effective ON bot_
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedule_series(active, id)");
 ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
+ensureOrgReviewSchema(db);
 
 function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
   return status === "done" ? "done" : "queued";
@@ -25438,6 +25443,68 @@ const scheduleFollowups = createScheduleFollowupModule({
   },
 });
 
+const orgReview = createOrgReviewModule({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  askHubBot: async (look) => {
+    const result = await callRustHubBot<{ ok?: unknown; cases?: unknown; input_tokens?: unknown; output_tokens?: unknown }>("POST", "/internal/org-review", {
+      look,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustRoutineTimeoutMs() });
+    if (!result.ok || result.status < 200 || result.status >= 300) return null;
+    const { data } = result;
+    if (data?.ok !== true || !Array.isArray(data.cases)) return null;
+    const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+    return { cases: data.cases, inputTokens: count(data.input_tokens), outputTokens: count(data.output_tokens) };
+  },
+  listBots: () => {
+    const hints = new Map(slimInternalContextPeers().map((slim) => [String(slim.id ?? ""), String(slim.capability_hint ?? "")]));
+    return botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => ({
+      id: peer.id, name: botSchedulePeerName(peer, peer.id), does: hints.get(peer.id) ?? "",
+      online: peer.status !== "offline", muted: isPeerMuted(peer.id), working: peer.activity === "working",
+    }));
+  },
+  isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
+  peerLabel: (id) => hubBotPeerLabel(id) || id,
+  isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  sendToBot: (botId, text) => {
+    try {
+      // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
+      const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true });
+      return sent.ok && sent.message_id ? sent.message_id : null;
+    } catch {
+      return null;
+    }
+  },
+  queueBriefing: (item) => {
+    enqueueBriefingItem(db, {
+      kind: item.decision ? "approval_mention" : "digest",
+      priority: item.key === "health" ? 5 : 0,
+      bot_id: item.botId,
+      source_room_id: HUBBOT_ROOM_ID,
+      title: item.title,
+      summary: item.summary,
+      dedup_key: `org-review:${item.key}`,
+    });
+  },
+  setIncident: (target, detail, open) => {
+    postHubBotInternalMessage({ text: `[${open ? "장애" : "장애해소"}] ${target}\n${detail}`, proactive: true });
+  },
+  nextBriefingAt: () => hubBotRoutines.listRoutines({ includeRuns: false })
+    .filter((routine) => routine.enabled && routine.is_daily_briefing && routine.next_run_at > 0)
+    .map((routine) => routine.next_run_at).sort((a, b) => a - b)[0] ?? null,
+  reportRoomIds: () => hubBotRoutines.listRoutines({ includeRuns: false }).map((routine) => routine.report_room_id).filter(Boolean),
+  hubBotId: HUBBOT_ID,
+  settings: {
+    // `PEERS_ORG_REVIEW_TICK_MS=0` turns the review off. A tick without news costs no LLM call.
+    tickMs: parseNonNegativeEnvNumber("PEERS_ORG_REVIEW_TICK_MS", 60_000),
+    gapMs: parseNonNegativeEnvNumber("PEERS_ORG_REVIEW_GAP_MS", 60 * 60_000),
+    stalledMs: parseNonNegativeEnvNumber("PEERS_ORG_REVIEW_STALLED_MS", 2 * 60 * 60_000),
+  },
+});
+
 const watchers = createWatchersModule({
   db,
   hubToken: HUB_TOKEN,
@@ -28058,6 +28125,7 @@ const botScheduleWakeupTimer = PEERS_SCHEDULE_WAKEUP_INTERVAL_MS > 0 && isSchedu
 watchers.start();
 taskStatusChecks.start();
 scheduleFollowups.start();
+orgReview.start();
 // Telegram Bot API polling loop: starts only when a config with enabled +
 // bot_token is already stored; `CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL=1`
 // skips even that probe (tests / operators who drive polling manually).
@@ -28118,6 +28186,7 @@ function shutdownBroker(): void {
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);
   taskStatusChecks.stop();
   scheduleFollowups.stop();
+  orgReview.stop();
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
   wakeRetryTimers.clear();
