@@ -679,6 +679,10 @@ pub enum HubBotAction {
         id: Option<String>,
         #[serde(default)]
         bot_relay: bool,
+        /// A room for conversation only. Every other new room is for work and
+        /// is staged together with its first task.
+        #[serde(default)]
+        talk_only: bool,
     },
     CreateRoutine {
         title: String,
@@ -2196,7 +2200,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "duration_min": int_schema("연결 일정의 예상 소요 시간(분, 15~1440)"),
                     "theme": opt_str_schema("연결 일정 블록의 메인 주제"),
                     "open_room": bool_schema("true면 task:<id> 주제방을 즉시 생성(다중 봇·다단계 협업용). 기본 false(단발 지시는 1:1/부모 방)"),
-                    "parent_room_id": opt_str_schema("기존 주제방/그룹방을 재사용할 때 부모 방 id"),
+                    "parent_room_id": opt_str_schema("업무를 둘 주제방/그룹방의 id 또는 이름. 같은 턴에 create_room으로 만드는 방 이름도 됩니다"),
                 }),
                 &["title"],
             ),
@@ -2276,13 +2280,14 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_room",
-            "봇들과 사람이 함께 보는 새 그룹방을 만듭니다.",
+            "봇들과 사람이 함께 보는 새 그룹방을 만듭니다. 새 일·업무 그룹을 시작하는 방이면 같은 턴에 create_and_assign_task도 불러 담당 봇에게 첫 업무까지 맡깁니다(방만 만들면 거절됩니다).",
             schema_object(
                 json!({
                     "name": str_schema("방 이름"),
-                    "members": str_array_schema("초기 참여자 id/표시 이름 목록"),
+                    "members": str_array_schema("초기 참여자 id/표시 이름 목록. 업무방에는 담당 봇과 허브봇이 자동으로 들어갑니다"),
                     "id": opt_str_schema("명시적 방 ID(선택)"),
                     "bot_relay": bool_schema("봇 릴레이 허용 여부"),
+                    "talk_only": bool_schema("맡길 일 없이 대화만 할 방이면 true. 기본 false(업무방)"),
                 }),
                 &["name", "members"],
             ),
@@ -2521,7 +2526,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "agent_id": str_schema("호스트에 보고된 하위 에이전트 id"),
                     "alias": opt_str_schema("새 봇 별칭(기본: 에이전트 이름)"),
                     "role": opt_str_schema("역할 태그"),
-                    "summary": opt_str_schema("한 줄 소개"),
+                    "summary": opt_str_schema("맡을 분야 한 줄. 다음에 담당을 찾을 때 이것을 봅니다"),
                 }),
                 &["host_id", "agent_id"],
             ),
@@ -3216,6 +3221,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             members: string_list_value(args.get("members")),
             id: opt_string(args, "id"),
             bot_relay: opt_bool(args, "bot_relay").unwrap_or(false),
+            talk_only: opt_bool(args, "talk_only").unwrap_or(false),
         }),
         "create_routine" => Ok(HubBotAction::CreateRoutine {
             title: req_string(args, "title", name)?,
@@ -4448,7 +4454,13 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
 fn peer_label_for(target: &str, peers: &[PeerInfo]) -> String {
     resolve_peer(target, peers)
         .map(PeerInfo::display_label)
-        .unwrap_or_else(|| target.trim().to_owned())
+        .unwrap_or_else(|| {
+            if is_hubbot_owner_target(target) {
+                "허브봇".to_owned()
+            } else {
+                target.trim().to_owned()
+            }
+        })
 }
 
 fn joined_labels(targets: &[String], peers: &[PeerInfo]) -> String {
@@ -4608,6 +4620,10 @@ fn resolve_room_member(
     let needle = raw.trim();
     if needle.is_empty() {
         return Err("빈 참여자 이름은 사용할 수 없습니다.".to_owned());
+    }
+    // HubBot is virtual (no peer row) but answers in every room that lists it.
+    if is_hubbot_owner_target(needle) {
+        return Ok(HUBBOT_ID.to_owned());
     }
     if let Some(peer) = resolve_peer(needle, peers) {
         if classify_peer_info(peer) == TARGET_HOST {
@@ -5181,7 +5197,7 @@ fn fleet_unregistered_host_agents(peers: &[PeerInfo]) -> (Vec<Value>, String) {
 /// Installed CLI names a host reports, strictly filtered by
 /// `installed != false`. `None` means the host reported no capability block
 /// (unknown), which must never false-block provisioning.
-fn host_installed_clis(host: &PeerInfo) -> Option<Vec<String>> {
+pub(crate) fn host_installed_clis(host: &PeerInfo) -> Option<Vec<String>> {
     let raw = host
         .host_capabilities
         .as_ref()?
@@ -7937,7 +7953,7 @@ fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
         .unwrap_or_else(|| target.trim().to_owned())
 }
 
-fn is_hubbot_owner_target(target: &str) -> bool {
+pub(crate) fn is_hubbot_owner_target(target: &str) -> bool {
     let trimmed = target.trim();
     trimmed.eq_ignore_ascii_case(HUBBOT_ID)
         || trimmed.eq_ignore_ascii_case(HUBBOT_ROOM_ID)
@@ -9047,7 +9063,19 @@ pub fn action_preflight_error(
     let peers = parse_peer_infos(&ctx.peers);
     match action {
         HubBotAction::AskBotStatus { bot_id, .. } => ask_bot_status_target_error(bot_id, &peers),
-        HubBotAction::CreateRoom { members, .. } => create_room_preflight_error(members, &peers),
+        HubBotAction::CreateRoom { members, id, .. } => {
+            // Creating over a known id would silently rewrite that room.
+            if let Some(room) = id
+                .as_deref()
+                .and_then(|id| ctx.rooms.iter().find(|room| room_row_id(room) == id.trim()))
+            {
+                return Some(format!(
+                    "⛔ 같은 ID의 방 '{}'이(가) 이미 있습니다. 그 방을 쓰거나 id 없이 만들어 주세요.",
+                    room_row_title(room)
+                ));
+            }
+            create_room_preflight_error(members, &peers)
+        }
         HubBotAction::UpdateTask {
             task_id,
             status,
@@ -9258,6 +9286,32 @@ pub async fn action_live_preflight_error(
     action_live_preflight_pinning_alias(&mut action.clone(), ctx, broker, sender_id).await
 }
 
+/// Turns a parent room given by name into its id, or explains why it cannot.
+fn pin_parent_room(action: &mut HubBotAction, ctx: &BrokerContext) -> Option<String> {
+    let HubBotAction::CreateAndAssignTask {
+        parent_room_id: Some(room),
+        ..
+    } = action
+    else {
+        return None;
+    };
+    let wanted = room.trim();
+    if wanted.is_empty()
+        || ["grp:", "task:", "direct:", "peer:"]
+            .iter()
+            .any(|prefix| wanted.starts_with(prefix))
+    {
+        return None;
+    }
+    match resolve_group_room_row(wanted, &ctx.rooms) {
+        Ok(row) => {
+            *room = room_row_id(row).to_owned();
+            None
+        }
+        Err(error) => Some(format!("⛔ {error}")),
+    }
+}
+
 /// [`action_live_preflight_error`] that also writes the live-derived alias into
 /// an alias-less `RegisterHostAgent`, so the confirmation card, summary, and
 /// later execution all name the same bot (never the raw sub-agent id).
@@ -9267,6 +9321,9 @@ pub(crate) async fn action_live_preflight_pinning_alias(
     broker: &BrokerClient,
     sender_id: &str,
 ) -> Option<String> {
+    if let Some(error) = pin_parent_room(action, ctx) {
+        return Some(error);
+    }
     if let Some(error) = action_preflight_error(action, ctx, sender_id) {
         return Some(error);
     }
@@ -11062,10 +11119,14 @@ pub async fn execute_broker_action_with_jobs(
             members,
             id,
             bot_relay,
+            ..
         } => {
             let resolved_members = members
                 .iter()
-                .map(|target| resolve_peer_id(target, &peers))
+                .map(|target| {
+                    resolve_room_member(target, &peers, &[])
+                        .unwrap_or_else(|_| resolve_peer_id(target, &peers))
+                })
                 .collect::<Vec<_>>();
             let mut payload = Map::new();
             payload.insert("name".to_owned(), json!(name));

@@ -448,6 +448,7 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
                         "name": "COO Created Room",
                         "members": ["DesignBot", "ReviewBot", "DesignBot"],
                         "bot_relay": True,
+                        "talk_only": True,
                     },
                 )
             ]

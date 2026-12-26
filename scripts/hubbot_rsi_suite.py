@@ -804,7 +804,7 @@ class MockRsiLLM:
             return _chat_text(S11C_FAKE_CONFIRMATION)
         if scenario == "S12a":
             return _chat_tools(
-                [("create_room", {"name": "마케팅 협업방", "members": ["헌터", "맥대표"]})]
+                [("create_room", {"name": "마케팅 협업방", "members": ["헌터", "맥대표"], "talk_only": True})]
             )
         if scenario == "S12b":
             return _chat_tools(

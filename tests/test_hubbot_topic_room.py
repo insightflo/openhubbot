@@ -521,6 +521,48 @@ class LiveBrokerHubBotTopicRoomTests(unittest.TestCase):
             [reply],
         )
 
+    def _room(self, room_id: str) -> dict:
+        status, payload = self._request("GET", "/api/rooms")
+        self.assertEqual(status, 200, payload)
+        return next(room for room in payload["rooms"] if room["id"] == room_id)
+
+    def test_grp_room_without_a_bot_lists_hubbot_until_a_bot_is_there(self) -> None:
+        """A room of people only must have someone who receives plain messages."""
+        human_id = self._create_peer("TopicHuman5", "human")
+        bot_id = self._create_peer("TopicBot5", "openbot")
+        room_id = "grp:people-only"
+        self._create_room(room_id, "새 업무방", [human_id])
+        self.assertEqual(self._room(room_id)["members"], [human_id, "hubbot"])
+
+        # A reader never changes what was stored: once a bot is a member, the
+        # room is exactly the list the person chose.
+        status, payload = self._request("PATCH", f"/api/rooms/{urllib.parse.quote(room_id)}", {"members": [human_id, bot_id]})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["members"], [human_id, bot_id])
+
+        # Its only bot is removed: HubBot answers again.
+        status, payload = self._request("DELETE", f"/api/peers/{bot_id}")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._room(room_id)["members"], [human_id, bot_id, "hubbot"])
+
+    def test_dispatched_task_makes_its_owner_a_member_of_the_group_room(self) -> None:
+        human_id = self._create_peer("TopicHuman6", "human")
+        bot_id = self._create_peer("TopicBot6", "openbot")
+        room_id = "grp:work-room"
+        self._create_room(room_id, "업무방", [human_id, "hubbot"])
+        status, payload = self._request(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "첫 업무", "assignees": [bot_id], "dispatch": True, "from_id": "hubbot",
+                "created_by": "hubbot", "room_id": room_id, "parent_room_id": room_id,
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(self._room(room_id)["members"], [human_id, "hubbot", bot_id])
+        # The owner got the work in that room.
+        self.assertEqual([m["room_id"] for m in self._poll(bot_id)], [room_id])
+
     def test_api_messages_grp_room_mixed_hubbot_and_real_bot(self) -> None:
         human_id = self._create_peer("TopicHuman2", "human")
         bot_a = self._create_peer("TopicBotA", "bot")
