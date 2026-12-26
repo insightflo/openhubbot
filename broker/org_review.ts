@@ -51,6 +51,8 @@ const REPLY_WAIT_MS = DAY_MS;
 const SETTLE_CHECK_MS = 7 * DAY_MS;
 const TOLD_AGAIN_MS = 3 * DAY_MS;
 const BRIEFING_LEAD_MS = 45 * MINUTE_MS;
+/** What waits for the briefing is read once more this long before it: overnight, much settles by itself. */
+const BRIEFING_RECHECK_MS = 150 * MINUTE_MS;
 /** A person reads one short briefing. The rest waits for the next one, most pressing first. */
 const MAX_TOLD_PER_BRIEFING = 3;
 /** Nothing new is likely while a person thinks it over, so do not pay for looks. */
@@ -733,6 +735,10 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
 
   function isDue(row: CaseRow, nowMs: number): boolean {
     if (row.next_at && row.next_at <= iso(nowMs)) return true;
+    if (row.pending) {
+      const from = (deps.nextBriefingAt() ?? Number.POSITIVE_INFINITY) - BRIEFING_RECHECK_MS;
+      return nowMs >= from && row.looked_at < iso(from);
+    }
     if (row.state !== "problem" || !row.message_id) return false;
     // A quoted answer is read soon, not only at the planned time.
     const last = answersTo(row).at(-1);
@@ -956,7 +962,8 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const waits = (row?.waits ?? 0) + 1;
       if (waits < MAX_WAITS || !answer.summary) {
         const state = wasProblem ? row!.state : "waiting";
-        saveCase(signal.key, { ...looked, state, waits, next_at: hoursFrom(nowMs, answer.hours, 12) });
+        // Somebody is on it by now, so there is nothing to ask a person.
+        saveCase(signal.key, { ...looked, state, waits, pending: "", next_at: hoursFrom(nowMs, answer.hours, 12) });
         return false;
       }
       tell(item, answer, { ...looked, waits: 0, opened_at: row?.opened_at || now, summary: answer.summary, cause: answer.cause }, nowMs, false,

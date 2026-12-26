@@ -198,6 +198,33 @@ class OrgReviewTests(HubBotOpsTestCase):
         self.assertNotIn("옛 기록", str(rows[:3]))
         self.assertIn("덜 급한 2건은 다음 브리핑", rows[3][2])
 
+    def test_what_settled_before_the_briefing_is_not_asked(self) -> None:
+        status, payload = self.request("POST", "/api/hubbot/routines", {
+            "title": "아침 브리핑", "prompt": "종합", "schedule_kind": "daily", "time_of_day": "09:00", "notify_policy": "briefing", "is_daily_briefing": True,
+        })
+        self.assertEqual(status, 201, payload)
+        briefing_in = lambda minutes: self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ?", (int((time.time() + minutes * 60) * 1000),))
+        briefing_in(600)
+        solved, under_way, still_open = (self.approve(title, ago(hours=2)) for title in ("풀린 일", "하고 있는 일", "그대로인 일"))
+        self.engine.answer = lambda case: problem(case, act="decide", summary="아직 실행되지 않았습니다. 다시 실행할까요?")
+        self.begin()
+        for approval in (solved, under_way, still_open):
+            self.wait_state(f"approval:{approval}", "person")
+        self.sqlite_exec("UPDATE org_review_cases SET looked_at = ?", (ago(hours=8),))
+        self.settle()
+        self.assertEqual(len(self.engine.cases()), 3, "nothing to read again yet")
+        self.engine.answer = lambda case: (
+            {"key": case["key"], "verdict": "fine"} if case["key"] == f"approval:{solved}"
+            else {"key": case["key"], "verdict": "waiting", "check_after_hours": 6} if case["key"] == f"approval:{under_way}"
+            else problem(case, act="decide", summary="여전히 실행되지 않았습니다. 다시 실행할까요?"))
+        briefing_in(120)
+        _wait_for(lambda: len(self.engine.cases()) >= 6, description="one more look at each")
+        self.settle()
+        self.assertEqual(len(self.engine.cases()), 6, "once is enough")
+        briefing_in(30)
+        rows = _wait_for(lambda: self.briefing() or None, description="the briefing items")
+        self.assertEqual([row[1:] for row in rows if row[0] == "approval_mention"], [("결정 필요: 그대로인 일", "여전히 실행되지 않았습니다. 다시 실행할까요?")])
+
     def test_a_request_and_what_came_of_it_are_read_once(self) -> None:
         ask = self.say(self.human, "hubbot", "전체 잘 돌아가고 있는지 봐 줘", ago(hours=3), "direct:hubbot")
         self.say("hubbot", self.human, "수신함 점검 루틴은 정상입니다.", ago(hours=2, minutes=50), "direct:hubbot")
