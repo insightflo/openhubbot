@@ -1,6 +1,27 @@
 part of '../demo_hub_client.dart';
 
 extension _DemoVaultAdminKeyPart on DemoHubApiClient {
+  Future<VaultStatus> _demoFetchVaultStatus({String? vaultAdminToken}) async {
+    if (!_vaultConfigured || _vaultAdminKeySource == 'none') {
+      throw HubApiException(
+        'Vault admin key is missing or too short',
+        statusCode: 503,
+        errorCode: 'vault_unconfigured',
+      );
+    }
+    _requireDemoVaultToken(vaultAdminToken);
+    final activeLeases = _vaultLeases.where((lease) => lease.isActive).length;
+    return VaultStatus(
+      configured: true,
+      unlocked: true,
+      adminKeyConfigured: true,
+      masterKeyConfigured: true,
+      entryCount: _vaultEntries.length,
+      botKeyCount: _vaultBotKeys.where((key) => !key.isRevoked).length,
+      activeLeaseCount: activeLeases,
+    );
+  }
+
   Future<VaultAdminKeyStatus?> _demoFetchVaultAdminKeyStatus() async {
     final source = _vaultConfigured ? _vaultAdminKeySource : 'none';
     final isEnv = source == 'env';

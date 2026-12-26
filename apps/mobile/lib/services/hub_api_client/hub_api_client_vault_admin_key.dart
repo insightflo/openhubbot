@@ -36,6 +36,19 @@ extension _HubApiClientVaultAdminKeyPart on HubApiClient {
     return VaultUnlockSession.fromJson(merged);
   }
 
+  Future<VaultStatus> _fetchVaultStatus({String? vaultAdminToken}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/vault/status',
+      extraHeaders: _vaultHeaders(vaultAdminToken),
+    );
+    final status = data['status'];
+    if (status is Map) {
+      return VaultStatus.fromJson(Map<String, dynamic>.from(status));
+    }
+    return VaultStatus.fromJson(data);
+  }
+
   Future<VaultAdminKeyStatus?> _fetchVaultAdminKeyStatus() async {
     try {
       final data = await _requestJson('GET', '/api/vault/admin-key/status');

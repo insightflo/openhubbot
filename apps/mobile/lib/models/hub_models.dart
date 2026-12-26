@@ -1880,6 +1880,7 @@ class VaultLeaseMeta {
 class VaultStatus {
   const VaultStatus({
     this.configured = false,
+    this.unlocked = false,
     this.adminKeyConfigured = false,
     this.masterKeyConfigured = false,
     this.entryCount = 0,
@@ -1888,6 +1889,7 @@ class VaultStatus {
   });
 
   final bool configured;
+  final bool unlocked;
   final bool adminKeyConfigured;
   final bool masterKeyConfigured;
   final int entryCount;
@@ -1896,6 +1898,7 @@ class VaultStatus {
 
   Map<String, dynamic> toJson() => <String, dynamic>{
     'configured': configured,
+    'unlocked': unlocked,
     'admin_key_configured': adminKeyConfigured,
     'master_key_configured': masterKeyConfigured,
     'entry_count': entryCount,
@@ -1924,6 +1927,7 @@ class VaultStatus {
               : adminConfigured && masterConfigured);
     return VaultStatus(
       configured: configured,
+      unlocked: _vaultBool(json, const ['unlocked']),
       adminKeyConfigured: adminConfigured,
       masterKeyConfigured: masterConfigured,
       entryCount: _vaultInt(json, const [

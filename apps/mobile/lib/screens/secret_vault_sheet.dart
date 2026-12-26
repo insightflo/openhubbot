@@ -98,30 +98,71 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
       adminKeyStatus = null;
     }
     if (!mounted) return;
-    if (adminKeyStatus != null && adminKeyStatus.isNone) {
+    // Bug 5: any source (none/env/db) with configured == false must show the
+    // setup/prerequisite screen directly instead of hitting /api/vault/status.
+    if (adminKeyStatus != null && !adminKeyStatus.configured) {
       setState(() {
         _adminKeyStatus = adminKeyStatus;
-        _status = const VaultStatus(configured: false);
+        _status = const VaultStatus(configured: false, unlocked: false);
         _statusLoading = false;
       });
       return;
     }
+    // Bug 1: when admin-key/status says configured == true (env or db), never
+    // call tokenless GET /api/vault/status (it returns 403 behind auth gate).
+    if (adminKeyStatus != null && adminKeyStatus.configured) {
+      final unlocked = widget.controller.isVaultUnlocked;
+      setState(() {
+        _adminKeyStatus = adminKeyStatus;
+        _status = VaultStatus(configured: true, unlocked: unlocked);
+        _statusLoading = false;
+      });
+      if (unlocked) {
+        await _loadData();
+      }
+      return;
+    }
+    // Bug 3: legacy hub (GET /api/vault/admin-key/status returned 404).
     try {
       final status = await widget.controller.refreshVaultStatus();
       if (!mounted) return;
       setState(() {
-        _adminKeyStatus = adminKeyStatus;
+        _adminKeyStatus = null;
         _status = status;
         _statusLoading = false;
       });
       if (widget.controller.isVaultUnlocked) {
         await _loadData();
       }
+    } on HubApiException catch (e) {
+      if (!mounted) return;
+      if (e.statusCode == 403 || e.errorCode == 'vault_human_auth_required') {
+        setState(() {
+          _adminKeyStatus = null;
+          _status = const VaultStatus(configured: true, unlocked: false);
+          _statusLoading = false;
+        });
+        return;
+      }
+      if (e.statusCode == 503 || e.errorCode == 'vault_unconfigured') {
+        setState(() {
+          _adminKeyStatus = null;
+          _status = const VaultStatus(configured: false, unlocked: false);
+          _statusLoading = false;
+        });
+        return;
+      }
+      final s = AppStrings.of(context, widget.controller);
+      setState(() {
+        _adminKeyStatus = null;
+        _statusLoading = false;
+        _statusError = _vaultAdminErrorMessage(e, s);
+      });
     } catch (e) {
       if (!mounted) return;
       final s = AppStrings.of(context, widget.controller);
       setState(() {
-        _adminKeyStatus = adminKeyStatus;
+        _adminKeyStatus = null;
         _statusLoading = false;
         _statusError = _vaultAdminErrorMessage(e, s);
       });
@@ -146,6 +187,34 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
         _leases = leases;
         _audit = audit;
         _dataLoading = false;
+      });
+    } on HubApiException catch (e) {
+      if (!mounted) return;
+      final s = AppStrings.of(context, widget.controller);
+      // Bug 4: expired or restarted hub session token must re-lock with a
+      // clear re-lock message instead of blaming the user for a wrong key.
+      if (e.statusCode == 403 || e.errorCode == 'vault_human_auth_required') {
+        _keyController.clear();
+        widget.controller.lockVault();
+        setState(() {
+          _entries = const <VaultEntry>[];
+          _botKeys = const <VaultBotKey>[];
+          _leases = const <VaultLease>[];
+          _audit = const <VaultAuditEntry>[];
+          _dataLoading = false;
+          _dataError = null;
+          _showChangeForm = false;
+          _status = const VaultStatus(configured: true, unlocked: false);
+          _unlockError = s.t(
+            '다시 잠겼습니다. 관리자 키를 다시 입력해 주세요.',
+            'Vault locked again. Re-enter your admin key.',
+          );
+        });
+        return;
+      }
+      setState(() {
+        _dataLoading = false;
+        _dataError = _vaultAdminErrorMessage(e, s);
       });
     } catch (e) {
       if (!mounted) return;
@@ -603,8 +672,8 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
     if (_status == null && _statusError != null) {
       return _buildStatusError(s, isDark);
     }
-    if (_adminKeyStatus != null && _adminKeyStatus!.isNone) {
-      if (_adminKeyStatus!.canSetup) {
+    if (_adminKeyStatus != null && !_adminKeyStatus!.configured) {
+      if (_adminKeyStatus!.isNone && _adminKeyStatus!.canSetup) {
         return _buildAdminKeySetup(s, isDark, _adminKeyStatus!);
       }
       return _buildUnconfigured(s, isDark, adminKeyStatus: _adminKeyStatus);
@@ -658,7 +727,23 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
                 'Admin key saved and Vault unlocked.',
               ),
             );
-            await _loadStatusThenData();
+            setState(() {
+              _adminKeyStatus = widget.controller.vaultAdminKeyStatus;
+              _status = const VaultStatus(configured: true, unlocked: true);
+              _statusError = null;
+              _statusLoading = false;
+            });
+            try {
+              final refreshed = await widget.controller
+                  .refreshVaultAdminKeyStatus();
+              if (mounted && refreshed != null && refreshed.configured) {
+                setState(() => _adminKeyStatus = refreshed);
+              }
+            } catch (_) {
+              // Keep optimistic configured=true status from successful setup.
+            }
+            if (!mounted) return;
+            await _loadData();
           },
         ),
       ],
@@ -766,14 +851,18 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
   }) {
     final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
     final textColor = isDark ? AppColors.darkText : AppColors.lightText;
-    final reason = adminKeyStatus != null && adminKeyStatus.isNone
-        ? adminKeyStatus.reason
-        : null;
+    final reason = adminKeyStatus?.reason;
     final envVars = switch (reason) {
       'hub_token_missing' => const <String>['HUB_TOKEN'],
       'master_key_missing' ||
       'master_key_invalid' ||
       'master_key_mismatch' => const <String>['CLAUDE_PEERS_VAULT_MASTER_KEY'],
+      'env_admin_key_too_short' ||
+      'env_admin_key_matches_hub_token' ||
+      'env_admin_key_matches_master_key' => const <String>[
+        'CLAUDE_PEERS_VAULT_ADMIN_KEY',
+      ],
+      'db_admin_key_invalid' => const <String>[],
       _ => const <String>[
         'CLAUDE_PEERS_VAULT_ADMIN_KEY',
         'CLAUDE_PEERS_VAULT_MASTER_KEY',
@@ -803,10 +892,10 @@ class _SecretVaultSheetState extends State<SecretVaultSheet>
             children: [
               Row(
                 children: [
-                  const Icon(
+                  Icon(
                     Icons.info_outline_rounded,
                     size: 18,
-                    color: AppColors.teal,
+                    color: isDark ? AppColors.teal : AppColors.lightTeal,
                   ),
                   const SizedBox(width: 8),
                   Expanded(

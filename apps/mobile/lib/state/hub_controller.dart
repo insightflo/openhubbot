@@ -652,7 +652,7 @@ class HubController extends ChangeNotifier {
 
   Future<VaultStatus> refreshVaultStatus() async {
     final c = _vaultClientOrThrow();
-    final status = await c.fetchVaultStatus();
+    final status = await c.fetchVaultStatus(vaultAdminToken: vaultAdminToken);
     _vaultStatus = status;
     notifyListeners();
     return status;

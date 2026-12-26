@@ -985,17 +985,8 @@ class DemoHubApiClient extends HubApiClient {
   }
 
   @override
-  Future<VaultStatus> fetchVaultStatus() async {
-    final activeLeases = _vaultLeases.where((lease) => lease.isActive).length;
-    return VaultStatus(
-      configured: _vaultConfigured,
-      adminKeyConfigured: _vaultConfigured,
-      masterKeyConfigured: _vaultConfigured,
-      entryCount: _vaultEntries.length,
-      botKeyCount: _vaultBotKeys.where((key) => !key.isRevoked).length,
-      activeLeaseCount: activeLeases,
-    );
-  }
+  Future<VaultStatus> fetchVaultStatus({String? vaultAdminToken}) =>
+      _demoFetchVaultStatus(vaultAdminToken: vaultAdminToken);
 
   @override
   Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() => _demoFetchVaultAdminKeyStatus();

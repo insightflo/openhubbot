@@ -548,15 +548,9 @@ class HubApiClient {
     return items;
   }
 
-  /// `GET /api/vault/status` — vault key configuration state.
-  Future<VaultStatus> fetchVaultStatus() async {
-    final data = await _requestJson('GET', '/api/vault/status');
-    final status = data['status'];
-    if (status is Map) {
-      return VaultStatus.fromJson(Map<String, dynamic>.from(status));
-    }
-    return VaultStatus.fromJson(data);
-  }
+  /// `GET /api/vault/status`: vault configuration/unlocked state.
+  Future<VaultStatus> fetchVaultStatus({String? vaultAdminToken}) =>
+      _fetchVaultStatus(vaultAdminToken: vaultAdminToken);
 
   Future<VaultAdminKeyStatus?> fetchVaultAdminKeyStatus() =>
       _fetchVaultAdminKeyStatus();
