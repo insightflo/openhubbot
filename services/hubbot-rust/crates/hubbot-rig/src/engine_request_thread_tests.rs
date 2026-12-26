@@ -128,6 +128,34 @@ async fn digest_report(
     (engine, broker, dir)
 }
 
+#[tokio::test]
+async fn a_restart_keeps_the_request_a_queued_report_answers() {
+    let dir = TestTempDir::new();
+    let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+    let anchor = RequestAnchor {
+        room_id: HUBBOT_ROOM_ID.to_owned(),
+        before_id: Some(42),
+    };
+    let done = |_, _, _| async { Ok::<String, String>("ok".to_owned()) };
+    let asked = pool
+        .enqueue(
+            HubBotJobInput::background("봇 보고 통합 분석: Hunter", "보고 분석")
+                .as_bot_report_child()
+                .for_request(Some(anchor.clone())),
+            done,
+        )
+        .expect("asked job");
+    let own_signal = pool
+        .enqueue(
+            HubBotJobInput::background("봇 보고 통합 분석: Scout", "보고 분석")
+                .as_bot_report_child(),
+            done,
+        )
+        .expect("signal job");
+    assert_eq!(pool.request_anchor(asked.id), Some(anchor));
+    assert_eq!(pool.request_anchor(own_signal.id), None);
+}
+
 fn sent_to_bots(broker: &MockHttpServer) -> Vec<Value> {
     broker
         .requests()

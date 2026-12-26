@@ -162,6 +162,9 @@ export function ensureTaskStatusCheckSchema(db: Database): void {
   db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_task ON bot_schedule_series(task_id, active)");
 }
 
+/** Opens every question to a partner bot; the partner is asked to answer it as a quoted reply. */
+export const TASK_STATUS_QUESTION_PREFIX = "[업무 확인 요청 · #";
+
 export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
   const { db, settings } = deps;
   let running = false;
@@ -461,7 +464,7 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
     if (!ask || !partner) return false;
     const messageId = deps.sendQuestion(
       partner.id,
-      `[업무 확인 요청 · #${task.id} ${deps.redact(clip(task.title, 80))}]\n${ask.question}\n(이 메시지에 답글로, 아는 만큼만 답해 주세요. 새 작업은 시작하지 않아도 됩니다.)`,
+      `${TASK_STATUS_QUESTION_PREFIX}${task.id} ${deps.redact(clip(task.title, 80))}]\n${ask.question}\n(이 메시지에 답글로, 아는 만큼만 답해 주세요. 새 작업은 시작하지 않아도 됩니다.)`,
     );
     if (messageId === null) return false;
     const asked: Asked[] = [...candidate.asked, { bot_id: partner.id, message_id: messageId, at: iso(nowMs), question: ask.question }];

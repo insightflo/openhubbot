@@ -8792,8 +8792,9 @@ impl HubBotEngine {
         // the pre-turn fact prefetch never adds serial latency; both settle
         // before the turn's prompt is assembled. The classifier is strictly
         // fail-open (unconfigured / errored / timed-out all yield `None`).
-        let (context, decision_plan) = tokio::join!(
+        let (context, request_thread, decision_plan) = tokio::join!(
             self.load_context(&request),
+            self.load_request_thread(&request),
             decision::classify_fact_prefetch(
                 &self.http,
                 &request.config,
@@ -8802,6 +8803,7 @@ impl HubBotEngine {
             ),
         );
         let mut context = context;
+        context.request_thread = request_thread;
         let decision_snapshot =
             resolve_decision_fact_snapshot(decision_plan.as_ref(), &context, &trace);
         let decision_escalate_frontier =
@@ -8962,27 +8964,20 @@ impl HubBotEngine {
         // Trusted active-turn room drives durable outbound `source_room_id`
         // provenance and decision-card placement (Issue #239).
         context.turn_room_id = Some(request.reply_room_id().to_owned());
-        context.request_thread = self.load_request_thread(request).await;
         context
     }
 
     /// The request this turn continues, as the room recorded it. Fail-open:
     /// without it the turn still has its history window.
     async fn load_request_thread(&self, request: &HubBotTurnRequest) -> Option<RequestThread> {
-        let anchor = RequestAnchor {
-            room_id: request.reply_room_id().to_owned(),
-            before_id: request.message_id,
-        };
-        match tokio::time::timeout(REQUEST_THREAD_TIMEOUT, self.broker.request_thread(&anchor))
-            .await
-        {
-            Ok(Ok(thread)) => thread,
-            Ok(Err(error)) => {
-                tracing::debug!(error = %error, "request thread unavailable");
-                None
-            }
-            Err(_) => None,
-        }
+        fetch_request_thread(
+            &self.broker,
+            &RequestAnchor {
+                room_id: request.reply_room_id().to_owned(),
+                before_id: request.message_id,
+            },
+        )
+        .await
     }
 
     /// Re-fetch live broker state for an in-task handoff. This is fail-open:
@@ -12057,6 +12052,21 @@ fn outreach_followup_job_input(entry: &PendingOutreachFollowup, elapsed_ms: i64)
     }))
 }
 
+/// Fail-open read of the request thread, bounded so it never holds the work.
+async fn fetch_request_thread(
+    broker: &BrokerClient,
+    anchor: &RequestAnchor,
+) -> Option<RequestThread> {
+    match tokio::time::timeout(REQUEST_THREAD_TIMEOUT, broker.request_thread(anchor)).await {
+        Ok(Ok(thread)) => thread,
+        Ok(Err(error)) => {
+            tracing::debug!(error = %error, "request thread unavailable");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 const RECOVERY_BROKER_ATTEMPTS: u32 = 30;
 const RECOVERY_BROKER_RETRY: Duration = Duration::from_secs(2);
 
@@ -12099,7 +12109,7 @@ async fn resume_after_restart(
             report_context: None,
             is_outreach_followup: flags & RESUME_FLAG_OUTREACH_FOLLOWUP != 0,
             is_bot_report_child: flags & RESUME_FLAG_BOT_REPORT != 0,
-            request_anchor: None,
+            request_anchor: runtime.pool.request_anchor(job.id),
         };
         let job_runtime = runtime.clone();
         runtime
@@ -12483,23 +12493,17 @@ async fn run_background_job_inner(
         } else {
             RequestThreadReader::BotReport
         };
-        match runtime.broker.request_thread(anchor).await {
-            Ok(Some(thread)) => {
-                let block = thread.render(
-                    reader,
-                    &context
-                        .effective_user_timezone()
-                        .unwrap_or_else(|| "UTC".to_owned()),
-                    &secret_redactor_for_config(&context.config),
-                );
-                if !block.is_empty() {
-                    job_user_message.push_str("\n\n");
-                    job_user_message.push_str(&block);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(job_id = job.id, error = %error, "request thread unavailable");
+        if let Some(thread) = fetch_request_thread(&runtime.broker, anchor).await {
+            let block = thread.render(
+                reader,
+                &context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned()),
+                &secret_redactor_for_config(&context.config),
+            );
+            if !block.is_empty() {
+                job_user_message.push_str("\n\n");
+                job_user_message.push_str(&block);
             }
         }
     }
