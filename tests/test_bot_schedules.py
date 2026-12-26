@@ -1292,6 +1292,8 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
     def test_replied_but_unmoved_slot_is_woken_again_then_raised_once(self) -> None:
         self.create_peer("CEO", role="human")
         bot_id = self.create_peer("StalledBot")
+        # Muting a bot quiets its own messages, not the outage HubBot raises about it.
+        self.assertEqual(self.request("PATCH", f"/api/peers/{bot_id}", {"notify_mode": "off"})[0], 200)
         base_dt = datetime(2027, 2, 6, 6, 0, 0, tzinfo=timezone.utc)
         sched = self.create_schedule(
             bot_id, theme="멈춤 감지", title="보고서 쓰기", scheduled_at=self._iso(base_dt),
