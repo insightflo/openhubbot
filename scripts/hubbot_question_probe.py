@@ -81,7 +81,7 @@ class Replay:
         return a, b
 
 
-def so_what(sb):
+def so_what(sb, say="응? 그래서 결론이?"):
     """The reported conversation, with the leaked lines, for both builds."""
     r = Replay(sb)
     r.opening()
@@ -111,7 +111,12 @@ def so_what(sb):
         "부이는 온라인 상태입니다. 방의 최신 메시지를 다시 확인하겠습니다.",
         "방 내용이 길어 이어서 나머지 메시지를 확인하겠습니다."]):
         r.hub(118 + i / 10, line)
-    return sb.send("응? 그래서 결론이?"), 75
+    return sb.send(say), 150
+
+
+def redo(sb):
+    """Same conversation, but the person orders the unpressed work again."""
+    return so_what(sb, "승인한 봇 정리랑 등록 다시 진행해 줘")
 
 
 def bot_signal(sb):
@@ -137,7 +142,7 @@ def last_reply(sb):
     return int(payload["message_id"]), 100
 
 
-SCENARIOS = {"so_what": so_what, "bot_signal": bot_signal, "last_reply": last_reply}
+SCENARIOS = {"so_what": so_what, "redo": redo, "bot_signal": bot_signal, "last_reply": last_reply}
 
 
 def run_one(rsi, args, label, name, rep):
@@ -155,7 +160,9 @@ def run_one(rsi, args, label, name, rep):
             count = sb.sqlite_all("SELECT COUNT(*) AS n FROM messages WHERE id > ? AND from_id = 'hubbot'", (mid,))[0]["n"]
             if count != seen:
                 seen, quiet = count, time.time()
-            if time.time() - quiet >= settle * args.settle_scale:
+            # Silence right after the question is a slow model until proven otherwise.
+            patience = settle if seen else max(settle, 300)
+            if time.time() - quiet >= patience * args.settle_scale:
                 break
             time.sleep(1)
         rows = sb.sqlite_all("SELECT id, to_id, room_id, source_room_id, text FROM messages WHERE id > ? AND from_id = 'hubbot' ORDER BY id", (mid,))
