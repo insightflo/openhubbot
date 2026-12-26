@@ -286,13 +286,14 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         ORDER BY updated_at DESC LIMIT 20`,
     ).all(bot.id) as Array<{ id: number; title: string; description: string; latest_update: string; status: string; due_at: string | null }>;
     const asked = db.query(
-      `SELECT title, MAX(due_at) AS due_at FROM schedule_followups WHERE bot_id = ? AND outcome = 'asked' AND due_at >= ?
-        GROUP BY title ORDER BY MAX(id) DESC LIMIT 20`,
-    ).all(bot.id, iso(nowMs)) as Array<{ title: string; due_at: string }>;
+      `SELECT bot_id, title, MAX(due_at) AS due_at FROM schedule_followups WHERE outcome = 'asked' AND due_at >= ?
+        GROUP BY bot_id, title ORDER BY (bot_id = ?) DESC, MAX(id) DESC LIMIT 30`,
+    ).all(iso(nowMs), bot.id) as Array<{ bot_id: string; title: string; due_at: string }>;
     const names = new Map(deps.listBots().map((item) => [item.id, item.name]));
+    const who = (id: string) => (id === bot.id ? "이 봇" : (names.get(id) ?? "다른 봇"));
     const slotView = (slot: FollowupSlot) => ({
       slot_id: slot.id, at: localTime(slot.scheduled_at, zone), title: text(slot.title, 120), status: slot.status,
-      task_id: slot.task_id, bot: slot.bot_id === bot.id ? "이 봇" : (names.get(slot.bot_id) ?? "다른 봇"),
+      task_id: slot.task_id, bot: who(slot.bot_id),
     });
     return {
       bot,
@@ -315,7 +316,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
         ledger: ledgerRows,
         open_slots: open.map(slotView),
         closed_slots: closed.map(slotView),
-        asked: asked.map((row) => ({ title: text(row.title, 120), at: localTime(row.due_at, zone) })),
+        asked: asked.map((row) => ({ title: text(row.title, 120), at: localTime(row.due_at, zone), bot: who(row.bot_id) })),
         repeating: repeating.map((row) => ({ title: text(row.title, 120), every: row.recurrence_kind, at: row.time_of_day })),
         tasks: tasks.map((task) => ({
           task_id: task.id, title: text(task.title, 140), about: text(task.description, 200), latest: text(task.latest_update, 200), status: task.status,

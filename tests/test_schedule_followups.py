@@ -441,6 +441,13 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.look(ahead, "준비 중", summary="또 보고")
         self.assertEqual([row["id"] for row in self.slots()], [slot_id])
 
+    def test_what_another_bot_asked_is_shown(self) -> None:
+        due = local(days=5)
+        self.look(lambda b: [self.item(b, f"{due} 만료", due, action="ask", title="혜택 만료")], f"{due} 만료")
+        self.worker = self.create_peer("Second worker")
+        bot = self.look(lambda _b: [], f"{due} 혜택 종료")
+        self.assertEqual([(row["title"], row["at"], row["bot"]) for row in bot["asked"]], [("혜택 만료", due, "Worker")])
+
     def test_no_answer_is_tried_again_and_nothing_is_lost(self) -> None:
         when = local(hours=9)
         self.look(lambda _b: None, f"{when} 점검")
