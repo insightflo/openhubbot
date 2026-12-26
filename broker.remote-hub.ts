@@ -3531,6 +3531,7 @@ function slimInternalContextTasks(): Array<Record<string, unknown>> {
       updated_at: task.updated_at,
     };
     if (typeof task.room_id === "string" && task.room_id.trim()) slim.room_id = task.room_id;
+    if (typeof task.parent_room_id === "string" && task.parent_room_id.trim()) slim.parent_room_id = task.parent_room_id;
     if (task.source_message_id !== null && task.source_message_id !== undefined) {
       slim.source_message_id = task.source_message_id;
     }
@@ -6594,11 +6595,46 @@ function parseRoomMembersJson(raw: string): string[] {
   }
 }
 
-function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
+/** Of these peer ids, or of all peers, the bots that can answer a message. */
+function usableBotIds(ids?: string[]): Set<string> {
+  if (ids && ids.length === 0) return new Set();
+  const rows = db.query(
+    `SELECT id FROM peers
+      WHERE LOWER(COALESCE(role, '')) <> 'human' AND COALESCE(kind, '') <> 'openbot-host'
+        ${ids ? `AND id IN (${ids.map(() => "?").join(", ")})` : ""}`,
+  ).all(...(ids ?? [])) as Array<{ id: string }>;
+  return new Set(rows.map((row) => row.id));
+}
+
+/**
+ * Members a client can talk to. A `grp:*` room without one usable bot (only the
+ * person, or bots that were all removed) falls to HubBot, which every client
+ * already treats as the receiver of plain messages in a room it is listed in.
+ * Derived on read, so the stored member list stays what the person chose.
+ */
+function reachableRoomMembers(roomId: string, members: string[], botIds?: Set<string>): string[] {
+  if (!roomId.startsWith("grp:") || members.includes(HUBBOT_ID)) return members;
+  const bots = botIds ?? usableBotIds(members);
+  return members.some((id) => bots.has(id)) ? members : [...members, HUBBOT_ID];
+}
+
+/** The bots a task is dispatched to answer in its `grp:*` room, so they join it. */
+function joinRoomForDispatch(roomId: string, botIds: string[], now: string): void {
+  if (!roomId.startsWith("grp:")) return;
+  const row = db.query("SELECT members_json FROM chat_rooms WHERE id = ? AND deleted = 0").get(roomId) as { members_json: string } | null;
+  if (!row) return;
+  const members = parseRoomMembersJson(row.members_json);
+  const joined = [...new Set([...members, ...botIds])];
+  if (joined.length === members.length || joined.length > 64) return;
+  db.run("UPDATE chat_rooms SET members_json = ?, updated_at = ? WHERE id = ?", [JSON.stringify(joined), now, roomId]);
+}
+
+/** `botIds`: every usable bot, loaded once by callers that map many rows. */
+function toChatRoomPublic(row: ChatRoomRow, botIds?: Set<string>): ChatRoomPublic {
   const room: ChatRoomPublic = {
     id: row.id,
     name: row.name,
-    members: parseRoomMembersJson(row.members_json),
+    members: reachableRoomMembers(row.id, parseRoomMembersJson(row.members_json), botIds),
     bot_relay: Boolean(row.bot_relay),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -6660,8 +6696,9 @@ function listChatRooms(): ChatRoomPublic[] {
   for (const countRow of countRows) {
     taskMessageCounts.set(countRow.room_id, Number(countRow.cnt) || 0);
   }
+  const botIds = usableBotIds();
   const rooms = rows.map((row) => {
-    const room = toChatRoomPublic(row);
+    const room = toChatRoomPublic(row, botIds);
     if (room.id.startsWith("task:")) {
       const count = taskMessageCounts.get(room.id) ?? 0;
       room.message_count = count;
@@ -12284,10 +12321,13 @@ ${rawDesc}` : (rawDesc || title);
     if (dispatched.length > 0) {
       const now = new Date().toISOString();
       const finalSourceMsgId = sourceMessageId ?? dispatched[0];
-      db.run(
-        "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-        [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
-      );
+      db.transaction(() => {
+        db.run(
+          "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, dispatch_message_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ?",
+          [effectiveRoomId, finalSourceMsgId, dispatched[0], JSON.stringify(dispatchIds), now, created.id],
+        );
+        joinRoomForDispatch(dispatchRoom, pendingNotify.map((item) => item.targetId), now);
+      })();
     }
   }
   if (topicRoom && topicRoom.id.startsWith("task:")) {

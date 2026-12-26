@@ -19,6 +19,7 @@ pub mod jobs;
 pub mod live_turn;
 pub mod llm;
 pub mod mention_boundary;
+pub(crate) mod new_work;
 pub mod operator_manual;
 pub mod redact;
 pub mod schedule_followups;

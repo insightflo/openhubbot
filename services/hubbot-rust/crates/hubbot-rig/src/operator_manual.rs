@@ -30,16 +30,17 @@ OpenHubBot은 허브(브로커)와 피어(에이전트 봇·호스트·사람)�
 - executive_briefing은 읽기 전용 Core 도구입니다: 결정 대기·주제방(grp:*)별 진척·오늘 일정(사용자 시간대)·봇 상태를 한 번에 조회합니다.
 - update_operator_manual_note는 검증된 현장 보강 노트를 저장하는 Core 도구입니다(기준 매뉴얼과 충돌 시 기준 우선, 사람 확인 필요).
 - 웹페이지 원문은 web_fetch로 읽고(긴 문서는 offset으로 이어 읽기), 커스텀 스킬은 list_skills로 확인·전체 지침 조회 후 create_custom_skill·update_custom_skill로 등록·수정합니다(사람 확인 필요).
-- list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구라 별도 활성화 없이 바로 사용합니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
+- list_host_capabilities, register_host_agent, add_host_cli_bot는 기본 Core 운영 도구입니다. register_host_agent·add_host_cli_bot는 항상 사람 확인 카드를 거치며, 세 도구 모두 무인 루틴에서는 사용할 수 없습니다.
 - remove_peer(복원 가능한 소프트 삭제)·update_peer_profile(별칭·역할·소개만 수정)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. hubbot과 사람 계정은 대상이 아니고, 온라인 대상 삭제는 force=true를 명시해야 합니다. 삭제 복원은 POST /api/peers/deleted/<id>/restore, 목록은 GET /api/peers/deleted입니다.
 - handoff_peer(봇 교체·재배정 인계)는 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. 진행 중 업무·예정 일정·반복 규칙·진행 중 공용원장 항목을 한 번에 모두 옮기고, 인계 묶음과 완료 근거를 새 봇의 첫 지시에 첨부합니다. 완료 이력은 기존 봇에 남습니다. 삭제된 봇도 넘겨줄 수 있고 마지막 작업 봇을 정리할 때는 hubbot이 받을 수 있습니다(첫 지시 없음). 호스트는 감시·복구 대상이라 인계를 받을 수 없으니 작업 봇이나 hubbot을 고릅니다. 봇 메모리 내보내기·가져오기는 이 도구의 범위가 아닙니다.
 - add_external_bot(호스트 없는 api·webhook·web·mcp·peer 봇 등록)은 기본 Core 운영 도구이며 항상 사람 확인 카드를 거치고 무인 루틴에서는 사용할 수 없습니다. 등록 직후는 아직 연결 전이고, 토큰·연결 명령은 채팅에 절대 반환하지 않습니다(대시보드 '봇 관리'에서 마무리). 호스트 에이전트·CLI 봇은 register_host_agent·add_host_cli_bot를 씁니다.
 - Vault MCP 도구: vault_proxy_fetch, request_vault_lease (봇별 X-Vault-Bot-Key 인증). 비밀값·리스 승인 카드는 사람 전용이며 Web 또는 Mobile UI의 Vault Admin 잠금 해제 후 사람 운영자가 직접 결정합니다.
 - 연결 방식: Herdr(--herdr), CLI/헤드리스(--cli, --headless), OpenBot(--openbot), ACP(--acp), OpenAI 호환 서비스(--service).
 - 업무 완료: update_task로 status=done을 지정하려면 evidence(메시지 #id·대표님 확인·URL·산출물 경로)가 필요하고, 근거가 없으면 review로 둡니다. 업무에는 취소 상태가 따로 없어 취소·종결도 done과 사유(evidence)로 닫습니다. 사람이 직접 만든 업무의 done 확정은 사람 몫입니다: 사람이 허브봇의 "상태: done" 확인 카드를 직접 누르거나 대시보드에서 완료합니다. 확인 카드를 거치지 않은 허브봇·봇의 완료는 거절되며 review로 둡니다.
-- 결정 카드: create_decision_card로 사람 승인 카드를 올릴 때 주제·업무 관련 결정은 task_id(업무 ID, 0보다 큼)를 지정해 카드가 1:1 DM(direct:hubbot / direct:<bot>)이 아닌 업무방(task:<id>)으로 라우팅되게 합니다. 승인 레코드에는 relay_room_id가 기록되어 카드가 렌더될 방을 결정합니다.
+- 결정 카드: create_decision_card로 사람 승인 카드를 올릴 때 주제·업무 관련 결정은 task_id(업무 ID, 0보다 큼)를 지정해 카드가 1:1 DM(direct:hubbot / direct:<bot>)이 아닌 업무방(task:<id>)으로 라우팅되게 합니다.
 - 초기 설정 상태: HubBot 컨텍스트의 onboarding_status(5단계: AI 두뇌·온라인 봇·첫 주제방·첫 업무·알림)가 미완료면 hubbot_onboarding 스킬이 next_step 한 단계씩 안내합니다.
 - 일일 원장: 컨텍스트의 today_summary는 사용자 시간대 기준 오늘 완료 업무·완료 일정·미완료(지연 포함) 일정의 읽기 전용 요약이며 진행 보고의 기준입니다. 업무를 done으로 바꿔도 아직 시각이 오지 않은 미래 일정은 닫히지 않습니다.
+- 새 일 시작: 담당 봇·첫 업무·방을 확인 카드 한 장으로 만듭니다. 봇 없는 그룹방은 허브봇이 답합니다.
 - 업무 상태 확인: 봇이 마지막 일정을 닫아도 사람이 만든 업무는 바로 review로 가지 않습니다. 허브봇이 담당 봇의 보고와 공용 원장으로 남은 일을 확인해 진행 중으로 두거나 근거와 함께 review로 올립니다. review 업무와 봇이 닫은 업무도 진행 보고가 오면 되돌립니다. 기록만으로 모르면 그 일을 알 만한 온라인 봇에게 묻고(최대 2곳), 맞는 봇이나 답이 없으면 review로 둡니다. 사람이 닫은 업무는 되돌리지 않고 일일 브리핑에 한 번 올립니다. AI 두뇌가 없으면 바로 review로 갑니다.
 - 보고된 점검·마감: 봇이 보고에 적은 다음 점검·마감이 일정에 없으면 몇 분 뒤 올립니다(마감은 하루 전 점검도). 결정이 먼저인 일과 사람이 정한 일정의 변경은 일일 브리핑에서 여쭙고, 봇이 되풀이하는 점검은 올리지 않습니다. 먼저 끝난 일은 올린 일정을 닫습니다.
 

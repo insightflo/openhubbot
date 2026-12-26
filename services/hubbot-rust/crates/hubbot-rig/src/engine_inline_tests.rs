@@ -730,6 +730,7 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         mode: "chat".to_owned(),
         history: Vec::new(),
         scope_room_id: None,
+        carried_on: None,
     }
 }
 
@@ -3511,7 +3512,7 @@ async fn fake_confirmation_plain_text_triggers_single_self_correction_retry_and_
                     200,
                     openai_response_tool(&[(
                         "create_room",
-                        json!({"name": "운영방", "members": ["bot-11"]}),
+                        json!({"name": "운영방", "members": ["bot-11"], "talk_only": true}),
                     )]),
                 )
             }
@@ -9728,7 +9729,7 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
     // The current user request is deliberately large so the checkpoint is
     // guaranteed to exceed the 48k Unicode budget, while still leaving at
     // least one history row of headroom as the mandatory system core grows.
-    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(25_000));
+    let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(24_000));
     let context = BrokerContext::default();
     let assembly = engine.assemble_checkpoint_prompt(
         &context,
@@ -10109,11 +10110,11 @@ async fn confirmation_turn_charges_confirmed_dispatches_exactly_once() {
             openai_response_tool(&[
                 (
                     "create_room",
-                    json!({"name": "예산 확인 알파방", "members": ["human", "bot-1"]}),
+                    json!({"name": "예산 확인 알파방", "members": ["human", "bot-1"], "talk_only": true}),
                 ),
                 (
                     "create_room",
-                    json!({"name": "예산 확인 베타방", "members": ["human", "bot-1"]}),
+                    json!({"name": "예산 확인 베타방", "members": ["human", "bot-1"], "talk_only": true}),
                 ),
             ]),
         )
@@ -12432,6 +12433,7 @@ include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
 include!("engine_resume_tests.rs");
+include!("engine_new_work_tests.rs");
 
 fn visual_svg_block(group_count: usize) -> String {
     let groups: String = (0..group_count)
