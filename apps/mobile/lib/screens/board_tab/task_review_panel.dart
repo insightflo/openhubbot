@@ -67,12 +67,12 @@ class _TaskReviewPanelState extends State<_TaskReviewPanel> {
   /// The log keeps only the start of a report, so read the message itself.
   /// On any failure the short text stays.
   Future<void> _loadFullReport() async {
+    final gen = ++_loadGen;
     final messageId = widget.task.latestMessageId;
     final report = _brief().report;
     final client = widget.controller.client;
     if (messageId == null || report == null || client == null) return;
     if (!report.text.trim().endsWith('…')) return;
-    final gen = ++_loadGen;
     final taskRoom = widget.task.roomId?.trim() ?? '';
     for (final roomId in <String>{
       if (taskRoom.isNotEmpty) taskRoom,

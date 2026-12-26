@@ -256,18 +256,22 @@ Future<HubController> _pump(
   await tester.pumpWidget(
     RepaintBoundary(
       key: _shotKey,
-      child: MaterialApp(
-        debugShowCheckedModeBanner: false,
-        theme: buildLightTheme(),
-        darkTheme: buildDarkTheme(),
-        themeMode: dark ? ThemeMode.dark : ThemeMode.light,
-        builder: (context, child) => MediaQuery(
-          data: MediaQuery.of(
-            context,
-          ).copyWith(textScaler: TextScaler.linear(textScale)),
-          child: child!,
+      // Same as main.dart: every hub update rebuilds the app.
+      child: ListenableBuilder(
+        listenable: controller,
+        builder: (_, _) => MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: buildLightTheme(),
+          darkTheme: buildDarkTheme(),
+          themeMode: dark ? ThemeMode.dark : ThemeMode.light,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(textScale)),
+            child: child!,
+          ),
+          home: HomeShell(controller: controller, initialTabIndex: 0),
         ),
-        home: HomeShell(controller: controller, initialTabIndex: 0),
       ),
     ),
   );
@@ -604,7 +608,9 @@ void main() {
       final room = tester.widget<ChatRoomScreen>(find.byType(ChatRoomScreen));
       expect(room.initialApprovalId, 801);
       expect(room.roomId, 'direct:bot1');
-      Navigator.of(tester.element(find.byType(ChatRoomScreen))).pop();
+      Navigator.of(
+        tester.element(find.byType(ChatRoomScreen)),
+      ).popUntil((route) => route.isFirst);
       await tester.pumpAndSettle();
       expect(
         tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
