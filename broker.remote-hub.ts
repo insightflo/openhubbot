@@ -10621,13 +10621,26 @@ function resolveApprovalTaskBinding(
 /**
  * HubBot is the single voice for decisions and outages that a bot starts on its
  * own: the alert comes from HubBot and names the bot. The broker posts it, so it
- * works while the HubBot engine is down. With HubBot set to `off` the reporting
- * bot rings itself, so nothing is lost; a bot set to `off` stays in its own room.
+ * works while the HubBot engine is down. HubBot's own mode decides whether it
+ * rings: setting a bot to `off` quiets that bot, not the decisions and outages it
+ * raises. With HubBot set to `off` the reporting bot rings itself, unless muted.
  */
 function shouldHubBotFrontAlert(senderId: string): boolean {
-  return !isHubBotTargetId(senderId)
-    && getHubBotNotifyMode() !== "off"
-    && getPeerNotifyMode(senderId) !== "off";
+  return !isHubBotTargetId(senderId) && getHubBotNotifyMode() !== "off";
+}
+
+/** The mode that decides whether a decision or outage from `senderId` rings. */
+function getDecisionAlertMode(senderId: string): NotifyMode {
+  return shouldHubBotFrontAlert(senderId) ? getHubBotNotifyMode() : getPeerNotifyMode(senderId);
+}
+
+/**
+ * A bot the human is talking to asks in that room itself, except a muted one:
+ * its own card would not ring.
+ */
+function shouldHubBotFrontCard(requesterId: string, roomId: string): boolean {
+  return shouldHubBotFrontAlert(requesterId)
+    && (getPeerNotifyMode(requesterId) === "off" || !hasRecentHumanMessageInRoom(roomId));
 }
 
 /** True while the human is talking in `roomId`: the bot answers there itself. */
@@ -10652,7 +10665,7 @@ function dispatchApprovalEscalationPush(
   frontedByHubBot = false,
 ): boolean {
   if (countPushSubscriptions() <= 0) return false;
-  if (!canDispatchNotify(getPeerNotifyMode(approval.requester_id), "approval")) return false;
+  if (!canDispatchNotify(getDecisionAlertMode(approval.requester_id), "approval")) return false;
   const revision = Number.isInteger(Number(approval.revision)) && Number(approval.revision) >= 1 ? Number(approval.revision) : 1;
   const objectKey = objectThreadKey("approval", approval.id);
   if (!tryClaimEscalationDispatch(objectKey, revision, "web_push", "human")) return false;
@@ -10739,7 +10752,7 @@ function createHumanApprovalWithRelay(input: {
     vaultLeaseMetaJson: input.vaultLeaseMetaJson ?? null,
   });
   const requesterRoomId = resolveApprovalRelayRoom(input.requester.id, effectiveSourceRoomId);
-  const frontedByHubBot = shouldHubBotFrontAlert(input.requester.id) && !hasRecentHumanMessageInRoom(requesterRoomId);
+  const frontedByHubBot = shouldHubBotFrontCard(input.requester.id, requesterRoomId);
   const requesterBlock = frontedByHubBot
     ? `요청한 봇: ${initial.requester_alias || input.requester.alias || input.requester.id}\n`
     : "";
@@ -10785,7 +10798,7 @@ function createHumanApprovalWithRelay(input: {
     `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
     frontedByHubBot,
   );
-  if (canDispatchNotify(getPeerNotifyMode(input.requester.id), "approval")) {
+  if (canDispatchNotify(getDecisionAlertMode(input.requester.id), "approval")) {
     dispatchAndRecordAlertMessage({
       messageId: msgId,
       roomId: roomId ?? null,
@@ -11076,8 +11089,7 @@ function processHumanApprovalSignalForMessage(input: {
     const requester = getPeer(sender.id);
     if (
       requester
-      && shouldHubBotFrontAlert(sender.id)
-      && !hasRecentHumanMessageInRoom(resolveApprovalRelayRoom(sender.id, input.roomId))
+      && shouldHubBotFrontCard(sender.id, resolveApprovalRelayRoom(sender.id, input.roomId))
     ) {
       createHumanApprovalWithRelay({
         requester,
@@ -14758,8 +14770,8 @@ const STALLED_SCHEDULE_TARGET_RE = /^일정 #(\d+) 멈춤$/;
 
 /** One `[장애]` for an online bot whose due slot did not move after every wake-up. */
 function openStalledScheduleIncident(row: BotScheduleRow, peer: PeerWithAlias): void {
-  // Neither side may be muted: a post that cannot ring is not recorded, so it would repeat.
-  if (getHubBotNotifyMode() === "off" || getPeerNotifyMode(peer.id) === "off") return;
+  // A post that cannot ring is not recorded, so it would repeat.
+  if (getHubBotNotifyMode() === "off") return;
   const target = `일정 #${row.id} 멈춤`;
   const targetKey = parseIncidentMarker(`[장애] ${target}`)?.targetKey;
   if (!targetKey) return;
@@ -16908,6 +16920,29 @@ function setHubBotNotifyMode(mode: NotifyMode): NotifyMode {
   return mode;
 }
 
+/**
+ * Clients that only know on/off send `notify_muted`. Turning alerts back on must
+ * return to the mode they were in, not widen it to `all`.
+ */
+const NOTIFY_MODE_BEFORE_MUTE_PREFIX = "notify_mode_before_mute:";
+
+function rememberNotifyModeBeforeMute(peerId: string, prevMode: NotifyMode, nextMode: NotifyMode): void {
+  if (nextMode !== "off" || prevMode === "off") return;
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [NOTIFY_MODE_BEFORE_MUTE_PREFIX + peerId, prevMode],
+  );
+}
+
+function notifyModeForMuteToggle(peerId: string, muted: boolean): NotifyMode {
+  if (muted) return "off";
+  const current = getPeerNotifyMode(peerId);
+  if (current !== "off") return current;
+  const remembered = parseNotifyModeStrict(getHubSettingValue(NOTIFY_MODE_BEFORE_MUTE_PREFIX + peerId));
+  const restored = remembered ?? getDefaultNotifyMode();
+  return restored === "off" ? "all" : restored;
+}
+
 function getPeerNotifyMode(peerId: string): NotifyMode {
   if (!peerId || peerId === "dashboard") return getDefaultNotifyMode();
   if (peerId === HUBBOT_ID) return getHubBotNotifyMode();
@@ -17207,14 +17242,15 @@ function dispatchBotHumanMessageAlerts(params: {
   const linkedApproval = approvalLink ? getHumanApproval(approvalLink.id) : null;
 
   const incidentMarker = parseIncidentMarker(params.text);
+  const incidentMode = getDecisionAlertMode(params.senderId);
   const isTrustedDailyBriefing = params.senderId === HUBBOT_ID && params.isDailyBriefing;
   const isTrustedDecisionNeeded = params.senderId === HUBBOT_ID && params.decisionNeeded === true;
   let allowed = false;
   let answersHuman = false;
   if (linkedApproval) {
     allowed = canDispatchNotify(senderMode, "approval");
-  } else if (incidentMarker && !canDispatchNotify(senderMode, "incident_open")) {
-    // A bot set to `off` cannot ring, so it must not claim the incident either:
+  } else if (incidentMarker && !canDispatchNotify(incidentMode, "incident_open")) {
+    // A report that cannot ring must not claim the incident either:
     // the next audible bot reporting the same outage still has to ring.
     allowed = false;
   } else if (incidentMarker) {
@@ -17224,7 +17260,7 @@ function dispatchBotHumanMessageAlerts(params: {
     });
     if (transition.shouldAlert) {
       const incidentKind = incidentMarker.kind === "open" ? "incident_open" : "incident_resolve";
-      allowed = canDispatchNotify(senderMode, incidentKind);
+      allowed = canDispatchNotify(incidentMode, incidentKind);
       if (allowed && shouldHubBotFrontAlert(params.senderId)) {
         postHubBotFrontedIncident({ marker: incidentMarker, senderLabel: params.senderLabel, text: params.text, sourceRoomId: params.targetRoom });
         return null;
@@ -22935,11 +22971,12 @@ function patchHubBotPeerNotifyMuted(body: Record<string, unknown>) {
     if (typeof body.notify_muted !== "boolean" && body.notify_muted !== 0 && body.notify_muted !== 1) {
       throw new RequestValidationError("notify_muted must be a boolean");
     }
-    if (nextMode === null) nextMode = body.notify_muted ? "off" : "all";
+    if (nextMode === null) nextMode = notifyModeForMuteToggle(HUBBOT_ID, Boolean(body.notify_muted));
   }
   const prevNotifyMode = getHubBotNotifyMode();
   const prevNotifyMuted = prevNotifyMode === "off";
   if (nextMode !== null) {
+    rememberNotifyModeBeforeMute(HUBBOT_ID, prevNotifyMode, nextMode);
     setHubBotNotifyMode(nextMode);
     broadcastSnapshot();
     if ((nextMode === "off") !== prevNotifyMuted || nextMode !== prevNotifyMode) broadcastAlertPeers();
@@ -22964,7 +23001,7 @@ function patchPeer(id: string, body: Record<string, unknown>) {
     if (typeof body.notify_muted !== "boolean" && body.notify_muted !== 0 && body.notify_muted !== 1) {
       throw new RequestValidationError("notify_muted must be a boolean");
     }
-    if (requestedNotifyMode === null) requestedNotifyMode = body.notify_muted ? "off" : "all";
+    if (requestedNotifyMode === null) requestedNotifyMode = notifyModeForMuteToggle(id, Boolean(body.notify_muted));
   }
   const alias = "alias" in body ? requiredAlias(body.alias) : peer.alias;
   if (alias && findAliasConflict(alias, id)) throw new AliasConflictError(alias);
@@ -23033,6 +23070,7 @@ function patchPeer(id: string, body: Record<string, unknown>) {
     }
   }
   if (requestedNotifyMode !== null) {
+    rememberNotifyModeBeforeMute(id, prevNotifyMode, requestedNotifyMode);
     const nextNotifyMuted = requestedNotifyMode === "off" ? 1 : 0;
     db.run("UPDATE peers SET notify_mode = ?, notify_muted = ? WHERE id = ?", [requestedNotifyMode, nextNotifyMuted, id]);
   }

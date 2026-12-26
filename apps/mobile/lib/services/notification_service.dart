@@ -12,6 +12,14 @@ class NotificationService {
   final StreamController<String> _tapController =
       StreamController<String>.broadcast();
   bool _initialized = false;
+
+  /// Same channel and values as Kotlin's `AlertNotificationChannel`, which
+  /// creates it first. Android keeps the settings a channel was created with, so
+  /// changing them needs a new id on both sides.
+  static const String alertChannelId = 'peers_bridge_alerts_v2';
+  static const String alertChannelName = 'OpenHubBot 알림';
+  static const String alertChannelDescription = '결정, 장애, 봇 답장 알림';
+  static const List<int> alertVibrationPattern = [0, 250, 250, 250];
   int _nextId = 1000;
   String? _pendingLaunchPayload;
 
@@ -104,13 +112,14 @@ class NotificationService {
     try {
       final cleanTag = tag?.trim();
       final androidDetails = AndroidNotificationDetails(
-        'peers_bridge_messages',
-        'peers-bridge 알림',
-        channelDescription: 'AI 봇 답장 및 업무 검토 알림',
+        alertChannelId,
+        alertChannelName,
+        channelDescription: alertChannelDescription,
         importance: Importance.high,
         priority: Priority.high,
         playSound: true,
         enableVibration: true,
+        vibrationPattern: Int64List.fromList(alertVibrationPattern),
         tag: (cleanTag != null && cleanTag.isNotEmpty) ? cleanTag : null,
       );
       const iosDetails = DarwinNotificationDetails();

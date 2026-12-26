@@ -13,8 +13,8 @@ import 'hub_api_client.dart';
 import 'notification_service.dart';
 
 /// Shared high-importance Android notification channel matching
-/// `HubAlertService.kt` and `NotificationService`.
-const String kFcmNotificationChannelId = 'peers_bridge_messages';
+/// `AlertNotificationChannel` / `HubAlertService.kt` and `NotificationService`.
+const String kFcmNotificationChannelId = NotificationService.alertChannelId;
 
 /// SharedPreferences keys used across foreground and background isolates.
 const String kFcmDeviceIdPrefKey = 'peers_bridge.fcm.device_id.v1';
@@ -398,7 +398,7 @@ class _FirebaseFcmTransport implements FcmTransport {
 /// Top-level Firebase Messaging background isolate entrypoint.
 ///
 /// Displays `data`-only FCM payloads via `NotificationService` using the
-/// existing `peers_bridge_messages` channel while respecting quiet hours,
+/// `peers_bridge_alerts_v2` channel while respecting quiet hours,
 /// notification opt-out, and `last_seen_msg_id` deduplication.
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {

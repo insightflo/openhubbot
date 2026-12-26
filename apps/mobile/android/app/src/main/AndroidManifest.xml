@@ -11,7 +11,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application
         android:label="OpenHubBot"
-        android:name="${applicationName}"
+        android:name=".PeersBridgeApplication"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:networkSecurityConfig="@xml/network_security_config">
@@ -62,10 +62,10 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/update_file_paths" />
         </provider>
-        <!-- Route any fallback FCM notification payloads to the existing high-importance channel. -->
+        <!-- Route any fallback FCM notification payloads to the active high-importance channel. -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="peers_bridge_messages" />
+            android:value="peers_bridge_alerts_v2" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
