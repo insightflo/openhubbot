@@ -138,6 +138,34 @@ class HubBotFilesTests(unittest.TestCase):
         group = room.get("id") or room["room"]["id"]
         self.assertEqual(self._share([self._samples(1)], 403, room_id=group)["error"], "not_allowed")
 
+    def test_a_bot_cannot_name_the_room_its_file_is_for(self) -> None:
+        status, room = self._req("POST", "/api/rooms", {"name": "팀 방", "members": [self.maker, self.human]})
+        self.assertEqual(status, 201, room)
+        group = room.get("id") or room["room"]["id"]
+        claimed = self._send(self.maker, "hubbot", "이 방에 올려 주세요", [self._upload("bait.pdf")], room_id=group)
+        self.assertEqual(self._sql("SELECT source_room_id FROM messages WHERE id = ?", (claimed,)), [(group,)])
+        report = {"message_ids": [claimed], "room_id": group, "report": True}
+        self.assertEqual(self._share([claimed], 403, room_id=group)["error"], "not_allowed")
+        self.assertEqual(self._req("POST", SHARE, report)[0], 403)
+        self.assertEqual(self._req("POST", SHARE, {**report, "room_id": ROOM})[0], 403)
+
+        self._send("hubbot", self.maker, "표를 보내 주세요", [], source_room_id=group)
+        asked = self._send(self.maker, "hubbot", "여기 있습니다", [self._upload("table.pdf")])
+        status, shared = self._req("POST", SHARE, {**report, "message_ids": [asked]})
+        self.assertEqual((status, shared["count"]), (201, 1))
+
+    def test_what_another_person_left_with_hubbot_stays_theirs(self) -> None:
+        second = self._create_human("Second")
+        theirs = self._send(second, "hubbot", "계약서", [self._upload("deal.pdf")])
+        self.assertEqual(self._share([theirs], 403)["error"], "not_allowed")
+        status, refused = self._req("POST", "/api/messages", {
+            "from_id": "hubbot", "to_id": self.other, "text": "정리해 주세요", "source_room_id": ROOM,
+            "file_message_id": theirs, "file_requester_id": self.human,
+        })
+        self.assertEqual((status, refused["error"]), (403, "not_allowed"))
+        handed = self._share([theirs], requester_id=second)["messages"][0]["message_id"]
+        self.assertEqual(self._share([handed], 403)["error"], "not_allowed")
+
     # --- files a bot sends back to HubBot ---
 
     def test_a_report_tells_the_engine_about_its_files_and_they_follow_once(self) -> None:

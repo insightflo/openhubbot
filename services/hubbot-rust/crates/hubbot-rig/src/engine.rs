@@ -5996,10 +5996,18 @@ async fn hand_over_report_files(broker: &BrokerClient, room_id: &str, report_ids
         .await;
     if let Err(error) = shared {
         tracing::warn!(%error, room = %room_id, "files of a bot report could not be handed over");
-        let note =
-            "⚠️ 봇이 보낸 파일을 이 방에 붙이지 못했습니다. 그 봇의 1:1 대화방에서 열 수 있습니다.";
+        let why = crate::tools::file_refusal(&error)
+            .filter(|refusal| refusal.data["reason"] == "expired")
+            .map_or_else(
+                || {
+                    "봇이 보낸 파일을 이 방에 붙이지 못했습니다. 그 봇의 1:1 대화방에서 열어 주세요."
+                        .to_owned()
+                },
+                |refusal| refusal.message,
+            );
+        let note = format!("⚠️ {why}");
         if let Err(error) = broker
-            .post_hubbot_message(note, Some(room_id), None, None, None)
+            .post_hubbot_message(&note, Some(room_id), None, None, None)
             .await
         {
             tracing::warn!(%error, "file note could not be posted");
@@ -6269,11 +6277,18 @@ impl HubBotEngine {
             let file_reports = digest_meta
                 .as_ref()
                 .filter(|_| is_digestion_report && has_origin_room)
-                .map(|meta| meta.file_report_ids.clone())
+                .map(|meta| {
+                    let mut ids = meta.file_report_ids.clone();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                })
                 .unwrap_or_default();
             let decision_needed =
                 is_digestion_report && is_decision_needed_digest_report(&report.text);
+            // Files the person asked for are an answer, never an interruption.
             if !decision_needed
+                && file_reports.is_empty()
                 && should_defer_bot_report_to_queue(
                     &report_room_id,
                     is_digestion_report,
@@ -6304,12 +6319,6 @@ impl HubBotEngine {
                     room = %report_room_id,
                     "buffered non-urgent bot-report digestion report to avoid interrupting the active CEO conversation"
                 );
-                if !file_reports.is_empty() {
-                    let broker = Arc::clone(&report_broker);
-                    tokio::spawn(async move {
-                        hand_over_report_files(&broker, &report_room_id, &file_reports).await;
-                    });
-                }
                 return;
             }
             let broker = Arc::clone(&report_broker);

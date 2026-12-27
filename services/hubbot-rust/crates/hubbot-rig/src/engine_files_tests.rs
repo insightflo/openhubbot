@@ -55,6 +55,29 @@ async fn the_files_a_bot_sends_back_arrive_with_the_answer() {
 }
 
 #[tokio::test]
+async fn files_the_person_waits_for_do_not_queue_behind_the_conversation() {
+    let llm =
+        MockHttpServer::start(|_| (200, openai_response_text("부탁하신 음성 샘플입니다."))).await;
+    let broker = request_thread_broker(llm.url("/v1")).await;
+    let dir = TestTempDir::new();
+    let client = Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(client, dir.path.join("jobs.db"), 2)
+        .expect("engine")
+        .with_report_coalesce_ms(0);
+    engine.record_turn_config(&test_config(&llm.url("/v1")));
+    engine
+        .last_human_direct_activity_ms
+        .store(now_ms() as i64, Ordering::SeqCst);
+    let report = report_with_files(Some(HUBBOT_ROOM_ID));
+    assert!(engine.handle_bot_report(report).await.digested);
+    wait_for_posts(&broker).await;
+    assert_eq!(
+        paths_and_bodies(&broker, "/api/hubbot/internal/share-files").len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn files_nobody_asked_for_stay_in_the_bots_room() {
     let llm = MockHttpServer::start(|_| (200, openai_response_text("[장애] 저장소\n멈췄습니다."))).await;
     let (_engine, broker, _dir) = digest_report(report_with_files(None), &llm).await;

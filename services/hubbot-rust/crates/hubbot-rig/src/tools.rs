@@ -6791,8 +6791,15 @@ fn action_preview_lines_plain(
                 lines.push(format!("최대 건수: {limit}"));
             }
         }
-        HubBotAction::SendMessageToBot { bot_id, .. } => {
+        HubBotAction::SendMessageToBot {
+            bot_id,
+            file_message_id,
+            ..
+        } => {
             lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
+            if let Some(id) = file_message_id {
+                lines.push(format!("첨부: 메시지 #{id}에 올리신 파일"));
+            }
         }
         HubBotAction::BroadcastMessage { bot_ids, .. } if !bot_ids.is_empty() => {
             lines.push(format!("수신 봇: {}", joined_labels(bot_ids, peers)));
@@ -7516,7 +7523,7 @@ pub const BROKER_ERROR_RESULT_MARKER: &str = "broker_error";
 
 /// Why the broker would not move a file, in its own words: an answer to pass on
 /// to the person, not a fault to report.
-fn file_refusal(error: &BrokerError) -> Option<ActionExecutionResult> {
+pub(crate) fn file_refusal(error: &BrokerError) -> Option<ActionExecutionResult> {
     let BrokerError::Status { body, .. } = error else {
         return None;
     };

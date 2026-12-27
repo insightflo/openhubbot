@@ -106,12 +106,16 @@ export interface HubBotFileDeps {
   exists: (id: string) => boolean;
 }
 
+/** How long after HubBot asked a bot its unquoted answer still counts as one. */
+const ANSWER_WINDOW_MS = 2 * 60 * 60_000;
+
 interface SourceRow {
   id: number;
   from_id: string;
   to_id: string;
   room_id: string | null;
-  source_room_id: string | null;
+  reply_to_id: number | null;
+  sent_at: string;
   attachments: string | null;
 }
 
@@ -129,7 +133,7 @@ function sourceRows(deps: HubBotFileDeps, raw: unknown): SourceRow[] {
     throw new HubBotFileError("invalid_request", `message_ids에는 파일이 달린 메시지 번호를 1~${MAX_SOURCE_MESSAGES}개 넣어 주세요.`);
   }
   const rows = ids.map((id) => deps.db.query(
-    "SELECT id, from_id, to_id, room_id, source_room_id, attachments FROM messages WHERE id = ?",
+    "SELECT id, from_id, to_id, room_id, reply_to_id, sent_at, attachments FROM messages WHERE id = ?",
   ).get(id) as SourceRow | null);
   const missing = ids.filter((_, index) => !rows[index]);
   if (missing.length) {
@@ -172,13 +176,31 @@ function samePerson(deps: HubBotFileDeps, a: string, b: string): boolean {
   return a === b || person(a) === person(b);
 }
 
+/** A message another person wrote or received. */
+function isSomeoneElses(deps: HubBotFileDeps, row: SourceRow, requesterId: string): boolean {
+  return [row.from_id, row.to_id].some((id) => deps.isHuman(id) && !samePerson(deps, id, requesterId));
+}
+
+/**
+ * True when a bot's message to HubBot answers what HubBot asked it for `roomId`.
+ * Read from HubBot's own question: what a bot says about its origin proves nothing.
+ */
+function answersRoom(deps: HubBotFileDeps, row: SourceRow, roomId: string): boolean {
+  if (row.to_id !== deps.hubBotId || deps.isHuman(row.from_id)) return false;
+  const since = new Date(Date.parse(row.sent_at) - ANSWER_WINDOW_MS).toISOString();
+  return Boolean(deps.db.query(
+    `SELECT 1 FROM messages
+     WHERE from_id = ? AND to_id = ? AND source_room_id = ? AND id < ? AND (id = ? OR sent_at >= ?) LIMIT 1`,
+  ).get(deps.hubBotId, row.from_id, roomId, row.id, row.reply_to_id ?? 0, since));
+}
+
 function mayShow(deps: HubBotFileDeps, row: SourceRow, roomId: string, requesterId: string): boolean {
-  if (row.room_id === roomId) return true;
-  const otherPeople = [row.from_id, row.to_id].some((id) => deps.isHuman(id) && !samePerson(deps, id, requesterId));
-  if (otherPeople) return false;
-  if (roomId === `direct:${deps.hubBotId}`) return true;
-  // A shared room has other readers: only what a bot answered to that room.
-  return row.to_id === deps.hubBotId && row.source_room_id === roomId;
+  const own = roomId === `direct:${deps.hubBotId}`;
+  // Everyone in a shared room already sees its files.
+  if (!own && row.room_id === roomId) return true;
+  if (isSomeoneElses(deps, row, requesterId)) return false;
+  // Outside HubBot's own room others read along: only what a bot answered to that room.
+  return own || answersRoom(deps, row, roomId);
 }
 
 /**
@@ -209,10 +231,7 @@ export function pickFilesForRoom(
  */
 export function pickReportFiles(deps: HubBotFileDeps, input: PickInput): { files: FileRef[]; sourceIds: number[] } {
   const rows = sourceRows(deps, input.messageIds);
-  const operations = `direct:${deps.hubBotId}`;
-  // The broker stamps a report with the group or task room it answers, else it is for HubBot's own room.
-  const answers = (row: SourceRow) => (/^(?:grp|task):/.test(row.source_room_id ?? "") ? row.source_room_id : operations);
-  const shut = rows.find((row) => row.to_id !== deps.hubBotId || deps.isHuman(row.from_id) || answers(row) !== input.roomId);
+  const shut = rows.find((row) => !answersRoom(deps, row, input.roomId));
   if (shut) throw new HubBotFileError("not_allowed", `메시지 #${shut.id}은(는) 이 방의 부탁에 대한 봇 보고가 아닙니다.`, shut.room_id);
   const shown = new Set((deps.db.query(
     "SELECT attachments FROM messages WHERE room_id = ? AND from_id = ? AND id > ? AND attachments IS NOT NULL",
@@ -226,6 +245,7 @@ export function pickReportFiles(deps: HubBotFileDeps, input: PickInput): { files
 export function pickFilesForBot(deps: HubBotFileDeps, input: PickInput & { requesterId: string }): FileRef[] {
   const rows = sourceRows(deps, input.messageIds);
   const shut = !deps.isHuman(input.requesterId) ? rows[0] : rows.find((row) => row.room_id !== input.roomId
+    || isSomeoneElses(deps, row, input.requesterId)
     || !(row.from_id === deps.hubBotId || samePerson(deps, row.from_id, input.requesterId)));
   if (shut) {
     throw new HubBotFileError("not_allowed", `메시지 #${shut.id}의 파일은 전달할 수 없습니다. 부탁한 사람이 이 대화방에 올렸거나 이 방에서 받은 파일만 봇에게 보낼 수 있습니다.`, shut.room_id);

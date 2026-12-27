@@ -135,17 +135,12 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
             topic,
             question,
         } => read_for(&[bot_id], joined([Some(topic.as_str()), Some(question)])),
+        // Nothing here has read a file that goes along, so the person looks first.
         HubBotAction::SendMessageToBot {
-            bot_id,
-            text,
-            file_message_id,
-        } => read_for(
-            &[bot_id],
-            match file_message_id {
-                Some(id) => format!("{text}\n(메시지 #{id}의 첨부 파일을 함께 보냄)"),
-                None => text.clone(),
-            },
-        ),
+            file_message_id: Some(_),
+            ..
+        } => Way::Ask,
+        HubBotAction::SendMessageToBot { bot_id, text, .. } => read_for(&[bot_id], text.clone()),
         // Named bots only: "everyone" can reach a bot at an outside provider.
         HubBotAction::BroadcastMessage { text, bot_ids, .. } if !around.unattended => read_for(
             &bot_ids.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -772,6 +767,16 @@ mod tests {
         ] {
             assert!(guarded_order(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_file_for_a_bot_is_the_persons_to_send() {
+        let alone = |args: Value| way_after("send_message_to_bot", args, false, None);
+        let text = json!({"bot_id": "헌터", "text": "표를 정리해 주세요"});
+        assert!(matches!(alone(text), Way::Read(_)));
+        let with_file =
+            json!({"bot_id": "헌터", "text": "표를 정리해 주세요", "file_message_id": 7});
+        assert_eq!(alone(with_file), Way::Ask);
     }
 
     #[test]

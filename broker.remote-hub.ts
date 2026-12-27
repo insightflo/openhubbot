@@ -24379,6 +24379,8 @@ async function handleDownloadAttachment(id: string, method: string, req: Request
     "Accept-Ranges": "bytes",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
+    // An SVG can carry scripts: it still shows as a picture, but opened by itself it runs none.
+    ...(mime === "image/svg+xml" ? { "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" } : {}),
   };
   const rangeHeader = req.headers.get("Range");
   if (rangeHeader && total > 0) {
