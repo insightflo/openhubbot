@@ -38,6 +38,7 @@ import '../widgets/rich_message_body.dart';
 import '../widgets/typing_dots.dart';
 import '../widgets/voice_settings_sheet.dart';
 import 'board_tab.dart';
+import 'chat_room/quick_tools_needs_you.dart';
 import 'hubbot_ops_sheet.dart';
 import 'hubbot_report_viewer_screen.dart';
 import 'hubbot_settings_sheet.dart';
@@ -5769,19 +5770,17 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               top: 6,
               left: 12,
               right: 12,
+              bottom: 6,
               child: Align(
                 alignment: Alignment.topRight,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 336),
-                  child: _buildQuickToolsPopover(
-                    context,
-                    s: s,
-                    isDark: isDark,
-                    needsYou: hubbot?.needsYouCount ?? 0,
-                    voicePeer: isHubBot
-                        ? hubbot?.toVirtualPeerInfo()
-                        : directPeer,
-                  ),
+                child: _buildQuickToolsPopover(
+                  context,
+                  s: s,
+                  isDark: isDark,
+                  needsYou: hubbot?.needsYouCount ?? 0,
+                  voicePeer: isHubBot
+                      ? hubbot?.toVirtualPeerInfo()
+                      : directPeer,
                 ),
               ),
             ),

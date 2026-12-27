@@ -883,6 +883,46 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["footAction"], "settings")
         self.assertEqual(self._build(0)["needsTitle"], "확인 필요 0건")
 
+    def _approvals(self, approvals: list[dict], needs: int = 0) -> dict:
+        body = (
+            self.NODE_HELPERS
+            + "const displayed = " + json.dumps({"approvals": approvals}) + ";\n"
+            + "const body = buildChatQuickToolsPopover(" + str(needs) + ");\n"
+            + r"""
+const needsBox = findByClass(body, 'cqt-needs');
+const rows = collectByClass(body, 'cqt-approval', []);
+console.log(JSON.stringify({
+  order: needsBox.children.map(node => node.className),
+  boxClass: needsBox.className,
+  title: textOf(findByClass(body, 'cqt-needs-title-lbl')),
+  ids: rows.map(row => row.dataset.cqtApproval),
+  titles: rows.map(row => textOf(findByClass(row, 'cqt-approval-title'))),
+  open: rows.map(row => textOf(findByClass(row, 'cqt-approval-open'))),
+  more: collectByClass(body, 'cqt-approval-more', []).map(textOf),
+  sub: collectByClass(body, 'cqt-needs-sub', []).map(textOf),
+}));
+"""
+        )
+        return _run_node_json(_cqt_program(self.html, body))
+
+    def test_waiting_approvals_come_before_the_optional_tools(self) -> None:
+        rows = [{"id": n, "status": "pending", "title": f"승인 {n}", "requester_alias": "알파"} for n in (1, 2, 3)]
+        result = self._approvals([{"id": 9, "status": "approved", "title": "끝난 일"}, rows[0]], needs=1)
+        self.assertEqual(result["order"], ["cqt-needs-title", "cqt-approval", "cqt-needs-links"])
+        self.assertEqual((result["ids"], result["titles"], result["open"]), (["1"], ["승인 1"], ["열기"]))
+        self.assertEqual((result["more"], result["sub"]), ([], []))
+        # The list of approvals may be newer than the counted number.
+        result = self._approvals(rows, needs=1)
+        self.assertEqual(result["title"], "확인 필요 3건")
+        self.assertEqual(result["ids"], ["1", "2"])
+        self.assertEqual(result["more"], ["승인 1건 더 보기"])
+
+    def test_the_box_is_calm_and_honest_when_nothing_waits(self) -> None:
+        result = self._approvals([])
+        self.assertEqual(result["boxClass"], "cqt-needs is-clear")
+        self.assertEqual(result["sub"], ["지금 확인하실 일이 없습니다."])
+        self.assertEqual(result["ids"], [])
+
     def test_popover_build_has_zero_html_writers_and_no_emoji(self) -> None:
         tree = self._build(2)["tree"]
 

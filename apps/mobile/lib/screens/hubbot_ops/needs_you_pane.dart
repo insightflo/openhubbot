@@ -108,7 +108,7 @@ class HubBotNeedsYouPane extends StatelessWidget {
               needsUser: true,
               children: [
                 for (final item in briefing.approvalItems)
-                  _ActionRow(
+                  HubBotActionRow(
                     rowKey: ValueKey('hubbot-ops-approval-item-${item.id}'),
                     title: item.title,
                     subtitle: [
@@ -135,7 +135,7 @@ class HubBotNeedsYouPane extends StatelessWidget {
               needsUser: true,
               children: [
                 for (final item in stalledItems)
-                  _ActionRow(
+                  HubBotActionRow(
                     rowKey: ValueKey('hubbot-ops-stalled-item-${item.id}'),
                     title: item.title,
                     subtitle: _stalledSubtitle(item),
@@ -363,13 +363,15 @@ class _Section extends StatelessWidget {
 
 /// A row that waits for the user. The whole row is the `>= 48dp` target; the
 /// filled button inside shows where to press.
-class _ActionRow extends StatelessWidget {
-  const _ActionRow({
+class HubBotActionRow extends StatelessWidget {
+  const HubBotActionRow({
+    super.key,
     required this.rowKey,
     required this.title,
     required this.subtitle,
     required this.openLabel,
     required this.onTap,
+    this.surface,
   });
 
   final Key rowKey;
@@ -378,14 +380,18 @@ class _ActionRow extends StatelessWidget {
   final String openLabel;
   final VoidCallback? onTap;
 
+  /// Set where the row stands on a coloured box, so that the tint stays teal.
+  final Color? surface;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final tint = cs.primary.withValues(alpha: isDark ? 0.10 : 0.06);
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Material(
-        color: cs.primary.withValues(alpha: isDark ? 0.10 : 0.06),
+        color: surface == null ? tint : Color.alphaBlend(tint, surface!),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.md),
           side: BorderSide(color: cs.primary.withValues(alpha: 0.7)),

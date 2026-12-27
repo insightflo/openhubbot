@@ -1336,49 +1336,6 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
     _mutate(() => _quickToolsOpen = !_quickToolsOpen);
   }
 
-  Widget _quickToolsSmallButton({
-    required Key buttonKey,
-    required String label,
-    required bool isDark,
-    required Color fg,
-    required VoidCallback onTap,
-  }) {
-    return Material(
-      color: isDark ? const Color(0x1FFFFFFF) : Colors.white,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: InkWell(
-        key: buttonKey,
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        onTap: onTap,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 34),
-          alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            border: Border.all(
-              color: AppColors.docAmber.withValues(alpha: isDark ? 0.38 : 0.3),
-              width: 1,
-            ),
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 11.5,
-              height: 1.15,
-              fontWeight: FontWeight.w700,
-              letterSpacing: -0.1,
-              color: fg,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _quickToolTile(
     ({
       IconData icon,
@@ -1469,9 +1426,6 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
     final ink = isDark ? const Color(0xFFEBF1FA) : const Color(0xFF111827);
     final muted = isDark ? const Color(0xFF9FB0C7) : const Color(0xFF64748B);
     final accent = isDark ? AppColors.teal : AppColors.docBlue;
-    final needsBg = isDark ? const Color(0x29F59E0B) : const Color(0xFFFFF7E8);
-    final amberFg = isDark ? const Color(0xFFFBD28A) : const Color(0xFF8A5A00);
-    final amberBody = isDark ? const Color(0xFFD9C7A6) : const Color(0xFF7A5210);
 
     void run(VoidCallback action) {
       _closeQuickTools();
@@ -1587,237 +1541,166 @@ extension _ChatRoomBannersAndChrome on _ChatRoomScreenState {
       ],
     );
 
-    return Material(
-      key: const ValueKey('chat-quick-tools-popover'),
-      color: surface,
-      elevation: 10,
-      shadowColor: Colors.black.withValues(alpha: 0.18),
-      borderRadius: BorderRadius.circular(AppRadius.card),
-      clipBehavior: Clip.antiAlias,
-      child: Container(
-        width: double.infinity,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(AppRadius.card),
-          border: Border.all(color: hairline, width: 1),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 4, 0),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      s.t('알림 및 빠른 도구', 'Alerts & quick tools'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        height: 1.2,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.2,
-                        color: ink,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    key: const ValueKey('chat-quick-tools-close-btn'),
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints(
-                      minWidth: 40,
-                      minHeight: 40,
-                    ),
-                    tooltip: s.t('닫기', 'Close'),
-                    icon: Icon(Icons.close_rounded, size: 17, color: muted),
-                    onPressed: _closeQuickTools,
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-              child: Container(
-                key: const ValueKey('chat-quick-tools-needs-you'),
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
-                decoration: BoxDecoration(
-                  color: needsBg,
-                  borderRadius: BorderRadius.circular(AppRadius.md),
-                  border: Border.all(
-                    color: AppColors.docAmber.withValues(
-                      alpha: isDark ? 0.3 : 0.22,
-                    ),
-                    width: 1,
-                  ),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 336),
+      child: Material(
+        key: const ValueKey('chat-quick-tools-popover'),
+        color: surface,
+        elevation: 10,
+        shadowColor: Colors.black.withValues(alpha: 0.18),
+        borderRadius: BorderRadius.circular(AppRadius.card),
+        clipBehavior: Clip.antiAlias,
+        child: Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadius.card),
+            border: Border.all(color: hairline, width: 1),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 4, 0),
+                child: Row(
                   children: [
-                    Row(
-                      children: [
-                        Icon(
-                          needsYou > 0
-                              ? Icons.notifications_active_rounded
-                              : Icons.check_circle_outline_rounded,
-                          size: 14,
-                          color: amberFg,
+                    Expanded(
+                      child: Text(
+                        s.t('알림 및 빠른 도구', 'Alerts & quick tools'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14,
+                          height: 1.2,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          color: ink,
                         ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            needsYou > 0
-                                ? s.t(
-                                    '확인 필요 $needsYou건',
-                                    '$needsYou need you',
-                                  )
-                                : s.t('확인 필요 없음', 'Nothing needs you'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              height: 1.2,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                              color: amberFg,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      s.t(
-                        '승인·멈춤 작업이 기다리고 있습니다.',
-                        'Approvals and blocked tasks are waiting.',
-                      ),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        height: 1.35,
-                        fontWeight: FontWeight.w500,
-                        color: amberBody,
                       ),
                     ),
-                    const SizedBox(height: 9),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _quickToolsSmallButton(
-                            buttonKey: const ValueKey(
-                              'chat-quick-tools-scan-btn',
-                            ),
-                            label: s.t('지금 점검', 'Scan now'),
-                            isDark: isDark,
-                            fg: amberFg,
-                            onTap: () => run(
-                              () => _triggerLiveHubBotScan(s),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: _quickToolsSmallButton(
-                            buttonKey: const ValueKey(
-                              'chat-quick-tools-ops-btn',
-                            ),
-                            label: s.t('규칙·미션', 'Rules'),
-                            isDark: isDark,
-                            fg: amberFg,
-                            onTap: () => run(
-                              () => unawaited(
-                                showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+                    IconButton(
+                      key: const ValueKey('chat-quick-tools-close-btn'),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 40,
+                        minHeight: 40,
+                      ),
+                      tooltip: s.t('닫기', 'Close'),
+                      icon: Icon(Icons.close_rounded, size: 17, color: muted),
+                      onPressed: _closeQuickTools,
                     ),
                   ],
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    s.t('빠른 도구', 'Quick tools'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      height: 1.2,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.1,
-                      color: muted,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  row(0),
-                  const SizedBox(height: 4),
-                  row(4),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  key: const ValueKey('chat-quick-tools-settings-btn'),
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  onTap: () => run(
-                    () => unawaited(
-                      showHubBotSettingsSheet(context, widget.controller),
-                    ),
-                  ),
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 36),
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 6,
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            s.t(
-                              '알림 및 도구 설정',
-                              'Alerts & tools settings',
+              // Scrolls when approvals, a large font or the keyboard leave no room.
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                        child: QuickToolsNeedsYou(
+                          key: const ValueKey('chat-quick-tools-needs-you'),
+                          strings: s,
+                          needsYouCount: needsYou,
+                          approvals: widget.controller.pendingApprovals,
+                          onOpenApproval: (approval) => run(
+                            () => _openRoomFromHubBotOps(
+                              approval.sourceRoomId,
+                              approvalId: approval.id,
                             ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              height: 1.2,
-                              fontWeight: FontWeight.w700,
-                              color: accent,
+                          ),
+                          onScan: () => run(() => _triggerLiveHubBotScan(s)),
+                          onOpenOps: () => run(
+                            () => unawaited(
+                              showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps),
                             ),
                           ),
                         ),
-                        const SizedBox(width: 1),
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 16,
-                          color: accent,
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              s.t('빠른 도구', 'Quick tools'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                height: 1.2,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.1,
+                                color: muted,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            row(0),
+                            const SizedBox(height: 4),
+                            row(4),
+                          ],
                         ),
-                      ],
-                    ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            key: const ValueKey('chat-quick-tools-settings-btn'),
+                            borderRadius: BorderRadius.circular(AppRadius.sm),
+                            onTap: () => run(
+                              () => unawaited(
+                                showHubBotSettingsSheet(context, widget.controller),
+                              ),
+                            ),
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 36),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 6,
+                              ),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      s.t(
+                                        '알림 및 도구 설정',
+                                        'Alerts & tools settings',
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        height: 1.2,
+                                        fontWeight: FontWeight.w700,
+                                        color: accent,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 1),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 16,
+                                    color: accent,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
