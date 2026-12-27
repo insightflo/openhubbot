@@ -7,12 +7,14 @@ Bot names here are arbitrary: the check must work on any hub.
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 import unittest
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
 from tests.test_hubbot_ops import HubBotOpsTestCase, _wait_for
@@ -69,7 +71,9 @@ def verdict(name: str, reason: str = "보고에 근거가 있음", ask: dict[str
     return {"verdict": name, "reason": reason, "ask": ask}
 
 
-class TaskStatusCheckTests(HubBotOpsTestCase):
+class TaskStatusCheckCase(HubBotOpsTestCase):
+    extra_env: dict[str, str] = {}
+
     def setUp(self) -> None:
         self.engine = EngineMock()
         self.addCleanup(self.engine.close)
@@ -77,6 +81,7 @@ class TaskStatusCheckTests(HubBotOpsTestCase):
             "HUBBOT_RUST_URL": self.engine.base_url,
             "PEERS_TASK_STATUS_CHECK_INTERVAL_MS": "50",
             "PEERS_TASK_STATUS_CHECK_SETTLE_MS": "0",
+            **self.extra_env,
         }
         super().setUp()
         self.human = self.create_peer("Owner", role="human")
@@ -145,6 +150,8 @@ class TaskStatusCheckTests(HubBotOpsTestCase):
         rows = self.sqlite_all("SELECT id, text, room_id FROM messages WHERE from_id = 'hubbot' AND to_id = ? ORDER BY id", (bot,))
         return [{"id": r[0], "text": r[1], "room_id": r[2]} for r in rows]
 
+
+class TaskStatusCheckTests(TaskStatusCheckCase):
     # -- the last schedule ends ---------------------------------------------
 
     def test_work_that_goes_on_stays_in_progress_until_it_is_finished(self) -> None:
@@ -486,6 +493,77 @@ class RealEngineTests(HubBotOpsTestCase):
                   description="the task reaches review")
         updates = self.sqlite_one("SELECT updates_json FROM tasks WHERE id = ?", (task_id,))[0]
         self.assertIn("근거: 결과를 보고함", updates)
+
+
+class TriggerWritesCountedTests(TaskStatusCheckCase):
+    """Bun before 1.4 adds the rows a trigger wrote to `changes`.
+
+    A hub on such a Bun answered every status change of a task with a 409, so
+    "Yes, mark done" never went through. The preload counts that way on any Bun.
+    """
+
+    extra_env = {"BUN_OPTIONS": f"--preload={Path(__file__).parent / 'fixtures' / 'count_trigger_writes.ts'}"}
+
+    def patch(self, task_id: int, **body: Any) -> tuple[int, dict[str, Any]]:
+        return self.request("PATCH", f"/api/tasks/{task_id}", body)
+
+    def finished_routine(self) -> int:
+        """A daily routine's round that HubBot found finished: it waits for a person."""
+        self.engine.judge = lambda _t: verdict("finished", "이번 회차를 마쳤다고 보고함")
+        task_id, schedule_id = self.task_with_schedule("매일 루틴", created_by="hubbot")
+        self.close(schedule_id)
+        self.wait_status(task_id, "review")
+        return task_id
+
+    def test_the_preload_counts_trigger_writes(self) -> None:
+        script = """
+          import { Database } from "bun:sqlite";
+          const db = new Database(":memory:");
+          db.run("CREATE TABLE t (id INTEGER, a TEXT, b TEXT)");
+          db.run("INSERT INTO t VALUES (1, '', '')");
+          db.run("CREATE TRIGGER x AFTER UPDATE OF a ON t BEGIN UPDATE t SET b = 'z' WHERE id = NEW.id; END");
+          console.log(db.run("UPDATE t SET a = 'y' WHERE id = ?", [1]).changes);
+        """
+        out = subprocess.run(["bun", "-e", script], env=self.env, capture_output=True, text=True, timeout=20, check=True)
+        self.assertEqual(out.stdout.strip(), "2")
+
+    def test_a_person_marks_a_waiting_task_done(self) -> None:
+        """What the app's "Yes, mark done" and the web's confirm button send."""
+        task_id = self.finished_routine()
+        code, payload = self.patch(task_id, status="done")
+        self.assertEqual(code, 200, payload)
+        task = self.task(task_id)
+        self.assertEqual(task["status"], "done")
+        self.assertIsNotNone(task["completed_at"])
+
+    def test_every_status_change_goes_through_once(self) -> None:
+        task_id = int(self.create_task("업무", [self.worker], status="in_progress", open_room=False)["id"])
+        for status in ("review", "done", "in_progress", "queued"):
+            before = self.task(task_id)["version"]
+            code, payload = self.patch(task_id, status=status)
+            self.assertEqual((code, payload.get("status")), (200, status), payload)
+            self.assertEqual(self.task(task_id)["version"], before + 1)
+
+    def test_a_stale_version_is_still_refused(self) -> None:
+        task_id = self.finished_routine()
+        version = self.task(task_id)["version"]
+        code, payload = self.patch(task_id, status="done", expected_version=version - 1)
+        self.assertEqual((code, payload.get("error")), (409, "version_conflict"))
+        self.assertEqual(self.task(task_id)["status"], "review")
+        self.assertEqual(self.patch(task_id, status="done", expected_version=version)[0], 200)
+
+    def test_a_bot_still_cannot_mark_it_done(self) -> None:
+        task_id = self.finished_routine()
+        code, payload = self.patch(task_id, status="done", by=self.worker)
+        self.assertEqual((code, payload.get("error")), (403, "ceo_confirmation_required"))
+
+    def test_hubbots_own_move_is_recorded_as_its_own(self) -> None:
+        task_id = self.finished_routine()
+        self.wait_state(task_id, "idle")
+        self.assertEqual(
+            self.sqlite_one("SELECT status_changed_by FROM tasks WHERE id = ?", (task_id,))[0], "hubbot")
+        self.settle()
+        self.assertEqual(len(self.looks(task_id)), 1)
 
 
 if __name__ == "__main__":

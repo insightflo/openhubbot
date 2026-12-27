@@ -12567,7 +12567,9 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
       ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id]
       : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
-    if (Number(writeResult.changes) !== 1) {
+    // 0 is the conflict. Bun before 1.4 also counts the rows a trigger wrote
+    // (tasks_status_changed), so a status change that went through reads as 2.
+    if (Number(writeResult.changes) < 1) {
       const currentRow = getTaskById(id);
       if (!currentRow) throw new PeerNotFoundError(`Task ${id} not found`);
       throw new VersionConflictError(committedRowVersion(currentRow), toTaskPublic(currentRow));
@@ -16483,7 +16485,7 @@ function markTaskInProgressOnDelivery(taskId: number, msgId: number, actorId: st
   const nextRevision = (Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1) + 1;
   db.transaction(() => {
     const updated = db.run("UPDATE tasks SET status = 'in_progress', updated_at = ?, revision = ?, version = version + 1 WHERE id = ? AND status = 'queued'", [now, nextRevision, taskId]);
-    if (Number(updated.changes) === 1) {
+    if (Number(updated.changes) >= 1) {
       insertActivityEvent({
         kind: "task",
         objectKey: objectThreadKey("task", taskId),

@@ -426,7 +426,8 @@ export function createTaskStatusCheckModule(deps: TaskStatusCheckDeps) {
           WHERE id = ?4 AND version = ?5`,
         [status, updates, touch ? now : task.updated_at, task.id, Number(task.version ?? 1)],
       );
-      if (Number(written.changes) !== 1) return false;
+      // Bun before 1.4 counts the trigger's write too, so a success may read as 2.
+      if (Number(written.changes) < 1) return false;
       db.run("UPDATE tasks SET status_changed_by = ? WHERE id = ? AND status_changed_by IS NULL AND ? != ?",
         [deps.hubBotId, task.id, status, task.status]);
       if (task.status === "done") {
