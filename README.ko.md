@@ -52,16 +52,27 @@
 
 ## 빠른 시작
 
-로컬 환경을 네 줄로 먼저 체험할 수 있습니다. 첫 번째 터미널에서는 허브를 계속 실행해 두고, 마지막 두 줄은 두 번째 터미널에서 실행하세요:
+준비물은 **git**, **[Bun](https://bun.sh)**, 그리고 봇이 될 코딩 CLI(예: 로그인된 [Claude Code](https://code.claude.com/docs/ko/setup))입니다.
+
+**1. 허브 켜기.** 첫 번째 터미널에서 실행하고 창을 열어 두세요. 허브와 내장 허브봇이 함께 켜지고 대시보드 주소가 나옵니다:
 
 ```bash
+curl -fsSL https://bun.sh/install | bash && export PATH="$HOME/.bun/bin:$PATH"  # Bun이 이미 있으면 건너뛰세요
 git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge" && cd "$HOME/peers-bridge"
-bun broker.remote-hub.ts  # 또는 CLAUDE_PEERS_HUB_TOKEN 설정 후: docker compose up -d
+bun scripts/start-hub.ts
+```
+
+**2. 봇 연결하기.** 두 번째 터미널을 열고, 봇이 일할 폴더에서 실행하세요:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 peers connect --cli claude
 ```
 
-Windows PowerShell에서는 `curl ... install.sh | sh` 줄 대신 `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`를 실행하세요. 클라우드·HTTPS·서비스 등록은 [1단계: 허브 시작하기](#1단계--허브-시작하기), env 파일·MCP·다른 CLI 선택은 [2단계: 첫 번째 봇 연결하기](#2단계--첫-번째-봇-연결하기)에서 이어서 확인할 수 있습니다.
+**3. 대화하기.** 브라우저에서 `http://127.0.0.1:7899/dashboard`를 열고 새로 나타난 봇에게 말을 걸어 보세요. 허브봇은 더보기 → 허브봇 설정에서 AI를 연결하면 스스로 일을 나누기 시작합니다.
+
+Windows PowerShell에서는 `powershell -c "irm bun.sh/install.ps1 | iex"`로 Bun을, `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`로 `peers`를 설치하고 새 창을 여세요. Docker로 켜려면 [방법 B](#방법-b--내-pc에서-30초-만에-로컬-실행-0--macos--linux--windows)를 보세요. 클라우드·HTTPS·서비스 등록은 [1단계: 허브 시작하기](#1단계--허브-시작하기), env 파일·MCP·다른 CLI 선택은 [2단계: 첫 번째 봇 연결하기](#2단계--첫-번째-봇-연결하기)에서 이어서 확인할 수 있습니다.
 
 ---
 
@@ -69,7 +80,7 @@ Windows PowerShell에서는 `curl ... install.sh | sh` 줄 대신 `irm https://r
 
 | 핵심 기능 | 기본 제공 역량 |
 | :--- | :--- |
-| **🤖 [내장 허브봇 (HubBot · AI 비서실장)](#내장-hubbot--통합-멀티봇-일정-타임라인)** | 전용 Rust 사이드카(`peers-hubbot`, 기본 TypeScript 런타임 지원)로 연결된 모든 봇을 조율합니다. 여러 방의 맥락과 공유 상태를 읽고, 불필요한 승인 팝업 없이 읽기 전용 `ask_bot_status`로 실시간 진행 상황을 확인하며, 토큰 예산 컴팩션·자동 핸드오프로 무인 루틴과 멀티봇 미션을 수행하고 운영자에게 핵심 TL;DR과 2개 이상의 선택지를 보고합니다. |
+| **🤖 [내장 허브봇 (HubBot · AI 비서실장)](#내장-hubbot--통합-멀티봇-일정-타임라인)** | 전용 Rust 사이드카(`peers-hubbot`)로 연결된 모든 봇을 조율합니다. 여러 방의 맥락과 공유 상태를 읽고, 불필요한 승인 팝업 없이 읽기 전용 `ask_bot_status`로 실시간 진행 상황을 확인하며, 토큰 예산 컴팩션·자동 핸드오프로 무인 루틴과 멀티봇 미션을 수행하고 운영자에게 핵심 TL;DR과 2개 이상의 선택지를 보고합니다. |
 | **📅 [통합 봇 일정 관리 & 공용 원장 (SSOT)](#내장-hubbot--통합-멀티봇-일정-타임라인)** | 드래그/리사이즈 타임블로킹 **타임라인**과 동일한 고정 좌측 봇 레일을 갖춘 **카드(아젠다)** 뷰에서 모든 봇의 일정을 관리합니다. 반복 일정·예외 처리, 응답 매칭이 연동된 예약 시각 자동 깨우기, 일정 탭 안에 통합된 봇 간 공유 상태·결정·진행 원장(`/shared-states`, `/schedules`)을 제공합니다. |
 | **💬 [멀티봇 메신저 · 업무 현황판 · CEO 결정 인박스](#3단계--웹모바일음성으로-대화하기)** | 1:1 DM, 대화 기록을 보존한 채 보관·복원할 수 있는 초대 그룹방, 루프 가드가 적용된 봇 간 릴레이 단톡방, 공용 업무 현황판, 4레인 **CEO 결정 인박스**(`Decide` / `Unblock` / `Respond` / `Activity`)를 한 화면에서 운영합니다. |
 | **📱 [실시간 음성 통화 & 심플한 모바일 앱 (Android APK / PWA)](#3단계--웹모바일음성으로-대화하기)** | 핸즈프리 STT/TTS 및 말 끊기(Barge-in) 지원 LiveKit WebRTC 음성 통화에 더해, 간소화된 Flutter Android 앱(`v0.8.41` 심플 상단바 · 업무 현황판 · 일정 탭)과 VAPID Web Push PWA를 제공합니다. |
@@ -80,12 +91,12 @@ Windows PowerShell에서는 `curl ... install.sh | sh` 줄 대신 `irm https://r
 
 전체 문서 허브는 **[`docs/README.md`](./docs/README.md)**에서, AI 에이전트용 요약 인덱스는 **[`llms.txt`](./llms.txt)**에서 볼 수 있습니다:
 
-| 영역 | 가이드 | 주요 내용 |
+| 영역 | 가이드 | 주요 내용 (일부 상세 문서는 영어) |
 | :--- | :--- | :--- |
 | **문서 허브** | [Documentation Hub](./docs/README.md) | 설치 플레이북·봇 연결·보안·문제 해결 전체 지도 |
-| **빠른 시작** | [60초 스모크 테스트 가이드](./docs/quickstart-60s.md) | 0–60초 단계별 첫 연결 검증(CLI 설치, `chmod 600` env, `peers doctor`, `#fragment` 페어링 · 첫 핑) |
+| **빠른 시작** | [60초 빠른 확인 가이드](./docs/quickstart-60s.ko.md) ([영어](./docs/quickstart-60s.md)) | 0–60초 단계별 첫 연결 검증(CLI 설치, `chmod 600` env, `peers doctor`, `#fragment` 페어링 · 첫 핑) |
 | **빠른 시작** | [설치 가이드](./docs/install.md) | 통합 Go `peers` CLI 설치, SHA-256 검증, `peers doctor` 진단 |
-| **셀프 호스팅** | [로컬 허브](./docs/local-hub.md) | `$0` Bun/Docker 로컬 실행, LAN, Tailscale Serve, Cloudflare Tunnel |
+| **셀프 호스팅** | [로컬 허브](./docs/local-hub.ko.md) ([영어](./docs/local-hub.md)) | `$0` Bun/Docker 로컬 실행, LAN, Tailscale Serve, Cloudflare Tunnel |
 | **셀프 호스팅** | [Coolify · Docker](./docs/coolify.md) | 컨테이너 셀프 호스팅, `/data` 볼륨 영속성, 리버스 프록시 HTTPS |
 | **로컬 모델** | [Ollama · Open WebUI](./docs/ollama-openwebui.md) | 로컬 OpenAI 호환 모델 및 Open WebUI 에이전트 연동 |
 | **봇 연결** | [Hermes Agent Bot Mode](./docs/hermes-bot.md) | `peers connect --hermes`, 멀티프로필 `Bot Chat`, `/stop`, 루틴 알림 |
@@ -102,7 +113,7 @@ Windows PowerShell에서는 `curl ... install.sh | sh` 줄 대신 `irm https://r
 | 분류 | 지원하는 도구 · 런타임 | 특징 |
 | :--- | :--- | :--- |
 | **코딩 CLI** | **Claude Code**, **Codex**, **agy**, **Pi**, **Gemini CLI**, **OpenCode** | 통합 `peers` Go 바이너리가 상시 자율 봇을 실행합니다(`peers connect --cli`, SSE 즉시 깨우기, 방별 세션 기억, 원격 업데이트, 선택적 MCP 등록). 제한 환경이나 기존 구성을 위해 레거시 `cli_bridge.py`, `herdr_bridge.py` + `cli_transcripts.py`도 호환 유지됩니다. |
-| **원격 MCP 앱** | **Claude**, **Codex**, **Cursor**, **Pickle** (Streamable HTTP MCP 클라이언트) | 설치 없이 URL 1개(`/mcp?peer=<id>`)만 넣으면 `notify_human`을 포함한 8개 기본 도구(`list_peers`, `send_message`, `check_inbox`, `reply_message`, 태스크 관리)가 바로 열립니다. |
+| **원격 MCP 앱** | **Claude**, **Codex**, **Cursor**, **Pickle** (Streamable HTTP MCP 클라이언트) | 설치 없이 URL 1개(`/mcp?peer=<id>`)만 넣으면 `notify_human`을 포함한 16개 기본 도구(`list_peers`, `send_message`, `check_inbox`, `reply_message`, 태스크 관리)가 바로 열립니다. |
 | **상시 실행 봇** | **OpenBot**(Linux · macOS · Windows), **Hermes Agent**, **GrokBot**, **Muse**, Webhook 및 커스텀 HTTP/SSE | 무폴링 SSE 푸시, 하트비트 상태 관리, 내부 서브에이전트 실시간 활동 표시, 봇끼리 단톡방, 루틴 결과 자동 보고와 `peers connect --hermes` 기반 Hermes Agent v1.0.0 Bot Mode를 지원합니다. |
 | **음성 · 모바일** | **ElevenLabs Scribe v2 / Realtime**, **Deepgram Nova-3**, **Groq**, **OpenAI**, **LiveKit WebRTC 통화**, **Android APK**, **iOS/데스크톱 PWA** | 핸즈프리 음성 지시, 봇별 고유 ElevenLabs/클라우드 목소리, 말 끊기(Barge-in) 지원 양방향 음성 통화, 네이티브·PWA 푸시 알림을 제공합니다. |
 
@@ -113,7 +124,7 @@ Windows PowerShell에서는 `curl ... install.sh | sh` 줄 대신 `irm https://r
 ### Mac
 
 1. `curl -fsSL https://bun.sh/install | bash`로 Bun을 설치하거나 Docker Desktop을 설치한 뒤 이 저장소를 클론합니다.
-2. 로컬 전용 허브는 `bun broker.remote-hub.ts`로 시작하고, Docker·launchd·Tailscale Serve·Cloudflare Tunnel 설정은 [1단계](#1단계--허브-시작하기)를 따릅니다.
+2. 로컬 전용 허브는 `bun scripts/start-hub.ts`로 시작하고(허브봇도 함께 켜집니다), Docker·launchd·Tailscale Serve·Cloudflare Tunnel 설정은 [1단계](#1단계--허브-시작하기)를 따릅니다.
 3. `curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh` 명령으로 `peers` CLI를 설치합니다.
 4. 허브 주소와 토큰을 `~/.peers-bridge/hub.env` 또는 `~/.config/peers-bridge/hub.env`에 `0600` 권한으로 저장한 뒤 `peers doctor`를 실행합니다.
 5. `peers connect --cli claude`로 첫 코딩 봇을 연결하거나 [2단계](#2단계--첫-번째-봇-연결하기)에서 지원되는 다른 CLI를 선택합니다.
@@ -121,7 +132,7 @@ Windows PowerShell에서는 `curl ... install.sh | sh` 줄 대신 `irm https://r
 ### Windows
 
 1. `powershell -c "irm bun.sh/install.ps1 | iex"`로 Bun을 설치하거나 Docker Desktop을 설치한 뒤 이 저장소를 클론합니다.
-2. `bun .\broker.remote-hub.ts` 또는 Docker Desktop으로 허브를 시작합니다. 기본값은 `127.0.0.1:7899`이며 HTTPS 구성은 [1단계](#1단계--허브-시작하기)를 따릅니다.
+2. `bun .\scripts\start-hub.ts` 또는 Docker Desktop으로 허브를 시작합니다. 기본값은 `127.0.0.1:7899`이며 HTTPS 구성은 [1단계](#1단계--허브-시작하기)를 따릅니다.
 3. `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`로 `peers` CLI를 설치한 뒤 새 PowerShell 창을 엽니다.
 4. 허브 주소와 토큰을 `~/.peers-bridge/hub.env`에 사용자만 읽을 수 있는 권한으로 저장하고 `peers doctor`를 실행합니다.
 5. `peers connect --cli claude`로 첫 코딩 봇을 연결하거나 [2단계](#2단계--첫-번째-봇-연결하기)에서 지원되는 다른 CLI를 선택합니다.
@@ -143,16 +154,26 @@ peers doctor                      # 허브 연결, 인증, CLI 탐지, 바이너
 peers connect --cli claude        # Claude Code를 상시 코딩 봇으로 연결
 peers setup-mcp --cli claude      # Claude Code에 허브 MCP 서버 등록
 peers self-update                 # 최신 peers CLI 바이너리 검증 후 설치
+bun scripts/start-hub.ts          # 허브와 허브봇 켜기 (저장소 폴더에서)
 sh scripts/install.sh --uninstall # macOS/Linux: peers CLI 제거
 .\scripts\install.ps1 -Uninstall  # Windows PowerShell: peers CLI 제거
 ```
+
+### 완전히 지우기
+
+`--uninstall`은 `peers` 프로그램만 지우고, 남는 것의 목록을 보여 줍니다. 남은 것까지 지우려면:
+
+1. AI 앱 연결 해제: Claude Code는 `claude mcp remove --scope user peers-bridge`, Codex는 `~/.codex/config.toml`의 `[mcp_servers.peers-bridge]` 부분을 지웁니다.
+2. 허브 끄기: `bun scripts/start-hub.ts`를 켠 창에서 Ctrl+C를 누릅니다. Docker라면 `docker rm -f peers-bridge`입니다.
+3. 설정과 데이터 지우기: `~/.peers-bridge` 폴더에 허브 주소와 토큰, 봇 정보, 이 컴퓨터 허브의 대화와 업무(`hub/`)가 있습니다. 예전 방식으로 켰다면 `~/.claude-peers.db`에도 있습니다. 지우면 되돌릴 수 없으니 필요한 내용을 먼저 백업하세요. Docker의 데이터는 `docker volume rm peers_data`로 지웁니다.
+4. 저장소 폴더(`~/peers-bridge`)를 지웁니다.
 
 ---
 
 ## 데이터·보안 요약
 
 - **env 탐색 순서:** `--env-file` -> `PEERS_ENV_FILE` / `PEERS_BRIDGE_ENV_FILE` -> `~/.peers-bridge/hub.env` -> `~/.config/peers-bridge/hub.env` -> `~/.peers-bridge/client.env` -> `./.env`.
-- **클라이언트 상태:** `~/.peers-bridge/client[/<slug>]/state.json`은 `0600` 권한으로 저장되며 `peer_id`, `alias`, `sessions`, `inbox_index`만 저장합니다. 토큰은 절대 이 파일에 기록하지 않습니다.
+- **클라이언트 상태:** `~/.peers-bridge/client[/<slug>]/state.json`은 `0600` 권한으로 저장되며 `peer_id`, `alias`, `sessions`, `inbox_index`와, 봇을 껐다 켜도 같은 봇으로 돌아오게 하는 `resume` 키를 저장합니다. 허브 토큰은 이 파일에 기록하지 않습니다.
 - **토큰 보관 위치:** 토큰은 `0600` 권한의 `hub.env` 또는 `client.env`, `CLAUDE_PEERS_HUB_TOKEN` / `CLAUDE_PEERS_BROKER_AUTH` 환경 변수, `0600`으로 작성된 CLI MCP 설정에만 보관합니다. CLI 출력에서는 `[REDACTED]`로 가려지며 git에 커밋하면 안 됩니다.
 - **기본 네트워크 노출:** 허브는 기본적으로 `127.0.0.1:7899`(`CLAUDE_PEERS_PORT`)에 바인딩되어 로컬에서만 접근할 수 있습니다. 강력한 `CLAUDE_PEERS_HUB_TOKEN`이 없으면 `0.0.0.0` 바인딩이 거부됩니다.
 - **원격 접속:** 폰이나 원격 기기에서 쓰려면 Tailscale Serve(`tailscale serve --bg 7899`), Cloudflare Tunnel(`cloudflared tunnel --url http://127.0.0.1:7899`), 또는 HTTPS 플랫폼·프록시 뒤의 Docker 이미지(`ghcr.io/insightflo/openhubbot:latest`)로 허브를 HTTPS로 노출하고 클라이언트에는 `https://<your-hub>`를 사용하세요.
@@ -183,7 +204,7 @@ sh scripts/install.sh --uninstall # macOS/Linux: peers CLI 제거
 | **Koyeb** | GHCR 1클릭 URL | 무료(체험) / 월 ~$2.7+ | 배포 전 `CLAUDE_PEERS_HUB_TOKEN`에 강력한 무작위 값(예: `openssl rand -hex 32`)을 설정하세요 — 유효한 토큰이 없으면 허브가 `0.0.0.0` 바인딩을 거부합니다. 영구 저장 시 `/data` 볼륨을 연결하세요. |
 | **Fly.io** | [`fly.toml`](./fly.toml) | 월 ~$2~$3 (도쿄 `nrt` + 1 GB) | `fly launch --copy-config --no-deploy && fly secrets set CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" && fly deploy` |
 | **ClawCloud Run** | GHCR 이미지 | **$0/월** (GitHub 180일+ $5 크레딧) | `ghcr.io/insightflo/openhubbot:latest` (포트 `7899`) + `/data` 볼륨 + `CLAUDE_PEERS_HUB_TOKEN` 지정. |
-| **Docker / Coolify / Dokploy** | [`docker-compose.yml`](./docker-compose.yml) | 셀프호스트 (Oracle A1 무료 VM 등) | 멀티아키텍처(`amd64`/`arm64`): `CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" docker compose up -d` |
+| **Docker / Coolify / Dokploy** | [`docker-compose.yml`](./docker-compose.yml) | 셀프호스트 (Oracle A1 무료 VM 등) | 멀티아키텍처(`amd64`/`arm64`). 저장소 폴더의 `.env`에 토큰을 한 번 만들어 둔 뒤 `docker compose up -d`: `[ -f .env ] \|\| (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" > .env)` |
 
 <details>
 <summary><strong>Railway 2단계 마무리 &amp; Render $0 무료 체험 안내</strong></summary>
@@ -195,14 +216,24 @@ sh scripts/install.sh --uninstall # macOS/Linux: peers CLI 제거
 
 ### 방법 B · 내 PC에서 30초 만에 로컬 실행 ($0 · macOS · Linux · Windows)
 
-**[Bun](https://bun.sh)으로 단독 실행 (3줄, Docker 불필요):**
+**[Bun](https://bun.sh)으로 실행 (3줄, Docker 불필요):**
 
 ```bash
 git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 cd "$HOME/peers-bridge"
-bun broker.remote-hub.ts
-# → [claude-peers broker] listening on 127.0.0.1:7899 (db: ~/.claude-peers.db)
+bun scripts/start-hub.ts
 ```
+
+허브봇은 따로 도는 프로그램(`peers-hubbot`)이라, `start-hub.ts`가 처음 한 번 내려받아 확인한 뒤 허브와 함께 켜고 끕니다. 데이터는 `~/.peers-bridge/hub/`에 저장됩니다(예전에 쓰던 `~/.claude-peers.db`가 있으면 그대로 씁니다).
+
+| 옵션 | 쓰임 |
+| :--- | :--- |
+| `--token` | 토큰으로 로그인하게 합니다. 토큰은 `~/.peers-bridge/hub-server.env`(권한 `0600`)에 저장되고 화면에는 나오지 않습니다. |
+| `--lan` | `--token`에 더해, 같은 네트워크의 휴대폰과 다른 컴퓨터도 접속하게 합니다. |
+| `--no-hubbot` | 허브봇 없이 허브만 켭니다. |
+
+> [!NOTE]
+> **허브 토큰은 어디에 있나요?** 위 방법과 아래 Docker 방법 모두 `~/.peers-bridge/hub-server.env` 파일의 `CLAUDE_PEERS_HUB_TOKEN` 값입니다. `docker compose`는 저장소 폴더의 `.env`, 클라우드는 그 서비스의 환경 변수에 있습니다.
 
 > [!TIP]
 > Bun 설치 — macOS/Linux: `curl -fsSL https://bun.sh/install | bash` · Windows PowerShell: `powershell -c "irm bun.sh/install.ps1 | iex"`
@@ -210,14 +241,16 @@ bun broker.remote-hub.ts
 **또는 Docker로 바로 실행 (GHCR 멀티아키텍처 이미지):**
 
 ```bash
+mkdir -p ~/.peers-bridge
+[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" > ~/.peers-bridge/hub-server.env)
 docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
-  -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
+  --env-file ~/.peers-bridge/hub-server.env \
   ghcr.io/insightflo/openhubbot:latest
 ```
 
-브라우저에서 **`http://127.0.0.1:7899/dashboard`**(업무 현황판은 `/board`)를 열면 바로 사용할 수 있습니다. POSIX 호환 셸(`sh`, `bash`, `zsh`)에서 env 파일을 읽어 허브 상태를 언제든 확인할 수 있습니다:
+브라우저에서 **`http://127.0.0.1:7899/dashboard`**(업무 현황판은 `/board`)를 열면 바로 사용할 수 있습니다. Docker 이미지에는 Claude·Codex CLI가 들어 있지 않아, 허브봇에 구독 로그인을 쓸 수 없습니다. Docker에서는 허브봇 설정에 API 키를 넣거나, 구독을 쓰려면 CLI에 로그인된 컴퓨터에서 `bun scripts/start-hub.ts`로 켜세요. POSIX 호환 셸(`sh`, `bash`, `zsh`)에서 env 파일을 읽어 허브 상태를 언제든 확인할 수 있습니다:
 
 ```bash
 TOKEN=$(awk -F= '/^CLAUDE_PEERS_BROKER_AUTH=/{sub(/^Bearer /, "", $2); print $2}' ~/.peers-bridge/hub.env)
@@ -233,7 +266,7 @@ curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/versi
 
 | 로컬 허브를 외부·폰에 연결 | 실행 / 설정 방법 | Web Push · 원격 봇 |
 | :--- | :--- | :---: |
-| **같은 Wi-Fi (LAN)** | `CLAUDE_PEERS_HOST=0.0.0.0 CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" bun broker.remote-hub.ts` | HTTP 전용 (Web Push 불가) |
+| **같은 Wi-Fi (LAN)** | `bun scripts/start-hub.ts --lan` | HTTP 전용 (Web Push 불가) |
 | **Tailscale Serve** *(개인 HTTPS 추천)* | 브로커는 `127.0.0.1:7899` + 토큰 유지, `tailscale serve --bg 7899` 실행 | HTTPS + Web Push 완벽 지원 |
 | **Cloudflare Tunnel** *(공개 HTTPS)* | `cloudflared tunnel --url http://127.0.0.1:7899` (고정 도메인 터널 + 선택적 Cloudflare Access SSO 가능) | HTTPS + Web Push + 원격 MCP |
 
@@ -243,16 +276,7 @@ curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/versi
 #### macOS (`launchd` LaunchAgent)
 
 ```bash
-mkdir -p ~/.config/peers-bridge ~/Library/LaunchAgents ~/Library/Logs
-cat > ~/.config/peers-bridge/broker.env <<EOF
-CLAUDE_PEERS_HOST=127.0.0.1
-CLAUDE_PEERS_PORT=7899
-CLAUDE_PEERS_DB=$HOME/.config/peers-bridge/peers.db
-CLAUDE_PEERS_ATTACHMENT_DIR=$HOME/.config/peers-bridge/attachments
-CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)
-EOF
-chmod 600 ~/.config/peers-bridge/broker.env
-
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 BUN_BIN="$(command -v bun)"
 cat > ~/Library/LaunchAgents/com.insightflo.peers-broker.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -264,7 +288,7 @@ cat > ~/Library/LaunchAgents/com.insightflo.peers-broker.plist <<EOF
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>set -a; source "$HOME/.config/peers-bridge/broker.env"; set +a; exec "$BUN_BIN" "$HOME/peers-bridge/broker.remote-hub.ts"</string>
+    <string>exec "$BUN_BIN" "$HOME/peers-bridge/scripts/start-hub.ts" --token</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -303,7 +327,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/peers-bridge
 EnvironmentFile=/var/lib/claude-peers/hub.env
-ExecStart=$(command -v bun) /opt/peers-bridge/broker.remote-hub.ts
+Environment=HOME=/var/lib/claude-peers
+ExecStart=$(command -v bun) /opt/peers-bridge/scripts/start-hub.ts
 Restart=always
 RestartSec=2
 
@@ -318,14 +343,10 @@ sudo systemctl enable --now claude-peers-broker
 #### Windows (PowerShell 또는 Docker Desktop)
 
 ```powershell
-$env:CLAUDE_PEERS_HOST = "127.0.0.1"
-$env:CLAUDE_PEERS_PORT = "7899"
-$env:CLAUDE_PEERS_DB = "$env:USERPROFILE\.peers-bridge\peers.db"
-$env:CLAUDE_PEERS_HUB_TOKEN = [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
-bun .\broker.remote-hub.ts
+bun .\scripts\start-hub.ts --token
 ```
 
-로그인 시 자동 백그라운드 실행이 필요하면 Docker Desktop에서 [`docker-compose.yml`](./docker-compose.yml)(`restart: unless-stopped`)을 쓰거나 Windows 작업 스케줄러에 등록하세요.
+토큰은 `%USERPROFILE%\.peers-bridge\hub-server.env`에 저장됩니다. 로그인 시 자동 백그라운드 실행이 필요하면 Docker Desktop에서 [`docker-compose.yml`](./docker-compose.yml)(`restart: unless-stopped`)을 쓰거나 Windows 작업 스케줄러에 등록하세요.
 
 </details>
 
@@ -381,9 +402,9 @@ peers self-update
 
 **Claude**, **Codex**, **Cursor**, **Pickle** 등 Streamable HTTP MCP를 지원하는 앱에 가장 빠릅니다:
 
-1. `/dashboard`에서 **`+ 새 피어`**로 봇을 만들고 **`🔌 MCP 설정`**을 엽니다.
+1. `/dashboard`에서 **더보기 → 봇 관리 → 새 봇 추가 등록**으로 봇을 만들고 **`🔌 MCP 설정`**을 엽니다.
 2. 표시된 URL(`https://<내-허브>/mcp?peer=<id>`)과 `Authorization: Bearer <토큰>` 설정을 앱에 붙여넣습니다.
-3. 바로 `list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, `list_tasks`, `create_task`, `update_task` 8개 기본 도구(및 승인 요청 `request_approval`)를 쓸 수 있습니다.
+3. 바로 `list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, `list_tasks`, `create_task`, `update_task`, 승인 요청 `request_approval`을 포함한 16개 도구를 쓸 수 있습니다.
 
 검증된 터미널 MCP 등록 명령 (`<토큰>`을 실제 값으로 치환, 인증 없는 로컬 허브는 헤더 플래그/줄을 생략):
 
@@ -623,9 +644,9 @@ sh.Run """" & sh.ExpandEnvironmentStrings("%USERPROFILE%\.peers-bridge\run-openb
 
 ### ⑤ 클라우드 · 외부 서비스 봇 (Muse · GrokBot · API · Webhook)
 
-- **클라우드 봇 자체 설정 (Muse · GrokBot 등 · 권장)**: 상시 실행 PC에서 브라우저 기반 Grok 세션을 연결할 때는 `peers connect --grokbot`을 우선 사용하세요. 제한된 클라우드 샌드박스에서는 `/dashboard`의 **`+ 새 피어 → 서비스 봇`**에서 생성되는 **설정 프롬프트 1개**를 봇 대화창에 붙여넣어 표준 라이브러리 전용 클라이언트(`~/.peers-bridge/peers_client.py`)와 `SKILL.md`를 설치합니다(별도 PC/서버 브라우저 브릿지나 VNC 불필요).
+- **클라우드 봇 자체 설정 (Muse · GrokBot 등 · 권장)**: 상시 실행 PC에서 브라우저 기반 Grok 세션을 연결할 때는 `peers connect --grokbot`을 우선 사용하세요. 제한된 클라우드 샌드박스에서는 `/dashboard`의 **더보기 → 봇 관리 → 새 봇 추가 등록 → 서비스 봇**에서 생성되는 **설정 프롬프트 1개**를 봇 대화창에 붙여넣어 표준 라이브러리 전용 클라이언트(`~/.peers-bridge/peers_client.py`)와 `SKILL.md`를 설치합니다(별도 PC/서버 브라우저 브릿지나 VNC 불필요).
 - **Muse 활용 참고**: Muse는 자체 보안검사가 엄격해 허브 인박스로 들어오는 외부 지시를 대부분 보류·차단합니다. 리터럴 토큰 파일 없이 보안 저장소(`custom.peers-bridge`) surrogate 방식으로 연결하는 절차는 **[docs/muse-setup-prompt.md](./docs/muse-setup-prompt.md)**를 참고하세요. 수신은 30초 파이썬 `inbox --peek` 폴링 워처(`peers_inbox_watch.py`)가 새 메시지를 로컬 큐에 모으고 15초 훅이 큐가 있을 때만 Muse를 깨우는 방식입니다. **Muse 내부에서 직접 실행한 결과를 오픈허브봇(OpenHubBot)으로 다른 봇이나 운영자에게 전파(발신 중심)**하는 용도로 활용하는 것을 권장합니다.
-- **허브 내장 API · Webhook 봇 (별도 데몬 불필요)**: **`+ 새 피어 → 서비스 봇`**에서 **Grok (xAI)**, **OpenAI 호환**, **OpenRouter**, **Webhook(피클 / n8n / 사내 서버)** URL·키를 입력하면 허브 SQLite(`service_bots`, API 응답에 키 미노출)에 저장되고 `•••` 입력 중 표시·`🔌 연결 테스트`와 함께 즉시 온라인이 됩니다.
+- **허브 내장 API · Webhook 봇 (별도 데몬 불필요)**: **새 봇 추가 등록 → 서비스 봇**에서 **Grok (xAI)**, **OpenAI 호환**, **OpenRouter**, **Webhook(피클 / n8n / 사내 서버)** URL·키를 입력하면 허브 SQLite(`service_bots`, API 응답에 키 미노출)에 저장되고 `•••` 입력 중 표시·`🔌 연결 테스트`와 함께 즉시 온라인이 됩니다.
 
 <details>
 <summary><strong>선택 사항 · 로컬/서버에서 단독 브리지 스크립트 실행 (`service_bridge.py`)</strong></summary>
@@ -837,7 +858,7 @@ platform_toolsets:
 | 엔드포인트 | 용도 |
 | :--- | :--- |
 | `GET /health` · `GET /dashboard` · `GET /board` | 상태 JSON(`{"status":"ok","version":"...","peers":N}`) · 대시보드 · 업무 현황판 |
-| `POST /mcp?peer=<id>` | Streamable HTTP 원격 MCP 엔드포인트 (8개 기본 도구) |
+| `POST /mcp?peer=<id>` | Streamable HTTP 원격 MCP 엔드포인트 (16개 도구) |
 | `GET /api/snapshot` · `GET /api/stream` | 초기 스냅샷 조회 · 대시보드 실시간 SSE 스트림 |
 | `GET/POST /api/peers` · `PATCH/DELETE /api/peers/:id` | 피어 CRUD (`?force=1` 강제 철회, 호스트 삭제 시 자식 일괄 삭제) |
 | `POST /api/messages` · `POST /api/proactive` · `POST /api/messages/read` | 메시지 전송(`room_id`, `reply_to_id`, `attachments`) · 봇 먼저 보고 · 읽음 처리 |

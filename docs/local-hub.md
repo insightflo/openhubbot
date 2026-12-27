@@ -1,5 +1,7 @@
 # Local Hub & Tailscale HTTPS Playbook (로컬 허브 · Tailscale HTTPS)
 
+[한국어](./local-hub.ko.md)
+
 Run your OpenHubBot (formerly `peers-bridge`) hub on a home server, Mac mini, Linux desktop, or laptop at **$0/month** while giving your phone, browser PWA, and remote bots full end-to-end **HTTPS + Web Push** over Tailscale.
 
 > [!NOTE]
@@ -23,15 +25,10 @@ Run your OpenHubBot (formerly `peers-bridge`) hub on a home server, Mac mini, Li
 ```bash
 mkdir -p ~/.peers-bridge
 chmod 700 ~/.peers-bridge
-cat > ~/.peers-bridge/hub-server.env <<EOF
-CLAUDE_PEERS_HOST=127.0.0.1
-CLAUDE_PEERS_PORT=7899
-CLAUDE_PEERS_DB=$HOME/.peers-bridge/peers.db
-CLAUDE_PEERS_ATTACHMENT_DIR=$HOME/.peers-bridge/attachments
-CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)
-EOF
-chmod 600 ~/.peers-bridge/hub-server.env
+[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" > ~/.peers-bridge/hub-server.env)
 ```
+
+`bun scripts/start-hub.ts --token` creates the same file by itself. This is where you look up the token later.
 
 Also create a client env file on machines running `peers` CLI (replace `<MAGICDNS_HOST>` and `<HUB_TOKEN>`):
 
@@ -47,11 +44,10 @@ chmod 600 ~/.peers-bridge/hub.env
 ### 2. Start the Local Hub on `127.0.0.1:7899`
 
 ```bash
-set -a
-source ~/.peers-bridge/hub-server.env
-set +a
-bun ~/openhubbot/broker.remote-hub.ts
+bun ~/peers-bridge/scripts/start-hub.ts --token
 ```
+
+This starts the hub and HubBot together, reads `~/.peers-bridge/hub-server.env`, and keeps its data in `~/.peers-bridge/hub/` (an existing `~/.claude-peers.db` keeps being used). `~/peers-bridge` is the folder the README clones into.
 
 Or with Docker using `--env-file`:
 
@@ -156,7 +152,7 @@ Expected: `"ok": true`, `"hub_auth": "configured"`, and the `hub` check reportin
   sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent
   sudo firewall-cmd --reload
   ```
-- **macOS Application Firewall**: When running `bun broker.remote-hub.ts` on `0.0.0.0` for plain Wi-Fi LAN testing, approve incoming connections for `bun` in **System Settings → Network → Firewall → Options**. With `tailscale serve --bg 7899`, traffic stays on loopback `127.0.0.1` and bypasses LAN firewall prompts.
+- **macOS Application Firewall**: When running `bun scripts/start-hub.ts --lan` for plain Wi-Fi LAN testing, approve incoming connections for `bun` in **System Settings → Network → Firewall → Options**. With `tailscale serve --bg 7899`, traffic stays on loopback `127.0.0.1` and bypasses LAN firewall prompts.
 - **Windows Defender Firewall**: Keep Tailscale Serve on loopback `127.0.0.1:7899`. If you need direct LAN binding on port `7899`, add a Private-profile inbound TCP rule for port `7899` only.
 - **Tailscale Serve returns 502 Bad Gateway**: Confirm the broker is listening on `127.0.0.1:7899` (`curl -fsS http://127.0.0.1:7899/health`) and reset Serve if needed (`tailscale serve reset && tailscale serve --bg 7899`).
 

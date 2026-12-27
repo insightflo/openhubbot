@@ -1,5 +1,7 @@
 # First 60 Seconds Quickstart (60초 스모크 테스트 가이드)
 
+[한국어](./quickstart-60s.ko.md)
+
 Go from a fresh machine to a verified `OpenHubBot` (formerly `peers-bridge`, `0.8.84`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
 
 - **Current Hub & CLI Version**: `peers 0.8.84` (`GET /health` → `{"status":"ok","version":"0.8.84","peers":0}`)
@@ -115,5 +117,5 @@ All five options work on macOS and Linux from any working directory because the 
 | :--- | :--- | :--- |
 | `peers doctor` fails with `401`, `403`, offline host, or SSE hang | Run `peers doctor --env-file ~/.config/peers-bridge/hub.env --json` and match the failing check | [docs/troubleshooting.md](./troubleshooting.md) |
 | Env file permission warning, token leak worry, or Cloudflare Access / DNS-rebinding block | Enforce `chmod 600`, rotate tokens, and verify `PEERS_MCP_ALLOWED_HOSTS` | [docs/security-hardening.md](./security-hardening.md) |
-| Hub unreachable on `127.0.0.1:7899`, LAN, Tailscale Serve, or Cloudflare Tunnel | Confirm `bun broker.remote-hub.ts` or Docker is listening on port `7899` and HTTPS is active | [docs/local-hub.md](./local-hub.md) |
+| Hub unreachable on `127.0.0.1:7899`, LAN, Tailscale Serve, or Cloudflare Tunnel | Confirm `bun scripts/start-hub.ts` or Docker is listening on port `7899` and HTTPS is active | [docs/local-hub.md](./local-hub.md) |
 | `peers: command not found`, SHA-256 checksum failure, or Windows `PATH` issue | Re-run installer with `--dry-run`, verify `~/.local/bin` in `PATH`, or open a new PowerShell window | [docs/install.md](./install.md) |

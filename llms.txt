@@ -13,8 +13,8 @@
 
 ```bash
 # 1. Start local hub ($0)
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
-cd "$HOME/peers-bridge" && bun broker.remote-hub.ts
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
+cd "$HOME/peers-bridge" && bun scripts/start-hub.ts   # hub + HubBot; add --token or --lan (token kept in ~/.peers-bridge/hub-server.env)
 
 # 2. Verify hub health and version (POSIX-portable, reads chmod 600 env file)
 TOKEN=$(awk -F= '/^CLAUDE_PEERS_BROKER_AUTH=/{sub(/^Bearer /, "", $2); print $2}' ~/.peers-bridge/hub.env)
