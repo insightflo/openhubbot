@@ -45,6 +45,8 @@ export interface CorrectionOffer {
   taskId: number;
   slotId?: number;
   botId?: string;
+  /** Whose share is handed over (`reassign`). Every owner when missing. */
+  fromIds?: string[];
   what: string;
   words?: string[];
 }
@@ -74,7 +76,7 @@ export interface OrgCorrectionsDeps {
   setSlot: (slotId: number, patch: { status: "pending"; scheduled_at: string; note: string }) => boolean;
   /** The id of the new slot, or null. */
   bookSlot: (slot: { taskId: number; botId: string; at: string; title: string; why: string }) => number | null;
-  /** Hands one task and its open slots to another bot. */
+  /** Hands the share of `fromIds` in one task, with their open slots, to another bot. */
   moveTask: (taskId: number, fromIds: string[], toId: string, note: string) => boolean;
   /** Asks the bridge to connect again. Never a restart. */
   reconnect: (botId: string) => boolean;
@@ -214,12 +216,14 @@ export function createOrgCorrections(deps: OrgCorrectionsDeps) {
       }
       case "reassign": {
         const next = successors().find((bot) => bot.id === plan.botId);
-        if (!next || owners.includes(next.id)) return false;
-        done = deps.moveTask(task.id, workers, next.id, `허브봇이 담당을 바꿈: ${plan.reason}`);
+        const from = workers.filter((id) => offer.fromIds?.includes(id) ?? true);
+        if (!next || from.includes(next.id) || (offer.fromIds && !from.length)) return false;
+        before.from = from;
+        done = deps.moveTask(task.id, from, next.id, `허브봇이 담당을 바꿈: ${plan.reason}`);
         if (!done) return false;
         botId = next.id;
         before.message_id = deps.sendToBot(next.id, plan.message);
-        for (const old of workers) {
+        for (const old of from) {
           deps.sendToBot(old, `[담당 변경] 업무 #${task.id} “${task.title.slice(0, 80)}”은 답이 없어 ${deps.peerLabel(next.id)}에게 넘겼습니다. 해 둔 것이 있으면 이 메시지에 답글로 알려 주시고, 이어서 하지는 마세요.`);
         }
         check = nowMs + ANSWER_MS;

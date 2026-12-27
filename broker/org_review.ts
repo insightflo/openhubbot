@@ -405,20 +405,20 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   });
 
   /** What the owners of a task said about it, oldest first: its log, its own room and the records tied to it. */
-  function ownerWords(task: TaskRow, owners: string[]): Array<{ at: string; text: string }> {
+  function ownerWords(task: TaskRow, owners: string[]): Array<{ at: string; by: string; text: string }> {
     const workers = owners.filter((id) => id !== deps.hubBotId);
     if (!workers.length) return [];
     const log = (parseList(task.updates_json) as Array<{ at?: string; by?: string; kind?: string; text?: string }>)
       .filter((entry) => entry.by !== undefined && workers.includes(entry.by) && entry.kind !== "status" && entry.at && entry.text)
-      .map((entry) => ({ at: entry.at!, text: entry.text! }));
+      .map((entry) => ({ at: entry.at!, by: entry.by!, text: entry.text! }));
     // Only the task's own room: elsewhere a bot also talks about other work.
     const room = db.query(
-      `SELECT sent_at AS at, text FROM messages WHERE room_id = ? AND from_id IN (${marks(workers)}) AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 3`,
-    ).all(`task:${task.id}`, ...workers) as Array<{ at: string; text: string }>;
+      `SELECT sent_at AS at, from_id AS by, text FROM messages WHERE room_id = ? AND from_id IN (${marks(workers)}) AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 3`,
+    ).all(`task:${task.id}`, ...workers) as Array<{ at: string; by: string; text: string }>;
     const records = db.query(
-      `SELECT updated_at AS at, summary AS text FROM shared_states WHERE task_id = ? AND bot_id IN (${marks(workers)}) AND superseded_by IS NULL AND poison_flagged = 0
+      `SELECT updated_at AS at, bot_id AS by, summary AS text FROM shared_states WHERE task_id = ? AND bot_id IN (${marks(workers)}) AND superseded_by IS NULL AND poison_flagged = 0
         ORDER BY updated_at DESC LIMIT 3`,
-    ).all(task.id, ...workers) as Array<{ at: string; text: string }>;
+    ).all(task.id, ...workers) as Array<{ at: string; by: string; text: string }>;
     return [...log, ...room, ...records].filter((word) => word.at > task.created_at && word.text.trim())
       .sort((a, b) => a.at < b.at ? -1 : 1).slice(-6);
   }
@@ -502,11 +502,17 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         seen.push(`다음 단계나 날짜가 없고 담당의 마지막 말이 ${localTime(lastWord)}임`);
       }
       const soon = task.due_at !== null && task.due_at > now && task.due_at < iso(nowMs + DAY_MS);
-      const quiet = !working && workers.length && (!carried || soon) ? workers.map((bot) => silence(bot.id, nowMs, said.at(-1)?.at)) : [];
-      const silent = quiet.length > 0 && quiet.every((item) => item !== null) ? quiet.map((item) => item!) : null;
-      if (silent) {
+      const quiet = !carried || soon ? workers.flatMap((bot) => {
+        const spoke = said.filter((word) => word.by === bot.id).at(-1)?.at;
+        const found = bot.working ? null : silence(bot.id, nowMs, spoke);
+        return found ? [{ bot, ...found }] : [];
+      }) : [];
+      // With others still on it, one short silence is no trouble yet.
+      const silent = quiet.length === workers.length ? quiet : quiet.filter((item) => item.since < iso(nowMs - LONG_SILENT_MS));
+      if (silent.length) {
         const count = silent.reduce((sum, item) => sum + item.messages.length, 0);
-        seen.push(`허브봇이 ${localTime(silent.map((item) => item.since).sort()[0]!)}부터 보낸 글 ${count}통에 담당이 아무 말이 없음`);
+        const who = workers.length > silent.length ? `담당 중 ${silent.map((item) => item.bot.name).join(", ")}이(가)` : "담당이";
+        seen.push(`허브봇이 ${localTime(silent.map((item) => item.since).sort()[0]!)}부터 보낸 글 ${count}통에 ${who} 아무 말이 없음`);
         rank = Math.min(rank, soon ? 0 : 1);
       }
       if (!seen.length) continue;
@@ -527,23 +533,29 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
           what: `보류한 일정 “${text(slot.title, 60)}”을 in_hours 뒤로 다시 잡음`,
         });
       }
-      if (!open.length && !series.has(task.id) && workers.some((bot) => bot.online && !bot.outside) && !silent) {
+      if (!open.length && !series.has(task.id) && workers.some((bot) => bot.online && !bot.outside) && !silent.length) {
         offers.push({ act: "book_check", taskId: task.id, botId: workers.find((bot) => bot.online && !bot.outside)!.id, what: "담당이 이어서 할 때를 in_hours 뒤 일정으로 넣음. 그때 허브가 담당을 깨움" });
       }
       // A recurring duty stays with its bot: changing that is the person's.
-      if (!series.has(task.id) && (silent || area === "owner")) {
-        const first = workers[0];
+      if (!series.has(task.id) && (silent.length || area === "owner")) {
+        const first = silent[0]?.bot ?? workers[0];
         if (first && !first.outside) offers.push({ act: "reconnect", taskId: task.id, botId: first.id, what: `${first.name}의 연결을 다시 청함(끄거나 재시작하지 않음)` });
         const tried = deps.corrections.history(task.id).some((row) => row.act === "reconnect" && row.state === "failed");
-        const long = silent !== null && silent.every((item) => item.since < iso(nowMs - LONG_SILENT_MS));
-        if (!silent || long || soon || tried) offers.push({ act: "reassign", taskId: task.id, what: "이 업무와 남은 일정을 다른 봇에게 넘기고 message로 일을 알려 줌" });
+        const long = silent.some((item) => item.since < iso(nowMs - LONG_SILENT_MS));
+        if (!silent.length || long || soon || tried) {
+          const from = silent.length ? silent.map((item) => item.bot) : workers;
+          offers.push({
+            act: "reassign", taskId: task.id, fromIds: silent.length ? from.map((bot) => bot.id) : undefined,
+            what: `${from.length ? `${from.map((bot) => bot.name).join(", ")}이(가) 맡은 몫을` : "이 업무를"} 다른 봇에게 넘기고 message로 일을 알려 줌${workers.length > from.length ? ". 다른 담당은 그대로 둠" : ""}`,
+          });
+        }
       }
       out.push({
         key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}`, again: 24, seen,
-        offers, news: said.at(-1)?.at, ...(soon ? { within: SOON_HOURS } : silent ? { within: SILENT_HOURS } : {}),
+        offers, news: said.at(-1)?.at, ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
         records: () => ({
           made_by: task.auto_created === 1 ? "허브봇" : "대표님",
-          ...(silent ? { unanswered: silent.flatMap((item) => item.messages.slice(-2)).map((row) => messageView(row, 120, 0)) } : {}),
+          ...(silent.length ? { unanswered: silent.flatMap((item) => item.messages.slice(-2)).map((row) => ({ ...messageView(row, 120, 0), to: deps.peerLabel(row.to_id ?? "") })) } : {}),
           task_id: task.id, title: text(task.title, 140), about: text(task.description, 300), status: task.status,
           owners: owners.map((id) => ({ bot_id: id, name: deps.peerLabel(id), online: bots.get(id)?.online ?? false })),
           due: task.due_at ? localTime(task.due_at) : null,

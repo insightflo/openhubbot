@@ -25887,7 +25887,8 @@ const orgCorrections = createOrgCorrections({
         });
       }
       // Last, because it tells the dashboards: by then the slots have moved too.
-      handlePatchTask(taskId, { assignees: [toId], by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
+      const kept = parseRoomMembersJson(getTaskById(taskId)!.assignees_json).filter((id) => !fromIds.includes(id) && id !== toId);
+      handlePatchTask(taskId, { assignees: [...kept, toId], by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
     })();
     emitBotScheduleDeltaForRows(slots.map((slot) => slot.id));
     return true;
