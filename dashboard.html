@@ -3047,6 +3047,7 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  :root[data-theme="light"] .mobile-pair-qr-box{border-color:#cbd5e1;background:#f8fafc;color:#334155}
  .mobile-pair-qr-box[hidden]{display:none!important}
  .mobile-pair-qr-frame{padding:10px;border-radius:10px;background:#ffffff;box-shadow:0 2px 10px rgba(0,0,0,.22);display:inline-flex;align-items:center;justify-content:center}
+ .mobile-pair-qr-frame[hidden]{display:none!important}
  .mobile-pair-qr-frame svg{width:184px;height:184px;display:block}
  .mobile-pair-qr-note{font-size:11px;color:#cbd5e1;text-align:center}
  :root[data-theme="light"] .mobile-pair-qr-note{color:#334155}
@@ -3081,6 +3082,11 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  /* --- Onboarding R7 (#165-#174): Token Safety, Diagnostic Recovery & Onboarding i18n --- */
  .token-input-wrap{position:relative;display:flex;align-items:center;min-width:0}
  .token-input-wrap input{padding-right:42px}
+ .token-where{margin:0;font-size:12px;color:var(--soft)}
+ .token-where summary{font-weight:600;color:var(--text)}
+ .token-where p{margin:8px 0 4px}
+ .token-where ul{margin:0;padding-left:18px;display:grid;gap:8px}
+ .token-where code{display:block;margin-top:2px;overflow-wrap:anywhere;user-select:all;color:var(--text)}
  .token-reveal-btn{position:absolute;right:5px;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border-radius:7px;border:1px solid #2d3e56;background:#141e2d;color:#e8eef8;transition:opacity 140ms ease,transform 140ms ease}
  :root[data-theme="light"] .token-reveal-btn{border-color:#cbd5e1;background:#f8fafc;color:#0f172a}
  .token-reveal-ico{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;display:block}
@@ -5753,6 +5759,14 @@ dialog.kt-messenger.job-panel-open[open]{grid-template-columns:276px minmax(0,1f
  </div>
  <form id="tokenForm" class="form">
   <label><span id="tokenInputLabel">Hub token (also used for AI app connector login)</span><div class="token-input-wrap"><input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="허브 접속 토큰 입력"><button type="button" id="tokenInputRevealBtn" class="token-reveal-btn" aria-pressed="false" aria-label="토큰 표시" title="토큰 표시"><svg class="token-reveal-ico ico-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.8-7 10-7 10 7 10 7-3.8 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg><svg class="token-reveal-ico ico-eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.88 5.09A10.4 10.4 0 0 1 12 5c6.2 0 10 7 10 7a18.2 18.2 0 0 1-3.15 4.2"/><path d="M6.61 6.61A18.2 18.2 0 0 0 2 12s3.8 7 10 7c1.6 0 3.07-.36 4.39-1"/></svg></button></div></label>
+  <details id="tokenWhere" class="token-where"><summary id="tokenWhereTitle">토큰을 모르겠나요?</summary>
+   <p id="tokenWhereIntro">허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.</p>
+   <ul>
+    <li><span id="tokenWhereFile">이 파일의 CLAUDE_PEERS_HUB_TOKEN 값</span><code>~/.peers-bridge/hub-server.env</code></li>
+    <li><span id="tokenWhereDocker">Docker로 켰다면 이 명령 (compose는 아래 줄)</span><code>docker exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code><code>docker compose exec peers-bridge printenv CLAUDE_PEERS_HUB_TOKEN</code></li>
+    <li id="tokenWhereCloud">클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN</li>
+   </ul>
+  </details>
   <div class="inline-status error" id="tokenError" role="alert" hidden></div>
   <button type="submit" id="tokenSubmitBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">Test &amp; Continue</span></button>
  </form>
@@ -7629,6 +7643,10 @@ const I18N = Object.freeze({
  'onboarding.install.token_warn': {
   ko: '토큰 포함됨 — 공유 주의',
   en: 'Token included — keep private',
+ },
+ 'onboarding.install.token_missing': {
+  ko: '붙여넣은 뒤 <YOUR_HUB_TOKEN>을 허브 토큰으로 바꾸세요',
+  en: 'After pasting, replace <YOUR_HUB_TOKEN> with your hub token',
  },
  'onboarding.checklist.all_done': {
   ko: '모든 단계 완료! 이제 봇과 바로 협업할 수 있습니다.',
@@ -10531,6 +10549,14 @@ function computeOnlineBounds(entries, onlineIds, fallbackBounds) {
   if (p.y + 60 > maxY) maxY = p.y + 60;
  }
  return { minX, maxX, minY, maxY };
+}
+// Another device cannot open an address that only works on this computer.
+function isLoopbackOrigin(origin) {
+ try {
+  const host = new URL(String(origin)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '::' || host === '0.0.0.0'
+   || /^127(\.\d+){3}$/.test(host) || /^::ffff:(127\.|7f)/.test(host);
+ } catch { return false; }
 }
 function formatNetDiagSummary(diag = {}) {
  const connected = Boolean(diag.connected);
@@ -13686,7 +13712,7 @@ function clearSavedTokenCountdown(resetLabel = true) {
   btn.textContent = t('📋 현재 토큰 복사', '📋 Copy Current Token');
  }
 }
-function setConnection(connected, label) { const changed = live !== connected; live = connected; if (changed && displayed) render(); $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
+function setConnection(connected, label) { const changed = live !== connected; live = connected; if (changed && displayed) render(); $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label: $('connection').textContent }); }
 function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
@@ -13788,6 +13814,15 @@ function renderTokenFlow() {
   setKubBtnLabel('tokenFlowBackBtn', t('입력 화면으로 돌아가기', 'Back to input'));
  }
 }
+// Where to look for the token. The hub never sends the value itself to this page.
+function renderTokenWhereHint() {
+ if (!$('tokenWhere')) return;
+ setTextIfChanged($('tokenWhereTitle'), t('토큰을 모르겠나요?', "Don't know your token?"));
+ setTextIfChanged($('tokenWhereIntro'), t('허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.', 'It was set when the hub was first started. Look on the computer that runs the hub.'));
+ setTextIfChanged($('tokenWhereFile'), t('이 파일의 CLAUDE_PEERS_HUB_TOKEN 값', 'CLAUDE_PEERS_HUB_TOKEN in this file'));
+ setTextIfChanged($('tokenWhereDocker'), t('Docker로 켰다면 이 명령 (compose는 아래 줄)', 'If the hub runs in Docker, this command (second line for compose)'));
+ setTextIfChanged($('tokenWhereCloud'), t('클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN', 'If the hub runs in the cloud, the CLAUDE_PEERS_HUB_TOKEN environment variable of that service'));
+}
 function renderTokenDialogMeta() {
  const inFlow = tokenFlowState.active;
  const connBanner = $('tokenConnBanner');
@@ -13820,6 +13855,7 @@ function renderTokenDialogMeta() {
    desc.textContent = t(I18N['onboarding.token.description'].ko, I18N['onboarding.token.description'].en);
   }
  }
+ renderTokenWhereHint();
  if ($('closeToken')) $('closeToken').hidden = tokenDialogRequired;
  syncSavedTokenTools();
  if ($('tokenForm')) $('tokenForm').hidden = inFlow;
@@ -18874,10 +18910,17 @@ if ($('tokenSwitchHubBtn')) {
   showToast(t('새 허브 토큰을 입력하고 연결 테스트를 진행하세요.', 'Enter a new hub token and run the connection test.'), 'success');
  });
 }
+function mobilePairOrigin() {
+ const hub = (displayed && displayed.hub) ? displayed.hub : {};
+ return text(hub.public_url || hub.external_url || location.origin || 'http://127.0.0.1:7899');
+}
+function mobilePairLoopbackHint() {
+ return t('이 화면은 이 컴퓨터에서만 열리는 주소라 휴대폰이 연결할 수 없습니다. 허브를 bun scripts/start-hub.ts --lan 으로 켜고, 그때 나오는 다른 기기용 주소로 이 화면을 연 뒤 다시 시도하세요.', 'This page uses an address that only works on this computer, so a phone cannot connect. Start the hub with bun scripts/start-hub.ts --lan, open this page at the address it prints for other devices, and try again.');
+}
 function currentMobilePairUri() {
  const includeToken = Boolean($('pairIncludeToken') && $('pairIncludeToken').checked);
  const hub = (displayed && displayed.hub) ? displayed.hub : {};
- const origin = text(hub.public_url || hub.external_url || location.origin || 'http://127.0.0.1:7899');
+ const origin = mobilePairOrigin();
  const hubName = text(hub.name || hub.alias || '').trim();
  const savedToken = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  return buildMobilePairingFragmentUri({ origin, hubName, includeToken, savedToken });
@@ -18885,6 +18928,13 @@ function currentMobilePairUri() {
 function renderMobilePairQr() {
  const box = $('mobilePairQrBox'), frame = $('mobilePairQrFrame'), note = $('mobilePairQrNote');
  if (!box || !frame || box.hidden) return;
+ if (isLoopbackOrigin(mobilePairOrigin())) {
+  frame.replaceChildren();
+  frame.hidden = true;
+  if (note) note.textContent = mobilePairLoopbackHint();
+  return;
+ }
+ frame.hidden = false;
  const uri = currentMobilePairUri();
  const matrix = encodeQrMatrix(uri, 'M');
  frame.replaceChildren();
@@ -18945,6 +18995,12 @@ if ($('pairIncludeToken')) {
 }
 if ($('copyMobilePairUriBtn')) {
  $('copyMobilePairUriBtn').addEventListener('click', async () => {
+  if (isLoopbackOrigin(mobilePairOrigin())) {
+   // Say why in the dialog itself; a toast would sit behind it.
+   if ($('mobilePairQrBox')) $('mobilePairQrBox').hidden = false;
+   syncMobilePairUi();
+   return;
+  }
   const includeToken = Boolean($('pairIncludeToken') && $('pairIncludeToken').checked);
   if (includeToken && !effectiveMcpToken()) await ensureMcpTokenLoaded();
   const uri = currentMobilePairUri();
@@ -19570,12 +19626,16 @@ function renderInstallWizard() {
  if (installTokWrap) installTokWrap.hidden = installWizTarget === 'appbot' || installWizTarget === 'cloud';
  if ($('installIncludeTokenLabel')) $('installIncludeTokenLabel').textContent = t('토큰 자동 포함', 'Include saved token');
  const includeTok = !!($('installIncludeToken') && $('installIncludeToken').checked);
- const showTokWarn = !(installWizTarget === 'appbot' || installWizTarget === 'cloud') && includeTok;
+ const usesTok = !(installWizTarget === 'appbot' || installWizTarget === 'cloud');
+ const showTokWarn = usesTok && includeTok && Boolean(stripBearerPrefix(effectiveMcpToken()));
+ // Signed in with a session: the commands carry a placeholder, not the token.
+ const needsTok = usesTok && snippetHubToken(includeTok) === '<YOUR_HUB_TOKEN>';
  if (!showTokWarn) installSnippetRevealed = false;
  const warnBadge = $('installTokenWarnBadge');
  if (warnBadge) {
-  warnBadge.hidden = !showTokWarn;
-  warnBadge.textContent = t(I18N['onboarding.install.token_warn'].ko, I18N['onboarding.install.token_warn'].en);
+  warnBadge.hidden = !showTokWarn && !needsTok;
+  const badge = I18N[showTokWarn ? 'onboarding.install.token_warn' : 'onboarding.install.token_missing'];
+  warnBadge.textContent = t(badge.ko, badge.en);
  }
  const revealBtn = $('installRevealSnippetBtn');
  if (revealBtn) {
@@ -21157,6 +21217,7 @@ $('langToggle').addEventListener('click',() => {
  lang = lang === 'ko' ? 'en' : 'ko';
  savePreference('peers_bridge.lang', lang);
  applyStaticLang();
+ if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip();
  if (displayed) render();
  else renderTopology();
 });
@@ -41041,15 +41102,20 @@ function syncR5StaticLang() {
  }
 
  // #67 Network & Latency Diagnostics Strip + Manual Reconnect
+ const NET_STATE_KO = {
+  'LIVE STREAM': '연결됨', LIVE: '연결됨', CONNECTING: '연결하는 중', RECONNECTING: '다시 연결하는 중',
+  OFFLINE: '오프라인', 'TOKEN REQUIRED': '토큰 필요', UNAVAILABLE: '허브 응답 없음',
+ };
  function updateNetDiagStrip(patch = {}) {
   const prevConn = lastNetConnected;
   if ('connected' in patch) lastNetConnected = Boolean(patch.connected);
   if ('label' in patch && patch.label) lastNetLabel = String(patch.label);
   const sum = formatNetDiagSummary({ connected: lastNetConnected, label: lastNetLabel, rttMs: lastNetRttMs, lastSyncAt: lastNetSyncAt });
-  if ($('netDiagStatus')) $('netDiagStatus').textContent = t('연결 상태: ' + sum.stateLabel, 'Status: ' + sum.stateLabel);
+  const koState = NET_STATE_KO[sum.stateLabel] || sum.stateLabel;
+  if ($('netDiagStatus')) $('netDiagStatus').textContent = t('연결 상태: ' + koState, 'Status: ' + sum.stateLabel);
   if ($('netDiagRtt')) $('netDiagRtt').textContent = sum.rttLabel;
   if ($('netDiagLastSync')) $('netDiagLastSync').textContent = t('최근 동기화: ' + sum.lastSyncLabel, 'Last sync: ' + sum.lastSyncLabel);
-  if ('connected' in patch && prevConn !== lastNetConnected) announceSr(t('연결 상태: ' + sum.stateLabel, 'Connection: ' + sum.stateLabel));
+  if ('connected' in patch && prevConn !== lastNetConnected) announceSr(t('연결 상태: ' + koState, 'Connection: ' + sum.stateLabel));
  }
  function recordNetSample(rttMs) {
   lastNetRttMs = rttMs;

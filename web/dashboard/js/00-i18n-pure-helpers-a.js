@@ -68,6 +68,10 @@ const I18N = Object.freeze({
   ko: '토큰 포함됨 — 공유 주의',
   en: 'Token included — keep private',
  },
+ 'onboarding.install.token_missing': {
+  ko: '붙여넣은 뒤 <YOUR_HUB_TOKEN>을 허브 토큰으로 바꾸세요',
+  en: 'After pasting, replace <YOUR_HUB_TOKEN> with your hub token',
+ },
  'onboarding.checklist.all_done': {
   ko: '모든 단계 완료! 이제 봇과 바로 협업할 수 있습니다.',
   en: 'All steps complete! Your workspace is ready.',

@@ -1430,10 +1430,17 @@ if ($('tokenSwitchHubBtn')) {
   showToast(t('새 허브 토큰을 입력하고 연결 테스트를 진행하세요.', 'Enter a new hub token and run the connection test.'), 'success');
  });
 }
+function mobilePairOrigin() {
+ const hub = (displayed && displayed.hub) ? displayed.hub : {};
+ return text(hub.public_url || hub.external_url || location.origin || 'http://127.0.0.1:7899');
+}
+function mobilePairLoopbackHint() {
+ return t('이 화면은 이 컴퓨터에서만 열리는 주소라 휴대폰이 연결할 수 없습니다. 허브를 bun scripts/start-hub.ts --lan 으로 켜고, 그때 나오는 다른 기기용 주소로 이 화면을 연 뒤 다시 시도하세요.', 'This page uses an address that only works on this computer, so a phone cannot connect. Start the hub with bun scripts/start-hub.ts --lan, open this page at the address it prints for other devices, and try again.');
+}
 function currentMobilePairUri() {
  const includeToken = Boolean($('pairIncludeToken') && $('pairIncludeToken').checked);
  const hub = (displayed && displayed.hub) ? displayed.hub : {};
- const origin = text(hub.public_url || hub.external_url || location.origin || 'http://127.0.0.1:7899');
+ const origin = mobilePairOrigin();
  const hubName = text(hub.name || hub.alias || '').trim();
  const savedToken = stripBearerPrefix(typeof effectiveMcpToken === 'function' ? effectiveMcpToken() : '');
  return buildMobilePairingFragmentUri({ origin, hubName, includeToken, savedToken });
@@ -1441,6 +1448,13 @@ function currentMobilePairUri() {
 function renderMobilePairQr() {
  const box = $('mobilePairQrBox'), frame = $('mobilePairQrFrame'), note = $('mobilePairQrNote');
  if (!box || !frame || box.hidden) return;
+ if (isLoopbackOrigin(mobilePairOrigin())) {
+  frame.replaceChildren();
+  frame.hidden = true;
+  if (note) note.textContent = mobilePairLoopbackHint();
+  return;
+ }
+ frame.hidden = false;
  const uri = currentMobilePairUri();
  const matrix = encodeQrMatrix(uri, 'M');
  frame.replaceChildren();
@@ -1501,6 +1515,12 @@ if ($('pairIncludeToken')) {
 }
 if ($('copyMobilePairUriBtn')) {
  $('copyMobilePairUriBtn').addEventListener('click', async () => {
+  if (isLoopbackOrigin(mobilePairOrigin())) {
+   // Say why in the dialog itself; a toast would sit behind it.
+   if ($('mobilePairQrBox')) $('mobilePairQrBox').hidden = false;
+   syncMobilePairUi();
+   return;
+  }
   const includeToken = Boolean($('pairIncludeToken') && $('pairIncludeToken').checked);
   if (includeToken && !effectiveMcpToken()) await ensureMcpTokenLoaded();
   const uri = currentMobilePairUri();

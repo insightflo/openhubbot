@@ -1185,7 +1185,7 @@ function clearSavedTokenCountdown(resetLabel = true) {
   btn.textContent = t('📋 현재 토큰 복사', '📋 Copy Current Token');
  }
 }
-function setConnection(connected, label) { const changed = live !== connected; live = connected; if (changed && displayed) render(); $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label }); }
+function setConnection(connected, label) { const changed = live !== connected; live = connected; if (changed && displayed) render(); $('sseDot').classList.toggle('off', !connected); $('sseDot').setAttribute('aria-label', connected ? 'Stream connected' : 'Stream disconnected'); $('connection').textContent = label || (connected ? 'LIVE STREAM' : 'RECONNECTING'); const ring = document.getElementById('hubRing'); if (ring) ring.classList.toggle('live', live); if ($('tokenDialog') && $('tokenDialog').open && !tokenFlowState.active) renderTokenDialogMeta(); if (typeof updateNetDiagStrip === 'function') updateNetDiagStrip({ connected, label: $('connection').textContent }); }
 function syncSavedTokenTools() {
  const curTok = effectiveMcpToken();
  const cookieSession = hubSessionAuthenticated && hubAuthRequired;
@@ -1287,6 +1287,15 @@ function renderTokenFlow() {
   setKubBtnLabel('tokenFlowBackBtn', t('입력 화면으로 돌아가기', 'Back to input'));
  }
 }
+// Where to look for the token. The hub never sends the value itself to this page.
+function renderTokenWhereHint() {
+ if (!$('tokenWhere')) return;
+ setTextIfChanged($('tokenWhereTitle'), t('토큰을 모르겠나요?', "Don't know your token?"));
+ setTextIfChanged($('tokenWhereIntro'), t('허브를 처음 켤 때 정한 값입니다. 허브를 켠 컴퓨터에서 확인하세요.', 'It was set when the hub was first started. Look on the computer that runs the hub.'));
+ setTextIfChanged($('tokenWhereFile'), t('이 파일의 CLAUDE_PEERS_HUB_TOKEN 값', 'CLAUDE_PEERS_HUB_TOKEN in this file'));
+ setTextIfChanged($('tokenWhereDocker'), t('Docker로 켰다면 이 명령 (compose는 아래 줄)', 'If the hub runs in Docker, this command (second line for compose)'));
+ setTextIfChanged($('tokenWhereCloud'), t('클라우드에 올렸다면 그 서비스의 환경 변수 CLAUDE_PEERS_HUB_TOKEN', 'If the hub runs in the cloud, the CLAUDE_PEERS_HUB_TOKEN environment variable of that service'));
+}
 function renderTokenDialogMeta() {
  const inFlow = tokenFlowState.active;
  const connBanner = $('tokenConnBanner');
@@ -1319,6 +1328,7 @@ function renderTokenDialogMeta() {
    desc.textContent = t(I18N['onboarding.token.description'].ko, I18N['onboarding.token.description'].en);
   }
  }
+ renderTokenWhereHint();
  if ($('closeToken')) $('closeToken').hidden = tokenDialogRequired;
  syncSavedTokenTools();
  if ($('tokenForm')) $('tokenForm').hidden = inFlow;

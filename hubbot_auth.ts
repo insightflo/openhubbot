@@ -3152,7 +3152,7 @@ export class HubBotAuthController {
     if (!force && this.probeCache && Date.now() - this.probeCache.at < HUBBOT_CLI_PROBE_CACHE_TTL_MS) return this.probeCache.value;
     const [codex, claude, grok] = await Promise.all([
       this.probeOne("codex", ["--version"], ["login", "status", "--json"], [".codex/auth.json"]),
-      this.probeOne("claude", ["--version"], ["auth", "status", "--json"], [".claude/.credentials.json", ".claude.json"]),
+      this.probeOne("claude", ["--version"], ["auth", "status", "--json"], [".claude/.credentials.json"]),
       this.probeOne("grok", ["--version"], ["auth", "status", "--json"], [".grok/auth.json", ".config/grok/auth.json"]),
     ]);
     const value: HubBotSubscriptionClis = { codex, claude, grok };
@@ -3181,8 +3181,9 @@ export class HubBotAuthController {
       return { installed: true, logged_in: true, detail: "설치됨 · 로그인됨" };
     }
     try {
+      // Asking the CLI itself can take a few seconds on a cold start.
       const proc = Bun.spawn([binary, ...loginArgs], { stdout: "pipe", stderr: "pipe", env: scrubVaultEnv(process.env) });
-      const result = await collectProcess(proc, 2500);
+      const result = await collectProcess(proc, 8000);
       const combined = stripAnsi(`${result.stdout}\n${result.stderr}`).trim();
       let loggedIn = result.code === 0 && !result.timedOut;
       try {
