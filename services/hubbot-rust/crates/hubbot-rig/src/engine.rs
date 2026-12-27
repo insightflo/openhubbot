@@ -1089,6 +1089,17 @@ pub struct OrgReviewRequest {
     pub config: Option<HubBotConfig>,
 }
 
+/// PROTOTYPE: one round of a case that HubBot reads for itself. The broker
+/// holds the talk and runs the read-only tools.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CaseRoundRequest {
+    pub messages: Vec<LlmMessage>,
+    #[serde(default)]
+    pub tools: Vec<LlmToolDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
 /// Something the broker is about to have a bot do because the organization
 /// review said so: may it, without asking the person?
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -7674,6 +7685,30 @@ impl HubBotEngine {
                 }
             }
             Err(error) => OrgReviewResponse::failed(error.to_string()),
+        }
+    }
+
+    /// PROTOTYPE: one round of a case. State stays with the broker.
+    pub async fn case_round(&self, request: CaseRoundRequest) -> Value {
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return json!({"ok": false, "error": error}),
+        };
+        match llm
+            .complete(
+                &request.messages,
+                &request.tools,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(response) => json!({
+                "ok": true, "text": response.text, "tool_calls": response.tool_calls,
+                "input_tokens": response.input_tokens, "cached_tokens": response.cached_tokens,
+                "output_tokens": response.output_tokens, "model": response.model,
+            }),
+            Err(error) => json!({"ok": false, "error": error.to_string()}),
         }
     }
 
