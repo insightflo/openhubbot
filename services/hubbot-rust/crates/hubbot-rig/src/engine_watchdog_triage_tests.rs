@@ -230,11 +230,11 @@
         let plain = "주간 수치를 정리해 표로 남겨 주세요.";
         let no_need = json!({"needs_person": false, "asked_for": false}).to_string();
         for (text, reply, alone, expected, calls) in [
-            (plain, no_need.clone(), true, true, 1),
-            (plain, no_need.clone(), false, false, 0),
-            (plain, json!({"needs_person": true, "asked_for": false}).to_string(), true, false, 1),
-            (plain, "모르겠습니다".to_owned(), true, false, 1),
-            ("운영 서버에 배포해 주세요.", no_need, true, false, 0),
+            (plain, no_need.clone(), true, Some(true), 1),
+            (plain, no_need.clone(), false, Some(false), 0),
+            (plain, json!({"needs_person": true, "asked_for": false}).to_string(), true, Some(false), 1),
+            (plain, "모르겠습니다".to_owned(), true, Some(false), 1),
+            ("운영 서버에 배포해 주세요.", no_need, true, Some(false), 0),
         ] {
             let llm = MockHttpServer::start(move |_| (200, openai_response_text(&reply))).await;
             let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
@@ -245,4 +245,12 @@
             assert_eq!(engine.order_is_clear(request).await, expected, "{text}");
             assert_eq!(llm.requests().len(), calls, "{text}");
         }
+        // A model that fails has not said no.
+        let llm = MockHttpServer::start(move |_| (400, json!({"error": {"message": "bad request"}}))).await;
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let mut config = test_config(&llm.base_url);
+        config.confirm_before_action = true;
+        config.action_autonomy = "operator".to_owned();
+        let request = OrderCheckRequest { what: "담당 바꾸기".to_owned(), text: plain.to_owned(), config: Some(config) };
+        assert_eq!(engine.order_is_clear(request).await, None);
     }

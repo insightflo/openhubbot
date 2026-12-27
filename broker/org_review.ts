@@ -48,6 +48,7 @@ const MAX_OPEN_FIXES = 6;
 const MAX_TRIES = 2;
 /** A case that keeps "waiting" this often needs a person to look at it. */
 const MAX_WAITS = 6;
+const MAX_UNJUDGED = 3;
 /** A bot that answered gets this long to finish its message before HubBot reads it. */
 const ANSWER_SETTLE_MS = 10 * MINUTE_MS;
 const REPLY_WAIT_MS = DAY_MS;
@@ -133,8 +134,8 @@ export interface OrgReviewDeps {
   /** Sends as HubBot and returns the message id, or null when it did not go out. */
   sendToBot: (botId: string, text: string) => number | null;
   corrections: OrgCorrections;
-  /** Rust judges a text that would set a bot to work: false when a person has to decide first. */
-  mayGoAhead: (what: string, text: string) => Promise<boolean>;
+  /** Rust judges a text that would set a bot to work: false when a person has to decide first, null when no judgement came. */
+  mayGoAhead: (what: string, text: string) => Promise<boolean | null>;
   queueBriefing: (item: { key: string; decision: boolean; botId: string | null; title: string; summary: string }) => void;
   /** Posts or clears one incident line at once. For a bot that stays silent, not for findings. */
   setIncident: (target: string, detail: string, open: boolean) => void;
@@ -1153,7 +1154,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const slots = (db.query("SELECT id, title, why, details FROM bot_schedules WHERE task_id = ? AND status != 'done'").all(offer.taskId) as SlotRow[])
         .filter((slot) => move || slot.id === offer.slotId);
       const all = [task?.title, task?.description, ...slots.flatMap((slot) => [slot.title, slot.why, slot.details]), answer.message, move ? answer.doneWhen : answer.cause].filter(Boolean).join("\n");
-      if (!task || deps.redact(all) !== all || !await deps.mayGoAhead(`${CORRECTION_LABEL[offer.act]}: ${clip(task.title, 120)}`, all).catch(() => false)) return "person";
+      if (!task || deps.redact(all) !== all) return "person";
+      const clear = await deps.mayGoAhead(`${CORRECTION_LABEL[offer.act]}: ${clip(task.title, 120)}`, all).catch(() => null);
+      // No answer is not a no. It is tried again, but not for ever.
+      if (clear === null) return (item.row?.waits ?? 0) + 1 < MAX_UNJUDGED ? "later" : "person";
+      if (!clear) return "person";
     }
     const about = move ? db.query("SELECT title, description, due_at FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description" | "due_at"> : null;
     const done = deps.corrections.run(item.signal.key, {
@@ -1393,7 +1398,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
           // The records moved while HubBot was reading, or this look did enough.
           saveCase(item.signal.key, {
             state: "waiting", ...(item.row ?? {}), area: item.signal.area, title: item.signal.title, fingerprint: item.signal.fingerprint,
-            looked_at: iso(nowMs), next_at: iso(nowMs + HOUR_MS),
+            looked_at: iso(nowMs), next_at: iso(nowMs + HOUR_MS), waits: (item.row?.waits ?? 0) + 1,
           });
           continue;
         }

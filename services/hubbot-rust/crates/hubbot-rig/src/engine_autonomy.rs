@@ -5,6 +5,8 @@ use crate::autonomy::{self, Around, Way};
 
 const READER_TIMEOUT: Duration = Duration::from_secs(40);
 const HOUR_MS: i64 = 60 * 60 * 1000;
+/// Nobody waits for a correction, so a slow model gets its time.
+const ORDER_TIMEOUT: Duration = Duration::from_secs(120);
 /// What the daily briefing looks back on.
 const DAY_MS: i64 = 24 * HOUR_MS;
 const BRIEFING_LINES: usize = 12;
@@ -248,30 +250,29 @@ fn plainly_the_persons(redactor: &SecretRedactor, text: &str) -> bool {
 }
 
 /// Whether a bot may be set to work on `text` with nobody there to ask. For
-/// corrections the broker makes; anything unclear is a no.
+/// corrections the broker makes. `None` when no judgement came: ask again later.
 pub(super) async fn order_is_clear(
     llm: &HubBotLlmClient,
     redactor: &SecretRedactor,
     what: &str,
     text: &str,
-) -> bool {
+) -> Option<bool> {
     if text.trim().is_empty() || plainly_the_persons(redactor, text) {
-        return false;
+        return Some(false);
     }
     let messages = [
         LlmMessage::system(autonomy::READER_PROMPT),
         LlmMessage::user(autonomy::reader_facts(what, text, None)),
     ];
-    match tokio::time::timeout(
-        READER_TIMEOUT,
+    let answer = tokio::time::timeout(
+        ORDER_TIMEOUT,
         llm.complete_single_attempt(&messages, None, None),
-    )
-    .await
-    {
-        Ok(Ok(response)) => autonomy::parse_reading(&response.text)
+    );
+    let response = answer.await.ok()?.ok()?;
+    Some(
+        autonomy::parse_reading(&response.text)
             .is_some_and(|reading| autonomy::cleared(&Way::Read(String::new()), &reading)),
-        _ => false,
-    }
+    )
 }
 
 /// What HubBot finished by itself since yesterday, for the daily briefing.

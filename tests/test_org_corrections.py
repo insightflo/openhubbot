@@ -34,7 +34,7 @@ def fix(case: dict[str, Any], act: str, quote: str = "", **extra: Any) -> dict[s
 class OrgCorrectionTests(OrgReviewCase):
     def setUp(self) -> None:
         super().setUp()
-        self.clear = True
+        self.clear: bool | None = True
         self.asked: list[dict[str, Any]] = []
         handler = self.engine.httpd.RequestHandlerClass
         review = handler.do_POST
@@ -308,6 +308,18 @@ class OrgCorrectionTests(OrgReviewCase):
         self.assertEqual(self.sent(self.other), [])
         told = _wait_for(self.briefing, description="the question")
         self.assertIn("Helper에게 넘길까요? 아직 바꾸지 않았습니다", told[0][2])
+
+    def test_no_judgement_is_tried_again_before_a_person_is_asked(self) -> None:
+        task_id = self.silent_owner()
+        key = f"task:{task_id}"
+        self.clear = None
+        self.engine.answer = lambda case: fix(case, "reassign", bot_id=self.other, message="이어서 정리해 주세요.")
+        self.begin()
+        self.wait_state(key, "waiting")
+        self.assertEqual((self.corrections(), self.briefing()), (0, []))
+        self.clear = True
+        self.make_due(key)
+        self.correction("watching", act="reassign")
 
     def test_nothing_moves_to_a_bot_that_is_not_there(self) -> None:
         task_id = self.silent_owner()

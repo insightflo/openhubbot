@@ -25923,8 +25923,8 @@ const orgReview = createOrgReviewModule({
   mayGoAhead: async (what, text) => {
     const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
       what, text, config: loadHubBotConfig(hubBotSettingStore),
-    }, { timeoutMs: hubBotRustTimeoutMs(60_000) });
-    return result.ok && result.status === 200 && result.data?.clear === true;
+    }, { timeoutMs: hubBotRustTimeoutMs(150_000) });
+    return result.ok && result.status === 200 && typeof result.data?.clear === "boolean" ? result.data.clear : null;
   },
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {

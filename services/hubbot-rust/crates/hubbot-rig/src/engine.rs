@@ -7626,15 +7626,16 @@ impl HubBotEngine {
     }
 
     /// The same two readings an unattended act of HubBot goes through. Any
-    /// doubt, failure or missing setting is a no: the person is asked.
-    pub async fn order_is_clear(&self, request: OrderCheckRequest) -> bool {
+    /// doubt or missing setting is a no: the person is asked. `None` when the
+    /// model gave no answer.
+    pub async fn order_is_clear(&self, request: OrderCheckRequest) -> Option<bool> {
         let Some(config) = request.config.filter(HubBotConfig::works_alone) else {
-            return false;
+            return Some(false);
         };
         let redactor = secret_redactor_for_config(&config);
         match self.background_llm_client(Some(config)).await {
             Ok(llm) => order_is_clear(&llm, &redactor, &request.what, &request.text).await,
-            Err(_) => false,
+            Err(_) => None,
         }
     }
 
