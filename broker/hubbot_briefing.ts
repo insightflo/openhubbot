@@ -35,6 +35,14 @@ export const BRIEFING_MAX_LIST_LIMIT = 100;
 export const BRIEFING_MAX_ACK_IDS = 500;
 /** Unread items leave the queue after two briefings; the original message stays in its room. */
 export const BRIEFING_PENDING_TTL_MS = 48 * 60 * 60_000;
+/**
+ * Items at this priority or above are questions only a person can answer. The
+ * briefing never leaves one out: what it does not ask today waits for the next one
+ * (Rust `BRIEFING_MUST_ASK`).
+ */
+export const BRIEFING_QUESTION_PRIORITY = 10;
+/** A question may have to wait for its turn, so it outlives a report. */
+export const BRIEFING_QUESTION_TTL_MS = 7 * 86_400_000;
 export const BRIEFING_PROCESSED_TTL_MS = 14 * 86_400_000;
 export const BRIEFING_RETRY_DELAY_MS = 15 * 60_000;
 export const BRIEFING_MAX_RETRIES = 3;
@@ -215,7 +223,8 @@ export function enqueueBriefingItem(
   const title = clipText(rawTitle.replace(/\s+/g, " "), BRIEFING_TITLE_MAX);
   const rawSummary = typeof item.summary === "string" ? item.summary.trim() : "";
   const summary = clipText(rawSummary || title, BRIEFING_SUMMARY_MAX);
-  const expiresAt = optionalPositiveInt(item.expires_at) ?? stamp + BRIEFING_PENDING_TTL_MS;
+  const expiresAt = optionalPositiveInt(item.expires_at)
+    ?? stamp + (priority >= BRIEFING_QUESTION_PRIORITY ? BRIEFING_QUESTION_TTL_MS : BRIEFING_PENDING_TTL_MS);
   const explicitDedup = optionalTrimmed(item.dedup_key, BRIEFING_DEDUP_KEY_MAX);
   const dedupKey = explicitDedup
     ?? `${hubId}:${kind}:${botId ?? ""}:${sourceRoomId ?? ""}:${title}`.slice(0, BRIEFING_DEDUP_KEY_MAX);
@@ -263,7 +272,7 @@ export function enqueueBriefingItem(
 
 /**
  * Lists unprocessed, non-expired briefing items ordered by priority DESC then
- * newest first, returning overflow count when more than `limit` items wait.
+ * newest first (questions: the one that runs out first), returning overflow count when more than `limit` items wait.
  */
 export function listPendingBriefingItems(
   db: Database,
@@ -284,7 +293,9 @@ export function listPendingBriefingItems(
   const items = db.query(
     `SELECT * FROM hubbot_briefing_items
      WHERE hub_id = ? AND processed_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-     ORDER BY priority DESC, created_at DESC, id DESC
+     ORDER BY priority DESC,
+       CASE WHEN priority >= ${BRIEFING_QUESTION_PRIORITY} THEN expires_at END ASC,
+       created_at DESC, id DESC
      LIMIT ?`,
   ).all(hubId, stamp, limit) as BriefingItemRow[];
   return {
@@ -292,6 +303,14 @@ export function listPendingBriefingItems(
     overflow_count: Math.max(0, totalPending - items.length),
     total_pending: totalPending,
   };
+}
+
+/** Takes back a waiting item that no longer needs saying. */
+export function dropPendingBriefingItem(db: Database, dedupKey: string, hubId?: string | null): boolean {
+  return db.run(
+    "DELETE FROM hubbot_briefing_items WHERE hub_id = ? AND dedup_key = ? AND processed_at IS NULL",
+    [normalizeHubId(hubId), dedupKey.slice(0, BRIEFING_DEDUP_KEY_MAX)],
+  ).changes > 0;
 }
 
 /**

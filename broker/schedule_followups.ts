@@ -82,7 +82,9 @@ export interface ScheduleFollowupDeps {
   updateSlot: (id: number, body: Record<string, unknown>) => void;
   /** Called once the writes are committed. */
   onSlotsChanged: (slots: Array<{ id: number; created: boolean }>) => void;
-  queueBriefing: (item: { botId: string; title: string; summary: string; dedupKey: string }) => void;
+  queueBriefing: (item: { botId: string; title: string; summary: string; dedupKey: string; expiresAt: number }) => void;
+  /** Takes back a question that still waits for a briefing. Does nothing when it was asked already. */
+  dropQuestion: (dedupKey: string) => void;
   hubBotId: string;
   settings: { intervalMs: number; settleMs: number };
 }
@@ -179,6 +181,10 @@ function labelled(label: string, title: string, max: number): string {
 }
 
 const WHEN = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?\s*(Z|UTC|[+-]\d{2}:\d{2})?)?$/i;
+
+function questionKey(botId: string, dueAt: string, slotId: number | null, taskId: number | null): string {
+  return `schedule-followup:${botId}:${dueAt}:${slotId ?? taskId ?? ""}`;
+}
 
 export function ensureScheduleFollowupSchema(db: Database): void {
   db.run(`CREATE TABLE IF NOT EXISTS schedule_followup_cursors (
@@ -472,9 +478,35 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
       summary: item.action === "move"
         ? `${look.bot.name} 보고에 시각이 ${when}(으)로 적혀 있습니다. 지금 일정 #${item.slotId}은(는) 다른 시각입니다. ${item.why} 옮길지 대표님께 한 번 여쭙니다.`
         : `${look.bot.name}: ${when} ${item.title}. ${item.why} 일정에 올릴지 대표님께 한 번 여쭙니다.`,
-      dedupKey: `schedule-followup:${look.bot.id}:${iso(item.dueMs)}:${item.slotId ?? item.taskId ?? ""}`,
+      dedupKey: questionKey(look.bot.id, iso(item.dueMs), item.slotId, item.taskId),
+      // Late is better than never: a date that passes before the next briefing is still asked once.
+      expiresAt: item.dueMs + 2 * DAY_MS,
     });
     remember(look.bot.id, item, "asked", item.slotId, null);
+  }
+
+  /**
+   * Takes back questions that settled themselves while they waited: the work was
+   * closed, or somebody put the step on the schedule.
+   */
+  function dropSettledQuestions(nowMs: number): void {
+    const rows = db.query("SELECT * FROM schedule_followups WHERE outcome = 'asked' AND due_at >= ?")
+      .all(iso(nowMs - 2 * DAY_MS)) as FollowupRow[];
+    for (const row of rows) {
+      const dueMs = Date.parse(row.due_at);
+      const task = row.task_id === null ? null
+        : db.query("SELECT status, due_at FROM tasks WHERE id = ?").get(row.task_id) as { status: string; due_at: string | null } | null;
+      const slot = row.slot_id === null ? null : getSlot(row.slot_id);
+      // A step may hang on an earlier piece of work. That one being done says nothing
+      // about the question, so only work due at the same time counts.
+      const settled = (task?.status === "done" && task.due_at !== null && Math.abs(Date.parse(task.due_at) - dueMs) <= SAME_TIME_MS)
+        || (row.slot_id !== null
+          ? !slot || slot.status === "done" || Math.abs(Date.parse(slot.scheduled_at) - dueMs) <= SAME_TIME_MS
+          : (db.query("SELECT * FROM bot_schedules WHERE bot_id = ? AND scheduled_at BETWEEN ? AND ?")
+            .all(row.bot_id, iso(dueMs - SAME_TIME_MS), iso(dueMs + SAME_TIME_MS)) as FollowupSlot[])
+            .some((item) => (row.task_id !== null && item.task_id === row.task_id) || sameTitle(item.title, row.title)));
+      if (settled) deps.dropQuestion(questionKey(row.bot_id, row.due_at, row.slot_id, row.task_id));
+    }
   }
 
   /** A decision that is still far off: the bot brings it up a week before the date. */
@@ -592,6 +624,7 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     if (running || settings.intervalMs <= 0 || !deps.isReady()) return { checked: 0 };
     running = true;
     try {
+      dropSettledQuestions(Date.now());
       const bots = deps.listBots();
       const from = bots.findIndex((bot) => bot.id === lastBotId) + 1;
       for (const bot of [...bots.slice(from), ...bots.slice(0, from)]) {

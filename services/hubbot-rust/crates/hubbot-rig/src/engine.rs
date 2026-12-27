@@ -7687,6 +7687,7 @@ impl HubBotEngine {
 
         let mut actions: Vec<String> = Vec::new();
         let mut briefing_item_ids: Vec<i64> = Vec::new();
+        let mut must_ask: Vec<BriefingItem> = Vec::new();
         let cancellation = CancellationToken::new();
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
         let synthesis_reserve_ms = routine_synthesis_reserve_ms(budget_ms);
@@ -7704,12 +7705,15 @@ impl HubBotEngine {
                 match tokio::time::timeout(context_timeout, self.broker.list_briefing_items(BRIEFING_ITEMS_PER_POST))
                     .await
                 {
-                    Ok(Ok(listed)) => {
+                    Ok(Ok(mut listed)) => {
+                        let later = hold_back_questions(&mut listed.items);
                         briefing_item_ids = listed.items.iter().map(|item| item.id).collect();
+                        must_ask = must_ask_items(&listed.items);
                         let items = format_pending_briefing_items_block(
                             &listed.items,
                             listed.overflow_count,
                             listed.total_pending,
+                            later,
                         );
                         let now = now_ms();
                         let cards =
@@ -8161,6 +8165,11 @@ impl HubBotEngine {
 
         let cleaned = clean_routine_reply(&raw_text);
         let is_silent = cleaned.is_empty() || is_silent_reply_marker(&cleaned);
+        let cleaned = if is_silent || must_ask.is_empty() {
+            cleaned
+        } else {
+            keep_must_asks(&cleaned, &must_ask)
+        };
 
         if is_silent && meta.is_daily_briefing && !briefing_item_ids.is_empty() {
             let summary = clip_chars(
@@ -11950,11 +11959,65 @@ fn should_enqueue_digest_report(
     true
 }
 
+/// Items at this priority or above are questions only a person can answer.
+/// The briefing may word them, but a long queue must not swallow one.
+/// The broker calls it `BRIEFING_QUESTION_PRIORITY`.
+const BRIEFING_MUST_ASK: i64 = 10;
+
+/// More than a handful of decisions in one post is not read, so the rest waits.
+const BRIEFING_MAX_QUESTIONS: usize = 5;
+
+/// Leaves the first questions in and takes the others out. They are not
+/// acknowledged, so the next briefing asks them. Returns how many wait.
+fn hold_back_questions(items: &mut Vec<BriefingItem>) -> usize {
+    let mut asked = 0;
+    let before = items.len();
+    items.retain(|item| {
+        if item.priority < BRIEFING_MUST_ASK {
+            return true;
+        }
+        asked += 1;
+        asked <= BRIEFING_MAX_QUESTIONS
+    });
+    before - items.len()
+}
+
+fn must_ask_items(items: &[BriefingItem]) -> Vec<BriefingItem> {
+    items
+        .iter()
+        .filter(|item| item.priority >= BRIEFING_MUST_ASK)
+        .cloned()
+        .collect()
+}
+
+/// Takes the item marks out of the text and adds every question it left out.
+fn keep_must_asks(text: &str, items: &[BriefingItem]) -> String {
+    let mut out = text.to_owned();
+    let mut missing = Vec::new();
+    for item in items {
+        let mark = format!("[#{}]", item.id);
+        if out.contains(&mark) {
+            out = out.replace(&format!(" {mark}"), "").replace(&mark, "");
+        } else {
+            missing.push(format!("- {}", clip_chars(item.summary.trim(), 240)));
+        }
+    }
+    if missing.is_empty() {
+        return out;
+    }
+    format!(
+        "{}\n\n**더 정하실 일**\n{}",
+        out.trim_end(),
+        missing.join("\n")
+    )
+}
+
 /// Formats pending briefing queue items for the daily briefing routine prompt.
 fn format_pending_briefing_items_block(
     items: &[BriefingItem],
     overflow_count: i64,
     total_pending: i64,
+    questions_later: usize,
 ) -> String {
     if items.is_empty() {
         return String::new();
@@ -11982,6 +12045,22 @@ fn format_pending_briefing_items_block(
                 item.id, item.kind, bot, title, summary
             ));
         }
+    }
+    let must_ask: Vec<String> = must_ask_items(items)
+        .iter()
+        .map(|item| format!("[#{}]", item.id))
+        .collect();
+    if !must_ask.is_empty() {
+        lines.push(format!(
+            "• 꼭 여쭐 것 {}건: {}. 하나도 빼거나 합치지 말고 '결정하실 일'의 맨 앞에 각각 한 줄로 쓰고, 그 줄 끝에 번호 표시를 그대로 붙이세요(보내기 전에 지워집니다).",
+            must_ask.len(),
+            must_ask.join(" ")
+        ));
+    }
+    if questions_later > 0 {
+        lines.push(format!(
+            "• 여쭐 것 {questions_later}건은 다음 브리핑으로 넘겼습니다. '결정하실 일' 끝에 그 건수만 한 줄로 알리세요."
+        ));
     }
     if overflow_count > 0 {
         lines.push(format!(
