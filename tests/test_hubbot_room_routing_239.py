@@ -114,14 +114,11 @@ class HubBotRoomRouting239Tests(unittest.TestCase):
         )
         for key in ("HUBBOT_PROVIDER", "HUBBOT_AUTH_TYPE", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY"):
             env.pop(key, None)
-        self.command, self.env = [bun, str(BROKER_PATH)], env
-        self._start()
-
-    def _start(self) -> None:
+        self.env = env
         self.proc = subprocess.Popen(
-            self.command,
+            [bun, str(BROKER_PATH)],
             cwd=REPO_ROOT,
-            env=self.env,
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

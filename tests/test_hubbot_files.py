@@ -7,6 +7,7 @@ person asked HubBot to bring them, and HubBot could only name them.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import unittest
 import urllib.request
@@ -26,7 +27,6 @@ class HubBotFilesTests(unittest.TestCase):
     _harness = routing.HubBotRoomRouting239Tests
     _req = _harness._req
     _sql = _harness._sql
-    _start = _harness._start
     _stop = _harness._stop
     _create_human = _harness._create_human
     _create_bot = _harness._create_bot
@@ -38,6 +38,18 @@ class HubBotFilesTests(unittest.TestCase):
         self.human = self._create_human("Asker")
         self.maker = self._create_bot("Maker", pid=7201)
         self.other = self._create_bot("Other", pid=7202)
+
+    def _restart(self) -> None:
+        self._stop()
+        self.proc = subprocess.Popen(self.proc.args, cwd=routing.REPO_ROOT, env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertTrue(self._poll_until(self._is_up), "the hub did not come back")
+
+    def _is_up(self) -> bool:
+        try:
+            return self._req("GET", "/health")[0] == 200
+        except OSError:
+            return False
 
     def _upload(self, name: str, content: bytes = b"ID3 audio", mime: str | None = None) -> str:
         body, content_type = multipart(("file", name, mime, content))
@@ -206,8 +218,7 @@ class HubBotFilesTests(unittest.TestCase):
         before = self._send("hubbot", self.other, "표를 보내 주세요", [], source_room_id=ROOM)
         wake = self._send("hubbot", self.other, "일정 시간입니다", [])
         self._sql("UPDATE messages SET from_kind = 'system' WHERE id IN (?, ?)", (before, wake))
-        self._stop()
-        self._start()
+        self._restart()
         kinds = dict(self._sql("SELECT id, from_kind FROM messages WHERE from_id = 'hubbot'"))
         self.assertEqual(kinds, {asked: "peer", before: "peer", wake: "system"})
 
