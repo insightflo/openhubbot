@@ -399,12 +399,16 @@ function renderInstallWizard() {
  if (installTokWrap) installTokWrap.hidden = installWizTarget === 'appbot' || installWizTarget === 'cloud';
  if ($('installIncludeTokenLabel')) $('installIncludeTokenLabel').textContent = t('토큰 자동 포함', 'Include saved token');
  const includeTok = !!($('installIncludeToken') && $('installIncludeToken').checked);
- const showTokWarn = !(installWizTarget === 'appbot' || installWizTarget === 'cloud') && includeTok;
+ const usesTok = !(installWizTarget === 'appbot' || installWizTarget === 'cloud');
+ const showTokWarn = usesTok && includeTok && Boolean(stripBearerPrefix(effectiveMcpToken()));
+ // Signed in with a session: the commands carry a placeholder, not the token.
+ const needsTok = usesTok && snippetHubToken(includeTok) === '<YOUR_HUB_TOKEN>';
  if (!showTokWarn) installSnippetRevealed = false;
  const warnBadge = $('installTokenWarnBadge');
  if (warnBadge) {
-  warnBadge.hidden = !showTokWarn;
-  warnBadge.textContent = t(I18N['onboarding.install.token_warn'].ko, I18N['onboarding.install.token_warn'].en);
+  warnBadge.hidden = !showTokWarn && !needsTok;
+  const badge = I18N[showTokWarn ? 'onboarding.install.token_warn' : 'onboarding.install.token_missing'];
+  warnBadge.textContent = t(badge.ko, badge.en);
  }
  const revealBtn = $('installRevealSnippetBtn');
  if (revealBtn) {

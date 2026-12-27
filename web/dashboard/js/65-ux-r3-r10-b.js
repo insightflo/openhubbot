@@ -293,15 +293,20 @@
  }
 
  // #67 Network & Latency Diagnostics Strip + Manual Reconnect
+ const NET_STATE_KO = {
+  'LIVE STREAM': '연결됨', LIVE: '연결됨', CONNECTING: '연결하는 중', RECONNECTING: '다시 연결하는 중',
+  OFFLINE: '오프라인', 'TOKEN REQUIRED': '토큰 필요', UNAVAILABLE: '허브 응답 없음',
+ };
  function updateNetDiagStrip(patch = {}) {
   const prevConn = lastNetConnected;
   if ('connected' in patch) lastNetConnected = Boolean(patch.connected);
   if ('label' in patch && patch.label) lastNetLabel = String(patch.label);
   const sum = formatNetDiagSummary({ connected: lastNetConnected, label: lastNetLabel, rttMs: lastNetRttMs, lastSyncAt: lastNetSyncAt });
-  if ($('netDiagStatus')) $('netDiagStatus').textContent = t('연결 상태: ' + sum.stateLabel, 'Status: ' + sum.stateLabel);
+  const koState = NET_STATE_KO[sum.stateLabel] || sum.stateLabel;
+  if ($('netDiagStatus')) $('netDiagStatus').textContent = t('연결 상태: ' + koState, 'Status: ' + sum.stateLabel);
   if ($('netDiagRtt')) $('netDiagRtt').textContent = sum.rttLabel;
   if ($('netDiagLastSync')) $('netDiagLastSync').textContent = t('최근 동기화: ' + sum.lastSyncLabel, 'Last sync: ' + sum.lastSyncLabel);
-  if ('connected' in patch && prevConn !== lastNetConnected) announceSr(t('연결 상태: ' + sum.stateLabel, 'Connection: ' + sum.stateLabel));
+  if ('connected' in patch && prevConn !== lastNetConnected) announceSr(t('연결 상태: ' + koState, 'Connection: ' + sum.stateLabel));
  }
  function recordNetSample(rttMs) {
   lastNetRttMs = rttMs;

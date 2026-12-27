@@ -508,6 +508,13 @@ function computeOnlineBounds(entries, onlineIds, fallbackBounds) {
  }
  return { minX, maxX, minY, maxY };
 }
+// Another device cannot open an address that only works on this computer.
+function isLoopbackOrigin(origin) {
+ try {
+  const host = new URL(String(origin)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(\.\d+){3}$/.test(host);
+ } catch { return false; }
+}
 function formatNetDiagSummary(diag = {}) {
  const connected = Boolean(diag.connected);
  const stateLabel = diag.label ? String(diag.label) : (connected ? 'LIVE' : 'OFFLINE');
