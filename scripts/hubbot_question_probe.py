@@ -250,8 +250,10 @@ def run_one(rsi, args, label, name, rep):
             if time.time() - quiet >= patience * args.settle_scale:
                 break
             time.sleep(1)
-        rows = sb.sqlite_all("SELECT id, to_id, room_id, source_room_id, text FROM messages WHERE id > ? AND from_id = 'hubbot' ORDER BY id", (mid,))
+        rows = sb.sqlite_all("SELECT id, to_id, room_id, source_room_id, text, sent_at FROM messages WHERE id > ? AND from_id = 'hubbot' ORDER BY id", (mid,))
         row["person_room"] = [m["text"] for m in rows if m["room_id"] == ROOM]
+        row["person_at"] = [m["sent_at"] for m in rows if m["room_id"] == ROOM]
+        row["bot_said_at"] = sb.sqlite_all("SELECT MAX(sent_at) AS at FROM messages WHERE id >= ? AND from_id != 'hubbot'", (mid,))[0]["at"]
         row["to_bots"] = [{"origin": m["source_room_id"], "text": m["text"]} for m in rows if m["room_id"] != ROOM]
         row["cards"] = [m["text"] for m in rows if m["room_id"] == ROOM and "실행 전 확인" in m["text"]]
         row["tasks"] = [t["title"] for t in sb.sqlite_all("SELECT title FROM tasks")]
