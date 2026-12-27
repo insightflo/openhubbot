@@ -56,7 +56,8 @@ const SILENT_MS = 4 * HOUR_MS;
 /** Work moves on after this long. A shorter silence gets a new connection first. */
 const LONG_SILENT_MS = 12 * HOUR_MS;
 /** New words of an owner are read soon, but one busy task is not read again and again. */
-const NEWS_GAP_MS = HOUR_MS;
+const NEWS_GAP_MS = 2 * HOUR_MS;
+const NEWS_FINE_GAP_MS = 6 * HOUR_MS;
 /** Work that is due within a day, or whose owner is silent, is not left for half a day. */
 const SOON_HOURS = 3;
 const SILENT_HOURS = 6;
@@ -223,7 +224,7 @@ type TaskRow = {
   id: number; title: string; description: string; status: string; assignees_json: string; updates_json: string;
   room_id: string | null; created_at: string; due_at: string | null; auto_created: number | null;
 };
-type SlotRow = { id: number; task_id: number | null; bot_id: string; title: string; scheduled_at: string; status: string; wakeup_count: number; last_wakeup_at: string | null; last_wakeup_skip_reason: string | null; updated_at: string };
+type SlotRow = { id: number; task_id: number | null; bot_id: string; title: string; scheduled_at: string; status: string; wakeup_count: number; last_wakeup_at: string | null; last_wakeup_skip_reason: string | null; updated_at: string; updated_by: string | null; why: string; details: string };
 type MessageRow = { id: number; from_id: string; to_id: string | null; text: string; sent_at: string; room_id: string | null };
 type LedgerRow = { id: number; bot_id: string; topic: string; status: string; summary: string; next_action: string; updated_at: string; needs_ceo_decision: number };
 
@@ -265,6 +266,32 @@ function overlap(subject: Set<string>, text: string): number {
   let hits = 0;
   for (const word of subject) if (lower.includes(word)) hits += 1;
   return hits;
+}
+
+/** Finished, as a statement. */
+const FINISHED = /완료|끝났|끝냈|끝남|마쳤|마쳐|마무리(했|됐|함|됨)|종료(했|됐|함|됨)|처리(했|됐|함|됨)|반영(했|됐|함|됨)|\b(done|finished|completed?|closed|merged|shipped)\b/iu;
+/** A plan, a condition, a question or a "not yet". */
+const NOT_YET = /[?？]|(되|나|하|치|료)면|려면|예정|겠습니다|할게|할께|까요|나요|아직|못\s?(했|함|하)|안\s?(됐|했|됨|끝)|미완료|않았|중(입니다|이에요|임)|\b(until|when|once|if|will|not|partly|almost)\b/iu;
+
+/**
+ * Does the quote stand in these words, in a sentence that can carry it? HubBot
+ * reads the whole; this only stops the plainly wrong ones without a model.
+ */
+export function saysSo(texts: string[], quote: string, finished: boolean): boolean {
+  if (quote.length < (finished ? 6 : 4)) return false;
+  return texts.some((raw) => {
+    const line = raw.replace(/\s+/g, " ");
+    const from = line.indexOf(quote);
+    if (from < 0) return false;
+    if (!finished) return true;
+    const isEnd = (at: number) => /[.!?。？！]/u.test(line[at]!) && (at + 1 >= line.length || line[at + 1] === " ");
+    let start = from;
+    while (start > 0 && !isEnd(start - 1)) start -= 1;
+    let end = from + quote.length;
+    while (end < line.length && !isEnd(end - 1)) end += 1;
+    const sentence = line.slice(start, Math.min(line.length, end + 1));
+    return FINISHED.test(sentence) && !NOT_YET.test(sentence);
+  });
 }
 
 const marks = (values: readonly unknown[]): string => values.map(() => "?").join(", ");
@@ -377,16 +404,17 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     at: localTime(row.sent_at), from: deps.isHuman(row.from_id) ? "대표님" : deps.peerLabel(row.from_id), text: both(row.text, head, tail),
   });
 
-  /** What the owners of a task said about it, oldest first: its log, its room and the records tied to it. */
+  /** What the owners of a task said about it, oldest first: its log, its own room and the records tied to it. */
   function ownerWords(task: TaskRow, owners: string[]): Array<{ at: string; text: string }> {
     const workers = owners.filter((id) => id !== deps.hubBotId);
     if (!workers.length) return [];
     const log = (parseList(task.updates_json) as Array<{ at?: string; by?: string; kind?: string; text?: string }>)
       .filter((entry) => entry.by !== undefined && workers.includes(entry.by) && entry.kind !== "status" && entry.at && entry.text)
       .map((entry) => ({ at: entry.at!, text: entry.text! }));
-    const room = task.room_id ? (db.query(
+    // Only the task's own room: elsewhere a bot also talks about other work.
+    const room = db.query(
       `SELECT sent_at AS at, text FROM messages WHERE room_id = ? AND from_id IN (${marks(workers)}) AND COALESCE(from_kind, '') != 'system' ORDER BY id DESC LIMIT 3`,
-    ).all(task.room_id, ...workers) as Array<{ at: string; text: string }>) : [];
+    ).all(`task:${task.id}`, ...workers) as Array<{ at: string; text: string }>;
     const records = db.query(
       `SELECT updated_at AS at, summary AS text FROM shared_states WHERE task_id = ? AND bot_id IN (${marks(workers)}) AND superseded_by IS NULL AND poison_flagged = 0
         ORDER BY updated_at DESC LIMIT 3`,
@@ -483,15 +511,17 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       }
       if (!seen.length) continue;
       const offers: CorrectionOffer[] = [];
-      if (said.length && !series.has(task.id) && !next) {
+      // A slot that is still to come is work that has not happened yet.
+      if (said.length && !series.has(task.id) && !open.some((slot) => slot.scheduled_at > now)) {
         const own = task.auto_created === 1;
         offers.push({
           act: "close_task", taskId: task.id, words: said.map((word) => word.text),
-          what: own ? "담당이 끝냈다고 한 업무를 완료로 바꾸고 남은 일정을 닫음" : "담당이 끝냈다고 한 업무를 대표님 확인 대기로 옮기고 남은 일정을 닫음",
+          what: own ? "담당이 끝냈다고 한 업무를 완료로 바꾸고 때가 지난 일정을 닫음" : "담당이 끝냈다고 한 업무를 대표님 확인 대기로 옮김",
         });
       }
       for (const slot of news.slice(0, 1)) {
-        if (slot.last_wakeup_skip_reason === "bot_offline_auto_hold") continue;
+        // What a person held, a person lets go.
+        if (slot.last_wakeup_skip_reason === "bot_offline_auto_hold" || slot.updated_by === "dashboard" || (slot.updated_by && deps.isHuman(slot.updated_by))) continue;
         offers.push({
           act: "resume_slot", taskId: task.id, slotId: slot.id, words: said.filter((word) => word.at > slot.updated_at).map((word) => word.text),
           what: `보류한 일정 “${text(slot.title, 60)}”을 in_hours 뒤로 다시 잡음`,
@@ -669,12 +699,14 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const open = db.query("SELECT id, title, auto_created FROM tasks WHERE status IN ('queued', 'in_progress') AND created_at < ? ORDER BY id DESC LIMIT 100")
         .all(ask.sent_at) as Array<{ id: number; title: string; auto_created: number | null }>;
       const openTasks = [ask.text, before.map((row) => row.text.slice(0, 300)).join(" ")].flatMap((subject) => nearest(subject, open, (task) => task.title, 2, 2));
-      const personWords = [ask, ...people].map((row) => row.text ?? "");
+      // The next request is about something else, so its words are no grounds here.
+      const personWords = [ask, ...people.filter((row) => row.id !== nextAsk?.id)].map((row) => row.text ?? "");
+      const live = db.query("SELECT 1 FROM bot_schedules WHERE task_id = ?1 AND status != 'done' AND scheduled_at > ?2 UNION SELECT 1 FROM bot_schedule_series WHERE task_id = ?1 AND active = 1 LIMIT 1");
       out.push({
         key: `request:${ask.id}`, area: "promise", title: text(ask.text, 100), rank: own.length ? 4 : 2, fingerprint: String(ask.id), again: "never",
-        offers: [...new Map(openTasks.map((task) => [task.id, task])).values()].slice(0, 3).map((task): CorrectionOffer => ({
+        offers: [...new Map(openTasks.map((task) => [task.id, task])).values()].filter((task) => !live.get(task.id, iso(nowMs))).slice(0, 3).map((task): CorrectionOffer => ({
           act: "close_task", taskId: task.id, words: personWords,
-          what: `대표님이 끝났다고 직접 말씀하신 업무 “${text(task.title, 80)}”을 ${task.auto_created === 1 ? "완료로" : "확인 대기로"} 바꾸고 남은 일정을 닫음`,
+          what: `대표님이 끝났다고 직접 말씀하신 업무 “${text(task.title, 80)}”을 ${task.auto_created === 1 ? "완료로" : "확인 대기로"} 바꿈`,
         })),
         seen: [own.length ? "대표님 요청. 끝까지 처리되고 결론이 났는지 확인할 차례" : "대표님 요청에 허브봇의 답이 없음"],
         records: () => ({
@@ -928,8 +960,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         if (signal.again !== "never" && row.fingerprint !== signal.fingerprint) out.push({ signal, row });
         continue;
       }
+      const gap = row.state === "fine" ? NEWS_FINE_GAP_MS : NEWS_GAP_MS;
       const news = signal.news !== undefined && row.looked_at !== "" && signal.news > row.looked_at
-        && signal.news <= iso(nowMs - ANSWER_SETTLE_MS) && row.looked_at < iso(nowMs - NEWS_GAP_MS);
+        && signal.news <= iso(nowMs - ANSWER_SETTLE_MS) && row.looked_at < iso(nowMs - gap);
       if (!isDue(row, nowMs) && !news) continue;
       if (row.state === "fine" && signal.onChange && row.fingerprint === signal.fingerprint) {
         saveCase(row.key, { ...row, next_at: iso(nowMs + DAY_MS), looked_at: now });
@@ -1007,9 +1040,11 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     const offer = verdict !== "problem" ? null : item.offers.find((one) => one.act === act && one.taskId === Number(row.task_id)
       && (one.slotId === undefined || one.slotId === Number(row.slot_id))
       // Finishing or resuming rests on the words of whoever may say so, never on HubBot's own.
-      && (one.words === undefined || (quote.length >= 4 && one.words.some((word) => deps.redact(word).replace(/\s+/g, " ").includes(quote))))) ?? null;
+      && (one.words === undefined || saysSo(one.words.map((word) => deps.redact(word)), quote, one.act === "close_task"))) ?? null;
+    // Without good grounds nothing is changed, and nobody is troubled either: it is read again later.
+    const groundless = !offer && CORRECTION_ACTS.includes(act as CorrectionAct) && !(row.message && row.bot_id);
     return {
-      verdict,
+      verdict: verdict === "problem" && groundless ? "waiting" : verdict,
       hours: typeof row.check_after_hours === "number" && Number.isFinite(row.check_after_hours) ? row.check_after_hours : null,
       stage: line(row.stage, 40), cause: line(row.cause, 240),
       // A correction nobody offered falls back to asking its owner, or else the person.
@@ -1100,9 +1135,12 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       if (!next || !answer.message || silence(next.id, nowMs)) return "person";
     }
     // A new owner starts on the whole task, and a slot wakes its bot: so all of that text is judged.
+    if (offer.act === "book_check" && !answer.message) return "later";
     if (offer.act !== "close_task" && offer.act !== "reconnect") {
-      const task = db.query("SELECT title, description, room_id FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description"> | null;
-      const all = [task?.title, move ? task?.description : "", answer.message].filter(Boolean).join("\n");
+      const task = db.query("SELECT title, description FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description"> | null;
+      const slots = (db.query("SELECT id, title, why, details FROM bot_schedules WHERE task_id = ? AND status != 'done'").all(offer.taskId) as SlotRow[])
+        .filter((slot) => move || slot.id === offer.slotId);
+      const all = [task?.title, task?.description, ...slots.flatMap((slot) => [slot.title, slot.why, slot.details]), answer.message, answer.cause].filter(Boolean).join("\n");
       if (!task || deps.redact(all) !== all || !await deps.mayGoAhead(`${CORRECTION_LABEL[offer.act]}: ${clip(task.title, 120)}`, all).catch(() => false)) return "person";
     }
     const about = move ? db.query("SELECT title, description, due_at FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description" | "due_at"> : null;
