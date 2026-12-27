@@ -134,9 +134,9 @@ class HubBotInternalContextPeerIdentityTests(HubBotRustProxyTestCase):
         self._seed_child_bots(count=2, history_entries=0)
         self.sqlite_exec(
             "UPDATE peers SET alias_history = ? WHERE id = 'bot-0000'",
-            (json.dumps(["기획", "옛이름", "인대표01"], ensure_ascii=False),),
+            (json.dumps(["기획", "옛이름", "인대표01", "조사"], ensure_ascii=False),),
         )
-        for agent_id, name in (("agent-new", "기획"), ("agent-other", "번역")):
+        for agent_id, name in (("agent-new", "기획"), ("agent-other", "조사(베타)")):
             self.sqlite_exec(
                 "INSERT INTO host_agents (host_id, agent_id, name) VALUES ('host-seed', ?, ?)", (agent_id, name)
             )
@@ -146,7 +146,7 @@ class HubBotInternalContextPeerIdentityTests(HubBotRustProxyTestCase):
         )
         peers = {peer["id"]: peer for peer in self._context_peers()}
         self.assertEqual(peers["bot-0000"].get("alias_history"), ["옛이름"])
-        self.assertEqual(peers["host-seed"].get("unregistered_agents"), ["기획", "번역"])
+        self.assertEqual(peers["host-seed"].get("unregistered_agents"), ["기획", "조사(베타)"])
 
     def test_budget_compaction_preserves_identity_fields(self) -> None:
         # 35 peers with 80-char Korean summaries push the raw slim list past

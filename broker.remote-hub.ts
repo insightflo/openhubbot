@@ -2656,6 +2656,10 @@ function compactInternalContextPeerForBudget(
   } else {
     delete compact.capability_hint;
   }
+  // A long list of agents that are not bots yet gives way before other bots do.
+  if (Array.isArray(compact.unregistered_agents)) {
+    compact.unregistered_agents = compact.unregistered_agents.slice(0, 8).map((name) => clipTaskSnippet(String(name), 20));
+  }
   // Only verbose, non-identity metadata is dropped.
   for (const key of [
     "summary",
@@ -3440,9 +3444,11 @@ function currentNameHolders(): Map<string, Set<string>> {
   ).all() as Array<{ holder: string; name: string }>;
   const holders = new Map<string, Set<string>>();
   for (const { holder, name } of rows) {
-    const key = aliasKey(name.trim());
-    if (!key) continue;
-    holders.set(key, (holders.get(key) ?? new Set()).add(holder));
+    // "조사(베타)" is called "조사" as well, as in the engine's bot_identity.rs.
+    for (const called of new Set([name.trim(), name.split(/[(\[（［]/)[0].trim()])) {
+      const key = aliasKey(called);
+      if (key) holders.set(key, (holders.get(key) ?? new Set()).add(holder));
+    }
   }
   return holders;
 }

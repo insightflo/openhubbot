@@ -114,6 +114,15 @@ pub(crate) fn wants_held_name<T>(calls: &[(T, HubBotAction)], peers: &[PeerInfo]
         else {
             return false;
         };
+        if alias.is_none() && agent_name.is_none() {
+            // The call names no one, so any bot with a hidden name may be it.
+            return peers.iter().any(|peer| {
+                peer.alias
+                    .as_deref()
+                    .zip(peer.agent_name.as_deref())
+                    .is_some_and(|(alias, own)| !bot_identity::says_name(alias, own))
+            });
+        }
         [alias, agent_name].into_iter().flatten().any(|name| {
             peers.iter().any(|peer| {
                 goes_by(peer, name)
@@ -180,14 +189,21 @@ pub(crate) fn free_names<T: Default>(
                 alias: Some(alias),
                 ..
             } if resolve_peer(peer_id, live_peers)
-                .is_some_and(|peer| peer.id == live_peers[holder].id) =>
+                .is_some_and(|peer| peer.id == live_peers[holder].id)
+                && !alias.trim().is_empty()
+                && !alias.trim().eq_ignore_ascii_case(&wanted) =>
             {
                 Some(alias.clone())
             }
             _ => None,
         });
         let next = settled.clone().unwrap_or_else(|| {
-            let taken = |name: &str| live_peers.iter().any(|peer| goes_by(peer, name));
+            let taken = |name: &str| {
+                crate::tools::is_reserved_alias(name)
+                    || live_peers
+                        .iter()
+                        .any(|peer| goes_by(peer, name) || peer.id.eq_ignore_ascii_case(name))
+            };
             std::iter::once(back.clone())
                 .chain((2..).map(|serial| format!("{back} {serial}")))
                 .find(|name| !taken(name))
@@ -1065,6 +1081,69 @@ mod tests {
         assert!(refers_to_bot(&calls[3].1, "리서처 팀 3"));
         // Two of them carry this name: it is not guessed into one.
         assert!(refers_to_bot(&calls[4].1, "리서처(팀)"));
+    }
+
+    #[test]
+    fn a_held_name_is_freed_once_and_without_taking_another() {
+        let host = json!({"id": "host-1", "alias": "랩", "kind": "openbot-host", "status": "online", "agents": [
+            {"id": "agent-1", "name": "화가"}, {"id": "agent-2", "name": "기획"}
+        ]});
+        let holder = |own: &str| {
+            json!({"id": "bot-1", "alias": "기획", "agent_name": own, "kind": "openbot",
+            "host_id": "host-1", "agent_id": "agent-1"})
+        };
+        let register = || HubBotAction::RegisterHostAgent {
+            host_id: "랩".to_owned(),
+            agent_id: "agent-2".to_owned(),
+            agent_name: None,
+            alias: None,
+            alias_from_user: false,
+            role: None,
+            summary: None,
+        };
+        let rename = |alias: &str| HubBotAction::UpdatePeerProfile {
+            peer_id: "기획".to_owned(),
+            alias: Some(alias.to_owned()),
+            role: None,
+            summary: None,
+        };
+        let aliases = |rows: &[Value], extra: Vec<HubBotAction>| -> Vec<String> {
+            let mut live = crate::tools::parse_peer_infos(rows);
+            let mut calls: Vec<((), HubBotAction)> = extra
+                .into_iter()
+                .chain([register()])
+                .map(|a| ((), a))
+                .collect();
+            assert!(
+                wants_held_name(&calls, &live) || live[0].agent_name.as_deref() == Some("기획")
+            );
+            free_names(&mut calls, &mut live);
+            calls
+                .into_iter()
+                .filter_map(|(_, action)| match action {
+                    HubBotAction::UpdatePeerProfile { alias, .. } => alias,
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(aliases(&[holder("화가"), host.clone()], vec![]), ["화가"]);
+        // The name it goes back to may be another bot's id.
+        let other = json!({"id": "화가", "alias": "다른 봇", "kind": "openbot"});
+        assert_eq!(
+            aliases(&[holder("화가"), host.clone(), other], vec![]),
+            ["화가 2"]
+        );
+        // Settled by the model, unless its call leaves the name where it is.
+        assert_eq!(
+            aliases(&[holder("화가"), host.clone()], vec![rename("디자이너")]),
+            ["디자이너"]
+        );
+        assert_eq!(
+            aliases(&[holder("화가"), host.clone()], vec![rename("기획")]),
+            ["기획", "화가"]
+        );
+        // A bot that really has that name keeps it.
+        assert!(aliases(&[holder("기획"), host], vec![]).is_empty());
     }
 
     #[test]

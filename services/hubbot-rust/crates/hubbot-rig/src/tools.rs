@@ -3759,6 +3759,14 @@ fn reserved_peer_alias(alias: &str) -> bool {
     lowered == "hubbot" || lowered == "허브봇"
 }
 
+/// Whether no bot may go by this alias.
+pub(crate) fn is_reserved_alias(alias: &str) -> bool {
+    reserved_peer_alias(alias)
+        || ["human", "dashboard"]
+            .iter()
+            .any(|reserved| alias.trim().eq_ignore_ascii_case(reserved))
+}
+
 /// Broker custom-skill slug contract: `^[a-z0-9][a-z0-9_-]{1,47}$`.
 fn valid_custom_skill_slug(slug: &str) -> bool {
     let bytes = slug.as_bytes();
@@ -4902,7 +4910,7 @@ fn peer_profile_patch(
         if let Some(error) = alias_preflight_error(alias) {
             return Err(error);
         }
-        if alias.eq_ignore_ascii_case("human") || alias.eq_ignore_ascii_case("dashboard") {
+        if is_reserved_alias(alias) {
             return Err(format!(
                 "⛔ '{alias}'은(는) 예약된 이름이라 별칭으로 쓸 수 없습니다."
             ));
