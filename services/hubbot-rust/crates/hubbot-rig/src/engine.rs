@@ -54,10 +54,15 @@ use crate::llm::{
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
 use crate::org_review::{ORG_REVIEW_SYSTEM_PROMPT, OrgReviewResponse, parse_org_review};
+use crate::owed_answers::{
+    OWED_ANSWERS_SYSTEM_PROMPT, OwedAnswersResponse, owed_answers_user_prompt, parse_owed_answers,
+    turn_room,
+};
 use crate::pending_cards::{Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
-    ANSWER_BEFORE_CARD_GUIDANCE, RequestAnchor, RequestThread, RequestThreadReader, UnconfirmedCard,
+    ANSWER_BEFORE_CARD_GUIDANCE, BARE_FOLLOW_UP_GUIDANCE, RequestAnchor, RequestThread,
+    RequestThreadReader, TELL_FIRST_SYSTEM_PROMPT, UnconfirmedCard,
 };
 use crate::schedule_followups::{
     SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT, ScheduleFollowupsResponse, parse_schedule_followups,
@@ -1062,6 +1067,15 @@ pub struct TaskStatusCheckRequest {
 pub struct ScheduleFollowupsRequest {
     #[serde(default)]
     pub bot: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
+/// What a person had HubBot ask, with the bots' replies so far.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OwedAnswersRequest {
+    #[serde(default)]
+    pub look: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -7590,6 +7604,44 @@ impl HubBotEngine {
         }
     }
 
+    /// Tell a person what the bots answered to their request. Any failure is
+    /// "no answer": the broker asks again, then posts the replies themselves.
+    pub async fn answer_owed(&self, request: OwedAnswersRequest) -> OwedAnswersResponse {
+        if !request.look.is_object() {
+            return OwedAnswersResponse::failed("nothing to answer");
+        }
+        if turn_room(&request.look).is_some_and(|room_id| self.turn_runs_on(room_id)) {
+            return OwedAnswersResponse::busy();
+        }
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return OwedAnswersResponse::failed(error),
+        };
+        let messages = vec![
+            LlmMessage::system(OWED_ANSWERS_SYSTEM_PROMPT),
+            LlmMessage::user(owed_answers_user_prompt(&request.look)),
+        ];
+        match llm
+            .complete(&messages, &[], None, CancellationToken::new())
+            .await
+        {
+            Ok(response) => parse_owed_answers(&response.text, &request.look)
+                .unwrap_or_else(|| OwedAnswersResponse::failed("unusable owed answer reply")),
+            Err(error) => OwedAnswersResponse::failed(error.to_string()),
+        }
+    }
+
+    /// Whether a turn that outlived its request still works in this room.
+    fn turn_runs_on(&self, room_id: &str) -> bool {
+        [HubBotJobStatus::Queued, HubBotJobStatus::Running]
+            .into_iter()
+            .flat_map(|status| self.pool.list_jobs(Some(status), 200).unwrap_or_default())
+            .any(|job| {
+                job.kind == HubBotJobKind::DetachedTurn
+                    && job.source_room_id.as_deref() == Some(room_id)
+            })
+    }
+
     /// Read what the broker noticed across the organization and say what is
     /// wrong and what to do. Any failure is "no answer": the broker asks again.
     pub async fn review_organization(&self, request: OrgReviewRequest) -> OrgReviewResponse {
@@ -9400,6 +9452,7 @@ impl HubBotEngine {
         // Trusted active-turn room drives durable outbound `source_room_id`
         // provenance and decision-card placement (Issue #239).
         context.turn_room_id = Some(request.reply_room_id().to_owned());
+        context.person_waits = true;
         context
     }
 
@@ -9441,6 +9494,7 @@ impl HubBotEngine {
                     fresh.recent_messages = request.history.clone();
                 }
                 fresh.turn_room_id = Some(request.reply_room_id().to_owned());
+                fresh.person_waits = current.person_waits;
                 fresh.request_thread = current.request_thread.clone();
                 fresh
             }
@@ -9495,7 +9549,17 @@ impl HubBotEngine {
         let llm = self
             .build_llm_client(&selected_config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
-        let tools = hubbot_chat_tool_definitions(self.extended_tools);
+        // An answer the person still waits for comes before any further look.
+        let untold_answers = context
+            .request_thread
+            .as_ref()
+            .filter(|_| !is_unattended_routine && request.carried_on.is_none())
+            .and_then(RequestThread::untold_answers);
+        let tools = if untold_answers.is_some() {
+            Vec::new()
+        } else {
+            hubbot_chat_tool_definitions(self.extended_tools)
+        };
         let telemetry = progress_context.telemetry().clone();
         telemetry.set_heartbeat_config(selected_config.clone());
         let prompt_assembly = self.assemble_checkpoint_prompt(
@@ -9514,6 +9578,20 @@ impl HubBotEngine {
             );
         }
         let mut base_messages = prompt_assembly.messages;
+        if let (Some(untold), Some(thread)) = (&untold_answers, &context.request_thread) {
+            let redactor = secret_redactor_for_config(&context.config);
+            let block = thread.render(
+                RequestThreadReader::Turn,
+                &context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned()),
+                &redactor,
+            );
+            base_messages = vec![
+                LlmMessage::system(TELL_FIRST_SYSTEM_PROMPT),
+                LlmMessage::user(redactor.redact(&untold.question(&block, &request.text))),
+            ];
+        }
         let mut base_messages_len = base_messages.len();
         let mut messages = base_messages.clone();
 
@@ -9522,6 +9600,8 @@ impl HubBotEngine {
         let mut denied_count = 0_usize;
         let mut overflow_count = 0_usize;
         let mut last_text = String::new();
+        // Written next to tool calls: it announces a step and concludes nothing.
+        let mut last_text_is_progress = false;
         let mut last_job_id = None;
         let mut seen_read_calls: HashSet<String> = HashSet::new();
         let mut seen_read_results: HashMap<String, String> = HashMap::new();
@@ -9541,6 +9621,13 @@ impl HubBotEngine {
                 .request_thread
                 .as_ref()
                 .is_some_and(|thread| thread.answer_comes_before_a_new_card(&request.text));
+        // "??" asks how things stand. It orders nothing, for the whole turn.
+        let only_asks_back = !is_unattended_routine
+            && request.carried_on.is_none()
+            && context
+                .request_thread
+                .as_ref()
+                .is_some_and(|thread| thread.bare_follow_up);
         let mut write_only_phase = false;
         let mut active_tools: Vec<LlmToolDef> = tools.clone();
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
@@ -9900,6 +9987,7 @@ impl HubBotEngine {
                     // staged, so shipping the header would lie to the user.
                     // The retry below (or synthesis fallback) replaces it.
                     last_text = response.text.clone();
+                    last_text_is_progress = false;
                 }
                 // Deterministic self-correction: the model few-shot-copied
                 // the staged-card boilerplate from history and wrote a fake
@@ -9939,6 +10027,7 @@ impl HubBotEngine {
                 // truncated fragment keeps its own retry path.
                 if !truncated_fragment
                     && pending_confirmation.is_empty()
+                    && untold_answers.is_none()
                     && !korean_promise_retry_used
                     && !entered_work_phase.load(Ordering::SeqCst)
                     && is_korean_promise_only_reply(&response.text)
@@ -9973,6 +10062,7 @@ impl HubBotEngine {
                 && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
             {
                 last_text = response.text.clone();
+                last_text_is_progress = true;
             }
             // LLM-native intermediate progress: when the model writes a real
             // sentence alongside its tool calls, that exact sentence is the
@@ -9983,11 +10073,12 @@ impl HubBotEngine {
             // posts nothing: the runtime never substitutes a template here.
             // Work announced next to a call that is about to be held back did not
             // happen, so that sentence stays out of the room.
-            let announces_held_work = answer_before_card
-                && response
-                    .tool_calls
-                    .iter()
-                    .any(|call| !is_read_only_inspection_tool(&call.name));
+            let announces_held_work = response.tool_calls.iter().any(|call| {
+                (answer_before_card && !is_read_only_inspection_tool(&call.name))
+                    || (only_asks_back
+                        && parse_tool_call(&call.name, &call.arguments)
+                            .is_ok_and(|action| action.starts_work()))
+            });
             if !announces_held_work
                 && !stripped_text.trim().is_empty()
                 && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
@@ -10141,7 +10232,9 @@ impl HubBotEngine {
                 };
                 // A room for work needs its first task on the same card, and
                 // that task needs the room.
-                let not_ready = if !new_work::room_has_work(&action, &new_room_ids) {
+                let not_ready = if only_asks_back && action.starts_work() {
+                    Some(BARE_FOLLOW_UP_GUIDANCE)
+                } else if !new_work::room_has_work(&action, &new_room_ids) {
                     Some(new_work::ROOM_WITHOUT_WORK)
                 } else if new_work::linked_room(&action, &new_room_ids)
                     .is_some_and(|room| !ready_rooms.contains(room))
@@ -11029,6 +11122,12 @@ impl HubBotEngine {
             return Ok(output);
         }
 
+        // The loop ended right after a tool round: its evidence still wants a conclusion.
+        let progress_text = if last_text_is_progress && !executed_tool_details.is_empty() {
+            std::mem::take(&mut last_text)
+        } else {
+            String::new()
+        };
         let mut text = strip_trailing_choice_blocks(&last_text);
         if needs_truncation_retry {
             if let Some(recovered) = run_concise_truncation_retry(
@@ -11121,6 +11220,9 @@ impl HubBotEngine {
                 text = recovered;
             }
             if text.trim().is_empty() {
+                text = strip_trailing_choice_blocks(&progress_text);
+            }
+            if text.trim().is_empty() {
                 text = format_tool_summary_fallback(&executed_tool_summaries);
             }
             if text.trim().is_empty() {
@@ -11132,6 +11234,9 @@ impl HubBotEngine {
                 && is_unbacked_english_completion_claim(&text, &request.text))
         {
             text = ENGLISH_NARRATION_FOREGROUND_FALLBACK.to_owned();
+        }
+        if let Some(untold) = &untold_answers {
+            text = secret_redactor_for_config(&context.config).redact(&untold.or_own_words(text));
         }
         if !is_unattended_routine && is_silent_reply_marker(&text) {
             text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
@@ -12020,7 +12125,16 @@ fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
         && job
             .result_summary
             .as_deref()
-            .is_some_and(is_silent_reply_marker)
+            .is_some_and(|text| is_silent_reply_marker(text) || signs_off_silently(job, text))
+}
+
+/// Notes on what was done, closed with `[SILENT]`: the marker is the verdict and
+/// the notes were never meant for the person. A decision or an outage still is.
+fn signs_off_silently(job: &HubBotJobRecord, text: &str) -> bool {
+    (is_bot_report_digestion_job(job) || job.title.starts_with("외부 봇 회신 확인"))
+        && text.trim_end().ends_with(BOT_DIGEST_SILENT_MARKER)
+        && !starts_with_incident_marker(text)
+        && !is_decision_needed_digest_report(text)
 }
 
 /// Whether one settled job is a bot-report digestion job whose completion
@@ -13311,6 +13425,8 @@ async fn refresh_background_context_for_handoff(
             }
             fresh.turn_room_id = current.turn_room_id.clone();
             fresh.unrequested = current.unrequested;
+            fresh.person_waits = current.person_waits;
+            fresh.on_behalf_of = current.on_behalf_of;
             fresh
         }
         Err(error) => {
@@ -13337,6 +13453,7 @@ async fn run_background_job_inner(
         return Err("cancelled".to_owned());
     }
     let unrequested = extras.is_unrequested();
+    let continues_outreach = extras.is_bot_report() || extras.is_outreach_followup;
     if extras.is_bot_report() || extras.is_outreach_followup {
         // These runs may end in `[SILENT]`. A progress line would then stay
         // behind as the newest topic of the room with no conclusion.
@@ -13371,6 +13488,15 @@ async fn run_background_job_inner(
             .to_owned(),
     );
     context.unrequested = unrequested;
+    if continues_outreach {
+        context.on_behalf_of = request_anchor.as_ref().and_then(|anchor| anchor.before_id);
+    } else {
+        // Jobs started in a conversation carry the person who asked; a routine's do not.
+        context.person_waits = job
+            .requested_by
+            .as_deref()
+            .is_some_and(|actor| !actor.trim().is_empty());
+    }
     let mut peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
         Ok(client) => client.with_cooldown_registry(Arc::clone(&runtime.llm_cooldowns)),

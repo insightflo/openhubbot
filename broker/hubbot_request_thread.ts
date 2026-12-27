@@ -23,6 +23,7 @@ const MAX_ASKED_BOTS = 8;
 const MAX_OUTREACH = 100;
 const ASK_MAX_CHARS = 200;
 const ANSWER_MAX_CHARS = 500;
+const REPLY_MAX_CHARS = 700;
 
 export interface RequestThreadAsk {
   id: number;
@@ -37,6 +38,12 @@ export interface RequestThreadBot {
   name: string;
   asked_at: string;
   replied_at: string | null;
+  /** What it answered, so nobody has to go and look. Blank until it does. */
+  reply: string;
+  /** Its newest message since, when that quotes no question. It may be the answer. */
+  unquoted: string;
+  /** It said something since, and as far as the hub knows the person has not heard it. */
+  untold: boolean;
 }
 
 export interface RequestThread {
@@ -45,6 +52,8 @@ export interface RequestThread {
   first_answer: { at: string; text: string } | null;
   last_answer: { at: string; text: string } | null;
   asked_bots: RequestThreadBot[];
+  /** The message this thread is read for only asks "??" or "so?": it names no subject of its own. */
+  bare_follow_up: boolean;
 }
 
 export interface RequestThreadInput {
@@ -61,6 +70,8 @@ export interface RequestThreadDeps {
   peerLabel: (peerId: string) => string;
   /** Progress fillers and relayed cards that are not HubBot's own answer. */
   isNoise: (fromId: string, text: string) => boolean;
+  /** Whether the person has this bot's words up to `replyId` on the question. */
+  isTold?: (questionId: number, replyId: number) => boolean;
 }
 
 type Row = { id: number; from_id: string; to_id: string | null; text: string; sent_at: string };
@@ -80,6 +91,28 @@ const ACK_TEXTS = new Set([
 const FOLLOW_UP_RE = /^(?:응|어|네|음)?(?:그래서|결론|왜|뭔데|뭐야|무슨뜻|그게뭐|어떻게됐|어찌됐|됐어|끝났어|다됐|so|why|andthen|whatsthe(?:result|conclusion))/;
 const FOLLOW_UP_MAX_CHARS = 14;
 
+/** A whole message that only asks on: "??", "왜 답이 없어", "아직이야?". */
+const BARE_FOLLOW_UP_RE = new RegExp(
+  "^(?:응|어|네|음|야|근데|그럼)?(?:"
+  + "그래서(?:요|결론[은이]?)?|결론[은이]?(?:뭐야|뭔데)?|왜(?:요|그래|그러는데)?|뭔데|뭐야|무슨뜻이?야?|그게뭐야?"
+  + "|(?:어떻게|어찌)됐(?:어|나|는데|지|어요|나요)?|(?:다)?(?:됐|끝났)(?:어|나|어요|나요)|언제(?:돼|되|끝나|와|오나|까지)?"
+  + "|아직도?(?:야|이야|이에요|멀었어|안[가-힣]{1,3})?"
+  + "|왜?(?:아직)?(?:도)?(?:답변?|답장|대답|회신|소식|보고|말|반응)(?:은|이|도)?(?:아직|왜|언제)?(?:도)?(?:(?:왔|안|없|와)[가-힣]{0,3})?"
+  + "|so|why|andthen|well|whatsthe(?:result|conclusion)|any(?:news|update|updates|answer)"
+  + ")(?:요)?$",
+);
+
+/** A lone noun ("보고", "결론") may as well be an order, so it needs its question mark. */
+const ASKS_WITHOUT_MARK_RE = /왜|없|안|왔|됐|끝났|그래서|뭐|뭔|뜻|아직|^(?:so|why)/;
+
+function isBareFollowUp(text: string): boolean {
+  const value = compact(text);
+  const marked = /[?？]/.test(text);
+  if (!value) return marked;
+  if (!marked && !ASKS_WITHOUT_MARK_RE.test(value)) return false;
+  return value.length <= FOLLOW_UP_MAX_CHARS && BARE_FOLLOW_UP_RE.test(value);
+}
+
 /** Presses the card a turn staged: the same words the Rust engine accepts. */
 function answersCard(text: string): boolean {
   const value = compact(text);
@@ -93,11 +126,21 @@ export function continuesRequest(text: string): boolean {
   const value = compact(trimmed);
   if (!value) return true;
   if (answersCard(trimmed) || ACK_TEXTS.has(value)) return true;
-  return value.length <= FOLLOW_UP_MAX_CHARS && FOLLOW_UP_RE.test(value);
+  return isBareFollowUp(trimmed) || (value.length <= FOLLOW_UP_MAX_CHARS && FOLLOW_UP_RE.test(value));
 }
 
 function isConfirmationCard(text: string): boolean {
   return text.includes("실행 전 확인이 필요합니다") && text.trimStart().startsWith("🔎");
+}
+
+/**
+ * Whether words that quote no question may answer one asked from `roomId`.
+ * What a bot says for one room must not turn up in another: a shared room only
+ * takes words stamped for it, HubBot's own room never takes a shared room's.
+ */
+export function mayBelongTo(roomId: string, sourceRoomId: string | null): boolean {
+  const shared = (room: string) => room.startsWith("grp:") || room.startsWith("task:");
+  return shared(roomId) ? sourceRoomId === roomId : !shared(sourceRoomId ?? "");
 }
 
 function clip(text: string, max: number): string {
@@ -152,6 +195,9 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
   const lastAnswer = answers.at(-1) ?? null;
   const answer = (row: Row | null) => row ? { at: row.sent_at, text: clip(row.text, ANSWER_MAX_CHARS) } : null;
 
+  const asking = input.beforeMessageId
+    ? db.query("SELECT id, from_id, to_id, COALESCE(text, '') AS text, sent_at FROM messages WHERE id = ? AND room_id = ?").get(input.beforeMessageId, input.roomId) as Row | null
+    : null;
   const outreach = (db.query(
     `SELECT id, to_id, sent_at FROM messages
      WHERE from_id = ? AND source_room_id = ? AND id > ? AND COALESCE(from_kind, '') != 'system'
@@ -160,20 +206,29 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     .reverse().filter((row) => row.to_id && row.to_id !== hubBotId && !deps.isHuman(row.to_id));
   // Only the reply link says what a bot answered: `replied_at` is also stamped
   // when the bot sends a signal of its own or answers another question.
+  const askedIds = outreach.map((row) => row.id);
+  const marks = askedIds.map(() => "?").join(", ");
   const replies = outreach.length === 0 ? [] : db.query(
-    `SELECT from_id, MAX(id) AS id, MAX(sent_at) AS sent_at FROM messages
-     WHERE to_id = ? AND reply_to_id IN (${outreach.map(() => "?").join(", ")}) GROUP BY from_id`,
-  ).all(hubBotId, ...outreach.map((row) => row.id)) as Array<{ from_id: string; id: number; sent_at: string }>;
+    `SELECT id, from_id, sent_at, reply_to_id, source_room_id, COALESCE(text, '') AS text FROM messages
+     WHERE to_id = ? AND id > ? AND from_id IN (SELECT to_id FROM messages WHERE id IN (${marks}))
+       AND (reply_to_id IS NULL OR reply_to_inferred = 1 OR reply_to_id IN (${marks})) ORDER BY id DESC LIMIT ${MAX_OUTREACH}`,
+  ).all(hubBotId, askedIds[0]!, ...askedIds, ...askedIds) as Array<{ id: number; from_id: string; sent_at: string; reply_to_id: number | null; source_room_id: string | null; text: string }>;
   const asked = new Map<string, RequestThreadBot>();
   for (const row of outreach) {
     const botId = String(row.to_id);
-    const reply = replies.find((item) => item.from_id === botId);
+    // An answer older than the latest question answered an earlier one.
+    const since = replies.filter((item) => item.from_id === botId && item.id > row.id && item.text.trim());
+    const quoted = since.filter((item) => askedIds.includes(item.reply_to_id ?? 0));
+    const loose = since.find((item) => !quoted.includes(item) && mayBelongTo(input.roomId, item.source_room_id));
+    const newest = Math.max(quoted[0]?.id ?? 0, loose?.id ?? 0);
     asked.set(botId, {
       bot_id: botId,
       name: deps.peerLabel(botId) || botId,
       asked_at: row.sent_at,
-      // An answer older than the latest question answered an earlier one.
-      replied_at: reply && reply.id > row.id ? reply.sent_at : null,
+      replied_at: quoted[0]?.sent_at ?? null,
+      reply: clip([...quoted].reverse().map((item) => item.text).join(" / "), REPLY_MAX_CHARS),
+      untold: newest > 0 && !deps.isTold?.(row.id, newest),
+      unquoted: loose ? clip(loose.text, REPLY_MAX_CHARS) : "",
     });
   }
 
@@ -188,5 +243,6 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     first_answer: answer(firstAnswer),
     last_answer: lastAnswer && lastAnswer.id !== firstAnswer?.id ? answer(lastAnswer) : null,
     asked_bots: [...asked.values()].slice(-MAX_ASKED_BOTS),
+    bare_follow_up: Boolean(asking && fromHuman(asking) && isBareFollowUp(asking.text)),
   };
 }

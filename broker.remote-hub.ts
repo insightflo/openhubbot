@@ -91,6 +91,7 @@ import {
   type HubBotFileDeps,
 } from "./broker/hubbot_files";
 import { readRequestThread } from "./broker/hubbot_request_thread";
+import { createOwedAnswers, ensureOwedAnswersSchema } from "./broker/owed_answers";
 import { isIPv6 } from "node:net";
 import { constants as zlibConstants, createGzip, type Gzip } from "node:zlib";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -1910,6 +1911,8 @@ function handleHubBotSendMessage(input: {
 const HUBBOT_BOT_REPLY_WINDOW_MS = 60 * 60_000;
 const HUBBOT_BOT_ORIGIN_LOOKBACK_MS = 2 * 60 * 60_000;
 const HUBBOT_BOT_REPLY_MAX_PER_OUTREACH = 2;
+/** An answer a person waits for may come in more parts, and must not be turned away. */
+const HUBBOT_BOT_REPLY_MAX_FOR_PERSON = 6;
 const HUBBOT_BOT_REPLY_FALLBACK_WINDOW_MS = 10 * 60_000;
 const HUBBOT_PROACTIVE_REPORT_WINDOW_MS = 60 * 60_000;
 const HUBBOT_PROACTIVE_REPORT_MAX_PER_WINDOW = 3;
@@ -1919,7 +1922,8 @@ const HUBBOT_PROACTIVE_REPORT_DEDUP_MS = 60_000;
  * Bounded bot → HubBot report intake.
  *
  * 1. Outreach-reply path: when HubBot reached out to the bot within the reply
- *    window, allow up to 2 replies per outreach (`accepted_as: "bot_report"`).
+ *    window, allow up to 2 replies per outreach, or 6 when a person waits for
+ *    the answer (`accepted_as: "bot_report"`).
  * 2. Proactive path: when there is no prior outreach, allow registered
  *    assignable agent bots to submit unsolicited reports/alerts bounded to
  *    3 per 60 minutes with a 60s duplicate-text cooldown
@@ -2055,7 +2059,8 @@ function handleHubBotBotReport(input: {
     `SELECT COUNT(*) AS n FROM messages
      WHERE from_id = ? AND to_id = ? AND reply_to_id IS NOT NULL AND sent_at >= ?`,
   ).get(input.from_id, HUBBOT_ID, cutoff) as { n: number } | null;
-  if ((Number(counted?.n ?? 0) || 0) >= HUBBOT_BOT_REPLY_MAX_PER_OUTREACH) {
+  const maxReplies = owedAnswers.isForPerson(outreach.id) ? HUBBOT_BOT_REPLY_MAX_FOR_PERSON : HUBBOT_BOT_REPLY_MAX_PER_OUTREACH;
+  if ((Number(counted?.n ?? 0) || 0) >= maxReplies) {
     return { ok: false, error: "hubbot_human_only: only human operators can message HubBot (bot-to-bot ping-pong is blocked)" };
   }
   // Keep raw bot chatter in the bot's own direct room; the CEO only receives the
@@ -4361,6 +4366,8 @@ async function processHubBotBotReport(input: {
         return; // Rust fully digested the report; no raw relay needed.
       }
     }
+    // `owedAnswers` passes this answer on, in the bot's own words if need be. Files go out here.
+    if (originRoomId && !input.attachments.length && owedAnswers.tellsAnswerOf(input.originOutreachId ?? 0)) return;
     const recipient = resolvePrimaryHumanRecipient();
     if (recipient.id === input.botId) return;
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
@@ -4945,17 +4952,13 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const roomId = validateHubBotOriginRoomId(url.searchParams.get("room_id"));
     if (!roomId) throw new RequestValidationError("room_id must be a HubBot, group or task room");
     const beforeId = Number(url.searchParams.get("before_id") ?? 0);
-    const thread = readRequestThread(
-      {
-        db,
-        hubBotId: HUBBOT_ID,
-        isHuman: isHumanPeerId,
-        peerLabel: hubBotPeerLabel,
-        isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
-      },
-      { roomId, beforeMessageId: Number.isSafeInteger(beforeId) && beforeId > 0 ? beforeId : null },
+    const thread = hubBotRequestThread(roomId, Number.isSafeInteger(beforeId) && beforeId > 0 ? beforeId : null);
+    // `answer_owed`: the person hears this bot's answer from `owedAnswers`, also once the request itself is too old to read back.
+    const owed = owedAnswers.tellsAnswerOf(beforeId);
+    return Response.json(
+      { ok: true, thread: thread || owed ? { ...thread, answer_owed: owed } : null },
+      { headers: { "Cache-Control": "no-store" } },
     );
-    return Response.json({ ok: true, thread }, { headers: { "Cache-Control": "no-store" } });
   }
   if (method === "POST" && sub === "/internal/briefing-items/ack") {
     const body = await readJsonObject(req);
@@ -8691,6 +8694,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedul
 ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
 ensureOrgReviewSchema(db);
+ensureOwedAnswersSchema(db);
 ensureOrgCorrectionsSchema(db);
 
 function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
@@ -18047,7 +18051,7 @@ function toAlertMessage(message: MessageWithAttachments): MessageWithAttachments
 function insertMessageRow(fromId: string, toId: string, text: string, fromAlias: string | null,
   fromKind: string, attachments: AttachmentRef[], roomId: string | null = null,
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
-  provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null } | null = null,
+  provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null; person_waits?: boolean } | null = null,
   trace?: Record<string, unknown> | null): number {
   ensureLazyTaskRoomForMessage(roomId);
   const normalizedText = normalizeLiteralNewlines(text);
@@ -18065,12 +18069,14 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
         `UPDATE messages SET
           reply_to_inferred = ?,
           reply_to_suppressed = ?,
-          source_room_id = ?
+          source_room_id = ?,
+          person_waits = ?
         WHERE id = ?`,
         [
           provenance.reply_to_inferred ?? null,
           provenance.reply_to_suppressed ?? null,
           provenance.source_room_id ?? null,
+          provenance.person_waits ? 1 : null,
           insertedMessageId,
         ],
       );
@@ -25830,6 +25836,58 @@ function sendAsHubBot(botId: string, text: string): number | null {
   }
 }
 
+function hubBotRequestThread(roomId: string, beforeMessageId: number | null) {
+  return readRequestThread(
+    {
+      db,
+      hubBotId: HUBBOT_ID,
+      isHuman: isHumanPeerId,
+      peerLabel: hubBotPeerLabel,
+      isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+      isTold: (questionId, replyId) => owedAnswers.isTold(questionId, replyId),
+    },
+    { roomId, beforeMessageId },
+  );
+}
+
+/** A question from a person's turn, or one asked on behalf of such a question (a nudge, a further question). */
+function askedForPerson(body: Record<string, unknown>): boolean {
+  return body.person_waits === true || owedAnswers.isForPerson(Number(body.on_behalf_of));
+}
+
+const owedAnswers = createOwedAnswers({
+  db,
+  isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
+  askHubBot: async (look) => {
+    const result = await callRustHubBot<{ ok?: unknown; busy?: unknown; questions?: unknown; message?: unknown }>("POST", "/internal/owed-answers", {
+      look,
+      config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustTimeoutMs(120_000) });
+    if (!result.ok || result.status < 200 || result.status >= 300) return null;
+    const { data } = result;
+    if (data?.busy === true) return "busy";
+    if (data?.ok !== true || !Array.isArray(data.questions)) return null;
+    return { questions: data.questions, message: typeof data.message === "string" ? data.message : "" };
+  },
+  isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
+  isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+  isRoomOpen: (roomId) => validateHubBotOriginRoomId(roomId) !== null,
+  isAnswering: (roomId) => hubBotActiveTurns.has(roomId),
+  requestStart: (roomId, questionId) => hubBotRequestThread(roomId, questionId)?.asks.find((ask) => ask.current)?.id ?? null,
+  peerLabel: hubBotPeerLabel,
+  redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  post: (roomId, text, ring) => { postHubBotInternalMessage({ text, room_id: roomId, notify: ring }); },
+  hubBotId: HUBBOT_ID,
+  settings: {
+    // `PEERS_OWED_ANSWERS_TICK_MS=0` turns this off. A tick without news costs no LLM call.
+    tickMs: parseNonNegativeEnvNumber("PEERS_OWED_ANSWERS_TICK_MS", 15_000),
+    settleMs: parseNonNegativeEnvNumber("PEERS_OWED_ANSWERS_SETTLE_MS", 30_000),
+    holdMs: parseNonNegativeEnvNumber("PEERS_OWED_ANSWERS_HOLD_MS", 5 * 60_000),
+    silentMs: parseNonNegativeEnvNumber("PEERS_OWED_ANSWERS_SILENT_MS", 2 * 60 * 60_000),
+    retryMs: parseNonNegativeEnvNumber("PEERS_OWED_ANSWERS_RETRY_MS", 60_000),
+  },
+});
+
 const orgCorrections = createOrgCorrections({
   db,
   mayAct: () => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator",
@@ -27688,7 +27746,10 @@ async function route(req: Request, url: URL): Promise<Response> {
           const hubBotOriginRoomId = fromId === HUBBOT_ID
             ? validateHubBotOriginRoomId((body as Record<string, unknown>).source_room_id)
             : null;
-          const hubBotProvenance = hubBotOriginRoomId ? { source_room_id: hubBotOriginRoomId } : null;
+          // `person_waits`: a person's request made HubBot ask this, so they are owed the answer.
+          const hubBotProvenance = hubBotOriginRoomId
+            ? { source_room_id: hubBotOriginRoomId, person_waits: askedForPerson(body as Record<string, unknown>) }
+            : null;
           let roomId = requestedRoomId;
           const replyToId = normalizeReplyToId(body.reply_to_id);
           const objectSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
@@ -28610,6 +28671,7 @@ watchers.start();
 taskStatusChecks.start();
 scheduleFollowups.start();
 orgReview.start();
+owedAnswers.start();
 // Telegram Bot API polling loop: starts only when a config with enabled +
 // bot_token is already stored; `CLAUDE_PEERS_TELEGRAM_DISABLE_BOOT_POLL=1`
 // skips even that probe (tests / operators who drive polling manually).
@@ -28673,6 +28735,7 @@ function shutdownBroker(): void {
   taskStatusChecks.stop();
   scheduleFollowups.stop();
   orgReview.stop();
+  owedAnswers.stop();
   mcpOAuthCleanupTimer();
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
   wakeRetryTimers.clear();

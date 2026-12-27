@@ -395,3 +395,297 @@ async fn an_order_over_an_unpressed_card_still_gets_its_card() {
     assert!(response.action_id.is_some(), "{response:?}");
     assert_eq!(llm.requests().len(), 2);
 }
+
+/// The request of the night this went wrong: one bot answered long after, the
+/// other has not, and the person only typed "??".
+fn asked_back_thread() -> Value {
+    json!({
+        "room_id": HUBBOT_ROOM_ID,
+        "asks": [
+            {"id": 10, "at": "2026-01-05T14:50:00.000Z", "text": "채널 수치 확인하고 새 봇에게 점검시킬 것", "current": true}
+        ],
+        "first_answer": null,
+        "last_answer": {"at": "2026-01-05T14:56:00.000Z", "text": "회신이 오면 구독자 수를 바로 보고드릴게요."},
+        "asked_bots": [
+            {"bot_id": "b1", "name": "Hunter", "asked_at": "2026-01-05T14:56:00.000Z",
+             "replied_at": "2026-01-05T16:27:00.000Z", "reply": "구독자 30명, 영상 53개", "unquoted": "수익화 조건은 아직 멉니다"}
+        ],
+        "bare_follow_up": true
+    })
+}
+
+async fn turn_over_thread(
+    text: &str,
+    thread: Value,
+    llm: &MockHttpServer,
+) -> (HubBotTurnResponse, MockHttpServer) {
+    let llm_url = llm.url("/v1");
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {"provider": "openai", "auth_type": "api_key", "model": "test-model",
+                               "base_url": llm_url, "api_key": ""},
+                    "mode": "chat", "peers": outreach_followup_test_peers(), "rooms": [],
+                    "recent_messages": [], "user_timezone": "Asia/Seoul"
+                }),
+            )
+        } else if request.path.starts_with("/api/hubbot/internal/request-thread") {
+            (200, json!({"ok": true, "thread": thread}))
+        } else {
+            (200, json!({"ok": true, "message_id": 501, "task": {"id": 9}}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut config = test_config(&llm.url("/v1"));
+    config.confirm_before_action = false;
+    let mut request = turn_request(text, config);
+    request.message_id = Some(60);
+    (engine.handle_turn(request).await, broker)
+}
+
+#[tokio::test]
+async fn a_bare_question_gets_the_awaited_answer_and_starts_nothing() {
+    let calls = AtomicUsize::new(0);
+    let llm = MockHttpServer::start(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+        0 | 1 => (
+            200,
+            openai_response_tool_with_text(
+                "새 업무로 등록하겠습니다.",
+                &[(
+                    "create_and_assign_task",
+                    json!({"title": "수치 재확인", "description": "다시 묻기", "bot_id": "Hunter"}),
+                )],
+            ),
+        ),
+        _ => (200, openai_response_text("구독자는 30명입니다.")),
+    })
+    .await;
+    let (response, broker) = turn_over_thread("??", asked_back_thread(), &llm).await;
+
+    assert_eq!(response.text, "구독자는 30명입니다.");
+    assert!(!response.staged, "{response:?}");
+    assert!(
+        !broker
+            .requests()
+            .iter()
+            .any(|req| req.method == "POST" && req.path == "/api/tasks"),
+        "a question starts no work, however often the model tries"
+    );
+    assert!(
+        !posted_to_people(&broker).iter().any(|body| body.contains("새 업무로")),
+        "work that did not happen is not announced"
+    );
+    let prompt = llm.requests()[0].body.clone();
+    for expected in [
+        "Hunter의 답: 구독자 30명, 영상 53개",
+        "수익화 조건은 아직 멉니다",
+        "회신이 오면 구독자 수를 바로 보고드릴게요.",
+        "실행 지시가 아니므로",
+    ] {
+        assert!(prompt.contains(expected), "missing {expected}: {prompt}");
+    }
+}
+
+#[tokio::test]
+async fn a_question_to_a_bot_says_whether_a_person_waits_for_it() {
+    let ask = || async {
+        let calls = AtomicUsize::new(0);
+        MockHttpServer::start(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => (
+                200,
+                openai_response_tool(&[(
+                    "send_message_to_bot",
+                    json!({"bot_id": "Hunter", "text": "구독자 수를 알려 주세요."}),
+                )]),
+            ),
+            _ => (200, openai_response_text("[SILENT]")),
+        })
+        .await
+    };
+    let llm = ask().await;
+    let mut thread = asked_back_thread();
+    thread["bare_follow_up"] = json!(false);
+    let (_, broker) = turn_over_thread("Hunter에게 구독자 수 물어봐 줘", thread, &llm).await;
+    let sent = sent_to_bots(&broker);
+    assert_eq!(sent[0]["person_waits"], json!(true), "{sent:?}");
+    assert_eq!(sent[0]["source_room_id"], json!(HUBBOT_ROOM_ID));
+
+    // A report's own follow-up question leaves the verdict to the broker.
+    let llm = ask().await;
+    let (_engine, broker, _dir) =
+        digest_report(bot_report(Some(HUBBOT_ROOM_ID), Some(42)), &llm).await;
+    let sent = sent_to_bots(&broker);
+    assert_eq!(sent[0].get("person_waits"), None, "{sent:?}");
+    assert_eq!(sent[0]["on_behalf_of"], json!(42));
+
+    // Nobody asked for a bot's own signal.
+    let llm = ask().await;
+    let (_engine, broker, _dir) = digest_report(bot_report(None, None), &llm).await;
+    let sent = sent_to_bots(&broker);
+    assert_eq!(sent[0].get("person_waits"), None, "{sent:?}");
+    assert_eq!(sent[0].get("on_behalf_of"), None, "{sent:?}");
+}
+
+#[test]
+fn a_report_the_person_hears_separately_is_not_summed_up_twice() {
+    let mut thread: RequestThread =
+        serde_json::from_value(request_thread_fixture()).expect("thread");
+    let redactor = SecretRedactor::new(Vec::<String>::new());
+    let rule = |thread: &RequestThread| {
+        thread.render(RequestThreadReader::BotReport, "Asia/Seoul", &redactor)
+    };
+    assert!(rule(&thread).contains("모두 답했을 때 한 번만"));
+    thread.answer_owed = true;
+    assert!(rule(&thread).contains("따로 전달되므로"));
+    assert!(!rule(&thread).contains("모두 답했을 때 한 번만"));
+    // The request may be too old to read back while its answer is still owed.
+    let old = RequestThread {
+        answer_owed: true,
+        ..RequestThread::default()
+    };
+    assert!(rule(&old).contains("따로 전달되므로"));
+}
+
+#[tokio::test]
+async fn owed_answers_wait_for_a_turn_that_runs_on_in_the_room() {
+    let llm = MockHttpServer::start(|_| {
+        (
+            200,
+            openai_response_text(
+                r#"{"questions":[{"id":42,"state":"answered"}],"message":"구독자는 30명입니다."}"#,
+            ),
+        )
+    })
+    .await;
+    let broker = request_thread_broker(llm.url("/v1")).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let request = OwedAnswersRequest {
+        look: json!({"turn_in": HUBBOT_ROOM_ID,
+                     "bots": [{"bot_id": "Hunter", "questions": [{"id": 42}], "replies": []}]}),
+        config: Some(test_config(&llm.url("/v1"))),
+    };
+    let release = Arc::new(Notify::new());
+    let held = Arc::clone(&release);
+    let mut turn = HubBotJobInput::background("이어서 확인", "답 왔어?").from_room(HUBBOT_ROOM_ID);
+    turn.kind = HubBotJobKind::DetachedTurn;
+    let job = engine
+        .pool()
+        .enqueue(
+            turn,
+            move |_, _, _| {
+                let held = Arc::clone(&held);
+                async move {
+                    held.notified().await;
+                    Ok::<String, String>("확인했습니다.".to_owned())
+                }
+            },
+        )
+        .expect("turn");
+    assert!(engine.answer_owed(request.clone()).await.busy);
+    assert_eq!(llm.requests().len(), 0, "waiting costs no call");
+
+    release.notify_one();
+    wait_for_terminal_job(&engine, job.id).await;
+    let reply = engine.answer_owed(request).await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.message, "구독자는 30명입니다.");
+}
+
+#[tokio::test]
+async fn an_untold_answer_is_passed_on_before_any_tool() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("구독자는 30명입니다."))).await;
+    let mut thread = asked_back_thread();
+    thread["asked_bots"][0]["untold"] = json!(true);
+    let (response, _broker) = turn_over_thread("왜 답이 없어", thread, &llm).await;
+    assert_eq!(response.text, "구독자는 30명입니다.");
+    let body: Value = serde_json::from_str(&llm.requests()[0].body).expect("request");
+    assert!(
+        body["tools"].as_array().is_none_or(Vec::is_empty),
+        "nothing to look up before the answer is told"
+    );
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2, "a short prompt of its own: {messages:?}");
+    let question = messages[1]["content"].to_string();
+    for expected in [
+        "[아직 전하지 않은 답]",
+        "- Hunter: 구독자 30명, 영상 53개 / 수익화 조건은 아직 멉니다",
+        "왜 답이 없어",
+    ] {
+        assert!(question.contains(expected), "missing {expected}: {question}");
+    }
+}
+
+#[tokio::test]
+async fn a_promise_in_place_of_an_untold_answer_becomes_the_answer() {
+    let llm = MockHttpServer::start(|_| {
+        (
+            200,
+            openai_response_text("새 회신이 왔는지 확인하고 바로 정리해 드리겠습니다."),
+        )
+    })
+    .await;
+    let mut thread = asked_back_thread();
+    thread["asked_bots"][0]["untold"] = json!(true);
+    let (response, _broker) = turn_over_thread("??", thread, &llm).await;
+    assert_eq!(
+        response.text,
+        "- Hunter: 구독자 30명, 영상 53개 / 수익화 조건은 아직 멉니다"
+    );
+    assert_eq!(llm.requests().len(), 1);
+}
+
+#[test]
+fn notes_closed_with_the_silent_marker_stay_inside() {
+    let mut job = HubBotJobRecord {
+        id: 1,
+        batch_id: None,
+        title: "봇 보고 통합 분석: Hunter".to_owned(),
+        prompt: String::new(),
+        kind: HubBotJobKind::Background,
+        source_room_id: None,
+        requested_by: None,
+        allow_safe_outreach: true,
+        status: HubBotJobStatus::Completed,
+        progress_detail: None,
+        steering_notes_json: "[]".to_owned(),
+        result_summary: Some("원장을 갱신했습니다.\n\n[SILENT]".to_owned()),
+        error: None,
+        reply_message_id: None,
+        created_at: chrono::Utc::now(),
+        started_at: None,
+        finished_at: None,
+        receipt: None,
+        trace: None,
+    };
+    assert!(is_silent_digest_result(&job));
+    job.result_summary = Some("[장애] 결제 서버\n응답이 없습니다.\n[SILENT]".to_owned());
+    assert!(!is_silent_digest_result(&job), "an outage is always told");
+    job.title = "경쟁사 조사".to_owned();
+    job.result_summary = Some("조사를 마쳤습니다.\n[SILENT]".to_owned());
+    assert!(!is_silent_digest_result(&job), "work a person ordered is told");
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_on_a_look_still_gets_its_conclusion() {
+    let calls = AtomicUsize::new(0);
+    let look = "답이 왔는지 바로 확인해 보겠습니다.";
+    let llm = MockHttpServer::start(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+        // The same look twice ends the tool rounds.
+        0 | 1 => (
+            200,
+            openai_response_tool_with_text(
+                look,
+                &[("read_room_messages", json!({"room_id": "direct:Hunter", "limit": 20}))],
+            ),
+        ),
+        _ => (200, openai_response_text("아직 답이 없습니다.")),
+    })
+    .await;
+    let mut thread = asked_back_thread();
+    thread["bare_follow_up"] = json!(false);
+    let (response, _broker) = turn_over_thread("Hunter 답 왔는지 봐 줘", thread, &llm).await;
+    assert_eq!(response.text, "아직 답이 없습니다.");
+}
