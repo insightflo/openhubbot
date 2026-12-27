@@ -51,7 +51,7 @@ jobs:
           bun-version-file: .bun-version # the production hub's Bun; see AGENTS.md
 
       - name: Build peers-hubbot
-        run: cargo build --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
+        run: cargo build --locked --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
 
       - name: Run HubBot RSI suite (mock)
         env:

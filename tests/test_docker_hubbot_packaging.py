@@ -33,7 +33,7 @@ class DockerfileTests(unittest.TestCase):
     def test_rust_builder_is_pinned_and_builds_peers_hubbot(self) -> None:
         self.assertIn("FROM rust:1.97.1-slim-bookworm AS rust-builder", self.source)
         self.assertIn("COPY services/hubbot-rust/ /build/", self.source)
-        self.assertIn("cargo build --release -p peers-hubbot", self.source)
+        self.assertIn("cargo build --release --locked -p peers-hubbot", self.source)
         self.assertIn("gcc libc6-dev", self.source)
         self.assertNotIn("libssl-dev", self.source)
 
