@@ -62,7 +62,7 @@ use crate::pending_cards::{Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
     ANSWER_BEFORE_CARD_GUIDANCE, BARE_FOLLOW_UP_GUIDANCE, RequestAnchor, RequestThread,
-    RequestThreadReader, UnconfirmedCard,
+    RequestThreadReader, TELL_FIRST_SYSTEM_PROMPT, UnconfirmedCard,
 };
 use crate::schedule_followups::{
     SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT, ScheduleFollowupsResponse, parse_schedule_followups,
@@ -9563,14 +9563,11 @@ impl HubBotEngine {
             .build_llm_client(&selected_config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         // An answer the person still waits for comes before any further look.
-        let untold_answers = (!is_unattended_routine && request.carried_on.is_none())
-            .then(|| {
-                context
-                    .request_thread
-                    .as_ref()?
-                    .untold_answers(&secret_redactor_for_config(&context.config))
-            })
-            .flatten();
+        let untold_answers = context
+            .request_thread
+            .as_ref()
+            .filter(|_| !is_unattended_routine && request.carried_on.is_none())
+            .and_then(RequestThread::untold_answers);
         let tools = if untold_answers.is_some() {
             Vec::new()
         } else {
@@ -9594,7 +9591,20 @@ impl HubBotEngine {
             );
         }
         let mut base_messages = prompt_assembly.messages;
-        base_messages.extend(untold_answers.map(LlmMessage::user));
+        if let (Some(untold), Some(thread)) = (&untold_answers, &context.request_thread) {
+            let redactor = secret_redactor_for_config(&context.config);
+            let block = thread.render(
+                RequestThreadReader::Turn,
+                &context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned()),
+                &redactor,
+            );
+            base_messages = vec![
+                LlmMessage::system(TELL_FIRST_SYSTEM_PROMPT),
+                LlmMessage::user(redactor.redact(&untold.question(&block, &request.text))),
+            ];
+        }
         let mut base_messages_len = base_messages.len();
         let mut messages = base_messages.clone();
 
@@ -10030,6 +10040,7 @@ impl HubBotEngine {
                 // truncated fragment keeps its own retry path.
                 if !truncated_fragment
                     && pending_confirmation.is_empty()
+                    && untold_answers.is_none()
                     && !korean_promise_retry_used
                     && !entered_work_phase.load(Ordering::SeqCst)
                     && is_korean_promise_only_reply(&response.text)
@@ -11237,6 +11248,9 @@ impl HubBotEngine {
         {
             text = ENGLISH_NARRATION_FOREGROUND_FALLBACK.to_owned();
         }
+        if let Some(untold) = &untold_answers {
+            text = secret_redactor_for_config(&context.config).redact(&untold.or_own_words(text));
+        }
         if !is_unattended_routine && is_silent_reply_marker(&text) {
             text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
         }
@@ -12124,7 +12138,16 @@ fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
         && job
             .result_summary
             .as_deref()
-            .is_some_and(is_silent_reply_marker)
+            .is_some_and(|text| is_silent_reply_marker(text) || signs_off_silently(job, text))
+}
+
+/// Notes on what was done, closed with `[SILENT]`: the marker is the verdict and
+/// the notes were never meant for the person. A decision or an outage still is.
+fn signs_off_silently(job: &HubBotJobRecord, text: &str) -> bool {
+    (is_bot_report_digestion_job(job) || job.title.starts_with("외부 봇 회신 확인"))
+        && text.trim_end().ends_with(BOT_DIGEST_SILENT_MARKER)
+        && !starts_with_incident_marker(text)
+        && !is_decision_needed_digest_report(text)
 }
 
 /// Whether one settled job is a bot-report digestion job whose completion

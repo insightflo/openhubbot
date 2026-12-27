@@ -355,7 +355,14 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
 
   /** True once the person has heard what the bot said on this question, up to `replyId`. */
   function isTold(questionId: number, replyId: number): boolean {
-    return db.query("SELECT 1 FROM hubbot_owed_answers WHERE question_id = ? AND outcome != '' AND seen_id >= ?").get(questionId, replyId) !== null;
+    if (db.query("SELECT 1 FROM hubbot_owed_answers WHERE question_id = ? AND outcome != '' AND seen_id >= ?").get(questionId, replyId)) return true;
+    if (isForPerson(questionId)) return false;
+    // Asked before questions were followed: a later word from HubBot in the room is the best sign there is.
+    const later = db.query(
+      `SELECT from_id, COALESCE(text, '') AS text FROM messages
+       WHERE room_id = (SELECT source_room_id FROM messages WHERE id = ?) AND from_id = ? AND id > ? ORDER BY id LIMIT 20`,
+    ).all(questionId, hubBotId, replyId) as Array<{ from_id: string; text: string }>;
+    return later.some((row) => row.text.trim() && !deps.isNoise(row.from_id, row.text));
   }
 
   /** True when the answer to this question reaches the person from here, so its report needs no message of its own. */

@@ -605,10 +605,66 @@ async fn an_untold_answer_is_passed_on_before_any_tool() {
         body["tools"].as_array().is_none_or(Vec::is_empty),
         "nothing to look up before the answer is told"
     );
-    let last = body["messages"].as_array().expect("messages").last().expect("last");
-    let last = last["content"].to_string();
-    assert!(last.contains("아직 전하지 않은 것입니다"), "{last}");
-    assert!(last.contains("- Hunter: 구독자 30명, 영상 53개 / 수익화 조건은 아직 멉니다"), "{last}");
+    let messages = body["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2, "a short prompt of its own: {messages:?}");
+    let question = messages[1]["content"].to_string();
+    for expected in [
+        "[아직 전하지 않은 답]",
+        "- Hunter: 구독자 30명, 영상 53개 / 수익화 조건은 아직 멉니다",
+        "왜 답이 없어",
+    ] {
+        assert!(question.contains(expected), "missing {expected}: {question}");
+    }
+}
+
+#[tokio::test]
+async fn a_promise_in_place_of_an_untold_answer_becomes_the_answer() {
+    let llm = MockHttpServer::start(|_| {
+        (
+            200,
+            openai_response_text("새 회신이 왔는지 확인하고 바로 정리해 드리겠습니다."),
+        )
+    })
+    .await;
+    let mut thread = asked_back_thread();
+    thread["asked_bots"][0]["untold"] = json!(true);
+    let (response, _broker) = turn_over_thread("??", thread, &llm).await;
+    assert_eq!(
+        response.text,
+        "- Hunter: 구독자 30명, 영상 53개 / 수익화 조건은 아직 멉니다"
+    );
+    assert_eq!(llm.requests().len(), 1);
+}
+
+#[test]
+fn notes_closed_with_the_silent_marker_stay_inside() {
+    let mut job = HubBotJobRecord {
+        id: 1,
+        batch_id: None,
+        title: "봇 보고 통합 분석: Hunter".to_owned(),
+        prompt: String::new(),
+        kind: HubBotJobKind::Background,
+        source_room_id: None,
+        requested_by: None,
+        allow_safe_outreach: true,
+        status: HubBotJobStatus::Completed,
+        progress_detail: None,
+        steering_notes_json: "[]".to_owned(),
+        result_summary: Some("원장을 갱신했습니다.\n\n[SILENT]".to_owned()),
+        error: None,
+        reply_message_id: None,
+        created_at: chrono::Utc::now(),
+        started_at: None,
+        finished_at: None,
+        receipt: None,
+        trace: None,
+    };
+    assert!(is_silent_digest_result(&job));
+    job.result_summary = Some("[장애] 결제 서버\n응답이 없습니다.\n[SILENT]".to_owned());
+    assert!(!is_silent_digest_result(&job), "an outage is always told");
+    job.title = "경쟁사 조사".to_owned();
+    job.result_summary = Some("조사를 마쳤습니다.\n[SILENT]".to_owned());
+    assert!(!is_silent_digest_result(&job), "work a person ordered is told");
 }
 
 #[tokio::test]
