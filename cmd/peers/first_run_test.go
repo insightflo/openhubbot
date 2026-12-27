@@ -73,6 +73,11 @@ func TestUnnamedBotGetsItsOwnStateUnlessOneExists(t *testing.T) {
 	if cfg, hc := named(""); cfg.Name != "" || hc.Name != "peers" || hc.StateDir != shared {
 		t.Fatalf("existing bot renamed: %+v %s", cfg, hc.Name)
 	}
+	t.Setenv("PEERS_STATE_DIR", shared)
+	if cfg, hc := named(""); cfg.Name != "" || hc.Name != "peers" {
+		t.Fatalf("existing bot renamed with an explicit state folder: %+v %s", cfg, hc.Name)
+	}
+	t.Setenv("PEERS_STATE_DIR", "")
 	if err := os.WriteFile(filepath.Join(cfg.StateDir, "state.json"), []byte(`{"peer_id":"own"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

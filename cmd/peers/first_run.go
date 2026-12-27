@@ -35,7 +35,9 @@ func nameUnnamedBot(hc *hub.Client, cfg *config.Config, cli, cwd string) error {
 	}
 	// Commands without a name, like `peers send`, also write the shared file, so
 	// a bot that already has its own state comes first.
-	if !hasState(resolved.StateDir) && hasState(shared) {
+	// With PEERS_STATE_DIR set to the shared folder both are the same file.
+	own := filepath.Clean(resolved.StateDir) != shared && hasState(resolved.StateDir)
+	if !own && hasState(shared) {
 		return nil
 	}
 	if err := config.SecureDir(resolved.StateDir); err != nil {

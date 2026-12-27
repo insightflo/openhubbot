@@ -1944,13 +1944,17 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 	if *serviceMode {
 		*mode = "service"
 	}
-	singleCLIBot := *mode == "cli" && *configPath == ""
-	if singleCLIBot {
+	shownCLI := *cli
+	if *mode == "cli" && *configPath == "" {
+		// "auto" picks a program; the name and messages say which one.
+		if resolved, err := connect.ResolveCLITool(*cli); err == nil {
+			shownCLI = resolved
+		}
 		dir := *cwd
 		if dir == "" {
 			dir, _ = os.Getwd()
 		}
-		if err := nameUnnamedBot(hc, &cfg, *cli, dir); err != nil {
+		if err := nameUnnamedBot(hc, &cfg, shownCLI, dir); err != nil {
 			fmt.Fprintf(stderr, "state dir: %v\n", err)
 			return 1
 		}
@@ -2386,8 +2390,8 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 		return 0
 	}
 	d.OnConnected = func(id string) {
-		printConnected(stdout, hc.Name, id, hc.BaseURL, *cli)
-		go warnSignedOutCLI(ctx, stderr, *cli)
+		printConnected(stdout, hc.Name, id, hc.BaseURL, shownCLI)
+		go warnSignedOutCLI(ctx, stderr, shownCLI)
 	}
 	if err := d.Run(ctx); err != nil {
 		fatalf("connect cli: %v", err)
