@@ -35,7 +35,7 @@ try {
     askHubBot: async (look: unknown) => {
       const response = await fetch(`${engine}/internal/owed-answers`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.HUB_TOKEN ?? ""}` },
-        body: JSON.stringify({ look }), signal: AbortSignal.timeout(120_000),
+        body: JSON.stringify({ look, config: JSON.parse((db.query("SELECT value FROM hub_settings WHERE key = 'hubbot_config'").get() as { value: string } | null)?.value ?? "null") ?? undefined }), signal: AbortSignal.timeout(120_000),
       });
       const data = await response.json() as Record<string, any>;
       console.log(JSON.stringify({ status: response.status, ok: data.ok, busy: data.busy, questions: data.questions, error: data.error }));
@@ -44,7 +44,7 @@ try {
     isRoomOpen: () => true, isAnswering: () => false,
     requestStart: (roomId: string, before: number) =>
       readRequestThread({ db, hubBotId: "hubbot", isHuman, peerLabel, isNoise }, { roomId, beforeMessageId: before })?.asks.find((ask: any) => ask.current)?.id ?? null,
-    redact: (text: string) => text,
+    redact: (text: string) => text, timeZone: () => process.env.TIME_ZONE ?? "Asia/Seoul",
     post: (roomId: string, text: string, ring: boolean) => console.log(`[would post in ${roomId}, ring=${ring}]\n${text}`),
     hubBotId: "hubbot",
     settings: { tickMs: 1, settleMs: 0, holdMs: 0, silentMs: 2 * 60 * 60_000, retryMs: 0 },
