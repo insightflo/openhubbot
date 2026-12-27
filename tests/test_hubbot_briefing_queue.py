@@ -30,6 +30,22 @@ class BriefingQueueUnitTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"bun failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         return json.loads(proc.stdout.strip())
 
+    def test_questions_outlive_reports_and_the_most_urgent_goes_first(self) -> None:
+        data = self._run_bun("""
+import { Database } from "bun:sqlite";
+import { dropPendingBriefingItem, enqueueBriefingItem, ensureHubBotBriefingSchema, listPendingBriefingItems } from "./broker/hubbot_briefing.ts";
+const db = new Database(":memory:");
+ensureHubBotBriefingSchema(db);
+const day = 86_400_000, now = 1_800_000_000_000;
+const put = (key, priority, expires_at) => enqueueBriefingItem(db, { kind: "report", title: key, dedup_key: key, priority, expires_at }, now);
+put("report", 0); put("mention", 2); put("question", 10); put("soon", 10, now + 3 * day);
+const keys = (at) => listPendingBriefingItems(db, { now: at }).items.map((item) => item.dedup_key);
+console.log(JSON.stringify({ first: keys(now + 1), later: keys(now + 4 * day), dropped: dropPendingBriefingItem(db, "question"), after: keys(now + 4 * day) }));
+""")
+        self.assertEqual(data["first"], ["soon", "question", "mention", "report"])
+        self.assertEqual(data["later"], ["question"])
+        self.assertEqual((data["dropped"], data["after"]), (True, []))
+
     def test_schema_dedup_overflow_ttl_and_fallback_format(self) -> None:
         script = r"""
 import { Database } from "bun:sqlite";

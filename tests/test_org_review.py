@@ -197,6 +197,7 @@ class OrgReviewTests(HubBotOpsTestCase):
         self.assertEqual([title.split(":")[0] for kind, title, _ in rows if kind == "approval_mention"], ["결정 필요"] * 3)
         self.assertNotIn("옛 기록", str(rows[:3]))
         self.assertIn("덜 급한 2건은 다음 브리핑", rows[3][2])
+        self.assertEqual({row[0] for row in self.sqlite_all("SELECT priority FROM hubbot_briefing_items WHERE kind = 'approval_mention'")}, {11})
 
     def test_what_settled_before_the_briefing_is_not_asked(self) -> None:
         status, payload = self.request("POST", "/api/hubbot/routines", {
