@@ -16414,7 +16414,9 @@ fn report_diet_pr2_briefing_routine_prompt_and_items_block() {
         }],
         5,
         6,
+        2,
     );
+    assert!(block.contains("여쭐 것 2건은 다음"), "{block}");
     assert!(block.contains("총 6건 중 1건 표시"), "{block}");
     assert!(block.contains("배치 정상 완료"), "{block}");
     assert!(block.contains("추가 대기 항목 5건"), "{block}");
@@ -16521,6 +16523,113 @@ async fn routine_incident_posts_at_once_with_the_marker_on_its_first_line() {
                 .any(|req| req.path.ends_with("/briefing-items"))
         );
     }
+}
+
+#[tokio::test]
+async fn daily_briefing_never_leaves_a_question_out() {
+    // The model keeps one question with its mark and forgets the other.
+    let llm = MockHttpServer::start(|_| {
+        (
+            200,
+            openai_response_text(
+                "결정하실 일\n- 디스크를 정리할까요? [#21]\n\n그 밖에는 모두 정상입니다.",
+            ),
+        )
+    })
+    .await;
+    let broker = MockHttpServer::start(|req| {
+        if req.path.starts_with("/api/hubbot/internal/briefing-items") && req.method == "GET" {
+            let item = |id: i64, priority: i64, summary: &str| json!({"id": id, "kind": "approval_mention", "priority": priority, "title": "결정 필요", "summary": summary});
+            return (200, json!({"ok": true, "total_pending": 3, "overflow_count": 0, "items": [
+                item(20, 10, "봇 네 개를 등록할까요?"), item(21, 10, "디스크를 정리할까요?"), item(22, 0, "배치가 끝났습니다."),
+            ]}));
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => {
+                (200, json!({"peers": [], "rooms": [], "tasks": []}))
+            }
+            ("POST", "/api/hubbot/internal/post") => (200, json!({"ok": true, "message_id": 5})),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let result = engine
+        .execute_routine_turn(RoutineRunRequest {
+            routine: json!({"id": 3, "title": "아침 브리핑", "prompt": "종합", "notify_policy": "briefing", "is_daily_briefing": true}),
+            trigger: "schedule".to_owned(),
+            config: Some(test_config(&llm.url("/v1"))),
+            timeout_ms: Some(15_000),
+        })
+        .await;
+    assert!(result.posted, "{result:?}");
+    let requests = broker.requests();
+    let post = requests
+        .iter()
+        .find(|req| req.path == "/api/hubbot/internal/post")
+        .expect("briefing post");
+    let body: Value = serde_json::from_str(&post.body).expect("post body");
+    let text = body["text"].as_str().expect("post text");
+    assert!(text.contains("- 디스크를 정리할까요?\n"), "{text}");
+    assert!(
+        text.ends_with("**더 정하실 일**\n- 봇 네 개를 등록할까요?"),
+        "{text}"
+    );
+    assert!(!text.contains("[#") && !text.contains("배치가"), "{text}");
+    let asked = llm.requests().iter().any(|req| {
+        req.body.contains("꼭 여쭐 것 2건: [#20] [#21]") && !req.body.contains("[#20] [#21] [#22]")
+    });
+    assert!(asked, "the prompt names what must be asked");
+}
+
+#[tokio::test]
+async fn daily_briefing_asks_a_handful_and_keeps_the_rest_waiting() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("오늘 브리핑입니다."))).await;
+    let broker = MockHttpServer::start(|req| {
+        if req.path.starts_with("/api/hubbot/internal/briefing-items") && req.method == "GET" {
+            let mut items: Vec<Value> = (1..=7)
+                .map(|id| json!({"id": id, "kind": "approval_mention", "priority": 10, "title": "결정", "summary": format!("질문 {id}번")}))
+                .collect();
+            items.push(json!({"id": 8, "kind": "report", "priority": 0, "title": "보고", "summary": "끝났습니다."}));
+            return (200, json!({"ok": true, "total_pending": 8, "overflow_count": 0, "items": items}));
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/hubbot/internal/context") => {
+                (200, json!({"peers": [], "rooms": [], "tasks": []}))
+            }
+            ("POST", "/api/hubbot/internal/post") => (200, json!({"ok": true, "message_id": 5})),
+            _ => (200, json!({"ok": true})),
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let result = engine
+        .execute_routine_turn(RoutineRunRequest {
+            routine: json!({"id": 3, "title": "아침 브리핑", "prompt": "종합", "notify_policy": "briefing", "is_daily_briefing": true}),
+            trigger: "schedule".to_owned(),
+            config: Some(test_config(&llm.url("/v1"))),
+            timeout_ms: Some(15_000),
+        })
+        .await;
+    assert!(result.posted, "{result:?}");
+    let requests = broker.requests();
+    let body = |path: &str| -> Value {
+        let request = requests.iter().find(|req| req.path == path).expect(path);
+        serde_json::from_str(&request.body).expect("json body")
+    };
+    let post = body("/api/hubbot/internal/post");
+    let text = post["text"].as_str().expect("post text");
+    assert!(
+        text.contains("질문 1번") && text.contains("질문 5번"),
+        "{text}"
+    );
+    assert!(!text.contains("질문 6번"), "{text}");
+    let ack = body("/api/hubbot/internal/briefing-items/ack");
+    assert_eq!(
+        ack["ids"],
+        json!([1, 2, 3, 4, 5, 8]),
+        "what was not asked stays in the queue"
+    );
 }
 
 #[tokio::test]

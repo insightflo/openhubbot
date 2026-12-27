@@ -71,6 +71,8 @@ import {
   BRIEFING_DEFAULT_LIST_LIMIT,
   HubBotBriefingError,
   ackBriefingItems,
+  BRIEFING_QUESTION_PRIORITY,
+  dropPendingBriefingItem,
   enqueueBriefingItem,
   ensureHubBotBriefingSchema,
   formatRawBriefingFallback,
@@ -25544,6 +25546,7 @@ const taskStatusChecks = createTaskStatusCheckModule({
       kind: "approval_mention",
       bot_id: item.botId,
       source_room_id: `task:${item.taskId}`,
+      priority: BRIEFING_QUESTION_PRIORITY,
       title: item.title,
       summary: item.summary,
       dedup_key: item.dedupKey,
@@ -25593,11 +25596,14 @@ const scheduleFollowups = createScheduleFollowupModule({
       kind: "approval_mention",
       bot_id: item.botId,
       source_room_id: `direct:${item.botId}`,
+      priority: BRIEFING_QUESTION_PRIORITY,
       title: item.title,
       summary: item.summary,
       dedup_key: item.dedupKey,
+      expires_at: item.expiresAt,
     });
   },
+  dropQuestion: (dedupKey) => void dropPendingBriefingItem(db, dedupKey),
   hubBotId: HUBBOT_ID,
   settings: {
     // `PEERS_SCHEDULE_FOLLOWUP_INTERVAL_MS=0` turns the look off.
@@ -25645,7 +25651,8 @@ const orgReview = createOrgReviewModule({
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {
       kind: item.decision ? "approval_mention" : "digest",
-      priority: item.key === "health" ? 5 : 0,
+      // The review hands over few and has just checked them, so they never wait behind others.
+      priority: item.decision ? BRIEFING_QUESTION_PRIORITY + 1 : item.key === "health" ? 5 : 0,
       bot_id: item.botId,
       source_room_id: HUBBOT_ROOM_ID,
       title: item.title,
