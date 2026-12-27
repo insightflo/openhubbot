@@ -337,6 +337,83 @@ class OrgCorrectionTests(OrgReviewCase):
         self.correction("watching", act="reconnect")
         self.assertEqual([item["act"] for item in self.case(f"task:{task_id}")["can_fix"]], ["reconnect"])
 
+    def slept_through(self, hours: float = 3, reply: int | None = None) -> tuple[int, int]:
+        """A due step that was woken three times, with the deadline still to come."""
+        task_id = self.task(hours=hours + 6)
+        self.said(task_id, "신청을 마쳤고 다음 단계는 문제 확인입니다", ago(hours=hours + 5))
+        self.slot(task_id, "pending", ahead(hours=150), ago(hours=hours + 5))
+        due = self.slot(task_id, "pending", ago(hours=hours), ago(hours=hours + 5))
+        self.say(self.worker, "hubbot", "공개되면 확인하겠습니다", ago(hours=hours + 2))
+        for back in (0, 0.5, 1):
+            self.say("hubbot", self.worker, "예정된 일정의 때가 되었습니다. 진행해 주세요.", ago(hours=hours - back))
+        self.sqlite_exec("UPDATE bot_schedules SET wakeup_count = 3, last_wakeup_at = ?, last_wakeup_reply_message_id = ?, last_wakeup_skip_reason = 'max_wakeups_reached' WHERE id = ?",
+                         (ago(hours=hours - 1), reply, due))
+        return task_id, due
+
+    def wakes(self, slot_id: int) -> tuple[Any, ...]:
+        return self.sqlite_all("SELECT wakeup_count, last_wakeup_skip_reason, scheduled_at FROM bot_schedules WHERE id = ?", (slot_id,))[0]
+
+    def test_a_step_slept_through_is_seen_behind_a_later_deadline(self) -> None:
+        task_id, due = self.slept_through()
+        self.engine.answer = lambda case: fix(case, "reconnect")
+        self.begin()
+        self.correction("watching", act="reconnect")
+        case = self.case(f"task:{task_id}")
+        self.assertIn("3번 깨웠지만 그대로임", " ".join(case["seen"]))
+        self.assertEqual([item["act"] for item in case["can_fix"]], ["reconnect"])
+        # Nothing said yet: the step is not called again.
+        self.later(1)
+        _wait_for(lambda: "아직 말이 없음" in self.correction("watching")["outcome"], description="the first check")
+        self.assertEqual(self.wakes(due)[0], 3)
+        # Other words show it is back. They do not settle the step it slept through.
+        self.say(self.worker, "hubbot", "다시 연결되었습니다", ago(minutes=0))
+        self.later(1)
+        _wait_for(lambda: "다시 깨움" in self.correction("watching")["outcome"], description="another wake-up")
+        self.assertLess(self.wakes(due)[0], 3)
+        self.assertNotEqual(self.wakes(due)[1], "max_wakeups_reached")
+        self.sqlite_exec("UPDATE bot_schedules SET status = 'done' WHERE id = ?", (due,))
+        self.later(1)
+        self.assertIn("다시 움직임", self.correction("held")["outcome"])
+
+    def test_a_bot_that_is_back_and_still_leaves_the_step_is_no_success(self) -> None:
+        task_id, due = self.slept_through(hours=30)
+        self.engine.answer = lambda case: fix(case, "reconnect")
+        self.begin()
+        self.correction("watching", act="reconnect")
+        self.say(self.worker, "hubbot", "다시 연결되었습니다", ago(minutes=0))
+        self.later(1)
+        _wait_for(lambda: "다시 깨움" in self.correction("watching")["outcome"], description="another wake-up")
+        # The wake-up looks only a day back, so an old step moves to now.
+        self.assertGreater(self.wakes(due)[2], ago(hours=1))
+        self.sqlite_exec("UPDATE org_corrections SET before_json = json_set(before_json, '$.woken_again', ?), check_at = ?", (ago(hours=4), ago(minutes=1)))
+        self.assertIn("그대로임", self.correction("failed")["outcome"])
+
+    def test_a_step_that_was_answered_was_not_slept_through(self) -> None:
+        said = self.say(self.worker, "hubbot", "확인했습니다", ago(hours=1))
+        self.slept_through(reply=said)
+        self.begin()
+        self.settle()
+        self.assertEqual(self.engine.looks, [])
+
+    def test_a_step_slept_through_does_not_wait_for_the_next_planned_look(self) -> None:
+        task_id, _ = self.slept_through()
+        self.sqlite_exec("INSERT INTO org_review_cases (key, area, title, state, fingerprint, next_at, looked_at, opened_at) VALUES (?, 'progress', '야간 배치 정리', 'fine', 'old', ?, ?, ?)",
+                         (f"task:{task_id}", ahead(hours=20), ago(hours=1), ago(hours=1)))
+        # The case says which task it is, so an answer without its number counts too.
+        self.engine.answer = lambda case: {key: value for key, value in fix(case, "reconnect").items() if key not in ("task_id", "slot_id")}
+        self.begin()
+        self.correction("watching", act="reconnect")
+
+    def test_the_outage_of_a_step_slept_through_is_no_second_case(self) -> None:
+        task_id, due = self.slept_through(hours=9)
+        self.say("hubbot", self.worker, "대기", ago(hours=8))
+        self.sqlite_exec("INSERT INTO hub_open_incidents (target_key, title, state, opened_at, updated_at, opened_by) VALUES (?, ?, 'open', ?, ?, 'hubbot')",
+                         (f"일정 #{due} 멈춤", f"일정 #{due} 멈춤", ago(hours=7), ago(hours=7)))
+        self.engine.answer = lambda case: fix(case, "reconnect")
+        self.begin()
+        self.correction("watching", act="reconnect")
+        self.assertEqual([case["key"] for look in self.engine.looks for case in look["cases"]], [f"task:{task_id}"])
+
     def test_a_case_that_waits_is_read_again_when_its_owner_reports(self) -> None:
         task_id = self.task()
         key = f"task:{task_id}"
