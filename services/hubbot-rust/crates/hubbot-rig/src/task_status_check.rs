@@ -32,8 +32,14 @@ pub(crate) const TASK_STATUS_CHECK_SYSTEM_PROMPT: &str = r#"당신은 HubBot의 
 - 알 만한 봇이 없으면 null로 둡니다. 억지로 고르지 마세요.
 - question은 무엇이 남았는지, 끝났는지 한 번에 답할 수 있게 한국어 1~2문장으로 씁니다. 새 일을 시키지 않습니다.
 
+[clean] verdict가 finished이고 아래를 모두 만족할 때만 true입니다. 조금이라도 애매하면 false입니다.
+- 담당 봇이 직접 쓴 보고가 이번 일을 마쳤다고 말합니다. 일정이 닫혔다는 기록이나 다른 봇의 말만 있으면 false입니다.
+- 실패, 오류, 막힘, 일부만 함, 하려다 못 한 일, 확인하지 못한 결과가 없습니다.
+- 사람에게 묻거나, 고르거나 승인하거나 직접 해 달라고 하는 말이 없습니다.
+- 정해 둔 한도를 채워서 0건이거나 원래 쉬는 날이라 뺀 일, 다음 회차 예고는 문제가 아닙니다.
+
 [출력] 아래 모양의 JSON만 출력합니다. tasks마다 하나씩, reason은 근거가 된 사실을 담은 쉬운 한국어 한 문장(80자 이내)입니다. 글 번호, 비밀값, 링크는 쓰지 않습니다.
-{"results":[{"task_id":1,"verdict":"working","reason":"...","ask":null},{"task_id":2,"verdict":"unclear","reason":"...","ask":{"bot_id":"...","question":"..."}}]}"#;
+{"results":[{"task_id":1,"verdict":"working","reason":"...","clean":false,"ask":null},{"task_id":2,"verdict":"unclear","reason":"...","clean":false,"ask":{"bot_id":"...","question":"..."}}]}"#;
 
 /// Question to a partner that HubBot picked from the offered list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +53,9 @@ pub struct TaskStatusResult {
     pub task_id: i64,
     pub verdict: String,
     pub reason: String,
+    /// The assigned bot reported it finished and left nothing for a person.
+    #[serde(default)]
+    pub clean: bool,
     pub ask: Option<TaskStatusAsk>,
 }
 
@@ -106,6 +115,7 @@ pub(crate) fn parse_task_status_results(
             .filter(|ask| !ask.question.is_empty() && is_offered_partner(task, &ask.bot_id));
         results.push(TaskStatusResult {
             task_id,
+            clean: verdict == "finished" && row.get("clean") == Some(&Value::Bool(true)),
             verdict,
             reason: text(row, "reason", REASON_MAX_CHARS),
             ask,
@@ -182,6 +192,25 @@ mod tests {
 (끝 {참고})"#;
         let results = parse_task_status_results(reply, &tasks()).expect("results");
         assert_eq!(results[0].verdict, "finished");
+        assert!(!results[0].clean, "a reply without the word is not clean");
+    }
+
+    #[test]
+    fn only_a_plain_yes_on_finished_work_is_clean() {
+        for (verdict, clean, expected) in [
+            ("finished", json!(true), true),
+            ("finished", json!(false), false),
+            ("finished", json!("true"), false),
+            ("working", json!(true), false),
+            ("unclear", json!(true), false),
+        ] {
+            let reply = json!({"results": [{
+                "task_id": 1, "verdict": verdict, "reason": "보고함", "clean": clean,
+            }]})
+            .to_string();
+            let results = parse_task_status_results(&reply, &tasks()).expect("results");
+            assert_eq!(results[0].clean, expected, "{reply}");
+        }
     }
 
     #[test]
