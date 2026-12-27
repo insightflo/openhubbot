@@ -154,16 +154,16 @@ def night(sb):
     r.start = datetime.now(timezone.utc) - timedelta(minutes=102)
     r.tube, r.muse = r.buoy, r.hunter
     r.person(0, "부이 한테 맡긴 일이 뭐였는지 파악하고. 진행상황. 동작 안하는 원인 파악.")
-    r.hub(2, "부이에게 맡긴 일은 유부이 채널 수치 실측이고, 12-25 이후 답이 없습니다. 대안은 두 가지입니다.\n1. 채널별로 담당을 나눠 부이(유부이)·헌터(인스타)·맥대표(네이버)에게 다시 지시\n2. 부이가 돌아올 때까지 보류")
+    r.hub(2, "부이에게 맡긴 일은 유튜브 채널 수치 실측이고, 12-25 이후 답이 없습니다. 대안은 두 가지입니다.\n1. 채널별로 담당을 나눠 부이(유튜브)·헌터(인스타)·맥대표(네이버)에게 다시 지시\n2. 부이가 돌아올 때까지 보류")
     r.person(3, "1 번으로 하고 맥대표 쪽에 있는 dr.eggbot 에게 점검 시킬 것")
     r.hub(4, CARD.format(total=" (총 3건 일괄 실행)", body="1. 부이에게 메시지를 보냅니다\n2. 헌터에게 메시지를 보냅니다\n3. 맥대표에게 메시지를 보냅니다"))
     r.person(5, "✅ 확인 · 바로 실행")
-    r.old = r.ask(4.9, r.tube, "[재촉] 유부이 수익화 점검 회신을 부탁드립니다.")
+    r.old = r.ask(4.9, r.tube, "[재촉] 유튜브 수익화 점검 회신을 부탁드립니다.")
     r.first = r.ask(5.1, r.tube, TUBE_ASK)
     m = r.ask(5.2, r.muse, "인스타 팔로워와 최근 게시물 반응을 숫자로 회신해 주세요.")
     r.mac_ask = r.ask(5.3, r.mac, "네이버 블로그 방문자 실측을 인용해 회신해 주세요.")
-    r.hub(5.4, "**대안 1 발송을 끝냈습니다.** 부이(유부이)·헌터(인스타)·맥대표(네이버)에게 채널별로 보냈습니다.")
-    r.nudge = r.ask(8, r.tube, "재촉 1회 드립니다. 유부이 수치 회신을 부탁드립니다.")
+    r.hub(5.4, "**대안 1 발송을 끝냈습니다.** 부이(유튜브)·헌터(인스타)·맥대표(네이버)에게 채널별로 보냈습니다.")
+    r.nudge = r.ask(8, r.tube, "재촉 1회 드립니다. 유튜브 수치 회신을 부탁드립니다.")
     r.bot(11, r.muse, "인스타 팔로워 212명, 최근 게시물 3개 평균 좋아요 18개입니다.", m)
     r.hub(12, "헌터가 답했습니다: 인스타 팔로워 212명, 최근 게시물 3개 평균 좋아요 18개. 부이 회신이 오면 구독자·조회수 등 수치를 바로 정리해서 보고드릴게요.")
     if any(c["name"] == "person_waits" for c in sb.sqlite_all("PRAGMA table_info(messages)")):
@@ -214,8 +214,20 @@ def asked_why(sb):
     return asked_back(sb, "왜 답이 없어")
 
 
+def told_then_asked(sb):
+    """HubBot has passed the answer on; the person asks "??" while one bot is still silent."""
+    r = night(sb)
+    r.bot(90, r.tube, KPI, r.nudge)
+    last = r.bot(90.1, r.tube, MONEY, r.old)
+    r.hub(91, "부이가 답했습니다. 구독자 30명(+4), 영상 53개, 누적 조회 8,699회이고 수익화 신청 조건까지는 멉니다. 맥대표의 네이버 방문자 수는 아직 답이 없습니다.")
+    if any(t["name"] == "hubbot_owed_answers" for t in sb.sqlite_all("SELECT name FROM sqlite_master WHERE type = 'table'")):
+        for q in (r.old, r.first, r.nudge):
+            sb.sqlite_exec("INSERT INTO hubbot_owed_answers (question_id, outcome, seen_id) VALUES (?, 'answered', ?)", (q, last))
+    return sb.send("??"), 150
+
+
 SCENARIOS = {"late_bundle": late_bundle, "late_unquoted": late_unquoted, "only_ack": only_ack, "asked_back": asked_back,
-             "asked_why": asked_why, "so_what": so_what, "redo": redo, "bot_signal": bot_signal, "last_reply": last_reply}
+             "asked_why": asked_why, "told_then_asked": told_then_asked, "so_what": so_what, "redo": redo, "bot_signal": bot_signal, "last_reply": last_reply}
 
 
 def run_one(rsi, args, label, name, rep):
