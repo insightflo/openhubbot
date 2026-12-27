@@ -893,6 +893,15 @@ impl HubBotTurnResponse {
     }
 }
 
+/// One file a bot attached to its report. The broker keeps the file itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportFile {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
 /// Report intake payload sent whenever another bot reports back to HubBot.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -901,6 +910,9 @@ pub struct BotReportInput {
     pub bot_name: String,
     pub text: String,
     pub report_message_id: Option<i64>,
+    /// Files the bot attached to this report.
+    #[serde(default)]
+    pub attachments: Vec<ReportFile>,
     #[serde(default)]
     pub room_id: Option<String>,
     /// Owner-facing origin room recovered for this report (Issue #209/#239):
@@ -2275,7 +2287,12 @@ fn coalesce_parsed_calls(
     let mut repeated_texts = HashSet::new();
 
     for (index, call, action) in &parsed {
-        if let HubBotAction::SendMessageToBot { bot_id, text } = action {
+        if let HubBotAction::SendMessageToBot {
+            bot_id,
+            text,
+            file_message_id: None,
+        } = action
+        {
             let normalized = text.trim().to_owned();
             if normalized.is_empty() || bot_id.trim().is_empty() {
                 continue;
@@ -2300,7 +2317,12 @@ fn coalesce_parsed_calls(
     let mut emitted_texts = HashSet::new();
     let mut output = Vec::new();
     for (index, call, action) in parsed {
-        if let HubBotAction::SendMessageToBot { bot_id: _, text } = &action {
+        if let HubBotAction::SendMessageToBot {
+            text,
+            file_message_id: None,
+            ..
+        } = &action
+        {
             let normalized = text.trim().to_owned();
             if repeated_texts.contains(&normalized) {
                 if emitted_texts.insert(normalized.clone()) {
@@ -2546,7 +2568,7 @@ fn contains_ascii_token_start(haystack_lower: &str, needle: &str) -> bool {
 
 fn outreach_dedup_parts(action: &HubBotAction) -> Option<(&str, String, bool)> {
     match action {
-        HubBotAction::SendMessageToBot { bot_id, text } => {
+        HubBotAction::SendMessageToBot { bot_id, text, .. } => {
             Some((bot_id.as_str(), text.clone(), false))
         }
         HubBotAction::AskBotStatus {
@@ -5966,10 +5988,31 @@ fn text_mentions_job_id(text: &str, job_id: i64) -> bool {
     })
 }
 
+/// Puts the files of bot reports into the room whose request they answer. A
+/// refusal is said in the room: the answer that follows may speak of the files.
+async fn hand_over_report_files(broker: &BrokerClient, room_id: &str, report_ids: &[i64]) {
+    let shared = broker
+        .share_files(&json!({"message_ids": report_ids, "room_id": room_id, "report": true}))
+        .await;
+    if let Err(error) = shared {
+        tracing::warn!(%error, room = %room_id, "files of a bot report could not be handed over");
+        let note =
+            "⚠️ 봇이 보낸 파일을 이 방에 붙이지 못했습니다. 그 봇의 1:1 대화방에서 열 수 있습니다.";
+        if let Err(error) = broker
+            .post_hubbot_message(note, Some(room_id), None, None, None)
+            .await
+        {
+            tracing::warn!(%error, "file note could not be posted");
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DigestOriginMeta {
     bot_id: String,
     origin_room_id: Option<String>,
+    /// Reports whose files go into the origin room with the answer.
+    file_report_ids: Vec<i64>,
 }
 
 /// Two-session HubBot engine. Clones are cheap handles over shared state.
@@ -6077,6 +6120,7 @@ impl HubBotEngine {
                 let mut map = lock_mutex(&digest_origins_for_pool);
                 let mut combined_bot_id = String::new();
                 let mut combined_origin_room: Option<String> = None;
+                let mut combined_file_reports: Vec<i64> = Vec::new();
                 let mut saw_meta = false;
                 for job in &report.jobs {
                     if let Some(meta) = map.remove(&job.id) {
@@ -6087,11 +6131,13 @@ impl HubBotEngine {
                         if combined_origin_room.is_none() && meta.origin_room_id.is_some() {
                             combined_origin_room = meta.origin_room_id;
                         }
+                        combined_file_reports.extend(meta.file_report_ids);
                     }
                 }
                 saw_meta.then_some(DigestOriginMeta {
                     bot_id: combined_bot_id,
                     origin_room_id: combined_origin_room,
+                    file_report_ids: combined_file_reports,
                 })
             };
             if report.jobs.iter().all(is_silent_digest_result) {
@@ -6218,6 +6264,13 @@ impl HubBotEngine {
                 });
                 return;
             }
+            // The person asked for this and the bot answered with files: they get
+            // the files themselves, right before the words about them.
+            let file_reports = digest_meta
+                .as_ref()
+                .filter(|_| is_digestion_report && has_origin_room)
+                .map(|meta| meta.file_report_ids.clone())
+                .unwrap_or_default();
             let decision_needed =
                 is_digestion_report && is_decision_needed_digest_report(&report.text);
             if !decision_needed
@@ -6251,6 +6304,12 @@ impl HubBotEngine {
                     room = %report_room_id,
                     "buffered non-urgent bot-report digestion report to avoid interrupting the active CEO conversation"
                 );
+                if !file_reports.is_empty() {
+                    let broker = Arc::clone(&report_broker);
+                    tokio::spawn(async move {
+                        hand_over_report_files(&broker, &report_room_id, &file_reports).await;
+                    });
+                }
                 return;
             }
             let broker = Arc::clone(&report_broker);
@@ -6264,6 +6323,9 @@ impl HubBotEngine {
                     decision_needed,
                     notify: decision_needed,
                 };
+                if !file_reports.is_empty() {
+                    hand_over_report_files(&broker, &report_room_id, &file_reports).await;
+                }
                 if let Err(error) = broker
                     .post_hubbot_message_with_options(
                         &report.text,
@@ -7360,6 +7422,11 @@ impl HubBotEngine {
             binding,
             plan_write_allowed,
             origin_room_id: resolved_origin_room_id,
+            file_report_ids: reports_to_digest
+                .iter()
+                .filter(|report| !report.attachments.is_empty())
+                .filter_map(|report| report.report_message_id)
+                .collect(),
         });
         match self.spawn_background_job_with_config(input, config) {
             Ok(job) => tracing::info!(
@@ -8491,6 +8558,7 @@ impl HubBotEngine {
                 .map(str::trim)
                 .filter(|room| !room.is_empty())
                 .map(str::to_owned),
+            file_report_ids: ctx.file_report_ids.clone(),
         });
         if let Some(meta) = digest_origin {
             // Hold digest_origins across enqueue so the completion callback can
@@ -12237,6 +12305,18 @@ fn resolve_bot_report_reply_room(ordered: &[&BotReportInput], room_hint: &str) -
 /// confirmation gate, share 1-2 natural Korean messenger sentences without
 /// internal bookkeeping jargon, ask for a decision only when genuinely needed,
 /// and answer exactly `[SILENT]` for pure noise.
+/// What happens to files a bot sent back for a request, "" when there are none.
+fn files_guidance(reports: &[&BotReportInput]) -> &'static str {
+    let answers_with_files = reports
+        .iter()
+        .any(|report| !report.attachments.is_empty() && report.origin_room_id.is_some());
+    if answers_with_files {
+        "\n\n[파일 전달] 위 첨부 파일은 이 답변과 함께 대표님 방에 자동으로 붙어 바로 열리거나 재생됩니다. 대표님이 그 파일을 부탁하셨으면 [SILENT]로 끝내지 말고 무엇인지 1문장으로 답하세요. 파일 이름을 나열하거나, 다른 방에서 받으라고 하거나, 붙일 수 없다고 하지 마세요."
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> HubBotJobInput {
     bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
@@ -12289,7 +12369,17 @@ fn bot_report_digestion_job_input_with_schedules(
             "\n- {id_label}: {}",
             clip_chars(&report.text, BOT_REPORT_PROMPT_CLIP_CHARS)
         ));
+        if !report.attachments.is_empty() {
+            let files = report
+                .attachments
+                .iter()
+                .map(|file| format!("\"{}\" ({})", clip_chars(&file.name, 80), file.mime))
+                .collect::<Vec<_>>()
+                .join(", ");
+            merged.push_str(&format!("\n  첨부 파일: {files}"));
+        }
     }
+    let files_section = files_guidance(&ordered);
     let schedules_section = active_schedules
         .map(format_bot_active_schedules_block)
         .filter(|block| !block.is_empty())
@@ -12299,7 +12389,7 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고하면 업무의 생성 주체(auto_created)에 따라 완료 확정을 2단계로 적용하세요. 자동 생성 업무·주제방(auto_created=true)은 원장(tasks SSOT)·타임라인과 대조해 완료가 사실로 확인되면 담당 봇/허브봇이 update_task(task_id, status=\"done\", evidence=확인한 메시지 #id·URL·경로, latest_update=...)로 곧바로 확정할 수 있습니다. 사용자가 직접 만든 업무·주제방(auto_created=false)은 곧바로 done으로 확정하지 마세요. update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 일일 브리핑에서 대표님께 한꺼번에 확인을 요청하세요(건별 즉시 알림 금지). 사용자 생성 업무는 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 봇이 다음 점검·후속·마감의 날짜를 보고했고 맞는 슬롯이 없으면 upsert_bot_schedule로 그 봇 일정에 바로 등록하세요(이어지는 업무가 있으면 그 task_id, 없으면 task_id 생략). 이 작업에서 허용된 일이라 대표님 확인이 필요 없으며, 원장의 next_action에만 적고 끝내지 마세요. 대표님 결정이 먼저인 새 일은 등록하지 말고 4번을 따르세요.\n   - 새로 맡길 업무는 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 대표님께 즉시 공유하는 경우는 딱 두 가지뿐입니다: ① 대표님 결정이 필요한 건(승인, 금전·결제·해지, 외부 발행·발송, 삭제, 배포·재시작 요청, 계정·권한, 개인정보·시크릿·계약, 대량 데이터 변경, 신규 루틴·타 봇 설정 변경) ② 장애(일부 기능 장애 포함) — 원본 봇이 태그를 생략했더라도 내용상 장애·복구로 판단되면 첫 줄을 [장애] <대상> 또는 [장애해소] <대상>으로 직접 붙여 즉시 공유하세요. 그 밖의 진행 상황, 일상적 완료, 장애가 아닌 조기경보(예: 디스크 증가 추세), 단순 재시작, 위임 알림, 확인 에코는 대표님께 건별로 다시 알리지 말고 도구 갱신만 마친 뒤 최종 답변을 정확히 [SILENT]라고만 출력하세요(기록은 도구로 남기고 일일 브리핑용으로 묶습니다). 즉시 공유할 때도 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요. upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 즉시 결정이 꼭 필요할 때만(①의 승인·제한 영역 결정 등) [선택지] 블록을 포함하세요. 사용자 생성 업무의 완료 확인은 review 상태로만 두고 일일 브리핑에 모으며, 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.\n9. 봇 보고에 재사용 가능한 운영·인프라 사실(호스트·SSH 접속 정보, 서비스 쿨다운·호출 한도, 담당자·runbook 매핑)이 담겨 있으면 즉시 보고 여부와 관계없이([SILENT]로 마칠 때도) record_shared_state(topic, summary)로 간결한 요약을 공용 원장에 저장하세요. 같은 봇·같은 주제는 자동 갱신(upsert)되므로 이후 턴에서 list_shared_states·search_ledger로 재질문 없이 바로 꺼내 쓸 수 있습니다.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{files_section}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고하면 업무의 생성 주체(auto_created)에 따라 완료 확정을 2단계로 적용하세요. 자동 생성 업무·주제방(auto_created=true)은 원장(tasks SSOT)·타임라인과 대조해 완료가 사실로 확인되면 담당 봇/허브봇이 update_task(task_id, status=\"done\", evidence=확인한 메시지 #id·URL·경로, latest_update=...)로 곧바로 확정할 수 있습니다. 사용자가 직접 만든 업무·주제방(auto_created=false)은 곧바로 done으로 확정하지 마세요. update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 일일 브리핑에서 대표님께 한꺼번에 확인을 요청하세요(건별 즉시 알림 금지). 사용자 생성 업무는 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 봇이 다음 점검·후속·마감의 날짜를 보고했고 맞는 슬롯이 없으면 upsert_bot_schedule로 그 봇 일정에 바로 등록하세요(이어지는 업무가 있으면 그 task_id, 없으면 task_id 생략). 이 작업에서 허용된 일이라 대표님 확인이 필요 없으며, 원장의 next_action에만 적고 끝내지 마세요. 대표님 결정이 먼저인 새 일은 등록하지 말고 4번을 따르세요.\n   - 새로 맡길 업무는 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 대표님께 즉시 공유하는 경우는 딱 두 가지뿐입니다: ① 대표님 결정이 필요한 건(승인, 금전·결제·해지, 외부 발행·발송, 삭제, 배포·재시작 요청, 계정·권한, 개인정보·시크릿·계약, 대량 데이터 변경, 신규 루틴·타 봇 설정 변경) ② 장애(일부 기능 장애 포함) — 원본 봇이 태그를 생략했더라도 내용상 장애·복구로 판단되면 첫 줄을 [장애] <대상> 또는 [장애해소] <대상>으로 직접 붙여 즉시 공유하세요. 그 밖의 진행 상황, 일상적 완료, 장애가 아닌 조기경보(예: 디스크 증가 추세), 단순 재시작, 위임 알림, 확인 에코는 대표님께 건별로 다시 알리지 말고 도구 갱신만 마친 뒤 최종 답변을 정확히 [SILENT]라고만 출력하세요(기록은 도구로 남기고 일일 브리핑용으로 묶습니다). 즉시 공유할 때도 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요. upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 즉시 결정이 꼭 필요할 때만(①의 승인·제한 영역 결정 등) [선택지] 블록을 포함하세요. 사용자 생성 업무의 완료 확인은 review 상태로만 두고 일일 브리핑에 모으며, 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.\n9. 봇 보고에 재사용 가능한 운영·인프라 사실(호스트·SSH 접속 정보, 서비스 쿨다운·호출 한도, 담당자·runbook 매핑)이 담겨 있으면 즉시 보고 여부와 관계없이([SILENT]로 마칠 때도) record_shared_state(topic, summary)로 간결한 요약을 공용 원장에 저장하세요. 같은 봇·같은 주제는 자동 갱신(upsert)되므로 이후 턴에서 list_shared_states·search_ledger로 재질문 없이 바로 꺼내 쓸 수 있습니다.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)

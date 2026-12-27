@@ -393,6 +393,7 @@ mod tests {
 
     fn message(bot: &str, text: &str) -> HubBotAction {
         HubBotAction::SendMessageToBot {
+            file_message_id: None,
             bot_id: bot.to_owned(),
             text: text.to_owned(),
         }

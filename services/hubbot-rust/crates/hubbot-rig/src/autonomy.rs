@@ -135,7 +135,17 @@ pub(crate) fn way(action: &HubBotAction, around: &Around<'_>) -> Way {
             topic,
             question,
         } => read_for(&[bot_id], joined([Some(topic.as_str()), Some(question)])),
-        HubBotAction::SendMessageToBot { bot_id, text } => read_for(&[bot_id], text.clone()),
+        HubBotAction::SendMessageToBot {
+            bot_id,
+            text,
+            file_message_id,
+        } => read_for(
+            &[bot_id],
+            match file_message_id {
+                Some(id) => format!("{text}\n(메시지 #{id}의 첨부 파일을 함께 보냄)"),
+                None => text.clone(),
+            },
+        ),
         // Named bots only: "everyone" can reach a bot at an outside provider.
         HubBotAction::BroadcastMessage { text, bot_ids, .. } if !around.unattended => read_for(
             &bot_ids.iter().map(String::as_str).collect::<Vec<_>>(),

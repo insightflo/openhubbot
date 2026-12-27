@@ -540,6 +540,8 @@ export interface HubBotMessageSearchHit {
   from_name: string;
   text: string;
   sent_at: string;
+  /** Names of the files the message carries. */
+  files: string[];
 }
 
 export interface HubBotFleetHealthAudit {

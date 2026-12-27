@@ -100,6 +100,7 @@ async fn chatty_silent_llm() -> MockHttpServer {
 
 fn bot_report(origin_room_id: Option<&str>, origin_outreach_id: Option<i64>) -> BotReportInput {
     BotReportInput {
+        attachments: Vec::new(),
         bot_id: "Hunter".to_owned(),
         bot_name: "Hunter".to_owned(),
         text: SIGNAL.to_owned(),

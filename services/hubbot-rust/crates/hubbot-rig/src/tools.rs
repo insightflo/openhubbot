@@ -609,6 +609,17 @@ pub enum HubBotAction {
     SendMessageToBot {
         bot_id: String,
         text: String,
+        /// Message in this conversation whose files go along.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_message_id: Option<i64>,
+    },
+    /// Puts files bots or the person posted elsewhere into this conversation.
+    ShareFiles {
+        message_ids: Vec<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        file_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     BroadcastMessage {
         text: String,
@@ -1031,6 +1042,7 @@ impl HubBotAction {
             Self::CreateDecisionCard { .. } => "create_decision_card",
             Self::AskBotStatus { .. } => "ask_bot_status",
             Self::SendMessageToBot { .. } => "send_message_to_bot",
+            Self::ShareFiles { .. } => "share_files",
             Self::BroadcastMessage { .. } => "broadcast_message",
             Self::CreateAndAssignTask { .. } => "create_and_assign_task",
             Self::UpdateTask { .. } => "update_task",
@@ -1102,6 +1114,7 @@ impl HubBotAction {
             | Self::ListRoutines
             | Self::ListMemories
             | Self::CreateReport { .. }
+            | Self::ShareFiles { .. }
             | Self::ListReports { .. }
             | Self::GetReport { .. }
             | Self::ListPendingApprovals
@@ -1255,7 +1268,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (52) are advertised by default on foreground chat and
+/// `Core` tools (54) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (23) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1388,7 +1401,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 75-tool HubBot surface, in the same order as
+/// The complete 77-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1460,6 +1473,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     ),
     outreach_opt_in("ask_bot_status", ToolSurface::Core),
     outreach_opt_in("send_message_to_bot", ToolSurface::Core),
+    read_control("share_files", ToolSurface::Core, false, false, false),
     mutation(
         "broadcast_message",
         ToolSurface::Extended,
@@ -2176,8 +2190,26 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 json!({
                     "bot_id": str_schema("실제 에이전트 봇 id/표시 이름"),
                     "text": str_schema("보낼 메시지. 작업 지시라면 앞선 대화를 보지 못한 봇도 되묻지 않고 시작할 수 있게 쓴다: 왜 하는 일인지 1줄, 목표, 맥락(배경·확인된 사실·제약), 하지 말 것, 완료 기준(개수·URL·대조 대상처럼 확인 가능한 것). 모르는 칸은 지어내지 말고 '확인 필요'로 적는다. 단순 회신이나 재촉은 1~2줄이면 된다"),
+                    "file_message_id": int_schema("선택: 함께 보낼 파일이 달린 메시지 번호. 부탁한 사람이 이 대화방에 올렸거나 이 방에서 받은 파일만 보낼 수 있다"),
                 }),
                 &["bot_id", "text"],
+            ),
+        ),
+        tool_def(
+            "share_files",
+            "허브에 이미 있는 첨부 파일을 지금 대화방에 붙여 사용자가 바로 열거나 재생하게 합니다. 사용자가 파일·음성·이미지·영상·문서를 달라거나 보여 달라거나 들려 달라고 하면, 파일 이름이나 다른 방의 위치를 적는 대신 이 도구를 씁니다. 파일이 달린 메시지는 read_room_messages 결과의 attachments에서 번호(id)를 찾습니다. 봇끼리의 방(peer:*)에 있는 파일도 됩니다. 새 파일은 만들지 않습니다.",
+            schema_object(
+                json!({
+                    "message_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "maxItems": 10,
+                        "description": "파일이 달린 메시지 번호들. 파일이 여러 메시지에 나뉘어 있으면 모두 넣는다"
+                    },
+                    "file_names": str_array_schema("일부 파일만 붙일 때 그 파일의 정확한 이름(생략 시 모두)"),
+                    "caption": opt_str_schema("파일과 함께 보일 짧은 한 줄(예: 음성 비교 샘플 6개)"),
+                }),
+                &["message_ids"],
             ),
         ),
         tool_def(
@@ -3179,6 +3211,16 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "send_message_to_bot" => Ok(HubBotAction::SendMessageToBot {
             bot_id: req_string(args, "bot_id", name)?,
             text: req_string(args, "text", name)?,
+            file_message_id: opt_i64(args, "file_message_id").filter(|id| *id != 0),
+        }),
+        "share_files" => Ok(HubBotAction::ShareFiles {
+            message_ids: match args.get("message_ids").or_else(|| args.get("message_id")) {
+                Some(Value::Array(ids)) => ids.iter().filter_map(message_id_value).collect(),
+                Some(id) => message_id_value(id).into_iter().collect(),
+                None => Vec::new(),
+            },
+            file_names: string_list_value(args.get("file_names")),
+            caption: opt_string(args, "caption"),
         }),
         "broadcast_message" => Ok(HubBotAction::BroadcastMessage {
             text: req_string(args, "text", name)?,
@@ -3845,7 +3887,14 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
             topic,
             question,
         } => nonblank(bot_id) && nonblank(topic) && nonblank(question),
-        HubBotAction::SendMessageToBot { bot_id, text } => nonblank(bot_id) && nonblank(text),
+        HubBotAction::SendMessageToBot {
+            bot_id,
+            text,
+            file_message_id,
+        } => nonblank(bot_id) && nonblank(text) && file_message_id.is_none_or(positive_id),
+        HubBotAction::ShareFiles { message_ids, .. } => {
+            !message_ids.is_empty() && message_ids.iter().copied().all(positive_id)
+        }
         HubBotAction::BroadcastMessage { text, .. } => nonblank(text),
         HubBotAction::CreateAndAssignTask {
             title,
@@ -4388,7 +4437,12 @@ pub fn coalesce_actions(actions: Vec<HubBotAction>) -> Vec<HubBotAction> {
     let mut ids_by_text: HashMap<String, Vec<String>> = HashMap::new();
     let mut repeated_texts = HashSet::new();
     for action in &actions {
-        if let HubBotAction::SendMessageToBot { bot_id, text } = action {
+        if let HubBotAction::SendMessageToBot {
+            bot_id,
+            text,
+            file_message_id: None,
+        } = action
+        {
             let normalized = text.trim().to_owned();
             if normalized.is_empty() || bot_id.trim().is_empty() {
                 continue;
@@ -4409,7 +4463,12 @@ pub fn coalesce_actions(actions: Vec<HubBotAction>) -> Vec<HubBotAction> {
     let mut emitted_texts = HashSet::new();
     let mut output = Vec::new();
     for action in actions {
-        if let HubBotAction::SendMessageToBot { bot_id: _, text } = &action {
+        if let HubBotAction::SendMessageToBot {
+            text,
+            file_message_id: None,
+            ..
+        } = &action
+        {
             let normalized = text.trim().to_owned();
             if repeated_texts.contains(&normalized) {
                 if emitted_texts.insert(normalized.clone()) {
@@ -5587,7 +5646,7 @@ pub(crate) fn action_trace_enrichment(
     let mut target_peer: Option<String> = None;
     let mut subtask_title: Option<String> = None;
     match action {
-        HubBotAction::SendMessageToBot { bot_id, text } => {
+        HubBotAction::SendMessageToBot { bot_id, text, .. } => {
             target_peer = action_trace_target(bot_id, peers);
             reason = action_trace_text(text, 140);
         }
@@ -5887,11 +5946,21 @@ fn action_summary_plain(
             clip_chars(topic, 50),
             clip_chars(question, 80)
         ),
-        HubBotAction::SendMessageToBot { bot_id, text } => format!(
-            "{}에게 메시지를 보냅니다: {}",
+        HubBotAction::SendMessageToBot {
+            bot_id,
+            text,
+            file_message_id,
+        } => format!(
+            "{}에게 메시지를 보냅니다: {}{}",
             peer_label_for(bot_id, peers),
-            clip_chars(text, 80)
+            clip_chars(text, 80),
+            if file_message_id.is_some() {
+                " (첨부 파일 포함)"
+            } else {
+                ""
+            }
         ),
+        HubBotAction::ShareFiles { .. } => "파일을 이 대화방에 붙입니다".to_owned(),
         HubBotAction::BroadcastMessage {
             text,
             target,
@@ -7444,6 +7513,33 @@ fn approval_id_from_response(value: &Value) -> Option<i64> {
 /// rejections) from soft policy or preflight refusals that are expected
 /// model-guidance outcomes rather than system defects.
 pub const BROKER_ERROR_RESULT_MARKER: &str = "broker_error";
+
+/// Why the broker would not move a file, in its own words: an answer to pass on
+/// to the person, not a fault to report.
+fn file_refusal(error: &BrokerError) -> Option<ActionExecutionResult> {
+    let BrokerError::Status { body, .. } = error else {
+        return None;
+    };
+    let refusal: Value = serde_json::from_str(body).ok()?;
+    let code = refusal.get("error")?.as_str()?;
+    if !matches!(
+        code,
+        "invalid_request" | "no_files" | "expired" | "not_allowed"
+    ) {
+        return None;
+    }
+    let message = refusal.get("message")?.as_str()?;
+    Some(ActionExecutionResult::failure_with_data(
+        format!("파일을 붙이지 못했습니다: {message}"),
+        json!({"reason": code, "original_room_id": refusal.get("room_id")}),
+    ))
+}
+
+fn message_id_value(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().trim_start_matches('#').parse().ok())
+}
 
 fn broker_error(action: &str, error: BrokerError) -> ActionExecutionResult {
     ActionExecutionResult::failure_with_data(
@@ -10989,17 +11085,69 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("봇 상태 확인 요청 전송", error),
             }
         }
-        HubBotAction::SendMessageToBot { bot_id, text } => {
+        HubBotAction::ShareFiles {
+            message_ids,
+            file_names,
+            caption,
+        } => {
+            let room = ctx
+                .turn_room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|room| !room.is_empty())
+                .unwrap_or(HUBBOT_ROOM_ID);
+            let shared = broker
+                .share_files(&json!({
+                    "message_ids": message_ids,
+                    "file_names": file_names,
+                    "caption": caption,
+                    "room_id": room,
+                    "requester_id": actor_id,
+                }))
+                .await;
+            match shared {
+                Ok(data) => ActionExecutionResult::success(
+                    format!(
+                        "파일 {}개를 이 대화방에 붙였습니다. 사용자에게 이미 보이므로 이름을 다시 나열하지 마세요.",
+                        data.get("count").and_then(Value::as_i64).unwrap_or(0)
+                    ),
+                    data,
+                ),
+                Err(error) => {
+                    file_refusal(&error).unwrap_or_else(|| broker_error("파일 붙이기", error))
+                }
+            }
+        }
+        HubBotAction::SendMessageToBot {
+            bot_id,
+            text,
+            file_message_id,
+        } => {
             let target = resolve_peer_id(bot_id, &peers);
             if let Some(skip_result) =
                 closed_schedule_nudge_skip_result(broker, text, &target, true).await
             {
                 return skip_result;
             }
-            match broker
-                .send_message(&target, text, None, ctx.outreach_source_room())
-                .await
-            {
+            let sent = match file_message_id {
+                Some(id) => {
+                    broker
+                        .send_message_with_files(
+                            &target,
+                            text,
+                            ctx.turn_room_id.as_deref(),
+                            *id,
+                            actor_id,
+                        )
+                        .await
+                }
+                None => {
+                    broker
+                        .send_message(&target, text, None, ctx.outreach_source_room())
+                        .await
+                }
+            };
+            match sent {
                 Ok(response) => {
                     let message_id = message_id_from_response(&response);
                     ActionExecutionResult::success(
@@ -11010,7 +11158,9 @@ pub async fn execute_broker_action_with_jobs(
                         json!({"message_id": message_id, "to_id": target, "response": response}),
                     )
                 }
-                Err(error) => broker_error("봇 메시지 전송", error),
+                Err(error) => {
+                    file_refusal(&error).unwrap_or_else(|| broker_error("봇 메시지 전송", error))
+                }
             }
         }
         HubBotAction::BroadcastMessage {
@@ -12718,6 +12868,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "create_decision_card" => json!({"title": "t"}),
         "ask_bot_status" => json!({"bot_id": "bot-1", "topic": "t", "question": "q"}),
         "send_message_to_bot" => json!({"bot_id": "bot-1", "text": "t"}),
+        "share_files" => json!({"message_ids": [1]}),
         "broadcast_message" => json!({"text": "t"}),
         "create_and_assign_task" => json!({"title": "t", "bot_id": "bot-1"}),
         "update_task" => json!({"task_id": 1}),

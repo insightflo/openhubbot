@@ -4170,6 +4170,7 @@ fn history_messages_clamps_coalesced_user_text_to_1500_chars() {
 #[test]
 fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-alpha".to_owned(),
         bot_name: "알파봇".to_owned(),
         text: "플랫폼 제약으로 기존 자동 전송 규칙은 실행 불가입니다.".to_owned(),
@@ -4194,6 +4195,7 @@ fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
 #[test]
 fn bot_report_digestion_prompt_requires_persisting_durable_operational_facts() {
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-alpha".to_owned(),
         bot_name: "알파봇".to_owned(),
         text: "SSH 접속은 별칭 호스트로 하고 서비스 재시작 뒤 5분 쿨다운이 필요합니다.".to_owned(),
@@ -4239,6 +4241,7 @@ fn bot_report_digestion_prompt_requires_persisting_durable_operational_facts() {
 #[test]
 fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_loop_rules() {
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-alpha".to_owned(),
         bot_name: "알파봇".to_owned(),
         text: "기존 일정 작업은 이미 완료했고 중복 일정이 2건 더 남아 있습니다.".to_owned(),
@@ -4474,6 +4477,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
 #[test]
 fn bot_report_digestion_prompt_enforces_incident_first_and_no_internal_jargon() {
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-alpha".to_owned(),
         bot_name: "알파봇".to_owned(),
         text: "초안 검토를 마치고 발행 완료했습니다.".to_owned(),
@@ -4635,6 +4639,7 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
 
     let ack = engine
         .handle_bot_report(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "bot-alpha".to_owned(),
             bot_name: "알파봇".to_owned(),
             text: "폐루프 점검 작업 완료했습니다.".to_owned(),
@@ -4754,6 +4759,7 @@ async fn handle_bot_report_with_redacted_config_preserves_cached_credentials() {
     {
         let ack = engine
             .handle_bot_report(BotReportInput {
+                attachments: Vec::new(),
                 bot_id: "bot-beta".to_owned(),
                 bot_name: "베타봇".to_owned(),
                 text: format!("진행 보고 #{idx}"),
@@ -6478,6 +6484,7 @@ async fn bot_report_digest_exact_silent_length_makes_one_llm_request_and_zero_po
 
     let ack = engine
         .handle_bot_report(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "bot-alpha".to_owned(),
             bot_name: "알파봇".to_owned(),
             text: "잡음성 진행 보고".to_owned(),
@@ -9384,7 +9391,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 76);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 77);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -9417,7 +9424,7 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "76-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "77-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
     assert_eq!(base.len(), 23, "routine base is exactly 23 tools");
@@ -9568,6 +9575,7 @@ fn scope_checkpoint_routine_drops_all_history_and_reports() {
         json!({"id": 2, "text": "hubbot row", "from_id": "hubbot", "sent_at": 2_000}),
     ];
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-1".to_owned(),
         bot_name: "Alpha".to_owned(),
         text: "보고 본문".to_owned(),
@@ -9856,6 +9864,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
     let broker = MockHttpServer::start(|_| (200, json!({"ok": true}))).await;
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
     lock_mutex(&engine.bot_reports).push_back(BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-1".to_owned(),
         bot_name: "Alpha".to_owned(),
         text: "체크포인트 시점 보고".to_owned(),
@@ -9885,6 +9894,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
 
     // Live mutations after the checkpoint must be invisible to this turn.
     lock_mutex(&engine.bot_reports).push_back(BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-2".to_owned(),
         bot_name: "Beta".to_owned(),
         text: "live-mutation-report-마커".to_owned(),
@@ -10295,6 +10305,7 @@ async fn background_job_bot_reports_match_exact_job_id_boundary() {
     assert_eq!(job3.id, 3);
     for text in ["job #3 done", "job #30 done", "job #305 done"] {
         lock_mutex(&engine.bot_reports).push_back(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "bot-1".to_owned(),
             bot_name: "Alpha".to_owned(),
             text: text.to_owned(),
@@ -10338,6 +10349,7 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
     let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
     let reports = (0..5)
         .map(|index| BotReportInput {
+            attachments: Vec::new(),
             bot_id: format!("bot-{index}"),
             bot_name: format!("Bot{index}"),
             text: format!("report-{index}-marker {}", "r".repeat(280)),
@@ -10438,6 +10450,7 @@ async fn checkpoint_mandatory_overflow_preserves_mandatory_content_intact() {
         "sent_at": 1_000,
     })];
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-1".to_owned(),
         bot_name: "Alpha".to_owned(),
         text: "optional-report-overflow-marker".to_owned(),
@@ -11972,6 +11985,7 @@ async fn bot_reply_clears_outreach_dedup_allowing_followup_without_explicit_send
     // the dedup entry for the canonical target must be cleared (Issue #212).
     engine
         .handle_bot_report(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "bot-1".to_owned(),
             bot_name: "봇1".to_owned(),
             text: "대안 검토 중입니다. 현재 60% 완료했습니다.".to_owned(),
@@ -12177,7 +12191,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_53_core_by_default_and_76_when_extended() {
+async fn foreground_and_background_turns_advertise_54_core_by_default_and_77_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -12193,7 +12207,7 @@ async fn foreground_and_background_turns_advertise_53_core_by_default_and_76_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 53_usize), (true, 76_usize)] {
+    for (extended, expected_count) in [(false, 54_usize), (true, 77_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
@@ -12454,6 +12468,7 @@ include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
 include!("engine_resume_tests.rs");
 include!("engine_request_thread_tests.rs");
+include!("engine_files_tests.rs");
 include!("engine_new_work_tests.rs");
 include!("engine_card_tests.rs");
 include!("engine_alone_tests.rs");
@@ -12882,6 +12897,7 @@ async fn outreach_followup_cancelled_when_bot_replies_in_time() {
     // timeout: the pending wakeup must be cancelled and removed.
     engine
         .handle_bot_report(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "Hunter".to_owned(),
             bot_name: "헌터".to_owned(),
             text: "배포 완료했습니다.".to_owned(),
@@ -13135,6 +13151,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
     // origin room pointing at another bot's DM can never win over them.
     {
         let topic_report = |room_id: &str| BotReportInput {
+            attachments: Vec::new(),
             bot_id: "bot-1".to_owned(),
             bot_name: "알파".to_owned(),
             text: "배포 후속 작업 보고".to_owned(),
@@ -13224,6 +13241,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
 
         let ack = engine
             .handle_bot_report(BotReportInput {
+                attachments: Vec::new(),
                 bot_id: "bot-1".to_owned(),
                 bot_name: "알파".to_owned(),
                 text: "자체 점검을 마쳤습니다.".to_owned(),
@@ -13380,6 +13398,7 @@ async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
         // origin room (task:42) is resolved from the pending outreach.
         let ack = engine
             .handle_bot_report(BotReportInput {
+                attachments: Vec::new(),
                 bot_id: "bot-1".to_owned(),
                 bot_name: "알파".to_owned(),
                 text: "배포 완료했습니다.".to_owned(),
@@ -13748,6 +13767,7 @@ async fn pending_outreach_persists_across_engine_restart_and_cancels_on_reply() 
 
     let ack = engine2
         .handle_bot_report(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "Hunter".to_owned(),
             bot_name: "헌터".to_owned(),
             text: "배포 완료했습니다.".to_owned(),
@@ -13863,6 +13883,7 @@ fn emit_hubbot_defect_async_dedups_repeated_reports_within_window() {
 fn defect_sink_reports_broker_tool_errors_but_not_soft_failures() {
     let (engine, _dir) = sync_engine_for_defect_tests();
     let action = HubBotAction::SendMessageToBot {
+        file_message_id: None,
         bot_id: "bot-1".to_owned(),
         text: "상황 보고해줘".to_owned(),
     };
@@ -13915,6 +13936,7 @@ fn defect_sink_reports_target_unknown_denials_only_for_unresolved_peers() {
     })]);
 
     let unknown_action = HubBotAction::SendMessageToBot {
+        file_message_id: None,
         bot_id: "ghost-bot".to_owned(),
         text: "보고해줘".to_owned(),
     };
@@ -13925,6 +13947,7 @@ fn defect_sink_reports_target_unknown_denials_only_for_unresolved_peers() {
 
     // A resolving target is normal policy traffic, not a defect.
     let known_action = HubBotAction::SendMessageToBot {
+        file_message_id: None,
         bot_id: "bot-1".to_owned(),
         text: "보고해줘".to_owned(),
     };
@@ -14965,6 +14988,7 @@ async fn bot_report_coalescing_partitions_by_origin_room() {
     ] {
         let ack = engine
             .handle_bot_report(BotReportInput {
+                attachments: Vec::new(),
                 bot_id: "bot-alpha".to_owned(),
                 bot_name: "알파봇".to_owned(),
                 text: text.to_owned(),
@@ -15062,6 +15086,7 @@ async fn resolved_roomless_origin_does_not_resurrect_pending_outreach_room() {
 
     let ack = engine
         .handle_bot_report(BotReportInput {
+            attachments: Vec::new(),
             bot_id: "bot-alpha".to_owned(),
             bot_name: "알파봇".to_owned(),
             text: "방 없는 1:1 회신입니다.".to_owned(),
@@ -15896,6 +15921,7 @@ async fn child_job_of_bot_report_digestion_gets_no_heartbeat() {
             HubBotJobInput::background("부모-보고", "보고를 분석해줘").requested_by("bot-x");
         if from_bot_report {
             input = input.with_report_context(crate::jobs::BotReportTurnContext {
+                file_report_ids: Vec::new(),
                 stable_bot_id: "bot-x".to_owned(),
                 binding: None,
                 plan_write_allowed: false,
@@ -16314,6 +16340,7 @@ fn report_diet_pr2_digest_queue_and_prompt_rules() {
 
     // Digest prompt rules 2, 4, 5, 9 follow Duet PR #354 review.
     let reports = vec![BotReportInput {
+        attachments: Vec::new(),
         bot_id: "bot-a".to_owned(),
         bot_name: "Alpha".to_owned(),
         room_id: Some("direct:bot-a".to_owned()),
@@ -16423,6 +16450,7 @@ async fn silent_bot_report_digestion_drains_digest_origins() {
     let input = HubBotJobInput::background("봇 보고 통합 분석: silent-bot", "보고 분석")
         .requested_by("silent-bot")
         .with_report_context(crate::jobs::BotReportTurnContext {
+            file_report_ids: Vec::new(),
             stable_bot_id: "silent-bot".to_owned(),
             binding: None,
             plan_write_allowed: false,
