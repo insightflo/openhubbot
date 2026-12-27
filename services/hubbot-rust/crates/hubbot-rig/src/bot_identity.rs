@@ -29,7 +29,7 @@ fn without_note(name: &str) -> &str {
 }
 
 /// Whether this is what the agent is called, with or without its note.
-fn is_called(agent: &str, name: &str) -> bool {
+pub(crate) fn is_called(agent: &str, name: &str) -> bool {
     let key = |name: &str| default_bot_alias(name).to_lowercase();
     !key(name).is_empty() && [agent, without_note(agent)].map(key).contains(&key(name))
 }

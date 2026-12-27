@@ -364,12 +364,18 @@ async fn work_for_a_bot_that_is_not_up_yet_waits_even_without_confirmations() {
 /// Hub where the bot of the agent "화가" once went by "기획", and the agent that
 /// is really called "기획" is not a bot until it is registered.
 async fn renamed_hub(keeps_members: bool) -> MockHttpServer {
+    named_hub("화가", keeps_members).await
+}
+
+/// [`renamed_hub`], with the alias that the bot of "화가" goes by now.
+async fn named_hub(alias: &str, keeps_members: bool) -> MockHttpServer {
+    let alias = Arc::new(Mutex::new(alias.to_owned()));
     let members = Arc::new(Mutex::new(json!(["human", "hubbot"])));
     let hired = Arc::new(AtomicBool::new(false));
     MockHttpServer::start(move |request| {
         let mut peers = vec![
             json!({"id": "human", "alias": "대표", "role": "human", "status": "online"}),
-            json!({"id": "bot-1", "alias": "화가", "agent_name": "화가", "alias_history": ["기획"], "kind": "openbot",
+            json!({"id": "bot-1", "alias": *alias.lock().expect("alias"), "agent_name": "화가", "display_name": "화가", "alias_history": ["기획"], "kind": "openbot",
                    "role": "openbot", "status": "online", "host_id": "host-1", "agent_id": "agent-1"}),
         ];
         if hired.load(Ordering::SeqCst) {
@@ -392,9 +398,17 @@ async fn renamed_hub(keeps_members: bool) -> MockHttpServer {
                 ])));
                 (200, json!({"peers": peers}))
             }
+            ("POST", "/api/peers") if *alias.lock().expect("alias") == "기획" => {
+                (409, json!({"error": "alias already exists"}))
+            }
             ("POST", "/api/peers") => {
                 hired.store(true, Ordering::SeqCst);
                 (201, json!({"id": "bot-2"}))
+            }
+            ("PATCH", "/api/peers/bot-1") => {
+                let body: Value = serde_json::from_str(&request.body).expect("json body");
+                *alias.lock().expect("alias") = body["alias"].as_str().expect("alias").to_owned();
+                (200, json!({"ok": true}))
             }
             ("PATCH", "/api/rooms/grp%3Agame") => {
                 let body: Value = serde_json::from_str(&request.body).expect("json body");
@@ -417,7 +431,7 @@ fn room_members(broker: &MockHttpServer) -> Vec<Value> {
     broker
         .requests()
         .iter()
-        .filter(|request| request.method == "PATCH")
+        .filter(|request| request.method == "PATCH" && request.path.starts_with("/api/rooms/"))
         .map(|request| serde_json::from_str::<Value>(&request.body).expect("json body")["members"].clone())
         .collect()
 }
@@ -513,4 +527,41 @@ async fn the_same_invitation_is_not_put_up_twice() {
             .body
             .contains("바뀌는 것이 없습니다")
     );
+}
+
+#[tokio::test]
+async fn a_name_goes_back_to_its_own_agent_on_one_card() {
+    // The bot of another agent goes by the name; the model only registers and invites.
+    let llm = new_work_model(vec![
+        openai_response_tool(&[
+            invite("기획"),
+            ("register_host_agent", json!({"host_id": "랩", "agent_id": "agent-2", "agent_name": "기획"})),
+        ]),
+        openai_response_text("기획을 초대했습니다."),
+    ])
+    .await;
+    let broker = named_hub("기획", true).await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let card = engine
+        .handle_turn(turn_request("기획 만들었으니 게임 방에 초대해", test_config(&llm.url("/v1"))))
+        .await;
+    assert!(card.staged, "{card:?}");
+    assert!(card.text.contains("현재 별칭 → 새 별칭: 기획 → 화가"), "{}", card.text);
+    assert!(card.text.contains("추가: 기획"), "{}", card.text);
+
+    let done = engine
+        .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
+        .await;
+    assert_eq!(room_members(&broker), [json!(["human", "hubbot", "bot-2"])], "{}", done.text);
+    assert_eq!(done.text, "기획을 초대했습니다.");
+}
+
+#[tokio::test]
+async fn an_agent_that_is_not_a_bot_yet_is_seen_by_name() {
+    let peers = parse_peer_infos(&[json!({
+        "id": "host-1", "alias": "랩", "kind": "openbot-host", "status": "online",
+        "unregistered_agents": ["기획", "번역"],
+    })]);
+    let (_, hosts) = peer_prompt_lines(&peers, &SecretRedactor::default());
+    assert!(hosts.contains("등록 안 된 에이전트=기획, 번역"), "{hosts}");
 }

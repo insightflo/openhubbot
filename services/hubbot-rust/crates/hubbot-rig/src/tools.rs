@@ -14,6 +14,7 @@ use crate::broker_client::{
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::live_turn::TurnLiveTelemetry;
 use crate::llm::{LlmToolDef, TraceSpanEnrichment};
+use crate::new_work;
 use crate::on_approve::OnApprove;
 use crate::operator_manual::{
     canonical_operator_manual_topic, detect_manual_note_secret_or_pii,
@@ -83,6 +84,9 @@ pub struct PeerInfo {
     pub active_tasks: i64,
     pub unanswered_count: i64,
     pub agents: Vec<Value>,
+    /// Names of this host's agents that are not bots yet; in the turn context,
+    /// which leaves `agents` out.
+    pub unregistered_agents: Vec<String>,
     /// Previous aliases (broker `alias_history`, newest last) so renamed bots
     /// stay resolvable by their former names. Accepts a JSON array of strings
     /// as well as the broker's JSON-encoded TEXT form.
@@ -9607,7 +9611,8 @@ pub(crate) async fn action_live_preflight_pinning_alias(
             );
         }
     };
-    let live_peers = parse_peer_infos(&live_rows);
+    let mut live_peers = parse_peer_infos(&live_rows);
+    new_work::apply_planned_aliases(ctx, &mut live_peers);
     let host = match resolve_host_peer(host_target, &live_peers) {
         Some(host) => host,
         None => {

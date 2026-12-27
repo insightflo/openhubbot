@@ -73,14 +73,18 @@ pub(crate) fn host_refusal(action: &HubBotAction, live_peers: &[PeerInfo]) -> Op
     (offline || !can_start).then_some(HOST_CANNOT_HIRE)
 }
 
-/// Bots, then rooms, then everything that may refer to them.
+/// Aliases that change hands, then bots, then rooms, then everything that may
+/// refer to them.
 fn setup_rank(action: &HubBotAction) -> u8 {
     match action {
-        HubBotAction::RegisterHostAgent { .. } | HubBotAction::AddHostCliBot { .. } => 0,
-        HubBotAction::CreateRoom { .. } => 1,
-        _ => 2,
+        HubBotAction::UpdatePeerProfile { alias: Some(_), .. } => 0,
+        HubBotAction::RegisterHostAgent { .. } | HubBotAction::AddHostCliBot { .. } => 1,
+        HubBotAction::CreateRoom { .. } => 2,
+        _ => AFTER_SETUP,
     }
 }
+
+const AFTER_SETUP: u8 = 3;
 
 fn is_human(target: &str, peers: &[PeerInfo]) -> bool {
     crate::tools::classify_target_peer(target, peers) == hubbot_policy_core::TARGET_HUMAN
@@ -98,6 +102,111 @@ fn same_target(left: &str, right: &str, peers: &[PeerInfo]) -> bool {
 /// Whether a call registers a bot without saying what to call it.
 fn needs_alias(action: &HubBotAction) -> bool {
     matches!(action, HubBotAction::RegisterHostAgent { .. }) && hired_alias(action).is_none()
+}
+
+/// Whether this round registers an agent under a name that the bot of another
+/// agent goes by.
+pub(crate) fn wants_held_name<T>(calls: &[(T, HubBotAction)], peers: &[PeerInfo]) -> bool {
+    calls.iter().any(|(_, action)| {
+        let HubBotAction::RegisterHostAgent {
+            agent_name, alias, ..
+        } = action
+        else {
+            return false;
+        };
+        [alias, agent_name].into_iter().flatten().any(|name| {
+            peers.iter().any(|peer| {
+                goes_by(peer, name)
+                    && peer
+                        .agent_name
+                        .as_deref()
+                        .is_some_and(|own| !bot_identity::is_called(own, name))
+            })
+        })
+    })
+}
+
+fn goes_by(peer: &PeerInfo, name: &str) -> bool {
+    peer.alias
+        .as_deref()
+        .is_some_and(|alias| alias.trim().eq_ignore_ascii_case(name.trim()))
+}
+
+/// An agent registered under its own name gets that name, also when a bot of
+/// another agent goes by it: that one takes back the name of its own agent, on
+/// the same card. `live_peers` then shows who goes by which alias.
+pub(crate) fn free_names<T: Default>(
+    calls: &mut Vec<(T, HubBotAction)>,
+    live_peers: &mut [PeerInfo],
+) {
+    let mut freed = Vec::new();
+    for (_, action) in calls.iter() {
+        let HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        let Some(own) = resolve_host_peer(host_id, live_peers)
+            .and_then(|host| crate::tools::host_agent_name(host, agent_id))
+        else {
+            continue;
+        };
+        let wanted = match alias.as_deref().map(str::trim) {
+            Some(alias) if !alias.is_empty() => alias.to_owned(),
+            _ => crate::tools::default_bot_alias(own),
+        };
+        let Some(holder) = live_peers.iter().position(|peer| goes_by(peer, &wanted)) else {
+            continue;
+        };
+        let back = live_peers[holder]
+            .agent_name
+            .as_deref()
+            .filter(|name| {
+                bot_identity::is_called(own, &wanted) && !bot_identity::is_called(name, &wanted)
+            })
+            .map(crate::tools::default_bot_alias)
+            .filter(|name| !name.is_empty());
+        let Some(back) = back else {
+            continue;
+        };
+        // The model may have settled this itself.
+        let settled = calls.iter().find_map(|(_, action)| match action {
+            HubBotAction::UpdatePeerProfile {
+                peer_id,
+                alias: Some(alias),
+                ..
+            } if resolve_peer(peer_id, live_peers)
+                .is_some_and(|peer| peer.id == live_peers[holder].id) =>
+            {
+                Some(alias.clone())
+            }
+            _ => None,
+        });
+        let next = settled.clone().unwrap_or_else(|| {
+            let taken = |name: &str| live_peers.iter().any(|peer| goes_by(peer, name));
+            std::iter::once(back.clone())
+                .chain((2..).map(|serial| format!("{back} {serial}")))
+                .find(|name| !taken(name))
+                .unwrap_or_default()
+        });
+        if settled.is_none() {
+            freed.push((
+                T::default(),
+                HubBotAction::UpdatePeerProfile {
+                    peer_id: live_peers[holder].id.clone(),
+                    alias: Some(next.clone()),
+                    role: None,
+                    summary: None,
+                },
+            ));
+        }
+        live_peers[holder].alias = Some(next);
+    }
+    calls.extend(freed);
 }
 
 /// Whether this round registers a bot by its host's name for it while other
@@ -229,9 +338,12 @@ pub(crate) fn arrange_round<T>(
         || calls
             .iter()
             .any(|(_, action)| matches!(action, HubBotAction::CreateAndAssignTask { .. }))
+        || [0, 1]
+            .iter()
+            .all(|rank| calls.iter().any(|(_, action)| setup_rank(action) == *rank))
     {
         calls.sort_by_key(|(_, action)| setup_rank(action));
-        calls.partition_point(|(_, action)| setup_rank(action) < 2)
+        calls.partition_point(|(_, action)| setup_rank(action) < AFTER_SETUP)
     } else {
         calls.len()
     };
@@ -382,6 +494,42 @@ pub(crate) fn waits_for(action: &HubBotAction, staged: &[HubBotAction]) -> bool 
         hired_alias(earlier).is_some_and(|alias| refers_to_bot(action, alias))
             || parent.is_some_and(|parent| room_id(earlier).as_deref() == Some(parent))
     })
+}
+
+/// Marks a row whose alias the same card will change.
+const ALIAS_PLANNED: &str = "alias_planned";
+
+/// Lets the rest of the round go by an alias that the same card gives a bot.
+/// Returns whether the action does that.
+pub(crate) fn plan_alias(action: &HubBotAction, context: &mut BrokerContext) -> bool {
+    let HubBotAction::UpdatePeerProfile {
+        peer_id,
+        alias: Some(alias),
+        ..
+    } = action
+    else {
+        return false;
+    };
+    for row in &mut context.peers {
+        if row.get("id").and_then(Value::as_str) == Some(peer_id.trim()) {
+            row["alias"] = json!(alias.trim());
+            row[ALIAS_PLANNED] = json!(true);
+        }
+    }
+    true
+}
+
+/// Shows live rows with the aliases that this card has yet to change.
+pub(crate) fn apply_planned_aliases(context: &BrokerContext, live_peers: &mut [PeerInfo]) {
+    for row in &context.peers {
+        if row.get(ALIAS_PLANNED).is_none() {
+            continue;
+        }
+        let planned = PeerInfo::from_json(row);
+        for peer in live_peers.iter_mut().filter(|peer| peer.id == planned.id) {
+            peer.alias.clone_from(&planned.alias);
+        }
+    }
 }
 
 /// Lets the rest of the round name a bot that the same card will add.
