@@ -25876,6 +25876,7 @@ const owedAnswers = createOwedAnswers({
   requestStart: (roomId, questionId) => hubBotRequestThread(roomId, questionId)?.asks.find((ask) => ask.current)?.id ?? null,
   peerLabel: hubBotPeerLabel,
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
+  timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
   post: (roomId, text, ring) => { postHubBotInternalMessage({ text, room_id: roomId, notify: ring }); },
   hubBotId: HUBBOT_ID,
   settings: {

@@ -24,6 +24,7 @@
 
 import type { Database } from "bun:sqlite";
 import { mayBelongTo } from "./hubbot_request_thread";
+import { localTime } from "./schedule_followups";
 
 const LOOKBACK_MS = 72 * 60 * 60_000;
 const MAX_ATTEMPTS = 3;
@@ -87,6 +88,8 @@ export interface OwedAnswersDeps {
   requestStart: (roomId: string, questionId: number) => number | null;
   peerLabel: (peerId: string) => string;
   redact: (text: string) => string;
+  /** The person reads the times HubBot writes, so they go in on that clock. */
+  timeZone: () => string;
   post: (roomId: string, text: string, ring: boolean) => void;
   hubBotId: string;
   settings: { tickMs: number; settleMs: number; holdMs: number; silentMs: number; retryMs: number };
@@ -210,7 +213,7 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     return stillFresh && firstNews < settings.holdMs ? null : { answered, silent };
   }
 
-  function conversation(roomId: string, fromId: number): Array<Record<string, unknown>> {
+  function conversation(roomId: string, fromId: number, zone: string): Array<Record<string, unknown>> {
     const rows = db.query(
       `SELECT id, from_id, COALESCE(text, '') AS text, sent_at, reply_to_id, room_id FROM messages
        WHERE room_id = ? AND id >= ? ORDER BY id DESC LIMIT 120`,
@@ -219,7 +222,7 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     // The request itself and the newest lines matter most.
     return (kept.length > CONVERSATION_ROWS ? [kept[0]!, ...kept.slice(1 - CONVERSATION_ROWS)] : kept)
       .map((row) => ({
-        at: row.sent_at,
+        at: localTime(row.sent_at, zone),
         who: row.from_id === hubBotId ? "hubbot" : deps.isHuman(row.from_id) ? "person" : deps.peerLabel(row.from_id),
         text: clip(deps.redact(row.text), LINE_MAX),
       }));
@@ -231,17 +234,19 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
 
   function lookOf(roomId: string, items: Waiting[], silent: Waiting[], nowMs: number): Record<string, unknown> {
     const first = Math.min(...items.flatMap((item) => item.questions.map((question) => question.id)));
+    const zone = deps.timeZone();
     return {
-      now: new Date(nowMs).toISOString(),
-      conversation: conversation(roomId, deps.requestStart(roomId, first) ?? first),
+      now: localTime(new Date(nowMs).toISOString(), zone),
+      time_zone: zone,
+      conversation: conversation(roomId, deps.requestStart(roomId, first) ?? first, zone),
       bots: items.map((item) => ({
         bot_id: item.botId,
         name: deps.peerLabel(item.botId) || item.botId,
         questions: item.questions.map((question) => ({
-          id: question.id, at: question.sent_at, text: clip(deps.redact(question.text), QUESTION_MAX),
+          id: question.id, at: localTime(question.sent_at, zone), text: clip(deps.redact(question.text), QUESTION_MAX),
         })),
         replies: item.words.map((word) => ({
-          at: word.sent_at,
+          at: localTime(word.sent_at, zone),
           to_question: isLinked(item, word) ? word.reply_to_id : null,
           // The person reads this room, so they have seen it.
           said_in_front_of_person: word.room_id === roomId,

@@ -83,6 +83,7 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.engine.answers = [every("answered", "구독자는 30명이고, Egg의 점검 결과는 아직입니다.")]
         status, payload = self.put_config({
             "provider": "openai-compat", "base_url": f"{self.engine.base_url}/v1", "model": "mock", "api_key": "sk-test",
+            "user_timezone": "Asia/Seoul",
         })
         self.assertEqual(status, 200, payload)
 
@@ -195,7 +196,13 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.assertEqual(self.engine.looks, [])
         self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE id = ?", (ago(121), question))
         self.assertEqual(self.wait_told(), ["Tube에게서 아직 답이 없습니다."])
-        self.assertTrue(self.engine.looks[0]["bots"][0]["silent_too_long"])
+        look = self.engine.looks[0]
+        self.assertTrue(look["bots"][0]["silent_too_long"])
+        # The message names this time, so it must be the person's own clock, not UTC.
+        sent = str(self.sqlite_one("SELECT sent_at FROM messages WHERE id = ?", (question,))[0])
+        local = datetime.fromisoformat(sent.replace("Z", "+00:00")) + timedelta(hours=9)
+        self.assertEqual(look["bots"][0]["questions"][0]["at"], local.strftime("%Y-%m-%d %H:%M"))
+        self.assertEqual(look["time_zone"], "Asia/Seoul")
         self.quiet()
 
         self.engine.answers = [every("answered", "Tube의 답이 왔습니다. 구독자는 30명입니다.")]
