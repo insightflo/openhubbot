@@ -54,10 +54,15 @@ use crate::llm::{
 use crate::new_work;
 use crate::on_approve::{self, OnApprove};
 use crate::org_review::{ORG_REVIEW_SYSTEM_PROMPT, OrgReviewResponse, parse_org_review};
+use crate::owed_answers::{
+    OWED_ANSWERS_SYSTEM_PROMPT, OwedAnswersResponse, WaitFor, owed_answers_user_prompt,
+    parse_owed_answers, wait_for,
+};
 use crate::pending_cards::{Above, Answer, Cards, Press};
 use crate::redact::SecretRedactor;
 use crate::request_thread::{
-    ANSWER_BEFORE_CARD_GUIDANCE, RequestAnchor, RequestThread, RequestThreadReader, UnconfirmedCard,
+    ANSWER_BEFORE_CARD_GUIDANCE, BARE_FOLLOW_UP_GUIDANCE, RequestAnchor, RequestThread,
+    RequestThreadReader, UnconfirmedCard,
 };
 use crate::schedule_followups::{
     SCHEDULE_FOLLOWUPS_SYSTEM_PROMPT, ScheduleFollowupsResponse, parse_schedule_followups,
@@ -1062,6 +1067,15 @@ pub struct TaskStatusCheckRequest {
 pub struct ScheduleFollowupsRequest {
     #[serde(default)]
     pub bot: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+}
+
+/// What a person had HubBot ask, with the bots' replies so far.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OwedAnswersRequest {
+    #[serde(default)]
+    pub look: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -7590,6 +7604,57 @@ impl HubBotEngine {
         }
     }
 
+    /// Tell a person what the bots answered to their request. Any failure is
+    /// "no answer": the broker asks again, then posts the replies themselves.
+    pub async fn answer_owed(&self, request: OwedAnswersRequest) -> OwedAnswersResponse {
+        if !request.look.is_object() {
+            return OwedAnswersResponse::failed("nothing to answer");
+        }
+        if wait_for(&request.look).is_some_and(|first| self.may_still_tell(&first)) {
+            return OwedAnswersResponse::busy();
+        }
+        let llm = match self.background_llm_client(request.config).await {
+            Ok(client) => client,
+            Err(error) => return OwedAnswersResponse::failed(error),
+        };
+        let messages = vec![
+            LlmMessage::system(OWED_ANSWERS_SYSTEM_PROMPT),
+            LlmMessage::user(owed_answers_user_prompt(&request.look)),
+        ];
+        match llm
+            .complete(&messages, &[], None, CancellationToken::new())
+            .await
+        {
+            Ok(response) => parse_owed_answers(&response.text, &request.look)
+                .unwrap_or_else(|| OwedAnswersResponse::failed("unusable owed answer reply")),
+            Err(error) => OwedAnswersResponse::failed(error.to_string()),
+        }
+    }
+
+    /// Whether a turn in the person's room, or the digestion of one of these
+    /// bots' reports, is still under way.
+    fn may_still_tell(&self, first: &WaitFor) -> bool {
+        let waits_for = |bot_id: &str| first.bots.iter().any(|bot| bot == bot_id);
+        if lock_mutex(&self.bot_report_coalesce)
+            .keys()
+            .any(|(bot_id, _)| waits_for(bot_id))
+        {
+            return true;
+        }
+        [HubBotJobStatus::Queued, HubBotJobStatus::Running]
+            .into_iter()
+            .flat_map(|status| self.pool.list_jobs(Some(status), 200).unwrap_or_default())
+            .any(|job| match job.kind {
+                HubBotJobKind::DetachedTurn => {
+                    job.source_room_id.as_deref() == Some(first.room_id.as_str())
+                }
+                _ => {
+                    job.title.starts_with("봇 보고 통합 분석")
+                        && job.requested_by.as_deref().is_some_and(waits_for)
+                }
+            })
+    }
+
     /// Read what the broker noticed across the organization and say what is
     /// wrong and what to do. Any failure is "no answer": the broker asks again.
     pub async fn review_organization(&self, request: OrgReviewRequest) -> OrgReviewResponse {
@@ -9400,6 +9465,7 @@ impl HubBotEngine {
         // Trusted active-turn room drives durable outbound `source_room_id`
         // provenance and decision-card placement (Issue #239).
         context.turn_room_id = Some(request.reply_room_id().to_owned());
+        context.person_waits = true;
         context
     }
 
@@ -9441,6 +9507,7 @@ impl HubBotEngine {
                     fresh.recent_messages = request.history.clone();
                 }
                 fresh.turn_room_id = Some(request.reply_room_id().to_owned());
+                fresh.person_waits = current.person_waits;
                 fresh.request_thread = current.request_thread.clone();
                 fresh
             }
@@ -9541,6 +9608,13 @@ impl HubBotEngine {
                 .request_thread
                 .as_ref()
                 .is_some_and(|thread| thread.answer_comes_before_a_new_card(&request.text));
+        // "??" asks how things stand. It orders nothing, for the whole turn.
+        let only_asks_back = !is_unattended_routine
+            && request.carried_on.is_none()
+            && context
+                .request_thread
+                .as_ref()
+                .is_some_and(|thread| thread.bare_follow_up);
         let mut write_only_phase = false;
         let mut active_tools: Vec<LlmToolDef> = tools.clone();
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
@@ -9983,7 +10057,7 @@ impl HubBotEngine {
             // posts nothing: the runtime never substitutes a template here.
             // Work announced next to a call that is about to be held back did not
             // happen, so that sentence stays out of the room.
-            let announces_held_work = answer_before_card
+            let announces_held_work = (answer_before_card || only_asks_back)
                 && response
                     .tool_calls
                     .iter()
@@ -10141,7 +10215,9 @@ impl HubBotEngine {
                 };
                 // A room for work needs its first task on the same card, and
                 // that task needs the room.
-                let not_ready = if !new_work::room_has_work(&action, &new_room_ids) {
+                let not_ready = if only_asks_back && action.starts_work() {
+                    Some(BARE_FOLLOW_UP_GUIDANCE)
+                } else if !new_work::room_has_work(&action, &new_room_ids) {
                     Some(new_work::ROOM_WITHOUT_WORK)
                 } else if new_work::linked_room(&action, &new_room_ids)
                     .is_some_and(|room| !ready_rooms.contains(room))
@@ -13311,6 +13387,8 @@ async fn refresh_background_context_for_handoff(
             }
             fresh.turn_room_id = current.turn_room_id.clone();
             fresh.unrequested = current.unrequested;
+            fresh.person_waits = current.person_waits;
+            fresh.on_behalf_of = current.on_behalf_of;
             fresh
         }
         Err(error) => {
@@ -13337,6 +13415,7 @@ async fn run_background_job_inner(
         return Err("cancelled".to_owned());
     }
     let unrequested = extras.is_unrequested();
+    let continues_outreach = extras.is_bot_report() || extras.is_outreach_followup;
     if extras.is_bot_report() || extras.is_outreach_followup {
         // These runs may end in `[SILENT]`. A progress line would then stay
         // behind as the newest topic of the room with no conclusion.
@@ -13371,6 +13450,15 @@ async fn run_background_job_inner(
             .to_owned(),
     );
     context.unrequested = unrequested;
+    if continues_outreach {
+        context.on_behalf_of = request_anchor.as_ref().and_then(|anchor| anchor.before_id);
+    } else {
+        // Jobs started in a conversation carry the person who asked; a routine's do not.
+        context.person_waits = job
+            .requested_by
+            .as_deref()
+            .is_some_and(|actor| !actor.trim().is_empty());
+    }
     let mut peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
         Ok(client) => client.with_cooldown_registry(Arc::clone(&runtime.llm_cooldowns)),

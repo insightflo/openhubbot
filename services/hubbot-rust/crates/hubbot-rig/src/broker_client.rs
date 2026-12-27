@@ -218,6 +218,13 @@ pub struct BrokerContext {
     /// or the reply would be delivered there as the answer to a request.
     #[serde(skip)]
     pub unrequested: bool,
+    /// This turn or job works on a person's own request.
+    #[serde(skip)]
+    pub person_waits: bool,
+    /// The earlier HubBot message this job goes on from: a bot answered it, or
+    /// did not. Its questions are for a person when that message was.
+    #[serde(skip)]
+    pub on_behalf_of: Option<i64>,
     /// The human request behind this turn, read back from the room.
     #[serde(skip)]
     pub request_thread: Option<RequestThread>,
@@ -480,6 +487,8 @@ impl<'de> Deserialize<'de> for BrokerContext {
             onboarding_status: raw.onboarding_status,
             turn_room_id: raw.turn_room_id,
             unrequested: false,
+            person_waits: false,
+            on_behalf_of: None,
             request_thread: None,
         })
     }
@@ -516,7 +525,32 @@ impl Default for BrokerContext {
             onboarding_status: None,
             turn_room_id: None,
             unrequested: false,
+            person_waits: false,
+            on_behalf_of: None,
             request_thread: None,
+        }
+    }
+}
+
+/// Which conversation a message to a bot came from, and whether somebody there
+/// waits for the answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutreachOrigin<'a> {
+    pub room: Option<&'a str>,
+    pub person_waits: bool,
+    pub on_behalf_of: Option<i64>,
+}
+
+impl OutreachOrigin<'_> {
+    fn stamp(self, body: &mut Value) {
+        let Some(room) = self.room.filter(|room| !room.trim().is_empty()) else {
+            return;
+        };
+        body["source_room_id"] = Value::String(room.to_owned());
+        if self.person_waits {
+            body["person_waits"] = Value::Bool(true);
+        } else if let Some(id) = self.on_behalf_of {
+            body["on_behalf_of"] = Value::from(id);
         }
     }
 }
@@ -527,6 +561,15 @@ impl BrokerContext {
         self.turn_room_id
             .as_deref()
             .filter(|room| !(self.unrequested && room.trim() == HUBBOT_ROOM_ID))
+    }
+
+    /// Provenance of a message this work sends to a bot.
+    pub fn outreach_origin(&self) -> OutreachOrigin<'_> {
+        OutreachOrigin {
+            room: self.outreach_source_room(),
+            person_waits: self.person_waits,
+            on_behalf_of: self.on_behalf_of,
+        }
     }
 
     /// Prompt block anchoring every date/time interpretation on the user's
@@ -1264,14 +1307,14 @@ impl BrokerClient {
     /// bot-to-bot work traffic rather than user-facing HubBot replies.
     ///
     /// `room_id` controls the message's destination room (kept `None` for
-    /// outreach so it lands in `direct:<bot>`); `source_room_id` is durable
+    /// outreach so it lands in `direct:<bot>`); `origin` is durable
     /// provenance for the conversation that initiated the outreach (Issue #239).
     pub async fn send_message(
         &self,
         to_id: &str,
         text: &str,
         room_id: Option<&str>,
-        source_room_id: Option<&str>,
+        origin: OutreachOrigin<'_>,
     ) -> Result<Value, BrokerError> {
         let mut body = serde_json::json!({
             "from_id": "hubbot",
@@ -1281,30 +1324,28 @@ impl BrokerClient {
         if let Some(room_id) = room_id.filter(|value| !value.trim().is_empty()) {
             body["room_id"] = Value::String(room_id.to_owned());
         }
-        if let Some(source_room_id) = source_room_id.filter(|value| !value.trim().is_empty()) {
-            body["source_room_id"] = Value::String(source_room_id.to_owned());
-        }
+        origin.stamp(&mut body);
         self.post_serialized("/api/messages", &body).await
     }
 
     /// [`Self::send_message`] carrying the files of `file_message_id`, a message
-    /// the person who asked has in `source_room_id`. The broker checks that.
+    /// the person who asked has in the origin room. The broker checks that.
     pub async fn send_message_with_files(
         &self,
         to_id: &str,
         text: &str,
-        source_room_id: Option<&str>,
+        origin: OutreachOrigin<'_>,
         file_message_id: i64,
         requester_id: &str,
     ) -> Result<Value, BrokerError> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "from_id": "hubbot",
             "to_id": to_id,
             "text": text,
-            "source_room_id": source_room_id,
             "file_message_id": file_message_id,
             "file_requester_id": requester_id,
         });
+        origin.stamp(&mut body);
         self.post_serialized("/api/messages", &body).await
     }
 

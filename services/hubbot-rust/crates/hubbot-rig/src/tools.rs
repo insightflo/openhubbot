@@ -8,8 +8,8 @@
 use crate::bot_identity;
 use crate::broker_client::{
     BrokerClient, BrokerContext, BrokerError, CreateDecisionCardRequest, CustomSkillWriteOutcome,
-    DecideApprovalRequest, LedgerSearchQuery, ManualNoteWriteOutcome, WebFetchOutcome,
-    WebFetchResult, ledger_ids_param,
+    DecideApprovalRequest, LedgerSearchQuery, ManualNoteWriteOutcome, OutreachOrigin,
+    WebFetchOutcome, WebFetchResult, ledger_ids_param,
 };
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::live_turn::TurnLiveTelemetry;
@@ -1169,6 +1169,18 @@ impl HubBotAction {
             | Self::UpdateCustomSkill { .. } => ACTION_ROOM_OR_ROUTINE,
             Self::DecideApproval { .. } => ACTION_APPROVAL,
         }
+    }
+
+    /// Whether this begins or changes something, rather than looking, asking
+    /// a bot, or keeping the records straight.
+    pub(crate) fn starts_work(&self) -> bool {
+        !matches!(self.action_kind(), ACTION_READ | ACTION_SAFE_OUTREACH)
+            || matches!(
+                self,
+                Self::StartBackgroundJob { .. }
+                    | Self::CreateDecisionCard { .. }
+                    | Self::UpdateHubSettings { .. }
+            )
     }
 
     fn primary_target(&self) -> Option<&str> {
@@ -11148,7 +11160,7 @@ pub async fn execute_broker_action_with_jobs(
                 question.trim()
             );
             match broker
-                .send_message(&target, &outbound, None, ctx.outreach_source_room())
+                .send_message(&target, &outbound, None, ctx.outreach_origin())
                 .await
             {
                 Ok(response) => {
@@ -11221,7 +11233,10 @@ pub async fn execute_broker_action_with_jobs(
                         .send_message_with_files(
                             &target,
                             text,
-                            ctx.turn_room_id.as_deref(),
+                            OutreachOrigin {
+                                room: ctx.turn_room_id.as_deref(),
+                                ..ctx.outreach_origin()
+                            },
                             *id,
                             actor_id,
                         )
@@ -11229,7 +11244,7 @@ pub async fn execute_broker_action_with_jobs(
                 }
                 None => {
                     broker
-                        .send_message(&target, text, None, ctx.outreach_source_room())
+                        .send_message(&target, text, None, ctx.outreach_origin())
                         .await
                 }
             };
@@ -11259,7 +11274,7 @@ pub async fn execute_broker_action_with_jobs(
                 // broadcast goes to the dashboard recipient scoped to the
                 // `all` public room instead of a nonexistent `all` peer.
                 return match broker
-                    .send_message("dashboard", text, Some("all"), ctx.outreach_source_room())
+                    .send_message("dashboard", text, Some("all"), ctx.outreach_origin())
                     .await
                 {
                     Ok(response) => {
@@ -11282,7 +11297,7 @@ pub async fn execute_broker_action_with_jobs(
             let mut failures = Vec::new();
             for recipient in &recipients {
                 match broker
-                    .send_message(recipient, text, None, ctx.outreach_source_room())
+                    .send_message(recipient, text, None, ctx.outreach_origin())
                     .await
                 {
                     Ok(response) => deliveries.push(json!({
