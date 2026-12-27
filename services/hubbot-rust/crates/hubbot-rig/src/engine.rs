@@ -10057,11 +10057,12 @@ impl HubBotEngine {
             // posts nothing: the runtime never substitutes a template here.
             // Work announced next to a call that is about to be held back did not
             // happen, so that sentence stays out of the room.
-            let announces_held_work = (answer_before_card || only_asks_back)
-                && response
-                    .tool_calls
-                    .iter()
-                    .any(|call| !is_read_only_inspection_tool(&call.name));
+            let announces_held_work = response.tool_calls.iter().any(|call| {
+                (answer_before_card && !is_read_only_inspection_tool(&call.name))
+                    || (only_asks_back
+                        && parse_tool_call(&call.name, &call.arguments)
+                            .is_ok_and(|action| action.starts_work()))
+            });
             if !announces_held_work
                 && !stripped_text.trim().is_empty()
                 && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)

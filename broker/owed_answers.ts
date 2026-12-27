@@ -22,6 +22,7 @@
  */
 
 import type { Database } from "bun:sqlite";
+import { mayBelongTo } from "./hubbot_request_thread";
 
 const LOOKBACK_MS = 72 * 60 * 60_000;
 const MAX_ATTEMPTS = 3;
@@ -132,7 +133,7 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
        FROM messages m LEFT JOIN hubbot_owed_answers o ON o.question_id = m.id
        WHERE m.person_waits = 1 AND m.source_room_id IS NOT NULL AND m.to_id IS NOT NULL AND m.sent_at >= ?
          AND (COALESCE(o.outcome, '') = ''
-           OR EXISTS (SELECT 1 FROM messages r WHERE r.reply_to_id = m.id AND r.from_id = m.to_id AND r.id > o.seen_id))
+           OR EXISTS (SELECT 1 FROM messages r WHERE r.reply_to_id = m.id AND r.from_id = m.to_id AND r.id > o.seen_id AND TRIM(COALESCE(r.text, '')) != ''))
        ORDER BY m.id`,
     ).all(new Date(nowMs - LOOKBACK_MS).toISOString()) as QuestionRow[];
   }
@@ -143,12 +144,14 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     // In a shared room the bot may answer right there, in front of the person.
     // A link the broker guessed (`reply_to_inferred`) to another message counts as none.
     const rows = db.query(
-      `SELECT id, from_id, COALESCE(text, '') AS text, sent_at, reply_to_id, reply_to_inferred, room_id FROM messages
+      `SELECT id, from_id, COALESCE(text, '') AS text, sent_at, reply_to_id, reply_to_inferred, room_id, source_room_id FROM messages
        WHERE from_id = ? AND id > ? AND (to_id = ? OR room_id = ?) ORDER BY id DESC LIMIT 40`,
-    ).all(botId, questions[0]!.id, hubBotId, roomId) as Array<WordRow & { reply_to_inferred: number | null }>;
+    ).all(botId, questions[0]!.id, hubBotId, roomId) as Array<WordRow & { reply_to_inferred: number | null; source_room_id: string | null }>;
     return rows.reverse()
       .map((row) => (row.reply_to_inferred === 1 && !ids.has(row.reply_to_id ?? 0) ? { ...row, reply_to_id: null } : row))
-      .filter((row) => row.text.trim() && (row.reply_to_id === null || ids.has(row.reply_to_id)))
+      .filter((row) => row.text.trim() && (row.reply_to_id === null
+        ? row.room_id === roomId || mayBelongTo(roomId, row.source_room_id)
+        : ids.has(row.reply_to_id)))
       .slice(-MAX_WORDS);
   }
 
@@ -188,15 +191,22 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     const lastAsked = (item: Waiting) => item.questions.at(-1)!.sent_at;
     const answered = items.filter((item) => item.fresh.some((word) => isLinked(item, word))
       || (item.fresh.length > 0 && item.questions.some((question) => question.loose_looks < MAX_LOOSE_LOOKS)));
-    // Counted from the first question the person was not told about: a nudge does not start the wait again.
+    // Counted from the first question, or from the bot's last word on it ("I'll look into it").
+    // Once the person knows, a nudge does not start the wait again; a question asked much later does.
     const silent = items.filter((item) => {
-      const untold = item.questions.find((question) => !question.silence_told_at);
-      return item.words.length === 0 && untold !== undefined && age(untold.sent_at) >= settings.silentMs;
+      if (answered.includes(item)) return false;
+      const told = Math.max(0, ...item.questions.map((question) => Date.parse(question.silence_told_at) || 0));
+      const open = item.questions.find((question) => !question.silence_told_at && !question.outcome
+        && Date.parse(question.sent_at) >= told + (told ? settings.silentMs : 0));
+      const last = item.words.filter((word) => isLinked(item, word)).at(-1);
+      return open !== undefined && age(open.sent_at) >= settings.silentMs && (!last || age(last.sent_at) >= settings.silentMs);
     });
     if (answered.length === 0) return silent.length > 0 ? { answered, silent } : null;
     if (answered.some((item) => item.fresh.some((word) => age(word.sent_at) < settings.settleMs))) return null;
+    // One message for bots asked together, but no answer waits longer than this.
+    const firstNews = Math.max(...answered.map((item) => age(item.fresh[0]!.sent_at)));
     const stillFresh = items.some((item) => item.words.length === 0 && age(lastAsked(item)) < settings.holdMs);
-    return stillFresh ? null : { answered, silent };
+    return stillFresh && firstNews < settings.holdMs ? null : { answered, silent };
   }
 
   function conversation(roomId: string, fromId: number): Array<Record<string, unknown>> {

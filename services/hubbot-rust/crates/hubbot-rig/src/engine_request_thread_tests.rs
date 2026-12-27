@@ -541,6 +541,12 @@ fn a_report_the_person_hears_separately_is_not_summed_up_twice() {
     thread.answer_owed = true;
     assert!(rule(&thread).contains("따로 전달되므로"));
     assert!(!rule(&thread).contains("모두 답했을 때 한 번만"));
+    // The request may be too old to read back while its answer is still owed.
+    let old = RequestThread {
+        answer_owed: true,
+        ..RequestThread::default()
+    };
+    assert!(rule(&old).contains("따로 전달되므로"));
 }
 
 #[tokio::test]

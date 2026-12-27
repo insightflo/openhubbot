@@ -98,9 +98,14 @@ const BARE_FOLLOW_UP_RE = new RegExp(
   + ")(?:요)?$",
 );
 
+/** A lone noun ("보고", "결론") may as well be an order, so it needs its question mark. */
+const ASKS_WITHOUT_MARK_RE = /왜|없|안|왔|됐|끝났|그래서|뭐|뭔|뜻|아직|^(?:so|why)/;
+
 function isBareFollowUp(text: string): boolean {
   const value = compact(text);
-  if (!value) return /[?？]/.test(text);
+  const marked = /[?？]/.test(text);
+  if (!value) return marked;
+  if (!marked && !ASKS_WITHOUT_MARK_RE.test(value)) return false;
   return value.length <= FOLLOW_UP_MAX_CHARS && BARE_FOLLOW_UP_RE.test(value);
 }
 
@@ -122,6 +127,16 @@ export function continuesRequest(text: string): boolean {
 
 function isConfirmationCard(text: string): boolean {
   return text.includes("실행 전 확인이 필요합니다") && text.trimStart().startsWith("🔎");
+}
+
+/**
+ * Whether words that quote no question may answer one asked from `roomId`.
+ * What a bot says for one room must not turn up in another: a shared room only
+ * takes words stamped for it, HubBot's own room never takes a shared room's.
+ */
+export function mayBelongTo(roomId: string, sourceRoomId: string | null): boolean {
+  const shared = (room: string) => room.startsWith("grp:") || room.startsWith("task:");
+  return shared(roomId) ? sourceRoomId === roomId : !shared(sourceRoomId ?? "");
 }
 
 function clip(text: string, max: number): string {
@@ -190,17 +205,17 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
   const askedIds = outreach.map((row) => row.id);
   const marks = askedIds.map(() => "?").join(", ");
   const replies = outreach.length === 0 ? [] : db.query(
-    `SELECT id, from_id, sent_at, reply_to_id, COALESCE(text, '') AS text FROM messages
+    `SELECT id, from_id, sent_at, reply_to_id, source_room_id, COALESCE(text, '') AS text FROM messages
      WHERE to_id = ? AND id > ? AND from_id IN (SELECT to_id FROM messages WHERE id IN (${marks}))
        AND (reply_to_id IS NULL OR reply_to_inferred = 1 OR reply_to_id IN (${marks})) ORDER BY id DESC LIMIT ${MAX_OUTREACH}`,
-  ).all(hubBotId, askedIds[0]!, ...askedIds, ...askedIds) as Array<{ id: number; from_id: string; sent_at: string; reply_to_id: number | null; text: string }>;
+  ).all(hubBotId, askedIds[0]!, ...askedIds, ...askedIds) as Array<{ id: number; from_id: string; sent_at: string; reply_to_id: number | null; source_room_id: string | null; text: string }>;
   const asked = new Map<string, RequestThreadBot>();
   for (const row of outreach) {
     const botId = String(row.to_id);
     // An answer older than the latest question answered an earlier one.
     const since = replies.filter((item) => item.from_id === botId && item.id > row.id && item.text.trim());
     const quoted = since.filter((item) => askedIds.includes(item.reply_to_id ?? 0));
-    const loose = since.find((item) => !quoted.includes(item));
+    const loose = since.find((item) => !quoted.includes(item) && mayBelongTo(input.roomId, item.source_room_id));
     asked.set(botId, {
       bot_id: botId,
       name: deps.peerLabel(botId) || botId,

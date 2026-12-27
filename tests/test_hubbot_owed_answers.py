@@ -32,10 +32,15 @@ class Engine(harness.EngineMock):
         super().__init__()
         self.looks: list[dict[str, Any]] = []
         self.answers: list[Any] = []
+        self.digests = True
         outer, handler = self, self.httpd.RequestHandlerClass
         original = handler.do_POST
 
         def do_POST(request: Any) -> None:
+            if request.path == "/internal/bot-report" and not outer.digests:
+                request.rfile.read(int(request.headers["Content-Length"]))
+                request.reply({"ok": True, "digested": False})
+                return
             if request.path not in ("/internal/owed-answers", "/internal/turn"):
                 original(request)
                 return
@@ -110,6 +115,11 @@ class OwedAnswersTest(HubBotOpsTestCase):
         time.sleep(seconds)
         self.assertEqual(self.told(), before)
 
+    def group(self, name: str) -> str:
+        status, room = self.request("POST", "/api/rooms", {"name": name, "members": [self.human, self.tube], "created_by": self.human})
+        self.assertIn(status, (200, 201), room)
+        return str(room["room"]["id"] if "room" in room else room["id"])
+
     def outcome(self, question: int) -> str:
         return str((self.sqlite_one("SELECT outcome FROM hubbot_owed_answers WHERE question_id = ?", (question,)) or ("",))[0])
 
@@ -146,9 +156,7 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.quiet()
 
     def test_an_answer_in_a_group_goes_back_to_that_group(self) -> None:
-        status, room = self.request("POST", "/api/rooms", {"name": "채널 운영", "members": [self.human, self.tube], "created_by": self.human})
-        self.assertIn(status, (200, 201), room)
-        group = room["room"]["id"] if "room" in room else room["id"]
+        group = self.group("채널 운영")
         self.ask(self.tube, "구독자 수를 알려 주세요.", 60, source_room_id=group)
         self.reply(self.tube, KPI)
         _wait_for(lambda: any(
@@ -194,6 +202,46 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.reply(self.tube, KPI, question)
         self.assertIn("30명", self.wait_told(2)[-1])
 
+    def test_a_bot_that_only_promised_to_look_counts_as_silent(self) -> None:
+        question = self.ask(self.tube, "구독자 수를 알려 주세요.", 150)
+        nudge = self.ask(self.tube, "답이 없어 다시 여쭙니다.", 145)
+        self.engine.answers = [every("waiting")]
+        ack = self.reply(self.tube, "확인하겠습니다.", question)
+        _wait_for(lambda: self.engine.looks, description="a look at the acknowledgement")
+        self.quiet()
+        self.engine.answers = [lambda look: verdict({question: "waiting", nudge: "waiting"}, "Tube는 확인하겠다고만 했습니다.")]
+        self.sqlite_exec("UPDATE messages SET sent_at = ? WHERE id = ?", (ago(125), ack))
+        self.assertEqual(self.wait_told(), ["Tube는 확인하겠다고만 했습니다."])
+        # A nudge after that belongs to the same wait.
+        self.ask(self.tube, "한 번 더 여쭙니다.", 121)
+        self.quiet()
+
+    def test_an_answer_for_one_room_stays_out_of_another(self) -> None:
+        secret = self.group("비공개 검토")
+        self.ask(self.tube, "구독자 수를 알려 주세요.", 20)
+        self.ask(self.tube, "계약 조건을 알려 주세요.", 10, source_room_id=secret)
+        self.engine.answers = [every("answered", "계약 조건이 왔습니다.")]
+        # Unquoted: the broker stamps it for the room of the latest question.
+        self.reply(self.tube, "계약은 비공개 조건입니다.")
+        _wait_for(lambda: self.engine.looks, description="the look for the other room")
+        self.quiet()
+        self.assertEqual({look["wait_for"]["room_id"] for look in self.engine.looks}, {secret})
+        self.assertEqual(self.told(), [])
+        message = self.send(from_id=self.human, to_id="hubbot", room_id=ROOM, text="??")
+        thread = self.request("GET", f"/api/hubbot/internal/request-thread?room_id={ROOM}&before_id={message}")[1]["thread"]
+        self.assertNotIn("비공개 조건", str(thread))
+
+    def test_an_answer_after_the_request_left_the_window_is_not_told_twice(self) -> None:
+        question = self.ask(self.tube, "구독자 수를 알려 주세요.", 14 * 60)
+        path = f"/api/hubbot/internal/request-thread?room_id={ROOM}&before_id={question}"
+        self.assertEqual(self.request("GET", path)[1]["thread"], {"answer_owed": True})
+        # A digestion that failed must not put the raw report next to the answer.
+        self.engine.digests = False
+        self.reply(self.tube, KPI, question)
+        self.wait_told()
+        self.quiet()
+        self.assertEqual(len(self.told()), 1)
+
     def test_work_nobody_waits_for_is_left_alone(self) -> None:
         routine = self.ask(self.tube, "정기 점검 결과를 알려 주세요.", 200, person_waits=False)
         self.ask(self.tube, "이어서 확인해 주세요.", 199, person_waits=False, on_behalf_of=routine)
@@ -232,8 +280,8 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.reply(self.tube, KPI, question)
         self.reply(self.tube, "수익화 조건은 아직 멉니다.")
         path = f"/api/hubbot/internal/request-thread?room_id={ROOM}&before_id="
-        for text, bare in (("??", True), ("왜 답이 없어", True), ("회신 왔어?", True), ("응", False),
-                           ("왜 Egg는 멈췄어?", False), ("보고서 써줘", False)):
+        for text, bare in (("??", True), ("왜 답이 없어", True), ("회신 왔어?", True), ("결론은?", True), ("응", False),
+                           ("왜 Egg는 멈췄어?", False), ("보고서 써줘", False), ("보고", False), ("결론", False)):
             message = self.send(from_id=self.human, to_id="hubbot", room_id=ROOM, text=text)
             thread = self.request("GET", f"{path}{message}")[1]["thread"]
             self.assertEqual(thread["bare_follow_up"], bare, text)

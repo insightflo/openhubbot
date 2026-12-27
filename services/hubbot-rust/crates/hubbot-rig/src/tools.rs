@@ -1172,7 +1172,7 @@ impl HubBotAction {
     }
 
     /// Whether this begins or changes something, rather than looking, asking
-    /// a bot, or keeping the records straight.
+    /// a bot, or noting what was learned.
     pub(crate) fn starts_work(&self) -> bool {
         !matches!(self.action_kind(), ACTION_READ | ACTION_SAFE_OUTREACH)
             || matches!(
@@ -1180,6 +1180,10 @@ impl HubBotAction {
                 Self::StartBackgroundJob { .. }
                     | Self::CreateDecisionCard { .. }
                     | Self::UpdateHubSettings { .. }
+                    | Self::UpsertBotSchedule { .. }
+                    | Self::UpdateBotScheduleStatus { .. }
+                    | Self::MessageBackgroundJob { .. }
+                    | Self::CancelBackgroundJob { .. }
             )
     }
 

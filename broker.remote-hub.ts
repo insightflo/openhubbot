@@ -4366,6 +4366,8 @@ async function processHubBotBotReport(input: {
         return; // Rust fully digested the report; no raw relay needed.
       }
     }
+    // `owedAnswers` passes this answer on, in the bot's own words if need be. Files go out here.
+    if (originRoomId && !input.attachments.length && owedAnswers.tellsAnswerOf(input.originOutreachId ?? 0)) return;
     const recipient = resolvePrimaryHumanRecipient();
     if (recipient.id === input.botId) return;
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
@@ -4951,9 +4953,10 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     if (!roomId) throw new RequestValidationError("room_id must be a HubBot, group or task room");
     const beforeId = Number(url.searchParams.get("before_id") ?? 0);
     const thread = hubBotRequestThread(roomId, Number.isSafeInteger(beforeId) && beforeId > 0 ? beforeId : null);
-    // `answer_owed`: the person hears this bot's answer from `owedAnswers`.
+    // `answer_owed`: the person hears this bot's answer from `owedAnswers`, also once the request itself is too old to read back.
+    const owed = owedAnswers.tellsAnswerOf(beforeId);
     return Response.json(
-      { ok: true, thread: thread && { ...thread, answer_owed: owedAnswers.tellsAnswerOf(beforeId) } },
+      { ok: true, thread: thread || owed ? { ...thread, answer_owed: owed } : null },
       { headers: { "Cache-Control": "no-store" } },
     );
   }
