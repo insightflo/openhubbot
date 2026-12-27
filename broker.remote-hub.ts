@@ -2367,10 +2367,19 @@ function hubBotRuntimeOfflineText(): string {
   ].join("\n");
 }
 
+let hubBotProbeRunning = false;
 async function probeHubBotRuntime(): Promise<void> {
-  const result = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 3_000 });
-  if (!result.ok && !isHubBotRuntimeRefusal(result)) return;
-  hubBotRuntimeRefusals = result.ok ? 0 : hubBotRuntimeRefusals + 1;
+  if (hubBotProbeRunning) return;
+  hubBotProbeRunning = true;
+  const result = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 3_000 })
+    .finally(() => { hubBotProbeRunning = false; });
+  const healthy = result.ok && result.status >= 200 && result.status < 300;
+  if (!healthy && !isHubBotRuntimeRefusal(result)) {
+    // Slow or answering with an error: it runs, so the refusals are not in a row.
+    hubBotRuntimeRefusals = 0;
+    return;
+  }
+  hubBotRuntimeRefusals = healthy ? 0 : hubBotRuntimeRefusals + 1;
   // Two in a row, so a restart of both services does not flash "offline".
   const offline = hubBotRuntimeRefusals >= 2;
   if (offline === hubBotRuntimeOffline) return;
@@ -28253,11 +28262,8 @@ try {
 const stalePeersTimer = setInterval(cleanStalePeers, 30_000);
 // First checks come early so a first-time user does not meet a "ready" HubBot that cannot answer.
 const HUBBOT_RUNTIME_PROBE_MS = envNumber("PEERS_HUBBOT_PROBE_MS", 15_000);
-const hubBotProbeTimers = [
-  setTimeout(() => void probeHubBotRuntime(), 3_000),
-  setTimeout(() => void probeHubBotRuntime(), 5_000),
-  setInterval(() => void probeHubBotRuntime(), HUBBOT_RUNTIME_PROBE_MS),
-];
+const hubBotEarlyProbes = [3_000, 5_000].map((ms) => setTimeout(() => void probeHubBotRuntime(), ms));
+const hubBotProbeTimer = setInterval(() => void probeHubBotRuntime(), HUBBOT_RUNTIME_PROBE_MS);
 // Jobs that were running before this hub restarted.
 void hubBotBackgroundWork.refresh();
 gcAttachments();
@@ -28487,7 +28493,8 @@ function shutdownBroker(): void {
   shuttingDown = true;
   clearInterval(stalePeersTimer);
   clearInterval(gcAttachmentsTimer);
-  for (const timer of hubBotProbeTimers) clearInterval(timer);
+  for (const timer of hubBotEarlyProbes) clearTimeout(timer);
+  clearInterval(hubBotProbeTimer);
   if (hubBotWatchdogTimer) clearInterval(hubBotWatchdogTimer);
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);

@@ -190,15 +190,43 @@ class StartHubTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", self.port))
             sock.listen()
-            done = subprocess.run(["bun", str(SCRIPT)], env=self.env(), capture_output=True, text=True, timeout=30)
+            done = subprocess.run(["bun", str(SCRIPT), "--token"], env=self.env(), capture_output=True, text=True, timeout=30)
         self.assertEqual(done.returncode, 1)
         self.assertIn(f"Port {self.port} is already in use", done.stderr)
+        self.assertFalse((self.home / ".peers-bridge").exists(), "nothing is written before the port check")
+
+    def test_programs_are_only_fetched_over_https(self) -> None:
+        script = f"""import {{ isTrustedDownloadUrl as ok }} from {json.dumps(str(SCRIPT))};
+        console.log(JSON.stringify(["https://github.com/x","http://127.0.0.1:1/x","http://localhost/x",
+          "http://github.com/x","http://127.0.0.1.example.com/x","ftp://x","x"].map(ok)));"""
+        done = subprocess.run(["bun", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(done.stdout), [True, True, True, False, False, False, False], done.stderr)
 
     def test_existing_database_is_kept(self) -> None:
         (self.home / ".claude-peers.db").write_bytes(b"")
         self.start("--no-hubbot")
         self.assertGreater((self.home / ".claude-peers.db").stat().st_size, 0)
         self.assertFalse((self.home / ".peers-bridge" / "hub" / "peers.db").exists())
+
+    def test_failing_hubbot_is_not_reported_as_stopped(self) -> None:
+        # It answers, only badly: "start HubBot" would be the wrong advice.
+        class Failing(SimpleHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false}')
+
+            def log_message(self, *args) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Failing)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.start("--no-hubbot", HUBBOT_RUST_URL=f"http://127.0.0.1:{server.server_address[1]}")
+        time.sleep(1.5)
+        self.assertTrue(self.get("/api/snapshot")["hubbot"]["online"])
+        server.shutdown()
+        server.server_close()
+        self.wait_runtime(False)
 
     def test_hubbot_that_is_off_says_so_with_the_way_to_start_it(self) -> None:
         self.start("--no-hubbot", HUBBOT_RUST_URL=f"http://127.0.0.1:{_free_port()}")

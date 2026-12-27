@@ -11,7 +11,7 @@
  * not start a second one either when HUBBOT_RUST_URL is set.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -103,8 +103,20 @@ async function freePort(preferred: number): Promise<number> {
   });
 }
 
+/** Programs are fetched over HTTPS only; a plain address works for this computer alone. */
+export function isTrustedDownloadUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === "https:" || (protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(hostname));
+  } catch {
+    return false;
+  }
+}
+
 async function download(url: string): Promise<Uint8Array | null> {
+  if (!isTrustedDownloadUrl(url)) throw new Error("the download address must start with https://");
   const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(180_000) });
+  if (!isTrustedDownloadUrl(response.url)) throw new Error("the download was redirected to an address without https://");
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
@@ -119,8 +131,11 @@ async function resolveHubbot(version: string, binDir: string): Promise<string | 
     return null;
   }
   const exe = process.platform === "win32" ? ".exe" : "";
+  // Left behind when an earlier download was cut off.
+  if (existsSync(binDir)) for (const name of readdirSync(binDir)) if (name.endsWith(".part")) rmSync(join(binDir, name), { force: true });
   const built = join(REPO_ROOT, "services", "hubbot-rust", "target", "release", `peers-hubbot${exe}`);
-  if (existsSync(built)) return built;
+  const configuredBase = (process.env.PEERS_RELEASE_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  if (!configuredBase && existsSync(built)) return built;
   const cached = join(binDir, `peers-hubbot-${version}${exe}`);
   if (existsSync(cached)) return cached;
 
@@ -133,11 +148,16 @@ async function resolveHubbot(version: string, binDir: string): Promise<string | 
     return null;
   }
   const repo = "https://github.com/insightflo/openhubbot/releases";
-  const configuredBase = (process.env.PEERS_RELEASE_BASE_URL ?? "").trim().replace(/\/+$/, "");
-  const bases = configuredBase ? [configuredBase] : [`${repo}/download/v${version}`, `${repo}/latest/download`];
+  // Source newer than the last release: use the latest one, under its own file
+  // name, so the matching version replaces it as soon as it is published.
+  const latest = join(binDir, `peers-hubbot-latest-for-${version}${exe}`);
+  const sources = configuredBase
+    ? [{ base: configuredBase, target: cached }]
+    : [{ base: `${repo}/download/v${version}`, target: cached }, { base: `${repo}/latest/download`, target: latest }];
   say("허브봇을 처음 한 번 내려받는 중이에요…", "Downloading HubBot (first start only)…");
   let reason = "not published yet";
-  for (const base of bases) {
+  for (const { base, target } of sources) {
+    if (existsSync(target)) return target;
     try {
       const sums = await download(`${base}/peers-hubbot-checksums.txt`);
       const expected = sums ? checksumFor(asset, new TextDecoder().decode(sums)) : null;
@@ -150,15 +170,15 @@ async function resolveHubbot(version: string, binDir: string): Promise<string | 
         return null;
       }
       mkdirSync(binDir, { recursive: true, mode: 0o700 });
-      const partial = `${cached}.${process.pid}.part`;
+      const partial = `${target}.${process.pid}.part`;
       try {
         writeFileSync(partial, data, { mode: 0o755 });
         chmodSync(partial, 0o755);
-        renameSync(partial, cached);
+        renameSync(partial, target);
       } finally {
         rmSync(partial, { force: true });
       }
-      return cached;
+      return target;
     } catch (error) {
       reason = error instanceof Error ? error.message : String(error);
     }
@@ -231,6 +251,19 @@ async function main(): Promise<void> {
     for (const [key, value] of Object.entries(parseEnvFile(readFileSync(envFile, "utf8")))) env[key] ??= value;
   };
   loadEnvFile();
+  if (options.lan) env.CLAUDE_PEERS_HOST = "0.0.0.0";
+  const host = (env.CLAUDE_PEERS_HOST ?? "").trim() || "127.0.0.1";
+  const port = Number.parseInt(env.CLAUDE_PEERS_PORT ?? env.PORT ?? "7899", 10);
+  const localUrl = `http://127.0.0.1:${port}`;
+
+  if (!(await portIsFree(port, host))) {
+    warn(
+      `${port}번 포트를 이미 쓰고 있어요. 허브가 벌써 켜져 있다면 ${localUrl}/dashboard 를 열면 돼요. 아니면 CLAUDE_PEERS_PORT로 다른 번호를 정해 주세요.`,
+      `Port ${port} is already in use. If your hub is already running, open ${localUrl}/dashboard. Otherwise choose another port with CLAUDE_PEERS_PORT.`,
+    );
+    process.exit(1);
+  }
+
   if (options.token && !(env.CLAUDE_PEERS_HUB_TOKEN ?? "").trim()) {
     if (existsSync(envFile)) {
       warn(
@@ -243,11 +276,7 @@ async function main(): Promise<void> {
     delete env.CLAUDE_PEERS_HUB_TOKEN;
     loadEnvFile();
   }
-  if (options.lan) env.CLAUDE_PEERS_HOST = "0.0.0.0";
   const token = (env.CLAUDE_PEERS_HUB_TOKEN ?? "").trim();
-  const host = (env.CLAUDE_PEERS_HOST ?? "").trim() || "127.0.0.1";
-  const port = Number.parseInt(env.CLAUDE_PEERS_PORT ?? env.PORT ?? "7899", 10);
-  const localUrl = `http://127.0.0.1:${port}`;
 
   // Keep using the database of a hub that was started before this script existed.
   const dataDir = join(home, "hub");
@@ -258,14 +287,6 @@ async function main(): Promise<void> {
       env.CLAUDE_PEERS_DB = join(dataDir, "peers.db");
       env.CLAUDE_PEERS_ATTACHMENT_DIR ??= join(dataDir, "attachments");
     }
-  }
-
-  if (!(await portIsFree(port, host))) {
-    warn(
-      `${port}번 포트를 이미 쓰고 있어요. 허브가 벌써 켜져 있다면 ${localUrl}/dashboard 를 열면 돼요. 아니면 CLAUDE_PEERS_PORT로 다른 번호를 정해 주세요.`,
-      `Port ${port} is already in use. If your hub is already running, open ${localUrl}/dashboard. Otherwise choose another port with CLAUDE_PEERS_PORT.`,
-    );
-    process.exit(1);
   }
 
   let clientEnvNote: string | null = null;
