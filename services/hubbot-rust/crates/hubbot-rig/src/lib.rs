@@ -7,6 +7,7 @@
 pub mod activation_gate;
 pub mod approval_policy;
 pub(crate) mod autonomy;
+pub(crate) mod bot_identity;
 pub mod broker_client;
 pub mod compaction;
 pub mod config;

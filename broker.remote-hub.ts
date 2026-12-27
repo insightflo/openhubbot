@@ -2557,6 +2557,7 @@ const HUBBOT_INTERNAL_CONTEXT_DOSSIERS_MAX_BYTES = 4_000;
 const HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES = 12_000;
 /** Context diet: alias history entries shipped per peer so renamed bots stay resolvable. */
 const HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX = 5;
+const HUBBOT_INTERNAL_CONTEXT_UNREGISTERED_AGENTS_MAX = 20;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINES_MAX_BYTES = 3_000;
 const HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_LIMIT = 20;
 const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
@@ -2654,6 +2655,10 @@ function compactInternalContextPeerForBudget(
     );
   } else {
     delete compact.capability_hint;
+  }
+  // A long list of agents that are not bots yet gives way before other bots do.
+  if (Array.isArray(compact.unregistered_agents)) {
+    compact.unregistered_agents = compact.unregistered_agents.slice(0, 8).map((name) => clipTaskSnippet(String(name), 20));
   }
   // Only verbose, non-identity metadata is dropped.
   for (const key of [
@@ -3358,6 +3363,8 @@ function hubbotInternalContextOwnedTopics(
  * - Attaches `alias_history` (trimmed, capped to the last
  *   HUBBOT_INTERNAL_CONTEXT_PEER_ALIAS_HISTORY_MAX entries) so renamed bots
  *   stay resolvable by their previous aliases.
+ * - Lists a host's agents that are not registered yet by name, so a bot that a
+ *   person names is found even before it is one.
  * - Attaches the bounded `capability_hint` (role/summary, host, workspace
  *   basename, up to 3 owned shared_states topics, <= 160 chars) so HubBot
  *   orchestration knows what each peer is and works on.
@@ -3368,6 +3375,7 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     HubBotPeerView & { last_seen?: string | number | null; activity_updated_at?: string | number | null }
   >;
   const aliasHistories = slimInternalContextPeerAliasHistories();
+  const unregistered = unregisteredAgentNames();
   const workspaces = slimInternalContextPeerCwds();
   const sharedTopics = slimInternalContextPeerSharedStateTopics();
   const optStringKeys = [
@@ -3414,6 +3422,8 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
     }
     const aliasHistory = aliasHistories.get(String(peer.id ?? ""));
     if (aliasHistory) slim.alias_history = aliasHistory;
+    const waiting = unregistered.get(String(peer.id ?? ""));
+    if (waiting) slim.unregistered_agents = waiting;
     const capabilityHint = buildHubBotPeerCapabilityHint(
       peer,
       workspaces.get(String(peer.id ?? "")) ?? "",
@@ -3424,6 +3434,43 @@ function slimInternalContextPeers(): Array<Record<string, unknown>> {
   });
 }
 
+/** Who goes by each name now: bots by alias or agent name, and agents that no bot stands for yet. */
+function currentNameHolders(): Map<string, Set<string>> {
+  const rows = db.query(
+    `SELECT id AS holder, alias AS name FROM peers WHERE alias IS NOT NULL
+     UNION ALL
+     SELECT COALESCE(p.id, ha.host_id || '/' || ha.agent_id), ha.name FROM host_agents ha
+       LEFT JOIN peers p ON p.host_id = ha.host_id AND p.agent_id = ha.agent_id`,
+  ).all() as Array<{ holder: string; name: string }>;
+  const holders = new Map<string, Set<string>>();
+  for (const { holder, name } of rows) {
+    // "조사(베타)" is called "조사" as well, as in the engine's bot_identity.rs.
+    for (const called of new Set([name.trim(), name.split(/[(\[（［]/)[0].trim()])) {
+      const key = aliasKey(called);
+      if (key) holders.set(key, (holders.get(key) ?? new Set()).add(holder));
+    }
+  }
+  return holders;
+}
+
+/** Names of the agents on each host that are not registered as bots, by host id. */
+function unregisteredAgentNames(): Map<string, string[]> {
+  const rows = db.query(
+    `SELECT ha.host_id, ha.name FROM host_agents ha
+       LEFT JOIN peers p ON p.host_id = ha.host_id AND p.agent_id = ha.agent_id
+      WHERE p.id IS NULL AND TRIM(ha.name) <> '' ORDER BY ha.host_id, ha.name`,
+  ).all() as Array<{ host_id: string; name: string }>;
+  const byHost = new Map<string, string[]>();
+  for (const { host_id, name } of rows) {
+    byHost.set(host_id, [...(byHost.get(host_id) ?? []), clipTaskSnippet(name.trim(), 40)]);
+  }
+  for (const [host, names] of byHost) {
+    const more = names.length - HUBBOT_INTERNAL_CONTEXT_UNREGISTERED_AGENTS_MAX;
+    if (more > 0) byHost.set(host, [...names.slice(0, HUBBOT_INTERNAL_CONTEXT_UNREGISTERED_AGENTS_MAX), `외 ${more}개`]);
+  }
+  return byHost;
+}
+
 /**
  * Reads peer `alias_history` rows (JSON TEXT in the peers table) and maps them
  * to normalized previous-alias lists keyed by peer id for the internal context.
@@ -3432,11 +3479,16 @@ function slimInternalContextPeerAliasHistories(): Map<string, string[]> {
   const rows = db
     .query("SELECT id, alias_history FROM peers WHERE alias_history IS NOT NULL AND alias_history <> '[]'")
     .all() as Array<{ id?: unknown; alias_history?: unknown }>;
+  const holders = rows.length ? currentNameHolders() : new Map<string, Set<string>>();
   const byId = new Map<string, string[]>();
   for (const row of rows) {
     const id = typeof row.id === "string" ? row.id.trim() : "";
     if (!id) continue;
-    const history = internalContextPeerAliasHistory(row.alias_history);
+    // A former alias that someone else goes by now no longer means this bot.
+    const history = internalContextPeerAliasHistory(row.alias_history).filter((alias) => {
+      const others = holders.get(aliasKey(alias));
+      return !others || (others.size === 1 && others.has(id));
+    });
     if (history.length) byId.set(id, history);
   }
   return byId;

@@ -130,6 +130,24 @@ class HubBotInternalContextPeerIdentityTests(HubBotRustProxyTestCase):
             # renamed bots stay resolvable by previous aliases.
             self.assertEqual(peer.get("alias_history"), expected["alias_history"])
 
+    def test_a_name_that_another_agent_has_now_is_not_a_former_alias(self) -> None:
+        self._seed_child_bots(count=2, history_entries=0)
+        self.sqlite_exec(
+            "UPDATE peers SET alias_history = ? WHERE id = 'bot-0000'",
+            (json.dumps(["기획", "옛이름", "인대표01", "조사"], ensure_ascii=False),),
+        )
+        for agent_id, name in (("agent-new", "기획"), ("agent-other", "조사(베타)")):
+            self.sqlite_exec(
+                "INSERT INTO host_agents (host_id, agent_id, name) VALUES ('host-seed', ?, ?)", (agent_id, name)
+            )
+        self.sqlite_exec(
+            """INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen, alias, alias_key, role, managed, status, kind)
+               VALUES ('host-seed', 0, '', '', '2026-11-24T00:00:00.000Z', '2026-11-24T00:00:00.000Z', '랩', '랩', 'openbot', 1, 'online', 'openbot-host')"""
+        )
+        peers = {peer["id"]: peer for peer in self._context_peers()}
+        self.assertEqual(peers["bot-0000"].get("alias_history"), ["옛이름"])
+        self.assertEqual(peers["host-seed"].get("unregistered_agents"), ["기획", "조사(베타)"])
+
     def test_budget_compaction_preserves_identity_fields(self) -> None:
         # 35 peers with 80-char Korean summaries push the raw slim list past
         # the 12 KB peer budget, while the compacted rows still fit: exactly

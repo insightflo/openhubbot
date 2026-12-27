@@ -9992,10 +9992,13 @@ impl HubBotEngine {
             }
             let mut grouped_actions = coalesce_parsed_calls(parsed);
             // Bots and rooms of this round come before the work that needs them.
-            if new_work::has_unnamed_bot(&grouped_actions)
+            if (new_work::wants_held_name(&grouped_actions, &peers)
+                || new_work::has_unnamed_bot(&grouped_actions))
                 && let Ok(rows) = self.broker.list_peers().await
             {
-                new_work::name_new_bots(&mut grouped_actions, &parse_peer_infos(&rows));
+                let mut live_peers = parse_peer_infos(&rows);
+                new_work::free_names(&mut grouped_actions, &mut live_peers);
+                new_work::name_new_bots(&mut grouped_actions, &live_peers);
             }
             let new_room_ids =
                 new_work::arrange_round(&mut grouped_actions, &peers, &request.sender_id, || {
@@ -10704,9 +10707,11 @@ impl HubBotEngine {
                             .iter()
                             .any(|existing| action_identity(existing) == action_identity(&action))
                         {
-                            if new_work::hired_alias(&action).is_some() {
-                                let mut next = context.clone();
-                                new_work::plan_bot(&action, &mut next);
+                            let mut next = context.clone();
+                            new_work::plan_bot(&action, &mut next);
+                            if new_work::plan_alias(&action, &mut next)
+                                || new_work::hired_alias(&action).is_some()
+                            {
                                 let next_peers = parse_peer_infos(&next.peers);
                                 planned = Some((next, next_peers));
                             }
@@ -11906,6 +11911,9 @@ impl HubBotEngine {
             let mut message = message;
             if ok && new_work::hired_alias(action).is_some() {
                 hired.push(action.clone());
+            }
+            if ok && new_work::plan_alias(action, &mut context) {
+                peers = parse_peer_infos(&context.peers);
             }
             if let Some(alias) = new_work::hired_alias(action)
                 && batch.actions[index + 1..]
@@ -14440,6 +14448,15 @@ fn render_confirmation_preview(
             "\n⚠️ 한 번에 최대 10건까지 준비할 수 있어 나머지 {overflow_count}건은 제외했습니다."
         ));
     }
+    // A name on this card may be that of a bot the card itself adds.
+    let mut planned = context.cloned().unwrap_or_default();
+    let known = planned.peers.len();
+    for action in actions {
+        new_work::plan_bot(action, &mut planned);
+    }
+    let mut peers = peers.to_vec();
+    peers.extend(parse_peer_infos(&planned.peers[known..]));
+    let (peers, context) = (peers.as_slice(), context.map(|_| &planned));
     if actions.len() == 1 {
         for line in action_preview_lines_with_context(&actions[0], peers, context) {
             out.push_str(&format!("\n{}", strip_trailing_choice_blocks(&line)));
@@ -14850,6 +14867,14 @@ fn peer_prompt_lines(peers: &[PeerInfo], redactor: &SecretRedactor) -> (String, 
             peer.activity.as_deref().unwrap_or("unknown"),
             peer.active_tasks
         );
+        // An alias that hides which bot this is has to be seen next to its name.
+        if let Some(alias) = peer.alias.as_deref()
+            && let Some(name) = peer.agent_name.as_deref()
+            && !crate::bot_identity::says_name(alias, name)
+            && !crate::tools::looks_like_internal_peer_code(alias)
+        {
+            line.push_str(&format!(" 별칭={}", redactor.redact(alias.trim())));
+        }
         if let Some(hint) = peer_owner_hint(peer, redactor) {
             line.push_str(&format!(" | 담당={hint}"));
         }
@@ -14861,6 +14886,13 @@ fn peer_prompt_lines(peers: &[PeerInfo], redactor: &SecretRedactor) -> (String, 
         )
         .to_ascii_lowercase();
         if category.contains("host") {
+            if !peer.unregistered_agents.is_empty() {
+                let names = redactor.redact(&peer.unregistered_agents.join(", "));
+                line.push_str(&format!(
+                    " | 아직 봇으로 등록 안 된 에이전트={}",
+                    single_line(&names)
+                ));
+            }
             hosts.push(line);
         } else {
             agents.push(line);
