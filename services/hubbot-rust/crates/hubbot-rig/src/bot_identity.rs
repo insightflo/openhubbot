@@ -12,8 +12,9 @@ use serde_json::Value;
 
 use crate::broker_client::{BrokerClient, BrokerContext};
 use crate::tools::{
-    HubBotAction, PeerInfo, classify_peer_info, default_bot_alias, is_hubbot_owner_target,
-    parse_peer_infos, peer_label_for,
+    HUBBOT_ID, HubBotAction, PeerInfo, classify_peer_info, default_bot_alias,
+    is_hubbot_owner_target, parse_peer_infos, peer_label_for, resolve_group_room_row,
+    room_row_members,
 };
 
 /// Status of a bot that the same card is about to add.
@@ -21,7 +22,7 @@ pub(crate) const PLANNED: &str = "pending";
 
 /// An agent's name without a note in brackets: "조사(베타)" is "조사".
 fn without_note(name: &str) -> &str {
-    match name.split(['(', '[']).next().map(str::trim) {
+    match name.split(['(', '[', '（', '［']).next().map(str::trim) {
         Some(short) if !short.is_empty() => short,
         _ => name.trim(),
     }
@@ -194,7 +195,16 @@ pub(crate) fn registration_error(
 ) -> Option<String> {
     let agent_id = agent_id.trim();
     let is_meant = |agent: &HostAgent<'_>| agent.host.id == host.id && agent.id == agent_id;
-    let own = host_agents(live_peers).find(&is_meant)?.name;
+    let Some(own) = host_agents(live_peers)
+        .find(&is_meant)
+        .map(|agent| agent.name)
+    else {
+        // Without its name nothing shows that it is the one that was meant.
+        return (!named_by_user).then(|| format!(
+            "⛔ 호스트 '{}'의 실시간 목록에서 agent_id '{agent_id}'의 이름을 확인할 수 없어 등록하지 않았습니다. 사용자가 부를 이름을 정했으면 alias_from_user=true로 그 별칭(alias)을 지정해 주세요.",
+            host.display_label()
+        ));
+    };
     let said = said.map(str::trim).filter(|name| !name.is_empty());
     let wrong = said
         .filter(|name| !is_called(own, name))
@@ -248,8 +258,9 @@ fn member_id(
     if let Some(owner) = owner {
         let owner_bot = live_peers.iter().find(|peer| owner.runs(peer));
         return Err(format!(
-            "'{name}'이(가) 두 봇을 가리킵니다. {}은(는) '{name}'을(를) 별칭으로만 쓰거나 썼고, 이름이 '{name}'인 에이전트는 {}입니다. {}",
+            "'{name}'이(가) 두 봇을 가리킵니다. {} (id {})은(는) '{name}'을(를) 별칭으로만 쓰거나 썼고, 이름이 '{name}'인 에이전트는 {}입니다. {}",
             bot.display_label(),
+            bot.id,
             owner.label(),
             match owner_bot {
                 Some(bot) => format!("사용자가 말한 봇이 맞으면 id '{}'을(를) 넣으세요.", bot.id),
@@ -288,6 +299,12 @@ pub(crate) async fn pin_room_members(
     ctx: &BrokerContext,
     broker: &BrokerClient,
 ) -> Option<String> {
+    let mut here = Vec::new();
+    if let HubBotAction::UpdateRoom { room_id, .. } = &*action
+        && let Ok(room) = resolve_group_room_row(room_id, &ctx.rooms)
+    {
+        here = room_row_members(room);
+    }
     let (joining, leaving) = match action {
         HubBotAction::CreateRoom { members, .. } => (Some(members), None),
         HubBotAction::UpdateRoom {
@@ -302,7 +319,9 @@ pub(crate) async fn pin_room_members(
         _ => return None,
     };
     let known = parse_peer_infos(&ctx.peers);
-    let is_id = |name: &String| known.iter().any(|peer| peer.id == name.trim());
+    let is_id = |name: &String| {
+        is_hubbot_owner_target(name) || known.iter().any(|peer| peer.id == name.trim())
+    };
     if joining.iter().flat_map(|names| names.iter()).all(is_id)
         && leaving.iter().flat_map(|names| names.iter()).all(is_id)
     {
@@ -328,7 +347,9 @@ pub(crate) async fn pin_room_members(
     }
     // Whoever leaves is one of those in the room.
     for name in leaving.into_iter().flatten() {
-        if let Some(bot) = best_match(name, live_peers.iter()) {
+        let inside = live_peers.iter().filter(|peer| here.contains(&peer.id));
+        if let Some(bot) = best_match(name, inside).or_else(|| best_match(name, live_peers.iter()))
+        {
             name.clone_from(&bot.id);
         }
     }
@@ -365,7 +386,12 @@ pub(crate) fn stored_members(
     let set = |ids: &[String]| -> BTreeSet<String> {
         ids.iter().map(|id| id.trim().to_lowercase()).collect()
     };
-    if set(&members) == set(wanted) {
+    // The broker shows HubBot in a room that has no other bot to answer.
+    let mut now = set(&members);
+    if !set(wanted).contains(HUBBOT_ID) {
+        now.remove(HUBBOT_ID);
+    }
+    if now == set(wanted) {
         Ok(format!("지금 참여자: {labels}."))
     } else {
         Err(format!(

@@ -82,6 +82,9 @@ fn an_agent_is_registered_only_as_the_one_that_was_named() {
     // The person may call an agent by a name nobody else has.
     ok("agent-1", Some("화가"), "디자이너", true);
 
+    // An agent whose name the host does not report is not registered on a guess.
+    assert!(register("agent-9", None, "조사", false, &peers).is_some());
+
     // The id of one agent with the name of another, however it is put.
     for (said, alias, from_user) in [
         (Some("기획"), "화가", false),
@@ -151,6 +154,13 @@ fn a_room_is_done_only_with_the_members_it_was_asked_for() {
     let wanted = ["bot-2".to_owned(), "hubbot".to_owned()];
     let now = stored_members(&json!({"members": ["hubbot", "bot-2"]}), &wanted, &peers);
     assert_eq!(now, Ok("지금 참여자: 허브봇, 기획.".to_owned()));
+    // Without another bot the broker lists HubBot, which nobody asked for.
+    let alone = stored_members(
+        &json!({"members": ["owner", "hubbot"]}),
+        &["owner".to_owned()],
+        &peers,
+    );
+    assert!(alone.is_ok(), "{alone:?}");
     let wrong = stored_members(&json!({"members": ["hubbot", "bot-1"]}), &wanted, &peers);
     assert!(wrong.expect_err("someone else").contains("화가"));
 }

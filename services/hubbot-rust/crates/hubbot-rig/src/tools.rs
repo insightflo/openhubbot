@@ -4571,7 +4571,7 @@ fn room_row_relay(room: &Value) -> Option<bool> {
 }
 
 /// Current member ids of one broker room row.
-fn room_row_members(room: &Value) -> Vec<String> {
+pub(crate) fn room_row_members(room: &Value) -> Vec<String> {
     room.get("members")
         .and_then(Value::as_array)
         .map(|members| {
@@ -4592,7 +4592,10 @@ fn room_row_members(room: &Value) -> Vec<String> {
 /// Resolve one group room by exact id, or by exact case-insensitive name
 /// among `grp:*` rooms. Several same-named `grp:*` rooms are an ambiguity
 /// error listing their ids instead of a silent pick.
-fn resolve_group_room_row<'a>(raw: &str, rooms: &'a [Value]) -> Result<&'a Value, String> {
+pub(crate) fn resolve_group_room_row<'a>(
+    raw: &str,
+    rooms: &'a [Value],
+) -> Result<&'a Value, String> {
     let needle = raw.trim();
     if needle.is_empty() {
         return Err("방을 지정해 주세요.".to_owned());

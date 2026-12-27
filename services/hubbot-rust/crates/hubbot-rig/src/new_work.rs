@@ -434,6 +434,31 @@ pub(crate) fn hold_for_missing_bot(action: &HubBotAction, alias: &str) -> Option
                 _ => note,
             });
         }
+        HubBotAction::UpdateRoom {
+            name,
+            members,
+            add_members,
+            remove_members,
+            bot_relay,
+            ..
+        } => {
+            for list in [&mut *members, &mut *add_members] {
+                if let Some(names) = list {
+                    names.retain(|member| !member.trim().eq_ignore_ascii_case(alias.trim()));
+                    if names.is_empty() {
+                        *list = None;
+                    }
+                }
+            }
+            let nothing_left = name.is_none()
+                && members.is_none()
+                && add_members.is_none()
+                && remove_members.is_none()
+                && bot_relay.is_none();
+            if nothing_left {
+                return None;
+            }
+        }
         _ => return None,
     }
     Some(held)
@@ -508,7 +533,7 @@ impl CarryOn {
 /// The turn that carries on after [`stops_at_hiring`].
 pub(crate) fn carry_on_request(original: &str, result: &str) -> String {
     format!(
-        "{}\n\n[방금 확인된 카드의 실행 결과]\n{}\n\n[이어서 할 일]\n위 요청에서 봇 추가까지만 끝났습니다. 요청에 이 봇이 할 일이 있으면 지금 create_and_assign_task로 맡기고, 그 일을 이어 갈 방이 필요하면 create_room도 같은 턴에 부르세요. 이 봇을 방에 초대하라는 요청이었으면 update_room으로 넣으세요. 실패한 단계는 이유를 고쳐 다시 부르세요. 요청이 봇 추가뿐이었으면 도구 없이 결과를 한 문장으로 알리세요.",
+        "{}\n\n[방금 확인된 카드의 실행 결과]\n{}\n\n[이어서 할 일]\n위 요청에서 새 봇에게 맡긴 업무는 아직 없습니다. 요청에 이 봇이 할 일이 있으면 지금 create_and_assign_task로 맡기고, 그 일을 이어 갈 방이 필요하면 create_room도 같은 턴에 부르세요. 이 봇을 방에 초대하라는 요청인데 아직 방에 없으면 update_room으로 넣으세요. 실패한 단계는 이유를 고쳐 다시 부르세요. 요청이 봇 추가나 초대뿐이고 다 되었으면 도구 없이 결과를 한 문장으로 알리세요.",
         original.trim(),
         result.trim()
     )
@@ -781,6 +806,21 @@ mod tests {
             let held = hold_for_missing_bot(&room("방", &members, true), "새담당");
             assert_eq!(members_of(&held.expect("room")), left);
         }
+
+        // An invitation goes on for the others; alone it is skipped.
+        let invite = |names: &[&str]| HubBotAction::UpdateRoom {
+            room_id: "grp:a".to_owned(),
+            name: None,
+            members: None,
+            add_members: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            remove_members: None,
+            bot_relay: None,
+        };
+        assert_eq!(
+            hold_for_missing_bot(&invite(&["알파", "새담당"]), "새담당"),
+            Some(invite(&["알파"]))
+        );
+        assert_eq!(hold_for_missing_bot(&invite(&["새담당"]), "새담당"), None);
 
         let message = send("새담당");
         assert!(hold_for_missing_bot(&message, "새담당").is_none());
