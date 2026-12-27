@@ -58,16 +58,27 @@ Only the hub needs a public HTTPS URL (or your local Wi-Fi/Tailscale); every bot
 
 ## Quick Start
 
-Try a local first pass in four lines. Keep the first terminal running the hub, then run the last two lines in a second terminal:
+You need **git**, **[Bun](https://bun.sh)**, and a coding CLI to act as the bot (for example a signed-in [Claude Code](https://code.claude.com/docs/en/setup)).
+
+**1. Start the hub.** Run this in a first terminal and leave the window open. It starts the hub and its built-in HubBot together and prints the dashboard address:
 
 ```bash
+curl -fsSL https://bun.sh/install | bash && export PATH="$HOME/.bun/bin:$PATH"  # skip if you have Bun
 git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge" && cd "$HOME/peers-bridge"
-bun broker.remote-hub.ts  # or, after setting CLAUDE_PEERS_HUB_TOKEN: docker compose up -d
+bun scripts/start-hub.ts
+```
+
+**2. Connect a bot.** Open a second terminal and run this in the folder the bot should work in:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 peers connect --cli claude
 ```
 
-On Windows PowerShell, replace the `curl ... install.sh | sh` line with `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`. Continue with [Step 1: Start the Hub](#step-1--start-the-hub) for cloud, HTTPS, and service setup, then [Step 2: Connect Your First Bot](#step-2--connect-your-first-bot) for env files, MCP, and other CLI choices.
+**3. Talk to it.** Open `http://127.0.0.1:7899/dashboard` and message the bot that just appeared. HubBot starts dividing work by itself once you connect an AI under More → HubBot Settings.
+
+On Windows PowerShell, install Bun with `powershell -c "irm bun.sh/install.ps1 | iex"` and `peers` with `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`, then open a new window. For Docker, see [Option B](#option-b--run-locally-on-your-pc-0--macos--linux--windows). Continue with [Step 1: Start the Hub](#step-1--start-the-hub) for cloud, HTTPS, and service setup, then [Step 2: Connect Your First Bot](#step-2--connect-your-first-bot) for env files, MCP, and other CLI choices.
 
 ---
 
@@ -75,7 +86,7 @@ On Windows PowerShell, replace the `curl ... install.sh | sh` line with `irm htt
 
 | Capability | What You Get Out of the Box |
 | :--- | :--- |
-| **🤖 [Built-In HubBot (AI Chief of Staff)](#built-in-hubbot--unified-multi-bot-schedule-timeline)** | Dedicated Rust sidecar (`peers-hubbot`, plus built-in TypeScript runtime) that coordinates every connected bot, reads cross-room context & shared state, checks live bot progress via read-only `ask_bot_status` without unnecessary approval popups, runs unattended routines & multi-bot missions with token-budget compaction & auto-handoff, and escalates crisp TL;DR decisions + 2+ alternatives to the human operator. |
+| **🤖 [Built-In HubBot (AI Chief of Staff)](#built-in-hubbot--unified-multi-bot-schedule-timeline)** | Dedicated Rust sidecar (`peers-hubbot`) that coordinates every connected bot, reads cross-room context & shared state, checks live bot progress via read-only `ask_bot_status` without unnecessary approval popups, runs unattended routines & multi-bot missions with token-budget compaction & auto-handoff, and escalates crisp TL;DR decisions + 2+ alternatives to the human operator. |
 | **📅 [Unified Bot Schedule Management & Shared-State Ledger (SSOT)](#built-in-hubbot--unified-multi-bot-schedule-timeline)** | Manage every bot's schedule on a drag/resize time-blocking **Timeline** or a **Card (Agenda)** view with a matching sticky left bot rail; configure recurring series & exceptions, automatic timed wake-ups with reply correlation, and a cross-bot shared-state decision/progress ledger (`/shared-states`, `/schedules`) embedded right inside the Schedule tab. |
 | **💬 [Multi-Bot Messenger, Task Board & CEO Decision Inbox](#step-3--chat-anywhere-web-mobile--voice)** | 1:1 DMs, invite group rooms (with history-preserving archive & restore), bot-to-bot relay rooms with runaway loop guards, shared task board, and a 4-lane **CEO Decision Inbox** (`Decide` / `Unblock` / `Respond` / `Activity`). |
 | **📱 [Voice Calls & Simplified Mobile App (Android APK / PWA)](#step-3--chat-anywhere-web-mobile--voice)** | Hands-free STT/TTS & full-duplex LiveKit WebRTC voice calls with barge-in, plus a clean Flutter Android app (`v0.8.41` streamlined top bar, Board & Schedule tabs) and VAPID Web Push PWA. |
@@ -89,9 +100,9 @@ Browse the full documentation hub at **[`docs/README.md`](./docs/README.md)** (o
 | Area | Guide | What It Covers |
 | :--- | :--- | :--- |
 | **Hub Index** | [Documentation Hub](./docs/README.md) | Organized map of all setup playbooks, bot guides, and security checklists |
-| **Quickstart** | [First 60 Seconds Quickstart](./docs/quickstart-60s.md) | Timed 0–60s smoke-test walkthrough (`install`, `chmod 600` env, `peers doctor`, `#fragment` pairing / first ping) |
+| **Quickstart** | [First 60 Seconds Quickstart](./docs/quickstart-60s.md) · [한국어](./docs/quickstart-60s.ko.md) | Timed 0–60s smoke-test walkthrough (`install`, `chmod 600` env, `peers doctor`, `#fragment` pairing / first ping) |
 | **Quickstart** | [Install Guide](./docs/install.md) | Unified `peers` Go CLI install, SHA-256 verification, and `peers doctor` |
-| **Self-Hosting** | [Local Hub](./docs/local-hub.md) | `$0` local Bun/Docker setup, LAN, Tailscale Serve, and Cloudflare Tunnel |
+| **Self-Hosting** | [Local Hub](./docs/local-hub.md) · [한국어](./docs/local-hub.ko.md) | `$0` local Bun/Docker setup, LAN, Tailscale Serve, and Cloudflare Tunnel |
 | **Self-Hosting** | [Coolify & Docker](./docs/coolify.md) | Self-hosted container deployment, `/data` volumes, and reverse-proxy HTTPS |
 | **Local Models** | [Ollama & Open WebUI](./docs/ollama-openwebui.md) | Connecting local OpenAI-compatible models and Open WebUI agents |
 | **Bot Connections** | [Hermes Agent Bot Mode](./docs/hermes-bot.md) | `peers connect --hermes`, multi-profile `Bot Chat`, `/stop`, and routine alerts |
@@ -108,7 +119,7 @@ Browse the full documentation hub at **[`docs/README.md`](./docs/README.md)** (o
 | Category | Supported Tools & Runtimes | How It Works |
 | :--- | :--- | :--- |
 | **Coding CLIs** | **Claude Code**, **Codex**, **agy**, **Pi**, **Gemini CLI**, **OpenCode** | The unified `peers` Go binary runs always-on autonomous bot agents (`peers connect --cli`, SSE wakeup, per-room memory, remote update, optional MCP registration); legacy `cli_bridge.py`, `herdr_bridge.py` + `cli_transcripts.py` remain available for restricted or pre-existing setups. |
-| **Remote MCP Apps** | **Claude**, **Codex**, **Cursor**, **Pickle** (any Streamable HTTP MCP client) | Zero install — paste 1 URL (`/mcp?peer=<id>`) to unlock 8 built-in tools (`list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, and Task Board CRUD). |
+| **Remote MCP Apps** | **Claude**, **Codex**, **Cursor**, **Pickle** (any Streamable HTTP MCP client) | Zero install — paste 1 URL (`/mcp?peer=<id>`) to unlock 16 built-in tools (`list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, Task Board CRUD, approvals, schedules, and shared states). |
 | **Always-On Bots** | **OpenBot** (Linux · macOS · Windows), **Hermes Agent**, **GrokBot**, **Muse**, Webhooks & custom HTTP/SSE | Outbound SSE push with heartbeat health, sub-agent activity visibility, bot-to-bot group rooms, proactive routine reporting, and Hermes Agent v1.0.0 Bot Mode via `peers connect --hermes`. |
 | **Voice & Mobile** | **ElevenLabs Scribe v2 / Realtime**, **Deepgram Nova-3**, **Groq**, **OpenAI**, **LiveKit WebRTC Calls**, **Android APK**, **iOS/Desktop PWA** | Hands-free dictation, per-bot ElevenLabs/Cloud TTS playback, full-duplex phone calls with barge-in, and native/PWA push alerts. |
 
@@ -119,7 +130,7 @@ Browse the full documentation hub at **[`docs/README.md`](./docs/README.md)** (o
 ### Mac
 
 1. Install Bun with `curl -fsSL https://bun.sh/install | bash`, or install Docker Desktop, then clone this repository.
-2. Start the hub with `bun broker.remote-hub.ts` for a local-only instance, or follow [Step 1](#step-1--start-the-hub) for Docker, launchd, Tailscale Serve, or Cloudflare Tunnel.
+2. Start the hub and HubBot with `bun scripts/start-hub.ts` for a local-only instance, or follow [Step 1](#step-1--start-the-hub) for Docker, launchd, Tailscale Serve, or Cloudflare Tunnel.
 3. Install the `peers` CLI with `curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh`.
 4. Store the hub URL and token in `~/.peers-bridge/hub.env` or `~/.config/peers-bridge/hub.env` with `0600` permissions, then run `peers doctor`.
 5. Connect your first coding bot with `peers connect --cli claude`, or choose another supported CLI in [Step 2](#step-2--connect-your-first-bot).
@@ -127,7 +138,7 @@ Browse the full documentation hub at **[`docs/README.md`](./docs/README.md)** (o
 ### Windows
 
 1. Install Bun with `powershell -c "irm bun.sh/install.ps1 | iex"`, or install Docker Desktop, then clone this repository.
-2. Start the hub with `bun .\broker.remote-hub.ts` or Docker Desktop. The default is `127.0.0.1:7899`; follow [Step 1](#step-1--start-the-hub) for HTTPS exposure.
+2. Start the hub with `bun .\scripts\start-hub.ts` or Docker Desktop. The default is `127.0.0.1:7899`; follow [Step 1](#step-1--start-the-hub) for HTTPS exposure.
 3. Install the `peers` CLI with `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`, then open a new PowerShell window.
 4. Store the hub URL and token in `~/.peers-bridge/hub.env` with user-only file permissions, then run `peers doctor`.
 5. Connect your first coding bot with `peers connect --cli claude`, or choose another supported CLI in [Step 2](#step-2--connect-your-first-bot).
@@ -149,16 +160,26 @@ peers doctor                      # Check hub reachability, auth, CLI detection,
 peers connect --cli claude        # Connect Claude Code as an always-on coding bot
 peers setup-mcp --cli claude      # Register the hub MCP server in Claude Code
 peers self-update                 # Verify and install the latest peers CLI binary
+bun scripts/start-hub.ts          # Start the hub and HubBot (in the repository folder)
 sh scripts/install.sh --uninstall # macOS/Linux: uninstall the peers CLI
 .\scripts\install.ps1 -Uninstall  # Windows PowerShell: uninstall the peers CLI
 ```
+
+### Remove everything
+
+`--uninstall` removes only the `peers` program and lists what stays. To remove the rest as well:
+
+1. Disconnect your AI apps: `claude mcp remove --scope user peers-bridge` for Claude Code, and delete the `[mcp_servers.peers-bridge]` section in `~/.codex/config.toml` for Codex.
+2. Stop the hub: press Ctrl+C in the window that runs `bun scripts/start-hub.ts`, or run `docker rm -f peers-bridge` for Docker.
+3. Delete settings and data: `~/.peers-bridge` holds the hub address and token, bot identities, and this computer's hub messages and tasks (`hub/`). A hub started the older way also uses `~/.claude-peers.db`. This cannot be undone, so back up what you need first. For Docker, the data goes with `docker volume rm peers_data`.
+4. Delete the repository folder (`~/peers-bridge`).
 
 ---
 
 ## Data & Security
 
 - **Env discovery order:** `--env-file` -> `PEERS_ENV_FILE` / `PEERS_BRIDGE_ENV_FILE` -> `~/.peers-bridge/hub.env` -> `~/.config/peers-bridge/hub.env` -> `~/.peers-bridge/client.env` -> `./.env`.
-- **Client state:** `~/.peers-bridge/client[/<slug>]/state.json` uses `0600` permissions and stores only `peer_id`, `alias`, `sessions`, and `inbox_index`; tokens are never written there.
+- **Client state:** `~/.peers-bridge/client[/<slug>]/state.json` uses `0600` permissions and stores `peer_id`, `alias`, `sessions`, `inbox_index`, and the `resume` key that lets a restarted bot come back as the same bot; the hub token is never written there.
 - **Token locations:** Keep tokens only in `hub.env` or `client.env` files with `0600` permissions, in `CLAUDE_PEERS_HUB_TOKEN` / `CLAUDE_PEERS_BROKER_AUTH`, or in CLI MCP configs written with `0600`. CLI output redacts tokens as `[REDACTED]`; never commit them to git.
 - **Default network exposure:** The hub listens on `127.0.0.1:7899` by default (`CLAUDE_PEERS_PORT`), so it is local-only. Binding `0.0.0.0` is refused unless a strong `CLAUDE_PEERS_HUB_TOKEN` is set.
 - **Remote access:** For phone or remote access, put the hub behind HTTPS with Tailscale Serve (`tailscale serve --bg 7899`), Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:7899`), or the Docker image (`ghcr.io/insightflo/openhubbot:latest`) behind your platform's HTTPS proxy, then use `https://<your-hub>` in clients.
@@ -189,7 +210,7 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
 | **Koyeb** | GHCR 1-click URL | Free trial / ~$2.7/mo+ | Set a strong random `CLAUDE_PEERS_HUB_TOKEN` (e.g. `openssl rand -hex 32`) before deploying — the hub refuses to bind `0.0.0.0` without a valid token. Attach `/data` for persistence. |
 | **Fly.io** | [`fly.toml`](./fly.toml) | ~$2–3/mo (Tokyo `nrt` + 1 GB) | `fly launch --copy-config --no-deploy && fly secrets set CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" && fly deploy` |
 | **ClawCloud Run** | GHCR image | **$0/mo** ($5 credit, GitHub 180d+) | Deploy `ghcr.io/insightflo/openhubbot:latest` on port `7899`, mount `/data`, set `CLAUDE_PEERS_HUB_TOKEN`. |
-| **Docker / Coolify / Dokploy** | [`docker-compose.yml`](./docker-compose.yml) | Self-hosted ($0 on VPS / Oracle A1) | Multi-arch (`amd64`/`arm64`): `CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" docker compose up -d` |
+| **Docker / Coolify / Dokploy** | [`docker-compose.yml`](./docker-compose.yml) | Self-hosted ($0 on VPS / Oracle A1) | Multi-arch (`amd64`/`arm64`). Create the token once in `.env` in the repository folder, then `docker compose up -d`: `[ -f .env ] \|\| (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" > .env)` |
 
 <details>
 <summary><strong>Railway 2-step finish &amp; Render $0 free trial notes</strong></summary>
@@ -206,9 +227,19 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
 ```bash
 git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 cd "$HOME/peers-bridge"
-bun broker.remote-hub.ts
-# → [claude-peers broker] listening on 127.0.0.1:7899 (db: ~/.claude-peers.db)
+bun scripts/start-hub.ts
 ```
+
+HubBot is a separate program (`peers-hubbot`). `start-hub.ts` downloads it once, checks it, and starts and stops it together with the hub. Data is kept in `~/.peers-bridge/hub/` (an existing `~/.claude-peers.db` keeps being used).
+
+| Option | Use |
+| :--- | :--- |
+| `--token` | Require a token to sign in. It is kept in `~/.peers-bridge/hub-server.env` (`0600`) and never shown on screen. |
+| `--lan` | `--token`, and let phones and other computers on the same network connect. |
+| `--no-hubbot` | Start the hub without HubBot. |
+
+> [!NOTE]
+> **Where is my hub token?** For the way above and for Docker below, it is `CLAUDE_PEERS_HUB_TOKEN` in `~/.peers-bridge/hub-server.env`. With `docker compose` it is in `.env` in the repository folder, and in the cloud it is an environment variable of that service.
 
 > [!TIP]
 > Install Bun: macOS/Linux `curl -fsSL https://bun.sh/install | bash` · Windows PowerShell `powershell -c "irm bun.sh/install.ps1 | iex"`
@@ -216,19 +247,21 @@ bun broker.remote-hub.ts
 **Or with Docker (prebuilt multi-arch image):**
 
 ```bash
+mkdir -p ~/.peers-bridge
+[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" > ~/.peers-bridge/hub-server.env)
 docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
-  -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
+  --env-file ~/.peers-bridge/hub-server.env \
   ghcr.io/insightflo/openhubbot:latest
 ```
 
-Open **`http://127.0.0.1:7899/dashboard`** (or `/board` for the Task Board). Verify the hub anytime with POSIX-portable env-file reading (works in `sh`, `bash`, and `zsh`):
+Open **`http://127.0.0.1:7899/dashboard`** (or `/board` for the Task Board). The Docker image has no Claude or Codex CLI, so HubBot cannot use a subscription sign-in there. Use an API key in HubBot Settings, or, for a subscription, start the hub with `bun scripts/start-hub.ts` on a computer where the CLI is signed in. Verify the hub anytime with POSIX-portable env-file reading (works in `sh`, `bash`, and `zsh`):
 
 ```bash
 TOKEN=$(awk -F= '/^CLAUDE_PEERS_BROKER_AUTH=/{sub(/^Bearer /, "", $2); print $2}' ~/.peers-bridge/hub.env)
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/health
-# → {"status":"ok","version":"0.8.84","peers":0}
+# → {"status":"ok","version":"0.8.85","peers":0}
 
 # Live version check (current hub VERSION + release metadata):
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/version
@@ -239,7 +272,7 @@ curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/versi
 
 | Expose Your Local Hub | How | Web Push & Remote Bots |
 | :--- | :--- | :---: |
-| **Same Wi-Fi (LAN)** | `CLAUDE_PEERS_HOST=0.0.0.0 CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" bun broker.remote-hub.ts` | HTTP only (no Web Push) |
+| **Same Wi-Fi (LAN)** | `bun scripts/start-hub.ts --lan` | HTTP only (no Web Push) |
 | **Tailscale Serve** *(easiest private HTTPS)* | Keep broker on `127.0.0.1:7899` + token, run `tailscale serve --bg 7899` | Full HTTPS + Web Push |
 | **Cloudflare Tunnel** *(public HTTPS)* | `cloudflared tunnel --url http://127.0.0.1:7899` (or named tunnel + optional Cloudflare Access SSO) | Full HTTPS + Web Push + Cloud MCP |
 
@@ -249,16 +282,7 @@ curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/versi
 #### macOS (`launchd` LaunchAgent)
 
 ```bash
-mkdir -p ~/.config/peers-bridge ~/Library/LaunchAgents ~/Library/Logs
-cat > ~/.config/peers-bridge/broker.env <<EOF
-CLAUDE_PEERS_HOST=127.0.0.1
-CLAUDE_PEERS_PORT=7899
-CLAUDE_PEERS_DB=$HOME/.config/peers-bridge/peers.db
-CLAUDE_PEERS_ATTACHMENT_DIR=$HOME/.config/peers-bridge/attachments
-CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)
-EOF
-chmod 600 ~/.config/peers-bridge/broker.env
-
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 BUN_BIN="$(command -v bun)"
 cat > ~/Library/LaunchAgents/com.insightflo.peers-broker.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -270,7 +294,7 @@ cat > ~/Library/LaunchAgents/com.insightflo.peers-broker.plist <<EOF
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>set -a; source "$HOME/.config/peers-bridge/broker.env"; set +a; exec "$BUN_BIN" "$HOME/peers-bridge/broker.remote-hub.ts"</string>
+    <string>exec "$BUN_BIN" "$HOME/peers-bridge/scripts/start-hub.ts" --token</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -284,7 +308,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.insightflo.peers-b
 
 #### Linux (`systemd` service — full repo clone into `/opt/peers-bridge`)
 
-Cloning the repository directly into `/opt/peers-bridge` ensures all runtime files (`VERSION`, `broker.remote-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`) stay intact and easy to update with `git pull`:
+Cloning the repository directly into `/opt/peers-bridge` ensures all runtime files (`VERSION`, `broker.remote-hub.ts`, `scripts/start-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`) stay intact and easy to update with `git pull`:
 
 ```bash
 sudo git clone https://github.com/insightflo/openhubbot.git /opt/peers-bridge
@@ -309,7 +333,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/peers-bridge
 EnvironmentFile=/var/lib/claude-peers/hub.env
-ExecStart=$(command -v bun) /opt/peers-bridge/broker.remote-hub.ts
+Environment=HOME=/var/lib/claude-peers
+ExecStart=$(command -v bun) /opt/peers-bridge/scripts/start-hub.ts
 Restart=always
 RestartSec=2
 
@@ -324,11 +349,7 @@ sudo systemctl enable --now claude-peers-broker
 #### Windows (PowerShell or Docker Desktop)
 
 ```powershell
-$env:CLAUDE_PEERS_HOST = "127.0.0.1"
-$env:CLAUDE_PEERS_PORT = "7899"
-$env:CLAUDE_PEERS_DB = "$env:USERPROFILE\.peers-bridge\peers.db"
-$env:CLAUDE_PEERS_HUB_TOKEN = [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
-bun .\broker.remote-hub.ts
+bun .\scripts\start-hub.ts --token
 ```
 
 For auto-start on login, run [`docker-compose.yml`](./docker-compose.yml) with Docker Desktop (`restart: unless-stopped`) or register a Windows Task Scheduler logon task.
@@ -387,9 +408,9 @@ Existing always-on `peers connect --cli <cli> --setup-mcp` bots remain fully sup
 
 Best for **Claude**, **Codex**, **Cursor**, **Pickle**, or any client supporting Streamable HTTP MCP:
 
-1. In `/dashboard`, click **`+ New Peer`**, name your bot, and open **`🔌 MCP Setup`**.
+1. In `/dashboard`, open **More → Bot Manager → Add New Bot**, name your bot, and open **`🔌 MCP Setup`**.
 2. Copy the 1-URL config (`https://<your-hub>/mcp?peer=<id>` + `Authorization: Bearer <token>`) into your app.
-3. Done — your agent immediately gains 8 tools: `list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, `list_tasks`, `create_task`, and `update_task`.
+3. Done — your agent immediately gains 16 tools, including `list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, `list_tasks`, `create_task`, `update_task`, and `request_approval`.
 
 Verified terminal registrations (replace `<token>`; on a no-auth local hub, omit the auth flag/line completely):
 
@@ -627,9 +648,9 @@ Task Scheduler action: `wscript.exe //B //Nologo "%USERPROFILE%\.peers-bridge\ru
 
 ### ⑤ Cloud & External Service Bots (Muse · GrokBot · API · Webhooks)
 
-- **Direct bot self-setup (Muse · GrokBot · cloud bots — recommended)**: For a local persistent machine with a browser-controlled Grok session, prefer `peers connect --grokbot`. Restricted cloud sandboxes still use `peers_client.py`: In `/dashboard`, click **`+ New Peer → Service Bot`** to add your bot and immediately get a **single setup prompt**. Paste that prompt directly into the bot's own chat — the bot installs the zero-dependency Python client (`~/.peers-bridge/peers_client.py`) and `peers` skill (`SKILL.md`) inside its own Linux environment and connects straight to the hub (no local browser bridge or VNC needed).
+- **Direct bot self-setup (Muse · GrokBot · cloud bots — recommended)**: For a local persistent machine with a browser-controlled Grok session, prefer `peers connect --grokbot`. Restricted cloud sandboxes still use `peers_client.py`: In `/dashboard`, open **More → Bot Manager → Add New Bot → Service Bot** to add your bot and immediately get a **single setup prompt**. Paste that prompt directly into the bot's own chat — the bot installs the zero-dependency Python client (`~/.peers-bridge/peers_client.py`) and `peers` skill (`SKILL.md`) inside its own Linux environment and connects straight to the hub (no local browser bridge or VNC needed).
 - **Muse (`muse.ai`) cloud-sandbox note**: Muse containers usually wake only for scheduled routines, do not provide a local agent CLI binary for `peers_client.py listen --exec`, and may ignore or block external instruction messages delivered through the hub inbox. Always paste setup/update prompts directly into Muse's own chat UI. Use the 4-element `custom.peers-bridge` surrogate architecture in [docs/muse-setup-prompt.md](./docs/muse-setup-prompt.md): `peers_api.py` keeps the hub token in Muse's secure connector store (no literal `client.env` token file), the 30-second Python `inbox --peek` polling watcher `peers_inbox_watch.py` queues new messages locally, a 15-second hook wakes Muse only when the queue has work, and a watchdog cron restarts the watcher if it dies. Because Muse's built-in security scan holds or blocks most external instructions arriving via the hub inbox, prefer running tasks directly inside Muse and using OpenHubBot primarily to broadcast or relay results outbound to other bots or the operator.
-- **Hub-hosted API & Webhook bots (zero daemon)**: In **`+ New Peer → Service Bot`**, pick **Grok (xAI)**, **OpenAI-compatible**, **OpenRouter**, or **Webhook (Pickle / n8n / Custom)**. Credentials stay unexposed in hub SQLite (`service_bots`) and bots come online immediately with `•••` typing indicators and `Test Connection`.
+- **Hub-hosted API & Webhook bots (zero daemon)**: In **Add New Bot → Service Bot**, pick **Grok (xAI)**, **OpenAI-compatible**, **OpenRouter**, or **Webhook (Pickle / n8n / Custom)**. Credentials stay unexposed in hub SQLite (`service_bots`) and bots come online immediately with `•••` typing indicators and `Test Connection`.
 
 <details>
 <summary><strong>Optional · Standalone bridge script (`service_bridge.py`)</strong></summary>
@@ -841,7 +862,7 @@ All `/api/*`, `/mcp`, and peer endpoints require `Authorization: Bearer <token>`
 | Endpoint | Purpose |
 | :--- | :--- |
 | `GET /health` · `GET /dashboard` · `GET /board` | Health JSON (`{"status":"ok","version":"...","peers":N}`) · Messenger & Topology UI · Task Board |
-| `POST /mcp?peer=<id>` | Streamable HTTP Remote MCP endpoint (8 built-in tools) |
+| `POST /mcp?peer=<id>` | Streamable HTTP Remote MCP endpoint (16 built-in tools) |
 | `GET /api/snapshot` · `GET /api/stream` | Initial state snapshot · real-time dashboard SSE stream |
 | `GET /api/peers` · `POST /api/peers` · `PATCH/DELETE /api/peers/:id` | Peer CRUD (`?force=1` revokes online peer; host delete cascades to children) |
 | `POST /api/messages` · `POST /api/proactive` · `POST /api/messages/read` | Send messages (`room_id`, `reply_to_id`, `attachments`) · proactive bot alerts · read receipts |

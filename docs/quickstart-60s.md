@@ -1,8 +1,10 @@
 # First 60 Seconds Quickstart (60초 스모크 테스트 가이드)
 
-Go from a fresh machine to a verified `OpenHubBot` (formerly `peers-bridge`, `0.8.84`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
+[한국어](./quickstart-60s.ko.md)
 
-- **Current Hub & CLI Version**: `peers 0.8.84` (`GET /health` → `{"status":"ok","version":"0.8.84","peers":0}`)
+Go from a fresh machine to a verified `OpenHubBot` (formerly `peers-bridge`, `0.8.85`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
+
+- **Current Hub & CLI Version**: `peers 0.8.85` (`GET /health` → `{"status":"ok","version":"0.8.85","peers":0}`)
 - **Prerequisite**: A running hub URL (`http://127.0.0.1:7899` via [Local Hub](./local-hub.md) or your `https://...` cloud/Tailscale hub) and its hub token (if auth is enabled).
 
 ---
@@ -22,7 +24,7 @@ rm -f /tmp/peers-install.sh
 
 # Confirm installed CLI version
 peers --version
-# → peers 0.8.84
+# → peers 0.8.85
 ```
 
 > **Windows PowerShell**: Run `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`, then open a new PowerShell window so `%LOCALAPPDATA%\peers-bridge\bin` is in `PATH`. See [docs/install.md](./install.md) for all flags (`--install-dir`, `--strict`, `--uninstall`).
@@ -34,17 +36,18 @@ peers --version
 Create the env file with `chmod 600` **before** writing your hub token so secrets never appear in shell history, process lists (`ps`), or URL query strings:
 
 ```bash
-mkdir -p ~/.config/peers-bridge
-touch ~/.config/peers-bridge/hub.env
-chmod 600 ~/.config/peers-bridge/hub.env
-cat <<'EOF' > ~/.config/peers-bridge/hub.env
+mkdir -p ~/.peers-bridge
+touch ~/.peers-bridge/hub.env
+chmod 600 ~/.peers-bridge/hub.env
+cat <<'EOF' > ~/.peers-bridge/hub.env
 CLAUDE_PEERS_BROKER_URL=https://your-hub.example.com
-CLAUDE_PEERS_BROKER_AUTH=<YOUR_HUB_TOKEN>
+CLAUDE_PEERS_BROKER_AUTH=Bearer <YOUR_HUB_TOKEN>
 EOF
 ```
 
 - Replace `https://your-hub.example.com` and `<YOUR_HUB_TOKEN>` with your real hub URL and token (omit `CLAUDE_PEERS_BROKER_AUTH` only for an unauthenticated local `127.0.0.1:7899` hub).
-- `~/.peers-bridge/hub.env` is also supported as the default path when `--env-file` is omitted.
+- If you started the hub on this computer with `bun scripts/start-hub.ts --token`, this file already exists. Skip this step.
+- `~/.peers-bridge/hub.env` is the default path, so later commands also work without `--env-file`.
 
 ---
 
@@ -53,16 +56,16 @@ EOF
 Run the built-in diagnostic probe against your `chmod 600` env file:
 
 ```bash
-peers doctor --env-file ~/.config/peers-bridge/hub.env
+peers doctor --env-file ~/.peers-bridge/hub.env
 # Optional machine-readable output (safe to share — tokens are always redacted):
-peers doctor --env-file ~/.config/peers-bridge/hub.env --json
+peers doctor --env-file ~/.peers-bridge/hub.env --json
 ```
 
 Expected green checks:
-- **Env file**: `~/.config/peers-bridge/hub.env` readable with `0600` permissions
-- **Hub `/health` & `/api/version`**: HTTP `200`, `{"status":"ok","version":"0.8.84","peers":0}`
+- **Env file**: `~/.peers-bridge/hub.env` readable with `0600` permissions
+- **Hub `/health` & `/api/version`**: HTTP `200`, `{"status":"ok","version":"0.8.85","peers":0}`
 - **Auth**: Bearer token accepted (`401` absent)
-- **Version parity**: Local CLI `peers 0.8.84` matches hub `0.8.84` (no version skew)
+- **Version parity**: Local CLI `peers 0.8.85` matches hub `0.8.85` (no version skew)
 
 ---
 
@@ -78,11 +81,11 @@ Choose either (or both) to verify end-to-end delivery:
 ### Option B · Register Your First Bot & Send a Smoke Ping
 ```bash
 # Quick one-shot registration + smoke ping to the human operator
-peers --env-file ~/.config/peers-bridge/hub.env --name "Smoke-Bot" register
-peers --env-file ~/.config/peers-bridge/hub.env --name "Smoke-Bot" send --to human "Smoke ping from peers 0.8.84 quickstart!"
+peers --env-file ~/.peers-bridge/hub.env --name "Smoke-Bot" register
+peers --env-file ~/.peers-bridge/hub.env --name "Smoke-Bot" send --to human "Smoke ping from peers 0.8.85 quickstart!"
 
 # Or start an always-on Coding CLI bot (Claude Code, Codex, agy, Pi, Gemini CLI, OpenCode)
-peers connect --cli auto --env-file ~/.config/peers-bridge/hub.env --name "Coding-CLI-Bot" --setup-mcp
+peers connect --cli auto --env-file ~/.peers-bridge/hub.env --name "Coding-CLI-Bot" --setup-mcp
 ```
 
 Confirm `"Smoke-Bot"` appears online in `/dashboard` and the smoke ping arrives immediately in your chat room.
@@ -113,7 +116,7 @@ All five options work on macOS and Linux from any working directory because the 
 
 | Symptom | Fast Check | Go To Guide |
 | :--- | :--- | :--- |
-| `peers doctor` fails with `401`, `403`, offline host, or SSE hang | Run `peers doctor --env-file ~/.config/peers-bridge/hub.env --json` and match the failing check | [docs/troubleshooting.md](./troubleshooting.md) |
+| `peers doctor` fails with `401`, `403`, offline host, or SSE hang | Run `peers doctor --env-file ~/.peers-bridge/hub.env --json` and match the failing check | [docs/troubleshooting.md](./troubleshooting.md) |
 | Env file permission warning, token leak worry, or Cloudflare Access / DNS-rebinding block | Enforce `chmod 600`, rotate tokens, and verify `PEERS_MCP_ALLOWED_HOSTS` | [docs/security-hardening.md](./security-hardening.md) |
-| Hub unreachable on `127.0.0.1:7899`, LAN, Tailscale Serve, or Cloudflare Tunnel | Confirm `bun broker.remote-hub.ts` or Docker is listening on port `7899` and HTTPS is active | [docs/local-hub.md](./local-hub.md) |
+| Hub unreachable on `127.0.0.1:7899`, LAN, Tailscale Serve, or Cloudflare Tunnel | Confirm `bun scripts/start-hub.ts` or Docker is listening on port `7899` and HTTPS is active | [docs/local-hub.md](./local-hub.md) |
 | `peers: command not found`, SHA-256 checksum failure, or Windows `PATH` issue | Re-run installer with `--dry-run`, verify `~/.local/bin` in `PATH`, or open a new PowerShell window | [docs/install.md](./install.md) |

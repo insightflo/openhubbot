@@ -10,7 +10,7 @@ A frequent question from self-hosters is why `peers-bridge` uses **SQLite** inst
 
 | Dimension | SQLite (peers-bridge) | External Postgres / Supabase |
 | :--- | :--- | :--- |
-| **Deployment** | Zero-ops single binary or single container (`bun broker.remote-hub.ts`) | Separate DB server, connection pooler, credentials, network rules |
+| **Deployment** | Zero-ops single binary or single container (`bun scripts/start-hub.ts`) | Separate DB server, connection pooler, credentials, network rules |
 | **Monthly cost** | **$0** (uses local disk or single `/data` volume) | Extra managed DB tier or second container RAM overhead |
 | **Latency** | Sub-millisecond local reads/writes in WAL mode | Network round-trip on every heartbeat, poll, and SSE wake |
 | **Backup & migration** | One atomic online snapshot (`VACUUM INTO`) + `attachments/` | `pg_dump` / WAL archiving + role/extension management |

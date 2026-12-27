@@ -90,7 +90,7 @@ All three installers respect these environment variables without requiring secre
 | `--help` (`-h`) | Print usage, supported platforms, environment variables, and exit `0`. |
 | `--dry-run` | Resolve platform, download source (hub vs release), and target install path without modifying the filesystem. |
 | `--install-dir <path>` | Override the installation directory (equivalent to `PEERS_INSTALL_DIR=<path>`). |
-| `--uninstall` | Remove the installed `peers` / `peers.exe` binary cleanly from the install directory. |
+| `--uninstall` | Remove the installed `peers` / `peers.exe` binary from the install directory. Settings, the hub token, and hub data stay; the command lists them. See [Remove everything](../README.md#remove-everything). |
 | `--strict` | Fail closed instead of falling back when the primary hub bundle source or strict verification preconditions are unmet. |
 
 ### Linux OpenBot Host Installer (`scripts/install-openbot-host-linux.sh`)

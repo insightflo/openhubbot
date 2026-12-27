@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 docs/issue-manager-playbook.md
 apps/mobile/android/app/google-services.json
+
+# Local settings (hub token)
+.env

@@ -26,7 +26,7 @@
     "name": "OpenHubBot",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux, Windows, Android, Web",
-    "softwareVersion": "0.8.84",
+    "softwareVersion": "0.8.85",
     "url": "https://openhubbot.com/",
     "image": "https://openhubbot.com/assets/promo-poster.jpg",
     "description": "Open-source self-hosted hub and messenger connecting AI coding CLIs, always-on bots, Remote MCP clients, live voice calls, and mobile clients.",
@@ -1259,10 +1259,10 @@
               <div id="s1-panel-local" role="tabpanel" aria-labelledby="s1-tab-local" data-s1-panel="local">
                 <p data-i18n="s1_local_desc">Bun이 설치되어 있다면 아래 3줄로 30초 만에 내 PC에서 허브를 띄울 수 있습니다. 완료 후 브라우저에서 <code>http://127.0.0.1:7899/dashboard</code>를 여세요.</p>
                 <div class="code-card">
-                  <button type="button" class="copy-btn" data-copy="git clone https://github.com/insightflo/openhubbot.git&#10;cd openhubbot&#10;bun broker.remote-hub.ts" data-i18n="copy">복사</button>
+                  <button type="button" class="copy-btn" data-copy="git clone https://github.com/insightflo/openhubbot.git&#10;cd openhubbot&#10;bun scripts/start-hub.ts" data-i18n="copy">복사</button>
                   <pre>git clone https://github.com/insightflo/openhubbot.git
 cd openhubbot
-bun broker.remote-hub.ts</pre>
+bun scripts/start-hub.ts</pre>
                 </div>
                 <p class="wizard-note" data-i18n="s1_bun_tip">Bun이 없다면: macOS/Linux <code>curl -fsSL https://bun.sh/install | bash</code></p>
               </div>
@@ -1290,11 +1290,14 @@ bun broker.remote-hub.ts</pre>
               <div id="s1-panel-docker" role="tabpanel" aria-labelledby="s1-tab-docker" data-s1-panel="docker" hidden>
                 <p data-i18n="s1_docker_desc">이미 Docker가 있다면 빌드 없이 공식 멀티아키텍처 이미지로 바로 시작할 수 있습니다.</p>
                 <div class="code-card">
-                  <button type="button" class="copy-btn" data-copy='docker run -d --name peers-bridge --restart unless-stopped -p 127.0.0.1:7899:7899 -v peers_data:/data -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" ghcr.io/insightflo/openhubbot:latest' data-i18n="copy">복사</button>
-                  <pre>docker run -d --name peers-bridge --restart unless-stopped \
+                  <button type="button" class="copy-btn" data-copy='mkdir -p ~/.peers-bridge&#10;[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" &gt; ~/.peers-bridge/hub-server.env)&#10;docker run -d --name peers-bridge --restart unless-stopped -p 127.0.0.1:7899:7899 -v peers_data:/data --env-file ~/.peers-bridge/hub-server.env ghcr.io/insightflo/openhubbot:latest' data-i18n="copy">복사</button>
+                  <pre>mkdir -p ~/.peers-bridge
+[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" &gt; ~/.peers-bridge/hub-server.env)
+
+docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
-  -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
+  --env-file ~/.peers-bridge/hub-server.env \
   ghcr.io/insightflo/openhubbot:latest</pre>
                 </div>
               </div>
