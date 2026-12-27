@@ -9,6 +9,7 @@ on:
       - services/hubbot-rust/**
       - scripts/hubbot_rsi_suite.py
       - tests/test_hubbot_rsi_suite.py
+      - .bun-version
       - .github/workflows/hubbot-rsi-suite.yml
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - services/hubbot-rust/**
       - scripts/hubbot_rsi_suite.py
       - tests/test_hubbot_rsi_suite.py
+      - .bun-version
       - .github/workflows/hubbot-rsi-suite.yml
   schedule:
     - cron: "0 19 * * *" # 04:00 KST
@@ -46,7 +48,7 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version-file: .bun-version # the production hub's Bun; see AGENTS.md
 
       - name: Build peers-hubbot
         run: cargo build --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
