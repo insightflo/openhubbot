@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="probe-cases-") as tmp:
             path = root / f"{name}-{variant}.db"
             copy(source, path)
             run = subprocess.run(["bun", str(HERE / "probe_cases.ts"), str(path), f"http://127.0.0.1:{port}", str(root / "config.json"), args.zone, at, variant, str(result)],
-                                 env={**env, "PROBE_PICKS_FILE": str(OUT / f"{name}-picks.json")})
+                                 env={**env, "PROBE_PICKS_FILE": str(OUT / f"{name}-picks.json"), "PROBE_T_FILE": str(OUT / f"{name}-T.json")})
             path.unlink()
             print(name, variant, "exit", run.returncode, flush=True)
 
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="probe-cases-") as tmp:
         snaps = [tuple(item.split("=", 1)) for item in args.snap]
         wanted = args.variants.split(",")
         # B and N of a moment share their picks, so they run one after the other. T stands alone.
-        jobs = [(at, source, [v]) for at, source in snaps for v in wanted if v == "T"] + [(at, source, [v for v in ("B", "N") if v in wanted]) for at, source in snaps]
+        jobs = [(at, source, [v]) for at, source in snaps for v in wanted if v in ("T", "H")] + [(at, source, [v for v in ("B", "N") if v in wanted]) for at, source in snaps]
         if "F" in wanted:
             follow(snaps)
         with ThreadPoolExecutor(args.jobs) as pool:

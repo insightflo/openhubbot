@@ -3,6 +3,8 @@
 //   T  today's organization review, as it runs in production
 //   B  the whole board, then each picked item's records once, no tools
 //   N  the whole board, then each picked item read with read-only tools
+//   H  today's review first (its result file, PROBE_T_FILE). What it calls a problem is looked into before anything is done,
+//      and HubBot picks from the rest of the board, which today's review never sees
 //   F  the cases of PROBE_KEYS, each followed on from what HubBot noted about it last time (PROBE_BEFORE)
 // Writes only to the copy. Sends nothing to any bot or person.
 import { Database } from "bun:sqlite";
@@ -10,7 +12,7 @@ import { createOrgCases, type CaseResult, type Round } from "../broker/org_cases
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "../broker/org_corrections";
 import { createOrgReviewModule, ensureOrgReviewSchema } from "../broker/org_review";
 
-const [path, engine, configPath, zone, at, variant, outPath] = process.argv.slice(2) as string[] as [string, string, string, string, string, "T" | "B" | "N" | "F", string];
+const [path, engine, configPath, zone, at, variant, outPath] = process.argv.slice(2) as string[] as [string, string, string, string, string, "T" | "B" | "N" | "F" | "H", string];
 const config = JSON.parse(await Bun.file(configPath).text());
 const HUB = "hubbot";
 const PICKS = Number(process.env.PROBE_PICKS ?? "7");
@@ -110,8 +112,12 @@ if (variant === "T") {
   };
   // B and N look at the same picks, so that only the way of reading differs.
   const picksPath = process.env.PROBE_PICKS_FILE;
-  const picked = variant === "F" ? { open: (process.env.PROBE_KEYS ?? "").split(",").filter((key) => view.lines.some((row) => row.key === key)).map((key) => ({ key, what: "맡은 일을 이어서 봅니다. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지" })), use: { input: 0, cached: 0, output: 0 } } : picksPath && await Bun.file(picksPath).exists() ? JSON.parse(await Bun.file(picksPath).text()) : await cases.pick(PICKS, view);
-  if (picksPath && variant !== "F") await Bun.write(picksPath, JSON.stringify(picked));
+  const today = variant === "H" ? JSON.parse(await Bun.file(process.env.PROBE_T_FILE!).text()) as { signals: string[]; looks: Array<{ cases: Array<{ key: string; answer: Record<string, any> | null }> }> } : null;
+  const found = (today?.looks ?? []).flatMap((look) => look.cases).filter((item) => item.answer?.verdict === "problem")
+    .map((item) => ({ key: item.key, what: `한 번 훑어본 허브봇의 짐작: ${item.answer!.summary} (하려는 일: ${item.answer!.act}). 짐작이 맞는지, 그 일이 맞는 방법인지 확인`, from: "today" }));
+  const rest = today ? await cases.pick(5, view, new Set(today.looks.flatMap((look) => look.cases.map((item) => item.key)))) : null;
+  const picked = rest ? { ...rest, open: [...found, ...rest.open.map((item) => ({ ...item, from: "board" }))] } : variant === "F" ? { open: (process.env.PROBE_KEYS ?? "").split(",").filter((key) => view.lines.some((row) => row.key === key)).map((key) => ({ key, what: "맡은 일을 이어서 봅니다. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지" })), use: { input: 0, cached: 0, output: 0 } } : picksPath && await Bun.file(picksPath).exists() ? JSON.parse(await Bun.file(picksPath).text()) : await cases.pick(PICKS, view);
+  if (picksPath && variant !== "F" && variant !== "H") await Bun.write(picksPath, JSON.stringify(picked));
   const results: CaseResult[] = [];
   for (const item of picked.open) {
     const from = realNow();

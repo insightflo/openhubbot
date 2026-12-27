@@ -289,8 +289,9 @@ export function createOrgCases(deps: CaseDeps) {
   const spent = () => ({ input: 0, cached: 0, output: 0 });
   const add = (sum: { input: number; cached: number; output: number }, round: Round) => { sum.input += round.input; sum.cached += round.cached; sum.output += round.output; };
 
-  /** What deserves a look, most pressing first. */
-  async function pick(max: number, view = board()): Promise<{ open: Array<{ key: string; what: string }>; use: ReturnType<typeof spent>; chars: number; error?: string }> {
+  /** What deserves a look, most pressing first. `skip`: rows that are read anyway. */
+  async function pick(max: number, whole = board(), skip: Set<string> = new Set()): Promise<{ open: Array<{ key: string; what: string }>; use: ReturnType<typeof spent>; chars: number; error?: string }> {
+    const view = { ...whole, lines: whole.lines.filter((row) => !skip.has(row.key)) };
     const body = JSON.stringify({ now: view.now, time_zone: deps.timeZone(), board: view.lines.map((row) => `${row.key} | ${row.line}`), bots: view.bots });
     const round = await deps.ask([{ role: "system", content: PICK_PROMPT.replace("{max}", String(max)) }, { role: "user", content: body }], []);
     const use = spent();
