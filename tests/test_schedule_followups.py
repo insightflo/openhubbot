@@ -299,6 +299,23 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.assertIn("본 구현 착수", items[0][0])
         self.assertIn("한 번 여쭙니다", items[0][1])
 
+    def test_a_waiting_question_goes_first_and_is_taken_back_once_settled(self) -> None:
+        soon, late, task_id = local(days=3), local(days=9), self.new_task()
+        self.look(lambda b: [
+            self.item(b, f"{late} 신청", late, action="ask", title="행사 신청"),
+            self.item(b, f"{soon} 착수", soon, action="ask", title="본 구현 착수", task_id=task_id),
+        ], f"{late} 신청, {soon} 착수")
+        rows = self.sqlite_all("SELECT title, priority FROM hubbot_briefing_items ORDER BY expires_at")
+        self.assertEqual([(title.split(": ")[1], priority) for title, priority in rows], [("본 구현 착수", 10), ("행사 신청", 10)])
+        # The work is closed, and somebody puts the other step on the schedule.
+        self.assertEqual(self.request("PATCH", f"/api/tasks/{task_id}", {"status": "done"})[0], 200)
+        _wait_for(lambda: len(self.briefing()) == 1, description="the settled question to go")
+        status, _ = self.request("POST", "/api/schedules", {
+            "bot_id": self.worker, "theme": "행사", "title": "행사 신청", "why": "신청하기로 함",
+            "scheduled_at": utc(late), "created_by": "human"})
+        self.assertEqual(status, 201)
+        _wait_for(lambda: not self.briefing(), description="the other question to go")
+
     def test_a_flood_of_dates_is_not_registered_blindly(self) -> None:
         times = [local(days=2, hours=hour) for hour in range(16)]
         for start in (0, 8):
@@ -411,7 +428,7 @@ class ScheduleFollowupTests(HubBotOpsTestCase):
         self.look(item("add"), f"{due} 참가", summary="참가하기로 정함")
         self.look(item("ask"), f"{due} 참가", summary="다시 보고")
         self.assertEqual([row["title"] for row in self.slots()], ["대회 참가"])
-        self.assertEqual(len(self.briefing()), 1)
+        _wait_for(lambda: not self.briefing(), description="the decided question to go")
 
     def test_a_label_is_not_put_twice(self) -> None:
         far, due = local(days=60), local(days=9)
