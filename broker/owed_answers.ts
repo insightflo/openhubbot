@@ -353,6 +353,11 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
       && db.query("SELECT 1 FROM messages WHERE id = ? AND from_id = ? AND person_waits = 1").get(questionId, hubBotId) !== null;
   }
 
+  /** True once the person has heard what the bot said on this question, up to `replyId`. */
+  function isTold(questionId: number, replyId: number): boolean {
+    return db.query("SELECT 1 FROM hubbot_owed_answers WHERE question_id = ? AND outcome != '' AND seen_id >= ?").get(questionId, replyId) !== null;
+  }
+
   /** True when the answer to this question reaches the person from here, so its report needs no message of its own. */
   function tellsAnswerOf(questionId: number): boolean {
     return enabled() && isForPerson(questionId);
@@ -371,5 +376,5 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     timer = null;
   }
 
-  return { sweep, isForPerson, tellsAnswerOf, start, stop };
+  return { sweep, isForPerson, isTold, tellsAnswerOf, start, stop };
 }

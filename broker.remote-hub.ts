@@ -25844,6 +25844,7 @@ function hubBotRequestThread(roomId: string, beforeMessageId: number | null) {
       isHuman: isHumanPeerId,
       peerLabel: hubBotPeerLabel,
       isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
+      isTold: (questionId, replyId) => owedAnswers.isTold(questionId, replyId),
     },
     { roomId, beforeMessageId },
   );

@@ -592,3 +592,43 @@ async fn owed_answers_wait_for_the_digestion_of_the_same_bot() {
     assert!(reply.ok, "{reply:?}");
     assert_eq!(reply.message, "구독자는 30명입니다.");
 }
+
+#[tokio::test]
+async fn an_untold_answer_is_passed_on_before_any_tool() {
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("구독자는 30명입니다."))).await;
+    let mut thread = asked_back_thread();
+    thread["asked_bots"][0]["untold"] = json!(true);
+    let (response, _broker) = turn_over_thread("왜 답이 없어", thread, &llm).await;
+    assert_eq!(response.text, "구독자는 30명입니다.");
+    let body: Value = serde_json::from_str(&llm.requests()[0].body).expect("request");
+    assert!(
+        body["tools"].as_array().is_none_or(Vec::is_empty),
+        "nothing to look up before the answer is told"
+    );
+    let last = body["messages"].as_array().expect("messages").last().expect("last");
+    let last = last["content"].to_string();
+    assert!(last.contains("아직 전하지 않은 것입니다"), "{last}");
+    assert!(last.contains("- Hunter: 구독자 30명, 영상 53개 / 수익화 조건은 아직 멉니다"), "{last}");
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_on_a_look_still_gets_its_conclusion() {
+    let calls = AtomicUsize::new(0);
+    let look = "답이 왔는지 바로 확인해 보겠습니다.";
+    let llm = MockHttpServer::start(move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+        // The same look twice ends the tool rounds.
+        0 | 1 => (
+            200,
+            openai_response_tool_with_text(
+                look,
+                &[("read_room_messages", json!({"room_id": "direct:Hunter", "limit": 20}))],
+            ),
+        ),
+        _ => (200, openai_response_text("아직 답이 없습니다.")),
+    })
+    .await;
+    let mut thread = asked_back_thread();
+    thread["bare_follow_up"] = json!(false);
+    let (response, _broker) = turn_over_thread("Hunter 답 왔는지 봐 줘", thread, &llm).await;
+    assert_eq!(response.text, "아직 답이 없습니다.");
+}

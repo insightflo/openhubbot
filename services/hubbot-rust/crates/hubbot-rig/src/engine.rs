@@ -9562,7 +9562,20 @@ impl HubBotEngine {
         let llm = self
             .build_llm_client(&selected_config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
-        let tools = hubbot_chat_tool_definitions(self.extended_tools);
+        // An answer the person still waits for comes before any further look.
+        let untold_answers = (!is_unattended_routine && request.carried_on.is_none())
+            .then(|| {
+                context
+                    .request_thread
+                    .as_ref()?
+                    .untold_answers(&secret_redactor_for_config(&context.config))
+            })
+            .flatten();
+        let tools = if untold_answers.is_some() {
+            Vec::new()
+        } else {
+            hubbot_chat_tool_definitions(self.extended_tools)
+        };
         let telemetry = progress_context.telemetry().clone();
         telemetry.set_heartbeat_config(selected_config.clone());
         let prompt_assembly = self.assemble_checkpoint_prompt(
@@ -9581,6 +9594,7 @@ impl HubBotEngine {
             );
         }
         let mut base_messages = prompt_assembly.messages;
+        base_messages.extend(untold_answers.map(LlmMessage::user));
         let mut base_messages_len = base_messages.len();
         let mut messages = base_messages.clone();
 
@@ -9589,6 +9603,8 @@ impl HubBotEngine {
         let mut denied_count = 0_usize;
         let mut overflow_count = 0_usize;
         let mut last_text = String::new();
+        // Written next to tool calls: it announces a step and concludes nothing.
+        let mut last_text_is_progress = false;
         let mut last_job_id = None;
         let mut seen_read_calls: HashSet<String> = HashSet::new();
         let mut seen_read_results: HashMap<String, String> = HashMap::new();
@@ -9974,6 +9990,7 @@ impl HubBotEngine {
                     // staged, so shipping the header would lie to the user.
                     // The retry below (or synthesis fallback) replaces it.
                     last_text = response.text.clone();
+                    last_text_is_progress = false;
                 }
                 // Deterministic self-correction: the model few-shot-copied
                 // the staged-card boilerplate from history and wrote a fake
@@ -10047,6 +10064,7 @@ impl HubBotEngine {
                 && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
             {
                 last_text = response.text.clone();
+                last_text_is_progress = true;
             }
             // LLM-native intermediate progress: when the model writes a real
             // sentence alongside its tool calls, that exact sentence is the
@@ -11106,6 +11124,12 @@ impl HubBotEngine {
             return Ok(output);
         }
 
+        // The loop ended right after a tool round: its evidence still wants a conclusion.
+        let progress_text = if last_text_is_progress && !executed_tool_details.is_empty() {
+            std::mem::take(&mut last_text)
+        } else {
+            String::new()
+        };
         let mut text = strip_trailing_choice_blocks(&last_text);
         if needs_truncation_retry {
             if let Some(recovered) = run_concise_truncation_retry(
@@ -11196,6 +11220,9 @@ impl HubBotEngine {
                 })?
             {
                 text = recovered;
+            }
+            if text.trim().is_empty() {
+                text = strip_trailing_choice_blocks(&progress_text);
             }
             if text.trim().is_empty() {
                 text = format_tool_summary_fallback(&executed_tool_summaries);

@@ -42,6 +42,8 @@ export interface RequestThreadBot {
   reply: string;
   /** Its newest message since, when that quotes no question. It may be the answer. */
   unquoted: string;
+  /** It said something since, and as far as the hub knows the person has not heard it. */
+  untold: boolean;
 }
 
 export interface RequestThread {
@@ -68,6 +70,8 @@ export interface RequestThreadDeps {
   peerLabel: (peerId: string) => string;
   /** Progress fillers and relayed cards that are not HubBot's own answer. */
   isNoise: (fromId: string, text: string) => boolean;
+  /** Whether the person has this bot's words up to `replyId` on the question. */
+  isTold?: (questionId: number, replyId: number) => boolean;
 }
 
 type Row = { id: number; from_id: string; to_id: string | null; text: string; sent_at: string };
@@ -222,6 +226,7 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
       asked_at: row.sent_at,
       replied_at: quoted[0]?.sent_at ?? null,
       reply: clip([...quoted].reverse().map((item) => item.text).join(" / "), REPLY_MAX_CHARS),
+      untold: Boolean((quoted[0] ?? loose) && !deps.isTold?.(row.id, (quoted[0] ?? loose)!.id)),
       unquoted: loose ? clip(loose.text, REPLY_MAX_CHARS) : "",
     });
   }

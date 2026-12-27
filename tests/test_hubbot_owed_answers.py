@@ -288,7 +288,17 @@ class OwedAnswersTest(HubBotOpsTestCase):
             if bare:
                 bot = thread["asked_bots"][0]
                 self.assertEqual((bot["reply"], bot["unquoted"]), (KPI, "수익화 조건은 아직 멉니다."))
+                self.assertTrue(bot["untold"])
         self.assertTrue(self.request("GET", f"{path}{question}")[1]["thread"]["answer_owed"])
+
+    def test_an_answer_the_person_has_is_not_marked_untold(self) -> None:
+        self.send(from_id=self.human, to_id="hubbot", room_id=ROOM, text="채널 수치 확인해 줘")
+        question = self.ask(self.tube, "구독자 수를 알려 주세요.", 90)
+        self.reply(self.tube, KPI, question)
+        self.wait_told()
+        message = self.send(from_id=self.human, to_id="hubbot", room_id=ROOM, text="??")
+        thread = self.request("GET", f"/api/hubbot/internal/request-thread?room_id={ROOM}&before_id={message}")[1]["thread"]
+        self.assertFalse(thread["asked_bots"][0]["untold"])
 
 
 if __name__ == "__main__":
