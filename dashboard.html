@@ -41119,7 +41119,9 @@ function syncR5StaticLang() {
   if ($('onboardingHubStatus')) {
    const hubStep = computed.steps[0];
    const hubTxt = hubStep.done ? t('허브 연결됨', 'Hub connected') : t('허브 연결 대기 중', 'Waiting for hub');
-   const botTxt = typeof hubBotSnapshot === 'function' && hubBotSnapshot() ? t('허브봇 사용 가능', 'HubBot ready') : t('허브봇 미연결', 'HubBot not available');
+   const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+   const botTxt = !hb ? t('허브봇 미연결', 'HubBot not available')
+    : (hb.online === false ? t('허브봇 꺼짐 · 허브를 bun scripts/start-hub.ts로 켜면 함께 켜져요', 'HubBot is off · start the hub with bun scripts/start-hub.ts to turn it on') : t('허브봇 사용 가능', 'HubBot ready'));
    $('onboardingHubStatus').textContent = hubTxt + ' · ' + botTxt;
    $('onboardingHubStatus').classList.toggle('is-waiting', !hubStep.done);
   }

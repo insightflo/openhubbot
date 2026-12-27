@@ -299,7 +299,7 @@ interface PollMessagesResponse {
 
 const PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? process.env.PORT ?? "7899", 10);
 const HOSTNAME = (process.env.CLAUDE_PEERS_HOST ?? "127.0.0.1").trim() || "127.0.0.1";
-const DB_PATH = process.env.CLAUDE_PEERS_DB ?? `${process.env.HOME}/.claude-peers.db`;
+const DB_PATH = process.env.CLAUDE_PEERS_DB ?? `${process.env.HOME ?? process.env.USERPROFILE ?? "."}/.claude-peers.db`;
 const HUB_TOKEN = process.env.CLAUDE_PEERS_HUB_TOKEN ?? "";
 
 function isLoopbackHost(host: string): boolean {
@@ -1614,7 +1614,7 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
   } catch {
     skillsSummary = null;
   }
-  return buildHubBotSnapshot({
+  const snapshot = buildHubBotSnapshot({
     config,
     mode: config.mode,
     activity: inTurn || jobs.length ? "working" : "idle",
@@ -1632,6 +1632,11 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
     },
     skills: skillsSummary,
   });
+  if (hubBotRuntimeOffline) {
+    snapshot.status = "offline";
+    snapshot.online = false;
+  }
+  return snapshot;
 }
 
 function isHubBotTargetId(toId: unknown): boolean {
@@ -2337,6 +2342,40 @@ async function callRustHubBot<T>(method: string, path: string, body?: unknown, o
     clearTimeout(timer);
     if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
   }
+}
+
+/**
+ * HubBot answers through a separate program (`peers-hubbot`). The hub does not
+ * start it, so it can be missing: say so instead of showing HubBot as ready.
+ * Only a refused connection counts. A slow answer means busy, not stopped.
+ */
+let hubBotRuntimeOffline = false;
+let hubBotRuntimeRefusals = 0;
+
+class HubBotRuntimeOfflineError extends Error {}
+
+function isHubBotRuntimeRefusal(result: RustHubBotCallResult<unknown>): boolean {
+  return !result.ok && result.status === 0
+    && /ECONNREFUSED|ConnectionRefused|Unable to connect|connection refused/i.test(result.error);
+}
+
+function hubBotRuntimeOfflineText(): string {
+  return [
+    "⚠️ 허브봇 프로그램(peers-hubbot)이 꺼져 있어서 답할 수 없어요.",
+    "허브를 켠 컴퓨터에서 허브를 끄고 `bun scripts/start-hub.ts`로 다시 켜면 허브봇도 함께 켜져요. 허브봇을 따로 돌리고 있다면 그 프로그램을 다시 켜 주세요.",
+    "(HubBot is not running. Restart the hub with `bun scripts/start-hub.ts`, or restart your own peers-hubbot service.)",
+  ].join("\n");
+}
+
+async function probeHubBotRuntime(): Promise<void> {
+  const result = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 3_000 });
+  if (!result.ok && !isHubBotRuntimeRefusal(result)) return;
+  hubBotRuntimeRefusals = result.ok ? 0 : hubBotRuntimeRefusals + 1;
+  // Two in a row, so a restart of both services does not flash "offline".
+  const offline = hubBotRuntimeRefusals >= 2;
+  if (offline === hubBotRuntimeOffline) return;
+  hubBotRuntimeOffline = offline;
+  broadcastSnapshot();
 }
 
 /**
@@ -4437,6 +4476,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         }
         failureReason = data && data.ok === true ? "empty_response" : "invalid_response";
       } else if (!rustResult.ok) {
+        if (isHubBotRuntimeRefusal(rustResult)) throw new HubBotRuntimeOfflineError();
         failureReason = rustResult.error;
       } else {
         failureReason = `http_${rustResult.status}`;
@@ -4449,7 +4489,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
     // Never post a stale reply OR a stale timeout fallback for a dead turn.
     if (turn.superseded()) return;
     const message = redactSecrets(error instanceof Error ? error.message : String(error));
-    const fallbackText = `⚠️ 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.\n(${message.slice(0, 160)})`;
+    const fallbackText = error instanceof HubBotRuntimeOfflineError
+      ? hubBotRuntimeOfflineText()
+      : `⚠️ 요청 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.\n(${message.slice(0, 160)})`;
     try {
       const replyId = insertMessageRow(
         HUBBOT_ID,
@@ -28209,6 +28251,13 @@ try {
   /* Completion-report replay must never block broker startup. */
 }
 const stalePeersTimer = setInterval(cleanStalePeers, 30_000);
+// First checks come early so a first-time user does not meet a "ready" HubBot that cannot answer.
+const HUBBOT_RUNTIME_PROBE_MS = envNumber("PEERS_HUBBOT_PROBE_MS", 15_000);
+const hubBotProbeTimers = [
+  setTimeout(() => void probeHubBotRuntime(), 3_000),
+  setTimeout(() => void probeHubBotRuntime(), 5_000),
+  setInterval(() => void probeHubBotRuntime(), HUBBOT_RUNTIME_PROBE_MS),
+];
 // Jobs that were running before this hub restarted.
 void hubBotBackgroundWork.refresh();
 gcAttachments();
@@ -28438,6 +28487,7 @@ function shutdownBroker(): void {
   shuttingDown = true;
   clearInterval(stalePeersTimer);
   clearInterval(gcAttachmentsTimer);
+  for (const timer of hubBotProbeTimers) clearInterval(timer);
   if (hubBotWatchdogTimer) clearInterval(hubBotWatchdogTimer);
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);

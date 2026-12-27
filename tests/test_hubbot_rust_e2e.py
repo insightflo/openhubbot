@@ -1307,8 +1307,10 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         message_id = self.send_to_hubbot(human, "상태 확인 부탁해")
         reply = self.wait_hub_reply(message_id, timeout=20.0)
         text = reply["text"]
-        self.assertIn("⚠️ 요청 처리 중 오류가 발생했습니다", text)
-        self.assertIn("rust sidecar turn failed", text)
+        # It says plainly that HubBot is off and how to start it.
+        self.assertIn("허브봇", text)
+        self.assertIn("bun scripts/start-hub.ts", text)
+        self.assertNotIn("rust sidecar turn failed", text)
         # Secrets are redacted from the surfaced failure reason.
         self.assertNotIn(E2E_API_KEY, text)
         # No TS engine fallback ran: the turn failed before any LLM call.

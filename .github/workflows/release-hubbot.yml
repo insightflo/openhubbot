@@ -1,0 +1,134 @@
+name: Release HubBot
+
+# Builds the HubBot binary that `bun scripts/start-hub.ts` downloads, and
+# attaches it to the GitHub release of a version tag. Each platform builds on
+# its own runner: the binary links SQLite and TLS code written in C.
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/release-hubbot.yml"
+      - "services/hubbot-rust/Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl builds run on any Linux, whatever its glibc.
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, asset: peers-hubbot-linux-amd64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: peers-hubbot-linux-arm64 }
+          - { os: macos-14, target: aarch64-apple-darwin, asset: peers-hubbot-darwin-arm64 }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, asset: peers-hubbot-windows-amd64.exe }
+    defaults:
+      run:
+        shell: bash
+        working-directory: services/hubbot-rust
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          targets: ${{ matrix.target }}
+
+      - name: Install musl compiler
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/hubbot-rust -> target
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --bin peers-hubbot --target "${{ matrix.target }}"
+
+      - name: Start it once and check that it answers
+        env:
+          HUBBOT_BIND_ADDR: 127.0.0.1:17898
+          HUBBOT_DB_PATH: ${{ runner.temp }}/hubbot-smoke.db
+          HUBBOT_BROKER_URL: http://127.0.0.1:9
+        run: |
+          mkdir -p dist
+          suffix=""
+          [[ "${{ matrix.asset }}" == *.exe ]] && suffix=".exe"
+          cp "target/${{ matrix.target }}/release/peers-hubbot${suffix}" "dist/${{ matrix.asset }}"
+          "dist/${{ matrix.asset }}" &
+          pid=$!
+          ok=""
+          for _ in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:17898/health; then ok=1; break; fi
+            sleep 0.5
+          done
+          kill "$pid"
+          test -n "$ok"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: services/hubbot-rust/dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum peers-hubbot-linux-amd64 peers-hubbot-linux-arm64 \
+            peers-hubbot-darwin-arm64 peers-hubbot-windows-amd64.exe > peers-hubbot-checksums.txt
+          cat peers-hubbot-checksums.txt
+
+      # Another workflow may be creating the same release right now.
+      - name: Attach binaries to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --clobber && exit 0
+            else
+              gh release create "$TAG" dist/* --title "peers-bridge ${TAG}" --generate-notes && exit 0
+            fi
+            echo "attempt ${attempt} failed; retrying"
+            sleep 10
+          done
+          exit 1
