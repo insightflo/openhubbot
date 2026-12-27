@@ -54,6 +54,8 @@ const ANSWER_SETTLE_MS = 10 * MINUTE_MS;
 const REPLY_WAIT_MS = DAY_MS;
 /** A bot that says nothing at all this long after HubBot wrote to it counts as silent. */
 const SILENT_MS = 4 * HOUR_MS;
+/** Woken as often as the wake-up allows, a bot has been asked enough: less waiting is needed. */
+const WOKEN_SILENT_MS = 2 * HOUR_MS;
 /** Work moves on after this long. A shorter silence gets a new connection first. */
 const LONG_SILENT_MS = 12 * HOUR_MS;
 /** New words of an owner are read soon, but one busy task is not read again and again. */
@@ -425,7 +427,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
   }
 
   /** HubBot's messages that a bot left without a word to anybody, or null when it spoke since. */
-  function silence(botId: string, nowMs: number, heard = ""): { since: string; messages: MessageRow[] } | null {
+  function silence(botId: string, nowMs: number, heard = "", afterMs = SILENT_MS): { since: string; messages: MessageRow[] } | null {
     const at = (sql: string) => (db.query(sql).get(botId) as { at: string | null }).at ?? "";
     const spoke = [
       heard, at("SELECT MAX(sent_at) AS at FROM messages WHERE from_id = ? AND COALESCE(from_kind, '') != 'system'"),
@@ -433,7 +435,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     ].sort().at(-1)!;
     const messages = (db.query("SELECT * FROM messages WHERE from_id = ? AND to_id = ? AND sent_at > ? AND sent_at > ? ORDER BY id LIMIT 10")
       .all(deps.hubBotId, botId, spoke, iso(nowMs - ROOM_LOOKBACK_MS)) as MessageRow[]).filter((row) => row.text?.trim() && !deps.isNoise(row.from_id, row.text));
-    return messages.length && messages[0]!.sent_at < iso(nowMs - SILENT_MS) ? { since: messages[0]!.sent_at, messages } : null;
+    return messages.length && messages[0]!.sent_at < iso(nowMs - afterMs) ? { since: messages[0]!.sent_at, messages } : null;
   }
 
   /** Open work that nothing carries on: no next step, past its time, or nobody there to do it. */
@@ -459,9 +461,12 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const news = holds.filter((slot) => said.some((word) => word.at > slot.updated_at));
       const stale = holds.filter((slot) => !news.includes(slot) && slot.scheduled_at < iso(nowMs - DAY_MS) && slot.updated_at < iso(nowMs - DAY_MS));
       // A slot that just came up is the wake-up's business.
-      const carried = next !== undefined || series.has(task.id)
+      // Once the wake-up has used up its tries, a later deadline does not carry this step.
+      const woken = open.find((slot) => slot.status === "pending" && slot.scheduled_at <= now
+        && slot.last_wakeup_skip_reason === "max_wakeups_reached" && (slot.last_wakeup_at ?? now) < iso(nowMs - HOUR_MS));
+      const carried = !woken && (next !== undefined || series.has(task.id)
         || open.some((slot) => slot.status === "hold" ? !news.includes(slot) && !stale.includes(slot)
-          : slot.status !== "pending" || slot.scheduled_at > iso(nowMs - DAY_MS));
+          : slot.status !== "pending" || slot.scheduled_at > iso(nowMs - DAY_MS)));
       const updates = parseList(task.updates_json) as Array<{ at?: string; by?: string; kind?: string; text?: string }>;
       const lastWord = updates.filter((entry) => entry.by !== undefined && owners.includes(entry.by) && entry.at)
         .map((entry) => entry.at!).sort().at(-1) ?? task.created_at;
@@ -477,6 +482,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         && (slot.last_wakeup_at ?? "") < iso(nowMs - 2 * HOUR_MS));
       if (late) {
         seen.push(`예정 시각 ${localTime(late.scheduled_at)}에서 하루 넘게 지났는데 일정이 그대로임(깨운 횟수 ${late.wakeup_count})`);
+        rank = 1;
+      } else if (woken) {
+        seen.push(`일정 “${text(woken.title, 60)}”의 때(${localTime(woken.scheduled_at)})가 되어 ${woken.wakeup_count}번 깨웠지만 그대로임`);
         rank = 1;
       }
       // HubBot's own future slot is an owner and a next step.
@@ -499,13 +507,13 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         }
       } else if (stale.length && !next) {
         seen.push(`보류한 일정의 시각 ${localTime(stale[0]!.scheduled_at)}이 하루 넘게 지남. 보류할 까닭이 아직 있는지 볼 차례`);
-      } else if (!carried && idleMs >= settings.stalledMs && !working) {
+      } else if (!carried && !woken && idleMs >= settings.stalledMs && !working) {
         seen.push(`다음 단계나 날짜가 없고 담당의 마지막 말이 ${localTime(lastWord)}임`);
       }
       const soon = task.due_at !== null && task.due_at > now && task.due_at < iso(nowMs + DAY_MS);
       const quiet = !carried || soon ? workers.flatMap((bot) => {
         const spoke = said.filter((word) => word.by === bot.id).at(-1)?.at;
-        const found = bot.working ? null : silence(bot.id, nowMs, spoke);
+        const found = bot.working ? null : silence(bot.id, nowMs, spoke, woken?.bot_id === bot.id ? WOKEN_SILENT_MS : SILENT_MS);
         return found ? [{ bot, ...found }] : [];
       }) : [];
       // With others still on it, one short silence is no trouble yet.
@@ -552,7 +560,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
         }
       }
       out.push({
-        key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}`, again: 24, seen,
+        key: `task:${task.id}`, area, title: text(task.title, 120), rank, fingerprint: `${lastWord}|${open.length}${woken ? `|woken ${woken.id}` : ""}`, again: 24, seen,
         offers, news: said.at(-1)?.at, ...(soon ? { within: SOON_HOURS } : silent.length ? { within: SILENT_HOURS } : {}),
         records: () => ({
           made_by: task.auto_created === 1 ? "허브봇" : "대표님",

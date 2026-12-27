@@ -337,6 +337,22 @@ class OrgCorrectionTests(OrgReviewCase):
         self.correction("watching", act="reconnect")
         self.assertEqual([item["act"] for item in self.case(f"task:{task_id}")["can_fix"]], ["reconnect"])
 
+    def test_a_slot_nobody_woke_up_for_is_seen_behind_a_later_deadline(self) -> None:
+        task_id = self.task(hours=9)
+        self.said(task_id, "신청을 마쳤고 다음 단계는 문제 확인입니다", ago(hours=8))
+        self.slot(task_id, "pending", ahead(hours=150), ago(hours=8))
+        due = self.slot(task_id, "pending", ago(hours=3), ago(hours=8))
+        self.say(self.worker, "hubbot", "공개되면 확인하겠습니다", ago(hours=5))
+        for back in (3, 2.5, 2):
+            self.say("hubbot", self.worker, "예정된 일정의 때가 되었습니다. 진행해 주세요.", ago(hours=back))
+        self.sqlite_exec("UPDATE bot_schedules SET wakeup_count = 3, last_wakeup_at = ?, last_wakeup_skip_reason = 'max_wakeups_reached' WHERE id = ?", (ago(hours=2), due))
+        self.engine.answer = lambda case: fix(case, "reconnect")
+        self.begin()
+        self.correction("watching", act="reconnect")
+        case = self.case(f"task:{task_id}")
+        self.assertIn("3번 깨웠지만 그대로임", " ".join(case["seen"]))
+        self.assertEqual([item["act"] for item in case["can_fix"]], ["reconnect"])
+
     def test_a_case_that_waits_is_read_again_when_its_owner_reports(self) -> None:
         task_id = self.task()
         key = f"task:{task_id}"
