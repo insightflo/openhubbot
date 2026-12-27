@@ -1152,7 +1152,7 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       const task = db.query("SELECT title, description FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description"> | null;
       const slots = (db.query("SELECT id, title, why, details FROM bot_schedules WHERE task_id = ? AND status != 'done'").all(offer.taskId) as SlotRow[])
         .filter((slot) => move || slot.id === offer.slotId);
-      const all = [task?.title, task?.description, ...slots.flatMap((slot) => [slot.title, slot.why, slot.details]), answer.message, answer.cause].filter(Boolean).join("\n");
+      const all = [task?.title, task?.description, ...slots.flatMap((slot) => [slot.title, slot.why, slot.details]), answer.message, move ? answer.doneWhen : answer.cause].filter(Boolean).join("\n");
       if (!task || deps.redact(all) !== all || !await deps.mayGoAhead(`${CORRECTION_LABEL[offer.act]}: ${clip(task.title, 120)}`, all).catch(() => false)) return "person";
     }
     const about = move ? db.query("SELECT title, description, due_at FROM tasks WHERE id = ?").get(offer.taskId) as Pick<TaskRow, "title" | "description" | "due_at"> : null;
@@ -1236,9 +1236,13 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
       opened_at: wasProblem ? row!.opened_at : now, ...(slipped ? { fixed_at: "", told_at: "", message_id: null } : {}),
     };
     if (answer.act !== "ask_bot" || slips > 1) {
-      // A correction that could not be made is a question for the person.
-      tell(item, answer, found, nowMs, answer.act !== "tell" || slips > 1,
-        slipped ? "고쳤던 일이 다시 나타났습니다." : answer.offer ? `${CORRECTION_LABEL[answer.offer.act]}: 대표님이 정하실 일이라 아직 하지 않았습니다. 할까요?` : "");
+      // A correction that could not be made is a question for the person. Its
+      // summary may speak as if it had been, so the question is worded here.
+      const { offer } = answer;
+      const next = offer?.act === "reassign" ? deps.corrections.successors().find((bot) => bot.id === answer.botId) : undefined;
+      const ask = offer ? `${text(answer.cause, 140)} ${next ? `${next.name}에게 넘길까요?` : `${CORRECTION_LABEL[offer.act]}, 할까요?`} 아직 바꾸지 않았습니다.` : "";
+      tell(item, ask ? { ...answer, summary: ask } : answer, found, nowMs, answer.act !== "tell" || slips > 1,
+        slipped ? "고쳤던 일이 다시 나타났습니다." : "");
       return false;
     }
     if (tries >= MAX_TRIES) {

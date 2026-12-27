@@ -307,7 +307,7 @@ class OrgCorrectionTests(OrgReviewCase):
         self.assertEqual((self.corrections(), self.owners(task_id)[-1]), (0, self.worker))
         self.assertEqual(self.sent(self.other), [])
         told = _wait_for(self.briefing, description="the question")
-        self.assertIn("정하실 일", told[0][2])
+        self.assertIn("Helper에게 넘길까요? 아직 바꾸지 않았습니다", told[0][2])
 
     def test_nothing_moves_to_a_bot_that_is_not_there(self) -> None:
         task_id = self.silent_owner()
