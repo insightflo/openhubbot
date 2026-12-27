@@ -63,6 +63,26 @@ append-only.
 - **The runtime adapters keep working.** Changes to shared code paths are expected to
   keep the OpenBot, Hermes, and Claude Code bridges functional.
 
+## Bringing in outside code
+
+Use the first way that fits:
+
+1. **Package** (the default): a library with released versions. Commit its lock file
+   (`Cargo.lock`, `go.sum`, `pubspec.lock`) and build from it, for example with
+   `cargo build --locked`. Update versions on purpose, with `cargo update -p <crate>`,
+   not as a side effect of another change.
+2. **Sync**: configuration, templates, or documents whose original lives elsewhere. Copies
+   go one way, so change the original and never the copy.
+3. **Subtree**: code we must change here while still taking upstream updates. Use
+   `git subtree add` and `git subtree pull` with `--squash`.
+4. **Submodule**: only when the outside repository has to stay separate and is changed
+   together with this one. It adds a step to every clone and image build.
+
+When you copy, adapt, or closely follow outside code, add it to
+[THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) in the same pull request: source URL,
+the full upstream commit you worked from, affected files, and the original license notice.
+If the commit is not known, write "not recorded" instead of guessing.
+
 ## Style
 
 - Python: standard library only for `peers_client.py` and the bridge scripts, no new

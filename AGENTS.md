@@ -16,6 +16,7 @@
 
 <!-- dgate:end -->
 - **TODO 위치 등록**: `TODO.md` · `.sdd/`(`sdd-tool` 최초 진행 태스크) · `.todo-flow/`(`todo-flow` 후속 트랙)는 자동 감지된다. 그 외 위치에 프로젝트 TODO 파일을 새로 만들거나 옮겼으면 `dg todo-location <위치규칙> --repo <루트>`로 등록한다(웹 대시보드 할 일 패널이 바로 읽음). 이미 등록된 저장소는 규칙을 덮어쓰지 말고 그 위치에 만든다.
+- **외부 코드 가져오기**: 패키지·싱크·서브트리·서브모듈 중 무엇을 쓸지와 원본 커밋 기록은 `CONTRIBUTING.md`의 "Bringing in outside code"를 따른다.
 
 ## 프로젝트 전용 품질 게이트 (UI Gate · Architecture Gate — 필수)
 

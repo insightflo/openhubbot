@@ -6,6 +6,20 @@ Releases up to and including `v0.1.0` were published under the PolyForm Noncomme
 
 It includes modified portions of the following third-party open-source software, whose original copyright notices and license terms are preserved below.
 
+## Upstream versions
+
+Each new entry names the upstream commit it was taken from (see [CONTRIBUTING.md](./CONTRIBUTING.md#bringing-in-outside-code)). Entries made before that rule have no recorded commit. For those, the table gives only the commit in this repository where this file first listed the source, which is not proof of the upstream version.
+
+| Source | Upstream commit or version | First listed here |
+| :--- | :--- | :--- |
+| claude-peers-mcp | not recorded | `8969b6b9` (2026-12-04) |
+| OpenMausBot | not recorded | `cae7700d` (2026-12-11) |
+| pstack, NeverStuck, MISTOLOGY, RRSI | not recorded | `36a1b227` (2026-12-12) |
+| rig (`rig-core`, `rig-typesafeai`) | pinned in `services/hubbot-rust/Cargo.lock` | `81f2ebff` (2026-12-13) |
+| OpenRustBot | not recorded | `aecefe14` (2026-12-18) |
+| FreeHand | not recorded | `b3d7b512` (2026-12-18) |
+| omega | not recorded | `4ac7f5c2` (2026-12-25) |
+
 ---
 
 ## claude-peers-mcp

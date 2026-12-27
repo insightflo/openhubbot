@@ -43,7 +43,7 @@ jobs:
           workspaces: "peers_bridge/services/hubbot-rust -> target"
 
       - name: Build peers-hubbot binary
-        run: cargo build --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
+        run: cargo build --locked --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
 
       - name: Install linkedom for web DOM behavior tests
         run: bun install -g linkedom && test -d "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/linkedom"
