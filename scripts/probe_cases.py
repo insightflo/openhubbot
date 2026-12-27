@@ -18,6 +18,7 @@ ap.add_argument("--snap", action="append", required=True)
 ap.add_argument("--variants", default="T,B,N")
 ap.add_argument("--jobs", type=int, default=2)
 ap.add_argument("--config")
+ap.add_argument("--keys", default="", help="cases to follow with variant F, comma separated")
 args = ap.parse_args()
 HERE = Path(__file__).resolve().parent
 OUT = Path(args.out); OUT.mkdir(parents=True, exist_ok=True)
@@ -46,6 +47,19 @@ with tempfile.TemporaryDirectory(prefix="probe-cases-") as tmp:
                HUBBOT_DB_PATH=str(root / "rust.db"), PROBE_TOKEN=token)
     engine = subprocess.Popen([args.bin], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def follow(snaps: list[tuple[str, str]]) -> None:
+        before = None
+        for at, source in snaps:
+            name = at.replace(":", "").replace("-", "")[:13]
+            result = OUT / f"{name}-F.json"
+            path = root / f"{name}-F.db"
+            copy(source, path)
+            run = subprocess.run(["bun", str(HERE / "probe_cases.ts"), str(path), f"http://127.0.0.1:{port}", str(root / "config.json"), args.zone, at, "F", str(result)],
+                                 env={**env, "PROBE_KEYS": args.keys, **({"PROBE_BEFORE": str(before)} if before else {})})
+            path.unlink()
+            print(name, "F", "exit", run.returncode, flush=True)
+            before = result
+
     def moment(job: tuple[str, str, list[str]]) -> None:
         at, source, variants = job
         name = at.replace(":", "").replace("-", "")[:13]
@@ -70,6 +84,8 @@ with tempfile.TemporaryDirectory(prefix="probe-cases-") as tmp:
         wanted = args.variants.split(",")
         # B and N of a moment share their picks, so they run one after the other. T stands alone.
         jobs = [(at, source, [v]) for at, source in snaps for v in wanted if v == "T"] + [(at, source, [v for v in ("B", "N") if v in wanted]) for at, source in snaps]
+        if "F" in wanted:
+            follow(snaps)
         with ThreadPoolExecutor(args.jobs) as pool:
             list(pool.map(moment, [job for job in jobs if job[2]]))
     finally:

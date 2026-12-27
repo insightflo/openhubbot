@@ -3,13 +3,14 @@
 //   T  today's organization review, as it runs in production
 //   B  the whole board, then each picked item's records once, no tools
 //   N  the whole board, then each picked item read with read-only tools
+//   F  the cases of PROBE_KEYS, each followed on from what HubBot noted about it last time (PROBE_BEFORE)
 // Writes only to the copy. Sends nothing to any bot or person.
 import { Database } from "bun:sqlite";
 import { createOrgCases, type CaseResult, type Round } from "../broker/org_cases";
 import { createOrgCorrections, ensureOrgCorrectionsSchema } from "../broker/org_corrections";
 import { createOrgReviewModule, ensureOrgReviewSchema } from "../broker/org_review";
 
-const [path, engine, configPath, zone, at, variant, outPath] = process.argv.slice(2) as string[] as [string, string, string, string, string, "T" | "B" | "N", string];
+const [path, engine, configPath, zone, at, variant, outPath] = process.argv.slice(2) as string[] as [string, string, string, string, string, "T" | "B" | "N" | "F", string];
 const config = JSON.parse(await Bun.file(configPath).text());
 const HUB = "hubbot";
 const PICKS = Number(process.env.PROBE_PICKS ?? "7");
@@ -100,14 +101,21 @@ if (variant === "T") {
     },
   });
   const view = cases.board();
+  const earlier: CaseResult[] = process.env.PROBE_BEFORE ? JSON.parse(await Bun.file(process.env.PROBE_BEFORE).text()).results : [];
+  const wasAt = process.env.PROBE_BEFORE ? JSON.parse(await Bun.file(process.env.PROBE_BEFORE).text()).at : "";
+  const noted = (key: string): string | undefined => {
+    const last = earlier.find((row) => row.key === key)?.conclusion;
+    return last ? [`본 때: ${new Date(Date.parse(wasAt) + 9 * 3_600_000).toISOString().slice(5, 16).replace("T", " ")}`, `판단: ${last.verdict}. ${last.cause}`, `하기로 한 일: ${last.act}${last.bot_id ? ` (${label.get(last.bot_id) ?? last.bot_id})` : ""}${last.message ? ` “${last.message}”` : ""}. 실제로 했는지는 기록에서 확인할 것`,
+      `끝난 기준: ${last.done_when}`, `찾아본 것: ${last.checked}`, last.missing ? `아직 모르는 것: ${last.missing}` : ""].filter(Boolean).join("\n") : undefined;
+  };
   // B and N look at the same picks, so that only the way of reading differs.
   const picksPath = process.env.PROBE_PICKS_FILE;
-  const picked = picksPath && await Bun.file(picksPath).exists() ? JSON.parse(await Bun.file(picksPath).text()) : await cases.pick(PICKS, view);
-  if (picksPath) await Bun.write(picksPath, JSON.stringify(picked));
+  const picked = variant === "F" ? { open: (process.env.PROBE_KEYS ?? "").split(",").filter((key) => view.lines.some((row) => row.key === key)).map((key) => ({ key, what: "맡은 일을 이어서 봅니다. 끝난 기준이 이루어졌는지, 아니면 다음에 무엇을 할지" })), use: { input: 0, cached: 0, output: 0 } } : picksPath && await Bun.file(picksPath).exists() ? JSON.parse(await Bun.file(picksPath).text()) : await cases.pick(PICKS, view);
+  if (picksPath && variant !== "F") await Bun.write(picksPath, JSON.stringify(picked));
   const results: CaseResult[] = [];
   for (const item of picked.open) {
     const from = realNow();
-    const result = await cases.investigate(item, { tools: variant === "N", bots: view.bots });
+    const result = await cases.investigate(item, { tools: variant !== "B", bots: view.bots, before: noted(item.key) });
     results.push(result);
     console.error(at, variant, item.key, result.conclusion?.verdict ?? result.error, `${result.rounds}r ${Math.round((realNow() - from) / 1000)}s`);
   }
