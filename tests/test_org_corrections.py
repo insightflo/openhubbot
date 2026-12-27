@@ -272,6 +272,18 @@ class OrgCorrectionTests(OrgReviewCase):
         self.later(4)
         self.assertIn("새 담당", self.correction("held")["outcome"])
 
+    def test_only_the_share_of_the_silent_one_moves(self) -> None:
+        third = self.create_peer("Third")
+        task_id = self.silent_owner()
+        self.sqlite_exec("UPDATE tasks SET assignees_json = ? WHERE id = ?", (json.dumps([self.worker, third]), task_id))
+        self.say(third, "hubbot", "제 몫은 진행 중입니다", ago(hours=1))
+        self.engine.answer = lambda case: fix(case, "reassign", bot_id=self.other, message="채널 기준 수치를 오늘 안에 정리해 주세요.")
+        self.begin()
+        self.correction("watching", act="reassign")
+        self.assertIn("담당 중 Worker", " ".join(self.case(f"task:{task_id}")["seen"]))
+        owners = self.owners(task_id)
+        self.assertEqual((third in owners, self.other in owners, self.worker in owners), (True, True, False))
+
     def test_a_new_owner_that_is_silent_too_comes_back(self) -> None:
         task_id = self.silent_owner()
         self.engine.answer = lambda case: fix(case, "reassign", bot_id=self.other, message="이어서 정리해 주세요.")

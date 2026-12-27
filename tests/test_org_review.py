@@ -360,7 +360,7 @@ class OrgReviewTests(OrgReviewCase):
         before = next(case for case in self.engine.cases() if "before" in case)["before"]
         self.assertEqual([item["text"] for item in before["answers"]], ["내일 10시에 측정합니다"])
         self.assertGreater(fixed["next_at"], ago(days=-6))
-        self.assertIn(("digest", "고쳐짐: 성능 평가"), [item[:2] for item in self.briefing()])
+        _wait_for(lambda: ("digest", "고쳐짐: 성능 평가") in [item[:2] for item in self.briefing()], description="the good news")
         # It slipped back: opened again once, and the second time a person decides.
         self.engine.answer = lambda case: problem(case, bot_id=self.worker)
         self.make_due(key)
