@@ -399,7 +399,8 @@ class OrgCorrectionTests(OrgReviewCase):
         task_id, _ = self.slept_through()
         self.sqlite_exec("INSERT INTO org_review_cases (key, area, title, state, fingerprint, next_at, looked_at, opened_at) VALUES (?, 'progress', '야간 배치 정리', 'fine', 'old', ?, ?, ?)",
                          (f"task:{task_id}", ahead(hours=20), ago(hours=1), ago(hours=1)))
-        self.engine.answer = lambda case: fix(case, "reconnect")
+        # The case says which task it is, so an answer without its number counts too.
+        self.engine.answer = lambda case: {key: value for key, value in fix(case, "reconnect").items() if key not in ("task_id", "slot_id")}
         self.begin()
         self.correction("watching", act="reconnect")
 

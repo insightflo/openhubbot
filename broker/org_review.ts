@@ -1080,8 +1080,9 @@ export function createOrgReviewModule(deps: OrgReviewDeps) {
     if (verdict !== "fine" && verdict !== "waiting" && verdict !== "problem") return null;
     const line = (value: unknown, max: number) => text(typeof value === "string" ? value : "", max);
     const quote = typeof row.quote === "string" ? row.quote.replace(/\s+/g, " ").trim() : "";
-    const offer = verdict !== "problem" ? null : item.offers.find((one) => one.act === act && one.taskId === Number(row.task_id)
-      && (one.slotId === undefined || one.slotId === Number(row.slot_id))
+    // The case holds one offer of a kind. A number left out is no doubt about which, a wrong one is.
+    const same = (id: unknown, of: number | undefined) => id === undefined || id === null || of === undefined || Number(id) === of;
+    const offer = verdict !== "problem" ? null : item.offers.find((one) => one.act === act && same(row.task_id, one.taskId) && same(row.slot_id, one.slotId)
       // Finishing or resuming rests on the words of whoever may say so, never on HubBot's own.
       && (one.words === undefined || saysSo(one.words.map((word) => deps.redact(word)), quote, one.act === "close_task"))) ?? null;
     // Without good grounds nothing is changed, and nobody is troubled either: it is read again later.
