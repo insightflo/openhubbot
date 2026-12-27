@@ -5954,11 +5954,9 @@ fn action_summary_plain(
             "{}에게 메시지를 보냅니다: {}{}",
             peer_label_for(bot_id, peers),
             clip_chars(text, 80),
-            if file_message_id.is_some() {
-                " (첨부 파일 포함)"
-            } else {
-                ""
-            }
+            file_message_id.map_or_else(String::new, |id| format!(
+                " (메시지 #{id}의 첨부 파일 포함)"
+            ))
         ),
         HubBotAction::ShareFiles { .. } => "파일을 이 대화방에 붙입니다".to_owned(),
         HubBotAction::BroadcastMessage {

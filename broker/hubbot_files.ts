@@ -102,12 +102,11 @@ export interface HubBotFileDeps {
   /** The person an unnamed "dashboard" operator stands for. */
   primaryHumanId: () => string;
   parse: (json: string | null) => FileRef[];
+  /** Room whose request a bot's message to HubBot answers, read from HubBot's own question. */
+  answeredRoom: (message: { id: number; from_id: string; reply_to_id: number | null }) => string | null;
   /** False once the stored file was cleaned up. */
   exists: (id: string) => boolean;
 }
-
-/** How long after HubBot asked a bot its unquoted answer still counts as one. */
-const ANSWER_WINDOW_MS = 2 * 60 * 60_000;
 
 interface SourceRow {
   id: number;
@@ -115,7 +114,6 @@ interface SourceRow {
   to_id: string;
   room_id: string | null;
   reply_to_id: number | null;
-  sent_at: string;
   attachments: string | null;
 }
 
@@ -133,7 +131,7 @@ function sourceRows(deps: HubBotFileDeps, raw: unknown): SourceRow[] {
     throw new HubBotFileError("invalid_request", `message_ids에는 파일이 달린 메시지 번호를 1~${MAX_SOURCE_MESSAGES}개 넣어 주세요.`);
   }
   const rows = ids.map((id) => deps.db.query(
-    "SELECT id, from_id, to_id, room_id, reply_to_id, sent_at, attachments FROM messages WHERE id = ?",
+    "SELECT id, from_id, to_id, room_id, reply_to_id, attachments FROM messages WHERE id = ?",
   ).get(id) as SourceRow | null);
   const missing = ids.filter((_, index) => !rows[index]);
   if (missing.length) {
@@ -181,17 +179,9 @@ function isSomeoneElses(deps: HubBotFileDeps, row: SourceRow, requesterId: strin
   return [row.from_id, row.to_id].some((id) => deps.isHuman(id) && !samePerson(deps, id, requesterId));
 }
 
-/**
- * True when a bot's message to HubBot answers what HubBot asked it for `roomId`.
- * Read from HubBot's own question: what a bot says about its origin proves nothing.
- */
+/** What a bot says about its origin proves nothing: only HubBot's own question does. */
 function answersRoom(deps: HubBotFileDeps, row: SourceRow, roomId: string): boolean {
-  if (row.to_id !== deps.hubBotId || deps.isHuman(row.from_id)) return false;
-  const since = new Date(Date.parse(row.sent_at) - ANSWER_WINDOW_MS).toISOString();
-  return Boolean(deps.db.query(
-    `SELECT 1 FROM messages
-     WHERE from_id = ? AND to_id = ? AND source_room_id = ? AND id < ? AND (id = ? OR sent_at >= ?) LIMIT 1`,
-  ).get(deps.hubBotId, row.from_id, roomId, row.id, row.reply_to_id ?? 0, since));
+  return row.to_id === deps.hubBotId && !deps.isHuman(row.from_id) && deps.answeredRoom(row) === roomId;
 }
 
 function mayShow(deps: HubBotFileDeps, row: SourceRow, roomId: string, requesterId: string): boolean {

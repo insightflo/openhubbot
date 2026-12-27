@@ -5997,7 +5997,7 @@ async fn hand_over_report_files(broker: &BrokerClient, room_id: &str, report_ids
     if let Err(error) = shared {
         tracing::warn!(%error, room = %room_id, "files of a bot report could not be handed over");
         let why = crate::tools::file_refusal(&error)
-            .filter(|refusal| refusal.data["reason"] == "expired")
+            .filter(|refusal| refusal.data["reason"] != "not_allowed")
             .map_or_else(
                 || {
                     "봇이 보낸 파일을 이 방에 붙이지 못했습니다. 그 봇의 1:1 대화방에서 열어 주세요."

@@ -3923,6 +3923,7 @@ function hubBotFileDeps(): HubBotFileDeps {
     isHuman: isHumanPeerId,
     primaryHumanId: () => resolvePrimaryHumanRecipient().id,
     parse: parseAttachments,
+    answeredRoom: (message) => recoverHubBotOrigin(message.from_id, message.reply_to_id, message.id)?.roomId ?? null,
     exists: (id) => Boolean(selectAttachment.get(id)) && existsSync(attachmentPath(id)),
   };
 }

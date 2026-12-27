@@ -150,6 +150,14 @@ class HubBotFilesTests(unittest.TestCase):
         self.assertEqual(self._req("POST", SHARE, {**report, "room_id": ROOM})[0], 403)
 
         self._send("hubbot", self.maker, "표를 보내 주세요", [], source_room_id=group)
+        elsewhere = self._send("hubbot", self.maker, "다른 일입니다", [], source_room_id=ROOM)
+        # Quoting one question answers that one only, and without a quote it is the newest.
+        for quote in ({"reply_to_id": elsewhere}, {}):
+            other = self._send(self.maker, "hubbot", f"다른 답 {len(quote)}", [self._upload("other.pdf")], **quote)
+            self.assertEqual(self._req("POST", SHARE, {**report, "message_ids": [other]})[0], 403)
+            self.assertEqual(self._share([other], 403, room_id=group)["error"], "not_allowed")
+
+        self._send("hubbot", self.maker, "표를 다시 보내 주세요", [], source_room_id=group)
         asked = self._send(self.maker, "hubbot", "여기 있습니다", [self._upload("table.pdf")])
         status, shared = self._req("POST", SHARE, {**report, "message_ids": [asked]})
         self.assertEqual((status, shared["count"]), (201, 1))
