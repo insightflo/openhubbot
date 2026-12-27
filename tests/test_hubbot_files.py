@@ -26,6 +26,7 @@ class HubBotFilesTests(unittest.TestCase):
     _harness = routing.HubBotRoomRouting239Tests
     _req = _harness._req
     _sql = _harness._sql
+    _start = _harness._start
     _stop = _harness._stop
     _create_human = _harness._create_human
     _create_bot = _harness._create_bot
@@ -197,6 +198,22 @@ class HubBotFilesTests(unittest.TestCase):
         # Not a report to HubBot: this path has no person behind it.
         status, refused = self._req("POST", SHARE, {**body, "message_ids": [self._samples(4)]})
         self.assertEqual((status, refused["error"]), (403, "not_allowed"))
+
+    def test_a_question_is_still_the_persons_after_the_hub_restarts(self) -> None:
+        asked = self._send("hubbot", self.maker, "샘플을 보내 주세요", [], source_room_id=ROOM)
+        report = self._send(self.maker, "hubbot", "여기 있습니다", [self._upload("a.mp3")], reply_to_id=asked)
+        # Earlier starts already relabelled this one; a schedule wake is a system note for good.
+        before = self._send("hubbot", self.other, "표를 보내 주세요", [], source_room_id=ROOM)
+        wake = self._send("hubbot", self.other, "일정 시간입니다", [])
+        self._sql("UPDATE messages SET from_kind = 'system' WHERE id IN (?, ?)", (before, wake))
+        self._stop()
+        self._start()
+        kinds = dict(self._sql("SELECT id, from_kind FROM messages WHERE from_id = 'hubbot'"))
+        self.assertEqual(kinds, {asked: "peer", before: "peer", wake: "system"})
+
+        late = self._send(self.other, "hubbot", "표입니다", [self._upload("late.pdf")], reply_to_id=before)
+        status, shared = self._req("POST", SHARE, {"message_ids": [report, late], "room_id": ROOM, "report": True})
+        self.assertEqual((status, shared.get("count")), (201, 2), shared)
 
     def test_a_report_the_engine_cannot_take_keeps_its_files(self) -> None:
         self._send("hubbot", self.maker, "표를 보내 주세요", [], source_room_id=ROOM)

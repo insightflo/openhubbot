@@ -6648,7 +6648,16 @@ const migrateAliases = db.transaction(() => {
   db.run(`
     UPDATE messages
     SET from_kind = 'system'
-    WHERE NOT EXISTS (SELECT 1 FROM peers WHERE peers.id = messages.from_id)
+    WHERE from_id != '${HUBBOT_ID}'
+      AND NOT EXISTS (SELECT 1 FROM peers WHERE peers.id = messages.from_id)
+  `);
+  // HubBot has no `peers` row, so every start used to turn its earlier questions into
+  // system notes, and a bot's answer to one lost the room it was asked for. A question
+  // is known by that room; schedule wakes carry none and stay system.
+  db.run(`
+    UPDATE messages
+    SET from_kind = 'peer'
+    WHERE from_id = '${HUBBOT_ID}' AND from_kind = 'system' AND source_room_id IS NOT NULL
   `);
   db.run("DROP INDEX IF EXISTS idx_peers_alias_nocase");
   const peers = db
