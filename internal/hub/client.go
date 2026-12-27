@@ -680,9 +680,11 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 	if issuePeerToken {
 		payload["issue_peer_token"] = true
 	}
+	resumable := c.addResumeTicket(payload)
 	var res struct {
 		ID        string `json:"id"`
 		PeerToken string `json:"peer_token"`
+		ResumeKey string `json:"resume_key"`
 	}
 	err := c.JSON(ctx, "POST", "/register", payload, &res)
 	if err != nil && IsHTTPStatus(err, 409) {
@@ -713,6 +715,11 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 	}
 	if err := c.SavePeerID(res.ID); err != nil {
 		return "", err
+	}
+	if resumable && res.ResumeKey != "" {
+		if err := c.saveResumeTicket(res.ID, res.ResumeKey); err != nil {
+			return "", err
+		}
 	}
 	return res.ID, nil
 }

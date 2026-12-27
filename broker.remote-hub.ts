@@ -39,6 +39,7 @@ import {
   type NotifyMode,
 } from "./broker/notify_policy";
 import { createPeerTokensModule, isPeerTokenAllowedRoute, type PeerTokenCaller } from "./broker/peer_tokens";
+import { createPeerResumeModule } from "./broker/peer_resume";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
 import { createInferredActivity } from "./broker/inferred_activity";
 import { createInspectorModule, sanitizeTracePayload, setVaultTraceSecretProvider } from "./broker/inspector";
@@ -450,6 +451,8 @@ const peerTokens = createPeerTokensModule({
     return row ? (row.role ?? "") : null;
   },
 });
+// Resume keys (broker/peer_resume.ts): a restarted temporary bot returns as itself.
+const peerResume = createPeerResumeModule({ db, hubId: "default" });
 /** Label of the token `/register` auto-issues for `issue_peer_token: true`. */
 const REGISTER_BOOTSTRAP_TOKEN_LABEL = "register-bootstrap";
 // HttpOnly dashboard session cookie (broker/sse_cookie.ts).
@@ -18140,6 +18143,9 @@ type RegisterWithAliasRequest = RegisterRequest & {
   agent_id?: string;
   bridge_mode?: string;
   peer_id?: string;
+  resumable?: boolean;
+  resume_peer_id?: string;
+  resume_key?: string;
   host_capabilities?: unknown;
   role?: string;
   client_version?: string;
@@ -19664,7 +19670,8 @@ function setHostChildrenStatus(hostId: string, status: "online" | "offline") {
 
 // Removes a peer plus, for a host, its children and their undelivered messages.
 // host_agents rows are removed by the peers AFTER DELETE trigger.
-function deletePeerCascade(id: string) {
+// `forget`: deleted on purpose, so a bot may not return with its resume key.
+function deletePeerCascade(id: string, { forget = false } = {}) {
   db.transaction(() => {
     const childIds = (db.query("SELECT id FROM peers WHERE host_id = ?").all(id) as { id: string }[])
       .map((child) => child.id);
@@ -19672,8 +19679,12 @@ function deletePeerCascade(id: string) {
       db.run("DELETE FROM messages WHERE to_id = ? AND delivered = 0", [target]);
     }
     db.run("DELETE FROM peers WHERE host_id = ?", [id]);
+    if (!forget) peerResume.remember(id);
     deletePeer.run(id);
-    for (const target of [id, ...childIds]) peerTokens.revokeAllForPeer(target);
+    for (const target of [id, ...childIds]) {
+      peerTokens.revokeAllForPeer(target);
+      if (forget) peerResume.forget(target);
+    }
   })();
 }
 
@@ -19963,6 +19974,55 @@ function handleBoundPeerRegister(
   return { id: own.id, alias: own.alias };
 }
 
+/**
+ * A temporary bot that proves it is an earlier one (broker/peer_resume.ts)
+ * returns with the same id, so its room, tasks, and schedules stay its own.
+ * The name plays no part: when another bot holds it by now, this one keeps its
+ * id and goes without a name instead of being refused or merged.
+ */
+function resumePeer(body: RegisterWithAliasRequest): (RegisterResponse & { alias: string | null }) | null {
+  if (normalizeKind(body.kind) !== "peer") return null;
+  const id = peerResume.verify(body.resume_peer_id, body.resume_key);
+  if (!id || isRevoked(id)) return null;
+  const backendStatus = normalizeBackendStatus(body.backend_status);
+  const requested = normalizeAlias(body.logical_name);
+  const current = getPeer(id);
+  // Durable entries (dashboard-managed, services, people) have their own rules.
+  if (current && (current.managed || current.kind !== "peer" || getServiceBot(id))) return null;
+  const now = new Date().toISOString();
+  const saved = current
+    ? { alias: current.alias, alias_custom: Number(current.alias_custom ?? 0) }
+    : peerResume.profile(id);
+  // A name given in the dashboard wins over the one the program starts with.
+  const custom = Number(saved.alias_custom ?? 0) === 1 ? saved.alias : null;
+  const alias = [custom, requested].find((name): name is string => Boolean(name) && !findAliasConflict(String(name), id)) ?? null;
+  const keepsCustomName = custom && alias === custom ? 1 : 0;
+  if (current) {
+    db.run(`UPDATE peers SET status = 'online', offline_since = NULL, activity = 'idle', activity_detail = '', pid = ?, cwd = ?,
+      git_root = ?, tty = ?, summary = ?, last_seen = ?, alias = ?, alias_key = ?, alias_custom = ? WHERE id = ?`, [
+      body.pid, body.cwd, body.git_root ?? null, body.tty ?? null, body.summary ?? "", now,
+      alias, alias ? aliasKey(alias) : null, keepsCustomName, id,
+    ]);
+    // The connection of a killed process can linger. Close it so messages go to the new one.
+    for (const controller of [...(peerSubscribers.get(id) ?? [])]) {
+      try { controller.close(); } catch { /* Already closed. */ }
+      subscriberCleanup.get(controller)?.();
+    }
+  } else {
+    db.transaction(() => {
+      insertPeer.run(id, body.pid, body.cwd, body.git_root ?? null, body.tty ?? null, body.summary ?? "", now, now,
+        alias, alias ? aliasKey(alias) : null, 0, "peer", null, null);
+      peerResume.restoreSettings(id);
+      db.run("UPDATE peers SET alias_custom = ? WHERE id = ?", [keepsCustomName, id]);
+    })();
+  }
+  applyClientMeta(id, body as unknown as Record<string, unknown>);
+  applyBackendHealth(id, backendStatus, body.backend_error);
+  broadcastSnapshot();
+  broadcastAlertPeers();
+  return { id, alias };
+}
+
 function handleRegister(
   body: RegisterWithAliasRequest,
   opts?: { boundPeerId?: string | null },
@@ -19976,6 +20036,8 @@ function handleRegister(
     throw new RequestValidationError("hubbot is a reserved built-in peer identifier");
   }
   if (opts?.boundPeerId) return handleBoundPeerRegister(body, opts.boundPeerId);
+  const resumed = resumePeer(body);
+  if (resumed) return resumed;
   const id = generateId();
   const now = new Date().toISOString();
   const alias = normalizeAlias(body.logical_name);
@@ -23740,7 +23802,7 @@ function removePeer(id: string, force: boolean): Response {
       subscriberCleanup.get(controller)?.();
     }
   }
-  deletePeerCascade(id);
+  deletePeerCascade(id, { forget: true });
   broadcastSnapshot();
   broadcastAlertPeers();
   return Response.json({ ok: true, id });
@@ -27949,6 +28011,15 @@ async function route(req: Request, url: URL): Promise<Response> {
           rearmOfflineHeldSchedulesForBot(registered.id);
           const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
           const payload: Record<string, unknown> = { ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } };
+          // A temporary bot that can keep a secret gets the key that lets it
+          // return as itself after a restart. It keeps a key that still works.
+          const noStore = { headers: { "Cache-Control": "no-store" } };
+          if (body.resumable === true && !boundPeerIdFor(req)) {
+            const own = getPeer(registered.id);
+            if (own && own.kind === "peer" && !own.managed && peerResume.verify(body.resume_peer_id, body.resume_key) !== own.id) {
+              payload.resume_key = peerResume.issue(own.id);
+            }
+          }
           // Opt-in per-peer token issuance (`peers connect --use-peer-token`).
           // Only a hub-token caller can ask; a peer-token caller already holds
           // its token and never receives a new one here. The previous
@@ -27960,9 +28031,9 @@ async function route(req: Request, url: URL): Promise<Response> {
               return peerTokens.issue(registered.id, REGISTER_BOOTSTRAP_TOKEN_LABEL);
             })();
             payload.peer_token = issued.token;
-            return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+            return Response.json(payload, noStore);
           }
-          return Response.json(payload);
+          return payload.resume_key ? Response.json(payload, noStore) : Response.json(payload);
         }
         case "/heartbeat":
           bindPeerIdentity(req, body, PEER_SELF_KEYS);
