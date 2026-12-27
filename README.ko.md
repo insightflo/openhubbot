@@ -302,7 +302,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.insightflo.peers-b
 
 #### Linux (`systemd` 서비스 — `/opt/peers-bridge`에 저장소 전체 클론)
 
-저장소를 `/opt/peers-bridge`에 그대로 클론하면 모든 필수 런타임 파일(`VERSION`, `broker.remote-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`)이 빠짐없이 유지되고 `git pull`만으로 쉽게 업데이트됩니다:
+저장소를 `/opt/peers-bridge`에 그대로 클론하면 모든 필수 런타임 파일(`VERSION`, `broker.remote-hub.ts`, `scripts/start-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`)이 빠짐없이 유지되고 `git pull`만으로 쉽게 업데이트됩니다:
 
 ```bash
 sudo git clone https://github.com/insightflo/openhubbot.git /opt/peers-bridge

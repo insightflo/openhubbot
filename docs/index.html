@@ -1290,11 +1290,14 @@ bun scripts/start-hub.ts</pre>
               <div id="s1-panel-docker" role="tabpanel" aria-labelledby="s1-tab-docker" data-s1-panel="docker" hidden>
                 <p data-i18n="s1_docker_desc">이미 Docker가 있다면 빌드 없이 공식 멀티아키텍처 이미지로 바로 시작할 수 있습니다.</p>
                 <div class="code-card">
-                  <button type="button" class="copy-btn" data-copy='docker run -d --name peers-bridge --restart unless-stopped -p 127.0.0.1:7899:7899 -v peers_data:/data -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" ghcr.io/insightflo/openhubbot:latest' data-i18n="copy">복사</button>
-                  <pre>docker run -d --name peers-bridge --restart unless-stopped \
+                  <button type="button" class="copy-btn" data-copy='mkdir -p ~/.peers-bridge&#10;[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" &gt; ~/.peers-bridge/hub-server.env)&#10;docker run -d --name peers-bridge --restart unless-stopped -p 127.0.0.1:7899:7899 -v peers_data:/data --env-file ~/.peers-bridge/hub-server.env ghcr.io/insightflo/openhubbot:latest' data-i18n="copy">복사</button>
+                  <pre>mkdir -p ~/.peers-bridge
+[ -f ~/.peers-bridge/hub-server.env ] || (umask 077; echo "CLAUDE_PEERS_HUB_TOKEN=$(openssl rand -hex 32)" &gt; ~/.peers-bridge/hub-server.env)
+
+docker run -d --name peers-bridge --restart unless-stopped \
   -p 127.0.0.1:7899:7899 \
   -v peers_data:/data \
-  -e CLAUDE_PEERS_HUB_TOKEN="$(openssl rand -hex 32)" \
+  --env-file ~/.peers-bridge/hub-server.env \
   ghcr.io/insightflo/openhubbot:latest</pre>
                 </div>
               </div>

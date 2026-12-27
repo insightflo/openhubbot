@@ -308,7 +308,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.insightflo.peers-b
 
 #### Linux (`systemd` service — full repo clone into `/opt/peers-bridge`)
 
-Cloning the repository directly into `/opt/peers-bridge` ensures all runtime files (`VERSION`, `broker.remote-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`) stay intact and easy to update with `git pull`:
+Cloning the repository directly into `/opt/peers-bridge` ensures all runtime files (`VERSION`, `broker.remote-hub.ts`, `scripts/start-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`) stay intact and easy to update with `git pull`:
 
 ```bash
 sudo git clone https://github.com/insightflo/openhubbot.git /opt/peers-bridge

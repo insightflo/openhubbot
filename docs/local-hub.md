@@ -62,6 +62,8 @@ docker run -d --name peers-bridge --restart unless-stopped \
   ghcr.io/insightflo/openhubbot:latest
 ```
 
+The Docker image has no Claude or Codex CLI, so HubBot cannot use a subscription login there. Put an API key in the HubBot settings, or start the hub with `start-hub.ts` on a computer where the CLI is signed in.
+
 ### 3. Expose Over Private HTTPS with Tailscale Serve
 
 ```bash
