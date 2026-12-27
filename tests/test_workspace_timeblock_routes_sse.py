@@ -191,6 +191,7 @@ class BrokerTestCase(unittest.TestCase):
             "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
             "PEERS_UNANSWERED_THRESHOLD_MS": "1",
             "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+            "PEERS_HUBBOT_PROBE_MS": "0",
             "HUBBOT_ROUTINE_INTERVAL_MS": "0",
             "PEERS_SCHEDULE_WAKEUP_INTERVAL_MS": "0",
         })
