@@ -493,11 +493,13 @@ export function createScheduleFollowupModule(deps: ScheduleFollowupDeps) {
     const rows = db.query("SELECT * FROM schedule_followups WHERE outcome = 'asked' AND due_at >= ?")
       .all(iso(nowMs - 2 * DAY_MS)) as FollowupRow[];
     for (const row of rows) {
-      const task = row.task_id === null ? null
-        : db.query("SELECT status FROM tasks WHERE id = ?").get(row.task_id) as { status: string } | null;
       const dueMs = Date.parse(row.due_at);
+      const task = row.task_id === null ? null
+        : db.query("SELECT status, due_at FROM tasks WHERE id = ?").get(row.task_id) as { status: string; due_at: string | null } | null;
       const slot = row.slot_id === null ? null : getSlot(row.slot_id);
-      const settled = task?.status === "done" || task?.status === "cancelled"
+      // A step may hang on an earlier piece of work. That one being done says nothing
+      // about the question, so only work due at the same time counts.
+      const settled = (task?.status === "done" && task.due_at !== null && Math.abs(Date.parse(task.due_at) - dueMs) <= SAME_TIME_MS)
         || (row.slot_id !== null
           ? !slot || slot.status === "done" || Math.abs(Date.parse(slot.scheduled_at) - dueMs) <= SAME_TIME_MS
           : (db.query("SELECT * FROM bot_schedules WHERE bot_id = ? AND scheduled_at BETWEEN ? AND ?")
