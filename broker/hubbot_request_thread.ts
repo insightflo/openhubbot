@@ -220,13 +220,14 @@ export function readRequestThread(deps: RequestThreadDeps, input: RequestThreadI
     const since = replies.filter((item) => item.from_id === botId && item.id > row.id && item.text.trim());
     const quoted = since.filter((item) => askedIds.includes(item.reply_to_id ?? 0));
     const loose = since.find((item) => !quoted.includes(item) && mayBelongTo(input.roomId, item.source_room_id));
+    const newest = Math.max(quoted[0]?.id ?? 0, loose?.id ?? 0);
     asked.set(botId, {
       bot_id: botId,
       name: deps.peerLabel(botId) || botId,
       asked_at: row.sent_at,
       replied_at: quoted[0]?.sent_at ?? null,
       reply: clip([...quoted].reverse().map((item) => item.text).join(" / "), REPLY_MAX_CHARS),
-      untold: Boolean((quoted[0] ?? loose) && !deps.isTold?.(row.id, (quoted[0] ?? loose)!.id)),
+      untold: newest > 0 && !deps.isTold?.(row.id, newest),
       unquoted: loose ? clip(loose.text, REPLY_MAX_CHARS) : "",
     });
   }
