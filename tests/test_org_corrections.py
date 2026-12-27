@@ -1,0 +1,319 @@
+"""What HubBot puts right by itself, and whether it stays right.
+
+A real broker talks to a mock HubBot engine whose answers the test sets.
+Bot names here are arbitrary: corrections must work on any hub.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from tests.test_hubbot_ops import _wait_for
+from tests.test_org_review import OrgReviewCase, ago
+
+DONE = "배치 작업 전체 완료했습니다. 남은 일 없습니다."
+
+
+def ahead(**delta: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def fix(case: dict[str, Any], act: str, quote: str = "", **extra: Any) -> dict[str, Any]:
+    """Takes up the offer named `act`, or says fine when it was not offered."""
+    offer = next((item for item in case.get("can_fix", []) if item["act"] == act), None)
+    if offer is None:
+        return {"key": case["key"], "verdict": "fine"}
+    return {"key": case["key"], "verdict": "problem", "stage": "멈춤", "cause": "기록이 실제와 다름", "quote": quote or case["seen"][0],
+            "act": act, "done_when": "기록이 실제와 같음", "summary": "기록이 실제와 달라 맞춥니다.",
+            **{key: offer[key] for key in ("task_id", "slot_id") if key in offer}, **extra}
+
+
+class OrgCorrectionTests(OrgReviewCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.clear = True
+        self.asked: list[dict[str, Any]] = []
+        handler = self.engine.httpd.RequestHandlerClass
+        review = handler.do_POST
+        outer = self
+
+        def do_post(request: Any) -> None:
+            if request.path != "/internal/order-check":
+                review(request)
+                return
+            outer.asked.append(json.loads(request.rfile.read(int(request.headers.get("Content-Length") or 0))))
+            request.reply({"clear": outer.clear})
+
+        handler.do_POST = do_post
+
+    # -- helpers -----------------------------------------------------------
+
+    def begin(self, alone: bool = True) -> None:
+        if alone:
+            self.allow_alone()
+        super().begin()
+
+    def allow_alone(self) -> None:
+        status, payload = self.put_config({"action_autonomy": "operator"})
+        self.assertEqual(status, 200, payload)
+
+    def task(self, title: str = "야간 배치 정리", auto: bool = True, hours: float = 9, due: str | None = None) -> int:
+        task_id = self.stalled_task(title, hours=hours)
+        self.sqlite_exec("UPDATE tasks SET auto_created = ?, due_at = ? WHERE id = ?", (int(auto), due, task_id))
+        return task_id
+
+    def said(self, task_id: int, text: str, at: str, bot: str | None = None) -> None:
+        rows = json.loads(self.sqlite_all("SELECT updates_json FROM tasks WHERE id = ?", (task_id,))[0][0])
+        rows.append({"at": at, "by": bot or self.worker, "kind": "reply", "text": text})
+        self.sqlite_exec("UPDATE tasks SET updates_json = ? WHERE id = ?", (json.dumps(rows, ensure_ascii=False), task_id))
+
+    def slot(self, task_id: int, status: str, when: str, changed: str) -> int:
+        code, payload = self.request("POST", "/api/schedules", {
+            "bot_id": self.worker, "theme": "t", "title": "실행", "why": "확인", "task_id": task_id, "scheduled_at": when, "status": status})
+        self.assertEqual(code, 201, payload)
+        slot_id = int(self.sqlite_all("SELECT MAX(id) FROM bot_schedules")[0][0])
+        self.sqlite_exec("UPDATE bot_schedules SET updated_at = ? WHERE id = ?", (changed, slot_id))
+        self.sqlite_exec("UPDATE tasks SET status = 'in_progress' WHERE id = ?", (task_id,))
+        return slot_id
+
+    def correction(self, *states: str, act: str | None = None) -> dict[str, Any]:
+        columns = ["id", "act", "task_id", "slot_id", "bot_id", "state", "outcome", "by_person", "quote"]
+
+        def found() -> dict[str, Any] | None:
+            rows = self.sqlite_all(f"SELECT {', '.join(columns)} FROM org_corrections ORDER BY id DESC")
+            return next((row for row in (dict(zip(columns, item)) for item in rows) if row["state"] in states and act in (None, row["act"])), None)
+        return _wait_for(found, description=f"a correction in {states}")
+
+    def corrections(self) -> int:
+        return int(self.sqlite_all("SELECT COUNT(*) FROM org_corrections")[0][0])
+
+    def later(self, hours: float) -> None:
+        """The correction was made that long ago."""
+        self.sqlite_exec("UPDATE org_corrections SET at = ?, check_at = ? WHERE state = 'watching'", (ago(hours=hours), ago(minutes=1)))
+
+    def status(self, task_id: int) -> str:
+        return str(self.sqlite_all("SELECT status FROM tasks WHERE id = ?", (task_id,))[0][0])
+
+    def owners(self, task_id: int) -> list[str]:
+        return json.loads(self.sqlite_all("SELECT assignees_json FROM tasks WHERE id = ?", (task_id,))[0][0])
+
+    # -- finished work -----------------------------------------------------
+
+    def test_finished_work_behind_a_hold_is_closed_with_its_slot(self) -> None:
+        task_id = self.task()
+        slot_id = self.slot(task_id, "hold", ago(hours=8), ago(hours=8))
+        self.said(task_id, DONE, ago(hours=1))
+        self.engine.answer = lambda case: fix(case, "close_task", "전체 완료했습니다")
+        self.begin()
+        self.correction("watching", act="close_task")
+        self.assertEqual(self.status(task_id), "done")
+        self.assertEqual(self.sqlite_all("SELECT status, updated_by FROM bot_schedules WHERE id = ?", (slot_id,)), [("done", "hubbot")])
+        [case] = [case for case in self.engine.cases() if case["key"] == f"task:{task_id}"]
+        self.assertIn("보류된 뒤", case["seen"][0])
+        self.assertEqual(self.sent(), [], "nobody had to be asked")
+        self.later(25)
+        self.assertIn("그대로", self.correction("held")["outcome"])
+
+    def test_the_words_must_be_the_owners(self) -> None:
+        task_id = self.task()
+        self.said(task_id, "절반쯤 진행했습니다", ago(hours=4))
+        self.engine.answer = lambda case: fix(case, "close_task")
+        self.begin()
+        self.case(f"task:{task_id}")
+        self.settle()
+        self.assertEqual((self.corrections(), self.status(task_id)), (0, "in_progress"))
+
+    def test_what_a_person_made_goes_to_the_person(self) -> None:
+        task_id = self.task(auto=False)
+        self.said(task_id, DONE, ago(hours=4))
+        self.engine.answer = lambda case: fix(case, "close_task", "전체 완료했습니다")
+        self.begin()
+        self.correction("watching")
+        self.assertEqual(self.status(task_id), "review")
+        self.assertEqual([row[1] for row in self.briefing() if row[0] == "approval_mention"], ["완료 확인: 야간 배치 정리"])
+
+    def test_with_the_switch_off_nothing_is_offered_or_changed(self) -> None:
+        task_id = self.task()
+        self.said(task_id, DONE, ago(hours=4))
+        self.engine.answer = lambda case: {**fix({**case, "can_fix": [{"act": "close_task", "task_id": task_id}]}, "close_task", "전체 완료했습니다"), "bot_id": self.worker}
+        self.begin(alone=False)
+        self.assertNotIn("can_fix", self.case(f"task:{task_id}"))
+        self.settle()
+        self.assertEqual((self.corrections(), self.status(task_id)), (0, "in_progress"))
+
+    def test_the_persons_own_word_closes_the_task_it_is_about(self) -> None:
+        task_id = self.task("여름 공모전 신청서 접수")
+        self.slot(task_id, "pending", ahead(hours=20), ago(hours=8))
+        ask = self.say(self.human, "hubbot", "여름 공모전 신청서 접수 이건 끝났어", ago(hours=2), "direct:hubbot")
+        self.engine.answer = lambda case: fix(case, "close_task", "이건 끝났어")
+        self.begin()
+        self.assertEqual(self.correction("watching")["task_id"], task_id)
+        self.assertEqual(self.status(task_id), "done")
+        self.assertIn(f"request:{ask}", [case["key"] for case in self.engine.cases()])
+
+    # -- does it hold ------------------------------------------------------
+
+    def test_a_person_who_takes_it_back_is_right_for_good(self) -> None:
+        task_id = self.task()
+        self.said(task_id, DONE, ago(hours=4))
+        self.engine.answer = lambda case: fix(case, "close_task", "전체 완료했습니다")
+        self.begin()
+        self.correction("watching")
+        code, payload = self.request("PATCH", f"/api/tasks/{task_id}", {"status": "in_progress"})
+        self.assertEqual(code, 200, payload)
+        self.sqlite_exec("UPDATE org_corrections SET check_at = ?", (ago(minutes=1),))
+        self.assertEqual(self.correction("undone")["by_person"], 1)
+        looks = len(self.engine.looks)
+        self.sqlite_exec("DELETE FROM org_review_cases")
+        _wait_for(lambda: len(self.engine.looks) > looks, description="another look")
+        self.assertNotIn("close_task", [item["act"] for item in self.engine.looks[-1]["cases"][0].get("can_fix", [])])
+        self.settle()
+        self.assertEqual((self.corrections(), self.status(task_id)), (1, "in_progress"))
+
+    # -- schedules ---------------------------------------------------------
+
+    def test_a_hold_whose_reason_is_gone_runs_again(self) -> None:
+        task_id = self.task()
+        slot_id = self.slot(task_id, "hold", ago(hours=8), ago(hours=8))
+        self.said(task_id, "기다리던 자료를 받았습니다. 이제 이어서 할 수 있습니다.", ago(hours=1))
+        self.engine.answer = lambda case: fix(case, "resume_slot", "자료를 받았습니다", in_hours=2, message="받은 자료로 정리를 이어 갑니다.")
+        self.begin()
+        self.correction("watching", act="resume_slot")
+        [(state, when)] = self.sqlite_all("SELECT status, scheduled_at FROM bot_schedules WHERE id = ?", (slot_id,))
+        self.assertEqual(state, "pending")
+        self.assertGreater(when, ahead(hours=1))
+        self.assertIn("받은 자료로", self.asked[0]["text"], "the text that wakes the bot was judged")
+
+    def test_a_hold_nobody_spoke_about_stays(self) -> None:
+        task_id = self.task(hours=60)
+        self.slot(task_id, "hold", ago(hours=40), ago(hours=50))
+        self.engine.answer = lambda case: fix(case, "resume_slot")
+        self.begin()
+        case = self.case(f"task:{task_id}")
+        self.assertIn("하루 넘게 지남", case["seen"][0])
+        self.assertNotIn("resume_slot", [item["act"] for item in case.get("can_fix", [])])
+
+    def test_a_missing_next_step_is_booked_and_followed(self) -> None:
+        task_id = self.task()
+        self.said(task_id, "1차 정리 끝. 2차는 오늘 밤에 이어서 합니다.", ago(hours=4))
+        self.engine.answer = lambda case: fix(case, "book_check", in_hours=5, message="2차 정리를 이어서 합니다.")
+        self.begin()
+        row = self.correction("watching", act="book_check")
+        self.assertEqual(self.sqlite_all("SELECT bot_id, status, task_id FROM bot_schedules WHERE id = ?", (row["slot_id"],)), [(self.worker, "pending", task_id)])
+        self.sqlite_exec("UPDATE bot_schedules SET scheduled_at = ?, wakeup_count = 3, last_wakeup_at = ? WHERE id = ?", (ago(hours=4), ago(hours=1), row["slot_id"]))
+        self.later(9)
+        self.assertIn("답이 없음", self.correction("failed")["outcome"])
+
+    # -- a silent owner ----------------------------------------------------
+
+    def silent_owner(self, hours: float = 20) -> int:
+        task_id = self.task(due=ahead(hours=10), hours=hours + 2)
+        self.say(self.worker, "hubbot", "시작하겠습니다", ago(hours=hours + 1))
+        for back in (hours, hours - 1):
+            self.say("hubbot", self.worker, "진행 상황을 알려 주세요.", ago(hours=back))
+        return task_id
+
+    def test_work_of_a_silent_bot_goes_to_one_that_fits(self) -> None:
+        task_id = self.silent_owner()
+        slot_id = self.slot(task_id, "pending", ago(hours=30), ago(hours=30))
+        self.engine.answer = lambda case: fix(case, "reassign", bot_id=self.other, message="채널 기준 수치를 오늘 안에 정리해 주세요.")
+        self.begin()
+        self.correction("watching", act="reassign")
+        self.assertIn("아무 말이 없음", " ".join(self.case(f"task:{task_id}")["seen"]))
+        self.assertIn(self.other, self.owners(task_id))
+        self.assertNotIn(self.worker, self.owners(task_id))
+        self.assertEqual(self.sqlite_all("SELECT bot_id FROM bot_schedules WHERE id = ?", (slot_id,)), [(self.other,)])
+        [text] = self.sent(self.other)
+        self.assertIn("채널 기준 수치", text)
+        self.assertIn("승인된 범위 안에서만", text)
+        self.assertEqual(len(self.sqlite_all("SELECT 1 FROM messages WHERE from_id = 'hubbot' AND to_id = ? AND text LIKE '[담당 변경]%'", (self.worker,))), 1)
+        self.say(self.other, "hubbot", "받았습니다. 시작합니다.", ago(minutes=1))
+        self.later(4)
+        self.assertIn("새 담당", self.correction("held")["outcome"])
+
+    def test_a_new_owner_that_is_silent_too_comes_back(self) -> None:
+        task_id = self.silent_owner()
+        self.engine.answer = lambda case: fix(case, "reassign", bot_id=self.other, message="이어서 정리해 주세요.")
+        self.begin()
+        self.correction("watching", act="reassign")
+        looks = len(self.engine.looks)
+        self.later(4)
+        self.correction("failed")
+        _wait_for(lambda: len(self.engine.looks) > looks, description="another look")
+        again = self.engine.looks[-1]["cases"][0]
+        self.assertIn("안 풀림", again["corrected"][-1]["result"])
+        self.assertNotIn("reassign", [item["act"] for item in again.get("can_fix", [])])
+        self.assertIn(self.other, self.owners(task_id))
+
+    def test_what_a_person_must_decide_is_asked_not_moved(self) -> None:
+        task_id = self.silent_owner()
+        self.clear = False
+        self.engine.answer = lambda case: fix(case, "reassign", bot_id=self.other, message="운영에 배포해 주세요.")
+        self.begin()
+        self.wait_state(f"task:{task_id}", "person")
+        self.assertEqual((self.corrections(), self.owners(task_id)[-1]), (0, self.worker))
+        self.assertEqual(self.sent(self.other), [])
+        self.assertIn("정하실 일", self.briefing()[0][2])
+
+    def test_nothing_moves_to_a_bot_that_is_not_there(self) -> None:
+        task_id = self.silent_owner()
+        self.engine.answer = lambda case: fix(case, "reassign", bot_id="nobody", message="이어서 정리해 주세요.")
+        self.begin()
+        self.wait_state(f"task:{task_id}", "person")
+        self.assertEqual(self.corrections(), 0)
+
+    def test_a_short_silence_gets_a_new_connection_first(self) -> None:
+        task_id = self.task(hours=9)
+        self.say(self.worker, "hubbot", "시작하겠습니다", ago(hours=8))
+        self.say("hubbot", self.worker, "진행 상황을 알려 주세요.", ago(hours=6))
+        self.engine.answer = lambda case: fix(case, "reconnect")
+        self.begin()
+        self.correction("watching", act="reconnect")
+        self.assertEqual([item["act"] for item in self.case(f"task:{task_id}")["can_fix"]], ["reconnect"])
+
+    def test_a_case_that_waits_is_read_again_when_its_owner_reports(self) -> None:
+        task_id = self.task()
+        key = f"task:{task_id}"
+        self.engine.answer = lambda case: {"key": case["key"], "verdict": "waiting", "check_after_hours": 24}
+        self.begin()
+        self.wait_state(key, "waiting")
+        self.settle()
+        self.assertEqual(len(self.engine.looks), 1)
+        self.sqlite_exec("UPDATE org_review_cases SET looked_at = ? WHERE key = ?", (ago(hours=4), key))
+        self.engine.answer = lambda case: fix(case, "close_task", "전체 완료했습니다")
+        self.said(task_id, DONE, ago(hours=3))
+        self.correction("watching", act="close_task")
+        self.assertEqual(self.status(task_id), "done")
+
+    def test_corrections_are_told_once_in_the_briefing(self) -> None:
+        status, payload = self.request("POST", "/api/hubbot/routines", {
+            "title": "아침 브리핑", "prompt": "종합", "schedule_kind": "daily", "time_of_day": "09:00", "notify_policy": "briefing", "is_daily_briefing": True})
+        self.assertEqual(status, 201, payload)
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ?", (int((time.time() + 360 * 60) * 1000),))
+        task_id = self.task()
+        self.said(task_id, DONE, ago(hours=4))
+        self.engine.answer = lambda case: fix(case, "close_task", "전체 완료했습니다")
+        self.begin()
+        self.correction("watching")
+        self.assertEqual(self.briefing(), [])
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ?", (int((time.time() + 30 * 60) * 1000),))
+        told = _wait_for(lambda: [row for row in self.briefing() if "바로잡은 일" in row[1]], description="the briefing item")
+        self.assertEqual(len(told), 1)
+        self.assertIn("야간 배치 정리(끝난 업무 정리)", told[0][2])
+
+    # -- telling -----------------------------------------------------------
+
+    def test_the_audit_shows_what_was_corrected(self) -> None:
+        task_id = self.task()
+        self.said(task_id, DONE, ago(hours=4))
+        self.engine.answer = lambda case: fix(case, "close_task", "전체 완료했습니다")
+        self.begin()
+        self.correction("watching")
+        status, payload = self.request("GET", "/api/hubbot/internal/self-audit")
+        self.assertEqual(status, 200, payload)
+        found = json.dumps(payload, ensure_ascii=False)
+        self.assertIn("끝난 업무 정리", found)
+

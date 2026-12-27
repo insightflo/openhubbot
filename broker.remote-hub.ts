@@ -60,6 +60,7 @@ import { HUB_SESSION_MAX_AGE_SEC, SSE_COOKIE_MAX_AGE_SEC, createSseCookieHelper,
 import { compareSemver, createUpdateSyncModule, normalizeSemver } from "./broker/update_sync";
 import { createWakeHooksModule } from "./broker/wake_hooks";
 import { TASK_STATUS_QUESTION_PREFIX, createTaskStatusCheckModule, ensureTaskStatusCheckSchema } from "./broker/task_status_check";
+import { createOrgCorrections, ensureOrgCorrectionsSchema } from "./broker/org_corrections";
 import { ORG_REVIEW_MESSAGE_PREFIX, createOrgReviewModule, ensureOrgReviewSchema } from "./broker/org_review";
 import { FOLLOWUP_SOURCE, createScheduleFollowupModule, ensureScheduleFollowupSchema } from "./broker/schedule_followups";
 import { FcmTokenConflictError, createFcmPushModule, type FcmPushPayload } from "./broker/fcm_push";
@@ -8690,6 +8691,7 @@ db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedul
 ensureTaskStatusCheckSchema(db);
 ensureScheduleFollowupSchema(db);
 ensureOrgReviewSchema(db);
+ensureOrgCorrectionsSchema(db);
 
 function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
   return status === "done" ? "done" : "queued";
@@ -12665,7 +12667,7 @@ ${rawDesc}` : (rawDesc || title);
   };
 }
 
-function handlePatchTask(rawId: string | number, body: Record<string, unknown>, opts?: { actorId?: string | null }): TaskPublic {
+function handlePatchTask(rawId: string | number, body: Record<string, unknown>, opts?: { actorId?: string | null; quiet?: boolean }): TaskPublic {
   normalizeMutationId(body);
   const id = typeof rawId === "number" ? rawId : Number(rawId);
   if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("Invalid task id");
@@ -12855,7 +12857,8 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>, 
   emitDelta("task", { task: updated, ...mutationEchoFields(body) });
   broadcastSnapshot();
   syncHubBotMissionsForTask(id, status, finalLatest, { previousStatus: existing.status, byHuman: body.ceo_confirmed === true || ceoConfirmation !== null || !isBotActor(botActorIdsForCompletionGuard(body, opts?.actorId), completionGuardActorRole(body)) });
-  if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
+  // `quiet`: the change waits for the daily briefing instead of ringing.
+  if (existing.status !== "review" && status === "review" && actor !== "dashboard" && !opts?.quiet) {
     const actorPeer = resolvePeer(actor);
     // HubBot has no `peers` row, so resolvePeer cannot carry its mode.
     const actorModeId = actorPeer?.id ?? (actor === HUBBOT_ID ? HUBBOT_ID : null);
@@ -25796,6 +25799,108 @@ const scheduleFollowups = createScheduleFollowupModule({
   },
 });
 
+/** Bots that can be given work, as the review and its corrections see them. */
+function orgReviewBots() {
+  const slims = new Map(slimInternalContextPeers().map((slim) => [String(slim.id ?? ""), slim]));
+  return botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => ({
+    id: peer.id, name: botSchedulePeerName(peer, peer.id), does: String(slims.get(peer.id)?.capability_hint ?? ""),
+    online: peer.status !== "offline", muted: isPeerMuted(peer.id), working: peer.activity === "working",
+    outside: [peer.kind, peer.role, slims.get(peer.id)?.peer_category].some((value) => String(value ?? "").trim().toLowerCase() === "external"),
+  }));
+}
+
+/** Runs one correction. A refused write is no correction, and never stops the review. */
+function correctedOr<T>(fallback: T, act: () => T): T {
+  try {
+    return act();
+  } catch (error) {
+    console.warn(`[org-review] correction refused: ${error instanceof Error ? error.message : String(error)}`);
+    return fallback;
+  }
+}
+
+function sendAsHubBot(botId: string, text: string): number | null {
+  try {
+    // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
+    const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true });
+    return sent.ok && sent.message_id ? sent.message_id : null;
+  } catch {
+    return null;
+  }
+}
+
+const orgCorrections = createOrgCorrections({
+  db,
+  mayAct: () => loadHubBotConfig(hubBotSettingStore).action_autonomy === "operator",
+  listBots: orgReviewBots,
+  isHuman: isHumanPeerId,
+  peerLabel: (id) => hubBotPeerLabel(id) || id,
+  closeTask: (taskId, status, note) => correctedOr(false, () => {
+    const now = new Date().toISOString();
+    const slots = db.query(`SELECT id FROM bot_schedules WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')`).all(taskId) as Array<{ id: number }>;
+    db.transaction(() => {
+      // Together, and before the task: one slot at a time would reopen a finished task.
+      db.run(
+        "UPDATE bot_schedules SET status = 'done', updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1 WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
+        [HUBBOT_ID, now, taskId],
+      );
+      handlePatchTask(taskId, { status, by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
+    })();
+    const task = getTaskById(taskId)!;
+    for (const { id } of slots) {
+      insertActivityEvent({
+        kind: "schedule", objectKey: objectThreadKey("schedule", id), roomId: objectThreadKey("schedule", id), actorId: HUBBOT_ID,
+        summary: `일정 정리: ${task.title}`, payload: { action: "update", schedule_id: id, status: "done" },
+      });
+    }
+    emitBotScheduleDeltaForRows(slots.map((slot) => slot.id));
+    if (status === "review") {
+      enqueueBriefingItem(db, {
+        kind: "approval_mention", bot_id: workerAssigneesOf(parseRoomMembersJson(task.assignees_json))[0] ?? null, source_room_id: `task:${taskId}`,
+        priority: BRIEFING_QUESTION_PRIORITY, title: `완료 확인: ${task.title}`, summary: note, dedup_key: `task-review:${taskId}`,
+      });
+    }
+    return true;
+  }),
+  setSlot: (slotId, patch) => correctedOr(false, () => {
+    const slot = getBotScheduleRow(slotId);
+    if (!slot) return false;
+    updateBotScheduleRow(slot, { status: patch.status, scheduled_at: patch.scheduled_at, defer_reason: patch.note, re_arm: true, updated_by: HUBBOT_ID }, HUBBOT_ID);
+    emitBotScheduleDeltaForRows([slotId]);
+    return true;
+  }),
+  bookSlot: (slot) => correctedOr<number | null>(null, () => {
+    const row = insertBotSchedule({
+      bot_id: slot.botId, theme: "조직 점검", title: slot.title.slice(0, 120), why: slot.why, scheduled_at: slot.at, duration_min: 30,
+      task_id: slot.taskId, source: "org_review", created_by: HUBBOT_ID, updated_by: HUBBOT_ID,
+    }, HUBBOT_ID);
+    emitBotScheduleDeltaForRows([row.id]);
+    return row.id;
+  }),
+  moveTask: (taskId, fromIds, toId, note) => correctedOr(false, () => {
+    const now = new Date().toISOString();
+    const slots = (db.query("SELECT id, bot_id FROM bot_schedules WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')").all(taskId) as Array<{ id: number; bot_id: string }>)
+      .filter((slot) => fromIds.includes(slot.bot_id));
+    db.transaction(() => {
+      handlePatchTask(taskId, { assignees: [toId], by: HUBBOT_ID, actor: HUBBOT_ID, add_update: note }, { actorId: HUBBOT_ID, quiet: true });
+      for (const slot of slots) {
+        // The new owner starts with a full count of wake-ups. A hold keeps its reason.
+        db.run(
+          `UPDATE bot_schedules SET bot_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1, version = version + 1,
+             status = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN 'pending' ELSE status END,
+             last_wakeup_skip_reason = CASE WHEN ${HANDOFF_REARMABLE_HOLD} THEN NULL ELSE last_wakeup_skip_reason END,
+             wakeup_count = 0, last_wakeup_at = NULL, last_wakeup_message_id = NULL, last_wakeup_reply_message_id = NULL
+           WHERE id = ?`, [toId, HUBBOT_ID, now, slot.id]);
+      }
+    })();
+    emitBotScheduleDeltaForRows(slots.map((slot) => slot.id));
+    return true;
+  }),
+  reconnect: (botId) => correctedOr(false, () => handlePeerReconnectRequest(botId, { mode: "probe" }).status === 200),
+  sendToBot: sendAsHubBot,
+  hubBotId: HUBBOT_ID,
+});
+
 const orgReview = createOrgReviewModule({
   db,
   isReady: () => hubBotRuntime() === "rust" && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous",
@@ -25810,26 +25915,19 @@ const orgReview = createOrgReviewModule({
     const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
     return { cases: data.cases, inputTokens: count(data.input_tokens), outputTokens: count(data.output_tokens) };
   },
-  listBots: () => {
-    const hints = new Map(slimInternalContextPeers().map((slim) => [String(slim.id ?? ""), String(slim.capability_hint ?? "")]));
-    return botSchedulePeerViews().filter(isAssignableWorkerBot).map((peer) => ({
-      id: peer.id, name: botSchedulePeerName(peer, peer.id), does: hints.get(peer.id) ?? "",
-      online: peer.status !== "offline", muted: isPeerMuted(peer.id), working: peer.activity === "working",
-    }));
-  },
+  listBots: orgReviewBots,
   isHuman: (id) => id === "dashboard" || isHumanPeerId(id),
   peerLabel: (id) => hubBotPeerLabel(id) || id,
   isNoise: (fromId, text) => isHubBotHistoryNoise(fromId, text) || isHubBotTransientFillerText(text),
   timeZone: () => resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone),
   redact: (text) => redactSecrets(text, hubBotRustSecretValues()),
-  sendToBot: (botId, text) => {
-    try {
-      // `proactive` makes the answer carry the message id. No human target, so nobody is alerted.
-      const sent = handleSendMessage({ from_id: HUBBOT_ID, to_id: botId, room_id: `direct:${botId}`, text, proactive: true });
-      return sent.ok && sent.message_id ? sent.message_id : null;
-    } catch {
-      return null;
-    }
+  sendToBot: sendAsHubBot,
+  corrections: orgCorrections,
+  mayGoAhead: async (what, text) => {
+    const result = await callRustHubBot<{ clear?: unknown }>("POST", "/internal/order-check", {
+      what, text, config: loadHubBotConfig(hubBotSettingStore),
+    }, { timeoutMs: hubBotRustTimeoutMs(60_000) });
+    return result.ok && result.status === 200 && result.data?.clear === true;
   },
   queueBriefing: (item) => {
     enqueueBriefingItem(db, {

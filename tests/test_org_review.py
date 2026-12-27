@@ -73,7 +73,9 @@ class EngineMock:
         return [case for look in self.looks for case in look["cases"]]
 
 
-class OrgReviewTests(HubBotOpsTestCase):
+class OrgReviewCase(HubBotOpsTestCase):
+    """A hub with a person, two bots and a HubBot whose answers the test sets."""
+
     def setUp(self) -> None:
         self.engine = EngineMock()
         self.addCleanup(self.engine.close)
@@ -144,6 +146,8 @@ class OrgReviewTests(HubBotOpsTestCase):
     def settle(self, seconds: float = 0.4) -> None:
         time.sleep(seconds)
 
+
+class OrgReviewTests(OrgReviewCase):
     # -- what it notices ---------------------------------------------------
 
     def test_a_stalled_task_is_diagnosed_and_its_owner_is_asked(self) -> None:

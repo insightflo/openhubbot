@@ -104,11 +104,7 @@ impl Errand<'_> {
             Way::Read(text) | Way::Note(text) => (text, false),
         };
         let redactor = secret_redactor_for_config(config);
-        // A secret or a text too long to read in full is the person's to pass on.
-        if redactor.redact(text) != *text
-            || text.chars().count() > autonomy::MAX_READ_CHARS
-            || autonomy::guarded_order(text).is_some()
-        {
+        if plainly_the_persons(&redactor, text) {
             return Clearance::Person;
         }
         if self.sent_enough(action, peers) {
@@ -240,6 +236,41 @@ impl Errand<'_> {
             ),
             ok,
         }
+    }
+}
+
+/// A secret, a text too long to read in full, or a plain order to do what is
+/// always the person's. Needs no model.
+fn plainly_the_persons(redactor: &SecretRedactor, text: &str) -> bool {
+    redactor.redact(text) != text
+        || text.chars().count() > autonomy::MAX_READ_CHARS
+        || autonomy::guarded_order(text).is_some()
+}
+
+/// Whether a bot may be set to work on `text` with nobody there to ask. For
+/// corrections the broker makes; anything unclear is a no.
+pub(super) async fn order_is_clear(
+    llm: &HubBotLlmClient,
+    redactor: &SecretRedactor,
+    what: &str,
+    text: &str,
+) -> bool {
+    if text.trim().is_empty() || plainly_the_persons(redactor, text) {
+        return false;
+    }
+    let messages = [
+        LlmMessage::system(autonomy::READER_PROMPT),
+        LlmMessage::user(autonomy::reader_facts(what, text, None)),
+    ];
+    match tokio::time::timeout(
+        READER_TIMEOUT,
+        llm.complete_single_attempt(&messages, None, None),
+    )
+    .await
+    {
+        Ok(Ok(response)) => autonomy::parse_reading(&response.text)
+            .is_some_and(|reading| autonomy::cleared(&Way::Read(String::new()), &reading)),
+        _ => false,
     }
 }
 
