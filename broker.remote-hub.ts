@@ -1911,6 +1911,8 @@ function handleHubBotSendMessage(input: {
 const HUBBOT_BOT_REPLY_WINDOW_MS = 60 * 60_000;
 const HUBBOT_BOT_ORIGIN_LOOKBACK_MS = 2 * 60 * 60_000;
 const HUBBOT_BOT_REPLY_MAX_PER_OUTREACH = 2;
+/** An answer a person waits for may come in more parts, and must not be turned away. */
+const HUBBOT_BOT_REPLY_MAX_FOR_PERSON = 6;
 const HUBBOT_BOT_REPLY_FALLBACK_WINDOW_MS = 10 * 60_000;
 const HUBBOT_PROACTIVE_REPORT_WINDOW_MS = 60 * 60_000;
 const HUBBOT_PROACTIVE_REPORT_MAX_PER_WINDOW = 3;
@@ -1920,7 +1922,8 @@ const HUBBOT_PROACTIVE_REPORT_DEDUP_MS = 60_000;
  * Bounded bot → HubBot report intake.
  *
  * 1. Outreach-reply path: when HubBot reached out to the bot within the reply
- *    window, allow up to 2 replies per outreach (`accepted_as: "bot_report"`).
+ *    window, allow up to 2 replies per outreach, or 6 when a person waits for
+ *    the answer (`accepted_as: "bot_report"`).
  * 2. Proactive path: when there is no prior outreach, allow registered
  *    assignable agent bots to submit unsolicited reports/alerts bounded to
  *    3 per 60 minutes with a 60s duplicate-text cooldown
@@ -2056,7 +2059,8 @@ function handleHubBotBotReport(input: {
     `SELECT COUNT(*) AS n FROM messages
      WHERE from_id = ? AND to_id = ? AND reply_to_id IS NOT NULL AND sent_at >= ?`,
   ).get(input.from_id, HUBBOT_ID, cutoff) as { n: number } | null;
-  if ((Number(counted?.n ?? 0) || 0) >= HUBBOT_BOT_REPLY_MAX_PER_OUTREACH) {
+  const maxReplies = owedAnswers.isForPerson(outreach.id) ? HUBBOT_BOT_REPLY_MAX_FOR_PERSON : HUBBOT_BOT_REPLY_MAX_PER_OUTREACH;
+  if ((Number(counted?.n ?? 0) || 0) >= maxReplies) {
     return { ok: false, error: "hubbot_human_only: only human operators can message HubBot (bot-to-bot ping-pong is blocked)" };
   }
   // Keep raw bot chatter in the bot's own direct room; the CEO only receives the

@@ -139,6 +139,12 @@ class OwedAnswersTest(HubBotOpsTestCase):
         self.reply(self.egg, "점검을 마쳤습니다. 문제없습니다.", egg)
         self.assertEqual(self.wait_told(2)[-1], "Egg의 점검도 끝났습니다.")
 
+        # A settled answer that the bot adds to is news again.
+        self.engine.answers = [every("answered", "최근 28일 조회는 602회입니다.")]
+        self.reply(self.tube, "빠졌던 28일 조회는 602회입니다.", nudge)
+        self.assertEqual(self.wait_told(3)[-1], "최근 28일 조회는 602회입니다.")
+        self.quiet()
+
     def test_an_answer_in_a_group_goes_back_to_that_group(self) -> None:
         status, room = self.request("POST", "/api/rooms", {"name": "채널 운영", "members": [self.human, self.tube], "created_by": self.human})
         self.assertIn(status, (200, 201), room)

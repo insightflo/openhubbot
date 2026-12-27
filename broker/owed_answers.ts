@@ -49,6 +49,7 @@ interface QuestionRow {
   seen_id: number;
   silence_told_at: string;
   loose_looks: number;
+  outcome: string;
 }
 
 interface WordRow {
@@ -97,7 +98,6 @@ export function ensureOwedAnswersSchema(db: Database): void {
   db.run("CREATE INDEX IF NOT EXISTS idx_messages_person_waits ON messages (id) WHERE person_waits = 1");
   db.run(`CREATE TABLE IF NOT EXISTS hubbot_owed_answers (
     question_id INTEGER PRIMARY KEY,
-    state TEXT NOT NULL DEFAULT 'open',
     outcome TEXT NOT NULL DEFAULT '',
     seen_id INTEGER NOT NULL DEFAULT 0,
     loose_looks INTEGER NOT NULL DEFAULT 0,
@@ -123,13 +123,16 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
     return settings.tickMs > 0 && deps.isReady();
   }
 
+  /** Questions without an outcome, and settled ones the bot has since said more about. */
   function openQuestions(nowMs: number): QuestionRow[] {
     return db.query(
       `SELECT m.id, m.to_id AS bot_id, m.source_room_id AS room_id, COALESCE(m.text, '') AS text, m.sent_at,
-              COALESCE(o.seen_id, 0) AS seen_id, COALESCE(o.silence_told_at, '') AS silence_told_at, COALESCE(o.loose_looks, 0) AS loose_looks
+              COALESCE(o.seen_id, 0) AS seen_id, COALESCE(o.silence_told_at, '') AS silence_told_at, COALESCE(o.loose_looks, 0) AS loose_looks,
+              COALESCE(o.outcome, '') AS outcome
        FROM messages m LEFT JOIN hubbot_owed_answers o ON o.question_id = m.id
        WHERE m.person_waits = 1 AND m.source_room_id IS NOT NULL AND m.to_id IS NOT NULL AND m.sent_at >= ?
-         AND COALESCE(o.state, 'open') = 'open'
+         AND (COALESCE(o.outcome, '') = ''
+           OR EXISTS (SELECT 1 FROM messages r WHERE r.reply_to_id = m.id AND r.from_id = m.to_id AND r.id > o.seen_id))
        ORDER BY m.id`,
     ).all(new Date(nowMs - LOOKBACK_MS).toISOString()) as QuestionRow[];
   }
@@ -164,12 +167,12 @@ export function createOwedAnswers(deps: OwedAnswersDeps) {
 
   function save(question: QuestionRow, change: { outcome?: string; seenId?: number; loose?: boolean; silenceToldAt?: string }): void {
     db.run(
-      `INSERT INTO hubbot_owed_answers (question_id, state, outcome, seen_id, loose_looks, silence_told_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-       ON CONFLICT(question_id) DO UPDATE SET state = excluded.state, outcome = excluded.outcome, seen_id = excluded.seen_id,
+      `INSERT INTO hubbot_owed_answers (question_id, outcome, seen_id, loose_looks, silence_told_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(question_id) DO UPDATE SET outcome = excluded.outcome, seen_id = excluded.seen_id,
          loose_looks = excluded.loose_looks, silence_told_at = excluded.silence_told_at, updated_at = excluded.updated_at`,
       [
-        question.id, change.outcome ? "closed" : "open", change.outcome ?? "", Math.max(question.seen_id, change.seenId ?? 0),
+        question.id, change.outcome ?? question.outcome, Math.max(question.seen_id, change.seenId ?? 0),
         question.loose_looks + (change.loose ? 1 : 0), change.silenceToldAt ?? question.silence_told_at, new Date().toISOString(),
       ],
     );
