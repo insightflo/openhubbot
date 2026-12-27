@@ -1287,6 +1287,33 @@ impl BrokerClient {
         self.post_serialized("/api/messages", &body).await
     }
 
+    /// [`Self::send_message`] carrying the files of `file_message_id`, a message
+    /// the person who asked has in `source_room_id`. The broker checks that.
+    pub async fn send_message_with_files(
+        &self,
+        to_id: &str,
+        text: &str,
+        source_room_id: Option<&str>,
+        file_message_id: i64,
+        requester_id: &str,
+    ) -> Result<Value, BrokerError> {
+        let body = serde_json::json!({
+            "from_id": "hubbot",
+            "to_id": to_id,
+            "text": text,
+            "source_room_id": source_room_id,
+            "file_message_id": file_message_id,
+            "file_requester_id": requester_id,
+        });
+        self.post_serialized("/api/messages", &body).await
+    }
+
+    /// Put files that already sit in the hub into a room as HubBot.
+    pub async fn share_files(&self, input: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/internal/share-files", input)
+            .await
+    }
+
     /// Create a broker task from the broker's unified task/schedule JSON contract
     /// (`scheduled_at`, `duration_min`, and `theme` are optional schedule-link fields).
     pub async fn create_task(&self, input: impl Serialize) -> Result<Value, BrokerError> {
