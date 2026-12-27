@@ -28261,9 +28261,15 @@ try {
 }
 const stalePeersTimer = setInterval(cleanStalePeers, 30_000);
 // First checks come early so a first-time user does not meet a "ready" HubBot that cannot answer.
+// PEERS_HUBBOT_PROBE_MS=0 turns the check off, for a hub that never runs HubBot.
+const hubBotProbeOff = (process.env.PEERS_HUBBOT_PROBE_MS ?? "").trim() === "0";
 const HUBBOT_RUNTIME_PROBE_MS = envNumber("PEERS_HUBBOT_PROBE_MS", 15_000);
-const hubBotEarlyProbes = [3_000, 5_000].map((ms) => setTimeout(() => void probeHubBotRuntime(), ms));
-const hubBotProbeTimer = setInterval(() => void probeHubBotRuntime(), HUBBOT_RUNTIME_PROBE_MS);
+const hubBotEarlyProbes = hubBotProbeOff
+  ? []
+  : [3_000, 5_000].map((ms) => setTimeout(() => void probeHubBotRuntime(), ms));
+const hubBotProbeTimer = hubBotProbeOff
+  ? null
+  : setInterval(() => void probeHubBotRuntime(), HUBBOT_RUNTIME_PROBE_MS);
 // Jobs that were running before this hub restarted.
 void hubBotBackgroundWork.refresh();
 gcAttachments();
@@ -28494,7 +28500,7 @@ function shutdownBroker(): void {
   clearInterval(stalePeersTimer);
   clearInterval(gcAttachmentsTimer);
   for (const timer of hubBotEarlyProbes) clearTimeout(timer);
-  clearInterval(hubBotProbeTimer);
+  if (hubBotProbeTimer) clearInterval(hubBotProbeTimer);
   if (hubBotWatchdogTimer) clearInterval(hubBotWatchdogTimer);
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
   if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);

@@ -28,7 +28,7 @@ class BrokerPushCrudTests(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.port}"
         env = dict(os.environ, CLAUDE_PEERS_PORT=str(self.port),
                    CLAUDE_PEERS_DB=str(self.db_path), CLAUDE_PEERS_HUB_TOKEN=token,
-                   CLAUDE_PEERS_STALE_TIMEOUT_MS="60000")
+                   CLAUDE_PEERS_STALE_TIMEOUT_MS="60000", PEERS_HUBBOT_PROBE_MS="0")
         self.process = subprocess.Popen(["bun", str(BROKER_PATH)], cwd=REPO_ROOT,
                                         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 5
